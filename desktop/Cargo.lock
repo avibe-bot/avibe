@@ -315,6 +315,7 @@ dependencies = [
  "hyper-util",
  "iroh",
  "keyring",
+ "libc",
  "netdev",
  "objc2",
  "objc2-app-kit",

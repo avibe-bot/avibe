@@ -2,6 +2,7 @@
 // sealed only after its local name, icon and nonsecret launch receipt exist.
 import AppKit
 import CryptoKit
+import Darwin
 import Foundation
 
 struct Install: Decodable {
@@ -78,18 +79,72 @@ func launcherDigest() throws -> String {
     return SHA256.hash(data: try Data(contentsOf: executable)).map { String(format: "%02x", $0) }.joined()
 }
 
+struct DirectoryIdentity: Equatable {
+    let device: dev_t
+    let inode: ino_t
+}
+
+func directoryIdentity(_ name: String, relativeTo directory: Int32 = AT_FDCWD) throws -> DirectoryIdentity {
+    var info = stat()
+    guard fstatat(directory, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
+    guard info.st_mode & S_IFMT == S_IFDIR else { throw Failure.conflictingEntry }
+    return DirectoryIdentity(device: info.st_dev, inode: info.st_ino)
+}
+
+func openDirectory(_ url: URL) throws -> Int32 {
+    let directory = open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+    guard directory >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    return directory
+}
+
+func entryInfo(_ bundle: URL, request: Install, host: URL) throws -> [String: Any] {
+    let plist = bundle.appendingPathComponent("Contents/Info.plist")
+    guard let info = NSDictionary(contentsOf: plist) as? [String: Any],
+          info["AvibeShowEntryKey"] as? String == request.key,
+          info["AvibeHostApplication"] as? String == host.path,
+          info["CFBundleIdentifier"] as? String == "bot.avibe.show.\(request.key)"
+    else { throw Failure.conflictingEntry }
+    return info
+}
+
 /// An entry installed by an earlier Avibe keeps its own launcher program.
 /// Replace only that program, then reseal the entry the same way a new one is
 /// sealed; key, name, icon, receipt and bundle identity stay as they are.
-func refreshLauncher(_ destination: URL) throws {
+func refreshLauncher(_ destination: URL, request: Install, host: URL) throws {
     let fm = FileManager.default
+    let bundleIdentifier = "bot.avibe.show.\(request.key)"
+    let directory = try openDirectory(destination)
+    defer { close(directory) }
+    let bundle = try directoryIdentity(".", relativeTo: directory)
+    let original = try directoryIdentity("Contents", relativeTo: directory)
+    var info = try entryInfo(destination, request: request, host: host)
+    try run("/usr/bin/codesign", ["--verify", "--strict", destination.path])
     let digest = try launcherDigest()
-    let plist = destination.appendingPathComponent("Contents/Info.plist")
-    guard var info = NSDictionary(contentsOf: plist) as? [String: Any] else { throw Failure.invalidRequest }
     if info["AvibeLauncherDigest"] as? String == digest { return }
+    guard NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier).isEmpty else { return }
     let stage = destination.deletingLastPathComponent().appendingPathComponent(".show-\(UUID().uuidString).app")
-    defer { try? fm.removeItem(at: stage) }
-    try fm.copyItem(at: destination, to: stage)
+    try fm.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    let stageIdentity = try directoryIdentity(stage.path)
+    var canDiscardStage = true
+    var disposableContents: DirectoryIdentity?
+    defer {
+        if canDiscardStage, (try? directoryIdentity(stage.path)) == stageIdentity,
+           disposableContents == nil
+               || (try? directoryIdentity(stage.appendingPathComponent("Contents").path)) == disposableContents {
+            try? fm.removeItem(at: stage)
+        }
+    }
+    let stageDirectory = try openDirectory(stage)
+    defer { close(stageDirectory) }
+    guard try directoryIdentity(".", relativeTo: stageDirectory) == stageIdentity else {
+        throw Failure.conflictingEntry
+    }
+    try fm.copyItem(at: destination.appendingPathComponent("Contents"), to: stage.appendingPathComponent("Contents"))
+    disposableContents = try directoryIdentity("Contents", relativeTo: stageDirectory)
+    _ = try entryInfo(stage, request: request, host: host)
+    try run("/usr/bin/codesign", ["--verify", "--strict", stage.path])
     let staged = stage.appendingPathComponent("Contents/MacOS/show-entry")
     try fm.removeItem(at: staged)
     try fm.copyItem(at: URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL, to: staged)
@@ -98,7 +153,28 @@ func refreshLauncher(_ destination: URL) throws {
         .write(to: stage.appendingPathComponent("Contents/Info.plist"), options: .atomic)
     try run("/usr/bin/codesign", ["--force", "--sign", "-", "--options", "runtime", stage.path])
     try run("/usr/bin/codesign", ["--verify", "--strict", stage.path])
-    _ = try fm.replaceItemAt(destination, withItemAt: stage)
+    // Keep the app directory's file identity so existing Dock bookmarks
+    // continue to resolve across a launcher refresh and a subsequent rename.
+    guard NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier).isEmpty else { return }
+    let replacement = try directoryIdentity("Contents", relativeTo: stageDirectory)
+    disposableContents = replacement
+    guard try directoryIdentity(destination.path) == bundle,
+          try directoryIdentity("Contents", relativeTo: directory) == original,
+          try directoryIdentity(stage.path) == stageIdentity
+    else { throw Failure.conflictingEntry }
+    guard renameatx_np(directory, "Contents", stageDirectory, "Contents", UInt32(RENAME_SWAP)) == 0 else {
+        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
+    // Only discard contents we inspected. A replacement during the swap
+    // must be restored, or retained in staging if restoration is blocked.
+    guard (try? directoryIdentity("Contents", relativeTo: stageDirectory)) == original,
+          (try? directoryIdentity(destination.path)) == bundle else {
+        canDiscardStage = (try? directoryIdentity("Contents", relativeTo: directory)) == replacement
+            && renameatx_np(directory, "Contents", stageDirectory, "Contents", UInt32(RENAME_SWAP)) == 0
+            && (try? directoryIdentity("Contents", relativeTo: stageDirectory)) == replacement
+        throw Failure.conflictingEntry
+    }
+    disposableContents = original
 }
 
 func install(_ request: Install) throws -> URL {
@@ -113,13 +189,7 @@ func install(_ request: Install) throws -> URL {
     guard fm.fileExists(atPath: host.appendingPathComponent("Contents/Info.plist").path)
     else { throw Failure.hostUnavailable }
     if fm.fileExists(atPath: destination.path) {
-        let info = NSDictionary(contentsOf: destination.appendingPathComponent("Contents/Info.plist"))
-        guard info?["AvibeShowEntryKey"] as? String == request.key,
-              info?["AvibeHostApplication"] as? String == host.path,
-              info?["CFBundleIdentifier"] as? String == "bot.avibe.show.\(request.key)"
-        else { throw Failure.conflictingEntry }
-        try run("/usr/bin/codesign", ["--verify", "--strict", destination.path])
-        try refreshLauncher(destination)
+        try refreshLauncher(destination, request: request, host: host)
         return destination
     }
     guard request.refreshOnly != true else { throw Failure.invalidRequest }
@@ -159,7 +229,9 @@ func install(_ request: Install) throws -> URL {
     // distribution and not a Developer ID or notarization claim.
     try run("/usr/bin/codesign", ["--force", "--sign", "-", "--options", "runtime", stage.path])
     try run("/usr/bin/codesign", ["--verify", "--strict", stage.path])
-    try fm.moveItem(at: stage, to: destination)
+    guard renamex_np(stage.path, destination.path, UInt32(RENAME_EXCL)) == 0 else {
+        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
     return destination
 }
 

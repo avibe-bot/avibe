@@ -489,6 +489,11 @@ callback cannot establish ordinary-click intent. Shared pages receive no owner
 App launch protocol. Cross-origin admission redirects hand the original sharing
 URL to the browser so its own login flow can continue.
 
+On macOS, **Install as App** saves a Show launcher by its title in
+`~/Applications/Avibe Shows`. If that name is taken, a new launcher uses
+` 2`, ` 3`, and so on before `.app`. Avibe removes the old identifier suffix
+when it refreshes an idle launcher and the title-only name is free.
+
 The version-1 `avibe-app://launch` navigation protocol is advertised only on
 supported Runtime and App documents. It gives children no shell IPC capability.
 The owner derives authority from the actual published A5 Runtime and its source

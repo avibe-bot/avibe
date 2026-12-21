@@ -542,55 +542,72 @@ pub async fn desktop_show_status(webview: Webview, request: StatusRequest) -> Re
 
 #[cfg(target_os = "macos")]
 fn installed_status(storage: &std::path::Path, entry: &Entry, host: &std::path::Path) -> Result<bool, String> {
-    use std::{io::ErrorKind, process::Command};
-    let bytes = match std::fs::read(storage.join(format!("{}.json", entry.key()))) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
-        Err(_) => return Err("entry_status_unavailable".into()),
+    let Some(installed) = read_record(storage, entry)? else {
+        return Ok(false);
     };
-    if bytes.len() > 16 * 1024 {
-        return Err("entry_invalid".into());
-    }
-    let installed: Installed = serde_json::from_slice(&bytes).map_err(|_| "entry_invalid")?;
-    if !installed.entry.validate()
-        || installed.entry.key() != entry.key()
-        || !installed.application.is_absolute()
-        || installed.application.extension().and_then(|s| s.to_str()) != Some("app")
-    {
-        return Err("entry_invalid".into());
-    }
-    match std::fs::metadata(&installed.application) {
+    match std::fs::symlink_metadata(&installed.application) {
         Ok(metadata) if metadata.is_dir() => {}
-        Ok(_) => return Err("entry_invalid".into()),
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(_) => return Err("entry_status_unavailable".into()),
     }
-    // Check the same key, host, bundle identity and seal used by the existing
-    // installer's existing-entry branch, without executing or rewriting it.
-    let output = Command::new("/usr/bin/plutil")
+    bundle_matches(&installed.application, entry, host)
+}
+
+#[cfg(target_os = "macos")]
+fn bundle_info(application: &std::path::Path) -> Result<Value, String> {
+    let output = std::process::Command::new("/usr/bin/plutil")
         .args(["-convert", "json", "-o", "-", "--"])
-        .arg(installed.application.join("Contents/Info.plist"))
+        .arg(application.join("Contents/Info.plist"))
         .output()
         .map_err(|_| "entry_status_unavailable")?;
     if !output.status.success() {
         return Err("entry_status_unavailable".into());
     }
-    let info: Value = serde_json::from_slice(&output.stdout).map_err(|_| "entry_invalid")?;
+    serde_json::from_slice(&output.stdout).map_err(|_| "entry_invalid".into())
+}
+
+#[cfg(target_os = "macos")]
+fn verify_bundle(application: &std::path::Path, entry: &Entry, host: &std::path::Path) -> Result<Value, String> {
+    // Check the same key, host, bundle identity and seal used by the existing
+    // installer's existing-entry branch, without executing or rewriting it.
+    if !std::fs::symlink_metadata(application.join("Contents")).is_ok_and(|metadata| metadata.is_dir()) {
+        return Err("entry_invalid".into());
+    }
+    let info = bundle_info(application)?;
     if info["AvibeShowEntryKey"].as_str() != Some(entry.key().as_str())
         || info["CFBundleIdentifier"].as_str() != Some(entry.bundle_identifier().as_str())
         || info["AvibeHostApplication"].as_str() != host.to_str()
     {
         return Err("entry_invalid".into());
     }
-    let verified = Command::new("/usr/bin/codesign")
+    let verified = std::process::Command::new("/usr/bin/codesign")
         .args(["--verify", "--strict"])
-        .arg(&installed.application)
+        .arg(application)
         .output()
         .map_err(|_| "entry_status_unavailable")?;
     if !verified.status.success() {
         return Err("entry_invalid".into());
     }
-    Ok(true)
+    Ok(info)
+}
+
+#[cfg(target_os = "macos")]
+fn bundle_matches(application: &std::path::Path, entry: &Entry, host: &std::path::Path) -> Result<bool, String> {
+    if !application.join("Contents/Info.plist").is_file() {
+        return Ok(false);
+    }
+    match verify_bundle(application, entry, host) {
+        Ok(_) => Ok(true),
+        Err(error) if error == "entry_invalid" => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn owns_application(application: &std::path::Path, entry: &Entry, host: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(application).is_ok_and(|metadata| metadata.is_dir())
+        && matches!(bundle_matches(application, entry, host), Ok(true))
 }
 
 #[cfg(target_os = "macos")]
@@ -660,19 +677,258 @@ fn host_application() -> Result<PathBuf, String> {
 }
 
 #[cfg(target_os = "macos")]
-fn application_basename(entry: &Entry) -> String {
-    let suffix = format!(" ({}).app", &entry.key()[..12]);
+fn application_basename(title: impl Iterator<Item = char>, suffix: &str) -> String {
     let mut name = String::new();
-    // Keep existing short/ASCII names while budgeting the complete component.
-    for c in entry.title.chars().take(80) {
+    for c in title {
         let c = if matches!(c, '/' | ':' | '\\') { '-' } else { c };
         if name.len() + c.len_utf8() + suffix.len() > 255 {
             break;
         }
         name.push(c);
     }
-    name.push_str(&suffix);
+    name.push_str(suffix);
     name
+}
+
+#[cfg(target_os = "macos")]
+fn visible_basename(mut name: String) -> String {
+    if name.starts_with('.') {
+        name.replace_range(..1, "-");
+    }
+    name
+}
+
+#[cfg(target_os = "macos")]
+fn path_is_free(path: &std::path::Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn new_application(applications: &std::path::Path, entry: &Entry, host: &std::path::Path) -> Result<PathBuf, String> {
+    // Older builds could publish this deterministic name before saving a receipt.
+    let legacy = applications.join(application_basename(
+        entry.title.chars().take(80),
+        &legacy_suffix(&entry.key()),
+    ));
+    if owns_application(&legacy, entry, host) {
+        return Ok(legacy);
+    }
+    for number in 1u64.. {
+        let suffix = if number == 1 {
+            ".app".into()
+        } else {
+            format!(" {number}.app")
+        };
+        let path = applications.join(visible_basename(application_basename(entry.title.chars(), &suffix)));
+        if path_is_free(&path).map_err(|_| "entry_install_failed")? || owns_application(&path, entry, host) {
+            return Ok(path);
+        }
+    }
+    unreachable!()
+}
+
+#[cfg(target_os = "macos")]
+fn record_path(storage: &std::path::Path, entry: &Entry) -> PathBuf {
+    storage.join(format!("{}.json", entry.key()))
+}
+
+#[cfg(target_os = "macos")]
+fn read_record(storage: &std::path::Path, entry: &Entry) -> Result<Option<Installed>, String> {
+    let bytes = match std::fs::read(record_path(storage, entry)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("entry_status_unavailable".into()),
+    };
+    if bytes.len() > 16 * 1024 {
+        return Err("entry_invalid".into());
+    }
+    let installed: Installed = serde_json::from_slice(&bytes).map_err(|_| "entry_invalid")?;
+    if !installed.entry.validate()
+        || installed.entry.key() != entry.key()
+        || !installed.application.is_absolute()
+        || installed.application.extension().and_then(|s| s.to_str()) != Some("app")
+    {
+        return Err("entry_invalid".into());
+    }
+    Ok(Some(installed))
+}
+
+#[cfg(target_os = "macos")]
+fn stage_record(storage: &std::path::Path, installed: &Installed) -> Result<tempfile::NamedTempFile, String> {
+    use std::io::Write;
+    std::fs::create_dir_all(storage).map_err(|_| "entry_write_failed")?;
+    let mut file = tempfile::NamedTempFile::new_in(storage).map_err(|_| "entry_write_failed")?;
+    file.write_all(&serde_json::to_vec(installed).expect("receipt"))
+        .map_err(|_| "entry_write_failed")?;
+    Ok(file)
+}
+
+#[cfg(target_os = "macos")]
+fn write_record(storage: &std::path::Path, installed: &Installed) -> Result<(), String> {
+    stage_record(storage, installed)?
+        .persist(record_path(storage, &installed.entry))
+        .map_err(|_| "entry_write_failed")?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn legacy_suffix(key: &str) -> String {
+    format!(" ({}).app", &key[..12])
+}
+
+#[cfg(target_os = "macos")]
+fn legacy_destination(applications: &std::path::Path, installed: &Installed) -> Option<PathBuf> {
+    if installed.application.parent()? != applications {
+        return None;
+    }
+    let stem = installed
+        .application
+        .file_name()?
+        .to_str()?
+        .strip_suffix(&legacy_suffix(&installed.entry.key()))?;
+    Some(applications.join(visible_basename(format!("{stem}.app"))))
+}
+
+#[cfg(target_os = "macos")]
+fn has_legacy_name(installed: &Installed, info: &Value) -> bool {
+    // The installed bundle title stays fixed even if a reinstall saved newer
+    // Show metadata. It also distinguishes a title that happens to end in "(key)".
+    info["CFBundleDisplayName"].as_str().is_some_and(|title| {
+        installed.application.file_name().and_then(|name| name.to_str())
+            == Some(application_basename(title.chars().take(80), &legacy_suffix(&installed.entry.key())).as_str())
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn recover_moved_entry(
+    storage: &std::path::Path,
+    applications: &std::path::Path,
+    host: &std::path::Path,
+    installed: &mut Installed,
+) {
+    // If Desktop exited between the move and the receipt write, only the
+    // verified bundle at the deterministic new path can repair the receipt.
+    let Some(destination) = legacy_destination(applications, installed) else {
+        return;
+    };
+    if std::fs::symlink_metadata(&destination).is_ok_and(|metadata| metadata.is_dir())
+        && verify_bundle(&destination, &installed.entry, host).is_ok_and(|info| has_legacy_name(installed, &info))
+        && !owns_application(&installed.application, &installed.entry, host)
+    {
+        installed.application = destination;
+        let _ = write_record(storage, installed);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn rename_exclusive(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    use std::{
+        ffi::CString,
+        os::{fd::AsRawFd, unix::ffi::OsStrExt},
+    };
+    let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidInput);
+    let parent = from
+        .parent()
+        .filter(|parent| Some(*parent) == to.parent())
+        .ok_or_else(invalid)?;
+    let directory = std::fs::File::open(parent)?;
+    let from = CString::new(from.file_name().ok_or_else(invalid)?.as_bytes())?;
+    let to = CString::new(to.file_name().ok_or_else(invalid)?.as_bytes())?;
+    let fd = directory.as_raw_fd();
+    // SAFETY: The directory and both NUL-terminated leaf names stay live.
+    // Both names resolve inside the same directory without following links.
+    if unsafe { libc::renameatx_np(fd, from.as_ptr(), fd, to.as_ptr(), libc::RENAME_EXCL) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn migrate_legacy(
+    storage: &std::path::Path,
+    applications: &std::path::Path,
+    host: &std::path::Path,
+    installed: &mut Installed,
+    is_running: impl FnOnce(&str) -> bool,
+) {
+    use std::os::unix::fs::MetadataExt;
+    let Some(destination) = legacy_destination(applications, installed) else {
+        return;
+    };
+    let Ok(original) = std::fs::symlink_metadata(&installed.application) else {
+        return;
+    };
+    if !matches!(path_is_free(&destination), Ok(true))
+        || !original.is_dir()
+        || !verify_bundle(&installed.application, &installed.entry, host)
+            .is_ok_and(|info| has_legacy_name(installed, &info))
+    {
+        return;
+    }
+    let next = Installed {
+        entry: installed.entry.clone(),
+        application: destination,
+    };
+    let Ok(file) = stage_record(storage, &next) else { return };
+    // Launch Services' running snapshot cannot reserve the app. A concurrent
+    // Dock launch can still race the move and may need to be retried.
+    if is_running(&next.entry.bundle_identifier())
+        || rename_exclusive(&installed.application, &next.application).is_err()
+    {
+        return;
+    }
+    if !std::fs::symlink_metadata(&next.application)
+        .is_ok_and(|metadata| metadata.dev() == original.dev() && metadata.ino() == original.ino())
+    {
+        let _ = rename_exclusive(&next.application, &installed.application);
+        return;
+    }
+    if file.persist(record_path(storage, &next.entry)).is_err()
+        && rename_exclusive(&next.application, &installed.application).is_ok()
+    {
+        return;
+    }
+    // If rollback itself was blocked, recover_moved_entry can repair the
+    // receipt on the next pass. Reveal the actual path in this pass.
+    *installed = next;
+}
+
+#[cfg(target_os = "macos")]
+fn launcher_running(bundle_identifier: &str) -> bool {
+    use objc2_app_kit::NSRunningApplication;
+    use objc2_foundation::NSString;
+    !NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(bundle_identifier)).is_empty()
+}
+
+#[cfg(target_os = "macos")]
+fn install_entry(
+    storage: &std::path::Path,
+    applications: &std::path::Path,
+    host: &std::path::Path,
+    entry: Entry,
+    mut payload: Value,
+) -> Result<Installed, String> {
+    let mut previous = read_record(storage, &entry)?;
+    if let Some(previous) = previous.as_mut() {
+        recover_moved_entry(storage, applications, host, previous);
+    }
+    let application = match previous {
+        Some(previous) if owns_application(&previous.application, &entry, host) => previous.application,
+        _ => new_application(applications, &entry, host)?,
+    };
+    let mut installed = Installed { entry, application };
+    payload["destination"] = json!(installed.application);
+    // Launch uses the receipt, so publish it before the app can be opened.
+    // A retry can allocate again if the recorded path never received our app.
+    write_record(storage, &installed)?;
+    run_installer(&payload)?;
+    migrate_legacy(storage, applications, host, &mut installed, launcher_running);
+    Ok(installed)
 }
 
 #[cfg(target_os = "macos")]
@@ -685,40 +941,21 @@ async fn install(webview: Webview, request: InstallRequest) -> Result<Value, Str
     let storage = root(app)?;
     let host = host_application()?;
     let home = app.path().home_dir().map_err(|_| "entry_storage_unavailable")?;
-    let record = storage.join(format!("{}.json", entry.key()));
-    let application = if let Ok(bytes) = std::fs::read(&record) {
-        let installed: Installed = serde_json::from_slice(&bytes).map_err(|_| "entry_invalid")?;
-        if installed.entry.key() != entry.key() {
-            return Err("entry_invalid".into());
-        }
-        installed.application
-    } else {
-        home.join("Applications/Avibe Shows").join(application_basename(&entry))
-    };
-    let installed = Installed {
-        entry: entry.clone(),
-        application: application.clone(),
-    };
+    let applications = home.join("Applications/Avibe Shows");
     let reveal = request.reveal;
     let payload = json!({
-        "key": entry.key(), "title": entry.title, "hostApplication": host, "destination": application,
+        "key": entry.key(), "title": entry.title, "hostApplication": host,
         "icon": metadata["icon"],
         "failureTitle": crate::product_text("chat.showPage.macAppOpenFailedTitle").unwrap_or_else(|| "Avibe".into()),
         "failureBody": crate::product_text("chat.showPage.macAppOpenFailedBody").unwrap_or_default(),
         "acknowledge": crate::product_text("common.ok").unwrap_or_else(|| "OK".into()),
     });
     tokio::task::spawn_blocking(move || -> Result<(), String> {
-        use std::{io::Write, process::Command};
-        run_installer(&payload)?;
-        std::fs::create_dir_all(&storage).map_err(|_| "entry_write_failed")?;
-        let mut file = tempfile::NamedTempFile::new_in(&storage).map_err(|_| "entry_write_failed")?;
-        file.write_all(&serde_json::to_vec(&installed).expect("receipt"))
-            .map_err(|_| "entry_write_failed")?;
-        file.persist(&record).map_err(|_| "entry_write_failed")?;
+        let installed = install_entry(&storage, &applications, &host, entry, payload)?;
         if reveal {
-            let status = Command::new("/usr/bin/open")
+            let status = std::process::Command::new("/usr/bin/open")
                 .arg("-R")
-                .arg(&application)
+                .arg(&installed.application)
                 .status()
                 .map_err(|_| "entry_reveal_failed")?;
             if !status.success() {
@@ -769,10 +1006,7 @@ fn run_installer(payload: &Value) -> Result<(), String> {
     Ok(())
 }
 
-/// Entries installed by an earlier Avibe still carry a launcher that quits
-/// right after opening. Offer each one recorded here to this build's installer
-/// in the background: it replaces only an outdated launcher program, and
-/// leaves a current, missing or mismatched entry alone.
+/// Refresh recorded launchers in the background and migrate idle legacy names.
 pub(crate) fn refresh_installed(app: &AppHandle) {
     #[cfg(target_os = "macos")]
     {
@@ -780,10 +1014,11 @@ pub(crate) fn refresh_installed(app: &AppHandle) {
         tauri::async_runtime::spawn(async move {
             let entries = app.state::<Entries>();
             let _install = entries.install.lock().await;
-            let (Ok(storage), Ok(host)) = (root(&app), host_application()) else {
+            let (Ok(storage), Ok(host), Ok(home)) = (root(&app), host_application(), app.path().home_dir()) else {
                 return;
             };
-            let _ = tokio::task::spawn_blocking(move || refresh_entries(&storage, &host)).await;
+            let applications = home.join("Applications/Avibe Shows");
+            let _ = tokio::task::spawn_blocking(move || refresh_entries(&storage, &applications, &host)).await;
         });
     }
     #[cfg(not(target_os = "macos"))]
@@ -808,13 +1043,17 @@ fn recorded_entries(storage: &std::path::Path) -> Vec<Installed> {
                 && installed.application.is_absolute())
             .then_some(installed)
         })
-        .filter(|installed| installed.application.join("Contents/Info.plist").is_file())
         .collect()
 }
 
 #[cfg(target_os = "macos")]
-fn refresh_entries(storage: &std::path::Path, host: &std::path::Path) {
-    for installed in recorded_entries(storage) {
+fn refresh_entries(storage: &std::path::Path, applications: &std::path::Path, host: &std::path::Path) {
+    for mut installed in recorded_entries(storage) {
+        recover_moved_entry(storage, applications, host, &mut installed);
+        if !installed.application.join("Contents/Info.plist").is_file() {
+            continue;
+        }
+        migrate_legacy(storage, applications, host, &mut installed, launcher_running);
         let payload = json!({
             "key": installed.entry.key(), "title": installed.entry.title, "hostApplication": host,
             "destination": installed.application, "icon": null,
@@ -859,42 +1098,267 @@ async fn read(source: &crate::app_windows::ShareSource, session: &str) -> Option
 mod tests {
     use super::*;
 
-    #[test]
-    fn basename_budgets_utf8_after_sanitizing_without_changing_identity_or_suffix() {
-        let mut entry = Entry {
+    fn entry(title: &str) -> Entry {
+        Entry {
             version: 1,
             instance: Instance::Local { instance_id: None },
             session_id: "show:one".into(),
             show: Show::Owner {
                 session_id: "show:one".into(),
             },
-            title: "Short Show".into(),
-        };
-        let key = entry.key();
-        let suffix = format!(" ({}).app", &key[..12]);
-        let boundary = format!("{}aa", "测".repeat(78));
+            title: title.into(),
+        }
+    }
+
+    #[test]
+    fn basename_budgets_the_full_utf8_component_for_titles_and_collision_numbers() {
         let cases = [
-            ("Short Show".to_owned(), "Short Show".to_owned()),
-            ("a".repeat(100), "a".repeat(80)),
-            ("A/B:C\\D".to_owned(), "A-B-C-D".to_owned()),
-            ("测".repeat(79), "测".repeat(78)),
-            ("测".repeat(170), "测".repeat(78)),
-            ("🧪".repeat(59), "🧪".repeat(59)),
-            ("🧪".repeat(60), "🧪".repeat(59)),
-            (boundary.clone(), boundary.clone()),
-            (format!("{boundary}测"), boundary),
-            (format!("{}a测", "测".repeat(78)), format!("{}a", "测".repeat(78))),
+            ("A/B:C\\D".to_owned(), ".app", "A-B-C-D".to_owned()),
+            ("a".repeat(256), ".app", "a".repeat(251)),
+            ("测".repeat(100), ".app", "测".repeat(83)),
+            ("测".repeat(100), " 10.app", "测".repeat(82)),
+            ("🧪".repeat(64), " 2.app", "🧪".repeat(62)),
         ];
-        for (title, expected) in cases {
-            entry.title = title.clone();
-            assert!(entry.validate());
-            let name = application_basename(&entry);
+        for (title, suffix, expected) in cases {
+            let name = application_basename(title.chars(), suffix);
             assert_eq!(name, format!("{expected}{suffix}"));
             assert!(name.len() <= 255);
-            assert!(name.ends_with(&suffix));
-            assert_eq!(entry.title, title);
-            assert_eq!(entry.key(), key);
         }
+    }
+
+    #[test]
+    fn new_installs_take_the_first_free_finder_name() {
+        let home = tempfile::tempdir().unwrap();
+        let applications = home.path().join("Applications/Avibe Shows");
+        let host = home.path().join("Avibe Fixture.app");
+        let show = entry("A/B");
+        let plain = applications.join("A-B.app");
+        assert_eq!(new_application(&applications, &show, &host).unwrap(), plain);
+        assert_eq!(
+            new_application(&applications, &entry(".Hidden"), &host).unwrap(),
+            applications.join("-Hidden.app")
+        );
+        std::fs::create_dir_all(&plain).unwrap();
+        let second = applications.join("A-B 2.app");
+        assert_eq!(new_application(&applications, &show, &host).unwrap(), second);
+        // A broken symlink also occupies the name.
+        std::os::unix::fs::symlink(home.path().join("missing.app"), &second).unwrap();
+        assert_eq!(
+            new_application(&applications, &show, &host).unwrap(),
+            applications.join("A-B 3.app")
+        );
+        assert!(rename_exclusive(&plain, &second).is_err());
+        assert!(plain.is_dir());
+        assert!(second.is_symlink());
+    }
+
+    fn fixture_paths(home: &std::path::Path) -> (PathBuf, PathBuf, PathBuf) {
+        let storage = home.join("Library/Application Support/Avibe/show-entries");
+        let applications = home.join("Applications/Avibe Shows");
+        let host = home.join("Avibe Fixture.app");
+        std::fs::create_dir_all(host.join("Contents")).unwrap();
+        std::fs::write(host.join("Contents/Info.plist"), b"fixture host").unwrap();
+        (storage, applications, host)
+    }
+
+    fn fixture_payload(entry: &Entry, host: &std::path::Path) -> Value {
+        json!({
+            "key": entry.key(), "title": entry.title, "hostApplication": host,
+            "icon": null, "failureTitle": "", "failureBody": "", "acknowledge": "",
+        })
+    }
+
+    fn install_fixture(home: &std::path::Path) -> (PathBuf, PathBuf, PathBuf, Installed) {
+        let (storage, applications, host) = fixture_paths(home);
+        let entry = entry("看板 / Weekly");
+        let application = applications.join(application_basename(entry.title.chars(), &legacy_suffix(&entry.key())));
+        let mut payload = fixture_payload(&entry, &host);
+        payload["destination"] = json!(application);
+        run_installer(&payload).unwrap();
+        let installed = Installed { entry, application };
+        write_record(&storage, &installed).unwrap();
+        (storage, applications, host, installed)
+    }
+
+    #[test]
+    fn reinstall_can_allocate_a_new_path_when_another_show_owns_the_old_one() {
+        let home = tempfile::tempdir().unwrap();
+        let (storage, applications, host) = fixture_paths(home.path());
+        let first = entry("Weekly");
+        let install = |entry: &Entry| {
+            install_entry(
+                &storage,
+                &applications,
+                &host,
+                entry.clone(),
+                fixture_payload(entry, &host),
+            )
+            .unwrap()
+        };
+        let original = install(&first).application;
+        std::fs::remove_dir_all(&original).unwrap();
+
+        let mut second = first.clone();
+        second.session_id = "show:two".into();
+        second.show = Show::Owner {
+            session_id: second.session_id.clone(),
+        };
+        assert_eq!(install(&second).application, original);
+        assert_eq!(installed_status(&storage, &first, &host), Ok(false));
+
+        let reinstalled = install(&first);
+        assert_eq!(reinstalled.application, applications.join("Weekly 2.app"));
+        assert_eq!(install(&first).application, reinstalled.application);
+        assert_eq!(installed_status(&storage, &first, &host), Ok(true));
+        assert_eq!(installed_status(&storage, &second, &host), Ok(true));
+    }
+
+    #[test]
+    fn install_saves_its_receipt_before_publication_and_reuses_an_owned_candidate() {
+        use std::os::unix::fs::MetadataExt;
+        let home = tempfile::tempdir().unwrap();
+        let (storage, applications, host) = fixture_paths(home.path());
+        let entry = entry("Weekly");
+        let normal = fixture_payload(&entry, &host);
+        let mut fail = normal.clone();
+        fail["refreshOnly"] = json!(true);
+        assert!(install_entry(&storage, &applications, &host, entry.clone(), fail).is_err());
+        let reserved = read_record(&storage, &entry).unwrap().unwrap().application;
+        assert!(!reserved.exists());
+        let installed = install_entry(&storage, &applications, &host, entry.clone(), normal.clone()).unwrap();
+        assert_eq!(installed.application, reserved);
+        let inode = std::fs::metadata(&reserved).unwrap().ino();
+        std::fs::remove_file(record_path(&storage, &entry)).unwrap();
+        let adopted = install_entry(&storage, &applications, &host, entry, normal).unwrap();
+        assert_eq!(adopted.application, reserved);
+        assert_eq!(std::fs::metadata(&reserved).unwrap().ino(), inode);
+        assert_eq!(std::fs::read_dir(&applications).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn refresh_accepts_only_a_real_app_directory_at_the_recorded_path() {
+        let home = tempfile::tempdir().unwrap();
+        let (storage, applications, host, installed) = install_fixture(home.path());
+        let moved = home.path().join("Moved.app");
+        std::fs::rename(&installed.application, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &installed.application).unwrap();
+        let contents = std::fs::read(moved.join("Contents/Info.plist")).unwrap();
+        let mut payload = fixture_payload(&installed.entry, &host);
+        payload["destination"] = json!(installed.application);
+        payload["refreshOnly"] = json!(true);
+        assert!(run_installer(&payload).is_err());
+        refresh_entries(&storage, &applications, &host);
+        assert!(installed.application.is_symlink());
+        assert_eq!(std::fs::read(moved.join("Contents/Info.plist")).unwrap(), contents);
+        assert_eq!(installed_status(&storage, &installed.entry, &host), Ok(false));
+    }
+
+    #[test]
+    fn refresh_retries_legacy_names_and_preserves_the_signed_bundle_and_bookmark() {
+        use objc2_foundation::{NSString, NSURLBookmarkCreationOptions, NSURLBookmarkResolutionOptions, NSURL};
+        use std::os::unix::fs::MetadataExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let (storage, applications, host, mut installed) = install_fixture(home.path());
+        let old = installed.application.clone();
+        let new = applications.join("看板 - Weekly.app");
+        let identifier = installed.entry.bundle_identifier();
+        let old_url = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(old.to_str().unwrap()), true);
+        let bookmark = old_url
+            .bookmarkDataWithOptions_includingResourceValuesForKeys_relativeToURL_error(
+                NSURLBookmarkCreationOptions::empty(),
+                None,
+                None,
+            )
+            .unwrap();
+        let inode = std::fs::metadata(&old).unwrap().ino();
+        let icon_path = "Contents/Resources/Show.icns";
+        let icon = std::fs::read(old.join(icon_path)).unwrap();
+        let digest = bundle_info(&old).unwrap()["AvibeLauncherDigest"].clone();
+        // Simulate a sealed launcher from an older build so refresh must also
+        // replace the executable, which previously replaced the app directory.
+        assert!(std::process::Command::new("/usr/bin/plutil")
+            .args(["-replace", "AvibeLauncherDigest", "-string", "old-build", "--"])
+            .arg(old.join("Contents/Info.plist"))
+            .status()
+            .unwrap()
+            .success());
+        assert!(std::process::Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-", "--options", "runtime"])
+            .arg(&old)
+            .output()
+            .unwrap()
+            .status
+            .success());
+
+        migrate_legacy(&storage, &applications, &host, &mut installed, |bundle| {
+            assert_eq!(bundle, identifier);
+            true
+        });
+        assert_eq!(installed.application, old);
+        std::fs::create_dir(&new).unwrap();
+        refresh_entries(&storage, &applications, &host);
+        assert_eq!(recorded_entries(&storage)[0].application, old);
+        assert_eq!(bundle_info(&old).unwrap()["AvibeLauncherDigest"], digest);
+        assert!(std::fs::read_dir(&new).unwrap().next().is_none());
+
+        // A newer Show title in the receipt does not rename the installed title.
+        installed.entry.title = "Renamed in Show".into();
+        write_record(&storage, &installed).unwrap();
+        std::fs::remove_dir(&new).unwrap();
+        refresh_entries(&storage, &applications, &host);
+        refresh_entries(&storage, &applications, &host);
+        let records = recorded_entries(&storage);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].application, new);
+        assert_eq!(records[0].entry.title, "Renamed in Show");
+        assert!(!old.exists());
+        assert_eq!(std::fs::metadata(&new).unwrap().ino(), inode);
+        assert_eq!(std::fs::read(new.join(icon_path)).unwrap(), icon);
+        let info = verify_bundle(&new, &installed.entry, &host).unwrap();
+        assert_eq!(info["CFBundleIdentifier"], identifier);
+        assert_eq!(info["CFBundleDisplayName"], "看板 / Weekly");
+        assert_eq!(installed_status(&storage, &installed.entry, &host), Ok(true));
+        // SAFETY: A null out-parameter requests no staleness result.
+        let resolved = unsafe {
+            NSURL::URLByResolvingBookmarkData_options_relativeToURL_bookmarkDataIsStale_error(
+                &bookmark,
+                NSURLBookmarkResolutionOptions::WithoutUI | NSURLBookmarkResolutionOptions::WithoutMounting,
+                None,
+                std::ptr::null_mut(),
+            )
+        }
+        .unwrap();
+        let resolved = PathBuf::from(resolved.path().unwrap().to_string());
+        assert_eq!(resolved.canonicalize().unwrap(), new.canonicalize().unwrap());
+    }
+
+    #[test]
+    fn refresh_repairs_the_receipt_if_interrupted_after_the_bundle_move() {
+        let home = tempfile::tempdir().unwrap();
+        let (storage, applications, host, installed) = install_fixture(home.path());
+        let destination = legacy_destination(&applications, &installed).unwrap();
+        rename_exclusive(&installed.application, &destination).unwrap();
+        assert_eq!(recorded_entries(&storage)[0].application, installed.application);
+        refresh_entries(&storage, &applications, &host);
+        assert_eq!(recorded_entries(&storage)[0].application, destination);
+        assert_eq!(installed_status(&storage, &installed.entry, &host), Ok(true));
+    }
+
+    #[test]
+    fn migration_keeps_the_original_path_when_the_record_cannot_be_replaced() {
+        let home = tempfile::tempdir().unwrap();
+        let (storage, applications, host, mut installed) = install_fixture(home.path());
+        let original = installed.application.clone();
+        let destination = legacy_destination(&applications, &installed).unwrap();
+        let record = record_path(&storage, &installed.entry);
+        std::fs::remove_file(&record).unwrap();
+        std::fs::create_dir(&record).unwrap();
+        migrate_legacy(&storage, &applications, &host, &mut installed, |_| false);
+        assert_eq!(installed.application, original);
+        assert!(original.is_dir());
+        assert!(!destination.exists());
+        assert!(record.is_dir());
     }
 
     #[test]
