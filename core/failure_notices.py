@@ -482,6 +482,13 @@ def decide(
     included.
     """
 
+    if (notice or {}).get("dispatcher_owned_start_failure") is True and not (
+        is_binding_change(notice) or is_interruption(notice)
+    ):
+        # The inline return or callback belongs to the sender. A missing sender
+        # or a callback without a visible receipt does not transfer ownership.
+        return NoticeDecision(ACTION_SKIP, "dispatcher_owned_start_failure")
+
     if independent_owner_notice:
         # Delivery to the failed Session (or acceptance of its report Turn) is
         # not evidence that its Owner received the independent notice. Keep the

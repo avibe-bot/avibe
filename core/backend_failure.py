@@ -15,6 +15,8 @@ from core.delivery_evidence import (
 )
 from core.delivery_target import routed_delivery_context
 from core.message_output import MessageOutput, terminal_output_for, terminal_turn_output
+from core.native_dispatch_phase import backend_dispatch_attempted
+from storage.agent_session_rows import is_bot_session_id
 from vibe.i18n import t as i18n_t
 from vibe.message_types import spec_for
 
@@ -87,6 +89,28 @@ def harness_failure_origin_run_id(context: Any, request: Any = None) -> str | No
     ):
         return str(payload.get("task_execution_id") or "").strip() or None
     return None
+
+
+def _dispatcher_owns_failed_start(context: Any, request: Any) -> bool:
+    """Use the initiating Run's reserved sender, never a Run attached to another Turn.
+
+    Capture positive pre-write evidence here: the durable Turn may still be
+    starting when the Run settles. Sync reserves the same route as async but
+    only arms a callback on detach.
+    """
+    source = getattr(request, "context", None) or context
+    spec = getattr(source, "platform_specific", None) or {}
+    sender = str(spec.get("source_actor") or "").strip()
+    target = str(spec.get("agent_session_id") or "").strip()
+    return bool(
+        spec.get("task_trigger_kind") == "agent_run"
+        and spec.get("task_execution_id")
+        and spec.get("source_kind") == "agent"
+        and sender and sender == spec.get("callback_session_id")
+        and target and target != sender
+        and not is_bot_session_id(sender) and not is_bot_session_id(target)
+        and backend_dispatch_attempted(source) is False
+    )
 
 
 def _turn_failure_identity(context: Any, request: Any) -> str:
@@ -260,6 +284,7 @@ def terminal_backend_failure_output(
     output: MessageOutput | None = None,
     failure_id: str | None = None,
     delivery: DeliveryEvidence | None = None,
+    dispatcher_owned_start_failure: bool = False,
 ) -> MessageOutput:
     """Attach one monotonic Turn failure-delivery contract to a terminal output.
 
@@ -302,6 +327,8 @@ def terminal_backend_failure_output(
             or _acknowledges_target(context, ack_evidence),
         }
     )
+    if dispatcher_owned_start_failure:
+        existing_notification["dispatcher_owned_start_failure"] = True
     if origin := harness_failure_origin_run_id(context, request):
         # The elected fallback can be a different Run attached to this Turn;
         # it owes delivery but must not choose where this failure belongs.
@@ -447,9 +474,12 @@ async def emit_backend_failure(
             terminal, metadata={**terminal.metadata, "local_error_detail": hub_failure[1]},
         )
 
+    dispatcher_owned = not notify_conversation and _dispatcher_owns_failed_start(context, request)
+
     async def settle_terminal_failure(identity: str | None, evidence: DeliveryEvidence | None = None) -> None:
         terminal_output = terminal_backend_failure_output(
             context, request=request, output=terminal, failure_id=identity, delivery=evidence,
+            dispatcher_owned_start_failure=dispatcher_owned,
         )
         await emit_output(
             controller,
@@ -457,8 +487,13 @@ async def emit_backend_failure(
             TurnEnd(outcome=TurnOutcome.FAILED, silent=True, terminal_error=error, output=terminal_output),
         )
 
-    if harness_failure_origin_run_id(context, request) and not notify_conversation:
-        # No visible send was attempted here, so do not acknowledge the Run.
+    if not notify_conversation and (
+        harness_failure_origin_run_id(context, request)
+        or (dispatcher_owned and not (context.platform_specific or {}).get("suppress_delivery"))
+    ):
+        # Even a delivery-suppressed notify in a foreground Session becomes
+        # an Inbox preview on refresh. Keep the diagnostic on the Run there;
+        # background Sessions retain their ordinary local transcript as well.
         await settle_terminal_failure(failure_id)
         return False
 

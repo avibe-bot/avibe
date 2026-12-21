@@ -4583,6 +4583,20 @@ scenarios:
     layer: scenario
     backend: shared
     test: tests/test_harness_failure_owner.py::test_visible_bot_failure_reaches_main_without_a_model_turn
+  - id: HFR-511
+    name: a delegated failed start or successful reply reaches only its dispatcher
+    status: covered
+    kind: failure_recovery
+    layer: scenario
+    backend: shared
+    test: tests/test_delegation_safety_net.py::test_dispatcher_alone_gets_the_outcome
+  - id: HFR-512
+    name: only proven Agent-dispatched start failures lose the human fallback
+    status: covered
+    kind: failure_recovery
+    layer: scenario
+    backend: shared
+    test: tests/test_delegation_safety_net.py::test_failed_start_notice_boundaries
 manual_evidence:
   - local Incus backend process death after prompt acceptance
   - local Incus controller restart with persisted queued successor
