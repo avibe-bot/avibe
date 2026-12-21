@@ -29,6 +29,7 @@ import {
   dragProgress,
   evaluateHandleBacking,
   evaluateHandleMorph,
+  evaluatePhoneFlightChrome,
   evaluateReducedCrossfade,
   evaluateRideOpacity,
   gateFadeInByTravellers,
@@ -1859,6 +1860,169 @@ describe('BoardMorphController DOM lifecycle', () => {
     } finally {
       document.documentElement.style.removeProperty('--motion-duration-base');
     }
+  });
+
+  it('evaluates phone flight chrome opacities at p=0.2, 0.38, and 0.58 (C9b pure curves)', () => {
+    // Scrolled phone (`noPairMode = true`):
+    // - inbox chrome + tab bar out on 1 - ss(0, 0.35)
+    // - brand bar whole until 0.35, then out on 1 - ss(0.35, 0.5) before board enters at 0.5
+    // - backdrop waits until 0.5 (`ss(0.5, 1)`) so it never washes out the brand bar early
+    const s20 = evaluatePhoneFlightChrome(0.2, true);
+    expect(s20.inboxChromeOpacity).toBeGreaterThan(0.35);
+    expect(s20.inboxChromeOpacity).toBeLessThan(0.45);
+    expect(s20.tabBarOpacity).toBeCloseTo(s20.inboxChromeOpacity, 6);
+    expect(s20.brandBarOpacity).toBe(1);
+    expect(s20.backdropOpacity).toBe(0);
+
+    const s35 = evaluatePhoneFlightChrome(0.35, true);
+    expect(s35.inboxChromeOpacity).toBe(0);
+    expect(s35.tabBarOpacity).toBe(0);
+    expect(s35.brandBarOpacity).toBe(1);
+    expect(s35.backdropOpacity).toBe(0);
+
+    const s38 = evaluatePhoneFlightChrome(0.38, true);
+    expect(s38.inboxChromeOpacity).toBe(0);
+    expect(s38.tabBarOpacity).toBe(0);
+    expect(s38.brandBarOpacity).toBeGreaterThan(0.85);
+    expect(s38.brandBarOpacity).toBeLessThan(0.95);
+    expect(s38.backdropOpacity).toBe(0);
+
+    const s50 = evaluatePhoneFlightChrome(0.5, true);
+    expect(s50.brandBarOpacity).toBe(0);
+    expect(s50.backdropOpacity).toBe(0);
+
+    const s58 = evaluatePhoneFlightChrome(0.58, true);
+    expect(s58.inboxChromeOpacity).toBe(0);
+    expect(s58.tabBarOpacity).toBe(0);
+    expect(s58.brandBarOpacity).toBe(0);
+    expect(s58.backdropOpacity).toBeGreaterThan(0.04);
+    expect(s58.backdropOpacity).toBeLessThan(0.1);
+
+    const s100 = evaluatePhoneFlightChrome(1, true);
+    expect(s100.backdropOpacity).toBe(1);
+
+    // Top-of-summary phone (`noPairMode = false`): inbox chrome + tab bar still out on 1 - ss(0, 0.35),
+    // brand bar untouched (null), backdrop keeps ss(0, 0.45).
+    const t20 = evaluatePhoneFlightChrome(0.2, false);
+    expect(t20.brandBarOpacity).toBeNull();
+    expect(t20.inboxChromeOpacity).toBeCloseTo(s20.inboxChromeOpacity, 6);
+    expect(t20.tabBarOpacity).toBeCloseTo(s20.tabBarOpacity, 6);
+    expect(t20.backdropOpacity).toBeGreaterThan(0.35);
+
+    const t38 = evaluatePhoneFlightChrome(0.38, false);
+    expect(t38.inboxChromeOpacity).toBe(0);
+    expect(t38.tabBarOpacity).toBe(0);
+    expect(t38.brandBarOpacity).toBeNull();
+  });
+
+  it('clips scrolled summary below brand bar, holds brand bar until p=0.35, fades it on 0.35..0.5, and fades phone Inbox chrome + tab bar on 0..0.35 (C9b)', () => {
+    const bots = [makeBot('pm', '产品经理', '在带 2.5')];
+    const sessions = [makeSession('s1', 'pm', 'go', { title: '搜索改造' })];
+    const glance = deriveGlance({ bots, sessions, asks: [] });
+    const board = deriveBoard({ bots, sessions, asks: [] });
+
+    function Harness() {
+      const [open, setOpen] = React.useState(false);
+      return (
+        <div data-testid="phone-shell">
+          <header data-testid="phone-brand-bar">Avibe</header>
+          <main id="app-shell-scroll">
+            <div data-live-inbox="">
+              <MotionPreferenceContext.Provider value={false}>
+                <LivePage glance={glance} board={board} open={open} onOpenChange={setOpen} phone manageHistory={false} />
+              </MotionPreferenceContext.Provider>
+              <div data-live-inbox-chrome="" data-testid="phone-inbox-chrome">
+                Search, Filter & Rows
+              </div>
+            </div>
+          </main>
+          <nav data-mobile-tab-bar="" data-testid="phone-tab-bar">
+            Tab Bar
+          </nav>
+        </div>
+      );
+    }
+
+    const { container } = render(<Harness />);
+    const root = container.querySelector<HTMLElement>('[data-live-page]')!;
+    mockLayoutRects(root);
+
+    const brandBar = screen.getByTestId('phone-brand-bar');
+    const inboxChrome = screen.getByTestId('phone-inbox-chrome');
+    const tabBar = screen.getByTestId('phone-tab-bar');
+    const main = container.querySelector<HTMLElement>('#app-shell-scroll')!;
+    const layerA = root.querySelector<HTMLElement>('[data-live-layer="glance"]')!;
+    const layerB = root.querySelector<HTMLElement>('[data-live-layer="board"]')!;
+    const backdrop = root.querySelector<HTMLElement>('[data-live-backdrop]')!;
+
+    // Phone shell geometry: brand bar 0..44, scrollable <main> 44..844, scrolled summary extends to y=-180.
+    vi.spyOn(brandBar, 'getBoundingClientRect').mockReturnValue({
+      x: 0, y: 0, left: 0, top: 0, right: 390, bottom: 44, width: 390, height: 44, toJSON: () => ({}),
+    } as DOMRect);
+    vi.spyOn(main, 'getBoundingClientRect').mockReturnValue({
+      x: 0, y: 44, left: 0, top: 44, right: 390, bottom: 844, width: 390, height: 800, toJSON: () => ({}),
+    } as DOMRect);
+    vi.spyOn(layerA, 'getBoundingClientRect').mockReturnValue({
+      x: 16, y: -180, left: 16, top: -180, right: 374, bottom: 460, width: 358, height: 640, toJSON: () => ({}),
+    } as DOMRect);
+    const glanceHeadPlate = root.querySelector<HTMLElement>('[data-live-layer="glance"] [data-live-plate="head"]')!;
+    vi.spyOn(glanceHeadPlate, 'getBoundingClientRect').mockReturnValue({
+      x: 16, y: -180, left: 16, top: -180, right: 374, bottom: -124, width: 358, height: 56, toJSON: () => ({}),
+    } as DOMRect);
+
+    // Closed handle at y=441, open handle at y=889 -> span = 448 px.
+    // p = 0.20 -> +90 px; p = 0.38 -> +170 px; p = 0.58 -> +260 px.
+    const closedHandle = root.querySelector<HTMLElement>('[data-live-handle="closed"]')!;
+    act(() => {
+      closedHandle.dispatchEvent(pointerEvent('pointerdown', { clientY: 441, timeStamp: 100 }));
+      window.dispatchEvent(pointerEvent('pointermove', { clientY: 441 + 90, timeStamp: 120 }));
+    });
+    expect(root.dataset.noPair).toBe('true');
+    // Summary is clipped cleanly at the bottom of the 44 px brand bar (44 - (-180) = 224 px).
+    expect(layerA.style.clipPath).toBe('inset(224px -120px -120px -120px)');
+    // At p ≈ 0.20: brand bar is whole (1), summary/inbox chrome/tab bar are fading (~0.39), backdrop & board are 0.
+    expect(brandBar.style.opacity).toBe('1');
+    expect(Number(layerA.style.opacity)).toBeGreaterThan(0.35);
+    expect(Number(layerA.style.opacity)).toBeLessThan(0.45);
+    expect(Number(inboxChrome.style.opacity)).toBeCloseTo(Number(layerA.style.opacity), 4);
+    expect(Number(tabBar.style.opacity)).toBeCloseTo(Number(layerA.style.opacity), 4);
+    expect(backdrop.style.opacity).toBe('0');
+    expect(layerB.style.opacity).toBe('0');
+
+    // At p ≈ 0.38: summary, inbox chrome, and tab bar are 0; brand bar is fading on 1 - ss(0.35, 0.5); board & backdrop still 0.
+    act(() => {
+      window.dispatchEvent(pointerEvent('pointermove', { clientY: 441 + 170, timeStamp: 140 }));
+    });
+    expect(layerA.style.opacity).toBe('0');
+    expect(inboxChrome.style.opacity).toBe('0');
+    expect(tabBar.style.opacity).toBe('0');
+    expect(Number(brandBar.style.opacity)).toBeGreaterThan(0.85);
+    expect(Number(brandBar.style.opacity)).toBeLessThan(0.95);
+    expect(backdrop.style.opacity).toBe('0');
+    expect(layerB.style.opacity).toBe('0');
+
+    // At p ≈ 0.58: brand bar, summary, inbox chrome, and tab bar are all 0; board & backdrop entering on ss(0.5, 1).
+    act(() => {
+      window.dispatchEvent(pointerEvent('pointermove', { clientY: 441 + 260, timeStamp: 160 }));
+    });
+    expect(layerA.style.opacity).toBe('0');
+    expect(inboxChrome.style.opacity).toBe('0');
+    expect(tabBar.style.opacity).toBe('0');
+    expect(brandBar.style.opacity).toBe('0');
+    expect(Number(layerB.style.opacity)).toBeGreaterThan(0.04);
+    expect(Number(layerB.style.opacity)).toBeLessThan(0.1);
+    expect(Number(backdrop.style.opacity)).toBeCloseTo(Number(layerB.style.opacity), 4);
+
+    // Release past 0.5 -> settles open and leaves zero inline styles on shell chrome or layers.
+    act(() => {
+      window.dispatchEvent(pointerEvent('pointerup', { clientY: 441 + 260, timeStamp: 300 }));
+      flushFrames(90, 16, 316);
+    });
+    expect(root.dataset.state).toBe('open');
+    expect(brandBar.hasAttribute('style')).toBe(false);
+    expect(inboxChrome.hasAttribute('style')).toBe(false);
+    expect(tabBar.hasAttribute('style')).toBe(false);
+    expect(layerA.hasAttribute('style')).toBe(false);
   });
 });
 
