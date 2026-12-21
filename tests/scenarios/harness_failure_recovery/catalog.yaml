@@ -4583,6 +4583,16 @@ scenarios:
     layer: scenario
     backend: shared
     test: tests/test_harness_failure_owner.py::test_visible_bot_failure_reaches_main_without_a_model_turn
+  - id: HFR-511
+    name: planned restarts hold clock fires without starting a command or losing a scheduled Delivery
+    status: covered
+    kind: restart
+    layer: scenario
+    backend: shared
+    test:
+      - tests/test_scheduled_tasks.py::test_hfr_511_restart_holds_cron_once_and_warns_even_for_a_short_delay
+      - tests/test_scheduled_tasks.py::test_hfr_511_restart_after_claim_requeues_command_without_interrupting_running_work
+      - tests/test_session_delivery_fsm.py::test_hfr_511_restart_fences_only_clock_fires_already_in_delivery_fifo
 manual_evidence:
   - local Incus backend process death after prompt acceptance
   - local Incus controller restart with persisted queued successor

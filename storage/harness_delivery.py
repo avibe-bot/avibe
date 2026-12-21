@@ -5,7 +5,7 @@ import json
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 from sqlalchemy.engine import Connection, Engine
 
 from storage import message_deliveries as deliveries
@@ -110,6 +110,12 @@ def expire_idle_task(
             return None
         return row if now - previous[1] >= TASK_IDLE_LIMIT else None
 
+    # A planned hold is not continuous idle, even for a long delay.
+    from vibe.upgrade import restart_is_pending
+
+    if restart_is_pending():
+        idle.pop(delivery_id, None)
+        return False
     with engine.connect() as conn:
         if not candidate(conn):
             return False
@@ -141,6 +147,17 @@ def due_time(metadata: dict[str, Any], created_at: str) -> datetime:
     return instant.replace(second=0, microsecond=0)
 
 
+def mark_restart_holds(conn: Connection, run_ids: list[str]) -> None:
+    """Write the warning fact once, and never reset a Run's age or state."""
+    metadata = agent_runs.c.metadata_json
+    conn.execute(update(agent_runs).where(
+        agent_runs.c.id.in_(run_ids), agent_runs.c.run_type == "scheduled",
+        agent_runs.c.source_kind == "scheduler", agent_runs.c.status.in_(("queued", "running")),
+        func.json_valid(metadata) == 1,
+        func.coalesce(func.json_extract(metadata, "$.held_for_restart"), 0) != 1,
+    ).values(metadata_json=func.json_set(metadata, "$.held_for_restart", func.json("true"))))
+
+
 def late_task_hints(conn: Connection, run_ids: list[str]) -> list[str]:
     now = datetime.now(timezone.utc)
     result = []
@@ -148,12 +165,15 @@ def late_task_hints(conn: Connection, run_ids: list[str]) -> list[str]:
         agent_runs.c.id.in_(run_ids), agent_runs.c.run_type == "scheduled", agent_runs.c.source_kind == "scheduler",
     ).order_by(agent_runs.c.created_at, agent_runs.c.id)):
         try:
-            due = due_time(json.loads(metadata), created_at)
+            facts = json.loads(metadata)
+            due = due_time(facts, created_at)
             delay = now - due
         except (ValueError, TypeError, KeyError):
             # A missing/legacy timestamp must never prevent dispatch.
             continue
-        if delay > TASK_IDLE_LIMIT:
-            result.append(f"Scheduled for {due.isoformat()}; delivered {int(delay.total_seconds() // 60)} minutes late: "
+        if delay > TASK_IDLE_LIMIT or (isinstance(facts, dict) and facts.get("held_for_restart") is True):
+            seconds = max(0, int(delay.total_seconds()))
+            elapsed = f"{seconds // 60} minutes" if seconds >= 120 else ("1 second" if seconds == 1 else f"{seconds} seconds")
+            result.append(f"Scheduled for {due.isoformat()}; delivered {elapsed} late: "
                           "check that it still applies before acting.")
     return result

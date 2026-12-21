@@ -2779,6 +2779,9 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                 # Internal Run provenance: a definition's free-form metadata
                 # cannot claim that this enqueue owned the lifecycle transition.
                 metadata.pop(TASK_SCHEDULE_CONSUMED_METADATA_KEY, None)
+                metadata.pop("held_for_restart", None)
+                if values.get("source_kind") == "scheduler" and (payload.get("metadata") or {}).get("held_for_restart") is True:
+                    metadata["held_for_restart"] = True
                 # A run is an immutable record of one execution, so WHAT it executed
                 # belongs on it -- the definition it came from is editable and
                 # deletable, and the failure-notice drain reads long after the fire.

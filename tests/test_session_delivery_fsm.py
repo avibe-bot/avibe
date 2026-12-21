@@ -7438,6 +7438,43 @@ def _insert_queued_delivery_with_run(
             )
 
 
+@pytest.mark.parametrize("source", ["scheduler", "cli"])
+def test_hfr_511_restart_fences_only_clock_fires_already_in_delivery_fifo(managers, tmp_path, monkeypatch, source):
+    """A request-only gate misses the scheduled successor released at Turn end."""
+    from vibe import runtime
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    manager, _other, engine, _engine_b, starts = managers
+    path = runtime.get_restart_status_path()
+    path.parent.mkdir(exist_ok=True, parents=True)
+    runtime.write_json(path, {"state": "scheduled", "job_id": "restart"})
+    delivery_id = delivery_store.new_delivery_id()
+    _insert_queued_delivery_with_run(
+        engine, delivery_id=delivery_id, text="digest", now="2026-08-01T00:00:01Z", run_id="digest", trigger="scheduled",
+    )
+    with engine.begin() as conn:
+        conn.execute(update(agent_runs).where(agent_runs.c.id == "digest").values(run_type="scheduled", source_kind=source))
+    from sqlalchemy import event
+
+    plans = []
+
+    def explain(_conn, cursor, statement, parameters, *_):
+        if "agent_runs.source_kind =" in statement and "agent_runs.run_type =" in statement:
+            plans.extend(row[3] for row in cursor.execute("EXPLAIN QUERY PLAN " + statement, parameters))
+
+    event.listen(engine, "before_cursor_execute", explain)
+    try:
+        asyncio.run(manager.drain_delivery_queue("ses_fsm"))
+    finally:
+        event.remove(engine, "before_cursor_execute", explain)
+    assert any("SEARCH agent_runs" in plan and "(id=?)" in plan for plan in plans), plans
+    if source == "scheduler":
+        assert not starts and _row(engine, delivery_id)["state"] == "queued"
+        runtime.write_json(path, {"state": "cancelled"})
+        asyncio.run(manager.drain_delivery_queue("ses_fsm"))
+    assert [text for _, text in starts] == ["digest"]
+
+
 @pytest.mark.parametrize(("denied_when", "cancel_requested"), [("fifo_claim", 0), ("native_start", 0), ("fifo_claim", 1)])
 def test_access_refused_report_handoff_owes_failure_instead_of_silent_cancellation(
     managers, monkeypatch, denied_when: str, cancel_requested: int,

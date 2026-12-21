@@ -75,6 +75,7 @@ from storage.agent_session_rows import (
     visible_bot_session_agent_id,
 )
 from storage.db import _is_sqlite_busy, get_cached_sqlite_engine, sqlite_engine_scope
+from core.scheduled_restart import scheduled_restart_pending
 from core import failure_notices
 from core.backend_failure import emit_replayed_backend_failure
 from core.caller_context import background_command_env
@@ -250,6 +251,13 @@ _NOT_PROJECTED = object()
 # Upper bound for the in-memory session_id -> canonical lock key LRU cache.
 _MAX_SESSION_LOCK_CACHE_ENTRIES = 2048
 _OUTAGE_ACTION_PARTITION = "outage-action-summaries"
+
+
+_RESTART_RECHECK_SECONDS = 2.0
+
+
+def _clock_fire(request: TaskExecutionRequest) -> bool:
+    return request.request_type == "scheduled" and request.source_kind == "scheduler"
 
 
 class _ScheduledRuntimeWorkHandler(RuntimeWorkHandler):
@@ -441,11 +449,17 @@ class _ScheduledRuntimeWorkHandler(RuntimeWorkHandler):
         recheck_at = self.service._failure_notice_rechecks
         now = time.monotonic()
         next_recheck = None
+        # One off-loop observation per bounded page. A held row advances
+        # the cursor without occupying a Session, worker or capacity slot.
+        restarting = self.service._hold_clock_fires(pending)
+        if restarting:
+            next_recheck = now + _RESTART_RECHECK_SECONDS
         for request in pending:
             deadline = recheck_at.get(request.id)
             held = deadline is not None and deadline > now
             if deadline is not None and held:
                 next_recheck = deadline if next_recheck is None else min(next_recheck, deadline)
+            held = held or (restarting and _clock_fire(request))
             items.append(RuntimeWorkItem(
                 self.service._request_partition_key(request) if not held else "",
                 ("queued", request),
@@ -2908,6 +2922,20 @@ class ScheduledTaskService:
             self._drain_dirty = True
             self._wake_runtime_work(RuntimeWorkLane.REQUESTS)
 
+    def _hold_clock_fires(self, page: list[TaskExecutionRequest]) -> bool:
+        from storage.harness_delivery import mark_restart_holds
+
+        if not any(map(_clock_fire, page)) or not scheduled_restart_pending():
+            return False
+        # Include a previously queued successor or a plan published during
+        # enqueue. Don't open a writer for rows already carrying the warning.
+        ids = [r.id for r in page if _clock_fire(r) and not r.metadata.get("held_for_restart")]
+        store = self.request_store.sqlite_backend
+        if ids and store is not None:
+            with store.engine.begin() as conn:
+                mark_restart_holds(conn, ids)
+        return True
+
     async def _process_pending_request(
         self,
         pending: TaskExecutionRequest,
@@ -2926,6 +2954,9 @@ class ScheduledTaskService:
         registration = self._runtime_work_tokens.get(RuntimeWorkLane.REQUESTS)
         self._request_capacity_reservations.add(pending.id)
         try:
+            if _clock_fire(pending) and await self._run_runtime_sync(self._hold_clock_fires, [pending]):
+                self._schedule_runtime_work_wake(RuntimeWorkLane.REQUESTS, _RESTART_RECHECK_SECONDS)
+                return True
             if self._notice_needs_recovery_gate(pending) and await self._failure_notice_waits_for_model(
                 pending.session_id, pending.id,
             ):
@@ -3064,6 +3095,8 @@ class ScheduledTaskService:
             if self._notice_needs_recovery_gate(pending) and await self._failure_notice_waits_for_model(
                 pending.session_id, pending.id,
             ):
+                continue
+            if _clock_fire(pending) and await self._run_runtime_sync(self._hold_clock_fires, [pending]):
                 continue
             request = self._claim_pending_request(pending)
             if request is None:
@@ -5754,6 +5787,12 @@ class ScheduledTaskService:
                 return request, False
 
         def commit_start() -> bool:
+            # The restart may have been confirmed after scan or claim. A bare
+            # claim still belongs to the queue; never retract a committed start.
+            if _clock_fire(request) and scheduled_restart_pending():
+                self.request_store.requeue(request.id, metadata={"held_for_restart": True})
+                self._schedule_runtime_work_wake(RuntimeWorkLane.REQUESTS, _RESTART_RECHECK_SECONDS)
+                return False
             return self.request_store.mark_execution_started(request.id)
 
         activation_registry = self._runtime_activation_registry()

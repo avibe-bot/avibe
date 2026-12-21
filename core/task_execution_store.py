@@ -510,6 +510,14 @@ class TaskExecutionStore:
                     return None
                 return self.enqueue(request)
         metadata = dict(task.metadata or {})
+        metadata.pop("held_for_restart", None)
+        if source_kind == "scheduler" and not terminal_error:
+            from core.scheduled_restart import scheduled_restart_pending
+
+            # Record the hold in the enqueue transaction, including one-shot
+            # consumption. The old controller may never scan this Run again.
+            if scheduled_restart_pending():
+                metadata["held_for_restart"] = True
         snapshot = command_snapshot(task)
         if snapshot is not None:
             # Taken HERE, where the run row is created, because this is the last moment

@@ -3075,10 +3075,27 @@ class SessionTurnManager:
             admission="started" if state in {"claimed", "accepted"} else "",
         )
 
-    @classmethod
+    def _restart_holds_batch(self, conn: Connection, run_ids: list[str]) -> bool:
+        from core.scheduled_restart import restart_may_be_pending
+
+        if not run_ids or not restart_may_be_pending():
+            return False
+        # Manual Task runs also carry trigger_kind=scheduled. Only the
+        # durable linked Run distinguishes the scheduler from those callers.
+        if not conn.execute(select(agent_runs.c.id).where(
+            agent_runs.c.id.in_(run_ids), agent_runs.c.run_type == "scheduled",
+            agent_runs.c.source_kind == "scheduler",
+        ).limit(1)).first():
+            return False
+        from storage.harness_delivery import mark_restart_holds
+
+        mark_restart_holds(conn, run_ids)
+        self._schedule_delivery_recovery_recheck()
+        return True
+
     @track_read_op("delivery_tx")
     def _claim_start_batch(
-        cls,
+        self,
         conn: Connection,
         *,
         owner: _RuntimeStartOwner,
@@ -3089,9 +3106,11 @@ class SessionTurnManager:
         dispatch_text: str,
         attempt_id: str | None = None,
         explicit_retry: bool = False,
+        replaying_start: bool = False,
         outage_trial: tuple[tuple[str, str], str] | None = None,
     ) -> dict[str, Any] | None:
         """Claim a Delivery batch and all linked Agent Runs atomically."""
+        cls = type(self)
 
         if owner.session_id != session_id:
             raise RuntimeError("runtime start owner does not match Delivery claim target")
@@ -3209,6 +3228,10 @@ class SessionTurnManager:
         if run_ids:
             from storage.background import claim_agent_runs_for_turn_in_connection
 
+            # Unknown-start replay belongs to the existing attempt; parking
+            # it in FIFO here would discard its duplicate-action warning.
+            if not replaying_start and self._restart_holds_batch(conn, run_ids):
+                return None
             claimed_run_ids = claim_agent_runs_for_turn_in_connection(conn, run_ids)
             if claimed_run_ids != run_ids:
                 raise RuntimeError(
@@ -5329,6 +5352,13 @@ class SessionTurnManager:
                             )
                         delivery_rows = [row for row in segment if row is not None]
                         current_turn = delivery_store.active_turn(conn, session_id)
+                        if current_turn is not None and self._restart_holds_batch(conn, [
+                            run_id for row in delivery_rows for run_id in delivery_store.agent_run_ids_for_delivery(conn, row)
+                        ]):
+                            return (
+                                DeliveryResult(delivery_id, None, "refused", reason="claim_lost"),
+                                [], None, None, None, tx_steer_backend, False, _NO_START_COMPENSATION,
+                            )
                         if current_turn is None:
                             tx_turn_id = delivery_store.new_turn_id()
                             claimed = self._claim_start_batch(
@@ -7498,6 +7528,10 @@ class SessionTurnManager:
             claimable = head is not None and not delivery_store.requires_explicit_start_retry(head)
         if not claimable:
             return False
+        from core.scheduled_restart import restart_may_be_pending, scheduled_restart_pending
+
+        if restart_may_be_pending():
+            await self._run_off_loop(scheduled_restart_pending)
         with self._sqlite_engine().begin() as conn:
             reserve_write_lock(conn)
             turn_id = self._claim_fifo_batch_in_transaction(
@@ -8990,6 +9024,7 @@ class SessionTurnManager:
                             session_id=session_id,
                             backend=str(turn["backend"]),
                             deliveries=[row for row in retry_rows if row is not None],
+                            replaying_start=True,
                             dispatch_text=(
                                 _UNKNOWN_START_REPLAY_INSTRUCTION
                                 + str(turn.get("dispatch_text") or "")
@@ -11503,6 +11538,9 @@ class SessionTurnManager:
                 break
         else:
             return False
+        from core.scheduled_restart import scheduled_restart_pending
+
+        await self._run_off_loop(scheduled_restart_pending)
         turn_id = await self._run_off_loop(partial(self._claim_outage_head, observation, generation))
         if turn_id is None:
             return False

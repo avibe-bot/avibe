@@ -1769,6 +1769,89 @@ def test_run_task_stays_queued_until_target_transport_is_ready(tmp_path: Path) -
     assert updated.enabled is True
 
 
+@pytest.mark.parametrize("release", ["succeeded", "failed", "cancelled", "stale"])
+def test_hfr_511_restart_holds_cron_once_and_warns_even_for_a_short_delay(tmp_path, monkeypatch, release):
+    """A shutdown-only fence misses the supervisor's delay, before the service stops."""
+    from storage.harness_delivery import late_task_hints
+    from vibe import runtime
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    _binding_env(tmp_path, monkeypatch)
+    path = runtime.get_restart_status_path()
+    path.parent.mkdir(exist_ok=True, parents=True)
+    runtime.write_json(path, {"state": "scheduled", "job_id": "restart", "old_pid": os.getpid()})
+    sent = []
+
+    async def handle(context, message, parsed_session_key=None):
+        sent.append(message)
+
+    controller = SimpleNamespace(
+        platform_settings_managers={"slack": SimpleNamespace(get_store=lambda: None)},
+        message_handler=SimpleNamespace(handle_scheduled_message=handle),
+    )
+    service = ScheduledTaskService(controller, store=ScheduledTaskStore(), request_store=TaskExecutionStore())
+    task = service.store.add_task(
+        session_key="slack::channel::C123", prompt="send digest", schedule_type="cron", cron="* * * * *", timezone_name="UTC",
+    )
+    if release == "cancelled":
+        # The plan can arrive after enqueue. Scan must skip this fire, not
+        # its manual neighbor, and stamp the original row only once.
+        path.unlink()
+        asyncio.run(service._run_task(task.id))
+        manual = service.request_store.enqueue_task_run(task.id, task=task)
+        runtime.write_json(path, {"state": "scheduled", "job_id": "restart"})
+        handler = scheduled_tasks._ScheduledRuntimeWorkHandler(service, RuntimeWorkLane.REQUESTS)
+        items, _ = handler.scan(limit=8, occupied=frozenset(), cursor=None)
+        assert [(item.observation[1].source_kind, item.cursor_only) for item in items] == [
+            ("scheduler", True), ("cli", False),
+        ]
+        assert service.request_store.claim(manual.id)
+        service.request_store.complete(manual, ok=True)
+    asyncio.run(_fire_and_finish_scheduled_task(service, task.id))
+    assert not sent
+    held, = service.request_store.list_pending()
+    assert held.task_id == task.id
+    asyncio.run(service._run_task(task.id))
+    if release == "stale":
+        os.utime(path, (1, 1))
+    else:
+        runtime.write_json(path, {"state": release, "job_id": "restart"})
+    if release == "succeeded":
+        service = ScheduledTaskService(controller, store=ScheduledTaskStore(), request_store=TaskExecutionStore())
+    asyncio.run(_drain_requests_settled(service))
+    with service.request_store.sqlite_backend.engine.connect() as conn:
+        hint, = late_task_hints(conn, [held.id])
+    assert "check that it still applies before acting" in hint
+    restarted = ScheduledTaskService(controller, store=ScheduledTaskStore(), request_store=TaskExecutionStore())
+    asyncio.run(_drain_requests_settled(restarted))
+    assert len(sent) == 1
+    assert restarted.request_store.get_run(held.id)["status"] == "succeeded"
+
+
+def test_hfr_511_restart_after_claim_requeues_command_without_interrupting_running_work(tmp_path, monkeypatch):
+    """A plan can land after the scan and claim but before execution is committed."""
+    from vibe import runtime
+
+    _command_task_env(tmp_path, monkeypatch)
+    service = ScheduledTaskService(SimpleNamespace(), store=ScheduledTaskStore(), request_store=TaskExecutionStore())
+    task = _add_command_task(service.store, shell_command="echo fired >> evidence", cwd=str(tmp_path))
+    requests = service.request_store
+    first = requests.enqueue_task_run(task.id, source_kind="scheduler", task=task)
+    assert requests.claim(first.id) and requests.mark_execution_started(first.id)
+    queued = requests.enqueue_task_run(task.id, source_kind="scheduler", task=task)
+    claimed = requests.claim(queued.id)
+    path = runtime.get_restart_status_path()
+    path.parent.mkdir(exist_ok=True, parents=True)
+    runtime.write_json(path, {"state": "running", "old_pid": os.getpid(), "job_id": "second"})
+    asyncio.run(service._execute_claimed_request(claimed))
+    assert not (tmp_path / "evidence").exists()
+    assert requests.get_run(first.id)["status"] == "running"
+    assert [row.id for row in requests.list_pending()] == [queued.id]
+    runtime.write_json(path, {"state": "cancelled"})
+    asyncio.run(_drain_requests_settled(service))
+    assert (tmp_path / "evidence").read_text().splitlines() == ["fired"]
+
+
 def test_hfr_161_scheduler_only_enqueues_one_successor_behind_active_work(
     tmp_path: Path,
     monkeypatch,
