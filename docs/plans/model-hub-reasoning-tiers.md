@@ -56,6 +56,12 @@ shape and treats everything else as "not carried":
   the upstream takes the protocol's levels, not that this model has all of
   them (Opus 4.6 has `max` but no `xhigh`). A model without a row keeps the
   whole list.
+- Google's `models.list` `thinking: true` ("Whether the model supports
+  thinking") is the same boolean, carried as `reasoning`. Gemini 2.5 takes a
+  token budget rather than the level enum, so the signal names no levels for it
+  and it keeps its catalog or user rung. The tiers also register the model's
+  thinking in the engine, which otherwise strips `thinkingConfig` from a model
+  it does not know (#6026).
 - Every catalog lookup finds a model's row by its id, or by the id a snapshot
   date, a context tag or a provider prefix folds to
   (`backend_model_catalog.catalog_model_id`, the one folding owner, which
@@ -104,7 +110,8 @@ mirrored (with a contract test) to the UI:
 - Protocol-family defaults are used ONLY by rung 1 (capability boolean, no
   enum from upstream):
   `openai_responses` / `openai_chat` → `minimal, low, medium, high, xhigh`;
-  `anthropic` → `low, medium, high, xhigh, max`. Family defaults deliberately
+  `anthropic` → `low, medium, high, xhigh, max`; `google` → `minimal, low, medium,
+  high, xhigh` (Gemini's level enum). Family defaults deliberately
   exclude `ultra`: an unknown relay model must not be over-claimed (a wrong
   claim becomes an upstream 400).
 - `ui/src/components/settings/models/tierSuggestions.ts` and

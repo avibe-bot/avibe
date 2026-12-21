@@ -30,7 +30,10 @@ partial inventory must never replace a saved list. Both `custom` and `gemini`
 Sources require a `models/<id>` name with a nonempty suffix. Discovery strips the
 REST collection prefix, so an API key, a relay and a subscription offering the
 same bare id can share one menu entry and fail over in Source order. Inventory
-does not invent limits, vision support or reasoning tiers.
+does not invent limits or vision support. A model's `thinking: true` is Google's
+reasoning signal: the tier ladder gives it Gemini's levels, bounded by its catalog
+row (Gemini 2.5, which takes a budget, excepted), and the engine then registers it
+with thinking instead of stripping `thinkingConfig` (#6026).
 
 At controller startup and before engine demand, Model Hub repairs older Google
 inventory ids, matching route hops and the source-qualified image default.

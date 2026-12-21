@@ -493,6 +493,46 @@ async def test_google_observation_uses_paginated_credential_witness_without_infe
     assert all(query.keys() <= {"pageToken"} for _, _, query, _ in requests)
 
 
+async def test_google_discovery_gives_a_thinking_model_its_levels_so_the_engine_keeps_them():
+    """#6026: a Gemini no catalog row names (Helium) had no Source tiers, so the engine registered it without thinking
+    and stripped every thinkingConfig. Google's own ``thinking`` flag is the reasoning signal; a catalog row still
+    bounds it, and Gemini 2.5 (a budget, not levels) and a model without the flag keep their old declaration."""
+    from core.handlers.model_hub.reasoning_tiers import resolve_reasoning_tiers
+
+    listing = {"models": [
+        {"name": "models/gemini-helium", "thinking": True},
+        {"name": "models/gemini-4-carbon", "thinking": True},
+        {"name": "models/gemini-2.5-flash", "thinking": True},
+        {"name": "models/gemini-2.0-flash", "thinking": False},
+        {"name": "models/gemini-legacy"},
+        {"name": "models/gemini-odd", "thinking": "true"},
+    ]}
+
+    async def handle(_request):
+        return web.json_response(listing)
+
+    async with _server(handle) as root:
+        models = await probe_models(vendor="gemini", protocol="google", base_url=root, secret="synthetic-key")
+    tiers = {
+        model.id: resolve_reasoning_tiers(
+            protocol="google", model_id=model.id, supported_parameters=model.supported_parameters,
+        )
+        for model in models
+    }
+    assert {model.id: model.supported_parameters for model in models} == {
+        "gemini-helium": ("reasoning",), "gemini-4-carbon": ("reasoning",), "gemini-2.5-flash": ("reasoning",),
+        "gemini-2.0-flash": None, "gemini-legacy": None, "gemini-odd": None,
+    }
+    assert {model_id: (tier.efforts, tier.source) for model_id, tier in tiers.items()} == {
+        "gemini-helium": (("minimal", "low", "medium", "high", "xhigh"), "upstream"),
+        "gemini-4-carbon": (("low", "medium", "high"), "upstream"),
+        "gemini-2.5-flash": ((), None),
+        "gemini-2.0-flash": ((), None),
+        "gemini-legacy": ((), None),
+        "gemini-odd": ((), None),
+    }
+
+
 @pytest.mark.parametrize("vendor", ["custom", "gemini"])
 @pytest.mark.parametrize("bad_page", [
     b'{"models":[{"name":"models/"}]}',
