@@ -333,3 +333,76 @@ def test_wait_for_restart_complete_fails_closed_when_settle_predicate_never_hold
     )
     assert ok is False
     assert snap == stale_snap
+
+
+def test_wait_for_no_leftover_home_processes_waits_for_helper_exit_and_fails_closed(monkeypatch, tmp_path: Path):
+    home = tmp_path / "home"
+    home.mkdir()
+    polls = iter([{2001, 2002, 2099}, {2001, 2002}])
+    monkeypatch.setattr(smoke, "pid_alive", lambda _pid: False)
+    monkeypatch.setattr(smoke, "find_home_live_pids", lambda _home: next(polls))
+    monkeypatch.setattr(smoke.time, "sleep", lambda _s: None)
+
+    assert (
+        smoke.wait_for_no_leftover_home_processes(
+            home,
+            expected_pids={2001, 2002},
+            old_pids={1001, 1002},
+            timeout=5.0,
+        )
+        is True
+    )
+
+    monkeypatch.setattr(smoke, "find_home_live_pids", lambda _home: {2001, 2002, 2099})
+    assert (
+        smoke.wait_for_no_leftover_home_processes(
+            home,
+            expected_pids={2001, 2002},
+            old_pids={1001, 1002},
+            timeout=0.0,
+        )
+        is False
+    )
+
+
+def test_run_smoke_writes_evidence_and_runs_fallback_cleanup_when_stop_times_out(monkeypatch, tmp_path: Path):
+    import subprocess
+
+    evidence_path = tmp_path / "evidence.json"
+    work_root = tmp_path / "work"
+    work_root.mkdir()
+    vibe_name = "vibe.exe" if smoke.sys.platform == "win32" else "vibe"
+    bin_dir = work_root / "isolated-profile" / ".local" / "bin"
+    bin_dir.mkdir(parents=True)
+    (bin_dir / vibe_name).write_text("stub\n", encoding="utf-8")
+
+    fallback_called = {"count": 0}
+
+    def fake_download(_url, dest, _sha256, **_kwargs):
+        dest.write_bytes(b"wheel")
+        return dest
+
+    def fake_install(**_kwargs):
+        return subprocess.CompletedProcess(["install"], 1, stdout="", stderr="boom")
+
+    def fake_stop(*_args, **_kwargs):
+        raise subprocess.TimeoutExpired(cmd=["vibe", "stop"], timeout=120)
+
+    def fake_terminate(_recorded, **_kwargs):
+        fallback_called["count"] += 1
+        return 0, 0
+
+    monkeypatch.setattr(smoke, "download_verified", fake_download)
+    monkeypatch.setattr(smoke, "_install_v3_2_14_script_home", fake_install)
+    monkeypatch.setattr(smoke.subprocess, "run", fake_stop)
+    monkeypatch.setattr(smoke, "terminate_recorded_pids", fake_terminate)
+
+    with pytest.raises(RuntimeError, match="3.2.14 install failed"):
+        smoke.run_smoke(work_root, evidence_path, candidate_wheel_spec=smoke.DEFAULT_CANDIDATE_WHEEL_SPEC)
+
+    assert fallback_called["count"] == 1
+    loaded = json.loads(evidence_path.read_text(encoding="utf-8"))
+    smoke.validate_closed_evidence(loaded)
+    assert loaded["ok"] is False
+    assert loaded["verdict"] == "FAIL"
+    assert loaded["cleanup_stopped"] is False

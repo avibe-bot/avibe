@@ -686,6 +686,29 @@ def find_home_live_pids(avibe_home: Path) -> set[int]:
     return found
 
 
+def wait_for_no_leftover_home_processes(
+    avibe_home: Path,
+    *,
+    expected_pids: set[int],
+    old_pids: set[int],
+    timeout: float = 30.0,
+) -> bool:
+    """Wait up to timeout for post-restart helpers (e.g. restart supervisor) to exit.
+
+    Fails closed (False) if any old PID remains alive or any unexpected process
+    still carries this AVIBE_HOME after the bounded wait.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        old_gone = all(not pid_alive(pid) for pid in old_pids)
+        live_home_pids = find_home_live_pids(avibe_home)
+        if old_gone and live_home_pids.isdisjoint(old_pids) and live_home_pids.issubset(expected_pids):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.5)
+
+
 def record_live_process(pid: int | None, *, avibe_home: Path) -> RecordedProcess | None:
     """Capture birth identity (PID, create_time, cmdline, AVIBE_HOME) for safe cleanup.
 
@@ -1006,12 +1029,13 @@ def run_smoke(work_root: Path, evidence_path: Path, *, candidate_wheel_spec: str
             not pid_alive(snap_before.service_pid) and not pid_alive(snap_before.ui_pid)
         )
         new_pids = {p for p in (snap_after.service_pid, snap_after.ui_pid) if p is not None}
-        live_home_pids = find_home_live_pids(home_primary)
         checks["no_leftover_old_process"] = (
             checks["old_service_stopped"]
-            and snap_before.service_pid not in live_home_pids
-            and snap_before.ui_pid not in live_home_pids
-            and live_home_pids.issubset(new_pids)
+            and wait_for_no_leftover_home_processes(
+                home_primary,
+                expected_pids=new_pids,
+                old_pids={snap_before.service_pid, snap_before.ui_pid},
+            )
         )
         checks["new_service_running"] = (
             snap_after.service_pid not in (None, snap_before.service_pid)
@@ -1033,19 +1057,22 @@ def run_smoke(work_root: Path, evidence_path: Path, *, candidate_wheel_spec: str
         )
     finally:
         if vibe_bin.is_file():
-            stop_res = subprocess.run(
-                [str(vibe_bin), "stop"],
-                cwd=str(work_root),
-                env=service_env,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=120,
-                check=False,
-            )
-            checks["cleanup_stopped"] = (
-                stop_res.returncode == 0 and not (home_primary / "runtime" / "vibe.pid").exists()
-            )
+            try:
+                stop_res = subprocess.run(
+                    [str(vibe_bin), "stop"],
+                    cwd=str(work_root),
+                    env=service_env,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                    check=False,
+                )
+                checks["cleanup_stopped"] = (
+                    stop_res.returncode == 0 and not (home_primary / "runtime" / "vibe.pid").exists()
+                )
+            except (subprocess.TimeoutExpired, OSError):
+                checks["cleanup_stopped"] = False
         else:
             checks["cleanup_stopped"] = True
         refused_count, unverified_count = terminate_recorded_pids(recorded_processes)
