@@ -138,6 +138,13 @@ def reserve(conn: Connection, turn: Row, inputs: list[Row], cut: Row) -> str | N
         "episode_turn_id": (cuts(owner)[0]["episode_turn_id"] if owner else
                             predecessor[0]["episode_turn_id"] if predecessor else turn["id"]),
     }
+    if isinstance(authority, dict) and store.WEB_BOT_CONVERSATION in authority:
+        # Preserve classification only from an existing authorized Web input;
+        # a Harness snapshot with copied metadata is not a Bot conversation.
+        if not all(store.web_bot_conversation_identity({**row, **payload}) is not None
+                   for row, payload in zip(accepted, payloads, strict=True)):
+            return None
+        event["web_bot_input"] = True
     if owner:
         if owner["state"] != "queued" or store.delivery_payload(owner)["metadata"].get("resource_user_context") != authority:
             return None

@@ -315,6 +315,37 @@ def test_unconfirmed_bot_queue_dismissal_is_scoped_durable_and_never_redispatche
         assert saved["version"] == item["version"] + 1
 
 
+def test_quota_owner_keeps_only_the_original_shared_bot_access(installed_state, monkeypatch):
+    from core.session_turns import SessionTurnManager
+    from storage import message_deliveries as store, quota_continuations as quota
+    from storage.models import state_meta
+    from tests.test_quota_continuation import _evidence
+
+    sid = "ses_visible"
+    dispatch = AsyncMock(return_value={"status_code": 202, "body": {}})
+    monkeypatch.setattr(internal_client, "dispatch_async", dispatch)
+    client = signed_client(installed_state, "member")
+    assert call(client, "POST", f"/api/sessions/{sid}/messages", json={"text": "member request"}).status_code == 202
+    with create_sqlite_engine().begin() as conn:
+        conn.execute(state_meta.insert().values(key="experimental.quota_auto_continue", value_json='{"enabled":true}',
+                                                updated_at=store.turn_now_iso()))
+        row = store.get_delivery(conn, dispatch.await_args.args[0]["user_message_id"])
+        identity = store.web_bot_conversation_identity(row)
+        assert identity and SessionTurnManager._remote_delivery_execution_denial(conn, row) is None
+        store.claim_start_batch(conn, turn_id="cut", session_id=sid, backend="vibey", deliveries=[row], dispatch_text=row["dispatch_text"])
+        store.bind_native_start(conn, "cut", expected_version=store.get_turn(conn, "cut")["version"],
+                                runtime_key="test", runtime_turn_id="cut", native_turn_id="cut")
+        store.materialize_start_acceptance(conn, turn_id="cut", evidence={})
+        store.terminalize_turn(conn, "cut", outcome="failed", settled_by="terminal_result", evidence_kind="terminal_result",
+                               evidence=_evidence(backend="vibey"))
+        owner = quota.pending(conn, sid)
+        assert owner and SessionTurnManager._remote_delivery_execution_denial(conn, owner) is None
+        assert store.web_bot_conversation_identity(owner) == identity
+        assert store.web_bot_conversation_identity({**owner, "delivery_history_json": "{}"}) is None
+        monkeypatch.setattr(remote_access, "_browser_session_is_revoked", lambda *_args, **_kwargs: True)
+        assert SessionTurnManager._remote_delivery_execution_denial(conn, owner) == "remote_chat_access_forbidden"
+
+
 @pytest.mark.parametrize("reason", ["revision_drift", "revoked", "removed", "record_revoked", "downgraded", "expired", "legacy_editor"])
 def test_deferred_bot_delivery_rechecks_live_authority(installed_state, monkeypatch, reason):
     from core.session_turns import SessionTurnManager

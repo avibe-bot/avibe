@@ -364,6 +364,51 @@ def test_claim_rechecks_actual_ending_before_render(managers, change):
     assert starts == before
 
 
+@pytest.mark.parametrize("consume", [False, True])
+def test_late_steer_uses_the_cut_turn_owner_even_after_consumption(managers, consume):
+    from core.services.agent_steering import SteerOutcome, result as steer_result
+    from core.session_turns import DeliveryRequest
+    from tests.test_session_delivery_fsm import _context
+    from tests.test_turn_input_handoff import _complete
+
+    gate, other, engine, _, starts = managers
+
+    async def exercise():
+        turn, _ = await _activate(gate)
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def accept(*_):
+            entered.set()
+            await release.wait()
+            return steer_result(SteerOutcome.ACCEPTED)
+
+        gate._steer = accept
+        receipt = asyncio.create_task(gate.deliver(DeliveryRequest(
+            session_id=SID, priority="p1", content="late report", source="harness", author="harness", message_type="harness",
+        ), context=_context()))
+        await asyncio.wait_for(entered.wait(), 2)
+        _cut(other, turn)
+        if consume:
+            # Exercise receipt storage after consumption even when the live
+            # scheduler would fence the trial behind the unresolved steer.
+            with engine.begin() as conn:
+                owner = quota.pending(conn, SID)
+                rendered = quota.render(conn, owner, "en")
+                trial = store.new_turn_id()
+                store.claim_start_batch(conn, turn_id=trial, session_id=SID, backend="codex",
+                                        deliveries=[{**owner, **rendered}], dispatch_text=rendered["dispatch_text"])
+                _complete(conn, trial)
+        release.set()
+        assert (await receipt).state == "accepted"
+
+    asyncio.run(exercise())
+    with engine.connect() as conn:
+        assert bool(quota.pending(conn, SID)) is not consume
+        assert not store.list_queued(conn, SID)
+        assert not store.active_turn(conn, SID)
+    assert not any(text == "late report" for _, text in starts)
+
+
 def test_human_bypasses_wait_and_a_new_cut_joins_the_same_owner(managers):
     gate, other, engine, _, starts = managers
     first, _ = asyncio.run(_activate(gate))
@@ -455,14 +500,19 @@ def test_thirty_sessions_share_one_trial_until_verified(managers):
     assert _claim(other, second)
 
 
-def test_no_write_for_stale_generation_or_switched_route(managers):
+def test_no_write_for_stale_generation_or_switched_route(managers, monkeypatch):
     gate, other, engine, _, _ = managers
     with engine.begin() as conn:
         seed_failed_notice(conn, session_id=SID, evidence=_evidence())
     old = _observe(gate)
     generation, _ = gate._outage_candidates(ROUTE)
     replacement = ("codex", "replacement")
-    other._unpark_switched_outage_holds(SID, ROUTE, replacement)
+    monkeypatch.setattr(other, "_outage_binding_matches", AsyncMock(return_value=False))
+    monkeypatch.setattr(quota, "selected_route", AsyncMock(return_value=replacement))
+    broken = Mock(side_effect=RuntimeError("missed wake"))
+    monkeypatch.setattr(quota, "wake", broken)
+    assert not asyncio.run(other.recover_outage_head(old))
+    broken.assert_called_once()
     assert not gate._claim_outage_head(old, generation)
     new = _observe(gate)
     assert new.outage_route == replacement and new.delivery_id == old.delivery_id

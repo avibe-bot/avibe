@@ -1511,6 +1511,37 @@ async def test_retry_tracks_the_still_waiting_sibling(isolated_state, tmp_path, 
         assert not store.waiting_for_external_input(store.get_delivery(conn, second["id"]))
 
 
+def test_web_retry_of_quota_wait_is_a_wake_not_an_empty_submission(isolated_state, tmp_path, monkeypatch):
+    from storage import quota_continuations as quota
+    from storage.models import state_meta
+    from tests.test_internal_server import _dispatch_round_trip
+    from tests.test_quota_continuation import _evidence
+    from vibe import ui_server
+
+    scope, sid = _make_session(tmp_path, agent_backend="codex")
+    engine = create_sqlite_engine()
+    with engine.begin() as conn:
+        conn.execute(state_meta.insert().values(key="experimental.quota_auto_continue", value_json='{"enabled":true}',
+                                                updated_at=message_deliveries.turn_now_iso()))
+        notice, _, _ = seed_failed_notice(conn, scope_id=scope, session_id=sid, evidence=_evidence())
+        owner = quota.pending(conn, sid)
+    wakes = []
+    monkeypatch.setattr(quota, "wake", lambda *_: wakes.append(True))
+
+    async def dispatch(payload):
+        assert payload["user_message_id"] == owner["id"] and not payload.get("text")
+        response = await _dispatch_round_trip(payload)
+        return {"status_code": response.status_code, "body": response.json()}
+
+    monkeypatch.setattr("vibe.internal_client.dispatch_async", dispatch)
+    client = ui_server.app.test_client()
+    response = client.post(f"/api/sessions/{sid}/messages", json={"retry_for": notice["id"]}, headers=csrf_headers(client))
+    assert response.status_code == 202 and response.get_json()["id"] == owner["id"]
+    assert wakes == [True]
+    with engine.connect() as conn:
+        assert quota.pending(conn, sid) == owner and not owner["dispatch_text"]
+
+
 def test_retry_fact_keeps_web_bot_identity_without_becoming_new_carried_work(isolated_state, tmp_path):
     from core.backend_failure_retry import reserve_retry
     from core.input_admission import InputEnvelope, InputProvenance, InputSender

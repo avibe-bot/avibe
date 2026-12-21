@@ -85,6 +85,13 @@ def web_bot_conversation_identity(row: Mapping[str, Any]) -> dict[str, Any] | No
         return None
     if payload.get("author") == "user" and payload.get("source") == "user":
         return identity
+    # Only a server-bound continuation of an already authorized Bot input
+    # can inherit its classification. The native fence still checks the grant.
+    if (payload.get("author") == payload.get("source") == "harness"
+            and payload.get("author_name") == "quota_continuation"
+            and any(event.get("kind") == "quota_continuation" and event.get("web_bot_input") is True
+                    for event in _history(row.get("delivery_history_json"))["events"] if isinstance(event, dict))):
+        return identity
     # A signed Web Retry can be a Harness-authored input or an older hidden
     # resume. Both require the server-written action binding.
     if (
@@ -2419,6 +2426,8 @@ def _reserve_quota_at_end(
             if not cut:
                 return None
             owner = quota.reserve(conn, settled, inputs, cut)
+            if owner:
+                cut["quota_delivery_id"] = owner
             evidence = _json_object(settled["terminal_evidence_json"])
             saved = _canonical_json({**evidence, "ending": cut})
             conn.execute(update(session_turns).where(session_turns.c.id == turn["id"]).values(terminal_evidence_json=saved))
@@ -3034,7 +3043,14 @@ def carry_accepted_inputs(
     exhausted_runs: dict[str, dict[str, Any]] = {}
     outage_runs: dict[str, dict[str, Any]] = {}
     retained_run_ids: list[str] = []
-    provenance = _json_object(_json_object(turn.get("terminal_evidence_json")).get("output_provenance"))
+    evidence = _json_object(turn.get("terminal_evidence_json"))
+    if late and quota_auto_continue_enabled(conn):
+        # The Session's current marker may have been claimed, consumed or
+        # replaced. Only the source Turn knows who took its accepted inputs.
+        ending = evidence.get("ending")
+        quota_owned = bool(isinstance(ending, dict) and ending.get("turn_id") == turn_id
+                           and ending.get("cause") == "quota_cut" and ending.get("quota_delivery_id"))
+    provenance = _json_object(evidence.get("output_provenance"))
     recorded_outage = reason == "failed" and provenance.get("unprocessed_model_route_failure") is True
     initial = get_delivery(conn, turn["initial_delivery_id"])
     trial = outage_trial_claim(initial, turn_id) if initial else None

@@ -14797,9 +14797,11 @@ async def sessions_messages_create(session_id: str):
             status = 409
         return {"_response": {"body": body, "status": status}}
 
+    quota_wake = False
+
     def _persist_user_row() -> dict | None:
         """Atomically persist one unaccepted submission as a Delivery."""
-        nonlocal reserved_answer
+        nonlocal reserved_answer, quota_wake
 
         from core.input_admission import InputEnvelope, InputProvenance, InputSender, admit_input
         from storage import message_deliveries
@@ -14950,6 +14952,8 @@ async def sessions_messages_create(session_id: str):
                     language=retry_language,
                     allow_retained_input=allow_retained_input,
                 )
+                # Only the live, flag-gated Retry lookup can supply this owner.
+                quota_wake = row.get("dedupe_key") == f"quota:{session_id}"
             else:
                 row = admit_input(
                     conn, envelope, delivery_id=delivery_id, dedupe_key=dedupe_key,
@@ -15028,6 +15032,7 @@ async def sessions_messages_create(session_id: str):
         and not attachment_specs
         and not (retry_for and message.get("state") == "accepted")
         and not internal_resume
+        and not quota_wake
     ):
         from storage import message_deliveries
 
@@ -15054,6 +15059,9 @@ async def sessions_messages_create(session_id: str):
         "message_id": message.get("id"),
         "message_kind": message_kind,
     }
+
+    if quota_wake:
+        dispatch_payload = {"session_id": session_id, "user_message_id": message["id"]}
 
     def _current_delivery_response() -> dict:
         from storage import message_deliveries
