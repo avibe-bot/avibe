@@ -533,7 +533,12 @@ class ModelHubTestApp:
                     response.status == 404
                     and payload.get("error") == "feature_disabled"
                 ):
-                    return
+                    # The disabled route answers before the migration guard.
+                    # CSRF bootstrap needs the UI and controller to be ready.
+                    response = self.client.get("/ready", timeout=1)
+                    payload = response.json()
+                    if response.status == 200 and payload.get("ready") is True:
+                        return
                 latest = f"HTTP {response.status}: {payload!r}"
             except (AssertionError, OSError, URLError) as exc:
                 latest = repr(exc)
