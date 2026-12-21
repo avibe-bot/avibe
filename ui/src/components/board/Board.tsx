@@ -419,7 +419,7 @@ export interface BoardProps {
   lanes: readonly BoardLane[];
   counts: Record<BoardPhase, number>;
   selected?: string;
-  /** Quiet-column card cap per lane on desktop (default 5). */
+  /** Per-lane column card cap before 「还有 N」 (default 5). */
   fold?: number;
   asks?: boolean;
   showCounts?: boolean;
@@ -436,7 +436,8 @@ export interface BoardProps {
 
 /**
  * Desktop four-column board: one floating glass capsule of column heads above one sheet of
- * glass per Bot. Quiet columns (`wait`, `done`) show at most `fold` (5) cards per lane then 「还有 N」.
+ * glass per Bot. Every column shows at most `fold` (5) cards per lane (keeping stopped/ask cards
+ * visible), then 「还有 N」 to unfold in place.
  */
 export function Board({
   lanes,
@@ -858,6 +859,8 @@ export interface BoardPhoneProps {
   open?: boolean;
   /** Optional explicit starting/forced column (used by tests and static captures). */
   picked?: BoardPhase;
+  /** Per-lane column card cap before 「还有 N」 (default 5). */
+  fold?: number;
   selected?: string;
   embedded?: boolean;
   asks?: boolean;
@@ -889,6 +892,7 @@ export function BoardPhone({
   firstNonEmptyPhase,
   open = true,
   picked: pickedOverride,
+  fold,
   selected,
   embedded = false,
   asks = true,
@@ -907,6 +911,15 @@ export function BoardPhone({
   const scrollerRef = React.useRef<HTMLDivElement>(null);
   const { reduced } = useMotionPreference();
   useArrivalCue(phoneBoardRef, lanes, { active: open, still, reduced });
+  const [unfolded, setUnfolded] = React.useState<ReadonlySet<string>>(() => new Set());
+  const toggleUnfold = React.useCallback((key: string) => {
+    setUnfolded((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }, []);
   const travelSignature = React.useMemo(() => boardPhaseSignature(lanes), [lanes]);
   const travelPhases = React.useMemo(() => buildBoardPhaseMap(lanes), [lanes]);
   const [prevOpen, setPrevOpen] = React.useState(open);
@@ -1021,6 +1034,14 @@ export function BoardPhone({
             {entries.map(({ lane, sessions }) => {
               const laneName = lane.bot === null ? lane.name || t('live.asks.others') : lane.name;
               const askOnly = sessions.length === 0;
+              const column = lane.columns[phase];
+              const { shown, overflowCount } =
+                fold === undefined
+                  ? column
+                  : foldBoardColumn(column.sessions, phase, fold);
+              const foldKey = `${lane.key}:${phase}`;
+              const isUnfolded = overflowCount > 0 && unfolded.has(foldKey);
+              const visibleCards = isUnfolded ? column.sessions : shown;
               return (
                 <section
                   key={lane.key}
@@ -1041,7 +1062,7 @@ export function BoardPhone({
                       onOpenList={onOpenList}
                     />
                   </div>
-                  {sessions.map((session) => (
+                  {visibleCards.map((session) => (
                     <SessionCard
                       key={session.id}
                       session={session}
@@ -1052,6 +1073,20 @@ export function BoardPhone({
                       onOpen={onOpenSession}
                     />
                   ))}
+                  {overflowCount > 0 && (
+                    <button
+                      type="button"
+                      aria-expanded={isUnfolded}
+                      data-board-more={foldKey}
+                      data-live-more={foldKey}
+                      data-live-m={`more:${lane.key}:${phase}`}
+                      data-live-travel-id={`more:${lane.key}:${phase}`}
+                      onClick={() => toggleUnfold(foldKey)}
+                      className="press press-surface relative self-start rounded-md px-3.25 pt-px text-left text-scope-meta text-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring before:absolute before:-inset-x-1 before:-inset-y-2 before:content-['']"
+                    >
+                      {isUnfolded ? t('live.collapse') : t('live.more', { n: overflowCount })}
+                    </button>
+                  )}
                 </section>
               );
             })}

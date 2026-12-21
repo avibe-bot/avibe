@@ -82,6 +82,7 @@ export {
   type GlanceViewModel,
 } from './deriveGlance';
 export {
+  DEFAULT_BOARD_FOLD,
   DEFAULT_QUIET_FOLD,
   deriveBoard,
   firstNonEmptyPhase,

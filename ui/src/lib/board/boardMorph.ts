@@ -801,6 +801,7 @@ export function planMorphPairing<TItem = string, TPlate = string>(input: {
           ak.startsWith('dot:') &&
           candidate.dotBot === bot &&
           candidate.dotPhase === phase &&
+          !b.map.has(ak) &&
           !b.map.has(`card:${ak.slice(4)}`)
         ) {
           firstDot = candidate;

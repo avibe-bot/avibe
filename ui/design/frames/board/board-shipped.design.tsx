@@ -304,6 +304,50 @@ function makeFixtures(lang: 'zh' | 'en', quiet = false, includeOther = false): W
   });
 }
 
+const C15_EXTRA_GO_RAW: RawSession[] = [
+  { id: 'c15-go-5', bot: 'pm', state: 'go', title: ['导出页动效验收', 'Export motion check'], line: ['对照设计帧核对桌面与手机过渡曲线', 'Checking desktop and phone curves against frames'], minutesAgo: 12 },
+  { id: 'c15-go-6', bot: 'pm', state: 'go', title: ['多语言文案校对', 'Locale copy audit'], line: ['补齐英文字段折行与截断宽度', 'Reviewing English wrap and truncation widths'], minutesAgo: 18 },
+  { id: 'c15-go-7', bot: 'pm', state: 'go', title: ['安装包增量升级', 'Delta updater'], line: ['在测 macOS 签名包差分回退', 'Testing signed macOS delta rollback'], minutesAgo: 25 },
+  { id: 'c15-go-8', bot: 'pm', state: 'go', title: ['离线队列重放', 'Offline queue replay'], line: ['核对断网恢复后的消息顺序', 'Verifying message order after reconnect'], minutesAgo: 35 },
+  { id: 'c15-go-9', bot: 'pm', state: 'go', title: ['快捷键引导层', 'Shortcut hints'], line: ['按平台分流 macOS 与 Windows 提示', 'Splitting macOS and Windows shortcut hints'], minutesAgo: 48 },
+];
+
+function makeC15FoldFixtures(): WorkbenchFixtures {
+  const pick = (text: T) => text[0];
+  // 9 cards in 推进中 (`go`) for pm (4 from BUSY_RAW + 5 extra), 0 stuck so phone lands straight on 推进中.
+  const baseSessions = buildSessions('zh', false, false).filter((s) => s.state !== 'stuck');
+  const extraGo: BoardSession[] = C15_EXTRA_GO_RAW.map((row) => ({
+    session_id: row.id,
+    title: pick(row.title),
+    lane_bot_handle: row.bot,
+    dispatched_by_title: null,
+    state: row.state,
+    state_source: 'digest',
+    state_at: minsAgo(row.minutesAgo),
+    line: row.line ? pick(row.line) : null,
+    waits_on: null,
+    blocked: false,
+    asks_open: 0,
+  }));
+  const sessions = [...baseSessions, ...extraGo];
+  const api: Record<string, unknown> = {
+    ...agentsApi,
+    ...vaultApi({ grants: [], requests: [] }),
+    '/api/devices/requests/pending': { requests: [], current_device_id: null },
+    '/api/config': { ...settingsConfig, language: 'zh' },
+    '/api/session': { remote: true, authenticated: true, email: 'owner@example.com', session_whiteboard: true },
+    '/api/board': { enabled: true, bots: boardBotsZh, sessions },
+    '/api/inbox/envelopes': { enabled: true, rows: BUSY_ASKS_ZH, truncated: false },
+  };
+  return vaultFixtures(api, {
+    sessionWhiteboard: true,
+    bots: zhBots,
+    botStatus: { ses_pm: 'running' },
+    inboxSessions: teamInbox,
+    unreadBySession: { ses_main: 1, ses_cso: 2, ses_demo_cache: 3 },
+  });
+}
+
 function makeC12Fixtures(lang: 'zh' | 'en'): WorkbenchFixtures {
   const bots = lang === 'en' ? boardBotsC12En : boardBotsC12Zh;
   const roster = lang === 'en' ? enBots : zhBots;
@@ -821,6 +865,34 @@ const designFrames: FrameSpec[] = frames([
     name: 'phone-tall',
     title: '现场（实装）· 手机 · 9 位伙伴 + 其他会话（摘要高于 844 px 视口）',
     fixtures: makeTallFixtures(),
+    render: phoneInbox,
+  },
+  // C15: fold at 5 in every column (including 卡住 / 推进中), on both desktop and phone; head counts & strip dots count all cards.
+  {
+    ...D_OTHER,
+    height: 1260,
+    name: 'desktop-c15-fold',
+    title: '现场（实装）· 看板 · 桌面 · 推进中 9 张卡按 5 张折叠并显示「还有 4」，列头计数仍为全部 10 张',
+    fixtures: makeC15FoldFixtures(),
+    click: ['[data-live-handle="closed"]'],
+    render: desktopInbox,
+  },
+  {
+    ...P_OTHER,
+    height: 960,
+    name: 'phone-c15-fold',
+    title: '现场（实装）· 看板 · 手机 · 推进中 9 张卡按 5 张折叠并显示「还有 4」，顶条计数 10 与全部圆点保留',
+    fixtures: makeC15FoldFixtures(),
+    click: ['[data-live-handle="closed"]'],
+    render: phoneInbox,
+  },
+  {
+    ...P_OTHER,
+    height: 1420,
+    name: 'phone-c15-unfolded',
+    title: '现场（实装）· 看板 · 手机 · 点「还有 4」就地展开推进中全部 9 张卡，底部变为「收起」',
+    fixtures: makeC15FoldFixtures(),
+    click: ['[data-live-handle="closed"]', '[data-board-more="pm:go"]'],
     render: phoneInbox,
   },
 ]);
