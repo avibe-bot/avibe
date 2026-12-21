@@ -153,6 +153,8 @@ def test_prompt_cli_examples_parse_against_the_real_cli(capsys):
     fragments = re.findall(r"`(--[a-z][^`]*)`", blocks["bot-harness-prompt"])
     examples = re.findall(r"`(vibe [^`]+)`", text) + [f"vibe agent run {f}" for f in fragments if " " in f]
     assert any("--bot" in example for example in examples)
+    # Fresh-Session dispatches name `--title` (the roster's example, the Bot block's flag list): both must parse.
+    assert sum("--title" in example for example in examples) >= 2
     refused = {attr for attr, _flag in cli._BOT_RUN_CONFLICTS}
     parser = cli.build_parser()
     for example in examples:
@@ -259,7 +261,7 @@ def test_every_bot_always_passes_a_model_and_effort(bot):
     """Owner-approved wording 2026-11-19 (bots.md D9): a run that starts a Session names its model, and an effort
     whenever that model offers one."""
     shared = _blocks(enabled_agents=_ROSTER, bot=bot)["bot-harness-prompt"]
-    assert "Pass `--model`, and `--reasoning-effort` when the model has one" in shared
+    assert "Pass `--title '<job>'`, `--model`, `--reasoning-effort` when the model has one" in shared
     assert "the `choose-model` Skill helps; what the user told you comes first" in shared
 
 

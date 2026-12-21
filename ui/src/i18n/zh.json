@@ -10341,6 +10341,7 @@
       "stuck": "卡住",
       "go": "推进中",
       "wait": "等待中",
+      "waitBlocked": "等待中 {{wait}}，其中 {{blocked}} 个停着等",
       "done": "今天完成"
     },
     "asks": "{{n}} 件找你",

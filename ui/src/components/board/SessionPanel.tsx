@@ -16,11 +16,13 @@ import { BotFace } from '@/components/workbench/bots/BotFace';
 import type { TranslationKey } from '@/i18n/types';
 import {
   DEFAULT_QUIET_FOLD,
+  MAX_ROW_DOTS_RENDERED,
+  orderAndFoldDispatches,
   stepSpring,
   useSessionDispatches,
   type BoardPhase,
-  type BoardUnderCode,
   type BoardUnderCounts,
+  type BoardUnderLetter,
   type GlanceAskItem,
   type SessionDispatchRow,
   type SessionDispatchSelf,
@@ -41,25 +43,31 @@ const PHASE_LABEL_KEY: Record<BoardPhase, TranslationKey> = {
   done: 'live.phase.done',
 };
 
-const PHASE_ORDER: Record<BoardPhase, number> = {
-  stuck: 0,
-  go: 1,
-  wait: 2,
-  done: 3,
-};
+const UNDER_COUNT_KEYS: readonly (keyof BoardUnderCounts)[] = ['s', 'g', 'w', 'd'] as const;
 
-const UNDER_CODE_ORDER: readonly BoardUnderCode[] = ['s', 'g', 'w', 'd'] as const;
-
-const UNDER_CODE_TO_PHASE: Record<BoardUnderCode, BoardPhase> = {
+const UNDER_COUNT_TO_PHASE: Record<keyof BoardUnderCounts, BoardPhase> = {
   s: 'stuck',
   g: 'go',
   w: 'wait',
   d: 'done',
 };
 
+function underLetterToDot(letter: BoardUnderLetter): { phase: BoardPhase; hold: boolean } {
+  switch (letter) {
+    case 's':
+      return { phase: 'stuck', hold: false };
+    case 'g':
+      return { phase: 'go', hold: false };
+    case 'b':
+      return { phase: 'wait', hold: true };
+    case 'w':
+      return { phase: 'wait', hold: false };
+    case 'd':
+      return { phase: 'done', hold: false };
+  }
+}
+
 const ROW_DOTS_MAX_WIDTH_PX = 64;
-/** Hard cap on DOM dot spans rendered inside a 64 px row preview (at most 10 dots fill 64 px + fade). */
-export const MAX_ROW_DOTS_RENDERED = 10;
 
 const PANEL_HEIGHT_SPRING = {
   stiffness: 260,
@@ -93,54 +101,27 @@ export interface SessionPanelParentLink {
   onOpen?: () => void;
 }
 
-export interface OrderedDispatches {
-  unfinished: SessionDispatchRow[];
-  shownFinished: SessionDispatchRow[];
-  allFinished: SessionDispatchRow[];
-  /** Extra finished rows available locally in `rows` beyond the fold cap (unfoldable in place). */
-  localOverflow: number;
-  /** Total hidden finished count shown in 「还有 N」 (`localOverflow + finishedMore`). */
-  totalOverflow: number;
-}
-
-/**
- * Orders dispatched Sessions as ruled: stuck, working, waiting (stopped for the reader first),
- * then finished (preserving server newest-first order), and folds finished rows at `fold` (default 5).
- */
-export function orderAndFoldDispatches(
-  rows: readonly SessionDispatchRow[],
-  finishedMore: number,
-  fold: number = DEFAULT_QUIET_FOLD,
-): OrderedDispatches {
-  const ordered = rows
-    .map((row, index) => ({ row, index }))
-    .sort(
-      (a, b) =>
-        PHASE_ORDER[a.row.state] - PHASE_ORDER[b.row.state] ||
-        Number(b.row.blocked) - Number(a.row.blocked) ||
-        a.index - b.index,
-    )
-    .map(({ row }) => row);
-
-  const unfinished: SessionDispatchRow[] = [];
-  const allFinished: SessionDispatchRow[] = [];
-  for (const row of ordered) {
-    if (row.state === 'done') allFinished.push(row);
-    else unfinished.push(row);
+function formatUnderCountsSummary(
+  underCounts: BoardUnderCounts,
+  locale: string,
+  t: (key: TranslationKey) => string,
+): string {
+  const isZh = locale.toLowerCase().startsWith('zh');
+  const countParts: string[] = [];
+  for (const key of UNDER_COUNT_KEYS) {
+    const count = underCounts[key];
+    if (count > 0) {
+      const label = t(PHASE_LABEL_KEY[UNDER_COUNT_TO_PHASE[key]]);
+      countParts.push(isZh ? `${label} ${count}` : `${count} ${label}`);
+    }
   }
-
-  const cap = Math.max(0, Math.floor(fold));
-  const shownFinished = allFinished.slice(0, cap);
-  const localOverflow = Math.max(0, allFinished.length - shownFinished.length);
-  const serverMore = Math.max(0, Math.floor(finishedMore));
-
-  return {
-    unfinished,
-    shownFinished,
-    allFinished,
-    localOverflow,
-    totalOverflow: localOverflow + serverMore,
-  };
+  if (countParts.length === 0) return '';
+  if (typeof Intl !== 'undefined' && typeof Intl.ListFormat === 'function') {
+    return new Intl.ListFormat(locale || 'en', { style: 'narrow', type: 'unit' }).format(
+      countParts,
+    );
+  }
+  return countParts.join(isZh ? '，' : ', ');
 }
 
 /**
@@ -156,42 +137,33 @@ function PanelRowDots({
   still,
 }: {
   rowSessionId: string;
-  under: readonly BoardUnderCode[];
+  under: readonly BoardUnderLetter[];
   underTotal: number;
   underCounts: BoardUnderCounts;
   still: boolean;
 }) {
   const { t, i18n } = useTranslation();
-  const isZh = (i18n.resolvedLanguage ?? i18n.language ?? '').toLowerCase().startsWith('zh');
-
-  const countParts: string[] = [];
-  for (const code of UNDER_CODE_ORDER) {
-    const count = underCounts[code];
-    if (count > 0) {
-      const label = t(PHASE_LABEL_KEY[UNDER_CODE_TO_PHASE[code]]);
-      countParts.push(isZh ? `${label} ${count}` : `${count} ${label}`);
-    }
-  }
-  const srSummary = countParts.join(isZh ? '，' : ', ');
+  const locale = i18n.resolvedLanguage ?? i18n.language ?? 'zh';
+  const srSummary = formatUnderCountsSummary(underCounts, locale, t);
 
   if (under.length === 0 && !srSummary) return null;
 
   // Render only enough dots to fill 64 px (+1 overflowing dot for the right-edge fade mask).
-  const groups: { phase: BoardPhase; items: { index: number }[] }[] = [];
+  const groups: { phase: BoardPhase; items: { index: number; hold: boolean }[] }[] = [];
   let width = 0;
   let renderedCount = 0;
   let prevPhase: BoardPhase | null = null;
   for (let i = 0; i < under.length && renderedCount < MAX_ROW_DOTS_RENDERED; i += 1) {
-    const phase = UNDER_CODE_TO_PHASE[under[i]];
+    const { phase, hold } = underLetterToDot(under[i]!);
     const step = prevPhase === null ? 6 : prevPhase === phase ? 9 : 16;
     if (renderedCount > 0 && width > ROW_DOTS_MAX_WIDTH_PX) break;
     width += step;
     renderedCount += 1;
     const last = groups[groups.length - 1];
     if (last && last.phase === phase) {
-      last.items.push({ index: i });
+      last.items.push({ index: i, hold });
     } else {
-      groups.push({ phase, items: [{ index: i }] });
+      groups.push({ phase, items: [{ index: i, hold }] });
     }
     prevPhase = phase;
   }
@@ -214,11 +186,12 @@ function PanelRowDots({
         >
           {groups.map((group, groupIndex) => (
             <span key={groupIndex} className="flex shrink-0 items-center gap-0.75">
-              {group.items.map(({ index }) => (
+              {group.items.map(({ index, hold }) => (
                 <PhaseDot
                   key={index}
                   phase={group.phase}
-                  sessionId={`${rowSessionId}:${index}`}
+                  hold={hold}
+                  pulseKey={`${rowSessionId}:under:${index}`}
                   still={still}
                 />
               ))}
@@ -493,7 +466,9 @@ export function SessionPanel({
               {t(PHASE_LABEL_KEY[session.phase])}
             </span>
             {age && (
-              <span className="text-muted">· {t('live.panel.wrote', { age })}</span>
+              <span className="text-muted before:mr-1.5 before:content-['·']">
+                {t('live.panel.wrote', { age })}
+              </span>
             )}
           </span>
         )}
@@ -743,12 +718,38 @@ export interface SessionPanelContainerProps {
  * blurred scrim on phone (keeping `DialogPrimitive.Root` mounted so `.motion-sheet`/`.motion-scrim`
  * exit animations run cleanly on close). Makes zero network reads while `session` is null.
  */
+const EMPTY_ASKS: readonly GlanceAskItem[] = [];
+
+function isSameSheetSnapshot(
+  a: SheetClosingSnapshot | null,
+  b: SheetClosingSnapshot,
+): boolean {
+  if (!a) return false;
+  return (
+    a.session.id === b.session.id &&
+    a.session.title === b.session.title &&
+    a.session.phase === b.session.phase &&
+    a.session.stateAt === b.session.stateAt &&
+    a.session.line === b.session.line &&
+    a.session.waitsOn === b.session.waitsOn &&
+    a.session.hold === b.session.hold &&
+    a.lane.bot === b.lane.bot &&
+    a.lane.name === b.lane.name &&
+    a.parent?.title === b.parent?.title &&
+    Boolean(a.parent?.onOpen) === Boolean(b.parent?.onOpen) &&
+    a.asks === b.asks &&
+    a.dispatchesAvailable === b.dispatchesAvailable &&
+    a.dispatches === b.dispatches &&
+    a.finishedMore === b.finishedMore
+  );
+}
+
 export function SessionPanelContainer({
   session,
   lane,
   parent = null,
   resolveParentFromSelf,
-  asks = [],
+  asks = EMPTY_ASKS,
   form = 'side',
   enabled = true,
   still = false,
@@ -818,10 +819,10 @@ export function SessionPanelContainer({
     return parent;
   }, [dispatches.self, open, parent, resolveParentFromSelf]);
 
-  // Hold the last rendered sheet snapshot across closing so Radix Dialog can play its exit animation.
-  const lastSheetSnapshotRef = React.useRef<SheetClosingSnapshot | null>(null);
-  if (isSheet && open && effectiveSession && lane) {
-    lastSheetSnapshotRef.current = {
+  // Hold the last rendered sheet snapshot in state across closing so Radix Dialog can play its exit animation.
+  const liveSheetSnapshot = React.useMemo<SheetClosingSnapshot | null>(() => {
+    if (!isSheet || !open || !effectiveSession || !lane) return null;
+    return {
       session: effectiveSession,
       lane,
       parent: effectiveParent,
@@ -830,21 +831,26 @@ export function SessionPanelContainer({
       dispatches: dispatches.rows,
       finishedMore: dispatches.finishedMore,
     };
+  }, [
+    asks,
+    dispatches.available,
+    dispatches.finishedMore,
+    dispatches.rows,
+    effectiveParent,
+    effectiveSession,
+    isSheet,
+    lane,
+    open,
+  ]);
+  const [heldSheetSnapshot, setHeldSheetSnapshot] = React.useState<SheetClosingSnapshot | null>(
+    null,
+  );
+  if (liveSheetSnapshot !== null && !isSameSheetSnapshot(heldSheetSnapshot, liveSheetSnapshot)) {
+    setHeldSheetSnapshot(liveSheetSnapshot);
   }
 
   if (isSheet) {
-    const snapshot =
-      open && effectiveSession && lane
-        ? {
-            session: effectiveSession,
-            lane,
-            parent: effectiveParent,
-            asks,
-            dispatchesAvailable: dispatches.available,
-            dispatches: dispatches.rows,
-            finishedMore: dispatches.finishedMore,
-          }
-        : lastSheetSnapshotRef.current;
+    const snapshot = liveSheetSnapshot ?? heldSheetSnapshot;
 
     return (
       <DialogPrimitive.Root

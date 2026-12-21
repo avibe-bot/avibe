@@ -33,7 +33,6 @@ import {
   type UseAsksResult,
 } from '@/lib/board';
 import type { BotAvatar } from '@/lib/bots';
-import { APP_SHELL_SCROLL_ID, writeAppShellScrollTop } from '@/lib/mobileProjectsListMemory';
 import { useMotionPreference } from '@/lib/motion';
 import { useIsMobile } from '@/lib/useIsMobile';
 import { useLatestRef } from '@/lib/useLatestRef';
@@ -209,13 +208,6 @@ function LivePageHistorySync({
   return null;
 }
 
-function scrollOwner(root: HTMLElement): HTMLElement | null {
-  const shell = root.closest<HTMLElement>(`#${APP_SHELL_SCROLL_ID}`);
-  return shell && getComputedStyle(shell).overflowY !== 'visible'
-    ? shell
-    : (root.ownerDocument.scrollingElement as HTMLElement | null);
-}
-
 /**
  * Mark every non-ancestor sibling up to the app root (just below `document.body`) `inert` while
  * the full-screen phone board dialog is open, leaving `document.body` portals (such as Radix
@@ -297,7 +289,7 @@ export interface LivePageProps {
   still?: boolean;
   /** Reference epoch (ms) for relative timestamps on full cards. */
   now?: number;
-  /** Optional desktop quiet-column card cap override (defaults to `deriveBoard`'s pre-folded slice). */
+  /** Optional per-lane column card cap override (defaults to `deriveBoard`'s pre-folded slice). */
   fold?: number;
   selectedSessionId?: string;
   /** When true, Session cards render as buttons opening the panel instead of chat links. */
@@ -466,15 +458,6 @@ export function LivePage({
     };
   }, [backCloseRef, handleBackClose]);
 
-  const prevOpenForScrollRef = React.useRef(open);
-  React.useLayoutEffect(() => {
-    const wasOpen = prevOpenForScrollRef.current;
-    prevOpenForScrollRef.current = open;
-    if (wasOpen && !open && !phone && rootRef.current) {
-      writeAppShellScrollTop(scrollOwner(rootRef.current), 0);
-    }
-  }, [open, phone]);
-
   // Move focus cleanly across open/close transitions so inerting the outgoing layer never drops focus to body.
   const prevOpenForFocusRef = React.useRef(open);
   React.useEffect(() => {
@@ -624,6 +607,7 @@ export function LivePage({
             firstNonEmptyPhase={renderedBoard.firstNonEmptyPhase}
             open={open}
             picked={phonePicked}
+            fold={fold}
             selected={selectedSessionId}
             opensPanel={opensPanel}
             still={still}
@@ -658,6 +642,7 @@ export function LivePage({
                 firstNonEmptyPhase={renderedBoard.firstNonEmptyPhase}
                 open={open}
                 picked={phonePicked}
+                fold={fold}
                 selected={selectedSessionId}
                 opensPanel={opensPanel}
                 embedded
@@ -895,11 +880,13 @@ function LiveBoardInteractive({
     }
   }, [morphing, open]);
 
-  React.useEffect(() => {
-    if (!open) {
+  const [prevOpen, setPrevOpen] = React.useState(open);
+  if (open !== prevOpen) {
+    setPrevOpen(open);
+    if (!open && panelStack.length > 0) {
       setPanelStack([]);
     }
-  }, [open]);
+  }
 
   const handleOpenChange = React.useCallback(
     (nextOpen: boolean) => {
@@ -943,7 +930,9 @@ function LiveBoardInteractive({
         markNavigatedAwayIfOpen();
         if (currentHistoryPanelDepth > 0) {
           pendingChatNavRef.current = nav;
-          navigate(-currentHistoryPanelDepth);
+          // Clearing panelStack drops panelDepth to 0 so LivePageHistorySync unwinds the panel
+          // history entries cleanly; our layout effect then replaces L1 with the target chat route.
+          setPanelStack([]);
           return;
         }
         const replace = nav.options?.replace ?? onBoardHistoryEntry;
@@ -1270,7 +1259,7 @@ function LiveBoardInteractive({
       <LivePageHistorySync
         open={open && visible}
         morphing={morphing && visible}
-        panelDepth={pendingChatNavRef.current ? 0 : panelOpen ? panelStack.length : 0}
+        panelDepth={panelOpen ? panelStack.length : 0}
         onBackClose={handleMountBackClose}
         onPanelBackToDepth={handlePanelBackToDepth}
         token={historyToken}
@@ -1376,6 +1365,7 @@ function LiveBoardMountActive({
         sessions: board.sessions,
         asks: asks.rows,
         asksTruncated: asks.truncated,
+        total: board.total,
         avatarFor,
         nameFor,
         otherName,
@@ -1387,6 +1377,7 @@ function LiveBoardMountActive({
       avatarFor,
       board.bots,
       board.sessions,
+      board.total,
       keepOtherLane,
       nameFor,
       otherName,

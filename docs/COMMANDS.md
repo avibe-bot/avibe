@@ -1045,6 +1045,7 @@ Important options:
 - `--visible`
 - `--model`
 - `--reasoning-effort`
+- `--title`
 - `--close-after`
 - `--no-reply`
 - `--callback`, `--callback-session-id`, `--no-callback` (deprecated no-ops)

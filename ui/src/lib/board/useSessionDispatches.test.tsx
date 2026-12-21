@@ -155,6 +155,7 @@ describe('sessionDispatchesApi', () => {
     expect(r404).toEqual({
       available: false,
       enabled: true,
+      self: null,
       line: null,
       rows: [],
       finished_more: 0,
@@ -166,6 +167,7 @@ describe('sessionDispatchesApi', () => {
     expect(rOff).toEqual({
       available: false,
       enabled: false,
+      self: null,
       line: null,
       rows: [],
       finished_more: 0,
@@ -174,6 +176,55 @@ describe('sessionDispatchesApi', () => {
 
     mockApiFetch.mockResolvedValueOnce(jsonResponse({ code: 'db_busy' }, 500));
     await expect(sessionDispatchesApi.get('ses_err')).rejects.toBeInstanceOf(BoardFeedApiError);
+  });
+
+  it('normalizes the E6 self block and warm blocked dots (b) in row under arrays', async () => {
+    mockApiFetch.mockResolvedValueOnce(
+      jsonResponse({
+        self: {
+          session_id: 'ses_target',
+          title: 'Release Coordinator',
+          state: 'go',
+          state_at: '2026-12-21T01:15:00Z',
+          blocked: false,
+          line: 'Running final release checks',
+          dispatched_by_session_id: 'ses_root',
+          dispatched_by_title: 'Product Lead',
+        },
+        line: null,
+        finished_more: 0,
+        truncated: false,
+        rows: [
+          {
+            session_id: 'ses_sub',
+            title: 'Signing check',
+            state: 'wait',
+            state_at: '2026-12-21T01:10:00Z',
+            line: 'Waiting for passphrase',
+            asks_open: 1,
+            blocked: true,
+            under: ['s', 'b', 'w', 'd'],
+            under_total: 4,
+          },
+        ],
+      }),
+    );
+
+    const res = await sessionDispatchesApi.get('ses_target');
+    expect(res.available).toBe(true);
+    expect(res.line).toBe('Running final release checks');
+    expect(res.self).toEqual({
+      session_id: 'ses_target',
+      title: 'Release Coordinator',
+      state: 'go',
+      state_at: '2026-12-21T01:15:00Z',
+      blocked: false,
+      line: 'Running final release checks',
+      dispatched_by_session_id: 'ses_root',
+      dispatched_by_title: 'Product Lead',
+    });
+    expect(res.rows[0]?.under).toEqual(['s', 'b', 'w', 'd']);
+    expect(res.rows[0]?.under_counts).toEqual({ s: 1, g: 0, w: 2, d: 1 });
   });
 });
 

@@ -9,6 +9,8 @@ import i18n from '@/i18n';
 import enCatalog from '@/i18n/en.json';
 import zhCatalog from '@/i18n/zh.json';
 import {
+  MAX_ROW_DOTS_RENDERED,
+  orderAndFoldDispatches,
   type BoardBot,
   type BoardPhase,
   type BoardSession,
@@ -19,7 +21,7 @@ import { MotionPreferenceContext } from '@/lib/motion';
 import { OWNER_INSTANCE_CAPABILITIES } from '@/lib/sessionInfo';
 
 import { LiveBoardMount } from './LivePage';
-import { orderAndFoldDispatches, SessionPanel } from './SessionPanel';
+import { SessionPanel, SessionPanelContainer } from './SessionPanel';
 
 const mockApiFetch = vi.hoisted(() => vi.fn());
 const mockConnectWorkbenchEvents = vi.hoisted(() => vi.fn(() => () => {}));
@@ -418,7 +420,7 @@ describe('SessionPanel desktop & phone interactions', () => {
 
     // Clicking header parent link goes back to ses_lead.
     fireEvent.click(within(dialog).getByRole('button', { name: '发布负责人' }));
-    dialog = await screen.findByRole('dialog', { name: '发布负责人' });
+    await screen.findByRole('dialog', { name: '发布负责人' });
 
     // System Back again closes the panel, keeping the board open.
     fireEvent.click(screen.getByTestId('browser-back'));
@@ -599,8 +601,13 @@ describe('SessionPanel desktop & phone interactions', () => {
     });
     const scrim = document.querySelector<HTMLElement>('[data-live-panel-scrim]')!;
     expect(scrim.className).toContain('backdrop-blur');
+    expect(scrim.className).toContain('motion-scrim');
     expect(sheet.className).not.toContain('backdrop-blur');
+    expect(sheet.className).toContain('motion-sheet');
     expect(sheet.className).toContain('max-h-5/6');
+    // Phone sheet uses a div (no unnamed <aside> landmark) and a single visible title (not duplicated sr-only).
+    expect(sheet.querySelector('aside')).toBeNull();
+    expect(within(sheet).getAllByText('发布负责人')).toHaveLength(1);
     expect(within(sheet).getByRole('button', { name: '去它的对话' })).toBeTruthy();
     await within(sheet).findByRole('button', { name: /手机子任务/ });
 
@@ -609,5 +616,363 @@ describe('SessionPanel desktop & phone interactions', () => {
       fireEvent.click(within(sheet).getByRole('button', { name: '关闭' }));
     });
     await waitFor(() => expect(document.querySelector('[data-live-panel-sheet]')).toBeNull());
+  });
+
+  it('keeps the phone sheet mounted across close so exit animation plays while dispatches reads stop immediately (S1)', async () => {
+    const origGetComputedStyle = window.getComputedStyle;
+    const spy = vi.spyOn(window, 'getComputedStyle').mockImplementation((el, pseudo) => {
+      const style = origGetComputedStyle.call(window, el, pseudo);
+      if (
+        el instanceof HTMLElement &&
+        (el.hasAttribute('data-live-panel-sheet') || el.hasAttribute('data-live-panel-scrim'))
+      ) {
+        return new Proxy(style, {
+          get(target, prop) {
+            if (prop === 'animationName') return 'motion-sheet-out';
+            const value = Reflect.get(target, prop);
+            return typeof value === 'function' ? value.bind(target) : value;
+          },
+        });
+      }
+      return style;
+    });
+
+    try {
+      mockApiFetch.mockResolvedValue(
+        jsonResponse({
+          line: '退出动画测试',
+          finished_more: 0,
+          truncated: false,
+          rows: [],
+        }),
+      );
+
+      const session = {
+        id: 'ses_exit',
+        title: '退出动效会话',
+        phase: 'go' as const,
+        stateAt: minsAgo(2),
+        line: '正在收尾',
+        waitsOn: null,
+        hold: false,
+      };
+      const lane = { bot: 'pm', name: '产品经理', avatar: null };
+
+      const { rerender } = render(
+        <InstanceAuthorizationContext.Provider
+          value={{
+            remote: false,
+            instanceKind: null,
+            instanceRole: 'owner',
+            capabilities: OWNER_INSTANCE_CAPABILITIES,
+            sessionWhiteboard: true,
+          }}
+        >
+          <SessionPanelContainer
+            form="sheet"
+            session={session}
+            lane={lane}
+            now={NOW}
+            still
+            onClose={() => {}}
+            onOpenChat={() => {}}
+          />
+        </InstanceAuthorizationContext.Provider>,
+      );
+
+      const sheet = await waitFor(() => {
+        const el = document.querySelector<HTMLElement>('[data-live-panel-sheet]');
+        expect(el).toBeTruthy();
+        return el!;
+      });
+      const scrim = document.querySelector<HTMLElement>('[data-live-panel-scrim]')!;
+      expect(sheet.getAttribute('data-state')).toBe('open');
+      expect(scrim.getAttribute('data-state')).toBe('open');
+      await waitFor(() => expect(mockApiFetch).toHaveBeenCalledTimes(1));
+
+      // Closing transitions Root to open=false without unmounting: exit state runs and last title remains visible.
+      rerender(
+        <InstanceAuthorizationContext.Provider
+          value={{
+            remote: false,
+            instanceKind: null,
+            instanceRole: 'owner',
+            capabilities: OWNER_INSTANCE_CAPABILITIES,
+            sessionWhiteboard: true,
+          }}
+        >
+          <SessionPanelContainer
+            form="sheet"
+            session={null}
+            lane={null}
+            now={NOW}
+            still
+            onClose={() => {}}
+            onOpenChat={() => {}}
+          />
+        </InstanceAuthorizationContext.Provider>,
+      );
+
+      expect(sheet.getAttribute('data-state')).toBe('closed');
+      expect(scrim.getAttribute('data-state')).toBe('closed');
+      expect(within(sheet).getByText('退出动效会话')).toBeTruthy();
+      expect(mockApiFetch).toHaveBeenCalledTimes(1);
+
+      // Once exit animation finishes, Radix unmounts the portal cleanly.
+      fireEvent.animationEnd(sheet, { animationName: 'motion-sheet-out' });
+      fireEvent.animationEnd(scrim, { animationName: 'motion-sheet-out' });
+      await waitFor(() => expect(document.querySelector('[data-live-panel-sheet]')).toBeNull());
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('draws no state mark or phase label when phase is unknown (null) and populates live state from E6 self block (S3)', async () => {
+    const { rerender } = render(
+      <SessionPanel
+        session={{
+          id: 'ses_unknown',
+          title: '未知状态会话',
+          phase: null,
+          stateAt: '',
+          line: '尚未收到状态',
+          waitsOn: null,
+          hold: false,
+        }}
+        lane={{ bot: 'pm', name: '产品经理', avatar: null }}
+        dispatchesAvailable={false}
+        now={NOW}
+        still
+        onClose={() => {}}
+        onOpenChat={() => {}}
+      />,
+    );
+
+    expect(screen.getByRole('dialog', { name: '未知状态会话' })).toBeTruthy();
+    expect(document.querySelector('[data-live-panel-state]')).toBeNull();
+    expect(screen.queryByText('今天完成')).toBeNull();
+
+    // Now test SessionPanelContainer filling live state + parent from the dispatches `self` block.
+    mockApiFetch.mockResolvedValueOnce(
+      jsonResponse({
+        self: {
+          session_id: 'ses_offboard',
+          title: '离线派发节点',
+          state: 'stuck',
+          state_at: minsAgo(9),
+          blocked: false,
+          line: '来自 self 的实时描述',
+          dispatched_by_session_id: 'ses_root',
+          dispatched_by_title: '顶层总控',
+        },
+        line: null,
+        finished_more: 0,
+        truncated: false,
+        rows: [],
+      }),
+    );
+
+    const onParentClick = vi.fn();
+    rerender(
+      <InstanceAuthorizationContext.Provider
+        value={{
+          remote: false,
+          instanceKind: null,
+          instanceRole: 'owner',
+          capabilities: OWNER_INSTANCE_CAPABILITIES,
+          sessionWhiteboard: true,
+        }}
+      >
+        <SessionPanelContainer
+          form="side"
+          session={{
+            id: 'ses_offboard',
+            title: '旧标题',
+            phase: null,
+            stateAt: '',
+            line: null,
+            waitsOn: null,
+            hold: false,
+          }}
+          lane={{ bot: 'pm', name: '产品经理', avatar: null }}
+          resolveParentFromSelf={(self) =>
+            self.dispatched_by_title
+              ? {
+                  title: self.dispatched_by_title,
+                  onOpen: self.dispatched_by_session_id ? onParentClick : undefined,
+                }
+              : null
+          }
+          now={NOW}
+          still
+          onClose={() => {}}
+          onOpenChat={() => {}}
+        />
+      </InstanceAuthorizationContext.Provider>,
+    );
+
+    const dialog = await screen.findByRole('dialog', { name: '离线派发节点' });
+    expect(within(dialog).getByText('卡住')).toBeTruthy();
+    expect(within(dialog).getByText('来自 self 的实时描述')).toBeTruthy();
+    fireEvent.click(within(dialog).getByRole('button', { name: '顶层总控' }));
+    expect(onParentClick).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows dispatcher name as plain text (not a link) when dispatched_by_session_id is unknown even if another card shares the title (S4)', async () => {
+    const duplicateTitleSessions: BoardSession[] = [
+      {
+        session_id: 'ses_decoy',
+        title: '同名总控',
+        lane_bot_handle: 'pm',
+        dispatched_by_title: null,
+        state: 'go',
+        state_source: 'digest',
+        state_at: minsAgo(3),
+        line: '这是另一个同名会话',
+        waits_on: null,
+        blocked: false,
+        asks_open: 0,
+      },
+      {
+        session_id: 'ses_risen_no_id',
+        title: '无上级ID的子卡',
+        lane_bot_handle: 'pm',
+        dispatched_by_title: '同名总控',
+        state: 'wait',
+        state_source: 'digest',
+        state_at: minsAgo(5),
+        line: '停着等你',
+        waits_on: null,
+        blocked: true,
+        asks_open: 0,
+      },
+    ];
+
+    mockApiFetch.mockImplementation(async (url: string) => {
+      if (url === '/api/board') {
+        return jsonResponse({ enabled: true, bots: BOTS, sessions: duplicateTitleSessions });
+      }
+      if (url === '/api/inbox/envelopes') {
+        return jsonResponse({ enabled: true, rows: [], truncated: false });
+      }
+      return jsonResponse({ error: 'not_found' }, 404);
+    });
+
+    const { container } = renderLiveBoard({ phone: false });
+    await waitFor(() =>
+      expect(container.querySelector('[data-live-card="ses_risen_no_id"]')).toBeTruthy(),
+    );
+
+    fireEvent.click(container.querySelector('[data-live-card="ses_risen_no_id"]')!);
+    const dialog = await screen.findByRole('dialog', { name: '无上级ID的子卡' });
+    const parentEl = dialog.querySelector('[data-live-panel-parent]');
+    expect(parentEl?.tagName).toBe('SPAN');
+    expect(parentEl?.textContent).toBe('同名总控');
+    expect(within(dialog).queryByRole('button', { name: '同名总控' })).toBeNull();
+  });
+
+  it('caps rendered row dots to fit 64 px, keeps fade mask, staggers working dots, and emits sr-only counts (S5 + Nits 1-2)', () => {
+    const sixtyUnder = [
+      's' as const,
+      'g' as const,
+      'g' as const,
+      'b' as const,
+      ...Array.from({ length: 56 }, () => 'd' as const),
+    ];
+    const row = makeDispatchRow('ses_many_dots', '大任务', 'go', {
+      under: sixtyUnder,
+      under_total: 75,
+      under_counts: { s: 1, g: 2, w: 1, d: 71 },
+    });
+
+    render(
+      <SessionPanel
+        session={{
+          id: 'ses_owner',
+          title: '总控',
+          phase: 'go',
+          stateAt: minsAgo(1),
+          line: '调度中',
+          waitsOn: null,
+          hold: false,
+        }}
+        lane={{ bot: 'pm', name: '产品经理', avatar: null }}
+        dispatchesAvailable
+        dispatches={[row]}
+        finishedMore={0}
+        now={NOW}
+        still={false}
+        onClose={() => {}}
+        onOpenChat={() => {}}
+      />,
+    );
+
+    const dotsHost = document.querySelector<HTMLElement>('[data-live-row-dots]')!;
+    expect(dotsHost).toBeTruthy();
+    expect(dotsHost.className).toContain('mask-r-from-70%');
+    const renderedDots = dotsHost.querySelectorAll<HTMLElement>('[data-phase]');
+    expect(renderedDots.length).toBeGreaterThan(0);
+    expect(renderedDots.length).toBeLessThanOrEqual(MAX_ROW_DOTS_RENDERED);
+
+    // Working dots inside the row have distinct pulse delays (not pulsing in lockstep).
+    const workingDots = Array.from(renderedDots).filter(
+      (el) => el.getAttribute('data-phase') === 'go',
+    );
+    expect(workingDots.length).toBe(2);
+    expect(workingDots[0]?.style.animationDelay).toBeTruthy();
+    expect(workingDots[1]?.style.animationDelay).toBeTruthy();
+    expect(workingDots[0]?.style.animationDelay).not.toBe(workingDots[1]?.style.animationDelay);
+
+    // Warm dot ('b') renders with blocked phase.
+    expect(dotsHost.querySelector('[data-phase="blocked"]')).toBeTruthy();
+
+    // Screen-reader count line reflects uncapped under_counts.
+    const srEl = document.querySelector<HTMLElement>('[data-live-row-dots-sr]')!;
+    expect(srEl).toBeTruthy();
+    expect(srEl.textContent).toContain('卡住 1');
+    expect(srEl.textContent).toContain('推进中 2');
+    expect(srEl.textContent).toContain('等待中 1');
+    expect(srEl.textContent).toContain('今天完成 71');
+  });
+
+  it('uses distinct live.panel.showLess copy in English ("Show less") vs live.panel.close ("Close") (Nit 5)', async () => {
+    expect((zhCatalog as { live: { panel: Record<string, string> } }).live.panel.showLess).toBe('收起');
+    expect((enCatalog as { live: { panel: Record<string, string> } }).live.panel.showLess).toBe('Show less');
+    expect((enCatalog as { live: { panel: Record<string, string> } }).live.panel.close).toBe('Close');
+
+    await i18n.changeLanguage('en');
+    const rows: SessionDispatchRow[] = [
+      makeDispatchRow('d1', 'Done 1', 'done'),
+      makeDispatchRow('d2', 'Done 2', 'done'),
+      makeDispatchRow('d3', 'Done 3', 'done'),
+      makeDispatchRow('d4', 'Done 4', 'done'),
+      makeDispatchRow('d5', 'Done 5', 'done'),
+      makeDispatchRow('d6', 'Done 6', 'done'),
+    ];
+    render(
+      <SessionPanel
+        session={{
+          id: 'ses_en_fold',
+          title: 'Release train',
+          phase: 'go',
+          stateAt: minsAgo(2),
+          line: 'Coordinating',
+          waitsOn: null,
+          hold: false,
+        }}
+        lane={{ bot: 'pm', name: 'Product', avatar: null }}
+        dispatchesAvailable
+        dispatches={rows}
+        finishedMore={0}
+        now={NOW}
+        still
+        onClose={() => {}}
+        onOpenChat={() => {}}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: '1 more' }));
+    expect(screen.getByRole('button', { name: 'Show less' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Close' })).toBeTruthy();
   });
 });

@@ -297,7 +297,10 @@ function makeDispatchRow(
 ): SessionDispatchRow {
   const under: BoardUnderCode[] = extra.under ?? [];
   const counts = { s: 0, g: 0, w: 0, d: 0 };
-  for (const code of under) counts[code] += 1;
+  for (const code of under) {
+    if (code === 'b') counts.w += 1;
+    else counts[code] += 1;
+  }
   return {
     session_id,
     title,
@@ -387,6 +390,50 @@ function makeFixtures(lang: 'zh' | 'en', quiet = false, includeOther = false): W
   });
 }
 
+const C15_EXTRA_GO_RAW: RawSession[] = [
+  { id: 'c15-go-5', bot: 'pm', state: 'go', title: ['导出页动效验收', 'Export motion check'], line: ['对照设计帧核对桌面与手机过渡曲线', 'Checking desktop and phone curves against frames'], minutesAgo: 12 },
+  { id: 'c15-go-6', bot: 'pm', state: 'go', title: ['多语言文案校对', 'Locale copy audit'], line: ['补齐英文字段折行与截断宽度', 'Reviewing English wrap and truncation widths'], minutesAgo: 18 },
+  { id: 'c15-go-7', bot: 'pm', state: 'go', title: ['安装包增量升级', 'Delta updater'], line: ['在测 macOS 签名包差分回退', 'Testing signed macOS delta rollback'], minutesAgo: 25 },
+  { id: 'c15-go-8', bot: 'pm', state: 'go', title: ['离线队列重放', 'Offline queue replay'], line: ['核对断网恢复后的消息顺序', 'Verifying message order after reconnect'], minutesAgo: 35 },
+  { id: 'c15-go-9', bot: 'pm', state: 'go', title: ['快捷键引导层', 'Shortcut hints'], line: ['按平台分流 macOS 与 Windows 提示', 'Splitting macOS and Windows shortcut hints'], minutesAgo: 48 },
+];
+
+function makeC15FoldFixtures(): WorkbenchFixtures {
+  const pick = (text: T) => text[0];
+  // 9 cards in 推进中 (`go`) for pm (4 from BUSY_RAW + 5 extra), 0 stuck so phone lands straight on 推进中.
+  const baseSessions = buildSessions('zh', false, false).filter((s) => s.state !== 'stuck');
+  const extraGo: BoardSession[] = C15_EXTRA_GO_RAW.map((row) => ({
+    session_id: row.id,
+    title: pick(row.title),
+    lane_bot_handle: row.bot,
+    dispatched_by_title: null,
+    state: row.state,
+    state_source: 'digest',
+    state_at: minsAgo(row.minutesAgo),
+    line: row.line ? pick(row.line) : null,
+    waits_on: null,
+    blocked: false,
+    asks_open: 0,
+  }));
+  const sessions = [...baseSessions, ...extraGo];
+  const api: Record<string, unknown> = {
+    ...agentsApi,
+    ...vaultApi({ grants: [], requests: [] }),
+    '/api/devices/requests/pending': { requests: [], current_device_id: null },
+    '/api/config': { ...settingsConfig, language: 'zh' },
+    '/api/session': { remote: true, authenticated: true, email: 'owner@example.com', session_whiteboard: true },
+    '/api/board': { enabled: true, bots: boardBotsZh, sessions },
+    '/api/inbox/envelopes': { enabled: true, rows: BUSY_ASKS_ZH, truncated: false },
+  };
+  return vaultFixtures(api, {
+    sessionWhiteboard: true,
+    bots: zhBots,
+    botStatus: { ses_pm: 'running' },
+    inboxSessions: teamInbox,
+    unreadBySession: { ses_main: 1, ses_cso: 2, ses_demo_cache: 3 },
+  });
+}
+
 function makeC12Fixtures(lang: 'zh' | 'en'): WorkbenchFixtures {
   const bots = lang === 'en' ? boardBotsC12En : boardBotsC12Zh;
   const roster = lang === 'en' ? enBots : zhBots;
@@ -414,6 +461,153 @@ function makeC12Fixtures(lang: 'zh' | 'en'): WorkbenchFixtures {
   });
 }
 
+const tallBotsZh: BoardBot[] = [
+  { handle: 'main', name: '歪比', sentence: '日常协调与收尾' },
+  { handle: 'pm', name: '产品经理', sentence: '2.4 已发布；在带 2.5 和新手引导' },
+  { handle: 'cso', name: '首席安全官', sentence: '依赖、权限和密钥的收尾' },
+  { handle: 'auditor', name: '审计', sentence: '在审阅 3.2.15 发布清单' },
+  { handle: 'observer', name: '观察', sentence: '全链路指标采样' },
+  { handle: 'regression', name: '回归', sentence: '多平台回归矩阵' },
+  { handle: 'release', name: '发布', sentence: '3.2.15 发版检查' },
+  { handle: 'security', name: '安全', sentence: '密钥与签名巡检' },
+  { handle: 'ops', name: '运维', sentence: '网关与磁盘巡检' },
+];
+
+const tallRosterZh = [
+  ...zhBots.filter((b) => b.handle !== 'pub' && b.handle !== 'ops'),
+  bot('auditor', '审计', '发布清单审阅', { kind: 'emoji', emoji: '📋', hue: 140 }),
+  bot('observer', '观察', '异常观察', { kind: 'emoji', emoji: '🔭', hue: 260 }),
+  bot('regression', '回归', '回归测试', { kind: 'emoji', emoji: '🧪', hue: 160 }),
+  bot('release', '发布', '发版管理', { kind: 'emoji', emoji: '🚀', hue: 15 }),
+  bot('security', '安全', '安全门禁', { kind: 'emoji', emoji: '🔐', hue: 340 }),
+  bot('ops', '运维', '巡检与监控', { kind: 'emoji', emoji: '⚙️', hue: 220 }),
+];
+
+function makeTallFixtures(): WorkbenchFixtures {
+  const baseSessions = buildSessions('zh', false, true);
+  const extraSessions: BoardSession[] = [
+    {
+      session_id: 'tall-main',
+      title: '晨会待办汇总',
+      lane_bot_handle: 'main',
+      dispatched_by_title: null,
+      state: 'done',
+      state_source: 'digest',
+      state_at: minsAgo(25),
+      line: '已整理今日优先级',
+      waits_on: null,
+      blocked: false,
+      asks_open: 0,
+    },
+    {
+      session_id: 'tall-auditor',
+      title: '3.2.15 变更审阅',
+      lane_bot_handle: 'auditor',
+      dispatched_by_title: null,
+      state: 'go',
+      state_source: 'system',
+      state_at: minsAgo(8),
+      line: '核对发布清单',
+      waits_on: null,
+      blocked: false,
+      asks_open: 0,
+    },
+    {
+      session_id: 'tall-observer',
+      title: '延迟采样巡检',
+      lane_bot_handle: 'observer',
+      dispatched_by_title: null,
+      state: 'done',
+      state_source: 'digest',
+      state_at: minsAgo(18),
+      line: '两次采样均正常',
+      waits_on: null,
+      blocked: false,
+      asks_open: 0,
+    },
+    {
+      session_id: 'tall-reg',
+      title: '3.2.15 回归窗口',
+      lane_bot_handle: 'regression',
+      dispatched_by_title: null,
+      state: 'wait',
+      state_source: 'digest',
+      state_at: minsAgo(12),
+      line: '等待批准回归发版窗口',
+      waits_on: null,
+      blocked: true,
+      asks_open: 1,
+    },
+    {
+      session_id: 'tall-release',
+      title: '安装包构建校验',
+      lane_bot_handle: 'release',
+      dispatched_by_title: null,
+      state: 'go',
+      state_source: 'system',
+      state_at: minsAgo(6),
+      line: '生成签名摘要',
+      waits_on: null,
+      blocked: false,
+      asks_open: 0,
+    },
+    {
+      session_id: 'tall-security',
+      title: '证书与门禁核查',
+      lane_bot_handle: 'security',
+      dispatched_by_title: null,
+      state: 'wait',
+      state_source: 'digest',
+      state_at: minsAgo(14),
+      line: '等外部扫描回执',
+      waits_on: '扫描服务',
+      blocked: false,
+      asks_open: 0,
+    },
+    {
+      session_id: 'tall-ops',
+      title: '外置盘巡检',
+      lane_bot_handle: 'ops',
+      dispatched_by_title: null,
+      state: 'go',
+      state_source: 'system',
+      state_at: minsAgo(4),
+      line: null,
+      waits_on: null,
+      blocked: false,
+      asks_open: 0,
+    },
+  ];
+  const extraAsks: EnvelopeRow[] = [
+    askRow('tall-reg-ask', 'regression', '是否批准 3.2.15 回归发版窗口？', 15, {
+      session_id: 'tall-reg',
+      when: 'blocked',
+      session_title: '3.2.15 回归窗口',
+    }),
+    askRow('tall-obs-read', 'observer', '已完成今日两次采样', 35, {
+      session_id: 'ses_observer',
+      expects: 'read',
+      answered_at: minsAgo(20),
+    }),
+  ];
+  const api: Record<string, unknown> = {
+    ...agentsApi,
+    ...vaultApi({ grants: [], requests: [] }),
+    '/api/devices/requests/pending': { requests: [], current_device_id: null },
+    '/api/config': { ...settingsConfig, language: 'zh' },
+    '/api/session': { remote: true, authenticated: true, email: 'owner@example.com', session_whiteboard: true },
+    '/api/board': { enabled: true, bots: tallBotsZh, sessions: [...baseSessions, ...extraSessions] },
+    '/api/inbox/envelopes': { enabled: true, rows: [...BUSY_ASKS_ZH, ...OTHER_ASKS_ZH, ...extraAsks], truncated: false },
+  };
+  return vaultFixtures(api, {
+    sessionWhiteboard: true,
+    bots: tallRosterZh,
+    botStatus: { ses_pm: 'running' },
+    inboxSessions: teamInbox,
+    unreadBySession: { ses_main: 1, ses_cso: 2, ses_demo_cache: 3 },
+  });
+}
+
 const desktopOver = (node: React.ReactNode) => () => (
   <div className="relative h-full">
     <DesktopScreen page={<InboxPage onOpenSearch={() => {}} />} />
@@ -430,7 +624,6 @@ const phoneOver = (node: React.ReactNode) => {
     </div>
   );
 };
-
 const desktopInbox = () => <DesktopScreen page={<InboxPage onOpenSearch={() => {}} />} />;
 const PhoneInbox = phoneShell('/inbox', <InboxPage onOpenSearch={() => {}} />);
 const phoneInbox = () => <PhoneInbox />;
@@ -741,6 +934,52 @@ const designFrames: FrameSpec[] = frames([
     fixtures: makeC12Fixtures('en'),
     click: ['[data-ask-id="ops_dns"] button[aria-label="{t:live.asks.clear}"]'],
     render: phoneOver(<AsksListMount botHandle="ops" enabled surface="sheet" />),
+  },
+  {
+    ...base,
+    width: 1440,
+    height: 900,
+    name: 'desktop-tall',
+    title: '现场（实装）· 桌面 · 9 位伙伴 + 其他会话（摘要高于 900 px 视口）',
+    fixtures: makeTallFixtures(),
+    render: desktopInbox,
+  },
+  {
+    ...base,
+    width: 390,
+    height: 844,
+    name: 'phone-tall',
+    title: '现场（实装）· 手机 · 9 位伙伴 + 其他会话（摘要高于 844 px 视口）',
+    fixtures: makeTallFixtures(),
+    render: phoneInbox,
+  },
+  // C15: fold at 5 in every column (including 卡住 / 推进中), on both desktop and phone; head counts & strip dots count all cards.
+  {
+    ...D_OTHER,
+    height: 1260,
+    name: 'desktop-c15-fold',
+    title: '现场（实装）· 看板 · 桌面 · 推进中 9 张卡按 5 张折叠并显示「还有 4」，列头计数仍为全部 10 张',
+    fixtures: makeC15FoldFixtures(),
+    click: ['[data-live-handle="closed"]'],
+    render: desktopInbox,
+  },
+  {
+    ...P_OTHER,
+    height: 960,
+    name: 'phone-c15-fold',
+    title: '现场（实装）· 看板 · 手机 · 推进中 9 张卡按 5 张折叠并显示「还有 4」，顶条计数 10 与全部圆点保留',
+    fixtures: makeC15FoldFixtures(),
+    click: ['[data-live-handle="closed"]'],
+    render: phoneInbox,
+  },
+  {
+    ...P_OTHER,
+    height: 1420,
+    name: 'phone-c15-unfolded',
+    title: '现场（实装）· 看板 · 手机 · 点「还有 4」就地展开推进中全部 9 张卡，底部变为「收起」',
+    fixtures: makeC15FoldFixtures(),
+    click: ['[data-live-handle="closed"]', '[data-board-more="pm:go"]'],
+    render: phoneInbox,
   },
   {
     ...D,

@@ -8,9 +8,11 @@ import { useLatestRef } from '@/lib/useLatestRef';
 
 import {
   sessionDispatchesApi,
+  type BoardPhase,
   type SessionDispatchRow,
   type SessionDispatchSelf,
 } from './boardFeed';
+import { DEFAULT_QUIET_FOLD } from './deriveBoard';
 import { subscribeLocalEnvelopeMutation } from './envelopesApi';
 import {
   createReadThrottle,
@@ -20,6 +22,66 @@ import {
 } from './readThrottle';
 import { createBoardSummaryCache } from './summaryCache';
 import { useWhiteboardEnabled } from './useWhiteboardEnabled';
+
+/** Hard cap on DOM dot spans rendered inside a 64 px row preview (at most 10 dots fill 64 px + fade). */
+export const MAX_ROW_DOTS_RENDERED = 10;
+
+const DISPATCH_PHASE_ORDER: Record<BoardPhase, number> = {
+  stuck: 0,
+  go: 1,
+  wait: 2,
+  done: 3,
+};
+
+export interface OrderedDispatches {
+  unfinished: SessionDispatchRow[];
+  shownFinished: SessionDispatchRow[];
+  allFinished: SessionDispatchRow[];
+  /** Extra finished rows available locally in `rows` beyond the fold cap (unfoldable in place). */
+  localOverflow: number;
+  /** Total hidden finished count shown in 「还有 N」 (`localOverflow + finishedMore`). */
+  totalOverflow: number;
+}
+
+/**
+ * Orders dispatched Sessions as ruled: stuck, working, waiting (stopped for the reader first),
+ * then finished (preserving server newest-first order), and folds finished rows at `fold` (default 5).
+ */
+export function orderAndFoldDispatches(
+  rows: readonly SessionDispatchRow[],
+  finishedMore: number,
+  fold: number = DEFAULT_QUIET_FOLD,
+): OrderedDispatches {
+  const ordered = rows
+    .map((row, index) => ({ row, index }))
+    .sort(
+      (a, b) =>
+        DISPATCH_PHASE_ORDER[a.row.state] - DISPATCH_PHASE_ORDER[b.row.state] ||
+        Number(b.row.blocked) - Number(a.row.blocked) ||
+        a.index - b.index,
+    )
+    .map(({ row }) => row);
+
+  const unfinished: SessionDispatchRow[] = [];
+  const allFinished: SessionDispatchRow[] = [];
+  for (const row of ordered) {
+    if (row.state === 'done') allFinished.push(row);
+    else unfinished.push(row);
+  }
+
+  const cap = Math.max(0, Math.floor(fold));
+  const shownFinished = allFinished.slice(0, cap);
+  const localOverflow = Math.max(0, allFinished.length - shownFinished.length);
+  const serverMore = Math.max(0, Math.floor(finishedMore));
+
+  return {
+    unfinished,
+    shownFinished,
+    allFinished,
+    localOverflow,
+    totalOverflow: localOverflow + serverMore,
+  };
+}
 
 export interface UseSessionDispatchesOptions {
   /** Overrides `useWhiteboardEnabled()`. When false (or `sessionId` is null), stays completely inert (no fetch, no SSE). */

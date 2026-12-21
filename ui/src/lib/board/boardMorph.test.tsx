@@ -13,7 +13,6 @@ import { Board } from '@/components/board/Board';
 import { LivePage } from '@/components/board/LivePage';
 
 import {
-  BoardMorphController,
   DRAG_SLOP_PX,
   FLICK_VELOCITY_PX_PER_MS,
   LANE_ASKS_FADE,
@@ -23,21 +22,27 @@ import {
   RECENT_TRACK_MAX_AGE_MS,
   RIDE_FADE_DEFAULT,
   chevronPath,
+  computeRestoredClosedScroll,
   computeTrackVelocity,
   computeTravelSpan,
   decideReleaseTarget,
   dragProgress,
   evaluateHandleBacking,
   evaluateHandleMorph,
+  evaluatePhoneFlightChrome,
   evaluateReducedCrossfade,
   evaluateRideOpacity,
+  gateFadeInByTravellers,
+  isSummaryHeadInView,
   morphCardColumnZIndex,
   planMorphPairing,
   rectFromBox,
   stepSpring,
+  travellingBoxClearProgress,
   velocityToProgressPerSec,
   type MorphItemInput,
   type MorphPlateInput,
+  type TravellingBox,
 } from './boardMorph';
 import type { BoardBot, BoardPhase, BoardSession } from './boardFeed';
 import { deriveBoard } from './deriveBoard';
@@ -111,22 +116,104 @@ describe('boardMorph pure spring & progress math', () => {
     expect(state.value).toBe(0);
   });
 
-  it('computes signed travel distance from handle centers with 120 px floor and clamps drag progress', () => {
+  it('computes positive travel span across short, tall, scrolled, and unscrolled summaries so drag/flick UP always closes and DOWN always opens', () => {
+    // Short summary unscrolled: exact handle-to-handle distance.
     expect(computeTravelSpan(440, 880)).toBe(440);
+    expect(computeTravelSpan(527, 864)).toBe(337);
     expect(computeTravelSpan(560, 818)).toBe(258);
-    expect(computeTravelSpan(818, 560)).toBe(-258);
+    // Scrolled tall summary whose closed handle sits above the open pill: exact distance.
+    expect(computeTravelSpan(450, 864)).toBe(414);
+    // Close handles floor at MIN_TRAVEL_SPAN_PX.
     expect(computeTravelSpan(300, 360)).toBe(MIN_TRAVEL_SPAN_PX);
-    expect(computeTravelSpan(860, 808)).toBe(-MIN_TRAVEL_SPAN_PX);
+    // Tall summary unscrolled (closedHandleTop 1031 > openHandleTop 842) or scrolled slightly below pill:
+    // stays POSITIVE at MIN_TRAVEL_SPAN_PX so dragging/flicking UP on 「收起」 always closes (BUG 1).
+    expect(computeTravelSpan(1054, 864)).toBe(MIN_TRAVEL_SPAN_PX);
+    expect(computeTravelSpan(884, 864)).toBe(MIN_TRAVEL_SPAN_PX);
+    expect(computeTravelSpan(1800, 808)).toBe(MIN_TRAVEL_SPAN_PX);
 
+    // Drag progress: down opens (p: 0 -> 1), up closes (p: 1 -> 0) in every geometry.
     expect(dragProgress(0, 132, 440)).toBeCloseTo(0.3, 6);
     expect(dragProgress(0, 264, 440)).toBeCloseTo(0.6, 6);
     expect(dragProgress(0, -40, 440)).toBe(0);
     expect(dragProgress(0, 900, 440)).toBe(1);
     expect(dragProgress(1, -129, 258)).toBeCloseTo(0.5, 6);
-    // Negative span (tall summary foot below open pill): upward drag opens without inverting direction.
-    expect(dragProgress(0, -100, -200)).toBeCloseTo(0.5, 6);
-    expect(decideReleaseTarget(0.2, -0.5, -200)).toBe(1);
-    expect(velocityToProgressPerSec(-0.4, -200)).toBeCloseTo(2, 6);
+    // Tall summary open pill: dragging UP decreases p from 1 toward 0; flick UP closes (0); flick DOWN opens (1).
+    const tallSpan = computeTravelSpan(1054, 864);
+    expect(dragProgress(1, -60, tallSpan)).toBeCloseTo(0.5, 6);
+    expect(dragProgress(1, -120, tallSpan)).toBe(0);
+    expect(decideReleaseTarget(0.85, -0.5)).toBe(0);
+    expect(decideReleaseTarget(0.15, 0.5)).toBe(1);
+    expect(velocityToProgressPerSec(-0.6, tallSpan)).toBeCloseTo(-5, 6);
+    // Even if a negative span is passed directly, dragProgress/velocity keep downward-open / upward-close direction.
+    expect(dragProgress(1, -100, -200)).toBeCloseTo(0.5, 6);
+    expect(velocityToProgressPerSec(-0.4, -200)).toBeCloseTo(-2, 6);
+  });
+
+  it('restores pre-open Inbox scroll on close and preserves the closed handle screen y when summary height changes (C9 ruling (a))', () => {
+    // Unchanged summary height restores exact pre-open scroll (604 in walk 2; 0 when unscrolled).
+    expect(
+      computeRestoredClosedScroll({ savedScrollTop: 604, savedHandleOffset: 927, currentHandleOffset: 927 }),
+    ).toBe(604);
+    expect(
+      computeRestoredClosedScroll({ savedScrollTop: 0, savedHandleOffset: 400, currentHandleOffset: 400 }),
+    ).toBe(0);
+    // Summary grew by +40 px while board was open -> scroll shifts +40 so closed handle keeps its exact screen y.
+    expect(
+      computeRestoredClosedScroll({ savedScrollTop: 604, savedHandleOffset: 927, currentHandleOffset: 967 }),
+    ).toBe(644);
+    // Summary shrank by -120 px -> scroll shifts -120; clamps cleanly at 0 if summary shrank past top.
+    expect(
+      computeRestoredClosedScroll({ savedScrollTop: 604, savedHandleOffset: 927, currentHandleOffset: 807 }),
+    ).toBe(484);
+    expect(
+      computeRestoredClosedScroll({ savedScrollTop: 100, savedHandleOffset: 927, currentHandleOffset: 400 }),
+    ).toBe(0);
+  });
+
+  it('detects whether the closed summary head strip is in view on phone (C9 ruling (c))', () => {
+    expect(isSummaryHeadInView(rectFromBox(16, 60, 358, 56), 56, 844)).toBe(true);
+    expect(isSummaryHeadInView(rectFromBox(16, 0, 358, 56), 0, 844)).toBe(true);
+    // Scrolled above top of scroll viewport -> not in view.
+    expect(isSummaryHeadInView(rectFromBox(16, -40, 358, 56), 0, 844)).toBe(false);
+    expect(isSummaryHeadInView(rectFromBox(16, 20, 358, 56), 56, 844)).toBe(false);
+    expect(isSummaryHeadInView(null, 0, 844)).toBe(false);
+  });
+
+  it('gates stationary page title and column-heads capsule until crossing travelling names and cards clear their boxes (C9 ruling (b)(1))', () => {
+    const capsuleBox = rectFromBox(292, 84, 1116, 54);
+    // Travelling Bot name moving from scrolled-off y = -150 down to y = 220 crosses capsule [84, 138].
+    const crossingName: TravellingBox = {
+      kind: 'linear',
+      box: { fromX: 350, toX: 350, fromW: 120, toW: 120, fromCy: -140, toCy: 230, fromH: 20, toH: 20 },
+    };
+    const clearAt = travellingBoxClearProgress(crossingName, capsuleBox);
+    expect(clearAt).not.toBeNull();
+    // Bottom of name (cy + 10) crosses capsule bottom (138) when -150 + 370 * p = 138 -> p ≈ 0.778.
+    expect(clearAt!).toBeGreaterThan(0.75);
+    expect(clearAt!).toBeLessThan(0.8);
+    expect(gateFadeInByTravellers(0.5, capsuleBox, [crossingName])).toBeCloseTo(clearAt!, 4);
+
+    // Growing card travelling from a scrolled-off dot across the capsule also delays fade-in past 0.5.
+    const crossingCard: TravellingBox = {
+      kind: 'grow',
+      rect: rectFromBox(574, 200, 240, 96),
+      dx: 120,
+      dy: -380,
+      originX: 12,
+      originY: 16,
+    };
+    const cardClear = travellingBoxClearProgress(crossingCard, capsuleBox);
+    expect(cardClear).not.toBeNull();
+    expect(cardClear!).toBeGreaterThan(0.6);
+    expect(gateFadeInByTravellers(0.5, capsuleBox, [crossingCard])).toBeGreaterThan(0.6);
+
+    // Unscrolled traveller staying below the capsule never overlaps -> keeps base 0.5.
+    const unscrolledName: TravellingBox = {
+      kind: 'linear',
+      box: { fromX: 350, toX: 350, fromW: 120, toW: 120, fromCy: 180, toCy: 170, fromH: 20, toH: 20 },
+    };
+    expect(travellingBoxClearProgress(unscrolledName, capsuleBox)).toBeNull();
+    expect(gateFadeInByTravellers(0.5, capsuleBox, [unscrolledName])).toBe(0.5);
   });
 
   it('enforces release decision thresholds: 0.3 px/ms flick, excludes stationary hold samples, and p > 0.5 fallback', () => {
@@ -472,6 +559,73 @@ describe('planMorphPairing (pairing table and glass plates)', () => {
     expect(csoPlate.toRect).toMatchObject({ x: 0, y: 200, w: 390, h: 644 });
   });
 
+  it('tolerates folded cards in stuck/go on desktop (dots travel to more:) and on phone (dots travel to Strip, more: fades in place)', () => {
+    // Desktop: stuck and go have folded dots whose cards are not in the DOM; dots travel to `more:<bot>:<phase>`.
+    const desktopPlan = planMorphPairing({
+      itemsA: [
+        { ref: 'a-dot-st1', key: 'dot:st1', rect: rectFromBox(700, 180, 6, 6), dotBot: 'pm', dotPhase: 'stuck' },
+        { ref: 'a-dot-st6', key: 'dot:st6', rect: rectFromBox(710, 180, 6, 6), dotBot: 'pm', dotPhase: 'stuck' },
+        { ref: 'a-dot-go1', key: 'dot:go1', rect: rectFromBox(730, 180, 6, 6), dotBot: 'pm', dotPhase: 'go' },
+        { ref: 'a-dot-go6', key: 'dot:go6', rect: rectFromBox(740, 180, 6, 6), dotBot: 'pm', dotPhase: 'go' },
+      ],
+      itemsB: [
+        { ref: 'b-card-st1', key: 'card:st1', rect: rectFromBox(40, 220, 260, 80) },
+        { ref: 'b-more-st', key: 'more:pm:stuck', rect: rectFromBox(40, 560, 60, 16) },
+        { ref: 'b-card-go1', key: 'card:go1', rect: rectFromBox(320, 220, 260, 80) },
+        { ref: 'b-more-go', key: 'more:pm:go', rect: rectFromBox(320, 560, 60, 16) },
+      ],
+      platesA: [],
+      platesB: [],
+      plateHintsB: [],
+      vw: 1440,
+      vh: 900,
+    });
+
+    expect(desktopPlan.actions).toContainEqual(
+      expect.objectContaining({ kind: 'grow', dot: 'a-dot-st1', card: 'b-card-st1' }),
+    );
+    expect(desktopPlan.actions).toContainEqual(
+      expect.objectContaining({ kind: 'toPoint', dot: 'a-dot-st6' }),
+    );
+    expect(desktopPlan.actions).toContainEqual(
+      expect.objectContaining({ kind: 'ride', b: 'b-more-st' }),
+    );
+    expect(desktopPlan.actions).toContainEqual(
+      expect.objectContaining({ kind: 'grow', dot: 'a-dot-go1', card: 'b-card-go1' }),
+    );
+    expect(desktopPlan.actions).toContainEqual(
+      expect.objectContaining({ kind: 'toPoint', dot: 'a-dot-go6' }),
+    );
+    expect(desktopPlan.actions).toContainEqual(
+      expect.objectContaining({ kind: 'ride', b: 'b-more-go' }),
+    );
+
+    // Phone: folded card's dot (`go6`) pairs with the Strip (`solid`, `lead: true`), and `more:pm:go`
+    // fades in where it stands (`fadeIn`) rather than flying across cards from the summary dot row.
+    const phonePlan = planMorphPairing({
+      itemsA: [
+        { ref: 'a-dot-go1', key: 'dot:go1', rect: rectFromBox(30, 200, 6, 6), dotBot: 'pm', dotPhase: 'go' },
+        { ref: 'a-dot-go6', key: 'dot:go6', rect: rectFromBox(40, 200, 6, 6), dotBot: 'pm', dotPhase: 'go' },
+      ],
+      itemsB: [
+        { ref: 'b-strip-go1', key: 'dot:go1', rect: rectFromBox(110, 120, 6, 6) },
+        { ref: 'b-strip-go6', key: 'dot:go6', rect: rectFromBox(120, 120, 6, 6) },
+        { ref: 'b-card-go1', key: 'card:go1', rect: rectFromBox(16, 220, 315, 80), inFrontColumn: true },
+        { ref: 'b-more-go', key: 'more:pm:go', rect: rectFromBox(16, 620, 60, 16), inFrontColumn: true },
+      ],
+      platesA: [],
+      platesB: [],
+      plateHintsB: [],
+      vw: 390,
+      vh: 844,
+    });
+
+    expect(phonePlan.actions).toContainEqual(
+      expect.objectContaining({ kind: 'solid', a: 'a-dot-go6', b: 'b-strip-go6', lead: true }),
+    );
+    expect(phonePlan.actions).toContainEqual({ kind: 'fadeIn', b: 'b-more-go', from: 0.5 });
+  });
+
   it('measures compact desktop front-column overlap and plate hints against scroller bounds (not full window width)', () => {
     // 1000 px browser window with 260 px sidebar: embedded compact board scroller is [280, 960] (w = 680),
     // and its front column is capped at max-w-md (448 px < 500 px = vw * 0.5).
@@ -578,6 +732,91 @@ describe('planMorphPairing (pairing table and glass plates)', () => {
       fadeFrom: 0.82,
       fadeTo: 1,
     });
+  });
+
+  it('on a scrolled desktop summary: gates column-heads capsule, title, and stationary head plate behind crossing names and cards', () => {
+    const plan = planMorphPairing({
+      itemsA: [
+        { ref: 'a-title', key: 'title', rect: rectFromBox(300, -340, 48, 30), scalable: true },
+        { ref: 'a-name-run', key: 'name:run', rect: rectFromBox(350, -150, 120, 20), scalable: true },
+        { ref: 'a-dot-1', key: 'dot:s1', rect: rectFromBox(700, -144, 6, 6), dotBot: 'run', dotPhase: 'go' },
+        { ref: 'a-handle', key: 'handle', rect: rectFromBox(680, 440, 56, 18) },
+      ],
+      itemsB: [
+        { ref: 'b-title', key: 'title', rect: rectFromBox(300, 36, 60, 36), scalable: true },
+        { ref: 'b-sub', key: 'in', rect: rectFromBox(370, 48, 120, 18), late: true },
+        { ref: 'b-n-stuck', key: 'n:stuck', rect: rectFromBox(310, 96, 24, 32), scalable: true },
+        { ref: 'b-mk-stuck', key: 'mk:stuck', rect: rectFromBox(340, 104, 8, 8) },
+        { ref: 'b-w-stuck', key: 'w:stuck', rect: rectFromBox(354, 100, 40, 18) },
+        { ref: 'b-name-run', key: 'name:run', rect: rectFromBox(350, 220, 120, 20), scalable: true },
+        {
+          ref: 'b-card-1',
+          key: 'card:s1',
+          rect: rectFromBox(574, 240, 240, 96),
+          markRect: rectFromBox(586, 256, 8, 8),
+        },
+        { ref: 'b-handle', key: 'handle', rect: rectFromBox(680, 860, 56, 18) },
+      ],
+      platesA: [
+        { ref: 'pa-head', key: 'head', rect: rectFromBox(292, -356, 896, 56), radii: [24, 24, 0, 0], look: 'head-a' },
+        { ref: 'pa-foot', key: 'foot', rect: rectFromBox(292, 418, 896, 46), radii: [0, 0, 24, 24], look: 'foot-a' },
+      ],
+      platesB: [
+        { ref: 'pb-head', key: 'head', rect: rectFromBox(292, 84, 1116, 54), radii: [24, 24, 24, 24], look: 'head-b' },
+        { ref: 'pb-foot', key: 'foot', rect: rectFromBox(652, 842, 136, 44), radii: [22, 22, 22, 22], look: 'pill-b' },
+      ],
+      plateHintsB: [],
+      vw: 1440,
+      vh: 900,
+    });
+
+    // Scrolled-off summary title does not fly across lanes; board title fades in where it stands (gated > 0.5).
+    const bTitleFade = plan.actions.find((a) => a.kind === 'fadeIn' && a.b === 'b-title');
+    expect(bTitleFade && bTitleFade.kind === 'fadeIn' ? bTitleFade.from : 0).toBeGreaterThan(0.5);
+    expect(plan.actions).toContainEqual({ kind: 'fadeOut', a: 'a-title' });
+
+    // Column-heads capsule items wait until `name:run` & `card:s1` have cleared the capsule box (> 0.7).
+    const nStuckFade = plan.actions.find((a) => a.kind === 'fadeIn' && a.b === 'b-n-stuck');
+    expect(nStuckFade && nStuckFade.kind === 'fadeIn' ? nStuckFade.from : 0).toBeGreaterThan(0.7);
+    const headPlate = plan.plates.find((p) => p.key === 'head')!;
+    expect(headPlate.fromRect).toEqual(headPlate.toRect);
+    expect(headPlate.fadeInFrom).toBeGreaterThan(0.7);
+  });
+
+  it('on a scrolled phone summary whose head strip is out of view: enters noPairMode so only the handle travels', () => {
+    const plan = planMorphPairing({
+      itemsA: [
+        { ref: 'a-face-pm', key: 'face:pm', rect: rectFromBox(30, -100, 36, 36), scalable: true },
+        { ref: 'a-dot-1', key: 'dot:s1', rect: rectFromBox(30, 120, 6, 6), dotBot: 'pm', dotPhase: 'stuck' },
+        { ref: 'a-handle', key: 'handle', rect: rectFromBox(167, 460, 56, 18) },
+      ],
+      itemsB: [
+        { ref: 'b-face-pm', key: 'face:pm', rect: rectFromBox(18, 220, 24, 24), scalable: true, inFrontColumn: true },
+        { ref: 'b-dot-1', key: 'dot:s1', rect: rectFromBox(26, 140, 6, 6) },
+        { ref: 'b-handle', key: 'handle', rect: rectFromBox(167, 798, 56, 18) },
+      ],
+      platesA: [
+        { ref: 'pa-head', key: 'head', rect: rectFromBox(16, -240, 358, 56), radii: [24, 24, 0, 0], look: 'head-a' },
+        { ref: 'pa-pm', key: 'bot:pm', rect: rectFromBox(16, -184, 358, 130), radii: [0, 0, 0, 0], look: 'strip-a' },
+        { ref: 'pa-foot', key: 'foot', rect: rectFromBox(16, 444, 358, 48), radii: [0, 0, 24, 24], look: 'foot-a' },
+      ],
+      platesB: [
+        { ref: 'pb-head', key: 'head', rect: rectFromBox(10, 74, 370, 96), radii: [24, 24, 24, 24], look: 'strip-b' },
+        { ref: 'pb-foot', key: 'foot', rect: rectFromBox(127, 786, 136, 44), radii: [22, 22, 22, 22], look: 'pill-b' },
+      ],
+      plateHintsB: [],
+      vw: 390,
+      vh: 844,
+      phone: true,
+      viewportTop: 56,
+    });
+
+    expect(plan.noPairMode).toBe(true);
+    expect(plan.span).toBe(338);
+    expect(plan.actions).toHaveLength(1);
+    expect(plan.actions[0]).toMatchObject({ kind: 'solid', isHandle: true });
+    expect(plan.plates).toHaveLength(1);
+    expect(plan.plates[0]).toMatchObject({ key: 'foot', isHandle: true });
   });
 });
 
@@ -1477,19 +1716,380 @@ describe('BoardMorphController DOM lifecycle', () => {
     vi.useRealTimers();
   });
 
-  it('supports direct controller mount/unmount cleanly without leaking window listeners', () => {
-    const controller = new BoardMorphController({
-      getPhone: () => false,
-      getReduced: () => false,
-      onCommit: vi.fn(),
+  it('supports direct controller mount/unmount cleanly without leaking window or document listeners across open/close cycles', () => {
+    const bots = [makeBot('pm', '产品经理', '在带 2.5')];
+    const sessions = [makeSession('s1', 'pm', 'go', { title: '搜索改造' })];
+    const glance = deriveGlance({ bots, sessions, asks: [] });
+    const board = deriveBoard({ bots, sessions, asks: [] });
+
+    function Harness() {
+      const [open, setOpen] = React.useState(false);
+      return (
+        <MotionPreferenceContext.Provider value={false}>
+          <LivePage glance={glance} board={board} open={open} onOpenChange={setOpen} manageHistory={false} />
+        </MotionPreferenceContext.Provider>
+      );
+    }
+
+    const { container } = render(<Harness />);
+    const root = container.querySelector<HTMLElement>('[data-live-page]')!;
+    mockLayoutRects(root);
+
+    let netWindowListeners = 0;
+    let netDocListeners = 0;
+    const origWinAdd = window.addEventListener.bind(window);
+    const origWinRem = window.removeEventListener.bind(window);
+    const origDocAdd = document.addEventListener.bind(document);
+    const origDocRem = document.removeEventListener.bind(document);
+    vi.spyOn(window, 'addEventListener').mockImplementation((...args: Parameters<typeof window.addEventListener>) => {
+      netWindowListeners += 1;
+      return origWinAdd(...args);
     });
-    const host = document.createElement('div');
-    document.body.appendChild(host);
-    controller.mount(host, false);
-    expect(controller.getState()).toBe('closed');
-    expect(controller.getProgress()).toBe(0);
-    controller.unmount();
-    host.remove();
+    vi.spyOn(window, 'removeEventListener').mockImplementation((...args: Parameters<typeof window.removeEventListener>) => {
+      netWindowListeners -= 1;
+      return origWinRem(...args);
+    });
+    vi.spyOn(document, 'addEventListener').mockImplementation((...args: Parameters<typeof document.addEventListener>) => {
+      netDocListeners += 1;
+      return origDocAdd(...args);
+    });
+    vi.spyOn(document, 'removeEventListener').mockImplementation((...args: Parameters<typeof document.removeEventListener>) => {
+      netDocListeners -= 1;
+      return origDocRem(...args);
+    });
+
+    const closedHandle = root.querySelector<HTMLElement>('[data-live-handle="closed"]')!;
+    const openHandle = root.querySelector<HTMLElement>('[data-live-handle="open"]')!;
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    for (let i = 0; i < 5; i += 1) {
+      const t = 1000 + i * 2000;
+      act(() => {
+        closedHandle.dispatchEvent(pointerEvent('pointerdown', { clientY: 441, timeStamp: t }));
+        window.dispatchEvent(pointerEvent('pointerup', { clientY: 441, timeStamp: t + 20 }));
+        flushFrames(90, 16, t + 30);
+      });
+      expect(root.dataset.state).toBe('open');
+      act(() => {
+        openHandle.dispatchEvent(pointerEvent('pointerdown', { clientY: 889, timeStamp: t + 1000 }));
+        window.dispatchEvent(pointerEvent('pointerup', { clientY: 889, timeStamp: t + 1020 }));
+        flushFrames(90, 16, t + 1030);
+      });
+      expect(root.dataset.state).toBe('closed');
+    }
+    act(() => {
+      vi.advanceTimersByTime(300);
+    });
+    vi.useRealTimers();
+    expect(netWindowListeners).toBe(0);
+    expect(netDocListeners).toBe(0);
+  });
+
+  it('fades desktop Inbox chrome (head, filter bar, rows) out on 1 - ss(0, 0.35) so opacity is 0 at p=0.37 when handle backing is whole (C9 ruling (b)(2))', () => {
+    const bots = [makeBot('pm', '产品经理', '在带 2.5')];
+    const sessions = [makeSession('s1', 'pm', 'go', { title: '搜索改造' })];
+    const glance = deriveGlance({ bots, sessions, asks: [] });
+    const board = deriveBoard({ bots, sessions, asks: [] });
+
+    const { container } = render(
+      <div data-live-inbox="">
+        <div data-live-inbox-header="" data-live-inbox-chrome="" data-testid="inbox-head">
+          Inbox Head
+        </div>
+        <MotionPreferenceContext.Provider value={false}>
+          <LivePage glance={glance} board={board} open={false} onOpenChange={vi.fn()} manageHistory={false} />
+        </MotionPreferenceContext.Provider>
+        <div data-live-inbox-chrome="" data-testid="inbox-body">
+          Filter Bar & Rows
+        </div>
+      </div>,
+    );
+
+    const root = container.querySelector<HTMLElement>('[data-live-page]')!;
+    mockLayoutRects(root);
+    const head = screen.getByTestId('inbox-head');
+    const body = screen.getByTestId('inbox-body');
+    const closedHandle = root.querySelector<HTMLElement>('[data-live-handle="closed"]')!;
+
+    // span = 889 - 441 = 448 px; p = 0.175 (~78 px) -> mid-fade ~0.5; p = 0.37 (~166 px) -> opacity 0 & backing 1.
+    closedHandle.dispatchEvent(pointerEvent('pointerdown', { clientY: 441, timeStamp: 100 }));
+    window.dispatchEvent(pointerEvent('pointermove', { clientY: 441 + 78, timeStamp: 120 }));
+    expect(Number(head.style.opacity)).toBeGreaterThan(0.4);
+    expect(Number(head.style.opacity)).toBeLessThan(0.6);
+    expect(Number(body.style.opacity)).toBeCloseTo(Number(head.style.opacity), 4);
+
+    window.dispatchEvent(pointerEvent('pointermove', { clientY: 441 + 166, timeStamp: 140 }));
+    expect(head.style.opacity).toBe('0');
+    expect(body.style.opacity).toBe('0');
+    const backing = root.querySelector<HTMLElement>('[data-live-handle-backing]')!;
+    expect(backing.style.opacity).toBe('1');
+
+    window.dispatchEvent(pointerEvent('pointercancel', { clientY: 441 + 166, timeStamp: 150 }));
+    flushFrames(90, 16, 166);
+    expect(root.dataset.state).toBe('closed');
+    expect(head.hasAttribute('style')).toBe(false);
+    expect(body.hasAttribute('style')).toBe(false);
+  });
+
+  it('sets data-no-pair="true" on scrolled phone no-pair flights so index.css preserves real plate surfaces, sheen, and Strip cell', () => {
+    const bots = [makeBot('pm', '产品经理', '在带 2.5')];
+    const sessions = [makeSession('s1', 'pm', 'go', { title: '搜索改造' })];
+    const glance = deriveGlance({ bots, sessions, asks: [] });
+    const board = deriveBoard({ bots, sessions, asks: [] });
+
+    function Harness() {
+      const [open, setOpen] = React.useState(false);
+      return (
+        <MotionPreferenceContext.Provider value={false}>
+          <LivePage glance={glance} board={board} open={open} onOpenChange={setOpen} phone manageHistory={false} />
+        </MotionPreferenceContext.Provider>
+      );
+    }
+
+    const { container } = render(<Harness />);
+    const root = container.querySelector<HTMLElement>('[data-live-page]')!;
+    mockLayoutRects(root);
+
+    // Move the closed summary's head plate above the viewport (scrolled phone summary).
+    const glanceHeadPlate = root.querySelector<HTMLElement>('[data-live-layer="glance"] [data-live-plate="head"]')!;
+    vi.spyOn(glanceHeadPlate, 'getBoundingClientRect').mockReturnValue({
+      x: 16, y: -180, left: 16, top: -180, right: 374, bottom: -124, width: 358, height: 56, toJSON: () => ({}),
+    } as DOMRect);
+
+    const closedHandle = root.querySelector<HTMLElement>('[data-live-handle="closed"]')!;
+    act(() => {
+      closedHandle.dispatchEvent(pointerEvent('pointerdown', { clientY: 441, timeStamp: 100 }));
+      window.dispatchEvent(pointerEvent('pointermove', { clientY: 441 + 260, timeStamp: 140 }));
+    });
+    expect(root.dataset.state).toBe('morph');
+    expect(root.dataset.noPair).toBe('true');
+    // Only the handle plate mounts; real surface preservation is verified via computed styles in
+    // `e2e/motion/board-morph.spec.ts`.
+    expect(root.querySelectorAll('.live-morph-plate')).toHaveLength(1);
+
+    // Release past 0.5 -> settles open, clears data-no-pair, settles handle backing, and does not tag cards settling.
+    act(() => {
+      window.dispatchEvent(pointerEvent('pointerup', { clientY: 441 + 260, timeStamp: 300 }));
+      flushFrames(90, 16, 316);
+    });
+    expect(root.dataset.state).toBe('open');
+    expect(root.dataset.noPair).toBeUndefined();
+    expect(root.querySelector<HTMLElement>('[data-live-handle="open"]')?.hasAttribute('data-live-handle-settling')).toBe(true);
+    expect(root.querySelector<HTMLElement>('[data-live-card="s1"]')?.hasAttribute('data-live-flying')).toBe(false);
+  });
+
+  it('preserves saved Inbox scroll across zero-duration reduced-motion immediate commits when open board was scrolled', () => {
+    const bots = [makeBot('pm', '产品经理', '在带 2.5')];
+    const sessions = [makeSession('s1', 'pm', 'go', { title: '搜索改造' })];
+    const glance = deriveGlance({ bots, sessions, asks: [] });
+    const board = deriveBoard({ bots, sessions, asks: [] });
+
+    // Force zero-duration reduced-motion token so `runReducedCrossfade` takes `commitImmediately`.
+    document.documentElement.style.setProperty('--motion-duration-base', '0ms');
+
+    function Harness() {
+      const [open, setOpen] = React.useState(false);
+      return (
+        <main id="app-shell-scroll" style={{ overflowY: 'auto' }}>
+          <MotionPreferenceContext.Provider value={true}>
+            <LivePage glance={glance} board={board} open={open} onOpenChange={setOpen} manageHistory={false} />
+          </MotionPreferenceContext.Provider>
+        </main>
+      );
+    }
+
+    try {
+      const { container } = render(<Harness />);
+      const main = container.querySelector<HTMLElement>('#app-shell-scroll')!;
+      const root = container.querySelector<HTMLElement>('[data-live-page]')!;
+      mockLayoutRects(root);
+      main.scrollTop = 604;
+
+      const closedHandle = root.querySelector<HTMLElement>('[data-live-handle="closed"]')!;
+      const openHandle = root.querySelector<HTMLElement>('[data-live-handle="open"]')!;
+
+      // Open from scrolled Inbox (604): saves 604 and scrolls desktop board to 0.
+      act(() => {
+        closedHandle.dispatchEvent(pointerEvent('pointerdown', { clientY: 441, timeStamp: 100 }));
+        window.dispatchEvent(pointerEvent('pointerup', { clientY: 441, timeStamp: 120 }));
+      });
+      expect(root.dataset.state).toBe('open');
+      expect(main.scrollTop).toBe(0);
+
+      // User scrolls the opened board to 420, then closes via zero-duration immediate commit.
+      main.scrollTop = 420;
+      act(() => {
+        openHandle.dispatchEvent(pointerEvent('pointerdown', { clientY: 889, timeStamp: 300 }));
+        window.dispatchEvent(pointerEvent('pointerup', { clientY: 889, timeStamp: 320 }));
+      });
+      expect(root.dataset.state).toBe('closed');
+      // Must restore pre-open Inbox scroll (604), NOT the board's scroll (420).
+      expect(main.scrollTop).toBe(604);
+    } finally {
+      document.documentElement.style.removeProperty('--motion-duration-base');
+    }
+  });
+
+  it('evaluates phone flight chrome opacities at p=0.2, 0.38, and 0.58 (C9b pure curves)', () => {
+    // Scrolled phone (`noPairMode = true`):
+    // - inbox chrome + tab bar out on 1 - ss(0, 0.35)
+    // - brand bar whole until 0.35, then out on 1 - ss(0.35, 0.5) before board enters at 0.5
+    // - backdrop waits until 0.5 (`ss(0.5, 1)`) so it never washes out the brand bar early
+    const s20 = evaluatePhoneFlightChrome(0.2, true);
+    expect(s20.inboxChromeOpacity).toBeGreaterThan(0.35);
+    expect(s20.inboxChromeOpacity).toBeLessThan(0.45);
+    expect(s20.tabBarOpacity).toBeCloseTo(s20.inboxChromeOpacity, 6);
+    expect(s20.brandBarOpacity).toBe(1);
+    expect(s20.backdropOpacity).toBe(0);
+
+    const s35 = evaluatePhoneFlightChrome(0.35, true);
+    expect(s35.inboxChromeOpacity).toBe(0);
+    expect(s35.tabBarOpacity).toBe(0);
+    expect(s35.brandBarOpacity).toBe(1);
+    expect(s35.backdropOpacity).toBe(0);
+
+    const s38 = evaluatePhoneFlightChrome(0.38, true);
+    expect(s38.inboxChromeOpacity).toBe(0);
+    expect(s38.tabBarOpacity).toBe(0);
+    expect(s38.brandBarOpacity).toBeGreaterThan(0.85);
+    expect(s38.brandBarOpacity).toBeLessThan(0.95);
+    expect(s38.backdropOpacity).toBe(0);
+
+    const s50 = evaluatePhoneFlightChrome(0.5, true);
+    expect(s50.brandBarOpacity).toBe(0);
+    expect(s50.backdropOpacity).toBe(0);
+
+    const s58 = evaluatePhoneFlightChrome(0.58, true);
+    expect(s58.inboxChromeOpacity).toBe(0);
+    expect(s58.tabBarOpacity).toBe(0);
+    expect(s58.brandBarOpacity).toBe(0);
+    expect(s58.backdropOpacity).toBeGreaterThan(0.04);
+    expect(s58.backdropOpacity).toBeLessThan(0.1);
+
+    const s100 = evaluatePhoneFlightChrome(1, true);
+    expect(s100.backdropOpacity).toBe(1);
+
+    // Top-of-summary phone (`noPairMode = false`): inbox chrome + tab bar still out on 1 - ss(0, 0.35),
+    // brand bar untouched (null), backdrop keeps ss(0, 0.45).
+    const t20 = evaluatePhoneFlightChrome(0.2, false);
+    expect(t20.brandBarOpacity).toBeNull();
+    expect(t20.inboxChromeOpacity).toBeCloseTo(s20.inboxChromeOpacity, 6);
+    expect(t20.tabBarOpacity).toBeCloseTo(s20.tabBarOpacity, 6);
+    expect(t20.backdropOpacity).toBeGreaterThan(0.35);
+
+    const t38 = evaluatePhoneFlightChrome(0.38, false);
+    expect(t38.inboxChromeOpacity).toBe(0);
+    expect(t38.tabBarOpacity).toBe(0);
+    expect(t38.brandBarOpacity).toBeNull();
+  });
+
+  it('clips scrolled summary below brand bar, holds brand bar until p=0.35, fades it on 0.35..0.5, and fades phone Inbox chrome + tab bar on 0..0.35 (C9b)', () => {
+    const bots = [makeBot('pm', '产品经理', '在带 2.5')];
+    const sessions = [makeSession('s1', 'pm', 'go', { title: '搜索改造' })];
+    const glance = deriveGlance({ bots, sessions, asks: [] });
+    const board = deriveBoard({ bots, sessions, asks: [] });
+
+    function Harness() {
+      const [open, setOpen] = React.useState(false);
+      return (
+        <div data-testid="phone-shell">
+          <header data-testid="phone-brand-bar">Avibe</header>
+          <main id="app-shell-scroll">
+            <div data-live-inbox="">
+              <MotionPreferenceContext.Provider value={false}>
+                <LivePage glance={glance} board={board} open={open} onOpenChange={setOpen} phone manageHistory={false} />
+              </MotionPreferenceContext.Provider>
+              <div data-live-inbox-chrome="" data-testid="phone-inbox-chrome">
+                Search, Filter & Rows
+              </div>
+            </div>
+          </main>
+          <nav data-mobile-tab-bar="" data-testid="phone-tab-bar">
+            Tab Bar
+          </nav>
+        </div>
+      );
+    }
+
+    const { container } = render(<Harness />);
+    const root = container.querySelector<HTMLElement>('[data-live-page]')!;
+    mockLayoutRects(root);
+
+    const brandBar = screen.getByTestId('phone-brand-bar');
+    const inboxChrome = screen.getByTestId('phone-inbox-chrome');
+    const tabBar = screen.getByTestId('phone-tab-bar');
+    const main = container.querySelector<HTMLElement>('#app-shell-scroll')!;
+    const layerA = root.querySelector<HTMLElement>('[data-live-layer="glance"]')!;
+    const layerB = root.querySelector<HTMLElement>('[data-live-layer="board"]')!;
+    const backdrop = root.querySelector<HTMLElement>('[data-live-backdrop]')!;
+
+    // Phone shell geometry: brand bar 0..44, scrollable <main> 44..844, scrolled summary extends to y=-180.
+    vi.spyOn(brandBar, 'getBoundingClientRect').mockReturnValue({
+      x: 0, y: 0, left: 0, top: 0, right: 390, bottom: 44, width: 390, height: 44, toJSON: () => ({}),
+    } as DOMRect);
+    vi.spyOn(main, 'getBoundingClientRect').mockReturnValue({
+      x: 0, y: 44, left: 0, top: 44, right: 390, bottom: 844, width: 390, height: 800, toJSON: () => ({}),
+    } as DOMRect);
+    vi.spyOn(layerA, 'getBoundingClientRect').mockReturnValue({
+      x: 16, y: -180, left: 16, top: -180, right: 374, bottom: 460, width: 358, height: 640, toJSON: () => ({}),
+    } as DOMRect);
+    const glanceHeadPlate = root.querySelector<HTMLElement>('[data-live-layer="glance"] [data-live-plate="head"]')!;
+    vi.spyOn(glanceHeadPlate, 'getBoundingClientRect').mockReturnValue({
+      x: 16, y: -180, left: 16, top: -180, right: 374, bottom: -124, width: 358, height: 56, toJSON: () => ({}),
+    } as DOMRect);
+
+    // Closed handle at y=441, open handle at y=889 -> span = 448 px.
+    // p = 0.20 -> +90 px; p = 0.38 -> +170 px; p = 0.58 -> +260 px.
+    const closedHandle = root.querySelector<HTMLElement>('[data-live-handle="closed"]')!;
+    act(() => {
+      closedHandle.dispatchEvent(pointerEvent('pointerdown', { clientY: 441, timeStamp: 100 }));
+      window.dispatchEvent(pointerEvent('pointermove', { clientY: 441 + 90, timeStamp: 120 }));
+    });
+    expect(root.dataset.noPair).toBe('true');
+    // Summary is clipped cleanly at the bottom of the 44 px brand bar (44 - (-180) = 224 px).
+    expect(layerA.style.clipPath).toBe('inset(224px -120px -120px -120px)');
+    // At p ≈ 0.20: brand bar is whole (1), summary/inbox chrome/tab bar are fading (~0.39), backdrop & board are 0.
+    expect(brandBar.style.opacity).toBe('1');
+    expect(Number(layerA.style.opacity)).toBeGreaterThan(0.35);
+    expect(Number(layerA.style.opacity)).toBeLessThan(0.45);
+    expect(Number(inboxChrome.style.opacity)).toBeCloseTo(Number(layerA.style.opacity), 4);
+    expect(Number(tabBar.style.opacity)).toBeCloseTo(Number(layerA.style.opacity), 4);
+    expect(backdrop.style.opacity).toBe('0');
+    expect(layerB.style.opacity).toBe('0');
+
+    // At p ≈ 0.38: summary, inbox chrome, and tab bar are 0; brand bar is fading on 1 - ss(0.35, 0.5); board & backdrop still 0.
+    act(() => {
+      window.dispatchEvent(pointerEvent('pointermove', { clientY: 441 + 170, timeStamp: 140 }));
+    });
+    expect(layerA.style.opacity).toBe('0');
+    expect(inboxChrome.style.opacity).toBe('0');
+    expect(tabBar.style.opacity).toBe('0');
+    expect(Number(brandBar.style.opacity)).toBeGreaterThan(0.85);
+    expect(Number(brandBar.style.opacity)).toBeLessThan(0.95);
+    expect(backdrop.style.opacity).toBe('0');
+    expect(layerB.style.opacity).toBe('0');
+
+    // At p ≈ 0.58: brand bar, summary, inbox chrome, and tab bar are all 0; board & backdrop entering on ss(0.5, 1).
+    act(() => {
+      window.dispatchEvent(pointerEvent('pointermove', { clientY: 441 + 260, timeStamp: 160 }));
+    });
+    expect(layerA.style.opacity).toBe('0');
+    expect(inboxChrome.style.opacity).toBe('0');
+    expect(tabBar.style.opacity).toBe('0');
+    expect(brandBar.style.opacity).toBe('0');
+    expect(Number(layerB.style.opacity)).toBeGreaterThan(0.04);
+    expect(Number(layerB.style.opacity)).toBeLessThan(0.1);
+    expect(Number(backdrop.style.opacity)).toBeCloseTo(Number(layerB.style.opacity), 4);
+
+    // Release past 0.5 -> settles open and leaves zero inline styles on shell chrome or layers.
+    act(() => {
+      window.dispatchEvent(pointerEvent('pointerup', { clientY: 441 + 260, timeStamp: 300 }));
+      flushFrames(90, 16, 316);
+    });
+    expect(root.dataset.state).toBe('open');
+    expect(brandBar.hasAttribute('style')).toBe(false);
+    expect(inboxChrome.hasAttribute('style')).toBe(false);
+    expect(tabBar.hasAttribute('style')).toBe(false);
+    expect(layerA.hasAttribute('style')).toBe(false);
   });
 });
 

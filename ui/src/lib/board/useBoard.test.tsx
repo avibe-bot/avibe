@@ -163,6 +163,10 @@ describe('boardFeedApi', () => {
 
     const result = await boardFeedApi.get();
     expect(result.enabled).toBe(true);
+    expect(result.total).toBeUndefined();
+    expect(result.omitted).toBe(0);
+    expect(result.truncated).toBe(false);
+    expect(result.omitted_by_state).toBeUndefined();
     expect(result.bots).toEqual([
       { handle: 'pm', name: '产品经理', sentence: '在带 2.5' },
       { handle: 'cso', name: '首席安全官', sentence: null },
@@ -180,6 +184,11 @@ describe('boardFeedApi', () => {
         waits_on: null,
         blocked: true,
         asks_open: 2,
+        under: [],
+        under_total: 0,
+        under_counts: { s: 0, g: 0, w: 0, d: 0 },
+        risen: false,
+        synthesized: false,
       },
       {
         session_id: 'ses_2',
@@ -193,6 +202,11 @@ describe('boardFeedApi', () => {
         waits_on: null,
         blocked: false,
         asks_open: 0,
+        under: [],
+        under_total: 0,
+        under_counts: { s: 0, g: 0, w: 0, d: 0 },
+        risen: false,
+        synthesized: false,
       },
       {
         session_id: 'ses_3',
@@ -206,8 +220,111 @@ describe('boardFeedApi', () => {
         waits_on: null,
         blocked: false,
         asks_open: 0,
+        under: [],
+        under_total: 0,
+        under_counts: { s: 0, g: 0, w: 0, d: 0 },
+        risen: false,
+        synthesized: false,
       },
     ]);
+  });
+
+  it('tolerantly normalizes partial, capped, risen, synthesized, and top-level scale fields', async () => {
+    const raw75 = ['s', 'g', 'b', 'w', ...Array.from({ length: 71 }, () => 'd')];
+    mockApiFetch.mockResolvedValueOnce(
+      jsonResponse({
+        enabled: true,
+        total: 331,
+        omitted: 12,
+        truncated: true,
+        omitted_by_state: { stuck: 0, go: 1, wait: 2, done: 9 },
+        bots: [{ handle: 'pm', name: '产品经理', sentence: null }],
+        sessions: [
+          {
+            // Partial: under has invalid entries mixed in, under_counts omits w/d, under_total absent.
+            session_id: 'ses_partial',
+            title: '部分字段',
+            lane_bot_handle: 'pm',
+            state: 'go',
+            under: ['s', 'invalid', 'g', null, 'b', 42, 'd'],
+            under_counts: { s: 2, g: -4 },
+            risen: true,
+            dispatched_by_title: '发布负责人',
+          },
+          {
+            // Capped at 60 dots with explicit uncapped under_counts + under_total, plus synthesized flag.
+            session_id: 'ses_capped',
+            title: '大批派出',
+            lane_bot_handle: 'pm',
+            state: 'done',
+            under: raw75,
+            under_total: 239,
+            under_counts: { s: 1, g: 2, w: 3, d: 233 },
+            synthesized: true,
+          },
+          {
+            // Capped > 60 without under_counts/under_total: derives uncapped counts from raw valid array before slicing.
+            session_id: 'ses_capped_derived',
+            title: '无计数字段',
+            lane_bot_handle: 'pm',
+            state: 'go',
+            under: raw75,
+          },
+        ],
+      }),
+    );
+
+    const result = await boardFeedApi.get();
+    expect(result.total).toBe(331);
+    expect(result.omitted).toBe(12);
+    expect(result.truncated).toBe(true);
+    expect(result.omitted_by_state).toEqual({ stuck: 0, go: 1, wait: 2, done: 9 });
+
+    expect(result.sessions[0]).toMatchObject({
+      session_id: 'ses_partial',
+      under: ['s', 'g', 'b', 'd'],
+      // s=2 explicit, g=-4 -> 0, w falls back to derived 1 ('b'), d falls back to derived 1.
+      under_counts: { s: 2, g: 0, w: 1, d: 1 },
+      under_total: 4,
+      risen: true,
+      dispatched_by_title: '发布负责人',
+      synthesized: false,
+    });
+
+    expect(result.sessions[1]).toMatchObject({
+      session_id: 'ses_capped',
+      under_total: 239,
+      under_counts: { s: 1, g: 2, w: 3, d: 233 },
+      risen: false,
+      synthesized: true,
+    });
+    expect(result.sessions[1]!.under).toHaveLength(60);
+
+    expect(result.sessions[2]).toMatchObject({
+      session_id: 'ses_capped_derived',
+      under_total: 75,
+      under_counts: { s: 1, g: 1, w: 2, d: 71 },
+    });
+    expect(result.sessions[2]!.under).toHaveLength(60);
+  });
+
+  it('drops negative or non-finite top-level total/omitted cleanly', async () => {
+    mockApiFetch.mockResolvedValueOnce(
+      jsonResponse({
+        enabled: true,
+        total: -5,
+        omitted: -2,
+        truncated: 'yes',
+        omitted_by_state: {},
+        bots: [],
+        sessions: [],
+      }),
+    );
+    const result = await boardFeedApi.get();
+    expect(result.total).toBeUndefined();
+    expect(result.omitted).toBe(0);
+    expect(result.truncated).toBe(false);
+    expect(result.omitted_by_state).toBeUndefined();
   });
 
   it('throws BoardFeedApiError on server 500', async () => {
@@ -523,5 +640,26 @@ describe('useBoard', () => {
 
     await waitFor(() => expect(result.current.enabled).toBe(true));
     expect(result.current.bots).toHaveLength(1);
+  });
+
+  it('exposes top-level total, omitted, truncated, and omittedByState from GET /api/board', async () => {
+    mockApiFetch.mockResolvedValueOnce(
+      jsonResponse({
+        enabled: true,
+        total: 331,
+        omitted: 5,
+        truncated: true,
+        omitted_by_state: { stuck: 0, go: 0, wait: 1, done: 4 },
+        bots: [{ handle: 'pm', name: '产品经理', sentence: null }],
+        sessions: [],
+      }),
+    );
+
+    const { result } = renderHook(() => useBoard(), { wrapper: makeWrapper(true) });
+    await waitFor(() => expect(result.current.enabled).toBe(true));
+    expect(result.current.total).toBe(331);
+    expect(result.current.omitted).toBe(5);
+    expect(result.current.truncated).toBe(true);
+    expect(result.current.omittedByState).toEqual({ stuck: 0, go: 0, wait: 1, done: 4 });
   });
 });

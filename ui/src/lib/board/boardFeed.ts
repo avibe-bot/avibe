@@ -5,17 +5,11 @@ import { apiFetch } from '@/lib/apiFetch';
 
 export const BOARD_PATH = '/api/board';
 
+/** Maximum number of subtree dots carried in a card's `under` array. */
+export const MAX_BOARD_UNDER = 60;
+
 export function sessionDispatchesPath(sessionId: string): string {
   return `${BOARD_PATH}/sessions/${encodeURIComponent(sessionId)}/dispatches`;
-}
-
-export type BoardUnderCode = 's' | 'g' | 'w' | 'd';
-
-export interface BoardUnderCounts {
-  s: number;
-  g: number;
-  w: number;
-  d: number;
 }
 
 /**
@@ -34,6 +28,23 @@ export const BOARD_PHASES: readonly BoardPhase[] = ['stuck', 'go', 'wait', 'done
 export const PHASES: readonly Phase[] = BOARD_PHASES;
 
 export type BoardStateSource = 'system' | 'digest';
+
+/**
+ * One-letter subtree state code carried in `BoardSession.under`:
+ * `'s'` stuck, `'g'` go, `'w'` wait, `'b'` stopped-for-reader (warm dot in wait), `'d'` done.
+ */
+export type BoardUnderLetter = 's' | 'g' | 'w' | 'b' | 'd';
+
+/** Uncapped per-state counts of Sessions in a card's subtree today. */
+export interface BoardUnderCounts {
+  s: number;
+  g: number;
+  w: number;
+  d: number;
+}
+
+/** Optional per-state omitted counts when capped by the server. */
+export type BoardOmittedByState = Record<BoardPhase, number>;
 
 export interface BoardBot {
   handle: string;
@@ -57,9 +68,20 @@ export interface BoardSession {
   blocked: boolean;
   /** Count of open unanswered reply envelopes (`expects === 'reply'` and `answered_at === null`) on this Session; defaults to 0 when absent. */
   asks_open?: number;
-  /** True when the server synthesized a first-level lead card whose descendants ran today (no visual difference; absent = false). */
+  /** Subtree Session states today in display order, capped at `MAX_BOARD_UNDER` (60). */
+  under?: BoardUnderLetter[];
+  /** True uncapped count of Sessions in this card's subtree today; defaults to 0 when absent. */
+  under_total?: number;
+  /** Uncapped per-state counts of Sessions in this card's subtree today. */
+  under_counts?: BoardUnderCounts;
+  /** True when a deeper Session rose to its Bot's lane as its own card (shows 「X 派出」). */
+  risen?: boolean;
+  /** True for a first-level lead with no Turn today whose descendants ran today (not counted in top-level `total`). */
   synthesized?: boolean;
 }
+
+/** Alias kept for compatibility with earlier dispatches-row code. */
+export type BoardUnderCode = BoardUnderLetter;
 
 export interface SessionDispatchRow {
   session_id: string;
@@ -69,7 +91,7 @@ export interface SessionDispatchRow {
   line: string | null;
   asks_open: number;
   blocked: boolean;
-  under: BoardUnderCode[];
+  under: BoardUnderLetter[];
   under_total: number;
   under_counts: BoardUnderCounts;
 }
@@ -90,7 +112,7 @@ export interface SessionDispatchesResponse {
   available: boolean;
   /** False only when the server explicitly returned `{ enabled: false }`. */
   enabled: boolean;
-  /** Optional live snapshot of the queried Session itself (absent on older servers). */
+  /** Live snapshot of the queried Session itself (null when absent). */
   self: SessionDispatchSelf | null;
   /** The Session's own self-description line from the dispatches route (null when absent). */
   line: string | null;
@@ -103,6 +125,14 @@ export interface BoardFeedResponse {
   enabled: boolean;
   bots: BoardBot[];
   sessions: BoardSession[];
+  /** True uncapped count of Sessions the board covers today when provided by the server (synthesized cards excluded). */
+  total?: number;
+  /** Count of Sessions omitted by the server cap; defaults to 0 when absent. */
+  omitted?: number;
+  /** True when the server capped the feed response; defaults to false when absent. */
+  truncated?: boolean;
+  /** Optional per-state omitted counts when provided by the server. */
+  omitted_by_state?: BoardOmittedByState;
 }
 
 export class BoardFeedApiError extends Error {
@@ -129,6 +159,10 @@ function isBoardPhase(value: unknown): value is BoardPhase {
   return value === 'stuck' || value === 'go' || value === 'wait' || value === 'done';
 }
 
+function isBoardUnderLetter(value: unknown): value is BoardUnderLetter {
+  return value === 's' || value === 'g' || value === 'w' || value === 'b' || value === 'd';
+}
+
 function normalizeStateSource(value: unknown): BoardStateSource {
   return value === 'digest' ? 'digest' : 'system';
 }
@@ -138,36 +172,58 @@ function nonNegativeInt(value: unknown): number {
   return Math.floor(value);
 }
 
-function isBoardUnderCode(value: unknown): value is BoardUnderCode {
-  return value === 's' || value === 'g' || value === 'w' || value === 'd';
+function optionalNonNegativeInt(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return undefined;
+  return Math.floor(value);
 }
 
-export function normalizeUnderCodes(raw: unknown): BoardUnderCode[] {
-  if (!Array.isArray(raw)) return [];
-  const out: BoardUnderCode[] = [];
-  for (const item of raw) {
-    if (isBoardUnderCode(item)) out.push(item);
-  }
-  return out;
-}
-
-export function normalizeUnderCounts(raw: unknown, fallbackUnder: readonly BoardUnderCode[]): BoardUnderCounts {
-  if (raw && typeof raw === 'object') {
-    const obj = raw as RawObject;
-    return {
-      s: nonNegativeInt(obj.s),
-      g: nonNegativeInt(obj.g),
-      w: nonNegativeInt(obj.w),
-      d: nonNegativeInt(obj.d),
-    };
-  }
+/** Count `under` state letters into `{ s, g, w, d }` (`'b'` counts toward waiting `'w'`). */
+export function countUnderLetters(under: readonly BoardUnderLetter[]): BoardUnderCounts {
   const counts: BoardUnderCounts = { s: 0, g: 0, w: 0, d: 0 };
-  for (const code of fallbackUnder) {
-    counts[code] += 1;
+  for (const letter of under) {
+    if (letter === 'b') counts.w += 1;
+    else counts[letter] += 1;
   }
   return counts;
 }
 
+export function normalizeUnderCounts(
+  raw: unknown,
+  derived: BoardUnderCounts,
+): BoardUnderCounts {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ...derived };
+  }
+  const obj = raw as RawObject;
+  const pick = (key: keyof BoardUnderCounts): number => {
+    const val = obj[key];
+    if (typeof val === 'number' && Number.isFinite(val)) {
+      return nonNegativeInt(val);
+    }
+    return derived[key];
+  };
+  return {
+    s: pick('s'),
+    g: pick('g'),
+    w: pick('w'),
+    d: pick('d'),
+  };
+}
+
+function normalizeOmittedByState(raw: unknown): BoardOmittedByState | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as RawObject;
+  const hasAny = BOARD_PHASES.some(
+    (phase) => typeof obj[phase] === 'number' && Number.isFinite(obj[phase]),
+  );
+  if (!hasAny) return undefined;
+  return {
+    stuck: nonNegativeInt(obj.stuck),
+    go: nonNegativeInt(obj.go),
+    wait: nonNegativeInt(obj.wait),
+    done: nonNegativeInt(obj.done),
+  };
+}
 export function normalizeBoardBot(raw: unknown): BoardBot | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as RawObject;
@@ -189,6 +245,22 @@ export function normalizeBoardSession(raw: unknown): BoardSession | null {
   if (!sessionId || !isBoardPhase(obj.state)) return null;
 
   const dispatchedBySessionId = optionalString(obj.dispatched_by_session_id);
+  const rawUnder: BoardUnderLetter[] = [];
+  if (Array.isArray(obj.under)) {
+    for (const entry of obj.under) {
+      if (isBoardUnderLetter(entry)) rawUnder.push(entry);
+    }
+  }
+  const under = rawUnder.length > MAX_BOARD_UNDER ? rawUnder.slice(0, MAX_BOARD_UNDER) : rawUnder;
+  const derivedCounts = countUnderLetters(rawUnder);
+  const underCounts = normalizeUnderCounts(obj.under_counts, derivedCounts);
+  const countsSum = underCounts.s + underCounts.g + underCounts.w + underCounts.d;
+  const explicitTotal = optionalNonNegativeInt(obj.under_total);
+  const underTotal =
+    explicitTotal !== undefined
+      ? Math.max(explicitTotal, under.length)
+      : Math.max(countsSum, under.length);
+
   return {
     session_id: sessionId,
     title: optionalString(obj.title) ?? sessionId,
@@ -202,7 +274,11 @@ export function normalizeBoardSession(raw: unknown): BoardSession | null {
     waits_on: optionalString(obj.waits_on),
     blocked: obj.blocked === true,
     asks_open: nonNegativeInt(obj.asks_open),
-    ...(obj.synthesized === true ? { synthesized: true } : {}),
+    under,
+    under_total: underTotal,
+    under_counts: underCounts,
+    risen: obj.risen === true,
+    synthesized: obj.synthesized === true,
   };
 }
 
@@ -228,13 +304,21 @@ export function normalizeSessionDispatchRow(raw: unknown): SessionDispatchRow | 
   const obj = raw as RawObject;
   const sessionId = optionalString(obj.session_id);
   if (!sessionId || !isBoardPhase(obj.state)) return null;
-  const under = normalizeUnderCodes(obj.under);
-  const underCounts = normalizeUnderCounts(obj.under_counts, under);
+  const rawUnder: BoardUnderLetter[] = [];
+  if (Array.isArray(obj.under)) {
+    for (const entry of obj.under) {
+      if (isBoardUnderLetter(entry)) rawUnder.push(entry);
+    }
+  }
+  const under = rawUnder.length > MAX_BOARD_UNDER ? rawUnder.slice(0, MAX_BOARD_UNDER) : rawUnder;
+  const derivedCounts = countUnderLetters(rawUnder);
+  const underCounts = normalizeUnderCounts(obj.under_counts, derivedCounts);
   const countsSum = underCounts.s + underCounts.g + underCounts.w + underCounts.d;
+  const explicitTotal = optionalNonNegativeInt(obj.under_total);
   const underTotal =
-    typeof obj.under_total === 'number' && Number.isFinite(obj.under_total) && obj.under_total >= 0
-      ? Math.max(Math.floor(obj.under_total), under.length)
-      : Math.max(under.length, countsSum);
+    explicitTotal !== undefined
+      ? Math.max(explicitTotal, under.length)
+      : Math.max(countsSum, under.length);
 
   return {
     session_id: sessionId,
@@ -268,17 +352,17 @@ export const boardFeedApi = {
   get: async (signal?: AbortSignal): Promise<BoardFeedResponse> => {
     const response = await apiFetch(BOARD_PATH, { signal });
     if (response.status === 404 || response.status === 403) {
-      return { enabled: false, bots: [], sessions: [] };
+      return { enabled: false, bots: [], sessions: [], omitted: 0, truncated: false };
     }
     const payload = (await response.json().catch(() => null)) as RawObject | null;
     if (!response.ok) {
       throw new BoardFeedApiError(extractErrorCode(payload, response.status), response.status);
     }
     if (!payload || payload.enabled === false) {
-      return { enabled: false, bots: [], sessions: [] };
+      return { enabled: false, bots: [], sessions: [], omitted: 0, truncated: false };
     }
     if (!Array.isArray(payload.bots) || !Array.isArray(payload.sessions)) {
-      return { enabled: false, bots: [], sessions: [] };
+      return { enabled: false, bots: [], sessions: [], omitted: 0, truncated: false };
     }
     const bots: BoardBot[] = [];
     for (const item of payload.bots) {
@@ -290,10 +374,18 @@ export const boardFeedApi = {
       const normalized = normalizeBoardSession(item);
       if (normalized) sessions.push(normalized);
     }
+    const total = optionalNonNegativeInt(payload.total);
+    const omitted = nonNegativeInt(payload.omitted);
+    const truncated = payload.truncated === true;
+    const omittedByState = normalizeOmittedByState(payload.omitted_by_state);
     return {
       enabled: true,
       bots,
       sessions,
+      ...(total !== undefined ? { total } : {}),
+      omitted,
+      truncated,
+      ...(omittedByState ? { omitted_by_state: omittedByState } : {}),
     };
   },
 };

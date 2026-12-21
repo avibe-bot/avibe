@@ -1197,6 +1197,54 @@ def _run_r2(
             raise cleanup_error
 
 
+def _wait_stop_script_and_inject_r3_fault(
+    *,
+    poll_exited: Any,
+    bootstrap_log: Path,
+    skip_lines: int,
+    fault_path: Path,
+    deadline_seconds: float = 60.0,
+    now_fn: Any = time.monotonic,
+    sleep_fn: Any = time.sleep,
+) -> None:
+    """Wait for `stop_script outcome=ok` in `bootstrap.log`, then obstruct `fault_path`.
+
+    `vibe stop` itself calls `paths.ensure_data_dirs()`, so obstructing
+    `$AVIBE_HOME/attachments` before Accept causes `stop_script` to fail and
+    roll back as `FailedRestored` instead of reaching `takeover_unrecovered_cli`.
+    Fails closed (`r3_injection_window_missed`) if `start_bundled` or
+    `migration.completed` already logged or if `stop_script outcome=ok` never arrives.
+    """
+    deadline = now_fn() + deadline_seconds
+    while now_fn() < deadline:
+        rc = poll_exited()
+        if rc is not None:
+            raise base.AttachAssertionError(f"r3_desktop_exited_{rc}")
+        if bootstrap_log.is_file():
+            cur_log = "\n".join(
+                bootstrap_log.read_text(encoding="utf-8", errors="replace").splitlines()[skip_lines:]
+            )
+            events = mig.parse_migration_bootstrap_events(cur_log)
+            if any(
+                (e["event"] == "migration.step" and e["step"] == "start_bundled")
+                or e["event"] == "migration.completed"
+                for e in events
+            ):
+                raise base.AttachAssertionError("r3_injection_window_missed")
+            if any(
+                e["event"] == "migration.step" and e["step"] == "stop_script" and e["outcome"] == "ok"
+                for e in events
+            ):
+                if fault_path.is_dir():
+                    shutil.rmtree(fault_path)
+                elif fault_path.exists() or fault_path.is_symlink():
+                    fault_path.unlink()
+                fault_path.write_text("rc8-host-fault-injection\n", encoding="utf-8")
+                return
+        sleep_fn(0.1)
+    raise base.AttachAssertionError("r3_injection_window_missed")
+
+
 def _run_r3(
     *,
     main_bundle: matrix.VerifiedReleaseBundle,
@@ -1231,15 +1279,6 @@ def _run_r3(
 
         ask_seen, _ = _wait_for_ask_dialog(app_proc.pid, copy)
 
-        # Inject a real host-level filesystem fault obstructing `$AVIBE_HOME/attachments`
-        # so both `start_bundled` and rollback's `start_script` fail cleanly in `ensure_data_dirs()`.
-        if fault_path.is_dir():
-            shutil.rmtree(fault_path)
-        elif fault_path.exists() or fault_path.is_symlink():
-            fault_path.unlink()
-        fault_path.write_text("rc8-host-fault-injection\n", encoding="utf-8")
-        fault_active = True
-
         skip_lines_click = len(bootstrap_log.read_text(encoding="utf-8", errors="replace").splitlines()) if bootstrap_log.is_file() else 0
         accept_res = ax_helper.click_matching_element(
             app_proc.pid,
@@ -1249,6 +1288,20 @@ def _run_r3(
             require_frame=True,
             settle_seconds=0.5,
         )
+        if not accept_res.get("clicked"):
+            raise base.AttachAssertionError("r3_accept_not_clicked")
+
+        # Inject the real host-level obstruction ONLY AFTER `stop_script` succeeds
+        # (during `start_bundled` private runtime extraction) so `stop_script` stops
+        # the script service while `start_bundled` and rollback's `start_script` both
+        # fail in `ensure_data_dirs()`.
+        _wait_stop_script_and_inject_r3_fault(
+            poll_exited=app_proc.poll,
+            bootstrap_log=bootstrap_log,
+            skip_lines=skip_lines_click,
+            fault_path=fault_path,
+        )
+        fault_active = True
 
         # Wait for real rollback failure (`migration.rollback outcome=incomplete`) AND
         # the exact state-table `takeover_unrecovered_cli` card in AXWebArea.

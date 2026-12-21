@@ -172,6 +172,7 @@ describe('SessionCard', () => {
             waitsOn: '门禁规则',
             stateAt: new Date(NOW - 180 * 60_000).toISOString(),
             parent: '发布负责人',
+            risen: true,
             hold: false,
             hasAsk: true,
           }}
@@ -216,6 +217,103 @@ describe('SessionCard', () => {
 
     fireEvent.click(drillLink);
     expect(onOpen).toHaveBeenCalledWith('ses_drill');
+  });
+
+  it('renders DotRow on full and dense cards when under is non-empty, omits it when empty, and gates 「X 派出」 on risen', () => {
+    const { container } = render(
+      <>
+        <SessionCard
+          session={{
+            id: 'ses_full_dots',
+            title: '带点阵全卡',
+            phase: 'go',
+            line: '推进中',
+            waitsOn: null,
+            stateAt: new Date(NOW).toISOString(),
+            parent: '不应显示',
+            risen: false,
+            under: ['s', 'g', 'd', 'd'],
+            underTotal: 4,
+            underCounts: { s: 1, g: 1, w: 0, d: 2 },
+            hold: false,
+            hasAsk: false,
+          }}
+          now={NOW}
+        />
+        <SessionCard
+          session={{
+            id: 'ses_full_plain',
+            title: '无点阵全卡',
+            phase: 'go',
+            line: '无下级',
+            waitsOn: null,
+            stateAt: new Date(NOW).toISOString(),
+            parent: null,
+            risen: true,
+            under: [],
+            hold: false,
+            hasAsk: false,
+          }}
+          now={NOW}
+        />
+        <SessionCard
+          dense
+          session={{
+            id: 'ses_dense_risen',
+            title: '浮上来的等待卡',
+            phase: 'wait',
+            line: '原本的句子',
+            waitsOn: 'CI',
+            stateAt: '',
+            parent: '邮件室主控',
+            risen: true,
+            under: ['d', 'd'],
+            underTotal: 2,
+            underCounts: { s: 0, g: 0, w: 0, d: 2 },
+            hold: true,
+            hasAsk: true,
+          }}
+        />
+        <SessionCard
+          dense
+          session={{
+            id: 'ses_dense_plain',
+            title: '普通完成卡',
+            phase: 'done',
+            line: '已完成',
+            waitsOn: null,
+            stateAt: '',
+            parent: '不该出现',
+            risen: false,
+            under: [],
+            hold: false,
+            hasAsk: false,
+          }}
+        />
+      </>,
+    );
+
+    const fullDots = container.querySelector('[data-live-card="ses_full_dots"]') as HTMLElement;
+    expect(within(fullDots).getByRole('img', { name: '卡住 1，推进中 1，今天完成 2' })).toBeTruthy();
+    // Non-risen full card hides 「X 派出」 even if parent is present.
+    expect(fullDots.textContent).not.toContain('不应显示 派出');
+    // Under dots never add nested [data-live-session] nodes inside a card.
+    expect(fullDots.querySelectorAll('[data-live-session]')).toHaveLength(0);
+
+    const fullPlain = container.querySelector('[data-live-card="ses_full_plain"]') as HTMLElement;
+    expect(fullPlain.querySelector('[data-live-under-dots]')).toBeNull();
+    expect(fullPlain.textContent).not.toContain('派出');
+
+    const denseRisen = container.querySelector('[data-live-card="ses_dense_risen"]') as HTMLElement;
+    // Risen dense card shows 「X 派出」 as its second line and renders its DotRow after it.
+    expect(within(denseRisen).getByText('邮件室主控 派出')).toBeTruthy();
+    expect(denseRisen.textContent).not.toContain('等 CI');
+    expect(within(denseRisen).getByRole('img', { name: '今天完成 2' })).toBeTruthy();
+
+    const densePlain = container.querySelector('[data-live-card="ses_dense_plain"]') as HTMLElement;
+    expect(densePlain.querySelector('[data-live-under-dots]')).toBeNull();
+    expect(within(densePlain).getByText('已完成')).toBeTruthy();
+    expect(densePlain.textContent).not.toContain('不该出现');
   });
 
   it('renders dense cards (wait/done), warm dot + solid card for blocked, and title alone when line is null', () => {
@@ -459,9 +557,26 @@ describe('BoardPhone', () => {
     // Empty `done` column is not in front, so it stays blank (no empty copy).
     expect(screen.queryByText('这一列现在没有会话')).toBeNull();
 
-    // Phone does NOT fold quiet columns: all 7 waiting cards are rendered.
+    // Phone folds every column at 5 per Bot with 「还有 2」 unfolding in place to all 7 cards.
     const waitCol = container.querySelector('[data-live-column="wait"]') as HTMLElement;
+    expect(waitCol.querySelectorAll('[data-live-session]')).toHaveLength(5);
+    const moreBtn = waitCol.querySelector('[data-board-more="pm:wait"]') as HTMLButtonElement;
+    expect(moreBtn).toBeTruthy();
+    expect(moreBtn.textContent).toBe('还有 2');
+    expect(moreBtn.getAttribute('aria-expanded')).toBe('false');
+    // Strip still counts and renders dots for all 7 waiting Sessions.
+    const waitCell = container.querySelector('[data-live-count="wait"]') as HTMLElement;
+    expect(waitCell.textContent).toContain('7');
+    expect(waitCell.querySelectorAll('[data-live-dot-phase], [data-live-m^="dot:"]')).toHaveLength(7);
+
+    // Unfold in place -> all 7 cards render and button becomes 「收起」; collapse returns to 5.
+    fireEvent.click(moreBtn);
     expect(waitCol.querySelectorAll('[data-live-session]')).toHaveLength(7);
+    expect(moreBtn.textContent).toBe('收起');
+    expect(moreBtn.getAttribute('aria-expanded')).toBe('true');
+    fireEvent.click(moreBtn);
+    expect(waitCol.querySelectorAll('[data-live-session]')).toHaveLength(5);
+    expect(moreBtn.textContent).toBe('还有 2');
 
     // Tap empty `stuck` cell -> now in front, shows 「这一列现在没有会话」.
     fireEvent.click(container.querySelector('[data-live-count="stuck"]')!);
@@ -800,6 +915,101 @@ describe('BoardPhone', () => {
     );
     expect(screen.getAllByRole('button', { name: /12\+ for you/ })).toHaveLength(2);
     await i18n.changeLanguage('zh');
+  });
+
+  it('folds stuck and go at 5 cards per lane on both desktop and phone, unfolds/collapses in place, keeps stopped cards visible, and keeps all counts unchanged', () => {
+    const sessions: BoardSession[] = [
+      // 7 stuck cards (0 stopped) -> 5 shown + 还有 2
+      ...Array.from({ length: 7 }, (_, i) =>
+        makeSession(`st_${i}`, 'pm', 'stuck', { title: `卡住 ${i}`, line: '卡住了' }),
+      ),
+      // 9 working cards -> 5 shown + 还有 4
+      ...Array.from({ length: 9 }, (_, i) =>
+        makeSession(`go_${i}`, 'pm', 'go', { title: `推进 ${i}`, line: '在做' }),
+      ),
+      // 8 stopped + 2 plain in wait -> all 8 stopped shown + 还有 2
+      ...Array.from({ length: 8 }, (_, i) =>
+        makeSession(`w_stop_${i}`, 'pm', 'wait', { title: `停着等 ${i}`, blocked: true }),
+      ),
+      ...Array.from({ length: 2 }, (_, i) =>
+        makeSession(`w_plain_${i}`, 'pm', 'wait', { title: `普通等待 ${i}` }),
+      ),
+    ];
+    const vm = deriveBoard({
+      bots: [makeBot('pm', '产品经理', '在带 2.5')],
+      sessions,
+      asks: [makeAsk('a_pm', 'pm', { when: 'blocked' })],
+    });
+
+    // Desktop board
+    const { container: dContainer, unmount: unmountDesktop } = render(
+      <Board lanes={vm.lanes} counts={vm.counts} now={NOW} />,
+    );
+    expect(dContainer.querySelector('[data-live-count="stuck"]')?.textContent).toContain('7');
+    expect(dContainer.querySelector('[data-live-count="go"]')?.textContent).toContain('9');
+    expect(dContainer.querySelector('[data-live-count="wait"]')?.textContent).toContain('10');
+
+    const dStuckCol = dContainer.querySelector('[data-live-column="stuck"]') as HTMLElement;
+    const dGoCol = dContainer.querySelector('[data-live-column="go"]') as HTMLElement;
+    const dWaitCol = dContainer.querySelector('[data-live-column="wait"]') as HTMLElement;
+    expect(dStuckCol.querySelectorAll('[data-live-session]')).toHaveLength(5);
+    expect(dGoCol.querySelectorAll('[data-live-session]')).toHaveLength(5);
+    expect(dWaitCol.querySelectorAll('[data-live-session]')).toHaveLength(8);
+
+    const dGoMore = dGoCol.querySelector('[data-board-more="pm:go"]') as HTMLButtonElement;
+    expect(dGoMore.textContent).toBe('还有 4');
+    fireEvent.click(dGoMore);
+    expect(dGoCol.querySelectorAll('[data-live-session]')).toHaveLength(9);
+    expect(dGoMore.textContent).toBe('收起');
+    fireEvent.click(dGoMore);
+    expect(dGoCol.querySelectorAll('[data-live-session]')).toHaveLength(5);
+    expect(dGoMore.textContent).toBe('还有 4');
+    unmountDesktop();
+
+    // Phone board
+    const { container: pContainer } = render(
+      <BoardPhone
+        lanes={vm.lanes}
+        counts={vm.counts}
+        botCount={vm.botCount}
+        totalSessions={vm.totalSessions}
+        firstNonEmptyPhase={vm.firstNonEmptyPhase}
+        open
+        now={NOW}
+      />,
+    );
+    // Strip counts and dots reflect all 7 / 9 / 10 cards.
+    expect(pContainer.querySelector('[data-live-count="stuck"]')?.textContent).toContain('7');
+    expect(pContainer.querySelector('[data-live-count="go"]')?.textContent).toContain('9');
+    expect(pContainer.querySelector('[data-live-count="wait"]')?.textContent).toContain('10');
+    expect(
+      pContainer.querySelector('[data-live-count="go"]')?.querySelectorAll('[data-live-m^="dot:"]'),
+    ).toHaveLength(9);
+
+    const pStuckCol = pContainer.querySelector('[data-live-column="stuck"]') as HTMLElement;
+    const pGoCol = pContainer.querySelector('[data-live-column="go"]') as HTMLElement;
+    const pWaitCol = pContainer.querySelector('[data-live-column="wait"]') as HTMLElement;
+    expect(pStuckCol.querySelectorAll('[data-live-session]')).toHaveLength(5);
+    expect(pGoCol.querySelectorAll('[data-live-session]')).toHaveLength(5);
+    expect(pWaitCol.querySelectorAll('[data-live-session]')).toHaveLength(8);
+
+    // Compact head with 「1 件找你」 remains intact in the folded `go` column.
+    expect(
+      within(pGoCol.querySelector('[data-live-bot="pm"]') as HTMLElement).getByRole('button', {
+        name: /1 件找你/,
+      }),
+    ).toBeTruthy();
+
+    // Unfold & collapse `go` in place on phone without disturbing `stuck`.
+    const pGoMore = pGoCol.querySelector('[data-board-more="pm:go"]') as HTMLButtonElement;
+    expect(pGoMore.textContent).toBe('还有 4');
+    fireEvent.click(pGoMore);
+    expect(pGoCol.querySelectorAll('[data-live-session]')).toHaveLength(9);
+    expect(pGoMore.textContent).toBe('收起');
+    expect(pStuckCol.querySelectorAll('[data-live-session]')).toHaveLength(5);
+    fireEvent.click(pGoMore);
+    expect(pGoCol.querySelectorAll('[data-live-session]')).toHaveLength(5);
+    expect(pGoMore.textContent).toBe('还有 4');
   });
 });
 
@@ -1858,5 +2068,63 @@ describe('InboxPage integration with LiveBoardMount', () => {
     await waitFor(() =>
       expect(screen.getByRole('dialog', { name: '其他会话 找你' })).toBeTruthy(),
     );
+  });
+
+  it('uses top-level total from GET /api/board in the board header count while keeping column counts on rendered cards', async () => {
+    mockApiFetch.mockImplementation(async (input: string) => {
+      if (input === '/api/board') {
+        return jsonResponse({
+          enabled: true,
+          total: 331,
+          omitted: 0,
+          truncated: false,
+          bots: [makeBot('pm', '产品经理', '带队中')],
+          sessions: [
+            makeSession('lead_go', 'pm', 'go', {
+              title: '主控任务',
+              under: ['s', 'g', 'd'],
+              under_total: 12,
+              under_counts: { s: 1, g: 1, w: 0, d: 10 },
+            }),
+            makeSession('risen_wait', 'pm', 'wait', {
+              title: '深层卡',
+              dispatched_by_title: '主控任务',
+              risen: true,
+              blocked: true,
+              asks_open: 1,
+            }),
+          ],
+        });
+      }
+      if (input === '/api/inbox/envelopes') {
+        return jsonResponse({ enabled: true, rows: [], truncated: false });
+      }
+      return jsonResponse({});
+    });
+
+    const { container } = render(
+      <MemoryRouter initialEntries={['/inbox']}>
+        <InstanceAuthorizationContext.Provider
+          value={{
+            remote: false,
+            instanceKind: null,
+            instanceRole: 'owner',
+            capabilities: OWNER_INSTANCE_CAPABILITIES,
+            sessionWhiteboard: true,
+          }}
+        >
+          <LiveBoardMount open phone={false} onOpenChange={() => {}} />
+        </InstanceAuthorizationContext.Provider>
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => expect(screen.getByText('1 位伙伴 · 331 个会话')).toBeTruthy());
+    const boardLayer = container.querySelector<HTMLElement>('[data-live-layer="board"]')!;
+    expect(boardLayer.querySelector('[data-live-count="go"]')?.textContent).toContain('1');
+    expect(boardLayer.querySelector('[data-live-count="wait"]')?.textContent).toContain('1');
+    expect(
+      within(boardLayer).getByRole('img', { name: '卡住 1，推进中 1，今天完成 10' }),
+    ).toBeTruthy();
+    expect(within(boardLayer).getByText('主控任务 派出')).toBeTruthy();
   });
 });

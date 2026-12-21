@@ -29,6 +29,7 @@ export {
   BoardPhaseTravel,
   type BoardPhaseTravelProps,
 } from './BoardPhaseTravel';
+export { DotRow, type DotRowProps } from './DotRow';
 export { Glance, HandleWords, type GlanceProps } from './Glance';
 export {
   formatAskTail,
@@ -49,11 +50,8 @@ export {
 export { PhaseDot, PhaseMark, type PhaseDotProps, type PhaseMarkProps } from './PhaseDot';
 export { ReplyChip, type ReplyChipProps } from './ReplyChip';
 export {
-  MAX_ROW_DOTS_RENDERED,
   SessionPanel,
   SessionPanelContainer,
-  orderAndFoldDispatches,
-  type OrderedDispatches,
   type SessionPanelContainerProps,
   type SessionPanelLane,
   type SessionPanelParentLink,

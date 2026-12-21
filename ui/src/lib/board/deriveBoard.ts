@@ -1,21 +1,26 @@
 // Pure view-model derivation for 现场's opened four-column board (`Board` and `BoardPhone`).
 // Keeps column grouping, in-column ordering (warm/stopped first, then open-ask, then rest),
-// quiet-column folding (at most 5 per lane on desktop), and phone first-column selection
-// deterministic and testable without React or DOM.
+// per-column folding (at most 5 per lane in every column on both desktop and phone, never hiding
+// stopped or unanswered-ask cards), and phone first-column selection deterministic and testable.
 import type { BotAvatar } from '@/lib/bots';
 
 import {
   BOARD_PHASES,
   OTHER_SESSIONS_LANE_KEY,
+  countUnderLetters,
   type BoardBot,
   type BoardPhase,
   type BoardSession,
+  type BoardUnderCounts,
+  type BoardUnderLetter,
 } from './boardFeed';
 import { askCounts, listed, open } from './groupAsks';
 import type { EnvelopeRow } from './types';
 
-/** Maximum cards shown per lane in a quiet column (`wait`, `done`) on desktop before 「还有 N」. */
-export const DEFAULT_QUIET_FOLD = 5;
+/** Maximum cards shown per lane in every column (`stuck`, `go`, `wait`, `done`) before 「还有 N」. */
+export const DEFAULT_BOARD_FOLD = 5;
+/** Backwards-compatible alias for `DEFAULT_BOARD_FOLD`. */
+export const DEFAULT_QUIET_FOLD = DEFAULT_BOARD_FOLD;
 
 const QUIET_PHASE_SET: ReadonlySet<BoardPhase> = new Set<BoardPhase>(['wait', 'done']);
 
@@ -24,20 +29,26 @@ export function isQuietPhase(phase: BoardPhase): boolean {
 }
 
 /**
- * Single source of truth for desktop quiet-column folding (`wait`, `done`):
- * slices at most `fold` (default 5) cards per lane and returns the overflow count for 「还有 N」.
- * Active columns (`stuck`, `go`) never fold.
+ * Single source of truth for per-lane column folding across all four columns (`stuck`, `go`, `wait`, `done`),
+ * on both desktop and phone (plan §4.11):
+ * shows up to `fold` (default 5) cards per lane and returns the hidden count for 「还有 N」.
+ * Cards stopped for the reader (`hold`) or with an unanswered ask (`hasAsk`) are never hidden,
+ * even when more than `fold` such cards exist in one column.
  */
 export function foldBoardColumn(
   sessions: readonly BoardCard[],
-  phase: BoardPhase,
-  fold: number = DEFAULT_QUIET_FOLD,
+  _phase: BoardPhase,
+  fold: number = DEFAULT_BOARD_FOLD,
 ): { shown: BoardCard[]; overflowCount: number } {
-  if (!isQuietPhase(phase)) {
+  const effectiveFold = Math.max(0, Math.floor(fold));
+  if (sessions.length <= effectiveFold) {
     return { shown: sessions as BoardCard[], overflowCount: 0 };
   }
-  const effectiveFold = Math.max(0, Math.floor(fold));
-  const shown = sessions.slice(0, effectiveFold);
+  const baseShown = sessions.slice(0, effectiveFold);
+  const extraPinned = sessions
+    .slice(effectiveFold)
+    .filter((card) => card.hold || card.hasAsk);
+  const shown = extraPinned.length === 0 ? baseShown : [...baseShown, ...extraPinned];
   return { shown, overflowCount: sessions.length - shown.length };
 }
 
@@ -64,6 +75,16 @@ export interface BoardCard {
   parentId?: string | null;
   /** Dispatching Session's title when another Session dispatched this one; null otherwise. */
   parent: string | null;
+  /** True when a deeper Session rose to its Bot's lane as a card of its own (renders 「X 派出」). */
+  risen?: boolean;
+  /** Subtree Session states today in display order, capped at 60. */
+  under?: readonly BoardUnderLetter[];
+  /** True uncapped count of Sessions in this card's subtree today. */
+  underTotal?: number;
+  /** Uncapped per-state counts of Sessions in this card's subtree today. */
+  underCounts?: BoardUnderCounts;
+  /** True for a first-level lead with no Turn today whose descendants ran today. */
+  synthesized?: boolean;
   /** True strictly when `session.blocked === true` on the board feed (renders the flat warm dot and solid card). */
   hold: boolean;
   /** True when `hold` is true, `session.asks_open > 0`, or this Session has an open unanswered reply ask (renders 「找你」 on full or dense cards). */
@@ -75,9 +96,9 @@ export interface BoardLaneColumn {
   quiet: boolean;
   /** All Sessions in this lane and column, ordered: stopped (`hold`) first, then `hasAsk`, then rest. */
   sessions: BoardCard[];
-  /** Desktop slice (`sessions.slice(0, fold)` when quiet, else all `sessions`). */
+  /** Folded slice (up to `fold` cards, always retaining every `hold`/`hasAsk` card). */
   shown: BoardCard[];
-  /** Count folded into 「还有 N」 on desktop (`sessions.length - shown.length`). */
+  /** Count folded into 「还有 N」 (`sessions.length - shown.length`). */
   overflowCount: number;
 }
 
@@ -118,13 +139,15 @@ export interface DeriveBoardInput {
   asks: readonly EnvelopeRow[];
   /** True when `GET /api/inbox/envelopes` reported `truncated: true`. */
   asksTruncated?: boolean;
+  /** True uncapped Session count today when provided by `GET /api/board` (used as given for header count). */
+  total?: number;
   avatarFor?: (handle: string) => BotAvatar | null;
   nameFor?: (handle: string, fallback: string) => string;
   /** Localized display name for the 「其他会话」 lane (optional; views fall back to `t('live.asks.others')`). */
   otherName?: string;
   /** Keep an otherwise-empty 「其他会话」 lane mounted while its 找你 list stays open (e.g. for Undo). */
   keepOtherLane?: boolean;
-  /** Desktop quiet-column cap per lane (defaults to `DEFAULT_QUIET_FOLD` = 5). */
+  /** Per-lane column card cap before 「还有 N」 (defaults to `DEFAULT_BOARD_FOLD` = 5). */
   fold?: number;
 }
 
@@ -152,6 +175,15 @@ function buildLaneColumns(
           hold ||
           (session.asks_open ?? 0) > 0 ||
           openAskSessionIds.has(session.session_id);
+        const under = session.under ?? [];
+        const underCounts = session.under_counts ?? countUnderLetters(under);
+        const countsSum = underCounts.s + underCounts.g + underCounts.w + underCounts.d;
+        const underTotal =
+          typeof session.under_total === 'number' &&
+          Number.isFinite(session.under_total) &&
+          session.under_total >= 0
+            ? Math.max(Math.floor(session.under_total), under.length)
+            : Math.max(countsSum, under.length);
         return {
           index,
           card: {
@@ -163,6 +195,11 @@ function buildLaneColumns(
             stateAt: session.state_at,
             parentId: trimOrNull(session.dispatched_by_session_id),
             parent: trimOrNull(session.dispatched_by_title),
+            risen: session.risen === true,
+            under,
+            underTotal,
+            underCounts,
+            synthesized: session.synthesized === true,
             hold,
             hasAsk,
           },
@@ -200,8 +237,9 @@ function buildLaneColumns(
  * - A Session's column is always its own `session.state` (`stuck | go | wait | done`).
  * - Inside every column, stopped Sessions (`hold`) come first, then Sessions with an open
  *   reply ask (`hasAsk`), then the rest (stable within each bucket).
- * - Quiet columns (`wait`, `done`) fold to at most `fold` (default 5) cards per lane on desktop;
- *   active columns (`stuck`, `go`) never fold; phone renders the full `sessions` list.
+ * - Every column (`stuck`, `go`, `wait`, `done`) folds to at most `fold` (default 5) cards per lane
+ *   on both desktop and phone, never hiding stopped (`hold`) or unanswered-ask (`hasAsk`) cards;
+ *   column head counts, Strip dots, and summary dots always count all `sessions`.
  * - Sessions with `lane_bot_handle === null` (and null-lane asks) form one last lane, 「其他会话」,
  *   omitted whenever it has neither Sessions nor listed asks (unless `keepOtherLane` is true).
  * - Sessions whose non-null `lane_bot_handle` does not match any Bot in `bots` are omitted.
@@ -211,6 +249,7 @@ export function deriveBoard({
   sessions,
   asks,
   asksTruncated = false,
+  total,
   avatarFor,
   nameFor,
   otherName,
@@ -280,9 +319,13 @@ export function deriveBoard({
     });
   }
 
-  const totalSessions = counts.stuck + counts.go + counts.wait + counts.done;
+  const renderedSessions = counts.stuck + counts.go + counts.wait + counts.done;
+  const totalSessions =
+    typeof total === 'number' && Number.isFinite(total) && total >= 0
+      ? Math.floor(total)
+      : renderedSessions;
   const botCount = lanes.filter((lane) => lane.bot !== null).length;
-  const visible = lanes.length > 0 && (totalSessions > 0 || listedAskTotal > 0);
+  const visible = lanes.length > 0 && (renderedSessions > 0 || listedAskTotal > 0);
 
   return {
     lanes,
