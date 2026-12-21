@@ -1132,6 +1132,16 @@ failure-delivery route to its creator (with the workspace inbox as fallback).
 Inspect the Task before manually running time-sensitive work. This grace does
 not change recurring `--cron` schedules.
 
+A planned restart, such as `vibe restart --delay-seconds 60` or the restart after an
+upgrade, holds scheduled work until it is over. A `--cron` or `--at` fire, Agent turn or
+`--shell` command, that comes due once the restart is scheduled is recorded but not
+started. It starts once, after the service is back, and an Agent turn is told when it was
+due and how late it is. If the restart fails, held fires can start again; if its job
+disappears without recording a result, the hold expires five minutes after its last update.
+Work that had already started is not held and may be interrupted by the restart.
+`vibe task run` and Watches are not held. A fire that comes due while the service is
+stopped is not held: the one-shot grace above applies, and a missed `--cron` fire is not made up.
+
 When `vibe task add` runs inside an Avibe-injected Agent shell, `--session-id`
 may be omitted. Avibe defaults the task target to the caller Session from
 `AVIBE_SESSION_ID`; the printed definition's `session_id` shows the resolved

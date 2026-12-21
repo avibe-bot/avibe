@@ -3076,10 +3076,27 @@ class SessionTurnManager:
             admission="started" if state in {"claimed", "accepted"} else "",
         )
 
-    @classmethod
+    def _restart_holds_batch(self, conn: Connection, run_ids: list[str], checked: tuple[int, ...] | None) -> bool:
+        from core.scheduled_restart import restart_may_be_pending
+
+        if not run_ids or not restart_may_be_pending(checked):
+            return False
+        # Manual Task runs also carry trigger_kind=scheduled. Only the
+        # durable linked Run distinguishes the scheduler from those callers.
+        if not conn.execute(select(agent_runs.c.id).where(
+            agent_runs.c.id.in_(run_ids), agent_runs.c.run_type == "scheduled",
+            agent_runs.c.source_kind == "scheduler",
+        ).limit(1)).first():
+            return False
+        from storage.harness_delivery import mark_restart_holds
+
+        mark_restart_holds(conn, run_ids)
+        self._schedule_delivery_recovery_recheck()
+        return True
+
     @track_read_op("delivery_tx")
     def _claim_start_batch(
-        cls,
+        self,
         conn: Connection,
         *,
         owner: _RuntimeStartOwner,
@@ -3090,9 +3107,12 @@ class SessionTurnManager:
         dispatch_text: str,
         attempt_id: str | None = None,
         explicit_retry: bool = False,
+        replaying_start: bool = False,
+        checked_restart: tuple[int, ...] | None = None,
         outage_trial: tuple[tuple[str, str], str] | None = None,
     ) -> dict[str, Any] | None:
         """Claim a Delivery batch and all linked Agent Runs atomically."""
+        cls = type(self)
 
         if owner.session_id != session_id:
             raise RuntimeError("runtime start owner does not match Delivery claim target")
@@ -3210,6 +3230,11 @@ class SessionTurnManager:
         if run_ids:
             from storage.background import claim_agent_runs_for_turn_in_connection
 
+            # Unknown-start replay belongs to the existing attempt; parking
+            # it in FIFO here would discard its duplicate-action warning.
+            # Send Now and explicit retry are manual, not clock admissions.
+            if not (replaying_start or explicit_retry) and self._restart_holds_batch(conn, run_ids, checked_restart):
+                return None
             claimed_run_ids = claim_agent_runs_for_turn_in_connection(conn, run_ids)
             if claimed_run_ids != run_ids:
                 raise RuntimeError(
@@ -3593,6 +3618,7 @@ class SessionTurnManager:
         backend: str,
         expected_head_id: str | None = None,
         expected_head_version: int | None = None,
+        checked_restart: tuple[int, ...] | None = None,
         owner_factory: Callable[[Connection, list[dict[str, Any]]], ContextManager[_RuntimeStartOwner]] | None = None,
     ) -> str | None:
         """Claim the exact open FIFO head while the caller owns SQLite's writer slot."""
@@ -3661,6 +3687,7 @@ class SessionTurnManager:
                     session_id=session_id,
                     backend=backend,
                     deliveries=delivery_rows,
+                    checked_restart=checked_restart,
                     dispatch_text=dispatch_text,
                 )
             else:
@@ -3680,6 +3707,7 @@ class SessionTurnManager:
                         session_id=session_id,
                         backend=prepared_backend,
                         deliveries=delivery_rows,
+                        checked_restart=checked_restart,
                         dispatch_text=dispatch_text,
                     )
             if claimed is not None:
@@ -7493,6 +7521,9 @@ class SessionTurnManager:
             claimable = head is not None and not delivery_store.requires_explicit_start_retry(head)
         if not claimable:
             return False
+        from core.scheduled_restart import check_restart_owner, restart_may_be_pending
+
+        checked_restart = await self._run_off_loop(check_restart_owner) if restart_may_be_pending() else None
         with self._sqlite_engine().begin() as conn:
             reserve_write_lock(conn)
             turn_id = self._claim_fifo_batch_in_transaction(
@@ -7502,6 +7533,7 @@ class SessionTurnManager:
                 backend="",
                 expected_head_id=expected_head_id,
                 expected_head_version=expected_head_version,
+                checked_restart=checked_restart,
                 owner_factory=self._delivery_runtime_owner_factory(session_id, None),
             )
             if turn_id is None:
@@ -8995,6 +9027,7 @@ class SessionTurnManager:
                             session_id=session_id,
                             backend=str(turn["backend"]),
                             deliveries=[row for row in retry_rows if row is not None],
+                            replaying_start=True,
                             dispatch_text=(
                                 _UNKNOWN_START_REPLAY_INSTRUCTION
                                 + str(turn.get("dispatch_text") or "")
@@ -11491,6 +11524,9 @@ class SessionTurnManager:
                 )
 
     def _claim_outage_head(self, observation: RuntimeDeliveryObservation, generation: str | None) -> str | None:
+        from core.scheduled_restart import check_restart_owner
+
+        checked_restart = check_restart_owner()
         route = observation.outage_route
         assert route is not None
         session_id = observation.session_id
@@ -11530,6 +11566,7 @@ class SessionTurnManager:
                 claimed = self._claim_start_batch(
                     conn, owner=owner, turn_id=turn_id, session_id=session_id, backend=owner.backend,
                     deliveries=[head], dispatch_text=str(head["dispatch_text"] or ""),
+                    checked_restart=checked_restart,
                     outage_trial=(route, str(episode or turn_id)),
                 )
             if claimed is None:
