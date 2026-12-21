@@ -33,6 +33,38 @@ function stubDesktopShell(invoke: (command: string, args?: Record<string, unknow
   Object.defineProperty(window, '__TAURI_INTERNALS__', { value: { invoke }, configurable: true });
 }
 
+const originalPlatformDescriptor = Object.getOwnPropertyDescriptor(Navigator.prototype, 'platform');
+const originalUserAgentDescriptor = Object.getOwnPropertyDescriptor(Navigator.prototype, 'userAgent');
+const originalUserAgentDataDescriptor = Object.getOwnPropertyDescriptor(navigator, 'userAgentData');
+
+function stubNavigatorPlatform(config: {
+  platform?: string;
+  userAgent?: string;
+  userAgentData?: { platform?: string } | undefined;
+}) {
+  Object.defineProperty(navigator, 'platform', { value: config.platform ?? '', configurable: true });
+  Object.defineProperty(navigator, 'userAgent', { value: config.userAgent ?? '', configurable: true });
+  Object.defineProperty(navigator, 'userAgentData', { value: config.userAgentData, configurable: true });
+}
+
+function restoreNavigatorPlatform() {
+  if (originalPlatformDescriptor) {
+    Object.defineProperty(navigator, 'platform', originalPlatformDescriptor);
+  } else {
+    delete (navigator as unknown as Record<string, unknown>).platform;
+  }
+  if (originalUserAgentDescriptor) {
+    Object.defineProperty(navigator, 'userAgent', originalUserAgentDescriptor);
+  } else {
+    delete (navigator as unknown as Record<string, unknown>).userAgent;
+  }
+  if (originalUserAgentDataDescriptor) {
+    Object.defineProperty(navigator, 'userAgentData', originalUserAgentDataDescriptor);
+  } else {
+    delete (navigator as unknown as Record<string, unknown>).userAgentData;
+  }
+}
+
 const LOCAL_AUTH = {
   remote: false,
   instanceKind: 'personal' as const,
@@ -67,6 +99,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   cleanup();
+  restoreNavigatorPlatform();
   delete (window as { __AVIBE_DESKTOP_SHELL__?: true }).__AVIBE_DESKTOP_SHELL__;
   delete (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
   await i18n.changeLanguage('en');
@@ -86,11 +119,19 @@ describe('CLI-to-Desktop Runtime take-over UI', () => {
       ['desktopTakeover.dialog.close.zh', dt.dialog.close],
       ['desktopTakeover.dialog.checking.zh', dt.dialog.checking],
       ['desktopTakeover.dialog.failedRestored.zh', dt.dialog.failedRestored],
+      ['desktopTakeover.dialog.failedRestoredWindows.zh', dt.dialog.failedRestoredWindows],
+      ['desktopTakeover.dialog.failedRestoredWindows.en', enJson.desktopTakeover.dialog.failedRestoredWindows],
       ['desktopTakeover.dialog.unrecoveredCli.zh', dt.dialog.unrecoveredCli],
       ['desktopTakeover.dialog.unrecoveredCli.en', enJson.desktopTakeover.dialog.unrecoveredCli],
+      ['desktopTakeover.dialog.unrecoveredCliWindows.zh', dt.dialog.unrecoveredCliWindows],
+      ['desktopTakeover.dialog.unrecoveredCliWindows.en', enJson.desktopTakeover.dialog.unrecoveredCliWindows],
       ['desktopTakeover.dialog.unrecoveredDesktop.zh', dt.dialog.unrecoveredDesktop],
+      ['desktopTakeover.dialog.unrecoveredDesktopWindows.zh', dt.dialog.unrecoveredDesktopWindows],
+      ['desktopTakeover.dialog.unrecoveredDesktopWindows.en', enJson.desktopTakeover.dialog.unrecoveredDesktopWindows],
       ['desktopTakeover.dialog.unrecoveredReinstall.zh', dt.dialog.unrecoveredReinstall],
       ['desktopTakeover.dialog.unrecoveredReinstall.en', enJson.desktopTakeover.dialog.unrecoveredReinstall],
+      ['desktopTakeover.dialog.unrecoveredReinstallWindows.zh', dt.dialog.unrecoveredReinstallWindows],
+      ['desktopTakeover.dialog.unrecoveredReinstallWindows.en', enJson.desktopTakeover.dialog.unrecoveredReinstallWindows],
       ['desktopTakeover.dialog.refused.databaseAhead.zh', dt.dialog.refused.databaseAhead],
       ['desktopTakeover.dialog.refused.newerRuntimeNoVersions.zh', dt.dialog.refused.newerRuntimeNoVersions],
       ['desktopTakeover.dialog.refused.versionCheckUnavailable.zh', dt.dialog.refused.versionCheckUnavailable],
@@ -99,6 +140,8 @@ describe('CLI-to-Desktop Runtime take-over UI', () => {
       ['desktopTakeover.dialog.refused.bundledUnavailable.zh', dt.dialog.refused.bundledUnavailable],
       ['desktopTakeover.dialog.refused.targetChanged.zh', dt.dialog.refused.targetChanged],
       ['desktopTakeover.dialog.refused.pendingRecovery.zh', dt.dialog.refused.pendingRecovery],
+      ['desktopTakeover.dialog.refused.pendingRecoveryWindows.zh', dt.dialog.refused.pendingRecoveryWindows],
+      ['desktopTakeover.dialog.refused.pendingRecoveryWindows.en', enJson.desktopTakeover.dialog.refused.pendingRecoveryWindows],
       ['desktopTakeover.dialog.refused.generic.zh', dt.dialog.refused.generic],
       ['desktopTakeover.toast.finished.zh', dt.toast.finished],
       ['desktopTakeover.settings.title.zh', dt.settings.title],
@@ -109,6 +152,8 @@ describe('CLI-to-Desktop Runtime take-over UI', () => {
       ['desktopTakeover.settings.reasons.newerRuntime.zh', dt.settings.reasons.newerRuntime],
       ['desktopTakeover.settings.reasons.databaseAhead.zh', dt.settings.reasons.databaseAhead],
       ['desktopTakeover.settings.reasons.pendingRecovery.zh', dt.settings.reasons.pendingRecovery],
+      ['desktopTakeover.settings.reasons.pendingRecoveryWindows.zh', dt.settings.reasons.pendingRecoveryWindows],
+      ['desktopTakeover.settings.reasons.pendingRecoveryWindows.en', enJson.desktopTakeover.settings.reasons.pendingRecoveryWindows],
       ['desktopTakeover.settings.reasons.versionCheckUnavailable.zh', dt.settings.reasons.versionCheckUnavailable],
       ['desktopTakeover.settings.reasons.databaseCheckUnavailable.zh', dt.settings.reasons.databaseCheckUnavailable],
       ['desktopTakeover.settings.reasons.unverifiedLauncher.zh', dt.settings.reasons.unverifiedLauncher],
@@ -509,5 +554,175 @@ describe('CLI-to-Desktop Runtime take-over UI', () => {
     expect(
       await within(dialog).findByText(locked.get('desktopTakeover.dialog.refused.newerRuntime.zh')!),
     ).toBeTruthy();
+  });
+
+  it('picks Windows system-tray and no-start-at-login copy on Windows while preserving macOS/Linux/unknown copy', async () => {
+    const locked = loadLockedCopy();
+
+    const platforms: Array<{
+      name: string;
+      nav: { platform?: string; userAgent?: string; userAgentData?: { platform?: string } };
+      isWindows: boolean;
+    }> = [
+      {
+        name: 'macos',
+        nav: { platform: 'MacIntel', userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)' },
+        isWindows: false,
+      },
+      {
+        name: 'linux',
+        nav: { platform: 'Linux x86_64', userAgent: 'Mozilla/5.0 (X11; Linux x86_64)' },
+        isWindows: false,
+      },
+      {
+        name: 'unknown',
+        nav: { platform: '', userAgent: '' },
+        isWindows: false,
+      },
+      {
+        name: 'windows-ua-without-userAgentData',
+        nav: {
+          platform: '',
+          userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Edg/131.0.0.0',
+          userAgentData: undefined,
+        },
+        isWindows: true,
+      },
+      {
+        name: 'windows-webview2',
+        nav: {
+          platform: 'Win32',
+          userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Edg/131.0.0.0',
+          userAgentData: { platform: 'Windows' },
+        },
+        isWindows: true,
+      },
+    ];
+
+    for (const p of platforms) {
+      for (const locale of ['zh', 'en'] as const) {
+        await i18n.changeLanguage(locale);
+        stubNavigatorPlatform(p.nav);
+
+        // 1. Reloaded failed_restored dialog
+        const reloadedStatus: DesktopTakeoverStatus = {
+          eligible: true,
+          should_prompt: false,
+          in_progress: false,
+          managed_by_desktop: false,
+          last_outcome_id: 11,
+          last_outcome: { code: 'failed_restored', failed_step: 'start_bundled' },
+        };
+        const reloadInvoke = vi.fn(async (command: string) => {
+          if (command === 'desktop_migration_status') return reloadedStatus;
+          if (command === 'desktop_migration_ack_outcome') return null;
+          throw new Error(`unexpected ${command}`);
+        });
+        stubDesktopShell(reloadInvoke);
+        renderHost();
+
+        const reloadDialog = await screen.findByRole('dialog');
+        const expectedFailedRestored = p.isWindows
+          ? locked.get(`desktopTakeover.dialog.failedRestoredWindows.${locale}`)!
+          : (locale === 'zh'
+            ? locked.get('desktopTakeover.dialog.failedRestored.zh')!
+            : enJson.desktopTakeover.dialog.failedRestored);
+        expect(reloadDialog.textContent, `${p.name}/${locale} reload failed_restored`).toContain(expectedFailedRestored);
+        if (p.isWindows) {
+          expect(reloadDialog.textContent).not.toContain('start-at-login');
+          expect(reloadDialog.textContent).not.toContain('登录自启');
+        }
+        cleanup();
+
+        // 2. Settings > General pending_recovery reason
+        const settingsPendingStatus: DesktopTakeoverStatus = {
+          eligible: true,
+          should_prompt: false,
+          in_progress: false,
+          managed_by_desktop: false,
+          refusal_code: 'pending_recovery',
+        };
+        stubDesktopShell(vi.fn(async () => settingsPendingStatus));
+        renderHost({ withSetting: true });
+        const reasonStatus = await screen.findByRole('status');
+        const expectedSettingsPending = p.isWindows
+          ? locked.get(`desktopTakeover.settings.reasons.pendingRecoveryWindows.${locale}`)!
+          : (locale === 'zh'
+            ? locked.get('desktopTakeover.settings.reasons.pendingRecovery.zh')!
+            : enJson.desktopTakeover.settings.reasons.pendingRecovery);
+        expect(reasonStatus.textContent, `${p.name}/${locale} settings pending_recovery`).toBe(expectedSettingsPending);
+        cleanup();
+
+        // 3. Interactive outcomes: failed_restored, refused_pending_recovery, and all 3 unrecovered forms
+        const askStatus: DesktopTakeoverStatus = {
+          eligible: true,
+          should_prompt: true,
+          in_progress: false,
+          managed_by_desktop: false,
+        };
+        const interactiveCases: Array<{
+          label: string;
+          outcome: DesktopTakeoverOutcome;
+          expected: string;
+        }> = [
+          {
+            label: 'failed_restored',
+            outcome: { code: 'failed_restored', failed_step: 'start_bundled' },
+            expected: expectedFailedRestored,
+          },
+          {
+            label: 'refused_pending_recovery',
+            outcome: { code: 'refused_pending_recovery' },
+            expected: p.isWindows
+              ? locked.get(`desktopTakeover.dialog.refused.pendingRecoveryWindows.${locale}`)!
+              : (locale === 'zh'
+                ? locked.get('desktopTakeover.dialog.refused.pendingRecovery.zh')!
+                : enJson.desktopTakeover.dialog.refused.pendingRecovery),
+          },
+          {
+            label: 'unrecovered_cli',
+            outcome: { code: 'failed_restore_incomplete', failed_step: 'stop_cli', unrecovered_kind: 'cli_launcher_intact' },
+            expected: p.isWindows
+              ? locked.get(`desktopTakeover.dialog.unrecoveredCliWindows.${locale}`)!
+              : locked.get(`desktopTakeover.dialog.unrecoveredCli.${locale}`)!,
+          },
+          {
+            label: 'unrecovered_desktop',
+            outcome: { code: 'failed_restore_incomplete', failed_step: 'start_bundled', unrecovered_kind: 'desktop_reopen' },
+            expected: p.isWindows
+              ? locked.get(`desktopTakeover.dialog.unrecoveredDesktopWindows.${locale}`)!
+              : (locale === 'zh'
+                ? locked.get('desktopTakeover.dialog.unrecoveredDesktop.zh')!
+                : enJson.desktopTakeover.dialog.unrecoveredDesktop),
+          },
+          {
+            label: 'unrecovered_reinstall',
+            outcome: { code: 'failed_restore_incomplete', failed_step: 'install_trampoline', unrecovered_kind: 'reinstall_cli' },
+            expected: p.isWindows
+              ? locked.get(`desktopTakeover.dialog.unrecoveredReinstallWindows.${locale}`)!
+              : locked.get(`desktopTakeover.dialog.unrecoveredReinstall.${locale}`)!,
+          },
+        ];
+
+        const acceptLabel = locale === 'zh' ? zhJson.desktopTakeover.dialog.accept : enJson.desktopTakeover.dialog.accept;
+        for (const item of interactiveCases) {
+          stubDesktopShell(vi.fn(async (command: string) => {
+            if (command === 'desktop_migration_status') return askStatus;
+            if (command === 'desktop_migration_start') return item.outcome;
+            throw new Error(`unexpected ${command}`);
+          }));
+          renderHost();
+          const dialog = await screen.findByRole('dialog');
+          fireEvent.click(within(dialog).getByRole('button', { name: acceptLabel }));
+          await waitFor(() =>
+            expect(dialog.textContent, `${p.name}/${locale}/${item.label}`).toContain(item.expected),
+          );
+          if (p.isWindows && item.label !== 'failed_restored') {
+            expect(dialog.textContent).toContain(locale === 'zh' ? '系统托盘' : 'system tray');
+          }
+          cleanup();
+        }
+      }
+    }
   });
 });

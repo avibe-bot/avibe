@@ -126,6 +126,9 @@ for (const code of expectedNoticeCodes) {
     const parts = Object.keys(enEntry).sort()
     assert.deepEqual(Object.keys(zhEntry).sort(), parts, `notice entry keys mismatch for ${code}`)
     assert.ok(parts.includes('do') && parts.includes('why'), `notices.${code} must include do and why`)
+    if (code === 'takeover_unrecovered_desktop' || code === 'takeover_unrecovered_reinstall') {
+      assert.deepEqual(parts, ['do', 'doWindows', 'why'], `notices.${code} must include do, doWindows, and why`)
+    }
     for (const part of parts) {
       assert.equal(typeof enEntry[part], 'string', `notices.${code}.${part} must be a string in en`)
       assert.equal(typeof zhEntry[part], 'string', `notices.${code}.${part} must be a string in zh`)

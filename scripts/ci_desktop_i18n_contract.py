@@ -75,11 +75,15 @@ STRUCTURED_NOTICE_CODES = frozenset({
     "registry_recovery_files_present",
     "registry_unreadable",
     "takeover_unrecovered_cli",
+})
+PLATFORM_STRUCTURED_NOTICE_CODES = frozenset({
     "takeover_unrecovered_desktop",
     "takeover_unrecovered_reinstall",
 })
 DISK_SPACE_NOTICE_CODE = "insufficient_disk_space"
-EXPECTED_NOTICE_CODES = tuple(sorted(PLAIN_NOTICE_CODES | STRUCTURED_NOTICE_CODES | {DISK_SPACE_NOTICE_CODE}))
+EXPECTED_NOTICE_CODES = tuple(
+    sorted(PLAIN_NOTICE_CODES | STRUCTURED_NOTICE_CODES | PLATFORM_STRUCTURED_NOTICE_CODES | {DISK_SPACE_NOTICE_CODE})
+)
 
 # Top-level bootstrapView.ts BootstrapCatalog string fields (injected by desktop/vite.config.ts).
 BOOTSTRAP_TOP_STRINGS = (
@@ -790,6 +794,17 @@ def validate_catalogs(
                         f"{label}: desktopBootstrap.notices.{code} must be an object with exact keys ['do', 'why']"
                     )
             check_key(f"desktopBootstrap.notices.{code}.do")
+            check_key(f"desktopBootstrap.notices.{code}.why")
+        elif code in PLATFORM_STRUCTURED_NOTICE_CODES:
+            for label, notices in (("en.json", en_notices), ("zh.json", zh_notices)):
+                entry = notices.get(code)
+                if not isinstance(entry, dict) or sorted(entry.keys()) != ["do", "doWindows", "why"]:
+                    errors.append(
+                        f"{label}: desktopBootstrap.notices.{code} must be an object with exact keys "
+                        "['do', 'doWindows', 'why']"
+                    )
+            check_key(f"desktopBootstrap.notices.{code}.do")
+            check_key(f"desktopBootstrap.notices.{code}.doWindows")
             check_key(f"desktopBootstrap.notices.{code}.why")
         elif code == DISK_SPACE_NOTICE_CODE:
             for label, notices in (("en.json", en_notices), ("zh.json", zh_notices)):

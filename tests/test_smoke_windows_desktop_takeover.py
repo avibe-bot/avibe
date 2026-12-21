@@ -25,7 +25,7 @@ WINDOWS_TAKEOVER_I18N_KEYS = (
     "desktopTakeover.dialog.decline",
     "desktopTakeover.dialog.close",
     "desktopTakeover.dialog.bodyFirst",
-    "desktopTakeover.dialog.failedRestored",
+    "desktopTakeover.dialog.failedRestoredWindows",
     "desktopTakeover.settings.title",
     "desktopTakeover.settings.action",
     "desktopTakeover.settings.managedDescription",

@@ -41,9 +41,13 @@
       "close": "关闭",
       "checking": "正在检查版本与环境…",
       "failedRestored": "没能完成切换，已恢复为你原来的命令行版 Avibe（登录自启设置也已保持原样）。你可以继续正常使用，稍后在「设置 › 常规」里再试。",
+      "failedRestoredWindows": "没能完成切换，已恢复为你原来的命令行版 Avibe。你可以继续正常使用，稍后在「设置 › 常规」里再试。",
       "unrecoveredCli": "上次切换没有完成，也没能自动恢复。数据和会话都还在。在终端里运行 vibe start，然后退出 Avibe 桌面端，再重新打开。",
+      "unrecoveredCliWindows": "上次切换没有完成，也没能自动恢复。数据和会话都还在。在终端里运行 vibe start，然后从系统托盘的 Avibe 图标退出 Avibe，再重新打开。",
       "unrecoveredDesktop": "上次切换没有完成，也没能自动恢复。数据和会话都还在。退出 Avibe 桌面端，再重新打开。",
+      "unrecoveredDesktopWindows": "上次切换没有完成，也没能自动恢复。数据和会话都还在。从系统托盘的 Avibe 图标退出 Avibe，再重新打开。",
       "unrecoveredReinstall": "上次切换没有完成，也没能自动恢复。数据和会话都还在。在终端里重新运行 Avibe 安装脚本，再运行 vibe start，然后退出 Avibe 桌面端，再重新打开。",
+      "unrecoveredReinstallWindows": "上次切换没有完成，也没能自动恢复。数据和会话都还在。在终端里重新运行 Avibe 安装脚本，再运行 vibe start，然后从系统托盘的 Avibe 图标退出 Avibe，再重新打开。",
       "refused": {
         "databaseAhead": "当前数据版本高于这个桌面应用支持的版本。没有改动任何内容；请先更新 Avibe 桌面应用后再切换。",
         "newerRuntime": "命令行版 Avibe（v{{runtimeVersion}}）比当前桌面应用（v{{appVersion}}）更新。没有改动任何内容；请先更新 Avibe 桌面应用后再切换。",
@@ -54,6 +58,7 @@
         "bundledUnavailable": "这个桌面应用不包含内置 Avibe 运行环境。没有改动任何内容。",
         "targetChanged": "当前连接的 Avibe 服务已变化。没有改动任何内容；请稍后再试。",
         "pendingRecovery": "上次切换尚未恢复完成。没有改动任何内容；请先重启 Avibe 桌面应用。",
+        "pendingRecoveryWindows": "上次切换尚未恢复完成。没有改动任何内容；请先从系统托盘退出 Avibe，再重新打开。",
         "generic": "现在无法开始切换。没有改动任何内容；请稍后再试。"
       }
     },
@@ -70,6 +75,7 @@
         "newerRuntime": "请先更新 Avibe 桌面应用后再切换",
         "databaseAhead": "请先更新 Avibe 桌面应用后再切换",
         "pendingRecovery": "请先重启 Avibe 桌面应用以完成上次恢复",
+        "pendingRecoveryWindows": "请先从系统托盘退出 Avibe 再重新打开，以完成上次恢复",
         "versionCheckUnavailable": "暂时无法确认命令行版 Avibe 的版本",
         "databaseCheckUnavailable": "暂时无法检查当前数据版本",
         "unverifiedLauncher": "请先重新运行官方安装脚本后再切换",
@@ -167,10 +173,12 @@
       },
       "takeover_unrecovered_desktop": {
         "do": "退出 Avibe 桌面端，再重新打开。",
+        "doWindows": "从系统托盘的 Avibe 图标退出 Avibe，再重新打开。",
         "why": "上次切换没有完成，也没能自动恢复。数据和会话都还在。"
       },
       "takeover_unrecovered_reinstall": {
         "do": "在终端里重新运行 Avibe 安装脚本，再运行 vibe start，然后点「重试」。",
+        "doWindows": "在 PowerShell 里重新运行 Avibe 安装脚本，再运行 vibe start，然后点「重试」。",
         "why": "上次切换没有完成，也没能自动恢复。数据和会话都还在。"
       }
     },
