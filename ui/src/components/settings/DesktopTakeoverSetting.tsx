@@ -1,7 +1,7 @@
 // Settings › General row for CLI-to-Desktop Runtime take-over
 // (ui/design: desktop/takeover/settings-offer, settings-refused, settings-managed).
-// Present only inside the local macOS Desktop shell; absent on Windows
-// (unsupported_platform), browsers, remote instances, and older shells.
+// Present only inside the local Desktop shell on supported platforms; absent on
+// unsupported platforms (unsupported_platform), browsers, remote instances, and older shells.
 import React from 'react';
 import { Check } from 'lucide-react';
 import { useTranslation } from 'react-i18next';

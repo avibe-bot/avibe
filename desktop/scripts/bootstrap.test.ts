@@ -5,8 +5,12 @@ import { test } from 'node:test'
 import { bootstrapCardMarkup } from '../../ui/src/desktop/bootstrapDom.ts'
 import {
   INSTALL_SCRIPT_COMMAND,
+  NOTICE_CODES,
+  WINDOWS_INSTALL_SCRIPT_COMMAND,
   projectBootstrapCard,
+  selectBootstrapPlatform,
   type BootstrapCatalog,
+  type BootstrapPlatform,
 } from '../../ui/src/desktop/bootstrapView.ts'
 
 async function loadCatalog(locale: 'en' | 'zh'): Promise<BootstrapCatalog> {
@@ -221,11 +225,84 @@ test('takeover_cards render locked zh copy, immediate keepOpen hint, and unrecov
     assert.equal(enView.origin, item.expectOrigin)
   }
 
-  // Pin the canonical install one-liner against the public install doc and installer guard workflow.
-  const [installDoc, installerGuard] = await Promise.all([
+  // Pin both canonical install one-liners against README, public install doc, and installer guard workflow.
+  const [readme, installDoc, installerGuard] = await Promise.all([
+    readFile(new URL('../../README.md', import.meta.url), 'utf8'),
     readFile(new URL('../../docs/INSTALL_FOR_AI.md', import.meta.url), 'utf8'),
     readFile(new URL('../../.github/workflows/installer-guard.yml', import.meta.url), 'utf8'),
   ])
   assert.ok(installDoc.includes(INSTALL_SCRIPT_COMMAND), 'INSTALL_SCRIPT_COMMAND must match docs/INSTALL_FOR_AI.md')
   assert.ok(installerGuard.includes(INSTALL_SCRIPT_COMMAND), 'INSTALL_SCRIPT_COMMAND must match installer-guard.yml')
+  assert.ok(readme.includes(WINDOWS_INSTALL_SCRIPT_COMMAND), 'WINDOWS_INSTALL_SCRIPT_COMMAND must match README.md')
+  assert.ok(installDoc.includes(WINDOWS_INSTALL_SCRIPT_COMMAND), 'WINDOWS_INSTALL_SCRIPT_COMMAND must match docs/INSTALL_FOR_AI.md')
+  assert.ok(installerGuard.includes(WINDOWS_INSTALL_SCRIPT_COMMAND), 'WINDOWS_INSTALL_SCRIPT_COMMAND must match installer-guard.yml')
+})
+
+test('platform-picked takeover cards serve bash on macOS/Linux, PowerShell on Windows, and never mention bash or curl on Windows', async () => {
+  const [en, zh, locked] = await Promise.all([loadCatalog('en'), loadCatalog('zh'), loadLockedCopy()])
+
+  assert.equal(selectBootstrapPlatform({ platform: 'MacIntel' }), 'macos')
+  assert.equal(selectBootstrapPlatform({ platform: 'Linux x86_64' }), 'linux')
+  assert.equal(selectBootstrapPlatform({ userAgentData: { platform: 'Windows' }, platform: 'Win32' }), 'windows')
+  assert.equal(selectBootstrapPlatform({ platform: 'Win32' }), 'windows')
+  assert.equal(selectBootstrapPlatform({ userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' }), 'windows')
+  assert.equal(selectBootstrapPlatform({}), undefined)
+
+  const reinstallStatus = {
+    phase: 'failed' as const,
+    origin: '',
+    attempt: 0,
+    notice: { code: 'takeover_unrecovered_reinstall' },
+    retryable: true,
+  }
+  const desktopStatus = {
+    phase: 'failed' as const,
+    origin: '',
+    attempt: 0,
+    notice: { code: 'takeover_unrecovered_desktop' },
+    retryable: false,
+  }
+
+  for (const platform of ['macos', 'linux', undefined] as Array<BootstrapPlatform | undefined>) {
+    for (const [locale, catalog] of [['en', en], ['zh', zh]] as const) {
+      const reinstall = projectBootstrapCard(reinstallStatus, catalog, { platform })
+      assert.equal(reinstall.origin, INSTALL_SCRIPT_COMMAND)
+      assert.equal(reinstall.message, locked.get(`bootstrap.takeover_unrecovered_reinstall.do.${locale}`))
+      const desktop = projectBootstrapCard(desktopStatus, catalog, { platform })
+      assert.equal(desktop.message, locked.get(`bootstrap.takeover_unrecovered_desktop.do.${locale}`))
+    }
+  }
+
+  for (const [locale, catalog] of [['en', en], ['zh', zh]] as const) {
+    const reinstall = projectBootstrapCard(reinstallStatus, catalog, { platform: 'windows' })
+    assert.equal(reinstall.origin, WINDOWS_INSTALL_SCRIPT_COMMAND)
+    assert.equal(reinstall.message, locked.get(`bootstrap.takeover_unrecovered_reinstall.doWindows.${locale}`))
+    assert.equal(reinstall.hint, locked.get(`bootstrap.takeover_unrecovered_reinstall.why.${locale}`))
+    assert.equal(
+      reinstall.messageParts.some((part) => part.kind === 'command' && part.text === 'vibe start'),
+      true,
+    )
+
+    const desktop = projectBootstrapCard(desktopStatus, catalog, { platform: 'windows' })
+    assert.equal(desktop.origin, null)
+    assert.equal(desktop.message, locked.get(`bootstrap.takeover_unrecovered_desktop.doWindows.${locale}`))
+    assert.equal(desktop.hint, locked.get(`bootstrap.takeover_unrecovered_desktop.why.${locale}`))
+  }
+
+  for (const catalog of [en, zh]) {
+    for (const code of NOTICE_CODES) {
+      const notice = code === 'ready_timeout'
+        ? { code, seconds: 60 }
+        : code === 'insufficient_disk_space'
+          ? { code, need_bytes: 1_000_000_000, path: 'C:\\Users\\Alice\\.avibe\\state', nothing_changed: true }
+          : { code }
+      const view = projectBootstrapCard(
+        { phase: 'failed', origin: 'http://127.0.0.1:5123', attempt: 1, notice, retryable: true },
+        catalog,
+        { platform: 'windows', slow: true },
+      )
+      const combined = `${view.message}\n${view.hint ?? ''}\n${view.origin ?? ''}\n${view.documentTitle}`
+      assert.doesNotMatch(combined, /\bbash\b|\bcurl\b/i, `Windows card for ${code} must not mention bash or curl`)
+    }
+  }
 })

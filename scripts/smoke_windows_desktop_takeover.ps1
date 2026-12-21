@@ -143,7 +143,7 @@ function Load-I18nContract() {
         dialog_accept = Lookup-Dotted $en 'desktopTakeover.dialog.accept'
         dialog_decline = Lookup-Dotted $en 'desktopTakeover.dialog.decline'
         dialog_close = Lookup-Dotted $en 'desktopTakeover.dialog.close'
-        dialog_failed_restored = Lookup-Dotted $en 'desktopTakeover.dialog.failedRestored'
+        dialog_failed_restored = Lookup-Dotted $en 'desktopTakeover.dialog.failedRestoredWindows'
         settings_title = Lookup-Dotted $en 'desktopTakeover.settings.title'
         settings_action = Lookup-Dotted $en 'desktopTakeover.settings.action'
         settings_managed_description = Lookup-Dotted $en 'desktopTakeover.settings.managedDescription'

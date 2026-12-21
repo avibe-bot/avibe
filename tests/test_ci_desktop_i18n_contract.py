@@ -65,6 +65,8 @@ def test_live_repo_desktop_shared_i18n_contract_passes_cli():
         "desktopBootstrap.updater.title",
         "desktopBootstrap.notifications.answer.alreadyChoice",
         "desktopBootstrap.notices.insufficient_disk_space.whyUnconfirmed",
+        "desktopBootstrap.notices.takeover_unrecovered_desktop.doWindows",
+        "desktopBootstrap.notices.takeover_unrecovered_reinstall.doWindows",
         "desktopBootstrap.computerUse.errorReasons.ax_capability",
         "desktopBootstrap.providerCallback.accountConflictNext",
         "desktopBootstrap.uninstall.confirmMessage",
