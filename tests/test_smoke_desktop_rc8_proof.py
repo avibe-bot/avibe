@@ -572,3 +572,102 @@ def test_r3_fault_injection_waits_for_stop_script_ok_and_fails_closed_if_missed(
         )
     assert late_exc.value.reason == "r3_injection_window_missed"
     assert att_late.is_dir()
+
+
+def test_r3_relaunch_predicate_and_observer_strict_negative_and_positive():
+    """R3 relaunch allows direct Workbench (>=25) OR Ask-over-Workbench dismissed to >=25,
+    while failing closed on unrecovered card in any walked tree, blank tree, or failed Ask dismissal."""
+    copy = rc8.load_rc8_i18n_contract(rc8.REPO_ROOT)
+    base_kw = dict(
+        ask_seen=True,
+        accept_clicked=True,
+        rollback_incomplete_logged=True,
+        unrecovered_card_do_seen=True,
+        unrecovered_card_why_seen=True,
+        unrecovered_retry_visible=True,
+        journal_preserved_while_unrecovered=True,
+        vibe_start_exit_code=0,
+        retry_clicked=True,
+        retry_click_method="ax_press",
+        journal_recovery_rolled_back_logged=True,
+        journal_cleared_after_recovery=True,
+        recovered_workbench_nodes=58,
+        recovered_unrecovered_card_absent=True,
+        recovered_ready_unmanaged=True,
+    )
+
+    workbench_nodes = [_ax_text(f"item-{i}") for i in range(rc8.MIN_WORKBENCH_WEB_NODES + 5)]
+    ask_nodes = [
+        _ax_text(copy["dialog_title"]),
+        _ax_text(copy["dialog_accept"]),
+        _ax_text(copy["dialog_decline"]),
+    ] + [_ax_text(f"ask-{i}") for i in range(15)]
+    blank_nodes = [_ax_text(f"blank-{i}") for i in range(5)]
+    unrecovered_nodes = [_ax_text(copy["unrecovered_cli_do"]), _ax_text(copy["unrecovered_cli_why"])]
+
+    def run_obs(walks: list[list[object]], *, click_ok: bool = True) -> dict[str, object]:
+        clock = [0.0]
+        idx = [0]
+
+        def walk_ax(_pid: int) -> list[object]:
+            cur = walks[min(idx[0], len(walks) - 1)]
+            idx[0] += 1
+            return cur
+
+        return rc8._observe_r3_relaunch(
+            pid=1234,
+            copy=copy,
+            timeout=5.0,
+            settle_seconds=1.0,
+            now_fn=lambda: clock[0],
+            sleep_fn=lambda dt: clock.__setitem__(0, clock[0] + dt),
+            walk_ax_fn=walk_ax,
+            activate_fn=lambda _pid: True,
+            click_decline_fn=lambda: {"clicked": click_ok, "method": "ax_press" if click_ok else "none"},
+        )
+
+    # Positive 1: Ask modal appears over live Workbench after settle (18 nodes);
+    # dismissing via "Not now" reveals >= 25 Workbench nodes with unrecovered card absent.
+    obs_ask_ok = run_obs([workbench_nodes, ask_nodes, workbench_nodes], click_ok=True)
+    verdict_ask_ok = rc8.evaluate_r3_unrecovered_fault_and_recovery(**base_kw, **obs_ask_ok)
+    assert verdict_ask_ok["relaunch_workbench_nodes"] == 18
+    assert verdict_ask_ok["relaunch_ask_dialog_visible"] is True
+    assert verdict_ask_ok["relaunch_ask_dismissed"] is True
+    assert verdict_ask_ok["relaunch_post_dismiss_workbench_nodes"] >= rc8.MIN_WORKBENCH_WEB_NODES
+    assert verdict_ask_ok["relaunch_unrecovered_card_absent"] is True
+
+    # Negative 1: unrecovered card appears on an earlier walked tree (even if later tree is Workbench).
+    obs_unrec = run_obs([unrecovered_nodes, workbench_nodes, workbench_nodes], click_ok=True)
+    assert obs_unrec["relaunch_unrecovered_card_absent"] is False
+    with pytest.raises(attach.AttachAssertionError) as unrec_exc:
+        rc8.evaluate_r3_unrecovered_fault_and_recovery(**base_kw, **obs_unrec)
+    assert unrec_exc.value.reason == "r3_relaunch_returned_to_unrecovered_card"
+
+    # Negative 2: neither Workbench (>=25) nor Ask modal present.
+    obs_neither = run_obs([blank_nodes], click_ok=True)
+    assert obs_neither["relaunch_ask_dialog_visible"] is False
+    with pytest.raises(attach.AttachAssertionError) as neither_exc:
+        rc8.evaluate_r3_unrecovered_fault_and_recovery(**base_kw, **obs_neither)
+    assert neither_exc.value.reason == "r3_relaunch_returned_to_unrecovered_card"
+
+    # Negative 3a: Ask modal present, dismissing it reveals no Workbench (<25 nodes).
+    obs_no_wb = run_obs([workbench_nodes, ask_nodes, blank_nodes], click_ok=True)
+    assert obs_no_wb["relaunch_ask_dialog_visible"] is True
+    assert obs_no_wb["relaunch_ask_dismissed"] is False
+    with pytest.raises(attach.AttachAssertionError) as no_wb_exc:
+        rc8.evaluate_r3_unrecovered_fault_and_recovery(**base_kw, **obs_no_wb)
+    assert no_wb_exc.value.reason == "r3_relaunch_returned_to_unrecovered_card"
+
+    # Negative 3b: Ask modal present, but "Not now" click fails.
+    obs_click_fail = run_obs([workbench_nodes, ask_nodes, workbench_nodes], click_ok=False)
+    assert obs_click_fail["relaunch_ask_dismissed"] is False
+    with pytest.raises(attach.AttachAssertionError) as click_fail_exc:
+        rc8.evaluate_r3_unrecovered_fault_and_recovery(**base_kw, **obs_click_fail)
+    assert click_fail_exc.value.reason == "r3_relaunch_returned_to_unrecovered_card"
+
+    # Negative 4: unrecovered card appears after dismissing Ask modal -> fails closed.
+    obs_unrec_after = run_obs([workbench_nodes, ask_nodes, unrecovered_nodes + workbench_nodes], click_ok=True)
+    assert obs_unrec_after["relaunch_unrecovered_card_absent"] is False
+    with pytest.raises(attach.AttachAssertionError) as unrec_after_exc:
+        rc8.evaluate_r3_unrecovered_fault_and_recovery(**base_kw, **obs_unrec_after)
+    assert unrec_after_exc.value.reason == "r3_relaunch_returned_to_unrecovered_card"

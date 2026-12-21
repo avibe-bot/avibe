@@ -545,6 +545,9 @@ def evaluate_r3_unrecovered_fault_and_recovery(
     recovered_ready_unmanaged: bool,
     relaunch_workbench_nodes: int,
     relaunch_unrecovered_card_absent: bool,
+    relaunch_ask_dialog_visible: bool = False,
+    relaunch_ask_dismissed: bool = False,
+    relaunch_post_dismiss_workbench_nodes: int = 0,
 ) -> dict[str, Any]:
     failures: list[str] = []
     if not ask_seen:
@@ -569,7 +572,15 @@ def evaluate_r3_unrecovered_fault_and_recovery(
         failures.append("r3_did_not_exit_unrecovered_card_to_workbench")
     if not recovered_ready_unmanaged:
         failures.append("r3_recovered_service_not_unmanaged")
-    if relaunch_workbench_nodes < MIN_WORKBENCH_WEB_NODES or not relaunch_unrecovered_card_absent:
+    relaunch_direct_workbench = relaunch_workbench_nodes >= MIN_WORKBENCH_WEB_NODES
+    relaunch_ask_over_live_workbench = (
+        relaunch_ask_dialog_visible
+        and relaunch_ask_dismissed
+        and relaunch_post_dismiss_workbench_nodes >= MIN_WORKBENCH_WEB_NODES
+    )
+    if not relaunch_unrecovered_card_absent or not (
+        relaunch_direct_workbench or relaunch_ask_over_live_workbench
+    ):
         failures.append("r3_relaunch_returned_to_unrecovered_card")
 
     summary = {
@@ -592,6 +603,9 @@ def evaluate_r3_unrecovered_fault_and_recovery(
         "recovered_ready_unmanaged": recovered_ready_unmanaged,
         "relaunch_workbench_nodes": relaunch_workbench_nodes,
         "relaunch_unrecovered_card_absent": relaunch_unrecovered_card_absent,
+        "relaunch_ask_dialog_visible": relaunch_ask_dialog_visible,
+        "relaunch_ask_dismissed": relaunch_ask_dismissed,
+        "relaunch_post_dismiss_workbench_nodes": relaunch_post_dismiss_workbench_nodes,
         "failures": failures,
     }
     if failures:
@@ -1245,6 +1259,103 @@ def _wait_stop_script_and_inject_r3_fault(
     raise base.AttachAssertionError("r3_injection_window_missed")
 
 
+def _has_unrecovered_cli_card(nodes: list[Any], copy: dict[str, Any]) -> bool:
+    return _contains_label(nodes, copy["unrecovered_cli_do"]) or _contains_label(nodes, copy["unrecovered_cli_why"])
+
+
+def _has_ask_dialog(nodes: list[Any], copy: dict[str, Any]) -> bool:
+    return (
+        _contains_label(nodes, copy["dialog_title"])
+        and _contains_label(nodes, copy["dialog_accept"])
+        and _contains_label(nodes, copy["dialog_decline"])
+    )
+
+
+def _observe_r3_relaunch(
+    *,
+    pid: int,
+    copy: dict[str, Any],
+    timeout: float = 35.0,
+    settle_seconds: float = 2.0,
+    now_fn: Any = time.monotonic,
+    sleep_fn: Any = time.sleep,
+    walk_ax_fn: Any = None,
+    activate_fn: Any = None,
+    click_decline_fn: Any = None,
+) -> dict[str, Any]:
+    """Observe R3 post-recovery relaunch AX state strictly across every walked tree.
+
+    Requires the unrecovered-card copy to stay absent in EVERY walked tree.
+    If the settled AX tree has `< MIN_WORKBENCH_WEB_NODES` because the normal Ask
+    modal opened over the live Workbench (Radix Dialog sets `aria-hidden="true"`
+    on background Workbench nodes because `offer_dismissed` stays `false` after a
+    rolled-back take-over), clicks "Not now" and requires `>= MIN_WORKBENCH_WEB_NODES`
+    Workbench nodes afterwards with the Ask dialog closed and unrecovered card absent.
+    """
+    walk_ax = walk_ax_fn or ax_helper.walk_app_ax_tree
+    activate = activate_fn or ax_helper.activate_app
+
+    def _default_click_decline() -> dict[str, Any]:
+        return ax_helper.click_matching_element(
+            pid,
+            roles=frozenset({"AXButton"}),
+            in_web_area=True,
+            label_substrings=(copy["dialog_decline"].lower(),),
+            require_frame=True,
+            verify_after=lambda nodes: not _contains_label(nodes, copy["dialog_title"]),
+            settle_seconds=1.5,
+        )
+
+    click_decline = click_decline_fn or _default_click_decline
+    unrecovered_seen_ever = False
+
+    def _walk_and_track() -> list[Any]:
+        nonlocal unrecovered_seen_ever
+        nodes = walk_ax(pid)
+        if _has_unrecovered_cli_card(nodes, copy):
+            unrecovered_seen_ever = True
+        return nodes
+
+    activate(pid)
+    deadline = now_fn() + timeout
+    while now_fn() < deadline:
+        nodes = _walk_and_track()
+        if sum(1 for n in nodes if n.in_web_area) >= MIN_WORKBENCH_WEB_NODES or _has_ask_dialog(nodes, copy):
+            break
+        sleep_fn(1.2)
+
+    sleep_fn(settle_seconds)
+    settled_nodes = _walk_and_track()
+    relaunch_workbench_nodes = sum(1 for n in settled_nodes if n.in_web_area)
+    relaunch_ask_dialog_visible = _has_ask_dialog(settled_nodes, copy)
+    relaunch_ask_dismissed = False
+    relaunch_post_dismiss_workbench_nodes = 0
+
+    if relaunch_workbench_nodes < MIN_WORKBENCH_WEB_NODES and relaunch_ask_dialog_visible:
+        decline_res = click_decline()
+        if bool(decline_res.get("clicked")):
+            post_deadline = now_fn() + 10.0
+            post_nodes: list[Any] = []
+            while now_fn() < post_deadline:
+                post_nodes = _walk_and_track()
+                relaunch_post_dismiss_workbench_nodes = sum(1 for n in post_nodes if n.in_web_area)
+                if (
+                    not _contains_label(post_nodes, copy["dialog_title"])
+                    and relaunch_post_dismiss_workbench_nodes >= MIN_WORKBENCH_WEB_NODES
+                ):
+                    relaunch_ask_dismissed = True
+                    break
+                sleep_fn(0.5)
+
+    return {
+        "relaunch_workbench_nodes": relaunch_workbench_nodes,
+        "relaunch_unrecovered_card_absent": not unrecovered_seen_ever,
+        "relaunch_ask_dialog_visible": relaunch_ask_dialog_visible,
+        "relaunch_ask_dismissed": relaunch_ask_dismissed,
+        "relaunch_post_dismiss_workbench_nodes": relaunch_post_dismiss_workbench_nodes,
+    }
+
+
 def _run_r3(
     *,
     main_bundle: matrix.VerifiedReleaseBundle,
@@ -1402,9 +1513,7 @@ def _run_r3(
         app_proc, app_pgid, app_known = matrix._launch_desktop(main_bundle.binary, desktop_env, case_root)
         matrix._wait_desktop_attach(app_proc, bootstrap_log, skip_lines=skip_lines_relaunch)
         app_known.update(base.pgid_member_entries(app_pgid))
-        relaunch_nodes = _wait_for_workbench_ax(app_proc.pid)
-        time.sleep(2.0)
-        relaunch_nodes = ax_helper.walk_app_ax_tree(app_proc.pid)
+        relaunch_obs = _observe_r3_relaunch(pid=app_proc.pid, copy=copy)
 
         details = evaluate_r3_unrecovered_fault_and_recovery(
             ask_seen=ask_seen,
@@ -1420,10 +1529,13 @@ def _run_r3(
             journal_recovery_rolled_back_logged=journal_rolled_back_logged,
             journal_cleared_after_recovery=journal_cleared,
             recovered_workbench_nodes=sum(1 for n in recovered_nodes if n.in_web_area),
-            recovered_unrecovered_card_absent=not _contains_label(recovered_nodes, copy["unrecovered_cli_do"]),
+            recovered_unrecovered_card_absent=not _has_unrecovered_cli_card(recovered_nodes, copy),
             recovered_ready_unmanaged=recovered_ready_unmanaged,
-            relaunch_workbench_nodes=sum(1 for n in relaunch_nodes if n.in_web_area),
-            relaunch_unrecovered_card_absent=not _contains_label(relaunch_nodes, copy["unrecovered_cli_do"]),
+            relaunch_workbench_nodes=relaunch_obs["relaunch_workbench_nodes"],
+            relaunch_unrecovered_card_absent=relaunch_obs["relaunch_unrecovered_card_absent"],
+            relaunch_ask_dialog_visible=relaunch_obs["relaunch_ask_dialog_visible"],
+            relaunch_ask_dismissed=relaunch_obs["relaunch_ask_dismissed"],
+            relaunch_post_dismiss_workbench_nodes=relaunch_obs["relaunch_post_dismiss_workbench_nodes"],
         )
 
         base.quit_app_gracefully(app_proc, app_pgid, app_known)
