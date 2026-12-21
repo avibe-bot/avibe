@@ -294,10 +294,17 @@ def test_web_tap_records_admission_only_on_an_open_envelope(answer_route, target
         with r['engine'].connect() as conn:
             return conn.exec_driver_sql('SELECT answered_at, closed_by FROM session_envelopes WHERE message_id=?',
                                         (mid,)).first()
+    from vibe.ui_server import app
+    client = app.test_client()
+    if target == 'open':
+        assert client.get('/api/board').get_json()['sessions'][0]['asks_open'] == 1
+        assert client.get('/api/inbox/envelopes').get_json()['rows'][0]['answered_at'] is None
     assert r['post']().get_json()['answer']['outcome'] == 'accepted'
     row = evidence()
     if target == 'open':
         assert row.answered_at and row.closed_by is None
+        assert client.get('/api/inbox/envelopes').get_json()['rows'][0]['answered_at'] == row.answered_at
+        assert client.get('/api/board').get_json()['sessions'][0]['asks_open'] == 0
     else:
         assert row == ((None, 'author') if target == 'closed' else None)
     assert r['post']().get_json()['answer']['outcome'] == 'duplicate'

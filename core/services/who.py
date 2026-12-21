@@ -6,6 +6,7 @@ import json
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from itertools import islice
 from heapq import nlargest
 import os
 import re
@@ -765,11 +766,12 @@ class Roster:
             ids = ids_by_sid[sid]
             batch.children[sid] = ([c for c in ids if not self.hidden(c)], len(ids) > COUNT_WINDOW)
 
-    def pending_candidates(self):
-        """Bounded index seeds, not evidence of a wait or permission to see it."""
+    def pending_candidate_windows(self):
+        """Keep source boundaries: a full window can collapse to a single Session."""
+        from storage import envelopes
+
+        yield envelopes.unanswered_sessions(self.conn, COUNT_WINDOW)
         for sql in (
-            "SELECT DISTINCT session_id FROM session_envelopes WHERE closed_at IS NULL "
-            "ORDER BY created_at DESC,message_id DESC",
             "SELECT DISTINCT session_id FROM message_deliveries WHERE state='queued'",
             "SELECT session_id FROM run_definitions WHERE definition_type='watch' AND enabled=1 "
             "AND deleted_at IS NULL AND retired_at IS NULL",
@@ -778,11 +780,11 @@ class Roster:
             # dispatch; only the live status range is bounded by work in flight.
             f"SELECT r.source_actor FROM agent_runs r WHERE r.status IN ({_LIVE_STATUSES_SQL}) AND +{_DISPATCH_WAIT}",
         ):
-            yield from self.conn.exec_driver_sql(sql + ' LIMIT ?', (COUNT_WINDOW,)).scalars()
+            yield self.conn.exec_driver_sql(sql + ' LIMIT ?', (COUNT_WINDOW,)).scalars().all()
         # One roster per board snapshot: share this armed-only keyset pass with
         # the subsequent per-Session checks instead of repeating it per page.
         self._task_owners = self._effective_tasks()
-        yield from self._task_owners
+        yield list(islice(self._task_owners, COUNT_WINDOW))
 
     def pending_for_sessions(self, sids, *, context, _batch: _DetailBatch | None = None) -> dict[str, Pending]:
         """For already readable Sessions. A trusted local roster may pass context=None."""
