@@ -1677,12 +1677,13 @@ function Uninstall-Avibe {
     # stop, then check that no process runs from or names what goes next.
     # Retained install-generations launchers are never stoppers. After a take-over
     # the Avibe desktop app runs this home's service from its own Runtime, which
-    # nothing here deletes, and its vibe.cmd stands where the launcher was: then no
+    # nothing here deletes, and the vibe this home runs is its vibe.cmd: then no
     # leftover launcher is asked to stop (an older one may predate the managed-stop
     # refusal and stop the desktop app's service), and only what goes may block;
     # a purge deletes the home.
-    $desktopRunsHome = (Test-UninstallingDefaultHome $runtimeHome) -and
-        (Test-DesktopTrampoline (Join-Path (Get-StableBinDirectory) "vibe.cmd"))
+    $firstVibe = Get-Command vibe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    $desktopRunsHome = (Test-UninstallingDefaultHome $runtimeHome) -and $null -ne $firstVibe -and
+        (Test-DesktopTrampoline $firstVibe.Source)
     $stoppers = @()
     if (-not $desktopRunsHome) {
         $stoppers = @($launchers) + @($uvTools | ForEach-Object { Join-Path $toolDirectory "$_\Scripts\vibe.exe" })
@@ -1716,9 +1717,11 @@ function Uninstall-Avibe {
         foreach ($item in $running) {
             Write-Host "  pid $($item.Substring(0, [Math]::Min(200, $item.Length)))"
         }
-        $desktopIds = @(Get-DesktopAppProcessIds)
+        # Only a purge refuses because of the desktop app itself; quitting it is the
+        # advice only when every blocker runs its files.
+        $desktopIds = @(if ($Purge -and $desktopRunsHome) { Get-DesktopAppProcessIds })
         $blockerIds = @($running | ForEach-Object { [int](("$_" -split " ", 2)[0]) })
-        if (@($blockerIds | Where-Object { $desktopIds -notcontains $_ }).Count -eq 0) {
+        if ($desktopIds.Count -gt 0 -and @($blockerIds | Where-Object { $desktopIds -notcontains $_ }).Count -eq 0) {
             Write-Host "  Quit Avibe from its icon in the system tray, then run this again."
         } else {
             Write-Host "  Stop them, then run the uninstall again."
