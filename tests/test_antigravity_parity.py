@@ -263,6 +263,7 @@ async def test_summary_fork_handoff_survives_failed_turn_and_eviction_until_acce
         await h.agent.handle_message(make_request(message="turn 1 invalid model", workdir=workdir, base_session_id=fork_result.session_id, platform="avibe", model="nonexistent-model", platform_specific={"agent_session_target": _fork_target(fork_result)}))
         assert h.rpcs("session/prompt") == [] and len(h.rpcs("session/new")) == 1
         persisted_native_id = h.controller.sessions._by_id[fork_result.session_id]["native_session_id"]
+        assert [rpc["params"]["sessionId"] for rpc in h.rpcs("session/resume")] == [persisted_native_id]
         assert persisted_native_id and read_session_row(fork_result.session_id, db_path)["metadata"].get("fork_handoff_pending") is True
         assert pending_summary_fork_handoff_for_session(fork_result.session_id, db_path=db_path) is not None
 
@@ -270,7 +271,7 @@ async def test_summary_fork_handoff_survives_failed_turn_and_eviction_until_acce
         h.controller.emitted.clear()
         t2_target = _fork_target(fork_result, persisted_native_id)
         await h.agent.handle_message(make_request(message="turn 2 valid retry", workdir=workdir, base_session_id=fork_result.session_id, platform="avibe", model="model-alpha", platform_specific={"agent_session_target": t2_target}))
-        assert h.rpcs("session/resume")[0]["params"]["sessionId"] == persisted_native_id and not h.controller.events("result")[0][2].get("is_error")
+        assert h.rpcs("session/resume")[-1]["params"]["sessionId"] == persisted_native_id and not h.controller.events("result")[0][2].get("is_error")
         t2_prompt = h.rpcs("session/prompt")[0]["params"]["prompt"][0]["text"]
         assert "[Avibe handoff]" in t2_prompt and "CRITICAL-SOURCE-CONTEXT-MARKER" in t2_prompt and "turn 2 valid retry" in t2_prompt
         meta2 = read_session_row(fork_result.session_id, db_path)["metadata"]
@@ -280,7 +281,9 @@ async def test_summary_fork_handoff_survives_failed_turn_and_eviction_until_acce
         await h.agent.end_session(fork_result.session_id)
         await h.agent.handle_message(make_request(message="turn 3 after restart", workdir=workdir, base_session_id=fork_result.session_id, platform="avibe", model="model-alpha", platform_specific={"agent_session_target": t2_target}))
         t3_prompt = h.rpcs("session/prompt")[1]["params"]["prompt"][0]["text"]
-        assert len(h.rpcs("session/resume")) == 2 and "[Avibe handoff]" not in t3_prompt and "turn 3 after restart" in t3_prompt
+        # One catalog refresh on the failed turn and two explicit evictions.
+        assert [rpc["params"]["sessionId"] for rpc in h.rpcs("session/resume")] == [persisted_native_id] * 3
+        assert "[Avibe handoff]" not in t3_prompt and "turn 3 after restart" in t3_prompt
 
 
 @pytest.mark.asyncio
