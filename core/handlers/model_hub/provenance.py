@@ -3055,6 +3055,13 @@ class TurnCorrelationRegistry:
                 )
             if has_outcome:
                 self.record_turn_outcome(turn_id, turn_outcome)
+                if (
+                    turn_outcome is not None and turn_outcome.discriminator == "streamed_fallback"
+                    and not self._surfaced_by(trace, request_id)
+                ):
+                    # A later request (served, or ended on its own error) replaced
+                    # this stream's terminal error while it was still settling.
+                    trace.ending_quota_cut = None
 
     def begin_attempt(
         self,
@@ -3313,13 +3320,19 @@ class TurnCorrelationRegistry:
             return
         with self._lock:
             trace = self._traces.get(turn_id)
-            if (
-                trace is None or trace.outcome_frozen == "user_cancellation"
-                or trace.terminal_error is None or trace.terminal_error_by is None
-                or trace.terminal_error_by[0] != request_id or trace.terminal_error_by[1] is not trace.terminal_error
-            ):
+            if trace is None or trace.outcome_frozen == "user_cancellation" or not self._surfaced_by(trace, request_id):
                 return
             trace.ending_quota_cut = evidence
+
+    @staticmethod
+    def _surfaced_by(trace: TurnTrace, request_id: str) -> bool:
+        """Whether this request's surfaced attempt is still the Turn's current terminal error."""
+
+        owner = trace.terminal_error_by
+        return (
+            trace.terminal_error is not None and owner is not None
+            and owner[0] == request_id and owner[1] is trace.terminal_error
+        )
 
     def withdraw_terminal_error(self, turn_id: Optional[str], *, request_id: str) -> None:
         """Drop the terminal a handed-back request surfaced; it did not end the turn."""

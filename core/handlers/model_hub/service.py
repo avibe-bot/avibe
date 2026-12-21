@@ -8362,8 +8362,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         )
         source_label = self._source_label(config, source_id)
         quota_cut = self._attempt_quota_cut(
-            backend=backend, model_id=model_id, source_id=source_id, source_label=source_label,
-            reasoning_effort=reasoning_effort, decision=decision, outcome=outcome, resolution=resolution,
+            backend=backend, model_id=model_id, source_id=source_id, source_model_id=source_model_id,
+            source_label=source_label, reasoning_effort=reasoning_effort, decision=decision, outcome=outcome,
+            resolution=resolution,
         )
         return replace(
             produce_turn_outcome(
@@ -8386,16 +8387,21 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         backend: BackendName,
         model_id: str,
         source_id: str,
+        source_model_id: str,
         source_label: str,
         reasoning_effort: str | None,
         decision: ResolutionDecision,
         outcome: RawCallOutcome,
         resolution: ModelHubTurnResolution | None = None,
     ) -> QuotaCutEvidence | None:
-        """A surfaced attempt's quota cut, unless its route now owes the user an action.
+        """A surfaced attempt's quota cut, unless its route owes the user an action once the cut hop cools.
 
-        An interrupted route is no quota cut, even when a declined Source
-        transition leaves the projection without supply facts.
+        Judged on the prospective route, so it gives the same answer before and
+        after settlement: another hop that can still run keeps it a cut;
+        otherwise the exhausted hop counts as cooling (unless it already needs
+        action) and every other hop must be waiting too. A declined Source
+        transition that leaves the projection without supply facts changes
+        nothing here.
         """
 
         if decision.reason != "quota_exhausted":
@@ -8404,7 +8410,10 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             _config, resolution = self._inspect_terminal_chain(
                 backend=backend, model_id=model_id, reasoning_effort=reasoning_effort,
             )
-        if resolution.supply_status == "interrupted":
+        cut = [hop for hop in resolution.inspected_hops if (hop.source_id, hop.model_id) == (source_id, source_model_id)]
+        others = [hop for hop in resolution.inspected_hops if (hop.source_id, hop.model_id) != (source_id, source_model_id)]
+        waits = all(hop.runnable or hop.temporary_blocker for hop in cut) and all(hop.temporary_blocker for hop in others)
+        if not waits and not any(hop.runnable for hop in others):
             return None
         return attempt_quota_cut(
             decision, outcome, requested_model=model_id, source_id=source_id, source_label=source_label,
@@ -8648,7 +8657,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             # in the same step as its attempt, so that report cannot outrun it.
             quota_cut = self._attempt_quota_cut(
                 backend=resolved.backend, model_id=resolved.requested_model_id,
-                source_id=resolved.source_id, source_label=resolved.source_label,
+                source_id=resolved.source_id, source_model_id=resolved.model_id, source_label=resolved.source_label,
                 reasoning_effort=resolved.routing_effort, decision=decision, outcome=outcome,
             )
             if quota_cut is not None:

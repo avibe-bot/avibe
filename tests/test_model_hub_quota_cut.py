@@ -347,6 +347,87 @@ async def test_a_streamed_quota_survives_an_acknowledgement_that_outruns_its_set
         )
 
 
+STREAMED_QUOTA_CHUNK = b'data: {"type":"response.output_text.delta","sequence_number":1,"delta":"partial"}\n\n'
+
+
+async def _held_streamed_quota(service, model, *, while_held, ack_before_release: bool):
+    """Stream a quota cut, hold its settlement, run ``while_held``, acknowledge in either order, return the facts."""
+
+    paused, release = asyncio.Event(), asyncio.Event()
+    settle = service._settle_fallback_source
+
+    async def held(*args, **kwargs):
+        paused.set()
+        await release.wait()
+        return await settle(*args, **kwargs)
+
+    service._settle_fallback_source = held
+    async with gateway_client(service, "codex", model) as (gateway, client, url, headers):
+        registry = gateway.correlation
+
+        async def post(**body):
+            async with client.post(url, headers=headers, **body) as response:
+                await response.read()
+                return response.status
+
+        request = asyncio.create_task(post(json={"model": "shared-model", "stream": True}))
+        try:
+            await asyncio.wait_for(paused.wait(), 10)
+            await while_held(post)
+            if ack_before_release:
+                registry.fail_hub_attempt(TURN, error_kind="provider_error", diagnostic="quota reached")
+        finally:
+            release.set()
+        await asyncio.wait_for(request, 10)
+        if not ack_before_release:
+            registry.fail_hub_attempt(TURN, error_kind="provider_error", diagnostic="quota reached")
+        return registry.quota_cut_facts(TURN, backend="codex")
+
+
+async def _nothing(_post):
+    return None
+
+
+@pytest.mark.parametrize("ack_before_release", [True, False], ids=["early_ack", "late_ack"])
+@pytest.mark.parametrize("backup,cut", [("needs_action", False), ("runnable", True)])
+async def test_a_streamed_cut_is_judged_on_the_route_after_its_hop_cools(tmp_path, ack_before_release, backup, cut):
+    backup_source = _source(BACKUP, "Backup")
+    if backup == "needs_action":
+        backup_source.state = ModelHubSourceStateConfig(
+            status="needs_action", detail_key="models.source.needs_action.credential_revoked",
+        )
+    service, clock, models = configured_service(tmp_path, sources=[_source(TEAM, "Team"), backup_source])
+    service.adapter.live_handles.append(
+        LiveInvokeHandle(_quota(TEAM, http_status=200, stream_started=True), (STREAMED_QUOTA_CHUNK,)),
+    )
+    facts = await _held_streamed_quota(service, models["codex"], while_held=_nothing, ack_before_release=ack_before_release)
+    assert (facts is not None) is cut
+    if cut:
+        assert (facts.source_id, facts.stream_started) == (TEAM, True)
+
+
+@pytest.mark.parametrize("ack_before_release", [True, False], ids=["early_ack", "late_ack"])
+@pytest.mark.parametrize("later", ["served", "invalid_body"])
+async def test_a_later_request_that_ends_while_a_streamed_cut_settles_replaces_it(tmp_path, ack_before_release, later):
+    service, clock, models = configured_service(tmp_path, sources=[_source(TEAM, "Team")])
+    service.adapter.live_handles.extend([
+        LiveInvokeHandle(_quota(TEAM, http_status=200, stream_started=True), (STREAMED_QUOTA_CHUNK,)),
+        LiveInvokeHandle(_outcome(RawOutcomeKind.SUCCESS, status=200, source_id=TEAM), (b"{}",)),
+    ])
+
+    async def second_request(post):
+        # The caller read the quota frame and already sent its next request on the same Turn.
+        if later == "served":
+            assert await post(json={"model": "shared-model"}) == 200
+        else:
+            assert await post(data=b"not json") == 400
+
+    facts = await _held_streamed_quota(
+        service, models["codex"], while_held=second_request, ack_before_release=ack_before_release,
+    )
+    assert facts is None
+
+
 def _vibey_router(tmp_path, handles):
     source = _source(TEAM, "Team", vendor="anthropic", protocol="anthropic")
     service = _vibey_service(tmp_path, [source], handles=handles)
