@@ -67,6 +67,8 @@ K_CG_EVENT_FLAG_MASK_COMMAND = 0x100000
 K_CG_HID_EVENT_TAP = 0
 COMMA_KEYCODE = 43
 LOCK_HOLD_SECONDS = 30.0
+R6_STARTUP_DEADLINE_SECONDS = 180.0
+R6_SECOND_LINE_SLACK_SECONDS = 15.0
 MIN_WORKBENCH_WEB_NODES = 25
 
 
@@ -770,7 +772,11 @@ def _run_r1a(
             settle_seconds=0.3,
         )
 
-        # Tight continuous poll loop catching live progress notices AND the 3-second completion toast.
+        # Activate Desktop immediately after clicking Accept and poll continuously
+        # for progress notices, then drop HTTP polling once Workbench reload starts
+        # (`migration.completed` / bundled `/ready`) so the 3000 ms completion toast
+        # cannot be missed between slow AX/HTTP iterations.
+        ax_helper.activate_app(app_proc.pid)
         progress_map = {
             "takeover_stopping": copy["progress_stopping"],
             "takeover_starting": copy["progress_starting"],
@@ -779,24 +785,35 @@ def _run_r1a(
         ax_progress_seen: list[str] = []
         toast_seen = False
         bundled_ready_at: float | None = None
+        workbench_reload_at: float | None = None
         deadline = time.monotonic() + 180.0
         while time.monotonic() < deadline:
             if app_proc.poll() is not None:
                 raise base.AttachAssertionError(f"r1a_desktop_exited_{app_proc.returncode}")
+            if workbench_reload_at is None and bootstrap_log.is_file():
+                cur_post = "\n".join(
+                    bootstrap_log.read_text(encoding="utf-8", errors="replace").splitlines()[skip_lines:]
+                )
+                if _bootstrap_migration_steps_ok(cur_post)["completed_logged"]:
+                    workbench_reload_at = time.monotonic()
+                    ax_helper.activate_app(app_proc.pid)
             nodes = ax_helper.walk_app_ax_tree(app_proc.pid)
             for code, text in progress_map.items():
                 if code not in ax_progress_seen and _contains_label(nodes, text):
                     ax_progress_seen.append(code)
             if _contains_label(nodes, copy["toast_finished"]):
                 toast_seen = True
-            status_code, ready = _probe_ready_status(timeout=1.5)
-            if status_code == 200 and ready.get("ready") is True and ready.get("desktop_runtime_id") == runtime_id:
-                if bundled_ready_at is None:
+            if bundled_ready_at is None:
+                status_code, ready = _probe_ready_status(timeout=0.5)
+                if status_code == 200 and ready.get("ready") is True and ready.get("desktop_runtime_id") == runtime_id:
                     bundled_ready_at = time.monotonic()
                     ax_helper.activate_app(app_proc.pid)
-                if toast_seen or (time.monotonic() - bundled_ready_at) >= 10.0:
+            if bundled_ready_at is not None and workbench_reload_at is not None:
+                if toast_seen or (time.monotonic() - workbench_reload_at) >= 12.0:
                     break
-            time.sleep(0.25)
+            elif bundled_ready_at is not None and (time.monotonic() - bundled_ready_at) >= 50.0:
+                break
+            time.sleep(0.15 if (bundled_ready_at is not None or workbench_reload_at is not None) else 0.25)
 
         post_lines = bootstrap_log.read_text(encoding="utf-8", errors="replace").splitlines()[skip_lines:]
         post_bootstrap = "\n".join(post_lines)
@@ -1487,22 +1504,18 @@ def _run_r6(
         app_proc, app_pgid, app_known = matrix._launch_desktop(main_bundle.binary, desktop_env, case_root)
         ax_helper.activate_app(app_proc.pid)
 
-        # Wait for `/ready` to answer HTTP 503 `database_migrating`, then hold the lock
-        # for a full >= 30s while observing the Desktop bootstrap card's second line.
+        # Phase 1: Wait up to 180s for Desktop runtime preparation + `/ready` HTTP 503
+        # `database_migrating` so cold extraction cannot eat into the 30s lock-hold window.
         migrating_started_at: float | None = None
         ready_503_seen = False
         first_line_seen = False
         second_line_seen = False
         retry_seen_while_migrating = False
-        wait_deadline = time.monotonic() + 90.0
-        while time.monotonic() < wait_deadline:
+        startup_deadline = time.monotonic() + R6_STARTUP_DEADLINE_SECONDS
+        while time.monotonic() < startup_deadline:
             if app_proc.poll() is not None:
                 raise base.AttachAssertionError(f"r6_desktop_exited_{app_proc.returncode}")
             status_code, ready = _probe_ready_status(timeout=1.5)
-            if status_code == 503 and ready.get("code") == "database_migrating":
-                ready_503_seen = True
-                if migrating_started_at is None:
-                    migrating_started_at = time.monotonic()
             nodes = ax_helper.walk_app_ax_tree(app_proc.pid)
             if _contains_label(nodes, copy["bootstrap_starting"]):
                 first_line_seen = True
@@ -1517,10 +1530,37 @@ def _run_r6(
                 require_frame=True,
             ):
                 retry_seen_while_migrating = True
-            if migrating_started_at is not None and (time.monotonic() - migrating_started_at) >= LOCK_HOLD_SECONDS:
-                if second_line_seen or (time.monotonic() - migrating_started_at) >= LOCK_HOLD_SECONDS + 15.0:
-                    break
+            if status_code == 503 and ready.get("code") == "database_migrating":
+                ready_503_seen = True
+                migrating_started_at = time.monotonic()
+                break
             time.sleep(1.0)
+
+        # Phase 2: Separate hold loop of >= 30s (+ 15s slack for the SLOW_START_MS=15s
+        # second line) once `/ready` is answering 503 `database_migrating`.
+        if migrating_started_at is not None:
+            ax_helper.activate_app(app_proc.pid)
+            hold_deadline = migrating_started_at + LOCK_HOLD_SECONDS + R6_SECOND_LINE_SLACK_SECONDS
+            while time.monotonic() < hold_deadline:
+                if app_proc.poll() is not None:
+                    raise base.AttachAssertionError(f"r6_desktop_exited_{app_proc.returncode}")
+                nodes = ax_helper.walk_app_ax_tree(app_proc.pid)
+                if _contains_label(nodes, copy["bootstrap_starting"]):
+                    first_line_seen = True
+                if _contains_label(nodes, copy["bootstrap_database_migrating"]):
+                    second_line_seen = True
+                if ax_helper.match_nodes(
+                    nodes,
+                    roles=frozenset({"AXButton"}),
+                    in_web_area=True,
+                    dom_ids=frozenset({"retry"}),
+                    label_substrings=(copy["bootstrap_retry"].lower(),),
+                    require_frame=True,
+                ):
+                    retry_seen_while_migrating = True
+                if (time.monotonic() - migrating_started_at) >= LOCK_HOLD_SECONDS and second_line_seen:
+                    break
+                time.sleep(1.0)
 
         lock_held_seconds = (time.monotonic() - migrating_started_at) if migrating_started_at is not None else 0.0
 
