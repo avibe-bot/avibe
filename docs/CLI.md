@@ -268,7 +268,8 @@ vibe stop
 - Stops the main service
 - Stops the web UI server
 - **Terminates OpenCode server** — Use this when you need to restart OpenCode
-- Run from inside a desktop app's Runtime (for example, by an agent it started), stops only that Runtime. If the Avibe running here is another one, it stops nothing, explains why, and exits with status 3.
+- Refuses, and stops nothing, when this Avibe is managed by the desktop app. Stop it from the app. The refusal explains why and exits with status 3.
+- Refuses with exit status 3 when run from a shell that belongs to an Agent Session of this same Avibe home, and stops nothing.
 
 ### `vibe restart`
 

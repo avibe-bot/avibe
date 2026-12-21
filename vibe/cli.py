@@ -13872,6 +13872,42 @@ def cmd_desktop_stop_home(expect_runtime_id: str) -> int:
     )
 
 
+def _agent_session_in_stop_home() -> str | None:
+    # An accident guard for shell substitution, not a security boundary.
+    session_id = _default_session_id_from_caller(caller_context_from_env())
+    if not session_id:
+        return None
+
+    from core.managed_skills import BUILTIN_SKILLS_ROOT_ENV
+
+    # All backends bind the service's catalog before a command can retarget AVIBE_HOME.
+    # Prefer that origin: even distinct homes can have the same Bot Session ID.
+    root = os.environ.get(BUILTIN_SKILLS_ROOT_ENV)
+    if root and Path(root).name == "builtin-skills":
+        origin = paths.physical_home(Path(root).parent)
+        target = paths.physical_home(paths.get_vibe_remote_dir())
+        if origin == target:
+            return session_id
+        try:
+            return session_id if origin.samefile(target) else None
+        except OSError:
+            return None
+
+    # A service can start without a catalog. Never bootstrap or migrate a home to check it.
+    from storage.db import sqlite_engine_scope
+    from storage.project_access_service import session_exists
+
+    path = paths.get_sqlite_state_path()
+    if not path.is_file():
+        return None
+    try:
+        with sqlite_engine_scope(path, read_only=True) as engine, engine.connect() as conn:
+            return session_id if session_exists(conn, session_id) else None
+    except Exception:
+        # An unreadable database is not evidence that the caller belongs to this home.
+        return None
+
+
 def cmd_stop(*, expect_runtime_id: str | None = None):
     from vibe import runtime
     from vibe.desktop_runtime import desktop_caller_provenance
@@ -13898,6 +13934,16 @@ def cmd_stop(*, expect_runtime_id: str | None = None):
         and runtime._desktop_app_still_installed(os.environ)
     ):
         print(_desktop_managed_stop_refusal_message(), file=sys.stderr)
+        return 3
+
+    session_id = _agent_session_in_stop_home()
+    if session_id:
+        label = session_id if session_id.isprintable() else ascii(session_id)[1:-1]
+        print(
+            f"Not stopped: this shell belongs to an Agent Session ({label}). "
+            "Avibe is stopped by its user, from their own terminal, the tray or the app.",
+            file=sys.stderr,
+        )
         return 3
 
     return _execute_home_stop(
