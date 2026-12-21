@@ -78,19 +78,22 @@ export interface SessionCardProps {
   session: BoardCard;
   /** True in the two quiet columns (`wait`, `done`): compact two-line card (or title alone if no self-description). */
   dense?: boolean;
-  /** Optional selection outline (kept for kit parity; no panel opens in C1). */
+  /** Mint outline marking the card whose Session panel is currently open. */
   selected?: boolean;
+  /** When true, renders as a button opening the Session panel (supports Enter and Space). */
+  opensPanel?: boolean;
   /** Render working dots still at full opacity (for static captures). */
   still?: boolean;
   /** Reference epoch (ms) for relative card age. */
   now?: number;
   /** Optional click handler; when provided, plain clicks invoke it instead of default anchor navigation. */
-  onOpen?: (sessionId: string) => void;
+  onOpen?: (sessionId: string, triggerEl?: HTMLElement | null) => void;
   className?: string;
 }
 
 /**
- * One Session on the board: a direct link to its chat (`/chat/<sessionId>`).
+ * One Session on the board: opens its Session panel when `opensPanel` is true (button with Enter/Space),
+ * or links directly to its chat (`/chat/<sessionId>`).
  * Full card (`stuck`, `go`) shows mark, title (at most two lines), optional age/「找你」,
  * optional self-description (`line`), stuck-on reason in ink, and optional 「X 派出」.
  * Dense card (`wait`, `done`) shows mark, title, optional 「找你」, and optional 「等 X」 / `line`.
@@ -100,6 +103,7 @@ export function SessionCard({
   session,
   dense = false,
   selected = false,
+  opensPanel = false,
   still = false,
   now,
   onOpen,
@@ -109,13 +113,17 @@ export function SessionCard({
   const inRouter = useInRouterContext();
   const href = `/chat/${encodeURIComponent(session.id)}`;
 
-  const handleClick = (event: React.MouseEvent<HTMLAnchorElement>) => {
+  const handleLinkClick = (event: React.MouseEvent<HTMLAnchorElement>) => {
     if (!onOpen) return;
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) {
       return;
     }
     event.preventDefault();
     onOpen(session.id);
+  };
+
+  const handleButtonClick = (event: React.MouseEvent<HTMLButtonElement>) => {
+    onOpen?.(session.id, event.currentTarget);
   };
 
   const finds = session.hasAsk ? (
@@ -210,26 +218,40 @@ export function SessionCard({
     );
   }
 
-  const commonProps = {
+  const commonDataProps = {
     'data-live-session': session.id,
     'data-live-card': session.id,
     'data-live-m': `card:${session.id}`,
     'data-live-travel-id': `card:${session.id}`,
     'data-phase': session.hold ? 'blocked' : session.phase,
-    onClick: handleClick,
+    'data-selected': selected ? 'true' : undefined,
     className: cardClassName,
   };
 
+  if (opensPanel) {
+    return (
+      <button
+        type="button"
+        aria-haspopup="dialog"
+        aria-expanded={selected}
+        onClick={handleButtonClick}
+        {...commonDataProps}
+      >
+        {content}
+      </button>
+    );
+  }
+
   if (inRouter) {
     return (
-      <Link to={href} {...commonProps}>
+      <Link to={href} onClick={handleLinkClick} {...commonDataProps}>
         {content}
       </Link>
     );
   }
 
   return (
-    <a href={href} {...commonProps}>
+    <a href={href} onClick={handleLinkClick} {...commonDataProps}>
       {content}
     </a>
   );
@@ -419,6 +441,8 @@ export interface BoardProps {
   lanes: readonly BoardLane[];
   counts: Record<BoardPhase, number>;
   selected?: string;
+  /** When true, cards render as buttons opening the Session panel instead of chat links. */
+  opensPanel?: boolean;
   /** Quiet-column card cap per lane on desktop (default 5). */
   fold?: number;
   asks?: boolean;
@@ -427,7 +451,7 @@ export interface BoardProps {
   active?: boolean;
   still?: boolean;
   now?: number;
-  onOpenSession?: (sessionId: string) => void;
+  onOpenSession?: (sessionId: string, triggerEl?: HTMLElement | null) => void;
   onOpenList?: (botHandle: string | null, triggerEl?: HTMLButtonElement | null) => void;
   openListBotHandle?: string | null;
   renderAsks?: (lane: BoardLane, trigger: React.ReactElement) => React.ReactNode;
@@ -442,6 +466,7 @@ export function Board({
   lanes,
   counts,
   selected,
+  opensPanel = false,
   fold,
   asks = true,
   showCounts = true,
@@ -541,6 +566,7 @@ export function Board({
                           session={session}
                           dense={column.quiet}
                           selected={session.id === selected}
+                          opensPanel={opensPanel}
                           still={still}
                           now={now}
                           onOpen={onOpenSession}
@@ -775,12 +801,14 @@ export interface BoardPhoneProps {
   /** Optional explicit starting/forced column (used by tests and static captures). */
   picked?: BoardPhase;
   selected?: string;
+  /** When true, cards render as buttons opening the Session panel instead of chat links. */
+  opensPanel?: boolean;
   embedded?: boolean;
   asks?: boolean;
   showCounts?: boolean;
   still?: boolean;
   now?: number;
-  onOpenSession?: (sessionId: string) => void;
+  onOpenSession?: (sessionId: string, triggerEl?: HTMLElement | null) => void;
   onOpenList?: (botHandle: string | null, triggerEl?: HTMLButtonElement | null) => void;
   renderAsks?: (lane: BoardLane, trigger: React.ReactElement) => React.ReactNode;
   onCollapse?: () => void;
@@ -806,6 +834,7 @@ export function BoardPhone({
   open = true,
   picked: pickedOverride,
   selected,
+  opensPanel = false,
   embedded = false,
   asks = true,
   showCounts = true,
@@ -963,6 +992,7 @@ export function BoardPhone({
                       session={session}
                       dense={isQuietPhase(phase)}
                       selected={session.id === selected}
+                      opensPanel={opensPanel}
                       still={still}
                       now={now}
                       onOpen={onOpenSession}

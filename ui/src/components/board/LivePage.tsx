@@ -17,16 +17,20 @@ import {
   buildAskOpenNavigation,
   deriveBoard,
   deriveGlance,
+  open as openAsks,
   useAsks,
   useBoard,
   useWhiteboardEnabled,
+  type BoardCard,
   type BoardLane,
   type BoardPhase,
   type BoardViewModel,
   type GlanceAskItem,
   type GlanceLane,
   type GlanceViewModel,
+  type SessionDispatchRow,
 } from '@/lib/board';
+import type { BotAvatar } from '@/lib/bots';
 import { APP_SHELL_SCROLL_ID, writeAppShellScrollTop } from '@/lib/mobileProjectsListMemory';
 import { useMotionPreference } from '@/lib/motion';
 import { useIsMobile } from '@/lib/useIsMobile';
@@ -36,6 +40,12 @@ import { useMinute } from '@/lib/useMinute';
 import { AsksListPopover } from './AsksListContainer';
 import { Board, BoardPhone, HandlePill, PageTitle } from './Board';
 import { Glance } from './Glance';
+import {
+  SessionPanelContainer,
+  type SessionPanelLane,
+  type SessionPanelParentLink,
+  type SessionPanelSession,
+} from './SessionPanel';
 
 /** Minimum container width (px) for the four-column desktop board; narrower containers use the phone form. */
 export const BOARD_DESKTOP_MIN_WIDTH = 880;
@@ -51,20 +61,33 @@ function readBoardToken(state: unknown): string | null {
   return typeof token === 'string' ? token : null;
 }
 
+function readPanelDepth(state: unknown): number {
+  if (!state || typeof state !== 'object') return 0;
+  const depth = (state as Record<string, unknown>).__livePanelDepth;
+  return typeof depth === 'number' && Number.isFinite(depth) && depth > 0 ? Math.floor(depth) : 0;
+}
+
 /**
- * Syncs open/close state with React Router's history so browser/Android/iOS Back closes an open
- * board instead of leaving the Inbox, closing by pill pops that single entry (no double entries),
- * and a reload or deep link lands closed.
+ * Syncs open/close state and in-panel navigation depth with React Router's history:
+ * - Level 0: closed Inbox (no `__liveBoardToken`).
+ * - Level 1: board open (`__liveBoardToken`, `__livePanelDepth: 0`).
+ * - Level 1 + d: board open with Session panel at stack depth `d >= 1`.
+ * System/browser Back steps one panel back, then closes the panel, then closes the board;
+ * closing the panel or board pops all synthetic entries cleanly in one step; reload lands closed.
  */
 function LivePageHistorySync({
   open,
   morphing = false,
+  panelDepth = 0,
   onBackClose,
+  onPanelBackToDepth,
   token: tokenProp,
 }: {
   open: boolean;
   morphing?: boolean;
+  panelDepth?: number;
   onBackClose: () => void;
+  onPanelBackToDepth?: (depth: number) => void;
   token?: string;
 }) {
   const location = useLocation();
@@ -72,12 +95,16 @@ function LivePageHistorySync({
   const [generatedToken] = React.useState(() => `${LIVE_BOARD_BOOT_ID}:${++liveBoardTokenSeq}`);
   const token = tokenProp ?? generatedToken;
   const active = open || morphing;
+  const clampedDepth = active ? Math.max(0, Math.floor(panelDepth)) : 0;
+  const targetLevel = active ? 1 + clampedDepth : 0;
+
+  const onTokenEntry = readBoardToken(location.state) === token;
+  const currentLevel = onTokenEntry ? 1 + readPanelDepth(location.state) : 0;
+
   const prevActiveRef = React.useRef(active);
   const prevMorphingRef = React.useRef(morphing);
   const hasEntryRef = React.useRef(false);
-  const poppingOwnRef = React.useRef(false);
-
-  const onTokenEntry = readBoardToken(location.state) === token;
+  const pendingPopTargetRef = React.useRef<number | null>(null);
 
   React.useEffect(() => {
     const wasActive = prevActiveRef.current;
@@ -91,59 +118,91 @@ function LivePageHistorySync({
     // the handle and reversed back to settled open, restore the single board history entry.
     const settledOpenAfterMorph = wasMorphing && !morphing && open;
 
+    if (becameInactive) {
+      if (hasEntryRef.current || currentLevel > 0) {
+        hasEntryRef.current = false;
+        if (currentLevel > 0) {
+          pendingPopTargetRef.current = 0;
+          navigate(-currentLevel);
+        }
+      }
+      return;
+    }
+
     if (becameActive || settledOpenAfterMorph) {
-      if (!onTokenEntry && !hasEntryRef.current) {
+      if (currentLevel === 0 && !hasEntryRef.current) {
         hasEntryRef.current = true;
-        poppingOwnRef.current = false;
+        pendingPopTargetRef.current = null;
         const baseState =
           location.state && typeof location.state === 'object'
             ? (location.state as Record<string, unknown>)
             : {};
         navigate(
           { pathname: location.pathname, search: location.search, hash: location.hash },
-          { state: { ...baseState, __liveBoardToken: token } },
+          { state: { ...baseState, __liveBoardToken: token, __livePanelDepth: 0 } },
         );
-      } else if (onTokenEntry) {
+      } else if (currentLevel > 0) {
         hasEntryRef.current = true;
-        poppingOwnRef.current = false;
+        pendingPopTargetRef.current = null;
       }
-    } else if (becameInactive && (hasEntryRef.current || onTokenEntry)) {
-      hasEntryRef.current = false;
-      if (onTokenEntry) {
-        poppingOwnRef.current = true;
-        navigate(-1);
-      }
+      return;
+    }
+
+    if (!open || morphing) return;
+
+    // Board is settled open: sync panel stack depth entries.
+    if (targetLevel > currentLevel && currentLevel >= 1) {
+      const nextDepth = currentLevel; // push 1 step at a time (currentLevel = 1 + prevDepth)
+      pendingPopTargetRef.current = null;
+      const baseState =
+        location.state && typeof location.state === 'object'
+          ? (location.state as Record<string, unknown>)
+          : {};
+      navigate(
+        { pathname: location.pathname, search: location.search, hash: location.hash },
+        { state: { ...baseState, __liveBoardToken: token, __livePanelDepth: nextDepth } },
+      );
+    } else if (targetLevel < currentLevel && currentLevel > 1) {
+      pendingPopTargetRef.current = targetLevel;
+      navigate(targetLevel - currentLevel);
     }
   }, [
     active,
+    currentLevel,
     location.hash,
     location.pathname,
     location.search,
     location.state,
     morphing,
     navigate,
-    onTokenEntry,
     open,
+    targetLevel,
     token,
   ]);
 
-  const prevOnTokenRef = React.useRef(onTokenEntry);
+  const prevLevelRef = React.useRef(currentLevel);
   // Run before paint so a history-restore Back lands closed on frame 0 with zero open/morph flash.
   React.useLayoutEffect(() => {
-    const wasOnToken = prevOnTokenRef.current;
-    prevOnTokenRef.current = onTokenEntry;
+    const prevLevel = prevLevelRef.current;
+    prevLevelRef.current = currentLevel;
 
-    if (wasOnToken && !onTokenEntry) {
-      if (poppingOwnRef.current) {
-        poppingOwnRef.current = false;
+    if (currentLevel < prevLevel) {
+      if (pendingPopTargetRef.current !== null && currentLevel <= pendingPopTargetRef.current) {
+        pendingPopTargetRef.current = null;
+        if (currentLevel === 0) hasEntryRef.current = false;
         return;
       }
-      hasEntryRef.current = false;
-      if (active) {
-        onBackClose();
+      pendingPopTargetRef.current = null;
+      if (currentLevel === 0) {
+        hasEntryRef.current = false;
+        if (active) {
+          onBackClose();
+        }
+      } else {
+        onPanelBackToDepth?.(currentLevel - 1);
       }
     }
-  }, [active, onBackClose, onTokenEntry]);
+  }, [active, currentLevel, onBackClose, onPanelBackToDepth]);
 
   return null;
 }
@@ -239,8 +298,15 @@ export interface LivePageProps {
   /** Optional desktop quiet-column card cap override (defaults to `deriveBoard`'s pre-folded slice). */
   fold?: number;
   selectedSessionId?: string;
+  /** When true, Session cards render as buttons opening the panel instead of chat links. */
+  opensPanel?: boolean;
+  /** Optional open Session panel overlay (desktop floating glass side panel; phone bottom sheet). */
+  panel?: React.ReactNode;
+  /** Current in-panel navigation depth (0 when closed), used when `manageHistory` is true. */
+  panelDepth?: number;
+  onPanelBackToDepth?: (depth: number) => void;
   onOpenAsk?: (ask: GlanceAskItem) => void;
-  onOpenSession?: (sessionId: string) => void;
+  onOpenSession?: (sessionId: string, triggerEl?: HTMLElement | null) => void;
   onOpenList?: (botHandle: string | null, triggerEl?: HTMLButtonElement | null) => void;
   openListBotHandle?: string | null;
   renderAsksTrigger?: (
@@ -272,6 +338,10 @@ export function LivePage({
   now,
   fold,
   selectedSessionId,
+  opensPanel = false,
+  panel,
+  panelDepth = 0,
+  onPanelBackToDepth,
   onOpenAsk,
   onOpenSession,
   onOpenList,
@@ -455,7 +525,13 @@ export function LivePage({
       className={clsx('@container relative w-full', open && !phone && 'h-full', className)}
     >
       {inRouter && manageHistory && (
-        <LivePageHistorySync open={open} morphing={morphing} onBackClose={handleBackClose} />
+        <LivePageHistorySync
+          open={open}
+          morphing={morphing}
+          panelDepth={panelDepth}
+          onBackClose={handleBackClose}
+          onPanelBackToDepth={onPanelBackToDepth}
+        />
       )}
       {/* Phone full-screen aurora backdrop (fades over BrandHeader, TabBar, and Inbox during morph). */}
       {phone && (
@@ -529,12 +605,14 @@ export function LivePage({
             open={open}
             picked={phonePicked}
             selected={selectedSessionId}
+            opensPanel={opensPanel}
             still={still}
             now={now}
             onOpenSession={onOpenSession}
             onOpenList={onOpenList}
             renderAsks={open && renderAsksTrigger ? renderSheetBoardAsks : undefined}
           />
+          {open && panel}
         </div>
       ) : (
         <div
@@ -561,6 +639,7 @@ export function LivePage({
                 open={open}
                 picked={phonePicked}
                 selected={selectedSessionId}
+                opensPanel={opensPanel}
                 embedded
                 still={still}
                 now={now}
@@ -576,6 +655,7 @@ export function LivePage({
                 fold={fold}
                 active={open}
                 selected={selectedSessionId}
+                opensPanel={opensPanel}
                 still={still}
                 now={now}
                 onOpenSession={onOpenSession}
@@ -585,6 +665,16 @@ export function LivePage({
               />
             )}
           </div>
+          {open && panel && (
+            <div
+              data-live-panel-host=""
+              className="pointer-events-none fixed inset-y-6 right-4 z-30 flex w-104 max-w-[calc(100vw-2rem)] items-start justify-end sm:right-8 sm:max-w-[calc(100vw-4rem)]"
+            >
+              <div className="pointer-events-auto flex max-h-full w-full flex-col">
+                {panel}
+              </div>
+            </div>
+          )}
           <div
             data-live-handle-bar=""
             className="pointer-events-none sticky bottom-[calc(0.875rem+env(safe-area-inset-bottom))] z-20 mt-auto flex justify-center"
@@ -619,6 +709,119 @@ export interface LiveBoardMountProps {
   className?: string;
 }
 
+interface PanelSessionRef {
+  id: string;
+  title: string;
+  phase: BoardPhase;
+  stateAt: string;
+  line: string | null;
+  waitsOn: string | null;
+  hold: boolean;
+  laneKey: string;
+  laneBot: string | null;
+  laneName: string;
+  laneAvatar: BotAvatar | null;
+  parentId: string | null;
+  parentTitle: string | null;
+}
+
+function findBoardCardAndLane(
+  boardVm: BoardViewModel,
+  sessionId: string,
+): { card: BoardCard; lane: BoardLane } | null {
+  for (const lane of boardVm.lanes) {
+    for (const column of Object.values(lane.columns)) {
+      for (const card of column.sessions) {
+        if (card.id === sessionId) return { card, lane };
+      }
+    }
+  }
+  return null;
+}
+
+function cardToPanelRef(card: BoardCard, lane: BoardLane): PanelSessionRef {
+  return {
+    id: card.id,
+    title: card.title,
+    phase: card.phase,
+    stateAt: card.stateAt,
+    line: card.line,
+    waitsOn: card.waitsOn,
+    hold: card.hold,
+    laneKey: lane.key,
+    laneBot: lane.bot,
+    laneName: lane.name,
+    laneAvatar: lane.avatar,
+    parentId: card.parentId ?? null,
+    parentTitle: card.parent,
+  };
+}
+
+function resolveLivePanelRef(ref: PanelSessionRef, boardVm: BoardViewModel): PanelSessionRef {
+  const found = findBoardCardAndLane(boardVm, ref.id);
+  if (found) {
+    const live = cardToPanelRef(found.card, found.lane);
+    return {
+      ...live,
+      parentId: live.parentId ?? ref.parentId,
+      parentTitle: live.parentTitle ?? ref.parentTitle,
+    };
+  }
+  const lane = boardVm.lanes.find((item) => item.key === ref.laneKey);
+  if (!lane) return ref;
+  return {
+    ...ref,
+    laneName: lane.name,
+    laneAvatar: lane.avatar,
+  };
+}
+
+function resolveParentTarget(
+  current: PanelSessionRef,
+  boardVm: BoardViewModel,
+): PanelSessionRef | null {
+  if (current.parentId) {
+    const byId = findBoardCardAndLane(boardVm, current.parentId);
+    if (byId) return cardToPanelRef(byId.card, byId.lane);
+    return {
+      id: current.parentId,
+      title: current.parentTitle ?? current.parentId,
+      phase: 'done',
+      stateAt: '',
+      line: null,
+      waitsOn: null,
+      hold: false,
+      laneKey: current.laneKey,
+      laneBot: current.laneBot,
+      laneName: current.laneName,
+      laneAvatar: current.laneAvatar,
+      parentId: null,
+      parentTitle: null,
+    };
+  }
+  if (!current.parentTitle) return null;
+  // Prefer a matching card in the same lane first, then fall back across lanes.
+  const sameLane = boardVm.lanes.find((lane) => lane.key === current.laneKey);
+  if (sameLane) {
+    for (const column of Object.values(sameLane.columns)) {
+      const hit = column.sessions.find(
+        (card) => card.id !== current.id && card.title === current.parentTitle,
+      );
+      if (hit) return cardToPanelRef(hit, sameLane);
+    }
+  }
+  for (const lane of boardVm.lanes) {
+    if (lane.key === current.laneKey) continue;
+    for (const column of Object.values(lane.columns)) {
+      const hit = column.sessions.find(
+        (card) => card.id !== current.id && card.title === current.parentTitle,
+      );
+      if (hit) return cardToPanelRef(hit, lane);
+    }
+  }
+  return null;
+}
+
 function LiveBoardMountActive({
   open,
   onOpenChange,
@@ -634,16 +837,40 @@ function LiveBoardMountActive({
   const navigate = useNavigate();
   const [historyToken] = React.useState(() => `${LIVE_BOARD_BOOT_ID}:${++liveBoardTokenSeq}`);
   const onBoardHistoryEntry = readBoardToken(location.state) === historyToken;
+  const currentHistoryPanelDepth = onBoardHistoryEntry ? readPanelDepth(location.state) : 0;
   const unsavedChanges = React.useContext(UnsavedChangesContext);
   const { botForHandle, displayName } = useBots();
   const board = useBoard({ enabled: true });
   const asks = useAsks({ enabled: true });
   const minute = useMinute();
   const [openLaneKey, setOpenLaneKey] = React.useState<string | null>(null);
+  const [panelStack, setPanelStack] = React.useState<PanelSessionRef[]>([]);
   const [morphing, setMorphing] = React.useState(false);
   const lastAsksTriggerRef = React.useRef<HTMLButtonElement | null>(null);
+  const lastPanelTriggerRef = React.useRef<HTMLElement | null>(null);
+  const lastPanelRootIdRef = React.useRef<string | null>(null);
   const liveBackCloseRef = React.useRef<((options?: { immediate?: boolean }) => void) | null>(null);
   const navigatedAwayRef = React.useRef(false);
+  const pendingChatNavRef = React.useRef<{
+    to: string;
+    options?: { replace?: boolean; state?: unknown };
+  } | null>(null);
+
+  React.useLayoutEffect(() => {
+    const pending = pendingChatNavRef.current;
+    if (!pending) return;
+    if (currentHistoryPanelDepth > 0) return;
+    pendingChatNavRef.current = null;
+    const replace = pending.options?.replace ?? onBoardHistoryEntry;
+    const navOptions =
+      replace || pending.options?.state !== undefined
+        ? {
+            ...(replace ? { replace: true } : {}),
+            ...(pending.options?.state !== undefined ? { state: pending.options.state } : {}),
+          }
+        : undefined;
+    navigate(pending.to, navOptions);
+  }, [currentHistoryPanelDepth, navigate, onBoardHistoryEntry]);
 
   React.useEffect(() => {
     if (!open && !morphing) {
@@ -734,6 +961,7 @@ function LiveBoardMountActive({
   // Never strand the Inbox hidden if the board feed turns off or empties while open.
   React.useEffect(() => {
     if (open && !visible && !board.loading) {
+      setPanelStack([]);
       onOpenChange(false);
     }
   }, [board.loading, onOpenChange, open, visible]);
@@ -741,6 +969,9 @@ function LiveBoardMountActive({
   const handleOpenChange = React.useCallback(
     (nextOpen: boolean) => {
       setOpenLaneKey(null);
+      if (!nextOpen) {
+        setPanelStack([]);
+      }
       lastAsksTriggerRef.current = null;
       navigatedAwayRef.current = false;
       onOpenChange(nextOpen);
@@ -770,10 +1001,16 @@ function LiveBoardMountActive({
       if (!authorization) return;
       setOpenLaneKey(null);
       lastAsksTriggerRef.current = null;
-      // Consume the board's extra Inbox history entry when navigating away to a chat so
-      // pressing Back from that chat returns directly to closed Inbox with no duplicate entry.
+      // Consume the board's and panel's extra Inbox history entries when navigating away to a chat
+      // so pressing Back from that chat returns directly to closed Inbox with no duplicate entry.
       authorization.runNavigation(() => {
         const nav = buildNav();
+        markNavigatedAwayIfOpen();
+        if (currentHistoryPanelDepth > 0) {
+          pendingChatNavRef.current = nav;
+          navigate(-currentHistoryPanelDepth);
+          return;
+        }
         const replace = nav.options?.replace ?? onBoardHistoryEntry;
         const navOptions =
           replace || nav.options?.state !== undefined
@@ -782,11 +1019,10 @@ function LiveBoardMountActive({
                 ...(nav.options?.state !== undefined ? { state: nav.options.state } : {}),
               }
             : undefined;
-        markNavigatedAwayIfOpen();
         navigate(nav.to, navOptions);
       });
     },
-    [markNavigatedAwayIfOpen, navigate, onBoardHistoryEntry, unsavedChanges],
+    [currentHistoryPanelDepth, markNavigatedAwayIfOpen, navigate, onBoardHistoryEntry, unsavedChanges],
   );
 
   const handleOpenAsk = React.useCallback(
@@ -802,12 +1038,172 @@ function LiveBoardMountActive({
     [asks, onBoardHistoryEntry, runAuthorizedNavigation],
   );
 
-  const handleOpenSession = React.useCallback(
+  const handleOpenChat = React.useCallback(
     (sessionId: string) => {
       runAuthorizedNavigation(() => ({ to: `/chat/${encodeURIComponent(sessionId)}` }));
     },
     [runAuthorizedNavigation],
   );
+
+  const handleOpenSession = React.useCallback(
+    (sessionId: string, triggerEl?: HTMLElement | null) => {
+      const found = findBoardCardAndLane(boardVm, sessionId);
+      if (!found) {
+        handleOpenChat(sessionId);
+        return;
+      }
+      setOpenLaneKey(null);
+      lastPanelTriggerRef.current = triggerEl ?? null;
+      lastPanelRootIdRef.current = sessionId;
+      setPanelStack([cardToPanelRef(found.card, found.lane)]);
+    },
+    [boardVm, handleOpenChat],
+  );
+
+  const handleClosePanel = React.useCallback(() => {
+    setPanelStack([]);
+  }, []);
+
+  const handlePanelBackToDepth = React.useCallback((nextDepth: number) => {
+    if (pendingChatNavRef.current) return;
+    setPanelStack((prev) => (nextDepth <= 0 ? [] : prev.slice(0, nextDepth)));
+  }, []);
+
+  const restorePanelTriggerFocus = React.useCallback(() => {
+    const saved = lastPanelTriggerRef.current;
+    lastPanelTriggerRef.current = null;
+    if (saved && saved.isConnected && !saved.closest('[inert]')) {
+      saved.focus({ preventScroll: true });
+      return;
+    }
+    const boardLayer = document.querySelector<HTMLElement>('[data-live-layer="board"]');
+    const rootId = lastPanelRootIdRef.current;
+    const cardFallback = rootId
+      ? Array.from(boardLayer?.querySelectorAll<HTMLElement>('[data-live-card]') ?? []).find(
+          (el) => el.dataset.liveCard === rootId && !el.closest('[inert]'),
+        )
+      : undefined;
+    const fallback =
+      cardFallback ??
+      boardLayer?.querySelector<HTMLElement>('[data-live-handle="open"]') ??
+      boardLayer?.querySelector<HTMLElement>('[data-live-title]');
+    fallback?.focus({ preventScroll: true });
+  }, []);
+
+  // Return keyboard focus to the card that opened the desktop side panel once it closes.
+  const panelOpen = open && panelStack.length > 0;
+  const prevDesktopPanelOpenRef = React.useRef(panelOpen && !phone);
+  React.useEffect(() => {
+    const isDesktopPanelOpen = panelOpen && !phone;
+    const wasDesktopPanelOpen = prevDesktopPanelOpenRef.current;
+    prevDesktopPanelOpenRef.current = isDesktopPanelOpen;
+    if (wasDesktopPanelOpen && !isDesktopPanelOpen && open && !phone) {
+      restorePanelTriggerFocus();
+    }
+  }, [open, panelOpen, phone, restorePanelTriggerFocus]);
+
+  const activePanelRef = React.useMemo(() => {
+    if (!panelOpen) return null;
+    const top = panelStack[panelStack.length - 1];
+    return top ? resolveLivePanelRef(top, boardVm) : null;
+  }, [boardVm, panelOpen, panelStack]);
+
+  const activePanelSession = React.useMemo<SessionPanelSession | null>(() => {
+    if (!activePanelRef) return null;
+    return {
+      id: activePanelRef.id,
+      title: activePanelRef.title,
+      phase: activePanelRef.phase,
+      stateAt: activePanelRef.stateAt,
+      line: activePanelRef.line,
+      waitsOn: activePanelRef.waitsOn,
+      hold: activePanelRef.hold,
+    };
+  }, [activePanelRef]);
+
+  const activePanelLane = React.useMemo<SessionPanelLane | null>(() => {
+    if (!activePanelRef) return null;
+    return {
+      bot: activePanelRef.laneBot,
+      name: activePanelRef.laneName,
+      avatar: activePanelRef.laneAvatar,
+    };
+  }, [activePanelRef]);
+
+  const activePanelAsks = React.useMemo<GlanceAskItem[]>(() => {
+    if (!activePanelRef || !asks.enabled) return [];
+    return openAsks(asks.rows)
+      .filter((row) => row.session_id === activePanelRef.id)
+      .map((envelope) => ({
+        kind: 'envelope',
+        id: envelope.message_id,
+        when: envelope.when,
+        subject: envelope.subject,
+        envelope,
+      }));
+  }, [activePanelRef, asks.enabled, asks.rows]);
+
+  const handleOpenPanelRef = React.useCallback((nextRef: PanelSessionRef) => {
+    setPanelStack((prev) => {
+      if (prev.length >= 2 && prev[prev.length - 2].id === nextRef.id) {
+        return prev.slice(0, -1);
+      }
+      return [...prev, nextRef];
+    });
+  }, []);
+
+  const handleOpenDispatchRow = React.useCallback(
+    (row: SessionDispatchRow) => {
+      if (!activePanelRef) return;
+      const onBoard = findBoardCardAndLane(boardVm, row.session_id);
+      const nextRef: PanelSessionRef = onBoard
+        ? {
+            ...cardToPanelRef(onBoard.card, onBoard.lane),
+            parentId: onBoard.card.parentId ?? activePanelRef.id,
+            parentTitle: onBoard.card.parent ?? activePanelRef.title,
+          }
+        : {
+            id: row.session_id,
+            title: row.title,
+            phase: row.state,
+            stateAt: row.state_at,
+            line: row.line,
+            waitsOn: null,
+            hold: row.blocked,
+            laneKey: activePanelRef.laneKey,
+            laneBot: activePanelRef.laneBot,
+            laneName: activePanelRef.laneName,
+            laneAvatar: activePanelRef.laneAvatar,
+            parentId: activePanelRef.id,
+            parentTitle: activePanelRef.title,
+          };
+      handleOpenPanelRef(nextRef);
+    },
+    [activePanelRef, boardVm, handleOpenPanelRef],
+  );
+
+  const activePanelParent = React.useMemo<SessionPanelParentLink | null>(() => {
+    if (!activePanelRef) return null;
+    if (panelStack.length >= 2) {
+      const prev = resolveLivePanelRef(panelStack[panelStack.length - 2], boardVm);
+      return {
+        title: prev.title,
+        onOpen: () => setPanelStack((stack) => (stack.length > 1 ? stack.slice(0, -1) : stack)),
+      };
+    }
+    if (!activePanelRef.parentTitle) return null;
+    const resolved = resolveParentTarget(activePanelRef, boardVm);
+    return {
+      title: activePanelRef.parentTitle,
+      onOpen: resolved ? () => handleOpenPanelRef(resolved) : undefined,
+    };
+  }, [activePanelRef, boardVm, handleOpenPanelRef, panelStack]);
+
+  const selectedSessionId = React.useMemo(() => {
+    if (!panelOpen || !activePanelRef) return undefined;
+    if (findBoardCardAndLane(boardVm, activePanelRef.id)) return activePanelRef.id;
+    return panelStack[0]?.id;
+  }, [activePanelRef, boardVm, panelOpen, panelStack]);
 
   const restoreSheetTriggerFocus = React.useCallback((laneKey: string, event: Event) => {
     event.preventDefault();
@@ -854,6 +1250,7 @@ function LiveBoardMountActive({
   );
 
   const handleMountBackClose = React.useCallback(() => {
+    setPanelStack([]);
     const immediate = navigatedAwayRef.current;
     navigatedAwayRef.current = false;
     if (liveBackCloseRef.current) {
@@ -863,12 +1260,40 @@ function LiveBoardMountActive({
     }
   }, [handleOpenChange]);
 
+  const nowMs = minute * 60_000;
+  const panelNode = panelOpen ? (
+    <SessionPanelContainer
+      session={activePanelSession}
+      lane={activePanelLane}
+      parent={activePanelParent}
+      asks={activePanelAsks}
+      form={phone ? 'sheet' : 'side'}
+      enabled
+      still={still}
+      now={nowMs}
+      onClose={handleClosePanel}
+      onOpenDispatch={handleOpenDispatchRow}
+      onOpenAsk={handleOpenAsk}
+      onOpenChat={handleOpenChat}
+      onCloseAutoFocus={
+        phone
+          ? (event) => {
+              event.preventDefault();
+              restorePanelTriggerFocus();
+            }
+          : undefined
+      }
+    />
+  ) : null;
+
   return (
     <>
       <LivePageHistorySync
         open={open && visible}
         morphing={morphing && visible}
+        panelDepth={pendingChatNavRef.current ? 0 : panelOpen ? panelStack.length : 0}
         onBackClose={handleMountBackClose}
+        onPanelBackToDepth={handlePanelBackToDepth}
         token={historyToken}
       />
       {visible && (
@@ -880,7 +1305,10 @@ function LiveBoardMountActive({
           phone={phone}
           phonePicked={phonePicked}
           still={still}
-          now={minute * 60_000}
+          now={nowMs}
+          selectedSessionId={selectedSessionId}
+          opensPanel
+          panel={panelNode}
           onOpenAsk={handleOpenAsk}
           onOpenSession={handleOpenSession}
           onOpenList={asks.enabled ? handleOpenList : undefined}

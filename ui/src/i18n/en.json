@@ -10377,6 +10377,15 @@
       "remove": "Send as an ordinary message",
       "stale": "This has changed. Send again as an ordinary message.",
       "conflict": "Not sent. Try again."
+    },
+    "panel": {
+      "wrote": "it wrote this {{age}}",
+      "doing": "Doing",
+      "stuckAt": "Stopped at",
+      "finds": "For you",
+      "dispatched": "It started",
+      "toChat": "Open its chat",
+      "close": "Close"
     }
   }
 }

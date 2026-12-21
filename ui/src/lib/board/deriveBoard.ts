@@ -60,6 +60,8 @@ export interface BoardCard {
   waitsOn: string | null;
   /** ISO timestamp of the Session's current state (empty string if omitted by feed). */
   stateAt: string;
+  /** Dispatching Session's id when known from the feed; null otherwise. */
+  parentId?: string | null;
   /** Dispatching Session's title when another Session dispatched this one; null otherwise. */
   parent: string | null;
   /** True strictly when `session.blocked === true` on the board feed (renders the flat warm dot and solid card). */
@@ -159,6 +161,7 @@ function buildLaneColumns(
             line: trimOrNull(session.line),
             waitsOn: trimOrNull(session.waits_on),
             stateAt: session.state_at,
+            parentId: trimOrNull(session.dispatched_by_session_id),
             parent: trimOrNull(session.dispatched_by_title),
             hold,
             hasAsk,

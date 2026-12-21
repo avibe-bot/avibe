@@ -61,14 +61,28 @@ export {
   boardFeedApi,
   normalizeBoardBot,
   normalizeBoardSession,
+  normalizeSessionDispatchRow,
+  normalizeUnderCodes,
+  normalizeUnderCounts,
+  sessionDispatchesApi,
+  sessionDispatchesPath,
   type BoardBot,
   type BoardFeedResponse,
   type BoardPhase,
   type BoardSession,
   type BoardStateSource,
+  type BoardUnderCode,
+  type BoardUnderCounts,
   type Phase,
+  type SessionDispatchRow,
+  type SessionDispatchesResponse,
 } from './boardFeed';
 export { useBoard, type UseBoardOptions, type UseBoardResult } from './useBoard';
+export {
+  useSessionDispatches,
+  type UseSessionDispatchesOptions,
+  type UseSessionDispatchesResult,
+} from './useSessionDispatches';
 export { useWhiteboardEnabled } from './useWhiteboardEnabled';
 export {
   MAX_GLANCE_ASKS,

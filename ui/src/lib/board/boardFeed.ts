@@ -5,6 +5,19 @@ import { apiFetch } from '@/lib/apiFetch';
 
 export const BOARD_PATH = '/api/board';
 
+export function sessionDispatchesPath(sessionId: string): string {
+  return `${BOARD_PATH}/sessions/${encodeURIComponent(sessionId)}/dispatches`;
+}
+
+export type BoardUnderCode = 's' | 'g' | 'w' | 'd';
+
+export interface BoardUnderCounts {
+  s: number;
+  g: number;
+  w: number;
+  d: number;
+}
+
 /**
  * Stable collision-free lane key for 「其他会话」 (Sessions in no Bot's lane).
  * Bot handles must begin with an ASCII letter (`[a-z]`), so `__other__` can never collide with a Bot.
@@ -33,6 +46,7 @@ export interface BoardSession {
   title: string;
   /** Bot handle whose lane this Session belongs to, or null when in no Bot's lane. */
   lane_bot_handle: string | null;
+  dispatched_by_session_id?: string | null;
   dispatched_by_title: string | null;
   state: BoardPhase;
   state_source: BoardStateSource;
@@ -43,6 +57,33 @@ export interface BoardSession {
   blocked: boolean;
   /** Count of open unanswered reply envelopes (`expects === 'reply'` and `answered_at === null`) on this Session; defaults to 0 when absent. */
   asks_open?: number;
+  /** True when the server synthesized a first-level lead card whose descendants ran today (no visual difference; absent = false). */
+  synthesized?: boolean;
+}
+
+export interface SessionDispatchRow {
+  session_id: string;
+  title: string;
+  state: BoardPhase;
+  state_at: string;
+  line: string | null;
+  asks_open: number;
+  blocked: boolean;
+  under: BoardUnderCode[];
+  under_total: number;
+  under_counts: BoardUnderCounts;
+}
+
+export interface SessionDispatchesResponse {
+  /** True when the route returned dispatches; false on 404/403 or `{ enabled: false }`. */
+  available: boolean;
+  /** False only when the server explicitly returned `{ enabled: false }`. */
+  enabled: boolean;
+  /** The Session's own self-description line from the dispatches route (null when absent). */
+  line: string | null;
+  rows: SessionDispatchRow[];
+  finished_more: number;
+  truncated: boolean;
 }
 
 export interface BoardFeedResponse {
@@ -84,6 +125,36 @@ function nonNegativeInt(value: unknown): number {
   return Math.floor(value);
 }
 
+function isBoardUnderCode(value: unknown): value is BoardUnderCode {
+  return value === 's' || value === 'g' || value === 'w' || value === 'd';
+}
+
+export function normalizeUnderCodes(raw: unknown): BoardUnderCode[] {
+  if (!Array.isArray(raw)) return [];
+  const out: BoardUnderCode[] = [];
+  for (const item of raw) {
+    if (isBoardUnderCode(item)) out.push(item);
+  }
+  return out;
+}
+
+export function normalizeUnderCounts(raw: unknown, fallbackUnder: readonly BoardUnderCode[]): BoardUnderCounts {
+  if (raw && typeof raw === 'object') {
+    const obj = raw as RawObject;
+    return {
+      s: nonNegativeInt(obj.s),
+      g: nonNegativeInt(obj.g),
+      w: nonNegativeInt(obj.w),
+      d: nonNegativeInt(obj.d),
+    };
+  }
+  const counts: BoardUnderCounts = { s: 0, g: 0, w: 0, d: 0 };
+  for (const code of fallbackUnder) {
+    counts[code] += 1;
+  }
+  return counts;
+}
+
 export function normalizeBoardBot(raw: unknown): BoardBot | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as RawObject;
@@ -104,10 +175,12 @@ export function normalizeBoardSession(raw: unknown): BoardSession | null {
   const laneBotHandle = optionalString(obj.lane_bot_handle);
   if (!sessionId || !isBoardPhase(obj.state)) return null;
 
+  const dispatchedBySessionId = optionalString(obj.dispatched_by_session_id);
   return {
     session_id: sessionId,
     title: optionalString(obj.title) ?? sessionId,
     lane_bot_handle: laneBotHandle,
+    ...(dispatchedBySessionId ? { dispatched_by_session_id: dispatchedBySessionId } : {}),
     dispatched_by_title: optionalString(obj.dispatched_by_title),
     state: obj.state,
     state_source: normalizeStateSource(obj.state_source),
@@ -116,6 +189,34 @@ export function normalizeBoardSession(raw: unknown): BoardSession | null {
     waits_on: optionalString(obj.waits_on),
     blocked: obj.blocked === true,
     asks_open: nonNegativeInt(obj.asks_open),
+    ...(obj.synthesized === true ? { synthesized: true } : {}),
+  };
+}
+
+export function normalizeSessionDispatchRow(raw: unknown): SessionDispatchRow | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as RawObject;
+  const sessionId = optionalString(obj.session_id);
+  if (!sessionId || !isBoardPhase(obj.state)) return null;
+  const under = normalizeUnderCodes(obj.under);
+  const underCounts = normalizeUnderCounts(obj.under_counts, under);
+  const countsSum = underCounts.s + underCounts.g + underCounts.w + underCounts.d;
+  const underTotal =
+    typeof obj.under_total === 'number' && Number.isFinite(obj.under_total) && obj.under_total >= 0
+      ? Math.max(Math.floor(obj.under_total), under.length)
+      : Math.max(under.length, countsSum);
+
+  return {
+    session_id: sessionId,
+    title: optionalString(obj.title) ?? sessionId,
+    state: obj.state,
+    state_at: optionalString(obj.state_at) ?? '',
+    line: optionalString(obj.line),
+    asks_open: nonNegativeInt(obj.asks_open),
+    blocked: obj.blocked === true,
+    under,
+    under_total: underTotal,
+    under_counts: underCounts,
   };
 }
 
@@ -163,6 +264,62 @@ export const boardFeedApi = {
       enabled: true,
       bots,
       sessions,
+    };
+  },
+};
+
+const UNAVAILABLE_DISPATCHES: SessionDispatchesResponse = {
+  available: false,
+  enabled: true,
+  line: null,
+  rows: [],
+  finished_more: 0,
+  truncated: false,
+};
+
+const DISABLED_DISPATCHES: SessionDispatchesResponse = {
+  available: false,
+  enabled: false,
+  line: null,
+  rows: [],
+  finished_more: 0,
+  truncated: false,
+};
+
+export const sessionDispatchesApi = {
+  /**
+   * Read the Sessions started today by `sessionId` (`GET /api/board/sessions/<session_id>/dispatches`).
+   * - HTTP 404 / 403 -> `{ available: false, enabled: true, rows: [], ... }` (panel shows words + 「去它的对话」 only).
+   * - HTTP 200 `{ enabled: false }` -> `{ available: false, enabled: false, rows: [], ... }`.
+   * - Other non-OK statuses throw `BoardFeedApiError` so callers preserve their last snapshot.
+   */
+  get: async (sessionId: string, signal?: AbortSignal): Promise<SessionDispatchesResponse> => {
+    const response = await apiFetch(sessionDispatchesPath(sessionId), { signal });
+    if (response.status === 404 || response.status === 403) {
+      return UNAVAILABLE_DISPATCHES;
+    }
+    const payload = (await response.json().catch(() => null)) as RawObject | null;
+    if (!response.ok) {
+      throw new BoardFeedApiError(extractErrorCode(payload, response.status), response.status);
+    }
+    if (!payload || payload.enabled === false) {
+      return DISABLED_DISPATCHES;
+    }
+    if (!Array.isArray(payload.rows)) {
+      return UNAVAILABLE_DISPATCHES;
+    }
+    const rows: SessionDispatchRow[] = [];
+    for (const item of payload.rows) {
+      const normalized = normalizeSessionDispatchRow(item);
+      if (normalized) rows.push(normalized);
+    }
+    return {
+      available: true,
+      enabled: true,
+      line: optionalString(payload.line),
+      rows,
+      finished_more: nonNegativeInt(payload.finished_more),
+      truncated: payload.truncated === true,
     };
   },
 };
