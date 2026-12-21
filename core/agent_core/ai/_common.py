@@ -1955,6 +1955,7 @@ async def drive_sse_stream(
     # The request's bytes, kept until it succeeds (``request_artifacts``), when a capture scope is active.
     attempt: RequestAttempt | None = None
     request: httpx.Request | None = None
+    unclassified_http_error = False
 
     receipt = None
     hops = None
@@ -1982,7 +1983,8 @@ async def drive_sse_stream(
     async def record_failure(kind: str, error_kind: str | None = None) -> None:
         if attempt is None:
             return
-        if private_failure is not None and private_failure():
+        # A Stop or failed error-body read can bypass the adapter's privacy decision.
+        if private_failure is not None and (kind == "cancelled" or unclassified_http_error or private_failure()):
             attempt.discard()
             return
         status = response.status_code if response is not None else None
@@ -2043,6 +2045,7 @@ async def drive_sse_stream(
                     except (GeneratorExit, asyncio.CancelledError):
                         raise
                     except Exception as exc:
+                        unclassified_http_error = True
                         if attempt is not None:
                             attempt.exception_type = type(exc).__name__
                         candidate = assembler.exception(

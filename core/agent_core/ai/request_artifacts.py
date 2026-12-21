@@ -479,7 +479,11 @@ class RequestArtifactStore:
 
     @track_read_op("request_artifact_io")
     def prune(self) -> None:
-        if not self.root.is_dir() or self.root.is_symlink():
+        try:
+            root_info = os.lstat(self.root)
+        except OSError:
+            return
+        if stat.S_ISLNK(root_info.st_mode) or not stat.S_ISDIR(root_info.st_mode):
             return
         now = time.time()
         with os.scandir(self.root) as listing:

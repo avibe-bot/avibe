@@ -414,6 +414,50 @@ async def test_speculative_payloads_need_a_classified_non_private_failure(store,
         assert (store.path(meta["id"]) / RESPONSE_FILE).read_bytes() == response.content
 
 
+@pytest.mark.parametrize("phase", ["headers", "http_body", "sse", "read_error"])
+async def test_unclassified_speculative_interruptions_write_nothing(store, phase):
+    """A false privacy flag before classification is not permission to persist a partial exchange."""
+    cancel = CancelToken()
+    interrupted = []
+
+    class PartialBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b": private stream\n\n" if phase == "sse" else b'{"error":"private'
+            # The transport has consumed the first chunk and asked for another.
+            interrupted.append(phase)
+            if phase == "read_error":
+                raise httpx.ReadError("connection reset")
+            cancel.cancel("stop")
+            await asyncio.Event().wait()
+
+    async def answer(wire):
+        if phase == "headers":
+            interrupted.append(phase)
+            cancel.cancel("stop")
+            await asyncio.Event().wait()
+        return httpx.Response(200 if phase == "sse" else 400, headers=_served(), stream=PartialBody())
+
+    origin = Origin("anthropic", "anthropic", "model")
+    before = _io()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(answer)) as client:
+        with capture_model_requests(store):
+            stream = _common.drive_sse_stream(
+                client, method="POST", url="https://hub.invalid/messages", json_body={"prompt": PROMPT},
+                headers={}, cancel=cancel, assembler=_common.StreamAssembler(origin=origin, protocol="anthropic"),
+                endpoint=_anthropic_hub_request().endpoint, resolver=None, gateway=True, translate=lambda events: events,
+                private_failure=lambda: False,
+            )
+            async with aclosing(stream):
+                event = await asyncio.wait_for(anext(stream), timeout=2)
+    await _drain_worker()
+    assert interrupted == [phase] and isinstance(event, ProviderError)
+    if phase == "read_error":
+        assert event.status == 400 and event.kind != "aborted"
+    else:
+        assert event.kind == "aborted"
+    assert _io() == before and not store.root.exists() and store.entries() == []
+
+
 async def test_task_cancellation_during_header_wait_cleanup_leaves_the_sent_request_unknown(store):
     """Joining the driver's cancelled token waiter must not swallow cancellation of the driver itself."""
 
@@ -653,6 +697,22 @@ def test_retention_drops_expired_and_oldest_attempts_but_never_an_active_one(tmp
     # Past retention it goes; over quota, the oldest finished ones go first; the active one stays though oldest.
     assert remaining == {active, new, own}
     assert expired not in remaining and old not in remaining and orphan not in remaining
+
+
+def test_prune_does_not_stat_through_a_symlinked_root(tmp_path, monkeypatch):
+    target = tmp_path / "target"
+    target.mkdir()
+    root = tmp_path / "link"
+    root.symlink_to(target, target_is_directory=True)
+    stat = os.stat
+
+    def no_follow(path, *args, **kwargs):
+        if path == root or path == str(root):
+            assert not kwargs.get("follow_symlinks", True), "prune followed the root symlink"
+        return stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", no_follow)
+    RequestArtifactStore(root).prune()
 
 
 def test_an_attempt_is_read_only_from_the_store_and_exported_into_a_new_private_directory(tmp_path):

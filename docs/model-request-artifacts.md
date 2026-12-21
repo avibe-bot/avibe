@@ -24,7 +24,8 @@ bytes were read, `response.bin` together by renaming a private temporary directo
 - `cancelled` for a Stop observed after sending;
 - `unknown` if the consumer closes the stream or its task is cancelled before a terminal outcome.
 
-Speculative protocol requests marked private, or closed before the privacy decision, are discarded.
+The transport discards speculative requests marked private or stopped before the privacy decision. This includes
+streams closed early and HTTP error bodies interrupted by a read failure.
 **Trade-off:** `SIGKILL` or power loss mid-request leaves no pending artifact. Older on-disk `pending` attempts
 still read as `unknown` once their owner is gone or they are no longer active in the owning process.
 
