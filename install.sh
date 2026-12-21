@@ -1497,20 +1497,27 @@ desktop_runs_this_home() {
     return 1
 }
 
-# Whether every listed process ("pid command") runs from Avibe Desktop's own
-# data directory, so that quitting the Desktop ends them all.
-all_run_from_desktop() {
-    local item=""
+# Whether a listed process ("pid command") runs from Avibe Desktop's own data
+# directory, where its Runtime lives, as its command line shows it.
+runs_from_desktop() {
     local dir="$HOME/Library/Application Support/bot.avibe.desktop"
     local physical=""
 
-    [ "$#" -gt 0 ] || return 1
     physical="$(physical_path "$dir")"
+    case "${1#* }" in
+        "$dir"/*|"$physical"/*) return 0 ;;
+    esac
+    return 1
+}
+
+# Whether every listed process runs from Avibe Desktop, so that quitting the
+# Desktop ends them all.
+all_run_from_desktop() {
+    local item=""
+
+    [ "$#" -gt 0 ] || return 1
     for item in "$@"; do
-        case "${item#* }" in
-            "$dir"/*|"$physical"/*) ;;
-            *) return 1 ;;
-        esac
+        runs_from_desktop "$item" || return 1
     done
 }
 
@@ -1753,6 +1760,11 @@ uninstall_avibe() {
         doomed+=("$tool_dir/$package")
     done
     doomed+=("${doomed_data[@]}")
+    if [ "$PURGE_USER_DATA" = "1" ]; then
+        # A purge deletes the home or removes its link, so nothing may still
+        # name it by any of its names, even when the link's target is kept.
+        doomed+=("$AVIBE_RUNTIME_HOME" "${data[@]}")
+    fi
     if desktop_runs_this_home; then
         # Its processes name the home, which the uninstall keeps unless it
         # purges it. A launcher left from the old install would stop the
@@ -1797,7 +1809,15 @@ uninstall_avibe() {
         return 1
     fi
     if [ "$desktop" = "1" ]; then
-        info "Avibe Desktop runs this home's service, so the uninstall left it running."
+        local desktop_running=0
+        while IFS= read -r item; do
+            if [ -n "$item" ] && runs_from_desktop "$item"; then desktop_running=1; fi
+        done < <(blocking_processes "$AVIBE_RUNTIME_HOME")
+        if [ "$desktop_running" = "1" ]; then
+            info "Avibe Desktop runs this home's service, so the uninstall left it running."
+        else
+            info "Avibe Desktop manages this home's service, so the uninstall did not stop anything."
+        fi
     elif [ "$stopped" != "1" ]; then
         if [ "${#stoppers[@]}" -gt 0 ]; then
             warn "The installed vibe could not stop the service. No process runs from or names what the uninstall deletes or this home."

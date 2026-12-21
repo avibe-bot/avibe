@@ -516,6 +516,8 @@ DESKTOP_TRAMPOLINE = (
 DESKTOP_TAKE_OVER_CASES = {
     # case: (trampoline, purge, processes running, of those the ones that block, last line)
     "keeps-the-desktop-running": (True, False, ("desktop",), (), None),
+    # The trampoline says who owns the service, not that it runs.
+    "desktop-not-running": (True, False, (), (), None),
     "purge-refuses-while-the-desktop-runs": (
         True,
         True,
@@ -545,6 +547,14 @@ DESKTOP_TAKE_OVER_CASES = {
         ("desktop",),
         "  Stop them, then run the uninstall again.",
     ),
+    # A purge removes the link to a linked home, which the Desktop's service still names.
+    "purge-refuses-for-a-linked-home": (
+        True,
+        True,
+        ("desktop",),
+        ("desktop",),
+        "  Quit Avibe Desktop, then run this again.",
+    ),
     # Quitting the Desktop would not clear a process that is not its own.
     "purge-with-another-blocker-says-stop-them": (
         True,
@@ -567,6 +577,11 @@ def test_uninstall_after_a_desktop_take_over(layout, case):
     which would delete the home under that service, still refuses.
     """
     has_trampoline, purge, running, blocking, last_line = DESKTOP_TAKE_OVER_CASES[case]
+    linked = case == "purge-refuses-for-a-linked-home"
+    if linked:
+        target = layout.tmp / "linked-avibe-home"
+        layout.avibe_home.rename(target)
+        _symlink(layout.avibe_home, target)
     _stop_logging_generation(layout, layout.current)
     # The take-over replaces the stable launcher on PATH.
     trampoline = layout.path_dirs[0] / LAUNCHER
@@ -617,18 +632,23 @@ def test_uninstall_after_a_desktop_take_over(layout, case):
     else:
         # Today's rule: without a confirmed stop, anything using the home blocks.
         assert _calls(layout) == [f"stop {leftover} {layout.avibe_home} +"]
-    # Each listed process shows its first 200 characters.
+    # Each listed process shows its first 200 characters; Linux adds its executable.
+    lines = result.stdout.splitlines()
     listed = {
         name
         for name, process in processes.items()
-        if f"  pid {f'{process.pid} {commands[name]} 60'[:200]}\n" in result.stdout
+        if any(line.startswith(f"  pid {f'{process.pid} {commands[name]} 60'[:200]}") for line in lines)
     }
     assert listed == set(blocking), output
 
     if not blocking:
         assert result.returncode == 0, output
         assert not leftover.exists() and not layout.root.exists()
-        assert "Avibe Desktop runs this home's service, so the uninstall left it running." in result.stdout
+        said = {
+            "Avibe Desktop runs this home's service, so the uninstall left it running.": bool(running),
+            "Avibe Desktop manages this home's service, so the uninstall did not stop anything.": not running,
+        }
+        assert {line: line in result.stdout for line in said} == said, output
         assert "could not be confirmed stopped" not in result.stdout
         assert f"Avibe Desktop's vibe launcher remains at {trampoline}" in result.stdout
         assert "Avibe was removed." in result.stdout
@@ -638,6 +658,7 @@ def test_uninstall_after_a_desktop_take_over(layout, case):
     assert result.stdout.rstrip().splitlines()[-1] == last_line
     assert ("Stop them" in result.stdout) == ("Stop them" in last_line)
     # Nothing was removed.
+    assert layout.avibe_home.is_symlink() == linked
     assert leftover.is_file() and (leftover.parent / MARKER).is_file()
     assert {path.name for path in layout.root.iterdir()} == {"current", "older"}
     assert (layout.avibe_home / "config" / "config.json").is_file()
