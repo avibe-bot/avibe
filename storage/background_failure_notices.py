@@ -819,6 +819,7 @@ def _owed_failure_notice_for_transition(
         # owner prevent those rows from becoming duplicate messages.
         "turn_id": turn_id,
         "turn_notification_delivered": bool(turn_notification.get("delivered")),
+        **({"dispatcher_owned_start_failure": True} if turn_notification.get("dispatcher_owned_start_failure") is True else {}),
         **({"harness_failure_origin_run_id": origin} if (origin := turn_notification.get("harness_failure_origin_run_id")) else {}),
         "turn_notification_ack_evidence": turn_notification.get("ack_evidence"),
         **(
