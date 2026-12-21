@@ -147,10 +147,14 @@ SHARED_CASES = {
     # Shapes the Python owner manages; the uninstall removes each of them.
     "symlink": (lambda l: _symlink(l.path_dirs[0] / LAUNCHER, l.current), True, True),
     "relative-symlink": (
-        lambda l: _symlink(l.path_dirs[0] / LAUNCHER, os.path.relpath(l.current, l.path_dirs[0])), True, True,
+        lambda l: _symlink(l.path_dirs[0] / LAUNCHER, os.path.relpath(l.current, l.path_dirs[0])),
+        True,
+        True,
     ),
     "chained-symlink": (
-        lambda l: _symlink(l.path_dirs[0] / LAUNCHER, _symlink(l.elsewhere / LAUNCHER, l.older)), True, True,
+        lambda l: _symlink(l.path_dirs[0] / LAUNCHER, _symlink(l.elsewhere / LAUNCHER, l.older)),
+        True,
+        True,
     ),
     "hardlink": (lambda l: _hardlink(l.path_dirs[0] / LAUNCHER, l.current), True, True),
     "marked-copy": (lambda l: _copy(l.path_dirs[0] / LAUNCHER, l.current, marker=True), True, True),
@@ -159,20 +163,28 @@ SHARED_CASES = {
     # The Python owner will not move these, but deleting the root breaks them.
     "unmarked-copy": (lambda l: _copy(l.path_dirs[0] / LAUNCHER, l.current, marker=False), False, True),
     "dangling-into-root": (
-        lambda l: _symlink(l.path_dirs[0] / LAUNCHER, l.root / "deleted" / "bin" / LAUNCHER), False, True,
+        lambda l: _symlink(l.path_dirs[0] / LAUNCHER, l.root / "deleted" / "bin" / LAUNCHER),
+        False,
+        True,
     ),
     "unrecognized-generation": (
-        lambda l: _symlink(l.path_dirs[0] / LAUNCHER, _unrecognized_generation(l)), False, True,
+        lambda l: _symlink(l.path_dirs[0] / LAUNCHER, _unrecognized_generation(l)),
+        False,
+        True,
     ),
     # Nobody's to remove.
     "foreign-file": (lambda l: _foreign(l.path_dirs[0] / LAUNCHER), False, False),
     "foreign-symlink": (
-        lambda l: _symlink(l.path_dirs[0] / LAUNCHER, _foreign(l.elsewhere / "other-vibe")), False, False,
+        lambda l: _symlink(l.path_dirs[0] / LAUNCHER, _foreign(l.elsewhere / "other-vibe")),
+        False,
+        False,
     ),
     "copy-whose-marker-is-stale": (lambda l: _replaced_copy(l.path_dirs[0] / LAUNCHER, l.current), False, False),
     "another-homes-generation": (lambda l: _symlink(l.path_dirs[0] / LAUNCHER, _other_home(l)), False, False),
     "inside-a-uv-tool-environment": (
-        lambda l: _symlink(_searched(l.tmp / "uv" / "tools" / "x" / "bin", l) / LAUNCHER, l.current), False, False,
+        lambda l: _symlink(_searched(l.tmp / "uv" / "tools" / "x" / "bin", l) / LAUNCHER, l.current),
+        False,
+        False,
     ),
     "not-searched": (lambda l: _symlink(l.elsewhere / LAUNCHER, l.current), False, False),
 }
@@ -230,7 +242,9 @@ def _powershell(layout: Layout, shell: str, command: str, **env: str) -> list[st
 
 
 def _powershell_rule(layout: Layout, shell: str) -> set[str]:
-    launchers = _powershell(layout, shell, "Get-ManagedLaunchers (Join-Path (Get-RuntimeHome) 'runtime\\install-generations')")
+    launchers = _powershell(
+        layout, shell, "Get-ManagedLaunchers (Join-Path (Get-RuntimeHome) 'runtime\\install-generations')"
+    )
     return {os.path.normcase(launcher) for launcher in launchers}
 
 
@@ -497,30 +511,47 @@ def test_uninstall_waits_for_any_process_using_what_it_deletes(installed, shape,
 
 
 DESKTOP_TRAMPOLINE = (
-    "#!/bin/sh\n"
-    "# AVIBE_DESKTOP_TRAMPOLINE_V1\n"
-    "# Managed by Avibe Desktop. Do not edit by hand.\n"
-    "exit 1\n"
+    "#!/bin/sh\n# AVIBE_DESKTOP_TRAMPOLINE_V1\n# Managed by Avibe Desktop. Do not edit by hand.\nexit 1\n"
 )
 DESKTOP_TAKE_OVER_CASES = {
     # case: (trampoline, purge, processes running, of those the ones that block, last line)
     "keeps-the-desktop-running": (True, False, ("desktop",), (), None),
     "purge-refuses-while-the-desktop-runs": (
-        True, True, ("desktop",), ("desktop",), "  Quit Avibe Desktop, then run this again.",
+        True,
+        True,
+        ("desktop",),
+        ("desktop",),
+        "  Quit Avibe Desktop, then run this again.",
     ),
     "no-trampoline-counts-the-home": (
-        False, False, ("desktop", "home"), ("desktop", "home"), "  Stop them, then run the uninstall again.",
+        False,
+        False,
+        ("desktop", "home"),
+        ("desktop", "home"),
+        "  Stop them, then run the uninstall again.",
     ),
     "a-launcher-process-still-blocks": (
-        True, False, ("desktop", "launcher"), ("launcher",), "  Stop them, then run the uninstall again.",
+        True,
+        False,
+        ("desktop", "launcher"),
+        ("launcher",),
+        "  Stop them, then run the uninstall again.",
     ),
     # The Desktop takes over the default home only; another home's install keeps today's rule.
     "another-home-counts-the-home": (
-        True, False, ("desktop",), ("desktop",), "  Stop them, then run the uninstall again.",
+        True,
+        False,
+        ("desktop",),
+        ("desktop",),
+        "  Stop them, then run the uninstall again.",
     ),
     # Quitting the Desktop would not clear a process that is not its own.
     "purge-with-another-blocker-says-stop-them": (
-        True, True, ("desktop", "launcher"), ("desktop", "launcher"), "  Stop them, then run the uninstall again.",
+        True,
+        True,
+        ("desktop", "launcher"),
+        ("desktop", "launcher"),
+        "  Stop them, then run the uninstall again.",
     ),
 }
 
@@ -625,7 +656,9 @@ def test_uninstall_removes_legacy_uv_tools_unless_uv_would_delete_a_foreign_laun
     legacy = tool_dir / "vibe-remote"
     legacy.mkdir()
     foreign = _foreign(layout.path_dirs[1] / "vibe")
-    (legacy / "uv-receipt.toml").write_text(f'[tool]\nentrypoints = [{{ name = "vibe", install-path = "{foreign}" }}]\n')
+    (legacy / "uv-receipt.toml").write_text(
+        f'[tool]\nentrypoints = [{{ name = "vibe", install-path = "{foreign}" }}]\n'
+    )
     # uv removes the tool environment and every launcher its receipt records.
     _foreign(
         layout.path_dirs[0] / "uv",
@@ -782,7 +815,11 @@ def test_powershell_purge_removes_links_and_never_what_they_name(layout, shell, 
     profile, links, targets = _linked_home(layout, shape, windows=True)
 
     _powershell(
-        layout, shell, "$Purge = $true; $Yes = $true; Uninstall-Avibe | Out-Null", USERPROFILE=str(profile), AVIBE_HOME=""
+        layout,
+        shell,
+        "$Purge = $true; $Yes = $true; Uninstall-Avibe | Out-Null",
+        USERPROFILE=str(profile),
+        AVIBE_HOME="",
     )
 
     assert not any(os.path.lexists(link) for link in links)
@@ -811,6 +848,7 @@ def test_powershell_waits_for_a_process_using_what_it_deletes(layout, shell):
 
 def _spelled_home(layout: Layout, spelling: str) -> tuple[str, Path]:
     """Return an AVIBE_HOME spelling and the physical home it reaches."""
+
     def home_at(path: Path) -> Path:
         (path / "runtime" / "install-generations" / "g").mkdir(parents=True)
         (path / "state").mkdir()
@@ -948,7 +986,9 @@ def _assert_generations_kept(root: Path, shape: str) -> None:
 def test_uninstall_deletes_the_generation_root_only_through_real_directories(layout, shape):
     external_root, _ = _generations_behind_a_link(layout, shape)
     # The fixture's generation exports link by the old path, so name the file itself.
-    launcher = _symlink(layout.path_dirs[0] / LAUNCHER, external_root / "current" / "uv" / "tools" / "avibe-os" / "bin" / "vibe")
+    launcher = _symlink(
+        layout.path_dirs[0] / LAUNCHER, external_root / "current" / "uv" / "tools" / "avibe-os" / "bin" / "vibe"
+    )
 
     result = _installer_shell(layout, "main --uninstall")
 
@@ -1037,9 +1077,11 @@ def test_powershell_keeps_the_generation_root_while_a_launcher_could_not_be_remo
 @pytest.mark.skipif(not WINDOWS, reason="Windows process table")
 @pytest.mark.parametrize("shell", _rule_implementations())
 def test_powershell_removes_nothing_without_a_process_list(layout, shell):
-    output = "\n".join(_powershell(
-        layout, shell, "function Get-CimInstance { throw 'WMI is unavailable' }; Uninstall-Avibe | Out-Null"
-    ))
+    output = "\n".join(
+        _powershell(
+            layout, shell, "function Get-CimInstance { throw 'WMI is unavailable' }; Uninstall-Avibe | Out-Null"
+        )
+    )
 
     assert "No process list is available here" in output
     assert {path.name for path in layout.root.iterdir()} == {"current", "older"}
