@@ -285,12 +285,17 @@ def acknowledge_sync_return(engine, run_id: str) -> None:
     with run_update_event_transaction(engine) as conn:
         reserve_write_lock(conn)
         run = conn.execute(select(
-            agent_runs.c.source_actor, agent_runs.c.session_id,
+            agent_runs.c.source_actor, agent_runs.c.session_id, agent_runs.c.metadata_json,
         ).select_from(agent_runs.join(message_deliveries, agent_runs.c.delivery_id == message_deliveries.c.id)).where(
             agent_runs.c.id == run_id, agent_runs.c.source_kind == "agent",
             agent_runs.c.status.in_(("succeeded", "failed", "canceled")), message_deliveries.c.state == "accepted",
         )).mappings().first()
         if run is not None:
+            metadata = _object(run["metadata_json"])
+            if metadata.get("quota_wait"):
+                conn.execute(update(agent_runs).where(agent_runs.c.id == run_id).values(
+                    metadata_json=json.dumps({**metadata, "quota_sync_read": True}), callback_status="skipped",
+                ))
             conn.execute(update(session_delegations).where(
                 session_delegations.c.sender_session_id == run["source_actor"],
                 session_delegations.c.recipient_session_id == run["session_id"],
@@ -332,11 +337,12 @@ def _person_input_query(turn_id: str, *, pinned: bool = True):
         "CROSS JOIN messages ON messages.id = message_deliveries.message_id "
         "WHERE message_deliveries.turn_id = :turn_id AND message_deliveries.state = 'accepted' "
         "AND (messages.author = 'user' OR (messages.author = 'harness' AND (messages.author_name IN :names "
+        "OR (messages.author_name = 'quota_continuation' AND instr(message_deliveries.delivery_history_json, :private_quota) > 0) "
         "OR CASE WHEN instr(message_deliveries.delivery_history_json, :topic) > 0 THEN "
         "CASE WHEN json_valid(message_deliveries.delivery_history_json) THEN "
         "json_extract(message_deliveries.delivery_history_json, '$.events[0].policy.reason') = :topic "
         "ELSE 1 END END))) LIMIT 1"
-    ).bindparams(turn_id=turn_id, topic=OWNER_TOPIC_REASON).bindparams(
+    ).bindparams(turn_id=turn_id, topic=OWNER_TOPIC_REASON, private_quota='"quota_person_input":true').bindparams(
         bindparam("names", tuple(SHOW_TRIGGER_KIND.values()), expanding=True)
     )
 

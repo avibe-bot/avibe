@@ -72,6 +72,8 @@ class MessageOutput:
     # Avibe Agent). Persistence then writes that row's display columns instead of
     # inserting a second row; nothing else about delivery changes.
     persisted_row_id: str | None = None
+    # Ephemeral: only the Turn writer may decide whether an accepted Run ends.
+    quota_candidate: bool = False
 
     @property
     def settles_run(self) -> bool:

@@ -3196,6 +3196,10 @@ class SessionTurnManager:
             and (reason := cls._remote_delivery_execution_denial(conn, delivery)) is not None
         ]
         if denied_remote:
+            # A quota batch shares one grant and hold. Retiring the leader
+            # retires its members under this same writer.
+            if delivery_store.is_quota_row(deliveries[0]):
+                denied_remote = [(deliveries[0], denied_remote[0][1])]
             for delivery, reason in denied_remote:
                 cls._fail_unaccepted_reports(conn, delivery, reason)
                 if not cls._retire_delivery_not_written(
@@ -3218,6 +3222,8 @@ class SessionTurnManager:
             if not cls._delivery_agent_runs_can_start(conn, delivery)
         ]
         if unstartable:
+            if delivery_store.is_quota_row(deliveries[0]):
+                unstartable = deliveries[:1]
             cls._retire_unstartable_deliveries(conn, session_id, unstartable)
             return None
 
@@ -3255,7 +3261,7 @@ class SessionTurnManager:
         )
         if outage_trial:
             row = claimed["deliveries"][0]
-            if len(deliveries) != 1 or not delivery_store.cas_delivery(
+            if not delivery_store.cas_delivery(
                 conn, str(row["id"]), expected_version=int(row["version"]), expected_states=("claimed",), values={},
                 history_event={"kind": delivery_store.OUTAGE_TRIAL_KIND, "turn_id": turn_id,
                                "route": list(outage_trial[0]), "episode": outage_trial[1]},
@@ -3817,7 +3823,14 @@ class SessionTurnManager:
         delivery: dict[str, Any],
     ) -> bool:
         payload = delivery_store.delivery_payload(delivery)
-        if delivery.get("dedupe_key") == f"quota:{delivery['session_id']}":
+        if delivery_store.is_quota_row(delivery):
+            leader = (delivery_store.turn_carry(delivery) or {}).get("quota_leader")
+            if leader:
+                from storage.quota_callers import participants
+
+                owner = delivery_store.get_delivery(conn, leader)
+                return bool(owner and owner["state"] == delivery["state"] == "claimed"
+                            and owner["turn_id"] == delivery["turn_id"] and delivery["id"] in participants(owner))
             return quota.executable(delivery, payload)
         if delivery_store.is_vibey_resume_payload(payload):
             return True
@@ -3853,7 +3866,7 @@ class SessionTurnManager:
         )
 
         receiver_session_id = str(context.platform_specific.get("agent_session_id") or "").strip()
-        harness_sources = _batch_harness_sources(first, payloads)
+        harness_sources = _batch_harness_sources(first, payloads[:1] if delivery_store.is_quota_row(deliveries[0]) else payloads)
         context.platform_specific["bot_im_origins"] = [spec["im_origin"] for spec in harness_sources if spec.get("im_origin")]
         harness_hints = []
         with self._sqlite_engine().connect() as conn:
@@ -6044,10 +6057,14 @@ class SessionTurnManager:
                 context=context,
             )
             if terminal_target is not None and accepted_run_ids:
-                self._settle_agent_run_ids_from_terminal_turn(
-                    accepted_run_ids,
-                    terminal_target,
-                )
+                self._settle_agent_run_ids_from_terminal_turn(accepted_run_ids, terminal_target)
+                # The source's snapshot cannot settle a late receipt transferred
+                # to a quota successor which has itself already ended.
+                if (json.loads(terminal_target.get("terminal_evidence_json") or "{}").get("ending") or {}).get("quota_delivery_id"):
+                    with self._sqlite_engine().connect() as conn:
+                        successors = delivery_store.terminal_successors(conn, accepted_run_ids, target_turn_id)
+                    for successor, ids in successors:
+                        self._settle_agent_run_ids_from_terminal_turn(ids, successor)
             self._publish_materialized_delivery(delivery_id)
             if (
                 (carried_late or terminal_target is not None)
@@ -8654,6 +8671,13 @@ class SessionTurnManager:
                             return _TerminalizeTxResult(result={"changed": False, "defer_queue_resume": True})
                         turn, outcome, settled_by = bound, resolved_outcome, resolved_by
                         evidence_kind, evidence = "agent_run_terminal_after_native_dispatch", None
+                if evidence_kind == "quota_run_stop_before_fence":
+                    from storage.quota_callers import participants
+
+                    if (turn["state"] != "starting" or turn["start_receipt_outcome"] is not None
+                            or not initial_batch or not delivery_store.is_quota_row(initial_batch[0])
+                            or (evidence or {}).get("run_id") not in participants(initial_batch[0]).values()):
+                        return _TerminalizeTxResult(result={"changed": False, "defer_queue_resume": True})
                 unknown_start_reconciliation = bool(
                     replay_unknown_start
                     and outcome == "failed"
@@ -8772,6 +8796,11 @@ class SessionTurnManager:
                                     "unknown start recovery lost a Delivery batch CAS"
                                 )
                     elif outcome == "not_written":
+                        if (initial_batch and delivery_store.is_quota_row(initial_batch[0])
+                                and settled_by == SETTLED_BY_STOPPED):
+                            from storage.quota_callers import stop_outcomes
+
+                            stop_outcomes(conn, initial_batch[0])
                         for initial in initial_batch:
                             receipt = {"kind": evidence_kind, **(evidence or {})}
                             if (
@@ -8790,7 +8819,7 @@ class SessionTurnManager:
                                 and delivery_store.person_input(conn, initial)
                             )
                             retire_unwritten = (str(initial["id"]) in forced_retire_ids and not stopped_person) or (
-                                settled_by == SETTLED_BY_STOPPED and initial.get("dedupe_key") == f"quota:{session_id}"
+                                settled_by == SETTLED_BY_STOPPED and delivery_store.is_quota_row(initial)
                             )
                             if retire_unwritten and settled_by == "remote_authorization_denied":
                                 reason = receipt["denials"].get(str(initial["id"]), settled_by)
@@ -9288,7 +9317,7 @@ class SessionTurnManager:
         def settle_runs(*, retire_job: bool = True) -> list[str]:
             if not result.get("changed"):
                 return []
-            if tx.terminal_turn_snapshot is not None and run_settled_by in SETTLEMENTS_WITHOUT_RESULT:
+            if tx.terminal_turn_snapshot is not None and (run_settled_by in SETTLEMENTS_WITHOUT_RESULT or (evidence or {}).get("quota_cut")):
                 return self._settle_agent_run_ids_from_terminal_turn(
                     tx.terminal_run_ids,
                     {**tx.terminal_turn_snapshot, "settled_by": run_settled_by},
@@ -9721,7 +9750,7 @@ class SessionTurnManager:
                 def settle_runs(*, retire_job: bool = True) -> list[str]:
                     if not result.get("changed"):
                         return []
-                    if tx.terminal_turn_snapshot is not None and run_settled_by in SETTLEMENTS_WITHOUT_RESULT:
+                    if tx.terminal_turn_snapshot is not None and (run_settled_by in SETTLEMENTS_WITHOUT_RESULT or (evidence or {}).get("quota_cut")):
                         return self._settle_agent_run_ids_from_terminal_turn(
                             tx.terminal_run_ids,
                             {**tx.terminal_turn_snapshot, "settled_by": run_settled_by},
@@ -11569,11 +11598,15 @@ class SessionTurnManager:
                 return None
             if delivery_store.requires_explicit_start_retry(head) or not delivery_store.is_session_outage_head(conn, head):
                 return None
+            batch = [head]
             if head.get("dedupe_key") == f"quota:{session_id}":
+                from storage.quota_callers import group
+
                 rendered = quota.render(conn, head, self._controller_language())
                 if rendered is None:
                     return None
                 head = {**head, **rendered}
+                batch = group(conn, head)
             if not self._has_resolvable_delivery_input(conn, head):
                 self._retire_delivery_not_written(conn, session_id, head["id"], reason="invalid_input")
                 return None
@@ -11587,12 +11620,12 @@ class SessionTurnManager:
             route_state = delivery_store.outage_route_state(conn, route)
             hold = delivery_store.current_parked_carry(head) or {}
             episode = hold.get("outage_episode") or route_state.get("episode")
-            with self._delivery_runtime_owner_factory(session_id, None)(conn, [head]) as owner:
+            with self._delivery_runtime_owner_factory(session_id, None)(conn, batch) as owner:
                 if owner.backend != route[0] or owner.backend in self._draining_backends:
                     return None
                 claimed = self._claim_start_batch(
                     conn, owner=owner, turn_id=turn_id, session_id=session_id, backend=owner.backend,
-                    deliveries=[head], dispatch_text=str(head["dispatch_text"] or ""),
+                    deliveries=batch, dispatch_text=str(head["dispatch_text"] or ""),
                     checked_restart=checked_restart,
                     outage_trial=(route, str(episode or turn_id)),
                 )
@@ -14587,6 +14620,18 @@ class SessionTurnManager:
                 logger.warning("Quota wait cancellation failed")
         with self._sqlite_engine().connect() as conn:
             owner = delivery_store.active_turn(conn, session_id)
+        # The claim may exist before there is a runtime to interrupt. Compete
+        # with its native-write fence under the same terminal writer. If the
+        # fence won, fall through to the usual whole-Turn Stop.
+        if (normalized_agent_run_id and owner and owner["state"] == "starting"
+                and owner["start_receipt_outcome"] is None and owner["initial_delivery_id"].startswith("~quota_")):
+            terminal = await self._terminalize_durable_turn_async(
+                owner["id"], "not_written", settled_by=SETTLED_BY_STOPPED,
+                evidence_kind="quota_run_stop_before_fence", evidence={"run_id": normalized_agent_run_id},
+                expected_start_attempt_id=owner["start_attempt_id"], retire_unwritten_attempt_outcome="canceled",
+            )
+            if terminal.get("changed"):
+                return {"ok": True, "session_id": session_id, "status": "run_detached", "reason": "prewrite_canceled"}
         if canceled_wait and owner is None:
             quota.try_wake(self.controller, self._sqlite_engine())
             return {"ok": True, "session_id": session_id, "status": "canceled"}

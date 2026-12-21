@@ -447,7 +447,7 @@ def test_late_steer_uses_the_cut_turn_owner_even_after_consumption(managers, con
 
 @pytest.mark.parametrize("case", [
     "same", "claimed", "consumed", "other", "consumed_other", "role", "no_authority", "wrong_session", "wrong_turn",
-    "stopped", "superseded", "run_owned", "late_run", "batch_run", "disabled",
+    "stopped", "superseded", "run_owned", "late_run", "batch_run", "claimed_run", "consumed_run", "disabled",
 ])
 def test_late_steer_only_skips_carry_for_a_live_same_authority_owner(managers, case):
     from tests.test_turn_input_handoff import _complete, _run, _run_delivery
@@ -477,12 +477,12 @@ def test_late_steer_only_skips_carry_for_a_live_same_authority_owner(managers, c
                                         attempt_id="receipt", expected_native_turn_id="native")
     if case == "run_owned":
         _run(engine, "run", "start")
-    if case in {"late_run", "batch_run", "run_owned"}:
+    if case in {"late_run", "batch_run", "run_owned", "claimed_run", "consumed_run"}:
         _run(engine, "late", "steer")
     with engine.begin() as conn:
         store.terminalize_turn(conn, "cut", outcome="failed", settled_by="result", evidence_kind="terminal_result", evidence=_evidence())
         owner = quota.pending(conn, SID)
-        assert bool(owner) == (case != "run_owned")
+        assert owner
         if case == "wrong_session":
             from storage.models import message_deliveries
 
@@ -491,11 +491,11 @@ def test_late_steer_only_skips_carry_for_a_live_same_authority_owner(managers, c
             evidence = json.loads(store.get_turn(conn, "cut")["terminal_evidence_json"])
             evidence["ending"]["turn_id"] = "other"
             conn.execute(session_turns.update().where(session_turns.c.id == "cut").values(terminal_evidence_json=json.dumps(evidence)))
-        if case in {"claimed", "consumed", "consumed_other"}:
+        if case in {"claimed", "consumed", "consumed_other", "claimed_run", "consumed_run"}:
             rendered = quota.render(conn, owner, "en")
             store.claim_start_batch(conn, turn_id="trial", session_id=SID, backend="codex",
                                     deliveries=[{**owner, **rendered}], dispatch_text=rendered["dispatch_text"])
-            if case != "claimed":
+            if case not in {"claimed", "claimed_run"}:
                 _complete(conn, "trial")
         if case == "superseded":
             assert store.retire_not_written(conn, SID, owner["id"], reason="quota_ending_superseded")
@@ -511,14 +511,20 @@ def test_late_steer_only_skips_carry_for_a_live_same_authority_owner(managers, c
             accepted = store.materialize_acceptance(conn, delivery_id="steer", expected_attempt_id="receipt", turn_id="cut", evidence={})
         assert accepted["state"] == "accepted" and accepted["message_id"] == "steer"
         carry = store.get_delivery(conn, "steer~carry")
-        if case in {"same", "claimed", "consumed"}:
+        if case in {"late_run", "batch_run", "run_owned", "claimed_run", "consumed_run"}:
+            assert not carry and "late" not in store.accepted_agent_run_ids_for_turn(conn, "cut")
+            linked = store.get_delivery(conn, _run_delivery(conn, "late"))
+            if case == "run_owned":
+                assert _run_delivery(conn, "run") == owner["id"] != linked["id"]
+            elif case in {"claimed_run", "consumed_run"}:
+                assert linked["turn_id"] == "trial"
+            else:
+                assert linked["id"] == owner["id"]
+        elif case in {"same", "claimed", "consumed"}:
             assert carry is None
         else:
             assert carry and carry["state"] == "queued" and carry["dispatch_text"] == "steer"
             assert store.admitted_authority(carry["snapshot_json"]) == sender
-            if case in {"late_run", "batch_run", "run_owned"}:
-                assert _run_delivery(conn, "late") == carry["id"]
-                assert "late" not in store.accepted_agent_run_ids_for_turn(conn, "cut")
 
 
 def test_human_bypasses_wait_and_a_new_cut_joins_the_same_owner(managers):

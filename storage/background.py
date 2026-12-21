@@ -2546,9 +2546,10 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
 
         return _retry_run_update_write(self.engine, write)
 
-    def admit_callback_run(self, conn, payload):
+    @staticmethod
+    def admit_callback_run(conn, payload):
         """Insert once in the caller's registry writer, never requeue an existing Run."""
-        values = self._run_values(payload)
+        values = SQLiteBackgroundTaskStore._run_values(payload)
         prior = conn.execute(select(agent_runs.c.session_id, agent_runs.c.source_actor).where(
             agent_runs.c.id == values['id'])).first()
         if prior is not None:
@@ -2605,12 +2606,17 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
         with run_update_event_transaction(self.engine) as conn:
             reserve_write_lock(conn)
             parent = conn.execute(
-                select(agent_runs.c.status, agent_runs.c.cancel_requested)
+                select(agent_runs.c.status, agent_runs.c.cancel_requested, agent_runs.c.id, agent_runs.c.source_kind,
+                       agent_runs.c.source_actor, agent_runs.c.session_id, agent_runs.c.metadata_json)
                 .where(agent_runs.c.id == parent_run_id)
                 .limit(1)
             ).mappings().first()
             if parent is None:
                 raise ValueError(f"callback parent Run not found: {parent_run_id}")
+            from storage.quota_callers import superseded_return
+
+            if superseded_return(conn, parent):
+                return None
             terminal_turn_id = str(values.get("callback_terminal_turn_id") or "").strip()
             callback_session_id = str(values.get("session_id") or "").strip()
             callback_run_id = None
@@ -3972,6 +3978,13 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
             # The shell consumes the same registry-backed category as Inbox,
             # never a scope heuristic. No concrete Bot Session means session.
             run["notification_category"] = row["notification_category"]
+            wait = (run.get("metadata") or {}).get("quota_wait")
+            if isinstance(wait, dict) and run["status"] in {"queued", "running"}:
+                from storage.quota_continuations import pending
+
+                owner = pending(conn, run["session_id"])
+                if owner and owner["id"] == wait.get("leader"):
+                    run["wait_state"] = "waiting_for_quota"
             return self._enrich_runs([run], conn)[0]
 
     def watch_fence_run(self, run_id: str) -> Optional[dict[str, Any]]:
@@ -4095,6 +4108,8 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                     str(row["session_id"] or ""),
                     delivery_id,
                 )
+                if retired_delivery and _json_loads(row["metadata_json"], {}).get("quota_wait"):
+                    return True  # Group retirement also owns every terminal return.
             # Once a Delivery exists its matrix policy outranks a stale Run
             # projection. A Turn-owned Delivery may have written natively and
             # must settle through that Turn even if the Run still says queued.
@@ -4182,10 +4197,13 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
             row = conn.execute(select(agent_runs).where(agent_runs.c.id == run_id).limit(1)).mappings().first()
             if not row:
                 return None
+            from storage.quota_callers import stale_wait
+
             if (
                 bool(row["cancel_requested"])
                 or normalize_run_status(row["status"]) == "canceled"
                 or self._escalates_a_stopped_fire(conn, row)
+                or stale_wait(conn, row)
             ):
                 conn.execute(
                     update(agent_runs)
@@ -5392,6 +5410,7 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                 carried = runs_carried_from_turn(
                     conn, turn_id, rows.values(), terminal_provenance, predict=settles_failed_now,
                 )
+                terminal_provenance.pop("quota_candidate", None)
                 loaded_run_ids = [run_id for run_id in loaded_run_ids if run_id not in carried]
                 if _durable_activity_blockers is not None:
                     _durable_activity_blockers.difference_update(carried)
@@ -6880,7 +6899,8 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
             "metadata_json": _json_dumps(payload.get("metadata") or {}),
         }
 
-    def _run_values(self, payload: dict[str, Any]) -> dict[str, Any]:
+    @staticmethod
+    def _run_values(payload: dict[str, Any]) -> dict[str, Any]:
         created_at = payload.get("created_at") or payload.get("updated_at")
         message = payload.get("message") or payload.get("prompt")
         raw_metadata = payload.get("metadata")
@@ -6909,10 +6929,10 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
             # New rows do not repeat identical prompt/message text. Distinct
             # values remain separate so old readers see the same projection.
             "message": stored_message,
-            "message_payload_json": self._message_payload_json(payload),
+            "message_payload_json": SQLiteBackgroundTaskStore._message_payload_json(payload),
             "result_text": payload.get("result_text"),
-            "result_payload_json": self._payload_json(payload, "result_payload", "result_payload_json"),
-            "message_ids_json": self._payload_json(payload, "message_ids", "message_ids_json"),
+            "result_payload_json": SQLiteBackgroundTaskStore._payload_json(payload, "result_payload", "result_payload_json"),
+            "message_ids_json": SQLiteBackgroundTaskStore._payload_json(payload, "message_ids", "message_ids_json"),
             "delivery_id": payload.get("delivery_id"),
             "callback_session_id": payload.get("callback_session_id"),
             "callback_status": payload.get("callback_status"),

@@ -461,7 +461,9 @@ def attach_agent_run_delivery_in_connection(
     metadata = bg._json_loads(row["metadata_json"], {})
     if not isinstance(metadata, dict):
         metadata = {}
-    if bool(row["cancel_requested"]):
+    from storage.quota_callers import stale_wait
+
+    if bool(row["cancel_requested"]) or stale_wait(conn, row):
         return False
     existing_session_id = str(row["session_id"] or "").strip()
     session_policy = str(row["session_policy"] or "").strip()
@@ -570,6 +572,8 @@ def apply_live_agent_run_cancellation_in_connection(
                 delivery_id,
             ):
                 bg._defer_queue_updated_from_connection(conn, normalized_session_id)
+                if bg._json_loads(row["metadata_json"], {}).get("quota_wait"):
+                    return "run_detached"  # Group retirement already committed its outcome.
         values.update(status="canceled", completed_at=now)
     callback_session_id = str(row["callback_session_id"] or "").strip()
     callback_status = str(row["callback_status"] or "").strip()
@@ -780,7 +784,9 @@ def inspect_agent_runs_for_turn_in_connection(
         if row is None:
             stale_run_ids.append(run_id)
             continue
-        if bool(row["cancel_requested"]):
+        from storage.quota_callers import stale_wait
+
+        if bool(row["cancel_requested"]) or stale_wait(conn, row):
             if bg.normalize_run_status(row["status"]) == "queued":
                 cancel_requested_run_ids.append(run_id)
             stale_run_ids.append(run_id)

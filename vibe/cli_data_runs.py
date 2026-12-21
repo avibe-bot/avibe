@@ -171,7 +171,7 @@ def _should_attempt_live_run_cancel(run: dict | None) -> bool:
     if not isinstance(run, dict):
         return False
     return (
-        _run_type(run) == "agent_run"
+        (_run_type(run) == "agent_run" or bool((run.get("metadata") or {}).get("quota_wait")))
         and normalize_run_status(run.get("status")) == "running"
         and bool(_run_session_id(run))
     )

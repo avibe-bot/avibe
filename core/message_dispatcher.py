@@ -1999,6 +1999,8 @@ class ConsolidatedMessageDispatcher:
             terminal_status = "failed" if is_error else "succeeded"
         try:
             provenance = semantics.provenance(context)
+            if semantics.quota_candidate:
+                provenance["quota_candidate"] = True
         except Exception as err:
             logger.warning("Failed to record %s for %s: %s", log_label, ",".join(run_ids), err)
             if require_confirmation:
@@ -3269,10 +3271,12 @@ class ConsolidatedMessageDispatcher:
                 has_visible_result=level != "silent" and bool(text and text.strip()),
                 mutates_turn_lifecycle=mutates_turn_lifecycle,
             )
-            output_semantics = self._output_with_turn_fallback_owner(
-                context,
-                output_semantics,
-            )
+            if not quota_evidence:
+                output_semantics = self._output_with_turn_fallback_owner(context, output_semantics)
+            else:
+                # The terminal writer alone decides whether these inputs transfer.
+                # The pre-delivery output writer may not fail or elect them first.
+                output_semantics = replace(output_semantics, quota_candidate=True)
         # A Turn that ends done without a reply of its own settles with its last
         # delivered reply: the Run copy this dispatcher recorded for the Turn when it
         # delivered that reply (``session_turn_replies``), or "" when it delivered none

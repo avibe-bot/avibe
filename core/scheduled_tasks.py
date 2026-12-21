@@ -5231,6 +5231,13 @@ class ScheduledTaskService:
             isinstance(run_metadata, Mapping)
             and run_metadata.get(AGENT_RUN_CALLBACK_MODE_METADATA_KEY) == AGENT_RUN_CALLBACK_FAILURE_ONLY
         )
+        if status == "canceled" and isinstance(run_metadata, Mapping) and run_metadata.get("quota_stopped"):
+            # A sync waiter can detach after Stop won, before reading the result.
+            return enqueue_session_callback(
+                self.request_store, session_id=callback_session_id, message=run["result_text"],
+                source_actor=f"quota-stopped:{run_id}", parent_run_id=run_id,
+                metadata={**callback_metadata, "quota_event": "stopped", "no_reply": True, "outcome_only": True},
+            )
         if failure_only and status not in {"failed", "canceled"}:
             return None
         privacy = classify_turn_result(self.request_store, run, recipient_session_id=callback_session_id)

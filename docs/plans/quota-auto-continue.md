@@ -82,6 +82,11 @@ Call beside `core/message_dispatcher.py:3238–3251,3284–3299` only on the cur
 
 `POST /api/sessions/{session_id}/quota-continuations/{id}/cancel` → controller IPC alongside `vibe/ui_server.py:15253–15279`, `core/internal_server.py:2438–2446`. Check Session control rights and exact pending ownership; return 200 for cancellation or its repeat, 409 for stale/consumed, deny unauthorized requests, 503 if unavailable. A stale click cannot stop a successor.
 
+## Stated limits and open checks
+
+- **Q3 · Caller retention.** The terminal writer makes the transfer decision, not the earlier Run-output writer. The original Runs remain live, one per Delivery; a re-cut carries their original status-notice receipt. A status still pending when its delegation closes is suppressed. A status already accepted is history. Unavailable or self-bound Sessions do not receive a new cross-Session callback. The existing latest-open-pair rule still applies to repeated dispatches from one sender. A failed reservation rolls back the optional work, not the Turn ending.
+- **Still to exercise before enablement:** real backend and IM routing, including a mixed two-caller Turn across service restart, a detached sync waiter, a delayed status, cancellation on both sides of the native fence, and Task/Watch result destinations. These are not delivery acknowledgements from a transport. This change does not exempt unstarted followers from expiry or implement the separate automatic-firing bound.
+
 ## Proof required (not run)
 
 - **Q0:** carried-only Retry, switch before scan, retry ancestry, mixed surviving input, restart and pending redelivery; inspect final wire role and one delivery per owner. Keep valid pause/tool continuations.
