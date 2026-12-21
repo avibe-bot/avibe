@@ -319,10 +319,10 @@ async def test_vibey_launch_and_gateway_keep_selection_before_wire_normalization
             assert captured, harness.controller.terminals
             [(path, body)] = captured
             if protocol == "google":
-                # The Google renderer caps unknown Gemini models at high. The
-                # two distinct relay members must not therefore become aliases.
+                # The selection, not the wire level, picks the relay member; an unmeasured Gemini sends the level
+                # its hop declares, so the body agrees with the member it reaches.
                 assert path.endswith(f"/{BASE}-xhigh:streamGenerateContent")
-                assert body["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "high"
+                assert body["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "xhigh"
             else:
                 target = BASE if effort == "minimal" else BASE + "-xhigh"
                 assert body["model"] == f"{prefix}/{target}"

@@ -137,7 +137,20 @@ async def test_the_request_is_native_gemini_at_the_stream_endpoint() -> None:
         ("gemini-helium-latest", "max", {"includeThoughts": True, "thinkingLevel": "xhigh"}),
         ("gemini-4-helium", "xhigh", {"includeThoughts": True, "thinkingLevel": "xhigh"}),
         ("gemini-helium", None, {"includeThoughts": True}),
-        ("gemini-heliumx", "high", None),
+        # A Gemini released later, numbered or not, sends the level its hop declares: no name list to extend.
+        ("gemini-lithium", "xhigh", {"includeThoughts": True, "thinkingLevel": "xhigh"}),
+        ("gemini-5-pro", "minimal", {"includeThoughts": True, "thinkingLevel": "minimal"}),
+        ("models/gemini-5-flash", "max", {"includeThoughts": True, "thinkingLevel": "xhigh"}),
+        ("gemini-4-xenon", "xhigh", {"includeThoughts": True, "thinkingLevel": "xhigh"}),
+        ("gemini-5-pro", None, {"includeThoughts": True}),
+        # A token Gemini has no level for sends none.
+        ("gemini-5-pro", "ultra", {"includeThoughts": True}),
+        # Neon and Hydrogen refuse MINIMAL like the other Pro-class models.
+        ("gemini-4-neon", "minimal", {"includeThoughts": True, "thinkingLevel": "low"}),
+        ("gemini-pro-latest", "xhigh", {"includeThoughts": True, "thinkingLevel": "high"}),
+        # Gemini before 2.5 does not think.
+        ("gemini-2.0-flash", "high", None),
+        ("models/gemini-1.5-pro", "high", None),
         ("models/gemini-4-carbon", "xhigh", {"includeThoughts": True, "thinkingLevel": "high"}),
         ("gemini-3.8-flash", "xhigh", {"includeThoughts": True, "thinkingLevel": "high"}),
         ("models/gemini-2.5-pro", "xhigh", {"includeThoughts": True, "thinkingBudget": 24576}),
