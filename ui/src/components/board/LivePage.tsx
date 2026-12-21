@@ -663,10 +663,13 @@ function LiveBoardMountActive({
     [botForHandle, displayName],
   );
 
-  const keepOtherLane =
-    openLaneKey === OTHER_SESSIONS_LANE_KEY &&
-    asks.lastDismissed !== null &&
-    (asks.lastDismissed.lane_bot_handle ?? asks.lastDismissed.bot_handle) === null;
+  const dismissedLaneKey = asks.lastDismissed
+    ? ((asks.lastDismissed.lane_bot_handle ?? asks.lastDismissed.bot_handle) ??
+      OTHER_SESSIONS_LANE_KEY)
+    : null;
+  const keepLaneKey =
+    openLaneKey !== null && dismissedLaneKey === openLaneKey ? openLaneKey : null;
+  const keepOtherLane = keepLaneKey === OTHER_SESSIONS_LANE_KEY;
   const otherName = t('live.asks.others');
 
   const glanceVm = React.useMemo(
@@ -676,12 +679,25 @@ function LiveBoardMountActive({
         sessions: board.sessions,
         asks: asks.rows,
         asksReady: asks.enabled,
+        asksTruncated: asks.truncated,
         avatarFor,
         nameFor,
         otherName,
         keepOtherLane,
+        keepLaneKey,
       }),
-    [asks.enabled, asks.rows, avatarFor, board.bots, board.sessions, keepOtherLane, nameFor, otherName],
+    [
+      asks.enabled,
+      asks.rows,
+      asks.truncated,
+      avatarFor,
+      board.bots,
+      board.sessions,
+      keepLaneKey,
+      keepOtherLane,
+      nameFor,
+      otherName,
+    ],
   );
 
   const boardVm = React.useMemo(
@@ -690,19 +706,29 @@ function LiveBoardMountActive({
         bots: board.bots,
         sessions: board.sessions,
         asks: asks.rows,
+        asksTruncated: asks.truncated,
         avatarFor,
         nameFor,
         otherName,
         keepOtherLane,
       }),
-    [asks.rows, avatarFor, board.bots, board.sessions, keepOtherLane, nameFor, otherName],
+    [
+      asks.rows,
+      asks.truncated,
+      avatarFor,
+      board.bots,
+      board.sessions,
+      keepOtherLane,
+      nameFor,
+      otherName,
+    ],
   );
 
   const keepOpenForList =
     openLaneKey !== null &&
-    (openLaneKey === OTHER_SESSIONS_LANE_KEY
-      ? glanceVm.lanes.some((lane) => lane.id === OTHER_SESSIONS_LANE_KEY)
-      : board.bots.some((bot) => bot.handle === openLaneKey));
+    (open
+      ? boardVm.lanes.some((lane) => lane.key === openLaneKey)
+      : glanceVm.lanes.some((lane) => lane.id === openLaneKey));
   const visible = board.enabled && ((glanceVm.visible && boardVm.visible) || keepOpenForList);
 
   // Never strand the Inbox hidden if the board feed turns off or empties while open.

@@ -143,16 +143,84 @@ describe('deriveGlance', () => {
       ['envelope', 'pm_blocked'],
       ['envelope', 'pm_today_new'],
     ]);
-    expect(pm!.tail).toEqual({ kind: 'reply', count: 2 });
+    expect(pm!.tail).toEqual({ kind: 'reply', count: 2, truncated: false });
 
     expect(cso!.topAsks.map((a) => [a.kind, a.id])).toEqual([['envelope', 'cso_w']]);
-    expect(cso!.tail).toEqual({ kind: 'read', count: 2 });
+    expect(cso!.tail).toEqual({ kind: 'read', count: 2, truncated: false });
 
-    // Quiet Bot with zero sessions still keeps its row and blank sentence becomes null.
+    // Quiet Bot with zero sessions but an answered ask keeps its row and blank sentence becomes null.
     expect(quietBot!.columns).toEqual([]);
     expect(quietBot!.sentence).toBeNull();
     expect(quietBot!.topAsks).toEqual([]);
-    expect(quietBot!.tail).toEqual({ kind: 'answered', count: 1 });
+    expect(quietBot!.tail).toEqual({ kind: 'answered', count: 1, truncated: false });
+  });
+
+  it('omits Bots with neither a Session today nor any row in their 找你 list, while keeping Bots with sessions or reply/read/answered asks in order', () => {
+    const vm = deriveGlance({
+      bots: [
+        bot('pub', '发布', '闲着'),
+        bot('pm', '产品经理', '在带 2.5'),
+        bot('sec', '安全', '今天没活'),
+        bot('ops', '运维', '有一条看一眼'),
+        bot('qa', '测试', '你回过一条'),
+        bot('ask_only', '助理', '有一条找你'),
+      ],
+      sessions: [session('s_pm', 'pm', 'go')],
+      asks: [
+        ask('a_ops_read', 'ops', { expects: 'read' }),
+        ask('a_qa_ans', 'qa', { answered_at: '2026-12-20T11:00:00Z' }),
+        ask('a_only_reply', 'ask_only', { when: 'today' }),
+      ],
+    });
+
+    expect(vm.visible).toBe(true);
+    expect(vm.lanes.map((l) => l.id)).toEqual(['pm', 'ops', 'qa', 'ask_only']);
+    expect(vm.lanes.find((l) => l.id === 'pub')).toBeUndefined();
+    expect(vm.lanes.find((l) => l.id === 'sec')).toBeUndefined();
+
+    // keepLaneKey keeps a Bot mounted while its open list holds Undo after clearing the final ask.
+    const kept = deriveGlance({
+      bots: [bot('pub', '发布'), bot('pm', '产品经理')],
+      sessions: [],
+      asks: [],
+      keepLaneKey: 'pm',
+    });
+    expect(kept.lanes.map((l) => l.id)).toEqual(['pm']);
+    expect(kept.visible).toBe(false);
+  });
+
+  it('threads asksTruncated to lane counts and tails and withholds allClear while truncated', () => {
+    const vm = deriveGlance({
+      bots: [
+        bot('pm', '产品经理'),
+        bot('cso', '首席安全官'),
+        bot('qa', '测试'),
+      ],
+      sessions: [session('s_pm', 'pm', 'go')],
+      asks: [
+        ask('p1', 'pm', { when: 'blocked' }),
+        ask('p2', 'pm', { when: 'today' }),
+        ask('p3', 'pm', { when: 'whenever' }),
+        ask('c1', 'cso', { expects: 'read' }),
+        ask('q1', 'qa', { answered_at: '2026-12-20T11:00:00Z' }),
+      ],
+      asksTruncated: true,
+    });
+
+    expect(vm.asksTruncated).toBe(true);
+    expect(vm.lanes[0]!.counts.truncated).toBe(true);
+    expect(vm.lanes[0]!.tail).toEqual({ kind: 'reply', count: 1, truncated: true });
+    expect(vm.lanes[1]!.tail).toEqual({ kind: 'read', count: 1, truncated: true });
+    expect(vm.lanes[2]!.tail).toEqual({ kind: 'answered', count: 1, truncated: true });
+
+    const truncatedZeroReplies = deriveGlance({
+      bots: [bot('pm', '产品经理')],
+      sessions: [session('s_pm', 'pm', 'go')],
+      asks: [ask('r1', 'pm', { expects: 'read' })],
+      asksTruncated: true,
+    });
+    expect(truncatedZeroReplies.openReplyCount).toBe(0);
+    expect(truncatedZeroReplies.allClear).toBe(false);
   });
 
   it('handles quiet day (allClear) and hides the summary when there are no Sessions and no asks', () => {
@@ -190,7 +258,7 @@ describe('deriveGlance', () => {
     expect(unconfirmed.allClear).toBe(false);
 
     // Sessions with a null lane form the last lane (其他会话) and make the summary visible
-    // even when Bots have zero Sessions (or when there are zero Bots).
+    // even when Bots have zero Sessions (idle Bots with neither Sessions nor asks are omitted).
     const nullLaneOnly = deriveGlance({
       bots: [bot('pm', '产品经理')],
       sessions: [session('s_null', null, 'stuck')],
@@ -198,9 +266,8 @@ describe('deriveGlance', () => {
       otherName: '其他会话',
     });
     expect(nullLaneOnly.visible).toBe(true);
-    expect(nullLaneOnly.lanes.map((l) => l.id)).toEqual(['pm', OTHER_SESSIONS_LANE_KEY]);
-    expect(nullLaneOnly.lanes[0]!.columns).toEqual([]);
-    expect(nullLaneOnly.lanes[1]!.columns).toEqual([
+    expect(nullLaneOnly.lanes.map((l) => l.id)).toEqual([OTHER_SESSIONS_LANE_KEY]);
+    expect(nullLaneOnly.lanes[0]!.columns).toEqual([
       { phase: 'stuck', dots: [{ sessionId: 's_null', phase: 'stuck', hold: false, title: 's_null' }] },
     ]);
 
@@ -230,6 +297,6 @@ describe('deriveGlance', () => {
     expect(nullAskOnly.allClear).toBe(false);
     expect(nullAskOnly.openReplyCount).toBe(3);
     expect(nullAskOnly.lanes[0]!.topAsks.map((a) => a.id)).toEqual(['n_1', 'n_2']);
-    expect(nullAskOnly.lanes[0]!.tail).toEqual({ kind: 'reply', count: 1 });
+    expect(nullAskOnly.lanes[0]!.tail).toEqual({ kind: 'reply', count: 1, truncated: false });
   });
 });

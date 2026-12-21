@@ -436,9 +436,9 @@ export type MorphItemAction<T = string> =
 
 export interface MorphPlateAction<T = string> {
   key: string;
-  fromRef: T;
+  fromRef: T | null;
   toRef: T | null;
-  fromLook: string;
+  fromLook: string | null;
   toLook: string | null;
   fromRect: MorphRect;
   toRect: MorphRect;
@@ -788,6 +788,49 @@ export function planMorphPairing<TItem = string, TPlate = string>(input: {
       toRadii,
       quick,
       isHandle: key === 'foot',
+    });
+  }
+
+  // Desktop board lanes with no summary counterpart (idle Bots omitted from Glance) open up
+  // edge-to-edge between their neighbours in summary order (reverse of a phone strip closing up).
+  const botPlateKeysB = [...pb.keys()].filter((k) => k.startsWith('bot:'));
+  for (let i = 0; i < botPlateKeysB.length; i += 1) {
+    const key = botPlateKeysB[i]!;
+    if (pa.has(key)) continue;
+    const bv = pb.get(key)!;
+    const nextInA = botPlateKeysB
+      .slice(i + 1)
+      .map((botKey) => pa.get(botKey))
+      .find(Boolean);
+    const prevInA = botPlateKeysB
+      .slice(0, i)
+      .reverse()
+      .map((botKey) => pa.get(botKey))
+      .find(Boolean);
+    const footA = pa.get('foot');
+    const headA = pa.get('head');
+    const fromRect = nextInA
+      ? rectFromBox(nextInA.rect.x, nextInA.rect.y, nextInA.rect.w, 0)
+      : prevInA
+        ? rectFromBox(prevInA.rect.x, prevInA.rect.y + prevInA.rect.h, prevInA.rect.w, 0)
+        : footA
+          ? rectFromBox(footA.rect.x, footA.rect.y, footA.rect.w, 0)
+          : headA
+            ? rectFromBox(headA.rect.x, headA.rect.y + headA.rect.h, headA.rect.w, 0)
+            : rectFromBox(bv.rect.x, bv.rect.y, bv.rect.w, 0);
+
+    plates.push({
+      key,
+      fromRef: null,
+      toRef: bv.ref,
+      fromLook: null,
+      toLook: bv.look,
+      fromRect,
+      toRect: bv.rect,
+      fromRadii: [0, 0, 0, 0],
+      toRadii: bv.radii,
+      quick: false,
+      isHandle: false,
     });
   }
 
@@ -1965,9 +2008,12 @@ export class BoardMorphController {
         }
       }
 
-      const fromLayer = document.createElement('i');
-      fromLayer.className = plateAction.fromLook;
-      plate.appendChild(fromLayer);
+      let fromLayer: HTMLElement | null = null;
+      if (plateAction.fromLook !== null) {
+        fromLayer = document.createElement('i');
+        fromLayer.className = plateAction.fromLook;
+        plate.appendChild(fromLayer);
+      }
 
       let toLayer: HTMLElement | null = null;
       if (plateAction.toLook !== null) {
@@ -2015,9 +2061,11 @@ export class BoardMorphController {
         if (backingOuter) {
           backingOuter.style.opacity = String(evaluateHandleBacking(p));
         }
-        fromLayer.style.opacity = String(
-          1 - (quick ? smoothstep(0, 0.4, p) : smoothstep(0.05, toLayer ? 0.7 : 0.95, p)),
-        );
+        if (fromLayer) {
+          fromLayer.style.opacity = String(
+            1 - (quick ? smoothstep(0, 0.4, p) : smoothstep(0.05, toLayer ? 0.7 : 0.95, p)),
+          );
+        }
         if (toLayer) {
           toLayer.style.opacity = String(smoothstep(0.05, 0.7, p));
         }

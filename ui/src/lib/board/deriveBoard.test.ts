@@ -388,8 +388,31 @@ describe('deriveBoard', () => {
     expect(otherGlanceLane.counts.reply).toBe(3);
     expect(otherGlanceLane.counts.read).toBe(1);
     expect(otherGlanceLane.topAsks.map((a) => a.id)).toEqual(['a_other_1', 'a_other_2']);
-    expect(otherGlanceLane.tail).toEqual({ kind: 'reply', count: 1 });
+    expect(otherGlanceLane.tail).toEqual({ kind: 'reply', count: 1, truncated: false });
     expect([...glance.warmSessionIds].sort()).toEqual(['other_wait_blk', 'pm_wait_blk']);
     expect(glance.openReplyCount).toBe(4);
+  });
+
+  it('keeps an idle Bot (no Session today and no ask) on the board in exact order while omitting it from the summary, and threads asksTruncated', () => {
+    const bots = [
+      bot('pub', '发布', '没有新版本'),
+      bot('pm', '产品经理', '在带 2.5'),
+      bot('sec', '安全', '无告警'),
+      bot('cso', '首席安全官', '安全收尾'),
+    ];
+    const sessions = [session('s_pm', 'pm', 'go')];
+    const asks = [ask('a_cso', 'cso', { when: 'today' })];
+
+    const glance = deriveGlance({ bots, sessions, asks, asksTruncated: true });
+    const board = deriveBoard({ bots, sessions, asks, asksTruncated: true });
+
+    // Summary lists only Bots with a Session today or a row in 找你.
+    expect(glance.lanes.map((l) => l.id)).toEqual(['pm', 'cso']);
+    // Board keeps every Bot lane in the same order so lanes never cross.
+    expect(board.lanes.map((l) => l.key)).toEqual(['pub', 'pm', 'sec', 'cso']);
+    expect(board.botCount).toBe(4);
+    expect(board.asksTruncated).toBe(true);
+    expect(board.lanes[3]).toMatchObject({ key: 'cso', askCount: 1, asksTruncated: true });
+    expect(board.lanes[0]).toMatchObject({ key: 'pub', askCount: 0, asksTruncated: true });
   });
 });

@@ -76,6 +76,7 @@ const EMPTY_COUNTS: AskCounts = {
   read: 0,
   answered: 0,
   total: 0,
+  truncated: false,
 };
 
 const EMPTY_SET: ReadonlySet<string> = new Set();
@@ -936,8 +937,8 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
   );
 
   const counts = useMemo(
-    () => (isEnabled ? askCounts(visibleRows) : EMPTY_COUNTS),
-    [isEnabled, visibleRows],
+    () => (isEnabled ? askCounts(visibleRows, storeState.truncated) : EMPTY_COUNTS),
+    [isEnabled, storeState.truncated, visibleRows],
   );
 
   const scopedLastDismissed = useMemo(() => {
@@ -984,7 +985,7 @@ export function scopeAsksResult(
     const filtered = filterAsksByBot(group.rows, botHandle);
     if (filtered.length > 0) groups.push({ tier: group.tier, rows: filtered });
   }
-  const counts = asks.enabled ? askCounts(rows) : EMPTY_COUNTS;
+  const counts = asks.enabled ? askCounts(rows, asks.truncated) : EMPTY_COUNTS;
   const lastDismissed =
     asks.lastDismissed &&
     (asks.lastDismissed.lane_bot_handle ?? asks.lastDismissed.bot_handle) === botHandle

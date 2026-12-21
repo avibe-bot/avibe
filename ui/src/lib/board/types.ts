@@ -69,10 +69,12 @@ export interface AskCounts {
   answered: number;
   /** Total listed rows across all tiers. */
   total: number;
+  /** True when the envelope read was truncated, so displayed counts are lower bounds (`N+`). */
+  truncated: boolean;
 }
 
 export type AskTail =
-  | { kind: 'reply'; count: number }
-  | { kind: 'read'; count: number }
-  | { kind: 'answered'; count: number }
+  | { kind: 'reply'; count: number; truncated: boolean }
+  | { kind: 'read'; count: number; truncated: boolean }
+  | { kind: 'answered'; count: number; truncated: boolean }
   | null;

@@ -337,6 +337,84 @@ describe('planMorphPairing (pairing table and glass plates)', () => {
     expect(plan.plates.find((p) => p.key === 'foot')).toMatchObject({ isHandle: true, toRef: 'pb-foot' });
   });
 
+  it('on desktop: opens board lanes with no summary counterpart edge-to-edge between their neighbours while their heads fade in', () => {
+    const itemsA: MorphItemInput[] = [
+      { ref: 'a-face-pm', key: 'face:pm', rect: rectFromBox(260, 180, 30, 30), scalable: true },
+      { ref: 'a-name-pm', key: 'name:pm', rect: rectFromBox(300, 186, 60, 18), scalable: true },
+      { ref: 'a-face-cso', key: 'face:cso', rect: rectFromBox(260, 280, 30, 30), scalable: true },
+      { ref: 'a-name-cso', key: 'name:cso', rect: rectFromBox(300, 286, 60, 18), scalable: true },
+      { ref: 'a-handle', key: 'handle', rect: rectFromBox(680, 375, 60, 18) },
+    ];
+    const itemsB: MorphItemInput[] = [
+      { ref: 'b-face-pub', key: 'face:pub', rect: rectFromBox(40, 140, 28, 28), scalable: true },
+      { ref: 'b-name-pub', key: 'name:pub', rect: rectFromBox(78, 145, 50, 18), scalable: true },
+      { ref: 'b-say-pub', key: 'say:pub', rect: rectFromBox(140, 145, 160, 16) },
+      { ref: 'b-face-pm', key: 'face:pm', rect: rectFromBox(40, 220, 28, 28), scalable: true },
+      { ref: 'b-name-pm', key: 'name:pm', rect: rectFromBox(78, 225, 60, 18), scalable: true },
+      { ref: 'b-face-sec', key: 'face:sec', rect: rectFromBox(40, 340, 28, 28), scalable: true },
+      { ref: 'b-name-sec', key: 'name:sec', rect: rectFromBox(78, 345, 50, 18), scalable: true },
+      { ref: 'b-face-cso', key: 'face:cso', rect: rectFromBox(40, 420, 28, 28), scalable: true },
+      { ref: 'b-name-cso', key: 'name:cso', rect: rectFromBox(78, 425, 60, 18), scalable: true },
+      { ref: 'b-face-idle', key: 'face:idle', rect: rectFromBox(40, 540, 28, 28), scalable: true },
+      { ref: 'b-handle', key: 'handle', rect: rectFromBox(680, 840, 60, 18) },
+    ];
+    const platesA: MorphPlateInput[] = [
+      { ref: 'pa-head', key: 'head', rect: rectFromBox(240, 100, 960, 60), radii: [24, 24, 0, 0], look: 'head-a' },
+      { ref: 'pa-pm', key: 'bot:pm', rect: rectFromBox(240, 160, 960, 100), radii: [0, 0, 0, 0], look: 'strip-a' },
+      { ref: 'pa-cso', key: 'bot:cso', rect: rectFromBox(240, 260, 960, 100), radii: [0, 0, 0, 0], look: 'strip-a' },
+      { ref: 'pa-foot', key: 'foot', rect: rectFromBox(240, 360, 960, 46), radii: [0, 0, 24, 24], look: 'foot-a' },
+    ];
+    const platesB: MorphPlateInput[] = [
+      { ref: 'pb-head', key: 'head', rect: rectFromBox(20, 60, 1400, 60), radii: [24, 24, 24, 24], look: 'head-b' },
+      { ref: 'pb-pub', key: 'bot:pub', rect: rectFromBox(20, 130, 1400, 56), radii: [24, 24, 24, 24], look: 'lane-b' },
+      { ref: 'pb-pm', key: 'bot:pm', rect: rectFromBox(20, 200, 1400, 110), radii: [24, 24, 24, 24], look: 'lane-b' },
+      { ref: 'pb-sec', key: 'bot:sec', rect: rectFromBox(20, 325, 1400, 56), radii: [24, 24, 24, 24], look: 'lane-b' },
+      { ref: 'pb-cso', key: 'bot:cso', rect: rectFromBox(20, 400, 1400, 110), radii: [24, 24, 24, 24], look: 'lane-b' },
+      { ref: 'pb-idle', key: 'bot:idle', rect: rectFromBox(20, 525, 1400, 56), radii: [24, 24, 24, 24], look: 'lane-b' },
+      { ref: 'pb-foot', key: 'foot', rect: rectFromBox(652, 830, 136, 44), radii: [22, 22, 22, 22], look: 'pill-b' },
+    ];
+
+    const plan = planMorphPairing({
+      itemsA,
+      itemsB,
+      platesA,
+      platesB,
+      plateHintsB: [],
+      vw: 1440,
+      vh: 900,
+    });
+
+    // Unpaired board heads fade in with what only the board has.
+    expect(plan.actions).toContainEqual({ kind: 'fadeIn', b: 'b-face-pub', from: 0.5 });
+    expect(plan.actions).toContainEqual({ kind: 'fadeIn', b: 'b-name-pub', from: 0.5 });
+    expect(plan.actions).toContainEqual({ kind: 'fadeIn', b: 'b-say-pub', from: 0.5 });
+    expect(plan.actions).toContainEqual({ kind: 'fadeIn', b: 'b-face-sec', from: 0.5 });
+
+    // Leading idle Bot (`pub`) opens from height 0 right at the seam above `pm` (y = 160).
+    expect(plan.plates.find((p) => p.key === 'bot:pub')).toMatchObject({
+      fromRef: null,
+      toRef: 'pb-pub',
+      fromLook: null,
+      toLook: 'lane-b',
+      fromRect: { x: 240, y: 160, w: 960, h: 0 },
+      toRect: { x: 20, y: 130, w: 1400, h: 56 },
+    });
+    // Middle idle Bot (`sec`) opens from height 0 right at the seam between `pm` and `cso` (y = 260).
+    expect(plan.plates.find((p) => p.key === 'bot:sec')).toMatchObject({
+      fromRef: null,
+      toRef: 'pb-sec',
+      fromRect: { x: 240, y: 260, w: 960, h: 0 },
+      toRect: { x: 20, y: 325, w: 1400, h: 56 },
+    });
+    // Trailing idle Bot (`idle`) opens from height 0 right at the seam below `cso` (y = 360).
+    expect(plan.plates.find((p) => p.key === 'bot:idle')).toMatchObject({
+      fromRef: null,
+      toRef: 'pb-idle',
+      fromRect: { x: 240, y: 360, w: 960, h: 0 },
+      toRect: { x: 20, y: 525, w: 1400, h: 56 },
+    });
+  });
+
   it('on phone: leads dots to Strip first, keeps peeking column fading in place, and closes absent Bot plates edge-to-edge', () => {
     const itemsA: MorphItemInput[] = [
       { ref: 'a-dot-1', key: 'dot:s1', rect: rectFromBox(30, 220, 6, 6), dotBot: 'cso', dotPhase: 'stuck' },

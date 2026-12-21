@@ -63,6 +63,8 @@ export interface GlanceViewModel {
   warmSessionIds: ReadonlySet<string>;
   /** Total open asks that still want a reply across the summary. */
   openReplyCount: number;
+  /** True when the ask read was truncated, so displayed ask counts are lower bounds (`N+`). */
+  asksTruncated: boolean;
   /** True when no ask wants a reply -> head shows 「没有事找你」. */
   allClear: boolean;
   /** False when there are neither Sessions on the board nor listed asks in any rendered lane. */
@@ -75,12 +77,16 @@ export interface DeriveGlanceInput {
   asks: readonly EnvelopeRow[];
   /** False while `/api/inbox/envelopes` has not succeeded yet; prevents showing 「没有事找你」 on unconfirmed data. */
   asksReady?: boolean;
+  /** True when `GET /api/inbox/envelopes` reported `truncated: true`. */
+  asksTruncated?: boolean;
   avatarFor?: (handle: string) => BotAvatar | null;
   nameFor?: (handle: string, fallback: string) => string;
   /** Localized display name for the 「其他会话」 lane (optional; views fall back to `t('live.asks.others')`). */
   otherName?: string;
   /** Keep an otherwise-empty 「其他会话」 lane mounted while its 找你 list stays open (e.g. for Undo). */
   keepOtherLane?: boolean;
+  /** Keep an otherwise-empty lane (Bot handle or `OTHER_SESSIONS_LANE_KEY`) mounted while its 找你 list stays open (e.g. for Undo). */
+  keepLaneKey?: string | null;
 }
 
 function buildDotColumns(laneSessions: readonly BoardSession[]): GlanceDotColumn[] {
@@ -121,9 +127,11 @@ function buildTopAsks(laneAsks: readonly EnvelopeRow[]): GlanceAskItem[] {
  *
  * Invariants:
  * - Warm dots come ONLY from `session.blocked` on the board feed, never inferred from `asks`.
- * - Every Bot returned by the board feed gets a lane, even if it has zero Sessions.
+ * - A Bot appears in the closed summary ONLY when it has a Session today OR at least one row
+ *   in its 找你 list (wanting a reply, worth a look, or replied), unless `keepLaneKey` keeps it
+ *   mounted while its list stays open for Undo.
  * - Sessions with `lane_bot_handle === null` (and null-lane asks) form one last lane, 「其他会话」,
- *   omitted whenever it has neither Sessions nor listed asks (unless `keepOtherLane` is true).
+ *   omitted whenever it has neither Sessions nor listed asks (unless kept open for Undo).
  * - Dot columns follow `BOARD_PHASES` (`stuck`, `go`, `wait`, `done`); empty columns are omitted.
  * - Inside each column, Sessions with `blocked === true` come first (stable sort).
  * - Each lane shows at most 2 open asks wanting a reply (`blocked -> today -> whenever`, newest first);
@@ -134,10 +142,12 @@ export function deriveGlance({
   sessions,
   asks,
   asksReady = true,
+  asksTruncated = false,
   avatarFor,
   nameFor,
   otherName,
   keepOtherLane = false,
+  keepLaneKey = null,
 }: DeriveGlanceInput): GlanceViewModel {
   const botHandles = new Set(bots.map((bot) => bot.handle));
   const warmSessionIds = new Set<string>();
@@ -157,16 +167,20 @@ export function deriveGlance({
     else sessionsByBot.set(session.lane_bot_handle, [session]);
   }
 
-  const lanes: GlanceLane[] = bots.map((bot) => {
+  const lanes: GlanceLane[] = [];
+  for (const bot of bots) {
     const botSessions = sessionsByBot.get(bot.handle) ?? [];
-    const columns = buildDotColumns(botSessions);
     const botAsks = listed(asks, bot.handle);
+    if (botSessions.length === 0 && botAsks.length === 0 && keepLaneKey !== bot.handle) {
+      continue;
+    }
+    const columns = buildDotColumns(botSessions);
     const topAsks = buildTopAsks(botAsks);
-    const counts = askCounts(botAsks);
+    const counts = askCounts(botAsks, asksTruncated);
     const tail = askTail(counts, topAsks.length);
     const sentence = bot.sentence?.trim() ? bot.sentence.trim() : null;
 
-    return {
+    lanes.push({
       id: bot.handle,
       handle: bot.handle,
       name: nameFor ? nameFor(bot.handle, bot.name) : bot.name,
@@ -177,14 +191,19 @@ export function deriveGlance({
       topAsks,
       counts,
       tail,
-    };
-  });
+    });
+  }
 
   const otherAsks = listed(asks, null);
-  if (otherSessions.length > 0 || otherAsks.length > 0 || keepOtherLane) {
+  if (
+    otherSessions.length > 0 ||
+    otherAsks.length > 0 ||
+    keepOtherLane ||
+    keepLaneKey === OTHER_SESSIONS_LANE_KEY
+  ) {
     const columns = buildDotColumns(otherSessions);
     const topAsks = buildTopAsks(otherAsks);
-    const counts = askCounts(otherAsks);
+    const counts = askCounts(otherAsks, asksTruncated);
     const tail = askTail(counts, topAsks.length);
     lanes.push({
       id: OTHER_SESSIONS_LANE_KEY,
@@ -201,7 +220,7 @@ export function deriveGlance({
   }
 
   const openReplyCount = lanes.reduce((sum, lane) => sum + lane.counts.reply, 0);
-  const allClear = asksReady && openReplyCount === 0;
+  const allClear = asksReady && !asksTruncated && openReplyCount === 0;
   const hasLaneSessions = lanes.some((lane) => lane.columns.length > 0);
   const hasLaneAsks = lanes.some((lane) => lane.asks.length > 0);
   const visible = lanes.length > 0 && (hasLaneSessions || hasLaneAsks);
@@ -210,6 +229,7 @@ export function deriveGlance({
     lanes,
     warmSessionIds,
     openReplyCount,
+    asksTruncated,
     allClear,
     visible,
   };

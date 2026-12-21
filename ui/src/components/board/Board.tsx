@@ -16,6 +16,7 @@ import {
   boardPhaseSignature,
   buildBoardPhaseMap,
   foldBoardColumn,
+  formatAskCount,
   isQuietPhase,
   useArrivalCue,
   type BoardCard,
@@ -30,7 +31,15 @@ import { HandleWords } from './Glance';
 import { PhaseDot, PhaseMark } from './PhaseDot';
 
 /** What a Bot has waiting on the reader, as a count on its board lane head (matches kit name). */
-export function Asks({ n, className }: { n: number; className?: string }) {
+export function Asks({
+  n,
+  truncated = false,
+  className,
+}: {
+  n: number;
+  truncated?: boolean;
+  className?: string;
+}) {
   const { t } = useTranslation();
   if (n === 0) return null;
   return (
@@ -40,7 +49,7 @@ export function Asks({ n, className }: { n: number; className?: string }) {
         className,
       )}
     >
-      {t('live.asks', { n })}
+      {t('live.asks', { n: formatAskCount(n, truncated) })}
       <ChevronRight className="size-3.5 text-muted" />
     </span>
   );
@@ -282,11 +291,12 @@ function ColumnHead({ phase, n, counts }: ColumnHeadProps) {
 
 interface LaneAsksButtonProps extends Omit<React.ButtonHTMLAttributes<HTMLButtonElement>, 'children'> {
   n: number;
+  truncated?: boolean;
   botHandle: string;
 }
 
 const LaneAsksButton = React.forwardRef<HTMLButtonElement, LaneAsksButtonProps>(
-  function LaneAsksButton({ n, botHandle, className, ...props }, ref) {
+  function LaneAsksButton({ n, truncated = false, botHandle, className, ...props }, ref) {
     return (
       <button
         ref={ref}
@@ -301,7 +311,7 @@ const LaneAsksButton = React.forwardRef<HTMLButtonElement, LaneAsksButtonProps>(
           className,
         )}
       >
-        <Asks n={n} />
+        <Asks n={n} truncated={truncated} />
       </button>
     );
   },
@@ -336,6 +346,7 @@ export function LaneHead({
     asks && lane.askCount > 0 ? (
       <LaneAsksButton
         n={lane.askCount}
+        truncated={lane.asksTruncated}
         botHandle={lane.key}
         onClick={
           renderAsks
@@ -898,12 +909,18 @@ export function BoardPhone({
       {BOARD_PHASES.map((phase) => {
         const front = picked === phase;
         const hasSessions = lanes.some((lane) => lane.columns[phase].sessions.length > 0);
-        // Keep ask-only compact heads in the Bots' own lane order (matching Glance) so
-        // Bots never cross each other during the phone pull-open flight.
+        // Phone compact heads stand in a column only where that lane has a card there.
+        // A lane with asks and no card in any column today gets its compact head ONCE, at its own
+        // place in 等待中 (`wait`), preserving summary/board lane order so names never cross.
         const entries = lanes
-          .map((lane) => ({ lane, sessions: lane.columns[phase].sessions }))
+          .map((lane) => ({
+            lane,
+            sessions: lane.columns[phase].sessions,
+            hasAnyCardToday: BOARD_PHASES.some((p) => lane.columns[p].sessions.length > 0),
+          }))
           .filter(
-            ({ lane, sessions }) => sessions.length > 0 || (front && asks && lane.askCount > 0),
+            ({ lane, sessions, hasAnyCardToday }) =>
+              sessions.length > 0 || (phase === 'wait' && asks && lane.askCount > 0 && !hasAnyCardToday),
           );
         return (
           <div

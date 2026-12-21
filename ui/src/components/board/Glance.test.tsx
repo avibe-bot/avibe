@@ -264,6 +264,38 @@ describe('Glance view', () => {
       }),
     ).toBeTruthy();
   });
+
+  it('adds a plus after every summary tail numeral when truncated is set (zh and en) and omits idle Bots', async () => {
+    const bots = [
+      makeBot('idle', '发布', '无活动'),
+      makeBot('pm', '产品经理', '在带 2.5'),
+      makeBot('cso', '首席安全官', '安全收尾'),
+      makeBot('qa', '测试', '验收'),
+    ];
+    const sessions = [makeSession('s_pm', 'pm', 'go')];
+    const asks = [
+      makeAsk('p1', 'pm', { when: 'blocked', subject: '签名的密码改为保护档' }),
+      makeAsk('p2', 'pm', { when: 'today', subject: '每周用量报告上不上 2.5' }),
+      makeAsk('p3', 'pm', { when: 'whenever', subject: '更新公告写哪几项' }),
+      makeAsk('c1', 'cso', { expects: 'read', subject: '外置盘腾出 170 GB' }),
+      makeAsk('q1', 'qa', { answered_at: new Date(NOW - 30_000).toISOString(), subject: '已回事项' }),
+    ];
+
+    const vm = deriveGlance({ bots, sessions, asks, asksTruncated: true });
+    const { container, rerender } = render(<Glance lanes={vm.lanes} allClear={vm.allClear} still />);
+
+    // Idle Bot is absent from the summary.
+    expect(container.querySelector('[data-glance-bot="idle"]')).toBeNull();
+    expect(screen.getByText('还有 1+ 件')).toBeTruthy();
+    expect(screen.getByText('1+ 条看一眼')).toBeTruthy();
+    expect(screen.getByText('你回过 1+ 件')).toBeTruthy();
+
+    await i18n.changeLanguage('en');
+    rerender(<Glance lanes={vm.lanes} allClear={vm.allClear} still />);
+    expect(screen.getByText('1+ more')).toBeTruthy();
+    expect(screen.getByText('1+ worth a look')).toBeTruthy();
+    expect(screen.getByText('1+ you replied to')).toBeTruthy();
+  });
 });
 
 describe('GlanceMount interactive wiring', () => {

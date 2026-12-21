@@ -89,6 +89,8 @@ export interface BoardLane {
   avatar: BotAvatar | null;
   /** Count of this lane's asks still wanting a reply (`expects === 'reply'`, not answered). */
   askCount: number;
+  /** True when the ask read was truncated, so `askCount` renders with a trailing `+`. */
+  asksTruncated: boolean;
   columns: Record<BoardPhase, BoardLaneColumn>;
 }
 
@@ -102,6 +104,8 @@ export interface BoardViewModel {
   totalSessions: number;
   /** First column with at least one Session (phone landing & reset target). */
   firstNonEmptyPhase: BoardPhase;
+  /** True when the ask read was truncated, so lane ask counts render as `N+`. */
+  asksTruncated: boolean;
   /** False when there are neither Sessions nor listed asks in any rendered lane (matches `deriveGlance.visible`). */
   visible: boolean;
 }
@@ -110,6 +114,8 @@ export interface DeriveBoardInput {
   bots: readonly BoardBot[];
   sessions: readonly BoardSession[];
   asks: readonly EnvelopeRow[];
+  /** True when `GET /api/inbox/envelopes` reported `truncated: true`. */
+  asksTruncated?: boolean;
   avatarFor?: (handle: string) => BotAvatar | null;
   nameFor?: (handle: string, fallback: string) => string;
   /** Localized display name for the 「其他会话」 lane (optional; views fall back to `t('live.asks.others')`). */
@@ -201,6 +207,7 @@ export function deriveBoard({
   bots,
   sessions,
   asks,
+  asksTruncated = false,
   avatarFor,
   nameFor,
   otherName,
@@ -240,7 +247,7 @@ export function deriveBoard({
     const columns = buildLaneColumns(botSessions, openAskSessionIds, fold, counts);
     const botAsks = listed(asks, bot.handle);
     listedAskTotal += botAsks.length;
-    const askCount = askCounts(botAsks).reply;
+    const botAskCounts = askCounts(botAsks, asksTruncated);
 
     return {
       bot: bot.handle,
@@ -248,7 +255,8 @@ export function deriveBoard({
       name: nameFor ? nameFor(bot.handle, bot.name) : bot.name,
       sentence: trimOrNull(bot.sentence),
       avatar: avatarFor ? avatarFor(bot.handle) : null,
-      askCount,
+      askCount: botAskCounts.reply,
+      asksTruncated: botAskCounts.truncated,
       columns,
     };
   });
@@ -256,13 +264,15 @@ export function deriveBoard({
   const otherAsks = listed(asks, null);
   if (otherSessions.length > 0 || otherAsks.length > 0 || keepOtherLane) {
     listedAskTotal += otherAsks.length;
+    const otherAskCounts = askCounts(otherAsks, asksTruncated);
     lanes.push({
       bot: null,
       key: OTHER_SESSIONS_LANE_KEY,
       name: trimOrNull(otherName) ?? '',
       sentence: null,
       avatar: null,
-      askCount: askCounts(otherAsks).reply,
+      askCount: otherAskCounts.reply,
+      asksTruncated: otherAskCounts.truncated,
       columns: buildLaneColumns(otherSessions, openAskSessionIds, fold, counts),
     });
   }
@@ -277,6 +287,7 @@ export function deriveBoard({
     botCount,
     totalSessions,
     firstNonEmptyPhase: firstNonEmptyPhase(counts),
+    asksTruncated,
     visible,
   };
 }
