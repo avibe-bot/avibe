@@ -74,11 +74,24 @@ export interface SessionDispatchRow {
   under_counts: BoardUnderCounts;
 }
 
+export interface SessionDispatchSelf {
+  session_id: string;
+  title: string;
+  state: BoardPhase;
+  state_at: string;
+  blocked: boolean;
+  line: string | null;
+  dispatched_by_session_id: string | null;
+  dispatched_by_title: string | null;
+}
+
 export interface SessionDispatchesResponse {
   /** True when the route returned dispatches; false on 404/403 or `{ enabled: false }`. */
   available: boolean;
   /** False only when the server explicitly returned `{ enabled: false }`. */
   enabled: boolean;
+  /** Optional live snapshot of the queried Session itself (absent on older servers). */
+  self: SessionDispatchSelf | null;
   /** The Session's own self-description line from the dispatches route (null when absent). */
   line: string | null;
   rows: SessionDispatchRow[];
@@ -193,6 +206,23 @@ export function normalizeBoardSession(raw: unknown): BoardSession | null {
   };
 }
 
+export function normalizeSessionDispatchSelf(raw: unknown): SessionDispatchSelf | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as RawObject;
+  const sessionId = optionalString(obj.session_id);
+  if (!sessionId || !isBoardPhase(obj.state)) return null;
+  return {
+    session_id: sessionId,
+    title: optionalString(obj.title) ?? sessionId,
+    state: obj.state,
+    state_at: optionalString(obj.state_at) ?? '',
+    blocked: obj.blocked === true,
+    line: optionalString(obj.line),
+    dispatched_by_session_id: optionalString(obj.dispatched_by_session_id),
+    dispatched_by_title: optionalString(obj.dispatched_by_title),
+  };
+}
+
 export function normalizeSessionDispatchRow(raw: unknown): SessionDispatchRow | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as RawObject;
@@ -271,6 +301,7 @@ export const boardFeedApi = {
 const UNAVAILABLE_DISPATCHES: SessionDispatchesResponse = {
   available: false,
   enabled: true,
+  self: null,
   line: null,
   rows: [],
   finished_more: 0,
@@ -280,6 +311,7 @@ const UNAVAILABLE_DISPATCHES: SessionDispatchesResponse = {
 const DISABLED_DISPATCHES: SessionDispatchesResponse = {
   available: false,
   enabled: false,
+  self: null,
   line: null,
   rows: [],
   finished_more: 0,
@@ -313,10 +345,12 @@ export const sessionDispatchesApi = {
       const normalized = normalizeSessionDispatchRow(item);
       if (normalized) rows.push(normalized);
     }
+    const self = normalizeSessionDispatchSelf(payload.self);
     return {
       available: true,
       enabled: true,
-      line: optionalString(payload.line),
+      self,
+      line: optionalString(payload.line) ?? self?.line ?? null,
       rows,
       finished_more: nonNegativeInt(payload.finished_more),
       truncated: payload.truncated === true,

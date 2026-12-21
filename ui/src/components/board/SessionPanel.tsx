@@ -5,6 +5,7 @@
 // behind it), up to five-sixths of the viewport with scrolling body and 「去它的对话」 fixed at the foot.
 // Read-only first cut: no 「问它一句」 composer field.
 import * as React from 'react';
+import { createPortal } from 'react-dom';
 import * as DialogPrimitive from '@radix-ui/react-dialog';
 import clsx from 'clsx';
 import { ArrowUpRight, ChevronRight, MessageSquare, X } from 'lucide-react';
@@ -19,12 +20,15 @@ import {
   useSessionDispatches,
   type BoardPhase,
   type BoardUnderCode,
+  type BoardUnderCounts,
   type GlanceAskItem,
   type SessionDispatchRow,
+  type SessionDispatchSelf,
 } from '@/lib/board';
 import type { BotAvatar } from '@/lib/bots';
 import { useMotionPreference } from '@/lib/motion';
 import { formatRelativeTime } from '@/lib/relativeTime';
+import { useRouteSurfaceActive } from '@/lib/routeSurfaceActivity';
 import { useSheetDrag } from '@/lib/sheetDrag';
 
 import { AskLine } from './AskLine';
@@ -44,6 +48,8 @@ const PHASE_ORDER: Record<BoardPhase, number> = {
   done: 3,
 };
 
+const UNDER_CODE_ORDER: readonly BoardUnderCode[] = ['s', 'g', 'w', 'd'] as const;
+
 const UNDER_CODE_TO_PHASE: Record<BoardUnderCode, BoardPhase> = {
   s: 'stuck',
   g: 'go',
@@ -52,6 +58,9 @@ const UNDER_CODE_TO_PHASE: Record<BoardUnderCode, BoardPhase> = {
 };
 
 const ROW_DOTS_MAX_WIDTH_PX = 64;
+/** Hard cap on DOM dot spans rendered inside a 64 px row preview (at most 10 dots fill 64 px + fade). */
+export const MAX_ROW_DOTS_RENDERED = 10;
+
 const PANEL_HEIGHT_SPRING = {
   stiffness: 260,
   damping: 30,
@@ -63,7 +72,8 @@ const PANEL_HEIGHT_SPRING = {
 export interface SessionPanelSession {
   id: string;
   title: string;
-  phase: BoardPhase;
+  /** Session state, or null when not yet known (draws no mark or phase label). */
+  phase: BoardPhase | null;
   stateAt: string;
   line: string | null;
   waitsOn: string | null;
@@ -133,63 +143,117 @@ export function orderAndFoldDispatches(
   };
 }
 
-/** Compact one-line dot preview on a dispatch row (at most 64 px, fading when cut). */
+/**
+ * Compact one-line dot preview on a dispatch row (at most 64 px, fading when cut).
+ * Renders only the dots that fit in 64 px (capped at `MAX_ROW_DOTS_RENDERED`), staggers working
+ * dot pulses per row+index, and emits one concise `sr-only` count summary from `underCounts`.
+ */
 function PanelRowDots({
+  rowSessionId,
   under,
   underTotal,
+  underCounts,
   still,
 }: {
+  rowSessionId: string;
   under: readonly BoardUnderCode[];
   underTotal: number;
+  underCounts: BoardUnderCounts;
   still: boolean;
 }) {
-  if (under.length === 0) return null;
-  const groups: BoardPhase[][] = [];
-  for (const code of under) {
-    const phase = UNDER_CODE_TO_PHASE[code];
-    const last = groups[groups.length - 1];
-    if (last && last[0] === phase) last.push(phase);
-    else groups.push([phase]);
+  const { t, i18n } = useTranslation();
+  const isZh = (i18n.resolvedLanguage ?? i18n.language ?? '').toLowerCase().startsWith('zh');
+
+  const countParts: string[] = [];
+  for (const code of UNDER_CODE_ORDER) {
+    const count = underCounts[code];
+    if (count > 0) {
+      const label = t(PHASE_LABEL_KEY[UNDER_CODE_TO_PHASE[code]]);
+      countParts.push(isZh ? `${label} ${count}` : `${count} ${label}`);
+    }
   }
-  // 6 px dot + 3 px gap inside a group + 10 px gap between groups.
-  const dotCount = under.length;
-  const estimatedWidth =
-    dotCount * 6 + Math.max(0, dotCount - groups.length) * 3 + Math.max(0, groups.length - 1) * 10;
-  const faded = underTotal > under.length || estimatedWidth > ROW_DOTS_MAX_WIDTH_PX;
+  const srSummary = countParts.join(isZh ? '，' : ', ');
+
+  if (under.length === 0 && !srSummary) return null;
+
+  // Render only enough dots to fill 64 px (+1 overflowing dot for the right-edge fade mask).
+  const groups: { phase: BoardPhase; items: { index: number }[] }[] = [];
+  let width = 0;
+  let renderedCount = 0;
+  let prevPhase: BoardPhase | null = null;
+  for (let i = 0; i < under.length && renderedCount < MAX_ROW_DOTS_RENDERED; i += 1) {
+    const phase = UNDER_CODE_TO_PHASE[under[i]];
+    const step = prevPhase === null ? 6 : prevPhase === phase ? 9 : 16;
+    if (renderedCount > 0 && width > ROW_DOTS_MAX_WIDTH_PX) break;
+    width += step;
+    renderedCount += 1;
+    const last = groups[groups.length - 1];
+    if (last && last.phase === phase) {
+      last.items.push({ index: i });
+    } else {
+      groups.push({ phase, items: [{ index: i }] });
+    }
+    prevPhase = phase;
+  }
+
+  const faded =
+    renderedCount < under.length ||
+    underTotal > under.length ||
+    width > ROW_DOTS_MAX_WIDTH_PX;
 
   return (
-    <span
-      aria-hidden="true"
-      data-live-row-dots=""
-      className={clsx(
-        'flex max-w-16 shrink-0 items-center gap-x-2.5 overflow-hidden',
-        faded && 'mask-r-from-70%',
-      )}
-    >
-      {groups.map((group, groupIndex) => (
-        <span key={groupIndex} className="flex shrink-0 items-center gap-0.75">
-          {group.map((phase, dotIndex) => (
-            <PhaseDot key={dotIndex} phase={phase} still={still} />
+    <>
+      {groups.length > 0 && (
+        <span
+          aria-hidden="true"
+          data-live-row-dots=""
+          className={clsx(
+            'flex max-w-16 shrink-0 items-center gap-x-2.5 overflow-hidden',
+            faded && 'mask-r-from-70%',
+          )}
+        >
+          {groups.map((group, groupIndex) => (
+            <span key={groupIndex} className="flex shrink-0 items-center gap-0.75">
+              {group.items.map(({ index }) => (
+                <PhaseDot
+                  key={index}
+                  phase={group.phase}
+                  sessionId={`${rowSessionId}:${index}`}
+                  still={still}
+                />
+              ))}
+            </span>
           ))}
         </span>
-      ))}
-    </span>
+      )}
+      {srSummary && (
+        <span data-live-row-dots-sr="" className="sr-only">
+          {srSummary}
+        </span>
+      )}
+    </>
   );
 }
 
-/** Smoothly springs the panel's height when switching Sessions or unfolding in place; leaves no inline height at rest. */
+/**
+ * Smoothly springs the panel's height when switching Sessions or unfolding in place.
+ * Always reads the live rendered height before clearing inline height so a second change
+ * mid-spring starts seamlessly without jumping; leaves zero inline height at rest.
+ */
 function usePanelSpringHeight(
-  asideRef: React.RefObject<HTMLElement | null>,
+  containerRef: React.RefObject<HTMLElement | null>,
   contentKey: string,
   enabled: boolean,
 ) {
-  const prevHeightRef = React.useRef<number | null>(null);
+  const hasMountedRef = React.useRef(false);
+  const lastLiveHeightRef = React.useRef<number | null>(null);
   const rafRef = React.useRef<number | null>(null);
 
   React.useLayoutEffect(() => {
-    const el = asideRef.current;
+    const el = containerRef.current;
     if (!el) return undefined;
 
+    const inFlightHeight = rafRef.current !== null ? el.getBoundingClientRect().height : 0;
     if (rafRef.current !== null) {
       cancelAnimationFrame(rafRef.current);
       rafRef.current = null;
@@ -197,19 +261,28 @@ function usePanelSpringHeight(
 
     if (!enabled) {
       el.style.height = '';
-      prevHeightRef.current = el.getBoundingClientRect().height || null;
+      lastLiveHeightRef.current = el.getBoundingClientRect().height || null;
+      hasMountedRef.current = true;
       return undefined;
     }
 
-    const fromHeight = prevHeightRef.current;
+    const fromHeight = inFlightHeight > 0 ? inFlightHeight : lastLiveHeightRef.current;
     el.style.height = '';
     const toHeight = el.getBoundingClientRect().height;
-    prevHeightRef.current = toHeight > 0 ? toHeight : fromHeight;
+    lastLiveHeightRef.current = toHeight > 0 ? toHeight : fromHeight;
 
-    if (fromHeight === null || fromHeight <= 0 || toHeight <= 0 || Math.abs(toHeight - fromHeight) < 2) {
+    if (
+      !hasMountedRef.current ||
+      fromHeight === null ||
+      fromHeight <= 0 ||
+      toHeight <= 0 ||
+      Math.abs(toHeight - fromHeight) < 2
+    ) {
+      hasMountedRef.current = true;
       return undefined;
     }
 
+    hasMountedRef.current = true;
     let state = { value: fromHeight, velocity: 0 };
     let lastTime = performance.now();
     el.style.height = `${Math.round(fromHeight)}px`;
@@ -222,22 +295,24 @@ function usePanelSpringHeight(
       if (step.done) {
         rafRef.current = null;
         el.style.height = '';
-        prevHeightRef.current = el.getBoundingClientRect().height || toHeight;
+        lastLiveHeightRef.current = el.getBoundingClientRect().height || toHeight;
         return;
       }
       el.style.height = `${Math.max(0, Math.round(state.value))}px`;
+      lastLiveHeightRef.current = state.value;
       rafRef.current = requestAnimationFrame(tick);
     };
 
     rafRef.current = requestAnimationFrame(tick);
     return () => {
       if (rafRef.current !== null) {
+        lastLiveHeightRef.current = el.getBoundingClientRect().height || lastLiveHeightRef.current;
         cancelAnimationFrame(rafRef.current);
         rafRef.current = null;
       }
       el.style.height = '';
     };
-  }, [asideRef, contentKey, enabled]);
+  }, [containerRef, contentKey, enabled]);
 }
 
 export interface SessionPanelProps {
@@ -256,6 +331,8 @@ export interface SessionPanelProps {
   /** Fold cap for finished rows in 「它派出的」 (defaults to 5). */
   fold?: number;
   form?: 'side' | 'sheet';
+  /** When true (phone sheet rendered inside Radix Dialog), wraps the visible h2 in DialogPrimitive.Title. */
+  inDialog?: boolean;
   still?: boolean;
   now?: number;
   onClose: () => void;
@@ -264,7 +341,7 @@ export interface SessionPanelProps {
   onOpenChat: (sessionId: string) => void;
   /** Optional ref to the dialog element (for focus handoff). */
   panelRef?: React.RefObject<HTMLElement | null>;
-  /** Optional heading id override (used by Radix Dialog `Title` on phone sheet). */
+  /** Optional heading id override. */
   titleId?: string;
   className?: string;
 }
@@ -272,7 +349,7 @@ export interface SessionPanelProps {
 /**
  * Props-only Session panel view (desktop `form="side"` or phone `form="sheet"`).
  * Section order matches plan §4.4 and the designer's final form:
- * 1. Header: Bot › dispatching Session link › close; title; state mark + name + 「它 {age}写的」
+ * 1. Header: Bot › dispatching Session link › close; title; state mark + name + 「它 {age}写的」 (when state known)
  * 2. Own words (在做, 停在哪) when present
  * 3. 「找你」 with its open ask line(s) when present
  * 4. 「它派出的」 list (unfinished first, 5 latest finished + 「还有 N」) when available & non-empty
@@ -288,6 +365,7 @@ export function SessionPanel({
   finishedMore = 0,
   fold = DEFAULT_QUIET_FOLD,
   form = 'side',
+  inDialog = false,
   still = false,
   now,
   onClose,
@@ -303,7 +381,7 @@ export function SessionPanel({
   const titleId = externalTitleId ?? generatedTitleId;
   const dispatchedHeadingId = React.useId();
   const internalRef = React.useRef<HTMLElement | null>(null);
-  const asideRef = externalPanelRef ?? internalRef;
+  const containerRef = externalPanelRef ?? internalRef;
   const { reduced } = useMotionPreference();
 
   const [unfoldedForId, setUnfoldedForId] = React.useState<string | null>(null);
@@ -332,8 +410,8 @@ export function SessionPanel({
   const hasAsks = asks.length > 0;
   const hasBody = hasWords || hasAsks || hasDispatchesSection;
 
-  const springKey = `${session.id}:${visibleRows.length}:${unfolded ? '1' : '0'}:${hasDispatchesSection ? '1' : '0'}:${session.line ?? ''}`;
-  usePanelSpringHeight(asideRef, springKey, !sheet && !reduced && !still);
+  const springKey = `${session.id}:${visibleRows.length}:${unfolded ? '1' : '0'}:${hasDispatchesSection ? '1' : '0'}:${session.line ?? ''}:${session.phase ?? ''}`;
+  usePanelSpringHeight(containerRef, springKey, !sheet && !reduced && !still);
 
   const handleKeyDown = (event: React.KeyboardEvent<HTMLElement>) => {
     if (sheet) return;
@@ -344,24 +422,18 @@ export function SessionPanel({
     }
   };
 
-  return (
-    <aside
-      ref={asideRef}
-      role={sheet ? undefined : 'dialog'}
-      aria-modal={sheet ? undefined : 'false'}
-      aria-labelledby={sheet ? undefined : titleId}
-      tabIndex={sheet ? undefined : -1}
-      data-live-panel={form}
-      data-live-panel-session={session.id}
-      onKeyDown={handleKeyDown}
-      className={clsx(
-        'relative flex flex-col overflow-hidden outline-none',
-        sheet
-          ? 'min-h-0 flex-1'
-          : 'max-h-full w-full rounded-3xl bg-linear-to-b from-surface/80 to-surface/65 shadow-live-panel backdrop-blur-2xl backdrop-saturate-150',
-        className,
-      )}
+  const titleNode = (
+    <h2
+      id={titleId}
+      data-live-panel-title=""
+      className="text-xl font-bold tracking-tight text-foreground"
     >
+      {session.title}
+    </h2>
+  );
+
+  const panelBody = (
+    <>
       <header className={clsx('flex shrink-0 flex-col gap-2 px-5.5 pb-4.5', sheet ? 'pt-4' : 'pt-5')}>
         <div className="flex min-w-0 items-center gap-2 text-scope-row text-muted">
           {isBot && <BotFace avatar={lane.avatar} name={laneName} size={20} />}
@@ -381,7 +453,7 @@ export function SessionPanel({
                   type="button"
                   data-live-panel-parent=""
                   onClick={parent.onOpen}
-                  className="min-w-0 truncate rounded-sm text-left font-medium text-foreground underline decoration-border underline-offset-4 hover:decoration-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  className="press press-surface -mx-1 min-w-0 truncate rounded-md px-1 py-0.5 text-left font-medium text-foreground underline decoration-border underline-offset-4 hover:bg-wash hover:decoration-foreground active:bg-wash-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
                   {parent.title}
                 </button>
@@ -403,28 +475,28 @@ export function SessionPanel({
           </button>
         </div>
 
-        <h2
-          id={titleId}
-          data-live-panel-title=""
-          className="text-xl font-bold tracking-tight text-foreground"
-        >
-          {session.title}
-        </h2>
+        {sheet && inDialog ? (
+          <DialogPrimitive.Title asChild>{titleNode}</DialogPrimitive.Title>
+        ) : (
+          titleNode
+        )}
 
-        <span className="flex items-center gap-2 text-scope-row">
-          <PhaseMark
-            phase={session.phase}
-            hold={session.hold}
-            sessionId={session.id}
-            still={still}
-          />
-          <span className="font-semibold text-foreground">
-            {t(PHASE_LABEL_KEY[session.phase])}
+        {session.phase !== null && (
+          <span data-live-panel-state="" className="flex items-center gap-2 text-scope-row">
+            <PhaseMark
+              phase={session.phase}
+              hold={session.hold}
+              sessionId={session.id}
+              still={still}
+            />
+            <span className="font-semibold text-foreground">
+              {t(PHASE_LABEL_KEY[session.phase])}
+            </span>
+            {age && (
+              <span className="text-muted">· {t('live.panel.wrote', { age })}</span>
+            )}
           </span>
-          {age && (
-            <span className="text-muted">· {t('live.panel.wrote', { age })}</span>
-          )}
-        </span>
+        )}
       </header>
 
       {hasBody && (
@@ -432,7 +504,7 @@ export function SessionPanel({
           data-live-panel-body=""
           className={clsx(
             'flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto overscroll-contain border-t border-border px-5.5 pt-4.5',
-            hasDispatchesSection ? 'pb-0' : hasAsks ? 'pb-0' : 'pb-4.5',
+            hasDispatchesSection || hasAsks ? 'pb-0' : 'pb-4.5',
           )}
         >
           {session.line && (
@@ -520,10 +592,12 @@ export function SessionPanel({
                           >
                             {row.title}
                           </span>
-                          {row.under.length > 0 && (
+                          {(row.under.length > 0 || row.under_total > 0) && (
                             <PanelRowDots
+                              rowSessionId={row.session_id}
                               under={row.under}
                               underTotal={row.under_total}
+                              underCounts={row.under_counts}
                               still={still}
                             />
                           )}
@@ -552,7 +626,7 @@ export function SessionPanel({
                       className="press press-surface self-start rounded-md text-left text-scope-meta text-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     >
                       {unfolded
-                        ? t('live.collapse')
+                        ? t('live.panel.showLess')
                         : t('live.more', { n: ordered.totalOverflow })}
                     </button>
                   </div>
@@ -584,8 +658,61 @@ export function SessionPanel({
           <ArrowUpRight className="size-3.5 text-muted" aria-hidden="true" />
         </Button>
       </footer>
+    </>
+  );
+
+  if (sheet) {
+    return (
+      <div
+        ref={containerRef as React.RefObject<HTMLDivElement | null>}
+        data-live-panel="sheet"
+        data-live-panel-session={session.id}
+        className={clsx('relative flex min-h-0 flex-1 flex-col overflow-hidden outline-none', className)}
+      >
+        {panelBody}
+      </div>
+    );
+  }
+
+  return (
+    <aside
+      ref={containerRef}
+      role="dialog"
+      aria-modal="false"
+      aria-labelledby={titleId}
+      tabIndex={-1}
+      data-live-panel="side"
+      data-live-panel-session={session.id}
+      onKeyDown={handleKeyDown}
+      className={clsx(
+        'flex max-h-full w-full flex-col overflow-hidden rounded-3xl shadow-live-panel outline-none',
+        className ?? 'relative',
+      )}
+    >
+      {/* Extend the blur layer past all four clipped edges so Chromium's backdrop-filter blur margin never leaves an unblurred strip inside the panel. */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute -inset-32 backdrop-blur-2xl backdrop-saturate-150"
+      />
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0 bg-linear-to-b from-surface/80 to-surface/65"
+      />
+      <div className="relative flex min-h-0 flex-1 flex-col">
+        {panelBody}
+      </div>
     </aside>
   );
+}
+
+interface SheetClosingSnapshot {
+  session: SessionPanelSession;
+  lane: SessionPanelLane;
+  parent: SessionPanelParentLink | null;
+  asks: readonly GlanceAskItem[];
+  dispatchesAvailable: boolean;
+  dispatches: readonly SessionDispatchRow[];
+  finishedMore: number;
 }
 
 export interface SessionPanelContainerProps {
@@ -593,6 +720,8 @@ export interface SessionPanelContainerProps {
   session: SessionPanelSession | null;
   lane: SessionPanelLane | null;
   parent?: SessionPanelParentLink | null;
+  /** Optional parent resolver called when the dispatches route returns a `self` block with live ancestry. */
+  resolveParentFromSelf?: (self: SessionDispatchSelf) => SessionPanelParentLink | null;
   asks?: readonly GlanceAskItem[];
   form?: 'side' | 'sheet';
   enabled?: boolean;
@@ -611,12 +740,14 @@ export interface SessionPanelContainerProps {
 /**
  * Stateful container wiring `useSessionDispatches(session?.id ?? null)` to `SessionPanel`,
  * rendering as the floating glass side panel on desktop or the shipped bottom sheet over a
- * blurred scrim on phone. Makes zero network reads while `session` is null.
+ * blurred scrim on phone (keeping `DialogPrimitive.Root` mounted so `.motion-sheet`/`.motion-scrim`
+ * exit animations run cleanly on close). Makes zero network reads while `session` is null.
  */
 export function SessionPanelContainer({
   session,
   lane,
   parent = null,
+  resolveParentFromSelf,
   asks = [],
   form = 'side',
   enabled = true,
@@ -639,15 +770,16 @@ export function SessionPanelContainer({
     sheetRef.current = node;
     setSheetEl(node);
   }, []);
-  const dispatches = useSessionDispatches(session?.id ?? null, { enabled });
 
-  const open = session !== null && lane !== null;
+  const routeSurfaceActive = useRouteSurfaceActive();
+  const open = session !== null && lane !== null && routeSurfaceActive;
   const isSheet = form === 'sheet';
+  const dispatches = useSessionDispatches(open ? session.id : null, { enabled });
 
   useSheetDrag(sheetEl, { enabled: isSheet && open, onDismiss: onClose });
 
   // On desktop, move focus into the non-modal dialog on open and when navigating to another Session inside it.
-  const activeSessionId = session?.id ?? null;
+  const activeSessionId = open ? session.id : null;
   React.useEffect(() => {
     if (isSheet || !activeSessionId) return;
     panelRef.current?.focus({ preventScroll: true });
@@ -665,14 +797,55 @@ export function SessionPanelContainer({
     return () => window.removeEventListener('keydown', onWindowKeyDown);
   }, [isSheet, onClose, open]);
 
-  if (!open) return null;
+  const effectiveSession = React.useMemo<SessionPanelSession | null>(() => {
+    if (!open) return null;
+    const self = dispatches.self;
+    return {
+      ...session,
+      title: self?.title ?? session.title,
+      phase: self?.state ?? session.phase,
+      stateAt: self?.state_at || session.stateAt,
+      hold: self ? self.blocked : session.hold,
+      line: dispatches.line ?? self?.line ?? session.line,
+    };
+  }, [dispatches.line, dispatches.self, open, session]);
 
-  const effectiveSession: SessionPanelSession = {
-    ...session,
-    line: dispatches.line ?? session.line,
-  };
+  const effectiveParent = React.useMemo<SessionPanelParentLink | null>(() => {
+    if (!open) return null;
+    if (dispatches.self && resolveParentFromSelf) {
+      return resolveParentFromSelf(dispatches.self);
+    }
+    return parent;
+  }, [dispatches.self, open, parent, resolveParentFromSelf]);
+
+  // Hold the last rendered sheet snapshot across closing so Radix Dialog can play its exit animation.
+  const lastSheetSnapshotRef = React.useRef<SheetClosingSnapshot | null>(null);
+  if (isSheet && open && effectiveSession && lane) {
+    lastSheetSnapshotRef.current = {
+      session: effectiveSession,
+      lane,
+      parent: effectiveParent,
+      asks,
+      dispatchesAvailable: dispatches.available,
+      dispatches: dispatches.rows,
+      finishedMore: dispatches.finishedMore,
+    };
+  }
 
   if (isSheet) {
+    const snapshot =
+      open && effectiveSession && lane
+        ? {
+            session: effectiveSession,
+            lane,
+            parent: effectiveParent,
+            asks,
+            dispatchesAvailable: dispatches.available,
+            dispatches: dispatches.rows,
+            finishedMore: dispatches.finishedMore,
+          }
+        : lastSheetSnapshotRef.current;
+
     return (
       <DialogPrimitive.Root
         open={open}
@@ -701,41 +874,43 @@ export function SessionPanelContainer({
               className,
             )}
           >
-            <DialogPrimitive.Title className="sr-only">
-              {effectiveSession.title}
-            </DialogPrimitive.Title>
             <span
               aria-hidden="true"
               className="mx-auto mt-2.5 h-1.5 w-10 shrink-0 rounded-full bg-border-strong"
             />
-            <SessionPanel
-              session={effectiveSession}
-              lane={lane}
-              parent={parent}
-              asks={asks}
-              dispatchesAvailable={dispatches.available}
-              dispatches={dispatches.rows}
-              finishedMore={dispatches.finishedMore}
-              form="sheet"
-              still={still}
-              now={now}
-              onClose={onClose}
-              onOpenDispatch={onOpenDispatch}
-              onOpenAsk={onOpenAsk}
-              onOpenChat={onOpenChat}
-              titleId={sheetTitleId}
-            />
+            {snapshot && (
+              <SessionPanel
+                session={snapshot.session}
+                lane={snapshot.lane}
+                parent={snapshot.parent}
+                asks={snapshot.asks}
+                dispatchesAvailable={snapshot.dispatchesAvailable}
+                dispatches={snapshot.dispatches}
+                finishedMore={snapshot.finishedMore}
+                form="sheet"
+                inDialog
+                still={still}
+                now={now}
+                onClose={onClose}
+                onOpenDispatch={onOpenDispatch}
+                onOpenAsk={onOpenAsk}
+                onOpenChat={onOpenChat}
+                titleId={sheetTitleId}
+              />
+            )}
           </DialogPrimitive.Content>
         </DialogPrimitive.Portal>
       </DialogPrimitive.Root>
     );
   }
 
-  return (
+  if (!open || !effectiveSession) return null;
+
+  const sidePanel = (
     <SessionPanel
       session={effectiveSession}
       lane={lane}
-      parent={parent}
+      parent={effectiveParent}
       asks={asks}
       dispatchesAvailable={dispatches.available}
       dispatches={dispatches.rows}
@@ -748,7 +923,12 @@ export function SessionPanelContainer({
       onOpenAsk={onOpenAsk}
       onOpenChat={onOpenChat}
       panelRef={panelRef}
-      className={className}
+      className={clsx(
+        'fixed top-6 right-4 z-50 max-h-[calc(100dvh-3rem)] !w-104 max-w-[calc(100vw-2rem)] sm:right-8 sm:max-w-[calc(100vw-4rem)]',
+        className,
+      )}
     />
   );
+
+  return typeof document !== 'undefined' ? createPortal(sidePanel, document.body) : sidePanel;
 }

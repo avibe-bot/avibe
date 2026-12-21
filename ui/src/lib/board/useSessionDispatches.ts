@@ -6,7 +6,11 @@ import { getLocalSnapshotEpoch } from '@/lib/localSnapshots';
 import { useRouteSurfaceActive } from '@/lib/routeSurfaceActivity';
 import { useLatestRef } from '@/lib/useLatestRef';
 
-import { sessionDispatchesApi, type SessionDispatchRow } from './boardFeed';
+import {
+  sessionDispatchesApi,
+  type SessionDispatchRow,
+  type SessionDispatchSelf,
+} from './boardFeed';
 import { subscribeLocalEnvelopeMutation } from './envelopesApi';
 import {
   createReadThrottle,
@@ -26,6 +30,8 @@ export interface UseSessionDispatchesResult {
   /** True only when the route responded with dispatches; false when closed, 404/403, or `{ enabled: false }`. */
   available: boolean;
   loading: boolean;
+  /** Optional live snapshot of the queried Session itself (null when omitted by server). */
+  self: SessionDispatchSelf | null;
   /** The Session's own self-description line from the dispatches route (null when absent). */
   line: string | null;
   rows: SessionDispatchRow[];
@@ -38,6 +44,7 @@ export interface UseSessionDispatchesResult {
 const EMPTY_ROWS: SessionDispatchRow[] = [];
 
 interface DispatchesSnapshot {
+  self: SessionDispatchSelf | null;
   line: string | null;
   rows: SessionDispatchRow[];
   finishedMore: number;
@@ -48,6 +55,7 @@ interface DispatchesStoreState {
   /** `null` = unchecked, `true` = available, `false` = unavailable (404/403/enabled:false). */
   available: boolean | null;
   loading: boolean;
+  self: SessionDispatchSelf | null;
   line: string | null;
   rows: SessionDispatchRow[];
   finishedMore: number;
@@ -57,6 +65,7 @@ interface DispatchesStoreState {
 const IDLE_STATE: DispatchesStoreState = {
   available: null,
   loading: false,
+  self: null,
   line: null,
   rows: EMPTY_ROWS,
   finishedMore: 0,
@@ -115,6 +124,7 @@ class SessionDispatchesStore {
     this.state = {
       available: initialCache ? true : null,
       loading: !initialCache,
+      self: initialCache?.self ?? null,
       line: initialCache?.line ?? null,
       rows: initialCache?.rows ?? EMPTY_ROWS,
       finishedMore: initialCache?.finishedMore ?? 0,
@@ -225,6 +235,7 @@ class SessionDispatchesStore {
         this.abortController?.abort();
         this.setState({
           available: null,
+          self: null,
           line: null,
           rows: EMPTY_ROWS,
           finishedMore: 0,
@@ -263,6 +274,7 @@ class SessionDispatchesStore {
         this.setState({
           available: false,
           loading: false,
+          self: null,
           line: null,
           rows: EMPTY_ROWS,
           finishedMore: 0,
@@ -270,6 +282,7 @@ class SessionDispatchesStore {
         });
       } else {
         const snapshot: DispatchesSnapshot = {
+          self: result.self,
           line: result.line,
           rows: result.rows,
           finishedMore: result.finished_more,
@@ -279,6 +292,7 @@ class SessionDispatchesStore {
         this.setState({
           available: true,
           loading: false,
+          self: snapshot.self,
           line: snapshot.line,
           rows: snapshot.rows,
           finishedMore: snapshot.finishedMore,
@@ -348,6 +362,7 @@ function initialDispatchesState(
   return {
     available: cached ? true : null,
     loading: !cached,
+    self: cached?.self ?? null,
     line: cached?.line ?? null,
     rows: cached?.rows ?? EMPTY_ROWS,
     finishedMore: cached?.finishedMore ?? 0,
@@ -441,6 +456,7 @@ export function useSessionDispatches(
   return {
     available: isAvailable,
     loading: active ? currentState.loading : false,
+    self: isAvailable ? currentState.self : null,
     line: isAvailable ? currentState.line : null,
     rows: isAvailable ? currentState.rows : EMPTY_ROWS,
     finishedMore: isAvailable ? currentState.finishedMore : 0,

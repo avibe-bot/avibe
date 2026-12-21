@@ -49,6 +49,7 @@ export {
 export { PhaseDot, PhaseMark, type PhaseDotProps, type PhaseMarkProps } from './PhaseDot';
 export { ReplyChip, type ReplyChipProps } from './ReplyChip';
 export {
+  MAX_ROW_DOTS_RENDERED,
   SessionPanel,
   SessionPanelContainer,
   orderAndFoldDispatches,

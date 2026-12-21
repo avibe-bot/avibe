@@ -74,6 +74,7 @@ interface RawSession {
   line: T | null;
   minutesAgo: number;
   waits?: T;
+  parentId?: string;
   parent?: T;
   blocked?: boolean;
 }
@@ -82,7 +83,7 @@ const RELEASE: T = ['发布负责人', 'Release lead'];
 
 const BUSY_RAW: RawSession[] = [
   // pm: 4 go, 10 wait (signing blocked), 9 done
-  { id: 'signing', bot: 'pm', state: 'wait', title: ['安装包签名', 'Release signing'], line: ['签名流程已整条跑通', 'Signing flow ran end to end'], minutesAgo: 24 * 60, parent: RELEASE, blocked: true },
+  { id: 'signing', bot: 'pm', state: 'wait', title: ['安装包签名', 'Release signing'], line: ['签名流程已整条跑通', 'Signing flow ran end to end'], minutesAgo: 24 * 60, parentId: 'release', parent: RELEASE, blocked: true },
   { id: 'search', bot: 'pm', state: 'go', title: ['搜索改造', 'Search rework'], line: ['索引重建到一半，还要 20 分钟', 'Index rebuild half-way, 20 min left'], minutesAgo: 0 },
   { id: 'onboard', bot: 'pm', state: 'go', title: ['新手引导', 'Onboarding'], line: ['三步引导已接上；在补空状态的文案', 'Three steps wired; writing the empty-state copy'], minutesAgo: 5 },
   { id: 'release', bot: 'pm', state: 'go', title: RELEASE, line: ['2.5 列车：主干比 2.4 多 7 个提交', '2.5 train: main is 7 commits ahead of 2.4'], minutesAgo: 0 },
@@ -152,6 +153,7 @@ function buildSessions(lang: 'zh' | 'en', quiet = false, includeOther = false): 
       session_id: row.id,
       title: pick(row.title),
       lane_bot_handle: row.bot,
+      ...(row.parentId ? { dispatched_by_session_id: row.parentId } : {}),
       dispatched_by_title: row.parent ? pick(row.parent) : null,
       state: backToWork ? 'go' : row.state,
       state_source: row.line ? 'digest' : 'system',

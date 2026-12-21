@@ -62,6 +62,7 @@ export {
   normalizeBoardBot,
   normalizeBoardSession,
   normalizeSessionDispatchRow,
+  normalizeSessionDispatchSelf,
   normalizeUnderCodes,
   normalizeUnderCounts,
   sessionDispatchesApi,
@@ -75,6 +76,7 @@ export {
   type BoardUnderCounts,
   type Phase,
   type SessionDispatchRow,
+  type SessionDispatchSelf,
   type SessionDispatchesResponse,
 } from './boardFeed';
 export { useBoard, type UseBoardOptions, type UseBoardResult } from './useBoard';

@@ -29,6 +29,8 @@ import {
   type GlanceLane,
   type GlanceViewModel,
   type SessionDispatchRow,
+  type SessionDispatchSelf,
+  type UseAsksResult,
 } from '@/lib/board';
 import type { BotAvatar } from '@/lib/bots';
 import { APP_SHELL_SCROLL_ID, writeAppShellScrollTop } from '@/lib/mobileProjectsListMemory';
@@ -517,12 +519,41 @@ export function LivePage({
     [renderAsksTrigger],
   );
 
+  const glanceElement = React.useMemo(
+    () => (
+      <Glance
+        lanes={renderedGlance.lanes}
+        allClear={renderedGlance.allClear}
+        phone={phone}
+        active={!open}
+        still={still}
+        onOpenAsk={onOpenAsk}
+        onOpenList={onOpenList}
+        openListBotHandle={open ? null : openListBotHandle}
+        renderTail={!open && renderAsksTrigger ? renderGlanceTail : undefined}
+        onExpand={NOOP}
+      />
+    ),
+    [
+      onOpenAsk,
+      onOpenList,
+      open,
+      openListBotHandle,
+      phone,
+      renderAsksTrigger,
+      renderGlanceTail,
+      renderedGlance.allClear,
+      renderedGlance.lanes,
+      still,
+    ],
+  );
+
   return (
     <div
       ref={rootRef}
       data-live-page=""
       data-state={open ? 'open' : 'closed'}
-      className={clsx('@container relative w-full', open && !phone && 'h-full', className)}
+      className={clsx('relative w-full', open && !phone && 'h-full', className)}
     >
       {inRouter && manageHistory && (
         <LivePageHistorySync
@@ -565,18 +596,7 @@ export function LivePage({
           )}
         >
           <div className="mx-auto w-full max-w-4xl">
-            <Glance
-              lanes={renderedGlance.lanes}
-              allClear={renderedGlance.allClear}
-              phone={phone}
-              active={!open}
-              still={still}
-              onOpenAsk={onOpenAsk}
-              onOpenList={onOpenList}
-              openListBotHandle={open ? null : openListBotHandle}
-              renderTail={!open && renderAsksTrigger ? renderGlanceTail : undefined}
-              onExpand={NOOP}
-            />
+            {glanceElement}
           </div>
         </div>
       </div>
@@ -665,16 +685,7 @@ export function LivePage({
               />
             )}
           </div>
-          {open && panel && (
-            <div
-              data-live-panel-host=""
-              className="pointer-events-none fixed inset-y-6 right-4 z-30 flex w-104 max-w-[calc(100vw-2rem)] items-start justify-end sm:right-8 sm:max-w-[calc(100vw-4rem)]"
-            >
-              <div className="pointer-events-auto flex max-h-full w-full flex-col">
-                {panel}
-              </div>
-            </div>
-          )}
+          {open && panel}
           <div
             data-live-handle-bar=""
             className="pointer-events-none sticky bottom-[calc(0.875rem+env(safe-area-inset-bottom))] z-20 mt-auto flex justify-center"
@@ -712,7 +723,8 @@ export interface LiveBoardMountProps {
 interface PanelSessionRef {
   id: string;
   title: string;
-  phase: BoardPhase;
+  /** Session state, or null when not yet known (never fabricated). */
+  phase: BoardPhase | null;
   stateAt: string;
   line: string | null;
   waitsOn: string | null;
@@ -776,74 +788,79 @@ function resolveLivePanelRef(ref: PanelSessionRef, boardVm: BoardViewModel): Pan
   };
 }
 
-function resolveParentTarget(
-  current: PanelSessionRef,
+/**
+ * Resolves a dispatching parent ONLY when `parentId` is known (never by matching title, since
+ * titles can collide at scale). When the parent is not on the board, leaves `phase: null`
+ * so the panel draws no fabricated mark or state label until `dispatches.self` arrives.
+ */
+function resolveParentTargetById(
+  parentId: string | null,
+  parentTitle: string | null,
+  fallbackLane: Pick<PanelSessionRef, 'laneKey' | 'laneBot' | 'laneName' | 'laneAvatar'>,
   boardVm: BoardViewModel,
 ): PanelSessionRef | null {
-  if (current.parentId) {
-    const byId = findBoardCardAndLane(boardVm, current.parentId);
-    if (byId) return cardToPanelRef(byId.card, byId.lane);
-    return {
-      id: current.parentId,
-      title: current.parentTitle ?? current.parentId,
-      phase: 'done',
-      stateAt: '',
-      line: null,
-      waitsOn: null,
-      hold: false,
-      laneKey: current.laneKey,
-      laneBot: current.laneBot,
-      laneName: current.laneName,
-      laneAvatar: current.laneAvatar,
-      parentId: null,
-      parentTitle: null,
-    };
-  }
-  if (!current.parentTitle) return null;
-  // Prefer a matching card in the same lane first, then fall back across lanes.
-  const sameLane = boardVm.lanes.find((lane) => lane.key === current.laneKey);
-  if (sameLane) {
-    for (const column of Object.values(sameLane.columns)) {
-      const hit = column.sessions.find(
-        (card) => card.id !== current.id && card.title === current.parentTitle,
-      );
-      if (hit) return cardToPanelRef(hit, sameLane);
-    }
-  }
-  for (const lane of boardVm.lanes) {
-    if (lane.key === current.laneKey) continue;
-    for (const column of Object.values(lane.columns)) {
-      const hit = column.sessions.find(
-        (card) => card.id !== current.id && card.title === current.parentTitle,
-      );
-      if (hit) return cardToPanelRef(hit, lane);
-    }
-  }
-  return null;
+  if (!parentId) return null;
+  const byId = findBoardCardAndLane(boardVm, parentId);
+  if (byId) return cardToPanelRef(byId.card, byId.lane);
+  return {
+    id: parentId,
+    title: parentTitle ?? parentId,
+    phase: null,
+    stateAt: '',
+    line: null,
+    waitsOn: null,
+    hold: false,
+    laneKey: fallbackLane.laneKey,
+    laneBot: fallbackLane.laneBot,
+    laneName: fallbackLane.laneName,
+    laneAvatar: fallbackLane.laneAvatar,
+    parentId: null,
+    parentTitle: null,
+  };
 }
 
-function LiveBoardMountActive({
+interface LiveBoardInteractiveProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  phone: boolean;
+  phonePicked?: BoardPhase;
+  still: boolean;
+  nowMs: number;
+  visible: boolean;
+  glanceVm: GlanceViewModel;
+  boardVm: BoardViewModel;
+  asks: UseAsksResult;
+  openLaneKey: string | null;
+  setOpenLaneKey: (next: string | null) => void;
+  className?: string;
+}
+
+/**
+ * Interactive stage owning panel stack and router history sync separately from `useBoard` /
+ * `useAsks` / `deriveGlance` / `deriveBoard`, so opening or navigating inside the Session panel
+ * never re-derives the board or re-renders `Glance`.
+ */
+function LiveBoardInteractive({
   open,
   onOpenChange,
-  phone: phoneOverride,
+  phone,
   phonePicked,
-  still = false,
+  still,
+  nowMs,
+  visible,
+  glanceVm,
+  boardVm,
+  asks,
+  openLaneKey,
+  setOpenLaneKey,
   className,
-}: Omit<LiveBoardMountProps, 'enabled'>) {
-  const { t } = useTranslation();
-  const isMobile = useIsMobile();
-  const phone = phoneOverride ?? isMobile;
+}: LiveBoardInteractiveProps) {
   const location = useLocation();
   const navigate = useNavigate();
   const [historyToken] = React.useState(() => `${LIVE_BOARD_BOOT_ID}:${++liveBoardTokenSeq}`);
   const onBoardHistoryEntry = readBoardToken(location.state) === historyToken;
   const currentHistoryPanelDepth = onBoardHistoryEntry ? readPanelDepth(location.state) : 0;
   const unsavedChanges = React.useContext(UnsavedChangesContext);
-  const { botForHandle, displayName } = useBots();
-  const board = useBoard({ enabled: true });
-  const asks = useAsks({ enabled: true });
-  const minute = useMinute();
-  const [openLaneKey, setOpenLaneKey] = React.useState<string | null>(null);
   const [panelStack, setPanelStack] = React.useState<PanelSessionRef[]>([]);
   const [morphing, setMorphing] = React.useState(false);
   const lastAsksTriggerRef = React.useRef<HTMLButtonElement | null>(null);
@@ -878,93 +895,11 @@ function LiveBoardMountActive({
     }
   }, [morphing, open]);
 
-  const avatarFor = React.useCallback(
-    (handle: string) => botForHandle(handle)?.avatar ?? null,
-    [botForHandle],
-  );
-  const nameFor = React.useCallback(
-    (handle: string, fallback: string) => {
-      const found = botForHandle(handle);
-      return found ? displayName(found) : fallback;
-    },
-    [botForHandle, displayName],
-  );
-
-  const dismissedLaneKey = asks.lastDismissed
-    ? ((asks.lastDismissed.lane_bot_handle ?? asks.lastDismissed.bot_handle) ??
-      OTHER_SESSIONS_LANE_KEY)
-    : null;
-  const keepLaneKey =
-    openLaneKey !== null && dismissedLaneKey === openLaneKey ? openLaneKey : null;
-  const keepOtherLane = keepLaneKey === OTHER_SESSIONS_LANE_KEY;
-  const otherName = t('live.asks.others');
-
-  const glanceVm = React.useMemo(
-    () =>
-      deriveGlance({
-        bots: board.bots,
-        sessions: board.sessions,
-        asks: asks.rows,
-        asksReady: asks.enabled,
-        asksTruncated: asks.truncated,
-        avatarFor,
-        nameFor,
-        otherName,
-        keepOtherLane,
-        keepLaneKey,
-      }),
-    [
-      asks.enabled,
-      asks.rows,
-      asks.truncated,
-      avatarFor,
-      board.bots,
-      board.sessions,
-      keepLaneKey,
-      keepOtherLane,
-      nameFor,
-      otherName,
-    ],
-  );
-
-  const boardVm = React.useMemo(
-    () =>
-      deriveBoard({
-        bots: board.bots,
-        sessions: board.sessions,
-        asks: asks.rows,
-        asksTruncated: asks.truncated,
-        avatarFor,
-        nameFor,
-        otherName,
-        keepOtherLane,
-      }),
-    [
-      asks.rows,
-      asks.truncated,
-      avatarFor,
-      board.bots,
-      board.sessions,
-      keepOtherLane,
-      nameFor,
-      otherName,
-    ],
-  );
-
-  const keepOpenForList =
-    openLaneKey !== null &&
-    (open
-      ? boardVm.lanes.some((lane) => lane.key === openLaneKey)
-      : glanceVm.lanes.some((lane) => lane.id === openLaneKey));
-  const visible = board.enabled && ((glanceVm.visible && boardVm.visible) || keepOpenForList);
-
-  // Never strand the Inbox hidden if the board feed turns off or empties while open.
   React.useEffect(() => {
-    if (open && !visible && !board.loading) {
+    if (!open) {
       setPanelStack([]);
-      onOpenChange(false);
     }
-  }, [board.loading, onOpenChange, open, visible]);
+  }, [open]);
 
   const handleOpenChange = React.useCallback(
     (nextOpen: boolean) => {
@@ -976,7 +911,7 @@ function LiveBoardMountActive({
       navigatedAwayRef.current = false;
       onOpenChange(nextOpen);
     },
-    [onOpenChange],
+    [onOpenChange, setOpenLaneKey],
   );
 
   const handleOpenList = React.useCallback(
@@ -984,7 +919,7 @@ function LiveBoardMountActive({
       lastAsksTriggerRef.current = triggerEl ?? null;
       setOpenLaneKey(botHandle ?? OTHER_SESSIONS_LANE_KEY);
     },
-    [],
+    [setOpenLaneKey],
   );
 
   const markNavigatedAwayIfOpen = React.useCallback(() => {
@@ -1022,7 +957,14 @@ function LiveBoardMountActive({
         navigate(nav.to, navOptions);
       });
     },
-    [currentHistoryPanelDepth, markNavigatedAwayIfOpen, navigate, onBoardHistoryEntry, unsavedChanges],
+    [
+      currentHistoryPanelDepth,
+      markNavigatedAwayIfOpen,
+      navigate,
+      onBoardHistoryEntry,
+      setOpenLaneKey,
+      unsavedChanges,
+    ],
   );
 
   const handleOpenAsk = React.useCallback(
@@ -1057,7 +999,7 @@ function LiveBoardMountActive({
       lastPanelRootIdRef.current = sessionId;
       setPanelStack([cardToPanelRef(found.card, found.lane)]);
     },
-    [boardVm, handleOpenChat],
+    [boardVm, handleOpenChat, setOpenLaneKey],
   );
 
   const handleClosePanel = React.useCallback(() => {
@@ -1182,29 +1124,47 @@ function LiveBoardMountActive({
     [activePanelRef, boardVm, handleOpenPanelRef],
   );
 
+  const buildParentLink = React.useCallback(
+    (
+      parentId: string | null,
+      parentTitle: string | null,
+      fallbackLane: Pick<PanelSessionRef, 'laneKey' | 'laneBot' | 'laneName' | 'laneAvatar'>,
+    ): SessionPanelParentLink | null => {
+      if (!parentId && !parentTitle) return null;
+      if (parentId && panelStack.length >= 2) {
+        const prev = resolveLivePanelRef(panelStack[panelStack.length - 2], boardVm);
+        if (prev.id === parentId) {
+          return {
+            title: prev.title,
+            onOpen: () => setPanelStack((stack) => (stack.length > 1 ? stack.slice(0, -1) : stack)),
+          };
+        }
+      }
+      const resolved = resolveParentTargetById(parentId, parentTitle, fallbackLane, boardVm);
+      const title = resolved?.title ?? parentTitle;
+      if (!title) return null;
+      return {
+        title,
+        onOpen: resolved ? () => handleOpenPanelRef(resolved) : undefined,
+      };
+    },
+    [boardVm, handleOpenPanelRef, panelStack],
+  );
+
   const activePanelParent = React.useMemo<SessionPanelParentLink | null>(() => {
     if (!activePanelRef) return null;
-    if (!activePanelRef.parentId && !activePanelRef.parentTitle) return null;
-    if (panelStack.length >= 2) {
-      const prev = resolveLivePanelRef(panelStack[panelStack.length - 2], boardVm);
-      const matchesPrev = activePanelRef.parentId
-        ? prev.id === activePanelRef.parentId
-        : prev.title === activePanelRef.parentTitle;
-      if (matchesPrev) {
-        return {
-          title: prev.title,
-          onOpen: () => setPanelStack((stack) => (stack.length > 1 ? stack.slice(0, -1) : stack)),
-        };
-      }
-    }
-    const resolved = resolveParentTarget(activePanelRef, boardVm);
-    const title = resolved?.title ?? activePanelRef.parentTitle;
-    if (!title) return null;
-    return {
-      title,
-      onOpen: resolved ? () => handleOpenPanelRef(resolved) : undefined,
-    };
-  }, [activePanelRef, boardVm, handleOpenPanelRef, panelStack]);
+    return buildParentLink(activePanelRef.parentId, activePanelRef.parentTitle, activePanelRef);
+  }, [activePanelRef, buildParentLink]);
+
+  const resolveParentFromSelf = React.useCallback(
+    (self: SessionDispatchSelf): SessionPanelParentLink | null => {
+      if (!activePanelRef) return null;
+      const parentId = self.dispatched_by_session_id ?? activePanelRef.parentId;
+      const parentTitle = self.dispatched_by_title ?? activePanelRef.parentTitle;
+      return buildParentLink(parentId, parentTitle, activePanelRef);
+    },
+    [activePanelRef, buildParentLink],
+  );
 
   const selectedSessionId = React.useMemo(() => {
     if (!panelOpen || !activePanelRef) return undefined;
@@ -1253,7 +1213,14 @@ function LiveBoardMountActive({
         />
       );
     },
-    [asks, markNavigatedAwayIfOpen, onBoardHistoryEntry, openLaneKey, restoreSheetTriggerFocus],
+    [
+      asks,
+      markNavigatedAwayIfOpen,
+      onBoardHistoryEntry,
+      openLaneKey,
+      restoreSheetTriggerFocus,
+      setOpenLaneKey,
+    ],
   );
 
   const handleMountBackClose = React.useCallback(() => {
@@ -1267,31 +1234,36 @@ function LiveBoardMountActive({
     }
   }, [handleOpenChange]);
 
-  const nowMs = minute * 60_000;
-  const panelNode = panelOpen ? (
-    <SessionPanelContainer
-      session={activePanelSession}
-      lane={activePanelLane}
-      parent={activePanelParent}
-      asks={activePanelAsks}
-      form={phone ? 'sheet' : 'side'}
-      enabled
-      still={still}
-      now={nowMs}
-      onClose={handleClosePanel}
-      onOpenDispatch={handleOpenDispatchRow}
-      onOpenAsk={handleOpenAsk}
-      onOpenChat={handleOpenChat}
-      onCloseAutoFocus={
-        phone
-          ? (event) => {
-              event.preventDefault();
-              restorePanelTriggerFocus();
-            }
-          : undefined
-      }
-    />
-  ) : null;
+  const handlePhonePanelCloseAutoFocus = React.useCallback(
+    (event: Event) => {
+      event.preventDefault();
+      restorePanelTriggerFocus();
+    },
+    [restorePanelTriggerFocus],
+  );
+
+  // On phone, keep `SessionPanelContainer` mounted whenever the board is open so Radix Dialog
+  // plays `.motion-sheet` / `.motion-scrim` exit animations cleanly on close. On desktop, mount
+  // the floating side panel only while open so `[data-live-panel-host]` is absent at rest.
+  const panelNode =
+    phone || panelOpen ? (
+      <SessionPanelContainer
+        session={activePanelSession}
+        lane={activePanelLane}
+        parent={activePanelParent}
+        resolveParentFromSelf={resolveParentFromSelf}
+        asks={activePanelAsks}
+        form={phone ? 'sheet' : 'side'}
+        enabled
+        still={still}
+        now={nowMs}
+        onClose={handleClosePanel}
+        onOpenDispatch={handleOpenDispatchRow}
+        onOpenAsk={handleOpenAsk}
+        onOpenChat={handleOpenChat}
+        onCloseAutoFocus={phone ? handlePhonePanelCloseAutoFocus : undefined}
+      />
+    ) : null;
 
   return (
     <>
@@ -1328,6 +1300,129 @@ function LiveBoardMountActive({
         />
       )}
     </>
+  );
+}
+
+function LiveBoardMountActive({
+  open,
+  onOpenChange,
+  phone: phoneOverride,
+  phonePicked,
+  still = false,
+  className,
+}: Omit<LiveBoardMountProps, 'enabled'>) {
+  const { t } = useTranslation();
+  const isMobile = useIsMobile();
+  const phone = phoneOverride ?? isMobile;
+  const { botForHandle, displayName } = useBots();
+  const board = useBoard({ enabled: true });
+  const asks = useAsks({ enabled: true });
+  const minute = useMinute();
+  const [openLaneKey, setOpenLaneKey] = React.useState<string | null>(null);
+
+  const avatarFor = React.useCallback(
+    (handle: string) => botForHandle(handle)?.avatar ?? null,
+    [botForHandle],
+  );
+  const nameFor = React.useCallback(
+    (handle: string, fallback: string) => {
+      const found = botForHandle(handle);
+      return found ? displayName(found) : fallback;
+    },
+    [botForHandle, displayName],
+  );
+
+  const dismissedLaneKey = asks.lastDismissed
+    ? ((asks.lastDismissed.lane_bot_handle ?? asks.lastDismissed.bot_handle) ??
+      OTHER_SESSIONS_LANE_KEY)
+    : null;
+  const keepLaneKey =
+    openLaneKey !== null && dismissedLaneKey === openLaneKey ? openLaneKey : null;
+  const keepOtherLane = keepLaneKey === OTHER_SESSIONS_LANE_KEY;
+  const otherName = t('live.asks.others');
+
+  const glanceVm = React.useMemo(
+    () =>
+      deriveGlance({
+        bots: board.bots,
+        sessions: board.sessions,
+        asks: asks.rows,
+        asksReady: asks.enabled,
+        asksTruncated: asks.truncated,
+        avatarFor,
+        nameFor,
+        otherName,
+        keepOtherLane,
+        keepLaneKey,
+      }),
+    [
+      asks.enabled,
+      asks.rows,
+      asks.truncated,
+      avatarFor,
+      board.bots,
+      board.sessions,
+      keepLaneKey,
+      keepOtherLane,
+      nameFor,
+      otherName,
+    ],
+  );
+
+  const boardVm = React.useMemo(
+    () =>
+      deriveBoard({
+        bots: board.bots,
+        sessions: board.sessions,
+        asks: asks.rows,
+        asksTruncated: asks.truncated,
+        avatarFor,
+        nameFor,
+        otherName,
+        keepOtherLane,
+      }),
+    [
+      asks.rows,
+      asks.truncated,
+      avatarFor,
+      board.bots,
+      board.sessions,
+      keepOtherLane,
+      nameFor,
+      otherName,
+    ],
+  );
+
+  const keepOpenForList =
+    openLaneKey !== null &&
+    (open
+      ? boardVm.lanes.some((lane) => lane.key === openLaneKey)
+      : glanceVm.lanes.some((lane) => lane.id === openLaneKey));
+  const visible = board.enabled && ((glanceVm.visible && boardVm.visible) || keepOpenForList);
+
+  // Never strand the Inbox hidden if the board feed turns off or empties while open.
+  React.useEffect(() => {
+    if (open && !visible && !board.loading) {
+      onOpenChange(false);
+    }
+  }, [board.loading, onOpenChange, open, visible]);
+
+  return (
+    <LiveBoardInteractive
+      open={open}
+      onOpenChange={onOpenChange}
+      phone={phone}
+      phonePicked={phonePicked}
+      still={still}
+      nowMs={minute * 60_000}
+      visible={visible}
+      glanceVm={glanceVm}
+      boardVm={boardVm}
+      asks={asks}
+      openLaneKey={openLaneKey}
+      setOpenLaneKey={setOpenLaneKey}
+      className={className}
+    />
   );
 }
 
