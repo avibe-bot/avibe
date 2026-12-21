@@ -82,6 +82,34 @@ Call beside `core/message_dispatcher.py:3238–3251,3284–3299` only on the cur
 
 `POST /api/sessions/{session_id}/quota-continuations/{id}/cancel` → controller IPC alongside `vibe/ui_server.py:15253–15279`, `core/internal_server.py:2438–2446`. Check Session control rights and exact pending ownership; return 200 for cancellation or its repeat, 409 for stale/consumed, deny unauthorized requests, 503 if unavailable. A stale click cannot stop a successor.
 
+## Stated limits and open checks
+
+Always on is the target. The build defaults `experimental.quota_auto_continue` to **off**. Each change adds its limits here. Before removing the switch, check off each item with evidence or an explicit decision to retain the limit. Backend line references below are at `fd458e0766`.
+
+**Q1 · Cut evidence (#5999).** Claim rechecks the actual ending (`storage/quota_continuations.py:198–222`); it cannot recover missing evidence or prove a route will serve the request.
+
+- [ ] L1: A stale streamed exit can clear a newer cut on the same Turn. Overlapping requests can miss continuation; sequential cuts are unaffected (`H/provenance.py:3075–3083`).
+- [ ] L2: Removing the last hop mid-stream can leave an empty route that passes the early acknowledgement check (`H/service.py:8420–8425,8663–8679`).
+- [ ] L3: A runnable backup can still refuse the selected effort. A mixed route can start a futile trial (`H/service.py:8423`).
+- [ ] L4: A report before gateway classification can freeze `backend_error` without cut facts (`H/service.py:8663–8679`, `H/provenance.py:3220–3227`).
+- [ ] A buffered Responses replay interrupted by a plan change can surface `stream_interrupted` without a classified quota cause (`H/service.py:10050–10059`).
+
+**Q2a · Wait and re-entry (#6011).**
+
+- [ ] A channel-level `/stop` does not select a message-anchored thread. Target the thread or its Session directly (`core/handlers/command_handlers.py:1108–1117`).
+- [ ] When an active Turn and wait coexist, successful Session cancellation skips native Stop and its notice. An exception in active-Turn cancellation can escape the lookup guard (`core/handlers/command_handlers.py:1117–1125`, `S:14582–14596`).
+- [ ] Cover DMs, separate rooms and non-Slack message IDs beyond the Slack room/thread tests. The Python 3.10.19 run was not independently repeated.
+- [ ] Off still incurs indexed switch reads at IM Stop, Session cancel, model PATCH and CLI activity (`storage/state_switches.py:35–42`, `vibe/ui_server.py:13320–13369`).
+- [ ] Until Q3 transfers ownership, accepted Run inputs prevent reservation; late Run inputs retain ordinary carry and rebinding (`storage/quota_continuations.py:116–122`, `D:3089–3094`).
+
+**Notice integration and regression.**
+
+- [ ] Q4b (#6014): The retry hint also covers 403, but a lost role requires restored access. Two focus guards lack coverage; the `around_id` callback was a stand-in. Verify the real read and `message.updated` with Q4a, including phone width.
+- [ ] Q4a: Global search matches stored text, not the pending line. A claimed trial can still show pending but rejects queued cancellation (409). A missed live update needs a fresh read.
+- [ ] **Required before flag removal:** At or after `reset_at`, a still-pending notice must use the no-time line and omit `reset_at` on read. Check both languages, Inbox preview and delayed push at the boundary.
+- [ ] Push can only reflect settlement committed by send time. Verify the early-send case and one unread Bot ending and push per episode across restart and repeated cuts.
+- [ ] Run the local Incus matrix below. Controlled gateway and SQLite tests, including 30 Sessions, are not live recovery, push, installed downgrade or load evidence.
+
 ## Proof required (not run)
 
 - **Q0:** carried-only Retry, switch before scan, retry ancestry, mixed surviving input, restart and pending redelivery; inspect final wire role and one delivery per owner. Keep valid pause/tool continuations.
