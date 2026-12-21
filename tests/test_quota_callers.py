@@ -153,10 +153,27 @@ def cancel_as(h, run_id, caller):
 
 
 @pytest.mark.parametrize("path", ["store", "owner", "session", "claimed", "claimed_session"])
-def test_cancel_any_member_stops_the_whole_wait_and_suppresses_stale_notices(callers, path):
+def test_cancel_any_member_stops_the_whole_wait_and_suppresses_stale_notices(callers, path, monkeypatch):
+    from core import inbox_events
+    from storage import messages_service
+
     h = callers
     first, second = dispatch(h), dispatch(h, "sesC")
-    cut(h, _accept(h, first, second, finish=False))
+    turn = _accept(h, first, second, finish=False)
+    # All cancellation entry points must clear the linked ending after commit.
+    # Person-only cancellation does not go through either Run writer.
+    with h.engine.begin() as conn:
+        notice = messages_service.append(
+            conn, session_id="sesB", scope_id=None, platform="avibe", author="agent", source="agent",
+            message_type="notify", text="original failure", metadata={
+                "event": "backend_failure", "turn_id": turn, "failure_id": turn,
+            },
+        )
+    updates = []
+    monkeypatch.setattr(inbox_events.bus, "publish", lambda event, row: updates.append(row) if event == "message.updated" else None)
+    cut(h, turn)
+    assert any(row["id"] == notice["id"] and row["content"].get("quota_continuation") for row in updates)
+    updates.clear()
     notices = events(h, "waiting")
     assert len(notices) == 2 and all("expected" not in notice.prompt for notice in notices)
     if path.startswith("claimed"):
@@ -168,6 +185,7 @@ def test_cancel_any_member_stops_the_whole_wait_and_suppresses_stale_notices(cal
     else:
         assert asyncio.run(h.gate.cancel("sesB"))["ok"]
     assert not quota.cancel_queued(h.engine, "sesB")
+    assert [row["content"].get("quota_continuation") for row in updates if row["id"] == notice["id"]] == [None]
     for request, notice in zip((first, second), notices, strict=True):
         assert not h.requests.claim(notice.id)
         saved = h.requests.get_run(request.id)

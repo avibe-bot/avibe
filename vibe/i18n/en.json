@@ -1592,6 +1592,8 @@
       "pending": "Waiting for the next model attempt…",
       "quota": "{source} quota used up.",
       "quota_reset": "{source} quota used up. Expected back {month} {day}, {time}.",
+      "quota_continue": "{source} quota used up. This Session continues by itself when it is back.",
+      "quota_continue_reset": "{source} quota used up. Expected back {month} {day}, {time}; this Session continues by itself then.",
       "ended": "This model request could not complete. Automatic recovery has ended. You can retry later or choose another model."
     },
     "launch": {

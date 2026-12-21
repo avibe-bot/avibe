@@ -23,7 +23,7 @@ import re
 import time
 import uuid
 import weakref
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -75,6 +75,7 @@ from core.services.agent_steering import (
 from storage import messages_service
 from storage import message_deliveries as delivery_store
 from storage import quota_continuations as quota
+from storage import quota_notices
 from storage.delivery_states import ENQUEUED_SUBMISSION_STATES
 from storage.agent_transcript import last_response, recovered_watch_ids
 from storage.agent_session_rows import accept_backend_handoff, decode_session_value, reserve_write_lock
@@ -8522,7 +8523,10 @@ class SessionTurnManager:
         if materialized_id:
             self._publish_materialized_delivery(materialized_id)
         if result.get("changed"):
+            if result.get("retired_quota_owner"):
+                quota_notices.publish(self._sqlite_engine(), result["retired_quota_owner"])
             if result.get("quota_owner"):
+                quota_notices.publish(self._sqlite_engine(), result["quota_owner"], joined=True)
                 quota.try_wake(self.controller, self._sqlite_engine(), turn_id=turn_id)
             if prompt := result.get("browser_wait_prompt"):
                 from core.inbox_events import bus
@@ -8609,6 +8613,7 @@ class SessionTurnManager:
         status_changed = False
         replayed_unknown_start = False
         unknown_start_exhausted = False
+        retired_quota_owner = None
         unknown_start_run_ids: list[str] = []
         requeued_input = False
         start_deferred = False
@@ -8878,6 +8883,8 @@ class SessionTurnManager:
                                 raise RuntimeError(
                                     "terminal no-write evidence lost a Delivery batch CAS"
                                 )
+                            if next_state == "retired" and initial.get("dedupe_key") == f"quota:{session_id}":
+                                retired_quota_owner = initial["id"]
                             requeued_input = requeued_input or next_state == "queued"
                     else:
                         accepted = delivery_store.materialize_start_acceptance(
@@ -9136,6 +9143,7 @@ class SessionTurnManager:
                         "defer_queue_resume": start_deferred,
                         "unknown_start_exhausted": unknown_start_exhausted,
                         "browser_wait_prompt": browser_wait_prompt,
+                        **({"retired_quota_owner": retired_quota_owner} if retired_quota_owner else {}),
                         **({"quota_owner": settled["quota_owner"]} if settled.get("quota_owner") else {}),
                     }
                     terminal_run_ids = (
@@ -10514,6 +10522,8 @@ class SessionTurnManager:
     def _publish_materialized_delivery(self, delivery_id: str) -> None:
         """Publish one accepted immutable Message after its transaction commits."""
 
+        if delivery_id.startswith("~quota_"):
+            quota_notices.publish(self._sqlite_engine(), delivery_id)
         try:
             with self._sqlite_engine().connect() as conn:
                 row = messages_service.get_message(conn, delivery_id)
@@ -11584,7 +11594,7 @@ class SessionTurnManager:
         session_id = observation.session_id
         if session_id in self._resetting_conversations:
             return None
-        with self._sqlite_engine().begin() as conn:
+        with ExitStack() as after_claim, self._sqlite_engine().begin() as conn:
             reserve_write_lock(conn)
             if generation != delivery_store.outage_hold_generation(conn, route):
                 return None
@@ -11603,6 +11613,9 @@ class SessionTurnManager:
             if head.get("dedupe_key") == f"quota:{session_id}":
                 from storage.quota_callers import group
 
+                # Publish only if the claim retired this wait (supersession,
+                # invalid input or authority loss), after the writer has exited.
+                after_claim.callback(quota_notices.publish, self._sqlite_engine(), head["id"], retired_only=True)
                 rendered = quota.render(conn, head, self._controller_language())
                 if rendered is None:
                     return None

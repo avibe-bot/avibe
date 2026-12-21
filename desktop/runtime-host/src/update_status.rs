@@ -482,7 +482,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     fn scratch_dir(label: &str) -> PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -749,8 +749,24 @@ mod tests {
             let done = Arc::clone(&done);
             std::thread::spawn(move || {
                 let mut reads = 0;
+                let mut missing_since: Option<Instant> = None;
                 while !done.load(Ordering::SeqCst) || reads == 0 {
-                    let bytes = fs::read(&path).expect("the file is always present");
+                    let bytes = match fs::read(&path) {
+                        Ok(bytes) => bytes,
+                        // A Windows rename is not atomic for a concurrent opener:
+                        // the name can be missing, or refuse access, for a moment.
+                        // The Runtime retries; the file must come back, complete.
+                        Err(error) if cfg!(windows) && transient_open_error(&error) => {
+                            let since = *missing_since.get_or_insert_with(Instant::now);
+                            assert!(
+                                since.elapsed() < Duration::from_secs(2),
+                                "the file never came back: {error}"
+                            );
+                            continue;
+                        }
+                        Err(error) => panic!("the file is always present: {error}"),
+                    };
+                    missing_since = None;
                     let value: serde_json::Value = serde_json::from_slice(&bytes).expect("a complete record");
                     assert!(versions.iter().any(|version| value["latest"] == version.as_str()));
                     reads += 1;
@@ -763,12 +779,75 @@ mod tests {
         done.store(true, Ordering::SeqCst);
         reader.join().expect("reader thread");
 
-        let leftovers: Vec<_> = fs::read_dir(&dir)
+        // The reader may stop inside a missing moment; the last record is there.
+        assert_eq!(written(&dir)["latest"], versions[1].as_str());
+        assert_eq!(
+            leftovers(&dir),
+            Vec::<std::ffi::OsString>::new(),
+            "temporary files left behind"
+        );
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    /// `ERROR_FILE_NOT_FOUND`, `ERROR_ACCESS_DENIED`, `ERROR_SHARING_VIOLATION`.
+    fn transient_open_error(error: &io::Error) -> bool {
+        matches!(error.raw_os_error(), Some(2 | 5 | 32))
+    }
+
+    fn leftovers(dir: &std::path::Path) -> Vec<std::ffi::OsString> {
+        fs::read_dir(dir)
             .expect("list")
             .map(|entry| entry.expect("entry").file_name())
             .filter(|name| name != UPDATE_STATUS_FILE)
-            .collect();
-        assert!(leftovers.is_empty(), "temporary files left behind: {leftovers:?}");
+            .collect()
+    }
+
+    /// Whether a replacement lands while a reader holds the file open, by the
+    /// reader's sharing. The Runtime reads with delete sharing
+    /// (`config.atomic_io.read_snapshot`), so it never blocks a replacement. A
+    /// reader without it (Python's plain `open`, some third-party scanners)
+    /// makes the rename fail, and the shell logs and drops that record, as it
+    /// always has; that is a stated limit, not handled here.
+    #[cfg(windows)]
+    #[test]
+    fn only_a_reader_that_does_not_share_delete_blocks_a_replacement() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 0x1;
+        const FILE_SHARE_WRITE: u32 = 0x2;
+        const FILE_SHARE_DELETE: u32 = 0x4;
+
+        let dir = scratch_dir("held");
+        let path = dir.join(UPDATE_STATUS_FILE);
+        let store = UpdateStatusStore::new(path.clone());
+        store.write(&available("3.2.3")).expect("initial write");
+        let open = |share| {
+            OpenOptions::new()
+                .read(true)
+                .share_mode(share)
+                .open(&path)
+                .expect("reader")
+        };
+
+        let runtime_reader = open(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+        store
+            .write(&available("3.2.4"))
+            .expect("a delete-sharing reader never blocks the replacement");
+        assert_eq!(written(&dir)["latest"], "3.2.4");
+        drop(runtime_reader);
+
+        let plain_reader = open(FILE_SHARE_READ | FILE_SHARE_WRITE);
+        assert!(
+            store.write(&available("3.2.5")).is_err(),
+            "a reader without delete sharing makes the rename fail"
+        );
+        assert_eq!(written(&dir)["latest"], "3.2.4", "the previous record stays whole");
+        drop(plain_reader);
+
+        assert_eq!(
+            leftovers(&dir),
+            Vec::<std::ffi::OsString>::new(),
+            "temporary files left behind"
+        );
         fs::remove_dir_all(dir).expect("cleanup");
     }
 }

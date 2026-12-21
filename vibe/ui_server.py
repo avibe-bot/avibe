@@ -8671,7 +8671,7 @@ async def _wait_for_desktop_update_ack(request_id: str):
     loop = asyncio.get_running_loop()
     deadline = loop.time() + _DESKTOP_UPDATE_ACK_TIMEOUT_SECONDS
     while True:
-        acknowledged = acknowledged_remote_request(request_id)
+        acknowledged = await asyncio.to_thread(acknowledged_remote_request, request_id)
         if acknowledged is not None:
             return acknowledged
         remaining = deadline - loop.time()
@@ -8801,7 +8801,7 @@ async def desktop_update_request():
         return _upgrade_confirmation_response(interruptions)
 
     try:
-        decision = create_or_reuse_desktop_update_request(target)
+        decision = await asyncio.to_thread(create_or_reuse_desktop_update_request, target)
     except DesktopUpdateRequestError as exc:
         return jsonify({"ok": False, "error": exc.code}), 409
     if decision.needs_nudge:
@@ -8814,7 +8814,7 @@ async def desktop_update_request():
         decision.request["request_id"]
     )
     if acknowledged is None:
-        expire_desktop_update_request(decision.request["request_id"])
+        await asyncio.to_thread(expire_desktop_update_request, decision.request["request_id"])
         return (
             jsonify({"ok": False, "error": "desktop_shell_unavailable"}),
             503,
@@ -15288,6 +15288,27 @@ async def sessions_reset(session_id: str):
                            "session_reset_point_busy", "session_reset_stop_failed", "session_reset_unavailable"}:
         body["message"] = t(f"error.conversationReset.{body['code']}", _request_ui_language())
     return jsonify(body), status
+
+
+@app.route("/api/sessions/<session_id>/quota-continuations/<delivery_id>/cancel", methods=["POST"])
+async def sessions_cancel_quota_continuation(session_id: str, delivery_id: str):
+    """Same Session-control authorization as Stop, but never interrupt a running Turn."""
+    from storage.state_switches import quota_auto_continue_enabled
+    from vibe import internal_client
+
+    if not quota_auto_continue_enabled(_projects_engine()):
+        return jsonify({"ok": False, "code": "quota_auto_continue_disabled"}), 404
+    try:
+        result = await internal_client.cancel_quota_continuation(session_id, delivery_id)
+    except (internal_client.InternalServerUnavailable, internal_client.InternalServerTimeout):
+        return jsonify({"ok": False, "code": "internal_unavailable"}), 503
+    if result.get("ok"):
+        return jsonify(result), 200
+    if result.get("code") == "quota_auto_continue_disabled":
+        return jsonify(result), 404
+    if result.get("code") == "stale_quota_continuation":
+        return jsonify(result), 409
+    return jsonify({"ok": False, "code": "internal_unavailable"}), 503
 
 
 @app.route("/api/sessions/<session_id>/cancel", methods=["POST"])

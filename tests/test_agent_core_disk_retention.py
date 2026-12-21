@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from sqlalchemy import event, select
 
 from core import controller as controller_module
 from core.agent_core.tools import jobs as jobs_module
@@ -27,6 +28,7 @@ from modules.agents.vibey.prompt_snapshot import (
 )
 from storage import db as sqlite_db
 from storage.models import agent_events, agent_sessions, metadata, run_definitions
+from storage.payload_blobs import compact_tool_result
 
 
 def _make_job_dir(
@@ -560,6 +562,13 @@ def test_run_agent_core_disk_retention_pass_enforces_j5_and_protects_running_and
                     updated_at=now_iso,
                 )
             )
+        # A committed result settles the job without fetching its archived content.
+        settled = agent_events.c.id == "evt_2"
+        payload = json.loads(conn.execute(select(agent_events.c.content_json).where(settled)).scalar_one())
+        payload["message"]["content"] = [{"type": "text", "text": "x" * 8192}]
+        compacted = compact_tool_result(conn, json.dumps(payload), created_at=now_iso)
+        assert compacted is not None
+        conn.execute(agent_events.update().where(settled).values(content_json=compacted[0]))
         # Insert an unreleased Watch owning job_watched01.
         conn.execute(
             run_definitions.insert().values(
@@ -601,10 +610,24 @@ def test_run_agent_core_disk_retention_pass_enforces_j5_and_protects_running_and
         lambda d, **kw: real_prune_prompts(d, **{**kw, "keep_recent_sessions": 0}),
     )
 
+    reader = sqlite_db.get_cached_sqlite_engine(db_path, read_only=True)
+    probes = []
+    statements = []
+
+    @event.listens_for(reader, "before_cursor_execute")
+    def record(conn, _cursor, sql, _params, *_):
+        statements.append(sql)
+        if "FROM agent_events" in sql:
+            probes.append((conn, conn.connection.driver_connection.in_transaction))
+
     try:
         has_more = _run_agent_core_disk_retention_pass(in_flight_sessions=frozenset({"ses_in_flight"}))
     finally:
+        event.remove(reader, "before_cursor_execute", record)
         sqlite_db.dispose_cached_sqlite_engines(db_path)
+
+    assert len(probes) >= 2 and set(probes) == {(probes[0][0], False)}
+    assert not any("payload_blobs" in sql or "SAVEPOINT" in sql for sql in statements)
 
     assert has_more is False
     # J5: only settled & non-watch-owned job is deleted.
@@ -656,7 +679,7 @@ def test_run_agent_core_disk_retention_pass_fails_closed_when_sqlite_missing_or_
     assert (prompts_dir / "ses_missingdb01").is_dir()
 
 
-@pytest.mark.parametrize("failure_mode", ["call_instance_result", "unsettled_job_watches", "agent_sessions"])
+@pytest.mark.parametrize("failure_mode", ["has_call_instance_result", "unsettled_job_watches", "agent_sessions"])
 def test_run_agent_core_disk_retention_pass_fails_closed_on_mid_pass_query_errors(
     tmp_path: Path, monkeypatch, failure_mode: str
 ) -> None:
@@ -733,9 +756,9 @@ def test_run_agent_core_disk_retention_pass_fails_closed_on_mid_pass_query_error
         lambda d, **kw: real_prune_prompts(d, **{**kw, "keep_recent_sessions": 0}),
     )
 
-    if failure_mode == "call_instance_result":
+    if failure_mode == "has_call_instance_result":
         monkeypatch.setattr(
-            "storage.agent_transcript.call_instance_result",
+            "storage.agent_transcript.has_call_instance_result",
             lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("sqlite busy")),
         )
     elif failure_mode == "unsettled_job_watches":
@@ -782,7 +805,7 @@ def test_run_agent_core_disk_retention_pass_fails_closed_on_mid_pass_query_error
     finally:
         sqlite_db.dispose_cached_sqlite_engines(db_path)
 
-    if failure_mode in ("call_instance_result", "unsettled_job_watches"):
+    if failure_mode in ("has_call_instance_result", "unsettled_job_watches"):
         assert (jobs_dir / "job_settled01").is_dir()
     if failure_mode == "agent_sessions":
         assert (prompts_dir / "ses_idle_old").is_dir()

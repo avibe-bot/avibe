@@ -3,9 +3,10 @@ from __future__ import annotations
 import heapq
 import json
 import logging
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from itertools import islice
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional, Sequence, TypeVar
 from zoneinfo import ZoneInfo
@@ -16,6 +17,7 @@ from sqlalchemy import (
     Integer,
     Text,
     and_,
+    bindparam,
     case,
     cast,
     exists,
@@ -3035,19 +3037,44 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
         after: tuple[str, str] | None = None,
         limit: int | None = None,
     ) -> list[dict[str, Any]]:
-        stmt = self._runs_query(status=status).order_by(agent_runs.c.created_at, agent_runs.c.id)
+        if limit is not None:
+            limit = max(0, int(limit))
+            if not limit:
+                return []
+        # Even a status equality can lose to a scan in (created_at, id) order
+        # after ANALYZE. Pin each spelling to the status index; SQLite sorts
+        # ties within each timestamp by id *before* taking the arm's limit.
+        sql = "SELECT * FROM agent_runs"
+        params: dict[str, Any] = {}
+        if status:
+            sql += " INDEXED BY ix_agent_runs_status_created WHERE status = :status"
+        else:
+            sql += " WHERE 1"
         included = [value for value in (run_types or ()) if value]
         if included:
-            stmt = stmt.where(agent_runs.c.run_type.in_(included))
+            sql += " AND run_type IN :types"
         if after is not None:
-            stmt = stmt.where(
-                tuple_(agent_runs.c.created_at, agent_runs.c.id)
-                > tuple_(str(after[0]), str(after[1]))
-            )
+            sql += " AND created_at >= :created AND (created_at, id) > (:created, :id)"
+            params.update(created=str(after[0]), id=str(after[1]))
+        sql += " ORDER BY created_at, id"
         if limit is not None:
-            stmt = stmt.limit(max(0, int(limit)))
+            sql += " LIMIT :limit"
+            params["limit"] = limit
+        stmt = text(sql)
+        if included:
+            stmt = stmt.bindparams(bindparam("types", value=included, expanding=True))
         with self.engine.connect() as conn:
-            return [self._run_from_row(row) for row in conn.execute(stmt).mappings()]
+            if not status:
+                return [self._run_from_row(row) for row in conn.execute(stmt, params).mappings()]
+            # Stream the ordered arms so an unbounded listing doesn't retain a
+            # second copy of every wide row. Close both cursors before rollback.
+            with _sqlite_read_snapshot(conn), ExitStack() as stack:
+                arms = [
+                    stack.enter_context(conn.execute(stmt, {**params, "status": raw})).mappings()
+                    for raw in _status_query_values(status)
+                ]
+                rows = heapq.merge(*arms, key=lambda row: (row["created_at"], row["id"]))
+                return [self._run_from_row(row) for row in islice(rows, limit)]
 
     @staticmethod
     def _distinct_statuses_for_run_type(conn: Any, run_type: str) -> list[str]:
@@ -4073,7 +4100,7 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
         row_to_publish = None
         rows_to_publish: list[dict[str, Any]] = []
         queue_session_id = ""
-        with self.engine.begin() as conn:
+        with run_update_event_transaction(self.engine) as conn:
             # Cancellation and Workbench queue retirement are one ownership
             # transition. Reserve the writer before reading so a concurrent
             # claim cannot move the Run between the decision and its row delete.
@@ -4095,6 +4122,7 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
             retired_delivery = False
             if delivery_id:
                 from storage import message_deliveries
+                from storage.background_turn_runs import defer_quota_stop
 
                 retired_delivery = message_deliveries.retire_for_run_cancellation(
                     conn,
@@ -4102,7 +4130,7 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                     delivery_id,
                     inline_return=run_id if suppress_callback else None,
                 )
-                if retired_delivery and message_deliveries._json_object(row["metadata_json"]).get("quota_wait"):
+                if retired_delivery and defer_quota_stop(conn, row):
                     return True  # Group retirement also owns every terminal return.
             # Once a Delivery exists its matrix policy outranks a stale Run
             # projection. A Turn-owned Delivery may have written natively and

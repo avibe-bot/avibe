@@ -1053,7 +1053,12 @@ def _persist_agent_message_attempt(
             if context.platform == "avibe" and not suppress_delivery and (
                 message_type in messages_service.TRANSCRIPT_TYPES or stream_activity
             ):
-                _publish_session_message(appended_row)
+                live = appended_row
+                if (live and message_type == "notify" and (live.get("metadata") or {}).get("event") == "backend_failure"):
+                    from storage import quota_notices
+
+                    live = quota_notices.refresh_new(engine, live)
+                _publish_session_message(live)
             if inbox_row is not None:
                 _publish_event("inbox.session.updated", inbox_row)
                 try:

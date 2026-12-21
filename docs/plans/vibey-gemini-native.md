@@ -76,10 +76,12 @@ conversion table is in `agent-core-contracts/conversion-tables.md` ("Google Gemi
   interleaving); a result's images ride in `functionResponse.parts` on Gemini 3 and later, else in a following user
   content.
 - **Effort tokens** for a `google` hop on a public Gemini API key use the adapter's effective `thinkingConfig`
-  level or budget (`thinkingLevel` on Gemini 3+ and `-latest` aliases, where `gemini-4-neon` and `gemini-4-hydrogen`
-  serialize `xhigh`/`max` as native `xhigh` — verified 2026-12-16 against the live public Gemini API with HTTP 200,
-  while `gemini-4-carbon` returned HTTP 400 `INVALID_ARGUMENT` — and `gemini-4-carbon`, `gemini-4-argon`, and Gemini 3
-  cap `xhigh`/`max` at `high`; `thinkingBudget` on Gemini 2.5) for both Model Hub refusal evidence and menu
+  level or budget (`thinkingLevel` on Gemini 3+, `-latest` aliases and the unnumbered `gemini-helium`, where
+  `gemini-4-neon` and `gemini-4-hydrogen` serialize `xhigh`/`max` as native `xhigh` — verified 2026-12-16 against the
+  live public Gemini API with HTTP 200, while `gemini-4-carbon` returned HTTP 400 `INVALID_ARGUMENT` — and
+  `gemini-helium` sends all five levels, `minimal` and `xhigh` included, as Google's Helium guide documents (#6026);
+  `gemini-4-carbon`, `gemini-4-argon`, and Gemini 3 cap `xhigh`/`max` at `high`, and only Flash and Helium keep
+  `minimal`; `thinkingBudget` on Gemini 2.5) for both Model Hub refusal evidence and menu
   deduplication. Declared choices that serialize to the same known level or budget collapse to one representative
   (`effort_menu.aliases` maps duplicates to the declared matching spelling when present, otherwise the first declared
   spelling, while raw saved spellings survive and all-hop refusals remain in `effort_menu.omitted` rather than as

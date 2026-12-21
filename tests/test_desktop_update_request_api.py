@@ -446,3 +446,57 @@ def test_upgrade_keeps_legacy_shape_and_optional_confirmation(monkeypatch) -> No
     )
     assert malformed.status_code == 422
     assert calls[2:] == [{"target_version": "3.2.8rc1"}]
+
+
+def test_desktop_update_request_reads_and_writes_files_off_the_event_loop(monkeypatch, tmp_path) -> None:
+    """On Windows a status read can pause while the shell replaces the file."""
+
+    import asyncio
+
+    from vibe import desktop_update_request
+
+    monkeypatch.setenv("AVIBE_DESKTOP_MANAGED_RUNTIME", "1")
+    monkeypatch.setenv("AVIBE_COMPUTER_USE_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(api, "get_version_info", _version)
+    monkeypatch.setattr("vibe.ui_server._DESKTOP_UPDATE_ACK_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr("vibe.ui_server._DESKTOP_UPDATE_ACK_POLL_SECONDS", 0.01)
+
+    async def no_interruptions():
+        return UpgradeInterruptions(0, 0, 0)
+
+    monkeypatch.setattr("vibe.upgrade_interruptions.count_upgrade_interruptions", no_interruptions)
+    on_loop: dict[str, bool] = {}
+
+    def recorded(name):
+        real = getattr(desktop_update_request, name)
+
+        def call(*args, **kwargs):
+            try:
+                asyncio.get_running_loop()
+                on_loop[name] = True
+            except RuntimeError:
+                on_loop.setdefault(name, False)
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(desktop_update_request, name, call)
+
+    for name in (
+        "create_or_reuse_desktop_update_request",
+        "acknowledged_remote_request",
+        "expire_desktop_update_request",
+    ):
+        recorded(name)
+    client = app.test_client()
+    response = client.post(
+        "/api/desktop/update/request",
+        json={"target_version": TARGET},
+        headers=csrf_headers(client, "http://127.0.0.1"),
+        base_url="http://127.0.0.1",
+    )
+
+    assert response.status_code == 503
+    assert on_loop == {
+        "create_or_reuse_desktop_update_request": False,
+        "acknowledged_remote_request": False,
+        "expire_desktop_update_request": False,
+    }

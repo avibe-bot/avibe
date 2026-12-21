@@ -78,7 +78,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Literal, Mapping, Optional, Sequence, TypeVar
 
-from sqlalchemy import and_, bindparam, func, or_, select, text
+from sqlalchemy import and_, bindparam, func, literal, or_, select, text
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection, Engine
 
@@ -1020,6 +1020,30 @@ def _unended_input_seq(conn: Connection, session_id: str, entries: Sequence[Cont
     return min(candidates, default=None)
 
 
+def _call_result_query(session_id: str, response_seq: int, tool_call_id: str):
+    return (
+        select(
+            agent_events.c.id,
+            agent_events.c.session_id,
+            agent_events.c.context_seq,
+            agent_events.c.content_json,
+            agent_events.c.created_at,
+            agent_events.c.event_type,
+            agent_events.c.visibility,
+        )
+        .select_from(agent_events)
+        .where(
+            agent_events.c.session_id == session_id,
+            agent_events.c.event_type == _EVENT_TYPE_BY_KIND["tool_result"],
+            agent_events.c.visibility == CONTEXT_VISIBILITY,
+            agent_events.c.context_seq > response_seq,
+            func.json_extract(agent_events.c.content_json, "$.message.tool_call_id") == tool_call_id,
+        )
+        .order_by(agent_events.c.context_seq)
+        .limit(1)
+    )
+
+
 def _settled_result(conn: Connection, session_id: str, tool_call_id: str) -> Optional[ContextEntry]:
     """The result already committed for the latest call instance with this id in the Session's context.
 
@@ -1034,53 +1058,38 @@ def _settled_result(conn: Connection, session_id: str, tool_call_id: str) -> Opt
         # suffix response; a reused call id must never find an abandoned result.
         floor = boundary.seq if boundary else 0
         owner_seq: Optional[int] = None
+        # _ancestry is child first. _next_context_seq starts each child above
+        # its fork bound, so the first hit owns the newest visible instance.
         for member, bound in chain:
+            if bound is not None and bound <= floor:
+                break
+            upper = "AND m.context_seq <= :bound " if bound is not None else ""
             query = (
-                "SELECT MAX(m.context_seq) FROM messages AS m, "
-                "json_each(json_extract(m.content_json, '$.model.message.content')) AS block "
-                "WHERE m.session_id = :member AND m.context_seq > :floor "
-                "AND json_extract(block.value, '$.type') = 'tool_call' "
-                "AND json_extract(block.value, '$.id') = :call_id"
-                + (" AND m.context_seq <= :bound" if bound is not None else "")
+                "SELECT m.context_seq FROM messages AS m "
+                f"WHERE m.session_id = :member AND m.context_seq > :floor {upper}"
+                "AND CASE WHEN json_valid(m.content_json) THEN json_type(m.content_json, '$.model.message.content') END = 'array' "
+                "AND EXISTS (SELECT 1 FROM json_each(m.content_json, '$.model.message.content') AS block "
+                "WHERE block.type = 'object' AND json_extract(block.value, '$.type') = 'tool_call' "
+                "AND json_extract(block.value, '$.id') = :call_id) "
+                "ORDER BY m.context_seq DESC LIMIT 1"
             )
-            seq = conn.execute(
+            owner_seq = conn.execute(
                 text(query), {"member": member, "call_id": tool_call_id, "bound": bound, "floor": floor}
             ).scalar()
-            if seq is not None and (owner_seq is None or seq > owner_seq):
-                owner_seq = seq
+            if owner_seq is not None:
+                break
         if owner_seq is None:
             return None
         first = None
-        for member, bound in chain:
-            conditions = [
-                agent_events.c.session_id == member,
-                agent_events.c.event_type == _EVENT_TYPE_BY_KIND["tool_result"],
-                agent_events.c.visibility == CONTEXT_VISIBILITY,
-                agent_events.c.context_seq > owner_seq,
-                func.json_extract(agent_events.c.content_json, "$.message.tool_call_id") == tool_call_id,
-            ]
+        for member, bound in reversed(chain):
+            if bound is not None and bound <= owner_seq:
+                continue
+            stmt = _call_result_query(member, owner_seq, tool_call_id)
             if bound is not None:
-                conditions.append(agent_events.c.context_seq <= bound)
-            row = (
-                conn.execute(
-                    select(
-                        agent_events.c.id,
-                        agent_events.c.session_id,
-                        agent_events.c.context_seq,
-                        agent_events.c.content_json,
-                        agent_events.c.created_at,
-                        agent_events.c.event_type,
-                        agent_events.c.visibility,
-                    )
-                    .where(*conditions)
-                    .order_by(agent_events.c.context_seq)
-                    .limit(1)
-                )
-                .mappings()
-                .first()
-            )
-            if row is not None and (first is None or row["context_seq"] < first["context_seq"]):
-                first = row
+                stmt = stmt.where(agent_events.c.context_seq <= bound)
+            first = conn.execute(stmt).mappings().first()
+            if first is not None:
+                break
         if first is None:
             return None
         hydrated = hydrate_tool_result(conn, first["content_json"])
@@ -1196,6 +1205,14 @@ def _queue_reset_steers(conn: Connection, session_id: str, turn_id: str, *, afte
     return True
 
 
+def has_call_instance_result(
+    conn: Connection, owner_session_id: str, response_seq: int, tool_call_id: str
+) -> bool:
+    """J5 needs a committed result row, not its potentially archived payload."""
+    stmt = _call_result_query(owner_session_id, response_seq, tool_call_id).with_only_columns(literal(1))
+    return conn.execute(stmt).first() is not None
+
+
 def call_instance_result(
     conn: Connection, owner_session_id: str, response_seq: int, tool_call_id: str
 ) -> Optional[ContextEntry]:
@@ -1211,30 +1228,7 @@ def call_instance_result(
     that J5 may since have pruned; J5 keeps a job's files until it exists.
     """
     with conn.begin_nested():
-        row = (
-            conn.execute(
-                select(
-                    agent_events.c.id,
-                    agent_events.c.session_id,
-                    agent_events.c.context_seq,
-                    agent_events.c.content_json,
-                    agent_events.c.created_at,
-                    agent_events.c.event_type,
-                    agent_events.c.visibility,
-                )
-                .where(
-                    agent_events.c.session_id == owner_session_id,
-                    agent_events.c.event_type == _EVENT_TYPE_BY_KIND["tool_result"],
-                    agent_events.c.visibility == CONTEXT_VISIBILITY,
-                    agent_events.c.context_seq > response_seq,
-                    func.json_extract(agent_events.c.content_json, "$.message.tool_call_id") == tool_call_id,
-                )
-                .order_by(agent_events.c.context_seq)
-                .limit(1)
-            )
-            .mappings()
-            .first()
-        )
+        row = conn.execute(_call_result_query(owner_session_id, response_seq, tool_call_id)).mappings().first()
         if row is None:
             return None
         hydrated = hydrate_tool_result(conn, row["content_json"])

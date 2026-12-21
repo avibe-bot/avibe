@@ -84,9 +84,37 @@ Call beside `core/message_dispatcher.py:3238–3251,3284–3299` only on the cur
 
 ## Stated limits and open checks
 
-- **Q3 · Caller retention.** The terminal writer makes the transfer decision, not the earlier Run-output writer. The original Runs remain live, one per Delivery; a re-cut carries their original status-notice receipt. A status still pending when its delegation closes is suppressed. A status already accepted is history. Unavailable or self-bound Sessions do not receive a new cross-Session callback. The existing latest-open-pair rule still applies to repeated dispatches from one sender. A failed reservation rolls back the optional work, not the Turn ending.
-- A Task/Watch failure owner learns about the wait without a promise of receiving the result. Success still follows the original result destination. A caller canceling its own Run gets the stopped outcome in the command response; other waiting callers get their own returns. Membership is checked against the exact recorded group. Manual database edits that remove or split members are outside automatic recovery.
-- **Still to exercise before enablement:** real backend and IM routing, including a mixed two-caller Turn across service restart, a detached sync waiter, a delayed status, cancellation on both sides of the native fence, and Task/Watch result destinations. These are not delivery acknowledgements from a transport. This change does not exempt unstarted followers from expiry or implement the separate automatic-firing bound.
+Always on is the target. The build defaults `experimental.quota_auto_continue` to **off**. Each change adds its limits here. Before removing the switch, check off each item with evidence or an explicit decision to retain the limit. Backend line references below are at `fd458e0766`.
+
+**Q1 · Cut evidence (#5999).** Claim rechecks the actual ending (`storage/quota_continuations.py:198–222`); it cannot recover missing evidence or prove a route will serve the request.
+
+- [ ] L1: A stale streamed exit can clear a newer cut on the same Turn. Overlapping requests can miss continuation; sequential cuts are unaffected (`H/provenance.py:3075–3083`).
+- [ ] L2: Removing the last hop mid-stream can leave an empty route that passes the early acknowledgement check (`H/service.py:8420–8425,8663–8679`).
+- [ ] L3: A runnable backup can still refuse the selected effort. A mixed route can start a futile trial (`H/service.py:8423`).
+- [ ] L4: A report before gateway classification can freeze `backend_error` without cut facts (`H/service.py:8663–8679`, `H/provenance.py:3220–3227`).
+- [ ] A buffered Responses replay interrupted by a plan change can surface `stream_interrupted` without a classified quota cause (`H/service.py:10050–10059`).
+
+**Q2a · Wait and re-entry (#6011).**
+
+- [ ] A channel-level `/stop` does not select a message-anchored thread. Target the thread or its Session directly (`core/handlers/command_handlers.py:1108–1117`).
+- [ ] When an active Turn and wait coexist, successful Session cancellation skips native Stop and its notice. An exception in active-Turn cancellation can escape the lookup guard (`core/handlers/command_handlers.py:1117–1125`, `S:14582–14596`).
+- [ ] Cover DMs, separate rooms and non-Slack message IDs beyond the Slack room/thread tests. The Python 3.10.19 run was not independently repeated.
+- [ ] Off still incurs indexed switch reads at IM Stop, Session cancel, model PATCH and CLI activity (`storage/state_switches.py:35–42`, `vibe/ui_server.py:13320–13369`).
+- [x] Q3 replaces the reservation guard with atomic Run transfer, including eligible late inputs (`tests/test_quota_callers.py`, `tests/test_quota_continuation.py`). A failed reservation rolls back the optional work, not the Turn ending.
+
+**Q3 · Caller retention (#6025).** The terminal writer transfers one live Run per Delivery. Repeated cuts keep the same notification receipt. The latest-open-pair rule still applies. Unavailable or self-bound Sessions do not receive new cross-Session callbacks. Status still pending at resolution is suppressed; an accepted status is history, not a transport acknowledgement.
+
+- [ ] Exercise a mixed two-caller Turn across restart with live backend and IM routing, a detached sync waiter, delayed status, and cancellation on both sides of the native fence. A caller canceling its own wait gets the stopped outcome inline; other eligible callers get their own returns.
+- [ ] Verify Task/Watch result destinations separately from failure owners. Unstarted followers have no expiry exemption; the separate automatic-firing bound remains open.
+- [ ] Group membership is checked against the exact recorded manifest. Manual database edits that remove or split members are outside automatic recovery.
+
+**Notice integration and regression.**
+
+- [ ] Q4b (#6014): The retry hint also covers 403, but a lost role requires restored access. Two focus guards lack coverage; the `around_id` callback was a stand-in. Verify the real read and `message.updated` with Q4a, including phone width.
+- [ ] Q4a: Global search matches stored text, not the pending line. A claimed trial can still show pending but rejects queued cancellation (409). A missed live update needs a fresh read.
+- [ ] **Required before flag removal:** At or after `reset_at`, a still-pending notice must use the no-time line and omit `reset_at` on read. Check both languages, Inbox preview and delayed push at the boundary.
+- [ ] Push can only reflect settlement committed by send time. Verify the early-send case and one unread Bot ending and push per episode across restart and repeated cuts.
+- [ ] Run the local Incus matrix below. Controlled gateway and SQLite tests, including 30 Sessions, are not live recovery, push, installed downgrade or load evidence.
 
 ## Proof required (not run)
 

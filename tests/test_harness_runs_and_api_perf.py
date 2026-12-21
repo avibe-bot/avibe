@@ -299,6 +299,45 @@ def test_list_run_types_uses_covering_skip_scan_and_matches_distinct(tmp_path: P
         store.close()
 
 
+def test_pending_drain_seeks_each_status_and_pages_timestamp_ties(tmp_path: Path) -> None:
+    from core.task_execution_store import EXECUTION_RUN_TYPES
+
+    store = SQLiteBackgroundTaskStore(tmp_path / "state.sqlite")
+    try:
+        with store.engine.begin() as conn:
+            conn.exec_driver_sql(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 10000) "
+                "INSERT INTO agent_runs (id, run_type, status, created_at, updated_at, cancel_requested, metadata_json) "
+                "SELECT 'r'||i, 'agent_run', 'completed', printf('%05d',i), 'now', 0, '{}' FROM n"
+            )
+            conn.exec_driver_sql("ANALYZE")
+            # Stats from an idle ledger; id order differs from rowid and alias order.
+            conn.exec_driver_sql(
+                "INSERT INTO agent_runs (id, run_type, status, created_at, updated_at, cancel_requested, metadata_json) "
+                "VALUES (?, ?, ?, '99999', 'now', 0, '{}')",
+                [("d", "agent_run", "queued"), ("b", "task_run", "pending"),
+                 ("a", "agent_run", "queued"), ("c", "watch_runtime", "pending")],
+            )
+        for after, types, limit, expected in (
+            (None, tuple(EXECUTION_RUN_TYPES), 1, ["a"]),
+            (("99999", "a"), tuple(EXECUTION_RUN_TYPES), 2, ["b", "d"]),
+            (None, None, None, ["a", "b", "c", "d"]),
+            (("99999", "b"), None, None, ["c", "d"]),
+        ):
+            rows, plans = _capture_plans(
+                store, lambda: store.list_runs(status="pending", run_types=types, after=after, limit=limit)
+            )
+            assert [row["id"] for row in rows] == expected
+            assert plans
+            for _, details in plans:
+                assert any("SEARCH agent_runs USING INDEX ix_agent_runs_status_created" in d for d in details), details
+                # A per-timestamp tie sort is fine, a sort over the whole result is not.
+                assert "USE TEMP B-TREE FOR ORDER BY" not in details
+        assert store.list_runs(status="pending", limit=0) == []
+    finally:
+        store.close()
+
+
 def test_list_runs_page_status_and_run_type_filters_avoid_full_table_sort_and_match_canonical(
     tmp_path: Path,
 ) -> None:

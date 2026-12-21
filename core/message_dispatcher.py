@@ -3255,7 +3255,12 @@ class ConsolidatedMessageDispatcher:
                     if registry is not None and callable(engine) and quota_auto_continue_enabled(engine()):
                         cut = registry.quota_cut_facts(turn_id, backend=backend)
                         if cut is not None and cut.cause == "quota_exhausted":
-                            quota_evidence["quota_cut"] = {**asdict(cut), "reset_at": cut.reset_at and cut.reset_at.isoformat()}
+                            from core.backend_failure import _controller_language
+
+                            quota_evidence["quota_cut"] = {
+                                **asdict(cut), "reset_at": cut.reset_at and cut.reset_at.isoformat(),
+                                "notice_language": _controller_language(self.controller),
+                            }
                 except Exception:
                     logger.warning("Quota evidence unavailable for Turn=%s", turn_id)
                 if facts is not None and isinstance(facts.backend, str) and isinstance(facts.model, str):

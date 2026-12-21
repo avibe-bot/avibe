@@ -2445,6 +2445,24 @@ def create_app(
         status = reset_conversation_status_code(result)
         return result if status == 200 else JSONResponse(status_code=status, content=result)
 
+    @app.post("/internal/quota-continuations/cancel")
+    async def _cancel_quota_continuation(request: Request) -> Any:
+        from storage import quota_continuations as quota
+        from storage.state_switches import quota_auto_continue_enabled
+
+        data = await _safe_json(request)
+        session_id, delivery_id = data.get("session_id"), data.get("id")
+        engine = manager._sqlite_engine()
+        if not quota_auto_continue_enabled(engine):
+            return {"ok": False, "code": "quota_auto_continue_disabled"}
+        if not all(isinstance(key, str) and key for key in (session_id, delivery_id)):
+            return {"ok": False, "code": "stale_quota_continuation"}
+        if await asyncio.to_thread(quota.cancel_queued, engine, session_id, delivery_id):
+            quota.try_wake(controller, engine)
+        elif not await asyncio.to_thread(quota.canceled, engine, session_id, delivery_id):
+            return {"ok": False, "code": "stale_quota_continuation"}
+        return {"ok": True, "status": "canceled"}
+
     @app.post("/internal/cancel/{session_id}")
     async def _cancel(session_id: str, run_id: str | None = None) -> Any:
         """HTTP adapter: delegate Stop to the turn owner (FSM, Phase 1b) and map its

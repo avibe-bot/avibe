@@ -83,6 +83,7 @@ async def _server(handler):
         ("models/gemini-4-neon", True, ["low", "high", "xhigh"], None, "xhigh"),
         ("models/gemini-4-hydrogen", True, ["low", "high", "xhigh"], None, "xhigh"),
         ("models/gemini-4-carbon", True, ["low", "high"], {"xhigh": "high"}, "high"),
+        ("models/gemini-helium", True, ["low", "high", "xhigh"], None, "xhigh"),
         ("models/gemini-4-neon", None, ["low", "high", "xhigh"], None, None),
     ],
 )

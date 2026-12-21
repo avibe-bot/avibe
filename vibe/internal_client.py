@@ -1087,6 +1087,16 @@ async def _context_request(path: str, data: dict[str, Any], socket_path: Optiona
         return response.json()
 
 
+async def cancel_quota_continuation(session_id: str, delivery_id: str) -> dict[str, Any]:
+    """Cancel only the named wait; never dispatch a Session-wide Stop."""
+    try:
+        return await _context_request(
+            "/internal/quota-continuations/cancel", {"session_id": session_id, "id": delivery_id}, None,
+        )
+    except (httpx.HTTPError, OSError, ValueError) as exc:
+        raise InternalServerUnavailable(str(exc)) from exc
+
+
 async def reset_bot_conversation(
     session_id: str, *, language: str, socket_path: Optional[Path] = None,
 ) -> dict[str, Any]:

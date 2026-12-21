@@ -29,6 +29,18 @@ def _background():
 
 _DEFERRED_RUN_EVENT_ROWS_KEY = "avibe.deferred_run_event_rows"
 _DEFERRED_QUEUE_UPDATED_SESSION_IDS_KEY = "avibe.deferred_queue_updated_session_ids"
+_DEFERRED_QUOTA_STOPS = "avibe.deferred_quota_stops"
+
+
+def defer_quota_stop(conn: Any, row: Any) -> bool:
+    """Run cancel already retired the group; refresh its linked ending after commit."""
+    from storage import message_deliveries
+
+    wait = message_deliveries._json_object(row["metadata_json"]).get("quota_wait")
+    if not isinstance(wait, dict) or not isinstance(wait.get("leader"), str):
+        return False
+    conn.info.setdefault(_DEFERRED_QUOTA_STOPS, set()).add(wait["leader"])
+    return True
 
 
 def _publish_run_rows_updated(rows: list[Any]) -> None:
@@ -172,7 +184,14 @@ def run_update_event_transaction(engine: Any):
             conn.info.pop(_DEFERRED_RUN_EVENT_ROWS_KEY, None)
             conn.info.pop(_DEFERRED_QUEUE_UPDATED_SESSION_IDS_KEY, None)
             raise
+        finally:
+            quota_stops = conn.info.pop(_DEFERRED_QUOTA_STOPS, ())
     bg._publish_run_rows_updated(pending_rows)
+    if quota_stops:
+        from storage import quota_notices
+
+        for leader in quota_stops:
+            quota_notices.publish(engine, leader, retired_only=True)
     for session_id in pending_queue_session_ids:
         bg._publish_queue_updated(session_id)
 
@@ -573,7 +592,7 @@ def apply_live_agent_run_cancellation_in_connection(
                 inline_return=normalized_run_id if suppress_callback else None,
             ):
                 bg._defer_queue_updated_from_connection(conn, normalized_session_id)
-                if delivery_store._json_object(row["metadata_json"]).get("quota_wait"):
+                if defer_quota_stop(conn, row):
                     return "run_detached"  # Group retirement already committed its outcome.
         values.update(status="canceled", completed_at=now)
     callback_session_id = str(row["callback_session_id"] or "").strip()

@@ -418,7 +418,7 @@ def test_complete_registered_api_management_inventory():
     # + the open envelope list and its two row mutations.
     # + 2 Member live board reads, with per-Session visibility.
     # + 7 direct Owner topic methods.
-    assert len(endpoints) == 501
+    assert len(endpoints) == 502
     assert ("GET", "/api/board/sessions/{session_id}/dispatches") in endpoints
     assert http_authorization_policy("GET", "/api/board/sessions/ses_test/dispatches").minimum_role == "member"
     assert ("GET", "/api/board") in endpoints
@@ -599,6 +599,7 @@ def test_complete_registered_api_management_inventory():
         "GET /api/media/example/thumb": "viewer",
         "GET /api/media/example/preview": "viewer",
         "POST /api/sessions/example/reset": "editor",
+        "POST /api/sessions/example/quota-continuations/example/cancel": "editor",
     })
     def concrete_path(raw):
         if raw == "/api/settings/assistants/{backend}":

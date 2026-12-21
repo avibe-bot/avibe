@@ -1241,6 +1241,51 @@ async def test_the_restart_reads_of_a_turns_context_tail_stay_bounded(engine) ->
     assert all(not step.startswith("SCAN") for _, plan in turn_queries for step in plan)
 
 
+async def test_settlement_seeks_the_latest_call_in_the_visible_fork_suffix(engine) -> None:
+    from storage.agent_transcript import _settled_result
+
+    with engine.begin() as conn:
+        home = _scope(conn, "C-home")
+        _session(conn, "parent", home)
+        mid = _row(conn, "parent", home, "go")
+    store = SQLiteTranscriptStore(engine)
+    await store.consume_input("parent", mid, _user("go"))
+    owner = await store.append_response("parent", _assistant("step", call_id="same"), final=False)
+    parent = await store.append_tool_result("parent", _tool_result("same", "parent"), details={})
+    with engine.begin() as conn:
+        _fork(conn, "child", home, "parent", as_of=parent.context_seq)
+        # Older forks could cut between a response and its result.
+        _session(conn, "open", home, {"created_via": "session_fork", "fork_source_session_id": "parent",
+                                      "fork_source_context_seq": owner.context_seq})
+        assert _settled_result(conn, "open", "same") is None
+        assert _settled_result(conn, "child", "same").row_id == parent.row_id
+        mid = _row(conn, "child", home, "continue")
+    inherited = await store.append_tool_result("open", _tool_result("same", "inherited"), details={})
+    await store.consume_input("child", mid, _user("continue"))
+    await store.append_response("child", _assistant("reuse", call_id="same"), final=False)
+    with engine.connect() as conn:
+        assert _settled_result(conn, "open", "same").row_id == inherited.row_id
+        assert _settled_result(conn, "child", "same") is None
+        assert _settled_result(conn, "child", "missing") is None
+    child = await store.append_tool_result("child", _tool_result("same", "child"), details={})
+
+    with engine.connect() as conn:
+        probes = []
+
+        @event.listens_for(conn, "before_cursor_execute")
+        def record(_conn, _cursor, sql, args, *_):
+            if "json_each" in sql or "$.message.tool_call_id" in args:
+                probes.append((sql, args))
+
+        assert _settled_result(conn, "child", "same").row_id == child.row_id
+        event.remove(conn, "before_cursor_execute", record)
+        assert len(probes) == 2  # No parent call/result probes after a child hit.
+        for (sql, args), index in zip(probes, ("uq_messages_session_context_seq", "ix_agent_events_session_type_context_seq")):
+            plan = [row[-1] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, args)]
+            assert any("SEARCH" in line and index in line for line in plan), plan
+            assert not any("TEMP B-TREE" in line for line in plan), plan
+
+
 async def test_a_call_instance_is_settled_once_whoever_writes(engine) -> None:
     with engine.begin() as conn:
         home = _scope(conn, "C-home")
