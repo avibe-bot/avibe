@@ -81,3 +81,56 @@ test('leaves zero empty style="" or morph inline styles at rest after open and c
     scrollerHasStyleAttr: false,
   });
 });
+
+test('closes a tall summary board when flicking UP on the open handle even when closedHandleTop > openHandleTop', async ({
+  page,
+  isMobile,
+}) => {
+  await page.route('**/api/**', (route) =>
+    route.fulfill({ status: 503, json: { error: 'No backend in this fixture' } }),
+  );
+  if (!isMobile) {
+    await page.setViewportSize({ width: 1440, height: 900 });
+  }
+  const frame = isMobile ? 'board/board-shipped/phone-tall' : 'board/board-shipped/desktop-tall';
+  await page.goto(`/design.html?frame=${encodeURIComponent(frame)}&theme=light&lang=zh`);
+
+  const livePage = page.locator('[data-live-page]');
+  await expect(livePage).toHaveAttribute('data-state', 'closed');
+
+  const closedHandle = page.locator('[data-live-layer="glance"] [data-live-handle="closed"]');
+  const closedTop = await closedHandle.evaluate((el) => Math.round(el.getBoundingClientRect().top));
+
+  // Open without scrolling the page (keyboard synthetic click detail=0) so closedHandleTop stays below openHandleTop.
+  await closedHandle.evaluate((el) => {
+    el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 0 }));
+  });
+  await expect(livePage).toHaveAttribute('data-state', 'open', { timeout: 5000 });
+
+  const openHandle = page.locator('[data-live-layer="board"] [data-live-handle="open"]');
+  await expect(openHandle).toBeVisible();
+  const obox = await openHandle.boundingBox();
+  expect(obox).not.toBeNull();
+  // Confirm the tall-summary precondition: closed handle sits below the open pill in viewport coordinates.
+  expect(closedTop).toBeGreaterThan(Math.round(obox!.y));
+
+  // Real pointer flick UP on the open 「收起」 handle must close the board cleanly.
+  const cx = obox!.x + obox!.width / 2;
+  const cy = obox!.y + obox!.height / 2;
+  await page.mouse.move(cx, cy);
+  await page.mouse.down();
+  await page.mouse.move(cx, cy - 60, { steps: 3 });
+  await page.mouse.move(cx, cy - 160, { steps: 3 });
+  await page.mouse.up();
+
+  await expect(livePage).toHaveAttribute('data-state', 'closed', { timeout: 5000 });
+  const afterClose = await inspectRestDom(page);
+  expect(afterClose).toEqual({
+    state: 'closed',
+    platesChildren: 0,
+    handleLayerChildren: 0,
+    emptyStyleAttrs: [],
+    morphStyleAttrs: [],
+    scrollerHasStyleAttr: false,
+  });
+});

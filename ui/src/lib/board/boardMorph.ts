@@ -10,6 +10,7 @@
 // At rest (p = 0 or 1) every inline style and plate is removed, leaving the board and phone's native
 // horizontal scroll-snap untouched. Reduced motion cross-fades on `--motion-duration-fast` with no
 // travel, and treats a drag on the handle as a tap.
+import { APP_SHELL_SCROLL_ID, writeAppShellScrollTop } from '@/lib/mobileProjectsListMemory';
 import { readMotionMs } from '@/lib/motion';
 
 import { LIVE_FLYING_ATTR, cancelLiveTravelAnimations } from './boardPhaseTravel';
@@ -163,19 +164,19 @@ export function stepSpring(
 }
 
 /**
- * Signed travel distance from closed foot center to open pill center (plan §7).
- * Preserves sign so a tall summary whose foot sits below the open pill still follows the handle
- * instead of inverting drag direction, with a `MIN_TRAVEL_SPAN_PX` magnitude floor.
+ * Positive drag travel distance (px) from closed foot center to open pill center (plan §6, §7).
+ * Gesture direction follows the handle affordance: pulling down opens (`p: 0 -> 1`) and pushing
+ * up closes (`p: 1 -> 0`). When the closed foot sits at or below the open pill (e.g. a tall
+ * summary unscrolled), the travel floors at `MIN_TRAVEL_SPAN_PX` instead of flipping sign, so an
+ * upward drag or flick on the bottom 「收起」 pill always closes.
  */
 export function computeTravelSpan(closedHandleCenterY: number, openHandleCenterY: number): number {
-  const diff = openHandleCenterY - closedHandleCenterY;
-  const magnitude = Math.max(MIN_TRAVEL_SPAN_PX, Math.abs(diff));
-  return diff < 0 ? -magnitude : magnitude;
+  return Math.max(MIN_TRAVEL_SPAN_PX, openHandleCenterY - closedHandleCenterY);
 }
 
-/** Progress `p` in [0, 1] from a drag starting at `startProgress` over signed `spanPx`. */
+/** Progress `p` in [0, 1] from a drag starting at `startProgress` over positive `spanPx` (down opens, up closes). */
 export function dragProgress(startProgress: number, deltaY: number, spanPx: number): number {
-  const denom = Math.abs(spanPx) < 1 ? (spanPx < 0 ? -1 : 1) : spanPx;
+  const denom = Math.max(1, Math.abs(spanPx));
   return clamp(startProgress + deltaY / denom, 0, 1);
 }
 
@@ -211,22 +212,50 @@ export function computeTrackVelocity(
   return dt > 0 ? (last[1] - first[1]) / dt : 0;
 }
 
-/** Decide whether a released drag opens (1) or closes (0), honoring signed `spanPx` (plan §7). */
+/** Decide whether a released drag opens (1) or closes (0): downward flick opens, upward flick closes, slow uses `p > 0.5` (plan §7). */
 export function decideReleaseTarget(
   progress: number,
   velocityPxPerMs: number,
-  spanPx = 1,
 ): 0 | 1 {
-  const directed = spanPx < 0 ? -velocityPxPerMs : velocityPxPerMs;
-  if (directed > FLICK_VELOCITY_PX_PER_MS) return 1;
-  if (directed < -FLICK_VELOCITY_PX_PER_MS) return 0;
+  if (velocityPxPerMs > FLICK_VELOCITY_PX_PER_MS) return 1;
+  if (velocityPxPerMs < -FLICK_VELOCITY_PX_PER_MS) return 0;
   return progress > RELEASE_PROGRESS_THRESHOLD ? 1 : 0;
 }
 
-/** Convert pointer velocity (px/ms) to spring progress velocity (progress units / s). */
+/** Convert pointer velocity (px/ms, downward positive) to spring progress velocity (progress units / s). */
 export function velocityToProgressPerSec(velocityPxPerMs: number, spanPx: number): number {
-  const denom = Math.abs(spanPx) < 1 ? (spanPx < 0 ? -1 : 1) : spanPx;
+  const denom = Math.max(1, Math.abs(spanPx));
   return (velocityPxPerMs / denom) * 1000;
+}
+
+/**
+ * Restored Inbox scroll offset on closing the board (C9 ruling (a)): returns the reader to where
+ * `展开` was pressed, shifting by any change in the closed summary's handle offset while the board
+ * was open so the closed handle keeps its exact screen position.
+ */
+export function computeRestoredClosedScroll(params: {
+  savedScrollTop: number;
+  savedHandleOffset: number | null;
+  currentHandleOffset: number | null;
+}): number {
+  const base = Math.max(0, params.savedScrollTop);
+  if (params.savedHandleOffset === null || params.currentHandleOffset === null) {
+    return Math.round(base);
+  }
+  return Math.max(0, Math.round(base + (params.currentHandleOffset - params.savedHandleOffset)));
+}
+
+/**
+ * Whether the closed summary's head strip (`「现场」`) sits inside the visible scroll viewport at
+ * the start of a move (C9 ruling (c) for phone scrolled summaries).
+ */
+export function isSummaryHeadInView(
+  headRect: MorphRect | null,
+  viewportTop: number,
+  viewportBottom: number,
+): boolean {
+  if (!headRect || headRect.w <= 0 || headRect.h <= 0) return false;
+  return headRect.y >= viewportTop - 2 && headRect.y + headRect.h <= viewportBottom + 2;
 }
 
 /** Handle chevron path and word opacities at progress `p` (plan §6, §7). */
@@ -410,6 +439,84 @@ export function headNameClearProgress(
   return hi;
 }
 
+/** Linearly travelling box (`solid` / `xfade`) or growing card (`grow`) tested against stationary fade-in boxes. */
+export type TravellingBox =
+  | { kind: 'linear'; box: TravellingNameRect }
+  | { kind: 'grow'; rect: MorphRect; dx: number; dy: number; originX: number; originY: number };
+
+const GROW_CLEAR_SAMPLES = 100;
+
+function boxesOverlap(
+  ax0: number,
+  ay0: number,
+  ax1: number,
+  ay1: number,
+  bx0: number,
+  by0: number,
+  bx1: number,
+  by1: number,
+): boolean {
+  return ax1 > bx0 && ax0 < bx1 && ay1 > by0 && ay0 < by1;
+}
+
+/**
+ * Progress `p ∈ [0, 1]` when a travelling name or card finishes crossing a stationary target box
+ * (`page title`, `column-heads capsule`, or phone front card). Returns `null` if it never overlaps.
+ */
+export function travellingBoxClearProgress(
+  traveller: TravellingBox,
+  target: MorphRect,
+): number | null {
+  if (target.w <= 0 || target.h <= 0) return null;
+  if (traveller.kind === 'linear') {
+    return headNameClearProgress(traveller.box, target);
+  }
+  const { rect, dx, dy, originX, originY } = traveller;
+  if (rect.w <= 0 || rect.h <= 0) return null;
+  const tx0 = target.x;
+  const ty0 = target.y;
+  const tx1 = target.x + target.w;
+  const ty1 = target.y + target.h;
+  const ox = rect.x + originX;
+  const oy = rect.y + originY;
+
+  let lastOverlap: number | null = null;
+  for (let i = 0; i <= GROW_CLEAR_SAMPLES; i += 1) {
+    const p = i / GROW_CLEAR_SAMPLES;
+    const scale = mix(0.3, 1, smoothstep(0, 0.9, p));
+    const tx = dx * (1 - p);
+    const ty = dy * (1 - p);
+    const ax0 = ox + tx - originX * scale;
+    const ay0 = oy + ty - originY * scale;
+    const ax1 = ax0 + rect.w * scale;
+    const ay1 = ay0 + rect.h * scale;
+    if (boxesOverlap(ax0, ay0, ax1, ay1, tx0, ty0, tx1, ty1)) {
+      lastOverlap = p;
+    }
+  }
+  if (lastOverlap === null) return null;
+  return Math.min(1, lastOverlap + 1 / GROW_CLEAR_SAMPLES);
+}
+
+/**
+ * Compute gated fade-in start `from ∈ [max(0.5, baseFrom), 0.96]` so a stationary element waits
+ * until no travelling name or card lies on its box (plan §7, C9 ruling (b)(1)).
+ */
+export function gateFadeInByTravellers(
+  baseFrom: number,
+  target: MorphRect,
+  travellers: readonly TravellingBox[],
+): number {
+  let from = Math.max(0.5, baseFrom);
+  for (const traveller of travellers) {
+    const clearAt = travellingBoxClearProgress(traveller, target);
+    if (clearAt !== null && clearAt < 1) {
+      from = Math.max(from, Math.min(0.96, clearAt));
+    }
+  }
+  return from;
+}
+
 export interface MorphPlateInput<T = string> {
   ref: T;
   key: string;
@@ -446,12 +553,16 @@ export interface MorphPlateAction<T = string> {
   toRadii: [number, number, number, number];
   quick: boolean;
   isHandle: boolean;
+  /** Optional gated fade-in start (`ss(fadeInFrom, 1)`) for stationary board plates (e.g. scrolled desktop capsule). */
+  fadeInFrom?: number;
 }
 
 export interface MorphPlan<TItem = string, TPlate = string> {
   actions: MorphItemAction<TItem>[];
   plates: MorphPlateAction<TPlate>[];
   span: number | null;
+  /** True on a scrolled phone summary whose head strip is out of view: cross-fade layers in place, only handle travels. */
+  noPairMode?: boolean;
 }
 
 function collectItems<T>(
@@ -512,8 +623,13 @@ export function planMorphPairing<TItem = string, TPlate = string>(input: {
   vh: number;
   /** Horizontal bounds of the phone/compact scroller (defaults to `[0, vw]`). */
   scrollerBounds?: { left: number; right: number };
+  /** True when running in the phone full-screen board form (gates scrolled-summary no-pair mode). */
+  phone?: boolean;
+  /** Visible scroll-container top edge in viewport coordinates (defaults to `0`). */
+  viewportTop?: number;
 }): MorphPlan<TItem, TPlate> {
   const { vw, vh } = input;
+  const viewportTop = input.viewportTop ?? 0;
   const scrollerLeft = input.scrollerBounds?.left ?? 0;
   const scrollerRight = input.scrollerBounds?.right ?? vw;
   const scrollerW = Math.max(1, scrollerRight - scrollerLeft);
@@ -525,6 +641,47 @@ export function planMorphPairing<TItem = string, TPlate = string>(input: {
   const used = new Set<string>();
   const pairedLinePlates = new Set<string>();
   let span: number | null = null;
+
+  // C9 ruling (c): on a phone, when the summary's head strip is NOT in view at the start of the
+  // move, nothing pairs: summary fades out in place on 1 - ss(0, 0.35), board fades in on ss(0.5, 1),
+  // and only the opaque handle travels under the finger.
+  const summaryHead = pa.get('head');
+  if (input.phone && summaryHead && !isSummaryHeadInView(summaryHead.rect, viewportTop, vh)) {
+    const aHandle = a.map.get('handle');
+    const bHandle = b.map.get('handle');
+    if (aHandle && bHandle) {
+      actions.push({
+        kind: 'solid',
+        a: aHandle.ref,
+        b: bHandle.ref,
+        dx: aHandle.rect.x - bHandle.rect.x,
+        dy: aHandle.rect.cy - bHandle.rect.cy,
+        scale: 1,
+        lead: false,
+        isHandle: true,
+      });
+      span = computeTravelSpan(aHandle.rect.cy, bHandle.rect.cy);
+    }
+    const aFoot = pa.get('foot');
+    const bFoot = pb.get('foot');
+    const plates: MorphPlateAction<TPlate>[] = [];
+    if (aFoot) {
+      plates.push({
+        key: 'foot',
+        fromRef: aFoot.ref,
+        toRef: bFoot ? bFoot.ref : null,
+        fromLook: aFoot.look,
+        toLook: bFoot ? bFoot.look : null,
+        fromRect: aFoot.rect,
+        toRect: bFoot ? bFoot.rect : aFoot.rect,
+        fromRadii: aFoot.radii,
+        toRadii: bFoot ? bFoot.radii : aFoot.radii,
+        quick: false,
+        isHandle: true,
+      });
+    }
+    return { actions, plates, span, noPairMode: true };
+  }
 
   const travellingNames: TravellingNameRect[] = [];
   for (const [key, bv] of b.map) {
@@ -544,8 +701,25 @@ export function planMorphPairing<TItem = string, TPlate = string>(input: {
     });
   }
 
+  const travellingCards: TravellingBox[] = [];
+  const headBoxB = !input.phone ? (pb.get('head')?.rect ?? null) : null;
+  const deferredCapsuleTargets: Array<{ ref: TItem; baseFrom: number }> = [];
+  const deferredStationaryTargets: Array<{ ref: TItem; rect: MorphRect; baseFrom: number }> = [];
+
+  const isColumnHeadKey = (key: string): boolean =>
+    key.startsWith('n:') || key.startsWith('mk:') || key.startsWith('w:');
+
   const pushFadeIn = (bv: MorphItemInput<TItem>) => {
-    actions.push({ kind: 'fadeIn', b: bv.ref, from: bv.late ? 0.82 : 0.5 });
+    const baseFrom = bv.late ? 0.82 : 0.5;
+    if (headBoxB && isColumnHeadKey(bv.key)) {
+      deferredCapsuleTargets.push({ ref: bv.ref, baseFrom });
+      return;
+    }
+    if (headBoxB && (bv.key === 'title' || bv.key === 'in')) {
+      deferredStationaryTargets.push({ ref: bv.ref, rect: bv.rect, baseFrom });
+      return;
+    }
+    actions.push({ kind: 'fadeIn', b: bv.ref, from: baseFrom });
   };
 
   // In a phone front column, delay a card's fade-in until every crossing travelling head's name
@@ -654,45 +828,79 @@ export function planMorphPairing<TItem = string, TPlate = string>(input: {
         if (av.plateKey != null) pairedLinePlates.add(av.plateKey);
         const at = av.titleRect ?? av.rect;
         const bt = bv.titleRect ?? bv.rect;
+        const dx = at.x - bt.x;
+        const dy = at.y - bt.y;
         actions.push({
           kind: 'xfade',
           a: av.ref,
           b: bv.ref,
-          dx: at.x - bt.x,
-          dy: at.y - bt.y,
+          dx,
+          dy,
+        });
+        travellingCards.push({
+          kind: 'linear',
+          box: {
+            fromX: bv.rect.x + dx,
+            toX: bv.rect.x,
+            fromW: bv.rect.w,
+            toW: bv.rect.w,
+            fromCy: bv.rect.cy + dy,
+            toCy: bv.rect.cy,
+            fromH: bv.rect.h,
+            toH: bv.rect.h,
+          },
         });
         used.add(key);
       } else if (dot && !b.map.has(`dot:${id}`)) {
         const mark = bv.markRect ?? bv.rect;
+        const dx = dot.rect.cx - mark.cx;
+        const dy = dot.rect.cy - mark.cy;
+        const originX = mark.cx - bv.rect.x;
+        const originY = mark.cy - bv.rect.y;
         actions.push({
           kind: 'grow',
           dot: dot.ref,
           card: bv.ref,
-          dx: dot.rect.cx - mark.cx,
-          dy: dot.rect.cy - mark.cy,
-          originX: mark.cx - bv.rect.x,
-          originY: mark.cy - bv.rect.y,
+          dx,
+          dy,
+          originX,
+          originY,
+        });
+        travellingCards.push({
+          kind: 'grow',
+          rect: bv.rect,
+          dx,
+          dy,
+          originX,
+          originY,
         });
         used.add(`dot:${id}`);
       } else {
         pushFrontCardFadeIn(bv);
       }
     } else if (av) {
-      const scale = bv.scalable && bv.rect.w > 0 ? av.rect.w / bv.rect.w : 1;
-      const isHandle = key === 'handle';
-      actions.push({
-        kind: 'solid',
-        a: av.ref,
-        b: bv.ref,
-        dx: av.rect.x - bv.rect.x,
-        dy: av.rect.cy - bv.rect.cy,
-        scale,
-        lead: key.startsWith('dot:'),
-        isHandle,
-      });
-      used.add(key);
-      if (isHandle) {
-        span = computeTravelSpan(av.rect.cy, bv.rect.cy);
+      // On a scrolled desktop summary, if the summary's 「现场」 title is scrolled off the top,
+      // let the board's title fade in where it stands (gated by crossing names/cards) instead of
+      // flying down from off-screen across the upper lanes (C9 ruling (b)(1)).
+      if (headBoxB && key === 'title' && av.rect.y + av.rect.h <= viewportTop) {
+        pushFadeIn(bv);
+      } else {
+        const scale = bv.scalable && bv.rect.w > 0 ? av.rect.w / bv.rect.w : 1;
+        const isHandle = key === 'handle';
+        actions.push({
+          kind: 'solid',
+          a: av.ref,
+          b: bv.ref,
+          dx: av.rect.x - bv.rect.x,
+          dy: av.rect.cy - bv.rect.cy,
+          scale,
+          lead: key.startsWith('dot:'),
+          isHandle,
+        });
+        used.add(key);
+        if (isHandle) {
+          span = computeTravelSpan(av.rect.cy, bv.rect.cy);
+        }
       }
     } else {
       pushFadeIn(bv);
@@ -701,6 +909,32 @@ export function planMorphPairing<TItem = string, TPlate = string>(input: {
 
   for (const loose of b.loose) pushFadeIn(loose);
   for (const loose of a.loose) actions.push({ kind: 'fadeOut', a: loose.ref });
+
+  // C9 ruling (b)(1): page title and column-heads capsule wait until no travelling name or card
+  // lies on their box (never before p 0.5, whole at 1; closing runs the same curve backwards).
+  const desktopTravellers: TravellingBox[] =
+    headBoxB !== null
+      ? [
+          ...travellingNames.map((box): TravellingBox => ({ kind: 'linear', box })),
+          ...travellingCards,
+        ]
+      : [];
+  const headCapsuleFrom =
+    headBoxB !== null ? gateFadeInByTravellers(0.5, headBoxB, desktopTravellers) : 0.5;
+  for (const target of deferredCapsuleTargets) {
+    actions.push({
+      kind: 'fadeIn',
+      b: target.ref,
+      from: Math.max(target.baseFrom, headCapsuleFrom),
+    });
+  }
+  for (const target of deferredStationaryTargets) {
+    actions.push({
+      kind: 'fadeIn',
+      b: target.ref,
+      from: gateFadeInByTravellers(target.baseFrom, target.rect, desktopTravellers),
+    });
+  }
 
   for (const [key, av] of a.map) {
     if (used.has(key)) continue;
@@ -774,6 +1008,27 @@ export function planMorphPairing<TItem = string, TPlate = string>(input: {
         const bottom = idx >= 0 && hints[idx + 1] ? hints[idx + 1]!.rect.y - 10 : vh;
         toRect = rectFromBox(scrollerLeft, top, scrollerW, Math.max(40, bottom - top));
       }
+    }
+
+    // When the summary's head strip is scrolled above the viewport on desktop, fade the board's
+    // column-heads capsule in where it stands (gated by crossing names/cards) instead of sliding
+    // it down over the first lane (C9 ruling (b)(1)).
+    if (key === 'head' && bv && headBoxB !== null && av.rect.y + av.rect.h <= viewportTop) {
+      plates.push({
+        key,
+        fromRef: av.ref,
+        toRef: bv.ref,
+        fromLook: '',
+        toLook: bv.look,
+        fromRect: bv.rect,
+        toRect: bv.rect,
+        fromRadii: bv.radii,
+        toRadii: bv.radii,
+        quick: false,
+        isHandle: false,
+        fadeInFrom: headCapsuleFrom,
+      });
+      continue;
     }
 
     plates.push({
@@ -875,6 +1130,23 @@ function isBoxMeasurable(r: MorphRect): boolean {
   return r.w > 0 || r.h > 0;
 }
 
+function scrollOwnerOf(root: HTMLElement): HTMLElement | null {
+  const shell = root.closest<HTMLElement>(`#${APP_SHELL_SCROLL_ID}`);
+  return shell && getComputedStyle(shell).overflowY !== 'visible'
+    ? shell
+    : (root.ownerDocument.scrollingElement as HTMLElement | null);
+}
+
+function readScrollTop(owner: HTMLElement | null): number {
+  if (owner) return owner.scrollTop;
+  return typeof window !== 'undefined' ? window.scrollY : 0;
+}
+
+function scrollViewportTop(owner: HTMLElement | null): number {
+  if (!owner || owner === owner.ownerDocument.scrollingElement) return 0;
+  return rectOf(owner).y;
+}
+
 export class BoardMorphController {
   private root: HTMLElement | null = null;
   private callbacks: BoardMorphCallbacks;
@@ -896,6 +1168,10 @@ export class BoardMorphController {
   private flyingMorphCards: HTMLElement[] = [];
   private rafId: number | null = null;
   private lastClosedGlanceTop: number | null = null;
+  private savedClosedScrollTop = 0;
+  private savedClosedHandleOffset: number | null = null;
+  private pendingRestoredScrollTop = 0;
+  private restoreScrollGuardCleanup: (() => void) | null = null;
   private unbindRoot: (() => void) | null = null;
   private cancelDrag: (() => void) | null = null;
 
@@ -952,6 +1228,7 @@ export class BoardMorphController {
     this.stopAnimation();
     this.clearHandleSettling();
     this.clearCardSettling();
+    this.clearRestoreScrollGuard();
     this.cancelDrag?.();
     this.cancelDrag = null;
     this.unbindRoot?.();
@@ -963,14 +1240,26 @@ export class BoardMorphController {
   /** Synchronize resting state when the `open` prop changes externally (not mid-flight). */
   syncOpen(open: boolean): void {
     if (!this.root || this.state === 'morph') return;
+    const prev = this.state;
     const next: MorphSide = open ? 'open' : 'closed';
+    if (prev === 'closed' && open) {
+      this.recordClosedGlanceTop(this.root);
+    }
     this.state = next;
     this.from = next;
     this.p = open ? 1 : 0;
     this.target = open ? 1 : 0;
     this.velocity = 0;
     this.root.dataset.state = next;
-    if (!open) this.recordClosedGlanceTop(this.root);
+    if (prev === 'open' && !open) {
+      const restored = this.computeCurrentRestoredScroll(this.root);
+      writeAppShellScrollTop(scrollOwnerOf(this.root), restored);
+      this.recordClosedGlanceTop(this.root);
+    } else if (prev === 'closed' && open && !this.callbacks.getPhone()) {
+      writeAppShellScrollTop(scrollOwnerOf(this.root), 0);
+    } else if (!open) {
+      this.recordClosedGlanceTop(this.root);
+    }
   }
 
   /** Toggle between closed and open (or reverse current flight target if mid-flight). */
@@ -1031,8 +1320,62 @@ export class BoardMorphController {
     if (!layerA) return;
     const rect = rectOf(layerA);
     if (rect.h > 0 || rect.w > 0) {
-      this.lastClosedGlanceTop = rect.y + (typeof window !== 'undefined' ? window.scrollY : 0);
+      const owner = scrollOwnerOf(root);
+      const scrollTop = readScrollTop(owner);
+      this.savedClosedScrollTop = scrollTop;
+      this.lastClosedGlanceTop = rect.y + scrollTop;
+      const closedHandle = layerA.querySelector<HTMLElement>('[data-live-handle="closed"]');
+      this.savedClosedHandleOffset = closedHandle ? rectOf(closedHandle).y - rect.y : null;
     }
+  }
+
+  private clearRestoreScrollGuard(): void {
+    this.restoreScrollGuardCleanup?.();
+    this.restoreScrollGuardCleanup = null;
+  }
+
+  private applyRestoredClosedScroll(root: HTMLElement, targetScrollTop: number): void {
+    this.clearRestoreScrollGuard();
+    const owner = scrollOwnerOf(root);
+    writeAppShellScrollTop(owner, targetScrollTop);
+    if (typeof window === 'undefined') return;
+    // LivePageHistorySync pops the synthetic board entry asynchronously (`navigate(-1)`), which
+    // may trigger browser native history scroll restoration after `finish('closed')` runs. Re-apply
+    // our handle-preserving scroll offset once on popstate/next frame if nothing moved yet.
+    let done = false;
+    const reapply = () => {
+      if (done || !this.root || this.state !== 'closed') return;
+      writeAppShellScrollTop(scrollOwnerOf(this.root), targetScrollTop);
+    };
+    const cleanup = () => {
+      if (done) return;
+      done = true;
+      window.removeEventListener('popstate', onPopState);
+      window.removeEventListener('wheel', cleanup);
+      window.removeEventListener('touchstart', cleanup);
+      window.removeEventListener('pointerdown', cleanup);
+      clearTimeout(timer);
+      if (this.restoreScrollGuardCleanup === cleanup) {
+        this.restoreScrollGuardCleanup = null;
+      }
+    };
+    const onPopState = () => {
+      reapply();
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => {
+          reapply();
+          cleanup();
+        });
+      } else {
+        cleanup();
+      }
+    };
+    const timer = setTimeout(cleanup, 250);
+    window.addEventListener('popstate', onPopState);
+    window.addEventListener('wheel', cleanup, { passive: true });
+    window.addEventListener('touchstart', cleanup, { passive: true });
+    window.addEventListener('pointerdown', cleanup, { passive: true });
+    this.restoreScrollGuardCleanup = cleanup;
   }
 
   private canMeasureLayouts(root: HTMLElement): boolean {
@@ -1042,7 +1385,26 @@ export class BoardMorphController {
     return isBoxMeasurable(rectOf(layerA)) || isBoxMeasurable(rectOf(layerB));
   }
 
+  private computeCurrentRestoredScroll(root: HTMLElement): number {
+    const layerA = root.querySelector<HTMLElement>('[data-live-layer="glance"]');
+    const closedHandle = layerA?.querySelector<HTMLElement>('[data-live-handle="closed"]');
+    const glanceRect = layerA ? rectOf(layerA) : null;
+    const currentHandleOffset =
+      glanceRect && (glanceRect.h > 0 || glanceRect.w > 0) && closedHandle
+        ? rectOf(closedHandle).y - glanceRect.y
+        : null;
+    return computeRestoredClosedScroll({
+      savedScrollTop: this.savedClosedScrollTop,
+      savedHandleOffset: this.savedClosedHandleOffset,
+      currentHandleOffset,
+    });
+  }
+
   private commitImmediately(target: 0 | 1, fromLifecycle = false): void {
+    const prevSide = this.state;
+    if (this.root && prevSide === 'closed' && target === 1) {
+      this.recordClosedGlanceTop(this.root);
+    }
     this.stopAnimation();
     this.clearHandleSettling();
     this.clearCardSettling();
@@ -1059,6 +1421,15 @@ export class BoardMorphController {
       delete this.root.dataset.reduced;
     }
     this.callbacks.onCommit(target === 1, fromLifecycle);
+    if (this.root) {
+      if (target === 1 && prevSide !== 'open' && !this.callbacks.getPhone()) {
+        writeAppShellScrollTop(scrollOwnerOf(this.root), 0);
+      } else if (target === 0 && prevSide !== 'closed') {
+        const restored = this.computeCurrentRestoredScroll(this.root);
+        this.applyRestoredClosedScroll(this.root, restored);
+        this.recordClosedGlanceTop(this.root);
+      }
+    }
     this.callbacks.onStateChange?.(next, fromLifecycle);
   }
 
@@ -1166,7 +1537,7 @@ export class BoardMorphController {
       cleanup();
       if (moved) {
         // Cancel after a drag snaps by position only (no flick velocity).
-        const nextTarget = decideReleaseTarget(this.p, 0, this.span);
+        const nextTarget = decideReleaseTarget(this.p, 0);
         this.runSpring(nextTarget, 0);
       } else if (caught) {
         this.runSpring(this.target, 0);
@@ -1204,7 +1575,7 @@ export class BoardMorphController {
         return;
       }
       const velocityPxPerMs = computeTrackVelocity(track, ev.timeStamp);
-      const nextTarget = decideReleaseTarget(this.p, velocityPxPerMs, this.span);
+      const nextTarget = decideReleaseTarget(this.p, velocityPxPerMs);
       this.runSpring(nextTarget, velocityToProgressPerSec(velocityPxPerMs, this.span));
     };
 
@@ -1380,15 +1751,19 @@ export class BoardMorphController {
       this.startHandleSettling(root);
       this.startCardSettling(root);
     }
-    if (
-      changed &&
-      typeof window !== 'undefined' &&
-      !this.callbacks.getPhone() &&
-      window.scrollY !== 0
-    ) {
-      window.scrollTo(0, 0);
-    }
-    if (target === 'closed') {
+    if (changed) {
+      if (target === 'open') {
+        // Opening always lands at the top of the board; the Inbox scroll never carries over.
+        if (!this.callbacks.getPhone()) {
+          writeAppShellScrollTop(scrollOwnerOf(root), 0);
+        }
+      } else {
+        // C9 ruling (a): closing returns the reader to where `展开` was pressed (adjusted for any
+        // summary height change while open so the handle stays in place); board scroll never carries over.
+        this.applyRestoredClosedScroll(root, this.pendingRestoredScrollTop);
+        this.recordClosedGlanceTop(root);
+      }
+    } else if (target === 'closed') {
       this.recordClosedGlanceTop(root);
     }
     this.callbacks.onStateChange?.(target);
@@ -1470,7 +1845,8 @@ export class BoardMorphController {
     const saved: [string, string][] = [];
     for (const [key, value] of Object.entries(props)) {
       if (value === undefined) continue;
-      const cssName = key.replace(/[A-Z]/g, (ch) => `-${ch.toLowerCase()}`);
+      const rawCssName = key.replace(/[A-Z]/g, (ch) => `-${ch.toLowerCase()}`);
+      const cssName = rawCssName.startsWith('webkit-') ? `-${rawCssName}` : rawCssName;
       saved.push([cssName, el.style.getPropertyValue(cssName)]);
       el.style.setProperty(cssName, value);
     }
@@ -1524,19 +1900,32 @@ export class BoardMorphController {
     from: MorphSide,
   ): void {
     const phone = this.callbacks.getPhone();
-    const scrollY = typeof window !== 'undefined' ? window.scrollY : 0;
+    const owner = scrollOwnerOf(root);
+    const scrollY = readScrollTop(owner);
 
     if (phone) {
       // Layer A lives inside scrolling <main>; promote it to fixed at its exact screen rect while
       // holding a spacer on its slot so Inbox cards underneath never jump.
       const glanceRect = rectOf(layerA);
+      const closedHandle = layerA.querySelector<HTMLElement>('[data-live-handle="closed"]');
+      const currentHandleOffset = closedHandle ? rectOf(closedHandle).y - glanceRect.y : null;
+      let layerATop = glanceRect.y;
+      if (from === 'open') {
+        const restoredScrollTop = computeRestoredClosedScroll({
+          savedScrollTop: this.savedClosedScrollTop,
+          savedHandleOffset: this.savedClosedHandleOffset,
+          currentHandleOffset,
+        });
+        this.pendingRestoredScrollTop = restoredScrollTop;
+        layerATop = glanceRect.y - (restoredScrollTop - scrollY);
+      }
       const slot = root.querySelector<HTMLElement>('[data-live-layer-slot="glance"]');
       if (slot && glanceRect.h > 0) {
         this.overrideStyle(slot, { minHeight: `${glanceRect.h}px` });
       }
       this.overrideStyle(layerA, {
         position: 'fixed',
-        top: `${glanceRect.y}px`,
+        top: `${layerATop}px`,
         left: `${glanceRect.x}px`,
         width: `${glanceRect.w}px`,
         visibility: 'visible',
@@ -1586,8 +1975,9 @@ export class BoardMorphController {
       }
     } else {
       // Closing from open: freeze Layer B at its exact current viewport rect (including any scroll),
-      // temporarily reveal desktop Inbox chrome so it fades in cleanly on `ss(0.65, 1, 1 - p)`
-      // instead of popping on the last frame, and place Layer A at its closed screen top.
+      // temporarily reveal desktop Inbox chrome at its restored pre-open scroll offset so it fades
+      // in cleanly on `1 - ss(0, 0.35)` with zero jump, and place Layer A at its restored scroll top
+      // (preserving the closed handle's screen position if the summary changed height while open).
       const boardRect = rectOf(layerB);
       this.overrideStyle(layerB, {
         position: 'fixed',
@@ -1608,22 +1998,24 @@ export class BoardMorphController {
           bottom: 'calc(0.875rem + env(safe-area-inset-bottom))',
         });
       }
-      inboxRoot.querySelectorAll<HTMLElement>('[data-live-inbox-chrome]').forEach((el) => {
-        this.overrideStyle(el, {
-          display: 'flex',
-          ...(scrollY > 0 ? { transform: `translate3d(0,${roundPx(scrollY)},0)` } : {}),
-        });
-      });
+
+      // Temporarily lift the scrolled desktop lanes top-fade mask during the closing flight.
+      const lanesEl = layerB.querySelector<HTMLElement>('[data-live-lanes]');
+      if (lanesEl && (lanesEl.style.maskImage || lanesEl.style.webkitMaskImage)) {
+        this.overrideStyle(lanesEl, { maskImage: 'none', webkitMaskImage: 'none' });
+      }
+
+      // First unhide Layer A at its document top so we can measure its current height/handle offset.
       const desktopHeader = inboxRoot.querySelector<HTMLElement>('[data-live-inbox-header]');
       const headerRect = desktopHeader ? rectOf(desktopHeader) : null;
-      const closedTop =
+      const closedDocTop =
         this.lastClosedGlanceTop ??
         (headerRect && headerRect.h > 0
-          ? headerRect.y + headerRect.h + 24
+          ? headerRect.y + scrollY + headerRect.h + 24
           : openTop + (desktopHeader ? FALLBACK_DESKTOP_HEADER_GAP_PX : 0));
       this.overrideStyle(layerA, {
         position: 'fixed',
-        top: `${closedTop}px`,
+        top: `${closedDocTop}px`,
         left: `${openLeft}px`,
         width: `${openWidth}px`,
         height: 'auto',
@@ -1631,9 +2023,29 @@ export class BoardMorphController {
         visibility: 'visible',
         zIndex: '30',
       });
+      const glanceRect = rectOf(layerA);
+      const closedHandle = layerA.querySelector<HTMLElement>('[data-live-handle="closed"]');
+      const currentHandleOffset = closedHandle ? rectOf(closedHandle).y - glanceRect.y : null;
+      const restoredScrollTop = computeRestoredClosedScroll({
+        savedScrollTop: this.savedClosedScrollTop,
+        savedHandleOffset: this.savedClosedHandleOffset,
+        currentHandleOffset,
+      });
+      this.pendingRestoredScrollTop = restoredScrollTop;
+      if (restoredScrollTop !== 0) {
+        layerA.style.top = `${closedDocTop - restoredScrollTop}px`;
+      }
+
+      const chromeDeltaY = scrollY - restoredScrollTop;
+      inboxRoot.querySelectorAll<HTMLElement>('[data-live-inbox-chrome]').forEach((el) => {
+        this.overrideStyle(el, {
+          display: 'flex',
+          ...(chromeDeltaY !== 0 ? { transform: `translate3d(0,${roundPx(chromeDeltaY)},0)` } : {}),
+        });
+      });
+
       // Hold Glance's closed height in flow so desktop Inbox body sits below the summary
       // (at its exact closed y-coordinate) instead of sliding up behind the collapsing lanes.
-      const glanceRect = rectOf(layerA);
       const slot = root.querySelector<HTMLElement>('[data-live-layer-slot="glance"]');
       if (slot && glanceRect.h > 0) {
         this.overrideStyle(slot, { minHeight: `${glanceRect.h}px` });
@@ -1778,6 +2190,9 @@ export class BoardMorphController {
       plateHintsB.push({ key, rect: rectOf(el) });
     });
 
+    const phone = this.callbacks.getPhone();
+    const viewportTop = phone ? scrollViewportTop(scrollOwnerOf(root)) : 0;
+
     const plan = planMorphPairing({
       itemsA: readItems(layerA, false),
       itemsB: readItems(layerB, true),
@@ -1787,6 +2202,8 @@ export class BoardMorphController {
       vw,
       vh,
       scrollerBounds,
+      phone,
+      viewportTop,
     });
 
     if (plan.span !== null) {
@@ -1945,23 +2362,38 @@ export class BoardMorphController {
       }
     }
 
-    // Every card carries the opaque `live-raised` face in opening and closing flights,
-    // stacked with later columns above earlier ones (`stuck < go < wait < done`) so a card
-    // hides its neighbour instead of printing through it; backing fades out on landing open.
-    layerB.querySelectorAll<HTMLElement>('[data-live-card]').forEach((card) => {
-      const colPhase = card.closest<HTMLElement>('[data-live-column]')?.dataset.liveColumn;
-      card.setAttribute(LIVE_FLYING_ATTR, 'active');
-      this.flyingMorphCards.push(card);
-      this.overrideStyle(card, { zIndex: String(morphCardColumnZIndex(colPhase)) });
-    });
-
-    // Phone strip raised cell fill + text tone (`ss(0.55, 1)`).
-    layerB.querySelectorAll<HTMLElement>('[data-live-mbg]').forEach((el) => {
-      const s = this.touch(el);
+    // C9 ruling (c): scrolled phone summary whose head strip is out of view fades layers in place
+    // (`1 - ss(0, 0.35)` for summary, `ss(0.5, 1)` for board) while only the opaque handle travels.
+    if (plan.noPairMode) {
+      const sa = this.touch(layerA);
+      const sb = this.touch(layerB);
+      const closedHandleBtn = layerA.querySelector<HTMLElement>('[data-live-handle="closed"]');
+      const openHandleBtn = layerB.querySelector<HTMLElement>('[data-live-handle="open"]');
+      if (closedHandleBtn) this.touch(closedHandleBtn).opacity = '0';
+      if (openHandleBtn) this.touch(openHandleBtn).opacity = '0';
       ops.push((p) => {
-        s.setProperty('--live-bgp', String(smoothstep(0.55, 1, p)));
+        sa.opacity = String(1 - smoothstep(0, 0.35, p));
+        sb.opacity = String(smoothstep(0.5, 1, p));
       });
-    });
+    } else {
+      // Every card carries the opaque `live-raised` face in opening and closing flights,
+      // stacked with later columns above earlier ones (`stuck < go < wait < done`) so a card
+      // hides its neighbour instead of printing through it; backing fades out on landing open.
+      layerB.querySelectorAll<HTMLElement>('[data-live-card]').forEach((card) => {
+        const colPhase = card.closest<HTMLElement>('[data-live-column]')?.dataset.liveColumn;
+        card.setAttribute(LIVE_FLYING_ATTR, 'active');
+        this.flyingMorphCards.push(card);
+        this.overrideStyle(card, { zIndex: String(morphCardColumnZIndex(colPhase)) });
+      });
+
+      // Phone strip raised cell fill + text tone (`ss(0.55, 1)`).
+      layerB.querySelectorAll<HTMLElement>('[data-live-mbg]').forEach((el) => {
+        const s = this.touch(el);
+        ops.push((p) => {
+          s.setProperty('--live-bgp', String(smoothstep(0.55, 1, p)));
+        });
+      });
+    }
 
     // Phone full-screen aurora backdrop fades over BrandHeader, TabBar, and Inbox.
     const backdrop = root.querySelector<HTMLElement>('[data-live-backdrop]');
@@ -2050,7 +2482,7 @@ export class BoardMorphController {
       this.plates.push(plate);
 
       const s = plate.style;
-      const { fromRect, toRect, fromRadii, toRadii, quick } = plateAction;
+      const { fromRect, toRect, fromRadii, toRadii, quick, fadeInFrom } = plateAction;
       ops.push((p) => {
         s.transform = `translate3d(${roundPx(mix(fromRect.x, toRect.x, p))},${roundPx(mix(fromRect.y, toRect.y, p))},0)`;
         s.width = roundPx(mix(fromRect.w, toRect.w, p));
@@ -2062,12 +2494,17 @@ export class BoardMorphController {
           backingOuter.style.opacity = String(evaluateHandleBacking(p));
         }
         if (fromLayer) {
-          fromLayer.style.opacity = String(
-            1 - (quick ? smoothstep(0, 0.4, p) : smoothstep(0.05, toLayer ? 0.7 : 0.95, p)),
-          );
+          fromLayer.style.opacity =
+            fadeInFrom !== undefined
+              ? '0'
+              : String(
+                  1 - (quick ? smoothstep(0, 0.4, p) : smoothstep(0.05, toLayer ? 0.7 : 0.95, p)),
+                );
         }
         if (toLayer) {
-          toLayer.style.opacity = String(smoothstep(0.05, 0.7, p));
+          toLayer.style.opacity = String(
+            fadeInFrom !== undefined ? smoothstep(fadeInFrom, 1, p) : smoothstep(0.05, 0.7, p),
+          );
         }
       });
     }

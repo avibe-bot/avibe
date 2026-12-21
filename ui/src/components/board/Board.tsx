@@ -456,11 +456,92 @@ export function Board({
 }: BoardProps) {
   const { t } = useTranslation();
   const boardRef = React.useRef<HTMLDivElement>(null);
+  const headRef = React.useRef<HTMLDivElement>(null);
+  const lanesRef = React.useRef<HTMLDivElement>(null);
   const { reduced } = useMotionPreference();
   useArrivalCue(boardRef, lanes, { active, still, reduced });
   const [unfolded, setUnfolded] = React.useState<ReadonlySet<string>>(() => new Set());
   const travelSignature = React.useMemo(() => boardPhaseSignature(lanes), [lanes]);
   const travelPhases = React.useMemo(() => buildBoardPhaseMap(lanes), [lanes]);
+
+  // C9 ruling (d): fade scrolled lanes out behind the sticky column-count capsule's upper half
+  // using a mask on the scrolling lanes wrapper so nothing peeks above the capsule or round its ends
+  // (no solid band; zero mask at rest at scroll 0 or during morph).
+  React.useEffect(() => {
+    const lanesEl = lanesRef.current;
+    const headEl = headRef.current;
+    if (!lanesEl || !headEl || !active) {
+      if (lanesEl) {
+        lanesEl.style.maskImage = '';
+        lanesEl.style.webkitMaskImage = '';
+        lanesEl.style.maskRepeat = '';
+        lanesEl.style.webkitMaskRepeat = '';
+        lanesEl.style.maskSize = '';
+        lanesEl.style.webkitMaskSize = '';
+        lanesEl.style.maskPosition = '';
+        lanesEl.style.webkitMaskPosition = '';
+        if (lanesEl.style.length === 0 && lanesEl.hasAttribute('style')) {
+          lanesEl.removeAttribute('style');
+        }
+      }
+      return undefined;
+    }
+
+    const clearMask = () => {
+      if (!lanesEl.style.maskImage && !lanesEl.style.webkitMaskImage) return;
+      lanesEl.style.maskImage = '';
+      lanesEl.style.webkitMaskImage = '';
+      lanesEl.style.maskRepeat = '';
+      lanesEl.style.webkitMaskRepeat = '';
+      lanesEl.style.maskSize = '';
+      lanesEl.style.webkitMaskSize = '';
+      lanesEl.style.maskPosition = '';
+      lanesEl.style.webkitMaskPosition = '';
+      if (lanesEl.style.length === 0 && lanesEl.hasAttribute('style')) {
+        lanesEl.removeAttribute('style');
+      }
+    };
+
+    const syncMask = () => {
+      if (lanesEl.closest('[data-live-page][data-state="morph"]')) {
+        clearMask();
+        return;
+      }
+      const headRect = headEl.getBoundingClientRect();
+      const lanesRect = lanesEl.getBoundingClientRect();
+      if (headRect.height <= 0 || lanesRect.height <= 0) {
+        clearMask();
+        return;
+      }
+      const fadeStartVp = Math.max(0, headRect.top + 6);
+      const fadeEndVp = Math.max(fadeStartVp + 1, headRect.top + headRect.height * 0.55);
+      if (lanesRect.top >= fadeEndVp) {
+        clearMask();
+        return;
+      }
+      const offset = Math.max(0, Math.round(-lanesRect.top));
+      const cutStart = Math.max(0, Math.round(fadeStartVp - Math.max(0, lanesRect.top)));
+      const cutEnd = Math.max(cutStart + 1, Math.round(fadeEndVp - Math.max(0, lanesRect.top)));
+      const gradient = `linear-gradient(to bottom, transparent 0px, transparent ${cutStart}px, black ${cutEnd}px, black 100%)`;
+      lanesEl.style.maskImage = gradient;
+      lanesEl.style.webkitMaskImage = gradient;
+      lanesEl.style.maskRepeat = 'no-repeat';
+      lanesEl.style.webkitMaskRepeat = 'no-repeat';
+      lanesEl.style.maskSize = '100% 100%';
+      lanesEl.style.webkitMaskSize = '100% 100%';
+      lanesEl.style.maskPosition = `0px ${offset}px`;
+      lanesEl.style.webkitMaskPosition = `0px ${offset}px`;
+    };
+
+    syncMask();
+    window.addEventListener('scroll', syncMask, { passive: true });
+    window.addEventListener('resize', syncMask, { passive: true });
+    return () => {
+      window.removeEventListener('scroll', syncMask);
+      window.removeEventListener('resize', syncMask);
+      clearMask();
+    };
+  }, [active]);
 
   const toggleUnfold = React.useCallback((key: string) => {
     setUnfolded((prev) => {
@@ -481,6 +562,7 @@ export function Board({
     >
       <div ref={boardRef} data-live-board="desktop" className="flex flex-col gap-3">
       <div
+        ref={headRef}
         data-live-head=""
         data-live-plate="head"
         data-live-look={FLOAT_LOOK}
@@ -495,6 +577,7 @@ export function Board({
           <ColumnHead key={phase} phase={phase} n={counts[phase]} counts={showCounts} />
         ))}
       </div>
+      <div ref={lanesRef} data-live-lanes="" className="flex flex-col gap-3">
       {lanes.map((lane) => {
         const laneName = lane.bot === null ? lane.name || t('live.asks.others') : lane.name;
         const hasSessions = BOARD_PHASES.some((phase) => lane.columns[phase].sessions.length > 0);
@@ -568,6 +651,7 @@ export function Board({
           </section>
         );
       })}
+      </div>
       </div>
     </BoardPhaseTravel>
   );

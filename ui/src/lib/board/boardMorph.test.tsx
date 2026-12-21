@@ -13,7 +13,6 @@ import { Board } from '@/components/board/Board';
 import { LivePage } from '@/components/board/LivePage';
 
 import {
-  BoardMorphController,
   DRAG_SLOP_PX,
   FLICK_VELOCITY_PX_PER_MS,
   LANE_ASKS_FADE,
@@ -23,6 +22,7 @@ import {
   RECENT_TRACK_MAX_AGE_MS,
   RIDE_FADE_DEFAULT,
   chevronPath,
+  computeRestoredClosedScroll,
   computeTrackVelocity,
   computeTravelSpan,
   decideReleaseTarget,
@@ -31,13 +31,17 @@ import {
   evaluateHandleMorph,
   evaluateReducedCrossfade,
   evaluateRideOpacity,
+  gateFadeInByTravellers,
+  isSummaryHeadInView,
   morphCardColumnZIndex,
   planMorphPairing,
   rectFromBox,
   stepSpring,
+  travellingBoxClearProgress,
   velocityToProgressPerSec,
   type MorphItemInput,
   type MorphPlateInput,
+  type TravellingBox,
 } from './boardMorph';
 import type { BoardBot, BoardPhase, BoardSession } from './boardFeed';
 import { deriveBoard } from './deriveBoard';
@@ -111,22 +115,104 @@ describe('boardMorph pure spring & progress math', () => {
     expect(state.value).toBe(0);
   });
 
-  it('computes signed travel distance from handle centers with 120 px floor and clamps drag progress', () => {
+  it('computes positive travel span across short, tall, scrolled, and unscrolled summaries so drag/flick UP always closes and DOWN always opens', () => {
+    // Short summary unscrolled: exact handle-to-handle distance.
     expect(computeTravelSpan(440, 880)).toBe(440);
+    expect(computeTravelSpan(527, 864)).toBe(337);
     expect(computeTravelSpan(560, 818)).toBe(258);
-    expect(computeTravelSpan(818, 560)).toBe(-258);
+    // Scrolled tall summary whose closed handle sits above the open pill: exact distance.
+    expect(computeTravelSpan(450, 864)).toBe(414);
+    // Close handles floor at MIN_TRAVEL_SPAN_PX.
     expect(computeTravelSpan(300, 360)).toBe(MIN_TRAVEL_SPAN_PX);
-    expect(computeTravelSpan(860, 808)).toBe(-MIN_TRAVEL_SPAN_PX);
+    // Tall summary unscrolled (closedHandleTop 1031 > openHandleTop 842) or scrolled slightly below pill:
+    // stays POSITIVE at MIN_TRAVEL_SPAN_PX so dragging/flicking UP on 「收起」 always closes (BUG 1).
+    expect(computeTravelSpan(1054, 864)).toBe(MIN_TRAVEL_SPAN_PX);
+    expect(computeTravelSpan(884, 864)).toBe(MIN_TRAVEL_SPAN_PX);
+    expect(computeTravelSpan(1800, 808)).toBe(MIN_TRAVEL_SPAN_PX);
 
+    // Drag progress: down opens (p: 0 -> 1), up closes (p: 1 -> 0) in every geometry.
     expect(dragProgress(0, 132, 440)).toBeCloseTo(0.3, 6);
     expect(dragProgress(0, 264, 440)).toBeCloseTo(0.6, 6);
     expect(dragProgress(0, -40, 440)).toBe(0);
     expect(dragProgress(0, 900, 440)).toBe(1);
     expect(dragProgress(1, -129, 258)).toBeCloseTo(0.5, 6);
-    // Negative span (tall summary foot below open pill): upward drag opens without inverting direction.
-    expect(dragProgress(0, -100, -200)).toBeCloseTo(0.5, 6);
-    expect(decideReleaseTarget(0.2, -0.5, -200)).toBe(1);
-    expect(velocityToProgressPerSec(-0.4, -200)).toBeCloseTo(2, 6);
+    // Tall summary open pill: dragging UP decreases p from 1 toward 0; flick UP closes (0); flick DOWN opens (1).
+    const tallSpan = computeTravelSpan(1054, 864);
+    expect(dragProgress(1, -60, tallSpan)).toBeCloseTo(0.5, 6);
+    expect(dragProgress(1, -120, tallSpan)).toBe(0);
+    expect(decideReleaseTarget(0.85, -0.5)).toBe(0);
+    expect(decideReleaseTarget(0.15, 0.5)).toBe(1);
+    expect(velocityToProgressPerSec(-0.6, tallSpan)).toBeCloseTo(-5, 6);
+    // Even if a negative span is passed directly, dragProgress/velocity keep downward-open / upward-close direction.
+    expect(dragProgress(1, -100, -200)).toBeCloseTo(0.5, 6);
+    expect(velocityToProgressPerSec(-0.4, -200)).toBeCloseTo(-2, 6);
+  });
+
+  it('restores pre-open Inbox scroll on close and preserves the closed handle screen y when summary height changes (C9 ruling (a))', () => {
+    // Unchanged summary height restores exact pre-open scroll (604 in walk 2; 0 when unscrolled).
+    expect(
+      computeRestoredClosedScroll({ savedScrollTop: 604, savedHandleOffset: 927, currentHandleOffset: 927 }),
+    ).toBe(604);
+    expect(
+      computeRestoredClosedScroll({ savedScrollTop: 0, savedHandleOffset: 400, currentHandleOffset: 400 }),
+    ).toBe(0);
+    // Summary grew by +40 px while board was open -> scroll shifts +40 so closed handle keeps its exact screen y.
+    expect(
+      computeRestoredClosedScroll({ savedScrollTop: 604, savedHandleOffset: 927, currentHandleOffset: 967 }),
+    ).toBe(644);
+    // Summary shrank by -120 px -> scroll shifts -120; clamps cleanly at 0 if summary shrank past top.
+    expect(
+      computeRestoredClosedScroll({ savedScrollTop: 604, savedHandleOffset: 927, currentHandleOffset: 807 }),
+    ).toBe(484);
+    expect(
+      computeRestoredClosedScroll({ savedScrollTop: 100, savedHandleOffset: 927, currentHandleOffset: 400 }),
+    ).toBe(0);
+  });
+
+  it('detects whether the closed summary head strip is in view on phone (C9 ruling (c))', () => {
+    expect(isSummaryHeadInView(rectFromBox(16, 60, 358, 56), 56, 844)).toBe(true);
+    expect(isSummaryHeadInView(rectFromBox(16, 0, 358, 56), 0, 844)).toBe(true);
+    // Scrolled above top of scroll viewport -> not in view.
+    expect(isSummaryHeadInView(rectFromBox(16, -40, 358, 56), 0, 844)).toBe(false);
+    expect(isSummaryHeadInView(rectFromBox(16, 20, 358, 56), 56, 844)).toBe(false);
+    expect(isSummaryHeadInView(null, 0, 844)).toBe(false);
+  });
+
+  it('gates stationary page title and column-heads capsule until crossing travelling names and cards clear their boxes (C9 ruling (b)(1))', () => {
+    const capsuleBox = rectFromBox(292, 84, 1116, 54);
+    // Travelling Bot name moving from scrolled-off y = -150 down to y = 220 crosses capsule [84, 138].
+    const crossingName: TravellingBox = {
+      kind: 'linear',
+      box: { fromX: 350, toX: 350, fromW: 120, toW: 120, fromCy: -140, toCy: 230, fromH: 20, toH: 20 },
+    };
+    const clearAt = travellingBoxClearProgress(crossingName, capsuleBox);
+    expect(clearAt).not.toBeNull();
+    // Bottom of name (cy + 10) crosses capsule bottom (138) when -150 + 370 * p = 138 -> p ≈ 0.778.
+    expect(clearAt!).toBeGreaterThan(0.75);
+    expect(clearAt!).toBeLessThan(0.8);
+    expect(gateFadeInByTravellers(0.5, capsuleBox, [crossingName])).toBeCloseTo(clearAt!, 4);
+
+    // Growing card travelling from a scrolled-off dot across the capsule also delays fade-in past 0.5.
+    const crossingCard: TravellingBox = {
+      kind: 'grow',
+      rect: rectFromBox(574, 200, 240, 96),
+      dx: 120,
+      dy: -380,
+      originX: 12,
+      originY: 16,
+    };
+    const cardClear = travellingBoxClearProgress(crossingCard, capsuleBox);
+    expect(cardClear).not.toBeNull();
+    expect(cardClear!).toBeGreaterThan(0.6);
+    expect(gateFadeInByTravellers(0.5, capsuleBox, [crossingCard])).toBeGreaterThan(0.6);
+
+    // Unscrolled traveller staying below the capsule never overlaps -> keeps base 0.5.
+    const unscrolledName: TravellingBox = {
+      kind: 'linear',
+      box: { fromX: 350, toX: 350, fromW: 120, toW: 120, fromCy: 180, toCy: 170, fromH: 20, toH: 20 },
+    };
+    expect(travellingBoxClearProgress(unscrolledName, capsuleBox)).toBeNull();
+    expect(gateFadeInByTravellers(0.5, capsuleBox, [unscrolledName])).toBe(0.5);
   });
 
   it('enforces release decision thresholds: 0.3 px/ms flick, excludes stationary hold samples, and p > 0.5 fallback', () => {
@@ -578,6 +664,91 @@ describe('planMorphPairing (pairing table and glass plates)', () => {
       fadeFrom: 0.82,
       fadeTo: 1,
     });
+  });
+
+  it('on a scrolled desktop summary: gates column-heads capsule, title, and stationary head plate behind crossing names and cards', () => {
+    const plan = planMorphPairing({
+      itemsA: [
+        { ref: 'a-title', key: 'title', rect: rectFromBox(300, -340, 48, 30), scalable: true },
+        { ref: 'a-name-run', key: 'name:run', rect: rectFromBox(350, -150, 120, 20), scalable: true },
+        { ref: 'a-dot-1', key: 'dot:s1', rect: rectFromBox(700, -144, 6, 6), dotBot: 'run', dotPhase: 'go' },
+        { ref: 'a-handle', key: 'handle', rect: rectFromBox(680, 440, 56, 18) },
+      ],
+      itemsB: [
+        { ref: 'b-title', key: 'title', rect: rectFromBox(300, 36, 60, 36), scalable: true },
+        { ref: 'b-sub', key: 'in', rect: rectFromBox(370, 48, 120, 18), late: true },
+        { ref: 'b-n-stuck', key: 'n:stuck', rect: rectFromBox(310, 96, 24, 32), scalable: true },
+        { ref: 'b-mk-stuck', key: 'mk:stuck', rect: rectFromBox(340, 104, 8, 8) },
+        { ref: 'b-w-stuck', key: 'w:stuck', rect: rectFromBox(354, 100, 40, 18) },
+        { ref: 'b-name-run', key: 'name:run', rect: rectFromBox(350, 220, 120, 20), scalable: true },
+        {
+          ref: 'b-card-1',
+          key: 'card:s1',
+          rect: rectFromBox(574, 240, 240, 96),
+          markRect: rectFromBox(586, 256, 8, 8),
+        },
+        { ref: 'b-handle', key: 'handle', rect: rectFromBox(680, 860, 56, 18) },
+      ],
+      platesA: [
+        { ref: 'pa-head', key: 'head', rect: rectFromBox(292, -356, 896, 56), radii: [24, 24, 0, 0], look: 'head-a' },
+        { ref: 'pa-foot', key: 'foot', rect: rectFromBox(292, 418, 896, 46), radii: [0, 0, 24, 24], look: 'foot-a' },
+      ],
+      platesB: [
+        { ref: 'pb-head', key: 'head', rect: rectFromBox(292, 84, 1116, 54), radii: [24, 24, 24, 24], look: 'head-b' },
+        { ref: 'pb-foot', key: 'foot', rect: rectFromBox(652, 842, 136, 44), radii: [22, 22, 22, 22], look: 'pill-b' },
+      ],
+      plateHintsB: [],
+      vw: 1440,
+      vh: 900,
+    });
+
+    // Scrolled-off summary title does not fly across lanes; board title fades in where it stands (gated > 0.5).
+    const bTitleFade = plan.actions.find((a) => a.kind === 'fadeIn' && a.b === 'b-title');
+    expect(bTitleFade && bTitleFade.kind === 'fadeIn' ? bTitleFade.from : 0).toBeGreaterThan(0.5);
+    expect(plan.actions).toContainEqual({ kind: 'fadeOut', a: 'a-title' });
+
+    // Column-heads capsule items wait until `name:run` & `card:s1` have cleared the capsule box (> 0.7).
+    const nStuckFade = plan.actions.find((a) => a.kind === 'fadeIn' && a.b === 'b-n-stuck');
+    expect(nStuckFade && nStuckFade.kind === 'fadeIn' ? nStuckFade.from : 0).toBeGreaterThan(0.7);
+    const headPlate = plan.plates.find((p) => p.key === 'head')!;
+    expect(headPlate.fromRect).toEqual(headPlate.toRect);
+    expect(headPlate.fadeInFrom).toBeGreaterThan(0.7);
+  });
+
+  it('on a scrolled phone summary whose head strip is out of view: enters noPairMode so only the handle travels', () => {
+    const plan = planMorphPairing({
+      itemsA: [
+        { ref: 'a-face-pm', key: 'face:pm', rect: rectFromBox(30, -100, 36, 36), scalable: true },
+        { ref: 'a-dot-1', key: 'dot:s1', rect: rectFromBox(30, 120, 6, 6), dotBot: 'pm', dotPhase: 'stuck' },
+        { ref: 'a-handle', key: 'handle', rect: rectFromBox(167, 460, 56, 18) },
+      ],
+      itemsB: [
+        { ref: 'b-face-pm', key: 'face:pm', rect: rectFromBox(18, 220, 24, 24), scalable: true, inFrontColumn: true },
+        { ref: 'b-dot-1', key: 'dot:s1', rect: rectFromBox(26, 140, 6, 6) },
+        { ref: 'b-handle', key: 'handle', rect: rectFromBox(167, 798, 56, 18) },
+      ],
+      platesA: [
+        { ref: 'pa-head', key: 'head', rect: rectFromBox(16, -240, 358, 56), radii: [24, 24, 0, 0], look: 'head-a' },
+        { ref: 'pa-pm', key: 'bot:pm', rect: rectFromBox(16, -184, 358, 130), radii: [0, 0, 0, 0], look: 'strip-a' },
+        { ref: 'pa-foot', key: 'foot', rect: rectFromBox(16, 444, 358, 48), radii: [0, 0, 24, 24], look: 'foot-a' },
+      ],
+      platesB: [
+        { ref: 'pb-head', key: 'head', rect: rectFromBox(10, 74, 370, 96), radii: [24, 24, 24, 24], look: 'strip-b' },
+        { ref: 'pb-foot', key: 'foot', rect: rectFromBox(127, 786, 136, 44), radii: [22, 22, 22, 22], look: 'pill-b' },
+      ],
+      plateHintsB: [],
+      vw: 390,
+      vh: 844,
+      phone: true,
+      viewportTop: 56,
+    });
+
+    expect(plan.noPairMode).toBe(true);
+    expect(plan.span).toBe(338);
+    expect(plan.actions).toHaveLength(1);
+    expect(plan.actions[0]).toMatchObject({ kind: 'solid', isHandle: true });
+    expect(plan.plates).toHaveLength(1);
+    expect(plan.plates[0]).toMatchObject({ key: 'foot', isHandle: true });
   });
 });
 
@@ -1477,19 +1648,72 @@ describe('BoardMorphController DOM lifecycle', () => {
     vi.useRealTimers();
   });
 
-  it('supports direct controller mount/unmount cleanly without leaking window listeners', () => {
-    const controller = new BoardMorphController({
-      getPhone: () => false,
-      getReduced: () => false,
-      onCommit: vi.fn(),
+  it('supports direct controller mount/unmount cleanly without leaking window or document listeners across open/close cycles', () => {
+    const bots = [makeBot('pm', '产品经理', '在带 2.5')];
+    const sessions = [makeSession('s1', 'pm', 'go', { title: '搜索改造' })];
+    const glance = deriveGlance({ bots, sessions, asks: [] });
+    const board = deriveBoard({ bots, sessions, asks: [] });
+
+    function Harness() {
+      const [open, setOpen] = React.useState(false);
+      return (
+        <MotionPreferenceContext.Provider value={false}>
+          <LivePage glance={glance} board={board} open={open} onOpenChange={setOpen} manageHistory={false} />
+        </MotionPreferenceContext.Provider>
+      );
+    }
+
+    const { container } = render(<Harness />);
+    const root = container.querySelector<HTMLElement>('[data-live-page]')!;
+    mockLayoutRects(root);
+
+    let netWindowListeners = 0;
+    let netDocListeners = 0;
+    const origWinAdd = window.addEventListener.bind(window);
+    const origWinRem = window.removeEventListener.bind(window);
+    const origDocAdd = document.addEventListener.bind(document);
+    const origDocRem = document.removeEventListener.bind(document);
+    vi.spyOn(window, 'addEventListener').mockImplementation((...args: Parameters<typeof window.addEventListener>) => {
+      netWindowListeners += 1;
+      return origWinAdd(...args);
     });
-    const host = document.createElement('div');
-    document.body.appendChild(host);
-    controller.mount(host, false);
-    expect(controller.getState()).toBe('closed');
-    expect(controller.getProgress()).toBe(0);
-    controller.unmount();
-    host.remove();
+    vi.spyOn(window, 'removeEventListener').mockImplementation((...args: Parameters<typeof window.removeEventListener>) => {
+      netWindowListeners -= 1;
+      return origWinRem(...args);
+    });
+    vi.spyOn(document, 'addEventListener').mockImplementation((...args: Parameters<typeof document.addEventListener>) => {
+      netDocListeners += 1;
+      return origDocAdd(...args);
+    });
+    vi.spyOn(document, 'removeEventListener').mockImplementation((...args: Parameters<typeof document.removeEventListener>) => {
+      netDocListeners -= 1;
+      return origDocRem(...args);
+    });
+
+    const closedHandle = root.querySelector<HTMLElement>('[data-live-handle="closed"]')!;
+    const openHandle = root.querySelector<HTMLElement>('[data-live-handle="open"]')!;
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    for (let i = 0; i < 5; i += 1) {
+      const t = 1000 + i * 2000;
+      act(() => {
+        closedHandle.dispatchEvent(pointerEvent('pointerdown', { clientY: 441, timeStamp: t }));
+        window.dispatchEvent(pointerEvent('pointerup', { clientY: 441, timeStamp: t + 20 }));
+        flushFrames(90, 16, t + 30);
+      });
+      expect(root.dataset.state).toBe('open');
+      act(() => {
+        openHandle.dispatchEvent(pointerEvent('pointerdown', { clientY: 889, timeStamp: t + 1000 }));
+        window.dispatchEvent(pointerEvent('pointerup', { clientY: 889, timeStamp: t + 1020 }));
+        flushFrames(90, 16, t + 1030);
+      });
+      expect(root.dataset.state).toBe('closed');
+    }
+    act(() => {
+      vi.advanceTimersByTime(300);
+    });
+    vi.useRealTimers();
+    expect(netWindowListeners).toBe(0);
+    expect(netDocListeners).toBe(0);
   });
 });
 
