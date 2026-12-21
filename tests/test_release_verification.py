@@ -321,7 +321,11 @@ def test_preview_python_assets_build_from_the_desktop_source_sha():
     # The desktop packages are built from the resolved TEST source; the Python
     # assets published beside them must come from that same commit.
     checkout = _step(_job("release_ai.yml", "build-assets"), "Checkout")
-    assert checkout["with"]["ref"] == "${{ needs.release-backstop.outputs.source_sha }}"
+    # A skipped backstop must not make checkout resolve an empty ref to the default branch.
+    for source in ("abcdef0123" * 4, ""):
+        assert _workflow_value(checkout["with"]["ref"], {
+            "needs.release-backstop.outputs.source_sha": source,
+        }) == (source or "0" * 40)
 
 
 @pytest.mark.parametrize("workflow", ["publish.yml", "release_ai.yml", "desktop-release.yml"])
