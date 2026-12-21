@@ -354,6 +354,9 @@ broke both before a numeral and before 刚刚.
 
 **The path** names the Bot once: a Session the Bot's own Session started has
 the Bot alone in its first line, not the Bot and then the Bot's Session.
+When the reader opened such a row from the panel of the Bot's own Session, the
+Bot's name is the link back (the same thin underline); reached any other way
+it stays plain.
 
 **What it started** (section 4.11). Between the Session's words and the foot,
 under the label 「它派出的」: one row per Session it dispatched today. A row is
@@ -684,8 +687,12 @@ started itself, and 16 to 46 with nothing above them.
   lane, on a fact that concerns the reader: it holds an ask that still wants
   his reply; he wrote in it; someone surfaced it (visible or pinned); or its
   last Turn failed and the Session that started it is gone. It says 「X 派出」,
-  on a dense card as its second line. It keeps its dot on the card it came
-  from, warm when it has stopped for the reader, and the row's label says so.
+  on a dense card as its second line. 「X 派出」 is one line wherever it stands,
+  and when it does not fit, X takes the cut and the ellipsis and 「派出」 stays
+  (「[产品经理 -> 看板负责人] 你负责… 派出」): the meaning is in the last word,
+  and a line cut before it reads as a second title. It keeps its dot on the
+  card it came from, warm when it has stopped for the reader, and the row's
+  label says so.
   A failed run whose dispatcher is alive is a red dot there and no card.
 - These are system facts. "More than one Turn" is not used: a dispatcher that
   prompts its reader twice makes two.
@@ -713,11 +720,13 @@ for the command line and the board, no model, no new field.
 - It is drawn exactly as a title is: the title's type and the title's own
   cuts, no badge and no word for "unnamed". A full card and the panel's
   heading give it at most two lines; a dense card, a panel row, the panel's
-  path and 「X 派出」 give it one. The layout cuts it, at the end, with an
+  path and the X of 「X 派出」 give it one. The layout cuts it, at the end, with an
   ellipsis; never a fixed number of characters. On a phone that is about 30
   汉字 or 60 Latin characters on a full card and about 20 or 40 on one line.
-- With no goal line: 「X 派出」 is the title, and a risen card does not repeat
-  it as its second line. With neither a goal nor a dispatcher: the product's
+- With no goal line: 「X 派出」 is the title, on one line also where a title
+  may take two, and a risen card does not repeat it as its second line. Under
+  「它派出的」 in X's own panel such a row reads 「未命名会话」: 「X 派出」 there
+  only echoes the label. With neither a goal nor a dispatcher: the product's
   shipped word for a Session without a title, 「未命名会话」. Never the id.
 
 **The feed** gives the first level and what rises; on each card the states of
