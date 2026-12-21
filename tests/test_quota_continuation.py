@@ -3,8 +3,9 @@
 import asyncio
 import json
 
-import pytest
+from unittest.mock import AsyncMock
 
+import pytest
 from sqlalchemy import event
 
 from core.agent_input import AgentInputMetadata, harness_label
@@ -60,6 +61,79 @@ def _observe(gate):
 def _claim(gate, observation):
     generation, _ = gate._outage_candidates(observation.outage_route)
     return gate._claim_outage_head(observation, generation)
+
+
+def test_claim_never_admits_a_transcript_resume_or_a_downgraded_empty_marker(managers):
+    gate, _, engine, _, _ = managers
+    with engine.begin() as conn:
+        seed_failed_notice(conn, session_id=SID, evidence=_evidence())
+        parked = quota.pending(conn, SID)
+        assert not gate._has_resolvable_delivery_input(conn, parked)
+        assert not store.has_substantive_content(parked, has_attachments=False)
+        assert not store.can_start_carried_batch(conn, SID, [parked])
+        legacy = store.message_snapshot(scope_id=None, session_id=SID, platform="avibe", author="harness",
+                                        source="harness", message_type="agent_initiated", text="",
+                                        metadata={store.VIBEY_RESUME_METADATA_KEY: True})
+        altered = {**parked, "snapshot_json": json.dumps(legacy)}
+        assert store.is_vibey_resume_payload(store.delivery_payload(altered))
+        assert not gate._has_resolvable_delivery_input(conn, altered)
+
+
+def test_unknown_native_write_is_not_a_second_trial_after_restart(managers):
+    gate, restarted, engine, _, starts = managers
+    with engine.begin() as conn:
+        seed_failed_notice(conn, session_id=SID, evidence=_evidence())
+    observed = _observe(gate)
+    trial = _claim(gate, observed)
+    with engine.connect() as conn:
+        attempt = store.get_turn(conn, trial)["start_attempt_id"]
+    assert gate._fence_outage_trial_native_start(trial, attempt)
+    restarted._active_identity = lambda *_: None
+    asyncio.run(restarted.recover_durable_delivery_state())
+    with engine.connect() as conn:
+        retired = store.get_delivery(conn, observed.delivery_id)
+        assert retired["state"] == "retired" and not quota.pending(conn, SID)
+        assert "outage_trial_acceptance_unknown" in retired["delivery_history_json"]
+    assert not starts
+
+
+def test_observed_tool_results_and_open_caller_are_facts_not_replayed_commands(managers):
+    from datetime import datetime
+
+    from storage import agent_events_service
+
+    gate, _, engine, _, _ = managers
+    source, _ = asyncio.run(_activate(gate))
+    with engine.begin() as conn:
+        for event_type in ("tool_call", "tool_result", "tool_call"):
+            agent_events_service.append(conn, scope_id=None, session_id=SID, platform="avibe", turn_id=source,
+                                        event_type=event_type, text="private arguments")
+    _cut(gate, source)
+    with engine.connect() as conn:
+        cut = quota.current_cut(conn, quota.pending(conn, SID))
+        value = quota.fact(cut, datetime.fromisoformat(cut["at"]), ("ses_caller",))
+        assert "written output and completed 1 tool call." in value.model_text
+        assert value.model_text.endswith("#<ses_caller> is still waiting for the result of this work.")
+        assert "private arguments" not in value.model_text
+
+
+def test_im_stop_reaches_the_same_idle_owner(managers):
+    from core.handlers.command_handlers import CommandHandlers
+    from tests.test_session_delivery_fsm import _context
+
+    gate, _, engine, _, _ = managers
+    with engine.begin() as conn:
+        seed_failed_notice(conn, session_id=SID, evidence=_evidence())
+    context = _context()
+    context.platform = "slack"
+    handler = AsyncMock(spec=CommandHandlers)
+    handler.controller = gate.controller
+    gate.controller.session_turns = gate
+    handler._skip_bot_room.return_value = False
+    assert asyncio.run(CommandHandlers.handle_im_stop(handler, context)) is True
+    handler.handle_stop.assert_not_awaited()
+    with engine.connect() as conn:
+        assert not quota.pending(conn, SID)
 
 
 def test_restart_claim_refreshes_one_input_and_acceptance_consumes_it(managers, monkeypatch):

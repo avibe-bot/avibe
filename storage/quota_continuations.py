@@ -159,9 +159,22 @@ def fact(cut: Row, available: datetime, callers: tuple[str, ...] = ()) -> Harnes
     return HarnessFact(model_text=text, display_key="harness.quotaContinuation")
 
 
+def executable(owner: Row, payload: Row) -> bool:
+    """A parked marker or transcript-only resume is never a quota input."""
+    provenance = store.scheduled_delivery_provenance(payload) or {}
+    return bool(
+        payload["author"] == payload["type"] == payload["source"] == "harness"
+        and provenance.get("platform_specific", {}).get("task_trigger_kind") == KIND
+        and payload["text"] and (owner.get("dispatch_text") or "").strip()
+    )
+
+
 def current_cut(conn: Connection, owner: Row) -> Row | None:
     """A reservation is not evidence. Only the Session's actual last ending is."""
-    latest = cuts(owner)[-1]
+    history = cuts(owner)
+    if not history:
+        return None
+    latest = history[-1]
     turn = store.get_turn(conn, latest["cut_turn_id"])
     if (not turn or turn["session_id"] != owner["session_id"] or turn["state"] != "terminal"
             or turn["terminal_outcome"] != "failed" or turn["start_receipt_outcome"] != "accepted"

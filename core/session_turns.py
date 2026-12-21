@@ -3795,6 +3795,8 @@ class SessionTurnManager:
         delivery: dict[str, Any],
     ) -> bool:
         payload = delivery_store.delivery_payload(delivery)
+        if delivery.get("dedupe_key") == f"quota:{delivery['session_id']}":
+            return quota.executable(delivery, payload)
         if delivery_store.is_vibey_resume_payload(payload):
             return True
         from core.workbench_media import resolve_attachment_specs
@@ -11435,6 +11437,8 @@ class SessionTurnManager:
         with self._sqlite_engine().begin() as conn:
             reserve_write_lock(conn)
             marker = quota.pending(conn, session_id)
+            if marker and not replacement:
+                return  # Unresolved, archived and direct are not a model switch.
             if (replacement and replacement != route and marker and marker["state"] == "queued"
                     and delivery_store.outage_route(conn, marker) == route):
                 delivery_store.park_outage_action_delivery(conn, marker["id"], replacement, state="queued")
@@ -11469,13 +11473,11 @@ class SessionTurnManager:
                 return None
             if delivery_store.requires_explicit_start_retry(head) or not delivery_store.is_session_outage_head(conn, head):
                 return None
-            if quota.cuts(head):
-                if head.get("dedupe_key") != f"quota:{session_id}":
-                    return None
+            if head.get("dedupe_key") == f"quota:{session_id}":
                 rendered = quota.render(conn, head, self._controller_language())
                 if rendered is None:
                     return None
-                head = {**head, **rendered, "quota_render": rendered}
+                head = {**head, **rendered}
             if not self._has_resolvable_delivery_input(conn, head):
                 self._retire_delivery_not_written(conn, session_id, head["id"], reason="invalid_input")
                 return None

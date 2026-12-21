@@ -1389,13 +1389,18 @@ def claim_start_batch(
     )
     claimed: list[dict[str, Any]] = []
     for position, delivery in enumerate(deliveries):
+        # The quota owner has an inert parked snapshot. Commit its rendered
+        # fact and hashes only together with the claim, never as queued text.
+        rendered = {}
+        if delivery.get("dedupe_key") == f"quota:{session_id}":
+            rendered = {key: delivery[key] for key in ("snapshot_json", "snapshot_sha256", "dispatch_text", "dispatch_sha256")}
         row = cas_delivery(
             conn,
             str(delivery["id"]),
             expected_version=int(delivery["version"]),
             expected_states=("reserved", "queued", "interrupt_waiting"),
             values={
-                **delivery.get("quota_render", {}),
+                **rendered,
                 "state": "claimed",
                 "turn_id": turn_id,
                 "turn_role": "initial",
