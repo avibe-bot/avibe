@@ -3060,6 +3060,8 @@ def test_shipped_api_key_vendor_catalog_matches_its_schema() -> None:
     ("exa", "search", "highlights"),
     ("keenable", "search", "snippet"),
     ("keenable-public", "search", "snippet"),
+    ("youcom", "search", "snippets"),
+    ("youcom-mcp", "search", "snippets"),
 ])
 def test_search_catalog_maps_only_snippets_without_page_text_or_surcharges(vendor, protocol, snippet) -> None:
     """The bundled wire mapping is the owner of what S2 may request: no paid page text.
@@ -3134,6 +3136,8 @@ def test_search_query_limits_use_only_documented_vendor_bounds() -> None:
         "exa-mcp": None,
         "parallel-mcp": None,
         "keenable-public": None,
+        "youcom": None,
+        "youcom-mcp": 400,
     }
 
 

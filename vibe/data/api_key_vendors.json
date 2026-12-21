@@ -312,6 +312,50 @@
     }
   },
   {
+    "id": "youcom",
+    "label": "You.com",
+    "official_base_url": "https://ydc-index.io",
+    "protocol": "search",
+    "search": {
+      "service_id": "youcom/search",
+      "endpoint": "https://ydc-index.io/v1/search",
+      "auth": "x-api-key",
+      "request": {
+        "method": "POST",
+        "query": "query",
+        "results": "count"
+      },
+      "result": {
+        "results": "results.web",
+        "url": "url",
+        "title": "title",
+        "snippet": "snippets",
+        "page_age": "page_age"
+      },
+      "limits": {
+        "results_min": 1,
+        "results_max": 100,
+        "query_max_chars": null
+      },
+      "price": {
+        "unit": "search",
+        "usd_per_1k": 5.0,
+        "extra": [],
+        "as_of": "2026-12-20",
+        "url": "https://docs.you.com/pricing"
+      },
+      "privacy": {
+        "provider": "You.com",
+        "url": "https://you.com/privacy"
+      },
+      "free_check": null,
+      "service_refused_statuses": [400, 422],
+      "outcomes": {"credential": [401, 403], "balance": [402], "limit": []},
+      "billing": {"nonempty_only": false, "unbilled_errors": []},
+      "tool_only": true
+    }
+  },
+  {
     "id": "exa-mcp",
     "label": "Exa (free)",
     "official_base_url": "https://mcp.exa.ai/mcp",
@@ -475,6 +519,61 @@
       },
       "free_check": null,
       "service_refused_statuses": [400, 422],
+      "outcomes": {"credential": [], "balance": [], "limit": []},
+      "billing": {"nonempty_only": false, "unbilled_errors": []},
+      "tool_only": true
+    }
+  },
+  {
+    "id": "youcom-mcp",
+    "label": "You.com (free)",
+    "official_base_url": "https://api.you.com/mcp/free",
+    "protocol": "search",
+    "built_in": true,
+    "source_id": "src_youcomkeyless",
+    "search": {
+      "service_id": "youcom/mcp",
+      "default_enabled": false,
+      "default_in_chain": false,
+      "mcp": {
+        "tool": "you-search",
+        "required_arguments": ["query"],
+        "headers": {}
+      },
+      "endpoint": "https://api.you.com/mcp/free",
+      "auth": "none",
+      "request": {
+        "method": "POST",
+        "query": "query",
+        "results": "count"
+      },
+      "result": {
+        "results": "results.web",
+        "url": "url",
+        "title": "title",
+        "snippet": "snippets",
+        "page_age": "page_age"
+      },
+      "limits": {
+        "results_min": 1,
+        "results_max": 100,
+        "query_max_chars": 400,
+        "attempt_seconds": 15,
+        "max_concurrent": 3
+      },
+      "price": {
+        "unit": "search",
+        "usd_per_1k": 0,
+        "extra": [],
+        "as_of": "2026-12-20",
+        "url": "https://docs.you.com/pricing"
+      },
+      "privacy": {
+        "provider": "You.com",
+        "url": "https://you.com/privacy"
+      },
+      "free_check": null,
+      "service_refused_statuses": [],
       "outcomes": {"credential": [], "balance": [], "limit": []},
       "billing": {"nonempty_only": false, "unbilled_errors": []},
       "tool_only": true

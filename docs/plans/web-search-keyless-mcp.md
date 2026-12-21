@@ -39,6 +39,25 @@ Disable Parallel with its service switch. Its saved override is
 restores the unelected default. Explicit credentials are rejected. Parallel's
 MCP schema has no result-count input: Avibe caps the mapped output locally.
 
+## Optional You.com search
+
+Two catalog rows, both off until chosen. In Settings → Models → Tools, open
+**Add search service**:
+
+- **You.com (free)** (`youcom-mcp`, `src_youcomkeyless`, `youcom/mcp`) uses the
+  anonymous MCP endpoint `https://api.you.com/mcp/free` and its `you-search` tool
+  (`query`, `count`). Like Parallel it is off by default and outside the chain.
+  Queries and the runtime connection IP are visible to You.com; no key is sent.
+  Requests ignore environment proxies. Explicit credentials are rejected.
+- **You.com** (`youcom`, `youcom/search`) is a keyed service: `POST
+  https://ydc-index.io/v1/search` with `X-API-Key`, JSON body `query` and
+  `count`, listed at $5 per 1,000 searches. It reads `results.web[]` and maps
+  `snippets` only; no page extraction is requested.
+
+Its saved override is
+`model_hub.hosted_tools.web_search.services.src_youcomkeyless`. The documented
+query ceiling (400 characters) is enforced for the free row only.
+
 ## Acceptance and verification
 
 `MH-SEARCH-SERVICES-001` covers saved opt-in/order, disabled services, admission,
