@@ -326,33 +326,149 @@ function Build-CommitWheel() {
     return $wheels[0].FullName
 }
 
+function New-PrivateAclDirectory([string]$DirPath) {
+    if (Test-Path -LiteralPath $DirPath) {
+        Remove-Item -LiteralPath $DirPath -Recurse -Force
+    }
+    New-Item -ItemType Directory -Path $DirPath -Force | Out-Null
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    if ([string]::IsNullOrWhiteSpace($sid)) { throw 'current_user_sid_unavailable' }
+    $aclRes = Run-Captured 'icacls.exe' @($DirPath, '/inheritance:r', '/grant:r', "*${sid}:(OI)(CI)F") @{} 30
+    if ($aclRes.exit -ne 0) { throw 'private_dir_acl_failed' }
+}
+
+function Assert-InstallerHashesMatch([string]$StagedPath, [string]$SourcePath, [string]$ExpectedSha256) {
+    if ($ExpectedSha256 -cnotmatch '^[0-9a-f]{64}$') { throw 'invalid_expected_sha256' }
+    if (-not (Test-Path -LiteralPath $StagedPath -PathType Leaf)) { throw 'staged_installer_missing' }
+    $stagedNow = (Get-FileHash -LiteralPath $StagedPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($stagedNow -cne $ExpectedSha256) { throw 'staged_installer_sha256_drifted' }
+    if (-not [string]::IsNullOrWhiteSpace($SourcePath)) {
+        if (-not (Test-Path -LiteralPath $SourcePath -PathType Leaf)) { throw 'source_installer_missing' }
+        $sourceNow = (Get-FileHash -LiteralPath $SourcePath -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($sourceNow -cne $ExpectedSha256) { throw 'source_installer_sha256_drifted' }
+    }
+}
+
+function Remove-PreexistingResultPath([string]$TargetPath) {
+    if (Test-Path -LiteralPath $TargetPath) {
+        Remove-Item -LiteralPath $TargetPath -Force
+    }
+    if (Test-Path -LiteralPath $TargetPath) {
+        throw 'preexisting_result_path_cannot_be_removed'
+    }
+}
+
+function Verify-Stage2ResultJson([string]$JsonText, [string]$ExpectedTag, [string]$ExpectedSha256) {
+    $parsed = $JsonText | ConvertFrom-Json
+    $topKeys = @($parsed.PSObject.Properties.Name | Sort-Object)
+    $expectedTopKeys = @('rows', 'sha256', 'tag')
+    if ($topKeys.Count -ne 3 -or ([string]::Join(',', $topKeys) -cne [string]::Join(',', $expectedTopKeys))) {
+        throw 'result_json_unexpected_top_keys'
+    }
+    if ([string]$parsed.tag -cne $ExpectedTag) { throw 'result_json_tag_mismatch' }
+    if ([string]$parsed.sha256 -cne $ExpectedSha256) { throw 'result_json_sha256_mismatch' }
+    $rowKeys = @($parsed.rows.PSObject.Properties.Name | Sort-Object)
+    $expectedRowKeys = @(
+        'ask_once',
+        'failed_completion_keeps_script_running',
+        'not_now_ends',
+        'stop_system_tray',
+        'uninstall_keeps_desktop_running',
+        'yes_cmd_and_powershell'
+    )
+    if ($rowKeys.Count -ne 6 -or ([string]::Join(',', $rowKeys) -cne [string]::Join(',', $expectedRowKeys))) {
+        throw 'result_json_unexpected_row_keys'
+    }
+    foreach ($rk in $expectedRowKeys) {
+        $val = $parsed.rows.$rk
+        if (-not ($val -is [bool]) -or $val -ne $true) {
+            throw 'result_json_row_not_true'
+        }
+    }
+}
+
+function Write-VerifiedStage2Result([string]$TargetPath, [string]$ExpectedTag, [string]$ExpectedSha256, [string]$StagedPath, [string]$SourcePath) {
+    Assert-InstallerHashesMatch $StagedPath $SourcePath $ExpectedSha256
+    $parent = Split-Path -Parent $TargetPath
+    if (-not [string]::IsNullOrWhiteSpace($parent) -and -not (Test-Path -LiteralPath $parent -PathType Container)) {
+        New-Item -ItemType Directory -Path $parent -Force | Out-Null
+    }
+    $leaf = Split-Path -Leaf $TargetPath
+    $tmpPath = Join-Path (if ($parent) { $parent } else { '.' }) ('.' + $leaf + '.tmp-' + [guid]::NewGuid().ToString('N'))
+    $payload = [ordered]@{
+        tag = $ExpectedTag
+        sha256 = $ExpectedSha256
+        rows = [ordered]@{
+            ask_once = $true
+            yes_cmd_and_powershell = $true
+            not_now_ends = $true
+            failed_completion_keeps_script_running = $true
+            stop_system_tray = $true
+            uninstall_keeps_desktop_running = $true
+        }
+    }
+    $exactJson = ($payload | ConvertTo-Json -Depth 4 -Compress)
+    try {
+        [System.IO.File]::WriteAllText($tmpPath, ($exactJson + "`n"), (New-Object System.Text.UTF8Encoding($false)))
+        $readback = [System.IO.File]::ReadAllText($tmpPath, [System.Text.Encoding]::UTF8)
+        Verify-Stage2ResultJson $readback $ExpectedTag $ExpectedSha256
+        if (Test-Path -LiteralPath $TargetPath) {
+            throw 'result_path_appeared_concurrently'
+        }
+        [System.IO.File]::Move($tmpPath, $TargetPath)
+        if (-not (Test-Path -LiteralPath $TargetPath -PathType Leaf)) {
+            throw 'result_path_missing_after_rename'
+        }
+        return $exactJson
+    } catch {
+        if (Test-Path -LiteralPath $tmpPath) {
+            Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue
+        }
+        if (Test-Path -LiteralPath $TargetPath) {
+            Remove-Item -LiteralPath $TargetPath -Force -ErrorAction SilentlyContinue
+        }
+        throw
+    }
+}
+
 function Resolve-And-Install-SignedDesktop([string]$LocalInstallerPath) {
-    $exePath = $null
+    # Stage the installer into a private, ACL-restricted directory under our own
+    # control BEFORE hashing, Authenticode verification, and execution (prevents TOCTOU).
+    $privateExeDir = Join-Path $root 'private-installer'
+    New-PrivateAclDirectory $privateExeDir
+    $stagedExePath = Join-Path $privateExeDir 'Avibe-signed-staged.exe'
+    $sourceExePath = ''
+
     if (-not [string]::IsNullOrWhiteSpace($LocalInstallerPath)) {
         if (-not (Test-Path -LiteralPath $LocalInstallerPath -PathType Leaf)) {
             throw 'installer_path_missing'
         }
-        $exePath = (Resolve-Path -LiteralPath $LocalInstallerPath).Path
+        $sourceExePath = (Resolve-Path -LiteralPath $LocalInstallerPath).Path
+        Copy-Item -LiteralPath $sourceExePath -Destination $stagedExePath -Force
+        $sourceShaAtCopy = (Get-FileHash -LiteralPath $sourceExePath -Algorithm SHA256).Hash.ToLowerInvariant()
+        $sha256 = (Get-FileHash -LiteralPath $stagedExePath -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($sha256 -cne $sourceShaAtCopy) { throw 'installer_copy_sha256_mismatch' }
     } else {
         $releaseBase = "https://github.com/avibe-bot/avibe/releases/download/$ReleaseTag"
         $exeName = "Avibe_${desktopVer}_x86_64-pc-windows-msvc.exe"
         $sumsName = "Avibe_${desktopVer}_x86_64-pc-windows-msvc.SHA256SUMS"
-        $exePath = Join-Path $root $exeName
-        $sumsPath = Join-Path $root $sumsName
+        $sumsPath = Join-Path $privateExeDir $sumsName
         Invoke-WebRequest -Uri "$releaseBase/$sumsName" -OutFile $sumsPath -MaximumRedirection 5 -TimeoutSec 60
-        Invoke-WebRequest -Uri "$releaseBase/$exeName" -OutFile $exePath -MaximumRedirection 5 -TimeoutSec 180
+        Invoke-WebRequest -Uri "$releaseBase/$exeName" -OutFile $stagedExePath -MaximumRedirection 5 -TimeoutSec 180
         $expectedLine = @(Get-Content -LiteralPath $sumsPath | Where-Object { $_ -match ([regex]::Escape($exeName) + '$') })
         if ($expectedLine.Count -ne 1) { throw 'sha256sums_entry_missing' }
         $expectedSha = ($expectedLine[0].Trim() -split '\s+')[0].ToLowerInvariant()
-        $actualSha = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
-        if ($actualSha -cne $expectedSha) { throw 'installer_sha256_mismatch' }
+        $sha256 = (Get-FileHash -LiteralPath $stagedExePath -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($sha256 -cne $expectedSha) { throw 'installer_sha256_mismatch' }
     }
 
-    $sha256 = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
-    $sig = Get-AuthenticodeSignature -LiteralPath $exePath
+    $sig = Get-AuthenticodeSignature -LiteralPath $stagedExePath
     if ($sig.Status -ne 'Valid') { throw "authenticode_invalid_$($sig.Status)" }
 
-    $setup = Start-Process -FilePath $exePath -ArgumentList @('/S', "/D=$desktopInstallDir") -Wait -PassThru
+    # Re-hash the staged copy immediately before invoking the installer.
+    Assert-InstallerHashesMatch $stagedExePath $sourceExePath $sha256
+
+    $setup = Start-Process -FilePath $stagedExePath -ArgumentList @('/S', "/D=$desktopInstallDir") -Wait -PassThru
     if ($setup.ExitCode -ne 0) { throw "nsis_silent_install_failed_$($setup.ExitCode)" }
     $shellExe = Join-Path $desktopInstallDir 'avibe-desktop.exe'
     $manifestPath = Join-Path $desktopInstallDir 'runtime\runtime-manifest.json'
@@ -363,7 +479,8 @@ function Resolve-And-Install-SignedDesktop([string]$LocalInstallerPath) {
     $slotSubdir = Join-Path $manifest.runtime_version $manifest.archive_sha256.Substring(0, 16)
     $runnerExtractedSlot = Join-Path (Join-Path $appLocalDataDir 'runtime') $slotSubdir
     return [ordered]@{
-        exe_path = $exePath
+        exe_path = $stagedExePath
+        source_exe_path = $sourceExePath
         sha256 = $sha256
         shell_exe = $shellExe
         manifest_path = $manifestPath
@@ -445,9 +562,8 @@ function Test-VibeVersionFromShell([string]$ShellFile, [string[]]$ShellArgs) {
 if ($effectiveMode -eq 'stage2_gate') {
     if ([string]::IsNullOrWhiteSpace($InstallerPath)) { throw 'stage2_installer_path_required' }
     if ([string]::IsNullOrWhiteSpace($ResultPath)) { throw 'stage2_result_path_required' }
-    if (Test-Path -LiteralPath $ResultPath) {
-        Remove-Item -LiteralPath $ResultPath -Force -ErrorAction SilentlyContinue
-    }
+    # Strict pre-run cleanup: refuse to run if a pre-existing ResultPath cannot be removed.
+    Remove-PreexistingResultPath $ResultPath
 
     $rows = [ordered]@{
         ask_once = $false
@@ -458,6 +574,8 @@ if ($effectiveMode -eq 'stage2_gate') {
         uninstall_keeps_desktop_running = $false
     }
     $installerSha256 = ''
+    $stagedExePath = ''
+    $sourceExePath = ''
     $runtimeId = ''
     $stableExe = Join-Path $isoBin 'vibe.exe'
     $trampCmd = Join-Path $isoBin 'vibe.cmd'
@@ -469,6 +587,8 @@ if ($effectiveMode -eq 'stage2_gate') {
         $wheelPath = Build-CommitWheel
         $installed = Resolve-And-Install-SignedDesktop $InstallerPath
         $installerSha256 = $installed.sha256
+        $stagedExePath = $installed.exe_path
+        $sourceExePath = $installed.source_exe_path
         $shellExe = $installed.shell_exe
         $bundledPython = $installed.bundled_python
         $runtimeId = $installed.runtime_id
@@ -801,37 +921,42 @@ if ($effectiveMode -eq 'stage2_gate') {
         $rows.uninstall_keeps_desktop_running -eq $true -and
         $installerSha256 -cmatch '^[0-9a-f]{64}$'
     )
-    if ($allTrue) {
-        $payload = [ordered]@{
-            tag = $ReleaseTag
-            sha256 = $installerSha256
-            rows = [ordered]@{
-                ask_once = $true
-                yes_cmd_and_powershell = $true
-                not_now_ends = $true
-                failed_completion_keeps_script_running = $true
-                stop_system_tray = $true
-                uninstall_keeps_desktop_running = $true
+    $stage2Succeeded = $false
+    try {
+        if ($allTrue) {
+            # Re-verify BOTH staged copy and source InstallerPath hashes against
+            # $installerSha256, write to a temp file in the same directory, verify
+            # by re-reading and parsing, then atomically rename into place.
+            $exactJson = Write-VerifiedStage2Result $ResultPath $ReleaseTag $installerSha256 $stagedExePath $sourceExePath
+            $stage2Succeeded = $true
+            Write-Output $exactJson
+        }
+    } catch {
+        $msg = $_.Exception.Message
+        $failureCode = if ($msg -cmatch '^[a-z][a-z0-9_]{2,79}$') { $msg } else { $_.Exception.GetType().Name }
+        $stage2Succeeded = $false
+    } finally {
+        if (-not $stage2Succeeded) {
+            if (Test-Path -LiteralPath $ResultPath) {
+                Remove-Item -LiteralPath $ResultPath -Force
+            }
+            if (Test-Path -LiteralPath $ResultPath) {
+                throw 'failed_to_remove_result_path_on_failure'
             }
         }
-        $exactJson = ($payload | ConvertTo-Json -Depth 4 -Compress)
-        Write-Utf8NoBom $ResultPath ($exactJson + "`n")
-        Write-Output $exactJson
-        exit 0
-    } else {
-        if (Test-Path -LiteralPath $ResultPath) {
-            Remove-Item -LiteralPath $ResultPath -Force -ErrorAction SilentlyContinue
-        }
-        $closedSummary = [ordered]@{
-            verdict = 'FAIL'
-            mode = 'stage2_gate'
-            tag = $ReleaseTag
-            failure_reason = if ($failureCode) { $failureCode } else { 'incomplete_rows' }
-            rows = $rows
-        } | ConvertTo-Json -Depth 4 -Compress
-        Write-Output $closedSummary
-        exit 1
     }
+    if ($stage2Succeeded) {
+        exit 0
+    }
+    $closedSummary = [ordered]@{
+        verdict = 'FAIL'
+        mode = 'stage2_gate'
+        tag = $ReleaseTag
+        failure_reason = if ($failureCode) { $failureCode } else { 'incomplete_rows' }
+        rows = $rows
+    } | ConvertTo-Json -Depth 4 -Compress
+    Write-Output $closedSummary
+    exit 1
 }
 
 # ===========================================================================

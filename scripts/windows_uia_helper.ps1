@@ -157,6 +157,59 @@ function Invoke-ElementSemantically($Element) {
     return 'none'
 }
 
+function Test-ElementVisibleOnScreen($IsOffscreen, $Rect) {
+    if ($IsOffscreen -eq $true) { return $false }
+    if ($null -eq $Rect) { return $false }
+    if ($Rect.IsEmpty) { return $false }
+    return ($Rect.Width -gt 0 -and $Rect.Height -gt 0)
+}
+
+function Evaluate-UiaSnapshot($Snapshot, [string]$ActionName, [string[]]$Expected, [string[]]$Forbidden, [int]$MinVisibleNodes) {
+    $expCount = @($Expected).Count
+    $forbCount = @($Forbidden).Count
+    $expMatched = 0
+    foreach ($t in @($Expected)) {
+        if (Test-ContainsText @($Snapshot.visible_norm_blobs) ([string]$Snapshot.visible_joined_norm) $t) {
+            $expMatched += 1
+        }
+    }
+    # Absence checks inspect ALL readable elements (including off-screen / zero-size)
+    # so a hidden or off-screen Ask dialog / Settings row still fails an absence check.
+    $forbHits = 0
+    foreach ($t in @($Forbidden)) {
+        if (Test-ContainsText @($Snapshot.all_norm_blobs) ([string]$Snapshot.all_joined_norm) $t) {
+            $forbHits += 1
+        }
+    }
+    $readErrors = [int]$Snapshot.read_error_count
+    $hasAbsenceCheck = ($forbCount -gt 0)
+    $docVisible = ([int]$Snapshot.document_count -gt 0)
+    $visibleNodes = [int]$Snapshot.visible_nodes_visited
+    $ok = $false
+    $err = $null
+
+    if ($hasAbsenceCheck -and $readErrors -gt 0) {
+        $ok = $false
+        $err = 'uia_read_errors_during_absence_check'
+    } elseif ($ActionName -eq 'inspect') {
+        $ok = $docVisible
+    } elseif ($ActionName -eq 'check-text') {
+        $ok = ($docVisible -and ($visibleNodes -ge $MinVisibleNodes) -and ($expMatched -eq $expCount) -and ($forbHits -eq 0))
+    } elseif ($ActionName -eq 'open-settings') {
+        $ok = ($docVisible -and ($expMatched -eq $expCount) -and ($forbHits -eq 0))
+    }
+
+    return [ordered]@{
+        ok = $ok
+        error = $err
+        expected_matched_count = $expMatched
+        forbidden_hit_count = $forbHits
+        read_error_count = $readErrors
+        visible_nodes_visited = $visibleNodes
+        hydrated = ($docVisible -and ($visibleNodes -ge $MinVisibleNodes))
+    }
+}
+
 function Walk-Tree([IntPtr]$Hwnd, [string]$VerHint, [string]$BtnRegex) {
     $root = [System.Windows.Automation.AutomationElement]::FromHandle($Hwnd)
     $all = $root.FindAll(
@@ -166,26 +219,51 @@ function Walk-Tree([IntPtr]$Hwnd, [string]$VerHint, [string]$BtnRegex) {
     $docCount = 0
     $buttonCount = 0
     $popoverCount = 0
+    $visibleNodes = 0
+    $offscreenSkipped = 0
+    $readErrorCount = 0
     $badges = @()
     $matchedButtons = @()
-    $rawNames = New-Object 'System.Collections.Generic.List[string]'
-    $normBlobs = New-Object 'System.Collections.Generic.List[string]'
+    $visibleRawNames = New-Object 'System.Collections.Generic.List[string]'
+    $visibleNormBlobs = New-Object 'System.Collections.Generic.List[string]'
+    $allRawNames = New-Object 'System.Collections.Generic.List[string]'
+    $allNormBlobs = New-Object 'System.Collections.Generic.List[string]'
     $escapedHint = if ($VerHint) { [regex]::Escape($VerHint) } else { '' }
 
     for ($i = 0; $i -lt $all.Count; $i++) {
         $el = $all.Item($i)
         try {
             $cur = $el.Current
-            $ct = if ($cur.ControlType) { $cur.ControlType.ProgrammaticName } else { 'unknown' }
-            if ($ct -eq 'ControlType.Document') { $docCount += 1 }
-            if ($ct -eq 'ControlType.Button') { $buttonCount += 1 }
+            if ($null -eq $cur.ControlType) {
+                $readErrorCount += 1
+                continue
+            }
+            $ct = $cur.ControlType.ProgrammaticName
             $name = if ($null -ne $cur.Name) { [string]$cur.Name } else { '' }
             $locType = if ($null -ne $cur.LocalizedControlType) { [string]$cur.LocalizedControlType } else { '' }
+            $isVisible = Test-ElementVisibleOnScreen $cur.IsOffscreen $cur.BoundingRectangle
+
             if (-not [string]::IsNullOrWhiteSpace($name)) {
-                $rawNames.Add($name)
-                $norm = Normalize-UiText $name
-                if (-not [string]::IsNullOrWhiteSpace($norm)) {
-                    $normBlobs.Add($norm)
+                $allRawNames.Add($name)
+                $normAll = Normalize-UiText $name
+                if (-not [string]::IsNullOrWhiteSpace($normAll)) {
+                    $allNormBlobs.Add($normAll)
+                }
+            }
+
+            if (-not $isVisible) {
+                $offscreenSkipped += 1
+                continue
+            }
+
+            $visibleNodes += 1
+            if ($ct -eq 'ControlType.Document') { $docCount += 1 }
+            if ($ct -eq 'ControlType.Button') { $buttonCount += 1 }
+            if (-not [string]::IsNullOrWhiteSpace($name)) {
+                $visibleRawNames.Add($name)
+                $normVis = Normalize-UiText $name
+                if (-not [string]::IsNullOrWhiteSpace($normVis)) {
+                    $visibleNormBlobs.Add($normVis)
                 }
             }
 
@@ -201,29 +279,25 @@ function Walk-Tree([IntPtr]$Hwnd, [string]$VerHint, [string]$BtnRegex) {
                 $name -match '(?i)(Version\s*&\s*Update|Build\s*&\s*Version|Check for updates|Pre-release|Auto-update|Up to date)') {
                 $popoverCount += 1
             }
-        } catch { }
+        } catch {
+            $readErrorCount += 1
+        }
     }
-    $joinedNorm = Normalize-UiText ([string]::Join(' ', $rawNames.ToArray()))
     return [ordered]@{
         nodes_visited = $all.Count
+        visible_nodes_visited = $visibleNodes
+        offscreen_skipped_count = $offscreenSkipped
+        read_error_count = $readErrorCount
         document_count = $docCount
         button_count = $buttonCount
         popover_count = $popoverCount
         badges = $badges
         matched_buttons = $matchedButtons
-        norm_blobs = $normBlobs.ToArray()
-        joined_norm = $joinedNorm
+        visible_norm_blobs = $visibleNormBlobs.ToArray()
+        visible_joined_norm = Normalize-UiText ([string]::Join(' ', $visibleRawNames.ToArray()))
+        all_norm_blobs = $allNormBlobs.ToArray()
+        all_joined_norm = Normalize-UiText ([string]::Join(' ', $allRawNames.ToArray()))
     }
-}
-
-function Count-TextMatches($Tree, [string[]]$Texts) {
-    $count = 0
-    foreach ($t in @($Texts)) {
-        if (Test-ContainsText $Tree.norm_blobs $Tree.joined_norm $t) {
-            $count += 1
-        }
-    }
-    return $count
 }
 
 $expectedTexts = @(Load-TextList $ExpectedTextsFile)
@@ -235,6 +309,9 @@ $result = [ordered]@{
     hwnd_found = $false
     webview2_document_visible = $false
     nodes_visited = 0
+    visible_nodes_visited = 0
+    offscreen_skipped_count = 0
+    read_error_count = 0
     button_count = 0
     pattern_used = 'none'
     popover_opened = $false
@@ -271,12 +348,12 @@ try {
     }
 
     $tree = $null
+    $eval = $null
     $pollDeadline = (Get-Date).AddSeconds($TimeoutSec)
     while ((Get-Date) -lt $pollDeadline) {
         $tree = Walk-Tree $hwnd $VersionHint $effectiveBtnRegex
-        $expHits = Count-TextMatches $tree $expectedTexts
-        $forbHits = Count-TextMatches $tree $forbiddenTexts
-        $hydrated = ($tree.document_count -gt 0) -and ($tree.nodes_visited -ge $MinNodes)
+        $eval = Evaluate-UiaSnapshot $tree $Action $expectedTexts $forbiddenTexts $MinNodes
+        $absenceClean = ($forbiddenTexts.Count -eq 0) -or ($tree.read_error_count -eq 0)
         $ready = $false
         if ($Action -eq 'inspect') {
             $ready = ($tree.document_count -gt 0)
@@ -285,14 +362,14 @@ try {
         } elseif ($Action -in @('click-button', 'click-migration-action')) {
             $ready = ($tree.document_count -gt 0) -and (@($tree.matched_buttons).Count -gt 0)
         } elseif ($Action -eq 'open-settings') {
-            $ready = $hydrated -and ((@($tree.matched_buttons).Count -gt 0) -or ($expectedTexts.Count -gt 0 -and $expHits -eq $expectedTexts.Count))
+            $ready = $eval.hydrated -and ((@($tree.matched_buttons).Count -gt 0) -or ($expectedTexts.Count -gt 0 -and $eval.expected_matched_count -eq $expectedTexts.Count))
         } elseif ($Action -eq 'check-text') {
             if ($WaitForExpected) {
-                $ready = $hydrated -and ($expHits -eq $expectedTexts.Count) -and ($forbHits -eq 0)
+                $ready = $eval.hydrated -and $absenceClean -and ($eval.expected_matched_count -eq $expectedTexts.Count) -and ($eval.forbidden_hit_count -eq 0)
             } elseif ($WaitForAbsent) {
-                $ready = $hydrated -and ($forbHits -eq 0)
+                $ready = $eval.hydrated -and $absenceClean -and ($eval.forbidden_hit_count -eq 0)
             } else {
-                $ready = $hydrated
+                $ready = $eval.hydrated -and $absenceClean
             }
         }
         if ($ready) { break }
@@ -300,23 +377,24 @@ try {
     }
 
     if ($null -eq $tree) { throw 'uia_tree_unavailable' }
+    $eval = Evaluate-UiaSnapshot $tree $Action $expectedTexts $forbiddenTexts $MinNodes
     $result.webview2_document_visible = ($tree.document_count -gt 0)
     $result.nodes_visited = $tree.nodes_visited
+    $result.visible_nodes_visited = $tree.visible_nodes_visited
+    $result.offscreen_skipped_count = $tree.offscreen_skipped_count
+    $result.read_error_count = $tree.read_error_count
     $result.button_count = $tree.button_count
-    $result.expected_matched_count = Count-TextMatches $tree $expectedTexts
-    $result.forbidden_hit_count = Count-TextMatches $tree $forbiddenTexts
+    $result.expected_matched_count = $eval.expected_matched_count
+    $result.forbidden_hit_count = $eval.forbidden_hit_count
 
     if ($Action -eq 'inspect') {
-        $result.ok = $result.webview2_document_visible
+        $result.ok = $eval.ok
+        $result.error = $eval.error
     } elseif ($Action -eq 'check-text') {
-        $result.ok = (
-            $result.webview2_document_visible -and
-            ($result.nodes_visited -ge $MinNodes) -and
-            ($result.expected_matched_count -eq $expectedTexts.Count) -and
-            ($result.forbidden_hit_count -eq 0)
-        )
+        $result.ok = $eval.ok
+        $result.error = $eval.error
     } elseif ($Action -eq 'open-settings') {
-        if ($expectedTexts.Count -gt 0 -and $result.expected_matched_count -eq $expectedTexts.Count) {
+        if ($expectedTexts.Count -gt 0 -and $eval.expected_matched_count -eq $expectedTexts.Count) {
             $result.pattern_used = 'already_open'
         } else {
             if (@($tree.matched_buttons).Count -gt 0) {
@@ -327,8 +405,8 @@ try {
             while ((Get-Date) -lt $navDeadline) {
                 Start-Sleep -Milliseconds 700
                 $tree = Walk-Tree $hwnd $VersionHint $effectiveBtnRegex
-                $expNow = Count-TextMatches $tree $expectedTexts
-                if ($expectedTexts.Count -eq 0 -or $expNow -eq $expectedTexts.Count) {
+                $evalNow = Evaluate-UiaSnapshot $tree 'open-settings' $expectedTexts $forbiddenTexts $MinNodes
+                if ($expectedTexts.Count -eq 0 -or $evalNow.expected_matched_count -eq $expectedTexts.Count) {
                     $opened = $true
                     break
                 }
@@ -342,8 +420,8 @@ try {
                 while ((Get-Date) -lt $fbDeadline) {
                     Start-Sleep -Milliseconds 700
                     $tree = Walk-Tree $hwnd $VersionHint $effectiveBtnRegex
-                    $expNow = Count-TextMatches $tree $expectedTexts
-                    if ($expectedTexts.Count -eq 0 -or $expNow -eq $expectedTexts.Count) {
+                    $evalNow = Evaluate-UiaSnapshot $tree 'open-settings' $expectedTexts $forbiddenTexts $MinNodes
+                    if ($expectedTexts.Count -eq 0 -or $evalNow.expected_matched_count -eq $expectedTexts.Count) {
                         break
                     }
                 }
@@ -351,15 +429,17 @@ try {
         }
         Start-Sleep -Milliseconds 1500
         $tree = Walk-Tree $hwnd $VersionHint $effectiveBtnRegex
+        $eval = Evaluate-UiaSnapshot $tree 'open-settings' $expectedTexts $forbiddenTexts $MinNodes
+        $result.webview2_document_visible = ($tree.document_count -gt 0)
         $result.nodes_visited = $tree.nodes_visited
+        $result.visible_nodes_visited = $tree.visible_nodes_visited
+        $result.offscreen_skipped_count = $tree.offscreen_skipped_count
+        $result.read_error_count = $tree.read_error_count
         $result.button_count = $tree.button_count
-        $result.expected_matched_count = Count-TextMatches $tree $expectedTexts
-        $result.forbidden_hit_count = Count-TextMatches $tree $forbiddenTexts
-        $result.ok = (
-            $result.webview2_document_visible -and
-            ($result.expected_matched_count -eq $expectedTexts.Count) -and
-            ($result.forbidden_hit_count -eq 0)
-        )
+        $result.expected_matched_count = $eval.expected_matched_count
+        $result.forbidden_hit_count = $eval.forbidden_hit_count
+        $result.ok = $eval.ok
+        $result.error = $eval.error
     } elseif ($Action -eq 'click-version-chip') {
         if (@($tree.badges).Count -eq 0) { throw 'version_chip_not_found' }
         $before = $tree.popover_count
