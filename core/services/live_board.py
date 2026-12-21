@@ -9,7 +9,7 @@ from itertools import chain, islice, repeat
 
 from sqlalchemy.engine import Connection
 
-from core.bots import bot_display_name, list_bots_by_recent_use
+from core.bots import bot_display_name, bot_handle_for_session_id, list_bots_by_recent_use
 from core.services import who_digest
 from core.services.who import COUNT_WINDOW, Roster, _chunks, _DetailBatch, _instant, _placeholders
 from storage import context_visibility, envelopes, inbox_questions
@@ -141,7 +141,7 @@ def _bots(roster, context, language):
 def _tree(conn, chat, candidates, bots):
     # Use the Session's creation parent, not a later run on a reused Session.
     # Resolve only today's paths. A missing or unreadable chat ends the path.
-    paths, children, tops = {}, defaultdict(list), {}
+    paths, children, tops = {}, defaultdict(set), {}
     with context_visibility.scope(conn) as mask:
         edge = inbox_questions.dispatch_edge(conn, mask)
         for sid, card in candidates.items():
@@ -152,25 +152,31 @@ def _tree(conn, chat, candidates, bots):
                 if not link or not (parent := link[0]) or parent in path:
                     break
                 if not chat(parent):
-                    if len(path) == 1 and card['state'] == 'stuck':
-                        gone = conn.exec_driver_sql('SELECT status FROM agent_sessions WHERE id=?',
-                                                    (parent,)).scalar() != 'active'
+                    # Never distinguish an unreadable dispatcher from an absent one.
+                    gone = len(path) == 1 and card['state'] == 'stuck'
                     break
                 path.append(parent)
-            if len(path) > 1:
-                children[path[1]].append(card)
+            # Keep every readable hop, including quiet bridges and the Bot's
+            # direct dispatches. Shared paths must not duplicate panel rows.
+            for child, parent in zip(path, path[1:]):
+                children[parent].add(child)
             bot = bots.get(path[-1])
             if bot and len(path) > 1:
                 path.pop()  # A Bot's own card has no dots and never inherits work.
             paths[sid] = path
-            tops[path[-1]] = card['lane_bot_handle'] = bot['handle'] if bot else None
+            # A path that stops at the depth limit knows less than a shorter
+            # path to the same top. Never erase a resolved lane.
+            if bot or path[-1] not in tops:
+                tops[path[-1]] = bot['handle'] if bot else None
             surfaced = card.pop('surfaced')
             if gone or (len(path) > 1 and (card['asks_open'] or surfaced or
                                            next(inbox_questions._humans(conn, mask, sid), False))):
                 card['risen'] = True
                 if len(path) > 1:
                     card['dispatched_by_session_id'] = path[1]
-                    card['dispatched_by_title'] = chat(path[1]).title
+                    card['dispatched_by_title'] = chat(path[1]).title or path[1]
+    for sid, path in paths.items():
+        candidates[sid]['lane_bot_handle'] = tops[path[-1]]
     return paths, children, tops
 
 
@@ -186,17 +192,13 @@ def _fold(cards, paths):
         for ancestor in path[1:]:
             if ancestor in counts:
                 counts[ancestor][own['state'][0]] += 1
-    # Keep the start for a quiet intermediate parent too: its panel can be
-    # requested even though it is neither a card nor a candidate today.
-    working = {sid: min(times, key=lambda stamp: _instant(stamp) or datetime.max.replace(tzinfo=timezone.utc))
-               for sid, times in starts.items()}
     for sid, card in cards.items():
         under = counts[sid]
         dots = chain.from_iterable(repeat(key, n) for key, n in under.items())
         card.update(under_counts=under, under_total=sum(under.values()), under=list(islice(dots, _DOTS)))
         if under['g']:
-            card.update(state='go', state_source='system', blocked=False, state_at=working[sid])
-    return working
+            since = min(starts[sid], key=lambda stamp: _instant(stamp) or datetime.max.replace(tzinfo=timezone.utc))
+            card.update(state='go', state_source='system', blocked=False, state_at=since)
 
 
 @dataclass
@@ -204,7 +206,6 @@ class Snapshot:
     feed: dict
     cards: dict
     children: dict
-    working: dict
     window_full: bool
 
 
@@ -226,15 +227,18 @@ def dispatches(conn, context, snapshot: Snapshot, sid: str) -> dict | None:
         target = next(_classify(roster, context, roster.now.astimezone().date(), [sid], synthesize=True), None)
         if not target:
             return None
-        if sid in snapshot.working:
-            target.update(state='go', state_at=snapshot.working[sid], blocked=False)
+    names = {bot['handle']: bot['name'] for bot in snapshot.feed['bots']}
+    parent = lane['dispatched_by_session_id']
     head = {k: target[k] for k in ('session_id', 'title', 'state', 'state_at', 'blocked', 'line')}
-    head.update(dispatched_by_session_id=lane['dispatched_by_session_id'], dispatched_by_title=lane['dispatched_by_title'])
-    if lane['bot_handle']:
-        head['title'] = next((b['name'] for b in snapshot.feed['bots'] if b['handle'] == lane['bot_handle']), head['title'])
-    if not conn.exec_driver_sql('SELECT 1 FROM session_turns WHERE session_id=? LIMIT 1', (sid,)).first():
+    head['title'] = names.get(lane['bot_handle'], head['title'])
+    head['dispatched_by_session_id'] = parent
+    head['dispatched_by_title'] = names.get(bot_handle_for_session_id(parent), lane['dispatched_by_title'] or parent)
+    if head['state'] != 'go' and not conn.exec_driver_sql(
+        'SELECT 1 FROM session_turns WHERE session_id=? LIMIT 1', (sid,),
+    ).first():
         head['state_at'] = None
-    direct = sorted(snapshot.children.get(sid, ()), key=_dispatch_priority)
+    direct = sorted((snapshot.cards[child] for child in snapshot.children.get(sid, ()) if child in snapshot.cards),
+                    key=_dispatch_priority)
     more = max(0, sum(c['state'] == 'done' for c in direct) - _FINISHED)
     fields = ('session_id', 'title', 'state', 'state_at', 'line', 'asks_open', 'blocked',
               'under', 'under_total', 'under_counts')
@@ -250,7 +254,7 @@ def read_snapshot(conn: Connection, context: AuthorizationContext, language: str
         counts = dict(stuck=0, go=0, wait=0, done=0)
         if not source.enabled():
             off = dict(enabled=False, bots=[], sessions=[], truncated=False, omitted=0, omitted_by_state=counts)
-            return Snapshot(off, {}, {}, {}, False)
+            return Snapshot(off, {}, {}, False)
         roster = Roster(conn, None, now or datetime.now(timezone.utc), digests=source)
         today = roster.now.astimezone().date()
         # Resolve local midnight independently of the current DST offset.
@@ -266,12 +270,15 @@ def read_snapshot(conn: Connection, context: AuthorizationContext, language: str
         cards = {c['session_id']: c for c in _classify(roster, context, today, readable)}
         total = len(cards)
         paths, children, tops = _tree(conn, chat, cards, bots)
-        for card in _classify(roster, context, today, list(tops.keys() - cards.keys()), synthesize=True):
+        # Quiet leads and intermediates provide navigation but add no dots
+        # or Sessions to the day's count. Only the tops become board cards.
+        quiet = set(chain.from_iterable(paths.values())) - cards.keys()
+        for card in _classify(roster, context, today, list(quiet), synthesize=True):
             sid = card['session_id']
             card.pop('surfaced')
-            card['lane_bot_handle'] = tops[sid]
+            card['lane_bot_handle'] = tops.get(sid)
             cards[sid] = card
-        working = _fold(cards, paths)
+        _fold(cards, paths)
         for sid, bot in bots.items():
             if sid in cards:
                 cards[sid]['title'] = bot['name']
@@ -282,7 +289,7 @@ def read_snapshot(conn: Connection, context: AuthorizationContext, language: str
         omitted = max(0, len(ranked) - LIMIT)
         feed = dict(enabled=True, bots=list(bots.values()), sessions=ranked[:LIMIT], total=total,
                     truncated=window_full or omitted > 0, omitted=omitted, omitted_by_state=counts)
-        return Snapshot(feed, cards, children, working, window_full)
+        return Snapshot(feed, cards, children, window_full)
 
 
 def read_board(conn: Connection, context: AuthorizationContext, language: str, *, now: datetime | None = None) -> dict:

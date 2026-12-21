@@ -10,7 +10,7 @@ from alembic import command
 import pytest
 from sqlalchemy import event
 
-from core.services.live_board import read_board
+from core.services.live_board import dispatches, read_board, read_snapshot
 from core.services.who import Roster, set_line
 from storage import migrations, session_digest
 from storage.db import get_cached_sqlite_engine
@@ -284,7 +284,10 @@ def test_only_permanent_bot_sessions_take_their_lane_display_name(db):
     _run(db, 'worker', main, 'dispatch')
     for sid in (main, team, 'worker'):
         _turn(db, sid, None if sid in (main, team) else 'completed')
-    board = read_board(db, MEMBER, 'zh', now=NOW)
+    snapshot = read_snapshot(db, MEMBER, 'zh', now=NOW)
+    board = snapshot.feed
+    head = dispatches(db, MEMBER, snapshot, 'worker')['self']
+    assert (head['dispatched_by_session_id'], head['dispatched_by_title']) == (main, '歪比')
     assert [bot['name'] for bot in board['bots']] == ['歪比', 'Team']
     assert {c['session_id']: c['title'] for c in board['sessions']} == {
         main: '歪比', team: 'Team', 'worker': 'Lane worker',
@@ -419,8 +422,6 @@ def test_dispatches_never_connect_through_a_private_chat(management_http, tmp_pa
 
 
 def test_panel_lists_only_direct_dispatches_with_tree_states_then_five_latest_finishes(db):
-    from core.services.live_board import dispatches, read_snapshot
-
     _busy_day(db)
     snapshot = read_snapshot(db, OWNER, 'en', now=NOW)
     lead = dispatches(db, OWNER, snapshot, 'lead0')
@@ -439,9 +440,38 @@ def test_panel_lists_only_direct_dispatches_with_tree_states_then_five_latest_fi
     assert dispatches(db, OWNER, snapshot, 'ses_team')['rows'][0]['session_id'] == 'lead0'
 
 
-def test_dispatch_panel_knows_a_quiet_intermediate_parent_with_no_turn(db):
-    from core.services.live_board import dispatches, read_snapshot
+def test_stuck_child_does_not_reveal_whether_a_private_dispatcher_is_active(db):
+    session_digest.update_settings(db, {'enabled': True})
+    db.execute(scopes.insert().values(id='private', platform='avibe', scope_type='private_agent_run',
+               native_id='private', is_private=1, supports_threads=0, metadata_json='{}',
+               first_seen_at=_stamp(OLD), last_seen_at=_stamp(OLD), updated_at=_stamp(OLD)))
+    session(db, 'secret', scope='private')
+    session(db, 'worker')
+    _run(db, 'worker', 'secret', 'dispatch')
+    _turn(db, 'worker', 'failed')
+    before = _cards(db, MEMBER)['worker']
+    db.exec_driver_sql("UPDATE agent_sessions SET status='archived' WHERE id='secret'")
+    assert before == _cards(db, MEMBER)['worker']
+    assert before['risen'] and before['dispatched_by_session_id'] is before['dispatched_by_title'] is None
 
+
+def test_deep_path_at_the_depth_limit_cannot_erase_a_known_bot_lane(db):
+    session_digest.update_settings(db, {'enabled': True})
+    bot = _bot(db, 'team', 'Team')
+    for i in range(1, 10):
+        session(db, str(i))
+        _run(db, str(i), str(i - 1) if i > 1 else bot, f'run{i}')
+    # The nearer, live child is classified first. The last path ends at 1.
+    _turn(db, '2', None)
+    _turn(db, '9')
+    snapshot = read_snapshot(db, MEMBER, 'en', now=NOW)
+    top = next(c for c in snapshot.feed['sessions'] if c['session_id'] == '1')
+    assert top['synthesized'] and top['lane_bot_handle'] == 'team'
+    assert top['under'] == ['g', 'd']
+    assert [r['session_id'] for r in dispatches(db, MEMBER, snapshot, bot)['rows']] == ['1']
+
+
+def test_dispatch_panel_knows_a_quiet_intermediate_parent_with_no_turn(db):
     session_digest.update_settings(db, {'enabled': True})
     for sid in ('top', 'quiet', 'leaf'):
         session(db, sid)
@@ -449,9 +479,15 @@ def test_dispatch_panel_knows_a_quiet_intermediate_parent_with_no_turn(db):
     _run(db, 'leaf', 'quiet', 'nested')
     _turn(db, 'leaf', None)
     snapshot = read_snapshot(db, MEMBER, 'en', now=NOW)
-    assert 'quiet' not in snapshot.cards
+    assert 'quiet' not in {c['session_id'] for c in snapshot.feed['sessions']}
+    top = next(c for c in snapshot.feed['sessions'] if c['session_id'] == 'top')
+    assert top['synthesized'] and top['under_total'] == 1 and snapshot.feed['total'] == 1
+    root = dispatches(db, MEMBER, snapshot, 'top')
+    assert root['self']['state_at'] == top['state_at'] == _stamp(MIDNIGHT)
+    middle, = root['rows']
+    assert middle['session_id'] == 'quiet' and middle['state'] == 'go' and middle['under'] == ['g']
     panel = dispatches(db, MEMBER, snapshot, 'quiet')
-    assert panel['self']['state'] == 'go' and panel['self']['state_at'] is None
+    assert panel['self']['state'] == 'go' and panel['self']['state_at'] == _stamp(MIDNIGHT)
     assert panel['self']['dispatched_by_session_id'] == 'top'
     assert [r['session_id'] for r in panel['rows']] == ['leaf']
 
@@ -571,11 +607,9 @@ def test_history_reads_are_keyed_and_live_work_survives_full_daily_window(db):
             plans.update(row[3] for row in cursor.execute('EXPLAIN QUERY PLAN ' + sql, params))
 
     event.listen(db, 'before_cursor_execute', explain)
-    from core.services.live_board import dispatches, read_snapshot
-
     snapshot = read_snapshot(db, OWNER, 'en', now=NOW)
     board = snapshot.feed
-    assert dispatches(db, OWNER, snapshot, 'overnight')['self']['state'] == 'go'
+    assert dispatches(db, OWNER, snapshot, '0')['self']['state'] == 'done'
     assert any('SEARCH session_turns ' in p and 'session_id=?' in p and 'COVERING' in p for p in plans), plans
     assert board['omitted'] == 3 and board['omitted_by_state'] == dict(stuck=0, go=0, wait=0, done=3)
     cards = {c['session_id']: c for c in board['sessions']}
