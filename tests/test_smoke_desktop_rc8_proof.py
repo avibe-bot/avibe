@@ -274,3 +274,232 @@ def test_evaluate_r6_lock_30s_migrating_card_checks_duration_second_line_and_aut
     )
     assert "Signed-DMG RC8 migration proof (gh-v3.2.15rc8, prior Desktop gh-v3.2.15rc7)" in md
     assert "| R6 | PASS |" in md
+
+
+def _ax_text(label: str) -> object:
+    from scripts import macos_ax_helper as ax_helper
+
+    return ax_helper.AXNode(
+        role="AXStaticText",
+        subrole="",
+        depth=2,
+        in_web_area=True,
+        dom_id="",
+        identifier="",
+        labels=(label,),
+        frame=None,
+        actions=(),
+    )
+
+
+def _ax_retry_button(label: str) -> object:
+    from scripts import macos_ax_helper as ax_helper
+
+    return ax_helper.AXNode(
+        role="AXButton",
+        subrole="",
+        depth=2,
+        in_web_area=True,
+        dom_id="retry",
+        identifier="",
+        labels=(label,),
+        frame=(100, 100, 80, 30),
+        actions=("AXPress",),
+    )
+
+
+def test_r6_window_rejects_startup_only_labels_when_post_503_hold_is_blank():
+    """[P1] Startup-only labels before 503 at t=75s with blank post-503 hold scans must FAIL closed."""
+    copy = rc8.load_rc8_i18n_contract(rc8.REPO_ROOT)
+    clock = [0.0]
+
+    def now_fn() -> float:
+        return clock[0]
+
+    def sleep_fn(dt: float) -> None:
+        clock[0] += dt
+
+    def probe_ready(timeout: float = 1.5) -> tuple[int | None, dict[str, object]]:
+        if clock[0] >= 75.0:
+            return 503, {"schema_version": 1, "product": "avibe", "ready": False, "code": "database_migrating"}
+        return None, {}
+
+    def walk_ax(_pid: int) -> list[object]:
+        # Both labels appear ONLY during cold startup (before the first 503 at t=75s);
+        # every scan inside the post-503 hold window is blank.
+        if clock[0] < 75.0:
+            return [_ax_text(copy["bootstrap_starting"]), _ax_text(copy["bootstrap_database_migrating"])]
+        return []
+
+    obs = rc8._observe_r6_migrating_window(
+        pid=1234,
+        poll_exited=lambda: None,
+        copy=copy,
+        now_fn=now_fn,
+        sleep_fn=sleep_fn,
+        walk_ax_fn=walk_ax,
+        activate_fn=lambda _pid: True,
+        probe_ready_fn=probe_ready,
+    )
+    assert obs["ready_503_seen"] is True
+    assert obs["lock_held_seconds"] >= rc8.LOCK_HOLD_SECONDS
+    assert obs["first_line_seen"] is False
+    assert obs["second_line_seen"] is False
+
+    with pytest.raises(attach.AttachAssertionError) as exc:
+        rc8.evaluate_r6_lock_30s_migrating_card(
+            ready_503_database_migrating_seen=obs["ready_503_seen"],
+            lock_held_seconds=obs["lock_held_seconds"],
+            first_line_starting_seen=obs["first_line_seen"],
+            second_line_migrating_seen=obs["second_line_seen"],
+            retry_absent_while_migrating=not obs["retry_seen_while_migrating"],
+            auto_opened_ready_ok=True,
+            workbench_web_area_nodes=40,
+            migrating_line_gone_after_open=True,
+            migration_state_file_exists=False,
+        )
+    assert exc.value.reason == "r6_starting_first_line_not_seen"
+
+    # Positive control: cold startup takes 75s, then post-503 hold shows both lines
+    # without #retry -> passes with elapsed measured from migrating_started_at.
+    clock[0] = 0.0
+
+    def walk_ax_positive(_pid: int) -> list[object]:
+        if clock[0] >= 90.0:
+            return [_ax_text(copy["bootstrap_starting"]), _ax_text(copy["bootstrap_database_migrating"])]
+        if clock[0] >= 75.0:
+            return [_ax_text(copy["bootstrap_starting"])]
+        return []
+
+    ok_obs = rc8._observe_r6_migrating_window(
+        pid=1234,
+        poll_exited=lambda: None,
+        copy=copy,
+        now_fn=now_fn,
+        sleep_fn=sleep_fn,
+        walk_ax_fn=walk_ax_positive,
+        activate_fn=lambda _pid: True,
+        probe_ready_fn=probe_ready,
+    )
+    verdict = rc8.evaluate_r6_lock_30s_migrating_card(
+        ready_503_database_migrating_seen=ok_obs["ready_503_seen"],
+        lock_held_seconds=ok_obs["lock_held_seconds"],
+        first_line_starting_seen=ok_obs["first_line_seen"],
+        second_line_migrating_seen=ok_obs["second_line_seen"],
+        retry_absent_while_migrating=not ok_obs["retry_seen_while_migrating"],
+        auto_opened_ready_ok=True,
+        workbench_web_area_nodes=40,
+        migrating_line_gone_after_open=True,
+        migration_state_file_exists=False,
+    )
+    assert verdict["failures"] == []
+    assert 30.0 <= verdict["lock_held_seconds"] <= 32.0
+
+    # Any #retry sighting during startup or hold still fails closed.
+    clock[0] = 0.0
+
+    def walk_ax_with_retry(_pid: int) -> list[object]:
+        if clock[0] == 10.0:
+            return [_ax_retry_button(copy["bootstrap_retry"])]
+        return walk_ax_positive(1234)
+
+    retry_obs = rc8._observe_r6_migrating_window(
+        pid=1234,
+        poll_exited=lambda: None,
+        copy=copy,
+        now_fn=now_fn,
+        sleep_fn=sleep_fn,
+        walk_ax_fn=walk_ax_with_retry,
+        activate_fn=lambda _pid: True,
+        probe_ready_fn=probe_ready,
+    )
+    assert retry_obs["retry_seen_while_migrating"] is True
+
+
+def test_r1a_poll_fails_closed_when_in_loop_bundled_ready_never_observed(tmp_path: Path):
+    """[P2] Expiring the 180s loop without an in-loop bundled /ready must FAIL explicitly."""
+    copy = rc8.load_rc8_i18n_contract(rc8.REPO_ROOT)
+    rid = "e" * 64
+    bootstrap_log = tmp_path / "bootstrap.log"
+    bootstrap_log.write_text(
+        '2026-12-21T00:00:06.500Z migration.completed app="3.2.15-rc.8" runtime_id="e"\n',
+        encoding="utf-8",
+    )
+
+    clock = [0.0]
+
+    def now_fn() -> float:
+        return clock[0]
+
+    def sleep_fn(dt: float) -> None:
+        clock[0] += dt
+
+    seen_timeouts: list[float] = []
+
+    def failing_probe(timeout: float = 1.5) -> tuple[int | None, dict[str, object]]:
+        seen_timeouts.append(timeout)
+        return None, {}
+
+    with pytest.raises(attach.AttachAssertionError) as exc:
+        rc8._poll_r1a_takeover_and_toast(
+            pid=1234,
+            poll_exited=lambda: None,
+            bootstrap_log=bootstrap_log,
+            skip_lines=0,
+            runtime_id=rid,
+            copy=copy,
+            deadline_seconds=180.0,
+            now_fn=now_fn,
+            sleep_fn=sleep_fn,
+            walk_ax_fn=lambda _pid: [_ax_text(copy["toast_finished"])],
+            activate_fn=lambda _pid: True,
+            probe_ready_fn=failing_probe,
+        )
+    assert exc.value.reason == "r1a_poll_timeout_bundled_ready_not_observed"
+    # Verify the in-loop probe timeout accommodates 0.8s responses (not shortened to 0.5s).
+    assert seen_timeouts and all(t >= 1.5 for t in seen_timeouts)
+
+    # Positive control: 0.8s /ready succeeds in-loop under timeout=1.5 + toast observed -> passes.
+    clock[0] = 0.0
+
+    def slow_ok_probe(timeout: float = 1.5) -> tuple[int | None, dict[str, object]]:
+        if timeout < 0.8:
+            return None, {}
+        return 200, {"ready": True, "desktop_runtime_id": rid}
+
+    _, toast_seen = rc8._poll_r1a_takeover_and_toast(
+        pid=1234,
+        poll_exited=lambda: None,
+        bootstrap_log=bootstrap_log,
+        skip_lines=0,
+        runtime_id=rid,
+        copy=copy,
+        deadline_seconds=180.0,
+        now_fn=now_fn,
+        sleep_fn=sleep_fn,
+        walk_ax_fn=lambda _pid: [_ax_text(copy["toast_finished"])],
+        activate_fn=lambda _pid: True,
+        probe_ready_fn=slow_ok_probe,
+    )
+    assert toast_seen is True
+
+    # Missing completion log at deadline also fails closed.
+    empty_log = tmp_path / "empty.log"
+    empty_log.write_text("", encoding="utf-8")
+    clock[0] = 0.0
+    with pytest.raises(attach.AttachAssertionError) as comp_exc:
+        rc8._poll_r1a_takeover_and_toast(
+            pid=1234,
+            poll_exited=lambda: None,
+            bootstrap_log=empty_log,
+            skip_lines=0,
+            runtime_id=rid,
+            copy=copy,
+            deadline_seconds=180.0,
+            now_fn=now_fn,
+            sleep_fn=sleep_fn,
+            walk_ax_fn=lambda _pid: [_ax_text(copy["toast_finished"])],
+            activate_fn=lambda _pid: True,
+            probe_ready_fn=slow_ok_probe,
+        )
+    assert comp_exc.value.reason == "r1a_poll_timeout_migration_completed_not_observed"
