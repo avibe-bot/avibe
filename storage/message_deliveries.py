@@ -2473,8 +2473,13 @@ def terminalize_turn(
     terminal_at = turn_now_iso()
     stopped = (
         outcome == "canceled" and settled_by == "stopped" and turn["start_receipt_outcome"] == "accepted"
-        and turn["control_state"] in ("interrupting", "waiting_terminal", "reconciling")
-        and person_stop_origin(turn)
+        and (
+            (turn["control_state"] in ("interrupting", "waiting_terminal", "reconciling") and person_stop_origin(turn))
+            # With no runtime there is no interrupt receipt. A direct Stop may
+            # settle the owner, but it cannot claim an existing control's origin.
+            or (evidence_kind == "runtime_gone" and evidence.get("origin") == "person_stop"
+                and turn["control_mode"] is None)
+        )
         and quota_auto_continue_enabled(conn)
     )
     if stopped:

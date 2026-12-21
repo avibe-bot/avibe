@@ -14619,6 +14619,10 @@ class SessionTurnManager:
                     session_id
                 ),
             }
+        from storage.state_switches import quota_auto_continue_enabled
+
+        person_stop = (person_stop and reset_turn_id is None and agent_run_id is None
+                       and quota_auto_continue_enabled(self._sqlite_engine()))
         memory_dead = turn is None or turn.task.done()
         if owner is not None and memory_dead and not agent_run_id:
             owner_id = str(owner["id"])
@@ -14666,7 +14670,8 @@ class SessionTurnManager:
                         "canceled",
                         settled_by=SETTLED_BY_STOPPED,
                         evidence_kind="runtime_gone",
-                        evidence={"reason": "stop_with_no_live_runtime"},
+                        evidence={"reason": "stop_with_no_live_runtime",
+                                  **({"origin": "person_stop"} if person_stop else {})},
                     )
                 if terminal.get("changed"):
                     logger.info(
@@ -14691,16 +14696,13 @@ class SessionTurnManager:
                         "status": "stale_released",
                         "reason": "runtime_gone",
                     }
-        from storage.state_switches import quota_auto_continue_enabled
-
         request = DeliveryRequest(
             session_id=session_id,
             priority="p0",
             content=None,
             expected_turn_id=(str(owner["id"]) if owner is not None else None),
             conversation_reset=reset_turn_id is not None,
-            person_stop=(person_stop and reset_turn_id is None and agent_run_id is None
-                         and quota_auto_continue_enabled(self._sqlite_engine())),
+            person_stop=person_stop,
             cancel_agent_run_id=normalized_agent_run_id,
             suppress_agent_run_callback=suppress_callback,
         )
