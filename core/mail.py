@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import math
 import re
 import secrets
@@ -21,7 +20,8 @@ from config.v2_config import V2Config
 from core.bots import BOT_BACKEND, bot_handle_for_session_id, is_valid_handle, list_bots_in
 from core.vibe_agents import MAIN_BOT_HANDLE
 from storage.agent_session_rows import SYSTEM_BOT_HANDLES, reserve_write_lock, visible_bot_session_agent_id
-from storage.models import mail_letters as letters, runtime_records, state_meta
+from storage.models import mail_letters as letters, runtime_records
+from storage.state_switches import enabled_switches
 
 MAX_BODY_BYTES = 32 * 1024
 MAX_SUBJECT_CHARS = 200
@@ -45,18 +45,9 @@ class MailError(ValueError):
         self.hops = hops
 
 
-def _unique(pairs: list) -> dict:
-    value = dict(pairs)
-    if len(value) != len(pairs):
-        raise ValueError("Duplicate setting")
-    return value
-
-
 def mailbox_enabled(conn: Connection) -> bool:
     try:
-        raw = conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == "experimental.mailbox"))
-        value = json.loads(raw, object_pairs_hook=_unique, parse_constant=int)
-        return isinstance(value, dict) and value.get("enabled") is True
+        return bool(enabled_switches(conn, {"experimental.mailbox"}))
     except Exception:
         return False
 

@@ -258,6 +258,10 @@ def test_switch_is_live_for_the_builtin_catalog_load_and_all_controller_operatio
         conn.execute(state_meta.delete().where(state_meta.c.key == "experimental.mailbox"))
     assert "use-mail" not in {s.name for s in resolve_skills(tmp_path)}
     assert load_skill("use-mail", tmp_path) is None
+    local = tmp_path / ".agents/skills/use-mail/SKILL.md"
+    local.parent.mkdir(parents=True)
+    local.write_text("---\nname: use-mail\ndescription: Project mail\n---\nLocal body\n")
+    assert load_skill("use-mail", tmp_path).body == "Local body\n"
     for argv in ((*SEND, "--body", "test"), ("list",), ("read",), ("reply", "x", "--body", "test"), ("log",), PURGE):
         run(None, *argv, error="mailbox_disabled")
     with store.engine.connect() as conn:
