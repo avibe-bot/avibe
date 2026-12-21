@@ -862,6 +862,21 @@ class Roster:
             own = self.own(self._sessions[sid], _batch=batch)
             if own and not own["possibly_stale"]:
                 fresh_sids.add(sid)
+        goals, provenance = self._prefetch_inputs(valid, batch, fresh_sids=fresh_sids, include_results=True)
+        bodies = set(ask_ids).union(goals.values())
+        for sid in valid:
+            if result := batch.messages[(sid, "result", "agent", False)]:
+                bodies.add(result["id"])
+        self._hydrate(bodies, provenance)
+        self._prefetch_parents([self._bodies[mid]["run_id"] for mid in provenance], batch)
+        if self.digest_source.enabled():
+            batch.pending.update(self.pending_for_sessions(valid, context=None, _batch=batch))
+        else:
+            self._prefetch_watches(valid, batch)
+            self._prefetch_tasks(valid, batch)
+            self._prefetch_children(valid, batch)
+
+    def _prefetch_inputs(self, valid, batch: _DetailBatch, *, fresh_sids=(), include_results=False):
         self._prefetch_messages(valid, INPUT_TURN_AUTHOR_TYPES, first=True, batch=batch)
         first_by_sid = {}
         provenance = set()
@@ -884,28 +899,34 @@ class Roster:
             for sid in valid
             if sid not in fresh_sids and (first_by_sid[sid] is not None or batch.arrivals.get(sid) is None)
         ]
-        latest_requests = [(sid, "agent", "result") for sid in valid]
+        latest_requests = [(sid, "agent", "result") for sid in valid] if include_results else []
         for sid in need_goal:
             for author, kind in _LATEST_INPUT_SPECS:
                 latest_requests.append((sid, author, kind))
         self._prefetch_message_requests(latest_requests, first=False, batch=batch)
         if need_goal:
             self._prefetch_assignments(need_goal, batch)
-        bodies = set(ask_ids)
+        goals = {}
         for sid in need_goal:
             if goal := self._goal(sid, first_by_sid[sid], batch):
-                bodies.add(goal["id"])
-        for sid in valid:
-            if result := batch.messages[(sid, "result", "agent", False)]:
-                bodies.add(result["id"])
-        self._hydrate(bodies, provenance)
-        self._prefetch_parents([self._bodies[mid]["run_id"] for mid in provenance], batch)
-        if self.digest_source.enabled():
-            batch.pending.update(self.pending_for_sessions(valid, context=None, _batch=batch))
-        else:
-            self._prefetch_watches(valid, batch)
-            self._prefetch_tasks(valid, batch)
-            self._prefetch_children(valid, batch)
+                goals[sid] = goal["id"]
+        return goals, provenance
+
+    def goal_lines(self, sids, batch: _DetailBatch, *, mask) -> dict[str, str]:
+        """Only the roster goal for already readable Sessions, even with a fresh own line."""
+        goals, _ = self._prefetch_inputs(sids, batch)
+        # A return can leave the roster winner on an abandoned branch. Never
+        # show it in Chat or search older history for a replacement.
+        if mask:
+            returned = [mid for sid, mid in goals.items() if mask.returned(sid)]
+            for chunk in _chunks(returned, _IN_BATCH_SIZE):
+                for row in self.query(
+                    f"SELECT id, session_id, context_seq FROM messages WHERE id IN ({_placeholders(len(chunk))})", *chunk
+                ):
+                    if not mask.message(row["session_id"], row["id"], row["context_seq"]):
+                        goals.pop(row["session_id"], None)
+        self._hydrate(goals.values())
+        return {sid: _snippet(self._bodies[goals[sid]] if sid in goals else batch.arrivals.get(sid)) for sid in sids}
 
     def session(self, sid):
         if self.hidden(sid):
