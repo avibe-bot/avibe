@@ -23,8 +23,10 @@ Protects:
 from __future__ import annotations
 
 from contextlib import closing
+import json
 from pathlib import Path
 import sqlite3
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import event
@@ -381,6 +383,98 @@ def test_unread_summary_parity_and_query_plan(tmp_path: Path) -> None:
             engine.dispose()
 
 
+def test_session_unread_summary_checks_access_once_before_messages(tmp_path: Path) -> None:
+    path = tmp_path / "session.sqlite"
+    migrations.run_migrations(path)
+    ids = _seed_parity_fixture(path)
+    a, b, bot = ids["scope_a"], ids["scope_b"], ids["bot_visible"]
+    # A missing Session passes exclusion but cannot satisfy a scope restriction.
+    cases = [
+        ("ses_a_fg", [a], False, [], 3, "m_a_1"),
+        ("ses_a_fg", [b], False, [], 0, None),
+        ("ses_a_fg", None, False, ["ses_a_fg"], 0, None),
+        (WORKSPACE_NOTICE_SESSION_ID, None, False, [], 1, "m_ws_1"),
+        ("ses_a_arch", [a], False, [], 0, None),
+        ("ses_b_bg", None, False, [], 0, None),
+        ("ses_legacy_orphan", None, False, [], 1, "m_b_orphan"),
+        ("ses_legacy_orphan", [b], False, [], 0, None),
+        (bot, [], False, [], 0, None),
+        (bot, [], True, [], 1, "m_bot_vis"),
+        (bot, [], True, [bot], 0, None),
+    ]
+    engine = create_sqlite_engine(path)
+    try:
+        for sid, scopes, bots, hidden, count, first in cases:
+            summary, plans = _capture_sql_and_plans(
+                engine, lambda c: messages_service.session_unread_summary(
+                    c, sid, platform="avibe", scope_ids=scopes, include_visible_bots=bots, hidden_session_ids=hidden,
+                ),
+            )
+            assert summary == {"unread_count": count, "first_unread_message_id": first}, sid
+            reads = [sql for sql, _, _ in plans if "FROM messages" in sql]
+            assert bool(reads) == bool(count), sid
+            assert all("agent_sessions" not in sql for sql in reads)
+            lookups = [steps for sql, _, steps in plans if "FROM agent_sessions" in sql and "JOIN agents" not in sql]
+            if hidden:
+                assert not lookups
+            else:
+                lookup, = lookups
+                assert any("SEARCH agent_sessions USING INDEX sqlite_autoindex_agent_sessions_1" in s for s in lookup)
+    finally:
+        engine.dispose()
+
+
+def test_unread_sse_projects_both_maps_in_one_snapshot(tmp_path: Path, monkeypatch) -> None:
+    from core import notification_preferences
+    from vibe import ui_server
+
+    path = tmp_path / "delivery.sqlite"
+    migrations.run_migrations(path)
+    ids = _seed_parity_fixture(path)
+    engine = create_sqlite_engine(path)
+    monkeypatch.setattr(ui_server, "_projects_engine", lambda: engine)
+    monkeypatch.setattr(notification_preferences, "get_notification_preferences", lambda key: {})
+    monkeypatch.setattr(ui_server, "_accessible_project_scope_ids_for_context", lambda c, ctx: ctx.scopes if ctx else None)
+    monkeypatch.setattr(ui_server, "_hidden_bot_session_ids", lambda c, ctx: [ids["bot_hidden"]])
+    event_type = "inbox.unread.changed"
+    payload = json.dumps({"type": event_type, "data": {"delta": -1, "unread_counts": {"stale": 1}}})
+    a, b, bot = ids["scope_a"], ids["scope_b"], ids["bot_visible"]
+    all_scopes = {a: 3, b: 2, ids["scope_archived_proj"]: 1}
+    all_sessions = {
+        "ses_a_fg": 3, "ses_b_fg": 1, "ses_legacy_orphan": 1, "ses_arch_proj": 1,
+        WORKSPACE_NOTICE_SESSION_ID: 1, bot: 1,
+    }
+    cases = [
+        (None, all_scopes, all_sessions),
+        (SimpleNamespace(scopes=None, can_read_instance=True), all_scopes, all_sessions),
+        (SimpleNamespace(scopes=[a], can_read_instance=False), {a: 3}, {"ses_a_fg": 3}),
+        (SimpleNamespace(scopes=[b], can_read_instance=True), {b: 2}, {"ses_b_fg": 1, bot: 1}),
+        (SimpleNamespace(scopes=[], can_read_instance=True), {}, {bot: 1}),
+        (SimpleNamespace(scopes=[], can_read_instance=False), {}, {}),
+    ]
+    snapshots = []
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def record(conn, cursor, sql, *args):
+        if "FROM messages" in sql:
+            snapshots.append(conn.connection.driver_connection.in_transaction)
+
+    try:
+        for context, scopes, sessions in cases:
+            snapshots.clear()
+            data = json.loads(ui_server._workbench_event_payload_for_context(context, event_type, payload))["data"]
+            assert data["delta"] == -1
+            assert data["unread_counts"] == scopes
+            assert data["unread_by_session"] == sessions
+            bot_count = sessions.get(bot, 0)
+            assert data["unread_by_category"] == {"bot": bot_count, "session": sum(sessions.values()) - bot_count}
+            assert data["badge_total"] == sum(sessions.values())
+            assert snapshots == ([True] if sessions else [])
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+        engine.dispose()
+
+
 def test_has_unread_for_mark_read_parity_and_query_plan(tmp_path: Path) -> None:
     """has_unread_for_mark_read matches mark_session_read across platforms, types, and cutoffs."""
     db_path = tmp_path / "mark_read_predicate.sqlite"
@@ -500,15 +594,65 @@ def test_has_unread_for_mark_read_parity_and_query_plan(tmp_path: Path) -> None:
             )
             assert messages_service.has_unread_for_mark_read(conn, "ses_cutoff") is False
 
-        # Exercise the real UPDATE rather than a reconstruction with different binds.
-        _, plans = _capture_sql_and_plans(
-            engine, lambda c: messages_service.mark_session_read(c, "ses_cutoff", until_message_id="m_c_2")
+        # No-op calls, including a known cutoff, do not issue an UPDATE.
+        for sid in ("ses_cutoff", "empty"):
+            updated, plans = _capture_sql_and_plans(
+                engine, lambda c: messages_service.mark_session_read(c, sid, until_message_id="m_c_2")
+            )
+            assert updated == 0
+            assert not any(sql.startswith("UPDATE") for sql, _, _ in plans)
+    finally:
+        engine.dispose()
+
+
+def test_mark_read_batches_only_matching_ids_after_analyze(tmp_path: Path) -> None:
+    path = tmp_path / "batches.sqlite"
+    migrations.run_migrations(path)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("PRAGMA foreign_keys = OFF")
+        # 1,205 through the anchor, plus a later id at the same delivered/created
+        # time, a user message and thousands of already-read agent messages.
+        db.executemany(
+            "INSERT INTO messages (id, session_id, platform, author, type, content_json, metadata_json, "
+            "created_at, delivered_at, updated_at, read_at) "
+            "VALUES (?, 'large', ?, ?, 'result', '{}', '{}', ?, ?, 'old', ?)",
+            [
+                (f"m{i:05}", "slack" if i % 2 else "avibe", "user" if i == 1206 else "agent",
+                 "1" if i % 2 else "2", "2" if i % 2 else None, "old" if i > 1206 else None)
+                for i in range(8000)
+            ],
         )
-        update_plan, = [steps for sql, _, steps in plans if sql.startswith("UPDATE messages")]
-        assert any(
-            "SEARCH messages USING INDEX ix_messages_mark_read" in step and "<expr><" in step
-            for step in update_plan
-        ), update_plan
+        db.execute("ANALYZE")
+
+    def mark(conn):
+        count = messages_service.mark_session_read(conn, "large", until_message_id="m01204")
+        stamps = conn.exec_driver_sql(
+            "SELECT read_at, updated_at, count(*) FROM messages WHERE id <= 'm01204' GROUP BY read_at, updated_at"
+        ).all()
+        assert len(stamps) == 1
+        read, updated, n = stamps[0]
+        assert read == updated and read not in (None, "old") and n == 1205
+        assert conn.exec_driver_sql(
+            "SELECT id FROM messages WHERE read_at IS NULL ORDER BY id"
+        ).scalars().all() == ["m01205", "m01206"]
+        return count
+
+    engine = create_sqlite_engine(path)
+    try:
+        count, plans = _capture_sql_and_plans(engine, mark)
+        assert count == 1205
+        # Exclude our two verification reads. Only one anchor lookup per call.
+        anchor, *batches = plans[:-2]
+        assert anchor[1] == ("m01204",)
+        assert len(batches) == 6
+        for _, _, steps in batches[::2]:
+            assert any(
+                "SEARCH messages USING COVERING INDEX ix_messages_mark_read" in step and "<expr><" in step
+                for step in steps
+            ), steps
+        for sql, params, steps in batches[1::2]:
+            assert sql.startswith("UPDATE messages") and len(params) <= 502
+            assert any("SEARCH messages USING INDEX sqlite_autoindex_messages_1 (id=?)" in step for step in steps), steps
     finally:
         engine.dispose()
 
@@ -799,12 +943,13 @@ def test_active_mark_read_handles_non_badge_multi_platform_and_until_cutoff(
     assert any(s.strip().upper().startswith("UPDATE MESSAGES") for s in active_sql)
     # Active path with until_message_id:
     # 1 anchor + 1 has_unread_for_mark_read + 2 before_target probes
-    # + 1 anchor + 1 UPDATE + 1 fused unread_summary = 7 messages queries
+    # + 1 anchor + 1 ID batch + 1 UPDATE + 1 fused unread_summary = 8 messages queries
     # (1 fused unread scan instead of 3 post-commit queries).
     active_messages_stmts = [
         s for s in active_sql if "FROM messages" in s or "UPDATE messages" in s
     ]
-    assert len(active_messages_stmts) == 7, active_messages_stmts
+    assert len(active_messages_stmts) == 8, active_messages_stmts
+    assert active_sql.index("BEGIN IMMEDIATE") < active_sql.index(active_messages_stmts[5])
 
     # 3. Re-posting with the same until_message_id=m1["id"] is now a no-op even though
     #    m2 is still unread! Must acquire ZERO write locks and succeed while another writer holds BEGIN IMMEDIATE.
@@ -847,7 +992,7 @@ def test_active_mark_read_handles_non_badge_multi_platform_and_until_cutoff(
     ), repeat_sql
 
     # 4. Active mark-read WITHOUT until_message_id marks remaining m2:
-    #    1 has_unread + 2 before_target + 1 UPDATE + 1 fused unread_summary = 5 messages queries (vs 6 before).
+    #    1 has_unread + 2 before_target + 1 ID batch + 1 UPDATE + 1 fused unread_summary = 6 messages queries.
     published.clear()
     reconciled.clear()
     active_no_until_sql: list[str] = []
@@ -879,7 +1024,7 @@ def test_active_mark_read_handles_non_badge_multi_platform_and_until_cutoff(
     active_no_until_messages = [
         s for s in active_no_until_sql if "FROM messages" in s or "UPDATE messages" in s
     ]
-    assert len(active_no_until_messages) == 5, active_no_until_messages
+    assert len(active_no_until_messages) == 6, active_no_until_messages
 
     # 5. Unknown session still returns 404 with ZERO write statements.
     unknown_sql: list[str] = []

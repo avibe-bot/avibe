@@ -18,7 +18,7 @@ For B3c, materialize **all open agent messages**, not a precomputed badge and no
 | Rollback | Epoch 4, additive, ordinary old reads/writes; no restamp, file swap or reverse migration | **Today’s policy rejects new trigger SQL.** A narrow positive proof + actual old-writer qualification is part of this design, not an exception to skip. |
 | Performance | Ship the mechanism shadow-only first; enable **per query** only if it wins | Existing indexes already seek the open subset. If the real workload does not improve, keep legacy reads and deactivate the projection. Do not pay permanent extra write costs for an unproven read win. |
 
-**Recommendation:** run a clone-only baseline/prototype and the exact-proof work first. Keep historical stamping (A7), removal of legacy indexes, and splitting the canonical ledger separate decisions. None is required to make the online index correct.
+**PR 0 outcome: NO-GO for `message_open_v1` (PR 1).** See the real-clone measurements at the end. Keep the pattern for future candidates; historical stamping (A7), removal of legacy indexes and splitting the canonical ledger remain separate decisions.
 
 ---
 
@@ -327,7 +327,7 @@ These are deliberately reproducible **sizing assumptions**, not claims about any
 
 ### Mandatory performance gate, before any default activation or read switch
 
-Use **authorized, disposable, consistent copies** of the real 17.3 GiB home, isolated from the service, plus representative platform fixtures. No raw copy of an active main file, remote upload, production tracing, or synthetic load on a live desktop. The real-clone test remains outstanding. Record source revision, schema/index names, `table_xinfo`, runtime build and patch level, page size, `dbstat` distribution where available, open cardinalities, freelist, WAL/cache/durability settings, hardware, storage type and whether the OS cache was actually cold. Compare identical initial contents with and without rc7 optional trees, with and without independently authorized A7 data, under real session skew and bursts. Use an isolated approved benchmark environment for load; do not equate a fresh connection to a cold disk.
+Use **authorized, disposable, consistent copies** of the real 17.3 GiB home, isolated from the service, plus representative platform fixtures. No raw copy of an active main file, remote upload, production tracing, or synthetic load on a live desktop. PR 0 stopped after the first clone failed the gate. Record source revision, schema/index names, `table_xinfo`, runtime build and patch level, page size, `dbstat` distribution where available, open cardinalities, freelist, WAL/cache/durability settings, hardware, storage type and whether the OS cache was actually cold. Compare identical initial contents with and without rc7 optional trees, with and without independently authorized A7 data, under real session skew and bursts. Use an isolated approved benchmark environment for load; do not equate a fresh connection to a cold disk.
 
 1. Baseline unmodified legacy; then schema installed/inactive, active during copy, active during verify, ready/legacy routing, ready/accelerated routing, and disabled again. Separate DDL-only time, full migration delta, service readiness, worker elapsed/active time and long-term steady-state cost. Alternate A/B order, warm up, run multiple independent trials; collect at least 10,000 foreground transactions for tail estimates and report counts, p50/p95/p99/max, throughput, confidence/noise and failures. Retain only redacted metrics and plans.
 2. Exercise real service boundaries: unread scope/session/summary, all platforms and restricted views, one/large/no-unread session, first unread, inbox first/next page with and without unread map, no-op and changing mark-read with tied/missing cutoff, single and burst appends, delivery update, suppression promotion, deletes/cascades, simultaneous event and run writers, ordinary checkpoint sweep and FTS work. Capture plan and bytecode on actual parameterized statements with and without statistics. Require bounded searches on growing tables, no history sort or table fetch for covered catalog arms, session-constrained probes and no new input-size-dependent UI/controller-loop work. Never run full `ANALYZE` of history at startup.
@@ -404,7 +404,7 @@ For each revision, enumerate the tracked Python sources under `storage/` (includ
 
 **Focused, disposable SQL check:** ran the DDL, trigger, copy-read and guarded-insert SQL from this document against a small, simplified `messages` fixture on SQLite **3.50.4**, using two sequentially interleaved connections to an isolated WAL database. With recursion/legacy-alter settings both off and both on, inactive capture was inert. After the worker fetched its page, the other connection changed read state, deleted and reused keys, moved an ID, changed ordering/type/platform/author, cascaded a scope delete, inserted above the high key and toggled a stamp repeatedly. Applying the stale page matched an independent ledger projection. Ready-state changes, transaction rollback and a concurrent commit during a pinned read snapshot also matched. Three representative plan kernels used covering searches on `ix_mov1_scope`, `ix_mov1_session` and `ix_mov1_mark` (including an order range). The **negative control reproduced a stale row** when `INSERT OR REPLACE` displaced a different ID via a unique key with recursive triggers off; with recursion on the delete fired. This is why safe-writer evidence is a release blocker, not a footnote.
 
-This small SQL check exercised neither concurrent checkpoints nor packaged engine qualification. No application code, policy, migration or production database was changed. No installed-wheel rollback, full integration/CI, crash harness, real clone benchmark, stress run or live observation was performed. All build, DDL, write and query timings beyond the supplied incident are proposed targets or modeled estimates.
+This small SQL check exercised neither concurrent checkpoints nor packaged engine qualification. No application code, policy, migration or production database was changed. The initial check did not include installed-wheel rollback, full integration/CI, a crash harness, a real clone benchmark, a stress run or live observation. The later PR 0 measurements below are separate from the proposed targets and modeled estimates.
 
 ### Primary technical references
 
@@ -418,6 +418,20 @@ This small SQL check exercised neither concurrent checkpoints nor packaged engin
 - **S8** — SQLite C interface, `sqlite3_changes` and `sqlite3_total_changes` (direct vs auxiliary changes).
 - **S9** — SQLite, *VACUUM*, rowid stability caveat for tables without explicit integer primary keys.
 
-## Remaining decisions
+## PR 0 real-clone decision · 2026-12-21
 
-**No decision is needed to retain the current safe startup behavior.** For a follow-up, approve a controlled clone benchmark and the proposed latency/space gates before authorizing a new migration. Decide A7’s historical read semantics separately if desired. Do not advance the rollback floor, retire indexes, enable a default reader, or change canonical payload storage as part of that approval.
+**NO-GO for PR 1 (`message_open_v1`).** The authorized disposable clone had 1,181,048 messages and `rc7_extra_indexes = 0`. Of 704,045 open agent rows (59.6% of all messages), 672,257 were `assistant` (95.5% of open agent rows). Open `result` (30,120) and `notify` (786) represented only 2.5% and 0.07% of **all messages**, respectively.
+
+Results matched. Warm storage medians (31 samples per path, same ready clone) compare legacy SQL to the **companion prototype**, not to the subsequent SQL-only changes:
+
+| Operation | Legacy → companion (ms) | Change |
+|---|---:|---:|
+| `unread_summary` | 17.04 → 16.69 | −2.1% |
+| `unread_counts` | 30.52 → 30.04 | −1.6% |
+| `unread_counts_by_session` | 16.42 → 15.71 | −4.3% |
+| `has_unread_for_mark_read` | 0.007 → 0.009 | +0.002 ms |
+| `mark_session_read` (16 of 21,418 open rows in one Session) | 30.58 → 4.87 | −84.1% |
+
+DDL took 1.03 ms, but copying took 624.0 s and verification another 47.1 s, with a +257.6 MiB used-page delta. Writer lock dwell was 2.49 / 8.06 / 40.93 / 145.66 ms (p50 / p95 / p99 / max). **146 chunks took ≥20 ms**, missing both gates (p99 ≤10 ms and max <20 ms). Active triggers raised median DML time versus no triggers: close +32–41%, reopen +39–47%, reorder +62%.
+
+The mark-read gain did not justify that cost. Use the existing indexes instead: select matching IDs before stamping, check Session exclusion once per group or target, and share one unread summary for SSE. Retain this zero-downtime indexing pattern and `tests/test_messages_replace_guard.py` for future candidates that pass a real-data gate.

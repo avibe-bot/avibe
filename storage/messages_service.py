@@ -1958,6 +1958,13 @@ def _hidden_ids(session_ids: Optional[Iterable[str]]) -> list[str]:
     return sorted({str(session_id) for session_id in session_ids or () if session_id})
 
 
+def _unread_scope_group_cols(platform: str | None) -> tuple[Any, ...]:
+    # Follow ix_messages_unread_scope so exclusion runs once per Session
+    # group without sorting, even when probing multiple platforms.
+    cols = (messages.c.scope_id, messages.c.session_id)
+    return cols if platform is not None else (messages.c.platform, *cols)
+
+
 def unread_counts(
     conn: Connection,
     *,
@@ -1978,8 +1985,9 @@ def unread_counts(
 
     query = (
         select(messages.c.scope_id, func.count())
-        .where(messages.c.scope_id.is_not(None), _session_not_excluded(), _unread_platform_filter(platform))
-        .group_by(messages.c.scope_id)
+        .where(messages.c.scope_id.is_not(None), _unread_platform_filter(platform))
+        .group_by(*_unread_scope_group_cols(platform))
+        .having(_session_not_excluded())
     )
     if allowed_scope_ids is not None:
         query = query.where(messages.c.scope_id.in_(allowed_scope_ids))
@@ -2085,11 +2093,7 @@ def unread_summary(
         if hidden
         else ()
     )
-    catalog_group_cols = (
-        (messages.c.scope_id, messages.c.session_id)
-        if platform is not None
-        else (messages.c.platform, messages.c.scope_id, messages.c.session_id)
-    )
+    catalog_group_cols = _unread_scope_group_cols(platform)
 
     arms = [
         select(
@@ -2187,23 +2191,28 @@ def session_unread_summary(
     loaded tail window.
     """
 
-    if not session_id:
-        return {"unread_count": 0, "first_unread_message_id": None}
-    hidden = _hidden_ids(hidden_session_ids)
-    if session_id in hidden:
-        return {"unread_count": 0, "first_unread_message_id": None}
+    empty = {"unread_count": 0, "first_unread_message_id": None}
+    if not session_id or session_id in _hidden_ids(hidden_session_ids):
+        return empty
 
+    # Check this Session once in the masked snapshot. An unrestricted reader
+    # can see legacy orphans, but restricted reads require a matching Session.
     readable_sessions = _readable_session_filter(conn, scope_ids, include_visible_bots)
+    lookup = select(agent_sessions.c.status, agent_sessions.c.visibility).where(agent_sessions.c.id == session_id)
+    if readable_sessions is not None:
+        lookup = lookup.where(readable_sessions)
+    session = conn.execute(lookup).one_or_none()
+    if session is None:
+        if readable_sessions is not None:
+            return empty
+    elif session.status == "archived" or session.visibility not in INBOX_SESSION_VISIBILITIES:
+        return empty
+
     base_filters = [
         messages.c.session_id == session_id,
         *context_visibility.visible(_mask, messages),
-        _session_not_excluded(),
         _unread_platform_filter(platform),
     ]
-    if readable_sessions is not None:
-        base_filters.append(
-            messages.c.session_id.in_(select(agent_sessions.c.id).where(readable_sessions))
-        )
 
     order_value = _history_order(_mask, session_id)
     total = 0
@@ -2750,6 +2759,9 @@ def has_unread_for_mark_read(
     return row is not None
 
 
+_MARK_READ_BATCH_SIZE = 500
+
+
 def mark_session_read(
     conn: Connection,
     session_id: str,
@@ -2758,7 +2770,9 @@ def mark_session_read(
 ) -> int:
     """Mark unread agent messages in a session as read, up to ``until_message_id``.
 
-    Returns the number of rows updated.
+    Returns the number of rows updated. Concurrent writers require a write
+    transaction covering both ID selection and stamping (including promotion
+    to a different Session or transcript position).
     """
 
     now = _utc_now_iso()
@@ -2767,12 +2781,25 @@ def mark_session_read(
         session_id,
         until_message_id=until_message_id,
     )
-    result = conn.execute(
-        update(messages)
-        .where(*filters)
-        .values(read_at=now, updated_at=now)
-    )
-    return result.rowcount or 0
+    # A direct UPDATE can walk the whole Session because it changes an
+    # indexed key. Seek matching IDs in ix_messages_mark_read, then update
+    # by primary key only. Stamped rows drop out of the next batch.
+    batch = select(messages.c.id).where(*filters).limit(_MARK_READ_BATCH_SIZE)
+    total = 0
+    while True:
+        ids = conn.execute(batch).scalars().all()
+        if not ids:
+            break
+        result = conn.execute(
+            update(messages)
+            .where(messages.c.id.in_(ids), messages.c.read_at.is_(None))
+            .values(read_at=now, updated_at=now)
+        )
+        updated = int(result.rowcount or 0)
+        total += updated
+        if len(ids) < _MARK_READ_BATCH_SIZE or updated == 0:
+            break
+    return total
 
 
 def list_messages_for_inbox_scope(
