@@ -1794,12 +1794,9 @@ describe('BoardMorphController DOM lifecycle', () => {
     });
     expect(root.dataset.state).toBe('morph');
     expect(root.dataset.noPair).toBe('true');
-    // Only the handle plate mounts; real surfaces remain intact via index.css `:not([data-no-pair='true'])`.
+    // Only the handle plate mounts; real surface preservation is verified via computed styles in
+    // `e2e/motion/board-morph.spec.ts`.
     expect(root.querySelectorAll('.live-morph-plate')).toHaveLength(1);
-    const css = readFileSync(resolve(process.cwd(), 'src/index.css'), 'utf8');
-    expect(css).toContain(":not([data-reduced='true']):not([data-no-pair='true']) [data-live-plate]");
-    expect(css).toContain(":not([data-reduced='true']):not([data-no-pair='true']) [data-live-plate-sheen]");
-    expect(css).toContain(":not([data-reduced='true']):not([data-no-pair='true']) [data-live-mbg]");
 
     // Release past 0.5 -> settles open, clears data-no-pair, settles handle backing, and does not tag cards settling.
     act(() => {
