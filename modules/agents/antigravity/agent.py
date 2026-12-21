@@ -85,6 +85,7 @@ from modules.agents.antigravity.auth import (
 )
 from modules.agents.antigravity.models import (
     AntigravityModelSelectionError,
+    AppliedModelConfig,
     apply_model_and_effort,
     extract_current_model_and_effort,
     extract_initial_default_effort,
@@ -135,6 +136,7 @@ def _cli_error_step_message(chunks: Sequence[str]) -> str | None:
 _CLIENT_INFO = {"name": "avibe", "version": "1.0.0"}
 _STOP_CANCEL_GRACE_SECONDS = 3.0
 _STEER_RECEIPT_TIMEOUT_SECONDS = 1.0
+_CATALOG_REFRESH_TIMEOUT_SECONDS = 15.0
 _MAX_STEER_ATTEMPTS = 512
 _LIVE_CONFIG_FIELDS = frozenset({"idle_timeout_seconds", "auto_update"})
 _SELECTION_METADATA_KEY = "antigravity_selection"
@@ -637,26 +639,33 @@ class AntigravityAgent(AcpRuntimeBase):
         agent_session_id: str,
         spec: AntigravityLaunchSpec,
         launch_env: dict[str, str],
+        refresh: _RuntimeSession | None = None,
     ) -> _RuntimeSession:
         async with self._session_lock(runtime_key):
             existing = self._sessions.get(runtime_key)
             previous_native_id: str | None = None
+            if refresh is not None:
+                # Never replace a successor or reopen a binding retired during admission.
+                if existing is not refresh or refresh.retired or refresh.active_turn or not refresh.native_session_id:
+                    raise AcpTransportError("Antigravity session no longer idle for catalog refresh")
             if existing is not None:
-                # A failed catalog lookup can leave a live process without a model selector.
-                # Refresh it on the next idle admission, never during a running turn.
-                active = existing.active_turn
                 if (
-                    not existing.retired
+                    refresh is None
+                    and not existing.retired
                     and existing.client.is_alive
                     and _specs_compatible(existing, spec)
-                    and ((active is not None and not active.settled) or has_model_config_option(existing.config_options))
                 ):
                     existing.agent_session_id = agent_session_id or existing.agent_session_id
                     existing.session_key = request.session_key
                     existing.last_activity = time.monotonic()
                     return existing
                 previous_native_id = existing.native_session_id
-                await self._close_session(existing, intentional=True, retire_activation=True)
+                try:
+                    await self._close_session(existing, intentional=True, retire_activation=True)
+                except asyncio.CancelledError:
+                    # A refresh deadline must not orphan the retired subprocess.
+                    await existing.client.close()
+                    raise
 
             client = AcpClient(spec.command, cwd=spec.cwd, env=launch_env)
             session = _RuntimeSession(
@@ -702,7 +711,7 @@ class AntigravityAgent(AcpRuntimeBase):
                     request.context,
                     subagent_name=request.subagent_name,
                 )
-                stored_native_id = await asyncio.to_thread(
+                stored_native_id = refresh.native_session_id if refresh is not None else await asyncio.to_thread(
                     self._resolve_stored_native_session_id,
                     request,
                     previous_native_session_id=previous_native_id,
@@ -733,6 +742,8 @@ class AntigravityAgent(AcpRuntimeBase):
                     except AcpTransportError as exc:
                         raise AntigravityResumeUnavailableError(stored_native_id, str(exc)) from exc
                     native_session_id = str(resp.get("sessionId") or stored_native_id)
+                    if refresh is not None and native_session_id != stored_native_id:
+                        raise AcpTransportError("Antigravity catalog refresh resumed a different session")
                 else:
                     resp = None
                     if pending_fork is not None and client.supports_fork:
@@ -803,6 +814,16 @@ class AntigravityAgent(AcpRuntimeBase):
                 session.retired = True
                 await client.close()
                 raise
+
+            if refresh is not None:
+                # Only the transport changed. Keep the original binding, fork handoff
+                # and effort baseline; a fresh client must explicitly set the model.
+                session.agent_session_id = refresh.agent_session_id
+                session.persist_selection_to_db = refresh.persist_selection_to_db
+                session.pending_fork_handoff = refresh.pending_fork_handoff
+                session.default_efforts.update(refresh.default_efforts)
+                session.current_effort = refresh.current_effort
+                return session
 
             bound_id = self.bind_agent_session_id(request, native_session_id)
             if bound_id:
@@ -1206,6 +1227,30 @@ class AntigravityAgent(AcpRuntimeBase):
             ):
                 session.current_effort = observed_effort
 
+    async def _apply_session_selection(
+        self, session: _RuntimeSession, model: str, effort: str | None,
+    ) -> AppliedModelConfig:
+        assert session.native_session_id is not None
+        try:
+            return await apply_model_and_effort(
+                session.client,
+                session.native_session_id,
+                session.config_options,
+                model=model,
+                effort=effort,
+                current_model=session.current_model,
+                current_effort=session.current_effort,
+                default_effort=session.default_efforts.get(model),
+                force_reapply=session.selection_dirty,
+            )
+        except BaseException as exc:
+            self._invalidate_session_selection(session, exc)
+            if isinstance(exc, Exception):
+                await self._persist_session_selection_state(session)
+            else:
+                self._cache_session_selection_state(session)
+            raise
+
     async def _prompt_blocks(
         self, client: AcpClient, request: AgentRequest, input_metadata: AgentInputMetadata | None,
     ) -> list[dict[str, Any]]:
@@ -1255,27 +1300,25 @@ class AntigravityAgent(AcpRuntimeBase):
                 spec=spec,
                 launch_env=launch_env,
             )
-            assert session.native_session_id is not None
-
             try:
-                applied = await apply_model_and_effort(
-                    session.client,
-                    session.native_session_id,
-                    session.config_options,
-                    model=resolved_model,
-                    effort=resolved_effort,
-                    current_model=session.current_model,
-                    current_effort=session.current_effort,
-                    default_effort=session.default_efforts.get(resolved_model),
-                    force_reapply=session.selection_dirty,
-                )
-            except BaseException as exc:
-                self._invalidate_session_selection(session, exc)
-                if isinstance(exc, Exception):
-                    await self._persist_session_selection_state(session)
-                else:
-                    self._cache_session_selection_state(session)
-                raise
+                applied = await self._apply_session_selection(session, resolved_model, resolved_effort)
+            except AntigravityModelSelectionError as missing:
+                # Both checks precede all config writes. Never replay a rejected
+                # selection or a prompt, and never use the CLI default instead.
+                if missing.reason not in {"model_option_unavailable", "model_unsupported"}:
+                    raise
+                try:
+                    session = await asyncio.wait_for(
+                        self._get_or_create_session(
+                            request, runtime_key=runtime_key, agent_session_id=agent_session_id,
+                            spec=spec, launch_env=launch_env, refresh=session,
+                        ),
+                        timeout=_CATALOG_REFRESH_TIMEOUT_SECONDS,
+                    )
+                except (asyncio.TimeoutError, AcpTransportError, AntigravityResumeUnavailableError) as exc:
+                    logger.info("Antigravity catalog refresh failed: %s", exc)
+                    raise missing from exc
+                applied = await self._apply_session_selection(session, resolved_model, resolved_effort)
             if resolved_effort is not None and applied.effort != resolved_effort:
                 await emit_output(self.controller, request.context, Notice(text=i18n_t(
                     "antigravityNotice.effortAdjusted" if applied.effort else "antigravityNotice.noEffort",
