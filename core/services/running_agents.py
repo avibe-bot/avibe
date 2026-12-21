@@ -844,7 +844,13 @@ async def _settle_workbench_turn(
             manager, session_id, backend=backend, base_session_id=base_session_id
         ):
             return None
-        result = await manager.cancel(session_id)
+        from storage.state_switches import quota_auto_continue_enabled
+
+        get_engine = getattr(manager, "_sqlite_engine", None)
+        if callable(get_engine) and quota_auto_continue_enabled(get_engine()):
+            result = await manager.cancel(session_id, person_stop=True)
+        else:
+            result = await manager.cancel(session_id)
         if isinstance(result, dict) and result.get("ok"):
             return {
                 "ok": True,

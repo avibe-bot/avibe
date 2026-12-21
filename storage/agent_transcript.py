@@ -693,6 +693,11 @@ class SQLiteTranscriptStore:
                     return {"ok": True, "changed": False, "message": existing}
             if stopped_turn_id and not _queue_reset_steers(conn, session_id, stopped_turn_id, after=reset_seq):
                 return {"ok": False, "code": "session_reset_busy"}
+            from storage import person_stop
+
+            # Cleanup follows the reset, not the switch: a previously recorded
+            # pointer must not leak across this cut if the switch is re-enabled.
+            person_stop.clear(conn, session_id)
             payload = compaction_payload(
                 view, len(view.units), mode="dropped", reason="overflow", checkpoint="", state=(),
                 earlier_record=None, tokens_before=tokens_before, threshold=0, window=0,
@@ -879,6 +884,51 @@ def _next_context_seq(conn: Connection, session_id: str) -> int:
     return top + 1
 
 
+_STOP_WAITING_INPUT = text(
+    "SELECT messages.id FROM message_deliveries INDEXED BY ix_message_deliveries_turn "
+    "CROSS JOIN messages ON messages.id = message_deliveries.message_id "
+    "WHERE message_deliveries.turn_id = :tid AND message_deliveries.state = 'accepted' "
+    f"AND {VIBEY_RECOVERY_INPUT_PREDICATE} LIMIT 1"
+)
+# One settled context result per call instance, even when a provider reuses call IDs.
+# Do not hydrate tool payloads or read Session history under the terminal writer.
+_STOP_TOOLS = text(
+    "SELECT (SELECT count(*) FROM messages INDEXED BY ix_messages_turn_id "
+    "CROSS JOIN json_each(messages.content_json, '$.model.message.content') AS block "
+    f"WHERE ({MESSAGE_TURN_ID_SQL}) = :tid AND messages.context_seq IS NOT NULL "
+    "AND json_extract(block.value, '$.type') = 'tool_call') = "
+    "(SELECT count(*) FROM agent_events INDEXED BY ix_agent_events_turn_sequence_id "
+    "WHERE turn_id = :tid AND event_type = 'tool_result' AND context_seq IS NOT NULL)"
+)
+
+
+def append_stop_fact(conn: Connection, turn: Mapping[str, Any], model_text: str, *, tools_settled: bool = False) -> bool:
+    """Commit only after the Turn owns all its inputs and every call has a result.
+
+    Reuse the hidden, UserMessage-compatible type old readers understand.
+    This is a system-authored Harness fact, not a Harness Turn opener.
+    """
+    sid, tid, at = turn["session_id"], turn["id"], turn["terminal_at"]
+    mid = f"stop:{tid}"
+    if conn.scalar(select(messages.c.id).where(messages.c.id == mid)):
+        return True
+    if delivery_store.turn_has_unresolved_steer(conn, tid):
+        return False
+    if conn.scalar(_STOP_WAITING_INPUT, {"tid": tid}):
+        return False
+    # T2 reconciles the Session's actual calls, including results recorded
+    # outside their original Turn. Its proof supersedes the cheap count.
+    if not tools_settled and not conn.scalar(_STOP_TOOLS, {"tid": tid}):
+        return False
+    model = {"version": PAYLOAD_VERSION, "message": message_to_dict(UserMessage((TextBlock(text=model_text),)))}
+    conn.execute(messages.insert().values(
+        id=mid, session_id=sid, platform="avibe", author="system", source="harness", type="agent_initiated",
+        content_json=json.dumps({"model": model}), metadata_json=json.dumps({"stopped_turn_id": tid}),
+        created_at=at, updated_at=at, context_seq=_next_context_seq(conn, sid),
+    ))
+    return True
+
+
 def _turn_origin(
     conn: Connection, session_id: str, agent_name: Optional[str] = None, turn_id: Optional[str] = None
 ) -> _TurnOrigin:
@@ -911,7 +961,7 @@ def _turn_origin(
         .where(
             messages.c.session_id == session_id,
             messages.c.context_seq.is_not(None),
-            messages.c.type.in_(INPUT_TYPES),
+            messages.c.type.in_(INPUT_TYPES), messages.c.id.not_like("stop:%"),
         )
         .order_by(messages.c.context_seq.desc())
         .limit(1)
@@ -1362,7 +1412,7 @@ def committed_final(conn: Connection, session_id: str, turn_id: str) -> Optional
         .where(
             messages.c.session_id == session_id,
             messages.c.context_seq > response.context_seq,
-            messages.c.type.in_(INPUT_TYPES),
+            messages.c.type.in_(INPUT_TYPES), messages.c.id.not_like("stop:%"),
         )
         .limit(1)
     ).first()

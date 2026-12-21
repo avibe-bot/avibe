@@ -1105,7 +1105,8 @@ class CommandHandlers(BaseHandler):
         sid = payload.get("agent_session_id")
         gate = getattr(self.controller, "session_turns", None)
         try:
-            if not sid and gate is not None and quota_auto_continue_enabled(gate._sqlite_engine()):
+            enabled = gate is not None and await asyncio.to_thread(quota_auto_continue_enabled, gate._sqlite_engine())
+            if not sid and enabled:
                 # A slash trigger is not a thread root. Look up only an existing
                 # binding; resolving a new target could create or rebind a Session.
                 room = context
@@ -1114,14 +1115,25 @@ class CommandHandlers(BaseHandler):
                 anchor = self.controller.session_handler.get_base_session_id(room)
                 existing = await asyncio.to_thread(self.sessions.find_session_for_anchor, self._get_session_key(room), anchor)
                 sid = existing and existing["id"]
-            waiting = sid and gate is not None and await gate.has_quota_wait(sid)
+            owned = sid and enabled and (await gate.has_quota_wait(sid) or await gate._has_active_durable_turn_async(sid))
         except Exception:
-            logger.warning("Quota wait lookup failed during IM Stop")
-            waiting = False
-        if waiting:
-            result = await gate.cancel(sid)
+            logger.warning("Turn lookup failed during IM Stop")
+            owned = False
+        if owned:
+            try:
+                result = await gate.cancel(sid, person_stop=True)
+            except Exception as e:
+                await self._get_im_client(context).send_message(context, f"❌ {self._t('error.stopFailed', error=str(e))}")
+                return False
+            if result.get("ok"):
+                return True
             if result.get("code") != "not_in_flight":
-                return result.get("ok", False)
+                # P0 interrupts with a captured context whose notice is suppressed.
+                # Keep the existing refusal response on the incoming room command.
+                await self._get_im_client(context).send_message(
+                    self._get_channel_context(context), f"ℹ️ {self._t('command.stop.noActiveSession')}",
+                )
+                return False
         return await self.handle_stop(context, args)
 
     async def handle_stop(self, context: MessageContext, args: str = ""):
