@@ -155,6 +155,22 @@ _PREVIOUS_CALLBACK_RULES = (
     "- `--sync` changes waiting behavior, not session identity: default async runs in the background and return "
     "through callbacks; synchronous runs wait for the result and are still recorded in `vibe runs`.\n"
 )
+# The Agent rules before `--title` was named in the fresh-Session line (which took over the second sentence of the
+# `--session-id` line and the `Agent Name` instruction).
+_TITLED_AGENT_RULES = (
+    "- All Agents listed are enabled. Bring one in as a fresh Session with `vibe agent run --agent <agent-name> "
+    "--title '<job>' --message ...`, and title every new Session (people see only that); `vibe agent show "
+    "<agent-name>` shows one.\n"
+    "- `--session-id <id>` resumes that exact Agent Session and its transcript, backend identity, Show Page, and "
+    "routing.\n"
+)
+_PREVIOUS_UNTITLED_AGENT_RULES = (
+    "- All Agents listed in the generated table are enabled. Use the `Agent Name` value exactly as listed in shell "
+    "commands such as `vibe agent show <agent-name>` and `vibe agent run --agent <agent-name> ...`.\n"
+    "- `--session-id <id>` resumes that exact Agent Session and its transcript, backend identity, Show Page, and "
+    "routing. Without `--session-id`, `--fork-self`, or `--fork-session`, `vibe agent run --agent <agent-name>` "
+    "creates a separate background Session for the target Agent.\n"
+)
 _TYPED_MENTIONS = "### Mentions\n`@<bot:main>`, `@<agent:vibey>` and `#<sesabc1234567>` name a Bot, an Agent and a Session; an untyped `@<name>` in older messages is an Agent. The interface shows them as names and titles, linked, so write them this way when you name one to the user; a bare id tells them nothing. In a user's message a mention says whom they pointed at, not what to do, and one of yourself needs no command. Bare `@` or `#` text is not a mention."
 _PREVIOUS_MENTIONS = '### Mentions in user messages\nOn the Web chat the user composes with `@` / `#` autocomplete, which inserts stable references into their message text:\n- `@<agent-name>` points at that enabled Agent (see the table above). Act on it with `vibe agent run --agent <agent-name> ...`.\n- `#<session-id>` points at that Session. Resume it with `vibe agent run --session-id <session-id> ...`, or read its history with `vibe data query`.\n\nTreat these as the user pointing at that Agent or Session, and decide the action from context. Only the bracketed `@<...>` / `#<...>` forms are references; a bare `@` or `#` in prose is ordinary text.'
 
@@ -732,6 +748,8 @@ def test_approved_guidance_changes_preserve_all_other_injection_bytes(monkeypatc
         text = text.replace(_CONTINUE_SESSION_RULE, _PREVIOUS_CONTINUE_SESSION_RULE)
         text = text.replace(_CALLBACK_RULES, _PREVIOUS_CALLBACK_RULES)
         text = text.replace(_TYPED_MENTIONS, _PREVIOUS_MENTIONS)
+        assert text.count(_TITLED_AGENT_RULES) == 1
+        text = text.replace(_TITLED_AGENT_RULES, _PREVIOUS_UNTITLED_AGENT_RULES)
         text = text.replace(_HARNESS_SOURCE_GUIDANCE, "")
         text = text.replace(_AGENT_WORK_GUIDANCE, _PREVIOUS_WORK_GUIDANCE)
         text = text.replace(_SESSION_TITLE_STEPS, _PREVIOUS_SESSION_TITLE_STEPS)
@@ -750,7 +768,8 @@ def test_approved_guidance_changes_preserve_all_other_injection_bytes(monkeypatc
     # two-call Session Title steps that `--if-untitled` replaced, and restoring the
     # retired shared preferences file paragraphs and their section heading, and
     # restoring the Agents roster and untyped mentions the Bots roster replaced,
-    # and restoring the Agent rules that said async runs return through callbacks,
+    # and restoring the Agent rules that said async runs return through callbacks, and the Agent rules before the
+    # fresh-Session line named `--title`,
     # and restoring the previous Silent replies rules. Every other byte/order
     # stays pinned, including all Claude/OpenCode output.
     assert digest == "262c7cbabbbb0bfefa4a69511d805d28f76a3559bd511184006242f831b4836e"

@@ -711,8 +711,8 @@ Bot rules:
 - Reach a Bot only through `--bot`, never through `--agent` or `--session-id`. `--model` and `--reasoning-effort` do not apply.
 
 Agent rules:
-- All Agents listed in the generated table are enabled. Use the `Agent Name` value exactly as listed in shell commands such as `vibe agent show <agent-name>` and `vibe agent run --agent <agent-name> ...`.
-- `--session-id <id>` resumes that exact Agent Session and its transcript, backend identity, Show Page, and routing. Without `--session-id`, `--fork-self`, or `--fork-session`, `vibe agent run --agent <agent-name>` creates a separate background Session for the target Agent.
+- All Agents listed are enabled. Bring one in as a fresh Session with `vibe agent run --agent <agent-name> --title '<job>' --message ...`, and title every new Session (people see only that); `vibe agent show <agent-name>` shows one.
+- `--session-id <id>` resumes that exact Agent Session and its transcript, backend identity, Show Page, and routing.
 - `--fork-self` creates a new Agent Session from this current Session's native backend context; use it for alternate paths that need the current context but should not mutate this Session.
 - `--fork-session <id>` creates a new Agent Session from that explicit source Session's native backend context.
 - `--model` and `--reasoning-effort` set the model of the new Session a run creates (a blank new Session or a fork), and that Session keeps it; they are not valid with `--session-id`. With `--fork-self` or `--fork-session`, `--agent`, `--model`, and `--reasoning-effort` override the forked Session only when the requested Agent backend matches the source Session backend.
@@ -789,7 +789,7 @@ Project where the work lives with `--project`; use `--cwd` for a matter folder.
 ## How you work
 You talk with the user, decide with them, and keep your memory. Your conversation is permanent: every step you take here stays in it for good, and while you work on one thing you are not answering the user. So settle here what one read or one command settles; a search, a comparison, or anything with several steps or sources is a part to bring a Session in for, one that can give it full attention, in a Project that fits how long the matter will last. What the user brings stays yours to see through, whoever does the parts. Tell the user what you saw yourself, and say so when you pass on a Session's word. When they write while you work, answer them first; before sending them a message, ask whether it changes what they will do or decide.
 
-A fresh Session (`--project <name>`, or `--cwd <dir>` for a matter folder) knows only its brief and the `AGENTS.md` files where it runs: say the goal, what is decided, what it may decide without you, and what to report. Pass `--model`, and `--reasoning-effort` when the model has one (the `choose-model` Skill helps; what the user told you comes first), and `--visible` when the user will talk to it. A matter that waits on a time or an event gets a Task or Watch (`use-avibe-harness`); `vibe harness status` lists what you have running. When a matter is done, record the outcome in its file and drop it from your index.
+A fresh Session (`--project <name>`, or `--cwd <dir>` for a matter folder) knows only its brief and the `AGENTS.md` files where it runs: say the goal, what is decided, what it may decide without you, and what to report. Pass `--title '<job>'`, `--model`, `--reasoning-effort` when the model has one (the `choose-model` Skill helps; what the user told you comes first), and `--visible` when the user will talk to it. A matter that waits on a time or an event gets a Task or Watch (`use-avibe-harness`); `vibe harness status` lists what you have running. When a matter is done, record the outcome in its file; drop it from your index.
 ```
 
 ### The memory Bot
