@@ -2,7 +2,7 @@
 name: choose-model
 slug: choose-model
 description: Choose the model, reasoning effort, and speed for work you hand out or continue. Match them to the work and how fast it is needed. See and switch an existing Session's settings rather than start over, and pass the choice explicitly.
-version: 0.3.7
+version: 0.3.8
 ---
 
 # Choose a Model
@@ -49,7 +49,7 @@ Higher effort does not rescue an unclear brief. A clearer brief usually helps mo
 ## 4. Pass the choice, or switch the Session
 For a new Session, name the model and effort (and `--speed fast` when it is warranted), so the choice is deliberate and visible in the run record:
 
-`vibe agent run --agent <agent> --model <model> --reasoning-effort <effort> --message ...`
+`vibe agent run --agent <agent> --model <model> --reasoning-effort <effort> --message-file - <<'EOF'`
 
 When work already under way should move to another model, effort, or speed, switch the Session that holds its context instead of opening a new one. Check its menu with `vibe session models`, then:
 
@@ -69,7 +69,7 @@ Start a new Session instead when:
 - the context is very long and mostly spent. The first Turn on a new model re-reads all of it without the prompt cache, and a fresh brief can be cheaper;
 - the work is separate anyway.
 
-To keep the context and leave the original as it is, fork with `vibe agent run --fork-session <id> --model <model> --reasoning-effort <effort> --message ...`.
+To keep the context and leave the original as it is, fork with `vibe agent run --fork-session <id> --model <model> --reasoning-effort <effort> --message-file - <<'EOF'`.
 
 A Bot runs on the model the user chose for it. Only the user, or the Bot itself when the user asks, changes it. The model of a Session the user is talking in is the user's choice. If you think another would serve better, say so; switching it is theirs.
 

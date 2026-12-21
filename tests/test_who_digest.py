@@ -283,7 +283,7 @@ def test_who_examples_in_the_docs_parse_against_the_real_cli(doc):
     examples = [m.group(1).split("  #")[0].strip() for m in re.finditer(r"^(vibe who\b.*)$", text, re.M)]
     parser = cli.build_parser()
     for example in examples:
-        argv = shlex.split(re.sub(r"\s+#.*$", "", example))[1:]
+        argv = shlex.split(re.sub(r"\s*<<'EOF'$", "", re.sub(r"\s+#.*$", "", example)))[1:]  # the heredoc text is no argument
         parser.parse_args(argv)
 
 
@@ -295,7 +295,7 @@ def test_who_examples_in_the_prompt_parse_against_the_real_cli():
     assert examples
     parser = cli.build_parser()
     for example in examples:
-        parser.parse_args(shlex.split(re.sub(r"<[^>]+>", "x", example))[1:])
+        parser.parse_args(shlex.split(re.sub(r"<[^>]+>", "x", re.sub(r"\s*<<'EOF'$", "", example)))[1:])
 
 
 def test_cli_default_for_a_caller_session_is_the_tree_and_its_json_keeps_the_new_keys(tmp_path, monkeypatch, capsys):

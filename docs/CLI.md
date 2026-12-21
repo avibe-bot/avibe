@@ -34,8 +34,11 @@ and one output rule.
 - **Naming anything else.** Agent names, run, task, watch, and Vault secret
   ids, and a queued message id are positional:
   `vibe session queue remove <message-id> --session-id <id>`.
-- **Message text.** `--message` or `--message-file`, on every command that sends
-  or stores a message.
+- **Message text.** `--message-file - <<'EOF'`, the text on the lines below and
+  `EOF` last, on every command that sends or stores a message: inside double
+  quotes the shell runs backticks and `$`, a quoted heredoc does not.
+  `--message '<line>'` is for a line without quotes, backticks or `$`;
+  `--message-file PATH` reads a file.
 - **Visibility.** `--visible` makes a new or forked Session from `vibe agent run`
   user-facing (new delegated Sessions are background by default).
   `vibe session update` takes `--visible` or `--hidden`.
@@ -144,6 +147,9 @@ vibe who --bot product        # one Bot: its matters and the Sessions it dispatc
 vibe who --session-id ses3eqbd6mtfe   # one Session with every field
 vibe who --json               # the same rows as data
 vibe who set 'Waiting for review on PR 4539'   # this Session's own line
+vibe who set - <<'EOF'                         # the same line, read from stdin
+Waiting for `vibe agent run` reviewers on PR 4539
+EOF
 vibe who set --clear
 ```
 
@@ -201,7 +207,7 @@ commands (`list`, `show`, `get`, `queue list`) still read state directly.
 - `execution_unknown` means the change may have been applied, but its answer
   was lost. Inspect the result first (`vibe runs list`, `vibe task show`,
   `vibe watch show`, `vibe session get`); do not retry blindly.
-- The CLI reads `--message-file` itself, including stdin and shell
+- The CLI reads `--message-file` itself, including stdin (`-`) and shell
   process-substitution descriptors, before the service checks the request, so
   even a request the service then refuses reads (and may wait for) that input.
   Relative paths, a leading `~`, and default directories (`--cwd`, a command
@@ -825,6 +831,9 @@ vibe session get                        # inside an Avibe Agent shell, the calle
 vibe session get --session-id sesk8m4q2p7x                   # full detail for another Session
 vibe session update --title 'Release review'                 # inside an Avibe Agent shell
 vibe session update --title 'Release review' --if-untitled   # keep a title a user or Agent set
+vibe session update --title - <<'EOF'                     # read the title from stdin
+Release review: `vibe stop` fix
+EOF
 vibe session update --session-id sesk8m4q2p7x --title ''     # clear the title
 vibe session update --session-id sesk8m4q2p7x --hidden       # background-only; --visible promotes it
 vibe session models --session-id sesk8m4q2p7x                # current model, effort, speed, and what it can switch to
@@ -1095,7 +1104,9 @@ Create, inspect, update, run, pause, resume, or remove scheduled tasks.
 
 ```bash
 vibe task add --session-id sesk8m4q2p7x --cron '0 * * * *' --message 'Share the hourly summary.'
-vibe task add --cron '0 * * * *' --message 'Share the hourly summary.'   # inside an Avibe Agent shell
+vibe task add --cron '0 * * * *' --message-file - <<'EOF'   # inside an Avibe Agent shell
+Share the hourly summary.
+EOF
 vibe task add --name nightly-sync --cron '0 3 * * *' --shell './scripts/sync.sh'   # command task, no Agent turn
 vibe task list
 vibe task update <task-id> --cron '*/30 * * * *'
@@ -1163,13 +1174,21 @@ This command needs the running service; see
 [Changes run in the service](#changes-run-in-the-service).
 
 ```bash
-vibe agent run --agent release-reviewer --title 'Deploy review' --message 'Review the latest deployment result.'
+vibe agent run --agent release-reviewer --title 'Deploy review' --message-file - <<'EOF'
+Review the latest deployment result.
+EOF
 vibe agent run --agent release-reviewer --message 'Review the deployment result and report the findings here.'
 vibe agent run --sync --agent release-reviewer --message 'Review the latest deployment result and print it here.'
-vibe agent run --session-id sesk8m4q2p7x --message 'The export finished. Share the summary.'
+vibe agent run --session-id sesk8m4q2p7x --message-file - <<'EOF'
+The export finished. Share the summary.
+EOF
 vibe agent run --session-id sesk8m4q2p7x --queue --message 'Do this after the current turn.'
-vibe agent run --bot cso --message 'Review the new login flow for security risks.'
-vibe agent run --fork-session sesk8m4q2p7x --title 'Alternate fix' --message 'Explore this alternate fix from the current context.'
+vibe agent run --bot cso --message-file - <<'EOF'
+Review the new login flow for security risks.
+EOF
+vibe agent run --fork-session sesk8m4q2p7x --title 'Alternate fix' --message-file - <<'EOF'
+Explore this alternate fix from the current context.
+EOF
 vibe agent run --bot cso --no-reply --message 'Record this deployment fact; no response is needed.'
 vibe agent run --scope-id slack::channel::C999 --visible --agent release-reviewer --message 'Post the deployment summary.'
 vibe agent run --close-after --agent release-reviewer --message 'Run a disposable batch review.'
@@ -1315,17 +1334,19 @@ Each command prints a `bot` object with `handle`, `display_name`, `avatar`,
 
 Create, update, inspect, pause, resume, or remove a managed background watch. A watch
 runs a long-lived waiter command (for example a build or a status poll) and,
-when the command reaches a reportable state, combines `--message` with the
+when the command reaches a reportable state, combines the message with the
 captured stdout and creates a follow-up Agent Run through the chosen session.
 
 ```bash
 vibe watch add \
   --session-id sesk8m4q2p7x \
-  --message 'Test run finished. Summarize the failures and propose next steps.' \
-  -- ./scripts/run_tests.sh
+  --message-file - \
+  -- ./scripts/run_tests.sh <<'EOF'
+Test run finished. Summarize the failures and propose next steps.
+EOF
 
 vibe watch add \
-  --message 'Test run finished. Summarize the failures and propose next steps.' \
+  --message 'Test run finished. Summarize the failures.' \
   -- ./scripts/run_tests.sh     # inside an Avibe Agent shell
 
 # Alternative: pass the command through a shell with --shell

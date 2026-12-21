@@ -122,7 +122,7 @@ def test_help_examples_parse_against_the_real_cli():
     assert sum(example.startswith("vibe bot ") for example in examples) >= 5
     parser = cli.build_parser()
     for example in examples:
-        parser.parse_args(shlex.split(example)[1:])
+        parser.parse_args(shlex.split(re.sub(r"\s*<<'EOF'$", "", example))[1:])
 
 
 @pytest.mark.parametrize("doc", ["docs/CLI.md", "docs/CLI_ZH.md"])
@@ -134,7 +134,7 @@ def test_cli_reference_bot_examples_parse(doc):
     assert len(examples) >= 7
     parser = cli.build_parser()
     for example in examples:
-        parser.parse_args(shlex.split(example)[1:])
+        parser.parse_args(shlex.split(re.sub(r"\s*<<'EOF'$", "", example))[1:])
 
 
 def test_a_bot_message_has_no_callback_and_tells_the_bot_where_to_report(home, capsys, monkeypatch):
@@ -183,7 +183,7 @@ def test_a_bot_message_has_no_callback_and_tells_the_bot_where_to_report(home, c
         f"[Harness: agent run {stored['id']} from @<bot:main>]",
         "[Write back when the work is done, when you need a decision, or when a problem changes the plan; "
         "not for progress. Open with which of the three it is. Report to @<bot:main> with "
-        "`vibe agent run --bot main --message ...`.]",
+        "`vibe agent run --bot main --message-file - <<'EOF'`.]",
         "Review the login flow.",
     ]
 

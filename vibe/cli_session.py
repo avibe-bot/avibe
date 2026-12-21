@@ -585,7 +585,7 @@ def _bot_session_refusal(conn, session_id: str, caller_env=None) -> Optional[Tas
         code="bot_model_is_users",
         hint=(
             "Only the user or that Bot itself changes them. Ask the user, or message the Bot with "
-            "`vibe agent run --bot <bot> --message ...`."
+            "`vibe agent run --bot <bot> --message-file - <<'EOF'`."
         ),
         details={"session_id": session_id},
     )

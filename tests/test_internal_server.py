@@ -8478,7 +8478,7 @@ def test_flush_suppressed_segment_claims_each_delivery_id_in_one_turn(tmp_path, 
             # Where the result goes, once per distinct target (docs/plans/bots.md D4).
             ["[Write back when the work is done, when you need a decision, or when a problem changes the plan; "
              "not for progress. Open with which of the three it is. Report to #<sescaller01> with "
-             "`vibe agent run --session-id sescaller01 --message ...`.]"],
+             "`vibe agent run --session-id sescaller01 --message-file - <<'EOF'`.]"],
             id="agent-runs-from-one-caller",
         ),
         pytest.param(

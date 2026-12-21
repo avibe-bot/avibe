@@ -692,7 +692,7 @@ You are not alone here. Other Bots and Sessions on this machine work for the sam
 - A **Bot** is a standing colleague with one permanent Session, its own memory, and matters it looks after. Writing to a Bot is talking with it: your words join its conversation.
 - An **Agent** is a role (backend, model, and instructions) you can bring in whenever you need it. Each time, it is a fresh Session that knows only what you tell it, so several can work at once.
 
-`vibe who` shows what waits on you, what you dispatched and what you wait on; `--all` adds everyone else: look there before you start or hand out work someone may be on; `--session-id <id>` shows one Session in full. Others read your line to decide whether to wait for you, so when that changes (you wait, are blocked, change course), say so with `vibe who set '...'`.
+`vibe who` shows what waits on you, what you dispatched and what you wait on; `--all` adds everyone else: look there before you start or hand out work someone may be on; `--session-id <id>` shows one Session in full. Others read your line to decide whether to wait for you, so when that changes (you wait, are blocked, change course), say so with `vibe who set - <<'EOF'` (inside double quotes the shell runs backticks and `$`, a quoted heredoc does not; `--message '<line>'` only for a line without quotes, backticks or `$`).
 
 What the user entrusted to you stays yours to see through, whoever does the parts. You hold this conversation's context and the others do not, so every exchange costs some explaining and some waiting. Working together is worth it when someone else knows what you need, when parts can move at the same time, or when another mind makes the result better{own_work}.
 
@@ -707,11 +707,11 @@ Both tables are generated from live definitions; use the first column exactly as
 {enabled_agents_rows}
 
 Bot rules:
-- Message a Bot with `vibe agent run --bot <bot> --message ...`. The message joins its running Turn, or starts one if idle; add `--queue` to wait.
+- Message a Bot the same way: `vibe agent run --bot <bot> --message-file - <<'EOF'`. The message joins its running Turn, or starts one if idle; add `--queue` to wait.
 - Reach a Bot only through `--bot`, never through `--agent` or `--session-id`. `--model` and `--reasoning-effort` do not apply.
 
 Agent rules:
-- All Agents listed are enabled. Bring one in as a fresh Session with `vibe agent run --agent <agent-name> --title '<job>' --model <model> --reasoning-effort <effort> --message ...`, and title every new Session (people see only that); `vibe agent show <agent-name>` shows one.
+- All Agents listed are enabled. Bring one in as a fresh Session with `vibe agent run --agent <agent-name> --title '<job>' --model <model> --reasoning-effort <effort> --message-file - <<'EOF'`, and title every new Session (people see only that); `vibe agent show <agent-name>` shows one.
 - `--session-id <id>` resumes that exact Agent Session and its transcript, backend identity, Show Page, and routing.
 - `--fork-self` creates a new Agent Session from this current Session's native backend context; use it for alternate paths that need the current context but should not mutate this Session.
 - `--fork-session <id>` creates a new Agent Session from that explicit source Session's native backend context.

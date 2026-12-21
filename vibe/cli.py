@@ -1487,7 +1487,9 @@ def _task_add_examples_text() -> str:
 
         Examples:
           vibe task add --cron '0 9 * * mon-fri' --message 'Share the morning summary.'
-          vibe task add --cron '0 3 * * *' --shell './scripts/sync.sh' --on-failure agent --message 'The sync failed. Diagnose it.'
+          vibe task add --cron '0 9 * * mon-fri' --message-file - <<'EOF'
+          Run `git status` in $HOME; share it.
+          EOF
         """
     )
 
@@ -2363,7 +2365,9 @@ def _show_mark_examples_text() -> str:
 
         Examples:
           vibe show mark mark-default-summary --session-id sesk8m4q2p7x --message 'Review this summary.'
-          vibe show mark summary --session-id sesk8m4q2p7x --scope default --message-file ./comment.txt
+          vibe show mark summary --session-id sesk8m4q2p7x --scope default --message-file - <<'EOF'
+          Check `make build` output.
+          EOF
         """
     )
 
@@ -2412,7 +2416,9 @@ def _watch_add_examples_text() -> str:
 
         Examples:
           vibe watch add --name export --message 'The export finished. Check it.' -- python3 wait_export.py
-          vibe watch add --forever --timeout 0 --message 'The deploy changed.' --shell './wait_deploy.sh'
+          vibe watch add --forever --timeout 0 --shell './wait_deploy.sh' --message-file - <<'EOF'
+          The deploy changed. Check `vibe logs`.
+          EOF
         """
     )
 
@@ -2427,7 +2433,9 @@ def _agent_run_examples_text() -> str:
 
         Examples:
           vibe agent run --session-id sesk8m4q2p7x --queue --message 'Update docs next.'
-          vibe agent run --bot reviewer --no-reply --message 'Record this fact.'
+          vibe agent run --bot reviewer --no-reply --message-file - <<'EOF'
+          Record this: `make test` passed on $HOME/repo.
+          EOF
         """
     )
 
@@ -5709,7 +5717,7 @@ def _bot_examples_text() -> str:
         """\
         A Bot is an enabled Vibey Agent with one permanent Session and its own directory,
           ~/.avibe/bots/<handle>/, which is its memory. Its role is the Agent's description.
-        Message a Bot with `vibe agent run --bot <handle> --message ...`.
+        Message a Bot with `vibe agent run --bot <handle> --message-file - <<'EOF'`.
 
         Examples:
           vibe bot list

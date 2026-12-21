@@ -161,7 +161,7 @@ def test_every_harness_input_names_its_source_on_its_first_line(tmp_path, trigge
              "callback_mode": "failure"},
             "Write back when the work is done, when you need a decision, or when a problem changes the plan; "
             "not for progress. Open with which of the three it is. Report to @<bot:main> with "
-            "`vibe agent run --bot main --message ...`.",
+            "`vibe agent run --bot main --message-file - <<'EOF'`.",
             id="bot-sender",
         ),
         pytest.param(
@@ -169,14 +169,14 @@ def test_every_harness_input_names_its_source_on_its_first_line(tmp_path, trigge
              "callback_mode": "failure"},
             "Write back when the work is done, when you need a decision, or when a problem changes the plan; "
             "not for progress. Open with which of the three it is. Report to #<sescaller01> with "
-            "`vibe agent run --session-id sescaller01 --message ...`.",
+            "`vibe agent run --session-id sescaller01 --message-file - <<'EOF'`.",
             id="session-sender",
         ),
         pytest.param(
             {"source_kind": "agent", "source_actor": "ses_main", "callback_session_id": "ses_main"},
             "Write back when the work is done, when you need a decision, or when a problem changes the plan; "
             "not for progress. Open with which of the three it is. Report to @<bot:main> with "
-            "`vibe agent run --bot main --message ...`.",
+            "`vibe agent run --bot main --message-file - <<'EOF'`.",
             id="legacy-callback",
         ),
         pytest.param(
@@ -221,7 +221,7 @@ def test_harness_hint_omits_reverse_dispatch_report_target():
     assert harness_hint(spec, receiver="sesreceiver01") == (
         "Write back when the work is done, when you need a decision, or when a problem changes the plan; "
         "not for progress. Open with which of the three it is. Report to #<sescaller01> with "
-        "`vibe agent run --session-id sescaller01 --message ...`."
+        "`vibe agent run --session-id sescaller01 --message-file - <<'EOF'`."
     )
     spec["suppress_report_hint"] = True
     assert harness_hint(spec, receiver="sesreceiver01") == ""
@@ -233,7 +233,7 @@ def test_a_merged_batch_names_each_distinct_report_target_once():
     bot = (
         "Write back when the work is done, when you need a decision, or when a problem changes the plan; "
         "not for progress. Open with which of the three it is. Report to @<bot:main> with "
-        "`vibe agent run --bot main --message ...`."
+        "`vibe agent run --bot main --message-file - <<'EOF'`."
     )
     assert harness_hints({"harness_hints": [bot, "", bot]}) == (bot,)
 

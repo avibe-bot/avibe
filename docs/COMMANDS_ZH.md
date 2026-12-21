@@ -520,7 +520,7 @@ bind vr-a3x9k2
 `vibe session queue remove`、`vibe runs cancel`）由正在运行的服务执行。它们不会离线
 写入，也不会自动启动服务：`execution: not_executed`（`service_unavailable`，或版本
 过旧的服务返回的 `unsupported_operation`）表示没有任何变更；`execution_unknown` 表示
-变更可能已经生效，再次尝试前请先检查结果。`--message-file`、相对路径、开头的 `~`
+变更可能已经生效，再次尝试前请先检查结果。`--message-file`（`-` 读取 stdin）、相对路径、开头的 `~`
 和默认目录都属于调用方 shell。见
 [由服务执行的变更](CLI_ZH.md#由服务执行的变更)。
 
@@ -762,7 +762,7 @@ vibe task add (--cron <表达式> | --at <时间戳>) (--shell <命令> | -- <ar
 - `--cron`
 - `--at`
 - `--message`
-- `--message-file`
+- `--message-file <文件|->`（`-` 读取 stdin）
 - `--shell`
 - `--on-failure {none,agent}`
 - `--timeout <秒>`
@@ -797,7 +797,7 @@ vibe task update <task_id> [options]
 - `--cron`
 - `--at`
 - `--message`
-- `--message-file`
+- `--message-file <文件|->`（`-` 读取 stdin）
 - `--shell`
 - `--timeout <秒>`
 - `--cwd <目录>`
@@ -919,7 +919,7 @@ vibe agent run (--session-id <session_id> | --fork-session <session_id> | --fork
 - `--callback`、`--callback-session-id`、`--no-callback`（已弃用，不改变行为）
 - `--sync`
 - `--message`
-- `--message-file`
+- `--message-file <文件|->`（`-` 读取 stdin）
 
 不传 `--session-id` 也不 fork 时，run 会为 `--agent` 新建一个 Session。它默认在
 后台运行，适合 sub-agent 调用；`--visible` 让它面向用户，`--same-scope` 或
@@ -1006,5 +1006,7 @@ vibe
 vibe status
 vibe doctor
 vibe task list --global
-vibe agent run --session-id sesk8m4q2p7x --message 'Share the latest build summary.'
+vibe agent run --session-id sesk8m4q2p7x --message-file - <<'EOF'
+Share the latest build summary.
+EOF
 ```
