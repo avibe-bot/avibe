@@ -918,6 +918,76 @@ def test_powershell_keeps_the_generation_root_while_a_launcher_could_not_be_remo
     assert f"{launcher} could not be removed" in output
 
 
+QUIT_DESKTOP = "Quit Avibe from its icon in the system tray, then run this again."
+
+
+@pytest.mark.skipif(not WINDOWS, reason="Windows process table")
+@pytest.mark.parametrize("shell", _rule_implementations())
+@pytest.mark.parametrize(
+    "taken_over, purge, blocker, status, last_line",
+    [
+        (True, False, "desktop", 0, None),
+        (True, True, "desktop", 1, QUIT_DESKTOP),
+        (False, False, "other", 1, "Stop them, then run the uninstall again."),
+        (True, False, "launcher", 1, "Stop them, then run the uninstall again."),
+    ],
+    ids=[
+        "keeps-the-desktop-running",
+        "purge-refuses-while-the-desktop-runs",
+        "no-trampoline-counts-the-home",
+        "a-launcher-process-still-blocks",
+    ],
+)
+def test_powershell_uninstall_after_a_desktop_take_over(layout, shell, taken_over, purge, blocker, status, last_line):
+    """After a take-over the desktop app runs the home's service from its own Runtime, and its
+    log sinks name the home. rc9's Stage 2 gate (run 50806473033) saw the uninstall refuse while
+    the desktop app ran. Only what the uninstall deletes may block it then: a purge deletes the
+    home, a process of the install-generations root still blocks, and without the desktop app's
+    trampoline an unconfirmed stop still counts the home. The quit line names the desktop app
+    only when every blocker runs from its data directory.
+    """
+    local_app_data = layout.home / "AppData" / "Local"
+    runtime = local_app_data / "bot.avibe.desktop" / "runtime"
+    runtime.mkdir(parents=True)
+    known = _powershell(layout, shell, "[Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)")
+    assert known == [str(local_app_data)], "the desktop app's data must follow the test profile"
+    trampoline = layout.uv_tool_bin / "vibe.cmd"
+    if taken_over:
+        trampoline.write_text(
+            "@echo off\r\nrem AVIBE_DESKTOP_TRAMPOLINE_V1\r\nrem Managed by Avibe Desktop.\r\n", encoding="utf-8"
+        )
+    log = layout.avibe_home / "logs" / "vibe_remote.log"
+    if blocker == "desktop":
+        # Like the desktop service's log sink: runs from the desktop app's Runtime, names the home.
+        shell_copy = shutil.copy2(Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe", runtime / "cmd.exe")
+        command = [shell_copy, "/d", "/c", f"ping -n 120 127.0.0.1 >nul & rem {log}"]
+    elif blocker == "other":
+        command = [sys.executable, "-c", "import time; time.sleep(120)", str(log)]
+    else:
+        command = [sys.executable, "-c", "import time; time.sleep(120)", str(layout.root / "current" / "bin" / "cloudflared.exe")]
+    process = subprocess.Popen(command)
+    options = "$Purge = $true; $Yes = $true; " if purge else ""
+    try:
+        output = _powershell(layout, shell, f'{options}"status=$(Uninstall-Avibe | Select-Object -Last 1)"')
+        still_running = process.poll() is None
+    finally:
+        subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], capture_output=True, check=False)
+        process.wait()
+
+    text = "\n".join(output)
+    assert still_running
+    assert output[-1] == f"status={status}", text
+    assert (layout.avibe_home / "state" / "vibe.sqlite").read_bytes() == b"user data"
+    assert trampoline.is_file() == taken_over
+    if status:
+        assert f"pid {process.pid} " in text
+        assert output[-2] == last_line, text
+        assert {path.name for path in layout.root.iterdir()} == {"current", "older"}
+    else:
+        assert "Avibe Desktop runs this home's service, so the uninstall left it running." in text
+        assert not layout.root.exists()
+
+
 @pytest.mark.skipif(not WINDOWS, reason="Windows process table")
 @pytest.mark.parametrize("shell", _rule_implementations())
 def test_powershell_removes_nothing_without_a_process_list(layout, shell):
