@@ -1171,6 +1171,7 @@ export class BoardMorphController {
   private savedClosedScrollTop = 0;
   private savedClosedHandleOffset: number | null = null;
   private pendingRestoredScrollTop = 0;
+  private committing = false;
   private restoreScrollGuardCleanup: (() => void) | null = null;
   private unbindRoot: (() => void) | null = null;
   private cancelDrag: (() => void) | null = null;
@@ -1239,7 +1240,7 @@ export class BoardMorphController {
 
   /** Synchronize resting state when the `open` prop changes externally (not mid-flight). */
   syncOpen(open: boolean): void {
-    if (!this.root || this.state === 'morph') return;
+    if (!this.root || this.state === 'morph' || this.committing) return;
     const prev = this.state;
     const next: MorphSide = open ? 'open' : 'closed';
     if (prev === 'closed' && open) {
@@ -1421,7 +1422,12 @@ export class BoardMorphController {
       delete this.root.dataset.reduced;
       delete this.root.dataset.noPair;
     }
-    this.callbacks.onCommit(target === 1, fromLifecycle);
+    this.committing = true;
+    try {
+      this.callbacks.onCommit(target === 1, fromLifecycle);
+    } finally {
+      this.committing = false;
+    }
     if (this.root) {
       if (target === 1 && prevSide !== 'open' && !this.callbacks.getPhone()) {
         writeAppShellScrollTop(scrollOwnerOf(this.root), 0);
@@ -1750,7 +1756,12 @@ export class BoardMorphController {
     delete root.dataset.from;
     delete root.dataset.reduced;
     delete root.dataset.noPair;
-    this.callbacks.onCommit(target === 'open');
+    this.committing = true;
+    try {
+      this.callbacks.onCommit(target === 'open');
+    } finally {
+      this.committing = false;
+    }
     if (target === 'open' && !wasReduced) {
       this.startHandleSettling(root);
       if (!wasNoPair) this.startCardSettling(root);

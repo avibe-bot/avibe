@@ -1808,6 +1808,58 @@ describe('BoardMorphController DOM lifecycle', () => {
     expect(root.querySelector<HTMLElement>('[data-live-handle="open"]')?.hasAttribute('data-live-handle-settling')).toBe(true);
     expect(root.querySelector<HTMLElement>('[data-live-card="s1"]')?.hasAttribute('data-live-flying')).toBe(false);
   });
+
+  it('preserves saved Inbox scroll across zero-duration reduced-motion immediate commits when open board was scrolled', () => {
+    const bots = [makeBot('pm', '产品经理', '在带 2.5')];
+    const sessions = [makeSession('s1', 'pm', 'go', { title: '搜索改造' })];
+    const glance = deriveGlance({ bots, sessions, asks: [] });
+    const board = deriveBoard({ bots, sessions, asks: [] });
+
+    // Force zero-duration reduced-motion token so `runReducedCrossfade` takes `commitImmediately`.
+    document.documentElement.style.setProperty('--motion-duration-base', '0ms');
+
+    function Harness() {
+      const [open, setOpen] = React.useState(false);
+      return (
+        <main id="app-shell-scroll" style={{ overflowY: 'auto' }}>
+          <MotionPreferenceContext.Provider value={true}>
+            <LivePage glance={glance} board={board} open={open} onOpenChange={setOpen} manageHistory={false} />
+          </MotionPreferenceContext.Provider>
+        </main>
+      );
+    }
+
+    try {
+      const { container } = render(<Harness />);
+      const main = container.querySelector<HTMLElement>('#app-shell-scroll')!;
+      const root = container.querySelector<HTMLElement>('[data-live-page]')!;
+      mockLayoutRects(root);
+      main.scrollTop = 604;
+
+      const closedHandle = root.querySelector<HTMLElement>('[data-live-handle="closed"]')!;
+      const openHandle = root.querySelector<HTMLElement>('[data-live-handle="open"]')!;
+
+      // Open from scrolled Inbox (604): saves 604 and scrolls desktop board to 0.
+      act(() => {
+        closedHandle.dispatchEvent(pointerEvent('pointerdown', { clientY: 441, timeStamp: 100 }));
+        window.dispatchEvent(pointerEvent('pointerup', { clientY: 441, timeStamp: 120 }));
+      });
+      expect(root.dataset.state).toBe('open');
+      expect(main.scrollTop).toBe(0);
+
+      // User scrolls the opened board to 420, then closes via zero-duration immediate commit.
+      main.scrollTop = 420;
+      act(() => {
+        openHandle.dispatchEvent(pointerEvent('pointerdown', { clientY: 889, timeStamp: 300 }));
+        window.dispatchEvent(pointerEvent('pointerup', { clientY: 889, timeStamp: 320 }));
+      });
+      expect(root.dataset.state).toBe('closed');
+      // Must restore pre-open Inbox scroll (604), NOT the board's scroll (420).
+      expect(main.scrollTop).toBe(604);
+    } finally {
+      document.documentElement.style.removeProperty('--motion-duration-base');
+    }
+  });
 });
 
 describe('arrival cue (§3.1)', () => {
