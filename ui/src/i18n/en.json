@@ -10382,9 +10382,9 @@
     "panel": {
       "wrote": "it wrote this {{age}}",
       "doing": "Doing",
-      "stuckAt": "Stopped at",
+      "stuckAt": "Stuck on",
       "finds": "For you",
-      "dispatched": "It started",
+      "dispatched": "What it started",
       "showLess": "Show less",
       "toChat": "Open its chat",
       "close": "Close"

@@ -239,7 +239,10 @@ describe('SessionPanel i18n catalog coverage', () => {
       expect(enPanel[key].trim().length).toBeGreaterThan(0);
     }
     expect(zhPanel.dispatched).toBe('它派出的');
-    expect(enPanel.dispatched).toBe('It started');
+    expect(enPanel.dispatched).toBe('What it started');
+    expect(enPanel.stuckAt).toBe('Stuck on');
+    expect(zhPanel.wrote).toBe('它{{age}}写的');
+    expect(enPanel.wrote).toBe('it wrote this {{age}}');
   });
 });
 
