@@ -29,6 +29,7 @@ export {
   BoardPhaseTravel,
   type BoardPhaseTravelProps,
 } from './BoardPhaseTravel';
+export { DotRow, type DotRowProps } from './DotRow';
 export { Glance, HandleWords, type GlanceProps } from './Glance';
 export {
   formatAskTail,
