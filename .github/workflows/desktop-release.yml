@@ -530,6 +530,7 @@ jobs:
     needs: [resolve-desktop-release, desktop-packages-windows, sign-inner, bundle-windows, sign-outer]
     outputs:
       package_id: ${{ steps.final.outputs.artifact-id }}
+      installer_sha256: ${{ needs.sign-outer.outputs.installer_sha256 }}
     env:
       SOURCE_SHA: ${{ needs.resolve-desktop-release.outputs.source_sha }}
       INSTALLER_SHA256: ${{ needs.sign-outer.outputs.installer_sha256 }}
@@ -646,6 +647,9 @@ jobs:
           retention-days: 14
 
   certum-windows-sign:
+    outputs:
+      package_id: ${{ steps.final.outputs.artifact-id }}
+      installer_sha256: ${{ steps.pin.outputs.installer_sha256 }}
     needs: [release-backstop, resolve-desktop-release, desktop-packages-windows]
     if: >-
       ${{ needs.release-backstop.result == 'success' && !cancelled() && needs.desktop-packages-windows.result == 'success' &&
@@ -739,6 +743,13 @@ jobs:
           $negative = Get-AuthenticodeSignature $tampered
           if ($negative.Status -eq 'Valid') { throw "Tampered installer still verified" }
 
+      - name: Pin the verified legacy installer
+        id: pin
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $env:CERTUM_INSTALLER).Hash.ToLowerInvariant()
+          "installer_sha256=$hash" >> $env:GITHUB_OUTPUT
+
       - name: Record final signed desktop metadata
         shell: pwsh
         env:
@@ -769,7 +780,8 @@ jobs:
           retention-days: 14
 
       - name: Upload final signed Windows artifact
-        if: needs.resolve-desktop-release.outputs.updater_enabled != 'true'
+        id: final
+        if: needs.resolve-desktop-release.outputs.updater_enabled == 'false'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: avibe-desktop-${{ needs.resolve-desktop-release.outputs.version }}-x86_64-pc-windows-msvc
@@ -778,6 +790,8 @@ jobs:
           retention-days: 14
 
   windows-updater-finalize:
+    outputs:
+      package_id: ${{ steps.final.outputs.artifact-id }}
     needs: [release-backstop, resolve-desktop-release, certum-windows-sign]
     if: >-
       ${{ needs.release-backstop.result == 'success' && !cancelled() && needs.certum-windows-sign.result == 'success' &&
@@ -836,16 +850,148 @@ jobs:
             --target "$env:TARGET"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        id: final
         with:
           name: avibe-desktop-${{ needs.resolve-desktop-release.outputs.version }}-x86_64-pc-windows-msvc
           path: desktop-package/
           if-no-files-found: error
           retention-days: 14
 
+  windows-uia:
+    needs: [release-backstop, resolve-desktop-release, desktop-packages-windows, certum-windows-sign, windows-updater-finalize, finalize-inner-windows]
+    if: >-
+      ${{ !cancelled() && needs.release-backstop.result == 'success' &&
+          needs.resolve-desktop-release.result == 'success' && needs.resolve-desktop-release.outputs.enabled == 'true' &&
+          needs.desktop-packages-windows.result == 'success' &&
+          ((needs.resolve-desktop-release.outputs.inner_signing == 'true' && needs.finalize-inner-windows.result == 'success') ||
+           (needs.resolve-desktop-release.outputs.inner_signing == 'false' && needs.certum-windows-sign.result == 'success' &&
+            ((needs.resolve-desktop-release.outputs.updater_enabled == 'true' && needs.windows-updater-finalize.result == 'success') ||
+             (needs.resolve-desktop-release.outputs.updater_enabled == 'false' && needs.windows-updater-finalize.result == 'skipped')))) }}
+    runs-on: windows-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    outputs:
+      tested_sha256: ${{ steps.validate.outputs.tested_sha256 }}
+    env:
+      RELEASE_TAG: ${{ inputs.tag }}
+      INSTALLER_SHA256: &signed-sha ${{ needs.finalize-inner-windows.outputs.installer_sha256 || needs.certum-windows-sign.outputs.installer_sha256 }}
+      PACKAGE_DIR: desktop-dist
+    steps:
+      - name: Start Windows UIA clock
+        shell: pwsh
+        run: |
+          "STARTED=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" >> $env:GITHUB_ENV
+          "RESULT_PATH=$env:RUNNER_TEMP/windows-signed-uia-gate.json" >> $env:GITHUB_ENV
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ needs.resolve-desktop-release.outputs.source_sha }}
+          persist-credentials: false
+      - &download-windows
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        with:
+          # Exactly one final upload step is enabled. Never fall back to a name or an all-artifacts download.
+          artifact-ids: ${{ needs.finalize-inner-windows.outputs.package_id || needs.windows-updater-finalize.outputs.package_id || needs.certum-windows-sign.outputs.package_id || 'missing-id' }}
+          path: desktop-dist/
+          merge-multiple: true
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: '22.23.4'
+          package-manager-cache: false
+      - name: Build packaged Web UI assets for wheel
+        shell: pwsh
+        working-directory: ui
+        run: |
+          npm ci
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm run build
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          enable-cache: false
+      - name: Bind installer before execution
+        id: package
+        run: python -I scripts/windows_uia_gate.py prepare
+      - name: Install and exercise the signed Windows candidate
+        shell: pwsh
+        env:
+          INSTALLER: ${{ steps.package.outputs.installer }}
+        run: >-
+          pwsh -NoProfile -NonInteractive -File ./scripts/smoke_windows_desktop_takeover.ps1
+          -ReleaseTag $env:RELEASE_TAG -InstallerPath $env:INSTALLER -ResultPath $env:RESULT_PATH
+      - name: Require all six rows and rehash the installer
+        id: validate
+        run: python -I scripts/windows_uia_gate.py validate
+      - name: Record Windows UIA wall minutes
+        if: always()
+        shell: pwsh
+        run: |
+          $elapsed = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [long]$env:STARTED
+          "Windows UIA wall time (including setup): $([math]::Round($elapsed / 60, 2)) minutes" >> $env:GITHUB_STEP_SUMMARY
+
+  stage-macos:
+    needs: [release-backstop, resolve-desktop-release, desktop-packages-macos]
+    if: needs.resolve-desktop-release.outputs.enabled == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - &download-macos
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        with:
+          pattern: avibe-desktop-${{ needs.resolve-desktop-release.outputs.version }}-*apple-darwin
+          path: desktop-dist/
+          merge-multiple: true
+      - &stage-python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - &checkout-release-gate
+        name: Checkout the workflow's release gate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: release-gate
+          persist-credentials: false
+          sparse-checkout: |
+            scripts
+            ios/scripts
+            desktop
+      - &reverify-release
+        name: Reverify release proof before publication
+        working-directory: release-gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          SOURCE_SHA: ${{ needs.resolve-desktop-release.outputs.source_sha }}
+        run: >-
+          python3 -ES scripts/ci_release_backstop.py --repository "$GITHUB_REPOSITORY"
+          --tag "$RELEASE_TAG" --unverified-from-notes --allow-ancestor --expected-source-sha "$SOURCE_SHA"
+
+      - name: Reconcile only the verified macOS assets
+        env: &stage-env
+          RELEASE_TAG: ${{ inputs.tag }}
+          SOURCE_SHA: ${{ needs.resolve-desktop-release.outputs.source_sha }}
+          UPDATER_ENABLED: ${{ needs.resolve-desktop-release.outputs.updater_enabled }}
+          AVIBE_DESKTOP_UPDATER_PUBLIC_KEY: ${{ vars.DESKTOP_UPDATER_PUBLIC_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_DEV_DEBUG: '0'
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=()
+          if [ "$UPDATER_ENABLED" = true ]; then args+=(--updater-enabled); fi
+          python release-gate/scripts/desktop_release.py stage --macos-only \
+            --directory desktop-dist --tag "$RELEASE_TAG" --source-sha "$SOURCE_SHA" \
+            --repo "$GITHUB_REPOSITORY" ${args[@]+"${args[@]}"}
+
   stage-desktop:
-    needs: [release-backstop, resolve-desktop-release, desktop-packages-macos, desktop-packages-windows, certum-windows-sign, windows-updater-finalize, finalize-inner-windows]
+    needs: [release-backstop, resolve-desktop-release, desktop-packages-macos, desktop-packages-windows, certum-windows-sign, windows-updater-finalize, finalize-inner-windows, stage-macos, windows-uia]
     if: >-
       ${{ needs.release-backstop.result == 'success' && !cancelled() &&
+          needs.stage-macos.result == 'success' && needs.windows-uia.result == 'success' &&
           needs.resolve-desktop-release.outputs.enabled == 'true' &&
           needs.desktop-packages-macos.result == 'success' &&
           needs.desktop-packages-windows.result == 'success' &&
@@ -854,7 +1000,7 @@ jobs:
            (needs.resolve-desktop-release.outputs.inner_signing == 'false' &&
             needs.certum-windows-sign.result == 'success' &&
             (needs.windows-updater-finalize.result == 'success' ||
-             (needs.resolve-desktop-release.outputs.updater_enabled != 'true' &&
+             (needs.resolve-desktop-release.outputs.updater_enabled == 'false' &&
               needs.windows-updater-finalize.result == 'skipped')))) }}
     runs-on: ubuntu-latest
     permissions:
@@ -869,62 +1015,20 @@ jobs:
             scripts
             desktop
           persist-credentials: false
-
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
-        if: needs.resolve-desktop-release.outputs.inner_signing == 'false'
-        with:
-          pattern: avibe-desktop-${{ needs.resolve-desktop-release.outputs.version }}-*
-          path: desktop-dist/
-          merge-multiple: true
-
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
-        if: needs.resolve-desktop-release.outputs.inner_signing == 'true'
-        with:
-          pattern: avibe-desktop-${{ needs.resolve-desktop-release.outputs.version }}-*apple-darwin
-          path: desktop-dist/
-          merge-multiple: true
-
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
-        if: needs.resolve-desktop-release.outputs.inner_signing == 'true'
-        with:
-          artifact-ids: ${{ needs.finalize-inner-windows.outputs.package_id || 'missing-id' }}
-          path: desktop-dist/
-          merge-multiple: true
-
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
-        with:
-          python-version: '3.12'
-
-      - &checkout-release-gate
-        name: Checkout the workflow's release gate
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          ref: ${{ github.workflow_sha }}
-          path: release-gate
-          persist-credentials: false
-          sparse-checkout: |
-            scripts
-            ios/scripts
-      - &reverify-release
-        name: Reverify release proof before publication
-        working-directory: release-gate
+      - *download-macos
+      - *download-windows
+      - *stage-python
+      - *checkout-release-gate
+      - name: Require the exact UIA-tested installer before release reconciliation
         env:
-          GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.tag }}
-          SOURCE_SHA: ${{ needs.resolve-desktop-release.outputs.source_sha }}
-        run: >-
-          python3 -ES scripts/ci_release_backstop.py --repository "$GITHUB_REPOSITORY"
-          --tag "$RELEASE_TAG" --unverified-from-notes --allow-ancestor --expected-source-sha "$SOURCE_SHA"
-
+          PACKAGE_DIR: desktop-dist
+          INSTALLER_SHA256: *signed-sha
+          TESTED_SHA256: ${{ needs.windows-uia.outputs.tested_sha256 }}
+        run: python -I release-gate/scripts/windows_uia_gate.py admit
+      - *reverify-release
       - name: Attach verified desktop assets to the same release
-        env:
-          RELEASE_TAG: ${{ inputs.tag }}
-          SOURCE_SHA: ${{ needs.resolve-desktop-release.outputs.source_sha }}
-          UPDATER_ENABLED: ${{ needs.resolve-desktop-release.outputs.updater_enabled }}
-          AVIBE_DESKTOP_UPDATER_PUBLIC_KEY: ${{ vars.DESKTOP_UPDATER_PUBLIC_KEY }}
-          GH_TOKEN: ${{ github.token }}
-          CARGO_INCREMENTAL: '0'
-          CARGO_PROFILE_DEV_DEBUG: '0'
+        env: *stage-env
         shell: bash
         run: |
           set -euo pipefail
@@ -936,6 +1040,23 @@ jobs:
             --source-sha "$SOURCE_SHA" \
             --repo "$GITHUB_REPOSITORY" \
             ${args[@]+"${args[@]}"}
+
+  windows-withheld:
+    needs: [resolve-desktop-release, stage-desktop]
+    if: ${{ always() && needs.resolve-desktop-release.outputs.enabled == 'true' && needs.stage-desktop.result != 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - *checkout-release-gate
+      - name: Verify public Windows withholding and previous signed update
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: python3 -I release-gate/scripts/windows_uia_gate.py withheld
+      - name: Keep enabled releases without a complete attachment red
+        run: exit 1
 
   announce-stable:
     needs: [resolve-desktop-release, stage-desktop, verify-install-pointer]

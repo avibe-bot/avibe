@@ -250,6 +250,33 @@ def _install_release_fakes(
     return remote_store, uploads, gh_downloads
 
 
+@pytest.mark.parametrize("tag", [TAG, "v3.1.2"])
+def test_mac_only_reconcile_preserves_exact_bytes_and_rejects_windows(tmp_path, monkeypatch, tag):
+    directory = assemble_assets(tmp_path, tag=tag)
+    complete = {path.name: path.read_bytes() for path in release.verify(directory, tag, SOURCE)}
+    mac = {name: data for name, data in complete.items() if "apple-darwin" in name}
+    remote, uploads, _ = _install_release_fakes(monkeypatch, directory)
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+
+    def reconcile():
+        release.stage(directory, tag, SOURCE, "avibe-bot/avibe", macos_only=True)
+
+    with pytest.raises(ValueError, match="asset set"):
+        reconcile()
+    assert not uploads
+    for name in complete.keys() - mac.keys():
+        (directory / name).unlink()
+    reconcile()
+    reconcile()
+    assert remote == mac and len(uploads) == 1
+    dmg = next(name for name in mac if name.endswith(".dmg"))
+    remote[dmg] = b"changed"
+    with pytest.raises(ValueError, match="Immutable"):
+        reconcile()
+    assert len(uploads) == 1
+
+
 def test_stage_verifies_once_and_reads_back_all_assets_in_parallel(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """stage() runs verify() once, uploads missing assets, and verifies all remote bytes concurrently."""
     directory = assemble_assets(tmp_path)

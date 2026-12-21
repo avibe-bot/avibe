@@ -1006,6 +1006,9 @@ def cmd_agent_run(args):
         except Exception as exc:
             arguments["message_input_error"] = cli._task_error_payload(exc, help_command="vibe agent run --help")
         arguments["message_file"] = None
+    elif arguments.get("message") is not None:
+        # The service receives just the finished text, regardless of its source.
+        arguments["message"] = arguments["message"].strip()
     home = cli._invocation_home(args)
     if home is not None:
         arguments["invocation_home"] = home
@@ -1086,6 +1089,7 @@ def _enqueue_agent_run(
             args,
             help_command="vibe agent run --help",
             example_command="vibe agent run --agent default",
+            materialized=True,
         )
         session_policy = cli._validate_run_session_policy(args, help_command="vibe agent run --help")
         delivery_intent = (

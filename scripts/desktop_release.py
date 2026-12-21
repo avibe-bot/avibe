@@ -753,9 +753,14 @@ def verify_checksums(directory: Path, names: list[str]) -> Path:
     return sums
 
 
-def expected_asset_names(tag: str, *, updater_enabled: bool) -> set[str]:
+def _stage_targets(tag: str, macos_only: bool) -> tuple[str, ...]:
+    # No caller-supplied subset: require every Mac for the channel even when Windows is withheld.
+    return tuple(t for t in release_targets(tag) if not macos_only or TARGETS[t][0] == 'macos')
+
+
+def expected_asset_names(tag: str, *, updater_enabled: bool, macos_only: bool = False) -> set[str]:
     version = desktop_version_from_tag(tag)
-    targets = release_targets(tag)
+    targets = _stage_targets(tag, macos_only)
     expected = {name for target in targets for name in asset_names(version, target)}
     if updater_enabled:
         updater = run_path(str(Path(__file__).with_name("desktop_updater.py")))
@@ -766,12 +771,13 @@ def expected_asset_names(tag: str, *, updater_enabled: bool) -> set[str]:
     return expected
 
 
-def verify(directory: Path, tag: str, source_sha: str, *, updater_enabled: bool = False) -> list[Path]:
+def verify(directory: Path, tag: str, source_sha: str, *, updater_enabled: bool = False,
+           macos_only: bool = False) -> list[Path]:
     version = desktop_version_from_tag(tag)
     if SHA.fullmatch(source_sha) is None:
         raise ValueError("Invalid source SHA")
-    targets = release_targets(tag)
-    expected = expected_asset_names(tag, updater_enabled=updater_enabled)
+    targets = _stage_targets(tag, macos_only)
+    expected = expected_asset_names(tag, updater_enabled=updater_enabled, macos_only=macos_only)
     if updater_enabled:
         updater = run_path(str(Path(__file__).with_name("desktop_updater.py")))
         public = os.environ.get("AVIBE_DESKTOP_UPDATER_PUBLIC_KEY", "")
@@ -779,7 +785,7 @@ def verify(directory: Path, tag: str, source_sha: str, *, updater_enabled: bool 
     if {path.name for path in directory.iterdir()} != expected:
         raise ValueError("Desktop asset set must contain exactly the release channel's targets and their metadata")
     if updater_enabled:
-        updater['verify'](directory, tag, source_sha, PINNED_KEY)
+        updater['verify'](directory, tag, source_sha, PINNED_KEY, targets)
     wheel = published_wheel(tag)
     for target in targets:
         names = asset_names(version, target)
@@ -1112,9 +1118,10 @@ def _verify_remote_assets(
                 raise ValueError(f"{error_prefix}: {path.name}")
 
 
-def stage(directory: Path, tag: str, source_sha: str, repo: str, *, updater_enabled: bool = False) -> None:
+def stage(directory: Path, tag: str, source_sha: str, repo: str, *, updater_enabled: bool = False,
+          macos_only: bool = False) -> None:
     """Attach verified desktop bytes to the existing release, without overwriting assets."""
-    paths = verify(directory, tag, source_sha, updater_enabled=updater_enabled)
+    paths = verify(directory, tag, source_sha, updater_enabled=updater_enabled, macos_only=macos_only)
     # Pin exact local hashes once after verify() so upload + readback verify
     # against immutable pre-upload digests without running verify() twice.
     expected_digests, expected_sizes = _local_digests(paths)
@@ -1267,6 +1274,8 @@ def main() -> None:
         consumer.add_argument("--source-sha", required=True)
         if command in {"check-remote", "stage"}:
             consumer.add_argument("--repo", required=True)
+        if command == "stage":
+            consumer.add_argument("--macos-only", action="store_true")
         if command == "check-remote":
             consumer.add_argument("--complete", action="store_true")
     args = vars(parser.parse_args())

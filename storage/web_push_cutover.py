@@ -277,15 +277,18 @@ def serving_listener():
             if runtime.database_migration_in_progress():
                 return False
             config, state = position_snapshot()
-            # The service can restart after we cleared the pending marker.
-            # Recheck ownership every tick; a service-owned DB is never ours
-            # to bootstrap, even on the first tick after attestation.
-            owner = runtime.resolve_service_owner_pid(include_starting=True) if state is BindingState.BOUND else None
-            if owner is not None and (
-                runtime.service_instance_still_starting(owner)
-                or owner != runtime.resolve_service_owner_pid(include_starting=False)
-            ):
-                return False
+            owner = None
+            if state is BindingState.BOUND:
+                # The service rewrites its phase in place. No resolved PID can
+                # mean a held but truncated record, not a free home. Conversely
+                # a reserved PID alone is not proof of a running service.
+                owner = runtime.resolve_service_owner_pid(include_starting=True)
+                available, holder = runtime.service_instance_lock_available()
+                if owner is None:
+                    if not available:
+                        return False
+                elif holder != owner or not runtime.service_instance_running(owner):
+                    return False
             if state is BindingState.BOUND and (initial or pending or owner is not None):
                 if not reconcile_startup(config, current_only=True):
                     return False

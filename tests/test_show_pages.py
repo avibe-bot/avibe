@@ -3543,6 +3543,31 @@ def test_show_mark_cli_posts_to_live_ui_when_running(monkeypatch, tmp_path, caps
     assert captured["timeout"] == 3
 
 
+@pytest.mark.parametrize("verb", ["mark", "reply"])
+def test_show_message_stdin_reaches_the_event_without_shell_or_newline_changes(verb, monkeypatch, tmp_path):
+    from io import StringIO
+
+    from core.show_session_events import ShowSessionEventStore
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    paths.ensure_data_dirs()
+    _save_config()
+    _seed_show_cli_session()
+    target = "summary"
+    if verb == "reply":
+        with closing(ShowSessionEventStore()) as store:
+            target = store.append(
+                "ses123", {"type": "human.annotation.created", "annotation": {"comment": "Question?"}},
+            )["id"]
+    text = "  `literal` $(echo nope) $VAR 'single' \"double\"\n完成\n"
+    monkeypatch.setattr("sys.stdin", StringIO(text))
+    submitted = []
+    monkeypatch.setattr(cli, "_post_show_mark_to_live_ui", lambda _sid, event: submitted.append(event["mark"]["body"]))
+    args = cli.build_parser().parse_args(["show", verb, target, "--session-id", "ses123", "--message-file", "-"])
+    assert cli.cmd_show(args) == 0
+    assert submitted == [text]
+
+
 def test_show_reply_copies_annotation_anchor_and_replaces_prior_reply(monkeypatch, tmp_path, capsys):
     from core.show_session_events import ShowSessionEventStore
 
