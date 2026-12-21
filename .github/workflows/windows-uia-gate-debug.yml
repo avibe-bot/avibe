@@ -3,11 +3,14 @@ name: Windows UIA gate debug
 # Dispatch-only diagnosis of the Desktop Release Stage 2 Windows UIA gate (job
 # windows-uia in desktop-release.yml). It repeats that job's steps against the
 # retained signed Windows package of an earlier desktop-release run, with the
-# gate script at the dispatch ref, then dumps a closed set of facts into the job
-# summary and a short-lived artifact: the top-level listing (names, sizes) of
-# the candidate Desktop app-local-data directories, any desktop-migration.json
-# found there verbatim (home path keys, booleans, timestamps), and the isolated
-# home's path spellings. installer_sha256 exists only for this diagnosis,
+# gate script at the dispatch ref, then writes one closed-field dump.json to the
+# job log, the job summary (kept as long as the run) and a 7-day artifact: the
+# top-level listing (names, sizes) of the candidate Desktop app-local-data
+# directories, the validated fields of any desktop-migration.json there (home
+# key, offer_dismissed, in_progress presence, migrated_at, schema_version), a
+# bounded count of such files under the isolated profile, and the isolated
+# home's path spellings. Every emitted string passes a fixed character set or
+# is replaced by a fixed note. installer_sha256 exists only for this diagnosis,
 # because a dispatch cannot read the signing job's digest; nothing here can
 # attach, publish, tag or write: the token is read-only and no secret is used.
 on:
@@ -59,19 +62,23 @@ jobs:
           IN_SHA256: ${{ inputs.installer_sha256 }}
         run: |
           $ErrorActionPreference = 'Stop'
-          if ($env:IN_RUN_ID -cnotmatch '^[1-9][0-9]{0,19}$') { throw 'run_id must be digits' }
-          $m = [regex]::Match($env:IN_ARTIFACT, '^avibe-desktop-((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))(?:-rc\.(0|[1-9][0-9]*))?-x86_64-pc-windows-msvc$')
+          if ($env:IN_RUN_ID -cnotmatch '^[1-9][0-9]{0,19}\z') { throw 'run_id must be digits' }
+          $m = [regex]::Match($env:IN_ARTIFACT, '^avibe-desktop-((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))(?:-rc\.(0|[1-9][0-9]*))?-x86_64-pc-windows-msvc\z')
           if (-not $m.Success) { throw 'artifact_name must be avibe-desktop-<version>-x86_64-pc-windows-msvc' }
-          if ($env:IN_SHA256 -cnotmatch '^[0-9a-f]{64}$') { throw 'installer_sha256 must be 64 lowercase hex' }
+          if ($env:IN_SHA256 -cnotmatch '^[0-9a-f]{64}\z') { throw 'installer_sha256 must be 64 lowercase hex' }
           $tag = if ($m.Groups[2].Success) { "gh-v$($m.Groups[1].Value)rc$($m.Groups[2].Value)" } else { "v$($m.Groups[1].Value)" }
           $run = gh api "repos/$($env:GITHUB_REPOSITORY)/actions/runs/$($env:IN_RUN_ID)" | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0 -or [string]$run.path -cne '.github/workflows/desktop-release.yml') {
-            throw 'run_id is not a desktop-release run'
+          if ($LASTEXITCODE -ne 0 -or [string]$run.path -cne '.github/workflows/desktop-release.yml' -or
+              [string]$run.repository.full_name -cne 'avibe-bot/avibe' -or
+              [string]$run.head_repository.full_name -cne 'avibe-bot/avibe') {
+            throw 'run_id is not a desktop-release run of avibe-bot/avibe'
           }
           $listing = gh api "repos/$($env:GITHUB_REPOSITORY)/actions/runs/$($env:IN_RUN_ID)/artifacts?name=$($env:IN_ARTIFACT)&per_page=100" | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { throw 'artifact listing failed' }
-          $hits = @($listing.artifacts | Where-Object { [string]$_.name -ceq $env:IN_ARTIFACT -and -not $_.expired })
-          if ($hits.Count -ne 1 -or [string]$hits[0].id -cnotmatch '^[1-9][0-9]*$') {
+          $listed = @($listing.artifacts)
+          if ([int]$listing.total_count -ne $listed.Count) { throw 'artifact listing incomplete' }
+          $hits = @($listed | Where-Object { [string]$_.name -ceq $env:IN_ARTIFACT -and -not $_.expired })
+          if ($hits.Count -ne 1 -or [string]$hits[0].id -cnotmatch '^[1-9][0-9]*\z') {
             throw 'expected exactly one unexpired artifact of that name in that run'
           }
           "run_id=$($env:IN_RUN_ID)" >> $env:GITHUB_OUTPUT
@@ -128,8 +135,10 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           Set-StrictMode -Version Latest
-          $outDir = Join-Path $env:RUNNER_TEMP 'windows-uia-gate-debug'
-          New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+          # The only published file; a stale one is removed so nothing else rides along.
+          $dumpPath = Join-Path $env:RUNNER_TEMP 'windows-uia-gate-debug-dump.json'
+          if (Test-Path -LiteralPath $dumpPath) { Remove-Item -LiteralPath $dumpPath -Force }
+          if (Test-Path -LiteralPath $dumpPath) { throw 'stale dump cannot be removed' }
           # Same Win32 calls as the Desktop: Tauri's app_local_data_dir is
           # SHGetKnownFolderPath(FOLDERID_LocalAppData, 0) + identifier, and
           # Rust's fs::canonicalize is GetFinalPathNameByHandleW(VOLUME_NAME_DOS).
@@ -170,6 +179,7 @@ jobs:
           }
           '@)
           Add-Type -Path $csPath
+          Add-Type -AssemblyName System.Text.Json
 
           $roots = @(Get-ChildItem -LiteralPath $env:RUNNER_TEMP -Directory -Filter 'win-takeover-rehearsal-*')
           if ($roots.Count -ne 1) { throw "expected one gate root, found $($roots.Count)" }
@@ -203,70 +213,118 @@ jobs:
               LOCALAPPDATA = $env:LOCALAPPDATA
           }
 
+          # Every string emitted below passes one of these sets or becomes a fixed note.
+          function Limit-Text($Text, [string]$Allowed) {
+              if ($null -eq $Text) { return $null }
+              if ([string]$Text -cmatch $Allowed) { return [string]$Text }
+              return 'rejected_text'
+          }
+          $pathSet = '^[A-Za-z0-9:\\._~() -]{1,1024}\z'
+          $nameSet = '^[A-Za-z0-9._() -]{1,255}\z'
+
+          # Read once with a 64 KiB + 1 ceiling, strict UTF-8, strict JSON object (no
+          # comments, no trailing commas); emit only the validated migration fields.
+          function Read-MigrationFields([string]$Path) {
+              $buffer = New-Object byte[] 65537
+              $total = 0
+              $stream = [System.IO.File]::OpenRead($Path)
+              try {
+                  while ($total -lt $buffer.Length) {
+                      $n = $stream.Read($buffer, $total, $buffer.Length - $total)
+                      if ($n -eq 0) { break }
+                      $total += $n
+                  }
+              } finally { $stream.Dispose() }
+              if ($total -gt 65536) { return [ordered]@{ note = 'over_64_kib' } }
+              try { $text = [System.Text.UTF8Encoding]::new($false, $true).GetString($buffer, 0, $total) } catch { return [ordered]@{ bytes = $total; note = 'invalid_utf8' } }
+              try { $doc = [System.Text.Json.JsonDocument]::Parse($text, [System.Text.Json.JsonDocumentOptions]::new()) } catch { return [ordered]@{ bytes = $total; note = 'not_strict_json' } }
+              try {
+                  if ($doc.RootElement.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { return [ordered]@{ bytes = $total; note = 'not_a_json_object' } }
+                  $homes = New-Object 'System.Collections.Generic.List[object]'
+                  $fields = [ordered]@{ bytes = $total; note = $null; schema_version = 'absent'; home_count = 0; homes = $homes }
+                  foreach ($prop in $doc.RootElement.EnumerateObject()) {
+                      if ($prop.Name -ceq 'schema_version') {
+                          $raw = $prop.Value.GetRawText()
+                          $fields.schema_version = if ($prop.Value.ValueKind -eq [System.Text.Json.JsonValueKind]::Number -and $raw -cmatch '^[0-9]{1,6}\z') { [int]$raw } else { 'not_an_integer' }
+                      } elseif ($prop.Name -ceq 'homes' -and $prop.Value.ValueKind -eq [System.Text.Json.JsonValueKind]::Object) {
+                          foreach ($h in $prop.Value.EnumerateObject()) {
+                              $fields.home_count += 1
+                              if ($homes.Count -ge 16) { continue }
+                              $entry = [ordered]@{ key = (Limit-Text $h.Name $pathSet); offer_dismissed = 'absent'; in_progress = 'absent'; migrated_at = 'absent' }
+                              if ($h.Value.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) {
+                                  $entry.offer_dismissed = 'record_not_an_object'
+                              } else {
+                                  foreach ($f in $h.Value.EnumerateObject()) {
+                                      $kind = $f.Value.ValueKind
+                                      if ($f.Name -ceq 'offer_dismissed') {
+                                          $entry.offer_dismissed = if ($kind -eq [System.Text.Json.JsonValueKind]::True) { $true } elseif ($kind -eq [System.Text.Json.JsonValueKind]::False) { $false } else { 'not_a_boolean' }
+                                      } elseif ($f.Name -ceq 'in_progress') {
+                                          $entry.in_progress = if ($kind -eq [System.Text.Json.JsonValueKind]::Null) { 'null' } else { 'present' }
+                                      } elseif ($f.Name -ceq 'migrated_at') {
+                                          $entry.migrated_at = if ($kind -eq [System.Text.Json.JsonValueKind]::String) { Limit-Text $f.Value.GetString() '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\z' } elseif ($kind -eq [System.Text.Json.JsonValueKind]::Null) { 'null' } else { 'not_a_string' }
+                                      }
+                                  }
+                              }
+                              $homes.Add($entry)
+                          }
+                      }
+                  }
+                  return $fields
+              } finally { $doc.Dispose() }
+          }
+
           $candidates = New-Object 'System.Collections.Generic.List[string]'
           foreach ($base in @($env:LOCALAPPDATA, (Join-Path $isoProfile 'AppData\Local'), $knownRunner, $knownIsolated)) {
-              if ([string]::IsNullOrWhiteSpace($base)) { continue }
+              if ([string]::IsNullOrWhiteSpace($base) -or $base -cnotmatch $pathSet) { continue }
               $dir = Join-Path $base 'bot.avibe.desktop'
               if (-not ($candidates | Where-Object { $_ -ieq $dir })) { $candidates.Add($dir) }
           }
           $dirs = @(foreach ($dir in $candidates) {
               $exists = Test-Path -LiteralPath $dir -PathType Container
-              $entries = @()
-              if ($exists) {
-                  $entries = @(Get-ChildItem -LiteralPath $dir -Force | Sort-Object Name | Select-Object -First 200 | ForEach-Object {
-                      [ordered]@{ name = $_.Name; kind = $(if ($_.PSIsContainer) { 'dir' } else { 'file' }); bytes = $(if ($_.PSIsContainer) { $null } else { $_.Length }) }
-                  })
-              }
-              $record = $null
+              $all = @()
+              if ($exists) { $all = @(Get-ChildItem -LiteralPath $dir -Force | Sort-Object Name) }
+              $entries = @($all | Select-Object -First 200 | ForEach-Object {
+                  [ordered]@{ name = (Limit-Text $_.Name $nameSet); kind = $(if ($_.PSIsContainer) { 'dir' } else { 'file' }); bytes = $(if ($_.PSIsContainer) { $null } else { $_.Length }) }
+              })
               $recordPath = Join-Path $dir 'desktop-migration.json'
-              if (Test-Path -LiteralPath $recordPath -PathType Leaf) {
-                  $len = (Get-Item -LiteralPath $recordPath).Length
-                  $record = [ordered]@{ bytes = $len; text = $null; note = $null }
-                  if ($len -gt 65536) {
-                      $record.note = 'too_large'
-                  } else {
-                      $text = [System.IO.File]::ReadAllText($recordPath, [System.Text.Encoding]::UTF8)
-                      try { $null = $text | ConvertFrom-Json; $record.text = $text } catch { $record.note = 'not_json' }
-                  }
-              }
-              [ordered]@{ path = $dir; exists = $exists; entries = $entries; migration_record = $record }
+              $record = if (Test-Path -LiteralPath $recordPath -PathType Leaf) { Read-MigrationFields $recordPath } else { $null }
+              [ordered]@{ path = (Limit-Text $dir $pathSet); exists = $exists; entry_count = $all.Count; entries = $entries; migration_record = $record }
           })
-          $elsewhere = @(Get-ChildItem -LiteralPath $isoProfile -Recurse -Force -File -Filter 'desktop-migration.json' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+          $found = @(Get-ChildItem -LiteralPath $isoProfile -Recurse -Force -File -Filter 'desktop-migration.json' -ErrorAction SilentlyContinue)
+          $elsewhere = [ordered]@{
+              count = $found.Count
+              first_five_relative = @($found | Select-Object -First 5 | ForEach-Object { Limit-Text ([System.IO.Path]::GetRelativePath($isoProfile, $_.FullName)) $pathSet })
+          }
 
+          $outcomeSet = '^[a-z]{1,20}\z'
           $dump = [ordered]@{
-              gate_outcome = $env:GATE_OUTCOME
-              validate_outcome = $env:VALIDATE_OUTCOME
+              gate_outcome = (Limit-Text $env:GATE_OUTCOME $outcomeSet)
+              validate_outcome = (Limit-Text $env:VALIDATE_OUTCOME $outcomeSet)
               paths = [ordered]@{
-                  iso_home = $isoHome
-                  iso_home_full = [System.IO.Path]::GetFullPath($isoHome)
-                  iso_home_final = [AvibeUiaDebugPaths]::Final($isoHome)
-                  iso_home_short = [AvibeUiaDebugPaths]::Short($isoHome)
-                  runner_temp_final = [AvibeUiaDebugPaths]::Final($env:RUNNER_TEMP)
-                  runner_temp_short = [AvibeUiaDebugPaths]::Short($env:RUNNER_TEMP)
-                  local_app_data_env = $env:LOCALAPPDATA
-                  known_local_app_data_runner = $knownRunner
-                  known_local_app_data_isolated = $knownIsolated
+                  iso_home = (Limit-Text $isoHome $pathSet)
+                  iso_home_full = (Limit-Text ([System.IO.Path]::GetFullPath($isoHome)) $pathSet)
+                  iso_home_final = (Limit-Text ([AvibeUiaDebugPaths]::Final($isoHome)) $pathSet)
+                  iso_home_short = (Limit-Text ([AvibeUiaDebugPaths]::Short($isoHome)) $pathSet)
+                  runner_temp_final = (Limit-Text ([AvibeUiaDebugPaths]::Final($env:RUNNER_TEMP)) $pathSet)
+                  runner_temp_short = (Limit-Text ([AvibeUiaDebugPaths]::Short($env:RUNNER_TEMP)) $pathSet)
+                  local_app_data_env = (Limit-Text $env:LOCALAPPDATA $pathSet)
+                  known_local_app_data_runner = (Limit-Text $knownRunner $pathSet)
+                  known_local_app_data_isolated = (Limit-Text $knownIsolated $pathSet)
               }
               app_local_data_candidates = $dirs
               migration_records_under_isolated_profile = $elsewhere
           }
           $json = $dump | ConvertTo-Json -Depth 8
-          [System.IO.File]::WriteAllText((Join-Path $outDir 'dump.json'), $json + "`n", (New-Object System.Text.UTF8Encoding($false)))
+          [System.IO.File]::WriteAllText($dumpPath, $json + "`n", (New-Object System.Text.UTF8Encoding($false)))
           $fence = '```'
-          $summary = @('## Windows UIA gate debug dump', '', "${fence}json", $json, $fence)
-          foreach ($d in $dirs) {
-              if ($null -ne $d.migration_record -and $null -ne $d.migration_record.text) {
-                  $summary += @('', "desktop-migration.json in $($d.path):", '', "${fence}json", $d.migration_record.text.TrimEnd(), $fence)
-              }
-          }
-          ($summary -join "`n") >> $env:GITHUB_STEP_SUMMARY
+          (@('## Windows UIA gate debug dump', '', "${fence}json", $json, $fence) -join "`n") >> $env:GITHUB_STEP_SUMMARY
           Write-Output $json
       - name: Upload the closed diagnosis set
         if: always() && steps.dump.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: windows-uia-gate-debug-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/windows-uia-gate-debug/
+          path: ${{ runner.temp }}/windows-uia-gate-debug-dump.json
           if-no-files-found: error
           retention-days: 7
       - name: Record Windows UIA wall minutes

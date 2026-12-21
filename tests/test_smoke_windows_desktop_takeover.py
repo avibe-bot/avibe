@@ -134,11 +134,31 @@ def test_windows_uia_gate_debug_workflow_reads_only_and_repeats_the_release_gate
             assert step["uses"] == release_pins[step["uses"].split("@")[0]], step["uses"]
         assert "${{" not in step.get("run", ""), "contexts reach shell steps only through env"
 
-    def runs(steps):
-        return {step["name"]: step["run"] for step in steps if "name" in step and "run" in step}
+    def raw_runs(text: str, job_id: str) -> dict[str, str]:
+        """Raw source of each named step's `run:` block in one job, failing on duplicate names."""
+        lines = text.splitlines()
+        start = lines.index(f"  {job_id}:") + 1
+        end = next((i for i in range(start, len(lines)) if re.match(r"  \S", lines[i])), len(lines))
+        step_starts = [i for i in range(start, end) if lines[i].startswith("      - ")] + [end]
+        found: dict[str, str] = {}
+        seen: set[str] = set()
+        for begin, stop in zip(step_starts, step_starts[1:]):
+            block = lines[begin:stop]
+            names = [m.group(1) for line in block if (m := re.fullmatch(r"      [- ] name: (.+)", line))]
+            if not names:
+                continue
+            assert names[0] not in seen, f"duplicate step name {names[0]!r} in {job_id}"
+            seen.add(names[0])
+            runs = [i for i, line in enumerate(block) if re.match(r"        run:", line)]
+            if not runs:
+                continue
+            body = block[runs[0]:]
+            body = body[: next((i for i in range(1, len(body)) if re.match(r"        \S", body[i])), len(body))]
+            found[names[0]] = "\n".join(body).rstrip()
+        return found
 
-    release_runs = runs(release["jobs"]["windows-uia"]["steps"])
-    debug_runs = runs(job["steps"])
+    release_runs = raw_runs(RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8"), "windows-uia")
+    debug_runs = raw_runs(raw, "windows-uia-debug")
     for name in (
         "Start Windows UIA clock",
         "Build packaged Web UI assets for wheel",
