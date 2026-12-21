@@ -23,7 +23,7 @@ Bot rules:
 - Reach a Bot only through `--bot`, never through `--agent` or `--session-id`. `--model` and `--reasoning-effort` do not apply.
 
 Agent rules:
-- All Agents listed are enabled. Bring one in as a fresh Session with `vibe agent run --agent <agent-name> --title '<job>' --message ...`, and title every new Session (people see only that); `vibe agent show <agent-name>` shows one.
+- All Agents listed are enabled. Bring one in as a fresh Session with `vibe agent run --agent <agent-name> --title '<job>' --model <model> --reasoning-effort <effort> --message ...`, and title every new Session (people see only that); `vibe agent show <agent-name>` shows one.
 - `--session-id <id>` resumes that exact Agent Session and its transcript, backend identity, Show Page, and routing.
 - `--fork-self` creates a new Agent Session from this current Session's native backend context; use it for alternate paths that need the current context but should not mutate this Session.
 - `--fork-session <id>` creates a new Agent Session from that explicit source Session's native backend context.

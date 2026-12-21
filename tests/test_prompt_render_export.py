@@ -159,7 +159,8 @@ _PREVIOUS_CALLBACK_RULES = (
 # `--session-id` line and the `Agent Name` instruction).
 _TITLED_AGENT_RULES = (
     "- All Agents listed are enabled. Bring one in as a fresh Session with `vibe agent run --agent <agent-name> "
-    "--title '<job>' --message ...`, and title every new Session (people see only that); `vibe agent show "
+    "--title '<job>' --model <model> --reasoning-effort <effort> --message ...`, and title every new Session "
+    "(people see only that); `vibe agent show "
     "<agent-name>` shows one.\n"
     "- `--session-id <id>` resumes that exact Agent Session and its transcript, backend identity, Show Page, and "
     "routing.\n"
