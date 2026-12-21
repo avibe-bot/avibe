@@ -10111,10 +10111,12 @@ class SessionTurnManager:
                     resume_successors=resume,
                     suppress_cancel_rearm=True,
                 )
-                if not (
-                    (told_to_resend or (definitive_prewrite_exit and not cancelled))
-                    and result.get("reason") == "start_acceptance_unproven"
-                ):
+                can_settle_prewrite = told_to_resend or (definitive_prewrite_exit and not cancelled)
+                if can_settle_prewrite and (result.get("contended") or result.get("completion_pending")):
+                    # The retry can be the first write to check start acceptance.
+                    # Join it before deciding whether the failure notice needs the fallback.
+                    result = await self._join_terminal_cleanup(turn_id)
+                if not (can_settle_prewrite and result.get("reason") == "start_acceptance_unproven"):
                     if not resume:
                         result["defer_queue_resume"] = True
                     return result
