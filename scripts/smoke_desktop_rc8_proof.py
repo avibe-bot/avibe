@@ -1326,6 +1326,7 @@ def _observe_r3_relaunch(
             label_substrings=(copy["dialog_decline"].lower(),),
             require_frame=True,
             verify_after=_verify_decline,
+            on_walk=_track_nodes,
             settle_seconds=1.5,
         )
         if bool(decline_res.get("clicked")):

@@ -693,3 +693,68 @@ def test_r3_relaunch_predicate_and_observer_strict_negative_and_positive(monkeyp
     with pytest.raises(attach.AttachAssertionError) as unrec_after_exc:
         rc8.evaluate_r3_unrecovered_fault_and_recovery(**base_kw, **obs_unrec_after)
     assert unrec_after_exc.value.reason == "r3_relaunch_returned_to_unrecovered_card"
+
+    # Negative 4c: real click_matching_element encounters the unrecovered card on its
+    # initial target-discovery walk, then Ask on its lazy retry, then Workbench -> fails closed.
+    decline_btn = ax_helper.AXNode(
+        role="AXButton",
+        subrole="",
+        depth=2,
+        in_web_area=True,
+        dom_id="",
+        identifier="",
+        labels=(copy["dialog_decline"],),
+        frame=(100, 100, 80, 30),
+        actions=("AXPress",),
+    )
+    clock_real = [0.0]
+    walk_seq = [workbench_nodes, ask_nodes, workbench_nodes]
+    walk_idx = [0]
+    discovery_seq = [
+        [(n, i + 1) for i, n in enumerate(unrecovered_nodes)],
+        [(n, i + 100) for i, n in enumerate(ask_nodes + [decline_btn])],
+    ]
+    disc_idx = [0]
+
+    class _StubAx:
+        def AXUIElementCreateApplication(self, _pid: int) -> int:
+            return 999
+
+    class _StubCf:
+        def CFRelease(self, _ref: int) -> None:
+            return None
+
+    class _StubRt:
+        ax = _StubAx()
+        cf = _StubCf()
+
+        def walk_with_refs(self, _app_el: int) -> list[tuple[object, int]]:
+            cur = discovery_seq[min(disc_idx[0], len(discovery_seq) - 1)]
+            disc_idx[0] += 1
+            return cur
+
+        def perform_action(self, _ref: int, _action: str) -> int:
+            return 0
+
+        def cgevent_click(self, _x: float, _y: float) -> None:
+            return None
+
+    def _walk_real(_pid: int) -> list[object]:
+        cur = walk_seq[min(walk_idx[0], len(walk_seq) - 1)]
+        walk_idx[0] += 1
+        return cur
+
+    monkeypatch.undo()
+    monkeypatch.setattr(rc8.time, "monotonic", lambda: clock_real[0])
+    monkeypatch.setattr(rc8.time, "sleep", lambda dt: clock_real.__setitem__(0, clock_real[0] + dt))
+    monkeypatch.setattr(ax_helper.time, "sleep", lambda dt: clock_real.__setitem__(0, clock_real[0] + dt))
+    monkeypatch.setattr(ax_helper, "is_ax_trusted", lambda: True)
+    monkeypatch.setattr(ax_helper, "activate_app", lambda _pid: True)
+    monkeypatch.setattr(ax_helper, "walk_app_ax_tree", _walk_real)
+    monkeypatch.setattr(ax_helper, "_rt", lambda: _StubRt())
+
+    obs_disc_unrec = rc8._observe_r3_relaunch(pid=1234, copy=copy, timeout=5.0, settle_seconds=1.0)
+    assert obs_disc_unrec["relaunch_unrecovered_card_absent"] is False
+    with pytest.raises(attach.AttachAssertionError) as disc_exc:
+        rc8.evaluate_r3_unrecovered_fault_and_recovery(**base_kw, **obs_disc_unrec)
+    assert disc_exc.value.reason == "r3_relaunch_returned_to_unrecovered_card"
