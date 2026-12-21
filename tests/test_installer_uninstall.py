@@ -203,7 +203,7 @@ def _installer_shell(layout: Layout, command: str, **env: str) -> subprocess.Com
     )
 
 
-def _powershell(layout: Layout, shell: str, command: str, **env: str) -> list[str]:
+def _powershell(layout: Layout, shell: str, command: str, *, strip: bool = True, **env: str) -> list[str]:
     """Run install.ps1 functions against the layout; the owner's own flow runs in CI."""
     source = INSTALL_POWERSHELL.read_text(encoding="utf-8").split("\n# Each option means one thing", 1)[0]
     script = layout.tmp / "installer-functions.ps1"
@@ -226,7 +226,7 @@ def _powershell(layout: Layout, shell: str, command: str, **env: str) -> list[st
         timeout=120,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    return [line.strip() if strip else line for line in result.stdout.splitlines() if line.strip()]
 
 
 def _powershell_rule(layout: Layout, shell: str) -> set[str]:
@@ -918,33 +918,39 @@ def test_powershell_keeps_the_generation_root_while_a_launcher_could_not_be_remo
     assert f"{launcher} could not be removed" in output
 
 
-QUIT_DESKTOP = "Quit Avibe from its icon in the system tray, then run this again."
+QUIT_DESKTOP = "  Quit Avibe from its icon in the system tray, then run this again."
+STOP_THEM = "  Stop them, then run the uninstall again."
 
 
 @pytest.mark.skipif(not WINDOWS, reason="Windows process table")
 @pytest.mark.parametrize("shell", _rule_implementations())
 @pytest.mark.parametrize(
-    "taken_over, purge, blocker, status, last_line",
+    "taken_over, purge, linked, blocker, status, line",
     [
-        (True, False, "desktop", 0, None),
-        (True, True, "desktop", 1, QUIT_DESKTOP),
-        (False, False, "other", 1, "Stop them, then run the uninstall again."),
-        (True, False, "launcher", 1, "Stop them, then run the uninstall again."),
+        (True, False, False, "desktop", 0, "Avibe Desktop runs this home's service, so the uninstall left it running."),
+        (True, True, False, "desktop", 1, QUIT_DESKTOP),
+        (False, False, False, "other", 1, STOP_THEM),
+        (True, False, False, "launcher", 1, STOP_THEM),
+        (True, True, True, "desktop", 1, QUIT_DESKTOP),
+        (True, False, False, None, 0, "Avibe Desktop manages this home's service, so the uninstall did not stop anything."),
     ],
     ids=[
         "keeps-the-desktop-running",
         "purge-refuses-while-the-desktop-runs",
         "no-trampoline-counts-the-home",
         "a-launcher-process-still-blocks",
+        "purge-refuses-for-a-linked-home",
+        "desktop-not-running",
     ],
 )
-def test_powershell_uninstall_after_a_desktop_take_over(layout, shell, taken_over, purge, blocker, status, last_line):
+def test_powershell_uninstall_after_a_desktop_take_over(layout, shell, taken_over, purge, linked, blocker, status, line):
     """After a take-over the desktop app runs the home's service from its own Runtime, and its
     log sinks name the home. rc9's Stage 2 gate (run 50806473033) saw the uninstall refuse while
-    the desktop app ran. Only what the uninstall deletes may block it then: a purge deletes the
-    home, a process of the install-generations root still blocks, and without the desktop app's
-    trampoline an unconfirmed stop still counts the home. The quit line names the desktop app
-    only when every blocker runs from its data directory.
+    the desktop app ran. Only what the uninstall deletes may block it then; a purge always checks
+    the home and each link to it, a process of the install-generations root still blocks, and
+    without the desktop app's trampoline an unconfirmed stop still counts the home. The quit line
+    names the desktop app only when every blocker runs from its data directory, and the info line
+    says the service keeps running only when something of the desktop app runs.
     """
     local_app_data = layout.home / "AppData" / "Local"
     runtime = local_app_data / "bot.avibe.desktop" / "runtime"
@@ -956,35 +962,44 @@ def test_powershell_uninstall_after_a_desktop_take_over(layout, shell, taken_ove
         trampoline.write_text(
             "@echo off\r\nrem AVIBE_DESKTOP_TRAMPOLINE_V1\r\nrem Managed by Avibe Desktop.\r\n", encoding="utf-8"
         )
+    real_home = layout.tmp / "real-avibe-home"
+    if linked:
+        shutil.move(str(layout.avibe_home), str(real_home))
+        _link_directory(layout.avibe_home, real_home)
     log = layout.avibe_home / "logs" / "vibe_remote.log"
-    if blocker == "desktop":
+    sleeper = [sys.executable, "-c", "import time; time.sleep(120)"]
+    command = {
         # Like the desktop service's log sink: runs from the desktop app's Runtime, names the home.
-        shell_copy = shutil.copy2(Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe", runtime / "cmd.exe")
-        command = [shell_copy, "/d", "/c", f"ping -n 120 127.0.0.1 >nul & rem {log}"]
-    elif blocker == "other":
-        command = [sys.executable, "-c", "import time; time.sleep(120)", str(log)]
-    else:
-        command = [sys.executable, "-c", "import time; time.sleep(120)", str(layout.root / "current" / "bin" / "cloudflared.exe")]
-    process = subprocess.Popen(command)
+        "desktop": [
+            shutil.copy2(Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe", runtime / "cmd.exe"),
+            "/d", "/c", f"ping -n 120 127.0.0.1 >nul & rem {log}",
+        ],
+        "other": [*sleeper, str(log)],
+        "launcher": [*sleeper, str(layout.root / "current" / "bin" / "cloudflared.exe")],
+    }.get(blocker)
+    process = subprocess.Popen(command) if command else None
     options = "$Purge = $true; $Yes = $true; " if purge else ""
     try:
-        output = _powershell(layout, shell, f'{options}"status=$(Uninstall-Avibe | Select-Object -Last 1)"')
-        still_running = process.poll() is None
+        output = _powershell(layout, shell, f'{options}"status=$(Uninstall-Avibe | Select-Object -Last 1)"', strip=False)
+        still_running = process is None or process.poll() is None
     finally:
-        subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], capture_output=True, check=False)
-        process.wait()
+        if process is not None:
+            subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], capture_output=True, check=False)
+            process.wait()
 
     text = "\n".join(output)
     assert still_running
     assert output[-1] == f"status={status}", text
     assert (layout.avibe_home / "state" / "vibe.sqlite").read_bytes() == b"user data"
     assert trampoline.is_file() == taken_over
+    if linked:
+        assert os.path.lexists(layout.avibe_home) and real_home.is_dir()
     if status:
         assert f"pid {process.pid} " in text
-        assert output[-2] == last_line, text
+        assert output[-2] == line, text
         assert {path.name for path in layout.root.iterdir()} == {"current", "older"}
     else:
-        assert "Avibe Desktop runs this home's service, so the uninstall left it running." in text
+        assert f"[INFO] {line}" in output, text
         assert not layout.root.exists()
 
 

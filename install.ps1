@@ -1533,23 +1533,51 @@ function Confirm-Purge {
     return $false
 }
 
-# Whether every listed process runs from the Avibe desktop app's own data
-# directory, which holds the Runtime it runs a taken-over home's service from.
-function Test-DesktopAppProcesses {
-    param([string[]]$Running)
+# A path spelled one way: no \\?\ prefix, full, 8.3 short names expanded.
+function Get-LongPathText {
+    param([string]$Path)
 
-    $base = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
-    if (-not $base -or $Running.Count -eq 0) {
-        return $false
+    $text = $Path
+    if ($text.StartsWith("\\?\UNC\", [System.StringComparison]::Ordinal)) {
+        $text = "\\" + $text.Substring(8)
+    } elseif ($text.StartsWith("\\?\", [System.StringComparison]::Ordinal)) {
+        $text = $text.Substring(4)
     }
-    $desktop = (Join-Path $base "bot.avibe.desktop") + "\"
-    foreach ($item in $Running) {
-        $text = @($item -split " ", 2)[-1]
-        if (-not $text.StartsWith($desktop, [System.StringComparison]::OrdinalIgnoreCase)) {
-            return $false
+    $text = [System.IO.Path]::GetFullPath($text)
+    if (-not $text.Contains("~")) {
+        return $text.TrimEnd("\", "/")
+    }
+    $root = [System.IO.Path]::GetPathRoot($text)
+    $long = $root
+    foreach ($part in $text.Substring($root.Length).Split([char[]]@("\", "/"), [System.StringSplitOptions]::RemoveEmptyEntries)) {
+        $match = if ($part.Contains("~")) {
+            Get-ChildItem -LiteralPath $long -Filter $part -Force -ErrorAction SilentlyContinue | Select-Object -First 1
+        }
+        $long = Join-Path $long $(if ($match) { $match.Name } else { $part })
+    }
+    return $long.TrimEnd("\", "/")
+}
+
+# Process ids of everything running from the Avibe desktop app's own data
+# directory, which holds the Runtime it runs a taken-over home's service from.
+# A process whose executable cannot be read is never counted.
+function Get-DesktopAppProcessIds {
+    $base = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+    if (-not $base) {
+        return
+    }
+    $desktop = (Get-LongPathText (Join-Path $base "bot.avibe.desktop")) + "\"
+    try {
+        $processes = @(Get-CimInstance Win32_Process -ErrorAction Stop)
+    } catch {
+        return
+    }
+    foreach ($process in $processes) {
+        $executable = "$($process.ExecutablePath)"
+        if ($executable -and (Get-LongPathText $executable).StartsWith($desktop, [System.StringComparison]::OrdinalIgnoreCase)) {
+            [int]$process.ProcessId
         }
     }
-    return $true
 }
 
 # Name a vibe left on PATH, other than a managed launcher that could not be
@@ -1663,9 +1691,12 @@ function Uninstall-Avibe {
     $stopped = Stop-AvibeService -Launchers $stoppers -RuntimeHome $runtimeHome
     if ($stopped) {
         Write-Success "Stopped the Avibe service"
-    } elseif (-not $desktopRunsHome) {
-        # Without a confirmed stop, anything still using the home counts too.
-        $doomed += $runtimeHome
+    }
+    # Without a confirmed stop anything still using the home counts too, unless
+    # the desktop app runs it and nothing of it goes. A purge always checks the
+    # home and each link to it, which it removes even when it keeps their target.
+    if ($Purge -or (-not $stopped -and -not $desktopRunsHome)) {
+        $doomed += @($runtimeHome) + @($unlinkedData)
     }
     # Children of a stopped service can take a moment to exit.
     for ($attempt = 1; $attempt -le 6; $attempt++) {
@@ -1685,15 +1716,19 @@ function Uninstall-Avibe {
         foreach ($item in $running) {
             Write-Host "  pid $($item.Substring(0, [Math]::Min(200, $item.Length)))"
         }
-        if (Test-DesktopAppProcesses $running) {
+        $desktopIds = @(Get-DesktopAppProcessIds)
+        $blockerIds = @($running | ForEach-Object { [int](("$_" -split " ", 2)[0]) })
+        if (@($blockerIds | Where-Object { $desktopIds -notcontains $_ }).Count -eq 0) {
             Write-Host "  Quit Avibe from its icon in the system tray, then run this again."
         } else {
             Write-Host "  Stop them, then run the uninstall again."
         }
         return 1
     }
-    if ($desktopRunsHome) {
+    if ($desktopRunsHome -and @(Get-DesktopAppProcessIds).Count -gt 0) {
         Write-Info "Avibe Desktop runs this home's service, so the uninstall left it running."
+    } elseif ($desktopRunsHome) {
+        Write-Info "Avibe Desktop manages this home's service, so the uninstall did not stop anything."
     } elseif (-not $stopped) {
         if ($stoppers.Count -gt 0) {
             Write-Warning "The installed vibe could not stop the service. No process runs from or names what the uninstall deletes or this home."
