@@ -188,7 +188,10 @@ def test_stop_requires_this_home_even_when_the_entry_matches(tmp_path, monkeypat
         monkeypatch.setattr(desktop_backends, "reap_abandoned_desktop_backend_installs", lambda: True)
         monkeypatch.setattr(cli, "_stop_opencode_server", lambda *_: False)
         assert cli._execute_home_stop(provenance=frozenset(), refuse_desktop_managed=False, check_provenance=False) == 2
-        assert "could not be shown to belong to this Avibe home" in capsys.readouterr().err
+        assert (
+            f"ERROR: Process {b} is recorded in this home's pid file but could not be shown to belong to this Avibe home, so it was left running."
+            in capsys.readouterr().err
+        )
         assert signals == []
 
 
