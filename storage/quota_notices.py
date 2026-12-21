@@ -66,6 +66,14 @@ def text_by_id(conn: Connection, sid: str) -> dict[str, str]:
         return {}
 
 
+def future_reset(cut: Row, now: datetime | None = None) -> datetime | None:
+    try:
+        reset = datetime.fromisoformat(cut["reset_at"].replace("Z", "+00:00")) if cut.get("reset_at") else None
+    except (ValueError, AttributeError):
+        return None
+    return reset if reset and reset.tzinfo is not None and reset > (now or datetime.now(timezone.utc)) else None
+
+
 def _projection(conn: Connection, sid: str) -> tuple[str, str, Row] | None:
     owner = quota.pending(conn, sid)
     linked = quota.current_ending(conn, owner, for_notice=True) if owner else None
@@ -78,11 +86,7 @@ def _projection(conn: Connection, sid: str) -> tuple[str, str, Row] | None:
     field = {"id": owner["id"], "state": "pending", "cut_turn_id": turn["id"],
              "source": cut["source_label"], "since": cut["at"]}
     language = cut.get("notice_language", "en")
-    try:
-        reset = datetime.fromisoformat(cut["reset_at"].replace("Z", "+00:00")) if cut.get("reset_at") else None
-    except (ValueError, AttributeError):
-        reset = None
-    if reset and reset.tzinfo is not None and reset > datetime.now(timezone.utc):
+    if reset := future_reset(cut):
         field["reset_at"] = cut["reset_at"]
         local = reset.astimezone()
         text = t("modelHub.recovery.quota_continue_reset", language, source=field["source"],

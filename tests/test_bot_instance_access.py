@@ -349,6 +349,19 @@ def test_quota_owner_keeps_only_the_original_shared_bot_access(installed_state, 
                 entry["web_bot_input"] = 1  # truthy, but not the server's boolean
         assert store.web_bot_conversation_identity({**owner, "delivery_history_json": json.dumps(history)}) is None
         assert store.web_bot_conversation_identity({**owner, "delivery_history_json": "{}"}) is None
+    # A roster is a separate read from the chat. Neither may borrow a different
+    # member's quota wait just because both can talk to the same Bot.
+    for reader, visible in ((client, True), (signed_client(installed_state, "owner"), True),
+                            (signed_client(installed_state, "viewer"), False)):
+        session = call(reader, "GET", f"/api/sessions/{sid}").get_json()
+        bots = call(reader, "GET", "/api/bots").get_json()["bots"]
+        bot = next(item for item in bots if item["session_id"] == sid)
+        for payload in (session, bot):
+            assert (payload.get("agent_status") == "waiting_for_quota") is visible
+            assert ("waiting_for_quota" in payload) is visible
+            if visible:
+                assert set(payload["waiting_for_quota"]) == {"source", "since"}
+    with create_sqlite_engine().connect() as conn:
         monkeypatch.setattr(remote_access, "_browser_session_is_revoked", lambda *_args, **_kwargs: True)
         assert SessionTurnManager._remote_delivery_execution_denial(conn, owner) == "remote_chat_access_forbidden"
 

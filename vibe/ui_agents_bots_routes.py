@@ -221,18 +221,25 @@ def bots_list():
         with get_cached_sqlite_engine(read_only=True).connect() as conn:
             conn.exec_driver_sql("BEGIN")
             bots = BotService.roster(conn, authorization_context=context)
+            from storage.quota_waits import pending_heads
+
+            holds = pending_heads(conn, (bot.session_id for bot in bots), context=context)
             if not context.is_instance_owner:
                 statuses = dict(conn.execute(
                     select(agent_sessions.c.id, agent_sessions.c.agent_status)
                     .where(agent_sessions.c.id.in_([bot.session_id for bot in bots]))
                 ).all())
-                return jsonify({"ok": True, "bots": [
-                    {**bot.roster_payload(), "agent_status": statuses.get(bot.session_id) or "idle"}
-                    for bot in bots
-                ]})
+                rows = [{**bot.roster_payload(), "agent_status": statuses.get(bot.session_id) or "idle"} for bot in bots]
+            else:
+                rows = [bot.to_payload() for bot in bots]
+            for bot, row in zip(bots, rows, strict=True):
+                if wait := holds.get(bot.session_id):
+                    row.update(agent_status="waiting_for_quota", waiting_for_quota=wait)
+            if not context.is_instance_owner:
+                return jsonify({"ok": True, "bots": rows})
     except Exception as exc:
         return _bot_error_response(exc)
-    result = {"ok": True, "bots": [bot.to_payload() for bot in bots], "limit": bot_limit_payload(bots)}
+    result = {"ok": True, "bots": rows, "limit": bot_limit_payload(bots)}
     if unavailable is not None:
         result["main_bot_unavailable"] = unavailable
     return jsonify(result)

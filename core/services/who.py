@@ -19,8 +19,10 @@ from core.agent_input import format_harness_time
 from core.read_attribution import track_read_op
 from core.bots import bot_display_name, list_bots_in
 from vibe.message_identity import INPUT_TURN_AUTHOR_TYPES
+from storage import quota_waits
 from storage.agent_session_rows import hidden_bot_session_ids, is_bot_session_id
 from storage.messages_service import normalize_transcript_text
+from storage.state_switches import quota_auto_continue_enabled
 from core.services import who_digest
 
 ROW_LIMIT = 12
@@ -249,6 +251,7 @@ class _DetailBatch:
     """Per-operation prefetched rows for a batch of Sessions; never retained across calls."""
 
     def __init__(self) -> None:
+        self.quota_waits: dict[str, dict] = {}
         self.live_states: dict[str, tuple[str, str] | None] = {}
         self.latest_turns: dict[str, str | None] = {}
         self.messages: dict[tuple[str, str, str, bool], object] = {}
@@ -312,7 +315,7 @@ class Roster:
 
     def _live_peer_ids(self, sids: list[str]) -> set[str]:
         """Rank old peers by membership only; hydrate state for the winners."""
-        live = set()
+        live = set(quota_waits.pending_heads(self.conn, sids, now=self.now))
         for chunk in _chunks(sids, _IN_BATCH_SIZE):
             keys = _placeholders(len(chunk))
             for predicate in ("state in ('starting', 'active')", "state = 'waiting'"):
@@ -393,6 +396,12 @@ class Roster:
             batch.live_states.setdefault(sid, None)
 
     def _prefetch_states(self, sids, batch: _DetailBatch) -> None:
+        # Only Who projects waits. The board uses live_state directly for digest freshness.
+        # pending_heads excludes starting/active Turns; a wait outranks a generic Run.
+        wanted = [sid for sid in sids if sid and sid not in batch.live_states]
+        for sid, wait in quota_waits.pending_heads(self.conn, wanted, now=self.now).items():
+            batch.quota_waits[sid] = wait
+            batch.live_states[sid] = ("waiting_for_quota", wait["since"])
         self._prefetch_live_states(sids, batch)
         idle = [sid for sid in dict.fromkeys(sids) if sid and batch.live_states.get(sid) is None and sid not in batch.latest_turns]
         if not idle:
@@ -1016,16 +1025,12 @@ class Roster:
 
     def state(self, row, *, _batch: _DetailBatch | None = None):
         sid = row["id"]
-        if live := self.live_state(sid, _batch=_batch):
+        batch = _batch or _DetailBatch()
+        if sid not in batch.live_states:
+            self._prefetch_states([sid], batch)
+        if live := batch.live_states[sid]:
             return live
-        if _batch is not None and sid in _batch.latest_turns:
-            terminal_at = _batch.latest_turns[sid]
-        else:
-            turn = self.query(
-                "SELECT terminal_at FROM session_turns WHERE session_id=? ORDER BY created_at DESC,id DESC LIMIT 1", sid
-            ).first()
-            terminal_at = turn and turn["terminal_at"]
-        return "idle", terminal_at or row["last_active_at"] or row["created_at"]
+        return "idle", batch.latest_turns.get(sid) or row["last_active_at"] or row["created_at"]
 
     def own(self, row, *, _batch: _DetailBatch | None = None):
         sid = row["id"]
@@ -1190,6 +1195,7 @@ class Roster:
             state=state,
             state_since=since,
             state_age_seconds=_seconds(self.now, since),
+            **({"waiting_for_quota": _batch.quota_waits[sid]} if sid in _batch.quota_waits else {}),
             from_session_id=parent,
             **{"from": from_label},
             doing=own["text"] if fresh else goal,
@@ -1219,17 +1225,22 @@ class Roster:
             return self.query(sql, sender)
         # Old activity timestamps do not rule out a Turn still in progress. Probe
         # the same Session-keyed live indexes as live_state, without hydrating rows.
+        quota_peer = ""
+        if quota_auto_continue_enabled(self.conn):
+            quota_peer = " OR EXISTS (SELECT 1 FROM message_deliveries WHERE dedupe_key='quota:' || s.id)"
         return self.query(
             sql + " AND (coalesce(s.last_active_at,s.created_at)>=? OR EXISTS (SELECT 1 FROM session_turns "
             "WHERE session_id=s.id AND state in ('starting', 'active')) OR EXISTS (SELECT 1 FROM session_turns "
             "WHERE session_id=s.id AND state='waiting') OR EXISTS (SELECT 1 FROM agent_runs WHERE session_id=s.id "
-            f"AND status in ('queued','pending','running','processing') AND {_TURN_RUN}))",
+            f"AND status in ('queued','pending','running','processing') AND {_TURN_RUN}){quota_peer})",
             sender,
             active_since,
         )
 
     def bot(self, bot, *, detail, all_rows, _batch: _DetailBatch | None = None):
-        row = self.session(bot.session_id)
+        sid = bot.session_id
+        _batch = _batch or _DetailBatch()
+        row = self.session(sid)
         state, since = self.state(row, _batch=_batch) if row else ("idle", bot.agent.created_at)
         matters = _matters(bot.directory)
         out = dict(
@@ -1240,6 +1251,7 @@ class Roster:
             state=state,
             state_since=since,
             state_age_seconds=_seconds(self.now, since),
+            **({"waiting_for_quota": _batch.quota_waits[sid]} if sid in _batch.quota_waits else {}),
             matter_count=len(matters),
         )
         if detail:
@@ -1282,7 +1294,7 @@ class Roster:
         }
         recent = set(activity)
 
-        live = set()
+        live = set(quota_waits.candidates(self.conn, ALL_LIMIT + len(self.bots) + 1))
         # Match the live-only partial indexes; terminal history is never visited.
         for predicate in ("state in ('starting', 'active')", "state = 'waiting'"):
             live.update(
