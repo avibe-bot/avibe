@@ -283,6 +283,145 @@ $leftoverTmp = @(Get-ChildItem -LiteralPath $dir -Force -Filter '*.tmp-*').Count
     assert out["leftover_tmp"] == 0
 
 
+@pytest.mark.skipif(shutil.which("pwsh") is None, reason="pwsh not installed")
+def test_authorized_managed_stop_check_requires_shell_exit_and_live_preconditions():
+    """Behavioral pwsh tests for Stop-DesktopProcess and Invoke-AuthorizedManagedStopCheck:
+    fails closed if shell fails to exit, /health is already down, either PID is already dead,
+    stop exits non-zero, /health stays up, or either PID survives."""
+    body = r"""
+# Fake process object whose CloseMainWindow/Kill fail and HasExited stays $false.
+$stuckProc = New-Object PSObject
+$stuckProc | Add-Member -MemberType NoteProperty -Name HasExited -Value $false
+$stuckProc | Add-Member -MemberType NoteProperty -Name Id -Value $PID
+$stuckProc | Add-Member -MemberType ScriptMethod -Name Refresh -Value { }
+$stuckProc | Add-Member -MemberType ScriptMethod -Name CloseMainWindow -Value { return $false }
+$stuckProc | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { param($ms) return $false }
+$stuckProc | Add-Member -MemberType ScriptMethod -Name Kill -Value { throw 'access_denied' }
+
+$stuckPipelineOut = @(Stop-DesktopProcess $stuckProc)
+$stuckReqErr = ''
+try { Stop-DesktopProcess $stuckProc -RequireExit } catch { $stuckReqErr = $_.Exception.Message }
+
+# Fake exited process handle.
+$okProc = New-Object PSObject
+$okProc | Add-Member -MemberType NoteProperty -Name HasExited -Value $true
+$okProc | Add-Member -MemberType NoteProperty -Name Id -Value 424242
+$okProc | Add-Member -MemberType ScriptMethod -Name Refresh -Value { }
+
+# 1. Shell fails to exit -> fails closed BEFORE RunStopFn is invoked.
+$stopCalledOnStuck = $false
+$shellFailErr = ''
+try {
+    $null = Invoke-AuthorizedManagedStopCheck -DesktopProc $stuckProc -LiveSvcPid 101 -LiveUiPid 102 `
+        -Origin 'http://127.0.0.1:1' -BundledPython 'py' -RuntimeId 'rid' -IsoHome 'h' -ExtractedSlot 's' `
+        -HealthOkFn { param($u) $true } -PidAliveFn { param($id) $true } `
+        -RunStopFn { param($a,$b,$c,$d) $script:stopCalledOnStuck = $true; @{ exit = 0 } } `
+        -WaitHealthDownFn { param($u,$sec) $true } -PidWaitSec 1 -PidPollMs 10
+} catch { $shellFailErr = $_.Exception.Message }
+
+# 2. /health already down before stop -> fails closed BEFORE RunStopFn is invoked.
+$stopCalledOnDeadHealth = $false
+$deadHealthErr = ''
+try {
+    $null = Invoke-AuthorizedManagedStopCheck -DesktopProc $okProc -LiveSvcPid 101 -LiveUiPid 102 `
+        -Origin 'http://127.0.0.1:1' -BundledPython 'py' -RuntimeId 'rid' -IsoHome 'h' -ExtractedSlot 's' `
+        -HealthOkFn { param($u) $false } -PidAliveFn { param($id) $true } `
+        -RunStopFn { param($a,$b,$c,$d) $script:stopCalledOnDeadHealth = $true; @{ exit = 0 } } `
+        -WaitHealthDownFn { param($u,$sec) $true } -PidWaitSec 1 -PidPollMs 10
+} catch { $deadHealthErr = $_.Exception.Message }
+
+# 3. One managed PID already dead before stop -> fails closed BEFORE RunStopFn is invoked.
+$stopCalledOnDeadPid = $false
+$deadPidErr = ''
+try {
+    $null = Invoke-AuthorizedManagedStopCheck -DesktopProc $okProc -LiveSvcPid 101 -LiveUiPid 102 `
+        -Origin 'http://127.0.0.1:1' -BundledPython 'py' -RuntimeId 'rid' -IsoHome 'h' -ExtractedSlot 's' `
+        -HealthOkFn { param($u) $true } -PidAliveFn { param($id) $id -eq 101 } `
+        -RunStopFn { param($a,$b,$c,$d) $script:stopCalledOnDeadPid = $true; @{ exit = 0 } } `
+        -WaitHealthDownFn { param($u,$sec) $true } -PidWaitSec 1 -PidPollMs 10
+} catch { $deadPidErr = $_.Exception.Message }
+
+# 4. Authorized stop exits non-zero -> fails closed.
+$badExitErr = ''
+try {
+    $null = Invoke-AuthorizedManagedStopCheck -DesktopProc $okProc -LiveSvcPid 101 -LiveUiPid 102 `
+        -Origin 'http://127.0.0.1:1' -BundledPython 'py' -RuntimeId 'rid' -IsoHome 'h' -ExtractedSlot 's' `
+        -HealthOkFn { param($u) $true } -PidAliveFn { param($id) $true } `
+        -RunStopFn { param($a,$b,$c,$d) @{ exit = 3 } } `
+        -WaitHealthDownFn { param($u,$sec) $true } -PidWaitSec 1 -PidPollMs 10
+} catch { $badExitErr = $_.Exception.Message }
+
+# 5. /health stays up after stop -> fails closed.
+$stillHealthyErr = ''
+try {
+    $null = Invoke-AuthorizedManagedStopCheck -DesktopProc $okProc -LiveSvcPid 101 -LiveUiPid 102 `
+        -Origin 'http://127.0.0.1:1' -BundledPython 'py' -RuntimeId 'rid' -IsoHome 'h' -ExtractedSlot 's' `
+        -HealthOkFn { param($u) $true } -PidAliveFn { param($id) $true } `
+        -RunStopFn { param($a,$b,$c,$d) @{ exit = 0 } } `
+        -WaitHealthDownFn { param($u,$sec) $false } -PidWaitSec 1 -PidPollMs 10
+} catch { $stillHealthyErr = $_.Exception.Message }
+
+# 6. A managed PID stays alive after stop -> fails closed.
+$pidAliveAfterErr = ''
+$script:stoppedFlag = $false
+try {
+    $null = Invoke-AuthorizedManagedStopCheck -DesktopProc $okProc -LiveSvcPid 101 -LiveUiPid 102 `
+        -Origin 'http://127.0.0.1:1' -BundledPython 'py' -RuntimeId 'rid' -IsoHome 'h' -ExtractedSlot 's' `
+        -HealthOkFn { param($u) $true } -PidAliveFn { param($id) if ($script:stoppedFlag) { $id -eq 102 } else { $true } } `
+        -RunStopFn { param($a,$b,$c,$d) $script:stoppedFlag = $true; @{ exit = 0 } } `
+        -WaitHealthDownFn { param($u,$sec) $true } -PidWaitSec 1 -PidPollMs 20
+} catch { $pidAliveAfterErr = $_.Exception.Message }
+
+# 7. Positive control: shell exits, live /health + both PIDs before stop, stop exits 0,
+#    /health goes down + both PIDs exit -> returns $true.
+$script:posStopped = $false
+$posOk = Invoke-AuthorizedManagedStopCheck -DesktopProc $okProc -LiveSvcPid 101 -LiveUiPid 102 `
+    -Origin 'http://127.0.0.1:1' -BundledPython 'py' -RuntimeId 'rid' -IsoHome 'h' -ExtractedSlot 's' `
+    -HealthOkFn { param($u) -not $script:posStopped } `
+    -PidAliveFn { param($id) -not $script:posStopped } `
+    -RunStopFn { param($a,$b,$c,$d) $script:posStopped = $true; @{ exit = 0 } } `
+    -WaitHealthDownFn { param($u,$sec) $script:posStopped } -PidWaitSec 1 -PidPollMs 10
+
+[ordered]@{
+    stuck_pipeline_count = $stuckPipelineOut.Count
+    stuck_req_err = $stuckReqErr
+    shell_fail_err = $shellFailErr
+    stop_called_on_stuck = $stopCalledOnStuck
+    dead_health_err = $deadHealthErr
+    stop_called_on_dead_health = $stopCalledOnDeadHealth
+    dead_pid_err = $deadPidErr
+    stop_called_on_dead_pid = $stopCalledOnDeadPid
+    bad_exit_err = $badExitErr
+    still_healthy_err = $stillHealthyErr
+    pid_alive_after_err = $pidAliveAfterErr
+    pos_ok = $posOk
+} | ConvertTo-Json -Depth 4 -Compress
+"""
+    proc = _run_pwsh_with_functions(
+        SCRIPT_PATH,
+        (
+            "Test-PidAlive",
+            "Stop-DesktopProcess",
+            "Invoke-AuthorizedManagedStopCheck",
+        ),
+        body,
+    )
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout)
+    assert out["stuck_pipeline_count"] == 0
+    assert out["stuck_req_err"] == "desktop_shell_did_not_exit_before_tray_stop"
+    assert out["shell_fail_err"] == "desktop_shell_did_not_exit_before_tray_stop"
+    assert out["stop_called_on_stuck"] is False
+    assert out["dead_health_err"] == "service_not_healthy_before_tray_stop"
+    assert out["stop_called_on_dead_health"] is False
+    assert out["dead_pid_err"] == "managed_pids_not_alive_before_tray_stop"
+    assert out["stop_called_on_dead_pid"] is False
+    assert out["bad_exit_err"] == "authorized_tray_stop_failed"
+    assert out["still_healthy_err"] == "service_still_healthy_after_tray_stop"
+    assert out["pid_alive_after_err"] == "managed_pids_still_alive_after_tray_stop"
+    assert out["pos_ok"] is True
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell 5.1 parser check runs on Windows only")
 def test_windows_uia_helper_parses_cleanly_under_powershell_51():
     ps51 = shutil.which("powershell.exe")

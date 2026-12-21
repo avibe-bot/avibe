@@ -168,13 +168,19 @@ function Invoke-UiaHelper([int]$TargetPid, [string]$Action, [hashtable]$Extra = 
     return @{ exit = $code; data = $parsed }
 }
 
+function Test-HealthOk([string]$Origin) {
+    try {
+        $h = Invoke-RestMethod -Uri "$Origin/health" -TimeoutSec 3 -MaximumRedirection 0
+        return ($null -ne $h -and $h.status -eq 'ok')
+    } catch {
+        return $false
+    }
+}
+
 function Wait-Health([string]$Origin, [int]$TimeoutSec) {
     $deadline = (Get-Date).AddSeconds($TimeoutSec)
     while ((Get-Date) -lt $deadline) {
-        try {
-            $h = Invoke-RestMethod -Uri "$Origin/health" -TimeoutSec 3 -MaximumRedirection 0
-            if ($h.status -eq 'ok') { return $true }
-        } catch { }
+        if (Test-HealthOk $Origin) { return $true }
         Start-Sleep -Milliseconds 500
     }
     return $false
@@ -245,18 +251,95 @@ function Read-HomeMigrationRecord([string]$StatePath, [string]$HomePath) {
     return $null
 }
 
-function Stop-DesktopProcess($Proc) {
-    if ($null -eq $Proc) { return }
+function Stop-DesktopProcess($Proc, [switch]$RequireExit) {
+    if ($null -eq $Proc) {
+        if ($RequireExit) { throw 'desktop_shell_handle_missing_before_tray_stop' }
+        return
+    }
+    $exited = $false
     try {
         $Proc.Refresh()
-        if (-not $Proc.HasExited) {
-            $Proc.CloseMainWindow() | Out-Null
-            if (-not $Proc.WaitForExit(5000)) {
-                $Proc.Kill()
-                $Proc.WaitForExit(5000) | Out-Null
+        if ($Proc.HasExited) {
+            $exited = $true
+        } else {
+            try { $null = $Proc.CloseMainWindow() } catch { }
+            if ($Proc.WaitForExit(5000)) {
+                $exited = $true
+            } else {
+                try { $Proc.Kill() } catch { }
+                if ($Proc.WaitForExit(5000)) {
+                    $exited = $true
+                }
             }
         }
-    } catch { }
+        if (-not $exited) {
+            try {
+                $Proc.Refresh()
+                $exited = [bool]$Proc.HasExited
+            } catch { }
+        }
+    } catch {
+        try {
+            $exited = -not (Test-PidAlive ([int]$Proc.Id))
+        } catch {
+            $exited = $false
+        }
+    }
+    if ($RequireExit -and -not $exited) {
+        throw 'desktop_shell_did_not_exit_before_tray_stop'
+    }
+}
+
+function Invoke-AuthorizedManagedStopCheck {
+    param(
+        $DesktopProc,
+        [int]$LiveSvcPid,
+        [int]$LiveUiPid,
+        [string]$Origin,
+        [string]$BundledPython,
+        [string]$RuntimeId,
+        [string]$IsoHome,
+        [string]$ExtractedSlot,
+        [scriptblock]$StopDesktopFn = { param($p) Stop-DesktopProcess $p -RequireExit },
+        [scriptblock]$HealthOkFn = { param($u) Test-HealthOk $u },
+        [scriptblock]$PidAliveFn = { param($procId) Test-PidAlive $procId },
+        [scriptblock]$RunStopFn = {
+            param($py, $rid, $homeDir, $slot)
+            Run-Captured $py @('-I', '-B', '-m', 'vibe', 'stop', '--expect-runtime-id', $rid) @{
+                AVIBE_HOME = $homeDir
+                AVIBE_DESKTOP_SHELL = '1'
+                AVIBE_DESKTOP_MANAGED_RUNTIME = '1'
+                AVIBE_DESKTOP_RUNTIME_ID = $rid
+                AVIBE_DESKTOP_RUNTIME_ROOT = $slot
+            } 60
+        },
+        [scriptblock]$WaitHealthDownFn = { param($u, $sec) Wait-HealthDown $u $sec },
+        [int]$PidWaitSec = 15,
+        [int]$PidPollMs = 500
+    )
+    if ($null -eq $DesktopProc) { throw 'desktop_shell_handle_missing_before_tray_stop' }
+    $stopResult = & $StopDesktopFn $DesktopProc
+    if ($stopResult -eq $false) { throw 'desktop_shell_did_not_exit_before_tray_stop' }
+    # Assert live /health and both managed PIDs are STILL alive immediately BEFORE
+    # invoking the authorized `--expect-runtime-id` stop so exit 0 cannot pass on
+    # an already-dead service.
+    if (-not (& $HealthOkFn $Origin)) { throw 'service_not_healthy_before_tray_stop' }
+    if ($LiveSvcPid -le 0 -or $LiveUiPid -le 0 -or
+        -not (& $PidAliveFn $LiveSvcPid) -or -not (& $PidAliveFn $LiveUiPid)) {
+        throw 'managed_pids_not_alive_before_tray_stop'
+    }
+    $trayStopRes = & $RunStopFn $BundledPython $RuntimeId $IsoHome $ExtractedSlot
+    if ($null -eq $trayStopRes -or $trayStopRes.exit -ne 0) { throw 'authorized_tray_stop_failed' }
+    if (-not (& $WaitHealthDownFn $Origin 30)) { throw 'service_still_healthy_after_tray_stop' }
+    $pidWaitDeadline = (Get-Date).AddSeconds($PidWaitSec)
+    while ((Get-Date) -lt $pidWaitDeadline) {
+        if (-not (& $PidAliveFn $LiveSvcPid) -and -not (& $PidAliveFn $LiveUiPid)) { break }
+        Start-Sleep -Milliseconds $PidPollMs
+    }
+    if ((& $PidAliveFn $LiveSvcPid) -or (& $PidAliveFn $LiveUiPid)) {
+        throw 'managed_pids_still_alive_after_tray_stop'
+    }
+    return $true
 }
 
 function Run-NoPipe([string]$File, [string[]]$Arguments, [int]$TimeoutSec = 120) {
@@ -883,33 +966,24 @@ if ($effectiveMode -eq 'stage2_gate') {
 
         # -------------------------------------------------------------------
         # Row 5b: stop_system_tray (actual authorized managed stop).
-        # Close the Desktop shell window first so the monitor cannot auto-restart
-        # the Runtime, then invoke the Desktop tray's authorized stop command
-        # (`--expect-runtime-id`) and verify exit 0, `/health` down, and both
-        # managed PIDs terminated before marking `stop_system_tray = $true`.
+        # Close the Desktop shell process first and verify it has EXITED (keeping
+        # `$desktopProc` intact for `finally` cleanup), assert live `/health` and
+        # both managed PIDs are alive immediately BEFORE the authorized stop, then
+        # invoke `--expect-runtime-id` stop and verify exit 0, `/health` down, and
+        # both managed PIDs terminated before marking `stop_system_tray = $true`.
         # -------------------------------------------------------------------
-        Stop-DesktopProcess $desktopProc
-        $desktopProc = $null
         if (-not ($bundledPython -and (Test-Path -LiteralPath $bundledPython -PathType Leaf))) {
             throw 'managed_stop_bundled_python_missing'
         }
-        $trayStopRes = Run-Captured $bundledPython @('-I', '-B', '-m', 'vibe', 'stop', '--expect-runtime-id', $runtimeId) @{
-            AVIBE_HOME = $isoHome
-            AVIBE_DESKTOP_SHELL = '1'
-            AVIBE_DESKTOP_MANAGED_RUNTIME = '1'
-            AVIBE_DESKTOP_RUNTIME_ID = $runtimeId
-            AVIBE_DESKTOP_RUNTIME_ROOT = $installed.extracted_slot
-        } 60
-        if ($trayStopRes.exit -ne 0) { throw 'authorized_tray_stop_failed' }
-        if (-not (Wait-HealthDown $scriptOrigin 30)) { throw 'service_still_healthy_after_tray_stop' }
-        $pidWaitDeadline = (Get-Date).AddSeconds(15)
-        while ((Get-Date) -lt $pidWaitDeadline) {
-            if (-not (Test-PidAlive $liveSvcPid) -and -not (Test-PidAlive $liveUiPid)) { break }
-            Start-Sleep -Milliseconds 500
-        }
-        if ((Test-PidAlive $liveSvcPid) -or (Test-PidAlive $liveUiPid)) {
-            throw 'managed_pids_still_alive_after_tray_stop'
-        }
+        $null = Invoke-AuthorizedManagedStopCheck `
+            -DesktopProc $desktopProc `
+            -LiveSvcPid $liveSvcPid `
+            -LiveUiPid $liveUiPid `
+            -Origin $scriptOrigin `
+            -BundledPython $bundledPython `
+            -RuntimeId $runtimeId `
+            -IsoHome $isoHome `
+            -ExtractedSlot $installed.extracted_slot
         if ($cliStopRefusedOk) {
             $rows.stop_system_tray = $true
         }
