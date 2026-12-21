@@ -228,7 +228,7 @@ export interface LivePageProps {
   still?: boolean;
   /** Reference epoch (ms) for relative timestamps on full cards. */
   now?: number;
-  /** Optional desktop quiet-column card cap override (defaults to `deriveBoard`'s pre-folded slice). */
+  /** Optional per-lane column card cap override (defaults to `deriveBoard`'s pre-folded slice). */
   fold?: number;
   selectedSessionId?: string;
   onOpenAsk?: (ask: GlanceAskItem) => void;
@@ -511,6 +511,7 @@ export function LivePage({
             firstNonEmptyPhase={renderedBoard.firstNonEmptyPhase}
             open={open}
             picked={phonePicked}
+            fold={fold}
             selected={selectedSessionId}
             still={still}
             now={now}
@@ -543,6 +544,7 @@ export function LivePage({
                 firstNonEmptyPhase={renderedBoard.firstNonEmptyPhase}
                 open={open}
                 picked={phonePicked}
+                fold={fold}
                 selected={selectedSessionId}
                 embedded
                 still={still}

@@ -558,6 +558,73 @@ describe('planMorphPairing (pairing table and glass plates)', () => {
     expect(csoPlate.toRect).toMatchObject({ x: 0, y: 200, w: 390, h: 644 });
   });
 
+  it('tolerates folded cards in stuck/go on desktop (dots travel to more:) and on phone (dots travel to Strip, more: fades in place)', () => {
+    // Desktop: stuck and go have folded dots whose cards are not in the DOM; dots travel to `more:<bot>:<phase>`.
+    const desktopPlan = planMorphPairing({
+      itemsA: [
+        { ref: 'a-dot-st1', key: 'dot:st1', rect: rectFromBox(700, 180, 6, 6), dotBot: 'pm', dotPhase: 'stuck' },
+        { ref: 'a-dot-st6', key: 'dot:st6', rect: rectFromBox(710, 180, 6, 6), dotBot: 'pm', dotPhase: 'stuck' },
+        { ref: 'a-dot-go1', key: 'dot:go1', rect: rectFromBox(730, 180, 6, 6), dotBot: 'pm', dotPhase: 'go' },
+        { ref: 'a-dot-go6', key: 'dot:go6', rect: rectFromBox(740, 180, 6, 6), dotBot: 'pm', dotPhase: 'go' },
+      ],
+      itemsB: [
+        { ref: 'b-card-st1', key: 'card:st1', rect: rectFromBox(40, 220, 260, 80) },
+        { ref: 'b-more-st', key: 'more:pm:stuck', rect: rectFromBox(40, 560, 60, 16) },
+        { ref: 'b-card-go1', key: 'card:go1', rect: rectFromBox(320, 220, 260, 80) },
+        { ref: 'b-more-go', key: 'more:pm:go', rect: rectFromBox(320, 560, 60, 16) },
+      ],
+      platesA: [],
+      platesB: [],
+      plateHintsB: [],
+      vw: 1440,
+      vh: 900,
+    });
+
+    expect(desktopPlan.actions).toContainEqual(
+      expect.objectContaining({ kind: 'grow', dot: 'a-dot-st1', card: 'b-card-st1' }),
+    );
+    expect(desktopPlan.actions).toContainEqual(
+      expect.objectContaining({ kind: 'toPoint', dot: 'a-dot-st6' }),
+    );
+    expect(desktopPlan.actions).toContainEqual(
+      expect.objectContaining({ kind: 'ride', b: 'b-more-st' }),
+    );
+    expect(desktopPlan.actions).toContainEqual(
+      expect.objectContaining({ kind: 'grow', dot: 'a-dot-go1', card: 'b-card-go1' }),
+    );
+    expect(desktopPlan.actions).toContainEqual(
+      expect.objectContaining({ kind: 'toPoint', dot: 'a-dot-go6' }),
+    );
+    expect(desktopPlan.actions).toContainEqual(
+      expect.objectContaining({ kind: 'ride', b: 'b-more-go' }),
+    );
+
+    // Phone: folded card's dot (`go6`) pairs with the Strip (`solid`, `lead: true`), and `more:pm:go`
+    // fades in where it stands (`fadeIn`) rather than flying across cards from the summary dot row.
+    const phonePlan = planMorphPairing({
+      itemsA: [
+        { ref: 'a-dot-go1', key: 'dot:go1', rect: rectFromBox(30, 200, 6, 6), dotBot: 'pm', dotPhase: 'go' },
+        { ref: 'a-dot-go6', key: 'dot:go6', rect: rectFromBox(40, 200, 6, 6), dotBot: 'pm', dotPhase: 'go' },
+      ],
+      itemsB: [
+        { ref: 'b-strip-go1', key: 'dot:go1', rect: rectFromBox(110, 120, 6, 6) },
+        { ref: 'b-strip-go6', key: 'dot:go6', rect: rectFromBox(120, 120, 6, 6) },
+        { ref: 'b-card-go1', key: 'card:go1', rect: rectFromBox(16, 220, 315, 80), inFrontColumn: true },
+        { ref: 'b-more-go', key: 'more:pm:go', rect: rectFromBox(16, 620, 60, 16), inFrontColumn: true },
+      ],
+      platesA: [],
+      platesB: [],
+      plateHintsB: [],
+      vw: 390,
+      vh: 844,
+    });
+
+    expect(phonePlan.actions).toContainEqual(
+      expect.objectContaining({ kind: 'solid', a: 'a-dot-go6', b: 'b-strip-go6', lead: true }),
+    );
+    expect(phonePlan.actions).toContainEqual({ kind: 'fadeIn', b: 'b-more-go', from: 0.5 });
+  });
+
   it('measures compact desktop front-column overlap and plate hints against scroller bounds (not full window width)', () => {
     // 1000 px browser window with 260 px sidebar: embedded compact board scroller is [280, 960] (w = 680),
     // and its front column is capped at max-w-md (448 px < 500 px = vw * 0.5).
