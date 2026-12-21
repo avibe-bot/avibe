@@ -60,8 +60,8 @@ function groupConsecutiveDots(under: readonly BoardUnderLetter[]): DotGroup[] {
 
 /**
  * Concise screen-reader summary for a card's subtree dot row, using existing `live.phase.*`
- * (and `live.when.blocked` when warm dots appear) in column order, e.g.
- * `卡住 1，推进中 2，今天完成 6` / `Stuck 1, Working 2, Done today 6`.
+ * keys in column order. Stopped Sessions are folded into the waiting count so one Session is
+ * never announced as two (e.g. `等待中 1，其中 1 个停着等` / `Waiting 1, 1 of them stopped for you`).
  */
 export function formatUnderLabel(
   counts: BoardUnderCounts,
@@ -72,9 +72,17 @@ export function formatUnderLabel(
   const parts: string[] = [];
   if (counts.s > 0) parts.push(`${t('live.phase.stuck')} ${counts.s}`);
   if (counts.g > 0) parts.push(`${t('live.phase.go')} ${counts.g}`);
-  if (counts.w > 0) parts.push(`${t('live.phase.wait')} ${counts.w}`);
+  if (blockedCount > 0) {
+    parts.push(
+      t('live.phase.waitBlocked', {
+        wait: Math.max(counts.w, blockedCount),
+        blocked: blockedCount,
+      }),
+    );
+  } else if (counts.w > 0) {
+    parts.push(`${t('live.phase.wait')} ${counts.w}`);
+  }
   if (counts.d > 0) parts.push(`${t('live.phase.done')} ${counts.d}`);
-  if (blockedCount > 0) parts.push(`${t('live.when.blocked')} ${blockedCount}`);
   return parts.join(isZh ? '，' : ', ');
 }
 

@@ -28,7 +28,7 @@ describe('DotRow', () => {
     const { container } = render(<DotRow under={under} sessionId="ses_lead" />);
 
     const row = screen.getByRole('img', {
-      name: '卡住 1，推进中 2，等待中 2，今天完成 3，停着等 1',
+      name: '卡住 1，推进中 2，等待中 2，其中 1 个停着等，今天完成 3',
     });
     expect(row.getAttribute('data-live-under-dots')).toBe('');
     expect(row.getAttribute('data-cut')).toBeNull();
@@ -78,6 +78,15 @@ describe('DotRow', () => {
       el.getAttribute('data-phase'),
     );
     expect(phases).toEqual(['go', 'stuck', 'go']);
+  });
+
+  it('announces a single stopped waiting Session once in both zh and en', async () => {
+    const { rerender } = render(<DotRow under={['b']} />);
+    expect(screen.getByRole('img', { name: '等待中 1，其中 1 个停着等' })).toBeTruthy();
+
+    await i18n.changeLanguage('en');
+    rerender(<DotRow under={['b']} />);
+    expect(screen.getByRole('img', { name: 'Waiting 1, 1 of them stopped for you' })).toBeTruthy();
   });
 
   it('builds aria-label from uncapped under_counts in both zh and en, and fades without drawing a numeral when capped', async () => {

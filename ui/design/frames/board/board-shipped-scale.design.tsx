@@ -212,7 +212,7 @@ const SCALE_RAW: ScaleRawSession[] = [
     line: ['浅深两色均通过', 'Passed in light and dark'],
     minutesAgo: 210,
   },
-  // ops (1 stuck, 1 go, 4 done)
+  // ops (1 stuck, 1 go, 3 done; own finished Session omitted per one-level rule)
   {
     id: 'ops_ci',
     bot: 'ops',
@@ -246,14 +246,6 @@ const SCALE_RAW: ScaleRawSession[] = [
     minutesAgo: 130,
   },
   {
-    id: 'ops_self',
-    bot: 'ops',
-    state: 'done',
-    title: ['运维伙伴', 'Ops Partner'],
-    line: null,
-    minutesAgo: 190,
-  },
-  {
     id: 'ops_cert',
     bot: 'ops',
     state: 'done',
@@ -261,23 +253,7 @@ const SCALE_RAW: ScaleRawSession[] = [
     line: null,
     minutesAgo: 240,
   },
-  // sec & qa: quiet lanes (1 done each)
-  {
-    id: 'sec_self',
-    bot: 'sec',
-    state: 'done',
-    title: ['安全伙伴', 'Security Partner'],
-    line: null,
-    minutesAgo: 160,
-  },
-  {
-    id: 'qa_self',
-    bot: 'qa',
-    state: 'done',
-    title: ['测试伙伴', 'QA Partner'],
-    line: null,
-    minutesAgo: 180,
-  },
+  // sec & qa: quiet Bot lanes (their heads alone; own finished Sessions are not cards)
   // 其他会话 (null lane): 1 go with 21 multi-state dots (incl. warm dot), 7 done (folds to 5 + 还有 2)
   {
     id: 'other_release',
