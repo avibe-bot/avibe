@@ -86,6 +86,7 @@ class ReplyTool:
                 envelope = receipt.pop('_envelope', None)
                 failure = await asyncio.to_thread(
                     claim, self.engine, call, receipt, reply_to=arguments.get('reply_to'), room_envelope=envelope,
+                    room_text=arguments['text'].strip(),
                 )
                 if failure:
                     return receipt_result(failure)

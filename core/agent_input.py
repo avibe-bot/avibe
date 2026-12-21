@@ -179,9 +179,17 @@ def im_name(value: Any) -> str:
     return "".join(char for char in name if unicodedata.category(char) != "Cf").strip()
 
 
+# This audience must stay true. Before adding another person or another
+# Bot's speech (T7), change the field and probe the line on three model families.
+_TOPIC_FIELDS = 'topic="{title}" audience=owner-only'
+
+
 def _im_label(im: Mapping[str, Any], *, show_sender: bool = True) -> str:
     # Native IDs are validated at admission. Never shorten a usable room address.
     fields = ["IM", im["platform"], f"room={im['room']}"]
+    if im["platform"] == "avibe" and im["room"].startswith("avibe::channel::top_"):
+        if topic := im_name(im.get("topic")):
+            fields.append(_TOPIC_FIELDS.format(title=topic))
     if channel := im_name(im.get("channel_name")):
         fields.append(f'channel="{channel}"')
     fields.append(f"message={im['message_id']}")

@@ -72,6 +72,7 @@ WEB_BOT_CONVERSATION = "web_bot_conversation"
 # The admission reason of a person's Web message steered into an ordinary Session by
 # ``ui.steer_session_messages``; the steer reads it back from the Delivery's history.
 STEER_SESSION_MESSAGES_REASON = "setting:steer_session_messages"
+OWNER_TOPIC_REASON = "owner_topic"
 
 
 def web_bot_conversation_identity(row: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -625,10 +626,12 @@ def person_input(conn: Connection, row: dict[str, Any]) -> bool:
     # Some older run-owned submissions have user-shaped snapshots. Canceling
     # that run must not turn its input into work for the person.
     snapshot = _json_object(row.get("snapshot_json"))
-    return (
-        snapshot.get("source") == "user" and snapshot.get("author") == "user"
-        and not agent_run_ids_for_delivery(conn, row)
-    )
+    # A topic uses a Harness header to address replies, but the owner's word
+    # keeps its P1 slot after refusal and survives Stop before native write.
+    # Trust the admission record, never a sender label or Message metadata.
+    human = snapshot.get("source") == "user" and snapshot.get("author") == "user"
+    topic = snapshot.get("source") == "harness" and admitted_by_policy_reason(row, OWNER_TOPIC_REASON)
+    return (human or topic) and not agent_run_ids_for_delivery(conn, row)
 
 
 def _person_to_bot(conn: Connection, row: dict[str, Any]) -> bool:
