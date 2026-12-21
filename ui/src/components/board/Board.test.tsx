@@ -2117,14 +2117,15 @@ describe('InboxPage integration with LiveBoardMount', () => {
     );
   });
 
-  it('uses top-level total from GET /api/board in the board header count while keeping column counts on rendered cards', async () => {
+  it('counts the cards in the board title (not feed.total) and puts the plus on the title and on each column the feed cut (walk 3, problem 3)', async () => {
     mockApiFetch.mockImplementation(async (input: string) => {
       if (input === '/api/board') {
         return jsonResponse({
           enabled: true,
           total: 331,
-          omitted: 0,
-          truncated: false,
+          omitted: 4,
+          truncated: true,
+          omitted_by_state: { stuck: 0, go: 0, wait: 1, b: 2, done: 1 },
           bots: [makeBot('pm', '产品经理', '带队中')],
           sessions: [
             makeSession('lead_go', 'pm', 'go', {
@@ -2139,6 +2140,12 @@ describe('InboxPage integration with LiveBoardMount', () => {
               risen: true,
               blocked: true,
               asks_open: 1,
+            }),
+            // No title of its own: 「X 派出」 is its title, shown once.
+            makeSession('risen_untitled', 'pm', 'go', {
+              title: '',
+              dispatched_by_title: '发布总控',
+              risen: true,
             }),
           ],
         });
@@ -2165,10 +2172,16 @@ describe('InboxPage integration with LiveBoardMount', () => {
       </MemoryRouter>,
     );
 
-    await waitFor(() => expect(screen.getByText('1 位伙伴 · 331 个会话')).toBeTruthy());
+    await waitFor(() => expect(screen.getByText('1 位伙伴 · 3+ 个会话')).toBeTruthy());
     const boardLayer = container.querySelector<HTMLElement>('[data-live-layer="board"]')!;
-    expect(boardLayer.querySelector('[data-live-count="go"]')?.textContent).toContain('1');
-    expect(boardLayer.querySelector('[data-live-count="wait"]')?.textContent).toContain('1');
+    expect(boardLayer.querySelector('[data-live-m="n:go"]')?.textContent).toBe('2');
+    expect(boardLayer.querySelector('[data-live-m="n:wait"]')?.textContent).toBe('1+');
+    expect(boardLayer.querySelector('[data-live-m="n:done"]')?.textContent).toBe('0+');
+    expect(boardLayer.querySelector('[data-live-m="n:stuck"]')?.textContent).toBe('0');
+    const untitled = boardLayer.querySelector<HTMLElement>('[data-live-card="risen_untitled"]')!;
+    expect(untitled.querySelector('[data-live-card-title]')?.textContent).toBe('发布总控 派出');
+    expect(within(untitled).getAllByText('发布总控 派出')).toHaveLength(1);
+    expect(untitled.textContent).not.toContain('risen_untitled');
     expect(
       within(boardLayer).getByRole('img', { name: '卡住 1，推进中 1，今天完成 10' }),
     ).toBeTruthy();

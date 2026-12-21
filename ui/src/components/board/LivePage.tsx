@@ -604,8 +604,10 @@ export function LivePage({
           <BoardPhone
             lanes={renderedBoard.lanes}
             counts={renderedBoard.counts}
+            countsCut={renderedBoard.countsCut}
             botCount={renderedBoard.botCount}
             totalSessions={renderedBoard.totalSessions}
+            totalCut={renderedBoard.totalCut}
             firstNonEmptyPhase={renderedBoard.firstNonEmptyPhase}
             open={open}
             picked={phonePicked}
@@ -634,13 +636,19 @@ export function LivePage({
           )}
         >
           <div className="flex w-full flex-col gap-3.5 pb-6">
-            <PageTitle bots={renderedBoard.botCount} sessions={renderedBoard.totalSessions} />
+            <PageTitle
+              bots={renderedBoard.botCount}
+              sessions={renderedBoard.totalSessions}
+              cut={renderedBoard.totalCut}
+            />
             {useCompactDesktop ? (
               <BoardPhone
                 lanes={renderedBoard.lanes}
                 counts={renderedBoard.counts}
+                countsCut={renderedBoard.countsCut}
                 botCount={renderedBoard.botCount}
                 totalSessions={renderedBoard.totalSessions}
+                totalCut={renderedBoard.totalCut}
                 firstNonEmptyPhase={renderedBoard.firstNonEmptyPhase}
                 open={open}
                 picked={phonePicked}
@@ -659,6 +667,7 @@ export function LivePage({
               <Board
                 lanes={renderedBoard.lanes}
                 counts={renderedBoard.counts}
+                countsCut={renderedBoard.countsCut}
                 fold={fold}
                 active={open}
                 selected={selectedSessionId}
@@ -714,6 +723,7 @@ interface PanelSessionRef {
   phase: BoardPhase | null;
   stateAt: string;
   line: string | null;
+  lineAt?: string | null;
   waitsOn: string | null;
   hold: boolean;
   laneKey: string;
@@ -745,6 +755,7 @@ function cardToPanelRef(card: BoardCard, lane: BoardLane): PanelSessionRef {
     phase: card.phase,
     stateAt: card.stateAt,
     line: card.line,
+    lineAt: card.lineAt ?? null,
     waitsOn: card.waitsOn,
     hold: card.hold,
     laneKey: lane.key,
@@ -1052,6 +1063,7 @@ function LiveBoardInteractive({
       phase: activePanelRef.phase,
       stateAt: activePanelRef.stateAt,
       line: activePanelRef.line,
+      lineAt: activePanelRef.lineAt ?? null,
       waitsOn: activePanelRef.waitsOn,
       hold: activePanelRef.hold,
     };
@@ -1104,6 +1116,7 @@ function LiveBoardInteractive({
             phase: row.state,
             stateAt: row.state_at,
             line: row.line,
+            lineAt: row.line_at,
             waitsOn: null,
             hold: row.blocked,
             laneKey: activePanelRef.laneKey,
@@ -1125,17 +1138,22 @@ function LiveBoardInteractive({
       fallbackLane: Pick<PanelSessionRef, 'laneKey' | 'laneBot' | 'laneName' | 'laneAvatar'>,
     ): SessionPanelParentLink | null => {
       if (!parentId && !parentTitle) return null;
-      // A Bot's own permanent Session is the Bot: its direct dispatch names the Bot once.
+      const prev =
+        parentId && panelStack.length >= 2
+          ? resolveLivePanelRef(panelStack[panelStack.length - 2], boardVm)
+          : null;
+      const popToPrev = () =>
+        setPanelStack((stack) => (stack.length > 1 ? stack.slice(0, -1) : stack));
+      // A Bot's own permanent Session is the Bot: its direct dispatch names the Bot once. Opened
+      // from the Bot's own panel, the Bot's name is the way back; otherwise it stays plain text.
       if (fallbackLane.laneBot && botForSession(parentId)?.handle === fallbackLane.laneBot) {
-        return null;
+        return prev && prev.id === parentId
+          ? { title: fallbackLane.laneName, onOpen: popToPrev, isLane: true }
+          : null;
       }
-      if (parentId && panelStack.length >= 2) {
-        const prev = resolveLivePanelRef(panelStack[panelStack.length - 2], boardVm);
+      if (prev) {
         if (prev.id === parentId) {
-          return {
-            title: prev.title,
-            onOpen: () => setPanelStack((stack) => (stack.length > 1 ? stack.slice(0, -1) : stack)),
-          };
+          return { title: prev.title, onOpen: popToPrev };
         }
       }
       const resolved = resolveParentTargetById(
@@ -1354,6 +1372,10 @@ function LiveBoardMountActive({
   const keepOtherLane = keepLaneKey === OTHER_SESSIONS_LANE_KEY;
   const otherName = t('live.asks.others');
   const titleWords = useSessionTitleWords();
+  const botSessionIdFor = React.useCallback(
+    (handle: string) => botForHandle(handle)?.session_id ?? null,
+    [botForHandle],
+  );
 
   const glanceVm = React.useMemo(
     () =>
@@ -1392,20 +1414,24 @@ function LiveBoardMountActive({
         sessions: board.sessions,
         asks: asks.rows,
         asksTruncated: asks.truncated,
-        total: board.total,
+        omitted: board.omitted,
+        omittedByState: board.omittedByState,
+        titleWords,
+        botSessionIdFor,
         avatarFor,
         nameFor,
         otherName,
         keepOtherLane,
-        titleWords,
       }),
     [
       asks.rows,
       asks.truncated,
       avatarFor,
       board.bots,
+      board.omitted,
+      board.omittedByState,
       board.sessions,
-      board.total,
+      botSessionIdFor,
       keepOtherLane,
       nameFor,
       otherName,
