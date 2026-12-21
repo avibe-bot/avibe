@@ -4062,10 +4062,15 @@ def stop_service(
             target_pids.append(owner_pid)
         target_pids.extend(extra_service_process_pids(owner_pid=owner_pid))
         target_pids = sorted(set(target_pids))
-        if record and record.pid not in target_pids and _pid_home_matches_current(record.pid) is False:
-            # A foreign service is not a leftover, even if another local service was selected.
-            record.forget()
-            record = None
+        # Selection grants signal authority only after revalidation. It does
+        # not make an unselected, live reservation safe to report as stopped.
+        stopped_all = True
+        if record and record.pid not in target_pids:
+            if _pid_home_matches_current(record.pid) is False:
+                record.forget()
+                record = None
+            elif _pid_alive_for_owner_resolution(record.pid) and not _pid_mismatches_service(record.pid):
+                stopped_all = False
         if not target_pids:
             if record:
                 try:
@@ -4084,7 +4089,6 @@ def stop_service(
             if refuse_desktop_managed:
                 refuse_desktop_managed_process(pid, "service", require_managed_flag=bool(runtime_ids))
 
-        stopped_all = True
         for pid in target_pids:
             stopped = _stop_runtime_pid(
                 pid, "service-owner" if pid == owner_pid else "service-extra", record if record and record.pid == pid else None,

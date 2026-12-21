@@ -386,7 +386,8 @@ class RuntimeServiceLockTests(unittest.TestCase):
                     with patch("vibe.runtime.service_pid_recorded", return_value=False):
                         with patch("vibe.runtime.service_instance_lock_available", return_value=(False, 22222)):
                             with patch("vibe.runtime._runtime_stop_target"), patch("vibe.runtime.stop_pid", return_value=True) as stop_pid:
-                                self.assertTrue(runtime.stop_service())
+                                # The lock holder stopped, but the other live reservation is unverified.
+                                self.assertFalse(runtime.stop_service())
 
             stop_pid.assert_called_once_with(22222, timeout=5, process=ANY, shutdown_reason="stop_pid")
             self.assertEqual(pid_path.read_text(encoding="utf-8"), str(_RECORDED_PID))

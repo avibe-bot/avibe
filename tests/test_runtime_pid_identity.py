@@ -121,7 +121,7 @@ def test_foreign_pid_survives_restart_stop(home, monkeypatch, role, legacy):
 
 
 @pytest.mark.parametrize("platform", ["darwin", "win32"])
-@pytest.mark.parametrize("case", ["foreign", "denied", "stamped", "extra", "ui", "same", "dead"])
+@pytest.mark.parametrize("case", ["foreign", "denied", "denied-with-extra", "stamped", "extra", "ui", "same", "dead"])
 def test_stop_requires_this_home_even_when_the_entry_matches(tmp_path, monkeypatch, platform, case, caplog, capsys):
     # A and B run the very same checkout. C's free lock and stale record
     # must not authorize a stop of B, even if its birth token also matches.
@@ -133,9 +133,11 @@ def test_stop_requires_this_home_even_when_the_entry_matches(tmp_path, monkeypat
     if case == "ui":
         argv = runtime.ui_server_argv("python", "127.0.0.1", 5123)
     homes = {a: tmp_path / "A", b: current if case == "same" else tmp_path / "B"}
+    if case == "denied-with-extra":
+        homes[a] = current  # A verified local extra must not hide an unresolved reservation.
 
     def environment(pid):
-        if pid == b and case == "denied":
+        if pid == b and case.startswith("denied"):
             raise runtime.psutil.AccessDenied(pid)
         return {"AVIBE_HOME": str(homes[pid])}
 
@@ -170,10 +172,10 @@ def test_stop_requires_this_home_even_when_the_entry_matches(tmp_path, monkeypat
         stopped = runtime.stop_ui(stop_remote_access=False)
     else:
         stopped, _ = restart_supervisor._stop_service_for_restart(frozenset())
-    assert signals == ([b] if case == "same" else [])
+    assert signals == {"same": [b], "denied-with-extra": [a]}.get(case, [])
     assert owner == (b if case == "same" else None)
     assert stopped is (case in {"same", "ui"})
-    assert path.exists() is (case == "denied")
+    assert path.exists() is case.startswith("denied")
     if case in {"foreign", "denied", "stamped"}:
         assert restart_supervisor._remaining_service_pids_after_stop() == ([b] if case == "denied" else [])
     if case == "denied":
