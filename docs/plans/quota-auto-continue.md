@@ -92,6 +92,10 @@ Call beside `core/message_dispatcher.py:3238–3251,3284–3299` only on the cur
 
 Always on is the target. The build defaults `experimental.quota_auto_continue` to **off**. Each change adds its limits here. Before removing the switch, check off each item with evidence or an explicit decision to retain the limit. Backend line references below are at `fd458e0766`.
 
+**Stop · Optional context (#6024 and follow-up).**
+
+- [ ] Exercise restart on a live adapter. A person stopping accepted work with no surviving runtime can still settle it as stopped. Neither an unknown start nor a different control already owning the interruption proves a person Stop. If native prefix preparation fails, the input proceeds without it; no later request replays it after acceptance.
+
 **Q1 · Cut evidence (#5999).** Claim rechecks the actual ending (`storage/quota_continuations.py:198–222`); it cannot recover missing evidence or prove a route will serve the request.
 
 - [ ] L1: A stale streamed exit can clear a newer cut on the same Turn. Overlapping requests can miss continuation; sequential cuts are unaffected (`H/provenance.py:3075–3083`).

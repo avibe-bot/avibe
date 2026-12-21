@@ -1663,13 +1663,17 @@ class MessageHandler(BaseHandler):
             return
         turn_id = spec.get("turn_token")
         if backend != "vibey" and turn_id:
-            from storage.person_stop import native_context
+            try:
+                from storage.person_stop import native_context
 
-            engine = getattr(getattr(self.controller, "session_turns", None), "_sqlite_engine", None)
-            if callable(engine):
-                prefix = await asyncio.to_thread(native_context, engine(), session_id, turn_id, backend)
-                if prefix:
-                    request.input_metadata = replace(request.input_metadata or AgentInputMetadata(), stop_fact=prefix)
+                engine = getattr(getattr(self.controller, "session_turns", None), "_sqlite_engine", None)
+                if callable(engine):
+                    prefix = await asyncio.to_thread(native_context, engine(), session_id, turn_id, backend)
+                    if prefix:
+                        request.input_metadata = replace(request.input_metadata or AgentInputMetadata(), stop_fact=prefix)
+            except Exception:
+                # This optional prefix must never prevent the real request or its handoff.
+                logger.warning("Could not attach Stop context for Turn=%s", turn_id)
         read_row = getattr(self.sessions, "get_agent_session_by_id", None)
         if not callable(read_row):
             return

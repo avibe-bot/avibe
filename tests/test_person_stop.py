@@ -263,7 +263,7 @@ async def test_control_winner_and_accepted_native_successor(managers, case):
     handler = SimpleNamespace(controller=restarted.controller, sessions=None)
     config = SimpleNamespace(include_time_info=False, include_user_info=False)
     adapter = SimpleNamespace(controller=restarted.controller, config=config)
-    for step in ("no_write", "accept", "after"):
+    for step in ("no_write", "accept", "after") if case == "web" else ("unknown", "after"):
         ctx = _context()
         admission = await restarted.deliver(DeliveryRequest("ses_fsm", "p3", "Next"), context=ctx)
         tid = admission.turn_id
@@ -279,5 +279,130 @@ async def test_control_winner_and_accepted_native_successor(managers, case):
                 assert store.bind_native_start(conn, tid, expected_version=owner["version"], runtime_key="rt",
                                                runtime_turn_id=tid, native_turn_id=tid)
                 assert store.materialize_start_acceptance(conn, turn_id=tid, evidence={})
-            assert store.terminalize_turn(conn, tid, outcome="completed" if step == "accept" else "not_written",
+            if step == "unknown":
+                assert store.mark_start_unknown(conn, tid, expected_version=store.get_turn(conn, tid)["version"], receipt={})
+            outcome = {"accept": "completed", "unknown": "failed"}.get(step, "not_written")
+            assert store.terminalize_turn(conn, tid, outcome=outcome,
                                           settled_by=None, evidence_kind="fixture")["changed"]
+
+
+@pytest.mark.parametrize("backend", ["codex", "claude"])
+async def test_native_projection_fault_does_not_block_input(managers, backend, monkeypatch, caplog):
+    from storage import person_stop
+
+    manager, _, db, _, _ = managers
+    _enable(db)
+    manager.controller.session_turns = manager
+    handler = SimpleNamespace(controller=manager.controller, sessions=None)
+    ctx = _context()
+    ctx.platform_specific["turn_token"] = "successor"
+    metadata = AgentInputMetadata(source="web")
+    request = SimpleNamespace(input_metadata=metadata)
+
+    def fail(*args):
+        raise RuntimeError("private details")
+
+    monkeypatch.setattr(person_stop, "native_context", fail)
+    await MessageHandler._attach_backend_handoff(handler, ctx, backend, request)
+    assert request.input_metadata is metadata
+    assert caplog.text.count("Stop context") == 1 and "private details" not in caplog.text
+
+
+@pytest.mark.parametrize("entry", ["web", "running", "inline", "missing_runtime", "prior_control", "off"])
+async def test_person_origin_survives_control_entry(managers, monkeypatch, entry):
+    manager, _, db, _, _ = managers
+    _enable(db)
+    tid, ctx = await _activate(manager)
+    controller = manager.controller
+    controller.session_turns = manager
+    if entry == "web":
+        import httpx
+        from core import internal_server
+        from vibe import internal_client, ui_server
+
+        app = internal_server.create_app(controller)
+        manager.bind_context(_context)
+        endpoint = SimpleNamespace(base_url="http://testserver", headers={}, descriptor=None)
+        monkeypatch.setattr(internal_client, "_resolve_endpoint_async", AsyncMock(return_value=endpoint))
+        monkeypatch.setattr(internal_client, "_async_transport", lambda _: httpx.ASGITransport(app=app))
+        monkeypatch.setattr(ui_server, "_projects_engine", lambda: db)
+        await ui_server.sessions_cancel("ses_fsm")
+    elif entry == "running":
+        from core.services.running_agents import _settle_workbench_turn
+
+        assert (await _settle_workbench_turn(controller, "ses_fsm", backend="codex"))["ok"]
+    elif entry == "inline":
+        handler = AsyncMock(spec=MessageHandler)
+        handler.controller = controller
+        handler.session_handler = SimpleNamespace(get_session_info=lambda _: ("base", "/", "composite"))
+        ctx.platform = "slack"
+        assert await MessageHandler._handle_inline_stop(handler, ctx)
+    else:
+        if entry == "prior_control":
+            assert (await manager.cancel("ses_fsm"))["ok"]
+        elif entry == "off":
+            with db.begin() as conn:
+                conn.execute(state_meta.delete().where(state_meta.c.key == "experimental.quota_auto_continue"))
+        manager._active_identity = lambda *_: None
+        assert (await manager.cancel("ses_fsm", person_stop=True))["reason"] == "runtime_gone"
+    with db.begin() as conn:
+        if entry in ("web", "running", "inline"):
+            assert store.get_turn(conn, tid)["control_receipt_outcome"] == "accepted"
+            store.terminalize_turn(conn, tid, outcome="canceled", settled_by="stopped", evidence_kind="terminal_result")
+        evidence = json.loads(store.get_turn(conn, tid)["terminal_evidence_json"])
+        if entry in ("off", "prior_control"):
+            assert "ending" not in evidence
+        else:
+            assert evidence["ending"]["cause"] == "person_stop"
+
+
+@pytest.mark.parametrize("guard", ["reset", "run"])
+async def test_run_and_reset_cannot_claim_person_control(managers, guard):
+    from core.session_turns import DeliveryResult
+
+    manager, _, db, _, _ = managers
+    _enable(db)
+    tid, _ = await _activate(manager)
+    manager.deliver = AsyncMock(return_value=DeliveryResult(None, None, "waiting_terminal"))
+    options = {"reset_turn_id": tid} if guard == "reset" else {"agent_run_id": "run"}
+    assert (await manager.cancel("ses_fsm", person_stop=True, **options))["ok"]
+    assert not manager.deliver.await_args.args[0].person_stop
+
+
+@pytest.mark.parametrize("guard", ["start", "control"])
+async def test_stop_requires_accepted_start_and_live_control(managers, guard):
+    manager, _, db, _, _ = managers
+    _enable(db)
+    if guard == "start":
+        tid = (await manager.deliver(DeliveryRequest("ses_fsm", "p3", "new"), context=_context())).turn_id
+    else:
+        tid, _ = await _activate(manager)
+    with db.begin() as conn:
+        conn.execute(session_turns.update().where(session_turns.c.id == tid).values(
+            control_state="interrupting" if guard == "start" else "refused", control_mode="stop_only",
+            control_receipt_json='{"origin":"person_stop"}',
+        ))
+        turn = store.terminalize_turn(conn, tid, outcome="canceled", settled_by="stopped", evidence_kind="terminal_result")["turn"]
+        assert "ending" not in json.loads(turn["terminal_evidence_json"])
+
+
+async def test_context_marker_is_neither_activity_nor_new_work(engine, enabled, session, tmp_path):
+    from storage.agent_transcript import _turn_origin, committed_final
+    from tests.agent_core.fakes import assistant
+
+    harness = _Harness(engine, tmp_path, "avibe", [])
+    request = harness.request("Old work")
+    tid = _turn(request.context)
+    harness.controller._native_start(request.context)
+    await harness.agent.store.consume_input(session, f"dlv_{tid}", UserMessage((text("Old work"),)))
+    await harness.agent.store.append_response(session, assistant("Already answered"), final=True)
+    with engine.begin() as conn:
+        before = messages_service.get_inbox_session(conn, session)
+        assert before and before["last_message_author"] == "agent"
+        _stop(conn, tid)
+        assert conn.scalar(select(messages.c.context_seq).where(messages.c.id == f"stop:{tid}"))
+        assert _turn_origin(conn, session).turn_id == tid
+        assert committed_final(conn, session, tid) is not None
+        after = messages_service.get_inbox_session(conn, session)
+        assert after["last_message_author"] == before["last_message_author"]
+        assert after["last_activity_at"] == before["last_activity_at"]
