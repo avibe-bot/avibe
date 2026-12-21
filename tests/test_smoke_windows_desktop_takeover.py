@@ -14,6 +14,8 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW_PATH = ROOT / ".github/workflows/windows-desktop-takeover-rehearsal.yml"
+DEBUG_WORKFLOW_PATH = ROOT / ".github/workflows/windows-uia-gate-debug.yml"
+RELEASE_WORKFLOW_PATH = ROOT / ".github/workflows/desktop-release.yml"
 SCRIPT_PATH = ROOT / "scripts/smoke_windows_desktop_takeover.ps1"
 HELPER_PATH = ROOT / "scripts/windows_uia_helper.ps1"
 SHA_PIN_RE = re.compile(r"^[^@]+@[0-9a-f]{40}$")
@@ -97,6 +99,79 @@ def test_windows_rehearsal_workflow_is_dispatch_only_minimal_and_sha_pinned():
     assert upload["if"] == "always()"
     assert upload["with"]["path"] == "${{ runner.temp }}/windows-takeover-rehearsal.json"
     assert upload["with"]["if-no-files-found"] == "error"
+
+
+def test_windows_uia_gate_debug_workflow_reads_only_and_repeats_the_release_gate():
+    """The dispatch-only twin of desktop-release.yml's windows-uia job can read, never write.
+
+    Fails on a debug edit that adds a write scope, secret or environment, drifts an action pin
+    from the release workflow's, interpolates a context into a shell step, or runs a gate
+    command that differs from the release job's (the diagnosis would test something else).
+    """
+    raw = DEBUG_WORKFLOW_PATH.read_text(encoding="utf-8")
+    wf = yaml.safe_load(raw)
+    on_block = wf.get("on", wf.get(True))
+    assert list(on_block) == ["workflow_dispatch"]
+    assert set(on_block["workflow_dispatch"]["inputs"]) == {"run_id", "artifact_name", "installer_sha256"}
+    assert wf["permissions"] == {"contents": "read", "actions": "read"}
+    for forbidden in ("secrets.", "gh release", "git push", "--method"):
+        assert forbidden not in raw, forbidden
+
+    job = wf["jobs"]["windows-uia-debug"]
+    assert job["runs-on"] == "windows-latest"
+    assert job["timeout-minutes"] <= 20
+    assert "permissions" not in job and "environment" not in job
+
+    release = yaml.safe_load(RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8"))
+    release_pins = {
+        step["uses"].split("@")[0]: step["uses"]
+        for release_job in release["jobs"].values()
+        for step in release_job.get("steps", [])
+        if "uses" in step
+    }
+    for step in job["steps"]:
+        if "uses" in step:
+            assert step["uses"] == release_pins[step["uses"].split("@")[0]], step["uses"]
+        assert "${{" not in step.get("run", ""), "contexts reach shell steps only through env"
+
+    def runs(steps):
+        return {step["name"]: step["run"] for step in steps if "name" in step and "run" in step}
+
+    release_runs = runs(release["jobs"]["windows-uia"]["steps"])
+    debug_runs = runs(job["steps"])
+    for name in (
+        "Start Windows UIA clock",
+        "Build packaged Web UI assets for wheel",
+        "Bind installer before execution",
+        "Install and exercise the signed Windows candidate",
+        "Require all six rows and rehash the installer",
+        "Record Windows UIA wall minutes",
+    ):
+        assert debug_runs[name] == release_runs[name], name
+
+
+@pytest.mark.skipif(shutil.which("pwsh") is None, reason="pwsh not installed on this runner")
+def test_windows_uia_gate_debug_workflow_pwsh_steps_parse():
+    """A syntax error in a dispatch-only pwsh step would only surface minutes into a hosted run."""
+    pwsh = shutil.which("pwsh")
+    assert pwsh is not None
+    job = yaml.safe_load(DEBUG_WORKFLOW_PATH.read_text(encoding="utf-8"))["jobs"]["windows-uia-debug"]
+    scripts = [step["run"] for step in job["steps"] if step.get("shell") == "pwsh"]
+    assert len(scripts) >= 4
+    for script in scripts:
+        proc = subprocess.run(
+            [
+                pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+                "$tokens = $null; $errors = $null; "
+                "$null = [System.Management.Automation.Language.Parser]::ParseInput($env:AVIBE_PS_TEXT, [ref]$tokens, [ref]$errors); "
+                "if ($errors.Count -gt 0) { $errors | ForEach-Object { $_.Message }; exit 1 }",
+            ],
+            env={**os.environ, "AVIBE_PS_TEXT": script},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
 def test_windows_takeover_i18n_contract_keys_exist_in_en_and_zh_catalogs():
