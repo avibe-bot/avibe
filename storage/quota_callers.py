@@ -1,6 +1,7 @@
 """Run ownership of a quota input. All writes use the Turn/Delivery writer."""
 from __future__ import annotations
 
+import logging
 from datetime import datetime
 from typing import Any
 
@@ -106,17 +107,23 @@ def participants(owner: Row) -> dict[str, str]:
             if event.get("kind") == "quota_participants" for item in event["members"]}
 
 
-def group(conn: Connection, owner: Row) -> list[Row]:
-    """The leader is the manifest. Never discover membership by Session or time."""
+def group(conn: Connection, owner: Row, *, stopping: bool = False) -> list[Row]:
+    """Claim only a complete manifest. Stop can still retire the surviving links."""
     rows = [owner]
     for delivery_id, run_id in participants(owner).items():
         row = owner if delivery_id == owner["id"] else store.get_delivery(conn, delivery_id)
-        if (not row or row["session_id"] != owner["session_id"] or row["state"] != owner["state"]
-                or row["turn_id"] != owner["turn_id"] or store.agent_run_ids_for_delivery(conn, row) != [run_id]):
-            raise RuntimeError("lost quota participant")
+        linked = (row and row["session_id"] == owner["session_id"] and row["state"] == owner["state"]
+                  and row["turn_id"] == owner["turn_id"]
+                  and (row is owner or (store.turn_carry(row) or {}).get("quota_leader") == owner["id"]))
+        attached = store.agent_run_ids_for_delivery(conn, row) if linked else []
+        if attached != [run_id]:
+            if not stopping:
+                return []  # The claim writer retires the leader, which runs Stop below.
+            logging.getLogger(__name__).warning("lost quota participant %s for leader %s", delivery_id, owner["id"])
+            # Retire a verified orphan, but never a different Run's Delivery.
+            if not linked or attached:
+                continue
         if row is not owner:
-            if (store.turn_carry(row) or {}).get("quota_leader") != owner["id"]:
-                raise RuntimeError("lost quota member link")
             rows.append(row)
     return rows
 
@@ -206,8 +213,6 @@ def transfer(conn: Connection, owner: Row, runs: list[Row], cut: Row) -> None:
 
 
 def join_late(conn: Connection, owner: Row, row: Row, cut: Row) -> bool:
-    import logging
-
     try:
         with conn.begin_nested():
             runs = candidates(conn, [row])
@@ -239,10 +244,9 @@ def join_late(conn: Connection, owner: Row, row: Row, cut: Row) -> bool:
 
 def stop(conn: Connection, owner: Row, *, inline_return: str | None) -> None:
     """The exact queued group is retired before any ordinary single-Run cancel."""
-    rows = group(conn, owner)
-    for member in rows[1:]:
+    for member in group(conn, owner, stopping=True)[1:]:
         if not store.retire_not_written(conn, member["session_id"], member["id"], reason="quota_continuation_stopped"):
-            raise RuntimeError("lost quota retirement")
+            logging.getLogger(__name__).warning("lost quota retirement for member %s", member["id"])
     stop_outcomes(conn, owner, inline_return=inline_return)
 
 
@@ -252,8 +256,9 @@ def stop_outcomes(conn: Connection, owner: Row, *, inline_return: str | None = N
     now = store.turn_now_iso()
     members = participants(owner)
     for rid in members.values():
-        run = conn.execute(select(agent_runs).where(agent_runs.c.id == rid)).mappings().one()
-        if run["status"] not in LIVE or members.get(run["delivery_id"]) != rid:
+        run = conn.execute(select(agent_runs).where(agent_runs.c.id == rid)).mappings().first()
+        if (not run or run["session_id"] != owner["session_id"] or run["status"] not in LIVE
+                or members.get(run["delivery_id"]) != rid):
             continue
         metadata = store._json_object(run["metadata_json"])
         outcome = STOPPED.format(session=owner["session_id"], cut_at=_time(metadata["quota_wait"]["at"]))

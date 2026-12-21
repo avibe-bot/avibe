@@ -11594,7 +11594,7 @@ class SessionTurnManager:
         session_id = observation.session_id
         if session_id in self._resetting_conversations:
             return None
-        with ExitStack() as after_claim, self._sqlite_engine().begin() as conn:
+        with ExitStack() as after_claim, run_update_event_transaction(self._sqlite_engine()) as conn:
             reserve_write_lock(conn)
             if generation != delivery_store.outage_hold_generation(conn, route):
                 return None
@@ -11616,11 +11616,16 @@ class SessionTurnManager:
                 # Publish only if the claim retired this wait (supersession,
                 # invalid input or authority loss), after the writer has exited.
                 after_claim.callback(quota_notices.publish, self._sqlite_engine(), head["id"], retired_only=True)
+                batch = group(conn, head)
+                if not batch:
+                    # A partial group cannot authorize replay. Retiring its leader
+                    # settles the remaining callers without taking a trial slot.
+                    delivery_store.retire_not_written(conn, session_id, head["id"], reason="quota_participant_lost")
+                    return None
                 rendered = quota.render(conn, head, self._controller_language())
                 if rendered is None:
                     return None
-                head = {**head, **rendered}
-                batch = group(conn, head)
+                head = batch[0] = {**head, **rendered}
             if not self._has_resolvable_delivery_input(conn, head):
                 self._retire_delivery_not_written(conn, session_id, head["id"], reason="invalid_input")
                 return None
@@ -13740,13 +13745,14 @@ class SessionTurnManager:
 
         retired = False
         state: str | None = None
-        with self._sqlite_engine().begin() as conn:
+        with run_update_event_transaction(self._sqlite_engine()) as conn:
             reserve_write_lock(conn)
             run = conn.execute(
                 select(
                     agent_runs.c.status,
                     agent_runs.c.session_id,
                     agent_runs.c.delivery_id,
+                    agent_runs.c.metadata_json,
                 )
                 .where(agent_runs.c.id == run_id)
                 .limit(1)
@@ -13763,12 +13769,18 @@ class SessionTurnManager:
                 return {"changed": False, "state": None}
             state = str(delivery["state"])
             if delivery_store.policy_for(state).run_cancel == "retire":
-                retired = self._retire_delivery_not_written(
-                    conn,
-                    session_id,
-                    str(delivery["id"]),
-                    reason="terminal_run_before_native_write",
-                )
+                if delivery_store.is_quota_row(delivery):
+                    # A scheduler refusing a terminal stamp is not a Run cancel,
+                    # but must retire the same complete group under the writer.
+                    from storage.background_turn_runs import defer_quota_stop
+
+                    retired = delivery_store.retire_for_run_cancellation(conn, session_id, delivery["id"])
+                    if retired:
+                        defer_quota_stop(conn, run)
+                else:
+                    retired = self._retire_delivery_not_written(
+                        conn, session_id, str(delivery["id"]), reason="terminal_run_before_native_write",
+                    )
                 if retired:
                     state = "retired"
         if retired:

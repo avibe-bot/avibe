@@ -7,7 +7,7 @@ import asyncio
 import json
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from core.session_turns import SessionTurnManager
 from storage import message_deliveries as store, quota_continuations as quota
@@ -175,6 +175,7 @@ def test_cancel_any_member_stops_the_whole_wait_and_suppresses_stale_notices(cal
     assert any(row["id"] == notice["id"] and row["content"].get("quota_continuation") for row in updates)
     updates.clear()
     notices = events(h, "waiting")
+    member_id = h.requests.get_run(second.id)["delivery_id"]
     assert len(notices) == 2 and all("expected" not in notice.prompt for notice in notices)
     if path.startswith("claimed"):
         claim(h)
@@ -195,8 +196,71 @@ def test_cancel_any_member_stops_the_whole_wait_and_suppresses_stale_notices(cal
     assert [row.session_id for row in events(h, "stopped")] == (["sesA", "sesC"] if "session" in path else ["sesA"])
     assert not h.requests.list_pending_callbacks()
     with h.engine.connect() as conn:
+        assert store.get_delivery(conn, member_id)["state"] == "retired"
         assert not quota.pending(conn, "sesB") and not store.outage_holds(conn, ("vibey", "fixture-model"))
         assert not store.claimable_fifo_head(conn, "sesB")
+
+
+@pytest.mark.parametrize("terminal_member", [True, False])
+def test_reconcile_terminal_participant_retires_exact_group_without_replacing_failure(callers, terminal_member):
+    # The scheduler reconciles a refused terminal stamp without calling cancel.
+    # A member-only retirement would leave the other caller waiting forever.
+    h = callers
+    first, second = dispatch(h), dispatch(h, "sesC")
+    cut(h, _accept(h, first, second, finish=False))
+    failed, other = (second, first) if terminal_member else (first, second)
+    assert h.bg.settle_run_terminal(failed.id, terminal_status="failed", error="definition changed") == "failed"
+    result = asyncio.run(h.gate.reconcile_terminal_run_delivery(failed.id, session_id="sesB"))
+    assert result == {"changed": True, "state": "retired"}
+    assert not asyncio.run(h.gate.reconcile_terminal_run_delivery(failed.id, session_id="sesB"))["changed"]
+    with h.engine.connect() as conn:
+        assert not quota.pending(conn, "sesB")
+        for rid in (first.id, second.id):
+            assert store.get_delivery(conn, h.requests.get_run(rid)["delivery_id"])["state"] == "retired"
+    assert h.requests.get_run(failed.id)["status"] == "failed"
+    assert h.requests.get_run(other.id)["status"] == "canceled"
+    assert [row["id"] for row in h.requests.list_pending_callbacks()] == [failed.id]
+    assert [row.session_id for row in events(h, "stopped")] == [other.source_actor]
+
+
+@pytest.mark.parametrize("path", ["claim", "stop", "orphan", "archive"])
+def test_incomplete_group_cannot_stall_other_sessions_or_stop(callers, path, caplog):
+    h = callers
+    first, second = dispatch(h), dispatch(h, "sesC")
+    cut(h, _accept(h, first, second, finish=False))
+    member_id = h.requests.get_run(second.id)["delivery_id"]
+    with h.engine.begin() as conn:
+        leader = quota.pending(conn, "sesB")["id"]
+        if path == "archive":
+            # Exercise member-first order regardless of SQLite's default traversal.
+            conn.exec_driver_sql("PRAGMA reverse_unordered_selects=ON")
+            try:
+                assert store.retire_for_archive(conn, "sesB")["delivery_ids"] == [leader]
+            finally:
+                conn.exec_driver_sql("PRAGMA reverse_unordered_selects=OFF")
+        elif path == "orphan":
+            # Without its Run, a linked member must never start independently.
+            conn.execute(agent_runs.delete().where(agent_runs.c.id == second.id))
+        else:
+            # Reproduce the durable shape left by the old single-row reconciler.
+            assert store.retire_not_written(conn, "sesB", member_id, reason="terminal_run_before_native_write")
+    if path == "stop":
+        assert asyncio.run(h.gate.cancel("sesB"))["ok"]
+    elif path in {"claim", "orphan"}:
+        healthy = _send(h, sender="sesA", recipient="sesD", callback_session_id="sesA", callback_active=True)
+        cut(h, _accept(h, healthy, finish=False))
+        observations, _ = h.gate.scan_runtime_delivery_recovery(limit=50, occupied=frozenset())
+        seen = {item.session_id: item for item in observations}
+        assert not _claim(h.gate, seen["sesB"])
+        assert _claim(h.gate, seen["sesD"])
+    if path != "archive":
+        assert "lost quota participant" in caplog.text
+    with h.engine.connect() as conn:
+        assert not quota.pending(conn, "sesB")
+        assert all(store.get_delivery(conn, did)["state"] == "retired" for did in (leader, member_id))
+    surviving = [first] if path == "orphan" else [first, second]
+    assert all(h.requests.get_run(run.id)["status"] == "canceled" for run in surviving)
+    assert [row.session_id for row in events(h, "stopped")] == [run.source_actor for run in surviving]
 
 
 @pytest.mark.parametrize("mode", ["sync", "detach", "failure", "no_reply"])
@@ -228,14 +292,20 @@ def test_terminal_waiter_or_detached_return_but_not_both(callers, mode):
     assert not h.requests.list_pending_callbacks()
 
 
-@pytest.mark.parametrize("fault", ["before", "after", "transferred", "terminal"])
+@pytest.mark.parametrize("fault", ["before", "after", "transferred", "terminal", "sent", "authority"])
 def test_no_wait_for_terminal_or_failed_reservation(callers, monkeypatch, fault):
     from storage import quota_callers
 
     h = callers
-    run = dispatch(h)
-    turn = _accept(h, run, finish=False)
-    if fault == "terminal":
+    run = dispatch(h, **({"resource_user_context": {"origin": "sender"}} if fault == "authority" else {}))
+    provenance = {run.id: {"platform_specific": {"task_trigger_kind": "agent_run", "task_execution_id": run.id,
+                    "source_kind": "agent", "source_actor": "sesA",
+                    "message_metadata": {"resource_user_context": {"origin": "different"}}}}} if fault == "authority" else None
+    turn = _accept(h, run, finish=False, provenance=provenance)
+    if fault == "sent":
+        with h.engine.begin() as conn:
+            conn.execute(update(agent_runs).where(agent_runs.c.id == run.id).values(callback_status="sent"))
+    elif fault == "terminal":
         h.bg.record_turn_run_outputs([run.id], output_id="terminal", text="failed", terminal_status="failed",
                                      provenance={"turn_id": turn})
     elif fault == "transferred":
@@ -246,7 +316,7 @@ def test_no_wait_for_terminal_or_failed_reservation(callers, monkeypatch, fault)
             raise RuntimeError("crash after ownership change")
 
         monkeypatch.setattr(quota_callers, "transfer", crash_after_transfer)
-    else:
+    elif fault != "authority":
         notify = quota_callers._notify
 
         def crash(*args):
@@ -266,7 +336,7 @@ def test_no_wait_for_terminal_or_failed_reservation(callers, monkeypatch, fault)
     else:
         cut(h, turn)
     assert h.requests.get_run(run.id)["status"] == "failed"
-    assert not events(h, "waiting") and len(h.requests.list_pending_callbacks()) == 1
+    assert not events(h, "waiting") and len(h.requests.list_pending_callbacks()) == (0 if fault == "sent" else 1)
     with h.engine.connect() as conn:
         assert store.get_turn(conn, turn)["terminal_outcome"] == "failed" and not quota.pending(conn, "sesB")
         assert store.accepted_agent_run_ids_for_turn(conn, turn) == [run.id]

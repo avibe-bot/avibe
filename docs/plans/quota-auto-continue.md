@@ -106,7 +106,7 @@ Always on is the target. The build defaults `experimental.quota_auto_continue` t
 
 - [ ] Exercise a mixed two-caller Turn across restart with live backend and IM routing, a detached sync waiter, delayed status, and cancellation on both sides of the native fence. A caller canceling its own wait gets the stopped outcome inline; other eligible callers get their own returns.
 - [ ] Verify Task/Watch result destinations separately from failure owners. Unstarted followers have no expiry exemption; the separate automatic-firing bound remains open.
-- [ ] Group membership is checked against the exact recorded manifest. Manual database edits that remove or split members are outside automatic recovery.
+- [x] A terminal participant retires its exact queued group. Claim refuses a partial group and Stop settles surviving callers without occupying another Session's trial slot (`tests/test_quota_callers.py`). This does not reconstruct missing Runs or repair arbitrary manual database edits.
 
 **Notice integration and regression.**
 
