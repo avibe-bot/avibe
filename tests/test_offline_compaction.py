@@ -333,8 +333,9 @@ def test_failed_maintenance_releases_both_locks_and_closes_database(state, child
 
 
 @pytest.fixture
-def rollback_point(restore_state_dir):
-    target = restore_state_dir / "vibe.sqlite"
+def rollback_point(managed_state_dir):
+    # Use the layout alone: children supplies the real test-owned process table.
+    target = managed_state_dir / "vibe.sqlite"
     with closing(sqlite3.connect(target)) as conn:
         conn.execute("create table alembic_version (version_num text primary key)")
         conn.execute("insert into alembic_version values ('20260806_0047')")
