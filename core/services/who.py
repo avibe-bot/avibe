@@ -346,9 +346,6 @@ class Roster:
                 *chunk,
             ):
                 batch.live_states.setdefault(row["session_id"], ("running", row["at"]))
-        for sid, wait in quota_waits.pending_heads(self.conn, wanted, now=self.now).items():
-            batch.quota_waits[sid] = wait
-            batch.live_states[sid] = ("waiting_for_quota", wait["since"])
         rem = [sid for sid in wanted if sid not in batch.live_states]
         if rem:
             if len(rem) > 1:
@@ -399,6 +396,12 @@ class Roster:
             batch.live_states.setdefault(sid, None)
 
     def _prefetch_states(self, sids, batch: _DetailBatch) -> None:
+        # Only Who projects waits. The board uses live_state directly for digest freshness.
+        # pending_heads excludes starting/active Turns; a wait outranks a generic Run.
+        wanted = [sid for sid in sids if sid and sid not in batch.live_states]
+        for sid, wait in quota_waits.pending_heads(self.conn, wanted, now=self.now).items():
+            batch.quota_waits[sid] = wait
+            batch.live_states[sid] = ("waiting_for_quota", wait["since"])
         self._prefetch_live_states(sids, batch)
         idle = [sid for sid in dict.fromkeys(sids) if sid and batch.live_states.get(sid) is None and sid not in batch.latest_turns]
         if not idle:
@@ -1022,16 +1025,12 @@ class Roster:
 
     def state(self, row, *, _batch: _DetailBatch | None = None):
         sid = row["id"]
-        if live := self.live_state(sid, _batch=_batch):
+        batch = _batch or _DetailBatch()
+        if sid not in batch.live_states:
+            self._prefetch_states([sid], batch)
+        if live := batch.live_states[sid]:
             return live
-        if _batch is not None and sid in _batch.latest_turns:
-            terminal_at = _batch.latest_turns[sid]
-        else:
-            turn = self.query(
-                "SELECT terminal_at FROM session_turns WHERE session_id=? ORDER BY created_at DESC,id DESC LIMIT 1", sid
-            ).first()
-            terminal_at = turn and turn["terminal_at"]
-        return "idle", terminal_at or row["last_active_at"] or row["created_at"]
+        return "idle", batch.latest_turns.get(sid) or row["last_active_at"] or row["created_at"]
 
     def own(self, row, *, _batch: _DetailBatch | None = None):
         sid = row["id"]
