@@ -575,6 +575,7 @@ def evaluate_r3_unrecovered_fault_and_recovery(
     relaunch_settings_action_clicked: bool = False,
     relaunch_settings_action_click_method: str = "none",
     relaunch_settings_reopened_dialog_visible: bool = False,
+    relaunch_settings_reopened_dialog_dismissed: bool = False,
 ) -> dict[str, Any]:
     failures: list[str] = []
     if not ask_seen:
@@ -610,6 +611,8 @@ def evaluate_r3_unrecovered_fault_and_recovery(
             failures.append("r3_relaunch_settings_takeover_row_missing")
         elif not (relaunch_settings_action_clicked and relaunch_settings_reopened_dialog_visible):
             failures.append("r3_relaunch_settings_row_did_not_reopen_dialog")
+        elif not relaunch_settings_reopened_dialog_dismissed:
+            failures.append("r3_relaunch_settings_reopened_dialog_not_dismissed")
     else:
         relaunch_direct_workbench = (
             not relaunch_ask_dialog_visible
@@ -652,6 +655,7 @@ def evaluate_r3_unrecovered_fault_and_recovery(
         "relaunch_settings_action_clicked": relaunch_settings_action_clicked,
         "relaunch_settings_action_click_method": relaunch_settings_action_click_method,
         "relaunch_settings_reopened_dialog_visible": relaunch_settings_reopened_dialog_visible,
+        "relaunch_settings_reopened_dialog_dismissed": relaunch_settings_reopened_dialog_dismissed,
         "failures": failures,
     }
     if failures:
@@ -1371,6 +1375,16 @@ def _observe_r3_relaunch(
         _track_nodes(nodes)
         return _has_ask_dialog(nodes, copy)
 
+    def _has_reopened_ask_evidence(nodes: list[Any]) -> bool:
+        # On Settings > General, `settings_action` shares the same label as
+        # `dialog_accept` ("Switch to Desktop"), whereas `dialog_title` and
+        # `dialog_decline` ("Not now") belong exclusively to the Ask dialog.
+        return _contains_label(nodes, copy["dialog_title"]) or _contains_label(nodes, copy["dialog_decline"])
+
+    def _verify_reopened_decline(nodes: list[Any]) -> bool:
+        _track_nodes(nodes)
+        return not _has_reopened_ask_evidence(nodes) and _settings_general_state(nodes, copy)["hydrated"]
+
     ax_helper.activate_app(pid)
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -1410,6 +1424,7 @@ def _observe_r3_relaunch(
     relaunch_settings_action_clicked = False
     relaunch_settings_action_click_method = "none"
     relaunch_settings_reopened_dialog_visible = False
+    relaunch_settings_reopened_dialog_dismissed = False
 
     if enforce_no_relaunch_ask:
         if (
@@ -1441,16 +1456,29 @@ def _observe_r3_relaunch(
                 reopened_nodes = _walk_and_track()
                 relaunch_settings_reopened_dialog_visible = _has_ask_dialog(reopened_nodes, copy)
                 if relaunch_settings_reopened_dialog_visible:
-                    ax_helper.click_matching_element(
+                    close_res = ax_helper.click_matching_element(
                         pid,
                         roles=frozenset({"AXButton"}),
                         in_web_area=True,
                         label_substrings=(copy["dialog_decline"].lower(),),
                         require_frame=True,
-                        verify_after=_verify_decline,
+                        verify_after=_verify_reopened_decline,
                         on_walk=_track_nodes,
                         settle_seconds=1.0,
                     )
+                    if bool(close_res.get("clicked")):
+                        close_deadline = time.monotonic() + 5.0
+                        while True:
+                            after_close_nodes = _walk_and_track()
+                            if (
+                                not _has_reopened_ask_evidence(after_close_nodes)
+                                and _settings_general_state(after_close_nodes, copy)["hydrated"]
+                            ):
+                                relaunch_settings_reopened_dialog_dismissed = True
+                                break
+                            if time.monotonic() >= close_deadline:
+                                break
+                            time.sleep(0.5)
     elif relaunch_ask_dialog_visible:
         decline_res = ax_helper.click_matching_element(
             pid,
@@ -1487,6 +1515,7 @@ def _observe_r3_relaunch(
         "relaunch_settings_action_clicked": relaunch_settings_action_clicked,
         "relaunch_settings_action_click_method": relaunch_settings_action_click_method,
         "relaunch_settings_reopened_dialog_visible": relaunch_settings_reopened_dialog_visible,
+        "relaunch_settings_reopened_dialog_dismissed": relaunch_settings_reopened_dialog_dismissed,
     }
 
 
@@ -1681,6 +1710,7 @@ def _run_r3(
             relaunch_settings_action_clicked=relaunch_obs["relaunch_settings_action_clicked"],
             relaunch_settings_action_click_method=relaunch_obs["relaunch_settings_action_click_method"],
             relaunch_settings_reopened_dialog_visible=relaunch_obs["relaunch_settings_reopened_dialog_visible"],
+            relaunch_settings_reopened_dialog_dismissed=relaunch_obs["relaunch_settings_reopened_dialog_dismissed"],
         )
 
         base.quit_app_gracefully(app_proc, app_pgid, app_known)

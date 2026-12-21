@@ -214,6 +214,7 @@ def test_evaluate_r3_unrecovered_fault_and_literal_recovery_passes_and_fails_clo
         relaunch_settings_action_clicked=True,
         relaunch_settings_action_click_method="ax_press",
         relaunch_settings_reopened_dialog_visible=True,
+        relaunch_settings_reopened_dialog_dismissed=True,
     )
     ok = rc8.evaluate_r3_unrecovered_fault_and_recovery(**base_kw)
     assert ok["expected_state_table_card"] == "takeover_unrecovered_cli"
@@ -235,6 +236,10 @@ def test_evaluate_r3_unrecovered_fault_and_literal_recovery_passes_and_fails_clo
     with pytest.raises(attach.AttachAssertionError) as reopen_exc:
         rc8.evaluate_r3_unrecovered_fault_and_recovery(**{**base_kw, "relaunch_settings_reopened_dialog_visible": False})
     assert reopen_exc.value.reason == "r3_relaunch_settings_row_did_not_reopen_dialog"
+
+    with pytest.raises(attach.AttachAssertionError) as dismiss_exc:
+        rc8.evaluate_r3_unrecovered_fault_and_recovery(**{**base_kw, "relaunch_settings_reopened_dialog_dismissed": False})
+    assert dismiss_exc.value.reason == "r3_relaunch_settings_reopened_dialog_not_dismissed"
 
 
 def test_evaluate_r5_desktop_upgrade_from_prev_rejects_migration_journal():
@@ -904,17 +909,21 @@ def test_r3_rc9_strict_relaunch_forbids_ask_and_requires_settings_row_reopen(mon
         settings_nodes: list[object] = settings_with_row,
         reopen_nodes: list[object] = ask_nodes,
         settings_click_ok: bool = True,
+        close_click_ok: bool = True,
+        post_close_nodes: list[object] | None = None,
     ) -> dict[str, object]:
         clock = [0.0]
-        state = {"phase": "relaunch", "r_idx": 0, "post_click": False}
+        state = {"phase": "relaunch", "r_idx": 0, "step": "settings"}
 
         def walk_ax(_pid: int) -> list[object]:
             if state["phase"] == "relaunch":
                 cur = relaunch_walks[min(state["r_idx"], len(relaunch_walks) - 1)]
                 state["r_idx"] += 1
                 return cur
-            if state["post_click"]:
+            if state["step"] == "reopened":
                 return reopen_nodes
+            if state["step"] == "closed":
+                return post_close_nodes if post_close_nodes is not None else settings_with_row
             return settings_nodes
 
         def fake_cmd_comma() -> None:
@@ -927,13 +936,15 @@ def test_r3_rc9_strict_relaunch_forbids_ask_and_requires_settings_row_reopen(mon
             if copy["settings_action"].lower() in subs:
                 if callable(on_walk):
                     on_walk(settings_nodes)
-                state["post_click"] = True
+                state["step"] = "reopened"
                 if settings_click_ok and callable(verify_after):
                     verify_after(reopen_nodes)
                 return {"clicked": settings_click_ok, "method": "ax_press" if settings_click_ok else "none"}
-            if callable(verify_after):
-                verify_after(workbench_nodes)
-            return {"clicked": True, "method": "ax_press"}
+            state["step"] = "closed"
+            after_nodes = post_close_nodes if post_close_nodes is not None else settings_with_row
+            if close_click_ok and callable(verify_after):
+                verify_after(after_nodes)
+            return {"clicked": close_click_ok, "method": "ax_press" if close_click_ok else "none"}
 
         monkeypatch.setattr(rc8.time, "monotonic", lambda: clock[0])
         monkeypatch.setattr(rc8.time, "sleep", lambda dt: clock.__setitem__(0, clock[0] + dt))
@@ -952,6 +963,7 @@ def test_r3_rc9_strict_relaunch_forbids_ask_and_requires_settings_row_reopen(mon
     assert verdict_ok["relaunch_settings_row_visible"] is True
     assert verdict_ok["relaunch_settings_action_clicked"] is True
     assert verdict_ok["relaunch_settings_reopened_dialog_visible"] is True
+    assert verdict_ok["relaunch_settings_reopened_dialog_dismissed"] is True
 
     # Negative 1: Ask appears on relaunch (even briefly mid-settle) -> FAIL r3_relaunch_unexpected_ask_dialog.
     obs_flash_ask = run_strict([workbench_nodes, ask_nodes, workbench_nodes, workbench_nodes])
@@ -980,3 +992,18 @@ def test_r3_rc9_strict_relaunch_forbids_ask_and_requires_settings_row_reopen(mon
     with pytest.raises(attach.AttachAssertionError) as unrec_set_exc:
         rc8.evaluate_r3_unrecovered_fault_and_recovery(**base_kw, **obs_unrec_settings, enforce_no_relaunch_ask=True)
     assert unrec_set_exc.value.reason == "r3_relaunch_returned_to_unrecovered_card"
+
+    # Negative 5a: reopened Ask fails to dismiss ("Not now" click fails) -> FAIL closed.
+    obs_close_fail = run_strict([workbench_nodes], close_click_ok=False)
+    assert obs_close_fail["relaunch_settings_reopened_dialog_visible"] is True
+    assert obs_close_fail["relaunch_settings_reopened_dialog_dismissed"] is False
+    with pytest.raises(attach.AttachAssertionError) as close_fail_exc:
+        rc8.evaluate_r3_unrecovered_fault_and_recovery(**base_kw, **obs_close_fail, enforce_no_relaunch_ask=True)
+    assert close_fail_exc.value.reason == "r3_relaunch_settings_reopened_dialog_not_dismissed"
+
+    # Negative 5b: "Not now" click reports true, but post-dismiss tree still retains Ask evidence -> FAIL closed.
+    obs_close_sticky = run_strict([workbench_nodes], close_click_ok=True, post_close_nodes=ask_nodes)
+    assert obs_close_sticky["relaunch_settings_reopened_dialog_dismissed"] is False
+    with pytest.raises(attach.AttachAssertionError) as close_sticky_exc:
+        rc8.evaluate_r3_unrecovered_fault_and_recovery(**base_kw, **obs_close_sticky, enforce_no_relaunch_ask=True)
+    assert close_sticky_exc.value.reason == "r3_relaunch_settings_reopened_dialog_not_dismissed"
