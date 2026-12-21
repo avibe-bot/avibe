@@ -328,14 +328,17 @@ def harness_hint(spec: Mapping[str, Any], *, receiver: Any = None) -> str:
 
 
 def harness_hints(spec: Mapping[str, Any]) -> tuple[str, ...]:
-    """The hint lines of a dispatched input: one per distinct hint of a merged batch, in its order."""
+    """Report targets once each, then one timing line per distinct late input."""
     merged = spec.get("harness_hints")
     hints = (
         [str(hint) for hint in merged]
         if isinstance(merged, (list, tuple))
         else [harness_hint(spec, receiver=spec.get("agent_session_id"))]
     )
-    return tuple(dict.fromkeys(hint for hint in hints if hint.strip()))
+    distinct = tuple(dict.fromkeys(hint for hint in hints if hint.strip()))
+    # Late inputs are already unique by Run; two can have the same written time.
+    late = spec.get("late_input_hints")
+    return distinct + tuple(late) if isinstance(late, (list, tuple)) else distinct
 
 
 def harness_label(spec: Mapping[str, Any]) -> str:

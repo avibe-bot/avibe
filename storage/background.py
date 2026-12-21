@@ -2865,12 +2865,9 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
 
                     if quota_auto_continue_enabled(conn):
                         metadata.pop("quota_skipped_ticks", None)
-                        metadata.pop("quota_cron_due_at", None)
                         # This extends, rather than replaces, the scheduler guard below.
                         if _skip_unstarted_cron(conn, definition, values, cron_due_at):
                             return None
-                        if submitted := _parse_iso_instant(cron_due_at):
-                            metadata["quota_cron_due_at"] = submitted.astimezone(timezone.utc).isoformat()
                 run_prompt = definition["prompt"] or message
                 session_policy = definition["session_policy"]
                 values.update(
