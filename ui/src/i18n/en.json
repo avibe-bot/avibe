@@ -47,7 +47,7 @@
       "unrecoveredDesktop": "The last switch did not finish and could not be undone by itself. Your data and Sessions are still here. Quit Avibe Desktop, then open it again.",
       "unrecoveredDesktopWindows": "The last switch did not finish and could not be undone by itself. Your data and Sessions are still here. Quit Avibe from its icon in the system tray, then open it again.",
       "unrecoveredReinstall": "The last switch did not finish and could not be undone by itself. Your data and Sessions are still here. In a terminal, run the Avibe install script again, then run vibe start, then quit Avibe Desktop and open it again.",
-      "unrecoveredReinstallWindows": "The last switch did not finish and could not be undone by itself. Your data and Sessions are still here. In a terminal, run the Avibe install script again, then run vibe start, then quit Avibe from its icon in the system tray and open it again.",
+      "unrecoveredReinstallWindows": "The last switch did not finish and could not be undone by itself. Your data and Sessions are still here. In PowerShell, run the Avibe install script again, then run vibe start, then quit Avibe from its icon in the system tray and open it again.",
       "refused": {
         "databaseAhead": "Your Avibe data uses a newer format than this desktop app supports. Nothing was changed; update Avibe Desktop first, then switch.",
         "newerRuntime": "Your command-line Avibe (v{{runtimeVersion}}) is newer than this desktop app (v{{appVersion}}). Nothing was changed; update Avibe Desktop first, then switch.",

@@ -720,6 +720,10 @@ describe('CLI-to-Desktop Runtime take-over UI', () => {
           if (p.isWindows && item.label !== 'failed_restored') {
             expect(dialog.textContent).toContain(locale === 'zh' ? '系统托盘' : 'system tray');
           }
+          if (p.isWindows && item.label === 'unrecovered_reinstall') {
+            expect(dialog.textContent).toContain('PowerShell');
+            expect(dialog.textContent).not.toContain(locale === 'zh' ? '终端' : 'terminal');
+          }
           cleanup();
         }
       }

@@ -278,14 +278,14 @@
       "id": "desktopTakeover.dialog.unrecoveredReinstallWindows.zh",
       "locale": "zh",
       "key": "desktopTakeover.dialog.unrecoveredReinstallWindows",
-      "expected": "上次切换没有完成，也没能自动恢复。数据和会话都还在。在终端里重新运行 Avibe 安装脚本，再运行 vibe start，然后从系统托盘的 Avibe 图标退出 Avibe，再重新打开。",
+      "expected": "上次切换没有完成，也没能自动恢复。数据和会话都还在。在 PowerShell 里重新运行 Avibe 安装脚本，再运行 vibe start，然后从系统托盘的 Avibe 图标退出 Avibe，再重新打开。",
       "source": "ui/src/components/desktop/DesktopTakeover.test.tsx::locked_zh_copy"
     },
     {
       "id": "desktopTakeover.dialog.unrecoveredReinstallWindows.en",
       "locale": "en",
       "key": "desktopTakeover.dialog.unrecoveredReinstallWindows",
-      "expected": "The last switch did not finish and could not be undone by itself. Your data and Sessions are still here. In a terminal, run the Avibe install script again, then run vibe start, then quit Avibe from its icon in the system tray and open it again.",
+      "expected": "The last switch did not finish and could not be undone by itself. Your data and Sessions are still here. In PowerShell, run the Avibe install script again, then run vibe start, then quit Avibe from its icon in the system tray and open it again.",
       "source": "ui/src/components/desktop/DesktopTakeover.test.tsx::locked_zh_copy"
     },
     {

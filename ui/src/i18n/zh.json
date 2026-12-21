@@ -47,7 +47,7 @@
       "unrecoveredDesktop": "上次切换没有完成，也没能自动恢复。数据和会话都还在。退出 Avibe 桌面端，再重新打开。",
       "unrecoveredDesktopWindows": "上次切换没有完成，也没能自动恢复。数据和会话都还在。从系统托盘的 Avibe 图标退出 Avibe，再重新打开。",
       "unrecoveredReinstall": "上次切换没有完成，也没能自动恢复。数据和会话都还在。在终端里重新运行 Avibe 安装脚本，再运行 vibe start，然后退出 Avibe 桌面端，再重新打开。",
-      "unrecoveredReinstallWindows": "上次切换没有完成，也没能自动恢复。数据和会话都还在。在终端里重新运行 Avibe 安装脚本，再运行 vibe start，然后从系统托盘的 Avibe 图标退出 Avibe，再重新打开。",
+      "unrecoveredReinstallWindows": "上次切换没有完成，也没能自动恢复。数据和会话都还在。在 PowerShell 里重新运行 Avibe 安装脚本，再运行 vibe start，然后从系统托盘的 Avibe 图标退出 Avibe，再重新打开。",
       "refused": {
         "databaseAhead": "当前数据版本高于这个桌面应用支持的版本。没有改动任何内容；请先更新 Avibe 桌面应用后再切换。",
         "newerRuntime": "命令行版 Avibe（v{{runtimeVersion}}）比当前桌面应用（v{{appVersion}}）更新。没有改动任何内容；请先更新 Avibe 桌面应用后再切换。",
