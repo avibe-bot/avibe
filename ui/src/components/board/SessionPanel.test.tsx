@@ -1166,7 +1166,7 @@ describe('SessionPanel desktop & phone interactions', () => {
     }
   });
 
-  it('titles a panel row with no title of its own by this Session, never by its id (E7 nullable title)', () => {
+  it('titles a panel row with no title of its own by the untitled word, not 「X 派出」 under its own 「它派出的」, never by its id', () => {
     render(
       <SessionPanel
         session={{
@@ -1188,7 +1188,8 @@ describe('SessionPanel desktop & phone interactions', () => {
       />,
     );
     const row = document.querySelector<HTMLElement>('[data-live-dispatch-row="ses_untitled_row"]')!;
-    expect(row.textContent).toContain('总控 派出');
+    expect(row.textContent).toContain('未命名会话');
+    expect(row.textContent).not.toContain('派出');
     expect(row.textContent).not.toContain('ses_untitled_row');
   });
 

@@ -567,7 +567,8 @@ export function SessionPanel({
                               row.state === 'done' ? 'text-foreground/70' : 'text-foreground',
                             )}
                           >
-                            {sessionDisplayTitle(row.title, session.title, titleWords).title}
+                            {/* Under 「它派出的」 of this Session, 「X 派出」 would echo the label: untitled word only. */}
+                            {sessionDisplayTitle(row.title, null, titleWords).title}
                           </span>
                           {(row.under.length > 0 || row.under_total > 0) && (
                             <PanelRowDots
