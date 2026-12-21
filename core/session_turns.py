@@ -7106,10 +7106,11 @@ class SessionTurnManager:
                     return delivery_store.outage_route(conn, deliveries[0])
 
             route = await self._run_off_loop(read_route)
-            if route is not None and (
+            inactive_wait = route is None and deliveries[0].get("dedupe_key") == f"quota:{session_id}"
+            if inactive_wait or (route is not None and (
                 not await self._outage_binding_matches(session_id, route)
                 or not await self.controller.model_hub_service.route_eligible_for_held_trial(*route)
-            ):
+            )):
                 await self._terminalize_durable_turn_async(
                     turn_id, "not_written", settled_by="pre_write_failure",
                     evidence_kind="outage_route_not_eligible_before_dispatch",
@@ -8471,7 +8472,7 @@ class SessionTurnManager:
             self._publish_materialized_delivery(materialized_id)
         if result.get("changed"):
             if result.get("quota_owner"):
-                quota.wake(self.controller)
+                quota.wake(self.controller, self._sqlite_engine())
             if prompt := result.get("browser_wait_prompt"):
                 from core.inbox_events import bus
 
@@ -11586,7 +11587,7 @@ class SessionTurnManager:
                 replacement = await quota.selected_route(self.controller, observation.session_id)
             await self._run_off_loop(partial(self._unpark_switched_outage_holds, observation.session_id, route, replacement))
             if replacement and replacement != route:
-                quota.wake(self.controller)
+                quota.wake(self.controller, self._sqlite_engine())
             return False
         hub = self.controller.model_hub_service
         if not await hub.route_eligible_for_held_trial(*route):
@@ -14544,7 +14545,7 @@ class SessionTurnManager:
         with self._sqlite_engine().connect() as conn:
             owner = delivery_store.active_turn(conn, session_id)
         if canceled_wait and owner is None:
-            quota.wake(self.controller)
+            quota.wake(self.controller, self._sqlite_engine())
             return {"ok": True, "session_id": session_id, "status": "canceled"}
         if reset_turn_id is not None and (owner is None or owner["id"] != reset_turn_id):
             return {"ok": False, "code": "not_in_flight", "session_id": session_id}

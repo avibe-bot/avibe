@@ -11,12 +11,21 @@ from sqlalchemy import event
 from core.agent_input import AgentInputMetadata, harness_label
 from storage import message_deliveries as store
 from storage import quota_continuations as quota
-from storage.models import session_turns
+from storage.models import session_turns, state_meta
+from storage.state_switches import quota_auto_continue_enabled
 from tests.backend_failure_retry_helpers import reserve_failure_retry, seed_failed_notice
 from tests.test_session_delivery_fsm import _activate, _fsm_schema_template, _seed_session, managers  # noqa: F401
 
 SID = "ses_fsm"
 ROUTE = ("codex", "fixture-model")
+
+
+@pytest.fixture(autouse=True)
+def enabled_for_test(managers):
+    _, _, engine, _, _ = managers
+    with engine.begin() as conn:
+        conn.execute(state_meta.insert().values(key="experimental.quota_auto_continue", value_json='{"enabled":true}',
+                                                updated_at=store.turn_now_iso()))
 
 
 def _evidence(**facts):
@@ -31,6 +40,38 @@ def _cut(manager, turn_id, **facts):
     return manager._terminalize_durable_turn(
         turn_id, "failed", settled_by="result", evidence_kind="terminal_result", evidence=_evidence(**facts),
     )
+
+
+def test_switch_is_live_and_a_parked_row_cannot_start_while_disabled(managers, monkeypatch):
+    gate, _, engine, _, starts = managers
+    with engine.begin() as conn:
+        notice, _, _ = seed_failed_notice(conn, session_id=SID, evidence=_evidence())
+        assert quota_auto_continue_enabled(conn)
+    seen = _observe(gate)
+    with engine.begin() as conn:
+        conn.execute(state_meta.update().where(state_meta.c.key == "experimental.quota_auto_continue").values(
+            value_json='{"enabled":false}',
+        ))
+    assert not quota_auto_continue_enabled(engine)
+    with monkeypatch.context() as disabled:
+        disabled.setattr(quota, "render", lambda *_: pytest.fail("disabled marker rendered"))
+        assert not asyncio.run(gate.has_quota_wait(SID))
+        assert not asyncio.run(gate.cancel(SID))["ok"]
+        assert not _claim(gate, seen)
+        with engine.begin() as conn:
+            from core.backend_failure_retry import existing_retry
+
+            assert existing_retry(conn, SID, notice["id"]) is None
+            store.release_parked_inputs(conn, SID, turn_id="unrelated")
+            assert not store.outage_holds(conn, ROUTE)
+            assert not store.claimable_fifo_head(conn, SID)
+            assert store.get_delivery(conn, seen.delivery_id)["version"] == seen.delivery_version
+        assert not starts
+    with engine.begin() as conn:
+        conn.execute(state_meta.update().where(state_meta.c.key == "experimental.quota_auto_continue").values(
+            value_json='{"enabled":true}',
+        ))
+    assert quota_auto_continue_enabled(engine) and _claim(gate, _observe(gate))
 
 
 def test_only_winning_cut_reserves_one_inert_delivery(managers):

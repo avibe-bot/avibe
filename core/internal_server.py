@@ -1794,7 +1794,7 @@ def create_app(
         if delivery.get("dedupe_key") == f"quota:{session_id}" and delivery["state"] == "queued":
             from storage.quota_continuations import wake
 
-            wake(controller)
+            wake(controller, get_cached_sqlite_engine())
         if failure_retry and failure_retry.get("carry_wake") and (
             delivery["state"] == "queued" or len(failure_retry["delivery_ids"]) > 1
         ):

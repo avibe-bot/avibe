@@ -334,7 +334,8 @@ async def test_unreleasable_hold_does_not_pin_outage_summary(monkeypatch, tmp_pa
 
 
 @pytest.mark.asyncio
-async def test_quota_cut_after_output_is_one_new_input_not_a_replay(monkeypatch, tmp_path):
+@pytest.mark.parametrize("mode", ["enabled", "default_off", "facts_error", "reserve_error"])
+async def test_quota_cut_after_output_is_one_new_input_not_a_replay(monkeypatch, tmp_path, caplog, mode):
     """HFR-513: the ordinary unprocessed-outage path misses a streamed quota cut."""
     from core.agent_input import AgentInputMetadata, harness_label
     from core.handlers.model_hub.provenance import QuotaCutEvidence
@@ -373,19 +374,75 @@ async def test_quota_cut_after_output_is_one_new_input_not_a_replay(monkeypatch,
             blockers=(TurnSupplyBlocker("Fixture", "cooldown", line.source.id),),
         ), quota_cut=QuotaCutEvidence(line.model_id, line.source.id, "Fixture", stream_started=True),
     ))
-    emitter = dispatcher_fixtures.MessageDispatcherResultFallbackTests()._terminal_lifecycle_controller()
-    emitter.model_hub_turn_gateway = SimpleNamespace(correlation=correlation)
-    dispatcher = ConsolidatedMessageDispatcher(emitter)
-    dispatcher._collapse_status_bubble = AsyncMock()
-    dispatcher._clear_consolidated_state = AsyncMock()
-    context = _context(sid)
-    context.platform = "slack"
-    context.platform_specific.update(turn_token=turn_id, agent_runtime_turn_key=f"runtime-{sid}",
-                                     agent_runtime_turn_token=f"runtime-{turn_id}")
-    await dispatcher.emit_agent_message(context, "result", "", is_error=True, terminal_error="fixture failure",
-                                        output=MessageOutput(completes_turn=True))
-    evidence = emitter.session_turns.on_terminal_result.call_args.kwargs["terminal_evidence"]
+    from storage import quota_continuations as quota
+    from storage.session_delegations import RECEIPT_ELIGIBLE_EVIDENCE_KEY
+
+    async def emit():
+        emitter = dispatcher_fixtures.MessageDispatcherResultFallbackTests()._terminal_lifecycle_controller()
+        emitter.session_turns._sqlite_engine = gate._sqlite_engine
+        emitter.model_hub_turn_gateway = SimpleNamespace(correlation=correlation)
+        dispatcher = ConsolidatedMessageDispatcher(emitter)
+        dispatcher._collapse_status_bubble = AsyncMock()
+        dispatcher._clear_consolidated_state = AsyncMock()
+        context = _context(sid)
+        context.platform = "slack"
+        context.platform_specific.update(turn_token=turn_id, agent_runtime_turn_key=f"runtime-{sid}",
+                                         agent_runtime_turn_token=f"runtime-{turn_id}")
+        await dispatcher.emit_agent_message(context, "result", "fixture failure", is_error=True, terminal_error="fixture failure",
+                                            output=MessageOutput(completes_turn=True))
+        return emitter.session_turns.on_terminal_result.call_args.kwargs["terminal_evidence"], emitter.im_client.sent_messages
+
+    # Compare the actual notice and durable ending for the same Turn, not a
+    # mock of the terminal writer. An absent switch must not even ask the Hub.
+    with patch.object(correlation, "quota_cut_facts", side_effect=AssertionError("unexpected quota read")) as lookup:
+        baseline, notice = await emit()
+        lookup.assert_not_called()
+    assert len(notice) == 1 and "fixture failure" in notice[0][1]
+    assert "quota_cut" not in baseline and "ending" not in baseline
+    if mode != "default_off":
+        with engine.begin() as conn:
+            conn.execute(state_meta.insert().values(key="experimental.quota_auto_continue", value_json='{"enabled":true}',
+                                                    updated_at=deliveries.turn_now_iso()))
+    if mode == "facts_error":
+        def broken_lookup(*args, **kwargs):
+            raise RuntimeError("private payload")
+        monkeypatch.setattr(correlation, "quota_cut_facts", broken_lookup)
+    if mode == "reserve_error":
+        reserve = quota.reserve
+        written = []
+
+        def broken_reserve(conn, *args):
+            owner = reserve(conn, *args)
+            written.append((owner, deliveries.outage_route_state(conn, ("codex", line.model_id))))
+            raise RuntimeError("private payload")
+        monkeypatch.setattr(quota, "reserve", broken_reserve)
+    if mode == "default_off":
+        evidence = baseline
+        monkeypatch.setattr(quota, "reserve", lambda *_: pytest.fail("disabled reservation"))
+        monkeypatch.setattr(deliveries, "outage_holds", lambda *_: pytest.fail("disabled hold scan"))
+        monkeypatch.setattr(gate, "_claim_outage_head", lambda *_: pytest.fail("disabled claim"))
+    else:
+        evidence, sent = await emit()
+        assert sent == notice
+    if mode != "enabled":
+        monkeypatch.setattr(quota, "wake", lambda *_: pytest.fail("unexpected wake"))
     gate._terminalize_durable_turn(turn_id, "failed", settled_by="terminal_result", evidence_kind="terminal_result", evidence=evidence)
+    if mode == "reserve_error":
+        (owner, route_state), = written
+        assert owner and route_state  # Both existed before rollback.
+    if mode != "enabled":
+        with engine.connect() as conn:
+            settled = deliveries.get_turn(conn, turn_id)
+            assert (settled["state"], settled["terminal_outcome"], settled["settled_by"]) == ("terminal", "failed", "terminal_result")
+            assert json.loads(settled["terminal_evidence_json"]) == {**baseline, RECEIPT_ELIGIBLE_EVIDENCE_KEY: True}
+            assert not deliveries.get_delivery_by_dedupe(conn, f"quota:{sid}")
+            assert not deliveries.outage_route_state(conn, ("codex", line.model_id))
+        assert not gate.scan_runtime_delivery_recovery(limit=10, occupied=frozenset())[0]
+        warnings = [r for r in caplog.records if r.message.startswith("Quota ")]
+        assert len(warnings) == int(mode != "default_off")
+        assert all(r.levelname == "WARNING" and turn_id in r.message and not r.exc_info for r in warnings)
+        assert "private payload" not in caplog.text
+        return
     observed, = gate.scan_runtime_delivery_recovery(limit=10, occupied=frozenset())[0]
     assert not await gate.recover_outage_head(observed)
     assert len(starts) == 1
