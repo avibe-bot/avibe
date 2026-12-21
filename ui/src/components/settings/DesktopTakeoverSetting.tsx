@@ -22,7 +22,6 @@ import { Button } from '../ui/button';
 import { SettingsPanel } from './SettingsPrimitives';
 
 export const DesktopTakeoverSetting: React.FC = () => {
-  const { t } = useTranslation();
   const { remote } = useInstanceAuthorization();
   const [status, setStatus] = React.useState<DesktopTakeoverStatus | null>(null);
 
@@ -46,7 +45,15 @@ export const DesktopTakeoverSetting: React.FC = () => {
     };
   }, [remote]);
 
-  if (remote || !isDesktopShell() || !status || isTakeoverUnsupportedPlatform(status)) return null;
+  if (remote || !isDesktopShell() || !status) return null;
+  return <DesktopTakeoverSettingRow status={status} />;
+};
+
+/** The row as drawn from one answer of the shell; nothing when that answer offers nothing to show. */
+export const DesktopTakeoverSettingRow: React.FC<{ status: DesktopTakeoverStatus }> = ({ status }) => {
+  const { t } = useTranslation();
+
+  if (isTakeoverUnsupportedPlatform(status)) return null;
 
   if (status.managed_by_desktop) {
     return (
