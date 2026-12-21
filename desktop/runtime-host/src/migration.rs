@@ -3187,14 +3187,10 @@ fn is_stable_launcher_path(launcher: &Path, generations_root: &Path) -> bool {
             return false;
         }
     }
-    if launcher
+    !launcher
         .parent()
         .and_then(Path::parent)
         .is_some_and(|root| root.join("pyvenv.cfg").is_file())
-    {
-        return false;
-    }
-    true
 }
 
 /// Rejects shared multi-user prefixes (e.g. `/opt/homebrew/bin`, `/usr/local/bin`,

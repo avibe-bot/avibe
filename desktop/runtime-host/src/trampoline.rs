@@ -203,17 +203,18 @@ pub fn is_current_runtime_pointer_usable(pointer_path: &Path) -> bool {
     let Ok(python_meta) = fs::metadata(&python) else {
         return false;
     };
-    if !python_meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        if python_meta.permissions().mode() & 0o111 == 0 {
-            return false;
-        }
-    }
-    true
+    is_executable_file(&python_meta)
+}
+
+#[cfg(unix)]
+fn is_executable_file(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    meta.is_file() && meta.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(meta: &fs::Metadata) -> bool {
+    meta.is_file()
 }
 
 /// Reads `"runtime_root"` from `pointer_path` regardless of `schema_version`
@@ -642,17 +643,7 @@ fn backup_target_is_restorable(backup_dir: &Path, meta: &LauncherBackupMetadata)
             let Ok(target_meta) = fs::metadata(&resolved) else {
                 return false;
             };
-            if !target_meta.is_file() {
-                return false;
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if target_meta.permissions().mode() & 0o111 == 0 {
-                    return false;
-                }
-            }
-            true
+            is_executable_file(&target_meta)
         }
         BackupLauncherKind::File { .. } => {
             let bin_path = backup_dir.join(BACKUP_BINARY_FILE);
