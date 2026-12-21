@@ -308,15 +308,25 @@ def _person_input_query(turn_id: str, *, pinned: bool = True):
     # Show deliberately displays the human action as a Harness message, but keeps
     # its specific sender name at admission, separate from the text it delivers.
     from core.show_session_events import SHOW_TRIGGER_KIND
+    from storage.message_deliveries import OWNER_TOPIC_REASON
 
+    # A topic can steer a delegated Turn. Even batched, each accepted
+    # Delivery retains its private first admission event. Never quote that
+    # Turn back to a different Session, even if Topics was since disabled.
     # A state-only SEARCH walks every accepted Delivery on negative checks.
     hint = f" INDEXED BY {_TURN_INDEX}" if pinned else ""
     return text(
         f"SELECT messages.id FROM message_deliveries{hint} "
         "CROSS JOIN messages ON messages.id = message_deliveries.message_id "
         "WHERE message_deliveries.turn_id = :turn_id AND message_deliveries.state = 'accepted' "
-        "AND (messages.author = 'user' OR (messages.author = 'harness' AND messages.author_name IN :names)) LIMIT 1"
-    ).bindparams(turn_id=turn_id).bindparams(bindparam("names", tuple(SHOW_TRIGGER_KIND.values()), expanding=True))
+        "AND (messages.author = 'user' OR (messages.author = 'harness' AND (messages.author_name IN :names "
+        "OR CASE WHEN instr(message_deliveries.delivery_history_json, :topic) > 0 THEN "
+        "CASE WHEN json_valid(message_deliveries.delivery_history_json) THEN "
+        "json_extract(message_deliveries.delivery_history_json, '$.events[0].policy.reason') = :topic "
+        "ELSE 1 END END))) LIMIT 1"
+    ).bindparams(turn_id=turn_id, topic=OWNER_TOPIC_REASON).bindparams(
+        bindparam("names", tuple(SHOW_TRIGGER_KIND.values()), expanding=True)
+    )
 
 
 @track_read_op("person_input")

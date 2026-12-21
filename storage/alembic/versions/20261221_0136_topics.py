@@ -35,9 +35,9 @@ def upgrade() -> None:
                     if_not_exists=True)
     op.create_table(
         "topic_messages",
-        sa.Column("id", sa.String(), primary_key=True),
-        sa.Column("topic_id", sa.String(), nullable=False),
-        sa.Column("seq", sa.Integer(), nullable=False),
+        sa.Column("id", sa.String(), nullable=False, unique=True),
+        sa.Column("topic_id", sa.String(), primary_key=True),
+        sa.Column("seq", sa.Integer(), primary_key=True),
         sa.Column("direction", sa.String(), nullable=False),
         sa.Column("sender_kind", sa.String(), nullable=False),
         sa.Column("sender_handle", sa.String()),
@@ -45,14 +45,13 @@ def upgrade() -> None:
         sa.Column("content_json", sa.Text(), nullable=False),
         sa.Column("in_reply_to", sa.String()),
         sa.Column("delivery_id", sa.String()),
-        sa.Column("receipt_key", sa.String()),
+        # Topic-qualified, NULL for inbound messages. All constraints are
+        # local to CREATE TABLE, never installed on an existing writer's table.
+        sa.Column("receipt_key", sa.String(), unique=True),
         sa.Column("created_at", sa.String(), nullable=False),
         if_not_exists=True,
     )
-    op.create_index("ix_topic_messages_seq", "topic_messages", ["topic_id", "seq"], unique=True, if_not_exists=True)
     op.create_index("ix_topic_messages_unread", "topic_messages", ["topic_id", "direction", "seq"], if_not_exists=True)
-    op.create_index("ix_topic_messages_receipt", "topic_messages", ["topic_id", "receipt_key"],
-                    unique=True, if_not_exists=True)
 
 
 def downgrade() -> None:

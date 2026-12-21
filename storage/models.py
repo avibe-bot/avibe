@@ -313,9 +313,9 @@ topics = Table(
 topic_messages = Table(
     "topic_messages",
     metadata,
-    Column("id", String, primary_key=True),
-    Column("topic_id", String, nullable=False),
-    Column("seq", Integer, nullable=False),
+    Column("id", String, nullable=False, unique=True),
+    Column("topic_id", String, primary_key=True),
+    Column("seq", Integer, primary_key=True),
     Column("direction", String, nullable=False),
     Column("sender_kind", String, nullable=False),
     Column("sender_handle", String),
@@ -323,11 +323,9 @@ topic_messages = Table(
     Column("content_json", Text, nullable=False),
     Column("in_reply_to", String),
     Column("delivery_id", String),
-    Column("receipt_key", String),
+    Column("receipt_key", String, unique=True),
     Column("created_at", String, nullable=False),
-    Index("ix_topic_messages_seq", "topic_id", "seq", unique=True),
     Index("ix_topic_messages_unread", "topic_id", "direction", "seq"),
-    Index("ix_topic_messages_receipt", "topic_id", "receipt_key", unique=True),
 )
 
 mail_letters = Table(

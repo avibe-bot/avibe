@@ -18,6 +18,7 @@ from core.agent_input import harness_source
 from core.handlers.avibe_rooms import room_request
 from core.im_reply import Refused, claim, destination, has_bound_room, parse_room, recorded_send
 from core.input_admission import InputEnvelope, InputProvenance, InputSender, admit_input
+from core.message_dispatcher import turn_owes_direct_reply
 from core.room_thread import thread
 from core.services.agent_steering import SteerOutcome, result as steer_result
 from core.session_turns import DeliveryRequest
@@ -26,6 +27,7 @@ from modules.agents.vibey.prompt import BOT_REPLY_RULE
 from storage import message_deliveries as deliveries, migrations
 from storage.agent_transcript import SQLiteTranscriptStore
 from storage.models import agents, message_deliveries, scope_settings, state_meta, topic_messages, topics
+from storage.session_delegations import turn_took_person_input
 from storage.read_only_query import ReadOnlyQueryError, run_read_only_query
 from tests.agent_core.fakes import assistant
 from tests.test_avibe_rooms import NOW, OWNER, SID, ask, card, flag, reply, wake
@@ -157,11 +159,42 @@ async def test_owner_input_keeps_priority_and_stop_semantics(rooms, app, source,
     assert (await manager.cancel(SID))["reason"] == "runtime_gone"
     with db.connect() as conn:
         assert deliveries.get_turn(conn, turn)["state"] == "terminal"
-    if outcome != SteerOutcome.ACCEPTED:
+    if outcome == SteerOutcome.ACCEPTED:
+        # Neither the Web message nor a topic steer may reappear as a
+        # background Harness carry after the user explicitly stopped the Turn.
+        with db.connect() as conn:
+            assert len(conn.scalars(select(message_deliveries.c.id)).all()) == 3
+    else:
         row = get(did)
         assert (row["state"], row["priority"]) == ("claimed", "p1") and row["turn_id"] != turn
         if outcome:
             assert get(older.delivery_id)["state"] == "queued"
+
+
+async def test_accepted_owner_topic_protects_delegated_turn_without_owing_a_web_reply(rooms, app):
+    manager = app.session_turns
+    await manager.deliver(DeliveryRequest(SID, "p1", "delegated work", source="harness", author="harness"))
+    turn, context, _ = accept_start(manager)
+    with rooms.engine.connect() as conn:
+        assert not turn_took_person_input(conn, turn)
+    await wake(app, rooms.create_topic("main", "private"))
+    manager._steer.assert_awaited_once()
+    switch(rooms.engine, '{}')  # Admission-time privacy survives a switch change.
+    with rooms.engine.connect() as conn:
+        assert turn_took_person_input(conn, turn)
+    assert not await turn_owes_direct_reply(context, rooms.engine, turn)
+
+
+def test_automatic_queue_does_not_hold_topic_behind_parked_background_work(rooms):
+    with rooms.engine.begin() as conn:
+        background = InputEnvelope(SID, None, InputSender("harness"), "harness",
+                                   InputProvenance("harness", origin="harness", trigger="scheduled"), text="later")
+        admit_input(conn, background, delivery_id="background")
+        deliveries.park_outage_action_delivery(conn, "background", ("vibey", "route"))
+    did = rooms.create_topic("main", "now")["dispatch"]["user_message_id"]
+    with rooms.engine.begin() as conn:
+        conn.execute(message_deliveries.update().where(message_deliveries.c.id == did).values(state="queued"))
+        assert deliveries.ordering_head(conn, SID, automatic=True)["id"] == did
 
 
 def test_serialized_posts_and_dense_pages(rooms):
@@ -289,7 +322,8 @@ def test_unlimited_topics_do_not_hide_cards_and_reads_seek_by_index(rooms):
     with db.connect() as conn:
         for sql, params in statements:
             plans.extend(r[-1] for r in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params))
-    for index in ("ix_topics_recent", "ix_topics_bot_recent", "ix_topic_messages_seq", "ix_topic_messages_unread"):
+    assert any("SEARCH topic_messages" in p and "topic_id=? AND seq" in p for p in plans), plans
+    for index in ("ix_topics_recent", "ix_topics_bot_recent", "ix_topic_messages_unread"):
         assert any("SEARCH" in p and index in p for p in plans), plans
     assert not any("TEMP B-TREE" in p or "SCAN " in p for p in plans), plans
     with pytest.raises(Refused, match="invalid_cursor"):
@@ -318,6 +352,10 @@ def test_archive_and_live_binding_checks(rooms):
         conn.execute(scope_settings.update().where(scope_settings.c.scope_id == topic["room"]).values(enabled=0))
     with pytest.raises(Refused, match="not_bound"):
         rooms.post_owner_message(tid, "b")
+    with db.begin() as conn:
+        conn.execute(scope_settings.delete().where(scope_settings.c.scope_id == topic["room"]))
+    with pytest.raises(Refused, match="not_bound"):
+        rooms.post_owner_message(tid, "lost binding")
     with db.begin() as conn:
         conn.execute(agents.update().where(agents.c.name == "main").values(enabled=False))
     with pytest.raises(Refused, match="bot_unavailable"):

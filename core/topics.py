@@ -120,8 +120,11 @@ def record_bot_reply(conn: Connection, topic_id: str, receipt: dict, *, receipt_
     """Inside claim's write lock, after live destination authorization. Never commit separately."""
     if not topics_enabled(conn):
         raise Refused("topics_disabled")
+    # Encode the pair in one unique, nullable column. The fixed-format
+    # topic id has no colon; independent rooms can reuse the same claim key.
+    receipt_key = f"{topic_id}:{receipt_key}"
     m = topic_messages.c
-    if conn.scalar(select(m.id).where(m.topic_id == topic_id, m.receipt_key == receipt_key)):
+    if conn.scalar(select(m.id).where(m.receipt_key == receipt_key)):
         return
     _validate_text(text)
     topic = _topic(conn, topic_id)
@@ -138,6 +141,8 @@ def _post(conn: Connection, topic, text: str, now: str) -> dict:
     key = scope_settings.c.scope_id
     binding = conn.execute(select(scope_settings).where(key == room)).one_or_none()
     if binding is None:
+        if topic.last_message_seq:
+            raise Refused("not_bound")  # Never re-create a removed route.
         upsert_scope(conn, "avibe", "channel", topic.id, now=now)
         conn.execute(scope_settings.insert().values(
             scope_id=room, enabled=1, settings_version=SETTINGS_VERSION, created_at=now, updated_at=now,
