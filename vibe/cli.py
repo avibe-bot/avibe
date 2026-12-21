@@ -2413,7 +2413,6 @@ def _watch_add_examples_text() -> str:
         Examples:
           vibe watch add --name export --message 'The export finished. Check it.' -- python3 wait_export.py
           vibe watch add --forever --timeout 0 --message 'The deploy changed.' --shell './wait_deploy.sh'
-          vibe watch add --create-session --scope-id slack::channel::C123 --message 'Build done.' -- make build
         """
     )
 
@@ -16052,12 +16051,11 @@ def _cmd_restart_with_delay(delay_seconds: float) -> int:
 def _add_message_args(group, description: str) -> None:
     group.add_argument(
         "--message", metavar="TEXT",
-        help=f"{description}. Only a plain line, with no quotes, backticks or $ "
-        "(the shell runs those inside double quotes); anything else: --message-file -",
+        help=f"{description}: a plain line, no quotes, backticks or $",
     )
     group.add_argument(
         "--message-file", metavar="PATH",
-        help="Read the message from a UTF-8 file, or '-' for stdin: --message-file - <<'EOF', text on the lines below, EOF last",
+        help="Read a UTF-8 file, or '-' for stdin (heredoc)",
     )
 
 
@@ -18227,7 +18225,7 @@ def build_parser():
     # "message or command" choice is enforced in ``cmd_task_add`` where both inputs are
     # visible (``missing_task_action``).
     prompt_group = task_add_parser.add_mutually_exclusive_group()
-    _add_message_args(prompt_group, "Message sent on each run")
+    _add_message_args(prompt_group, "Message on each run")
     task_add_parser.add_argument("--timezone", metavar="TZ", help="IANA timezone for --cron and a naive --at")
     task_add_parser.add_argument("--shell", metavar="CMD", help="Command task: one shell command string")
     task_add_parser.add_argument(
