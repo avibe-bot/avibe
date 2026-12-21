@@ -3,12 +3,19 @@ name: Script home upgrade smoke
 # Dispatch-only proof that a real published 3.2.14 script home (installed via
 # the published v3.2.14 install.sh on macOS/Linux and install.ps1 on Windows)
 # upgrades cleanly to a candidate wheel via `vibe upgrade` on macos-26,
-# ubuntu-latest, and windows-latest:
-#   - old 3.2.14 service stops with no leftover old processes
-#   - new candidate service starts and serves /api/version == candidate version
-#   - same home & SQLite database remain intact (message count unchanged)
-#   - sibling sentinel second home is untouched
-#   - all CLI exit codes are 0
+# ubuntu-latest, and windows-latest, and that the upgraded candidate's own CLI
+# restarts and stops the home cleanly:
+#   - upgrade step (stop performed by the old 3.2.14 CLI, recorded as
+#     upgrade_stop_performed_by="old-cli"): old 3.2.14 service stops with no
+#     leftover old processes; new candidate service starts and serves both
+#     /api/version and runtime/service.lock avibe_version == candidate version;
+#     same home & SQLite database remain intact (message count unchanged).
+#   - candidate restart/stop step (the row that exercises #5975's stop path on
+#     rc9+): `vibe restart` from the candidate CLI replaces service & UI PIDs
+#     while keeping both versions, SQLite database, and sibling home intact
+#     (restart_from_candidate_ok), followed by `vibe stop` from the candidate
+#     CLI bringing the home cleanly down (stop_from_candidate_ok).
+#   - all CLI exit codes are 0 and the sibling sentinel second home is untouched.
 #
 # Isolation boundary: runs on ephemeral GitHub-hosted runners with no secrets
 # and permissions: contents: read. All AVIBE_HOME directories, isolated profile
@@ -41,7 +48,7 @@ jobs:
     name: script-home-upgrade (${{ matrix.os }})
     if: github.repository == 'avibe-bot/avibe'
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
