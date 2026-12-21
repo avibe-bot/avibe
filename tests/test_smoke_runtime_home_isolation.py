@@ -270,8 +270,9 @@ def test_terminate_recorded_pids_refuses_recycled_pid_and_counts_refusal(
         cmdline=("python3", "main.py"),
         avibe_home=home_a,
     )
-    refused = smoke.terminate_recorded_pids([recorded], sigterm_wait_seconds=0.0)
+    refused, unverified = smoke.terminate_recorded_pids([recorded], sigterm_wait_seconds=0.0)
     assert refused == 1
+    assert unverified == 0
     assert killed == []
 
 
@@ -312,9 +313,10 @@ def test_terminate_recorded_pids_rechecks_identity_before_sigkill(monkeypatch, t
         cmdline=("python3", "main.py"),
         avibe_home=home_a,
     )
-    refused = smoke.terminate_recorded_pids([recorded], sigterm_wait_seconds=0.0)
+    refused, unverified = smoke.terminate_recorded_pids([recorded], sigterm_wait_seconds=0.0)
     assert killed == [(4242, signal.SIGTERM)]
     assert refused == 1
+    assert unverified == 0
 
 
 def test_terminate_recorded_pids_signals_matching_home_process(monkeypatch, tmp_path: Path):
@@ -349,9 +351,62 @@ def test_terminate_recorded_pids_signals_matching_home_process(monkeypatch, tmp_
         cmdline=("python3", "main.py"),
         avibe_home=home_a,
     )
-    refused = smoke.terminate_recorded_pids([recorded], sigterm_wait_seconds=0.1)
+    refused, unverified = smoke.terminate_recorded_pids([recorded], sigterm_wait_seconds=0.1)
     assert killed == [(4242, signal.SIGTERM)]
     assert refused == 0
+    assert unverified == 0
+
+
+def test_capture_time_access_denied_records_unverified_never_signals_and_fails_closed(
+    monkeypatch,
+    tmp_path: Path,
+):
+    home_a = (tmp_path / "home-a").resolve()
+    home_a.mkdir()
+
+    class DeniedEnvProc:
+        def __init__(self, pid: int):
+            self.pid = pid
+
+        def cmdline(self) -> list[str]:
+            return ["python3", "main.py"]
+
+        def environ(self) -> dict[str, str]:
+            raise smoke.psutil.AccessDenied(self.pid)
+
+    killed: list[tuple[int, int]] = []
+    monkeypatch.setattr(smoke, "ps_pid_alive", lambda pid: pid in {5001, 5002})
+    monkeypatch.setattr(smoke, "ps_pid_lstart", lambda pid: "Mon Dec 21 12:00:00 2026")
+    monkeypatch.setattr(smoke.psutil, "Process", DeniedEnvProc)
+    monkeypatch.setattr(smoke.os, "kill", lambda pid, sig: killed.append((pid, sig)))
+
+    snap = smoke.HomeSnapshot(
+        service_pid=5001,
+        ui_pid=5002,
+        service_lstart="Mon Dec 21 12:00:00 2026",
+        ui_lstart="Mon Dec 21 12:00:00 2026",
+        listening_pids=frozenset({5002}),
+        ready_ok=True,
+    )
+    recorded: list[smoke.RecordedProcess] = []
+    smoke.record_home_processes(snap, avibe_home=home_a, recorded=recorded)
+    assert len(recorded) == 2
+    assert all(item.verified is False for item in recorded)
+
+    refused, unverified = smoke.terminate_recorded_pids(recorded, sigterm_wait_seconds=0.0)
+    assert killed == []
+    assert refused == 0
+    assert unverified == 2
+
+    checks = _all_passing_checks()
+    checks["cleanup_unverified_live_count"] = unverified
+    evidence = smoke.evaluate_evidence(checks, platform_name="darwin")
+    assert evidence["cleanup_unverified_live_count"] == 2
+    assert evidence["ok"] is False
+
+    # Already-exited PIDs at capture time return None instead of counting as unverified.
+    monkeypatch.setattr(smoke, "ps_pid_alive", lambda _pid: False)
+    assert smoke.record_live_process(5001, avibe_home=home_a) is None
 
 
 @pytest.mark.parametrize(

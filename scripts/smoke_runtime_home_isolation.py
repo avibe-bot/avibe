@@ -82,6 +82,7 @@ INT_EVIDENCE_KEYS = frozenset(
         "step_3_dead_stale_stop_rc",
         "step_4_empty_home_stop_rc",
         "cleanup_signal_refused_count",
+        "cleanup_unverified_live_count",
         "assertions_passed_count",
         "assertions_total_count",
     }
@@ -117,9 +118,10 @@ class HomeSnapshot:
 @dataclass(frozen=True)
 class RecordedProcess:
     pid: int
-    lstart: str
-    cmdline: tuple[str, ...]
+    lstart: str | None
+    cmdline: tuple[str, ...] | None
     avibe_home: Path
+    verified: bool = True
 
 
 def validate_closed_evidence(evidence: dict[str, object]) -> None:
@@ -204,9 +206,18 @@ def evaluate_evidence(checks: dict[str, object], *, platform_name: str) -> dict[
     cleanup_a_stopped = bool(checks.get("cleanup_a_stopped", False))
     cleanup_b_stopped = bool(checks.get("cleanup_b_stopped", False))
     cleanup_signal_refused_count = int(checks.get("cleanup_signal_refused_count", 0))
+    cleanup_unverified_live_count = int(checks.get("cleanup_unverified_live_count", 0))
 
     passed_count = sum(1 for item in (step_1, step_2, step_3, step_4) if item)
-    ok = step_1 and step_2 and step_3 and step_4 and cleanup_a_stopped and cleanup_b_stopped
+    ok = (
+        step_1
+        and step_2
+        and step_3
+        and step_4
+        and cleanup_a_stopped
+        and cleanup_b_stopped
+        and cleanup_unverified_live_count == 0
+    )
 
     evidence: dict[str, object] = {
         "schema_version": 1,
@@ -241,6 +252,7 @@ def evaluate_evidence(checks: dict[str, object], *, platform_name: str) -> dict[
         "cleanup_a_stopped": cleanup_a_stopped,
         "cleanup_b_stopped": cleanup_b_stopped,
         "cleanup_signal_refused_count": cleanup_signal_refused_count,
+        "cleanup_unverified_live_count": cleanup_unverified_live_count,
         "assertions_passed_count": passed_count,
         "assertions_total_count": 4,
     }
@@ -534,27 +546,41 @@ def spawn_dead_pid() -> int:
 
 
 def record_live_process(pid: int | None, *, avibe_home: Path) -> RecordedProcess | None:
-    """Capture full birth identity (PID, lstart, cmdline, AVIBE_HOME) for safe cleanup."""
-    if pid is None or pid <= 0:
+    """Capture full birth identity (PID, lstart, cmdline, AVIBE_HOME) for safe cleanup.
+
+    Returns None only when the PID is absent or already exited. When the PID is
+    live but its identity/AVIBE_HOME cannot be verified (e.g. AccessDenied or
+    missing AVIBE_HOME), returns an unverified RecordedProcess so cleanup never
+    signals it and fails closed if it is still alive at the end.
+    """
+    if pid is None or pid <= 0 or not ps_pid_alive(pid):
         return None
+    resolved_target = avibe_home.resolve()
     lstart = ps_pid_lstart(pid)
-    if not lstart:
-        return None
     try:
         proc = psutil.Process(pid)
         cmdline = tuple(proc.cmdline())
         env_home = proc.environ().get("AVIBE_HOME")
+    except psutil.NoSuchProcess:
+        return None
     except (psutil.Error, OSError):
-        return None
-    if not cmdline or not env_home:
-        return None
-    resolved_target = avibe_home.resolve()
+        if not ps_pid_alive(pid):
+            return None
+        return RecordedProcess(pid=pid, lstart=lstart, cmdline=None, avibe_home=resolved_target, verified=False)
+    if not lstart or not cmdline or not env_home:
+        if not ps_pid_alive(pid):
+            return None
+        return RecordedProcess(pid=pid, lstart=lstart, cmdline=None, avibe_home=resolved_target, verified=False)
     try:
         if Path(env_home).resolve() != resolved_target:
-            return None
+            if not ps_pid_alive(pid):
+                return None
+            return RecordedProcess(pid=pid, lstart=lstart, cmdline=None, avibe_home=resolved_target, verified=False)
     except OSError:
-        return None
-    return RecordedProcess(pid=pid, lstart=lstart, cmdline=cmdline, avibe_home=resolved_target)
+        if not ps_pid_alive(pid):
+            return None
+        return RecordedProcess(pid=pid, lstart=lstart, cmdline=None, avibe_home=resolved_target, verified=False)
+    return RecordedProcess(pid=pid, lstart=lstart, cmdline=cmdline, avibe_home=resolved_target, verified=True)
 
 
 def record_home_processes(
@@ -563,11 +589,11 @@ def record_home_processes(
     avibe_home: Path,
     recorded: list[RecordedProcess],
 ) -> None:
-    seen = {(item.pid, item.lstart, item.avibe_home) for item in recorded}
+    seen = {(item.pid, item.lstart, item.avibe_home, item.verified) for item in recorded}
     for pid in (snap.service_pid, snap.ui_pid):
         entry = record_live_process(pid, avibe_home=avibe_home)
         if entry is not None:
-            key = (entry.pid, entry.lstart, entry.avibe_home)
+            key = (entry.pid, entry.lstart, entry.avibe_home, entry.verified)
             if key not in seen:
                 recorded.append(entry)
                 seen.add(key)
@@ -575,7 +601,9 @@ def record_home_processes(
 
 def process_matches_recorded_identity(recorded: RecordedProcess) -> bool:
     """Fail closed unless the live PID still matches start time, cmdline, and temp AVIBE_HOME."""
-    if recorded.pid <= 0 or not ps_pid_alive(recorded.pid):
+    if not recorded.verified or recorded.pid <= 0 or not recorded.lstart or not recorded.cmdline:
+        return False
+    if not ps_pid_alive(recorded.pid):
         return False
     if ps_pid_lstart(recorded.pid) != recorded.lstart:
         return False
@@ -597,20 +625,31 @@ def terminate_recorded_pids(
     recorded: Iterable[RecordedProcess],
     *,
     sigterm_wait_seconds: float = 5.0,
-) -> int:
+) -> tuple[int, int]:
     """Signal only live processes still proven to match their recorded temp-home identity.
 
-    Returns the count of still-alive PIDs whose identity check failed and were refused.
+    Returns ``(refused_count, unverified_live_count)``:
+    - ``refused_count``: verified recordings whose PID is still alive but no longer
+      matches its recorded identity (refused without signalling).
+    - ``unverified_live_count``: unverified recordings whose PID is still alive at
+      cleanup (never signalled; causes closed-field evidence ``ok`` to fail closed).
     """
     refused_count = 0
+    unverified_live_count = 0
     pending: list[RecordedProcess] = []
-    seen: set[tuple[int, str, Path]] = set()
+    seen: set[tuple[int, str | None, Path, bool]] = set()
+    seen_unverified_pids: set[int] = set()
     for rec in recorded:
-        key = (rec.pid, rec.lstart, rec.avibe_home)
+        key = (rec.pid, rec.lstart, rec.avibe_home, rec.verified)
         if key in seen or rec.pid <= 0:
             continue
         seen.add(key)
         if not ps_pid_alive(rec.pid):
+            continue
+        if not rec.verified:
+            if rec.pid not in seen_unverified_pids:
+                seen_unverified_pids.add(rec.pid)
+                unverified_live_count += 1
             continue
         if not process_matches_recorded_identity(rec):
             refused_count += 1
@@ -637,7 +676,7 @@ def terminate_recorded_pids(
             os.kill(rec.pid, signal.SIGKILL)
         except OSError:
             pass
-    return refused_count
+    return refused_count, unverified_live_count
 
 
 def write_evidence_atomic(path: Path, evidence: dict[str, object]) -> None:
@@ -816,7 +855,9 @@ def run_smoke(work_root: Path, evidence_path: Path) -> dict[str, object]:
             and (port_b is None or len(lsof_listening_pids(port_b)) == 0)
             and not (home_b / "runtime" / "vibe.pid").exists()
         )
-        checks["cleanup_signal_refused_count"] = terminate_recorded_pids(recorded_processes)
+        refused_count, unverified_live_count = terminate_recorded_pids(recorded_processes)
+        checks["cleanup_signal_refused_count"] = refused_count
+        checks["cleanup_unverified_live_count"] = unverified_live_count
         evidence = evaluate_evidence(checks, platform_name=platform_name)
         write_evidence_atomic(evidence_path, evidence)
         print(f"EVIDENCE_WRITTEN ok={evidence['ok']} passed={evidence['assertions_passed_count']}/4", flush=True)
