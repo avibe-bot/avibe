@@ -16,6 +16,7 @@ import { subscribeLocalEnvelopeMutation } from './envelopesApi';
 import {
   createReadThrottle,
   isDocumentHidden,
+  streamConnectHandlers,
   type ReadPriority,
   type ReadThrottle,
 } from './readThrottle';
@@ -209,7 +210,7 @@ class BoardStore {
     const requestBypass = () => requestIfNotDisabled('bypass');
 
     this.unsubscribeEvents = this.connectWorkbenchEvents({
-      onConnected: requestBypass,
+      ...streamConnectHandlers(this.throttle, () => this.state.serverEnabled !== false),
       onInboxSessionUpdated: requestNormal,
       onTurnStart: requestNormal,
       onTurnEnd: requestNormal,
@@ -245,8 +246,8 @@ class BoardStore {
     this.unsubscribeLocalEnvelope = null;
   }
 
-  private async performFetch(): Promise<void> {
-    if (this.disposed) return;
+  private async performFetch(): Promise<boolean> {
+    if (this.disposed) return true;
     const generation = ++this.fetchGeneration;
     const readEpoch = getLocalSnapshotEpoch();
     const controller = new AbortController();
@@ -256,8 +257,8 @@ class BoardStore {
     }
     try {
       const result = await boardFeedApi.get(controller.signal);
-      if (this.disposed || this.fetchGeneration !== generation) return;
-      if (readEpoch !== getLocalSnapshotEpoch()) return;
+      if (this.disposed || this.fetchGeneration !== generation) return true;
+      if (readEpoch !== getLocalSnapshotEpoch()) return true;
       if (!result.enabled) {
         boardCache.write(this.cacheOwner, this.principal, null);
         this.disconnectEvents();
@@ -288,13 +289,15 @@ class BoardStore {
           ...snapshot,
         });
       }
+      return true;
     } catch (error) {
-      if (controller.signal.aborted || this.disposed) return;
+      if (controller.signal.aborted || this.disposed) return true;
       // Preserve current snapshot on transient errors; never flip a known-on feature off.
       console.debug('[board] failed to fetch board feed', error);
       if (this.fetchGeneration === generation && this.state.loading) {
         this.setState({ loading: false });
       }
+      return false;
     } finally {
       if (this.abortController === controller) {
         this.abortController = null;

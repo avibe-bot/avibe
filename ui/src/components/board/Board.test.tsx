@@ -1381,6 +1381,8 @@ describe('LivePage dual-layout mount & toggle', () => {
       expect(container.querySelector('[data-live-page]')?.getAttribute('data-state')).toBe('open'),
     );
 
+    // The stream's first connected edge is satisfied by the mount read; the next is a reconnect.
+    refreshHandlers.forEach((fn) => fn());
     // Feed empties while board is open -> LiveBoardMount hides LivePage AND pops its history entry.
     feedEnabled = false;
     refreshHandlers.forEach((fn) => fn());

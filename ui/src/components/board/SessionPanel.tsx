@@ -34,6 +34,7 @@ import { useRouteSurfaceActive } from '@/lib/routeSurfaceActivity';
 import { useSheetDrag } from '@/lib/sheetDrag';
 
 import { AskLine } from './AskLine';
+import { formatUnderLabel } from './glanceHelpers';
 import { PhaseDot, PhaseMark } from './PhaseDot';
 
 const PHASE_LABEL_KEY: Record<BoardPhase, TranslationKey> = {
@@ -41,15 +42,6 @@ const PHASE_LABEL_KEY: Record<BoardPhase, TranslationKey> = {
   go: 'live.phase.go',
   wait: 'live.phase.wait',
   done: 'live.phase.done',
-};
-
-const UNDER_COUNT_KEYS: readonly (keyof BoardUnderCounts)[] = ['s', 'g', 'w', 'd'] as const;
-
-const UNDER_COUNT_TO_PHASE: Record<keyof BoardUnderCounts, BoardPhase> = {
-  s: 'stuck',
-  g: 'go',
-  w: 'wait',
-  d: 'done',
 };
 
 function underLetterToDot(letter: BoardUnderLetter): { phase: BoardPhase; hold: boolean } {
@@ -101,33 +93,10 @@ export interface SessionPanelParentLink {
   onOpen?: () => void;
 }
 
-function formatUnderCountsSummary(
-  underCounts: BoardUnderCounts,
-  locale: string,
-  t: (key: TranslationKey) => string,
-): string {
-  const isZh = locale.toLowerCase().startsWith('zh');
-  const countParts: string[] = [];
-  for (const key of UNDER_COUNT_KEYS) {
-    const count = underCounts[key];
-    if (count > 0) {
-      const label = t(PHASE_LABEL_KEY[UNDER_COUNT_TO_PHASE[key]]);
-      countParts.push(isZh ? `${label} ${count}` : `${count} ${label}`);
-    }
-  }
-  if (countParts.length === 0) return '';
-  if (typeof Intl !== 'undefined' && typeof Intl.ListFormat === 'function') {
-    return new Intl.ListFormat(locale || 'en', { style: 'narrow', type: 'unit' }).format(
-      countParts,
-    );
-  }
-  return countParts.join(isZh ? '，' : ', ');
-}
-
 /**
  * Compact one-line dot preview on a dispatch row (at most 64 px, fading when cut).
  * Renders only the dots that fit in 64 px (capped at `MAX_ROW_DOTS_RENDERED`), staggers working
- * dot pulses per row+index, and emits one concise `sr-only` count summary from `underCounts`.
+ * dot pulses per row+index, and emits the same `sr-only` count summary as a card's dot row (`formatUnderLabel`).
  */
 function PanelRowDots({
   rowSessionId,
@@ -143,8 +112,8 @@ function PanelRowDots({
   still: boolean;
 }) {
   const { t, i18n } = useTranslation();
-  const locale = i18n.resolvedLanguage ?? i18n.language ?? 'zh';
-  const srSummary = formatUnderCountsSummary(underCounts, locale, t);
+  const isZh = (i18n.resolvedLanguage ?? i18n.language ?? '').toLowerCase().startsWith('zh');
+  const srSummary = formatUnderLabel(under, underCounts, t, isZh);
 
   if (under.length === 0 && !srSummary) return null;
 
