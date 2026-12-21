@@ -10,8 +10,9 @@
 > `ui/src/components/board/`; the page of one matter is not built yet.
 > On 2026-12-21 the board met an instance in daily use (329 Sessions by the
 > morning, 279 of them under one Bot) and took the one-level form of section
-> 4.11. Product agreed to it that day and it is with the owner; it is being
-> built behind the switch.
+> 4.11. The owner approved that form the same day (「按这个改」), on stills of
+> his own Sessions drawn in it beside the board as built; it is being built
+> behind the switch.
 > **Design**: `ui/design/frames/board/` (`ui/design: board/*`), kit in
 > `ui/design/kit/board/`. Frame ids are listed in section 11.
 
@@ -358,6 +359,10 @@ place and ends in 「收起」. Hairlines between rows.
   Back goes one panel back, then closes. There is no other back control.
 - On a phone the sheet is as tall as its content, up to five sixths of the
   screen; the rows scroll and the foot stays.
+- On a desktop the panel is as tall as its content too, up to the viewport
+  less its margins, with the list scrolling and the foot fixed. A panel of the
+  board's full height was drawn first; with a Session that has little to show
+  it was a tall empty slab.
 - The first build is read-only: the Session's words, 找你, 「它派出的」 and
   「去它的对话」. 「问它一句」 comes later.
 
@@ -615,7 +620,12 @@ see that it is.
 
 ### 4.11 One level: the board at the size of a working instance
 
-Agreed by Product on 2026-12-21 and with the owner; built behind the switch.
+Approved by the owner on 2026-12-21 (「按这个改」), on stills of his own Sessions
+of that morning in this form beside the board as built: the desktop board with
+the line each Session had written about itself, and phones of the summary, the
+first column and 今天完成. Product had agreed the same morning. Built behind
+the switch. Still to show him when it runs on his own data: his own Sessions
+standing in 其他会话, and what a line under every card would cost.
 
 **Why.** The board was drawn for forty Sessions. On an instance in daily use,
 one morning, 329 Sessions had run since midnight: 318 of them started by
@@ -647,6 +657,12 @@ started itself, and 16 to 46 with nothing above them.
   running: by its own Turn a lead would hop between two columns every few
   minutes. Otherwise its own state places it, and its own ask comes first, as
   in section 4.2.
+- A first-level Session that had no Turn of its own today is a card all the
+  same when something under it ran today: in 推进中 while anything below runs,
+  otherwise in 今天完成. Without it a tree whose top was quiet would vanish.
+  Its dots say why it is there. (To be looked at on real data in the first
+  build: the age such a card shows, and where one stands that waits on a Watch
+  or a Task of its own.)
 - **What rises.** A deeper Session becomes a card of its own, in its Bot's
   lane, on a fact that concerns the reader: it holds an ask that still wants
   his reply; he wrote in it; someone surfaced it (visible or pinned); or its
@@ -656,7 +672,10 @@ started itself, and 16 to 46 with nothing above them.
 - These are system facts. "More than one Turn" is not used: a dispatcher that
   prompts its reader twice makes two.
 - **Folding.** Every column of a lane shows at most five cards, then
-  「还有 N」, on both sizes; on a phone, five of a Bot in a column.
+  「还有 N」, on both sizes; on a phone, five of a Bot in a column. A card that
+  has stopped for the reader or carries an ask stays in front of the fold,
+  also when there are more than five of them: what wants him is never behind
+  a fold line.
 - **Counts.** The column heads count the cards. The title's count is every
   Session of the day, also the ones inside a card.
 - 其他会话 the same way: the Sessions with nothing above them that belong to
@@ -1111,6 +1130,24 @@ light drawing; he has not seen any of them in dark.
 The frames are stills. The moving parts (the expansion, the swipe) were approved
 on a prototype outside the repository; sections 7 and 8 are their specification.
 
+**The built board has frames of its own**, drawn from the shipped components
+with fictional data and marked `shipped`: `board/glance-shipped`,
+`board/board-shipped`, `board/asks-list`, `board/reply-shipped` and
+`board/board-shipped-scale`. They are the drawings of what was ruled after the
+table above, and no kit copy is drawn beside them:
+
+| What | Frames |
+| --- | --- |
+| The one-level form (section 4.11): the dot row on both cards, a cut row fading, a risen card on both card sizes, 其他会话 with its dots | `board/board-shipped-scale`: `desktop-dots`, `desktop-dots-en`, `phone-dots-go`, `phone-dots-done`, `phone-dots-en` |
+| The fold at five in every column, folded and unfolded | `board/board-shipped`: `desktop-c15-fold`, `phone-c15-fold`, `phone-c15-unfolded` |
+| The Session panel with what it started, a row opened in it, its ask (section 4.4) | `board/board-shipped`: `panel-desktop*`, `panel-phone*` (they come with the panel's build) |
+| The summary without an idle Bot, phone heads only where a Bot has a card, the cut list | `board/board-shipped`: `glance-c12*`, `desktop-c12*`, `phone-c12*`, `asks-truncated*` |
+| A summary taller than the screen (the scrolled pull) | `board/board-shipped`: `desktop-tall`, `phone-tall` |
+
+The owner approved the one-level form on stills of his own Sessions, which
+stay outside the repository; the frames above draw the same form on an
+invented team.
+
 ## 12. Not designed yet
 
 - English: names and wording are a working translation; 现场 has no English name.
@@ -1124,10 +1161,6 @@ on a prototype outside the repository; sections 7 and 8 are their specification.
 - States ruled in words and not drawn: the unfolded quiet column and its
   「收起」; a lane that is its head alone; the board in the phone's form on a
   narrow desktop; the strip with five or more Bots (sections 4.2, 4.3).
-- The one-level form (section 4.11) has no frames yet: the dot row on both
-  cards, a risen card, the panel's list on a desktop and on a phone, the fold
-  in an active column. They were drawn on real Sessions, outside the
-  repository; frames with fictional data follow the owner's word.
 - The flight from a scrolled summary on a phone pairs nothing (section 7). A
   pairing for it is to be tried on the prototype, and the late arrival of the
   capsule on a desktop looked at under a finger.
