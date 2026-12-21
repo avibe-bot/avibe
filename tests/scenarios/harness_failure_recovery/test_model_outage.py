@@ -234,6 +234,11 @@ async def test_supervised_outage_summary(monkeypatch, tmp_path, caplog, case):
             await asyncio.wait_for(settled(), 5)
             assert sorted(sent) == sorted(ordinary)
             assert not claimed and not requests.list_pending()
+            # A pending key whose trial is still live must not launch a flush
+            # worker on every unrelated Run event. The terminal wake below
+            # must still admit it immediately, even at capacity one.
+            lane = supervisor._registrations[RuntimeWorkLane.FAILURE_NOTICES]
+            assert lane.handler.scan(limit=1, occupied=frozenset(), cursor=None) == ([], False)
         if case == "restart":
             await service.stop()
             await supervisor.stop()

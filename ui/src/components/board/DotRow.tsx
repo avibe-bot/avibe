@@ -5,17 +5,18 @@
 // Props-only; returns null with zero layout space when `under` is empty.
 import * as React from 'react';
 import clsx from 'clsx';
-import type { TFunction } from 'i18next';
 import { useTranslation } from 'react-i18next';
 
 import {
   countUnderLetters,
+  underCountsTotal,
   type BoardPhase,
   type BoardUnderCounts,
   type BoardUnderLetter,
 } from '@/lib/board';
 import { useMotionPreference } from '@/lib/motion';
 
+import { formatUnderLabel } from './glanceHelpers';
 import { PhaseDot } from './PhaseDot';
 
 interface DotItem {
@@ -56,34 +57,6 @@ function groupConsecutiveDots(under: readonly BoardUnderLetter[]): DotGroup[] {
     }
   }
   return groups;
-}
-
-/**
- * Concise screen-reader summary for a card's subtree dot row, using existing `live.phase.*`
- * keys in column order. Stopped Sessions are folded into the waiting count so one Session is
- * never announced as two (e.g. `等待中 1，其中 1 个停着等` / `Waiting 1, 1 of them stopped for you`).
- */
-function formatUnderLabel(
-  counts: BoardUnderCounts,
-  t: TFunction,
-  isZh: boolean,
-  blockedCount = 0,
-): string {
-  const parts: string[] = [];
-  if (counts.s > 0) parts.push(`${t('live.phase.stuck')} ${counts.s}`);
-  if (counts.g > 0) parts.push(`${t('live.phase.go')} ${counts.g}`);
-  if (blockedCount > 0) {
-    parts.push(
-      t('live.phase.waitBlocked', {
-        wait: Math.max(counts.w, blockedCount),
-        blocked: blockedCount,
-      }),
-    );
-  } else if (counts.w > 0) {
-    parts.push(`${t('live.phase.wait')} ${counts.w}`);
-  }
-  if (counts.d > 0) parts.push(`${t('live.phase.done')} ${counts.d}`);
-  return parts.join(isZh ? '，' : ', ');
 }
 
 export interface DotRowProps {
@@ -133,10 +106,9 @@ export function DotRow({
   if (under.length === 0) return null;
 
   const derived = countUnderLetters(under);
-  const providedSum = counts ? counts.s + counts.g + counts.w + counts.d : 0;
+  const providedSum = counts ? underCountsTotal(counts) : 0;
   const effectiveCounts = counts && providedSum > 0 ? counts : derived;
-  const countsSum =
-    effectiveCounts.s + effectiveCounts.g + effectiveCounts.w + effectiveCounts.d;
+  const countsSum = underCountsTotal(effectiveCounts);
   const effectiveTotal =
     typeof total === 'number' && Number.isFinite(total) && total >= 0
       ? Math.max(Math.floor(total), under.length)
@@ -144,13 +116,8 @@ export function DotRow({
   const capped = effectiveTotal > under.length;
   const cut = capped || overflows;
 
-  let blockedCount = 0;
-  for (const letter of under) {
-    if (letter === 'b') blockedCount += 1;
-  }
-
   const isZh = (i18n.resolvedLanguage ?? i18n.language ?? '').toLowerCase().startsWith('zh');
-  const label = formatUnderLabel(effectiveCounts, t, isZh, blockedCount);
+  const label = formatUnderLabel(effectiveCounts, t, isZh);
   const groups = groupConsecutiveDots(under);
   const effectiveStill = still || reduced;
   const seedPrefix = sessionId ?? 'under';

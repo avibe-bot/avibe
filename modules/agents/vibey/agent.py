@@ -2953,25 +2953,27 @@ class VibeyAgent(BaseAgent):
         legacy_sessions = candidate_sessions - seen_sessions
         if legacy_sessions:
             with self._engine.connect() as conn:
-                last_response = (
-                    select(messages.c.session_id, func.max(messages.c.context_seq).label("seq"))
+                # A grouped MAX still visits every response in a long Session.
+                # Drive one descending context seek per missing owner instead;
+                # the newest context row may be an input, not a response.
+                owners = func.json_each(json.dumps(sorted(legacy_sessions))).table_valued("value")
+                history = messages.alias("history")
+                latest_id = (
+                    select(history.c.id)
                     .where(
-                        messages.c.session_id.in_(legacy_sessions),
-                        messages.c.context_seq.is_not(None),
-                        messages.c.type.in_(RESPONSE_TYPES),
+                        history.c.session_id == owners.c.value,
+                        history.c.context_seq.is_not(None),
+                        history.c.type.in_(RESPONSE_TYPES),
                     )
-                    .group_by(messages.c.session_id)
-                    .subquery()
+                    .order_by(history.c.context_seq.desc())
+                    .limit(1)
+                    .correlate(owners)
+                    .scalar_subquery()
                 )
                 responses.extend(
                     conn.execute(
-                        select(messages.c.session_id, messages.c.context_seq, messages.c.content_json).join(
-                            last_response,
-                            and_(
-                                messages.c.session_id == last_response.c.session_id,
-                                messages.c.context_seq == last_response.c.seq,
-                            ),
-                        )
+                        select(messages.c.session_id, messages.c.context_seq, messages.c.content_json)
+                        .select_from(owners.join(messages, messages.c.id == latest_id))
                     ).all()
                 )
 

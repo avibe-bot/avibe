@@ -139,7 +139,7 @@ def test_relay_enrollment_precedes_other_checks_and_noop(rig, target):
     assert e.value.status == 403 and not cs.journal.path.exists()
 
 
-def test_old_true_is_adopted_once_per_install_even_after_repairing(rig):
+def test_old_true_is_adopted_once_per_install_even_after_repairing(rig, monkeypatch):
     cloud = rig.cfg.remote_access.vibe_cloud
     cloud.public_relay_trial = True
     rig.cfg.save()
@@ -147,6 +147,7 @@ def test_old_true_is_adopted_once_per_install_even_after_repairing(rig):
     assert cs.relay_enrolled(rig.cfg)
     cloud.instance_secret = 'next-pairing'
     rig.cfg.save()
+    monkeypatch.setattr(cs, 'config_file_lock', lambda: pytest.fail('existing enrollment requested config writer'))
     cs.adopt_host_enrollment()
     assert not cs.relay_enrolled(rig.cfg)
 

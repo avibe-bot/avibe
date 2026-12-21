@@ -30,6 +30,49 @@ def counters():
     return read_stats_snapshot()["logical"]["definition_compare"]
 
 
+def test_closed_results_do_not_force_comparisons_but_open_readers_still_do(watches):
+    store = watches._sqlite
+    before = counters()["compares"]
+    with store.engine.begin() as conn:
+        result = conn.exec_driver_sql("UPDATE state_meta SET value_json=value_json WHERE 0")
+        conn.exec_driver_sql("INSERT INTO state_meta VALUES ('unrelated','1','now')")
+        result.close()
+    assert not watches.maybe_reload()
+    assert counters()["compares"] == before
+    with store.engine.begin() as conn:
+        rows = conn.exec_driver_sql("SELECT id FROM run_definitions")
+        conn.exec_driver_sql("UPDATE state_meta SET value_json='2' WHERE key='unrelated'")
+    rows.close()
+    assert not watches.maybe_reload()
+    assert counters()["compares"] == before + 1
+
+
+def test_cycle_verifies_only_the_changed_key_until_an_unknown_commit(watches):
+    store = watches._sqlite
+    first, second = watches._watches.values()
+    assert watches.mark_cycle_start(first.id)
+    reads = []
+
+    def capture(_conn, _cur, sql, params, *_):
+        if "FROM run_definitions" in sql:
+            reads.append((sql, params))
+
+    event.listen(store.engine, "before_cursor_execute", capture)
+    try:
+        assert not watches.maybe_reload()
+    finally:
+        event.remove(store.engine, "before_cursor_execute", capture)
+    [(sql, params)] = reads
+    with store.engine.connect() as conn:
+        assert len(conn.exec_driver_sql(sql, params).all()) == 1
+        plan = conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params).all()
+        assert any("(id=?)" in row[3] for row in plan)
+    assert watches.mark_cycle_result(first.id, exit_code=0, error=None)
+    with sqlite3.connect(store.db_path) as db:
+        db.execute("UPDATE run_definitions SET name='external' WHERE id=?", (second.id,))
+    assert watches.maybe_reload() and watches.get_watch(second.id).name == "external"
+
+
 def test_cycle_patches_in_order_and_still_compares(watches, monkeypatch):
     store = watches
     first, second = store._watches.values()

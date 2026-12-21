@@ -36,6 +36,7 @@ import {
   isSummaryHeadInView,
   morphCardColumnZIndex,
   planMorphPairing,
+  plateCoversHeadProgress,
   rectFromBox,
   stepSpring,
   travellingBoxClearProgress,
@@ -424,7 +425,7 @@ describe('planMorphPairing (pairing table and glass plates)', () => {
     expect(plan.plates.find((p) => p.key === 'foot')).toMatchObject({ isHandle: true, toRef: 'pb-foot' });
   });
 
-  it('on desktop: opens board lanes with no summary counterpart edge-to-edge between their neighbours while their heads fade in', () => {
+  it('on desktop: opens board lanes with no summary counterpart edge-to-edge between their neighbours, their heads coming in once their plate lies under them', () => {
     const itemsA: MorphItemInput[] = [
       { ref: 'a-face-pm', key: 'face:pm', rect: rectFromBox(260, 180, 30, 30), scalable: true },
       { ref: 'a-name-pm', key: 'name:pm', rect: rectFromBox(300, 186, 60, 18), scalable: true },
@@ -471,11 +472,20 @@ describe('planMorphPairing (pairing table and glass plates)', () => {
       vh: 900,
     });
 
-    // Unpaired board heads fade in with what only the board has.
-    expect(plan.actions).toContainEqual({ kind: 'fadeIn', b: 'b-face-pub', from: 0.5 });
-    expect(plan.actions).toContainEqual({ kind: 'fadeIn', b: 'b-name-pub', from: 0.5 });
-    expect(plan.actions).toContainEqual({ kind: 'fadeIn', b: 'b-say-pub', from: 0.5 });
-    expect(plan.actions).toContainEqual({ kind: 'fadeIn', b: 'b-face-sec', from: 0.5 });
+    // An idle lane's head is one standing piece: face, name and sentence come in together, not
+    // before p 0.5 and not before their own plate (opening from the seam) lies under the head.
+    const fadeFrom = (ref: string) => {
+      const action = plan.actions.find((a) => a.kind === 'fadeIn' && a.b === ref);
+      return action && action.kind === 'fadeIn' ? action.from : null;
+    };
+    // `pub` plate: y 160 -> 130, h 0 -> 56; head box y 140..168 is covered once y <= 140 (p ≈ 2/3).
+    expect(fadeFrom('b-face-pub')).toBeGreaterThan(0.63);
+    expect(fadeFrom('b-face-pub')).toBeLessThan(0.68);
+    expect(fadeFrom('b-name-pub')).toBe(fadeFrom('b-face-pub'));
+    expect(fadeFrom('b-say-pub')).toBe(fadeFrom('b-face-pub'));
+    // `sec` plate: y 260 -> 325, h 0 -> 56; its bottom reaches the head's 368 at p ≈ 0.89.
+    expect(fadeFrom('b-face-sec')).toBeCloseTo(0.9, 1);
+    expect(fadeFrom('b-face-sec')).toBeGreaterThan(0.85);
 
     // Leading idle Bot (`pub`) opens from height 0 right at the seam above `pm` (y = 160).
     expect(plan.plates.find((p) => p.key === 'bot:pub')).toMatchObject({
@@ -500,6 +510,71 @@ describe('planMorphPairing (pairing table and glass plates)', () => {
       fromRect: { x: 240, y: 360, w: 960, h: 0 },
       toRect: { x: 20, y: 525, w: 1400, h: 56 },
     });
+  });
+
+  it('on a scrolled desktop summary: an idle lane head waits for the travelling face and name crossing it (walk 3, problem 8 / F-mid-scrolled)', () => {
+    // 观察 (`obs`) travels from a scrolled summary row down past the idle 歪比 (`wb`) lane, which
+    // opens between 观察 and the next lane; 歪比's head must not show under 观察's head mid-flight.
+    const plan = planMorphPairing({
+      itemsA: [
+        { ref: 'a-face-obs', key: 'face:obs', rect: rectFromBox(300, -120, 30, 30), scalable: true },
+        { ref: 'a-name-obs', key: 'name:obs', rect: rectFromBox(340, -114, 60, 18), scalable: true },
+        { ref: 'a-face-run', key: 'face:run', rect: rectFromBox(300, 80, 30, 30), scalable: true },
+        { ref: 'a-name-run', key: 'name:run', rect: rectFromBox(340, 86, 60, 18), scalable: true },
+        { ref: 'a-handle', key: 'handle', rect: rectFromBox(680, 440, 56, 18) },
+      ],
+      itemsB: [
+        { ref: 'b-face-wb', key: 'face:wb', rect: rectFromBox(40, 180, 28, 28), scalable: true },
+        { ref: 'b-name-wb', key: 'name:wb', rect: rectFromBox(78, 185, 50, 18), scalable: true },
+        { ref: 'b-face-obs', key: 'face:obs', rect: rectFromBox(40, 260, 28, 28), scalable: true },
+        { ref: 'b-name-obs', key: 'name:obs', rect: rectFromBox(78, 265, 60, 18), scalable: true },
+        { ref: 'b-face-run', key: 'face:run', rect: rectFromBox(40, 420, 28, 28), scalable: true },
+        { ref: 'b-name-run', key: 'name:run', rect: rectFromBox(78, 425, 60, 18), scalable: true },
+        { ref: 'b-handle', key: 'handle', rect: rectFromBox(680, 860, 56, 18) },
+      ],
+      platesA: [
+        { ref: 'pa-head', key: 'head', rect: rectFromBox(292, -300, 896, 56), radii: [24, 24, 0, 0], look: 'head-a' },
+        { ref: 'pa-obs', key: 'bot:obs', rect: rectFromBox(292, -140, 896, 100), radii: [0, 0, 0, 0], look: 'strip-a' },
+        { ref: 'pa-run', key: 'bot:run', rect: rectFromBox(292, 60, 896, 100), radii: [0, 0, 0, 0], look: 'strip-a' },
+        { ref: 'pa-foot', key: 'foot', rect: rectFromBox(292, 418, 896, 46), radii: [0, 0, 24, 24], look: 'foot-a' },
+      ],
+      platesB: [
+        { ref: 'pb-head', key: 'head', rect: rectFromBox(20, 84, 1400, 54), radii: [24, 24, 24, 24], look: 'head-b' },
+        { ref: 'pb-wb', key: 'bot:wb', rect: rectFromBox(20, 166, 1400, 56), radii: [24, 24, 24, 24], look: 'lane-b' },
+        { ref: 'pb-obs', key: 'bot:obs', rect: rectFromBox(20, 240, 1400, 150), radii: [24, 24, 24, 24], look: 'lane-b' },
+        { ref: 'pb-run', key: 'bot:run', rect: rectFromBox(20, 400, 1400, 110), radii: [24, 24, 24, 24], look: 'lane-b' },
+        { ref: 'pb-foot', key: 'foot', rect: rectFromBox(652, 842, 136, 44), radii: [22, 22, 22, 22], look: 'pill-b' },
+      ],
+      plateHintsB: [],
+      vw: 1440,
+      vh: 900,
+    });
+
+    const fadeFrom = (ref: string) => {
+      const action = plan.actions.find((a) => a.kind === 'fadeIn' && a.b === ref);
+      return action && action.kind === 'fadeIn' ? action.from : null;
+    };
+    const headBox = rectFromBox(40, 180, 88, 28);
+    const obsName: TravellingBox = {
+      kind: 'linear',
+      box: { fromX: 340, toX: 78, fromW: 60, toW: 60, fromCy: -105, toCy: 274, fromH: 18, toH: 18 },
+    };
+    const nameClear = travellingBoxClearProgress(obsName, headBox);
+    expect(nameClear).not.toBeNull();
+    expect(nameClear!).toBeGreaterThan(0.5);
+
+    const wbFrom = fadeFrom('b-face-wb')!;
+    expect(wbFrom).toBeGreaterThanOrEqual(nameClear! - 0.01);
+    expect(fadeFrom('b-name-wb')).toBe(wbFrom);
+    // Not drawn at all before it may come in: a fade-in of `ss(from, 1)` is zero until `from`.
+    expect(wbFrom).toBeGreaterThan(0.5);
+    // Its own plate lies under the head by then.
+    const wbPlate = plan.plates.find((p) => p.key === 'bot:wb')!;
+    expect(wbFrom).toBeGreaterThanOrEqual(
+      plateCoversHeadProgress(wbPlate.fromRect, wbPlate.toRect, headBox),
+    );
+    // Paired heads still travel.
+    expect(plan.actions.some((a) => a.kind === 'solid' && a.b === 'b-name-obs')).toBe(true);
   });
 
   it('on phone: leads dots to Strip first, keeps peeking column fading in place, and closes absent Bot plates edge-to-edge', () => {

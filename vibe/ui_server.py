@@ -19460,12 +19460,15 @@ async def sweep_orphan_show_runtime_servers_on_startup() -> None:
 
     Offloaded to a thread so the psutil scan + terminate/kill never blocks the
     event loop (and thus /health readiness) during startup."""
+    started = time.monotonic()
     from core.show_runtime import sweep_orphan_show_runtime_servers
 
     try:
         await asyncio.to_thread(sweep_orphan_show_runtime_servers)
     except Exception:
         logger.debug("startup show runtime orphan sweep skipped", exc_info=True)
+    finally:
+        logger.info("UI startup phase=orphan_sweep duration_ms=%d", round((time.monotonic() - started) * 1000))
 
 
 def stop_show_runtime_on_shutdown() -> None:
@@ -20756,6 +20759,14 @@ def _create_ui_server(config):
     import uvicorn
 
     class _UIServer(uvicorn.Server):
+        async def startup(self, sockets=None):
+            started = time.monotonic()
+            await super().startup(sockets=sockets)
+            logger.info(
+                "UI startup phase=lifespan_and_listen duration_ms=%d started=%s",
+                round((time.monotonic() - started) * 1000), self.started,
+            )
+
         def handle_exit(self, sig, frame) -> None:
             from vibe.sse_broker import broker
 
@@ -20820,6 +20831,7 @@ def run_ui_server(host: str, port: int) -> None:
     import uvicorn
     from vibe import runtime
 
+    entered = time.monotonic()
     bind_result_value = os.environ.pop(runtime._UI_BIND_RESULT_ENV, None)
     bind_result = Path(bind_result_value) if bind_result_value else None
     # Direct/container entry and reload must pass the same admission boundary
@@ -20844,6 +20856,7 @@ def run_ui_server(host: str, port: int) -> None:
         config_load_error = exc
 
     _configure_ui_logging(getattr(getattr(config, "runtime", None), "log_level", "INFO"))
+    monitors_started = time.monotonic()
     try:
         if config_load_error is not None:
             logger.warning("Skipping UI startup reconciliation because config load failed: %s", config_load_error)
@@ -20864,6 +20877,7 @@ def run_ui_server(host: str, port: int) -> None:
             # pairing published later by another process would never have an
             # address change applied.
             _start_instance_address()
+        bind_started = time.monotonic()
         print(f"UI Server running at http://{host}:{port}")
 
         # Retry binding in case of TIME_WAIT or port still held by old server during reload
@@ -20892,6 +20906,7 @@ def run_ui_server(host: str, port: int) -> None:
                         bound_socket.listen(uvicorn_config.backlog)
                     bind_result.write_text("listening", encoding="ascii")
                     bind_result = None
+                bound = time.monotonic()
                 _server = _create_ui_server(uvicorn_config)
                 # Reconcile remote_access in the background so cloudflared download/
                 # connector start does not block /health and the rest of the UI
@@ -20909,6 +20924,11 @@ def run_ui_server(host: str, port: int) -> None:
                     _UI_RUNTIME_ACTIVE = True
                     try:
                         with service_claim_binding.serving(_on_claim_bound):
+                            logger.info(
+                                "UI startup phase=pre_serve registration_config_ms=%d monitors_ms=%d bind_ms=%d listeners_ms=%d",
+                                round((monitors_started - entered) * 1000), round((bind_started - monitors_started) * 1000),
+                                round((bound - bind_started) * 1000), round((time.monotonic() - bound) * 1000),
+                            )
                             _server.run(sockets=bound_sockets)
                     finally:
                         _UI_RUNTIME_ACTIVE = False

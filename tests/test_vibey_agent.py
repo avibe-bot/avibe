@@ -904,10 +904,36 @@ def test_vibey_open_tail_candidates_include_unfinished_agent_run_and_skip_histor
         )
     )
 
-    found = set(VibeyAgent._sessions_with_open_tail(_recovery_probe(engine)))
+    # A later input is not a response. Even with a long transcript the
+    # unfinished Run must find the tool call by a descending context seek.
+    with engine.begin() as conn:
+        row = messages_service.append(
+            conn, scope_id=_SCOPES["avibe"], session_id=run_session, platform="avibe",
+            author="user", source="user", message_type="user", text="next",
+        )
+        conn.execute(messages.update().where(messages.c.id == row["id"]).values(context_seq=100))
 
+    statements = []
+
+    def capture(_conn, _cursor, statement, parameters, *_args):
+        if "messages.content_json" in statement and run_session in str(parameters):
+            statements.append((statement, parameters))
+
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        found = set(VibeyAgent._sessions_with_open_tail(_recovery_probe(engine)))
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
     assert run_session in found
     assert history_only not in found
+    [(sql, args)] = statements
+    with engine.connect() as conn:
+        plan = [row[3] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, args)]
+    assert any("uq_messages_session_context_seq (session_id=? AND context_seq>?)" in step for step in plan), plan
+    assert any("CORRELATED SCALAR SUBQUERY" in step for step in plan), plan
+    assert not any("USE TEMP B-TREE" in step for step in plan), plan
+
+
 def _canonical_tool_steps(conn, response_ids: tuple[str, ...]) -> list[dict]:
     """Read marked Vibey calls from their response projection, not physical traces."""
     from storage import tool_activity_service

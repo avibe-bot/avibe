@@ -279,6 +279,7 @@ class RuntimeDeliveryObservation:
     # An open head held for its owner's explicit retry: no recovery can start it.
     awaits_explicit_retry: bool = False
     outage_route: tuple[str, str] | None = None
+    awaits_input: bool = False
 
 
 def _is_watch_report_row(row: Mapping[str, Any]) -> bool:
@@ -7854,8 +7855,15 @@ class SessionTurnManager:
             else:
                 conn.execute(update(state_meta).where(state_meta.c.key == entry_key).values(**values))
 
+    def has_ready_outage_action_summaries(self) -> bool:
+        """Busy episodes need neither a flush worker nor its completion wake."""
+        return self._outage_action_summaries(probe_only=True)
+
     def flush_outage_action_summaries(self) -> bool:
         """Atomically close eligible episode summaries into the normal caller Run outbox."""
+        return self._outage_action_summaries(probe_only=False)
+
+    def _outage_action_summaries(self, *, probe_only: bool) -> bool:
         from core.scheduled_tasks import UnresolvableSessionTarget, resolve_session_id_target
         from storage.background import enqueue_run_in_connection
         from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY
@@ -7900,10 +7908,13 @@ class SessionTurnManager:
             busy: dict[str, bool] = {}
             pending = select(state_meta.c.key, state_meta.c.value_json).where(self._PENDING_OUTAGE_ACTIONS)
             keys = []
-            for row in reader.execute(pending):
-                decoded = decode(row.key, row.value_json)
-                if isinstance(decoded, str) or ready(reader, decoded[0], busy):
-                    keys.append(row.key)
+            with reader.execute(pending) as rows:
+                for row in rows:
+                    decoded = decode(row.key, row.value_json)
+                    if isinstance(decoded, str) or ready(reader, decoded[0], busy):
+                        if probe_only:
+                            return True
+                        keys.append(row.key)
         if not keys:
             return False
         enqueued = False
@@ -10990,7 +11001,11 @@ class SessionTurnManager:
                     or row["outage_route"] is None and delivery_store.waiting_for_external_input(row)
                 ):
                     ordinary = delivery_store.claimable_fifo_head(conn, str(row["session_id"]))
-                    if ordinary is not None:
+                    if ordinary is None:
+                        # The FIFO probe already proved there is nothing to drain.
+                        # Keep the key for pagination, not a one-second retry.
+                        row["awaits_input"] = row["outage_route"] is None
+                    else:
                         row.update(
                             delivery_id=ordinary["id"], delivery_state=ordinary["state"],
                             delivery_version=ordinary["version"], delivery_attempt_id=ordinary["current_attempt_id"],
@@ -11259,6 +11274,7 @@ class SessionTurnManager:
                 predecessor_terminal_at=(
                     str(row.get("predecessor_terminal_at") or "") or None
                 ),
+                awaits_input=row.get("awaits_input", False),
                 outage_route=row.get("outage_route"),
                 awaits_explicit_retry=(
                     row["kind"] == "open_head"

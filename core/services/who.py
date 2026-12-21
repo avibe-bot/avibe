@@ -862,6 +862,21 @@ class Roster:
             own = self.own(self._sessions[sid], _batch=batch)
             if own and not own["possibly_stale"]:
                 fresh_sids.add(sid)
+        goals, provenance = self._prefetch_inputs(valid, batch, fresh_sids=fresh_sids, include_results=True)
+        bodies = set(ask_ids).union(goals.values())
+        for sid in valid:
+            if result := batch.messages[(sid, "result", "agent", False)]:
+                bodies.add(result["id"])
+        self._hydrate(bodies, provenance)
+        self._prefetch_parents([self._bodies[mid]["run_id"] for mid in provenance], batch)
+        if self.digest_source.enabled():
+            batch.pending.update(self.pending_for_sessions(valid, context=None, _batch=batch))
+        else:
+            self._prefetch_watches(valid, batch)
+            self._prefetch_tasks(valid, batch)
+            self._prefetch_children(valid, batch)
+
+    def _prefetch_inputs(self, valid, batch: _DetailBatch, *, fresh_sids=(), include_results=False):
         self._prefetch_messages(valid, INPUT_TURN_AUTHOR_TYPES, first=True, batch=batch)
         first_by_sid = {}
         provenance = set()
@@ -884,28 +899,34 @@ class Roster:
             for sid in valid
             if sid not in fresh_sids and (first_by_sid[sid] is not None or batch.arrivals.get(sid) is None)
         ]
-        latest_requests = [(sid, "agent", "result") for sid in valid]
+        latest_requests = [(sid, "agent", "result") for sid in valid] if include_results else []
         for sid in need_goal:
             for author, kind in _LATEST_INPUT_SPECS:
                 latest_requests.append((sid, author, kind))
         self._prefetch_message_requests(latest_requests, first=False, batch=batch)
         if need_goal:
             self._prefetch_assignments(need_goal, batch)
-        bodies = set(ask_ids)
+        goals = {}
         for sid in need_goal:
             if goal := self._goal(sid, first_by_sid[sid], batch):
-                bodies.add(goal["id"])
-        for sid in valid:
-            if result := batch.messages[(sid, "result", "agent", False)]:
-                bodies.add(result["id"])
-        self._hydrate(bodies, provenance)
-        self._prefetch_parents([self._bodies[mid]["run_id"] for mid in provenance], batch)
-        if self.digest_source.enabled():
-            batch.pending.update(self.pending_for_sessions(valid, context=None, _batch=batch))
-        else:
-            self._prefetch_watches(valid, batch)
-            self._prefetch_tasks(valid, batch)
-            self._prefetch_children(valid, batch)
+                goals[sid] = goal["id"]
+        return goals, provenance
+
+    def goal_lines(self, sids, batch: _DetailBatch, *, mask) -> dict[str, str]:
+        """Only the roster goal for already readable Sessions, even with a fresh own line."""
+        goals, _ = self._prefetch_inputs(sids, batch)
+        # A return can leave the roster winner on an abandoned branch. Never
+        # show it in Chat or search older history for a replacement.
+        if mask:
+            returned = [mid for sid, mid in goals.items() if mask.returned(sid)]
+            for chunk in _chunks(returned, _IN_BATCH_SIZE):
+                for row in self.query(
+                    f"SELECT id, session_id, context_seq FROM messages WHERE id IN ({_placeholders(len(chunk))})", *chunk
+                ):
+                    if not mask.message(row["session_id"], row["id"], row["context_seq"]):
+                        goals.pop(row["session_id"], None)
+        self._hydrate(goals.values())
+        return {sid: _snippet(self._bodies[goals[sid]] if sid in goals else batch.arrivals.get(sid)) for sid in sids}
 
     def session(self, sid):
         if self.hidden(sid):
@@ -1326,12 +1347,18 @@ class Roster:
                 COUNT_WINDOW + 1,
             )
         )
+        # Even created_at can sit behind megabytes of overflow pages. Reject
+        # archived senders before touching their Runs, not just before display.
+        live = {}
+        self._prefetch_active_at(live, [p["sender_session_id"] for p in pairs])
+        pairs = [p for p in pairs if live.get(p["sender_session_id"]) and p["sender_session_id"] != self.caller
+                 and not self.hidden(p["sender_session_id"])]
         # What a sender asked is the text of the Run it sent. The pair's Message can be
         # one body several senders' requests were merged into, so it is only the fallback.
         runs = {}
         for chunk in _chunks([p["run_id"] for p in pairs if p["run_id"]], _IN_BATCH_SIZE):
             for row in self.query(
-                "SELECT id, coalesce(message,prompt) content_text, created_at at FROM agent_runs "
+                "SELECT id, created_at at FROM agent_runs "
                 f"WHERE id IN ({_placeholders(len(chunk))})",
                 *chunk,
             ):
@@ -1347,14 +1374,12 @@ class Roster:
             msg = runs.get(p["run_id"]) or bodies.get(p["message_id"])
             at = msg["at"] if msg else ""
             if msg and at >= asked.get(p["sender_session_id"], ("",))[0]:
-                if "content_text" in msg:
-                    asked[p["sender_session_id"]] = (at, _snippet(msg), "dispatch")
-                else:
-                    asked[p["sender_session_id"]] = (at, msg["id"], "message")
+                kind = "run" if p["run_id"] in runs else "message"
+                asked[p["sender_session_id"]] = (at, msg["id"], kind)
             else:
                 asked.setdefault(p["sender_session_id"], (at, "", "dispatch"))
         for row in self.query(
-            "SELECT r.source_actor, coalesce(r.message,r.prompt) content_text, r.created_at at FROM agent_runs r "
+            "SELECT r.source_actor, r.id, r.created_at at FROM agent_runs r "
             f"INDEXED BY ix_who_runs_incoming WHERE r.session_id=? AND r.status IN ({_LIVE_STATUSES_SQL}) "
             f"AND {_DISPATCH_WAIT} LIMIT ?",
             self.caller,
@@ -1362,9 +1387,8 @@ class Roster:
         ):
             sender = row["source_actor"]
             if sender and row["at"] >= asked.get(sender, ("",))[0]:
-                asked[sender] = (row["at"], _snippet(row), "dispatch")
+                asked[sender] = (row["at"], row["id"], "run")
         # An archived Session keeps its open pair; it no longer waits on anyone.
-        live = {}
         self._prefetch_active_at(live, list(asked))
         asked = {sid: v for sid, v in asked.items() if sid != self.caller and live.get(sid) and not self.hidden(sid)}
         ranked = sorted(asked.items(), key=lambda kv: (kv[1][0], kv[0]), reverse=True)
@@ -1398,9 +1422,21 @@ class Roster:
         self._prefetch_sessions(wanted)
         self._prefetch_states([sid for sid in wanted if self._sessions.get(sid)], batch)
         self._prefetch_details(wanted, batch, ask_ids=[mid for _, (_, mid, kind) in shown_asks if kind == "message"])
+        # One winning Run per visible sender, not the entire count window.
+        # Slicing raw Markdown in SQL would change labels and footer handling.
+        run_ids = [rid for _, (_, rid, kind) in shown_asks if kind == "run"]
+        run_text = {}
+        for chunk in _chunks(run_ids, _IN_BATCH_SIZE):
+            for row in self.query(
+                "SELECT id, coalesce(message,prompt) content_text FROM agent_runs "
+                f"WHERE id IN ({_placeholders(len(chunk))})", *chunk,
+            ):
+                run_text[row["id"]] = _snippet(row)
         ask_rows = []
         for sid, (at, text, kind) in shown_asks:
-            if kind == "message":
+            if kind == "run":
+                text, kind = run_text.get(text, ""), "dispatch"
+            elif kind == "message":
                 text, kind = _snippet(self._bodies[text]), "dispatch"
             if self.session(sid):
                 ask_rows.append(

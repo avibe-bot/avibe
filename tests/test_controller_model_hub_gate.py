@@ -52,8 +52,21 @@ def test_controller_builds_one_model_hub_aggregate_by_default_or_explicit_enable
     import vibe.model_hub_runtime as model_hub_runtime
     from vibe import api, backend_model_catalog, models_dev_catalog
 
+    repairs = []
+
+    async def repair(step):
+        repairs.append((step, asyncio.get_running_loop()))
+        if step == "addresses":
+            raise ValueError("isolated startup repair failure")
+        return []
+
+    async def builtins(*, notify):
+        return await repair("builtins")
+
     service = SimpleNamespace(
-        reconcile_builtin_models=AsyncMock(return_value=[]),
+        repair_google_model_prefixes=lambda: repair("addresses"),
+        reconcile_builtin_models=AsyncMock(side_effect=builtins),
+        reconcile_source_reasoning_tiers=lambda: repair("tiers"),
         backfill_models_dev_limits=AsyncMock(return_value=[]),
         backfill_subscription_models=AsyncMock(return_value=[]),
     )
@@ -161,6 +174,8 @@ def test_controller_builds_one_model_hub_aggregate_by_default_or_explicit_enable
     assert captured["backend_enabled_override"]("codex") is True
     assert captured["backend_enabled_override"]("opencode") is False
     service.reconcile_builtin_models.assert_awaited_once_with(notify=False)
+    assert [step for step, _ in repairs] == ["addresses", "builtins", "tiers"]
+    assert len({loop for _, loop in repairs}) == 1 and repairs[0][1].is_closed()
     assert refresh_callbacks == [controller._model_hub_snapshot_refresh_completed]
     # MH-LIMITS-001: a models.dev copy landing takes the same refresh path.
     assert arrival_callbacks == [controller._model_hub_snapshot_refresh_completed]

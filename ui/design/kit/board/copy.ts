@@ -51,7 +51,7 @@ const zh = {
   'live.card.stuckOn': '卡在 {what}',
   'live.card.waitFor': '等 {what}',
   'live.card.finds': '找你',
-  'live.panel.wrote': '它 {age}写的',
+  'live.panel.wrote': '{age}写的',
   'live.panel.finds': '找你',
   'live.panel.ask': '问它一句…',
   'live.panel.toChat': '去它的对话',

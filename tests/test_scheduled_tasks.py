@@ -13327,6 +13327,40 @@ def test_stale_lane_applies_leaked_lock_cleanup_on_the_controller_loop(
     scheduled.assert_called_once_with(RuntimeWorkLane.STALE_RUNS, 7.0)
 
 
+@pytest.mark.anyio
+async def test_stale_lane_reads_command_cancel_flags_as_one_narrow_page(tmp_path):
+    from sqlalchemy import event
+
+    requests = TaskExecutionStore()
+    service = ScheduledTaskService(SimpleNamespace(platform_settings_managers={}),
+                                   ScheduledTaskStore(tmp_path / "tasks.json"), requests)
+    store = requests.sqlite_backend
+    executions = {}
+    for i in range(3):
+        request = requests.enqueue_agent_run(session_id="command-owner", message="x" * 8192)
+        assert requests.claim(request.id)
+        if i == 1:
+            assert requests.cancel_run(request.id)
+        executions[request.id] = Mock(done=Mock(return_value=False))
+        service._inflight_requests[request.id] = request
+    service._inflight_executions.update(executions)
+    service._is_command_execution = lambda request: True
+    reads = []
+
+    def trace(_conn, _cursor, sql, *_):
+        if "FROM agent_runs" in sql:
+            reads.append(sql)
+
+    event.listen(store.engine, "before_cursor_execute", trace)
+    try:
+        await service._propagate_requested_cancellations_async()
+    finally:
+        event.remove(store.engine, "before_cursor_execute", trace)
+        store.close()
+    assert [execution.cancel.called for execution in executions.values()] == [False, True, False]
+    assert len(reads) == 1 and "metadata_json" not in reads[0] and "prompt" not in reads[0]
+
+
 def test_hfr_286_cancellation_wake_is_not_gated_by_stale_sweep_cadence(
     tmp_path: Path,
 ) -> None:

@@ -6,6 +6,9 @@
 //   may bypass the 5 s ceiling at most once per `BOARD_READ_BYPASS_MS` (1 s).
 // - While the document is hidden or every mounted route surface is inactive, zero reads fire;
 //   becoming visible and active again triggers at most one catch-up read if any event arrived.
+// - The event stream's first `connected` edge after a store subscribes asks for the read the store
+//   just made on mount: a read in flight or succeeded inside the 5 s window satisfies it. Every
+//   later edge is a reconnect after a gap and reads under the bypass ceiling.
 
 /** Minimum interval (ms) between normal event-driven board/envelope reads. */
 export const BOARD_READ_THROTTLE_MS = 5_000;
@@ -16,8 +19,8 @@ export const BOARD_READ_BYPASS_MS = 1_000;
 export type ReadPriority = 'normal' | 'bypass';
 
 export interface ReadThrottleOptions {
-  /** Executes a single network read. Must resolve (not reject) after handling its own errors. */
-  run: () => Promise<void>;
+  /** Executes a single network read. Must resolve (not reject) after handling its own errors; resolves `false` when the read failed. */
+  run: () => Promise<boolean | void>;
   /** Returns true only when the tab is visible and at least one consumer's route surface is active. */
   isActive: () => boolean;
   normalIntervalMs?: number;
@@ -27,6 +30,8 @@ export interface ReadThrottleOptions {
 export interface ReadThrottle {
   /** Request a read under the normal (5 s) or bypass (1 s) ceiling. */
   request: (priority?: ReadPriority) => void;
+  /** Request a bypass read unless one is in flight or succeeded inside the normal window (a failed in-flight read still yields one). */
+  requestUnlessFresh: () => void;
   /** Execute an explicit imperative read immediately (e.g. `refresh()`), updating throttle state. */
   runNow: () => Promise<void>;
   /** Re-evaluate active state after visibility or route-surface changes; runs 1 catch-up read if deferred. */
@@ -54,6 +59,8 @@ export function createReadThrottle(options: ReadThrottleOptions): ReadThrottle {
   let inFlight = false;
   let inFlightPromise: Promise<void> | null = null;
   let lastRunAt: number | null = null;
+  let lastRunOk = false;
+  let retryIfInFlightFails = false;
   let lastBypassAt: number | null = null;
   let pending: ReadPriority | null = null;
   let forcePending = false;
@@ -97,12 +104,19 @@ export function createReadThrottle(options: ReadThrottleOptions): ReadThrottle {
     }
 
     inFlight = true;
+    lastRunOk = false;
     const promise = (async () => {
+      let ok = false;
       try {
-        await options.run();
+        ok = (await options.run()) !== false;
       } finally {
         inFlight = false;
         inFlightPromise = null;
+        lastRunOk = ok;
+        if (retryIfInFlightFails) {
+          retryIfInFlightFails = false;
+          if (!ok) pending = mergePriority(pending, 'bypass');
+        }
         if (!disposed) {
           if (forcePending) {
             forcePending = false;
@@ -172,6 +186,16 @@ export function createReadThrottle(options: ReadThrottleOptions): ReadThrottle {
     }
   };
 
+  const requestUnlessFresh = (): void => {
+    if (disposed) return;
+    if (inFlight) {
+      retryIfInFlightFails = true;
+      return;
+    }
+    if (lastRunOk && lastRunAt !== null && Date.now() - lastRunAt < normalIntervalMs) return;
+    request('bypass');
+  };
+
   const runNow = async (): Promise<void> => {
     if (disposed) return;
     if (!options.isActive()) {
@@ -212,6 +236,7 @@ export function createReadThrottle(options: ReadThrottleOptions): ReadThrottle {
     clearTimer();
     pending = null;
     forcePending = false;
+    retryIfInFlightFails = false;
     deferredWhileInactive = null;
   };
 
@@ -220,5 +245,37 @@ export function createReadThrottle(options: ReadThrottleOptions): ReadThrottle {
     resetPending();
   };
 
-  return { request, runNow, syncActive, resetPending, dispose };
+  return { request, requestUnlessFresh, runNow, syncActive, resetPending, dispose };
+}
+
+/**
+ * Stream handlers that keep the first page paint to one read: the first `connected` edge after
+ * subscribing is satisfied by the mount read (`requestUnlessFresh`); a stream already connected at
+ * subscription, or any later edge, is a reconnect after a gap and reads under the bypass ceiling.
+ */
+export function streamConnectHandlers(
+  throttle: ReadThrottle,
+  canRead: () => boolean,
+): {
+  onConnected: () => void;
+  onConnectionState: (state: string) => void;
+} {
+  let sawState = false;
+  let mountEdgePending = true;
+  return {
+    onConnectionState: (state) => {
+      // The first state is delivered on subscription; `connected` there means no mount edge follows.
+      if (!sawState && state === 'connected') mountEdgePending = false;
+      sawState = true;
+    },
+    onConnected: () => {
+      if (!canRead()) return;
+      if (mountEdgePending) {
+        mountEdgePending = false;
+        throttle.requestUnlessFresh();
+      } else {
+        throttle.request('bypass');
+      }
+    },
+  };
 }

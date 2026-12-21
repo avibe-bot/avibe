@@ -127,6 +127,8 @@ describe('boardFeedApi', () => {
             state_source: 'digest',
             state_at: '2026-12-20T10:00:00Z',
             line: '流程跑通',
+            line_at: '2026-12-20T09:58:00Z',
+            title_source: 'deliberate',
             waits_on: null,
             blocked: true,
             asks_open: 2,
@@ -144,8 +146,10 @@ describe('boardFeedApi', () => {
             // asks_open omitted -> tolerantly normalized to 0 (pre-E4 wire compatibility).
           },
           {
+            // No title (E7 sends null): stays null for the display helper, never the Session id.
             session_id: 'ses_3',
-            title: '巡检',
+            title: null,
+            title_source: null,
             lane_bot_handle: 'cso',
             state: 'done',
             state_at: '2026-12-20T10:06:00Z',
@@ -175,54 +179,60 @@ describe('boardFeedApi', () => {
       {
         session_id: 'ses_1',
         title: '安装包签名',
+        title_source: 'deliberate',
         lane_bot_handle: 'pm',
         dispatched_by_title: '发布负责人',
         state: 'wait',
         state_source: 'digest',
         state_at: '2026-12-20T10:00:00Z',
         line: '流程跑通',
+        line_at: '2026-12-20T09:58:00Z',
         waits_on: null,
         blocked: true,
         asks_open: 2,
         under: [],
         under_total: 0,
-        under_counts: { s: 0, g: 0, w: 0, d: 0 },
+        under_counts: { s: 0, g: 0, b: 0, w: 0, d: 0 },
         risen: false,
         synthesized: false,
       },
       {
         session_id: 'ses_2',
         title: '搜索改造',
+        title_source: null,
         lane_bot_handle: 'pm',
         dispatched_by_title: null,
         state: 'go',
         state_source: 'system',
         state_at: '2026-12-20T10:05:00Z',
         line: null,
+        line_at: null,
         waits_on: null,
         blocked: false,
         asks_open: 0,
         under: [],
         under_total: 0,
-        under_counts: { s: 0, g: 0, w: 0, d: 0 },
+        under_counts: { s: 0, g: 0, b: 0, w: 0, d: 0 },
         risen: false,
         synthesized: false,
       },
       {
         session_id: 'ses_3',
-        title: '巡检',
+        title: null,
+        title_source: null,
         lane_bot_handle: 'cso',
         dispatched_by_title: null,
         state: 'done',
         state_source: 'system',
         state_at: '2026-12-20T10:06:00Z',
         line: null,
+        line_at: null,
         waits_on: null,
         blocked: false,
         asks_open: 0,
         under: [],
         under_total: 0,
-        under_counts: { s: 0, g: 0, w: 0, d: 0 },
+        under_counts: { s: 0, g: 0, b: 0, w: 0, d: 0 },
         risen: false,
         synthesized: false,
       },
@@ -237,7 +247,8 @@ describe('boardFeedApi', () => {
         total: 331,
         omitted: 12,
         truncated: true,
-        omitted_by_state: { stuck: 0, go: 1, wait: 2, done: 9 },
+        // E7 adds `b` (blocked waits, their own cut class) beside the four old keys.
+        omitted_by_state: { stuck: 0, go: 1, b: 3, wait: 2, done: 9 },
         bots: [{ handle: 'pm', name: '产品经理', sentence: null }],
         sessions: [
           {
@@ -278,13 +289,13 @@ describe('boardFeedApi', () => {
     expect(result.total).toBe(331);
     expect(result.omitted).toBe(12);
     expect(result.truncated).toBe(true);
-    expect(result.omitted_by_state).toEqual({ stuck: 0, go: 1, wait: 2, done: 9 });
+    expect(result.omitted_by_state).toEqual({ stuck: 0, go: 1, b: 3, wait: 2, done: 9 });
 
     expect(result.sessions[0]).toMatchObject({
       session_id: 'ses_partial',
       under: ['s', 'g', 'b', 'd'],
-      // s=2 explicit, g=-4 -> 0, w falls back to derived 1 ('b'), d falls back to derived 1.
-      under_counts: { s: 2, g: 0, w: 1, d: 1 },
+      // s=2 explicit, g=-4 -> 0, b/w/d fall back to the letters ('b' is its own count).
+      under_counts: { s: 2, g: 0, b: 1, w: 0, d: 1 },
       under_total: 4,
       risen: true,
       dispatched_by_title: '发布负责人',
@@ -294,7 +305,8 @@ describe('boardFeedApi', () => {
     expect(result.sessions[1]).toMatchObject({
       session_id: 'ses_capped',
       under_total: 239,
-      under_counts: { s: 1, g: 2, w: 3, d: 233 },
+      // An explicit pre-E7 `w` included the stopped Session ('b' in the letters): taken out of it.
+      under_counts: { s: 1, g: 2, b: 1, w: 2, d: 233 },
       risen: false,
       synthesized: true,
     });
@@ -303,9 +315,37 @@ describe('boardFeedApi', () => {
     expect(result.sessions[2]).toMatchObject({
       session_id: 'ses_capped_derived',
       under_total: 75,
-      under_counts: { s: 1, g: 1, w: 2, d: 71 },
+      under_counts: { s: 1, g: 1, b: 1, w: 1, d: 71 },
     });
     expect(result.sessions[2]!.under).toHaveLength(60);
+  });
+
+  it('keeps an explicit E7 under_counts b apart from w and counts it into under_total', async () => {
+    mockApiFetch.mockResolvedValueOnce(
+      jsonResponse({
+        enabled: true,
+        bots: [{ handle: 'pm', name: '产品经理', sentence: null }],
+        sessions: [
+          {
+            session_id: 'ses_e7',
+            title: '派出了一批',
+            title_source: 'goal',
+            lane_bot_handle: 'pm',
+            state: 'go',
+            under: ['s', 'g', 'b', 'b', 'w', 'd'],
+            under_counts: { s: 1, g: 1, b: 2, w: 1, d: 1 },
+          },
+        ],
+      }),
+    );
+    const result = await boardFeedApi.get();
+    expect(result.sessions[0]).toMatchObject({
+      title: '派出了一批',
+      title_source: 'goal',
+      under: ['s', 'g', 'b', 'b', 'w', 'd'],
+      under_counts: { s: 1, g: 1, b: 2, w: 1, d: 1 },
+      under_total: 6,
+    });
   });
 
   it('drops negative or non-finite top-level total/omitted cleanly', async () => {
@@ -660,6 +700,6 @@ describe('useBoard', () => {
     expect(result.current.total).toBe(331);
     expect(result.current.omitted).toBe(5);
     expect(result.current.truncated).toBe(true);
-    expect(result.current.omittedByState).toEqual({ stuck: 0, go: 0, wait: 1, done: 4 });
+    expect(result.current.omittedByState).toEqual({ stuck: 0, go: 0, wait: 1, done: 4, b: 0 });
   });
 });

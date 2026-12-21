@@ -1248,6 +1248,79 @@ def _held_for_explicit_retry(conn, delivery_id: str) -> None:
     )
 
 
+@pytest.mark.anyio
+async def test_exhausted_delivery_page_sleeps_but_retains_a_wake_at_capacity(tmp_path):
+    """Completion alone isn't new work; a queue hint during admission is."""
+    engine = _engine(tmp_path)
+    manager = SessionTurnManager(SimpleNamespace())
+    manager._engine = engine
+    entered, release = asyncio.Event(), asyncio.Event()
+    scans, started = [], []
+
+    class Handler(SessionDeliveryRecoveryHandler):
+        def scan(self, **kw):
+            scans.append(kw["cursor"])
+            return super().scan(**kw)
+
+        async def process(self, item):
+            started.append(item.partition_key)
+            entered.set()
+            await release.wait()
+            with engine.begin() as conn:
+                conn.exec_driver_sql("UPDATE message_deliveries SET state='retired' WHERE session_id=?", (item.partition_key,))
+            return True
+
+    with engine.begin() as conn:
+        _session(conn, "b")
+        _delivery(conn, "b1", "b")
+    supervisor = RuntimeWorkSupervisor(reconcile_interval=3600, lane_capacity=1)
+    lane = RuntimeWorkLane.SESSION_DELIVERIES
+    supervisor.register(lane, Handler(manager))
+    try:
+        await supervisor.activate()
+        await asyncio.wait_for(entered.wait(), 2)
+        with engine.begin() as conn:
+            _session(conn, "a")
+            _delivery(conn, "a1", "a")
+        supervisor.notify(lane)
+        await asyncio.sleep(0)
+        release.set()
+        reg = supervisor._registrations[lane]
+        async def idle():
+            while reg.workers or reg.scan_started_at is not None or reg.event.is_set():
+                await asyncio.sleep(0.001)
+
+        await asyncio.wait_for(idle(), 2)
+        assert started == ["b", "a"]
+        assert scans == [None, None]
+    finally:
+        release.set()
+        await supervisor.stop()
+        engine.dispose()
+
+
+def test_parked_input_alone_does_not_start_a_retry_timer(tmp_path):
+    """A parked carry isn't a failed claim. Fresh input must still pass it immediately."""
+    engine = _engine(tmp_path)
+    manager = SessionTurnManager(SimpleNamespace())
+    manager._engine = engine
+    lane = SessionDeliveryRecoveryHandler(manager)
+    try:
+        with engine.begin() as conn:
+            _session(conn, "parked")
+            _delivery(conn, "carry", "parked", now=NOW)
+            event = {"kind": delivery_store.TURN_CARRY_HISTORY_KIND, "wait_for_input": True}
+            conn.exec_driver_sql("UPDATE message_deliveries SET delivery_history_json=? WHERE id='carry'",
+                                 (json.dumps({"events": [event]}),))
+        assert lane.scan(limit=1, occupied=frozenset()) == ([], False)
+        with engine.begin() as conn:
+            _delivery(conn, "fresh", "parked", now="2026-08-04")
+        [item], more = lane.scan(limit=1, occupied=frozenset())
+        assert not more and not item.cursor_only and item.observation.delivery_id == "fresh"
+    finally:
+        engine.dispose()
+
+
 def test_held_person_does_not_pin_an_unobservable_older_outage_head(tmp_path):
     """A route must not wait on work hidden by the Session's P1 retry hold."""
     engine = _engine(tmp_path)

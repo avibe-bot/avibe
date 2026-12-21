@@ -41,6 +41,7 @@ _DEVICE_503_CODES = frozenset({
 _DEVICE_503_REASONS = frozenset({
     'cloud_unavailable', 'cloud_owner_subject_unsupported', 'legacy_owner_unproven', 'owner_record_missing',
 })
+_DEVICE_503_STAGES = frozenset({'precheck_no_witness', 'precheck_refresh_failed', 'locked_proof_unavailable'})
 _SOURCE_ROOT = Path(__file__).parent.parent
 
 
@@ -63,20 +64,23 @@ def log_device_503(path: str, error: Exception, started: float, retry_after: str
         from vibe.ui_device_channel_routes import DEVICE_ROUTE_LABELS
 
         reason = None
-        exception = ''
+        extra = ''
         if isinstance(error, MobileError):
             code = error.code
-            if isinstance(error.details, dict):
-                reason = error.details.get('reason')
+            details = error.details if isinstance(error.details, dict) else {}
+            reason = details.get('reason')
+            if code == 'instance_eligibility_unavailable':
+                stage = details.get('stage')
+                extra = ' stage=' + (stage if type(stage) is str and stage in _DEVICE_503_STAGES else 'none')
         else:
             code = 'registry_unavailable'
             name = type(error).__name__
-            exception = ' exception=' + (name if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,79}', name) else 'other')
+            extra = ' exception=' + (name if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,79}', name) else 'other')
         logger.warning('device_503 route=%s code=%s reason=%s%s site=%s elapsed_ms=%d retry_after=%s',
                        DEVICE_ROUTE_LABELS.get(path, 'other'),
                        code if type(code) is str and code in _DEVICE_503_CODES else 'other',
                        reason if type(reason) is str and reason in _DEVICE_503_REASONS else 'none',
-                       exception, _raise_site(error), int((time.monotonic() - started) * 1000),
+                       extra, _raise_site(error), int((time.monotonic() - started) * 1000),
                        retry_after if retry_after and re.fullmatch(r'[0-9]{1,6}', retry_after) else 'none')
     except Exception:
         pass  # Diagnostics must not replace the original refusal.
