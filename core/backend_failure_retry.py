@@ -14,7 +14,7 @@ from typing import Any, Callable, Iterator
 from sqlalchemy import and_, or_, select, update
 from sqlalchemy.engine import Connection
 
-from core.agent_input import format_harness_time
+from core.agent_input import RETRY_HARNESS_SOURCE, format_harness_time
 from core.input_admission import HarnessFact, InputEnvelope, InputSender, admit_input
 from storage import message_deliveries as deliveries, messages_service
 from storage.delivery_states import policy_for
@@ -188,6 +188,21 @@ def _validate_boundary(
     return turn
 
 
+def pending_carry_wakes(conn: Connection, delivery: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    """A recovery trial may have taken the first sibling before this wake arrived."""
+    binding = retry_binding(delivery)
+    if not binding or not binding.get("carry_wake"):
+        return
+    for delivery_id in binding["delivery_ids"]:
+        row = deliveries.get_delivery(conn, delivery_id)
+        if (
+            row and row["session_id"] == delivery["session_id"] and row["state"] == "queued"
+            and deliveries.failure_retry_state(row) == "reserved"
+            and (retry_binding(row) or {}).get("notice_id") == binding["notice_id"]
+        ):
+            yield row
+
+
 def existing_retry(
     conn: Connection,
     session_id: str,
@@ -209,6 +224,8 @@ def existing_retry(
     binding = retry_binding(existing)
     if binding is None or binding.get("notice_id") != notice_id:
         raise RetryUnavailable("retry_not_available")
+    if binding.get("carry_wake") and (pending := next(pending_carry_wakes(conn, existing), None)):
+        return pending
     if policy_for(existing["state"]).submission == "admitted" or existing["state"] == "reserved":
         # Admission retires a reservation if the boundary changed; leaving a stale
         # one here would strand an ordering fence in front of later normal input.
@@ -249,27 +266,43 @@ def _carried_inputs(conn: Connection, turn: dict[str, Any]) -> list[dict[str, An
     return [row for row, carry in carries if carry.get("original_id") in roots]
 
 
+def _retry_inputs(conn: Connection, session_id: str, turn_id: str) -> tuple[list[dict[str, Any]], bool]:
+    """Inputs a press would reuse, and whether they are live carried successors."""
+    turn = deliveries.get_turn(conn, turn_id)
+    if not turn or turn["session_id"] != session_id or turn["state"] != "terminal":
+        return [], False
+    if turn["terminal_outcome"] == "not_written":
+        return _retained_inputs(conn, turn), False
+    if turn["backend"] == "vibey" and turn["terminal_outcome"] == "failed":
+        carried = _carried_inputs(conn, turn)
+        return carried, bool(carried)
+    return [], False
+
+
 def _continuation_input(
     envelope: InputEnvelope, turn: dict[str, Any], notice: dict[str, Any], language: str,
 ) -> InputEnvelope:
     if turn["backend"] != "vibey":
         return replace(envelope, dispatch_text="continue")
-    failed_at = format_harness_time(datetime.fromisoformat(turn["terminal_at"]).astimezone())
+    terminal_at = turn.get("terminal_at") or notice["created_at"]
+    failed_at = format_harness_time(datetime.fromisoformat(terminal_at.replace("Z", "+00:00")).astimezone())
     retry_at = format_harness_time(datetime.now().astimezone())
     # The public notice, never local error detail, provider diagnostics or the POST body.
-    reason = notice["text"].strip().rstrip(".")
+    reason = " ".join(notice["text"].split()).rstrip(".。 ")
+    if len(reason) > 300:
+        reason = reason[:299] + "…"
     fact = HarnessFact(
         model_text=f"Your previous Turn failed at {failed_at}: {reason}. Retry was requested at {retry_at}.",
         display_key="harness.retried",
     )
     return replace(
-        envelope, sender=InputSender("harness", name="retry"), kind="harness", message_kind="system",
+        envelope, sender=InputSender("harness", name=RETRY_HARNESS_SOURCE), kind="harness", message_kind="system",
         provenance=replace(envelope.provenance, origin="harness"),
         dispatch_text=fact.model_text, text=fact.display_text(language), content=None,
         metadata={
             **(envelope.metadata or {}), "retry_notice_id": notice["id"],
             deliveries.VIBEY_SOURCE_TURN_METADATA_KEY: turn["id"],
-            "scheduled_provenance": {"platform_specific": {"task_trigger_kind": "retry"}},
+            "scheduled_provenance": {"platform_specific": {"task_trigger_kind": RETRY_HARNESS_SOURCE}},
         },
     )
 
@@ -299,15 +332,7 @@ def reserve_retry(
                     raise RetryUnavailable("retry_not_available")
         return existing
 
-    source_turn = deliveries.get_turn(conn, str(notice["metadata"]["turn_id"]))
-    original = []
-    carried = False
-    if source_turn and source_turn["session_id"] == session_id and source_turn["state"] == "terminal":
-        if source_turn["terminal_outcome"] == "not_written":
-            original = _retained_inputs(conn, source_turn)
-        elif source_turn["backend"] == "vibey" and source_turn["terminal_outcome"] == "failed":
-            original = _carried_inputs(conn, source_turn)
-            carried = bool(original)
+    original, carried = _retry_inputs(conn, session_id, str(notice["metadata"]["turn_id"]))
     if allow_retained_input is not None and any(not allow_retained_input(row) for row in original):
         raise RetryUnavailable("retry_not_available")
     turn = _validate_boundary(conn, notice, exclude_ids={row["id"] for row in original})
@@ -326,7 +351,6 @@ def reserve_retry(
     if carried:
         # The Delivery is already admitted. This is a wake, not a new owner.
         binding["carry_wake"] = True
-        original = original[:1]
     if original:
         for row in original:
             saved = deliveries.cas_delivery(
@@ -385,19 +409,10 @@ def workspace_notice_retry_available(
     """
     if not notice_retryable({**notice, "metadata": {**(notice.get("metadata") or {}), "turn_id": turn_id}}):
         return False
-    # An input that never reached the backend stays queued; the retry takes it
-    # over (``reserve_retry``), so it is not pending work in the way of one.
+    # Neither retained pre-write inputs nor matching carries are competing work.
     # A read must never fail on a retry it cannot offer: any refusal is "no Retry".
     try:
-        turn = deliveries.get_turn(conn, turn_id)
-        retained = (
-            _retained_inputs(conn, turn)
-            if turn is not None
-            and turn["session_id"] == session_id
-            and turn["state"] == "terminal"
-            and turn["terminal_outcome"] == "not_written"
-            else []
-        )
+        retained, _ = _retry_inputs(conn, session_id, turn_id)
         _validate_boundary(
             conn,
             {"session_id": session_id, "metadata": {"turn_id": turn_id}},

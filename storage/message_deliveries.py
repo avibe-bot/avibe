@@ -31,7 +31,7 @@ from sqlalchemy.sql import ColumnElement
 from sqlalchemy.sql.selectable import CompoundSelect, TextualSelect
 
 from core.read_attribution import track_read_op
-from core.agent_input import HARNESS_SOURCE_FIELDS, is_voice_input
+from core.agent_input import HARNESS_SOURCE_FIELDS, RETRY_HARNESS_SOURCE, is_voice_input
 from core.input_source import source_label
 from core.delivery_target import normalize_message_kind
 from storage.delivery_states import (
@@ -116,7 +116,7 @@ def is_vibey_retry_payload(payload: Mapping[str, Any]) -> bool:
     metadata = payload.get("metadata") or {}
     return is_vibey_resume_payload(payload) or bool(
         payload.get("type") == payload.get("author") == payload.get("source") == "harness"
-        and payload.get("author_name") == "retry" and isinstance(metadata, Mapping)
+        and payload.get("author_name") == RETRY_HARNESS_SOURCE and isinstance(metadata, Mapping)
         and metadata.get("retry_notice_id") and metadata.get(VIBEY_SOURCE_TURN_METADATA_KEY)
     )
 
@@ -2517,7 +2517,7 @@ def _carry_envelope(delivery: dict[str, Any]) -> dict[str, Any]:
         snapshot.get("source") != "harness"
         or snapshot.get("type") != "harness"
         or snapshot.get("author_name") == "show_intent"
-        or (snapshot.get("author_name") == "retry" and failure_retry_binding(delivery))
+        or (snapshot.get("author_name") == RETRY_HARNESS_SOURCE and failure_retry_binding(delivery))
         or _owner_topic(delivery)
     ):
         return {}

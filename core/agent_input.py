@@ -73,6 +73,7 @@ def format_harness_time(current: datetime, *, compact: bool = False) -> str:
 
 
 HARNESS_MARKER = "[Harness:"
+RETRY_HARNESS_SOURCE = "retry"
 #: The line a dictated input carries, after its time and sender lines (``AgentInputMetadata.render``).
 VOICE_INPUT_LINE = "[Input: voice dictation; may contain speech-recognition errors]"
 ANSWER_INPUT_LINE = '[Answers: your message of {time}{separator} "{quote}"]'
@@ -387,7 +388,7 @@ class AgentInputMetadata:
         elif self.im_origin:
             lines.append(f"[{_im_label(self.im_origin, show_sender=show_sender)}]")
         # A retry already carries both event times, frozen at the press.
-        if self.harness_source != "retry" and getattr(config, "include_time_info", True):
+        if self.harness_source != RETRY_HARNESS_SOURCE and getattr(config, "include_time_info", True):
             current = now or datetime.now().astimezone()
             lines.append(f"[Now: {format_harness_time(current)}]")
         if self.user_id and show_sender and not self.im_origin:

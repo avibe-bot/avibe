@@ -14781,6 +14781,11 @@ async def sessions_messages_create(session_id: str):
 
         # Read before the writer reservation, never inside it.
         steer_user_input = _steer_session_messages_enabled()
+        if retry_for:
+            from core.services import settings as settings_service
+
+            # The durable display shares the failure notice's owner language.
+            retry_language = settings_service.load_config_or_default().language
         with ExitStack() as after_write, engine.begin() as conn:
             reserve_write_lock(conn)
             if workbench_sessions_service.is_session_archived(conn, session_id):
@@ -14916,7 +14921,7 @@ async def sessions_messages_create(session_id: str):
                     session_id=session_id,
                     notice_id=retry_for,
                     envelope=envelope,
-                    language=_request_ui_language(),
+                    language=retry_language,
                     allow_retained_input=allow_retained_input,
                 )
             else:

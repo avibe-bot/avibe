@@ -2453,6 +2453,7 @@ async def test_vibey_retry_resumes_the_existing_transcript_without_a_continue_me
         "avibe",
         [[first_failure], [Done(assistant("recovered"))]],
     )
+    harness.controller.config.include_time_info = True
     first = harness.request("finish the task")
     await harness.agent.handle_message(first)
     with engine.begin() as conn:

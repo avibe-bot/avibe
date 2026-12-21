@@ -11403,7 +11403,7 @@ class SessionTurnManager:
 
     async def retry_carried_inputs(self, delivery: dict[str, Any]) -> None:
         """A press wakes the existing FIFO. Only the outage owner may try an unchanged route."""
-        from core.backend_failure_retry import admission_denial
+        from core.backend_failure_retry import admission_denial, pending_carry_wakes
 
         sid = delivery["session_id"]
         binding = delivery_store.failure_retry_binding(delivery)
@@ -11416,6 +11416,8 @@ class SessionTurnManager:
 
         def observe():
             with self._sqlite_engine().connect() as conn:
+                if next(pending_carry_wakes(conn, delivery), None) is None:
+                    return None, set()
                 routes = set()
                 for row in delivery_store.list_queued(conn, sid):
                     current = delivery_store.get_delivery(conn, row["id"])
@@ -11424,25 +11426,33 @@ class SessionTurnManager:
                 return conn.execute(selection).first(), routes
 
         selected, routes = await self._run_off_loop(observe)
+        if selected is None:
+            return
         # An unavailable binding is not proof of a switch. Fail closed on a press.
         switched = {route for route in routes if not await self._outage_binding_matches(sid, route, unresolved=True)}
 
         def release():
             with self._sqlite_engine().begin() as conn:
                 reserve_write_lock(conn)
-                current = delivery_store.get_delivery(conn, delivery["id"])
-                if (not current or current["state"] != "queued"
-                        or delivery_store.failure_retry_binding(current) != binding
-                        or conn.execute(selection).first() != selected
+                current = next(pending_carry_wakes(conn, delivery), None)
+                if (not current or conn.execute(selection).first() != selected
                         or admission_denial(conn, current, binding=binding)):
                     return False
                 if switched:
                     self._release_switched_holds(conn, sid, switched)
-                target = delivery_store.get_delivery(conn, current["id"])
-                if not target or delivery_store.outage_route(conn, target):
-                    return False
-                delivery_store.release_parked_inputs(conn, sid, turn_id=binding["source_turn_id"])
-                return True
+                # Admission acknowledges the press even when the outage owner
+                # still holds the route. A second wake cannot release newer work.
+                runnable = False
+                for row in pending_carry_wakes(conn, delivery):
+                    if delivery_store.outage_route(conn, row) is None:
+                        runnable = True
+                    delivery_store.cas_delivery(
+                        conn, row["id"], expected_version=row["version"], expected_states=("queued",),
+                        values={}, history_event={"kind": "queue", "reason": "carry_wake"},
+                    )
+                if runnable:
+                    delivery_store.release_parked_inputs(conn, sid, turn_id=binding["source_turn_id"])
+                return runnable
 
         if await self._run_off_loop(release):
             await self.drain_delivery_queue(sid)
