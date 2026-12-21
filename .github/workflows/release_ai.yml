@@ -17,6 +17,10 @@ on:
         description: "Rehearse without publishing (full commit SHA at the tip of the dispatch ref)"
         type: string
         default: ""
+      windows_gate_dry_run:
+        description: "Dry run only: rehearse green and forced-red Windows admission instead of building"
+        type: boolean
+        default: false
       notes_range:
         description: "Dry run only: rehearse all notes for release-tag..release-tag or release-tag..master at dry_run_sha"
         type: string
@@ -58,7 +62,101 @@ env:
   SHOW_RUNTIME_NPM_VERSION: "10.9.9"
 
 jobs:
+  # These jobs have no path to the publisher or the signing environments. A
+  # single opt-in branch dispatch exercises both outcomes with inert bytes.
+  windows-gate-fixture:
+    if: &windows-dry-run >-
+      ${{ inputs.windows_gate_dry_run && github.event_name == 'workflow_dispatch' &&
+          github.ref_type == 'branch' && inputs.dry_run_sha == github.sha }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      package_id: ${{ steps.upload.outputs.artifact-id }}
+      installer_sha256: ${{ steps.fixture.outputs.sha256 }}
+    steps:
+      - name: Create a non-executable placeholder
+        id: fixture
+        run: |
+          mkdir placeholder
+          printf 'Not a Windows executable. Dry run only.\n' > placeholder/Avibe_0.0.0-rc.1_x86_64-pc-windows-msvc.exe
+          echo "sha256=$(sha256sum placeholder/*.exe | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        id: upload
+        with:
+          name: ${{ env.ARTIFACT_PREFIX }}windows-placeholder-${{ github.run_attempt }}
+          path: placeholder/
+          if-no-files-found: error
+          retention-days: 1
+
+  windows-gate-rehearsal:
+    needs: windows-gate-fixture
+    if: *windows-dry-run
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        verdict: [green, forced-red]
+    env:
+      RELEASE_TAG: gh-v0.0.0rc1
+      INSTALLER_SHA256: ${{ needs.windows-gate-fixture.outputs.installer_sha256 }}
+      PACKAGE_DIR: desktop-dist
+      RESULT_PATH: result.json
+      VERDICT: ${{ matrix.verdict }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: scripts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        with:
+          artifact-ids: ${{ needs.windows-gate-fixture.outputs.package_id || 'missing-id' }}
+          path: desktop-dist/
+          merge-multiple: true
+      - id: package
+        run: python -I scripts/windows_uia_gate.py prepare
+      - name: Supply synthetic rows instead of executing the placeholder
+        shell: pwsh
+        run: |
+          @{
+            tag = $env:RELEASE_TAG; sha256 = $env:INSTALLER_SHA256
+            rows = @{
+              ask_once = ($env:VERDICT -eq 'green'); yes_cmd_and_powershell = $true
+              not_now_ends = $true; failed_completion_keeps_script_running = $true
+              stop_system_tray = $true; uninstall_keeps_desktop_running = $true
+            }
+          } | ConvertTo-Json | Set-Content -Encoding utf8 $env:RESULT_PATH
+      - id: validate
+        continue-on-error: ${{ matrix.verdict == 'forced-red' }}
+        run: python -I scripts/windows_uia_gate.py validate
+      - name: Rehearse attachment locally only
+        shell: pwsh
+        id: attach
+        if: steps.validate.outcome == 'success'
+        env:
+          TESTED_SHA256: ${{ steps.validate.outputs.tested_sha256 }}
+          INSTALLER: ${{ steps.package.outputs.installer }}
+        run: |
+          python -I scripts/windows_uia_gate.py admit
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Copy-Item -LiteralPath $env:INSTALLER -Destination attached.fixture
+      - name: Prove the attach decision
+        shell: pwsh
+        env:
+          GATE: ${{ steps.validate.outcome }}
+          ATTACH: ${{ steps.attach.outcome }}
+        run: |
+          $green = $env:VERDICT -eq 'green'
+          if ($green) {
+            if ($env:GATE -ne 'success' -or $env:ATTACH -ne 'success') { throw 'Green did not attach' }
+          } elseif ($env:GATE -ne 'failure' -or $env:ATTACH -ne 'skipped') { throw 'Red did not block' }
+          if ((Test-Path attached.fixture) -ne $green) { throw 'Unexpected local attachment' }
+          "Dry run only: $env:VERDICT gate=$env:GATE attach=$env:ATTACH" >> $env:GITHUB_STEP_SUMMARY
+
   release-backstop:
+    if: ${{ !inputs.windows_gate_dry_run }}
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.inputs.outputs.tag }}
@@ -409,7 +507,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
-          ref: ${{ needs.release-backstop.outputs.source_sha }}
+          ref: ${{ needs.release-backstop.outputs.source_sha || '0000000000000000000000000000000000000000' }}
 
       - name: Checkout release verification
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -670,7 +768,7 @@ jobs:
           # Publish with the release tooling and installation guidance the
           # released source carries. The backstop pins the tag's exact source;
           # keep the history needed by notes and tag/source equality checks.
-          ref: ${{ needs.release-backstop.outputs.source_sha }}
+          ref: ${{ needs.release-backstop.outputs.source_sha || '0000000000000000000000000000000000000000' }}
           fetch-depth: 0
 
       - name: Resolve tag
