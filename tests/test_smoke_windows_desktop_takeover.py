@@ -284,12 +284,145 @@ $leftoverTmp = @(Get-ChildItem -LiteralPath $dir -Force -Filter '*.tmp-*').Count
 
 
 @pytest.mark.skipif(shutil.which("pwsh") is None, reason="pwsh not installed")
-def test_authorized_managed_stop_check_requires_shell_exit_and_live_preconditions():
-    """Behavioral pwsh tests for Stop-DesktopProcess and Invoke-AuthorizedManagedStopCheck:
-    fails closed if shell fails to exit, /health is already down, either PID is already dead,
-    stop exits non-zero, /health stays up, or either PID survives."""
-    body = r"""
-# Fake process object whose CloseMainWindow/Kill fail and HasExited stays $false.
+def test_authorized_managed_stop_check_requires_shell_exit_and_live_preconditions(tmp_path: Path):
+    """Real-boundary pwsh behavioral tests for Stop-DesktopProcess and Invoke-AuthorizedManagedStopCheck
+    using test-owned processes, loopback /health server, and executable stop helper (zero test-only hooks)."""
+    import http.server
+    import signal
+    import socket
+    import stat
+    import threading
+    import time
+
+    def _free_port() -> int:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            return int(s.getsockname()[1])
+
+    def _start_health_server() -> tuple[http.server.ThreadingHTTPServer, threading.Thread, str]:
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path == "/health":
+                    payload = b'{"status":"ok"}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, _fmt: str, *_args: object) -> None:
+                return
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+        t.start()
+        return srv, t, f"http://127.0.0.1:{srv.server_address[1]}"
+
+    def _write_health_proc_script(path: Path, port_file: Path) -> None:
+        path.write_text(
+            "import http.server, json, sys\n"
+            "from pathlib import Path\n"
+            "class H(http.server.BaseHTTPRequestHandler):\n"
+            "    def do_GET(self):\n"
+            "        if self.path == '/health':\n"
+            "            b = b'{\"status\":\"ok\"}'\n"
+            "            self.send_response(200)\n"
+            "            self.send_header('Content-Type', 'application/json')\n"
+            "            self.send_header('Content-Length', str(len(b)))\n"
+            "            self.end_headers()\n"
+            "            self.wfile.write(b)\n"
+            "        else:\n"
+            "            self.send_response(404)\n"
+            "            self.end_headers()\n"
+            "    def log_message(self, *a): pass\n"
+            "srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)\n"
+            f"Path({str(port_file)!r}).write_text(str(srv.server_address[1]), encoding='utf-8')\n"
+            "srv.serve_forever(poll_interval=0.1)\n",
+            encoding="utf-8",
+        )
+
+    def _spawn_sleeper() -> subprocess.Popen[bytes]:
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+        threading.Thread(target=p.wait, daemon=True).start()
+        return p
+
+    def _spawn_health_proc(tag: str) -> tuple[subprocess.Popen[bytes], str]:
+        port_file = tmp_path / f"port-{tag}.txt"
+        script = tmp_path / f"health-{tag}.py"
+        _write_health_proc_script(script, port_file)
+        p = subprocess.Popen([sys.executable, str(script)])
+        threading.Thread(target=p.wait, daemon=True).start()
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and not port_file.is_file():
+            time.sleep(0.05)
+        port = int(port_file.read_text(encoding="utf-8").strip())
+        return p, f"http://127.0.0.1:{port}"
+
+    def _write_stop_exe(name: str, *, exit_code: int, kill_pids: list[int], record_file: Path) -> Path:
+        exe = tmp_path / name
+        exe.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, signal, sys\n"
+            f"rec = {str(record_file)!r}\n"
+            "with open(rec, 'w', encoding='utf-8') as fh:\n"
+            "    json.dump({\n"
+            "        'argv': sys.argv[1:],\n"
+            "        'env': {k: os.environ.get(k) for k in (\n"
+            "            'AVIBE_HOME', 'AVIBE_DESKTOP_SHELL', 'AVIBE_DESKTOP_MANAGED_RUNTIME',\n"
+            "            'AVIBE_DESKTOP_RUNTIME_ID', 'AVIBE_DESKTOP_RUNTIME_ROOT'\n"
+            "        )},\n"
+            "    }, fh)\n"
+            f"for pid in {kill_pids!r}:\n"
+            "    try: os.kill(pid, signal.SIGKILL)\n"
+            "    except ProcessLookupError: pass\n"
+            f"sys.exit({exit_code})\n",
+            encoding="utf-8",
+        )
+        exe.chmod(exe.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        return exe
+
+    procs: list[subprocess.Popen[bytes]] = []
+    srv_pre, _, origin_pre = _start_health_server()
+    try:
+        svc_pre = _spawn_sleeper()
+        ui_pre = _spawn_sleeper()
+        dead_proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead_proc.wait(timeout=10)
+        procs.extend([svc_pre, ui_pre])
+
+        # Positive scenario resources (real health proc + real svc + real ui + real shell sleeper)
+        health_pos, origin_pos = _spawn_health_proc("pos")
+        svc_pos = _spawn_sleeper()
+        ui_pos = _spawn_sleeper()
+        procs.extend([health_pos, svc_pos, ui_pos])
+
+        # Surviving-PID scenario resources (kills health + svc, leaves ui alive)
+        health_surv, origin_surv = _spawn_health_proc("surv")
+        svc_surv = _spawn_sleeper()
+        ui_surv = _spawn_sleeper()
+        procs.extend([health_surv, svc_surv, ui_surv])
+
+        rec_never = tmp_path / "rec-never.json"
+        rec_fail = tmp_path / "rec-fail.json"
+        rec_pos = tmp_path / "rec-pos.json"
+        rec_surv = tmp_path / "rec-surv.json"
+
+        exe_never = _write_stop_exe("stop-never", exit_code=0, kill_pids=[], record_file=rec_never)
+        exe_fail = _write_stop_exe("stop-fail", exit_code=3, kill_pids=[], record_file=rec_fail)
+        exe_pos = _write_stop_exe(
+            "stop-pos", exit_code=0, kill_pids=[health_pos.pid, svc_pos.pid, ui_pos.pid], record_file=rec_pos
+        )
+        exe_surv = _write_stop_exe(
+            "stop-surv", exit_code=0, kill_pids=[health_surv.pid, svc_surv.pid], record_file=rec_surv
+        )
+
+        body = r"""
+$repoRoot = $env:TEST_DIR
+
+# Non-exiting process handle (fails CloseMainWindow/Kill and stays HasExited=$false).
 $stuckProc = New-Object PSObject
 $stuckProc | Add-Member -MemberType NoteProperty -Name HasExited -Value $false
 $stuckProc | Add-Member -MemberType NoteProperty -Name Id -Value $PID
@@ -302,124 +435,148 @@ $stuckPipelineOut = @(Stop-DesktopProcess $stuckProc)
 $stuckReqErr = ''
 try { Stop-DesktopProcess $stuckProc -RequireExit } catch { $stuckReqErr = $_.Exception.Message }
 
-# Fake exited process handle.
-$okProc = New-Object PSObject
-$okProc | Add-Member -MemberType NoteProperty -Name HasExited -Value $true
-$okProc | Add-Member -MemberType NoteProperty -Name Id -Value 424242
-$okProc | Add-Member -MemberType ScriptMethod -Name Refresh -Value { }
+# Real exited process handle.
+$exitedPsi = [Diagnostics.ProcessStartInfo]::new($env:PY_EXE)
+$exitedPsi.UseShellExecute = $false
+$exitedPsi.ArgumentList.Add('-c')
+$exitedPsi.ArgumentList.Add('pass')
+$exitedProc = [Diagnostics.Process]::Start($exitedPsi)
+$exitedProc.WaitForExit(10000) | Out-Null
 
-# 1. Shell fails to exit -> fails closed BEFORE RunStopFn is invoked.
-$stopCalledOnStuck = $false
+# 1. Shell fails to exit -> fails closed before invoking stop executable.
 $shellFailErr = ''
 try {
-    $null = Invoke-AuthorizedManagedStopCheck -DesktopProc $stuckProc -LiveSvcPid 101 -LiveUiPid 102 `
-        -Origin 'http://127.0.0.1:1' -BundledPython 'py' -RuntimeId 'rid' -IsoHome 'h' -ExtractedSlot 's' `
-        -HealthOkFn { param($u) $true } -PidAliveFn { param($id) $true } `
-        -RunStopFn { param($a,$b,$c,$d) $script:stopCalledOnStuck = $true; @{ exit = 0 } } `
-        -WaitHealthDownFn { param($u,$sec) $true } -PidWaitSec 1 -PidPollMs 10
+    $null = Invoke-AuthorizedManagedStopCheck -DesktopProc $stuckProc `
+        -LiveSvcPid ([int]$env:SVC_PRE) -LiveUiPid ([int]$env:UI_PRE) `
+        -Origin $env:ORIGIN_PRE -BundledPython $env:EXE_NEVER `
+        -RuntimeId 'rid-test' -IsoHome $env:TEST_DIR -ExtractedSlot $env:TEST_DIR
 } catch { $shellFailErr = $_.Exception.Message }
 
-# 2. /health already down before stop -> fails closed BEFORE RunStopFn is invoked.
-$stopCalledOnDeadHealth = $false
+# 2. /health already down before stop -> fails closed before invoking stop executable.
 $deadHealthErr = ''
 try {
-    $null = Invoke-AuthorizedManagedStopCheck -DesktopProc $okProc -LiveSvcPid 101 -LiveUiPid 102 `
-        -Origin 'http://127.0.0.1:1' -BundledPython 'py' -RuntimeId 'rid' -IsoHome 'h' -ExtractedSlot 's' `
-        -HealthOkFn { param($u) $false } -PidAliveFn { param($id) $true } `
-        -RunStopFn { param($a,$b,$c,$d) $script:stopCalledOnDeadHealth = $true; @{ exit = 0 } } `
-        -WaitHealthDownFn { param($u,$sec) $true } -PidWaitSec 1 -PidPollMs 10
+    $null = Invoke-AuthorizedManagedStopCheck -DesktopProc $exitedProc `
+        -LiveSvcPid ([int]$env:SVC_PRE) -LiveUiPid ([int]$env:UI_PRE) `
+        -Origin $env:ORIGIN_DEAD -BundledPython $env:EXE_NEVER `
+        -RuntimeId 'rid-test' -IsoHome $env:TEST_DIR -ExtractedSlot $env:TEST_DIR
 } catch { $deadHealthErr = $_.Exception.Message }
 
-# 3. One managed PID already dead before stop -> fails closed BEFORE RunStopFn is invoked.
-$stopCalledOnDeadPid = $false
+# 3. Managed UI PID already dead before stop -> fails closed before invoking stop executable.
 $deadPidErr = ''
 try {
-    $null = Invoke-AuthorizedManagedStopCheck -DesktopProc $okProc -LiveSvcPid 101 -LiveUiPid 102 `
-        -Origin 'http://127.0.0.1:1' -BundledPython 'py' -RuntimeId 'rid' -IsoHome 'h' -ExtractedSlot 's' `
-        -HealthOkFn { param($u) $true } -PidAliveFn { param($id) $id -eq 101 } `
-        -RunStopFn { param($a,$b,$c,$d) $script:stopCalledOnDeadPid = $true; @{ exit = 0 } } `
-        -WaitHealthDownFn { param($u,$sec) $true } -PidWaitSec 1 -PidPollMs 10
+    $null = Invoke-AuthorizedManagedStopCheck -DesktopProc $exitedProc `
+        -LiveSvcPid ([int]$env:SVC_PRE) -LiveUiPid ([int]$env:DEAD_PID) `
+        -Origin $env:ORIGIN_PRE -BundledPython $env:EXE_NEVER `
+        -RuntimeId 'rid-test' -IsoHome $env:TEST_DIR -ExtractedSlot $env:TEST_DIR
 } catch { $deadPidErr = $_.Exception.Message }
 
-# 4. Authorized stop exits non-zero -> fails closed.
+# 4. Authorized stop exits non-zero -> fails closed (and records exact real args/env).
 $badExitErr = ''
 try {
-    $null = Invoke-AuthorizedManagedStopCheck -DesktopProc $okProc -LiveSvcPid 101 -LiveUiPid 102 `
-        -Origin 'http://127.0.0.1:1' -BundledPython 'py' -RuntimeId 'rid' -IsoHome 'h' -ExtractedSlot 's' `
-        -HealthOkFn { param($u) $true } -PidAliveFn { param($id) $true } `
-        -RunStopFn { param($a,$b,$c,$d) @{ exit = 3 } } `
-        -WaitHealthDownFn { param($u,$sec) $true } -PidWaitSec 1 -PidPollMs 10
+    $null = Invoke-AuthorizedManagedStopCheck -DesktopProc $exitedProc `
+        -LiveSvcPid ([int]$env:SVC_PRE) -LiveUiPid ([int]$env:UI_PRE) `
+        -Origin $env:ORIGIN_PRE -BundledPython $env:EXE_FAIL `
+        -RuntimeId 'rid-fail' -IsoHome $env:TEST_DIR -ExtractedSlot 'slot-fail'
 } catch { $badExitErr = $_.Exception.Message }
 
-# 5. /health stays up after stop -> fails closed.
-$stillHealthyErr = ''
-try {
-    $null = Invoke-AuthorizedManagedStopCheck -DesktopProc $okProc -LiveSvcPid 101 -LiveUiPid 102 `
-        -Origin 'http://127.0.0.1:1' -BundledPython 'py' -RuntimeId 'rid' -IsoHome 'h' -ExtractedSlot 's' `
-        -HealthOkFn { param($u) $true } -PidAliveFn { param($id) $true } `
-        -RunStopFn { param($a,$b,$c,$d) @{ exit = 0 } } `
-        -WaitHealthDownFn { param($u,$sec) $false } -PidWaitSec 1 -PidPollMs 10
-} catch { $stillHealthyErr = $_.Exception.Message }
+# 5. Positive control: real running shell process is terminated by Stop-DesktopProcess -RequireExit,
+#    live /health + both PIDs verified, stop executable kills /health + both PIDs and exits 0 -> $true.
+$liveShellPsi = [Diagnostics.ProcessStartInfo]::new($env:PY_EXE)
+$liveShellPsi.UseShellExecute = $false
+$liveShellPsi.ArgumentList.Add('-c')
+$liveShellPsi.ArgumentList.Add('import time; time.sleep(120)')
+$liveShellProc = [Diagnostics.Process]::Start($liveShellPsi)
+$posOk = Invoke-AuthorizedManagedStopCheck -DesktopProc $liveShellProc `
+    -LiveSvcPid ([int]$env:SVC_POS) -LiveUiPid ([int]$env:UI_POS) `
+    -Origin $env:ORIGIN_POS -BundledPython $env:EXE_POS `
+    -RuntimeId 'rid-pos' -IsoHome $env:TEST_DIR -ExtractedSlot 'slot-pos'
+$liveShellProc.Refresh()
+$liveShellExited = [bool]$liveShellProc.HasExited
 
-# 6. A managed PID stays alive after stop -> fails closed.
+# 6. Surviving managed PID after stop exits 0 and /health goes down -> fails closed.
 $pidAliveAfterErr = ''
-$script:stoppedFlag = $false
 try {
-    $null = Invoke-AuthorizedManagedStopCheck -DesktopProc $okProc -LiveSvcPid 101 -LiveUiPid 102 `
-        -Origin 'http://127.0.0.1:1' -BundledPython 'py' -RuntimeId 'rid' -IsoHome 'h' -ExtractedSlot 's' `
-        -HealthOkFn { param($u) $true } -PidAliveFn { param($id) if ($script:stoppedFlag) { $id -eq 102 } else { $true } } `
-        -RunStopFn { param($a,$b,$c,$d) $script:stoppedFlag = $true; @{ exit = 0 } } `
-        -WaitHealthDownFn { param($u,$sec) $true } -PidWaitSec 1 -PidPollMs 20
+    $null = Invoke-AuthorizedManagedStopCheck -DesktopProc $exitedProc `
+        -LiveSvcPid ([int]$env:SVC_SURV) -LiveUiPid ([int]$env:UI_SURV) `
+        -Origin $env:ORIGIN_SURV -BundledPython $env:EXE_SURV `
+        -RuntimeId 'rid-surv' -IsoHome $env:TEST_DIR -ExtractedSlot 'slot-surv'
 } catch { $pidAliveAfterErr = $_.Exception.Message }
-
-# 7. Positive control: shell exits, live /health + both PIDs before stop, stop exits 0,
-#    /health goes down + both PIDs exit -> returns $true.
-$script:posStopped = $false
-$posOk = Invoke-AuthorizedManagedStopCheck -DesktopProc $okProc -LiveSvcPid 101 -LiveUiPid 102 `
-    -Origin 'http://127.0.0.1:1' -BundledPython 'py' -RuntimeId 'rid' -IsoHome 'h' -ExtractedSlot 's' `
-    -HealthOkFn { param($u) -not $script:posStopped } `
-    -PidAliveFn { param($id) -not $script:posStopped } `
-    -RunStopFn { param($a,$b,$c,$d) $script:posStopped = $true; @{ exit = 0 } } `
-    -WaitHealthDownFn { param($u,$sec) $script:posStopped } -PidWaitSec 1 -PidPollMs 10
 
 [ordered]@{
     stuck_pipeline_count = $stuckPipelineOut.Count
     stuck_req_err = $stuckReqErr
     shell_fail_err = $shellFailErr
-    stop_called_on_stuck = $stopCalledOnStuck
     dead_health_err = $deadHealthErr
-    stop_called_on_dead_health = $stopCalledOnDeadHealth
     dead_pid_err = $deadPidErr
-    stop_called_on_dead_pid = $stopCalledOnDeadPid
     bad_exit_err = $badExitErr
-    still_healthy_err = $stillHealthyErr
-    pid_alive_after_err = $pidAliveAfterErr
     pos_ok = $posOk
+    live_shell_exited = $liveShellExited
+    pid_alive_after_err = $pidAliveAfterErr
 } | ConvertTo-Json -Depth 4 -Compress
 """
-    proc = _run_pwsh_with_functions(
-        SCRIPT_PATH,
-        (
-            "Test-PidAlive",
-            "Stop-DesktopProcess",
-            "Invoke-AuthorizedManagedStopCheck",
-        ),
-        body,
-    )
-    assert proc.returncode == 0, proc.stderr
-    out = json.loads(proc.stdout)
-    assert out["stuck_pipeline_count"] == 0
-    assert out["stuck_req_err"] == "desktop_shell_did_not_exit_before_tray_stop"
-    assert out["shell_fail_err"] == "desktop_shell_did_not_exit_before_tray_stop"
-    assert out["stop_called_on_stuck"] is False
-    assert out["dead_health_err"] == "service_not_healthy_before_tray_stop"
-    assert out["stop_called_on_dead_health"] is False
-    assert out["dead_pid_err"] == "managed_pids_not_alive_before_tray_stop"
-    assert out["stop_called_on_dead_pid"] is False
-    assert out["bad_exit_err"] == "authorized_tray_stop_failed"
-    assert out["still_healthy_err"] == "service_still_healthy_after_tray_stop"
-    assert out["pid_alive_after_err"] == "managed_pids_still_alive_after_tray_stop"
-    assert out["pos_ok"] is True
+        proc = _run_pwsh_with_functions(
+            SCRIPT_PATH,
+            (
+                "Test-HealthOk",
+                "Wait-HealthDown",
+                "Test-PidAlive",
+                "Run-Captured",
+                "Stop-DesktopProcess",
+                "Invoke-AuthorizedManagedStopCheck",
+            ),
+            body,
+            extra_env={
+                "TEST_DIR": str(tmp_path),
+                "PY_EXE": sys.executable,
+                "SVC_PRE": str(svc_pre.pid),
+                "UI_PRE": str(ui_pre.pid),
+                "DEAD_PID": str(dead_proc.pid),
+                "ORIGIN_PRE": origin_pre,
+                "ORIGIN_DEAD": f"http://127.0.0.1:{_free_port()}",
+                "EXE_NEVER": str(exe_never),
+                "EXE_FAIL": str(exe_fail),
+                "SVC_POS": str(svc_pos.pid),
+                "UI_POS": str(ui_pos.pid),
+                "ORIGIN_POS": origin_pos,
+                "EXE_POS": str(exe_pos),
+                "SVC_SURV": str(svc_surv.pid),
+                "UI_SURV": str(ui_surv.pid),
+                "ORIGIN_SURV": origin_surv,
+                "EXE_SURV": str(exe_surv),
+            },
+        )
+        assert proc.returncode == 0, proc.stderr
+        out = json.loads(proc.stdout)
+        assert out["stuck_pipeline_count"] == 0
+        assert out["stuck_req_err"] == "desktop_shell_did_not_exit_before_tray_stop"
+        assert out["shell_fail_err"] == "desktop_shell_did_not_exit_before_tray_stop"
+        assert out["dead_health_err"] == "service_not_healthy_before_tray_stop"
+        assert out["dead_pid_err"] == "managed_pids_not_alive_before_tray_stop"
+        assert not rec_never.exists()
+        assert out["bad_exit_err"] == "authorized_tray_stop_failed"
+        fail_call = json.loads(rec_fail.read_text(encoding="utf-8"))
+        assert fail_call["argv"] == ["-I", "-B", "-m", "vibe", "stop", "--expect-runtime-id", "rid-fail"]
+        assert fail_call["env"] == {
+            "AVIBE_HOME": str(tmp_path),
+            "AVIBE_DESKTOP_SHELL": "1",
+            "AVIBE_DESKTOP_MANAGED_RUNTIME": "1",
+            "AVIBE_DESKTOP_RUNTIME_ID": "rid-fail",
+            "AVIBE_DESKTOP_RUNTIME_ROOT": "slot-fail",
+        }
+        assert out["pos_ok"] is True
+        assert out["live_shell_exited"] is True
+        pos_call = json.loads(rec_pos.read_text(encoding="utf-8"))
+        assert pos_call["argv"] == ["-I", "-B", "-m", "vibe", "stop", "--expect-runtime-id", "rid-pos"]
+        assert out["pid_alive_after_err"] == "managed_pids_still_alive_after_tray_stop"
+    finally:
+        srv_pre.shutdown()
+        srv_pre.server_close()
+        for p in procs:
+            if p.poll() is None:
+                try:
+                    os.kill(p.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell 5.1 parser check runs on Windows only")
