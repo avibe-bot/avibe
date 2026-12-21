@@ -11,6 +11,27 @@
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
+function Remove-PreexistingResultPath([string]$TargetPath) {
+    if ([string]::IsNullOrWhiteSpace($TargetPath)) {
+        throw 'result_path_empty'
+    }
+    if (-not [System.IO.Path]::IsPathRooted($TargetPath) -or -not [System.IO.Path]::IsPathFullyQualified($TargetPath)) {
+        throw 'result_path_must_be_absolute'
+    }
+    if (Test-Path -LiteralPath $TargetPath) {
+        Remove-Item -LiteralPath $TargetPath -Force
+    }
+    if (Test-Path -LiteralPath $TargetPath) {
+        throw 'preexisting_result_path_cannot_be_removed'
+    }
+}
+
+# Remove any pre-existing ResultPath as the very first action (before runner/tag/tool checks)
+# so no non-zero exit path can ever leave a stale result file behind.
+if (-not [string]::IsNullOrWhiteSpace($ResultPath)) {
+    Remove-PreexistingResultPath $ResultPath
+}
+
 # Pop GitHub tokens immediately so no child process (uv, pwsh, cmd, powershell, Avibe) inherits them.
 Remove-Item Env:GITHUB_TOKEN, Env:GH_TOKEN -ErrorAction SilentlyContinue
 
@@ -303,11 +324,21 @@ function Invoke-AuthorizedManagedStopCheck {
     )
     if ($null -eq $DesktopProc) { throw 'desktop_shell_handle_missing_before_tray_stop' }
     Stop-DesktopProcess $DesktopProc -RequireExit
-    # Assert live /health and both managed PIDs are STILL alive immediately BEFORE
-    # invoking the authorized `--expect-runtime-id` stop so exit 0 cannot pass on
-    # an already-dead service.
+    # Assert live /health, matching /ready desktop_runtime_id, and both managed PID files +
+    # live PIDs immediately BEFORE invoking the authorized `--expect-runtime-id` stop so
+    # exit 0 cannot pass on an already-dead or mismatched service.
     if (-not (Test-HealthOk $Origin)) { throw 'service_not_healthy_before_tray_stop' }
+    $readyBefore = Get-ReadyJson $Origin
+    if ($null -eq $readyBefore -or
+        (Get-JsonProp $readyBefore 'ready') -ne $true -or
+        (Get-JsonProp $readyBefore 'desktop_runtime_id') -cne $RuntimeId) {
+        throw 'ready_runtime_id_mismatch_before_tray_stop'
+    }
+    $runtimeDir = Join-Path $IsoHome 'runtime'
+    $curSvcPid = Read-PidFile (Join-Path $runtimeDir 'vibe.pid')
+    $curUiPid = Read-PidFile (Join-Path $runtimeDir 'vibe-ui.pid')
     if ($LiveSvcPid -le 0 -or $LiveUiPid -le 0 -or
+        $curSvcPid -ne $LiveSvcPid -or $curUiPid -ne $LiveUiPid -or
         -not (Test-PidAlive $LiveSvcPid) -or -not (Test-PidAlive $LiveUiPid)) {
         throw 'managed_pids_not_alive_before_tray_stop'
     }
@@ -418,15 +449,6 @@ function Assert-InstallerHashesMatch([string]$StagedPath, [string]$SourcePath, [
         if (-not (Test-Path -LiteralPath $SourcePath -PathType Leaf)) { throw 'source_installer_missing' }
         $sourceNow = (Get-FileHash -LiteralPath $SourcePath -Algorithm SHA256).Hash.ToLowerInvariant()
         if ($sourceNow -cne $ExpectedSha256) { throw 'source_installer_sha256_drifted' }
-    }
-}
-
-function Remove-PreexistingResultPath([string]$TargetPath) {
-    if (Test-Path -LiteralPath $TargetPath) {
-        Remove-Item -LiteralPath $TargetPath -Force
-    }
-    if (Test-Path -LiteralPath $TargetPath) {
-        throw 'preexisting_result_path_cannot_be_removed'
     }
 }
 
@@ -759,6 +781,7 @@ if ($effectiveMode -eq 'stage2_gate') {
         Start-Sleep -Seconds 5
         $relaunchAfterDecline = Invoke-UiaHelper $desktopProc.Id 'check-text' @{
             ForbiddenTextsFile = $askTitleOnlyFile
+            HoldSec = 15
             TimeoutSec = 30
         }
         if ($relaunchAfterDecline.exit -ne 0) { throw 'ask_reappeared_after_decline' }
@@ -903,6 +926,7 @@ if ($effectiveMode -eq 'stage2_gate') {
         Start-Sleep -Seconds 4
         $relaunchAfterAccept = Invoke-UiaHelper $desktopProc.Id 'check-text' @{
             ForbiddenTextsFile = $askTitleOnlyFile
+            HoldSec = 15
             TimeoutSec = 30
         }
         if ($relaunchAfterAccept.exit -ne 0) { throw 'ask_reappeared_after_accept' }
@@ -1121,6 +1145,7 @@ if ($effectiveMode -eq 'rc8_no_ask') {
         Start-Sleep -Seconds 4
         $deskHomeUia = Invoke-UiaHelper $desktopProc.Id 'check-text' @{
             ForbiddenTextsFile = $forbiddenFile
+            HoldSec = 10
             TimeoutSec = 30
         }
         $deskSetUia = Invoke-UiaHelper $desktopProc.Id 'open-settings' @{
@@ -1208,6 +1233,7 @@ if ($effectiveMode -eq 'rc8_no_ask') {
         Start-Sleep -Seconds 6
         $scrHomeUia = Invoke-UiaHelper $desktopProc.Id 'check-text' @{
             ForbiddenTextsFile = $forbiddenFile
+            HoldSec = 10
             TimeoutSec = 35
         }
         $scrSetUia = Invoke-UiaHelper $desktopProc.Id 'open-settings' @{

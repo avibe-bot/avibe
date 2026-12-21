@@ -9,6 +9,7 @@ param(
     [switch] $WaitForExpected,
     [switch] $WaitForAbsent,
     [switch] $ScrollToFind,
+    [int] $HoldSec = 0,
     [int] $MinNodes = 15,
     [int] $TimeoutSec = 30,
     [Parameter(Mandatory)][string] $OutputPath
@@ -222,6 +223,34 @@ function Evaluate-UiaSnapshot($Snapshot, [string]$ActionName, [string[]]$Expecte
     }
 }
 
+function Step-CheckTextHoldState([hashtable]$State, $Eval, [int]$HoldWindowSec, [double]$ElapsedSec) {
+    if ([bool]$State.failed) { return $State }
+    $hasAbsence = ([int]$State.forbidden_count -gt 0)
+    if ($hasAbsence -and [int]$Eval.read_error_count -gt 0) {
+        $State.failed = $true
+        $State.error = 'uia_read_errors_during_absence_check'
+        $State.read_errors_total = [int]$State.read_errors_total + [int]$Eval.read_error_count
+        return $State
+    }
+    if ($hasAbsence -and [int]$Eval.forbidden_hit_count -gt 0) {
+        $State.failed = $true
+        $State.error = 'forbidden_text_seen_during_hold'
+        $State.forbidden_hits_total = [int]$State.forbidden_hits_total + [int]$Eval.forbidden_hit_count
+        return $State
+    }
+    if (-not [bool]$State.hydrated_seen -and [bool]$Eval.hydrated) {
+        $State.hydrated_seen = $true
+        $State.hydrated_at_sec = $ElapsedSec
+    }
+    if ([bool]$State.hydrated_seen) {
+        $State.polls_since_hydrated = [int]$State.polls_since_hydrated + 1
+        if ($HoldWindowSec -le 0 -or (($ElapsedSec - [double]$State.hydrated_at_sec) -ge $HoldWindowSec -and [int]$State.polls_since_hydrated -ge 2)) {
+            $State.hold_completed = $true
+        }
+    }
+    return $State
+}
+
 function Walk-Tree([IntPtr]$Hwnd, [string]$VerHint, [string]$BtnRegex) {
     $root = [System.Windows.Automation.AutomationElement]::FromHandle($Hwnd)
     $all = $root.FindAll(
@@ -366,7 +395,21 @@ try {
 
     $tree = $null
     $eval = $null
-    $pollDeadline = (Get-Date).AddSeconds($TimeoutSec)
+    $useHold = ($Action -eq 'check-text' -and $HoldSec -gt 0)
+    $holdState = @{
+        forbidden_count = $forbiddenTexts.Count
+        hydrated_seen = $false
+        hydrated_at_sec = 0.0
+        polls_since_hydrated = 0
+        forbidden_hits_total = 0
+        read_errors_total = 0
+        failed = $false
+        hold_completed = $false
+        error = $null
+    }
+    $holdClock = [Diagnostics.Stopwatch]::StartNew()
+    $extraHoldSec = if ($useHold) { $HoldSec } else { 0 }
+    $pollDeadline = (Get-Date).AddSeconds($TimeoutSec + $extraHoldSec)
     while ((Get-Date) -lt $pollDeadline) {
         $tree = Walk-Tree $hwnd $VersionHint $effectiveBtnRegex
         $eval = Evaluate-UiaSnapshot $tree $Action $expectedTexts $forbiddenTexts $MinNodes
@@ -381,7 +424,12 @@ try {
         } elseif ($Action -eq 'open-settings') {
             $ready = $eval.hydrated -and ((@($tree.matched_buttons).Count -gt 0) -or ($expectedTexts.Count -gt 0 -and $eval.expected_matched_count -eq $expectedTexts.Count))
         } elseif ($Action -eq 'check-text') {
-            if ($WaitForExpected) {
+            if ($useHold) {
+                $holdState = Step-CheckTextHoldState $holdState $eval $HoldSec $holdClock.Elapsed.TotalSeconds
+                if ($holdState.failed -or $holdState.hold_completed) {
+                    $ready = $true
+                }
+            } elseif ($WaitForExpected) {
                 $ready = $eval.hydrated -and $absenceClean -and ($eval.expected_matched_count -eq $expectedTexts.Count) -and ($eval.forbidden_hit_count -eq 0)
             } elseif ($WaitForAbsent) {
                 $ready = $eval.hydrated -and $absenceClean -and ($eval.forbidden_hit_count -eq 0)
@@ -440,8 +488,27 @@ try {
         $result.ok = $eval.ok
         $result.error = $eval.error
     } elseif ($Action -eq 'check-text') {
-        $result.ok = $eval.ok
-        $result.error = $eval.error
+        if ($useHold) {
+            if ($holdState.failed) {
+                $result.ok = $false
+                $result.error = $holdState.error
+                if ([int]$holdState.forbidden_hits_total -gt [int]$result.forbidden_hit_count) {
+                    $result.forbidden_hit_count = [int]$holdState.forbidden_hits_total
+                }
+                if ([int]$holdState.read_errors_total -gt [int]$result.read_error_count) {
+                    $result.read_error_count = [int]$holdState.read_errors_total
+                }
+            } elseif (-not $holdState.hold_completed) {
+                $result.ok = $false
+                $result.error = 'hold_window_not_completed'
+            } else {
+                $result.ok = $eval.ok
+                $result.error = $eval.error
+            }
+        } else {
+            $result.ok = $eval.ok
+            $result.error = $eval.error
+        }
     } elseif ($Action -eq 'open-settings') {
         if ($expectedTexts.Count -gt 0 -and $eval.expected_matched_count -eq $expectedTexts.Count) {
             $result.pattern_used = 'already_open'

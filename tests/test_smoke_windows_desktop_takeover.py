@@ -298,11 +298,18 @@ def test_authorized_managed_stop_check_requires_shell_exit_and_live_precondition
             s.bind(("127.0.0.1", 0))
             return int(s.getsockname()[1])
 
-    def _start_health_server() -> tuple[http.server.ThreadingHTTPServer, threading.Thread, str]:
+    def _start_health_server(runtime_id: str) -> tuple[http.server.ThreadingHTTPServer, threading.Thread, str]:
         class _Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self) -> None:  # noqa: N802
                 if self.path == "/health":
                     payload = b'{"status":"ok"}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                elif self.path == "/ready":
+                    payload = json.dumps({"ready": True, "desktop_runtime_id": runtime_id}).encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(payload)))
@@ -320,10 +327,11 @@ def test_authorized_managed_stop_check_requires_shell_exit_and_live_precondition
         t.start()
         return srv, t, f"http://127.0.0.1:{srv.server_address[1]}"
 
-    def _write_health_proc_script(path: Path, port_file: Path) -> None:
+    def _write_health_proc_script(path: Path, port_file: Path, runtime_id: str) -> None:
         path.write_text(
             "import http.server, json, sys\n"
             "from pathlib import Path\n"
+            f"READY_BODY = json.dumps({{'ready': True, 'desktop_runtime_id': {runtime_id!r}}}).encode('utf-8')\n"
             "class H(http.server.BaseHTTPRequestHandler):\n"
             "    def do_GET(self):\n"
             "        if self.path == '/health':\n"
@@ -333,6 +341,12 @@ def test_authorized_managed_stop_check_requires_shell_exit_and_live_precondition
             "            self.send_header('Content-Length', str(len(b)))\n"
             "            self.end_headers()\n"
             "            self.wfile.write(b)\n"
+            "        elif self.path == '/ready':\n"
+            "            self.send_response(200)\n"
+            "            self.send_header('Content-Type', 'application/json')\n"
+            "            self.send_header('Content-Length', str(len(READY_BODY)))\n"
+            "            self.end_headers()\n"
+            "            self.wfile.write(READY_BODY)\n"
             "        else:\n"
             "            self.send_response(404)\n"
             "            self.end_headers()\n"
@@ -348,10 +362,10 @@ def test_authorized_managed_stop_check_requires_shell_exit_and_live_precondition
         threading.Thread(target=p.wait, daemon=True).start()
         return p
 
-    def _spawn_health_proc(tag: str) -> tuple[subprocess.Popen[bytes], str]:
+    def _spawn_health_proc(tag: str, runtime_id: str) -> tuple[subprocess.Popen[bytes], str]:
         port_file = tmp_path / f"port-{tag}.txt"
         script = tmp_path / f"health-{tag}.py"
-        _write_health_proc_script(script, port_file)
+        _write_health_proc_script(script, port_file, runtime_id)
         p = subprocess.Popen([sys.executable, str(script)])
         threading.Thread(target=p.wait, daemon=True).start()
         deadline = time.monotonic() + 10.0
@@ -359,6 +373,14 @@ def test_authorized_managed_stop_check_requires_shell_exit_and_live_precondition
             time.sleep(0.05)
         port = int(port_file.read_text(encoding="utf-8").strip())
         return p, f"http://127.0.0.1:{port}"
+
+    def _make_home_with_pids(tag: str, svc_pid: int, ui_pid: int) -> Path:
+        h = tmp_path / f"home-{tag}"
+        r = h / "runtime"
+        r.mkdir(parents=True, exist_ok=True)
+        (r / "vibe.pid").write_text(f"{svc_pid}\n", encoding="utf-8")
+        (r / "vibe-ui.pid").write_text(f"{ui_pid}\n", encoding="utf-8")
+        return h
 
     def _write_stop_exe(name: str, *, exit_code: int, kill_pids: list[int], record_file: Path) -> Path:
         venv_dir = tmp_path / f"{name}-venv"
@@ -390,25 +412,29 @@ def test_authorized_managed_stop_check_requires_shell_exit_and_live_precondition
         return venv_dir / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
 
     procs: list[subprocess.Popen[bytes]] = []
-    srv_pre, _, origin_pre = _start_health_server()
+    srv_pre, _, origin_pre = _start_health_server("rid-fail")
     try:
         svc_pre = _spawn_sleeper()
         ui_pre = _spawn_sleeper()
         dead_proc = subprocess.Popen([sys.executable, "-c", "pass"])
         dead_proc.wait(timeout=10)
         procs.extend([svc_pre, ui_pre])
+        home_pre = _make_home_with_pids("pre", svc_pre.pid, ui_pre.pid)
+        home_dead_ui = _make_home_with_pids("dead-ui", svc_pre.pid, dead_proc.pid)
 
         # Positive scenario resources (real health proc + real svc + real ui + real shell sleeper)
-        health_pos, origin_pos = _spawn_health_proc("pos")
+        health_pos, origin_pos = _spawn_health_proc("pos", "rid-pos")
         svc_pos = _spawn_sleeper()
         ui_pos = _spawn_sleeper()
         procs.extend([health_pos, svc_pos, ui_pos])
+        home_pos = _make_home_with_pids("pos", svc_pos.pid, ui_pos.pid)
 
         # Surviving-PID scenario resources (kills health + svc, leaves ui alive)
-        health_surv, origin_surv = _spawn_health_proc("surv")
+        health_surv, origin_surv = _spawn_health_proc("surv", "rid-surv")
         svc_surv = _spawn_sleeper()
         ui_surv = _spawn_sleeper()
         procs.extend([health_surv, svc_surv, ui_surv])
+        home_surv = _make_home_with_pids("surv", svc_surv.pid, ui_surv.pid)
 
         rec_never = tmp_path / "rec-never.json"
         rec_fail = tmp_path / "rec-fail.json"
@@ -454,7 +480,7 @@ try {
     $null = Invoke-AuthorizedManagedStopCheck -DesktopProc $stuckProc `
         -LiveSvcPid ([int]$env:SVC_PRE) -LiveUiPid ([int]$env:UI_PRE) `
         -Origin $env:ORIGIN_PRE -BundledPython $env:EXE_NEVER `
-        -RuntimeId 'rid-test' -IsoHome $env:TEST_DIR -ExtractedSlot $env:TEST_DIR
+        -RuntimeId 'rid-fail' -IsoHome $env:HOME_PRE -ExtractedSlot $env:TEST_DIR
 } catch { $shellFailErr = $_.Exception.Message }
 
 # 2. /health already down before stop -> fails closed before invoking stop executable.
@@ -463,8 +489,17 @@ try {
     $null = Invoke-AuthorizedManagedStopCheck -DesktopProc $exitedProc `
         -LiveSvcPid ([int]$env:SVC_PRE) -LiveUiPid ([int]$env:UI_PRE) `
         -Origin $env:ORIGIN_DEAD -BundledPython $env:EXE_NEVER `
-        -RuntimeId 'rid-test' -IsoHome $env:TEST_DIR -ExtractedSlot $env:TEST_DIR
+        -RuntimeId 'rid-fail' -IsoHome $env:HOME_PRE -ExtractedSlot $env:TEST_DIR
 } catch { $deadHealthErr = $_.Exception.Message }
+
+# 2b. /ready desktop_runtime_id mismatch right before stop -> fails closed before invoking stop.
+$ridMismatchErr = ''
+try {
+    $null = Invoke-AuthorizedManagedStopCheck -DesktopProc $exitedProc `
+        -LiveSvcPid ([int]$env:SVC_PRE) -LiveUiPid ([int]$env:UI_PRE) `
+        -Origin $env:ORIGIN_PRE -BundledPython $env:EXE_NEVER `
+        -RuntimeId 'rid-wrong' -IsoHome $env:HOME_PRE -ExtractedSlot $env:TEST_DIR
+} catch { $ridMismatchErr = $_.Exception.Message }
 
 # 3. Managed UI PID already dead before stop -> fails closed before invoking stop executable.
 $deadPidErr = ''
@@ -472,7 +507,7 @@ try {
     $null = Invoke-AuthorizedManagedStopCheck -DesktopProc $exitedProc `
         -LiveSvcPid ([int]$env:SVC_PRE) -LiveUiPid ([int]$env:DEAD_PID) `
         -Origin $env:ORIGIN_PRE -BundledPython $env:EXE_NEVER `
-        -RuntimeId 'rid-test' -IsoHome $env:TEST_DIR -ExtractedSlot $env:TEST_DIR
+        -RuntimeId 'rid-fail' -IsoHome $env:HOME_DEAD_UI -ExtractedSlot $env:TEST_DIR
 } catch { $deadPidErr = $_.Exception.Message }
 
 # 4. Authorized stop exits non-zero -> fails closed (and records exact real args/env).
@@ -481,11 +516,12 @@ try {
     $null = Invoke-AuthorizedManagedStopCheck -DesktopProc $exitedProc `
         -LiveSvcPid ([int]$env:SVC_PRE) -LiveUiPid ([int]$env:UI_PRE) `
         -Origin $env:ORIGIN_PRE -BundledPython $env:EXE_FAIL `
-        -RuntimeId 'rid-fail' -IsoHome $env:TEST_DIR -ExtractedSlot 'slot-fail'
+        -RuntimeId 'rid-fail' -IsoHome $env:HOME_PRE -ExtractedSlot 'slot-fail'
 } catch { $badExitErr = $_.Exception.Message }
 
 # 5. Positive control: real running shell process is terminated by Stop-DesktopProcess -RequireExit,
-#    live /health + both PIDs verified, stop executable kills /health + both PIDs and exits 0 -> $true.
+#    live /health + matching /ready runtime_id + both PID files/processes verified,
+#    stop executable kills /health + both PIDs and exits 0 -> $true.
 $liveShellPsi = [Diagnostics.ProcessStartInfo]::new($env:PY_EXE)
 $liveShellPsi.UseShellExecute = $false
 $liveShellPsi.ArgumentList.Add('-c')
@@ -494,7 +530,7 @@ $liveShellProc = [Diagnostics.Process]::Start($liveShellPsi)
 $posOk = Invoke-AuthorizedManagedStopCheck -DesktopProc $liveShellProc `
     -LiveSvcPid ([int]$env:SVC_POS) -LiveUiPid ([int]$env:UI_POS) `
     -Origin $env:ORIGIN_POS -BundledPython $env:EXE_POS `
-    -RuntimeId 'rid-pos' -IsoHome $env:TEST_DIR -ExtractedSlot 'slot-pos'
+    -RuntimeId 'rid-pos' -IsoHome $env:HOME_POS -ExtractedSlot 'slot-pos'
 $liveShellProc.Refresh()
 $liveShellExited = [bool]$liveShellProc.HasExited
 
@@ -504,7 +540,7 @@ try {
     $null = Invoke-AuthorizedManagedStopCheck -DesktopProc $exitedProc `
         -LiveSvcPid ([int]$env:SVC_SURV) -LiveUiPid ([int]$env:UI_SURV) `
         -Origin $env:ORIGIN_SURV -BundledPython $env:EXE_SURV `
-        -RuntimeId 'rid-surv' -IsoHome $env:TEST_DIR -ExtractedSlot 'slot-surv'
+        -RuntimeId 'rid-surv' -IsoHome $env:HOME_SURV -ExtractedSlot 'slot-surv'
 } catch { $pidAliveAfterErr = $_.Exception.Message }
 
 [ordered]@{
@@ -512,6 +548,7 @@ try {
     stuck_req_err = $stuckReqErr
     shell_fail_err = $shellFailErr
     dead_health_err = $deadHealthErr
+    rid_mismatch_err = $ridMismatchErr
     dead_pid_err = $deadPidErr
     bad_exit_err = $badExitErr
     pos_ok = $posOk
@@ -524,6 +561,9 @@ try {
             (
                 "Test-HealthOk",
                 "Wait-HealthDown",
+                "Get-ReadyJson",
+                "Get-JsonProp",
+                "Read-PidFile",
                 "Test-PidAlive",
                 "Run-Captured",
                 "Stop-DesktopProcess",
@@ -536,16 +576,20 @@ try {
                 "SVC_PRE": str(svc_pre.pid),
                 "UI_PRE": str(ui_pre.pid),
                 "DEAD_PID": str(dead_proc.pid),
+                "HOME_PRE": str(home_pre),
+                "HOME_DEAD_UI": str(home_dead_ui),
                 "ORIGIN_PRE": origin_pre,
                 "ORIGIN_DEAD": f"http://127.0.0.1:{_free_port()}",
                 "EXE_NEVER": str(exe_never),
                 "EXE_FAIL": str(exe_fail),
                 "SVC_POS": str(svc_pos.pid),
                 "UI_POS": str(ui_pos.pid),
+                "HOME_POS": str(home_pos),
                 "ORIGIN_POS": origin_pos,
                 "EXE_POS": str(exe_pos),
                 "SVC_SURV": str(svc_surv.pid),
                 "UI_SURV": str(ui_surv.pid),
+                "HOME_SURV": str(home_surv),
                 "ORIGIN_SURV": origin_surv,
                 "EXE_SURV": str(exe_surv),
             },
@@ -556,6 +600,7 @@ try {
         assert out["stuck_req_err"] == "desktop_shell_did_not_exit_before_tray_stop"
         assert out["shell_fail_err"] == "desktop_shell_did_not_exit_before_tray_stop"
         assert out["dead_health_err"] == "service_not_healthy_before_tray_stop"
+        assert out["rid_mismatch_err"] == "ready_runtime_id_mismatch_before_tray_stop"
         assert out["dead_pid_err"] == "managed_pids_not_alive_before_tray_stop"
         assert not rec_never.exists()
         assert out["bad_exit_err"] == "authorized_tray_stop_failed"
@@ -564,7 +609,7 @@ try {
         assert fail_call["dont_write_bytecode"] is True
         assert fail_call["argv"] == ["stop", "--expect-runtime-id", "rid-fail"]
         assert fail_call["env"] == {
-            "AVIBE_HOME": str(tmp_path),
+            "AVIBE_HOME": str(home_pre),
             "AVIBE_DESKTOP_SHELL": "1",
             "AVIBE_DESKTOP_MANAGED_RUNTIME": "1",
             "AVIBE_DESKTOP_RUNTIME_ID": "rid-fail",
@@ -586,6 +631,214 @@ try {
                     p.kill()
                 except OSError:
                     pass
+
+
+@pytest.mark.skipif(shutil.which("pwsh") is None, reason="pwsh not installed")
+def test_uia_hold_window_fails_when_ask_appears_3s_after_hydration():
+    """B1: sustained absence hold window must keep polling after hydration and fail closed
+    if the Ask dialog appears 3 s after hydration (or if any read error occurs during hold)."""
+    body = r"""
+$forbidden = @('Switch to Avibe Desktop')
+function New-CleanSnap {
+    @{
+        document_count = 1
+        visible_nodes_visited = 25
+        read_error_count = 0
+        visible_norm_blobs = @('workbench')
+        visible_joined_norm = 'workbench'
+        all_norm_blobs = @('workbench')
+        all_joined_norm = 'workbench'
+    }
+}
+function New-AskSnap {
+    @{
+        document_count = 1
+        visible_nodes_visited = 18
+        read_error_count = 0
+        visible_norm_blobs = @('switch to avibe desktop')
+        visible_joined_norm = 'switch to avibe desktop'
+        all_norm_blobs = @('switch to avibe desktop')
+        all_joined_norm = 'switch to avibe desktop'
+    }
+}
+function New-ReadErrSnap {
+    @{
+        document_count = 1
+        visible_nodes_visited = 25
+        read_error_count = 1
+        visible_norm_blobs = @('workbench')
+        visible_joined_norm = 'workbench'
+        all_norm_blobs = @('workbench')
+        all_joined_norm = 'workbench'
+    }
+}
+function New-HoldState {
+    @{
+        forbidden_count = 1
+        hydrated_seen = $false
+        hydrated_at_sec = 0.0
+        polls_since_hydrated = 0
+        forbidden_hits_total = 0
+        read_errors_total = 0
+        failed = $false
+        hold_completed = $false
+        error = $null
+    }
+}
+
+# 1. Ask appears at t=3s AFTER hydration at t=0s -> must FAIL closed during 15s hold.
+$sLateAsk = New-HoldState
+$stoppedAtSec = -1
+foreach ($t in 0..16) {
+    $snap = if ($t -eq 3) { New-AskSnap } else { New-CleanSnap }
+    $ev = Evaluate-UiaSnapshot $snap 'check-text' @() $forbidden 15
+    $sLateAsk = Step-CheckTextHoldState $sLateAsk $ev 15 ([double]$t)
+    if ($sLateAsk.failed -or $sLateAsk.hold_completed) {
+        $stoppedAtSec = $t
+        break
+    }
+}
+
+# 2. Read error occurs at t=4s AFTER hydration -> must FAIL closed.
+$sLateErr = New-HoldState
+foreach ($t in 0..16) {
+    $snap = if ($t -eq 4) { New-ReadErrSnap } else { New-CleanSnap }
+    $ev = Evaluate-UiaSnapshot $snap 'check-text' @() $forbidden 15
+    $sLateErr = Step-CheckTextHoldState $sLateErr $ev 15 ([double]$t)
+    if ($sLateErr.failed -or $sLateErr.hold_completed) { break }
+}
+
+# 3. Clean across entire 15s hold window -> hold_completed=$true, failed=$false.
+$sClean = New-HoldState
+$cleanCompletedAt = -1
+foreach ($t in 0..16) {
+    $ev = Evaluate-UiaSnapshot (New-CleanSnap) 'check-text' @() $forbidden 15
+    $sClean = Step-CheckTextHoldState $sClean $ev 15 ([double]$t)
+    if ($sClean.failed -or $sClean.hold_completed) {
+        $cleanCompletedAt = $t
+        break
+    }
+}
+
+[ordered]@{
+    late_ask_failed = $sLateAsk.failed
+    late_ask_completed = $sLateAsk.hold_completed
+    late_ask_error = $sLateAsk.error
+    late_ask_stopped_at = $stoppedAtSec
+    late_err_failed = $sLateErr.failed
+    late_err_error = $sLateErr.error
+    clean_failed = $sClean.failed
+    clean_completed = $sClean.hold_completed
+    clean_completed_at = $cleanCompletedAt
+} | ConvertTo-Json -Depth 4 -Compress
+"""
+    proc = _run_pwsh_with_functions(
+        HELPER_PATH,
+        (
+            "Normalize-UiText",
+            "Test-ContainsText",
+            "Evaluate-UiaSnapshot",
+            "Step-CheckTextHoldState",
+        ),
+        body,
+    )
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout)
+    assert out["late_ask_failed"] is True
+    assert out["late_ask_completed"] is False
+    assert out["late_ask_error"] == "forbidden_text_seen_during_hold"
+    assert out["late_ask_stopped_at"] == 3
+    assert out["late_err_failed"] is True
+    assert out["late_err_error"] == "uia_read_errors_during_absence_check"
+    assert out["clean_failed"] is False
+    assert out["clean_completed"] is True
+    assert out["clean_completed_at"] == 15
+
+
+@pytest.mark.skipif(shutil.which("pwsh") is None, reason="pwsh not installed")
+def test_stale_result_path_removed_before_early_validation_and_relative_path_rejected(tmp_path: Path):
+    """B2 + L8: a pre-existing ResultPath is deleted BEFORE runner/tag validation fails
+    (non-zero exit leaves no stale file), and a relative ResultPath is rejected."""
+    pwsh = shutil.which("pwsh")
+    assert pwsh is not None
+
+    # 1. Stale file at absolute ResultPath + invalid ReleaseTag -> non-zero exit AND file removed.
+    stale_tag = tmp_path / "stale-invalid-tag.json"
+    stale_tag.write_text('{"tag":"stale","sha256":"00","rows":{}}\n', encoding="utf-8")
+    env_hosted = {
+        **os.environ,
+        "GITHUB_ACTIONS": "true",
+        "RUNNER_OS": "Windows",
+        "GITHUB_REPOSITORY": "avibe-bot/avibe",
+    }
+    res_bad_tag = subprocess.run(
+        [
+            pwsh,
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-File",
+            str(SCRIPT_PATH),
+            "-ReleaseTag",
+            "not-a-valid-tag",
+            "-ResultPath",
+            str(stale_tag),
+        ],
+        env=env_hosted,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_bad_tag.returncode != 0
+    assert not stale_tag.exists()
+
+    # 2. Stale file at absolute ResultPath + non-hosted runner -> non-zero exit AND file removed.
+    stale_runner = tmp_path / "stale-non-hosted.json"
+    stale_runner.write_text('{"tag":"stale","sha256":"00","rows":{}}\n', encoding="utf-8")
+    env_local = {k: v for k, v in os.environ.items() if k not in {"GITHUB_ACTIONS", "RUNNER_OS", "GITHUB_REPOSITORY"}}
+    res_non_hosted = subprocess.run(
+        [
+            pwsh,
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-File",
+            str(SCRIPT_PATH),
+            "-ReleaseTag",
+            "gh-v3.2.15rc8",
+            "-ResultPath",
+            str(stale_runner),
+        ],
+        env=env_local,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_non_hosted.returncode != 0
+    assert not stale_runner.exists()
+
+    # 3. Relative ResultPath -> rejected with result_path_must_be_absolute (non-zero exit).
+    res_rel = subprocess.run(
+        [
+            pwsh,
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-File",
+            str(SCRIPT_PATH),
+            "-ReleaseTag",
+            "gh-v3.2.15rc8",
+            "-ResultPath",
+            "relative-result.json",
+        ],
+        cwd=str(tmp_path),
+        env=env_hosted,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_rel.returncode != 0
+    assert "result_path_must_be_absolute" in (res_rel.stderr + res_rel.stdout)
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell 5.1 parser check runs on Windows only")
