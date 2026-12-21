@@ -15,7 +15,8 @@ from core.agent_input import format_harness_time
 from core.input_admission import HarnessFact
 from storage import message_deliveries as store
 from storage.agent_session_rows import reserve_write_lock
-from storage.models import state_meta
+from storage.context_boundary import latest as latest_return
+from storage.models import session_turns, state_meta
 from storage.state_switches import quota_auto_continue_enabled
 
 Row = dict[str, Any]
@@ -45,6 +46,19 @@ def clear(conn: Connection, session_id: str) -> None:
     conn.execute(state_meta.delete().where(state_meta.c.key == _key(session_id)))
 
 
+_LAST_ACCEPTED = (
+    select(session_turns.c.id)
+    .where(session_turns.c.start_receipt_outcome == "accepted")
+    .order_by(session_turns.c.started_at.desc(), session_turns.c.id.desc()).limit(1)
+)
+
+
+def _branch(conn: Connection, sid: str) -> str | None:
+    # A return, including one to the same saved version, starts a new branch.
+    boundary = latest_return(conn, [(sid, None)])
+    return boundary.event_id if boundary else None
+
+
 def record(conn: Connection, turn: Row) -> None:
     """Inside the winning terminal transaction. Keep a pointer, never a second copy of history."""
     sid = turn["session_id"]
@@ -53,11 +67,18 @@ def record(conn: Connection, turn: Row) -> None:
 
         if append_stop_fact(conn, turn, fact(turn["terminal_at"]).model_text):
             return
-    values = dict(value_json=json.dumps({"turn_id": turn["id"], "backend": turn["backend"]}), updated_at=turn["terminal_at"])
+    pointer = {"turn_id": turn["id"], "backend": turn["backend"], "branch": _branch(conn, sid)}
+    values = dict(value_json=json.dumps(pointer), updated_at=turn["terminal_at"])
     conn.execute(insert(state_meta).values(key=_key(sid), **values).on_conflict_do_update(index_elements=["key"], set_=values))
 
 
 def _source(conn: Connection, sid: str, pending: Row) -> Row | None:
+    # T2/T3 may run with projection disabled. Neither the same Session nor
+    # the same backend proves that the stopped Turn still ends its history.
+    # Exclude later accepted work, not no-writes or the current starting Turn.
+    if (pending.get("branch") != _branch(conn, sid)
+            or conn.scalar(_LAST_ACCEPTED.where(session_turns.c.session_id == sid)) != pending["turn_id"]):
+        return None
     turn = store.get_turn(conn, pending["turn_id"])
     if not turn or turn["session_id"] != sid or turn["backend"] != pending["backend"]:
         return None
@@ -108,6 +129,7 @@ def native_context(engine: Engine, session_id: str, turn_id: str, backend: str) 
             return None
         turn = _source(conn, session_id, pending)
         if not turn:
+            clear(conn, session_id)
             return None
         bound = pending.get("successor")
         if bound and bound != turn_id:

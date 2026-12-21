@@ -149,13 +149,49 @@ async def test_main_stop_waits_for_recovery_and_reset_cuts_the_fact(engine, enab
 
 def test_stop_queries_only_visit_the_turn(engine):
     from storage.agent_transcript import _STOP_TOOLS, _STOP_WAITING_INPUT
+    from storage.person_stop import _LAST_ACCEPTED
 
     with engine.connect() as conn:
+        accepted = _LAST_ACCEPTED.where(session_turns.c.session_id == "sid").compile(
+            dialect=engine.dialect, compile_kwargs={"literal_binds": True},
+        )
+        plan = [row[-1] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + str(accepted))]
+        assert len(plan) == 1 and "SEARCH" in plan[0] and "ix_turns_session_started" in plan[0], plan
         for query in (_STOP_TOOLS, _STOP_WAITING_INPUT):
             plan = [row[-1] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + str(query), {"tid": "turn"})]
             assert not any("TEMP B-TREE" in line for line in plan)
             assert not any(line.startswith(("SCAN messages", "SCAN message_deliveries", "SCAN agent_events")) for line in plan)
             assert sum(line.startswith("SEARCH") for line in plan) == 2, plan
+
+
+@pytest.mark.parametrize("boundary", ["return", "new_work"])
+async def test_deferred_stop_requires_unchanged_history(engine, session, enabled, tmp_path, boundary):
+    """Recovery with the switch off must not let an old fact cross a branch or a real input."""
+    from storage import context_return, restore_points
+    from tests.test_restore_points import _save
+    from tests.test_vibey_agent import _owner_settled
+
+    with engine.begin() as conn:
+        restore_points.set_enabled(conn, True)
+    empty = _save(engine, session)
+    harness = _Harness(engine, tmp_path, "avibe", _tool_turn())
+    request = harness.request("stopped branch")
+    harness.controller._native_start(request.context)
+    with engine.begin() as conn:
+        turn = _stop(conn, _turn(request.context))
+        conn.execute(state_meta.delete().where(state_meta.c.key == "experimental.quota_auto_continue"))
+    assert not await harness.agent.recover_runtime_state(session_id=session)
+    if boundary == "return":
+        context_return.switch(engine, session, empty, save_present=False)
+    else:
+        newer = harness.request("different request")
+        harness.controller._native_start(newer.context)
+        _owner_settled(engine, newer)
+    _enable(engine)
+    await harness.agent.handle_message(harness.request("next"))
+    history = harness.provider.requests[0].messages
+    assert history[-1].content[-1].text == "next"
+    assert _fact(turn) not in str(history)
 
 
 @pytest.mark.parametrize("failure", ["terminal", "recovery"])
