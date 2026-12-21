@@ -151,11 +151,13 @@ export function chatTriggerLink(message: TriggerFields, agentFallback: string): 
 //    the SELF-CONTAINED "From agent" (chat.source.harness) — still source semantics,
 //    never the mechanism-flavored "Automated" that read as system-triggered.
 //  - Task / Watch / Webhook keep their own self-contained labels.
+//  - a Retry the person pressed has none (null): its text ("Retried") stands alone.
 // Pure so the branch is unit-tested alongside chatTriggerLink.
-export function harnessChipLabelKey(message: TriggerFields): TranslationKey {
+export function harnessChipLabelKey(message: TriggerFields): TranslationKey | null {
   if (message.source === 'harness' && message.source_session_id) return 'chat.source.from';
   if (isVaultCallback(message)) return 'chat.source.vault';
   const kind = message.author_name;
+  if (kind === 'retry') return null;
   if (kind === 'show_intent') return 'chat.source.showIntent';
   if (kind === 'watch') return 'chat.source.watch';
   if (kind === 'webhook') return 'chat.source.webhook';

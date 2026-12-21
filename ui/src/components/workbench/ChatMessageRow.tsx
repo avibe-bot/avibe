@@ -695,6 +695,18 @@ const MessageRowInner = memo(function MessageRowInner({
     const collapsedPreview = message.text?.trim()
       ? formatMentionsPlainText(message.text.trim(), harnessRefs, t('workbench.untitledSession'))
       : '—';
+    const chipLabelKey = harnessChipLabelKey(message);
+    if (!chipLabelKey) {
+      // A Retry the person pressed: its text ("Retried") is the whole row, a plain small line.
+      return (
+        <div data-message-id={message.id} className={rowClass('justify-start')}>
+          <div className="group/message flex max-w-[min(92%,860px)] flex-col items-start gap-1">
+            <span className="px-0.5 text-[11px] text-muted">{message.text}</span>
+            {time}
+          </div>
+        </div>
+      );
+    }
     return (
       <div data-message-id={message.id} className={rowClass('justify-start')}>
         <div className="group/message flex max-w-[min(92%,860px)] flex-col items-start gap-1">
@@ -710,12 +722,12 @@ const MessageRowInner = memo(function MessageRowInner({
                   onClick={() => navigate(triggerLink.to)}
                   className="inline-flex items-center gap-1 text-[11px] font-medium text-cyan-ink hover:underline"
                 >
-                  {t(harnessChipLabelKey(message))}
+                  {t(chipLabelKey)}
                   <ArrowUpRight className="size-3 shrink-0" />
                 </button>
               ) : (
                 <span className="shrink-0 text-[11px] font-medium text-cyan-ink">
-                  {t(harnessChipLabelKey(message))}
+                  {t(chipLabelKey)}
                 </span>
               )}
               {vaultStatusKey && (
