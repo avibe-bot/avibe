@@ -2,7 +2,7 @@
 name: use-avibe-harness
 slug: use-avibe-harness
 description: Use Avibe Harness for durable Agent delegation, Sessions, scheduled Tasks, Watches, Runs, queues, and work that must continue beyond the current turn.
-version: 0.3.8
+version: 0.3.9
 ---
 
 # Use Avibe Harness
@@ -25,18 +25,18 @@ A scope routes work, a Bot or Agent acts, a Session holds continuity, Tasks and 
 | Need | Use |
 | --- | --- |
 | Talk with a Bot | `vibe agent run --bot <bot> --message ...` |
-| Bring a fresh Session in for a part of the work | `vibe agent run --agent <agent> --message ...` |
-| Continue an existing Session | `vibe agent run --session-id <id> --message ...` |
-| Branch from this Session's context | `vibe agent run --fork-self --message ...` |
+| Bring a fresh Session in | `vibe agent run --agent <agent> --title '<job>' --message ...` |
+| Continue a Session | `vibe agent run --session-id <id> --message ...` |
+| Branch from this Session | `vibe agent run --fork-self --title '<job>' --message ...` |
 | Bring a Session to the user | `vibe session update --session-id <id> --visible` |
 | Time trigger | `vibe task add --cron "<expr>" --message '...'` (or `--at "<ISO-8601>"`) |
 | Scheduled command, no Agent turn | `vibe task add --cron "<expr>" --shell '<cmd>'` |
 | External signal | `vibe watch add --name '<label>' --message '<what to do>' -- <cmd>` |
 | Live runs, Watches, Tasks, anomalies | `vibe harness status` |
 | History | `vibe runs list`, `vibe runs show <run-id>`, `vibe data query` |
-| Recurring specialist role | `vibe agent create` or `vibe agent update`, plus Tasks, Watches, or runs |
+| Recurring specialist role | `vibe agent create`/`update`, plus Tasks, Watches, or runs |
 
-To pick the Agent, model, and effort for new work, load the `choose-model` Skill.
+Title every new Session (people see only that). `choose-model` picks Agent, model, effort.
 
 ### Reporting
 Dispatch inputs name how to report. A silent dispatched Turn gets one read receipt with its last reply once nothing is queued, despite any Task, Watch or delegate; repeat dispatches to one Session before it share one, quoting the later. Failures notify the sender or owning Session now. `--sync` waits inline; read results with `vibe runs show`.

@@ -2418,8 +2418,8 @@ def _agent_run_examples_text() -> str:
         """\
         Failed, canceled, or interrupted runs still notify the sender.
         --no-reply rejects --sync and new/forked Sessions.
-        --model, --reasoning-effort, --speed, --visible, --same-scope, --scope-id, and
-          --close-after apply only to a new or forked Session.
+        --model, --reasoning-effort, --speed, --title, --visible, --same-scope,
+          --scope-id, and --close-after apply only to a new or forked Session.
 
         Examples:
           vibe agent run --session-id sesk8m4q2p7x --queue --message 'Update docs next.'
@@ -5540,6 +5540,7 @@ def _reserve_forked_cli_session(
     authorization_context=None,
     self_fork: bool = False,
     after_message_id: Optional[str] = None,
+    agent_title: Optional[str] = None,
 ):
     from vibe.cli_agent import _reserve_forked_cli_session as _impl
 
@@ -5553,6 +5554,7 @@ def _reserve_forked_cli_session(
         authorization_context=authorization_context,
         self_fork=self_fork,
         after_message_id=after_message_id,
+        agent_title=agent_title,
     )
 
 
@@ -16804,6 +16806,7 @@ def build_parser():
         const="foreground",
         help="Make the new Session user-facing",
     )
+    agent_run_parser.add_argument("--title", metavar="TITLE", help="Name the new or forked Session; people see its title")
     agent_run_parser.add_argument("--model", help="The new Session's model ('vibe agent models')")
     agent_run_parser.add_argument("--reasoning-effort", metavar="EFFORT", help="Its reasoning effort")
     agent_run_parser.add_argument("--speed", choices=SESSION_SPEED_CHOICES, metavar="SPEED", help="fast or standard")

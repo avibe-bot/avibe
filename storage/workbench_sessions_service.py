@@ -46,6 +46,7 @@ from storage.agent_session_rows import (
     WORKSPACE_NOTICE_SESSION_ID,
     bot_session_ids,
     create_agent_session_row,
+    deliberate_session_title,
     hidden_bot_session_ids,
     is_bot_session,
     is_reserved_bot_session,
@@ -1615,11 +1616,9 @@ def update_session(
         }
         values["metadata_json"] = _dumps_metadata(existing_metadata)
     if title is not _UNSET:
-        cleaned = str(title or "").strip()
-        values["title"] = cleaned or None
-        # "user" (Web UI / human) or "agent" (vibe session update) — both deliberate.
-        existing_metadata["title_source"] = str(title_source or "user")
-        existing_metadata["title_user_modified_at"] = values["updated_at"]
+        values["title"] = deliberate_session_title(
+            title, metadata=existing_metadata, source=str(title_source or "user"), now=values["updated_at"]
+        )
         values["metadata_json"] = _dumps_metadata(existing_metadata)
     if agent_id is not _UNSET:
         values["agent_id"] = agent_id or None

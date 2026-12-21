@@ -78,14 +78,17 @@ def test_harness_guidance_examples_parse_against_the_real_cli() -> None:
             platform_specific={"agent_session_id": "ses-test"},
         ),
     )
+    harness_skill = _read("skills/use-avibe-harness/SKILL.md")
     examples = _embedded_cli_examples(
-        prompt + "\n" + _read("skills/use-avibe-harness/SKILL.md")
+        prompt + "\n" + harness_skill
         + "\n" + "\n".join(path.read_text() for path in _use_avibe_references())
     )
     assert examples, "no embedded vibe task/watch examples found — did the regex drift?"
 
+    dispatches = re.findall(r"`(vibe agent run [^`\n]+)`", harness_skill)
+    assert any("--title" in example for example in dispatches)
     parser = cli.build_parser()
-    for example in examples:
+    for example in examples + dispatches:
         argv = shlex.split(example)[1:]
         try:
             parser.parse_args(argv)
