@@ -17,6 +17,8 @@ from vibe.authorization import AuthorizationContext, InstanceAuthorizationError,
 
 _LIMIT = 100
 _OPEN_WINDOW = 2048
+_REPLY_CEILING = 1000
+_UNANSWERED = "expects='reply' AND answered_at IS NULL"
 _OPEN = 'closed_at IS NULL'
 
 
@@ -101,14 +103,14 @@ def answer_target(conn: Connection, sid: str, mid: str) -> tuple[str | None, boo
     return (row.subject, bool(row.is_open)) if row else (None, False)
 
 
-def _rows(conn, mask, chat, limit, sid=None, *, context):
+def _rows(conn, mask, chat, limit, sid=None, *, context, category='1'):
     from core.message_answers import revision
     where, args = ('', ()) if sid is None else ('AND session_id=?', (sid,))
     # Limit physical open candidates too, even if a caller cannot read any of them.
     window = _OPEN_WINDOW if sid is None else 256
     candidates = conn.exec_driver_sql(f'''
         SELECT message_id, session_id, subject, expects, when_, created_at, answered_at FROM session_envelopes
-        WHERE {_OPEN} {where} ORDER BY created_at DESC, message_id DESC LIMIT ?
+        WHERE {_OPEN} {where} AND {category} ORDER BY created_at DESC, message_id DESC LIMIT ?
     ''', (*args, window + 1)).all()
     rows = []
     for index, q in enumerate(candidates):
@@ -145,6 +147,23 @@ def _rows(conn, mask, chat, limit, sid=None, *, context):
     return rows, False
 
 
+def _inbox_rows(conn, mask, chat, limit, context):
+    # Retention priority is not presentation order. Probe even a full page
+    # for a visible extra row, never mark it cut just for exceeding 100.
+    rows = []
+    for category, capacity in (
+        (_UNANSWERED, _REPLY_CEILING),
+        ("expects='read' AND answered_at IS NULL", limit),
+        ('answered_at IS NOT NULL', limit),
+    ):
+        page, truncated = _rows(conn, mask, chat, max(0, capacity - len(rows)), context=context, category=category)
+        rows.extend(page)
+        if truncated:
+            break
+    rows.sort(key=lambda row: (row['created_at'], row['message_id']), reverse=True)
+    return rows, truncated
+
+
 def open_rows(conn: Connection, context: AuthorizationContext, limit: int = _LIMIT) -> dict:
     return open_for_sessions(conn, None, context=context, limit=limit)
 
@@ -155,11 +174,10 @@ def _reply_totals(conn, mask, sid, *, context):
     blocked = False
     for mid, when, author, kind, seq in conn.exec_driver_sql(f'''
         SELECT e.message_id,e.when_,m.author,m.type,m.context_seq
-        FROM (SELECT message_id,session_id,when_,expects,answered_at FROM session_envelopes
-              WHERE session_id=? AND {_OPEN} ORDER BY created_at DESC,message_id DESC LIMIT ?) e
+        FROM (SELECT message_id,session_id,when_ FROM session_envelopes
+              WHERE session_id=? AND {_OPEN} AND {_UNANSWERED} ORDER BY created_at DESC,message_id DESC LIMIT ?) e
         CROSS JOIN messages m
-        WHERE e.expects='reply' AND e.answered_at IS NULL
-          AND m.id=e.message_id AND m.session_id=e.session_id
+        WHERE m.id=e.message_id AND m.session_id=e.session_id
     ''', (sid, _OPEN_WINDOW)):
         if visible_target(conn, mask, sid, mid, author, kind, seq, context=context):
             count += 1
@@ -180,8 +198,11 @@ def open_for_sessions(conn: Connection, session_ids: Iterable[str] | None, *, co
         if not session_digest.enabled(conn):
             return {'enabled': False, 'rows': []} if session_ids is None else {}
         chat, _ = _resolvers(conn, context, mask)
-        ids = [None] if session_ids is None else dict.fromkeys(sid for sid in session_ids if sid)
-        pages = {sid: _rows(conn, mask, chat, limit, sid, context=context) for sid in ids}
+        if session_ids is None:
+            pages = {None: _inbox_rows(conn, mask, chat, limit, context)}
+        else:
+            ids = dict.fromkeys(sid for sid in session_ids if sid)
+            pages = {sid: _rows(conn, mask, chat, limit, sid, context=context) for sid in ids}
         represented = {row['session_id'] for rows, _ in pages.values() for row in rows}
         lanes = lanes_for_sessions(conn, represented, context=context, _snapshot=nullcontext(mask))
         for rows, _ in pages.values():

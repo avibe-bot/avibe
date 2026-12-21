@@ -60,7 +60,8 @@ def test_board_http_switch_and_role_floor(management_http):
         response = management_http(role)('GET', '/api/board')
         assert response.status_code == 200
         assert response.headers['Cache-Control'] == 'private, no-store'
-        assert response.get_json() == dict(enabled=False, bots=[], sessions=[])
+        assert response.get_json() == dict(enabled=False, bots=[], sessions=[], truncated=False, omitted=0,
+                                           omitted_by_state=dict(stuck=0, go=0, wait=0, done=0))
     assert management_http('viewer')('GET', '/api/board').status_code == 403
 
 
@@ -195,7 +196,7 @@ def test_an_old_blocker_survives_the_envelope_display_limit(db):
     assert not any('TEMP B-TREE FOR ORDER BY' in p for p in plans), plans
 
 
-def test_busy_session_has_a_bounded_overflow_window_and_cannot_evict_another_ask(db):
+def test_busy_session_read_notices_cannot_evict_unanswered_asks(db):
     session_digest.update_settings(db, {'enabled': True})
     for sid in ('older', 'busy'):
         session(db, sid)
@@ -204,8 +205,7 @@ def test_busy_session_has_a_bounded_overflow_window_and_cannot_evict_another_ask
             message_id=sid, session_id=sid, subject=sid, subject_key=sid, created_at=_stamp(OLD),
             expects='reply', when_='blocked',
         ))
-    # Newer read notices occupy the full physical overflow window. The older
-    # Session must still be seeded, but busy's ask is outside its own window.
+    # The physical overflow window used to be filled by newer read notices.
     db.exec_driver_sql('''WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<2048)
         INSERT INTO session_envelopes(message_id,session_id,subject,subject_key,created_at,expects,when_)
         SELECT 'm'||i,'busy','news'||i,'news'||i,?,'read','today' FROM n''', (_stamp(NOW),))
@@ -213,7 +213,9 @@ def test_busy_session_has_a_bounded_overflow_window_and_cannot_evict_another_ask
                                               metadata_json, created_at, updated_at)
         SELECT message_id,session_id,'avibe','agent','result','{}','{}',created_at,created_at
         FROM session_envelopes WHERE expects='read' ''')
-    assert set(_cards(db)) == {'older'}
+    cards = _cards(db)
+    assert set(cards) == {'older', 'busy'}
+    assert cards['busy']['asks_open'] == 1 and cards['busy']['blocked']
 
 
 def test_old_sessions_share_roster_waits_and_only_queued_inputs_or_open_reply_envelopes_add_waits(db):
@@ -322,6 +324,42 @@ def test_bot_sentence_fallback_and_unreadable_ancestor_never_supplies_a_lane_or_
         read_board(db, VIEWER, 'en')
 
 
+def test_board_cap_keeps_idle_failure_and_blocked_wait_ahead_of_running_turns(db):
+    session_digest.update_settings(db, {'enabled': True})
+    for i in range(200):
+        sid = f'live-{i}'
+        session(db, sid)
+        _turn(db, sid, None, at=NOW - timedelta(seconds=i))
+    full = read_board(db, OWNER, 'en', now=NOW)
+    assert len(full['sessions']) == 200 and not full['truncated'] and full['omitted'] == 0
+    session(db, 'failed')
+    _turn(db, 'failed', 'failed')
+    capped = read_board(db, OWNER, 'en', now=NOW)
+    assert capped['sessions'][0]['session_id'] == 'failed'
+    assert capped['omitted'] == 1 and capped['truncated']
+    for sid, when in (('ask', 'blocked'), ('other', 'today')):
+        session(db, sid)
+        message(db, sid, sid, 'result', 'Question', _stamp(OLD))
+        db.execute(session_envelopes.insert().values(
+            message_id=sid, session_id=sid, subject=sid, subject_key=sid, created_at=_stamp(OLD),
+            expects='reply', when_=when,
+        ))
+    capped = read_board(db, OWNER, 'en', now=NOW)
+    assert [c['session_id'] for c in capped['sessions']] == ['failed', 'ask', *(f'live-{i}' for i in range(198))]
+    assert capped['omitted'] == 3 and capped['omitted_by_state'] == dict(stuck=0, go=2, wait=1, done=0)
+
+
+def test_full_source_window_marks_board_incomplete_even_if_only_one_session_survives(db):
+    session_digest.update_settings(db, {'enabled': True})
+    session(db, 'busy')
+    db.exec_driver_sql('''WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1000)
+        INSERT INTO run_definitions(id,definition_type,name,session_id,enabled,metadata_json,created_at,updated_at)
+        SELECT 'w'||i,'watch','Watch','busy',1,'{}',?,? FROM n''', (_stamp(NOW), _stamp(NOW)))
+    board = read_board(db, OWNER, 'en', now=NOW)
+    assert [c['session_id'] for c in board['sessions']] == ['busy']
+    assert board['truncated'] and board['omitted'] == 0
+
+
 def test_history_reads_are_keyed_and_live_work_survives_full_daily_window(db):
     session_digest.update_settings(db, {'enabled': True})
     session(db, 'overnight', at=_stamp(OLD))
@@ -350,7 +388,9 @@ def test_history_reads_are_keyed_and_live_work_survives_full_daily_window(db):
             plans.update(row[3] for row in cursor.execute('EXPLAIN QUERY PLAN ' + sql, params))
 
     event.listen(db, 'before_cursor_execute', explain)
-    cards = _cards(db)
+    board = read_board(db, OWNER, 'en', now=NOW)
+    assert board['omitted'] == 3 and board['omitted_by_state'] == dict(stuck=0, go=0, wait=0, done=3)
+    cards = {c['session_id']: c for c in board['sessions']}
     assert len(cards) == 200 and cards['overnight']['state'] == 'go'
     assert cards['queue']['state'] == 'wait'
     for key in ('ix_session_turns_terminal_session', 'uq_session_turns_live_session', 'ix_session_turns_session_created',

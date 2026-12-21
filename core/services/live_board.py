@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, time, timezone
-from itertools import chain, islice
+from itertools import chain
 
 from sqlalchemy.engine import Connection
 
@@ -28,8 +28,9 @@ def _candidates(roster, midnight):
         'SELECT DISTINCT session_id FROM session_turns WHERE terminal_at>=? ORDER BY terminal_at DESC LIMIT ?',
         (midnight.strftime('%Y-%m-%dT%H:%M:%S'), COUNT_WINDOW),
     ).scalars()
-    seeds = dict.fromkeys(sid for sid in chain(live, roster.pending_candidates()) if sid)
-    return list(seeds), [sid for sid in ended if sid not in seeds]
+    windows = [live.all(), ended.all(), *roster.pending_candidate_windows()]
+    ids = dict.fromkeys(sid for sid in chain.from_iterable(windows) if sid)
+    return list(ids), any(len(window) == COUNT_WINDOW for window in windows)
 
 
 def _facts(roster, ids):
@@ -67,19 +68,12 @@ def _state(row, pending, digest, today):
     return ('wait' if pending.waiting else 'done'), 'system', False
 
 
-def _cards(roster, context, today, midnight):
-    # Seeds are hints: a read notice, an answered ask or a private queue may
-    # turn out not to be a wait. Confirm priority before applying the card cap.
-    seeds, recent = _candidates(roster, midnight)
-    deferred = []
-    for card, active in _classify(roster, context, today, seeds):
-        if active:
-            yield card
-        elif len(deferred) < LIMIT:
-            deferred.append(card)
-    yield from deferred
-    for card, _ in _classify(roster, context, today, recent):
-        yield card
+def _priority(card):
+    # A failed idle Session can arrive only in the terminal window. Rank
+    # visible cards, never raw seeds, before cutting any column.
+    rank = 1 if card['blocked'] else {'stuck': 0, 'go': 2, 'wait': 3, 'done': 4}[card['state']]
+    at = _instant(card['state_at'])
+    return rank, -at.timestamp() if at else float('inf'), card['session_id']
 
 
 def _classify(roster, context, today, ids):
@@ -100,7 +94,7 @@ def _classify(roster, context, today, ids):
             state = _state(row, waits, digest, today)
             if state is None:
                 continue
-            card = dict(
+            yield dict(
                 session_id=sid, title=row['title'] or sid, lane_bot_handle=lane['lane_bot_handle'],
                 dispatched_by_title=lane['dispatched_by_title'], state=state[0], state_source=state[1],
                 state_at=since, blocked=state[2], asks_open=waits.asks_open,
@@ -108,7 +102,6 @@ def _classify(roster, context, today, ids):
                 waits_on=next((ref['text'] for ref in digest['refs']
                                if ref['relation'] in ('waits-on', 'blocked-on') and ref['text']), None),
             )
-            yield card, bool(row['running_since'] or waits.waiting)
 
 
 def _bots(roster, context, language):
@@ -135,16 +128,23 @@ def read_board(conn: Connection, context: AuthorizationContext, language: str, *
     context = require_instance_role(context, 'member')
     with _sqlite_read_snapshot(conn):
         source = who_digest.StoreDigests(conn)
+        counts = dict(stuck=0, go=0, wait=0, done=0)
         if not source.enabled():
-            return dict(enabled=False, bots=[], sessions=[])
+            return dict(enabled=False, bots=[], sessions=[], truncated=False, omitted=0, omitted_by_state=counts)
         roster = Roster(conn, None, now or datetime.now(timezone.utc), digests=source)
         today = roster.now.astimezone().date()
         # Resolve local midnight independently of the current DST offset.
         midnight = datetime.combine(today, time.min).astimezone(timezone.utc)
-        cards = list(islice(_cards(roster, context, today, midnight), LIMIT))
+        ids, window_full = _candidates(roster, midnight)
+        ranked = sorted(_classify(roster, context, today, ids), key=_priority)
+        for card in ranked[LIMIT:]:
+            counts[card['state']] += 1
+        cards = ranked[:LIMIT]
+        omitted = len(ranked) - len(cards)
         bots = dict(_bots(roster, context, language))
         for card in cards:
             # A dispatched Session shares the lane, not the permanent Session's title.
             if bot := bots.get(card['session_id']):
                 card['title'] = bot['name']
-        return dict(enabled=True, bots=list(bots.values()), sessions=cards)
+        return dict(enabled=True, bots=list(bots.values()), sessions=cards,
+                    truncated=window_full or omitted > 0, omitted=omitted, omitted_by_state=counts)
