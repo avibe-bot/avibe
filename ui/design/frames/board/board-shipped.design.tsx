@@ -5,7 +5,14 @@
 // Light theme only: `live` tokens currently define light values only (plan §12).
 import { AsksListMount, LiveBoardMount } from '@/components/board';
 import { InboxPage } from '@/components/workbench/InboxPage';
-import type { BoardBot, BoardPhase, BoardSession, EnvelopeRow } from '@/lib/board';
+import type {
+  BoardBot,
+  BoardPhase,
+  BoardSession,
+  BoardUnderCode,
+  EnvelopeRow,
+  SessionDispatchRow,
+} from '@/lib/board';
 
 import { frames, type FrameSpec } from '../../frame';
 import { DESIGN_NOW } from '../../shell/clock';
@@ -67,6 +74,7 @@ interface RawSession {
   line: T | null;
   minutesAgo: number;
   waits?: T;
+  parentId?: string;
   parent?: T;
   blocked?: boolean;
 }
@@ -75,7 +83,7 @@ const RELEASE: T = ['发布负责人', 'Release lead'];
 
 const BUSY_RAW: RawSession[] = [
   // pm: 4 go, 10 wait (signing blocked), 9 done
-  { id: 'signing', bot: 'pm', state: 'wait', title: ['安装包签名', 'Release signing'], line: ['签名流程已整条跑通', 'Signing flow ran end to end'], minutesAgo: 24 * 60, parent: RELEASE, blocked: true },
+  { id: 'signing', bot: 'pm', state: 'wait', title: ['安装包签名', 'Release signing'], line: ['签名流程已整条跑通', 'Signing flow ran end to end'], minutesAgo: 24 * 60, parentId: 'release', parent: RELEASE, blocked: true },
   { id: 'search', bot: 'pm', state: 'go', title: ['搜索改造', 'Search rework'], line: ['索引重建到一半，还要 20 分钟', 'Index rebuild half-way, 20 min left'], minutesAgo: 0 },
   { id: 'onboard', bot: 'pm', state: 'go', title: ['新手引导', 'Onboarding'], line: ['三步引导已接上；在补空状态的文案', 'Three steps wired; writing the empty-state copy'], minutesAgo: 5 },
   { id: 'release', bot: 'pm', state: 'go', title: RELEASE, line: ['2.5 列车：主干比 2.4 多 7 个提交', '2.5 train: main is 7 commits ahead of 2.4'], minutesAgo: 0 },
@@ -145,6 +153,7 @@ function buildSessions(lang: 'zh' | 'en', quiet = false, includeOther = false): 
       session_id: row.id,
       title: pick(row.title),
       lane_bot_handle: row.bot,
+      ...(row.parentId ? { dispatched_by_session_id: row.parentId } : {}),
       dispatched_by_title: row.parent ? pick(row.parent) : null,
       state: backToWork ? 'go' : row.state,
       state_source: row.line ? 'digest' : 'system',
@@ -279,6 +288,82 @@ const OPS_ASKS_EN: EnvelopeRow[] = [
   askRow('ops_report', 'ops', 'Last night’s full backup check passed', 300, { expects: 'read' }),
 ];
 
+function makeDispatchRow(
+  session_id: string,
+  title: string,
+  state: BoardPhase,
+  minutesAgo: number,
+  extra: Partial<SessionDispatchRow> = {},
+): SessionDispatchRow {
+  const under: BoardUnderCode[] = extra.under ?? [];
+  const counts = { s: 0, g: 0, w: 0, d: 0 };
+  for (const code of under) {
+    if (code === 'b') counts.w += 1;
+    else counts[code] += 1;
+  }
+  return {
+    session_id,
+    title,
+    state,
+    state_at: minsAgo(minutesAgo),
+    line: null,
+    asks_open: 0,
+    blocked: false,
+    under,
+    under_total: extra.under_total ?? under.length,
+    under_counts: extra.under_counts ?? counts,
+    ...extra,
+  };
+}
+
+function panelDispatchesApi(lang: 'zh' | 'en'): Record<string, unknown> {
+  const pick = (zhText: string, enText: string) => (lang === 'en' ? enText : zhText);
+  return {
+    '/api/board/sessions/release/dispatches': {
+      line: pick(
+        '2.5 列车：主干比 2.4 多 7 个提交；三平台安装包构建、审读与签名并行推进',
+        '2.5 train: main is 7 commits ahead of 2.4; installers, review rounds and signing running in parallel',
+      ),
+      finished_more: 1,
+      truncated: false,
+      rows: [
+        makeDispatchRow('rel_cert', pick('签名证书校验', 'Signing certificate check'), 'stuck', 7 * 60),
+        makeDispatchRow('rel_build', pick('三平台安装包构建', 'Three-platform installer build'), 'go', 2, {
+          line: pick('macOS 与 Linux 已出包，Windows 签名队列中', 'macOS and Linux built; Windows signing queued'),
+          under: ['g', 'd', 'd'],
+          under_total: 3,
+        }),
+        makeDispatchRow('rel_notes', pick('更新公告与改动汇总', 'Release notes & changelog'), 'go', 15, {
+          under: ['g', 'w', 'd', 'd', 'd', 'd', 'd', 'd', 'd', 'd'],
+          under_total: 10,
+        }),
+        makeDispatchRow('rel_export', pick('导出页重构复查', 'Export page redo check'), 'done', 32),
+        makeDispatchRow('rel_copy', pick('收件箱空态文案', 'Inbox empty-state copy'), 'done', 4 * 60),
+        makeDispatchRow('rel_scan', pick('依赖安全扫描', 'Dependency security scan'), 'done', 5 * 60),
+        makeDispatchRow('rel_smoke', pick('本地回归冒烟', 'Local regression smoke'), 'done', 5 * 60),
+        makeDispatchRow('rel_upgrade', pick('升级路径验证', 'Upgrade path check'), 'done', 6 * 60),
+      ],
+    },
+    '/api/board/sessions/rel_build/dispatches': {
+      line: pick(
+        'macOS 与 Linux 已出包，Windows 签名队列中；构建产物校验全部通过',
+        'macOS and Linux installers built; Windows signing queued; artifact checksums all green',
+      ),
+      finished_more: 0,
+      truncated: false,
+      rows: [
+        makeDispatchRow('rel_win', pick('Windows 签名打包', 'Windows signed package'), 'go', 2),
+        makeDispatchRow('rel_mac', pick('macOS 公证与打包', 'macOS notarize & bundle'), 'done', 24),
+        makeDispatchRow('rel_linux', pick('Linux 发行包校验', 'Linux package verify'), 'done', 40),
+      ],
+    },
+    '/api/board/sessions/signing/dispatches': new Response(
+      JSON.stringify({ error: 'not_found' }),
+      { status: 404, headers: { 'content-type': 'application/json' } },
+    ),
+  };
+}
+
 function makeFixtures(lang: 'zh' | 'en', quiet = false, includeOther = false): WorkbenchFixtures {
   const bots = lang === 'en' ? boardBotsEn : boardBotsZh;
   const roster = lang === 'en' ? enBots : zhBots;
@@ -294,6 +379,7 @@ function makeFixtures(lang: 'zh' | 'en', quiet = false, includeOther = false): W
     '/api/session': { remote: true, authenticated: true, email: 'owner@example.com', session_whiteboard: true },
     '/api/board': { enabled: true, bots, sessions },
     '/api/inbox/envelopes': { enabled: true, rows, truncated: false },
+    ...panelDispatchesApi(lang),
   };
   return vaultFixtures(api, {
     sessionWhiteboard: true,
@@ -893,6 +979,69 @@ const designFrames: FrameSpec[] = frames([
     title: '现场（实装）· 看板 · 手机 · 点「还有 4」就地展开推进中全部 9 张卡，底部变为「收起」',
     fixtures: makeC15FoldFixtures(),
     click: ['[data-live-handle="closed"]', '[data-board-more="pm:go"]'],
+    render: phoneInbox,
+  },
+  {
+    ...D,
+    themes: BOTH_THEMES,
+    name: 'panel-desktop',
+    title: '现场（实装）· 会话面板 · 桌面 · 点开「发布负责人」卡：右侧浮层玻璃面板（不挤看板）、卡上薄荷色描边、在做、它派出的（卡住/推进中在前，最近 5 条已完成与「还有 1」）、底部「去它的对话」',
+    fixtures: makeFixtures('zh', false),
+    click: ['[data-live-handle="closed"]', '[data-live-card="release"]'],
+    render: desktopInbox,
+  },
+  {
+    ...D,
+    themes: BOTH_THEMES,
+    name: 'panel-desktop-en',
+    title: '现场（实装）· 会话面板 · 桌面 · 英文 · 点开 Release lead 卡：右侧玻璃面板与 It started 列表',
+    fixtures: makeFixtures('en', false),
+    click: ['[data-live-handle="closed"]', '[data-live-card="release"]'],
+    render: desktopInbox,
+  },
+  {
+    ...D,
+    themes: BOTH_THEMES,
+    name: 'panel-desktop-child',
+    title: '现场（实装）· 会话面板 · 桌面 · 点开「它派出的」子行：同一面板切到该会话，顶行「产品经理 › 发布负责人」可点回上级',
+    fixtures: makeFixtures('zh', false),
+    click: ['[data-live-handle="closed"]', '[data-live-card="release"]', '[data-live-dispatch-row="rel_build"]'],
+    render: desktopInbox,
+  },
+  {
+    ...D,
+    themes: BOTH_THEMES,
+    name: 'panel-desktop-ask',
+    title: '现场（实装）· 会话面板 · 桌面 · 点开停着等你的「安装包签名」：顶行上级链接、黄点状态、找你那一行，dispatches 404 时仅展示文案与「去它的对话」',
+    fixtures: makeFixtures('zh', false),
+    click: ['[data-live-handle="closed"]', '[data-live-card="signing"]'],
+    render: desktopInbox,
+  },
+  {
+    ...P,
+    themes: BOTH_THEMES,
+    name: 'panel-phone',
+    title: '现场（实装）· 会话面板 · 手机 · 底部弹层（无自身模糊，背景遮罩模糊，最高 5/6 屏，内容可滚，「去它的对话」固定在底）',
+    fixtures: makeFixtures('zh', false),
+    click: ['[data-live-handle="closed"]', '[data-live-count="go"]', '[data-live-card="release"]'],
+    render: phoneInbox,
+  },
+  {
+    ...P,
+    themes: BOTH_THEMES,
+    name: 'panel-phone-child',
+    title: '现场（实装）· 会话面板 · 手机 · 在弹层里点开一行：同一弹层切换内容与高度，顶行上级会话名带细下划线可点回',
+    fixtures: makeFixtures('zh', false),
+    click: ['[data-live-handle="closed"]', '[data-live-count="go"]', '[data-live-card="release"]', '[data-live-dispatch-row="rel_build"]'],
+    render: phoneInbox,
+  },
+  {
+    ...P,
+    themes: BOTH_THEMES,
+    name: 'panel-phone-en',
+    title: '现场（实装）· 会话面板 · 手机 · 英文 · 底部弹层',
+    fixtures: makeFixtures('en', false),
+    click: ['[data-live-handle="closed"]', '[data-live-count="go"]', '[data-live-card="release"]'],
     render: phoneInbox,
   },
 ]);

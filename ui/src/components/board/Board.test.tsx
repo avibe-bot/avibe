@@ -1455,8 +1455,10 @@ describe('LivePage dual-layout mount & toggle', () => {
     );
 
     fireEvent.click(await screen.findByRole('button', { name: '展开' }));
-    const card = await screen.findByRole('link', { name: /搜索改造/ });
+    const card = await screen.findByRole('button', { name: /搜索改造/ });
     fireEvent.click(card);
+    const panel = await screen.findByRole('dialog', { name: '搜索改造' });
+    fireEvent.click(within(panel).getByRole('button', { name: '去它的对话' }));
     await waitFor(() =>
       expect(screen.getByTestId('route-probe').textContent).toBe('/chat/ses_search'),
     );
@@ -1809,11 +1811,14 @@ describe('LivePage dual-layout mount & toggle', () => {
         timeout: 4000,
       });
 
-      // Click a card -> starts lazy navigation to /chat/ses_search (suspended inside startTransition).
+      // Open card panel, then click 「去它的对话」 -> starts lazy navigation to /chat/ses_search (suspended inside startTransition).
       const card = container.querySelector<HTMLElement>('[data-live-card="ses_search"]')!;
+      fireEvent.click(card);
+      const panel = await screen.findByRole('dialog', { name: '搜索改造' });
+      const toChatBtn = within(panel).getByRole('button', { name: '去它的对话' });
       act(() => {
         React.startTransition(() => {
-          fireEvent.click(card);
+          fireEvent.click(toChatBtn);
         });
       });
 
@@ -1928,9 +1933,11 @@ describe('InboxPage integration with LiveBoardMount', () => {
     fireEvent.click(screen.getByRole('button', { name: '收起' }));
     expect(container.querySelector('[data-live-page]')?.getAttribute('data-state')).toBe('closed');
 
-    // Reopen and click a Session card -> navigates directly to its chat (no panel).
+    // Reopen and click a Session card -> opens its Session panel, then 「去它的对话」 navigates to chat.
     fireEvent.click(screen.getByRole('button', { name: '展开' }));
-    fireEvent.click(screen.getByRole('link', { name: /搜索改造/ }));
+    fireEvent.click(screen.getByRole('button', { name: /搜索改造/ }));
+    const panel = await screen.findByRole('dialog', { name: '搜索改造' });
+    fireEvent.click(within(panel).getByRole('button', { name: '去它的对话' }));
     await waitFor(() =>
       expect(screen.getByTestId('route-probe').textContent).toBe('/chat/ses_search'),
     );

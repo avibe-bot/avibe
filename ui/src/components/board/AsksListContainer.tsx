@@ -34,6 +34,8 @@ export interface AsksListContainerProps {
   onAfterOpen?: () => void;
   /** Called right before route navigation so an open board can mark history-restore closes. */
   onBeforeNavigate?: () => void;
+  /** Optional navigation handler overriding default `navigate` (e.g. to unwind open panel history). */
+  onNavigate?: (to: string, options?: { replace?: boolean; state?: unknown }) => void;
   /** Replace the current history entry when opening an ask (used while an open board owns an extra Inbox entry). */
   replaceNavigation?: boolean;
   className?: string;
@@ -79,6 +81,7 @@ export function AsksListContainer({
   asksState,
   onAfterOpen,
   onBeforeNavigate,
+  onNavigate,
   replaceNavigation = false,
   className,
 }: AsksListContainerProps) {
@@ -98,10 +101,14 @@ export function AsksListContainer({
     (row: EnvelopeRow) => {
       const nav = buildAskOpenNavigation(row, asks.openRow, { replace: replaceNavigation });
       onAfterOpen?.();
+      if (onNavigate) {
+        onNavigate(nav.to, nav.options);
+        return;
+      }
       onBeforeNavigate?.();
       navigate(nav.to, nav.options);
     },
-    [asks, navigate, onAfterOpen, onBeforeNavigate, replaceNavigation],
+    [asks, navigate, onAfterOpen, onBeforeNavigate, onNavigate, replaceNavigation],
   );
 
   if (!active || !asks.enabled) return null;
@@ -148,6 +155,8 @@ export interface AsksListPopoverProps {
   onCloseAutoFocus?: (event: Event) => void;
   /** Called right before route navigation so an open board can mark history-restore closes. */
   onBeforeNavigate?: () => void;
+  /** Optional navigation handler overriding default `navigate` (e.g. to unwind open panel history). */
+  onNavigate?: (to: string, options?: { replace?: boolean; state?: unknown }) => void;
   /** Replace the current history entry when opening an ask row. */
   replaceNavigation?: boolean;
   className?: string;
@@ -171,6 +180,7 @@ export function AsksListPopover({
   sideOffset = 6,
   onCloseAutoFocus,
   onBeforeNavigate,
+  onNavigate,
   replaceNavigation = false,
   className,
 }: AsksListPopoverProps) {
@@ -215,6 +225,7 @@ export function AsksListPopover({
       asksState={asks}
       onAfterOpen={closeSheet}
       onBeforeNavigate={onBeforeNavigate}
+      onNavigate={onNavigate}
       replaceNavigation={replaceNavigation}
     />
   );

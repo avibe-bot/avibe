@@ -49,4 +49,13 @@ export {
 } from './LivePage';
 export { PhaseDot, PhaseMark, type PhaseDotProps, type PhaseMarkProps } from './PhaseDot';
 export { ReplyChip, type ReplyChipProps } from './ReplyChip';
+export {
+  SessionPanel,
+  SessionPanelContainer,
+  type SessionPanelContainerProps,
+  type SessionPanelLane,
+  type SessionPanelParentLink,
+  type SessionPanelProps,
+  type SessionPanelSession,
+} from './SessionPanel';
 export { WarmDot, WhenMark } from './WhenMark';

@@ -71,6 +71,8 @@ export interface BoardCard {
   waitsOn: string | null;
   /** ISO timestamp of the Session's current state (empty string if omitted by feed). */
   stateAt: string;
+  /** Dispatching Session's id when known from the feed; null otherwise. */
+  parentId?: string | null;
   /** Dispatching Session's title when another Session dispatched this one; null otherwise. */
   parent: string | null;
   /** True when a deeper Session rose to its Bot's lane as a card of its own (renders 「X 派出」). */
@@ -191,6 +193,7 @@ function buildLaneColumns(
             line: trimOrNull(session.line),
             waitsOn: trimOrNull(session.waits_on),
             stateAt: session.state_at,
+            parentId: trimOrNull(session.dispatched_by_session_id),
             parent: trimOrNull(session.dispatched_by_title),
             risen: session.risen === true,
             under,

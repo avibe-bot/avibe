@@ -8,6 +8,10 @@ export const BOARD_PATH = '/api/board';
 /** Maximum number of subtree dots carried in a card's `under` array. */
 export const MAX_BOARD_UNDER = 60;
 
+export function sessionDispatchesPath(sessionId: string): string {
+  return `${BOARD_PATH}/sessions/${encodeURIComponent(sessionId)}/dispatches`;
+}
+
 /**
  * Stable collision-free lane key for 「其他会话」 (Sessions in no Bot's lane).
  * Bot handles must begin with an ASCII letter (`[a-z]`), so `__other__` can never collide with a Bot.
@@ -53,6 +57,7 @@ export interface BoardSession {
   title: string;
   /** Bot handle whose lane this Session belongs to, or null when in no Bot's lane. */
   lane_bot_handle: string | null;
+  dispatched_by_session_id?: string | null;
   dispatched_by_title: string | null;
   state: BoardPhase;
   state_source: BoardStateSource;
@@ -73,6 +78,47 @@ export interface BoardSession {
   risen?: boolean;
   /** True for a first-level lead with no Turn today whose descendants ran today (not counted in top-level `total`). */
   synthesized?: boolean;
+}
+
+/** Alias kept for compatibility with earlier dispatches-row code. */
+export type BoardUnderCode = BoardUnderLetter;
+
+export interface SessionDispatchRow {
+  session_id: string;
+  title: string;
+  state: BoardPhase;
+  state_at: string;
+  line: string | null;
+  asks_open: number;
+  blocked: boolean;
+  under: BoardUnderLetter[];
+  under_total: number;
+  under_counts: BoardUnderCounts;
+}
+
+export interface SessionDispatchSelf {
+  session_id: string;
+  title: string;
+  state: BoardPhase;
+  state_at: string;
+  blocked: boolean;
+  line: string | null;
+  dispatched_by_session_id: string | null;
+  dispatched_by_title: string | null;
+}
+
+export interface SessionDispatchesResponse {
+  /** True when the route returned dispatches; false on 404/403 or `{ enabled: false }`. */
+  available: boolean;
+  /** False only when the server explicitly returned `{ enabled: false }`. */
+  enabled: boolean;
+  /** Live snapshot of the queried Session itself (null when absent). */
+  self: SessionDispatchSelf | null;
+  /** The Session's own self-description line from the dispatches route (null when absent). */
+  line: string | null;
+  rows: SessionDispatchRow[];
+  finished_more: number;
+  truncated: boolean;
 }
 
 export interface BoardFeedResponse {
@@ -141,7 +187,7 @@ export function countUnderLetters(under: readonly BoardUnderLetter[]): BoardUnde
   return counts;
 }
 
-function normalizeUnderCounts(
+export function normalizeUnderCounts(
   raw: unknown,
   derived: BoardUnderCounts,
 ): BoardUnderCounts {
@@ -178,7 +224,6 @@ function normalizeOmittedByState(raw: unknown): BoardOmittedByState | undefined 
     done: nonNegativeInt(obj.done),
   };
 }
-
 export function normalizeBoardBot(raw: unknown): BoardBot | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as RawObject;
@@ -199,6 +244,7 @@ export function normalizeBoardSession(raw: unknown): BoardSession | null {
   const laneBotHandle = optionalString(obj.lane_bot_handle);
   if (!sessionId || !isBoardPhase(obj.state)) return null;
 
+  const dispatchedBySessionId = optionalString(obj.dispatched_by_session_id);
   const rawUnder: BoardUnderLetter[] = [];
   if (Array.isArray(obj.under)) {
     for (const entry of obj.under) {
@@ -219,6 +265,7 @@ export function normalizeBoardSession(raw: unknown): BoardSession | null {
     session_id: sessionId,
     title: optionalString(obj.title) ?? sessionId,
     lane_bot_handle: laneBotHandle,
+    ...(dispatchedBySessionId ? { dispatched_by_session_id: dispatchedBySessionId } : {}),
     dispatched_by_title: optionalString(obj.dispatched_by_title),
     state: obj.state,
     state_source: normalizeStateSource(obj.state_source),
@@ -232,6 +279,58 @@ export function normalizeBoardSession(raw: unknown): BoardSession | null {
     under_counts: underCounts,
     risen: obj.risen === true,
     synthesized: obj.synthesized === true,
+  };
+}
+
+export function normalizeSessionDispatchSelf(raw: unknown): SessionDispatchSelf | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as RawObject;
+  const sessionId = optionalString(obj.session_id);
+  if (!sessionId || !isBoardPhase(obj.state)) return null;
+  return {
+    session_id: sessionId,
+    title: optionalString(obj.title) ?? sessionId,
+    state: obj.state,
+    state_at: optionalString(obj.state_at) ?? '',
+    blocked: obj.blocked === true,
+    line: optionalString(obj.line),
+    dispatched_by_session_id: optionalString(obj.dispatched_by_session_id),
+    dispatched_by_title: optionalString(obj.dispatched_by_title),
+  };
+}
+
+export function normalizeSessionDispatchRow(raw: unknown): SessionDispatchRow | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as RawObject;
+  const sessionId = optionalString(obj.session_id);
+  if (!sessionId || !isBoardPhase(obj.state)) return null;
+  const rawUnder: BoardUnderLetter[] = [];
+  if (Array.isArray(obj.under)) {
+    for (const entry of obj.under) {
+      if (isBoardUnderLetter(entry)) rawUnder.push(entry);
+    }
+  }
+  const under = rawUnder.length > MAX_BOARD_UNDER ? rawUnder.slice(0, MAX_BOARD_UNDER) : rawUnder;
+  const derivedCounts = countUnderLetters(rawUnder);
+  const underCounts = normalizeUnderCounts(obj.under_counts, derivedCounts);
+  const countsSum = underCounts.s + underCounts.g + underCounts.w + underCounts.d;
+  const explicitTotal = optionalNonNegativeInt(obj.under_total);
+  const underTotal =
+    explicitTotal !== undefined
+      ? Math.max(explicitTotal, under.length)
+      : Math.max(countsSum, under.length);
+
+  return {
+    session_id: sessionId,
+    title: optionalString(obj.title) ?? sessionId,
+    state: obj.state,
+    state_at: optionalString(obj.state_at) ?? '',
+    line: optionalString(obj.line),
+    asks_open: nonNegativeInt(obj.asks_open),
+    blocked: obj.blocked === true,
+    under,
+    under_total: underTotal,
+    under_counts: underCounts,
   };
 }
 
@@ -287,6 +386,66 @@ export const boardFeedApi = {
       omitted,
       truncated,
       ...(omittedByState ? { omitted_by_state: omittedByState } : {}),
+    };
+  },
+};
+
+const UNAVAILABLE_DISPATCHES: SessionDispatchesResponse = {
+  available: false,
+  enabled: true,
+  self: null,
+  line: null,
+  rows: [],
+  finished_more: 0,
+  truncated: false,
+};
+
+const DISABLED_DISPATCHES: SessionDispatchesResponse = {
+  available: false,
+  enabled: false,
+  self: null,
+  line: null,
+  rows: [],
+  finished_more: 0,
+  truncated: false,
+};
+
+export const sessionDispatchesApi = {
+  /**
+   * Read the Sessions started today by `sessionId` (`GET /api/board/sessions/<session_id>/dispatches`).
+   * - HTTP 404 / 403 -> `{ available: false, enabled: true, rows: [], ... }` (panel shows words + 「去它的对话」 only).
+   * - HTTP 200 `{ enabled: false }` -> `{ available: false, enabled: false, rows: [], ... }`.
+   * - Other non-OK statuses throw `BoardFeedApiError` so callers preserve their last snapshot.
+   */
+  get: async (sessionId: string, signal?: AbortSignal): Promise<SessionDispatchesResponse> => {
+    const response = await apiFetch(sessionDispatchesPath(sessionId), { signal });
+    if (response.status === 404 || response.status === 403) {
+      return UNAVAILABLE_DISPATCHES;
+    }
+    const payload = (await response.json().catch(() => null)) as RawObject | null;
+    if (!response.ok) {
+      throw new BoardFeedApiError(extractErrorCode(payload, response.status), response.status);
+    }
+    if (!payload || payload.enabled === false) {
+      return DISABLED_DISPATCHES;
+    }
+    if (!Array.isArray(payload.rows)) {
+      return UNAVAILABLE_DISPATCHES;
+    }
+    const rows: SessionDispatchRow[] = [];
+    for (const item of payload.rows) {
+      const normalized = normalizeSessionDispatchRow(item);
+      if (normalized) rows.push(normalized);
+    }
+    const self = normalizeSessionDispatchSelf(payload.self);
+    return {
+      available: true,
+      enabled: true,
+      self,
+      line: optionalString(payload.line) ?? self?.line ?? null,
+      rows,
+      finished_more: nonNegativeInt(payload.finished_more),
+      truncated: payload.truncated === true,
     };
   },
 };

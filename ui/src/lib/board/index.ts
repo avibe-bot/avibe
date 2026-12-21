@@ -63,17 +63,34 @@ export {
   countUnderLetters,
   normalizeBoardBot,
   normalizeBoardSession,
+  normalizeSessionDispatchRow,
+  normalizeSessionDispatchSelf,
+  normalizeUnderCounts,
+  sessionDispatchesApi,
+  sessionDispatchesPath,
   type BoardBot,
   type BoardFeedResponse,
   type BoardOmittedByState,
   type BoardPhase,
   type BoardSession,
   type BoardStateSource,
+  type BoardUnderCode,
   type BoardUnderCounts,
   type BoardUnderLetter,
   type Phase,
+  type SessionDispatchRow,
+  type SessionDispatchSelf,
+  type SessionDispatchesResponse,
 } from './boardFeed';
 export { useBoard, type UseBoardOptions, type UseBoardResult } from './useBoard';
+export {
+  MAX_ROW_DOTS_RENDERED,
+  orderAndFoldDispatches,
+  useSessionDispatches,
+  type OrderedDispatches,
+  type UseSessionDispatchesOptions,
+  type UseSessionDispatchesResult,
+} from './useSessionDispatches';
 export { useWhiteboardEnabled } from './useWhiteboardEnabled';
 export {
   MAX_GLANCE_ASKS,
