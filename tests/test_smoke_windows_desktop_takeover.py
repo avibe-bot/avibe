@@ -896,6 +896,303 @@ foreach ($t in 0..16) {
 
 
 @pytest.mark.skipif(shutil.which("pwsh") is None, reason="pwsh not installed")
+def test_stage2_reads_the_migration_record_where_the_desktop_writes_it(tmp_path: Path):
+    """rc9 (run 50790044039) failed with offer_dismissed_state_invalid although "Not now" had persisted.
+
+    Windows resolves the LocalApplicationData known folder from the USERPROFILE a process
+    inherits, so the Desktop started inside the gate's isolated profile wrote
+    desktop-migration.json under that profile while the gate read the runner's %LOCALAPPDATA%.
+    The gate must take the directory from a fresh process started with the Desktop's
+    environment; an answer it cannot use, and a missing record, still fail closed.
+    """
+    runner_local = tmp_path / "runner-local"
+    iso_profile = tmp_path / "isolated-profile"
+    iso_home = iso_profile / ".avibe"
+    iso_home.mkdir(parents=True)
+    runner_local.mkdir()
+    # The LocalApplicationData known folder for a process whose profile/home is iso_profile.
+    known = {
+        "win32": iso_profile / "AppData" / "Local",
+        "darwin": iso_profile / "Library" / "Application Support",
+    }.get(sys.platform, iso_profile / ".local" / "share")
+    desktop_dir = known / "bot.avibe.desktop"
+    desktop_dir.mkdir(parents=True)
+    record = {"schema_version": 1, "homes": {str(iso_home): {"offer_dismissed": True, "updated_at": "2026-12-21T12:44:20Z"}}}
+    (desktop_dir / "desktop-migration.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+
+    fakes: dict[str, str] = {}
+    if sys.platform != "win32":
+        for name, (text, code) in {
+            "FAKE_RELATIVE": ("relative/dir", 0),
+            "FAKE_EMPTY": ("", 0),
+            "FAKE_FAILED": (str(known), 3),
+        }.items():
+            fake = tmp_path / name.lower()
+            fake.write_text(f"#!{sys.executable}\nimport sys\nprint({text!r})\nsys.exit({code})\n", encoding="utf-8")
+            fake.chmod(0o755)
+            fakes[name] = str(fake)
+
+    body = r"""
+$pwshExe = (Get-Command pwsh).Source
+$repoRoot = $env:TEST_DIR
+$env:LOCALAPPDATA = $env:RUNNER_LOCAL
+$env:USERPROFILE = $env:ISO_PROFILE
+$env:HOME = $env:ISO_PROFILE
+Remove-Item Env:XDG_DATA_HOME -ErrorAction SilentlyContinue
+$assumed = Read-HomeMigrationRecord (Join-Path (Join-Path $env:LOCALAPPDATA 'bot.avibe.desktop') 'desktop-migration.json') $env:ISO_HOME
+$dir = Resolve-DesktopAppLocalDataDir
+$rec = Read-HomeMigrationRecord (Join-Path $dir 'desktop-migration.json') $env:ISO_HOME
+$rejected = @()
+foreach ($fake in @($env:FAKE_RELATIVE, $env:FAKE_EMPTY, $env:FAKE_FAILED)) {
+    if ([string]::IsNullOrEmpty($fake)) { continue }
+    $pwshExe = $fake
+    try { $null = Resolve-DesktopAppLocalDataDir; $rejected += 'accepted' } catch { $rejected += $_.Exception.Message }
+}
+[ordered]@{
+    assumed_is_null = ($null -eq $assumed)
+    dir = $dir
+    offer_dismissed = (Get-JsonProp $rec 'offer_dismissed')
+    rejected = $rejected
+} | ConvertTo-Json -Compress
+"""
+    proc = _run_pwsh_with_functions(
+        SCRIPT_PATH,
+        ("Run-Captured", "Get-JsonProp", "Read-HomeMigrationRecord", "Resolve-DesktopAppLocalDataDir"),
+        body,
+        extra_env={
+            "TEST_DIR": str(tmp_path),
+            "RUNNER_LOCAL": str(runner_local),
+            "ISO_PROFILE": str(iso_profile),
+            "ISO_HOME": str(iso_home),
+            **fakes,
+        },
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    out = json.loads(proc.stdout)
+    assert out["assumed_is_null"] is True  # where the rc9 gate looked: no record
+    assert os.path.normcase(out["dir"]) == os.path.normcase(str(desktop_dir))
+    assert out["offer_dismissed"] is True
+    assert out["rejected"] == ["desktop_app_local_data_unresolved"] * len(fakes)
+
+
+def _executable(path: Path, body: str) -> str:
+    path.write_text(f"#!{sys.executable}\nimport os, sys\n{body}\n", encoding="utf-8")
+    path.chmod(0o755)
+    return str(path)
+
+
+@pytest.mark.skipif(shutil.which("pwsh") is None, reason="pwsh not installed")
+def test_stage2_prepares_desktop_app_data_only_inside_the_isolated_profile(tmp_path: Path):
+    """The gate creates and cleans Desktop state only in the gate-owned isolated profile.
+
+    A stable answer naming the runner's own LocalAppData, an unusable or moving answer, and a
+    directory that already holds Desktop state all fail before anything is written; the
+    runner's real bot.avibe.desktop (sentinels here) is never touched.
+    """
+    runner_local = tmp_path / "runner-local"
+    iso_profile = tmp_path / "isolated-profile"
+    known = {
+        "win32": iso_profile / "AppData" / "Local",
+        "darwin": iso_profile / "Library" / "Application Support",
+    }.get(sys.platform, iso_profile / ".local" / "share")
+    other_known = iso_profile / "other-local"
+    for directory in (known, other_known):
+        directory.mkdir(parents=True)
+    sentinels = {
+        runner_local / "bot.avibe.desktop" / name: f"runner {name}\n"
+        for name in ("desktop-migration.json", "current-runtime.json", "update-auto.json")
+    }
+    sentinels[runner_local / "bot.avibe.desktop" / "trampoline-backups" / "vibe.exe"] = "runner backup\n"
+    for path, text in sentinels.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    fakes: dict[str, str] = {}
+    if sys.platform != "win32":
+        fakes = {
+            "FAKE_OUTSIDE": _executable(tmp_path / "outside", f"print({str(runner_local)!r})"),
+            "FAKE_RELATIVE": _executable(tmp_path / "relative", "print('relative/dir')"),
+            "FAKE_UNSTABLE": _executable(
+                tmp_path / "unstable",
+                "k = os.environ['KNOWN']\nprint(k if os.environ.get('LOCALAPPDATA') != k else os.environ['OTHER_KNOWN'])",
+            ),
+        }
+
+    body = r"""
+$repoRoot = $env:TEST_DIR
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+$realPwsh = (Get-Command pwsh).Source
+$env:USERPROFILE = $env:ISO_PROFILE
+$env:HOME = $env:ISO_PROFILE
+Remove-Item Env:XDG_DATA_HOME -ErrorAction SilentlyContinue
+$out = [ordered]@{}
+foreach ($case in @('FAKE_OUTSIDE', 'FAKE_RELATIVE', 'FAKE_UNSTABLE', 'REAL', 'REAL_AGAIN')) {
+    $exe = if ($case -like 'REAL*') { $realPwsh } else { [Environment]::GetEnvironmentVariable($case) }
+    if (-not $exe) { continue }
+    $pwshExe = $exe
+    $env:LOCALAPPDATA = $env:RUNNER_LOCAL
+    try {
+        $dir = Initialize-IsolatedDesktopAppData $env:ISO_PROFILE
+        $out[$case] = [ordered]@{ dir = $dir; error = $null; local = $env:LOCALAPPDATA }
+        Set-Content -LiteralPath (Join-Path $dir 'desktop-migration.json') -Value 'desktop state' -NoNewline
+    } catch {
+        $out[$case] = [ordered]@{ dir = $null; error = $_.Exception.Message; local = $env:LOCALAPPDATA }
+    }
+}
+$out | ConvertTo-Json -Depth 4 -Compress
+"""
+    proc = _run_pwsh_with_functions(
+        SCRIPT_PATH,
+        (
+            "Write-Utf8NoBom",
+            "Run-Captured",
+            "Resolve-DesktopAppLocalDataDir",
+            "Get-LongPath",
+            "Get-ComparablePath",
+            "Test-PathInside",
+            "Initialize-IsolatedDesktopAppData",
+        ),
+        body,
+        extra_env={
+            "TEST_DIR": str(tmp_path),
+            "RUNNER_LOCAL": str(runner_local),
+            "ISO_PROFILE": str(iso_profile),
+            "KNOWN": str(known),
+            "OTHER_KNOWN": str(other_known),
+            **fakes,
+        },
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    out = json.loads(proc.stdout)
+    desktop_dir = known / "bot.avibe.desktop"
+    if fakes:
+        assert out["FAKE_OUTSIDE"] == {"dir": None, "error": "desktop_app_local_data_outside_profile", "local": str(runner_local)}
+        assert out["FAKE_RELATIVE"]["error"] == "desktop_app_local_data_unresolved"
+        assert out["FAKE_UNSTABLE"]["error"] == "desktop_app_local_data_unstable"
+    assert os.path.normcase(out["REAL"]["dir"]) == os.path.normcase(str(desktop_dir))
+    assert os.path.normcase(out["REAL"]["local"]) == os.path.normcase(str(known))
+    assert (desktop_dir / "update-auto.json").read_text(encoding="utf-8") == '{"enabled":false}\n'
+    # A directory that already holds Desktop state is refused and left as it was.
+    assert out["REAL_AGAIN"]["error"] == "desktop_app_local_data_preexisting"
+    assert (desktop_dir / "desktop-migration.json").read_text(encoding="utf-8") == "desktop state"
+    for path, text in sentinels.items():
+        assert path.read_text(encoding="utf-8") == text
+    assert sorted(p.name for p in (runner_local / "bot.avibe.desktop").iterdir()) == [
+        "current-runtime.json", "desktop-migration.json", "trampoline-backups", "update-auto.json"
+    ]
+
+
+STAGE2_HARNESS = r"""
+function Note([string]$Text) { Add-Content -LiteralPath $env:EVENTS -Value $Text }
+$answers = [System.Collections.Generic.Queue[string]]::new([string[]]($env:PROBE_ANSWERS -split '\|'))
+# The external boundaries of the Stage 2 section before install.ps1: copy contract, wheel,
+# signed install (whose runner-side slot python exists), child processes and the shell.
+function Load-I18nContract { return [ordered]@{} }
+function Build-CommitWheel { return (Join-Path $env:TEST_DIR 'avibe.whl') }
+function Resolve-And-Install-SignedDesktop([string]$LocalInstallerPath) {
+    return [ordered]@{
+        exe_path = 'staged'; source_exe_path = ''; sha256 = ('0' * 64); shell_exe = 'shell'
+        manifest = [pscustomobject]@{ python_entrypoint = 'python.exe' }; slot_subdir = 'slot'
+        extracted_slot = $env:RUNNER_SLOT; bundled_python = $env:RUNNER_PYTHON; runtime_id = 'rid'
+    }
+}
+function Run-Captured([string]$File, [string[]]$Arguments, [hashtable]$EnvOverrides = @{}, [int]$TimeoutSec = 240) {
+    $joined = $Arguments -join ' '
+    if ($joined.Contains('LocalApplicationData')) {
+        Note "probe $env:LOCALAPPDATA"
+        $answer = $answers.Dequeue()
+        if ($answer -eq 'fail') { return @{ exit = 1; stdout = ''; stderr = '' } }
+        return @{ exit = 0; stdout = "$answer`n"; stderr = '' }
+    }
+    if ($joined.Contains('install.ps1')) { Note "install $env:LOCALAPPDATA"; throw 'harness_stopped_at_install' }
+    Note "run $File"
+    return @{ exit = 0; stdout = ''; stderr = '' }
+}
+function Stop-DesktopProcess($Proc, [switch]$RequireExit) { Note "finally $env:LOCALAPPDATA" }
+
+# What the script sets before choosing a mode, as on the runner.
+$ReleaseTag = 'gh-v3.2.15rc9'; $packageVer = '3.2.15rc9'; $effectiveMode = 'stage2_gate'
+$InstallerPath = Join-Path $env:TEST_DIR 'installer.exe'; $ResultPath = Join-Path $env:TEST_DIR 'result.json'
+$repoRoot = $env:TEST_DIR; $root = $env:TEST_DIR; $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+$isoProfile = $env:ISO_PROFILE; $isoHome = Join-Path $isoProfile '.avibe'; $isoBin = Join-Path $isoProfile 'bin'
+$isoAppData = Join-Path $isoProfile 'roaming'; $pwshExe = 'pwsh'; $ps51 = 'powershell'; $desktopProc = $null
+$origUserProfile = $env:USERPROFILE; $origHomeDrive = $env:HOMEDRIVE; $origHomePath = $env:HOMEPATH
+$env:LOCALAPPDATA = $env:RUNNER_LOCAL; $origLocalAppData = $env:RUNNER_LOCAL; $origAppData = $env:APPDATA
+$origAvibeHome = $env:AVIBE_HOME; $origToolBin = $env:UV_TOOL_BIN_DIR; $origRustupHome = $env:RUSTUP_HOME
+$origCargoHome = $env:CARGO_HOME; $origPath = $env:PATH; $bundledPython = $null
+$appLocalDataDir = Join-Path $env:RUNNER_LOCAL 'bot.avibe.desktop'
+
+# Run the real Stage 2 section; it ends with its closed summary and exit 1.
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($env:AVIBE_PS_SCRIPT, [ref]$null, [ref]$null)
+$stage2 = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -match "'stage2_gate'" }, $false)
+$text = $stage2.Clauses[0].Item2.Extent.Text
+. ([scriptblock]::Create($text.Substring(1, $text.Length - 2)))
+"""
+
+
+@pytest.mark.skipif(shutil.which("pwsh") is None, reason="pwsh not installed")
+@pytest.mark.parametrize(
+    "answers, failure, events",
+    [
+        ("fail", "desktop_app_local_data_unresolved", ["probe {runner}", "finally {runner}"]),
+        ("{runner}|{runner}", "desktop_app_local_data_outside_profile", ["probe {runner}", "finally {runner}"]),
+        ("{known}|{known}", "harness_stopped_at_install", ["probe {runner}", "probe {known}", "install {known}", "finally {known}"]),
+    ],
+    ids=["probe-fails", "answer-outside-the-profile", "answer-inside-the-profile"],
+)
+def test_stage2_touches_no_runner_app_data_or_slot_before_the_desktop_dir_is_verified(tmp_path: Path, answers, failure, events):
+    """The real Stage 2 section, run with its external boundaries stubbed.
+
+    A failed or outside answer ends Stage 2 with LOCALAPPDATA still the runner's, nothing
+    written in the runner's bot.avibe.desktop, and finally running no runner-slot python;
+    a good answer sets LOCALAPPDATA only after a second matching probe and before install.ps1.
+    """
+    runner_local = tmp_path / "runner-local"
+    runner_slot = runner_local / "bot.avibe.desktop" / "runtime" / "slot"
+    runner_slot.mkdir(parents=True)
+    (runner_slot / "python.exe").write_text("runner python\n", encoding="utf-8")
+    (runner_local / "bot.avibe.desktop" / "update-auto.json").write_text("runner\n", encoding="utf-8")
+    before = sorted(str(p.relative_to(runner_local)) for p in runner_local.rglob("*"))
+    iso_profile = tmp_path / "isolated-profile"
+    known = iso_profile / "local"
+    known.mkdir(parents=True)
+    events_file = tmp_path / "events.txt"
+    names = {"runner": str(runner_local), "known": str(known)}
+
+    proc = _run_pwsh_with_functions(
+        SCRIPT_PATH,
+        (
+            "Remove-PreexistingResultPath",
+            "Write-Utf8NoBom",
+            "Get-JsonProp",
+            "Resolve-DesktopAppLocalDataDir",
+            "Get-LongPath",
+            "Get-ComparablePath",
+            "Test-PathInside",
+            "Initialize-IsolatedDesktopAppData",
+        ),
+        STAGE2_HARNESS,
+        extra_env={
+            "TEST_DIR": str(tmp_path),
+            "RUNNER_LOCAL": str(runner_local),
+            "RUNNER_SLOT": str(runner_slot),
+            "RUNNER_PYTHON": str(runner_slot / "python.exe"),
+            "ISO_PROFILE": str(iso_profile),
+            "EVENTS": str(events_file),
+            "PROBE_ANSWERS": answers.format(**names),
+        },
+    )
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    summary = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert summary["failure_reason"] == failure
+    assert events_file.read_text(encoding="utf-8").splitlines() == [e.format(**names) for e in events]
+    assert sorted(str(p.relative_to(runner_local)) for p in runner_local.rglob("*")) == before
+    assert (runner_local / "bot.avibe.desktop" / "update-auto.json").read_text(encoding="utf-8") == "runner\n"
+    created = known / "bot.avibe.desktop" / "update-auto.json"
+    assert created.is_file() == (failure == "harness_stopped_at_install")
+
+
+@pytest.mark.skipif(shutil.which("pwsh") is None, reason="pwsh not installed")
 def test_stale_result_path_removed_before_early_validation_and_relative_path_rejected(tmp_path: Path):
     """B2 + L8: a pre-existing ResultPath is deleted BEFORE runner/tag validation fails
     (non-zero exit leaves no stale file), and a relative ResultPath is rejected."""

@@ -7101,6 +7101,10 @@
       "continuedOnVibey": "已切换到 Vibey"
     },
     "retryFailed": "未能提交重试，可以再次点击。",
+    "quotaContinuation": {
+      "cancel": "不用继续",
+      "cancelFailed": "没能取消，可以再点一次。"
+    },
     "collapse": "收起",
     "harnessGroup": {
       "count": "{{count}} 条 Harness 消息",

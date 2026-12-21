@@ -6,6 +6,9 @@ import type { WorkbenchMessage } from '../../context/ApiContext';
 import { ADMITTED_RETRY_STATES, isRetryableFailureNotice } from '../../lib/chatMessageTypes';
 import { Button } from '../ui/button';
 
+/** Marks a notice's Retry, so an action that gives the notice its Retry back can move focus to it. */
+export const FAILURE_RETRY_ATTRIBUTE = 'data-failure-retry';
+
 /** What a notice-bound Retry may also do: continue on another backend's built-in Agent. */
 export interface FailureRetryOptions {
   continueOnBackend?: string;
@@ -44,6 +47,7 @@ export function FailureRetry({
       variant="secondary"
       disabled={disabled || sending || admitted}
       aria-busy={sending}
+      {...{ [FAILURE_RETRY_ATTRIBUTE]: '' }}
       onClick={async () => {
         if (pending.current || admitted || disabled) return;
         pending.current = true;

@@ -1481,6 +1481,79 @@ uninstalling_default_home() {
     [ -z "${AVIBE_HOME:-}" ] || [ "$AVIBE_RUNTIME_HOME" = "$HOME/.avibe" ]
 }
 
+# Whether Avibe Desktop took this home over: the vibe this user runs (the
+# first on PATH, the launcher the take-over replaces) is its trampoline, and
+# the home is the default one it runs from its own Runtime. That service is
+# not this install's to stop. A trampoline anywhere else is no evidence.
+desktop_runs_this_home() {
+    local effective=""
+
+    uninstalling_default_home || return 1
+    effective="$(PATH="$ORIGINAL_PATH" command -v vibe 2>/dev/null)" || return 1
+    case "$effective" in
+        /*) is_desktop_trampoline "$effective" ;;
+        *) return 1 ;;
+    esac
+}
+
+# Print the file a process executes, as the system records it (not its
+# argv[0], which a process sets itself), or nothing when it cannot be read.
+process_executable() {
+    local exe=""
+    local lsof=""
+
+    if [ -d "/proc/$1" ]; then
+        exe="$(readlink "/proc/$1/exe" 2>/dev/null)"
+    else
+        lsof="$(command -v lsof 2>/dev/null || true)"
+        if [ -z "$lsof" ] && [ -x /usr/sbin/lsof ]; then lsof=/usr/sbin/lsof; fi
+        if [ -n "$lsof" ]; then
+            # The first text file lsof names for a process is its executable.
+            exe="$("$lsof" -a -p "$1" -d txt -Fn 2>/dev/null | sed -n 's/^n//p' | head -n 1)"
+        fi
+    fi
+    printf '%s\n' "$exe"
+}
+
+# Whether an executable belongs to Avibe Desktop: its Runtime in its data
+# directory, or anything inside its own app bundle.
+is_desktop_executable() {
+    local exe="$1"
+    local dir="$HOME/Library/Application Support/bot.avibe.desktop"
+    local physical=""
+    local bundle=""
+    local plist=""
+    local identifier=""
+
+    [ -f "$exe" ] || return 1
+    physical="$(physical_path "$dir")"
+    case "$exe" in
+        "$dir"/*|"$physical"/*) return 0 ;;
+        *.app/Contents/*) bundle="${exe%%.app/Contents/*}.app" ;;
+        *) return 1 ;;
+    esac
+    plist="$bundle/Contents/Info.plist"
+    [ -f "$plist" ] || return 1
+    if command -v plutil >/dev/null 2>&1; then
+        identifier="$(plutil -extract CFBundleIdentifier raw -o - "$plist" 2>/dev/null)"
+    else
+        identifier="$(tr -d ' \t\r\n' < "$plist" 2>/dev/null |
+            sed -n 's|.*<key>CFBundleIdentifier</key><string>\([^<]*\)</string>.*|\1|p')"
+    fi
+    [ "$identifier" = "bot.avibe.desktop" ]
+}
+
+# Whether every listed process ("pid command") executes Avibe Desktop's own
+# files, so that quitting the Desktop ends them all.
+all_run_from_desktop() {
+    local item=""
+
+    [ "$#" -gt 0 ] || return 1
+    for item in "$@"; do
+        is_desktop_executable "$(process_executable "${item%% *}")" || return 1
+    done
+}
+
 # Print this home's data paths: for the default home both default names, and
 # for an explicit AVIBE_HOME that home alone. Only a directory or a link is a
 # home; anything else under those names is not Avibe's.
@@ -1712,6 +1785,7 @@ uninstall_avibe() {
     # Nothing is removed while Avibe could still be using it: first ask it to
     # stop, then check that no process runs from or names what goes next.
     local stopped=0
+    local desktop=0
     local -a stoppers=("${launchers[@]}")
     local -a doomed=("${launchers[@]}" "$root")
     for package in "${uv_tools[@]}"; do
@@ -1719,7 +1793,17 @@ uninstall_avibe() {
         doomed+=("$tool_dir/$package")
     done
     doomed+=("${doomed_data[@]}")
-    if stop_avibe_service "${stoppers[@]}"; then
+    if [ "$PURGE_USER_DATA" = "1" ]; then
+        # A purge deletes the home or removes its link, so nothing may still
+        # name it by any of its names, even when the link's target is kept.
+        doomed+=("$AVIBE_RUNTIME_HOME" "${data[@]}")
+    fi
+    if desktop_runs_this_home; then
+        # Its processes name the home, which the uninstall keeps unless it
+        # purges it. A launcher left from the old install would stop the
+        # Desktop's service if asked, so none is.
+        desktop=1
+    elif stop_avibe_service "${stoppers[@]}"; then
         stopped=1
         success "Stopped the Avibe service"
     else
@@ -1746,14 +1830,29 @@ uninstall_avibe() {
         for item in "${running[@]}"; do
             echo "  pid ${item:0:200}"
         done
-        echo "  Stop them, then run the uninstall again."
+        if [ "$PURGE_USER_DATA" = "1" ] && [ "$desktop" = "1" ] && all_run_from_desktop "${running[@]}"; then
+            echo "  Quit Avibe Desktop, then run this again."
+        else
+            echo "  Stop them, then run the uninstall again."
+        fi
         return 1
     fi
     if [ "$listed" != "1" ]; then
         warn "No process list is available here, so the uninstall cannot confirm that nothing still uses what it deletes. Nothing was removed."
         return 1
     fi
-    if [ "$stopped" != "1" ]; then
+    if [ "$desktop" = "1" ]; then
+        # A process executing the Desktop's own files names this home.
+        local desktop_running=0
+        while IFS= read -r item; do
+            if [ -n "$item" ] && all_run_from_desktop "$item"; then desktop_running=1; fi
+        done < <(blocking_processes "$AVIBE_RUNTIME_HOME")
+        if [ "$desktop_running" = "1" ]; then
+            info "Avibe Desktop runs this home's service, so the uninstall left it running."
+        else
+            info "Avibe Desktop manages this home's service, so the uninstall did not stop anything."
+        fi
+    elif [ "$stopped" != "1" ]; then
         if [ "${#stoppers[@]}" -gt 0 ]; then
             warn "The installed vibe could not stop the service. No process runs from or names what the uninstall deletes or this home."
         else
