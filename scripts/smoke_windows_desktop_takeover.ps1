@@ -259,6 +259,83 @@ function Test-PidAlive($PidVal) {
     }
 }
 
+# The Desktop (Tauri app_local_data_dir) keeps desktop-migration.json, current-runtime.json and
+# its extracted Runtime under the LocalApplicationData known folder plus its bundle identifier.
+# Windows resolves that folder from the environment a process starts with, USERPROFILE
+# included, so ask a fresh process started as the Desktop is: with this process's environment.
+function Resolve-DesktopAppLocalDataDir() {
+    $res = Run-Captured $pwshExe @(
+        '-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
+        '[Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)'
+    ) @{} 60
+    $base = ([string]$res.stdout).Trim()
+    if ($res.exit -ne 0 -or [string]::IsNullOrWhiteSpace($base) -or $base.Contains("`n") -or
+        -not [System.IO.Path]::IsPathFullyQualified($base)) {
+        throw 'desktop_app_local_data_unresolved'
+    }
+    return Join-Path $base 'bot.avibe.desktop'
+}
+
+function Get-LongPath([string]$Path) {
+    if (-not ('AvibeGateLongPath' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System.Runtime.InteropServices;
+using System.Text;
+public static class AvibeGateLongPath {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern uint GetLongPathNameW(string shortPath, StringBuilder longPath, uint size);
+    public static string Expand(string path) {
+        StringBuilder sb = new StringBuilder(32768);
+        uint n = GetLongPathNameW(path, sb, (uint)sb.Capacity);
+        return (n == 0 || n >= sb.Capacity) ? null : sb.ToString();
+    }
+}
+'@
+    }
+    return [AvibeGateLongPath]::Expand($Path)
+}
+
+# One spelling per existing directory: no \\?\ prefix, full, 8.3 names expanded on Windows,
+# no trailing separator.
+function Get-ComparablePath([string]$Path) {
+    $p = $Path
+    if ($p.StartsWith('\\?\UNC\', [System.StringComparison]::Ordinal)) {
+        $p = '\\' + $p.Substring(8)
+    } elseif ($p.StartsWith('\\?\', [System.StringComparison]::Ordinal)) {
+        $p = $p.Substring(4)
+    }
+    $p = [System.IO.Path]::GetFullPath($p)
+    if ([System.IO.Path]::DirectorySeparatorChar -eq '\' -and $p.Contains('~')) {
+        $long = Get-LongPath $p
+        if ($long) { $p = [System.IO.Path]::GetFullPath($long) }
+    }
+    return $p.TrimEnd('\', '/')
+}
+
+function Test-PathInside([string]$Child, [string]$Parent) {
+    $sep = [string][System.IO.Path]::DirectorySeparatorChar
+    return (Get-ComparablePath $Child).StartsWith((Get-ComparablePath $Parent) + $sep, [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+# Creates the Desktop's app-data directory for the gate's isolated profile and returns it.
+# The answer must lie inside that gate-owned profile and hold no Desktop state yet, so the
+# runner's own app data is never touched; LOCALAPPDATA is then aligned with it as on a real
+# machine (vibe.cmd reads %LOCALAPPDATA%) and the answer must hold once aligned. Automatic
+# updates start off.
+function Initialize-IsolatedDesktopAppData([string]$ProfileDir) {
+    $dir = Resolve-DesktopAppLocalDataDir
+    $base = Split-Path -Parent $dir
+    if (-not (Test-Path -LiteralPath $base -PathType Container) -or -not (Test-PathInside $base $ProfileDir)) {
+        throw 'desktop_app_local_data_outside_profile'
+    }
+    if (Test-Path -LiteralPath $dir) { throw 'desktop_app_local_data_preexisting' }
+    $env:LOCALAPPDATA = $base
+    if ((Resolve-DesktopAppLocalDataDir) -cne $dir) { throw 'desktop_app_local_data_unstable' }
+    New-Item -ItemType Directory -Path $dir | Out-Null
+    Write-Utf8NoBom (Join-Path $dir 'update-auto.json') "{`"enabled`":false}`n"
+    return $dir
+}
+
 function Read-HomeMigrationRecord([string]$StatePath, [string]$HomePath) {
     if (-not (Test-Path -LiteralPath $StatePath -PathType Leaf)) { return $null }
     $doc = [System.IO.File]::ReadAllText($StatePath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
@@ -685,24 +762,34 @@ if ($effectiveMode -eq 'stage2_gate') {
         $stagedExePath = $installed.exe_path
         $sourceExePath = $installed.source_exe_path
         $shellExe = $installed.shell_exe
-        $bundledPython = $installed.bundled_python
         $runtimeId = $installed.runtime_id
-        Clean-DesktopAppState
+        # The runner's own app data is never this gate's: nothing below may use it, and the
+        # bundled Runtime's slot (and the python finally stops with) exists only once the
+        # Desktop's own directory is verified inside the isolated profile.
+        $appLocalDataDir = $null
+        $installed.extracted_slot = $null
+        $installed.bundled_python = $null
+        $bundledPython = $null
 
-        # Isolated user profile (USERPROFILE/HOMEDRIVE/HOMEPATH/UV_TOOL_BIN_DIR), keeping
-        # LOCALAPPDATA aligned with Windows SHGetKnownFolderPath(FOLDERID_LocalAppData) so
-        # unmodified signed avibe-desktop.exe and vibe.cmd share current-runtime.json.
+        # Isolated user profile (USERPROFILE/HOMEDRIVE/HOMEPATH/APPDATA/UV_TOOL_BIN_DIR).
         $isoDrive = [System.IO.Path]::GetPathRoot($isoProfile).TrimEnd('\')
         $isoHomePath = $isoProfile.Substring($isoDrive.Length)
         $env:USERPROFILE = $isoProfile
         $env:HOMEDRIVE = $isoDrive
         $env:HOMEPATH = $isoHomePath
-        $env:LOCALAPPDATA = $origLocalAppData
         $env:APPDATA = $isoAppData
         $env:UV_TOOL_BIN_DIR = $isoBin
         $env:AVIBE_HOME = $null
         $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = $null
         $env:Path = "$isoBin;$origPath"
+
+        # Windows resolves FOLDERID_LocalAppData from the inherited USERPROFILE (rc9: the
+        # Desktop wrote under the isolated profile while this gate read the runner's
+        # LocalAppData), so take the Desktop's own answer, verified inside the profile.
+        $appLocalDataDir = Initialize-IsolatedDesktopAppData $isoProfile
+        $installed.extracted_slot = Join-Path (Join-Path $appLocalDataDir 'runtime') $installed.slot_subdir
+        $installed.bundled_python = Join-Path $installed.extracted_slot $installed.manifest.python_entrypoint
+        $bundledPython = $installed.bundled_python
 
         $installRes = Run-Captured $pwshExe @(
             '-NoLogo', '-NoProfile', '-NonInteractive', '-File', (Join-Path $repoRoot 'install.ps1')
