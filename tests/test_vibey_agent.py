@@ -4051,7 +4051,7 @@ async def test_a_stop_after_the_final_reply_committed_loses_the_race(
     class _FinalThenStop(Agent):
         """The loop's event order when Stop lands after the final commit but before the run ends."""
 
-        async def run(self, input, *, turn_id):
+        async def run(self, input, *, turn_id, turn_inputs=()):
             await self.store.consume_input(self.session_id, input.message_id, input.message)
             row = await self.store.append_response(self.session_id, assistant("the answer"), final=True)
             yield MessageCommitted(turn_id, 0, row.row_id, row.context_seq, True)
@@ -4069,6 +4069,9 @@ async def test_a_stop_after_the_final_reply_committed_loses_the_race(
     request = harness.request("answer me")
     running = asyncio.create_task(harness.agent.handle_message(request))
     while not harness.rows("result"):
+        if running.done():
+            await running
+            pytest.fail("Turn ended before committing the final reply")
         await asyncio.sleep(0.01)
 
     assert await harness.agent.handle_stop(AgentRequest(**{**request.__dict__, "message": "stop"})) is True
