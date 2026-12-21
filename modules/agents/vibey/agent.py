@@ -2785,7 +2785,9 @@ class VibeyAgent(BaseAgent):
             self.controller,
             context,
             BACKEND,
-            user_copy if kind == "refusal" else (diagnostic or (kind or "error")),
+            # Harness can interpolate terminal_error into its own failure notice.
+            # Keep the local resume diagnostic in the log, not in a Run's text.
+            user_copy if kind in {"refusal", "UnsupportedResume"} else (diagnostic or (kind or "error")),
             display_text=f"❌ {user_copy}",
             request=request,
             output=output,

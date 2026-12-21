@@ -43,6 +43,15 @@ def is_claude_model(model_id: str) -> bool:
     return normalized.rsplit("/", 1)[-1].startswith("claude-")
 
 
+def rejects_assistant_prefill(model_id: str) -> bool:
+    """Claude 4.6 onward and Mythos Preview; leave unversioned aliases to the provider."""
+    model = model_id.lower().replace(".", "-").rsplit("/", 1)[-1]
+    version = _CLAUDE_VERSION.match(model)
+    if version is None:
+        return model == "claude-mythos-preview"
+    return (int(version.group(1)), int(version.group(2) or 0)) >= (4, 6)
+
+
 def uses_adaptive_thinking(model_id: str) -> bool:
     """Whether this Claude model takes adaptive thinking; False for a Claude version before 4.6 and for non-Claude."""
 

@@ -154,6 +154,8 @@ class ThreadObservation:
     settle_discard: Callable[[dict[str, Any]], Awaitable[None]] | None = None
     ordinary_retry: bool = False
     carry_projection: str = ""
+    # True only for the initial conversation request of a transcript-only resume.
+    transcript_resume: bool = False
 
 
 @dataclass(frozen=True)
@@ -247,6 +249,10 @@ class ProviderError:
     #: A definite pre-output refusal of the plain thread fallback; the Turn
     #: may try untouched queued inputs, never replay this failed request.
     pending_input_retry: bool = False
+
+
+class UnsupportedResume(ProviderError):
+    """The rendered transcript cannot be resumed. No Source was called."""
 
 
 @dataclass(frozen=True)

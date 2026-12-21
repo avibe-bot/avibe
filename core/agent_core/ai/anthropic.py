@@ -20,7 +20,9 @@ from typing import Any
 import httpx
 
 from core.agent_core.ai import message_threads as threads
-from core.agent_core.ai.claude_thinking import is_claude_model, legacy_thinking_budget, uses_adaptive_thinking
+from core.agent_core.ai.claude_thinking import (
+    is_claude_model, legacy_thinking_budget, rejects_assistant_prefill, uses_adaptive_thinking,
+)
 from core.agent_core.ai.hosted import anthropic_hosted_block, citation, reported_counts
 from core.agent_core.ai.image_limits import LoadedImage
 from core.agent_core.ai._common import (
@@ -59,6 +61,7 @@ from core.agent_core.ai.provider import (
     ModelRequest,
     ProviderAdapter,
     ProviderError,
+    UnsupportedResume,
     MediaLoader,
 )
 from core.agent_core.ai.search_recovery import search_replay_refusal
@@ -947,6 +950,15 @@ class AnthropicAdapter(ProviderAdapter):
                 # The lifetime ``wire_request`` gives the prefix: the default once this route has rejected the field.
                 prefix_ttl = _prefix_ttl(sending, gateway=self._gateway)
                 wire = wire_request(sending, transformed_messages, gateway=self._gateway, loaded_images=loaded_images)
+                # Only the initial transcript replay. Inspect the full Messages body
+                # after checkpoint placement and provider omissions, before any thread
+                # delta. A pinned pause_turn continuation must end in assistant.
+                if (not continuations and observation is not None and observation.transcript_resume
+                        and rejects_assistant_prefill(sending.endpoint.model_id)):
+                    messages = wire.body["messages"]
+                    if not messages or messages[-1]["role"] != "user":
+                        yield UnsupportedResume("invalid_request", "No input or tool result to resume", False)
+                        return
                 full_wire = wire
                 if observation is not None:
                     attempt = await threads.plan_send(

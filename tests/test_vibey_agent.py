@@ -1785,6 +1785,23 @@ def test_an_unclassified_provider_failure_and_an_unexpected_exception_each_say_w
 
 
 @pytest.mark.parametrize("language", ["en", "zh"])
+async def test_unsupported_resume_keeps_its_diagnostic_out_of_the_notice_and_run(
+    engine, session, tmp_path, published, language
+) -> None:
+    from core.agent_core.ai.provider import UnsupportedResume
+
+    refusal = UnsupportedResume("invalid_request", "No input or tool result to resume", False)
+    harness = _Harness(engine, tmp_path, "telegram", [[refusal]], language=language)
+    await harness.agent.handle_message(harness.request("read the file"))
+    reason = i18n_t("vibeyAgent.error.internal", language, backend="Vibey")
+    assert harness.controller.im_client.sent == [f"❌ {reason}"]
+    assert harness.controller.terminal_errors == [reason]
+    assert harness.controller.terminals[0]["is_error"]
+    [notice] = harness.rows("notify")
+    assert reason in notice["content_text"]
+
+
+@pytest.mark.parametrize("language", ["en", "zh"])
 async def test_a_failed_run_shows_localized_copy_and_a_refusal_shows_its_explanation_once(
     engine, session, tmp_path, published, language
 ) -> None:
