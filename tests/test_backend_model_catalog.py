@@ -78,6 +78,7 @@ def test_reasoning_effort_authorities_are_ordered_and_complete() -> None:
         "openai_responses": ("minimal", "low", "medium", "high", "xhigh"),
         "openai_chat": ("minimal", "low", "medium", "high", "xhigh"),
         "anthropic": ("low", "medium", "high", "xhigh", "max"),
+        "google": ("minimal", "low", "medium", "high", "xhigh"),
     }
     assert all(
         not {"none", "ultra", "persistent"}.intersection(efforts)

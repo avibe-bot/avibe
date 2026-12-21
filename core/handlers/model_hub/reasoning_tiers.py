@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Literal, Mapping, Sequence
 
@@ -19,6 +20,8 @@ ReasoningEffortsSource = Literal["upstream", "catalog", "user"] | None
 EFFORT_SUFFIXES = frozenset({"minimal", "low", "medium", "high", "xhigh", "max"})
 
 _UPSTREAM_REASONING_PARAMETERS = frozenset({"reasoning", "reasoning_effort"})
+# Gemini 2.5 thinks on a token budget, not Gemini's level enum, so Google's thinking flag names no levels for it.
+_GOOGLE_BUDGET_MODEL = re.compile(r"^(?:models/)?gemini-2\.5-", re.IGNORECASE)
 
 
 _EFFORT_RANK = {name: rank for rank, name in enumerate(REASONING_EFFORT_VOCABULARY)}
@@ -61,7 +64,7 @@ def resolve_reasoning_tiers(
     if supported_parameters is not None and any(
         parameter.strip().lower() in _UPSTREAM_REASONING_PARAMETERS
         for parameter in supported_parameters
-    ):
+    ) and not (protocol == "google" and _GOOGLE_BUDGET_MODEL.match(model_id)):
         defaults = PROTOCOL_REASONING_EFFORT_DEFAULTS.get(protocol)
         if defaults is not None:
             # A generic reasoning parameter says the upstream takes the protocol's levels; the model's own row

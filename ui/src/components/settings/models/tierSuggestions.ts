@@ -28,7 +28,8 @@ import type { ModelProtocol } from './types';
  * would take.
  */
 export const TIER_SUGGESTIONS: Readonly<Record<ModelProtocol, readonly ReasoningEffort[]>> = {
-  google: [], // No Google family ladder is claimed by Model Hub.
+  // Google's levels come only from its own `thinking` flag at discovery; a model without it is offered nothing.
+  google: [],
   anthropic: ['low', 'medium', 'high', 'xhigh', 'max'],
   openai_responses: ['minimal', 'low', 'medium', 'high', 'xhigh'],
   openai_chat: ['minimal', 'low', 'medium', 'high', 'xhigh'],

@@ -80,6 +80,8 @@ PROTOCOL_REASONING_EFFORT_DEFAULTS: Final[dict[str, tuple[str, ...]]] = {
     "openai_responses": ("minimal", "low", "medium", "high", "xhigh"),
     "openai_chat": ("minimal", "low", "medium", "high", "xhigh"),
     "anthropic": ("low", "medium", "high", "xhigh", "max"),
+    # Gemini's thinkingLevel enum. Gemini 2.5 takes a budget instead and is left to its catalog row (reasoning_tiers).
+    "google": ("minimal", "low", "medium", "high", "xhigh"),
 }
 _CODEX_BUILT_IN_MODELS = [
     "gpt-5.5",

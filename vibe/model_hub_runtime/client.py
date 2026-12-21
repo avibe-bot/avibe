@@ -1559,11 +1559,14 @@ async def probe_models(
 def _project_google_inventory(
     reader: BinaryIO,
 ) -> tuple[tuple[DiscoveredModel, ...], str | None]:
-    """Project routing identities and the continuation token, never model limits.
+    """Project routing identities, each model's ``thinking`` flag and the continuation token, never model limits.
 
-    The ``models/`` collection is required on the wire, never part of the routing identity.
+    The ``models/`` collection is required on the wire, never part of the routing identity. Google's ``thinking:
+    true`` ("Whether the model supports thinking") is its reasoning signal, carried as the ``reasoning`` parameter
+    the tier ladder reads from every other listing; a model without it states nothing.
     """
     names: dict[JSONScope, str] = {}
+    thinking: set[JSONScope] = set()
     objects: set[JSONScope] = set()
     valid_root = False
     valid_models = False
@@ -1577,6 +1580,7 @@ def _project_google_inventory(
         elif path == ("models",):
             if event == "replace":
                 names.clear()
+                thinking.clear()
                 objects.clear()
                 valid_models = False
             elif event != "nonempty":
@@ -1584,6 +1588,7 @@ def _project_google_inventory(
         elif path == ("models", "*"):
             if event == "replace":
                 names.pop(scope, None)
+                thinking.discard(scope)
             elif event in {"start_map", "scalar", "start_array"}:
                 objects.add(scope)
         elif path == ("models", "*", "name"):
@@ -1591,6 +1596,11 @@ def _project_google_inventory(
                 names.pop(scope, None)
             elif event == "scalar" and isinstance(value, str) and value.startswith("models/") and value[7:]:
                 names[scope] = value[7:]
+        elif path == ("models", "*", "thinking"):
+            if event == "scalar" and value is True:
+                thinking.add(scope)
+            else:
+                thinking.discard(scope)
         elif path == ("nextPageToken",):
             if event == "replace":
                 page_token, valid_token = None, True
@@ -1599,12 +1609,18 @@ def _project_google_inventory(
                 page_token = (value or None) if valid_token else None
 
     parsed = project_json_reader(
-        reader, {(), ("models",), ("models", "*"), ("models", "*", "name"), ("nextPageToken",)}, visit,
+        reader,
+        {(), ("models",), ("models", "*"), ("models", "*", "name"), ("models", "*", "thinking"), ("nextPageToken",)},
+        visit,
         lossless_string_paths={("models", "*", "name"), ("nextPageToken",)},
     )
     if not parsed or not valid_root or not valid_models or not valid_token or objects != names.keys():
         raise EngineClientError("model discovery returned an invalid Google payload")
-    return tuple(DiscoveredModel(id=name) for name in dict.fromkeys(names.values())), page_token
+    thinking_names = {names[scope] for scope in thinking if scope in names}
+    return tuple(
+        DiscoveredModel(id=name, supported_parameters=("reasoning",) if name in thinking_names else None)
+        for name in dict.fromkeys(names.values())
+    ), page_token
 
 
 async def _probe_google_models(

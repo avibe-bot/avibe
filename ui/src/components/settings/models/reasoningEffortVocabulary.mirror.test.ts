@@ -75,7 +75,7 @@ describe('reasoning-effort vocabulary UI ↔ backend mirror', () => {
   });
 
   it('holds TIER_SUGGESTIONS equal to PROTOCOL_REASONING_EFFORT_DEFAULTS, or the frozen family lists while that name is absent', () => {
-    // Google has no family ladder: its API-only detail editor suggests nothing.
+    // Google's ladder applies only on its own thinking flag, so its API-only detail editor suggests nothing.
     expect(TIER_SUGGESTIONS).toEqual({ ...(exportedDefaults ?? FROZEN_PROTOCOL_DEFAULTS), google: [] });
   });
 
