@@ -3044,12 +3044,18 @@ def carry_accepted_inputs(
     outage_runs: dict[str, dict[str, Any]] = {}
     retained_run_ids: list[str] = []
     evidence = _json_object(turn.get("terminal_evidence_json"))
-    if late and quota_auto_continue_enabled(conn):
-        # The Session's current marker may have been claimed, consumed or
-        # replaced. Only the source Turn knows who took its accepted inputs.
-        ending = evidence.get("ending")
-        quota_owned = bool(isinstance(ending, dict) and ending.get("turn_id") == turn_id
-                           and ending.get("cause") == "quota_cut" and ending.get("quota_delivery_id"))
+    late_owner = None
+    ending = evidence.get("ending")
+    if (late and isinstance(ending, dict) and ending.get("turn_id") == turn_id
+            and ending.get("cause") == "quota_cut" and ending.get("quota_delivery_id")
+            and quota_auto_continue_enabled(conn)):
+        # A later wait in this Session cannot take over this Turn's steers.
+        # A retired wait cannot take them either. Acceptance consumes the key
+        # but preserves the owner's authority in its materialized Message.
+        owner = get_delivery(conn, ending["quota_delivery_id"])
+        if (owner and owner["session_id"] == turn["session_id"]
+                and owner["state"] in {"queued", "claimed", "accepted"}):
+            late_owner = message_for_delivery(conn, owner) if owner["message_id"] else owner["snapshot_json"]
     provenance = _json_object(evidence.get("output_provenance"))
     recorded_outage = reason == "failed" and provenance.get("unprocessed_model_route_failure") is True
     initial = get_delivery(conn, turn["initial_delivery_id"])
@@ -3080,7 +3086,9 @@ def carry_accepted_inputs(
         envelope = next(
             (event.pop(_CARRY_ENVELOPE_KEY) for event in history["events"] if _CARRY_ENVELOPE_KEY in event), None
         )
-        if quota_owned and envelope is not None:
+        if envelope is not None and (quota_owned or (
+            late_owner is not None and admitted_authority(envelope[0]) == admitted_authority(late_owner)
+        )):
             # The accepted input stays in context. The quota owner sends only
             # facts; discard the carry envelope rather than creating a replay.
             conn.execute(update(message_deliveries).where(message_deliveries.c.id == row["id"]).values(

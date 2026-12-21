@@ -409,6 +409,58 @@ def test_late_steer_uses_the_cut_turn_owner_even_after_consumption(managers, con
     assert not any(text == "late report" for _, text in starts)
 
 
+@pytest.mark.parametrize("case", ["same", "claimed", "consumed", "other", "consumed_other", "stopped", "superseded", "run_owned", "disabled"])
+def test_late_steer_only_skips_carry_for_a_live_same_authority_owner(managers, case):
+    from tests.test_turn_input_handoff import _complete, _run
+
+    _, _, engine, _, _ = managers
+    sender = {"sub": "B" if case.endswith("other") else "A"}
+
+    def insert(conn, key, source, authority):
+        snapshot = store.message_snapshot(scope_id=None, session_id=SID, platform="avibe", author=source,
+                                          source=source, message_type=source, text=key,
+                                          metadata={"resource_user_context": authority})
+        return store.insert_delivery(conn, delivery_id=key, session_id=SID, priority="p3", state="queued",
+                                     snapshot=snapshot, dispatch_text=key)
+
+    with engine.begin() as conn:
+        initial = insert(conn, "start", "user", {"sub": "A"})
+        store.claim_start_batch(conn, turn_id="cut", session_id=SID, backend="codex", deliveries=[initial], dispatch_text="start")
+        assert store.bind_native_start(conn, "cut", expected_version=store.get_turn(conn, "cut")["version"],
+                                       runtime_key="test", runtime_turn_id="cut", native_turn_id="native")
+        store.materialize_start_acceptance(conn, turn_id="cut", evidence={})
+        steer = insert(conn, "steer", "harness", sender)
+        assert store.open_steer_attempt(conn, "steer", expected_version=steer["version"], turn_id="cut",
+                                        attempt_id="receipt", expected_native_turn_id="native")
+    if case == "run_owned":
+        _run(engine, "run", "start")
+    with engine.begin() as conn:
+        store.terminalize_turn(conn, "cut", outcome="failed", settled_by="result", evidence_kind="terminal_result", evidence=_evidence())
+        owner = quota.pending(conn, SID)
+        assert bool(owner) == (case != "run_owned")
+        if case in {"claimed", "consumed", "consumed_other"}:
+            rendered = quota.render(conn, owner, "en")
+            store.claim_start_batch(conn, turn_id="trial", session_id=SID, backend="codex",
+                                    deliveries=[{**owner, **rendered}], dispatch_text=rendered["dispatch_text"])
+            if case != "claimed":
+                _complete(conn, "trial")
+        if case == "superseded":
+            assert store.retire_not_written(conn, SID, owner["id"], reason="quota_ending_superseded")
+        if case == "disabled":
+            conn.execute(state_meta.delete().where(state_meta.c.key == "experimental.quota_auto_continue"))
+    if case == "stopped":
+        assert quota.cancel_queued(engine, SID)
+    with engine.begin() as conn:
+        accepted = store.materialize_acceptance(conn, delivery_id="steer", expected_attempt_id="receipt", turn_id="cut", evidence={})
+        assert accepted["state"] == "accepted" and accepted["message_id"] == "steer"
+        carry = store.get_delivery(conn, "steer~carry")
+        if case in {"same", "claimed", "consumed"}:
+            assert carry is None
+        else:
+            assert carry and carry["state"] == "queued" and carry["dispatch_text"] == "steer"
+            assert store.admitted_authority(carry["snapshot_json"]) == sender
+
+
 def test_human_bypasses_wait_and_a_new_cut_joins_the_same_owner(managers):
     gate, other, engine, _, starts = managers
     first, _ = asyncio.run(_activate(gate))

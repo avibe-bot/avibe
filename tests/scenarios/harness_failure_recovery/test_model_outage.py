@@ -336,7 +336,7 @@ async def test_unreleasable_hold_does_not_pin_outage_summary(monkeypatch, tmp_pa
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["enabled", "default_off", "facts_error", "reserve_error"])
 async def test_quota_cut_after_output_is_one_new_input_not_a_replay(monkeypatch, tmp_path, caplog, mode):
-    """HFR-513: the ordinary unprocessed-outage path misses a streamed quota cut."""
+    """HFR-514: the ordinary unprocessed-outage path misses a streamed quota cut."""
     from core.agent_input import AgentInputMetadata, harness_label
     from core.handlers.model_hub.provenance import QuotaCutEvidence
 

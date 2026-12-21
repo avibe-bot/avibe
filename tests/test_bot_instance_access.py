@@ -341,6 +341,12 @@ def test_quota_owner_keeps_only_the_original_shared_bot_access(installed_state, 
         owner = quota.pending(conn, sid)
         assert owner and SessionTurnManager._remote_delivery_execution_denial(conn, owner) is None
         assert store.web_bot_conversation_identity(owner) == identity
+        assert store.web_bot_conversation_identity({**owner, **store.delivery_payload(owner), "author_name": "scheduled"}) is None
+        history = json.loads(owner["delivery_history_json"])
+        for entry in history["events"]:
+            if entry.get("kind") == "quota_continuation":
+                entry["web_bot_input"] = 1  # truthy, but not the server's boolean
+        assert store.web_bot_conversation_identity({**owner, "delivery_history_json": json.dumps(history)}) is None
         assert store.web_bot_conversation_identity({**owner, "delivery_history_json": "{}"}) is None
         monkeypatch.setattr(remote_access, "_browser_session_is_revoked", lambda *_args, **_kwargs: True)
         assert SessionTurnManager._remote_delivery_execution_denial(conn, owner) == "remote_chat_access_forbidden"

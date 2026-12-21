@@ -4597,7 +4597,7 @@ scenarios:
     layer: scenario
     backend: shared
     test: tests/test_delegation_safety_net.py::test_failed_start_notice_boundaries
-  - id: HFR-513
+  - id: HFR-514
     name: a streamed quota cut waits for its route and starts once with facts instead of the consumed prompt
     status: covered
     kind: failure_recovery
