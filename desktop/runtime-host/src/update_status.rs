@@ -16,6 +16,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use semver::Version;
@@ -31,9 +32,9 @@ pub const REMOTE_REQUEST_MAX_AGE: chrono::Duration = chrono::Duration::minutes(3
 
 static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-/// How long a replacement waits for a reader that holds the file open without
-/// sharing delete, as the Runtime's Python `open` does on Windows.
-const REPLACE_WAIT: Duration = Duration::from_secs(1);
+/// How long a background retry waits for a reader that holds the file open
+/// without sharing delete, as Python's `open` does on Windows.
+const HELD_RETRY_WINDOW: Duration = Duration::from_secs(5);
 
 /// A completed check. In-flight phases (checking, downloading, installing) are
 /// never persisted, so a recheck cannot make the web forget a known update. The
@@ -428,17 +429,42 @@ fn rfc3339(moment: SystemTime) -> String {
         .unwrap_or_default()
 }
 
+/// Publishes `update-status.json` for the Runtime.
+///
+/// A replacement is atomic for content: a reader sees the previous record or
+/// the new one, never a partial write. On Windows the rename is not atomic for
+/// a concurrent opener: the name can be missing for a moment, which the Runtime
+/// retries (`vibe/desktop_update_status.py`), and a reader that did not share
+/// delete makes the rename fail until it closes the file. Such a record is
+/// kept here and published by a background retry, so a caller never sleeps
+/// (callers hold the updater's state lock), this process reads the newest
+/// record at once, and an older record never lands after a newer one.
 #[derive(Clone, Debug)]
 pub struct UpdateStatusStore {
     path: PathBuf,
+    shared: Arc<Shared>,
+}
+
+#[derive(Debug, Default)]
+struct Shared {
+    /// The newest record a held destination kept from landing. Every rename
+    /// happens while this lock is held, and only this record is retried.
+    pending: Mutex<Option<UpdateStatusRecord>>,
+    settled: Condvar,
 }
 
 impl UpdateStatusStore {
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            path,
+            shared: Arc::default(),
+        }
     }
 
     pub fn read(&self) -> io::Result<Option<UpdateStatusRecord>> {
+        if let Some(record) = self.pending().clone() {
+            return Ok(Some(record));
+        }
         match fs::read(&self.path) {
             Ok(bytes) => {
                 let record: UpdateStatusRecord = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
@@ -452,16 +478,76 @@ impl UpdateStatusStore {
         }
     }
 
-    /// Replaces the file atomically: a reader sees the previous record or this
-    /// one, never a partial write. On Windows the rename is not atomic for a
-    /// concurrent opener: the name can be missing for a moment, which readers
-    /// retry (`vibe/desktop_update_status.py`), and a reader that did not share
-    /// delete makes it fail until that reader closes the file, so the rename
-    /// waits for it rather than dropping the record.
+    /// Publishes `record`, or, while another process holds the file open,
+    /// keeps it for the background retry and returns `Ok` at once. A refusal
+    /// that waiting cannot cure (a read-only file or a directory in its place)
+    /// is returned as before.
     pub fn write(&self, record: &UpdateStatusRecord) -> io::Result<()> {
         record
             .validate()
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        let mut pending = self.pending();
+        if pending.is_some() {
+            // The retry publishes the newest record only.
+            *pending = Some(record.clone());
+            return Ok(());
+        }
+        match self.publish(record) {
+            Err(error) if held_open(&error) && !permanently_refused(&self.path) => {
+                let store = self.clone();
+                std::thread::Builder::new()
+                    .name("update-status-retry".to_owned())
+                    .spawn(move || store.retry_pending())?;
+                // The retry cannot take the lock before this guard is released.
+                *pending = Some(record.clone());
+                Ok(())
+            }
+            result => result,
+        }
+    }
+
+    /// Waits up to `wait` for a held record to land or be given up; true when
+    /// nothing is left. Call it before the process exits.
+    pub fn flush(&self, wait: Duration) -> bool {
+        let pending = self.pending();
+        let (pending, _) = self
+            .shared
+            .settled
+            .wait_timeout_while(pending, wait, |pending| pending.is_some())
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pending.is_none()
+    }
+
+    fn pending(&self) -> MutexGuard<'_, Option<UpdateStatusRecord>> {
+        self.shared
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn retry_pending(&self) {
+        let started = Instant::now();
+        let mut pause = Duration::from_millis(1);
+        loop {
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(Duration::from_millis(250));
+            let mut pending = self.pending();
+            let Some(record) = pending.clone() else {
+                return;
+            };
+            match self.publish(&record) {
+                Err(error) if held_open(&error) && started.elapsed() < HELD_RETRY_WINDOW => continue,
+                Err(error) => eprintln!("desktop update status: gave up publishing a held record: {error}"),
+                Ok(()) => {}
+            }
+            *pending = None;
+            self.shared.settled.notify_all();
+            return;
+        }
+    }
+
+    /// One attempt: a fresh temporary file renamed onto the record.
+    fn publish(&self, record: &UpdateStatusRecord) -> io::Result<()> {
         let parent = self
             .path
             .parent()
@@ -476,30 +562,12 @@ impl UpdateStatusStore {
             file.write_all(&payload)?;
             file.sync_all()?;
             drop(file);
-            replace_waiting_for_readers(&temporary, &self.path)
+            fs::rename(&temporary, &self.path)
         })() {
             let _ = fs::remove_file(&temporary);
             return Err(error);
         }
         Ok(())
-    }
-}
-
-fn replace_waiting_for_readers(temporary: &Path, destination: &Path) -> io::Result<()> {
-    retry_while_held(|| fs::rename(temporary, destination), REPLACE_WAIT)
-}
-
-fn retry_while_held(mut replace: impl FnMut() -> io::Result<()>, wait: Duration) -> io::Result<()> {
-    let started = Instant::now();
-    let mut pause = Duration::from_millis(1);
-    loop {
-        match replace() {
-            Err(error) if held_open(&error) && started.elapsed() + pause < wait => {
-                std::thread::sleep(pause);
-                pause = (pause * 2).min(Duration::from_millis(50));
-            }
-            result => return result,
-        }
     }
 }
 
@@ -515,11 +583,15 @@ fn held_open(_error: &io::Error) -> bool {
     false
 }
 
+/// The same codes for a destination no reader is holding: retrying cannot help.
+fn permanently_refused(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| !metadata.is_file() || metadata.permissions().readonly())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
-    use std::sync::Arc;
 
     fn scratch_dir(label: &str) -> PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -813,15 +885,19 @@ mod tests {
         for round in 0..200 {
             store.write(&available(&versions[round % 2])).expect("replace");
         }
+        assert!(store.flush(Duration::from_secs(10)), "every replacement landed");
         done.store(true, Ordering::SeqCst);
         reader.join().expect("reader thread");
 
-        let leftovers: Vec<_> = fs::read_dir(&dir)
-            .expect("list")
-            .map(|entry| entry.expect("entry").file_name())
-            .filter(|name| name != UPDATE_STATUS_FILE)
-            .collect();
-        assert!(leftovers.is_empty(), "temporary files left behind: {leftovers:?}");
+        // The reader may stop inside a missing moment; the last record is there.
+        let last: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.join(UPDATE_STATUS_FILE)).expect("the final record")).expect("json");
+        assert_eq!(last["latest"], versions[1].as_str());
+        assert_eq!(
+            leftovers(&dir),
+            Vec::<std::ffi::OsString>::new(),
+            "temporary files left behind"
+        );
         fs::remove_dir_all(dir).expect("cleanup");
     }
 
@@ -830,51 +906,39 @@ mod tests {
         matches!(error.raw_os_error(), Some(2 | 5 | 32))
     }
 
-    #[test]
-    fn only_a_held_destination_is_retried_and_only_within_the_wait() {
-        let mut calls = 0;
-        let result = retry_while_held(
-            || {
-                calls += 1;
-                Err(io::Error::from(io::ErrorKind::NotFound))
-            },
-            Duration::from_secs(5),
-        );
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
-        assert_eq!(calls, 1, "an ordinary failure is returned at once");
-
-        if cfg!(windows) {
-            let mut calls = 0;
-            retry_while_held(
-                || {
-                    calls += 1;
-                    match calls {
-                        1 => Err(io::Error::from_raw_os_error(32)),
-                        2 => Err(io::Error::from_raw_os_error(5)),
-                        _ => Ok(()),
-                    }
-                },
-                Duration::from_secs(5),
-            )
-            .expect("the replacement lands once the reader lets go");
-            assert_eq!(calls, 3);
-
-            let started = Instant::now();
-            let result = retry_while_held(|| Err(io::Error::from_raw_os_error(32)), Duration::from_millis(100));
-            assert_eq!(result.unwrap_err().raw_os_error(), Some(32));
-            assert!(
-                started.elapsed() < Duration::from_secs(2),
-                "a reader that never lets go is bounded"
-            );
-        }
+    fn leftovers(dir: &Path) -> Vec<std::ffi::OsString> {
+        fs::read_dir(dir)
+            .expect("list")
+            .map(|entry| entry.expect("entry").file_name())
+            .filter(|name| name != UPDATE_STATUS_FILE)
+            .collect()
     }
 
-    /// The Runtime reads with Python's `open`, which shares read and write but
-    /// not delete; before the wait, a replacement during such a read failed and
-    /// the shell dropped that record.
+    #[test]
+    fn a_destination_no_wait_can_cure_fails_at_once_and_keeps_nothing() {
+        let dir = scratch_dir("refused");
+        fs::create_dir_all(dir.join(UPDATE_STATUS_FILE).join("occupied")).expect("a directory in its place");
+        let store = UpdateStatusStore::new(dir.join(UPDATE_STATUS_FILE));
+
+        let started = Instant::now();
+        assert!(store.write(&available("3.2.4")).is_err());
+        assert!(started.elapsed() < Duration::from_secs(1), "no retry budget is paid");
+        assert!(store.flush(Duration::ZERO), "nothing is kept for a retry");
+        assert_eq!(
+            leftovers(&dir),
+            Vec::<std::ffi::OsString>::new(),
+            "temporary files left behind"
+        );
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    /// The Runtime used to read with Python's `open`, which shares read and
+    /// write but not delete; a replacement during such a read failed and the
+    /// shell dropped that record. The reader holds the file for the whole
+    /// sequence, so every write below meets it.
     #[cfg(windows)]
     #[test]
-    fn a_reader_that_does_not_share_delete_delays_but_never_drops_a_replacement() {
+    fn a_reader_that_does_not_share_delete_never_blocks_the_caller_or_loses_the_newest_record() {
         use std::os::windows::fs::OpenOptionsExt;
         const FILE_SHARE_READ: u32 = 0x1;
         const FILE_SHARE_WRITE: u32 = 0x2;
@@ -887,23 +951,57 @@ mod tests {
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
             .open(dir.join(UPDATE_STATUS_FILE))
             .expect("a reader without delete sharing");
-        let release = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(100));
-            drop(reader);
-        });
 
+        let started = Instant::now();
         store
             .write(&available("3.2.4"))
-            .expect("the replacement waits for the reader");
-        release.join().expect("reader thread");
+            .expect("a held record is kept, not failed");
+        store.write(&available("3.2.5")).expect("a newer record replaces it");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "the caller never waits for the reader"
+        );
+        assert_eq!(
+            store.read().expect("read").expect("record").latest.as_deref(),
+            Some("3.2.5"),
+            "this process reads the newest record at once"
+        );
+        assert_eq!(written(&dir)["latest"], "3.2.3", "the held file is untouched");
+        assert!(!store.flush(Duration::from_millis(50)), "still held");
 
-        assert_eq!(written(&dir)["latest"], "3.2.4");
-        let leftovers: Vec<_> = fs::read_dir(&dir)
-            .expect("list")
-            .map(|entry| entry.expect("entry").file_name())
-            .filter(|name| name != UPDATE_STATUS_FILE)
-            .collect();
-        assert!(leftovers.is_empty(), "temporary files left behind: {leftovers:?}");
+        drop(reader);
+        assert!(
+            store.flush(Duration::from_secs(10)),
+            "the record lands once the reader lets go"
+        );
+        assert_eq!(written(&dir)["latest"], "3.2.5", "only the newest record lands");
+        assert_eq!(
+            leftovers(&dir),
+            Vec::<std::ffi::OsString>::new(),
+            "temporary files left behind"
+        );
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_read_only_record_fails_at_once_without_a_retry() {
+        let dir = scratch_dir("read-only");
+        let store = UpdateStatusStore::new(dir.join(UPDATE_STATUS_FILE));
+        store.write(&available("3.2.3")).expect("initial write");
+        let path = dir.join(UPDATE_STATUS_FILE);
+        let mut permissions = fs::metadata(&path).expect("metadata").permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&path, permissions.clone()).expect("read-only");
+
+        let started = Instant::now();
+        let _ = store.write(&available("3.2.4"));
+        assert!(started.elapsed() < Duration::from_secs(1), "no retry budget is paid");
+        assert!(store.flush(Duration::ZERO), "nothing is kept for a retry");
+
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        fs::set_permissions(&path, permissions).expect("writable");
         fs::remove_dir_all(dir).expect("cleanup");
     }
 }

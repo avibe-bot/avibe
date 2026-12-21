@@ -243,25 +243,38 @@ def test_every_remote_status_field_degrades_without_losing_the_ordinary_result(
     assert (parsed["remote_request"] is not None) is kept
 
 
+def _scripted_reads(monkeypatch, failures: list[type[OSError]]) -> list[Path]:
+    """Replace the snapshot read: raise each of ``failures`` in turn, then read."""
+
+    reads: list[Path] = []
+    real_read = desktop_update_status.read_snapshot
+
+    def read(path: Path, *, encoding: str) -> str:
+        reads.append(path)
+        if len(reads) <= len(failures):
+            raise failures[len(reads) - 1](2, "replacing")
+        return real_read(path, encoding=encoding)
+
+    monkeypatch.setattr(desktop_update_status, "read_snapshot", read)
+    return reads
+
+
+@pytest.fixture
+def windows_retry(monkeypatch):
+    monkeypatch.setattr(desktop_update_status, "_TRANSIENT_OPEN_PAUSES", (0, 0, 0))
+    monkeypatch.setattr(desktop_update_status, "_READ_BEFORE", set())
+
+
 @pytest.mark.parametrize("transient", [FileNotFoundError, PermissionError])
 def test_a_read_during_a_windows_replacement_retries_instead_of_losing_the_offer(
-    monkeypatch, tmp_path: Path, transient: type[OSError]
+    monkeypatch, tmp_path: Path, transient: type[OSError], windows_retry
 ) -> None:
     """A Windows rename can leave the name missing, or refusing access, for a moment."""
 
     target = tmp_path / "update-status.json"
     target.write_text(json.dumps({**CHECK_RECORD, "latest": "3.2.6", "has_update": True}), encoding="utf-8")
-    reads: list[Path] = []
-
-    def read(path: Path, *, encoding: str) -> str:
-        reads.append(path)
-        if len(reads) < 3:
-            raise transient(2, "replacing")
-        return real_read(path, encoding=encoding)
-
-    real_read = desktop_update_status.read_snapshot
-    monkeypatch.setattr(desktop_update_status, "_TRANSIENT_OPEN_PAUSES", (0, 0, 0))
-    monkeypatch.setattr(desktop_update_status, "read_snapshot", read)
+    assert desktop_update_status.read_desktop_update_status(target) is not None
+    reads = _scripted_reads(monkeypatch, [transient, transient])
 
     status = desktop_update_status.read_desktop_update_status(target)
 
@@ -269,30 +282,35 @@ def test_a_read_during_a_windows_replacement_retries_instead_of_losing_the_offer
     assert reads == [target] * 3
 
 
-def test_a_missing_record_is_concluded_after_a_bounded_retry(monkeypatch, tmp_path: Path) -> None:
-    reads: list[Path] = []
+def test_a_record_that_disappears_is_concluded_after_a_bounded_retry(
+    monkeypatch, tmp_path: Path, windows_retry
+) -> None:
+    target = tmp_path / "update-status.json"
+    target.write_text(json.dumps(CHECK_RECORD), encoding="utf-8")
+    assert desktop_update_status.read_desktop_update_status(target) is not None
+    reads = _scripted_reads(monkeypatch, [FileNotFoundError] * 10)
 
-    def read(path: Path, *, encoding: str) -> str:
-        reads.append(path)
-        raise FileNotFoundError(2, "missing")
+    assert desktop_update_status.read_desktop_update_status(target) is None
+    assert len(reads) == 4
 
-    monkeypatch.setattr(desktop_update_status, "_TRANSIENT_OPEN_PAUSES", (0, 0))
-    monkeypatch.setattr(desktop_update_status, "read_snapshot", read)
+
+def test_a_record_never_written_costs_one_open(monkeypatch, tmp_path: Path, windows_retry) -> None:
+    """No completed check yet is the normal state of a new home: no retry, no pause."""
+
+    reads = _scripted_reads(monkeypatch, [FileNotFoundError] * 10)
 
     assert desktop_update_status.read_desktop_update_status(tmp_path / "update-status.json") is None
-    assert len(reads) == 3
+    assert desktop_update_status.read_desktop_update_status(tmp_path / "update-status.json") is None
+    assert len(reads) == 2
 
 
 def test_posix_reads_once_because_its_rename_is_atomic(monkeypatch, tmp_path: Path) -> None:
     if os.name == "nt":
         pytest.skip("POSIX only")
-    reads: list[Path] = []
+    target = tmp_path / "update-status.json"
+    target.write_text(json.dumps(CHECK_RECORD), encoding="utf-8")
+    assert desktop_update_status.read_desktop_update_status(target) is not None
+    reads = _scripted_reads(monkeypatch, [FileNotFoundError] * 10)
 
-    def read(path: Path, *, encoding: str) -> str:
-        reads.append(path)
-        raise FileNotFoundError(2, "missing")
-
-    monkeypatch.setattr(desktop_update_status, "read_snapshot", read)
-
-    assert desktop_update_status.read_desktop_update_status(tmp_path / "update-status.json") is None
+    assert desktop_update_status.read_desktop_update_status(target) is None
     assert len(reads) == 1

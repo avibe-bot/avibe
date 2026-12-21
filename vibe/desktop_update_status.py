@@ -35,10 +35,13 @@ logger = logging.getLogger(__name__)
 
 UPDATE_STATUS_SCHEMA_VERSION = 1
 UPDATE_STATUS_FILE = "update-status.json"
-# The shell replaces the file by renaming a new one onto it. On Windows that is
-# not atomic for a concurrent opener: for a moment the name can be missing or
-# refuse access, so a read tries again before it concludes there is no record.
+# The shell replaces the file by renaming a new one onto it and never deletes
+# it. On Windows that rename is not atomic for a concurrent opener: for a moment
+# the name can be missing or refuse access. So once this process has read the
+# file, a failed open is tried again before it reads as no record; a file never
+# seen (no completed check yet) costs one open.
 _TRANSIENT_OPEN_PAUSES = (0.002, 0.004, 0.008, 0.016, 0.032) if os.name == "nt" else ()
+_READ_BEFORE: set[str] = set()
 
 
 class DesktopUpdateStatus(TypedDict):
@@ -306,12 +309,17 @@ def read_desktop_update_status(path: Path | None = None) -> DesktopUpdateStatus 
 
 def _read_status_text(target: Path) -> str:
     # A delete-sharing read, so the shell's rename never fails while this reads.
-    for pause in _TRANSIENT_OPEN_PAUSES:
+    key = os.fspath(target)
+    for pause in _TRANSIENT_OPEN_PAUSES if key in _READ_BEFORE else ():
         try:
-            return read_snapshot(target, encoding="utf-8")
+            text = read_snapshot(target, encoding="utf-8")
+            break
         except (FileNotFoundError, PermissionError):
             time.sleep(pause)
-    return read_snapshot(target, encoding="utf-8")
+    else:
+        text = read_snapshot(target, encoding="utf-8")
+    _READ_BEFORE.add(key)
+    return text
 
 
 def desktop_update_snapshot(runtime_version: str, path: Path | None = None) -> dict[str, Any]:
