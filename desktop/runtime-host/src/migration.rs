@@ -2441,10 +2441,7 @@ impl TakeoverOps for HostTakeoverOps {
                 {
                     return false;
                 }
-                if crate::trampoline::has_windows_trampoline_collision(&launcher_owned) {
-                    return false;
-                }
-                return true;
+                return !crate::trampoline::has_windows_trampoline_collision(&launcher_owned);
             }
             // POSIX: preserve the non-trampoline guard so a repaired or
             // upgraded launcher installed via `install.sh` is NEVER overwritten
@@ -3296,14 +3293,10 @@ fn is_stable_launcher_path(launcher: &Path, generations_root: &Path) -> bool {
             return false;
         }
     }
-    if launcher
+    !launcher
         .parent()
         .and_then(Path::parent)
         .is_some_and(|root| root.join("pyvenv.cfg").is_file())
-    {
-        return false;
-    }
-    true
 }
 
 /// Rejects shared multi-user prefixes (e.g. `/opt/homebrew/bin`, `/usr/local/bin`,
