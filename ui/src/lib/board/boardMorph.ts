@@ -1419,6 +1419,7 @@ export class BoardMorphController {
       this.root.dataset.state = next;
       delete this.root.dataset.from;
       delete this.root.dataset.reduced;
+      delete this.root.dataset.noPair;
     }
     this.callbacks.onCommit(target === 1, fromLifecycle);
     if (this.root) {
@@ -1718,6 +1719,7 @@ export class BoardMorphController {
     this.state = 'morph';
     root.dataset.state = 'morph';
     root.dataset.from = this.from;
+    delete root.dataset.noPair;
     if (reduced) root.dataset.reduced = 'true';
     else delete root.dataset.reduced;
 
@@ -1736,6 +1738,7 @@ export class BoardMorphController {
     if (!root) return;
     const changed = this.from !== target;
     const wasReduced = root.dataset.reduced === 'true';
+    const wasNoPair = root.dataset.noPair === 'true';
     this.stopAnimation();
     this.clear();
     this.state = target;
@@ -1746,10 +1749,11 @@ export class BoardMorphController {
     root.dataset.state = target;
     delete root.dataset.from;
     delete root.dataset.reduced;
+    delete root.dataset.noPair;
     this.callbacks.onCommit(target === 'open');
     if (target === 'open' && !wasReduced) {
       this.startHandleSettling(root);
-      this.startCardSettling(root);
+      if (!wasNoPair) this.startCardSettling(root);
     }
     if (changed) {
       if (target === 'open') {
@@ -2364,7 +2368,10 @@ export class BoardMorphController {
 
     // C9 ruling (c): scrolled phone summary whose head strip is out of view fades layers in place
     // (`1 - ss(0, 0.35)` for summary, `ss(0.5, 1)` for board) while only the opaque handle travels.
+    // Mark `data-no-pair="true"` so full-morph CSS overrides preserve real plate surfaces, sheen,
+    // and the phone Strip's picked cell while cross-fading in place.
     if (plan.noPairMode) {
+      root.dataset.noPair = 'true';
       const sa = this.touch(layerA);
       const sb = this.touch(layerB);
       const closedHandleBtn = layerA.querySelector<HTMLElement>('[data-live-handle="closed"]');

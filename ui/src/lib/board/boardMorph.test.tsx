@@ -1715,6 +1715,102 @@ describe('BoardMorphController DOM lifecycle', () => {
     expect(netWindowListeners).toBe(0);
     expect(netDocListeners).toBe(0);
   });
+
+  it('fades desktop Inbox chrome (head, filter bar, rows) out on 1 - ss(0, 0.35) so opacity is 0 at p=0.37 when handle backing is whole (C9 ruling (b)(2))', () => {
+    const bots = [makeBot('pm', '产品经理', '在带 2.5')];
+    const sessions = [makeSession('s1', 'pm', 'go', { title: '搜索改造' })];
+    const glance = deriveGlance({ bots, sessions, asks: [] });
+    const board = deriveBoard({ bots, sessions, asks: [] });
+
+    const { container } = render(
+      <div data-live-inbox="">
+        <div data-live-inbox-header="" data-live-inbox-chrome="" data-testid="inbox-head">
+          Inbox Head
+        </div>
+        <MotionPreferenceContext.Provider value={false}>
+          <LivePage glance={glance} board={board} open={false} onOpenChange={vi.fn()} manageHistory={false} />
+        </MotionPreferenceContext.Provider>
+        <div data-live-inbox-chrome="" data-testid="inbox-body">
+          Filter Bar & Rows
+        </div>
+      </div>,
+    );
+
+    const root = container.querySelector<HTMLElement>('[data-live-page]')!;
+    mockLayoutRects(root);
+    const head = screen.getByTestId('inbox-head');
+    const body = screen.getByTestId('inbox-body');
+    const closedHandle = root.querySelector<HTMLElement>('[data-live-handle="closed"]')!;
+
+    // span = 889 - 441 = 448 px; p = 0.175 (~78 px) -> mid-fade ~0.5; p = 0.37 (~166 px) -> opacity 0 & backing 1.
+    closedHandle.dispatchEvent(pointerEvent('pointerdown', { clientY: 441, timeStamp: 100 }));
+    window.dispatchEvent(pointerEvent('pointermove', { clientY: 441 + 78, timeStamp: 120 }));
+    expect(Number(head.style.opacity)).toBeGreaterThan(0.4);
+    expect(Number(head.style.opacity)).toBeLessThan(0.6);
+    expect(Number(body.style.opacity)).toBeCloseTo(Number(head.style.opacity), 4);
+
+    window.dispatchEvent(pointerEvent('pointermove', { clientY: 441 + 166, timeStamp: 140 }));
+    expect(head.style.opacity).toBe('0');
+    expect(body.style.opacity).toBe('0');
+    const backing = root.querySelector<HTMLElement>('[data-live-handle-backing]')!;
+    expect(backing.style.opacity).toBe('1');
+
+    window.dispatchEvent(pointerEvent('pointercancel', { clientY: 441 + 166, timeStamp: 150 }));
+    flushFrames(90, 16, 166);
+    expect(root.dataset.state).toBe('closed');
+    expect(head.hasAttribute('style')).toBe(false);
+    expect(body.hasAttribute('style')).toBe(false);
+  });
+
+  it('sets data-no-pair="true" on scrolled phone no-pair flights so index.css preserves real plate surfaces, sheen, and Strip cell', () => {
+    const bots = [makeBot('pm', '产品经理', '在带 2.5')];
+    const sessions = [makeSession('s1', 'pm', 'go', { title: '搜索改造' })];
+    const glance = deriveGlance({ bots, sessions, asks: [] });
+    const board = deriveBoard({ bots, sessions, asks: [] });
+
+    function Harness() {
+      const [open, setOpen] = React.useState(false);
+      return (
+        <MotionPreferenceContext.Provider value={false}>
+          <LivePage glance={glance} board={board} open={open} onOpenChange={setOpen} phone manageHistory={false} />
+        </MotionPreferenceContext.Provider>
+      );
+    }
+
+    const { container } = render(<Harness />);
+    const root = container.querySelector<HTMLElement>('[data-live-page]')!;
+    mockLayoutRects(root);
+
+    // Move the closed summary's head plate above the viewport (scrolled phone summary).
+    const glanceHeadPlate = root.querySelector<HTMLElement>('[data-live-layer="glance"] [data-live-plate="head"]')!;
+    vi.spyOn(glanceHeadPlate, 'getBoundingClientRect').mockReturnValue({
+      x: 16, y: -180, left: 16, top: -180, right: 374, bottom: -124, width: 358, height: 56, toJSON: () => ({}),
+    } as DOMRect);
+
+    const closedHandle = root.querySelector<HTMLElement>('[data-live-handle="closed"]')!;
+    act(() => {
+      closedHandle.dispatchEvent(pointerEvent('pointerdown', { clientY: 441, timeStamp: 100 }));
+      window.dispatchEvent(pointerEvent('pointermove', { clientY: 441 + 260, timeStamp: 140 }));
+    });
+    expect(root.dataset.state).toBe('morph');
+    expect(root.dataset.noPair).toBe('true');
+    // Only the handle plate mounts; real surfaces remain intact via index.css `:not([data-no-pair='true'])`.
+    expect(root.querySelectorAll('.live-morph-plate')).toHaveLength(1);
+    const css = readFileSync(resolve(process.cwd(), 'src/index.css'), 'utf8');
+    expect(css).toContain(":not([data-reduced='true']):not([data-no-pair='true']) [data-live-plate]");
+    expect(css).toContain(":not([data-reduced='true']):not([data-no-pair='true']) [data-live-plate-sheen]");
+    expect(css).toContain(":not([data-reduced='true']):not([data-no-pair='true']) [data-live-mbg]");
+
+    // Release past 0.5 -> settles open, clears data-no-pair, settles handle backing, and does not tag cards settling.
+    act(() => {
+      window.dispatchEvent(pointerEvent('pointerup', { clientY: 441 + 260, timeStamp: 300 }));
+      flushFrames(90, 16, 316);
+    });
+    expect(root.dataset.state).toBe('open');
+    expect(root.dataset.noPair).toBeUndefined();
+    expect(root.querySelector<HTMLElement>('[data-live-handle="open"]')?.hasAttribute('data-live-handle-settling')).toBe(true);
+    expect(root.querySelector<HTMLElement>('[data-live-card="s1"]')?.hasAttribute('data-live-flying')).toBe(false);
+  });
 });
 
 describe('arrival cue (§3.1)', () => {

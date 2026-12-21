@@ -366,24 +366,24 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
   visibility: visible;
 }
 
-[data-live-page][data-state='morph']:not([data-reduced='true']) [data-live-m] {
+[data-live-page][data-state='morph']:not([data-reduced='true']):not([data-no-pair='true']) [data-live-m] {
   will-change: transform, opacity;
 }
 
-[data-live-page][data-state='morph']:not([data-reduced='true']) [data-glance],
-[data-live-page][data-state='morph']:not([data-reduced='true']) [data-live-strip-label] {
+[data-live-page][data-state='morph']:not([data-reduced='true']):not([data-no-pair='true']) [data-glance],
+[data-live-page][data-state='morph']:not([data-reduced='true']):not([data-no-pair='true']) [data-live-strip-label] {
   overflow: visible;
 }
 
 /* Lift vertical top clipping on the phone horizontal scroller only while morphing,
    without touching scrollLeft or child positions (plan §7, §8). */
-[data-live-page][data-state='morph']:not([data-reduced='true']) [data-live-scroller] {
+[data-live-page][data-state='morph']:not([data-reduced='true']):not([data-no-pair='true']) [data-live-scroller] {
   margin-top: -420px;
   padding-top: calc(420px + 0.875rem);
 }
 
 /* During full morph, real glass fills yield to the two-layer animated plates. */
-[data-live-page][data-state='morph']:not([data-reduced='true']) [data-live-plate] {
+[data-live-page][data-state='morph']:not([data-reduced='true']):not([data-no-pair='true']) [data-live-plate] {
   background: none !important;
   border-color: transparent !important;
   box-shadow: none !important;
@@ -391,17 +391,17 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
   backdrop-filter: none !important;
 }
 
-[data-live-page][data-state='morph']:not([data-reduced='true']) [data-live-plate-sheen] {
+[data-live-page][data-state='morph']:not([data-reduced='true']):not([data-no-pair='true']) [data-live-plate-sheen] {
   opacity: 0 !important;
 }
 
 /* Phone strip's picked cell fades its raised surface and label tone on ss(0.55, 1). */
-[data-live-page][data-state='morph']:not([data-reduced='true']) [data-live-mbg] {
+[data-live-page][data-state='morph']:not([data-reduced='true']):not([data-no-pair='true']) [data-live-mbg] {
   background: color-mix(in srgb, var(--color-live-raised) calc(var(--live-bgp, 0) * 100%), transparent) !important;
   box-shadow: none !important;
 }
 
-[data-live-page][data-state='morph']:not([data-reduced='true']) [data-live-mbg] [data-live-strip-label] {
+[data-live-page][data-state='morph']:not([data-reduced='true']):not([data-no-pair='true']) [data-live-mbg] [data-live-strip-label] {
   color: color-mix(in srgb, var(--foreground) calc(var(--live-bgp, 0) * 100%), var(--muted));
 }
 
