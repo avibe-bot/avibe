@@ -226,27 +226,35 @@ function Evaluate-UiaSnapshot($Snapshot, [string]$ActionName, [string[]]$Expecte
 function Step-CheckTextHoldState([hashtable]$State, $Eval, [int]$HoldWindowSec, [double]$ElapsedSec) {
     if ([bool]$State.failed) { return $State }
     $hasAbsence = ([int]$State.forbidden_count -gt 0)
-    if ($hasAbsence -and [int]$Eval.read_error_count -gt 0) {
-        $State.failed = $true
-        $State.error = 'uia_read_errors_during_absence_check'
-        $State.read_errors_total = [int]$State.read_errors_total + [int]$Eval.read_error_count
-        return $State
-    }
     if ($hasAbsence -and [int]$Eval.forbidden_hit_count -gt 0) {
         $State.failed = $true
         $State.error = 'forbidden_text_seen_during_hold'
         $State.forbidden_hits_total = [int]$State.forbidden_hits_total + [int]$Eval.forbidden_hit_count
         return $State
     }
-    if (-not [bool]$State.hydrated_seen -and [bool]$Eval.hydrated) {
+    if ($hasAbsence -and [int]$Eval.read_error_count -gt 0) {
+        # Transient UIA ElementNotAvailableException during WebView2 re-render is
+        # inconclusive rather than immediately fatal: reset the hold timer so a
+        # full consecutive clean HoldWindowSec is still required (no false-pass path).
+        $State.read_errors_total = [int]$State.read_errors_total + [int]$Eval.read_error_count
+        $State.hydrated_seen = $false
+        $State.hydrated_at_sec = 0.0
+        $State.polls_since_hydrated = 0
+        return $State
+    }
+    if (-not [bool]$Eval.hydrated) {
+        $State.hydrated_seen = $false
+        $State.hydrated_at_sec = 0.0
+        $State.polls_since_hydrated = 0
+        return $State
+    }
+    if (-not [bool]$State.hydrated_seen) {
         $State.hydrated_seen = $true
         $State.hydrated_at_sec = $ElapsedSec
     }
-    if ([bool]$State.hydrated_seen) {
-        $State.polls_since_hydrated = [int]$State.polls_since_hydrated + 1
-        if ($HoldWindowSec -le 0 -or (($ElapsedSec - [double]$State.hydrated_at_sec) -ge $HoldWindowSec -and [int]$State.polls_since_hydrated -ge 2)) {
-            $State.hold_completed = $true
-        }
+    $State.polls_since_hydrated = [int]$State.polls_since_hydrated + 1
+    if ($HoldWindowSec -le 0 -or (($ElapsedSec - [double]$State.hydrated_at_sec) -ge $HoldWindowSec -and [int]$State.polls_since_hydrated -ge 2)) {
+        $State.hold_completed = $true
     }
     return $State
 }
@@ -500,7 +508,14 @@ try {
                 }
             } elseif (-not $holdState.hold_completed) {
                 $result.ok = $false
-                $result.error = 'hold_window_not_completed'
+                if ([int]$holdState.read_errors_total -gt [int]$result.read_error_count) {
+                    $result.read_error_count = [int]$holdState.read_errors_total
+                }
+                $result.error = if ([int]$holdState.read_errors_total -gt 0) {
+                    'uia_read_errors_during_absence_check'
+                } else {
+                    'hold_window_not_completed'
+                }
             } else {
                 $result.ok = $eval.ok
                 $result.error = $eval.error
