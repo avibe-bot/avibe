@@ -503,3 +503,72 @@ def test_r1a_poll_fails_closed_when_in_loop_bundled_ready_never_observed(tmp_pat
             probe_ready_fn=slow_ok_probe,
         )
     assert comp_exc.value.reason == "r1a_poll_timeout_migration_completed_not_observed"
+
+
+def test_r3_fault_injection_waits_for_stop_script_ok_and_fails_closed_if_missed(tmp_path: Path):
+    """R3 must inject after stop_script outcome=ok and fail closed if missed or start_bundled finished."""
+    # 1. Positive: stop_script outcome=ok arrives during polling -> injects regular file over attachments dir.
+    log_ok = tmp_path / "bootstrap-ok.log"
+    log_ok.write_text('2026-12-21T00:00:01.000Z migration.precheck app="3.2.15-rc.8" outcome="ok"\n', encoding="utf-8")
+    att_ok = tmp_path / "avibe-ok" / "attachments"
+    att_ok.mkdir(parents=True)
+    clock = [0.0]
+
+    def sleep_and_emit(dt: float) -> None:
+        clock[0] += dt
+        if clock[0] >= 0.3 and "stop_script" not in log_ok.read_text(encoding="utf-8"):
+            with log_ok.open("a", encoding="utf-8") as fh:
+                fh.write('2026-12-21T00:00:02.000Z migration.step app="3.2.15-rc.8" step="stop_script" outcome="ok"\n')
+
+    rc8._wait_stop_script_and_inject_r3_fault(
+        poll_exited=lambda: None,
+        bootstrap_log=log_ok,
+        skip_lines=0,
+        fault_path=att_ok,
+        deadline_seconds=5.0,
+        now_fn=lambda: clock[0],
+        sleep_fn=sleep_and_emit,
+    )
+    assert att_ok.is_file()
+
+    # 2. Negative (timeout): stop_script ok never arrives -> fails closed r3_injection_window_missed.
+    log_miss = tmp_path / "bootstrap-miss.log"
+    log_miss.write_text('2026-12-21T00:00:01.000Z migration.precheck app="3.2.15-rc.8" outcome="ok"\n', encoding="utf-8")
+    att_miss = tmp_path / "avibe-miss" / "attachments"
+    att_miss.mkdir(parents=True)
+    clock[0] = 0.0
+    with pytest.raises(attach.AttachAssertionError) as miss_exc:
+        rc8._wait_stop_script_and_inject_r3_fault(
+            poll_exited=lambda: None,
+            bootstrap_log=log_miss,
+            skip_lines=0,
+            fault_path=att_miss,
+            deadline_seconds=1.0,
+            now_fn=lambda: clock[0],
+            sleep_fn=lambda dt: clock.__setitem__(0, clock[0] + dt),
+        )
+    assert miss_exc.value.reason == "r3_injection_window_missed"
+    assert att_miss.is_dir()
+
+    # 3. Negative (too late): start_bundled already logged -> fails closed r3_injection_window_missed.
+    log_late = tmp_path / "bootstrap-late.log"
+    log_late.write_text(
+        '2026-12-21T00:00:02.000Z migration.step app="3.2.15-rc.8" step="stop_script" outcome="ok"\n'
+        '2026-12-21T00:00:05.000Z migration.step app="3.2.15-rc.8" step="start_bundled" outcome="ok"\n',
+        encoding="utf-8",
+    )
+    att_late = tmp_path / "avibe-late" / "attachments"
+    att_late.mkdir(parents=True)
+    clock[0] = 0.0
+    with pytest.raises(attach.AttachAssertionError) as late_exc:
+        rc8._wait_stop_script_and_inject_r3_fault(
+            poll_exited=lambda: None,
+            bootstrap_log=log_late,
+            skip_lines=0,
+            fault_path=att_late,
+            deadline_seconds=5.0,
+            now_fn=lambda: clock[0],
+            sleep_fn=lambda dt: clock.__setitem__(0, clock[0] + dt),
+        )
+    assert late_exc.value.reason == "r3_injection_window_missed"
+    assert att_late.is_dir()
