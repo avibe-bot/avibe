@@ -13628,9 +13628,7 @@ def _pid_file_points_to_live_process(pid_path: Path) -> bool:
     from vibe import runtime
 
     if pid_path == paths.get_runtime_pid_path():
-        return runtime.resolve_service_owner_pid(include_starting=True) is not None or bool(
-            runtime.extra_service_process_pids()
-        )
+        return runtime.service_occupant_pid() is not None or bool(runtime.extra_service_process_pids())
     try:
         raw_pid = read_snapshot(pid_path, encoding="utf-8").strip()
         pid = int(raw_pid)
@@ -13648,6 +13646,7 @@ def _runtime_process_was_running() -> bool:
 # The part of a stop that did not stop: its localized diagnostic and the
 # status detail, which stays English for machine readers.
 _STOP_FAILURES = {
+    "unverified_home": ("ERROR: A process in this home's pid file could not be shown to belong to this Avibe home, so it was left running.", "process home unverified"),
     "service": ("ERROR: Avibe service did not stop; preserving pidfile and aborting.", "service stop failed"),
     "ui": ("ERROR: Avibe UI did not stop; preserving pidfile and aborting.", "ui stop failed"),
     "installer": ("ERROR: Desktop backend installer processes did not stop.", "desktop backend install drain failed"),
@@ -13861,9 +13860,9 @@ def _execute_home_stop(
         _report_opencode_stopped()
 
     if service_was_running and service_stopped is False:
-        return _stop_failed("service")
+        return _stop_failed("unverified_home" if runtime.recorded_home_unverified(paths.get_runtime_pid_path()) else "service")
     if ui_was_running and ui_stopped is False:
-        return _stop_failed("ui")
+        return _stop_failed("unverified_home" if runtime.recorded_home_unverified(paths.get_runtime_ui_pid_path()) else "ui")
     if not installers_reaped:
         return _stop_failed("installer")
 
@@ -13896,6 +13895,43 @@ def cmd_desktop_stop_home(expect_runtime_id: str) -> int:
     )
 
 
+def _agent_session_in_stop_home() -> str | None:
+    # An accident guard for shell substitution, not a security boundary.
+    session_id = _default_session_id_from_caller(caller_context_from_env())
+    if not session_id:
+        return None
+
+    from core.managed_skills import BUILTIN_SKILLS_ROOT_ENV
+
+    # All backends bind the service's catalog before a command can retarget AVIBE_HOME.
+    # Prefer that origin: even distinct homes can have the same Bot Session ID.
+    root = os.environ.get(BUILTIN_SKILLS_ROOT_ENV)
+    if root and Path(root).name == "builtin-skills":
+        origin = paths.physical_home(Path(root).parent)
+        target = paths.physical_home(paths.get_vibe_remote_dir())
+        if origin == target:
+            return session_id
+        try:
+            return session_id if origin.samefile(target) else None
+        except OSError:
+            return None
+
+    # If catalog publication failed, only count a live service in our process tree.
+    # A copied home can have identical Session rows and stale pidfiles, but not the lock.
+    from vibe import runtime
+
+    # The usual service_lock_holder_pid() prepares the home, even for an empty guest.
+    try:
+        with runtime.get_service_lock_path().open("r", encoding="utf-8") as lock:
+            if runtime._take_lock_file(lock):
+                runtime._unlock_file(lock)
+                return None
+            holder = runtime._lock_file_pid(lock)
+    except (OSError, UnicodeError):
+        return None
+    return session_id if holder is not None and holder in runtime._own_lineage() else None
+
+
 def cmd_stop(*, expect_runtime_id: str | None = None):
     from vibe import runtime
     from vibe.desktop_runtime import desktop_caller_provenance
@@ -13922,6 +13958,16 @@ def cmd_stop(*, expect_runtime_id: str | None = None):
         and runtime._desktop_app_still_installed(os.environ)
     ):
         print(_desktop_managed_stop_refusal_message(), file=sys.stderr)
+        return 3
+
+    session_id = _agent_session_in_stop_home()
+    if session_id:
+        label = session_id if session_id.isprintable() else ascii(session_id)[1:-1]
+        print(
+            f"Not stopped: this shell belongs to an Agent Session ({label}). "
+            "Avibe is stopped by its user, from their own terminal, the tray or the app.",
+            file=sys.stderr,
+        )
         return 3
 
     return _execute_home_stop(

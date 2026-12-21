@@ -652,7 +652,7 @@ def _stop_runtime_process_or_error(pid_path: Path, label: str) -> tuple[bool, st
     from vibe import runtime
 
     if pid_path == paths.get_runtime_pid_path():
-        was_running = runtime.resolve_service_owner_pid() is not None or bool(runtime.extra_service_process_pids())
+        was_running = runtime.service_occupant_pid() is not None or bool(runtime.extra_service_process_pids())
         stopped = runtime.stop_service()
     else:
         was_running = _runtime_pid_file_points_to_live_process(pid_path)

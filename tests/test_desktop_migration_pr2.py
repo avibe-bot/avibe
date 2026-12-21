@@ -119,6 +119,8 @@ def test_managed_mode_vibe_stop_prints_english_refusal_regardless_of_config_lang
     monkeypatch.setenv("AVIBE_DESKTOP_MANAGED_RUNTIME", "1")
     monkeypatch.setenv("AVIBE_DESKTOP_RUNTIME_ID", RUNTIME_ID)
     if surface == "agent_shell":
+        monkeypatch.setenv("AVIBE_SESSION_ID", "ses123")
+        monkeypatch.setenv("AVIBE_BUILTIN_SKILLS_ROOT", str(paths.get_vibe_remote_dir() / "builtin-skills"))
         monkeypatch.setenv("AVIBE_DESKTOP_SHELL", "1")
     else:
         monkeypatch.delenv("AVIBE_DESKTOP_SHELL", raising=False)
@@ -135,7 +137,7 @@ def test_managed_mode_vibe_stop_prints_english_refusal_regardless_of_config_lang
     assert rc == 3
     assert stop_calls == [], "managed-mode refusal must never stop service or UI"
     err_lines = [line for line in capsys.readouterr().err.splitlines() if line.strip()]
-    assert err_lines[-1] == expected_en
+    assert err_lines == [expected_en]
 
 
 def test_script_cli_plain_stop_refuses_desktop_managed_target_service(

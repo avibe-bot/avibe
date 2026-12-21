@@ -2489,6 +2489,7 @@ class CodexAgentPayloadTests(unittest.IsolatedAsyncioTestCase):
         set_env = params["config"]["shell_environment_policy"]["set"]
         self.assertEqual(set_env["KEEP"], "1")
         self.assertEqual(set_env["AVIBE_SESSION_ID"], "ses-parent")
+        self.assertEqual(Path(set_env["AVIBE_BUILTIN_SKILLS_ROOT"]), Path(os.environ["AVIBE_HOME"]).resolve() / "builtin-skills")
         self.assertEqual(set_env["AVIBE_RUN_ID"], "run-parent")
         self.assertEqual(set_env["AVIBE_CALLER_SOURCE"], "agent_run")
         self.assertEqual(set_env["AVIBE_CALLER_BACKEND"], "codex")
