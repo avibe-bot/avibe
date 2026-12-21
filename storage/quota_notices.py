@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import literal_column, select
@@ -82,7 +82,7 @@ def _projection(conn: Connection, sid: str) -> tuple[str, str, Row] | None:
         reset = datetime.fromisoformat(cut["reset_at"].replace("Z", "+00:00")) if cut.get("reset_at") else None
     except (ValueError, AttributeError):
         reset = None
-    if reset and reset.tzinfo is not None:
+    if reset and reset.tzinfo is not None and reset > datetime.now(timezone.utc):
         field["reset_at"] = cut["reset_at"]
         local = reset.astimezone()
         text = t("modelHub.recovery.quota_continue_reset", language, source=field["source"],

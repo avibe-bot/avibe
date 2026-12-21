@@ -2,9 +2,9 @@
 
 import asyncio
 import json
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from importlib import import_module
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -45,12 +45,16 @@ def updates(monkeypatch):
 
 @pytest.mark.parametrize("language", ["zh", "en"])
 @pytest.mark.parametrize("trusted", [False, True])
-def test_notice_before_terminal_is_projected_after_commit_and_stop_restores_it(managers, updates, language, trusted):
+def test_notice_before_terminal_is_projected_after_commit_and_stop_restores_it(managers, updates, language, trusted, monkeypatch):
     gate, _, engine, other, _ = managers
     turn, _ = asyncio.run(_activate(gate))
     original = _notice(engine, turn)
     assert not updates and "quota_continuation" not in original["content"]
-    reset = datetime.fromisoformat("2033-07-07T03:05:00+00:00").astimezone()
+    boundary = datetime(2033, 7, 7, 3, 5, tzinfo=timezone.utc)
+    clock = Mock(wraps=datetime)
+    monkeypatch.setattr("storage.quota_notices.datetime", clock)
+    clock.now.return_value = boundary - timedelta(microseconds=1)
+    reset = boundary.astimezone()
     instant = "2033-07-07T03:05:00Z"
     _cut(gate, turn, notice_language=language, reset_at=instant if trusted else None)
     live, = updates
@@ -67,10 +71,39 @@ def test_notice_before_terminal_is_projected_after_commit_and_stop_restores_it(m
     expected = t(key, language, source="Fixture", month=reset.month if language == "zh" else reset.strftime("%b"),
                  day=reset.day, time=reset.strftime("%H:%M"))
     assert live["text"] == live["content"]["text"] == expected and expected != key
+    if trusted:
+        with other.connect() as conn:
+            assert messages_service.get_inbox_session(conn, SID)["preview_text"] == expected
+        field.pop("reset_at")
+        untimed = t("modelHub.recovery.quota_continue", language, source="Fixture")
+        for now in (boundary, boundary + timedelta(hours=1)):
+            clock.now.return_value = now
+            current = _read(other, original)
+            assert current["content"]["quota_continuation"] == field
+            assert current["text"] == current["content"]["text"] == untimed
+            with other.connect() as conn:
+                assert messages_service.get_inbox_session(conn, SID)["preview_text"] == untimed
+                assert messages_service.find_in_session(conn, session_id=SID, query=untimed)["total"] == 1
     assert asyncio.run(gate.cancel(SID))["ok"]
     assert len(updates) == 2 and updates[-1] == _read(other, original)
     assert updates[-1]["text"] == updates[-1]["content"]["text"] == original["text"]
     assert "quota_continuation" not in updates[-1]["content"]
+
+
+def test_elapsed_reset_with_real_clock_keeps_the_pending_notice_and_preview(managers, updates):
+    # A mocked now() accepting any arguments misses a naive/aware comparison failure.
+    gate, _, engine, other, _ = managers
+    turn, _ = asyncio.run(_activate(gate))
+    original = _notice(engine, turn)
+    elapsed = datetime.now(timezone.utc) - timedelta(seconds=5)
+    _cut(gate, turn, notice_language="en", reset_at=elapsed.isoformat())
+    current = _read(other, original)
+    expected = t("modelHub.recovery.quota_continue", "en", source="Fixture")
+    assert current["text"] == current["content"]["text"] == expected
+    field = current["content"]["quota_continuation"]
+    assert field["state"] == "pending" and "reset_at" not in field
+    with other.connect() as conn:
+        assert messages_service.get_inbox_session(conn, SID)["preview_text"] == expected
 
 
 def test_late_notice_join_and_consumption_move_one_action(managers, updates, monkeypatch):
