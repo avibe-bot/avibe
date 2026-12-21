@@ -1,9 +1,12 @@
 // @vitest-environment jsdom
+import type { ReactNode } from 'react';
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { WorkbenchEventHandlers } from '@/context/ApiContext';
+import { RouteSurfaceActiveContext } from '@/lib/routeSurfaceActivity';
 
+import { BOARD_READ_BYPASS_MS, BOARD_READ_THROTTLE_MS } from './readThrottle';
 import type { EnvelopeRow } from './types';
 import { scopeAsksResult, useAsks } from './useAsks';
 
@@ -60,6 +63,17 @@ function row(overrides: Partial<EnvelopeRow> = {}): EnvelopeRow {
   };
 }
 
+function setDocumentHidden(hidden: boolean) {
+  Object.defineProperty(document, 'hidden', { configurable: true, value: hidden });
+  document.dispatchEvent(new Event('visibilitychange'));
+}
+
+async function flushMicrotasks() {
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+}
+
 describe('useAsks', () => {
   beforeEach(() => {
     eventHandlers = null;
@@ -70,6 +84,7 @@ describe('useAsks', () => {
   });
 
   afterEach(() => {
+    setDocumentHidden(false);
     cleanup();
     vi.useRealTimers();
   });
@@ -353,6 +368,7 @@ describe('useAsks', () => {
   });
 
   it('does not resurrect a completed dismissal when a pre-dismiss list read finishes late', async () => {
+    vi.useFakeTimers();
     const r1 = row({ message_id: 'm1', subject: 'Cleared ask' });
     const r2 = row({ message_id: 'm2', subject: 'Newer ask', created_at: '2026-12-20T11:00:00Z' });
     let resolveStaleRead!: (res: Response) => void;
@@ -367,9 +383,11 @@ describe('useAsks', () => {
       .mockResolvedValueOnce(jsonResponse({ enabled: true, rows: [r2], truncated: false }));
 
     const { result } = renderHook(() => useAsks({ enabled: true }));
-    await waitFor(() => expect(result.current.rows.map((r) => r.message_id)).toEqual(['m1']));
+    await act(flushMicrotasks);
+    expect(result.current.rows.map((r) => r.message_id)).toEqual(['m1']);
 
-    act(() => {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(BOARD_READ_THROTTLE_MS);
       eventHandlers?.onInboxSessionUpdated?.({} as never);
     });
     expect(mockApiFetch).toHaveBeenCalledTimes(2);
@@ -381,8 +399,7 @@ describe('useAsks', () => {
 
     await act(async () => {
       resolveStaleRead(jsonResponse({ enabled: true, rows: [r1, r2], truncated: false }));
-      await Promise.resolve();
-      await Promise.resolve();
+      await flushMicrotasks();
     });
 
     expect(result.current.rows.map((r) => r.message_id)).toEqual(['m2']);
@@ -467,6 +484,7 @@ describe('useAsks', () => {
   });
 
   it('keeps an optimistically restored row protected while reopen is in flight and against pre-reopen reads', async () => {
+    vi.useFakeTimers();
     const r1 = row({ message_id: 'm1', subject: 'Restored ask' });
     const r2 = row({ message_id: 'm2', subject: 'Other ask', created_at: '2026-12-20T11:00:00Z' });
     let resolveInFlightRead!: (res: Response) => void;
@@ -486,35 +504,39 @@ describe('useAsks', () => {
       .mockResolvedValueOnce(jsonResponse({ enabled: true, rows: [r2], truncated: false }));
 
     const { result } = renderHook(() => useAsks({ enabled: true }));
-    await waitFor(() => expect(result.current.rows.map((r) => r.message_id)).toEqual(['m1', 'm2']));
+    await act(flushMicrotasks);
+    expect(result.current.rows.map((r) => r.message_id)).toEqual(['m1', 'm2']);
 
     await act(async () => {
       expect(await result.current.dismiss('m1')).toBe(true);
     });
     expect(result.current.rows.map((r) => r.message_id)).toEqual(['m2']);
 
-    act(() => {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(BOARD_READ_THROTTLE_MS);
       eventHandlers?.onInboxSessionUpdated?.({} as never);
     });
+    expect(mockApiFetch).toHaveBeenCalledTimes(3);
 
     let undoPromise!: Promise<boolean>;
     act(() => {
       undoPromise = result.current.undo();
     });
     expect(result.current.rows.map((r) => r.message_id)).toEqual(['m1', 'm2']);
+    expect(mockApiFetch).toHaveBeenCalledTimes(4);
 
     await act(async () => {
       resolveInFlightRead(jsonResponse({ enabled: true, rows: [r2], truncated: false }));
-      await Promise.resolve();
-      await Promise.resolve();
+      await flushMicrotasks();
     });
     expect(result.current.groups[0]!.rows.map((r) => r.message_id)).toEqual(['m2', 'm1']);
 
     await act(async () => {
+      await vi.advanceTimersByTimeAsync(BOARD_READ_THROTTLE_MS);
       eventHandlers?.onInboxSessionUpdated?.({} as never);
-      await Promise.resolve();
-      await Promise.resolve();
+      await flushMicrotasks();
     });
+    expect(mockApiFetch).toHaveBeenCalledTimes(5);
     expect(result.current.groups[0]!.rows.map((r) => r.message_id)).toEqual(['m2', 'm1']);
 
     await act(async () => {
@@ -586,7 +608,7 @@ describe('useAsks', () => {
       .mockResolvedValueOnce(jsonResponse({ ok: true }));
 
     // Unscoped hook receives both; scopeAsksResult(asks, null) keeps only the null-lane ask.
-    const { result: allResult } = renderHook(() => useAsks({ enabled: true }));
+    const { result: allResult, unmount: unmountAll } = renderHook(() => useAsks({ enabled: true }));
     await waitFor(() => expect(allResult.current.rows).toHaveLength(2));
 
     const scopedNull = scopeAsksResult(allResult.current, null);
@@ -600,6 +622,7 @@ describe('useAsks', () => {
     });
     expect(scopeAsksResult(allResult.current, null).lastDismissed?.message_id).toBe('m_null');
     expect(scopeAsksResult(allResult.current, 'pm').lastDismissed).toBeNull();
+    unmountAll();
 
     // Direct useAsks({ botHandle: null }) also returns only null-lane rows.
     mockApiFetch.mockResolvedValueOnce(
@@ -608,5 +631,142 @@ describe('useAsks', () => {
     const { result: nullResult } = renderHook(() => useAsks({ botHandle: null, enabled: true }));
     await waitFor(() => expect(nullResult.current.enabled).toBe(true));
     expect(nullResult.current.rows.map((r) => r.message_id)).toEqual(['m_null']);
+  });
+
+  it('caps a burst of 50 SSE events in 3 s to 1 immediate + 1 trailing read and rate-limits bypasses to 1 per 1 s', async () => {
+    vi.useFakeTimers();
+    mockApiFetch.mockImplementation(() =>
+      Promise.resolve(jsonResponse({ enabled: true, rows: [row()], truncated: false })),
+    );
+
+    renderHook(() => useAsks({ enabled: true }));
+    await act(flushMicrotasks);
+    expect(mockApiFetch).toHaveBeenCalledTimes(1);
+
+    // 50 events in 3 s right after initial read -> 0 extra reads during burst, 1 trailing at 5 s.
+    for (let i = 0; i < 50; i += 1) {
+      await act(async () => {
+        eventHandlers?.onInboxSessionUpdated?.({ session_id: `ses_${i}` } as never);
+        await vi.advanceTimersByTimeAsync(60);
+      });
+    }
+    expect(mockApiFetch).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(BOARD_READ_THROTTLE_MS - 3_000 - 1);
+    });
+    expect(mockApiFetch).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(mockApiFetch).toHaveBeenCalledTimes(2);
+
+    // Bypass events (`onConnected` / `onAuthorizationChanged`) may bypass the 5 s ceiling only once per 1 s.
+    await act(async () => {
+      eventHandlers?.onConnected?.();
+      await flushMicrotasks();
+    });
+    expect(mockApiFetch).toHaveBeenCalledTimes(3);
+
+    await act(async () => {
+      eventHandlers?.onConnected?.();
+      eventHandlers?.onAuthorizationChanged?.();
+      await vi.advanceTimersByTimeAsync(BOARD_READ_BYPASS_MS - 1);
+    });
+    expect(mockApiFetch).toHaveBeenCalledTimes(3);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(mockApiFetch).toHaveBeenCalledTimes(4);
+  });
+
+  it('skips reads while document is hidden or route surface is inactive and runs exactly 1 catch-up read on return if events arrived', async () => {
+    vi.useFakeTimers();
+    mockApiFetch.mockImplementation(() =>
+      Promise.resolve(jsonResponse({ enabled: true, rows: [row()], truncated: false })),
+    );
+
+    let routeActive = true;
+    const { rerender } = renderHook(() => useAsks({ enabled: true }), {
+      wrapper: ({ children }: { children: ReactNode }) => (
+        <RouteSurfaceActiveContext.Provider value={routeActive}>
+          {children}
+        </RouteSurfaceActiveContext.Provider>
+      ),
+    });
+    await act(flushMicrotasks);
+    expect(mockApiFetch).toHaveBeenCalledTimes(1);
+
+    // Hidden tab: 20 events over 10 s -> 0 reads.
+    act(() => setDocumentHidden(true));
+    for (let i = 0; i < 20; i += 1) {
+      await act(async () => {
+        eventHandlers?.onSessionActivity?.({ session_id: 'ses_1' } as never);
+        await vi.advanceTimersByTimeAsync(500);
+      });
+    }
+    expect(mockApiFetch).toHaveBeenCalledTimes(1);
+
+    // Return to visible -> exactly 1 catch-up read.
+    await act(async () => {
+      setDocumentHidden(false);
+      await flushMicrotasks();
+    });
+    expect(mockApiFetch).toHaveBeenCalledTimes(2);
+
+    // Hide and return with no events -> 0 reads.
+    act(() => setDocumentHidden(true));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(BOARD_READ_THROTTLE_MS);
+      setDocumentHidden(false);
+      await flushMicrotasks();
+    });
+    expect(mockApiFetch).toHaveBeenCalledTimes(2);
+
+    // Route surface inactive -> 0 reads during events, 1 catch-up read when active again.
+    routeActive = false;
+    rerender();
+    for (let i = 0; i < 10; i += 1) {
+      await act(async () => {
+        eventHandlers?.onTurnEnd?.({ session_id: 'ses_1' } as never);
+        await vi.advanceTimersByTimeAsync(1_000);
+      });
+    }
+    expect(mockApiFetch).toHaveBeenCalledTimes(2);
+
+    routeActive = true;
+    rerender();
+    await act(flushMicrotasks);
+    expect(mockApiFetch).toHaveBeenCalledTimes(3);
+  });
+
+  it('shares one GET /api/inbox/envelopes request, one SSE subscription, and live mutations across multiple consumers', async () => {
+    const pmRow = row({ message_id: 'm_pm', lane_bot_handle: 'pm', subject: 'PM ask' });
+    const csoRow = row({ message_id: 'm_cso', lane_bot_handle: 'cso', subject: 'CSO ask' });
+    mockApiFetch
+      .mockResolvedValueOnce(jsonResponse({ enabled: true, rows: [pmRow, csoRow], truncated: false }))
+      .mockResolvedValueOnce(jsonResponse({ ok: true }));
+
+    const { result } = renderHook(() => ({
+      all: useAsks({ enabled: true }),
+      pm: useAsks({ botHandle: 'pm', enabled: true }),
+      cso: useAsks({ botHandle: 'cso', enabled: true }),
+    }));
+
+    await waitFor(() => expect(result.current.all.rows).toHaveLength(2));
+    expect(result.current.pm.rows.map((r) => r.message_id)).toEqual(['m_pm']);
+    expect(result.current.cso.rows.map((r) => r.message_id)).toEqual(['m_cso']);
+    expect(mockApiFetch).toHaveBeenCalledTimes(1);
+    expect(mockConnectWorkbenchEvents).toHaveBeenCalledTimes(1);
+
+    // Dismissing in one consumer immediately updates the shared state in the others with zero extra GETs.
+    await act(async () => {
+      expect(await result.current.pm.dismiss('m_pm')).toBe(true);
+    });
+    expect(result.current.all.rows.map((r) => r.message_id)).toEqual(['m_cso']);
+    expect(result.current.pm.rows).toEqual([]);
+    expect(mockApiFetch).toHaveBeenCalledTimes(2); // 1 GET + 1 POST dismiss
   });
 });

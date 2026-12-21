@@ -4,8 +4,10 @@ import { useApi } from '@/context/ApiContext';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 import { getLocalSnapshotEpoch } from '@/lib/localSnapshots';
 import { prefersReducedMotion, readMotionMs } from '@/lib/motion';
+import { useRouteSurfaceActive } from '@/lib/routeSurfaceActivity';
+import { useLatestRef } from '@/lib/useLatestRef';
 
-import { envelopesApi } from './envelopesApi';
+import { envelopesApi, notifyLocalEnvelopeMutation } from './envelopesApi';
 import {
   askCounts,
   askMessagePath,
@@ -13,6 +15,12 @@ import {
   groupAsks,
   tierOfAsk,
 } from './groupAsks';
+import {
+  createReadThrottle,
+  isDocumentHidden,
+  type ReadPriority,
+  type ReadThrottle,
+} from './readThrottle';
 import { createBoardSummaryCache } from './summaryCache';
 import type { AskActionError, AskCounts, AskGroup, AskTier, EnvelopeRow } from './types';
 import { useWhiteboardEnabled } from './useWhiteboardEnabled';
@@ -71,13 +79,44 @@ const EMPTY_COUNTS: AskCounts = {
 };
 
 const EMPTY_SET: ReadonlySet<string> = new Set();
+const EMPTY_MAP: ReadonlyMap<string, AskTier> = new Map();
+const EMPTY_ROWS: EnvelopeRow[] = [];
 
 interface AsksSnapshot {
   rows: EnvelopeRow[];
   truncated: boolean;
 }
 
+interface AsksStoreState {
+  serverEnabled: boolean | null;
+  loading: boolean;
+  truncated: boolean;
+  allRows: EnvelopeRow[];
+  lastDismissed: EnvelopeRow | null;
+  actionError: AskActionError | null;
+  exitingIds: ReadonlySet<string>;
+  heldTiers: ReadonlyMap<string, AskTier>;
+}
+
+interface AsksConsumer {
+  active: boolean;
+  api: object;
+  onUpdate: (state: AsksStoreState) => void;
+}
+
+type ApiShape = ReturnType<typeof useApi>;
+type ConnectWorkbenchEventsFn = ApiShape['connectWorkbenchEvents'];
+type SendSessionMessageFn = ApiShape['sendSessionMessage'];
+
 const asksCache = createBoardSummaryCache<AsksSnapshot>();
+const asksStores = new WeakMap<ConnectWorkbenchEventsFn, Map<string, AsksStore>>();
+
+function peekAsksStore(
+  connectWorkbenchEvents: ConnectWorkbenchEventsFn,
+  principal: string,
+): AsksStore | null {
+  return asksStores.get(connectWorkbenchEvents)?.get(principal) ?? null;
+}
 
 function upsertRow(list: EnvelopeRow[], row: EnvelopeRow): EnvelopeRow[] {
   if (list.some((item) => item.message_id === row.message_id)) return list;
@@ -92,124 +131,243 @@ function exitAnimationMs(): number {
 function parseAlreadyAnswered(value: unknown): { choice: string | null } | null {
   if (!value || typeof value !== 'object') return null;
   const record = value as Record<string, unknown>;
-  const answer = record.answer && typeof record.answer === 'object'
-    ? (record.answer as Record<string, unknown>)
-    : null;
+  const answer =
+    record.answer && typeof record.answer === 'object'
+      ? (record.answer as Record<string, unknown>)
+      : null;
   const already = record.already_answered === true || answer?.outcome === 'already_handled';
   if (!already) return null;
   if (answer?.answer_kind === 'text') return { choice: null };
-  const choice = typeof answer?.choice === 'string' && answer.choice.length > 0 ? answer.choice : null;
+  const choice =
+    typeof answer?.choice === 'string' && answer.choice.length > 0 ? answer.choice : null;
   return { choice };
 }
 
-export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
-  const whiteboardEnabled = useWhiteboardEnabled();
-  const { botHandle, enabled: enabledOverride, replyHoldMs = DEFAULT_REPLY_HOLD_MS } = options;
-  const callerEnabled = enabledOverride ?? whiteboardEnabled;
-  const api = useApi();
-  const { connectWorkbenchEvents, sendSessionMessage } = api;
-  const principal = useInstanceAuthorization().readerPrincipal ?? '__default__';
-  const cacheOwnerRef = useRef<object>(api);
-
-  const initialCache = callerEnabled ? asksCache.read(api, principal) : null;
-
-  // `null` = not yet checked, `true` = server reported enabled, `false` = off (404/403/enabled:false).
-  const [serverEnabled, setServerEnabled] = useState<boolean | null>(() => (initialCache ? true : null));
-  const [loading, setLoading] = useState<boolean>(() => callerEnabled && !initialCache);
-  const [truncated, setTruncated] = useState<boolean>(() => initialCache?.truncated ?? false);
-  const [allRows, setAllRows] = useState<EnvelopeRow[]>(() => initialCache?.rows ?? []);
-  const [lastDismissed, setLastDismissed] = useState<EnvelopeRow | null>(null);
-  const [actionError, setActionError] = useState<AskActionError | null>(null);
-  const [exitingIds, setExitingIds] = useState<Set<string>>(() => new Set());
-  const [heldTiers, setHeldTiers] = useState<Map<string, AskTier>>(() => new Map());
-
-  const mountedRef = useRef(true);
-  const serverEnabledRef = useRef<boolean | null>(initialCache ? true : null);
-  const allRowsRef = useRef<EnvelopeRow[]>(initialCache?.rows ?? []);
-  const truncatedRef = useRef<boolean>(initialCache?.truncated ?? false);
-  const snapshotEpochRef = useRef<number>(getLocalSnapshotEpoch());
-  const lastDismissedRef = useRef<EnvelopeRow | null>(null);
-  const fetchInFlightRef = useRef(false);
-  const fetchPendingRef = useRef(false);
-  const fetchGenerationRef = useRef(0);
-  const abortRef = useRef<AbortController | null>(null);
+class AsksStore {
+  private readonly connectWorkbenchEvents: ConnectWorkbenchEventsFn;
+  private readonly principal: string;
+  private readonly consumers = new Set<AsksConsumer>();
+  private readonly throttle: ReadThrottle;
+  private cacheOwner: object;
+  private state: AsksStoreState;
+  private snapshotEpoch: number = getLocalSnapshotEpoch();
+  private fetchGeneration = 0;
+  private abortController: AbortController | null = null;
+  private unsubscribeEvents: (() => void) | null = null;
+  private visibilityListener: (() => void) | null = null;
+  private started = false;
+  private disposed = false;
 
   // Optimistic mutation bookkeeping so concurrent refreshes and dismiss/reopen races stay serialized.
-  const opSeqRef = useRef(0);
-  const latestOpRef = useRef<Map<string, number>>(new Map());
-  const pendingDismissalsRef = useRef<Set<string>>(new Set());
-  const completedDismissalsRef = useRef<Map<string, number>>(new Map());
-  const pendingReopensRef = useRef<Map<string, EnvelopeRow>>(new Map());
-  const completedReopensRef = useRef<Map<string, { row: EnvelopeRow; seq: number }>>(new Map());
-  const inFlightMutationRef = useRef<Map<string, Promise<{ serverClosed: boolean }>>>(new Map());
-  const pendingAnswersRef = useRef<Map<string, { answered_at: string; chosen: string; inFlight: boolean }>>(new Map());
-  const exitTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
-  const holdTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  private opSeq = 0;
+  private readonly latestOp = new Map<string, number>();
+  private readonly pendingDismissals = new Set<string>();
+  private readonly completedDismissals = new Map<string, number>();
+  private readonly pendingReopens = new Map<string, EnvelopeRow>();
+  private readonly completedReopens = new Map<string, { row: EnvelopeRow; seq: number }>();
+  private readonly inFlightMutation = new Map<string, Promise<{ serverClosed: boolean }>>();
+  private readonly pendingAnswers = new Map<
+    string,
+    { answered_at: string; chosen: string; inFlight: boolean }
+  >();
+  private readonly exitTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly holdTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      abortRef.current?.abort();
-      for (const timer of exitTimersRef.current.values()) clearTimeout(timer);
-      exitTimersRef.current.clear();
-      for (const timer of holdTimersRef.current.values()) clearTimeout(timer);
-      holdTimersRef.current.clear();
+  constructor(
+    connectWorkbenchEvents: ConnectWorkbenchEventsFn,
+    principal: string,
+    api: object,
+    initialCache: AsksSnapshot | null,
+  ) {
+    this.connectWorkbenchEvents = connectWorkbenchEvents;
+    this.principal = principal;
+    this.cacheOwner = api;
+    this.state = {
+      serverEnabled: initialCache ? true : null,
+      loading: !initialCache,
+      truncated: initialCache?.truncated ?? false,
+      allRows: initialCache?.rows ?? EMPTY_ROWS,
+      lastDismissed: null,
+      actionError: null,
+      exitingIds: EMPTY_SET,
+      heldTiers: EMPTY_MAP,
     };
-  }, []);
+    this.throttle = createReadThrottle({
+      run: () => this.performFetch(),
+      isActive: () => this.isActive(),
+    });
+  }
 
-  const clearExitTimer = useCallback((messageId: string) => {
-    const timer = exitTimersRef.current.get(messageId);
+  getState(): AsksStoreState {
+    return this.state;
+  }
+
+  attach(consumer: AsksConsumer): void {
+    this.consumers.add(consumer);
+    this.cacheOwner = consumer.api;
+    if (!this.started) {
+      this.started = true;
+      this.subscribeVisibility();
+      this.subscribeEvents();
+      this.throttle.request('normal');
+    } else {
+      this.syncActive();
+    }
+  }
+
+  detach(consumer: AsksConsumer): void {
+    this.consumers.delete(consumer);
+    if (this.consumers.size === 0) {
+      this.dispose();
+      const byPrincipal = asksStores.get(this.connectWorkbenchEvents);
+      if (byPrincipal?.get(this.principal) === this) {
+        byPrincipal.delete(this.principal);
+      }
+      return;
+    }
+    const nextConsumer = this.consumers.values().next().value;
+    if (nextConsumer) this.cacheOwner = nextConsumer.api;
+    this.syncActive();
+  }
+
+  syncActive(): void {
+    if (this.state.serverEnabled === false) return;
+    this.throttle.syncActive();
+  }
+
+  refresh(): Promise<void> {
+    return this.throttle.runNow();
+  }
+
+  private isActive(): boolean {
+    if (this.disposed || isDocumentHidden()) return false;
+    for (const consumer of this.consumers) {
+      if (consumer.active) return true;
+    }
+    return false;
+  }
+
+  private setState(partial: Partial<AsksStoreState>, writeCache = false): void {
+    this.state = { ...this.state, ...partial };
+    if (writeCache && this.state.serverEnabled === true) {
+      asksCache.write(
+        this.cacheOwner,
+        this.principal,
+        { rows: this.state.allRows, truncated: this.state.truncated },
+        this.snapshotEpoch,
+      );
+    }
+    for (const consumer of [...this.consumers]) {
+      consumer.onUpdate(this.state);
+    }
+  }
+
+  private subscribeVisibility(): void {
+    if (typeof document === 'undefined' || this.visibilityListener) return;
+    const handler = () => {
+      this.syncActive();
+    };
+    this.visibilityListener = handler;
+    document.addEventListener('visibilitychange', handler);
+  }
+
+  private unsubscribeVisibility(): void {
+    if (typeof document !== 'undefined' && this.visibilityListener) {
+      document.removeEventListener('visibilitychange', this.visibilityListener);
+      this.visibilityListener = null;
+    }
+  }
+
+  private subscribeEvents(): void {
+    if (this.unsubscribeEvents || this.state.serverEnabled === false) return;
+    const requestIfNotDisabled = (priority: ReadPriority) => {
+      if (this.state.serverEnabled !== false) {
+        this.throttle.request(priority);
+      }
+    };
+    const requestNormal = () => requestIfNotDisabled('normal');
+    const requestBypass = () => requestIfNotDisabled('bypass');
+
+    this.unsubscribeEvents = this.connectWorkbenchEvents({
+      onConnected: requestBypass,
+      onInboxSessionUpdated: requestNormal,
+      onTurnEnd: requestNormal,
+      onSessionActivity: requestNormal,
+      onBotsChanged: requestNormal,
+      onAuthorizationChanged: () => {
+        // Authorization changes void cached rows and may change whether the reader sees the feature.
+        asksCache.write(this.cacheOwner, this.principal, null);
+        this.fetchGeneration += 1;
+        this.abortController?.abort();
+        this.completedDismissals.clear();
+        this.pendingReopens.clear();
+        this.completedReopens.clear();
+        this.setState({
+          serverEnabled: null,
+          allRows: EMPTY_ROWS,
+          lastDismissed: null,
+          actionError: null,
+        });
+        this.throttle.request('bypass');
+      },
+    });
+  }
+
+  private disconnectEvents(): void {
+    this.unsubscribeEvents?.();
+    this.unsubscribeEvents = null;
+  }
+
+  private clearExitTimer(messageId: string): void {
+    const timer = this.exitTimers.get(messageId);
     if (timer !== undefined) {
       clearTimeout(timer);
-      exitTimersRef.current.delete(messageId);
+      this.exitTimers.delete(messageId);
     }
-    setExitingIds((prev) => {
-      if (!prev.has(messageId)) return prev;
-      const next = new Set(prev);
+    if (this.state.exitingIds.has(messageId)) {
+      const next = new Set(this.state.exitingIds);
       next.delete(messageId);
-      return next;
-    });
-  }, []);
+      this.setState({ exitingIds: next });
+    }
+  }
 
-  const clearHoldTimer = useCallback((messageId: string) => {
-    const timer = holdTimersRef.current.get(messageId);
+  private clearHoldTimer(messageId: string): void {
+    const timer = this.holdTimers.get(messageId);
     if (timer !== undefined) {
       clearTimeout(timer);
-      holdTimersRef.current.delete(messageId);
+      this.holdTimers.delete(messageId);
     }
-    setHeldTiers((prev) => {
-      if (!prev.has(messageId)) return prev;
-      const next = new Map(prev);
+    if (this.state.heldTiers.has(messageId)) {
+      const next = new Map(this.state.heldTiers);
       next.delete(messageId);
-      return next;
-    });
-  }, []);
+      this.setState({ heldTiers: next });
+    }
+  }
 
-  const applyFetchedRows = useCallback((rows: EnvelopeRow[], readSeq: number) => {
+  private mergeFetchedRows(rows: EnvelopeRow[], readSeq: number): EnvelopeRow[] {
     // Prune tombstones for mutations committed before this read started: the server's answer is now authoritative.
-    for (const [id, dismissedAtSeq] of completedDismissalsRef.current) {
+    for (const [id, dismissedAtSeq] of this.completedDismissals) {
       if (dismissedAtSeq < readSeq) {
-        completedDismissalsRef.current.delete(id);
+        this.completedDismissals.delete(id);
       }
     }
-    for (const [id, entry] of completedReopensRef.current) {
+    for (const [id, entry] of this.completedReopens) {
       if (entry.seq < readSeq) {
-        completedReopensRef.current.delete(id);
+        this.completedReopens.delete(id);
       }
     }
 
     const next: EnvelopeRow[] = [];
     const seen = new Set<string>();
     for (const row of rows) {
-      if (pendingDismissalsRef.current.has(row.message_id)) continue;
-      const dismissedAtSeq = completedDismissalsRef.current.get(row.message_id);
+      if (this.pendingDismissals.has(row.message_id)) continue;
+      const dismissedAtSeq = this.completedDismissals.get(row.message_id);
       if (dismissedAtSeq !== undefined && dismissedAtSeq > readSeq) continue;
       seen.add(row.message_id);
-      const pendingAnswer = pendingAnswersRef.current.get(row.message_id);
+      const pendingAnswer = this.pendingAnswers.get(row.message_id);
       if (pendingAnswer) {
         if (row.answered_at) {
-          pendingAnswersRef.current.delete(row.message_id);
+          this.pendingAnswers.delete(row.message_id);
           next.push(row.chosen ? row : { ...row, chosen: pendingAnswer.chosen });
         } else {
           // Send is still in flight or read raced ahead of indexing; keep optimistic display.
@@ -225,262 +383,200 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
     }
 
     // Protect rows optimistically restored by Undo while reopen is in flight or against pre-reopen reads.
-    for (const [id, restored] of pendingReopensRef.current) {
-      if (!seen.has(id) && !pendingDismissalsRef.current.has(id)) {
+    for (const [id, restored] of this.pendingReopens) {
+      if (!seen.has(id) && !this.pendingDismissals.has(id)) {
         seen.add(id);
         next.push(restored);
       }
     }
-    for (const [id, entry] of completedReopensRef.current) {
-      if (entry.seq > readSeq && !seen.has(id) && !pendingDismissalsRef.current.has(id)) {
+    for (const [id, entry] of this.completedReopens) {
+      if (entry.seq > readSeq && !seen.has(id) && !this.pendingDismissals.has(id)) {
         seen.add(id);
         next.push(entry.row);
       }
     }
 
-    allRowsRef.current = next;
-    setAllRows(next);
-  }, []);
+    return next;
+  }
 
-  const runFetch = useCallback(async () => {
-    if (!callerEnabled) return;
-    if (fetchInFlightRef.current) {
-      fetchPendingRef.current = true;
-      return;
+  private async performFetch(): Promise<void> {
+    if (this.disposed) return;
+    const generation = ++this.fetchGeneration;
+    const readEpoch = getLocalSnapshotEpoch();
+    const readSeq = ++this.opSeq;
+    const controller = new AbortController();
+    this.abortController = controller;
+    if (this.state.serverEnabled === null && !this.state.loading) {
+      this.setState({ loading: true });
     }
-    fetchInFlightRef.current = true;
     try {
-      do {
-        fetchPendingRef.current = false;
-        const generation = ++fetchGenerationRef.current;
-        const readEpoch = getLocalSnapshotEpoch();
-        const readSeq = ++opSeqRef.current;
-        const controller = new AbortController();
-        abortRef.current = controller;
-        if (serverEnabledRef.current === null && mountedRef.current) {
-          setLoading(true);
-        }
-        try {
-          const result = await envelopesApi.list(controller.signal);
-          if (!mountedRef.current || fetchGenerationRef.current !== generation) continue;
-          if (readEpoch !== getLocalSnapshotEpoch()) continue;
-          if (!result.enabled) {
-            asksCache.write(cacheOwnerRef.current, principal, null);
-            serverEnabledRef.current = false;
-            setServerEnabled(false);
-            truncatedRef.current = false;
-            setTruncated(false);
-            allRowsRef.current = [];
-            setAllRows([]);
-            lastDismissedRef.current = null;
-            setLastDismissed(null);
-          } else {
-            serverEnabledRef.current = true;
-            setServerEnabled(true);
-            truncatedRef.current = result.truncated;
-            setTruncated(result.truncated);
-            snapshotEpochRef.current = readEpoch;
-            applyFetchedRows(result.rows, readSeq);
-            asksCache.write(
-              cacheOwnerRef.current,
-              principal,
-              { rows: allRowsRef.current, truncated: result.truncated },
-              readEpoch,
-            );
-          }
-        } catch (error) {
-          if (controller.signal.aborted || !mountedRef.current) continue;
-          // Preserve current rows on transient network errors; never flip a known-on feature off.
-          console.debug('[board] failed to fetch envelopes', error);
-        } finally {
-          if (mountedRef.current && fetchGenerationRef.current === generation) {
-            setLoading(false);
-          }
-        }
-      } while (fetchPendingRef.current && mountedRef.current && callerEnabled);
-    } finally {
-      fetchInFlightRef.current = false;
-    }
-  }, [applyFetchedRows, callerEnabled, principal]);
-
-  // Initial read when enabled; abort in-flight work if caller turns the hook off.
-  useEffect(() => {
-    if (!callerEnabled) {
-      abortRef.current?.abort();
-      fetchPendingRef.current = false;
-      serverEnabledRef.current = null;
-      return;
-    }
-    void runFetch();
-  }, [callerEnabled, runFetch]);
-
-  // Reuse WorkbenchInboxProvider's SSE signals to stay fresh with zero polling loop.
-  // Subscribe ONLY while caller enabled the hook AND the server has not explicitly reported off (`false`).
-  const sseActive = callerEnabled && serverEnabled !== false;
-  useEffect(() => {
-    if (!sseActive) return;
-    const refreshIfNotDisabled = () => {
-      if (serverEnabledRef.current !== false) void runFetch();
-    };
-    return connectWorkbenchEvents({
-      onConnected: refreshIfNotDisabled,
-      onInboxSessionUpdated: refreshIfNotDisabled,
-      onTurnEnd: refreshIfNotDisabled,
-      onSessionActivity: refreshIfNotDisabled,
-      onBotsChanged: refreshIfNotDisabled,
-      onAuthorizationChanged: () => {
-        // Authorization changes void cached rows and may change whether the reader sees the feature.
-        asksCache.write(cacheOwnerRef.current, principal, null);
-        fetchGenerationRef.current += 1;
-        completedDismissalsRef.current.clear();
-        pendingReopensRef.current.clear();
-        completedReopensRef.current.clear();
-        allRowsRef.current = [];
-        setAllRows([]);
-        lastDismissedRef.current = null;
-        setLastDismissed(null);
-        setActionError(null);
-        serverEnabledRef.current = null;
-        setServerEnabled(null);
-        void runFetch();
-      },
-    });
-  }, [connectWorkbenchEvents, principal, runFetch, sseActive]);
-
-  const dismiss = useCallback(
-    async (messageId: string, opts?: { recordUndo?: boolean }): Promise<boolean> => {
-      const recordUndo = opts?.recordUndo ?? true;
-      const target = allRowsRef.current.find((row) => row.message_id === messageId);
-      if (!target || pendingDismissalsRef.current.has(messageId)) return false;
-
-      const opId = ++opSeqRef.current;
-      latestOpRef.current.set(messageId, opId);
-      clearHoldTimer(messageId);
-      setActionError(null);
-      pendingReopensRef.current.delete(messageId);
-      completedReopensRef.current.delete(messageId);
-      pendingDismissalsRef.current.add(messageId);
-
-      if (recordUndo) {
-        lastDismissedRef.current = target;
-        setLastDismissed(target);
-      }
-
-      const animMs = exitAnimationMs();
-      if (animMs > 0) {
-        setExitingIds((prev) => {
-          const next = new Set(prev);
-          next.add(messageId);
-          return next;
+      const result = await envelopesApi.list(controller.signal);
+      if (this.disposed || this.fetchGeneration !== generation) return;
+      if (readEpoch !== getLocalSnapshotEpoch()) return;
+      if (!result.enabled) {
+        asksCache.write(this.cacheOwner, this.principal, null);
+        this.disconnectEvents();
+        this.throttle.resetPending();
+        this.setState({
+          serverEnabled: false,
+          loading: false,
+          truncated: false,
+          allRows: EMPTY_ROWS,
+          lastDismissed: null,
         });
-        const timer = setTimeout(() => {
-          exitTimersRef.current.delete(messageId);
-          if (!mountedRef.current) return;
-          setExitingIds((prev) => {
-            if (!prev.has(messageId)) return prev;
-            const next = new Set(prev);
-            next.delete(messageId);
-            return next;
-          });
-          setAllRows((prev) => {
-            const filtered = prev.filter((row) => row.message_id !== messageId);
-            allRowsRef.current = filtered;
-            return filtered;
-          });
-        }, animMs);
-        exitTimersRef.current.set(messageId, timer);
       } else {
-        const filtered = allRowsRef.current.filter((row) => row.message_id !== messageId);
-        allRowsRef.current = filtered;
-        setAllRows(filtered);
+        this.snapshotEpoch = readEpoch;
+        const merged = this.mergeFetchedRows(result.rows, readSeq);
+        this.setState(
+          {
+            serverEnabled: true,
+            loading: false,
+            truncated: result.truncated,
+            allRows: merged,
+          },
+          true,
+        );
       }
+    } catch (error) {
+      if (controller.signal.aborted || this.disposed) return;
+      // Preserve current rows on transient network errors; never flip a known-on feature off.
+      console.debug('[board] failed to fetch envelopes', error);
+      if (this.fetchGeneration === generation && this.state.loading) {
+        this.setState({ loading: false });
+      }
+    } finally {
+      if (this.abortController === controller) {
+        this.abortController = null;
+      }
+    }
+  }
 
-      // Serialize behind any in-flight mutation (e.g. reopen) on the same message so wire order matches intent.
-      const prior = inFlightMutationRef.current.get(messageId);
-      let succeeded = false;
-      const chainPromise = (async (): Promise<{ serverClosed: boolean }> => {
-        const prevOutcome = prior ? await prior : null;
-        if (prevOutcome?.serverClosed === true) {
-          // A prior reopen failed or author-closed, so the envelope is already closed on the server.
-          succeeded = true;
-          if (latestOpRef.current.get(messageId) === opId) {
-            completedDismissalsRef.current.set(messageId, ++opSeqRef.current);
-          }
-          return { serverClosed: true };
-        }
-        try {
-          await envelopesApi.dismiss(messageId);
-          succeeded = true;
-          if (latestOpRef.current.get(messageId) === opId) {
-            completedDismissalsRef.current.set(messageId, ++opSeqRef.current);
-          }
-          return { serverClosed: true };
-        } catch (error) {
-          console.debug('[board] dismiss envelope failed', error);
-          if (mountedRef.current && latestOpRef.current.get(messageId) === opId) {
-            clearExitTimer(messageId);
-            setAllRows((prev) => {
-              const restored = upsertRow(prev, target);
-              allRowsRef.current = restored;
-              return restored;
-            });
-            if (lastDismissedRef.current?.message_id === messageId) {
-              lastDismissedRef.current = null;
-              setLastDismissed(null);
-            }
-            if (recordUndo) {
-              setActionError({ messageId, action: 'dismiss' });
-            }
-          }
-          return { serverClosed: false };
-        } finally {
-          if (latestOpRef.current.get(messageId) === opId) {
-            pendingDismissalsRef.current.delete(messageId);
-          }
-        }
-      })();
-      inFlightMutationRef.current.set(messageId, chainPromise);
-      void chainPromise.finally(() => {
-        if (inFlightMutationRef.current.get(messageId) === chainPromise) {
-          inFlightMutationRef.current.delete(messageId);
-        }
+  async dismiss(messageId: string, opts?: { recordUndo?: boolean }): Promise<boolean> {
+    const recordUndo = opts?.recordUndo ?? true;
+    const target = this.state.allRows.find((row) => row.message_id === messageId);
+    if (!target || this.pendingDismissals.has(messageId)) return false;
+
+    const opId = ++this.opSeq;
+    this.latestOp.set(messageId, opId);
+    this.clearHoldTimer(messageId);
+    this.pendingReopens.delete(messageId);
+    this.completedReopens.delete(messageId);
+    this.pendingDismissals.add(messageId);
+
+    const animMs = exitAnimationMs();
+    if (animMs > 0) {
+      const nextExiting = new Set(this.state.exitingIds);
+      nextExiting.add(messageId);
+      this.setState({
+        actionError: null,
+        exitingIds: nextExiting,
+        ...(recordUndo ? { lastDismissed: target } : {}),
       });
-      await chainPromise;
-      return succeeded;
-    },
-    [clearExitTimer, clearHoldTimer],
-  );
+      const timer = setTimeout(() => {
+        this.exitTimers.delete(messageId);
+        if (this.disposed) return;
+        const exitingAfter = new Set(this.state.exitingIds);
+        exitingAfter.delete(messageId);
+        this.setState(
+          {
+            exitingIds: exitingAfter,
+            allRows: this.state.allRows.filter((row) => row.message_id !== messageId),
+          },
+          true,
+        );
+      }, animMs);
+      this.exitTimers.set(messageId, timer);
+    } else {
+      this.setState(
+        {
+          actionError: null,
+          allRows: this.state.allRows.filter((row) => row.message_id !== messageId),
+          ...(recordUndo ? { lastDismissed: target } : {}),
+        },
+        true,
+      );
+    }
 
-  const undo = useCallback(async (): Promise<boolean> => {
-    const target = lastDismissedRef.current;
+    // Serialize behind any in-flight mutation (e.g. reopen) on the same message so wire order matches intent.
+    const prior = this.inFlightMutation.get(messageId);
+    let succeeded = false;
+    const chainPromise = (async (): Promise<{ serverClosed: boolean }> => {
+      const prevOutcome = prior ? await prior : null;
+      if (prevOutcome?.serverClosed === true) {
+        // A prior reopen failed or author-closed, so the envelope is already closed on the server.
+        succeeded = true;
+        if (this.latestOp.get(messageId) === opId) {
+          this.completedDismissals.set(messageId, ++this.opSeq);
+        }
+        return { serverClosed: true };
+      }
+      try {
+        await envelopesApi.dismiss(messageId);
+        succeeded = true;
+        if (this.latestOp.get(messageId) === opId) {
+          this.completedDismissals.set(messageId, ++this.opSeq);
+        }
+        return { serverClosed: true };
+      } catch (error) {
+        console.debug('[board] dismiss envelope failed', error);
+        if (!this.disposed && this.latestOp.get(messageId) === opId) {
+          this.clearExitTimer(messageId);
+          this.setState(
+            {
+              allRows: upsertRow(this.state.allRows, target),
+              ...(this.state.lastDismissed?.message_id === messageId ? { lastDismissed: null } : {}),
+              ...(recordUndo ? { actionError: { messageId, action: 'dismiss' } } : {}),
+            },
+            true,
+          );
+        }
+        return { serverClosed: false };
+      } finally {
+        if (this.latestOp.get(messageId) === opId) {
+          this.pendingDismissals.delete(messageId);
+        }
+      }
+    })();
+    this.inFlightMutation.set(messageId, chainPromise);
+    void chainPromise.finally(() => {
+      if (this.inFlightMutation.get(messageId) === chainPromise) {
+        this.inFlightMutation.delete(messageId);
+      }
+    });
+    await chainPromise;
+    return succeeded;
+  }
+
+  async undo(): Promise<boolean> {
+    const target = this.state.lastDismissed;
     if (!target) return false;
     const messageId = target.message_id;
 
-    const opId = ++opSeqRef.current;
-    latestOpRef.current.set(messageId, opId);
-    setActionError(null);
-    lastDismissedRef.current = null;
-    setLastDismissed(null);
-    pendingDismissalsRef.current.delete(messageId);
-    completedDismissalsRef.current.delete(messageId);
-    pendingReopensRef.current.set(messageId, target);
-    clearExitTimer(messageId);
+    const opId = ++this.opSeq;
+    this.latestOp.set(messageId, opId);
+    this.pendingDismissals.delete(messageId);
+    this.completedDismissals.delete(messageId);
+    this.pendingReopens.set(messageId, target);
+    this.clearExitTimer(messageId);
 
-    setAllRows((prev) => {
-      const restored = upsertRow(prev, target);
-      allRowsRef.current = restored;
-      return restored;
-    });
+    this.setState(
+      {
+        actionError: null,
+        lastDismissed: null,
+        allRows: upsertRow(this.state.allRows, target),
+      },
+      true,
+    );
 
     // Serialize behind any in-flight mutation (e.g. dismiss) on the same message.
-    const prior = inFlightMutationRef.current.get(messageId);
+    const prior = this.inFlightMutation.get(messageId);
     let succeeded = false;
     const chainPromise = (async (): Promise<{ serverClosed: boolean }> => {
       const prevOutcome = prior ? await prior : null;
       if (prevOutcome?.serverClosed === false) {
         // The prior dismiss never took effect on the server, so the optimistic restore is already true.
-        if (latestOpRef.current.get(messageId) === opId) {
-          pendingReopensRef.current.delete(messageId);
+        if (this.latestOp.get(messageId) === opId) {
+          this.pendingReopens.delete(messageId);
         }
         succeeded = true;
         return { serverClosed: false };
@@ -488,174 +584,313 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
 
       try {
         const result = await envelopesApi.reopen(messageId);
-        if (latestOpRef.current.get(messageId) === opId) {
-          pendingReopensRef.current.delete(messageId);
+        if (this.latestOp.get(messageId) === opId) {
+          this.pendingReopens.delete(messageId);
         }
         if (!result.ok) {
           // 409 author_closed: the author has since closed it — keep it gone and say nothing more.
-          if (mountedRef.current && latestOpRef.current.get(messageId) === opId) {
-            completedReopensRef.current.delete(messageId);
-            completedDismissalsRef.current.set(messageId, ++opSeqRef.current);
-            setAllRows((prev) => {
-              const filtered = prev.filter((row) => row.message_id !== messageId);
-              allRowsRef.current = filtered;
-              return filtered;
-            });
+          if (!this.disposed && this.latestOp.get(messageId) === opId) {
+            this.completedReopens.delete(messageId);
+            this.completedDismissals.set(messageId, ++this.opSeq);
+            this.setState(
+              { allRows: this.state.allRows.filter((row) => row.message_id !== messageId) },
+              true,
+            );
           }
           return { serverClosed: true };
         }
         succeeded = true;
-        if (mountedRef.current && latestOpRef.current.get(messageId) === opId) {
-          completedReopensRef.current.set(messageId, { row: target, seq: ++opSeqRef.current });
-          setAllRows((prev) => {
-            const restored = upsertRow(prev, target);
-            allRowsRef.current = restored;
-            return restored;
-          });
+        if (!this.disposed && this.latestOp.get(messageId) === opId) {
+          this.completedReopens.set(messageId, { row: target, seq: ++this.opSeq });
+          this.setState({ allRows: upsertRow(this.state.allRows, target) }, true);
         }
         return { serverClosed: false };
       } catch (error) {
-        if (latestOpRef.current.get(messageId) === opId) {
-          pendingReopensRef.current.delete(messageId);
+        if (this.latestOp.get(messageId) === opId) {
+          this.pendingReopens.delete(messageId);
         }
         console.debug('[board] reopen envelope failed', error);
-        if (mountedRef.current && latestOpRef.current.get(messageId) === opId) {
+        if (!this.disposed && this.latestOp.get(messageId) === opId) {
           // Roll back the optimistic restore and keep the undo line available if nothing replaced it.
-          completedReopensRef.current.delete(messageId);
-          completedDismissalsRef.current.set(messageId, ++opSeqRef.current);
-          setAllRows((prev) => {
-            const filtered = prev.filter((row) => row.message_id !== messageId);
-            allRowsRef.current = filtered;
-            return filtered;
-          });
-          if (lastDismissedRef.current === null) {
-            lastDismissedRef.current = target;
-            setLastDismissed(target);
-          }
-          setActionError({ messageId, action: 'undo' });
+          this.completedReopens.delete(messageId);
+          this.completedDismissals.set(messageId, ++this.opSeq);
+          this.setState(
+            {
+              allRows: this.state.allRows.filter((row) => row.message_id !== messageId),
+              ...(this.state.lastDismissed === null ? { lastDismissed: target } : {}),
+              actionError: { messageId, action: 'undo' },
+            },
+            true,
+          );
         }
         return { serverClosed: true };
       }
     })();
-    inFlightMutationRef.current.set(messageId, chainPromise);
+    this.inFlightMutation.set(messageId, chainPromise);
     void chainPromise.finally(() => {
-      if (inFlightMutationRef.current.get(messageId) === chainPromise) {
-        inFlightMutationRef.current.delete(messageId);
+      if (this.inFlightMutation.get(messageId) === chainPromise) {
+        this.inFlightMutation.delete(messageId);
       }
     });
     await chainPromise;
     return succeeded;
-  }, [clearExitTimer]);
+  }
+
+  clearUndo(): void {
+    if (this.state.lastDismissed === null && this.state.actionError === null) return;
+    this.setState({ lastDismissed: null, actionError: null });
+  }
+
+  async answer(
+    messageId: string,
+    choice: string,
+    sendSessionMessage: SendSessionMessageFn,
+    replyHoldMs: number,
+  ): Promise<boolean> {
+    const target = this.state.allRows.find((row) => row.message_id === messageId);
+    if (!target || target.answered_at || this.pendingAnswers.get(messageId)?.inFlight) {
+      return false;
+    }
+
+    const originalTier = tierOfAsk(target);
+    const answeredAt = new Date().toISOString();
+    this.pendingAnswers.set(messageId, { answered_at: answeredAt, chosen: choice, inFlight: true });
+
+    let nextHeldTiers = this.state.heldTiers;
+    if (originalTier !== 'answered' && replyHoldMs > 0) {
+      const mutable = new Map(this.state.heldTiers);
+      mutable.set(messageId, originalTier);
+      nextHeldTiers = mutable;
+      const existingTimer = this.holdTimers.get(messageId);
+      if (existingTimer !== undefined) clearTimeout(existingTimer);
+      const timer = setTimeout(() => {
+        this.holdTimers.delete(messageId);
+        if (this.disposed || !this.state.heldTiers.has(messageId)) return;
+        const after = new Map(this.state.heldTiers);
+        after.delete(messageId);
+        this.setState({ heldTiers: after });
+      }, replyHoldMs);
+      this.holdTimers.set(messageId, timer);
+    }
+
+    this.setState(
+      {
+        actionError: null,
+        heldTiers: nextHeldTiers,
+        allRows: this.state.allRows.map((row) =>
+          row.message_id === messageId ? { ...row, answered_at: answeredAt, chosen: choice } : row,
+        ),
+      },
+      true,
+    );
+
+    const reconcileAlreadyAnswered = (acceptedChoice: string | null) => {
+      this.pendingAnswers.delete(messageId);
+      if (this.disposed) return;
+      this.clearHoldTimer(messageId);
+      this.setState(
+        {
+          allRows: this.state.allRows.map((row) =>
+            row.message_id === messageId
+              ? { ...row, answered_at: row.answered_at ?? answeredAt, chosen: acceptedChoice }
+              : row,
+          ),
+        },
+        true,
+      );
+      // Refresh via bypass (max once per 1 s) so the row adopts the server's exact `answered_at`.
+      this.throttle.request('bypass');
+    };
+
+    try {
+      const response = await sendSessionMessage(target.session_id, {
+        text: choice,
+        metadata: { quick_reply_for: target.message_id, input_surface: 'board' },
+      });
+      const already = parseAlreadyAnswered(response);
+      if (already) {
+        reconcileAlreadyAnswered(already.choice);
+        return false;
+      }
+      const entry = this.pendingAnswers.get(messageId);
+      if (entry) entry.inFlight = false;
+      notifyLocalEnvelopeMutation({ messageId, action: 'answer' });
+      return true;
+    } catch (error) {
+      const errPayload =
+        error && typeof error === 'object'
+          ? ((error as { body?: unknown; payload?: unknown }).body ??
+            (error as { payload?: unknown }).payload)
+          : null;
+      const already = parseAlreadyAnswered(errPayload);
+      if (already) {
+        reconcileAlreadyAnswered(already.choice);
+        return false;
+      }
+      console.debug('[board] quick reply send failed', error);
+      this.pendingAnswers.delete(messageId);
+      if (!this.disposed) {
+        this.clearHoldTimer(messageId);
+        this.setState(
+          {
+            allRows: this.state.allRows.map((row) =>
+              row.message_id === messageId
+                ? { ...row, answered_at: target.answered_at, chosen: target.chosen }
+                : row,
+            ),
+            actionError: { messageId, action: 'answer' },
+          },
+          true,
+        );
+      }
+      return false;
+    }
+  }
+
+  private dispose(): void {
+    this.disposed = true;
+    this.throttle.dispose();
+    this.abortController?.abort();
+    this.abortController = null;
+    this.disconnectEvents();
+    this.unsubscribeVisibility();
+    for (const timer of this.exitTimers.values()) clearTimeout(timer);
+    this.exitTimers.clear();
+    for (const timer of this.holdTimers.values()) clearTimeout(timer);
+    this.holdTimers.clear();
+  }
+}
+
+function acquireAsksStore(
+  connectWorkbenchEvents: ConnectWorkbenchEventsFn,
+  principal: string,
+  api: object,
+): AsksStore {
+  let byPrincipal = asksStores.get(connectWorkbenchEvents);
+  if (!byPrincipal) {
+    byPrincipal = new Map();
+    asksStores.set(connectWorkbenchEvents, byPrincipal);
+  }
+  let store = byPrincipal.get(principal);
+  if (!store) {
+    const initialCache = asksCache.read(api, principal);
+    store = new AsksStore(connectWorkbenchEvents, principal, api, initialCache);
+    byPrincipal.set(principal, store);
+  }
+  return store;
+}
+
+function initialAsksState(
+  callerEnabled: boolean,
+  connectWorkbenchEvents: ConnectWorkbenchEventsFn,
+  principal: string,
+  api: object,
+): AsksStoreState {
+  if (!callerEnabled) {
+    return {
+      serverEnabled: null,
+      loading: false,
+      truncated: false,
+      allRows: EMPTY_ROWS,
+      lastDismissed: null,
+      actionError: null,
+      exitingIds: EMPTY_SET,
+      heldTiers: EMPTY_MAP,
+    };
+  }
+  const existing = peekAsksStore(connectWorkbenchEvents, principal);
+  if (existing) return existing.getState();
+  const cached = asksCache.read(api, principal);
+  return {
+    serverEnabled: cached ? true : null,
+    loading: !cached,
+    truncated: cached?.truncated ?? false,
+    allRows: cached?.rows ?? EMPTY_ROWS,
+    lastDismissed: null,
+    actionError: null,
+    exitingIds: EMPTY_SET,
+    heldTiers: EMPTY_MAP,
+  };
+}
+
+export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
+  const whiteboardEnabled = useWhiteboardEnabled();
+  const { botHandle, enabled: enabledOverride, replyHoldMs = DEFAULT_REPLY_HOLD_MS } = options;
+  const callerEnabled = enabledOverride ?? whiteboardEnabled;
+  const routeSurfaceActive = useRouteSurfaceActive();
+  const api = useApi();
+  const { connectWorkbenchEvents, sendSessionMessage } = api;
+  const principal = useInstanceAuthorization().readerPrincipal ?? '__default__';
+
+  const apiRef = useLatestRef<object>(api);
+  const sendSessionMessageRef = useLatestRef<SendSessionMessageFn>(sendSessionMessage);
+  const routeSurfaceActiveRef = useLatestRef(routeSurfaceActive);
+
+  const [storeState, setStoreState] = useState<AsksStoreState>(() =>
+    initialAsksState(callerEnabled, connectWorkbenchEvents, principal, api),
+  );
+
+  const storeRef = useRef<AsksStore | null>(null);
+  const consumerRef = useRef<AsksConsumer | null>(null);
+
+  useEffect(() => {
+    if (!callerEnabled) {
+      storeRef.current = null;
+      consumerRef.current = null;
+      return;
+    }
+
+    const store = acquireAsksStore(connectWorkbenchEvents, principal, apiRef.current);
+    const consumer: AsksConsumer = {
+      active: routeSurfaceActiveRef.current,
+      api: apiRef.current,
+      onUpdate: (nextState) => {
+        setStoreState(nextState);
+      },
+    };
+    storeRef.current = store;
+    consumerRef.current = consumer;
+    store.attach(consumer);
+    setStoreState(store.getState());
+
+    return () => {
+      store.detach(consumer);
+      if (storeRef.current === store) storeRef.current = null;
+      if (consumerRef.current === consumer) consumerRef.current = null;
+    };
+  }, [callerEnabled, connectWorkbenchEvents, principal]);
+
+  useEffect(() => {
+    const consumer = consumerRef.current;
+    const store = storeRef.current;
+    if (!consumer || !store) return;
+    consumer.active = routeSurfaceActive;
+    store.syncActive();
+  }, [routeSurfaceActive]);
+
+  const dismiss = useCallback(
+    async (messageId: string, opts?: { recordUndo?: boolean }): Promise<boolean> => {
+      if (!callerEnabled || !storeRef.current) return false;
+      return storeRef.current.dismiss(messageId, opts);
+    },
+    [callerEnabled],
+  );
+
+  const undo = useCallback(async (): Promise<boolean> => {
+    if (!callerEnabled || !storeRef.current) return false;
+    return storeRef.current.undo();
+  }, [callerEnabled]);
 
   const clearUndo = useCallback(() => {
-    lastDismissedRef.current = null;
-    setLastDismissed(null);
-    setActionError(null);
+    storeRef.current?.clearUndo();
   }, []);
 
   const answer = useCallback(
     async (messageId: string, choice: string): Promise<boolean> => {
-      const target = allRowsRef.current.find((row) => row.message_id === messageId);
-      if (!target || target.answered_at || pendingAnswersRef.current.get(messageId)?.inFlight) {
-        return false;
-      }
-
-      setActionError(null);
-      const originalTier = tierOfAsk(target);
-      const answeredAt = new Date().toISOString();
-      pendingAnswersRef.current.set(messageId, { answered_at: answeredAt, chosen: choice, inFlight: true });
-
-      setAllRows((prev) => {
-        const updated = prev.map((row) =>
-          row.message_id === messageId
-            ? { ...row, answered_at: answeredAt, chosen: choice }
-            : row,
-        );
-        allRowsRef.current = updated;
-        return updated;
-      });
-
-      if (originalTier !== 'answered' && replyHoldMs > 0) {
-        setHeldTiers((prev) => {
-          const next = new Map(prev);
-          next.set(messageId, originalTier);
-          return next;
-        });
-        const existingTimer = holdTimersRef.current.get(messageId);
-        if (existingTimer !== undefined) clearTimeout(existingTimer);
-        const timer = setTimeout(() => {
-          holdTimersRef.current.delete(messageId);
-          if (!mountedRef.current) return;
-          setHeldTiers((prev) => {
-            if (!prev.has(messageId)) return prev;
-            const next = new Map(prev);
-            next.delete(messageId);
-            return next;
-          });
-        }, replyHoldMs);
-        holdTimersRef.current.set(messageId, timer);
-      }
-
-      const reconcileAlreadyAnswered = (acceptedChoice: string | null) => {
-        pendingAnswersRef.current.delete(messageId);
-        if (!mountedRef.current) return;
-        clearHoldTimer(messageId);
-        setAllRows((prev) => {
-          const reconciled = prev.map((row) =>
-            row.message_id === messageId
-              ? { ...row, answered_at: row.answered_at ?? answeredAt, chosen: acceptedChoice }
-              : row,
-          );
-          allRowsRef.current = reconciled;
-          return reconciled;
-        });
-        // Refresh so the row adopts the server's exact `answered_at` and latest state.
-        void runFetch();
-      };
-
-      try {
-        const response = await sendSessionMessage(target.session_id, {
-          text: choice,
-          metadata: { quick_reply_for: target.message_id, input_surface: 'board' },
-        });
-        const already = parseAlreadyAnswered(response);
-        if (already) {
-          reconcileAlreadyAnswered(already.choice);
-          return false;
-        }
-        const entry = pendingAnswersRef.current.get(messageId);
-        if (entry) entry.inFlight = false;
-        return true;
-      } catch (error) {
-        const errPayload =
-          error && typeof error === 'object'
-            ? ((error as { body?: unknown; payload?: unknown }).body ??
-              (error as { payload?: unknown }).payload)
-            : null;
-        const already = parseAlreadyAnswered(errPayload);
-        if (already) {
-          reconcileAlreadyAnswered(already.choice);
-          return false;
-        }
-        console.debug('[board] quick reply send failed', error);
-        pendingAnswersRef.current.delete(messageId);
-        if (mountedRef.current) {
-          clearHoldTimer(messageId);
-          setAllRows((prev) => {
-            const rolledBack = prev.map((row) =>
-              row.message_id === messageId
-                ? { ...row, answered_at: target.answered_at, chosen: target.chosen }
-                : row,
-            );
-            allRowsRef.current = rolledBack;
-            return rolledBack;
-          });
-          setActionError({ messageId, action: 'answer' });
-        }
-        return false;
-      }
+      if (!callerEnabled || !storeRef.current) return false;
+      return storeRef.current.answer(messageId, choice, sendSessionMessageRef.current, replyHoldMs);
     },
-    [clearHoldTimer, replyHoldMs, runFetch, sendSessionMessage],
+    [callerEnabled, replyHoldMs],
   );
 
   const openRow = useCallback(
@@ -668,32 +903,36 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
     [dismiss],
   );
 
-  const isEnabled = callerEnabled && serverEnabled === true;
+  const refresh = useCallback(async () => {
+    if (!callerEnabled || !storeRef.current) return;
+    await storeRef.current.refresh();
+  }, [callerEnabled]);
 
-  useEffect(() => {
-    if (isEnabled) {
-      asksCache.write(
-        cacheOwnerRef.current,
-        principal,
-        { rows: allRows, truncated },
-        snapshotEpochRef.current,
-      );
-    }
-  }, [allRows, isEnabled, principal, truncated]);
+  const isEnabled = callerEnabled && storeState.serverEnabled === true;
 
   const scopedAllRows = useMemo(
-    () => (isEnabled ? filterAsksByBot(allRows, botHandle) : []),
-    [allRows, botHandle, isEnabled],
+    () => (isEnabled ? filterAsksByBot(storeState.allRows, botHandle) : EMPTY_ROWS),
+    [botHandle, isEnabled, storeState.allRows],
   );
 
   const visibleRows = useMemo(
-    () => (exitingIds.size === 0 ? scopedAllRows : scopedAllRows.filter((row) => !exitingIds.has(row.message_id))),
-    [exitingIds, scopedAllRows],
+    () =>
+      storeState.exitingIds.size === 0
+        ? scopedAllRows
+        : scopedAllRows.filter((row) => !storeState.exitingIds.has(row.message_id)),
+    [scopedAllRows, storeState.exitingIds],
   );
 
   const groups = useMemo(
-    () => (isEnabled ? groupAsks(scopedAllRows, undefined, heldTiers.size > 0 ? heldTiers : undefined) : []),
-    [heldTiers, isEnabled, scopedAllRows],
+    () =>
+      isEnabled
+        ? groupAsks(
+            scopedAllRows,
+            undefined,
+            storeState.heldTiers.size > 0 ? storeState.heldTiers : undefined,
+          )
+        : [],
+    [isEnabled, scopedAllRows, storeState.heldTiers],
   );
 
   const counts = useMemo(
@@ -702,27 +941,30 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
   );
 
   const scopedLastDismissed = useMemo(() => {
-    if (!isEnabled || !lastDismissed) return null;
-    if (botHandle === undefined) return lastDismissed;
-    return (lastDismissed.lane_bot_handle ?? lastDismissed.bot_handle) === botHandle ? lastDismissed : null;
-  }, [botHandle, isEnabled, lastDismissed]);
+    if (!isEnabled || !storeState.lastDismissed) return null;
+    if (botHandle === undefined) return storeState.lastDismissed;
+    return (storeState.lastDismissed.lane_bot_handle ?? storeState.lastDismissed.bot_handle) ===
+      botHandle
+      ? storeState.lastDismissed
+      : null;
+  }, [botHandle, isEnabled, storeState.lastDismissed]);
 
   return {
     enabled: isEnabled,
-    loading: callerEnabled ? loading : false,
-    truncated: isEnabled ? truncated : false,
+    loading: callerEnabled ? storeState.loading : false,
+    truncated: isEnabled ? storeState.truncated : false,
     rows: visibleRows,
     groups,
     counts,
     lastDismissed: scopedLastDismissed,
-    actionError: isEnabled ? actionError : null,
-    exitingIds: isEnabled ? exitingIds : EMPTY_SET,
+    actionError: isEnabled ? storeState.actionError : null,
+    exitingIds: isEnabled ? storeState.exitingIds : EMPTY_SET,
     dismiss,
     undo,
     clearUndo,
     answer,
     openRow,
-    refresh: runFetch,
+    refresh,
   };
 }
 
@@ -744,7 +986,8 @@ export function scopeAsksResult(
   }
   const counts = asks.enabled ? askCounts(rows) : EMPTY_COUNTS;
   const lastDismissed =
-    asks.lastDismissed && (asks.lastDismissed.lane_bot_handle ?? asks.lastDismissed.bot_handle) === botHandle
+    asks.lastDismissed &&
+    (asks.lastDismissed.lane_bot_handle ?? asks.lastDismissed.bot_handle) === botHandle
       ? asks.lastDismissed
       : null;
 
