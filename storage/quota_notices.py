@@ -1,0 +1,123 @@
+"""Project a pending quota wait onto its own failure Message, never its stored text."""
+
+from __future__ import annotations
+
+import logging
+from datetime import datetime
+from typing import Any
+
+from sqlalchemy import literal_column, select
+from sqlalchemy.engine import Connection, Engine
+
+from storage import message_deliveries as deliveries
+from storage import quota_continuations as quota
+from storage.models import MESSAGE_TURN_ID_SQL, messages
+from storage.state_switches import quota_auto_continue_enabled
+from vibe.i18n import t
+
+logger = logging.getLogger(__name__)
+Row = dict[str, Any]
+
+
+def _notice_ids(conn: Connection, turn: Row) -> list[str]:
+    evidence = deliveries._json_object(turn["terminal_evidence_json"])
+    notification = (evidence.get("output_provenance") or {}).get("turn_failure_notification") or {}
+    expected = notification.get("failure_id")
+    # Keep only the indexed expression in WHERE. With extra equality predicates
+    # SQLite can instead scan every unread notice of this type on the platform.
+    c = messages.c
+    rows = conn.execute(select(c.created_at, c.id, c.metadata_json, c.session_id, c.platform, c.type, c.author, c.source)
+                        .where(literal_column(MESSAGE_TURN_ID_SQL) == turn["id"]))
+    linked = []
+    for created, message_id, raw, sid, platform, kind, author, source in rows:
+        if (sid, platform, kind, author, source) != (turn["session_id"], "avibe", "notify", "agent", "agent"):
+            continue
+        meta = deliveries._json_object(raw)
+        failure = meta.get("failure_id")
+        if (meta.get("event") == "backend_failure" and isinstance(failure, str) and failure and not meta.get("detached")
+                and (not expected or expected == failure)
+                and (not failure.startswith("turn:") or failure == f"turn:{turn['id']}")):
+            linked.append((created, message_id))
+    return [message_id for _, message_id in sorted(linked, reverse=True)]
+
+
+def project(conn: Connection, row: Row, metadata: Row, content: Row) -> str | None:
+    """Use the most recent cut on this owner; a join moves the action, never copies it."""
+    sid, turn_id = row.get("session_id"), metadata.get("turn_id")
+    if not sid or not turn_id or not metadata.get("failure_id") or metadata.get("detached"):
+        return None
+    owner = quota.pending(conn, sid)
+    if not owner:
+        return None
+    linked = quota.linked_cut(conn, owner)
+    if not linked:
+        return None
+    turn, cut = linked
+    if turn["id"] != turn_id or _notice_ids(conn, turn)[:1] != [row["id"]]:
+        return None
+    field = {"id": owner["id"], "state": "pending", "cut_turn_id": turn_id,
+             "source": cut["source_label"], "since": cut["at"]}
+    language = cut.get("notice_language", "en")
+    try:
+        reset = datetime.fromisoformat(cut["reset_at"].replace("Z", "+00:00")) if cut.get("reset_at") else None
+    except (ValueError, AttributeError):
+        reset = None
+    if reset and reset.tzinfo is not None:
+        field["reset_at"] = cut["reset_at"]
+        local = reset.astimezone()
+        text = t("modelHub.recovery.quota_continue_reset", language, source=field["source"],
+                 month=local.month if language == "zh" else local.strftime("%b"), day=local.day, time=local.strftime("%H:%M"))
+    else:
+        text = t("modelHub.recovery.quota_continue", language, source=field["source"])
+    content.update(quota_continuation=field, text=text)
+    return text
+
+
+def refresh_new(engine: Engine, row: Row) -> Row:
+    """The mirror can commit before settlement and publish after it, or the reverse."""
+    from core.inbox_events import bus
+    from storage import messages_service
+
+    try:
+        with engine.connect() as conn:
+            if not quota_auto_continue_enabled(conn):
+                return row
+            sid = row["session_id"]
+            current = messages_service.get_message(conn, row["id"], session_id=sid, include_local_error_detail=True)
+            if not current:
+                return row
+            field = current["content"].get("quota_continuation")
+            if field:
+                turn = deliveries.get_turn(conn, field["cut_turn_id"])
+                for previous_id in _notice_ids(conn, turn)[1:2]:
+                    previous = messages_service.get_message(conn, previous_id, session_id=sid)
+                    if previous:
+                        bus.publish("message.updated", previous)
+            return current
+    except Exception:
+        logger.warning("Could not refresh quota ending for Message=%s", row.get("id"))
+        return row
+
+
+def publish(engine: Engine, delivery_id: str, *, joined: bool = False, retired_only: bool = False) -> None:
+    """After commit, reload both ends of a join, or just the ending that lost its wait."""
+    from core.inbox_events import bus
+    from storage import messages_service
+
+    try:
+        with engine.connect() as conn:
+            if not quota_auto_continue_enabled(conn):
+                return
+            owner = deliveries.get_delivery(conn, delivery_id)
+            if not owner or (retired_only and owner["state"] != "retired"):
+                return
+            sid = owner["session_id"]
+            for cut in quota.cuts(owner)[-2 if joined else -1:]:
+                turn = deliveries.get_turn(conn, cut["cut_turn_id"])
+                if not turn or turn["session_id"] != sid:
+                    continue
+                ids = _notice_ids(conn, turn)
+                if ids and (row := messages_service.get_message(conn, ids[0], session_id=sid)):
+                    bus.publish("message.updated", row)
+    except Exception:
+        logger.warning("Could not refresh quota ending for Delivery=%s", delivery_id)

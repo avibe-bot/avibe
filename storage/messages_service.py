@@ -132,6 +132,17 @@ def _row_to_payload(
         metadata = json.loads(row.get("metadata_json") or "{}")
     except json.JSONDecodeError:
         metadata = {}
+    text = row.get("content_text") or content.get("text") or ""
+    if (conn is not None and row.get("type") == NOTIFY_TYPE and row.get("platform") == "avibe"
+            and isinstance(metadata, dict) and metadata.get("event") == "backend_failure" and isinstance(content, dict)):
+        from storage import quota_notices
+
+        # Only project live ownership; stored content cannot advertise a wait.
+        content.pop("quota_continuation", None)
+        try:
+            text = quota_notices.project(conn, row, metadata, content) or text
+        except Exception:
+            logger.warning("Could not project quota ending for Message=%s", row.get("id"))
     # A failure notice in the workspace Session reports on another Session: name it,
     # and say whether that failed Turn can be retried from here (the same boundary
     # the retry checks when pressed). Its retry lives in that Session.
@@ -195,7 +206,7 @@ def _row_to_payload(
         "native_message_id": row.get("native_message_id"),
         "parent_native_message_id": row.get("parent_native_message_id"),
         **({"edited": True} if metadata.get("context_edited") is True else {}),
-        "text": row.get("content_text") or content.get("text") or "",
+        "text": text,
         "content": content,
         "metadata": metadata,
         "created_at": row.get("created_at"),
@@ -1310,11 +1321,13 @@ def append(
     stamp_message(conn, session_id, payload["id"])
     # The live ``message.new`` is this payload: a workspace failure notice names its
     # Session (``failure_source``) here, as a later transcript read does.
-    workspace_notice = session_id == WORKSPACE_NOTICE_SESSION_ID and resolved_type == NOTIFY_TYPE
+    linked_notice = resolved_type == NOTIFY_TYPE and (
+        session_id == WORKSPACE_NOTICE_SESSION_ID or (metadata or {}).get("event") == "backend_failure"
+    )
     return _row_to_payload(
         payload,
         include_local_error_detail=include_local_error_detail,
-        conn=conn if workspace_notice else None,
+        conn=conn if linked_notice else None,
     )
 
 

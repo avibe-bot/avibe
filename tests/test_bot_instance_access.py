@@ -33,6 +33,7 @@ MANAGEMENT = (
     ("POST", "/api/sessions/ses_visible/reset"),
     ("POST", "/api/sessions/ses_visible/fork"),
     ("POST", "/api/sessions/ses_visible/cancel"),
+    ("POST", "/api/sessions/ses_visible/quota-continuations/opaque/cancel"),
     ("PATCH", "/api/sessions/ses_visible"),
     ("DELETE", "/api/sessions/ses_visible"),
     ("GET", "/api/sessions/ses_visible/archive-preview"),

@@ -15290,6 +15290,27 @@ async def sessions_reset(session_id: str):
     return jsonify(body), status
 
 
+@app.route("/api/sessions/<session_id>/quota-continuations/<delivery_id>/cancel", methods=["POST"])
+async def sessions_cancel_quota_continuation(session_id: str, delivery_id: str):
+    """Same Session-control authorization as Stop, but never interrupt a running Turn."""
+    from storage.state_switches import quota_auto_continue_enabled
+    from vibe import internal_client
+
+    if not quota_auto_continue_enabled(_projects_engine()):
+        return jsonify({"ok": False, "code": "quota_auto_continue_disabled"}), 404
+    try:
+        result = await internal_client.cancel_quota_continuation(session_id, delivery_id)
+    except (internal_client.InternalServerUnavailable, internal_client.InternalServerTimeout):
+        return jsonify({"ok": False, "code": "internal_unavailable"}), 503
+    if result.get("ok"):
+        return jsonify(result), 200
+    if result.get("code") == "quota_auto_continue_disabled":
+        return jsonify(result), 404
+    if result.get("code") == "stale_quota_continuation":
+        return jsonify(result), 409
+    return jsonify({"ok": False, "code": "internal_unavailable"}), 503
+
+
 @app.route("/api/sessions/<session_id>/cancel", methods=["POST"])
 async def sessions_cancel(session_id: str):
     """Stop an in-flight ``dispatch_turn`` for this session.
