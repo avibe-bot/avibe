@@ -13893,19 +13893,12 @@ def _agent_session_in_stop_home() -> str | None:
         except OSError:
             return None
 
-    # A service can start without a catalog. Never bootstrap or migrate a home to check it.
-    from storage.db import sqlite_engine_scope
-    from storage.project_access_service import session_exists
+    # If catalog publication failed, only count a live service in our process tree.
+    # A copied home can have identical Session rows and stale pidfiles, but not the lock.
+    from vibe import runtime
 
-    path = paths.get_sqlite_state_path()
-    if not path.is_file():
-        return None
-    try:
-        with sqlite_engine_scope(path, read_only=True) as engine, engine.connect() as conn:
-            return session_id if session_exists(conn, session_id) else None
-    except Exception:
-        # An unreadable database is not evidence that the caller belongs to this home.
-        return None
+    holder = runtime.service_lock_holder_pid()
+    return session_id if holder is not None and holder in runtime._own_lineage() else None
 
 
 def cmd_stop(*, expect_runtime_id: str | None = None):

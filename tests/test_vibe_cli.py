@@ -1345,11 +1345,13 @@ def test_cmd_restart_schedules_supervisor_by_default(monkeypatch):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX command substitution")
-def test_agent_message_backticks_cannot_stop_its_own_home(tmp_path, monkeypatch):
+@pytest.mark.parametrize("catalog_available", [True, False])
+def test_agent_message_backticks_cannot_stop_its_own_home(tmp_path, monkeypatch, configured_service_lock, catalog_available):
     from core.caller_context import caller_env_for_platform_payload
     from core.managed_skills import managed_skill_environment
 
-    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "instance"))
+    if not catalog_available:
+        monkeypatch.setenv("AVIBE_BUILTIN_SKILLS_ROOT", "")
     caller = caller_env_for_platform_payload({"agent_session_target": {"id": "ses123", "agent_backend": "vibey"}})
     # No installed CLI on PATH. Dispatch the real command, replacing the entire destructive step.
     script = """
@@ -1404,12 +1406,12 @@ def test_stop_targets_the_agent_home_not_a_shared_session_name(tmp_path, monkeyp
     # Even a guest with its own ses_main is not this caller's instance.
     monkeypatch.setenv("AVIBE_BUILTIN_SKILLS_ROOT", str(tmp_path / "source" / "builtin-skills"))
     assert cli.cmd_stop() == 0
-    monkeypatch.setenv("AVIBE_BUILTIN_SKILLS_ROOT", "")  # Service started without a catalog.
-    assert cli.cmd_stop() == 3
+    monkeypatch.setenv("AVIBE_BUILTIN_SKILLS_ROOT", "")  # No catalog: a copied row alone proves nothing.
+    assert cli.cmd_stop() == 0
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "empty"))
     assert cli.cmd_stop() == 0
     assert not paths.get_sqlite_state_path().exists()
-    assert stops == [home, home, paths.get_vibe_remote_dir()]
+    assert stops == [home, home, home, paths.get_vibe_remote_dir()]
 
 
 def test_cmd_stop_ignores_absent_services(monkeypatch):

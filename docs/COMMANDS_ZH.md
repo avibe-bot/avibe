@@ -580,6 +580,8 @@ vibe stop
 - 停止主服务
 - 停止 UI 服务
 - 同时终止 OpenCode server
+- 桌面应用管理此 Avibe 时拒绝执行且什么都不停止；请从系统托盘或菜单栏停止（状态码 3）
+- 在属于同一个 Avibe home 的 Agent Session 的 shell 中运行时拒绝执行，什么都不停止，状态码 3
 
 ### `vibe restart`
 
