@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import math
 import re
-import secrets
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, fields
 from datetime import datetime, timedelta, timezone
@@ -18,6 +17,7 @@ from sqlalchemy.engine import Connection, Engine
 
 from config.v2_config import V2Config
 from core.bots import BOT_BACKEND, bot_handle_for_session_id, is_valid_handle, list_bots_in
+from core.ulid import ulid
 from core.vibe_agents import MAIN_BOT_HANDLE
 from storage.agent_session_rows import SYSTEM_BOT_HANDLES, reserve_write_lock, visible_bot_session_agent_id
 from storage.models import mail_letters as letters, runtime_records
@@ -130,12 +130,6 @@ class Letter(Envelope):
 
 def _envelopes():
     return select(*(letters.c[field.name] for field in fields(Envelope)))
-
-
-def _ulid(now: datetime) -> str:
-    # 48 bits of UTC milliseconds followed by 80 random bits, Crockford base32.
-    value = (int(now.timestamp() * 1000) << 80) | secrets.randbits(80)
-    return "".join("0123456789ABCDEFGHJKMNPQRSTVWXYZ"[(value >> shift) & 31] for shift in range(125, -1, -5))
 
 
 def _now() -> datetime:
@@ -265,7 +259,7 @@ class MailStore:
             if unread >= MAX_UNREAD:
                 raise MailError("mailbox_full")
 
-            uid = _ulid(now)
+            uid = ulid(now)
             message_id = f"{uid}@{label}{_SUFFIX}"
             envelope = Envelope(
                 id=uid, message_id=message_id, in_reply_to=parent.message_id if parent else None,

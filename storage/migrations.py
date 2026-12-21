@@ -239,6 +239,8 @@ HEAD_TABLES = (
         "browser_handover_grants",
         "browser_handover_successors",
         "mail_letters",
+        "topics",
+        "topic_messages",
         "session_status",
         "session_digest_runs",
         "session_envelopes",

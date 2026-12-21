@@ -290,6 +290,44 @@ session_who_lines = Table(
     Column("set_at", String, nullable=False),
 )
 
+topics = Table(
+    "topics",
+    metadata,
+    Column("id", String, primary_key=True),
+    Column("title", Text, nullable=False),
+    Column("title_source", String, nullable=False),
+    Column("bot_handles_json", Text, nullable=False),
+    Column("state", String, nullable=False),
+    Column("created_at", String, nullable=False),
+    Column("updated_at", String, nullable=False),
+    Column("last_message_at", String, nullable=False),
+    Column("last_message_seq", Integer, nullable=False),
+    Column("last_preview_json", Text),
+    Column("message_count", Integer, nullable=False),
+    Column("read_seq", Integer, nullable=False),
+    Column("archived_at", String),
+    Index("ix_topics_recent", "state", "last_message_at", "id"),
+    Index("ix_topics_bot_recent", "state", "bot_handles_json", "last_message_at", "id"),
+)
+
+topic_messages = Table(
+    "topic_messages",
+    metadata,
+    Column("id", String, nullable=False, unique=True),
+    Column("topic_id", String, primary_key=True),
+    Column("seq", Integer, primary_key=True),
+    Column("direction", String, nullable=False),
+    Column("sender_kind", String, nullable=False),
+    Column("sender_handle", String),
+    Column("text", Text, nullable=False),
+    Column("content_json", Text, nullable=False),
+    Column("in_reply_to", String),
+    Column("delivery_id", String),
+    Column("receipt_key", String, unique=True),
+    Column("created_at", String, nullable=False),
+    Index("ix_topic_messages_unread", "topic_id", "direction", "seq"),
+)
+
 mail_letters = Table(
     "mail_letters",
     metadata,

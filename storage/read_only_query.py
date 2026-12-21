@@ -31,7 +31,9 @@ DEFAULT_QUERY_STEP_LIMIT = 250_000
 # The retired 0113 table stays private until the next related migration drops it.
 # IM bind codes belong to the Owner's access administration, not query results.
 # Mail is read through recipient-scoped reads or the owner's explicit log.
-_DENIED_TABLES = frozenset({"mail_letters", "auth_codes", "configured_assistants", "vault_secrets", "vault_standard_upgrade_staged",
+# Topics are owner-only, including titles and previews.
+_DENIED_TABLES = frozenset({"topics", "topic_messages", "mail_letters", "auth_codes", "configured_assistants",
+                            "vault_secrets", "vault_standard_upgrade_staged",
                             "vault_audit_access_snapshots", "remote_account_refs",
                             "remote_account_revocations", "remote_account_pairings", "device_health_owner_checks",
                             "remote_signout_receipts", "remote_signout_items",
