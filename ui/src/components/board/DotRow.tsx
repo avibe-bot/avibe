@@ -9,6 +9,7 @@ import { useTranslation } from 'react-i18next';
 
 import {
   countUnderLetters,
+  underCountsTotal,
   type BoardPhase,
   type BoardUnderCounts,
   type BoardUnderLetter,
@@ -105,10 +106,9 @@ export function DotRow({
   if (under.length === 0) return null;
 
   const derived = countUnderLetters(under);
-  const providedSum = counts ? counts.s + counts.g + counts.w + counts.d : 0;
+  const providedSum = counts ? underCountsTotal(counts) : 0;
   const effectiveCounts = counts && providedSum > 0 ? counts : derived;
-  const countsSum =
-    effectiveCounts.s + effectiveCounts.g + effectiveCounts.w + effectiveCounts.d;
+  const countsSum = underCountsTotal(effectiveCounts);
   const effectiveTotal =
     typeof total === 'number' && Number.isFinite(total) && total >= 0
       ? Math.max(Math.floor(total), under.length)
@@ -117,7 +117,7 @@ export function DotRow({
   const cut = capped || overflows;
 
   const isZh = (i18n.resolvedLanguage ?? i18n.language ?? '').toLowerCase().startsWith('zh');
-  const label = formatUnderLabel(under, counts, t, isZh);
+  const label = formatUnderLabel(effectiveCounts, t, isZh);
   const groups = groupConsecutiveDots(under);
   const effectiveStill = still || reduced;
   const seedPrefix = sessionId ?? 'under';

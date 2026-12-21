@@ -1,14 +1,17 @@
 // Pure view-model derivation for 现场's opened four-column board (`Board` and `BoardPhone`).
-// Keeps column grouping, in-column ordering (warm/stopped first, then open-ask, then rest),
+// Keeps column grouping, in-column ordering (stopped, open ask, the cards others hang under, then
+// the rest; latest change first inside each group),
 // per-column folding (at most 5 per lane in every column on both desktop and phone, never hiding
 // stopped or unanswered-ask cards), and phone first-column selection deterministic and testable.
-import type { BotAvatar } from '@/lib/bots';
+import { BOT_SESSION_ID_PREFIX, type BotAvatar } from '@/lib/bots';
 
 import {
   BOARD_PHASES,
   OTHER_SESSIONS_LANE_KEY,
   countUnderLetters,
+  underCountsTotal,
   type BoardBot,
+  type BoardOmittedByState,
   type BoardPhase,
   type BoardSession,
   type BoardUnderCounts,
@@ -61,12 +64,66 @@ export function firstNonEmptyPhase(counts: Record<BoardPhase, number>): BoardPha
   return BOARD_PHASES.find((phase) => counts[phase] > 0) ?? BOARD_PHASES[0];
 }
 
+/** Localized words for a Session with no title of its own (views pass them; data stays i18n-free). */
+export interface SessionTitleWords {
+  /** The words around the name in 「X 派出」 / "from X", split from the catalog's template. */
+  from: { before: string; after: string };
+  /** The shipped word for an untitled Session. */
+  untitled: string;
+}
+
+/**
+ * 「X 派出」 in its parts, so a view can cut the name alone and keep the words around it standing
+ * (`before` + `who` + `after` is the whole phrase).
+ */
+export interface FromPhrase {
+  before: string;
+  who: string;
+  after: string;
+}
+
+export function fromPhrase(who: string, words: SessionTitleWords): FromPhrase {
+  return { before: words.from.before, who, after: words.from.after };
+}
+
+export function fromPhraseText(phrase: FromPhrase): string {
+  return `${phrase.before}${phrase.who}${phrase.after}`;
+}
+
+/**
+ * The one place a Session's display title is decided: its own title (a deliberate name or its
+ * goal line), else 「X 派出」 by its dispatcher, else the untitled word; never its id.
+ * `from` is set when the title is 「X 派出」: views draw it on one line with only X cut, and a
+ * risen card does not repeat it as its second line.
+ * Without `words` (data-only callers) an absent title is the empty string.
+ */
+export function sessionDisplayTitle(
+  title: string | null | undefined,
+  dispatcherTitle: string | null | undefined,
+  words?: SessionTitleWords,
+): { title: string; from: FromPhrase | null } {
+  const own = trimOrNull(title);
+  if (own) return { title: own, from: null };
+  if (!words) return { title: '', from: null };
+  const who = trimOrNull(dispatcherTitle);
+  if (who) {
+    const from = fromPhrase(who, words);
+    return { title: fromPhraseText(from), from };
+  }
+  return { title: words.untitled, from: null };
+}
+
 export interface BoardCard {
   id: string;
+  /** Display title from `sessionDisplayTitle`. */
   title: string;
+  /** Set when `title` is 「X 派出」 (no title of its own): drawn on one line, X cut; no second 「X 派出」. */
+  titleFrom?: FromPhrase | null;
   phase: BoardPhase;
   /** One-line self-description; null when absent (e.g. non-Vibey Sessions render title alone). */
   line: string | null;
+  /** When the Session wrote `line`; null when absent. */
+  lineAt?: string | null;
   /** Whom or what the Session is stuck on or waiting for; null when absent. */
   waitsOn: string | null;
   /** ISO timestamp of the Session's current state (empty string if omitted by feed). */
@@ -94,7 +151,7 @@ export interface BoardCard {
 export interface BoardLaneColumn {
   phase: BoardPhase;
   quiet: boolean;
-  /** All Sessions in this lane and column, ordered: stopped (`hold`) first, then `hasAsk`, then rest. */
+  /** All Sessions in this lane and column, in `orderColumnCards` order. */
   sessions: BoardCard[];
   /** Folded slice (up to `fold` cards, always retaining every `hold`/`hasAsk` card). */
   shown: BoardCard[];
@@ -119,12 +176,16 @@ export interface BoardLane {
 
 export interface BoardViewModel {
   lanes: BoardLane[];
-  /** Total Sessions in each column across all rendered lanes. */
+  /** Cards in each column across all rendered lanes. */
   counts: Record<BoardPhase, number>;
+  /** Columns the feed left cards out of (`omitted_by_state`): their head count carries a plus. */
+  countsCut: Record<BoardPhase, boolean>;
   /** Number of Bot lanes (`lanes.filter((lane) => lane.bot !== null).length`). */
   botCount: number;
-  /** Total Sessions across all rendered lanes. */
+  /** Cards across all rendered lanes: the sum of the four column heads. */
   totalSessions: number;
+  /** True when the feed left cards out (`omitted > 0`): the title's count carries a plus. */
+  totalCut: boolean;
   /** First column with at least one Session (phone landing & reset target). */
   firstNonEmptyPhase: BoardPhase;
   /** True when the ask read was truncated, so lane ask counts render as `N+`. */
@@ -139,10 +200,16 @@ export interface DeriveBoardInput {
   asks: readonly EnvelopeRow[];
   /** True when `GET /api/inbox/envelopes` reported `truncated: true`. */
   asksTruncated?: boolean;
-  /** True uncapped Session count today when provided by `GET /api/board` (used as given for header count). */
-  total?: number;
+  /** Cards the feed left out (`omitted`); a positive value puts a plus on the title's count. */
+  omitted?: number;
+  /** Per-column cards the feed left out (`omitted_by_state`); a positive value puts a plus on that head. */
+  omittedByState?: BoardOmittedByState;
+  /** A Bot's own permanent Session id (`ses_<handle>` when absent or unknown). */
+  botSessionIdFor?: (handle: string) => string | null;
   avatarFor?: (handle: string) => BotAvatar | null;
   nameFor?: (handle: string, fallback: string) => string;
+  /** Words for untitled Sessions (`sessionDisplayTitle`); without them an absent title is empty. */
+  titleWords?: SessionTitleWords;
   /** Localized display name for the 「其他会话」 lane (optional; views fall back to `t('live.asks.others')`). */
   otherName?: string;
   /** Keep an otherwise-empty 「其他会话」 lane mounted while its 找你 list stays open (e.g. for Undo). */
@@ -157,11 +224,40 @@ function trimOrNull(value: string | null | undefined): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
+function stateAtMs(card: BoardCard): number {
+  const ms = Date.parse(card.stateAt);
+  return Number.isFinite(ms) ? ms : Number.NEGATIVE_INFINITY;
+}
+
+/**
+ * Order inside one column of one lane: stopped for the reader; with an open ask; the cards
+ * others hang under (the Bot's own Session first, then cards with a dot row); then the rest.
+ * Inside each group the latest change comes first, so the fold (five) hides leaves first.
+ */
+export function orderColumnCards(
+  cards: readonly BoardCard[],
+  botSessionId: string | null = null,
+): BoardCard[] {
+  const rank = (card: BoardCard): number => {
+    if (card.hold) return 0;
+    if (card.hasAsk) return 1;
+    if (botSessionId !== null && card.id === botSessionId) return 2;
+    if ((card.underTotal ?? card.under?.length ?? 0) > 0) return 3;
+    return 4;
+  };
+  return cards
+    .map((card, index) => ({ card, index, rank: rank(card), at: stateAtMs(card) }))
+    .sort((a, b) => a.rank - b.rank || b.at - a.at || a.index - b.index)
+    .map(({ card }) => card);
+}
+
 function buildLaneColumns(
   laneSessions: readonly BoardSession[],
   openAskSessionIds: ReadonlySet<string>,
   fold: number,
   counts: Record<BoardPhase, number>,
+  botSessionId: string | null,
+  titleWords: SessionTitleWords | undefined,
 ): Record<BoardPhase, BoardLaneColumn> {
   const columns = {} as Record<BoardPhase, BoardLaneColumn>;
 
@@ -169,7 +265,7 @@ function buildLaneColumns(
     const quiet = isQuietPhase(phase);
     const cards: BoardCard[] = laneSessions
       .filter((session) => session.state === phase)
-      .map((session, index) => {
+      .map((session) => {
         const hold = session.blocked === true;
         const hasAsk =
           hold ||
@@ -177,49 +273,44 @@ function buildLaneColumns(
           openAskSessionIds.has(session.session_id);
         const under = session.under ?? [];
         const underCounts = session.under_counts ?? countUnderLetters(under);
-        const countsSum = underCounts.s + underCounts.g + underCounts.w + underCounts.d;
+        const countsSum = underCountsTotal(underCounts);
         const underTotal =
           typeof session.under_total === 'number' &&
           Number.isFinite(session.under_total) &&
           session.under_total >= 0
             ? Math.max(Math.floor(session.under_total), under.length)
             : Math.max(countsSum, under.length);
+        const parent = trimOrNull(session.dispatched_by_title);
+        const { title, from: titleFrom } = sessionDisplayTitle(session.title, parent, titleWords);
         return {
-          index,
-          card: {
-            id: session.session_id,
-            title: session.title,
-            phase,
-            line: trimOrNull(session.line),
-            waitsOn: trimOrNull(session.waits_on),
-            stateAt: session.state_at,
-            parentId: trimOrNull(session.dispatched_by_session_id),
-            parent: trimOrNull(session.dispatched_by_title),
-            risen: session.risen === true,
-            under,
-            underTotal,
-            underCounts,
-            synthesized: session.synthesized === true,
-            hold,
-            hasAsk,
-          },
+          id: session.session_id,
+          title,
+          titleFrom,
+          phase,
+          line: trimOrNull(session.line),
+          lineAt: trimOrNull(session.line_at),
+          waitsOn: trimOrNull(session.waits_on),
+          stateAt: session.state_at,
+          parentId: trimOrNull(session.dispatched_by_session_id),
+          parent,
+          risen: session.risen === true,
+          under,
+          underTotal,
+          underCounts,
+          synthesized: session.synthesized === true,
+          hold,
+          hasAsk,
         };
-      })
-      .sort(
-        (a, b) =>
-          Number(b.card.hold) - Number(a.card.hold) ||
-          Number(b.card.hasAsk) - Number(a.card.hasAsk) ||
-          a.index - b.index,
-      )
-      .map(({ card }) => card);
+      });
+    const ordered = orderColumnCards(cards, botSessionId);
 
-    const { shown, overflowCount } = foldBoardColumn(cards, phase, fold);
-    counts[phase] += cards.length;
+    const { shown, overflowCount } = foldBoardColumn(ordered, phase, fold);
+    counts[phase] += ordered.length;
 
     columns[phase] = {
       phase,
       quiet,
-      sessions: cards,
+      sessions: ordered,
       shown,
       overflowCount,
     };
@@ -235,11 +326,12 @@ function buildLaneColumns(
  * - Warm dot (`hold`) and solid first-in-等待中 card come strictly from `session.blocked`, never inferred from `asks` or `asks_open`.
  * - 「找你」 (`hasAsk`) shows when `session.blocked`, `session.asks_open > 0`, or an unanswered open reply envelope in `asks` matches the Session.
  * - A Session's column is always its own `session.state` (`stuck | go | wait | done`).
- * - Inside every column, stopped Sessions (`hold`) come first, then Sessions with an open
- *   reply ask (`hasAsk`), then the rest (stable within each bucket).
+ * - Inside every column the order is `orderColumnCards`: stopped (`hold`), open ask (`hasAsk`),
+ *   the Bot's own Session, cards with a dot row, then the rest; latest change first in each group.
  * - Every column (`stuck`, `go`, `wait`, `done`) folds to at most `fold` (default 5) cards per lane
  *   on both desktop and phone, never hiding stopped (`hold`) or unanswered-ask (`hasAsk`) cards;
- *   column head counts, Strip dots, and summary dots always count all `sessions`.
+ *   column head counts, Strip dots, and summary dots always count all `sessions`; the title's
+ *   count is the sum of the column heads, with a plus where the feed left cards out.
  * - Sessions with `lane_bot_handle === null` (and null-lane asks) form one last lane, 「其他会话」,
  *   omitted whenever it has neither Sessions nor listed asks (unless `keepOtherLane` is true).
  * - Sessions whose non-null `lane_bot_handle` does not match any Bot in `bots` are omitted.
@@ -249,7 +341,10 @@ export function deriveBoard({
   sessions,
   asks,
   asksTruncated = false,
-  total,
+  omitted = 0,
+  omittedByState,
+  titleWords,
+  botSessionIdFor,
   avatarFor,
   nameFor,
   otherName,
@@ -286,7 +381,15 @@ export function deriveBoard({
 
   const lanes: BoardLane[] = bots.map((bot) => {
     const botSessions = sessionsByBot.get(bot.handle) ?? [];
-    const columns = buildLaneColumns(botSessions, openAskSessionIds, fold, counts);
+    const botSessionId = botSessionIdFor?.(bot.handle) ?? `${BOT_SESSION_ID_PREFIX}${bot.handle}`;
+    const columns = buildLaneColumns(
+      botSessions,
+      openAskSessionIds,
+      fold,
+      counts,
+      botSessionId,
+      titleWords,
+    );
     const botAsks = listed(asks, bot.handle);
     listedAskTotal += botAsks.length;
     const botAskCounts = askCounts(botAsks, asksTruncated);
@@ -315,23 +418,25 @@ export function deriveBoard({
       avatar: null,
       askCount: otherAskCounts.reply,
       asksTruncated: otherAskCounts.truncated,
-      columns: buildLaneColumns(otherSessions, openAskSessionIds, fold, counts),
+      columns: buildLaneColumns(otherSessions, openAskSessionIds, fold, counts, null, titleWords),
     });
   }
 
   const renderedSessions = counts.stuck + counts.go + counts.wait + counts.done;
-  const totalSessions =
-    typeof total === 'number' && Number.isFinite(total) && total >= 0
-      ? Math.floor(total)
-      : renderedSessions;
+  const countsCut = {} as Record<BoardPhase, boolean>;
+  for (const phase of BOARD_PHASES) countsCut[phase] = (omittedByState?.[phase] ?? 0) > 0;
+  // Blocked waits are their own cut class on the server; they belong to 等待中's head.
+  if ((omittedByState?.b ?? 0) > 0) countsCut.wait = true;
   const botCount = lanes.filter((lane) => lane.bot !== null).length;
   const visible = lanes.length > 0 && (renderedSessions > 0 || listedAskTotal > 0);
 
   return {
     lanes,
     counts,
+    countsCut,
     botCount,
-    totalSessions,
+    totalSessions: renderedSessions,
+    totalCut: omitted > 0 || BOARD_PHASES.some((phase) => countsCut[phase]),
     firstNonEmptyPhase: firstNonEmptyPhase(counts),
     asksTruncated,
     visible,

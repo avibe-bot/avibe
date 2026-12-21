@@ -2226,6 +2226,7 @@ class ModelHubTurnGateway:
             termination_origin=termination_origin,
             record_attempt=record_attempt,
             allow_buffered_replay=execution.allow_buffered_replay,
+            record_quota_cut=terminalizer.record_quota_cut,
         )
         if termination_origin in {"downstream_cancel", "local_delivery_failure"}:
             return settlement.outcome, settlement

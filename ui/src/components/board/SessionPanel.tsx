@@ -18,11 +18,13 @@ import {
   DEFAULT_QUIET_FOLD,
   MAX_ROW_DOTS_RENDERED,
   orderAndFoldDispatches,
+  sessionDisplayTitle,
   stepSpring,
   useSessionDispatches,
   type BoardPhase,
   type BoardUnderCounts,
   type BoardUnderLetter,
+  type FromPhrase,
   type GlanceAskItem,
   type SessionDispatchRow,
   type SessionDispatchSelf,
@@ -34,7 +36,8 @@ import { useRouteSurfaceActive } from '@/lib/routeSurfaceActivity';
 import { useSheetDrag } from '@/lib/sheetDrag';
 
 import { AskLine } from './AskLine';
-import { formatUnderLabel } from './glanceHelpers';
+import { FromLine } from './FromLine';
+import { formatUnderLabel, useSessionTitleWords } from './glanceHelpers';
 import { PhaseDot, PhaseMark } from './PhaseDot';
 
 const PHASE_LABEL_KEY: Record<BoardPhase, TranslationKey> = {
@@ -61,6 +64,10 @@ function underLetterToDot(letter: BoardUnderLetter): { phase: BoardPhase; hold: 
 
 const ROW_DOTS_MAX_WIDTH_PX = 64;
 
+/** The header's way back: a thin underline under the name, as one link. */
+const PARENT_LINK =
+  'press press-surface -mx-1 rounded-md px-1 py-0.5 text-left text-foreground underline decoration-border underline-offset-4 hover:bg-wash hover:decoration-foreground active:bg-wash-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring';
+
 const PANEL_HEIGHT_SPRING = {
   stiffness: 260,
   damping: 30,
@@ -72,10 +79,14 @@ const PANEL_HEIGHT_SPRING = {
 export interface SessionPanelSession {
   id: string;
   title: string;
+  /** Set when `title` is 「X 派出」: drawn on one line with only X cut. */
+  titleFrom?: FromPhrase | null;
   /** Session state, or null when not yet known (draws no mark or phase label). */
   phase: BoardPhase | null;
   stateAt: string;
   line: string | null;
+  /** When the Session wrote `line`; without it the state line shows the state's age, not 「写的」. */
+  lineAt?: string | null;
   waitsOn: string | null;
   hold: boolean;
 }
@@ -91,6 +102,10 @@ export interface SessionPanelParentLink {
   title: string;
   /** When set, the parent name in the header is a link button that opens it in the same panel. */
   onOpen?: () => void;
+  /** The parent is the lane Bot's own Session: the Bot's name itself is the link, said once. */
+  isLane?: boolean;
+  /** Set when `title` is 「X 派出」: drawn on one line with only X cut. */
+  titleFrom?: FromPhrase | null;
 }
 
 /**
@@ -113,7 +128,7 @@ function PanelRowDots({
 }) {
   const { t, i18n } = useTranslation();
   const isZh = (i18n.resolvedLanguage ?? i18n.language ?? '').toLowerCase().startsWith('zh');
-  const srSummary = formatUnderLabel(under, underCounts, t, isZh);
+  const srSummary = formatUnderLabel(underCounts, t, isZh);
 
   if (under.length === 0 && !srSummary) return null;
 
@@ -270,6 +285,8 @@ export interface SessionPanelProps {
   dispatches?: readonly SessionDispatchRow[];
   /** Server-reported count of additional finished Sessions beyond the latest 5. */
   finishedMore?: number;
+  /** The server holds more dispatched Sessions than it sent. */
+  truncated?: boolean;
   /** Fold cap for finished rows in 「它派出的」 (defaults to 5). */
   fold?: number;
   form?: 'side' | 'sheet';
@@ -305,6 +322,7 @@ export function SessionPanel({
   dispatchesAvailable = false,
   dispatches = [],
   finishedMore = 0,
+  truncated = false,
   fold = DEFAULT_QUIET_FOLD,
   form = 'side',
   inDialog = false,
@@ -332,14 +350,21 @@ export function SessionPanel({
   const sheet = form === 'sheet';
   const isBot = lane.bot !== null;
   const laneName = isBot ? lane.name : lane.name || t('live.asks.others');
-  const age = session.stateAt ? formatRelativeTime(session.stateAt, t, now) : null;
+  const titleWords = useSessionTitleWords();
+  // The state line: the column's name and its age as the card shows it; when the Session wrote
+  // its words and the feed says when, that age instead, as 「{age}写的」.
+  const lineAge =
+    session.line && session.lineAt ? formatRelativeTime(session.lineAt, t, now) : null;
+  const stateAge = session.stateAt ? formatRelativeTime(session.stateAt, t, now) : null;
 
   const ordered = React.useMemo(
     () => orderAndFoldDispatches(dispatches, finishedMore, fold),
     [dispatches, finishedMore, fold],
   );
+  // The server holds finished Sessions it did not send: said once, muted, never as a fold control.
+  const earlierUnlisted = finishedMore > 0 || truncated;
   const hasDispatchesSection =
-    dispatchesAvailable && (dispatches.length > 0 || ordered.totalOverflow > 0);
+    dispatchesAvailable && (dispatches.length > 0 || earlierUnlisted);
   const visibleRows = React.useMemo(
     () =>
       unfolded
@@ -368,9 +393,12 @@ export function SessionPanel({
     <h2
       id={titleId}
       data-live-panel-title=""
-      className="text-xl font-bold tracking-tight text-foreground"
+      className={clsx(
+        'text-xl font-bold tracking-tight text-foreground',
+        !session.titleFrom && 'line-clamp-2',
+      )}
     >
-      {session.title}
+      {session.titleFrom ? <FromLine phrase={session.titleFrom} /> : session.title}
     </h2>
   );
 
@@ -379,15 +407,26 @@ export function SessionPanel({
       <header className={clsx('flex shrink-0 flex-col gap-2 px-5.5 pb-4.5', sheet ? 'pt-4' : 'pt-5')}>
         <div className="flex min-w-0 items-center gap-2 text-scope-row text-muted">
           {isBot && <BotFace avatar={lane.avatar} name={laneName} size={20} />}
-          <span
-            className={clsx(
-              'shrink-0 font-semibold',
-              isBot ? 'text-foreground' : 'text-muted',
-            )}
-          >
-            {laneName}
-          </span>
-          {parent && (
+          {parent?.isLane && parent.onOpen ? (
+            <button
+              type="button"
+              data-live-panel-parent=""
+              onClick={parent.onOpen}
+              className={clsx(PARENT_LINK, 'shrink-0 font-semibold')}
+            >
+              {laneName}
+            </button>
+          ) : (
+            <span
+              className={clsx(
+                'shrink-0 font-semibold',
+                isBot ? 'text-foreground' : 'text-muted',
+              )}
+            >
+              {laneName}
+            </span>
+          )}
+          {parent && !parent.isLane && (
             <span className="flex min-w-0 items-center gap-1.5">
               <ChevronRight className="size-3 shrink-0" aria-hidden="true" />
               {parent.onOpen ? (
@@ -395,13 +434,13 @@ export function SessionPanel({
                   type="button"
                   data-live-panel-parent=""
                   onClick={parent.onOpen}
-                  className="press press-surface -mx-1 min-w-0 truncate rounded-md px-1 py-0.5 text-left font-medium text-foreground underline decoration-border underline-offset-4 hover:bg-wash hover:decoration-foreground active:bg-wash-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  className={clsx(PARENT_LINK, 'min-w-0 truncate font-medium')}
                 >
-                  {parent.title}
+                  {parent.titleFrom ? <FromLine phrase={parent.titleFrom} /> : parent.title}
                 </button>
               ) : (
-                <span data-live-panel-parent="" className="truncate">
-                  {parent.title}
+                <span data-live-panel-parent="" className="min-w-0 truncate">
+                  {parent.titleFrom ? <FromLine phrase={parent.titleFrom} /> : parent.title}
                 </span>
               )}
             </span>
@@ -434,9 +473,12 @@ export function SessionPanel({
             <span className="font-semibold text-foreground">
               {t(PHASE_LABEL_KEY[session.phase])}
             </span>
-            {age && (
-              <span className="text-muted before:mr-1.5 before:content-['·']">
-                {t('live.panel.wrote', { age })}
+            {(lineAge || stateAge) && (
+              <span
+                data-live-panel-age=""
+                className="text-muted before:mr-1.5 before:content-['·']"
+              >
+                {lineAge ? t('live.panel.wrote', { age: lineAge }) : stateAge}
               </span>
             )}
           </span>
@@ -507,7 +549,7 @@ export function SessionPanel({
                 >
                   {visibleRows.map((row) => {
                     const rowAge = row.state_at ? formatRelativeTime(row.state_at, t, now) : null;
-                    const hasOverflowLine = ordered.localOverflow > 0 || ordered.totalOverflow > 0;
+                    const hasOverflowLine = ordered.localOverflow > 0 || earlierUnlisted;
                     return (
                       <li
                         key={row.session_id}
@@ -534,7 +576,8 @@ export function SessionPanel({
                               row.state === 'done' ? 'text-foreground/70' : 'text-foreground',
                             )}
                           >
-                            {row.title}
+                            {/* Under 「它派出的」 of this Session, 「X 派出」 would echo the label: untitled word only. */}
+                            {sessionDisplayTitle(row.title, null, titleWords).title}
                           </span>
                           {(row.under.length > 0 || row.under_total > 0) && (
                             <PanelRowDots
@@ -556,10 +599,10 @@ export function SessionPanel({
                   })}
                 </ul>
                 {ordered.localOverflow > 0 ? (
-                  <div className="flex items-center gap-3 px-5.5 py-2.5">
-                    {unfolded && finishedMore > 0 && (
-                      <span className="text-scope-meta text-muted">
-                        {t('live.more', { n: finishedMore })}
+                  <div className="flex flex-col items-start gap-2.5 px-5.5 py-2.5">
+                    {unfolded && earlierUnlisted && (
+                      <span data-live-panel-unlisted="" className="text-scope-meta text-muted">
+                        {t('live.asks.truncated')}
                       </span>
                     )}
                     <button
@@ -574,12 +617,12 @@ export function SessionPanel({
                         : t('live.more', { n: ordered.totalOverflow })}
                     </button>
                   </div>
-                ) : ordered.totalOverflow > 0 ? (
+                ) : earlierUnlisted ? (
                   <span
-                    data-live-panel-more=""
+                    data-live-panel-unlisted=""
                     className="px-5.5 py-2.5 text-scope-meta text-muted"
                   >
-                    {t('live.more', { n: ordered.totalOverflow })}
+                    {t('live.asks.truncated')}
                   </span>
                 ) : null}
               </div>
@@ -657,6 +700,7 @@ interface SheetClosingSnapshot {
   dispatchesAvailable: boolean;
   dispatches: readonly SessionDispatchRow[];
   finishedMore: number;
+  truncated: boolean;
 }
 
 export interface SessionPanelContainerProps {
@@ -705,11 +749,16 @@ function isSameSheetSnapshot(
     a.lane.bot === b.lane.bot &&
     a.lane.name === b.lane.name &&
     a.parent?.title === b.parent?.title &&
+    a.parent?.isLane === b.parent?.isLane &&
+    a.session.titleFrom === b.session.titleFrom &&
+    a.parent?.titleFrom === b.parent?.titleFrom &&
     Boolean(a.parent?.onOpen) === Boolean(b.parent?.onOpen) &&
     a.asks === b.asks &&
     a.dispatchesAvailable === b.dispatchesAvailable &&
     a.dispatches === b.dispatches &&
-    a.finishedMore === b.finishedMore
+    a.finishedMore === b.finishedMore &&
+    a.truncated === b.truncated &&
+    a.session.lineAt === b.session.lineAt
   );
 }
 
@@ -772,13 +821,16 @@ export function SessionPanelContainer({
     const self = dispatches.self;
     return {
       ...session,
+      // A live record without a title keeps the display title the panel opened with.
       title: self?.title ?? session.title,
+      titleFrom: self?.title ? null : session.titleFrom,
       phase: self?.state ?? session.phase,
       stateAt: self ? self.state_at : session.stateAt,
       hold: self ? self.blocked : session.hold,
       // When the live E6 `self` record is present, its `line` (including explicit `null`) is
       // authoritative; reserve `dispatches.line` / `session.line` fallback for responses without `self`.
       line: self ? self.line : (dispatches.line ?? session.line),
+      lineAt: self ? self.line_at : dispatches.line ? null : (session.lineAt ?? null),
     };
   }, [dispatches.line, dispatches.self, open, session]);
 
@@ -801,12 +853,14 @@ export function SessionPanelContainer({
       dispatchesAvailable: dispatches.available,
       dispatches: dispatches.rows,
       finishedMore: dispatches.finishedMore,
+      truncated: dispatches.truncated,
     };
   }, [
     asks,
     dispatches.available,
     dispatches.finishedMore,
     dispatches.rows,
+    dispatches.truncated,
     effectiveParent,
     effectiveSession,
     isSheet,
@@ -864,6 +918,7 @@ export function SessionPanelContainer({
                 dispatchesAvailable={snapshot.dispatchesAvailable}
                 dispatches={snapshot.dispatches}
                 finishedMore={snapshot.finishedMore}
+                truncated={snapshot.truncated}
                 form="sheet"
                 inDialog
                 still={still}
@@ -892,6 +947,7 @@ export function SessionPanelContainer({
       dispatchesAvailable={dispatches.available}
       dispatches={dispatches.rows}
       finishedMore={dispatches.finishedMore}
+      truncated={dispatches.truncated}
       form="side"
       still={still}
       now={now}

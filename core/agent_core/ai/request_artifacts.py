@@ -1,9 +1,7 @@
 """Failed model request artifacts: the exact bytes a model request sent, kept when it did not succeed.
 
-``drive_sse_stream`` records every model request it sends while a capture scope is active
-(``capture_model_requests``); outside one it records nothing, so the library stays hermetic by default.
-
-Each attempt is one directory under the store root:
+``drive_sse_stream`` stages requests in memory within ``capture_model_requests``. Only a sent request that
+fails, is refused, is stopped or has no known outcome is published, as one complete directory:
 
 - ``request.bin``: ``httpx.Request.content`` exactly as sent, never re-serialized.
 - ``meta.json``: typed facts only. These are the hop (protocol, provider, model, Source), the URL without its query
@@ -15,32 +13,18 @@ Each attempt is one directory under the store root:
   ``STREAM_TAIL_BYTES``, so a terminal error event survives. ``meta.json`` says whether the body was read to its
   end and what was cut.
 
-Lifecycle. ``_ACTIVE`` holds the attempts this process may still send or stream; retention never removes one.
-- ``begin`` writes the pending attempt (and adds it to ``_ACTIVE``) before the request is sent. The send waits for
-  that write at most ``ARTIFACT_WAIT_S`` and never past a Stop: a Stop sends nothing (``cancelled`` / ``not_sent``),
-  and a stalled write is given up and the request sent untracked (``unknown`` / ``untracked``), settled when the
-  write lands.
-- Every ending goes through one path, ``RequestAttempt._queue``: in one synchronous step the attempt leaves
-  ``_ACTIVE`` and the write of its final state is queued on the worker, so no later cancellation can skip it. The
-  write runs to its end whoever waits for it, its outcome retrieved by a done-callback. The driver waits for a
-  terminal's write at most ``ARTIFACT_WAIT_S`` and never past a Stop; on a closed or cancelled stream it does not
-  wait at all. Endings:
-  - a semantically successful request is deleted: a non-refusal ``Done``, or an Anthropic ``pause_turn`` sub-request
-    that ended normally;
-  - one that ended in an error or a model refusal is kept as ``failed``, or ``cancelled`` when the turn was stopped;
-  - one stopped before it was sent is kept as ``cancelled`` with outcome ``not_sent``;
-  - one whose consumer closed it, or whose task was cancelled, before any ending is ``unknown``.
-- An attempt whose final state was never written (the process died first) stays ``pending`` on disk. It reads
-  ``unknown`` once its owner process is gone, or, in the owner, once it is no
-  longer active. It is never treated as a success.
+A successful ``Done`` or normal ``pause_turn`` releases the capture without writing or waiting. A kept ending
+queues one worker write synchronously, so cancellation cannot skip it. The driver waits at most ``ARTIFACT_WAIT_S``
+and never past a Stop; on stream close or task cancellation it queues ``unknown`` without waiting. A process
+killed mid-request leaves no pending file. Legacy pending attempts still read as ``unknown`` once inactive.
 
 The store root and every export directory are made owner-private by ``core.private_fs`` (on Windows, a protected
 DACL inherited by everything created inside). Files are created with ``O_EXCL | O_NOFOLLOW``. All filesystem work
 runs on one private worker thread, never on the event loop. A failure to record never changes the request's
 outcome; it is logged without payload.
 
-Retention defaults to 7 days and 256 MiB. It runs at the store's own writes, never on a timer: after every kept
-ending, and at any other write once ``MAINTENANCE_INTERVAL_S`` has passed. Each run removes expired attempts, then
+Retention defaults to 7 days and 256 MiB. It runs after every kept ending and on success at most once per
+``MAINTENANCE_INTERVAL_S``. Each run removes expired attempts, then
 the oldest finished ones while over the quota (strictly: one larger than the quota goes too). An active attempt is
 never removed.
 """
@@ -88,8 +72,7 @@ STREAM_HEAD_BYTES = 64 * 1024
 STREAM_TAIL_BYTES = 1024 * 1024
 #: An interrupted write leaves a ``.partial`` directory; one this old belongs to no live write.
 _PARTIAL_GRACE_S = 60 * 60
-#: Retention runs at the store's own writes, never on a timer: after every kept ending, and at any other write once
-#: this long has passed since the last run. An attempt that expires is removed at the first write after that.
+#: Even a process with only successful requests periodically expires old artifacts, without a timer.
 MAINTENANCE_INTERVAL_S = 10 * 60
 #: The longest a request, its terminal, or its cleanup waits for an artifact write. A write still running then goes
 #: on in the worker (its outcome still retrieved); the request does not wait for diagnostics any longer.
@@ -161,7 +144,7 @@ def capture_model_requests(
     turn_id: str | None = None,
     version: str | None = None,
 ) -> Iterator[None]:
-    """Record every model request sent in this context, and in the tasks it starts, to ``store``."""
+    """Stage requests sent in this context and its child tasks; persist only non-successes."""
 
     token = _SCOPE.set(CaptureScope(store, session_id, turn_id, version))
     try:
@@ -293,7 +276,7 @@ class ResponseCapture:
 
 
 class RequestArtifactStore:
-    """The private directory of request artifacts. Every method is blocking: callers run them off the event loop."""
+    """The private directory of request artifacts. Run filesystem operations off the event loop."""
 
     def __init__(
         self,
@@ -307,6 +290,7 @@ class RequestArtifactStore:
         self.quota_bytes = quota_bytes
         self._ready = False
         self._retained_at: float | None = None
+        self._retain_lock = threading.Lock()
 
     # -- paths -------------------------------------------------------------------------------------------------
 
@@ -323,13 +307,22 @@ class RequestArtifactStore:
             self._retain(force=True)
         return self.root
 
-    def _retain(self, *, force: bool) -> None:
-        """Apply retention at a write: always after a kept ending, otherwise once per ``MAINTENANCE_INTERVAL_S``."""
+    def should_maintain(self) -> bool:
+        """Claim the next maintenance run, without touching the filesystem or locking across I/O."""
 
-        now = _monotonic()
-        if not force and self._retained_at is not None and now - self._retained_at < MAINTENANCE_INTERVAL_S:
+        with self._retain_lock:
+            now = _monotonic()
+            if self._retained_at is not None and now - self._retained_at < MAINTENANCE_INTERVAL_S:
+                return False
+            self._retained_at = now
+            return True
+
+    def _retain(self, *, force: bool) -> None:
+        if force:
+            with self._retain_lock:
+                self._retained_at = _monotonic()
+        elif not self.should_maintain():
             return
-        self._retained_at = now
         self.prune()
 
     def path(self, artifact_id: str) -> Path:
@@ -345,6 +338,40 @@ class RequestArtifactStore:
         return directory
 
     # -- writes ------------------------------------------------------------------------------------------------
+
+    @track_read_op("request_artifact_io")
+    def record(
+        self, meta: dict[str, Any], body: bytes, outcome: Mapping[str, Any], capture: ResponseCapture | None = None
+    ) -> str:
+        """Hash and publish a complete non-success on the worker, never a visible pending attempt."""
+
+        root = self._ensure_root()
+        artifact_id = _new_id()
+        request = dict(meta["request"])
+        if "body_sha256" not in request:
+            request["body_sha256"] = hashlib.sha256(body).hexdigest()
+        final = {**meta, **outcome, "request": request, "id": artifact_id, "finished_at": _now()}
+        # Process inspection may read /proc; keep it out of staging too.
+        owner = meta.get("owner")
+        if owner is not None and "started" not in owner:
+            final["owner"] = {**owner, "started": _process_start(owner["pid"])}
+        if capture is not None:
+            final["response"] = capture.summary()
+
+        partial = root / f".{artifact_id}.partial"
+        os.mkdir(partial, 0o700)
+        try:
+            _write_private(partial / REQUEST_FILE, body)
+            if capture is not None and capture.total:
+                _write_private(partial / RESPONSE_FILE, capture.body())
+            _write_private(partial / META_FILE, _encode(final))
+            os.rename(partial, root / artifact_id)
+        except BaseException:
+            shutil.rmtree(partial, ignore_errors=True)
+            raise
+        count_logical("request_artifact_io", retained=1)
+        self._retain(force=True)
+        return artifact_id
 
     @track_read_op("request_artifact_io")
     def begin(self, meta: dict[str, Any], body: bytes) -> str:
@@ -452,7 +479,11 @@ class RequestArtifactStore:
 
     @track_read_op("request_artifact_io")
     def prune(self) -> None:
-        if not self.root.is_dir() or self.root.is_symlink():
+        try:
+            root_info = os.lstat(self.root)
+        except OSError:
+            return
+        if stat.S_ISLNK(root_info.st_mode) or not stat.S_ISDIR(root_info.st_mode):
             return
         now = time.time()
         with os.scandir(self.root) as listing:
@@ -593,37 +624,50 @@ def _submit(function: Callable[..., _T], *args: Any) -> asyncio.Future[_T]:
 
 
 class RequestAttempt:
-    """One sent request's artifact, driven by ``drive_sse_stream``. Every ending is queued synchronously and returns
-    the write's future; how long the request waits for it (never past a Stop) is the driver's decision. Every step
-    is best effort: a failure to record is logged without payload and never reaches the request's outcome."""
+    """One staged request. Detach the capture and queue any write in the same synchronous step, before
+    cancellation can interrupt the caller. An explicit id refers to a legacy, already persisted attempt."""
 
-    def __init__(self, store: RequestArtifactStore, artifact_id: str) -> None:
+    def __init__(
+        self, store: RequestArtifactStore, artifact_id: str | None = None, *,
+        meta: dict[str, Any] | None = None, body: bytes | None = None,
+    ) -> None:
         self.store = store
         self.id = artifact_id
-        self.capture = ResponseCapture()
+        self._meta = meta
+        self._body = body
+        self.capture: ResponseCapture | None = ResponseCapture()
         self.exception_type: str | None = None
         self.ended = False
 
+    def discard(self) -> None:
+        self.ended = True
+        self._meta = None
+        self._body = None
+        self.capture = None
+        if self.id is not None:
+            _release(self.id)
+
     def succeeded(self) -> asyncio.Future[Any] | None:
-        return self._queue("remove a successful request", self.store.succeed, self.id)
+        if self.ended:
+            return None
+        self.discard()
+        if self.id is not None:
+            return self._queue("remove a successful request", self.store.succeed, self.id)
+        if self.store.should_maintain():
+            self._queue("prune expired requests", self.store.prune)
+        return None
 
     def failed(
         self, *, kind: str, error_kind: str | None = None, status: int | None = None
     ) -> asyncio.Future[Any] | None:
-        outcome: dict[str, Any] = {
-            "state": CANCELLED if kind == "cancelled" else FAILED,
-            "outcome": {
-                "kind": kind,
-                "error_kind": error_kind,
-                "http_status": status if status is not None else self.capture.status,
-                "exception_type": self.exception_type,
-            },
-        }
-        return self._queue("keep a failed request", self.store.fail, self.id, outcome, self.capture)
+        return self._keep(CANCELLED if kind == "cancelled" else FAILED, kind, error_kind, status)
 
     def not_sent(self) -> asyncio.Future[Any] | None:
-        """Stopped before it was sent: the request never went out."""
-
+        if self.ended:
+            return None
+        self.discard()
+        if self.id is None:
+            return None
         return self._queue(
             "keep an unsent request", functools.partial(self.store.close, state=CANCELLED, kind="not_sent"), self.id
         )
@@ -631,61 +675,60 @@ class RequestAttempt:
     def abandon(self) -> asyncio.Future[Any] | None:
         """Closed with no known outcome: its consumer stopped reading, or its task was cancelled."""
 
-        return self._queue(
-            "mark an interrupted request", functools.partial(self.store.close, state=UNKNOWN, kind=UNKNOWN), self.id
-        )
+        return self._keep(UNKNOWN, UNKNOWN, None, None)
 
-    def _queue(self, action: str, write: Callable[..., Any], *args: Any) -> asyncio.Future[Any] | None:
-        """The one way an attempt ends: out of ``_ACTIVE`` and its final state queued on the worker, in one
-        synchronous step, so no later cancellation can skip it. The write runs to its end whoever waits for it; its
-        outcome is retrieved by a done-callback and a failure logged, never raised into the request."""
-
+    def _keep(
+        self, state: str, kind: str, error_kind: str | None, status: int | None
+    ) -> asyncio.Future[Any] | None:
         if self.ended:
             return None
-        self.ended = True
-        _release(self.id)
-        written = _submit(write, *args)
+        meta, body, capture = self._meta, self._body, self.capture
+        self.discard()
+        if state == UNKNOWN:
+            if self.id is not None:
+                return self._queue(
+                    "mark an interrupted request", functools.partial(self.store.close, state=UNKNOWN, kind=UNKNOWN), self.id
+                )
+            if capture is not None and not capture.total:
+                capture = None
+        elif status is None and capture is not None:
+            status = capture.status
+        outcome = {
+            "state": state,
+            "outcome": {
+                "kind": kind,
+                "error_kind": error_kind,
+                "http_status": status,
+                "exception_type": self.exception_type,
+            },
+        }
+        if self.id is not None:
+            return self._queue("keep a failed request", self.store.fail, self.id, outcome, capture)
+        return self._queue("keep a request", self.store.record, meta, body, outcome, capture)
+
+    def _queue(self, action: str, write: Callable[..., Any], *args: Any) -> asyncio.Future[Any] | None:
+        try:
+            written = _submit(write, *args)
+        except Exception as exc:
+            _record_failure(action, exc)
+            return None
         written.add_done_callback(functools.partial(_log_write_failure, action))
         return written
 
 
-class PendingBegin:
-    """A pending write queued before a send. The driver waits for it (never past a Stop or ``ARTIFACT_WAIT_S``),
-    then takes the attempt it wrote, or gives it up: cancelled before the send (``cancelled`` / ``not_sent``), or
-    sent without it because it stalled (``unknown`` / ``untracked``)."""
-
-    def __init__(self, store: RequestArtifactStore, ticket: "_PendingWrite", written: asyncio.Future[str]) -> None:
-        self.store = store
-        self.written = written
-        self._ticket = ticket
-
-    def attempt(self) -> RequestAttempt | None:
-        written = self.written
-        if not written.done() or written.cancelled() or written.exception() is not None:
-            return None
-        return RequestAttempt(self.store, written.result())
-
-    def give_up(self, *, sent: bool) -> None:
-        if sent:
-            self._ticket.give_up(self.store, state=UNKNOWN, kind="untracked")
-        else:
-            self._ticket.give_up(self.store, state=CANCELLED, kind="not_sent")
-
-
-def begin_attempt(request: Any, *, endpoint: Any, protocol: str) -> PendingBegin | None:
-    """Queue ``request`` (an ``httpx.Request``) as a pending attempt, when a capture scope is active. The caller
-    waits for ``PendingBegin.written`` before it sends."""
+def stage_attempt(request: Any, *, endpoint: Any, protocol: str) -> RequestAttempt | None:
+    """Hold the exact request bytes and typed facts in memory. No filesystem access, worker or digest."""
 
     scope = _SCOPE.get()
     if scope is None:
         return None
     try:
-        body = bytes(request.content)
+        content = request.content
+        body = content if isinstance(content, bytes) else bytes(content)
         meta: dict[str, Any] = {
             "schema_version": SCHEMA_VERSION,
-            "state": PENDING,
             "created_at": _now(),
-            "owner": {"pid": os.getpid(), "started": _process_start(os.getpid())},
+            "owner": {"pid": os.getpid()},
             "session_id": scope.session_id,
             "turn_id": scope.turn_id,
             "avibe_version": scope.version,
@@ -698,48 +741,12 @@ def begin_attempt(request: Any, *, endpoint: Any, protocol: str) -> PendingBegin
                 "source_id": getattr(endpoint, "source_id", None),
                 "headers": allowed_headers(request.headers, _REQUEST_HEADERS),
                 "body_bytes": len(body),
-                "body_sha256": hashlib.sha256(body).hexdigest(),
             },
         }
+        return RequestAttempt(scope.store, meta=meta, body=body)
     except Exception as exc:
-        _record_failure("record a pending request", exc)
+        _record_failure("stage a request", exc)
         return None
-    ticket = _PendingWrite()
-    written = _submit(ticket.write, scope.store, meta, body)
-    written.add_done_callback(functools.partial(_log_write_failure, "record a pending request"))
-    return PendingBegin(scope.store, ticket, written)
-
-
-class _PendingWrite:
-    """A pending write that its request may give up: whichever comes second, the write landing or the giving up,
-    settles it on the worker and takes it out of ``_ACTIVE``."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._given_up: tuple[str, str] | None = None
-        self._artifact_id: str | None = None
-
-    def write(self, store: RequestArtifactStore, meta: dict[str, Any], body: bytes) -> str:
-        artifact_id = store.begin(meta, body)
-        with self._lock:
-            self._artifact_id = artifact_id
-            given_up = self._given_up
-        if given_up is not None:
-            _release(artifact_id)
-            store.close(artifact_id, state=given_up[0], kind=given_up[1])
-        return artifact_id
-
-    def give_up(self, store: RequestArtifactStore, *, state: str, kind: str) -> None:
-        with self._lock:
-            if self._given_up is not None:
-                return
-            self._given_up = (state, kind)
-            landed = self._artifact_id
-        if landed is None:
-            return  # the write settles it when it lands
-        _release(landed)
-        settled = _submit(functools.partial(store.close, state=state, kind=kind), landed)
-        settled.add_done_callback(functools.partial(_log_write_failure, "settle a pending request"))
 
 
 def _release(artifact_id: str) -> None:

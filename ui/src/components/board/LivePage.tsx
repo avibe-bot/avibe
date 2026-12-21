@@ -18,6 +18,7 @@ import {
   deriveBoard,
   deriveGlance,
   open as openAsks,
+  sessionDisplayTitle,
   useAsks,
   useBoard,
   useWhiteboardEnabled,
@@ -25,6 +26,7 @@ import {
   type BoardLane,
   type BoardPhase,
   type BoardViewModel,
+  type FromPhrase,
   type GlanceAskItem,
   type GlanceLane,
   type GlanceViewModel,
@@ -41,6 +43,7 @@ import { useMinute } from '@/lib/useMinute';
 import { AsksListPopover } from './AsksListContainer';
 import { Board, BoardPhone, HandlePill, PageTitle } from './Board';
 import { Glance } from './Glance';
+import { useSessionTitleWords } from './glanceHelpers';
 import {
   SessionPanelContainer,
   type SessionPanelLane,
@@ -602,8 +605,10 @@ export function LivePage({
           <BoardPhone
             lanes={renderedBoard.lanes}
             counts={renderedBoard.counts}
+            countsCut={renderedBoard.countsCut}
             botCount={renderedBoard.botCount}
             totalSessions={renderedBoard.totalSessions}
+            totalCut={renderedBoard.totalCut}
             firstNonEmptyPhase={renderedBoard.firstNonEmptyPhase}
             open={open}
             picked={phonePicked}
@@ -632,13 +637,19 @@ export function LivePage({
           )}
         >
           <div className="flex w-full flex-col gap-3.5 pb-6">
-            <PageTitle bots={renderedBoard.botCount} sessions={renderedBoard.totalSessions} />
+            <PageTitle
+              bots={renderedBoard.botCount}
+              sessions={renderedBoard.totalSessions}
+              cut={renderedBoard.totalCut}
+            />
             {useCompactDesktop ? (
               <BoardPhone
                 lanes={renderedBoard.lanes}
                 counts={renderedBoard.counts}
+                countsCut={renderedBoard.countsCut}
                 botCount={renderedBoard.botCount}
                 totalSessions={renderedBoard.totalSessions}
+                totalCut={renderedBoard.totalCut}
                 firstNonEmptyPhase={renderedBoard.firstNonEmptyPhase}
                 open={open}
                 picked={phonePicked}
@@ -657,6 +668,7 @@ export function LivePage({
               <Board
                 lanes={renderedBoard.lanes}
                 counts={renderedBoard.counts}
+                countsCut={renderedBoard.countsCut}
                 fold={fold}
                 active={open}
                 selected={selectedSessionId}
@@ -708,10 +720,13 @@ export interface LiveBoardMountProps {
 interface PanelSessionRef {
   id: string;
   title: string;
+  /** Set when `title` is 「X 派出」: drawn on one line with only X cut. */
+  titleFrom?: FromPhrase | null;
   /** Session state, or null when not yet known (never fabricated). */
   phase: BoardPhase | null;
   stateAt: string;
   line: string | null;
+  lineAt?: string | null;
   waitsOn: string | null;
   hold: boolean;
   laneKey: string;
@@ -740,9 +755,11 @@ function cardToPanelRef(card: BoardCard, lane: BoardLane): PanelSessionRef {
   return {
     id: card.id,
     title: card.title,
+    titleFrom: card.titleFrom ?? null,
     phase: card.phase,
     stateAt: card.stateAt,
     line: card.line,
+    lineAt: card.lineAt ?? null,
     waitsOn: card.waitsOn,
     hold: card.hold,
     laneKey: lane.key,
@@ -783,13 +800,14 @@ function resolveParentTargetById(
   parentTitle: string | null,
   fallbackLane: Pick<PanelSessionRef, 'laneKey' | 'laneBot' | 'laneName' | 'laneAvatar'>,
   boardVm: BoardViewModel,
+  untitled: string,
 ): PanelSessionRef | null {
   if (!parentId) return null;
   const byId = findBoardCardAndLane(boardVm, parentId);
   if (byId) return cardToPanelRef(byId.card, byId.lane);
   return {
     id: parentId,
-    title: parentTitle ?? parentId,
+    title: parentTitle ?? untitled,
     phase: null,
     stateAt: '',
     line: null,
@@ -846,6 +864,7 @@ function LiveBoardInteractive({
   const onBoardHistoryEntry = readBoardToken(location.state) === historyToken;
   const currentHistoryPanelDepth = onBoardHistoryEntry ? readPanelDepth(location.state) : 0;
   const unsavedChanges = React.useContext(UnsavedChangesContext);
+  const titleWords = useSessionTitleWords();
   const { botForSession } = useBots();
   const [panelStack, setPanelStack] = React.useState<PanelSessionRef[]>([]);
   const [morphing, setMorphing] = React.useState(false);
@@ -1045,9 +1064,11 @@ function LiveBoardInteractive({
     return {
       id: activePanelRef.id,
       title: activePanelRef.title,
+      titleFrom: activePanelRef.titleFrom ?? null,
       phase: activePanelRef.phase,
       stateAt: activePanelRef.stateAt,
       line: activePanelRef.line,
+      lineAt: activePanelRef.lineAt ?? null,
       waitsOn: activePanelRef.waitsOn,
       hold: activePanelRef.hold,
     };
@@ -1088,6 +1109,7 @@ function LiveBoardInteractive({
     (row: SessionDispatchRow) => {
       if (!activePanelRef) return;
       const onBoard = findBoardCardAndLane(boardVm, row.session_id);
+      const rowTitle = sessionDisplayTitle(row.title, activePanelRef.title, titleWords);
       const nextRef: PanelSessionRef = onBoard
         ? {
             ...cardToPanelRef(onBoard.card, onBoard.lane),
@@ -1096,10 +1118,12 @@ function LiveBoardInteractive({
           }
         : {
             id: row.session_id,
-            title: row.title,
+            title: rowTitle.title,
+            titleFrom: rowTitle.from,
             phase: row.state,
             stateAt: row.state_at,
             line: row.line,
+            lineAt: row.line_at,
             waitsOn: null,
             hold: row.blocked,
             laneKey: activePanelRef.laneKey,
@@ -1111,7 +1135,7 @@ function LiveBoardInteractive({
           };
       handleOpenPanelRef(nextRef);
     },
-    [activePanelRef, boardVm, handleOpenPanelRef],
+    [activePanelRef, boardVm, handleOpenPanelRef, titleWords],
   );
 
   const buildParentLink = React.useCallback(
@@ -1121,28 +1145,40 @@ function LiveBoardInteractive({
       fallbackLane: Pick<PanelSessionRef, 'laneKey' | 'laneBot' | 'laneName' | 'laneAvatar'>,
     ): SessionPanelParentLink | null => {
       if (!parentId && !parentTitle) return null;
-      // A Bot's own permanent Session is the Bot: its direct dispatch names the Bot once.
+      const prev =
+        parentId && panelStack.length >= 2
+          ? resolveLivePanelRef(panelStack[panelStack.length - 2], boardVm)
+          : null;
+      const popToPrev = () =>
+        setPanelStack((stack) => (stack.length > 1 ? stack.slice(0, -1) : stack));
+      // A Bot's own permanent Session is the Bot: its direct dispatch names the Bot once. Opened
+      // from the Bot's own panel, the Bot's name is the way back; otherwise it stays plain text.
       if (fallbackLane.laneBot && botForSession(parentId)?.handle === fallbackLane.laneBot) {
-        return null;
+        return prev && prev.id === parentId
+          ? { title: fallbackLane.laneName, onOpen: popToPrev, isLane: true }
+          : null;
       }
-      if (parentId && panelStack.length >= 2) {
-        const prev = resolveLivePanelRef(panelStack[panelStack.length - 2], boardVm);
+      if (prev) {
         if (prev.id === parentId) {
-          return {
-            title: prev.title,
-            onOpen: () => setPanelStack((stack) => (stack.length > 1 ? stack.slice(0, -1) : stack)),
-          };
+          return { title: prev.title, titleFrom: prev.titleFrom ?? null, onOpen: popToPrev };
         }
       }
-      const resolved = resolveParentTargetById(parentId, parentTitle, fallbackLane, boardVm);
+      const resolved = resolveParentTargetById(
+        parentId,
+        parentTitle,
+        fallbackLane,
+        boardVm,
+        titleWords.untitled,
+      );
       const title = resolved?.title ?? parentTitle;
       if (!title) return null;
       return {
         title,
+        titleFrom: resolved?.titleFrom ?? null,
         onOpen: resolved ? () => handleOpenPanelRef(resolved) : undefined,
       };
     },
-    [boardVm, botForSession, handleOpenPanelRef, panelStack],
+    [boardVm, botForSession, handleOpenPanelRef, panelStack, titleWords.untitled],
   );
 
   const activePanelParent = React.useMemo<SessionPanelParentLink | null>(() => {
@@ -1343,6 +1379,11 @@ function LiveBoardMountActive({
     openLaneKey !== null && dismissedLaneKey === openLaneKey ? openLaneKey : null;
   const keepOtherLane = keepLaneKey === OTHER_SESSIONS_LANE_KEY;
   const otherName = t('live.asks.others');
+  const titleWords = useSessionTitleWords();
+  const botSessionIdFor = React.useCallback(
+    (handle: string) => botForHandle(handle)?.session_id ?? null,
+    [botForHandle],
+  );
 
   const glanceVm = React.useMemo(
     () =>
@@ -1357,6 +1398,7 @@ function LiveBoardMountActive({
         otherName,
         keepOtherLane,
         keepLaneKey,
+        titleWords,
       }),
     [
       asks.enabled,
@@ -1369,6 +1411,7 @@ function LiveBoardMountActive({
       keepOtherLane,
       nameFor,
       otherName,
+      titleWords,
     ],
   );
 
@@ -1379,7 +1422,10 @@ function LiveBoardMountActive({
         sessions: board.sessions,
         asks: asks.rows,
         asksTruncated: asks.truncated,
-        total: board.total,
+        omitted: board.omitted,
+        omittedByState: board.omittedByState,
+        titleWords,
+        botSessionIdFor,
         avatarFor,
         nameFor,
         otherName,
@@ -1390,11 +1436,14 @@ function LiveBoardMountActive({
       asks.truncated,
       avatarFor,
       board.bots,
+      board.omitted,
+      board.omittedByState,
       board.sessions,
-      board.total,
+      botSessionIdFor,
       keepOtherLane,
       nameFor,
       otherName,
+      titleWords,
     ],
   );
 

@@ -10388,7 +10388,7 @@
       "conflict": "没发出去，再发一次"
     },
     "panel": {
-      "wrote": "它{{age}}写的",
+      "wrote": "{{age}}写的",
       "doing": "在做",
       "stuckAt": "停在哪",
       "finds": "找你",

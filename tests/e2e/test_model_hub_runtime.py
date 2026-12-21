@@ -434,6 +434,27 @@ def test_harness_does_not_fetch_non_file_engine_assets(
     ).exists()
 
 
+def test_harness_disabled_404_is_not_readiness(monkeypatch, tmp_path: Path) -> None:
+    """A1: the feature gate can answer before CSRF is available."""
+    app = ModelHubTestApp(Path.cwd(), tmp_path, enabled=False)
+    monkeypatch.setattr(app, "_assert_processes_alive", lambda: None)
+    readiness = [
+        HTTPResult(503, {}, b'{"ready":false,"code":"database_migrating"}'),
+        HTTPResult(200, {}, b'{"ready":false}'),
+        HTTPResult(200, {}, b'{"ready":true}'),
+    ]
+
+    def get(path: str, *, timeout: float) -> HTTPResult:
+        if path == "/api/models/sources":
+            return HTTPResult(404, {}, b'{"error":"feature_disabled"}')
+        assert path == "/ready"
+        return readiness.pop(0)
+
+    monkeypatch.setattr(app.client, "get", get)
+    app.wait_ready(timeout=2)
+    assert not readiness
+
+
 def test_harness_cleans_controller_when_ui_start_fails(
     monkeypatch,
     tmp_path: Path,
