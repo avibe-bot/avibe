@@ -39,6 +39,12 @@
 
 **Proof:** main chat, topic and ordinary Session; unrelated input vs explicit continuation or changed instruction, accepted steer, open tool, refusal, restart and no-write retry. Preserve unwritten human input and existing collateral Harness carries (`S:8742–8748`, `D:2993–2996`).
 
+### Stated limits and open checks · Stop
+
+- The fact is model history, not a behavioral guarantee. Check unrelated input, explicit continuation and changed instructions against old history on three model families, including a stopped steer. No extra Agent request or visible line. A Bot with details hidden has no lasting Stop marker; even with details shown, the interrupted Activity group requires Activity to be enabled and steps to group. Topic history has no Stop item.
+- The control winner owns the reason. A late click joining a different interruption, an ambiguous start, and a restart without a `stopped` settlement do not establish a person Stop. Existing collateral carries, notices, and unwritten-input recovery are unchanged.
+- Vibey records one hidden system-authored Harness Message using the existing `agent_initiated` UserMessage encoding (no Delivery). T2/T3 finish deferred placement; a reset cuts it like other history. The experiment switch gates new projections, not deletion of committed history. Native context is scoped to the same Session and backend: a CLI thread cannot be edited retroactively. An unknown write is not permission to resend. Verify live adapter acceptance/reconnect and switching separately on Incus.
+
 ## Q1 · Evidence at the cut
 
 **Read.** `H/provenance.py:1623–1671,3118` guards attribution and accumulates *possible* output across requests. The unprocessed predicate is narrower than quota. `H/service.py:8153–8155,8353–8368,9920–9925,9961–9975` can name a waiting hop for display; a streamed failure can lack that notice. `H/retry.py:96–121,315–351` distinguishes reset advice, display parsing and cooldown. A restored deadline is not a reset.

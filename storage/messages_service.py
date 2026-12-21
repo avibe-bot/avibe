@@ -1570,7 +1570,8 @@ def activity_message_filter(types):
     """Exclude private room mirrors before the shared summary/detail scan limit."""
     stamp = case((func.json_valid(messages.c.metadata_json),
                   func.json_type(messages.c.metadata_json, '$.reply_tool_envelope')))
-    return and_(messages.c.type.in_(types), or_(messages.c.type != 'assistant', stamp.is_distinct_from('true')))
+    return and_(messages.c.type.in_(types), messages.c.id.not_like("stop:%"),
+                or_(messages.c.type != 'assistant', stamp.is_distinct_from('true')))
 
 
 def activity_tail(conn, session_id, types, limit, authorization_context, mask):
@@ -2374,6 +2375,8 @@ def list_inbox_sessions(
         query = query.where(msg.c.type.in_(bindparam(
             "type", types, expanding=True, literal_execute=True, unique=True,
         )))
+        if types == INBOX_ACTIVITY_TYPES:
+            query = query.where(msg.c.id.not_like("stop:%"))
         if input_only:
             query = query.where(or_(*(
                 and_(

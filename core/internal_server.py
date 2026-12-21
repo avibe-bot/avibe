@@ -2446,12 +2446,12 @@ def create_app(
         return result if status == 200 else JSONResponse(status_code=status, content=result)
 
     @app.post("/internal/cancel/{session_id}")
-    async def _cancel(session_id: str, run_id: str | None = None) -> Any:
+    async def _cancel(session_id: str, run_id: str | None = None, person_stop: bool = False) -> Any:
         """HTTP adapter: delegate Stop to the turn owner (FSM, Phase 1b) and map its
         result ``code`` to a status — ``not_in_flight`` -> 404, ``stop_failed`` ->
         409. ``session_id`` is the dispatch key the turn registered under, so the UI
         Stop button works with just the URL it already has."""
-        result = await manager.cancel(session_id, agent_run_id=run_id)
+        result = await manager.cancel(session_id, agent_run_id=run_id, person_stop=person_stop)
         status_code = cancel_status_code(result)
         return result if status_code == 200 else JSONResponse(status_code=status_code, content=result)
 

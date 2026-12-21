@@ -1640,7 +1640,7 @@ def bind_native_start(
         candidate = str(observed or "").strip()
         if persisted and candidate and persisted != candidate:
             return None
-    return cas_turn(
+    bound = cas_turn(
         conn,
         turn_id,
         expected_version=expected_version,
@@ -1661,6 +1661,12 @@ def bind_native_start(
             "started_at": turn.get("started_at") or turn_now_iso(),
         },
     )
+    if (bound and turn["backend"] != "vibey" and turn["state"] == "starting"
+            and quota_auto_continue_enabled(conn)):
+        from storage.person_stop import accepted
+
+        accepted(conn, bound)
+    return bound
 
 
 #: Start-receipt keys of a Turn rerun in place after restarts: the restarts in a row
@@ -2438,6 +2444,13 @@ def _reserve_quota_at_end(
     return owner
 
 
+def person_stop_origin(turn: dict[str, Any]) -> dict[str, str]:
+    """Only the originating control can attribute an interruption, never a joining cancel."""
+    if turn.get("control_mode") == "stop_only" and _json_object(turn.get("control_receipt_json")).get("origin") == "person_stop":
+        return {"origin": "person_stop"}
+    return {}
+
+
 def terminalize_turn(
     conn: Connection,
     turn_id: str,
@@ -2457,13 +2470,22 @@ def terminalize_turn(
     # Every end this version writes says so; ends from older versions are history.
     evidence = {**(evidence or {}), RECEIPT_ELIGIBLE_EVIDENCE_KEY: True}
     facts = evidence.pop("quota_cut", None)
+    terminal_at = turn_now_iso()
+    stopped = (
+        outcome == "canceled" and settled_by == "stopped" and turn["start_receipt_outcome"] == "accepted"
+        and turn["control_state"] in ("interrupting", "waiting_terminal", "reconciling")
+        and person_stop_origin(turn)
+        and quota_auto_continue_enabled(conn)
+    )
+    if stopped:
+        evidence["ending"] = {"cause": "person_stop", "at": terminal_at, "turn_id": turn_id}
     values = {
         "state": "terminal",
         "terminal_outcome": outcome,
         "settled_by": settled_by,
         "terminal_evidence_kind": evidence_kind,
         "terminal_evidence_json": _canonical_json(evidence or {}),
-        "terminal_at": turn_now_iso(),
+        "terminal_at": terminal_at,
     }
     if outcome == "not_written" and turn.get("start_attempt_id"):
         if turn.get("start_receipt_outcome") == "accepted":
@@ -2488,6 +2510,10 @@ def terminalize_turn(
     quota_owner = None
     if settled is not None:
         accepted_inputs = deliveries_for_turn(conn, turn_id)
+        if stopped:
+            from storage.person_stop import record
+
+            record(conn, settled)
         if outcome == "failed" and facts:
             quota_owner = _reserve_quota_at_end(conn, turn, settled, accepted_inputs, facts)
         if device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:

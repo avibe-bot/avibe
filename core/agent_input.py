@@ -376,9 +376,12 @@ class AgentInputMetadata:
     workbench_owner: bool = False
     im_origin: Mapping[str, Any] | None = None
     answer: Mapping[str, str] | None = None
+    stop_fact: str | None = None
 
     def render(self, text: str, config: Any, *, now: datetime | None = None) -> str:
         lines: list[str] = [self.handoff.rstrip() + "\n"] if self.handoff and self.handoff.strip() else []
+        if self.stop_fact:
+            lines.append(self.stop_fact)
         # A person's apparent system header always follows their real identity.
         im_input = self.im_origin or (self.source or "").startswith("im:")
         markers = (HARNESS_MARKER, "[IM ") if im_input else (HARNESS_MARKER,)

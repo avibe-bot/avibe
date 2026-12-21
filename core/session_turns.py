@@ -631,6 +631,7 @@ class DeliveryRequest:
     expected_delivery_id: str | None = None
     expected_turn_id: str | None = None
     conversation_reset: bool = False
+    person_stop: bool = False
     # Run-level cancellation stops the live Turn whenever this Run's input may
     # have reached it; an input still outside the Turn is canceled alone.
     # Checked under the P0 writer lock.
@@ -6401,7 +6402,9 @@ class SessionTurnManager:
                             "control_attempt_id": attempt_id,
                             "control_expected_native_turn_id": current.get("native_turn_id"),
                             "control_receipt_outcome": None,
-                            "control_receipt_json": "{}",
+                            "control_receipt_json": (
+                                '{"origin":"person_stop"}' if request.person_stop and delivery_id is None else "{}"
+                            ),
                             "control_successor_delivery_id": delivery_id,
                             "control_successor_turn_id": successor_id,
                         },
@@ -6629,7 +6632,7 @@ class SessionTurnManager:
                             "control_state": "reconciling",
                             "control_receipt_outcome": "unknown",
                             "control_receipt_json": json.dumps(
-                                {"reason": unavailable_reason},
+                                {**delivery_store.person_stop_origin(durable_turn), "reason": unavailable_reason},
                                 sort_keys=True,
                             ),
                         },
@@ -6678,7 +6681,7 @@ class SessionTurnManager:
                         "control_state": "waiting_terminal",
                         "control_receipt_outcome": "accepted",
                         "control_receipt_json": json.dumps(
-                            {"kind": "stop_receipt"}, sort_keys=True
+                            {**delivery_store.person_stop_origin(durable_turn), "kind": "stop_receipt"}, sort_keys=True
                         ),
                     },
                 )
@@ -6765,7 +6768,8 @@ class SessionTurnManager:
                         else "unknown"
                     ),
                     "control_receipt_json": json.dumps(
-                        {"reason": reason or "stop_error"}, sort_keys=True
+                        {**({} if definitive else delivery_store.person_stop_origin(durable_turn)),
+                         "reason": reason or "stop_error"}, sort_keys=True
                     ),
                     **(
                         {
@@ -14550,6 +14554,7 @@ class SessionTurnManager:
         agent_run_id: str | None = None,
         suppress_callback: bool = False,
         reset_turn_id: str | None = None,
+        person_stop: bool = False,
     ) -> dict:
         """Cancel a Session Turn, or one exact Run.
 
@@ -14673,12 +14678,16 @@ class SessionTurnManager:
                         "status": "stale_released",
                         "reason": "runtime_gone",
                     }
+        from storage.state_switches import quota_auto_continue_enabled
+
         request = DeliveryRequest(
             session_id=session_id,
             priority="p0",
             content=None,
             expected_turn_id=(str(owner["id"]) if owner is not None else None),
             conversation_reset=reset_turn_id is not None,
+            person_stop=(person_stop and reset_turn_id is None and agent_run_id is None
+                         and quota_auto_continue_enabled(self._sqlite_engine())),
             cancel_agent_run_id=normalized_agent_run_id,
             suppress_agent_run_callback=suppress_callback,
         )

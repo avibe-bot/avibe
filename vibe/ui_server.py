@@ -15302,10 +15302,15 @@ async def sessions_cancel(session_id: str):
 
     from vibe import internal_client
 
+    from storage.state_switches import quota_auto_continue_enabled
+
     logger.info("Workbench Stop requested for session=%s", session_id)
 
     try:
-        result = await internal_client.cancel_dispatch(session_id)
+        if await asyncio.to_thread(quota_auto_continue_enabled, _projects_engine()):
+            result = await internal_client.cancel_dispatch(session_id, person_stop=True)
+        else:
+            result = await internal_client.cancel_dispatch(session_id)
     except internal_client.InternalServerUnavailable as exc:
         return jsonify({"ok": False, "code": "internal_unavailable", "detail": str(exc)}), 503
     status = result.get("status_code", 500)

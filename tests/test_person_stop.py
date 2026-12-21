@@ -1,0 +1,208 @@
+"""A Stop is context, never a second admission."""
+
+import asyncio
+import json
+from datetime import datetime
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from sqlalchemy import select
+
+from core.agent_core.messages import UserMessage, text
+from storage import message_deliveries as store, messages_service
+from storage.models import message_deliveries, messages, session_turns, state_meta
+from core.agent_input import AgentInputMetadata
+from core.handlers.command_handlers import CommandHandlers
+from core.handlers.message_handler import MessageHandler
+from core.session_turns import DeliveryRequest
+from modules.agents.base import BaseAgent
+from tests.test_session_delivery_fsm import _activate, _context, _fsm_schema_template, managers  # noqa: F401
+from tests.test_vibey_agent import (
+    _Harness, _SCOPES, _insert_session, _tool_turn, _turn, engine, published, session,  # noqa: F401
+)
+
+
+@pytest.fixture
+def enabled(engine):
+    _enable(engine)
+
+
+def _enable(engine):
+    with engine.begin() as conn:
+        conn.execute(state_meta.insert().values(key="experimental.quota_auto_continue", value_json='{"enabled":true}',
+                                                updated_at=store.turn_now_iso()))
+
+
+def _stop(conn, turn_id):
+    conn.execute(session_turns.update().where(session_turns.c.id == turn_id).values(
+        control_state="waiting_terminal", control_mode="stop_only", control_receipt_outcome="accepted",
+        control_receipt_json='{"origin":"person_stop","kind":"stop_receipt"}',
+    ))
+    return store.terminalize_turn(conn, turn_id, outcome="canceled", settled_by="stopped", evidence_kind="terminal_result")["turn"]
+
+
+def _fact(turn):
+    at = datetime.fromisoformat(turn["terminal_at"].replace("Z", "+00:00")).astimezone()
+    stamp = at.isoformat(sep=" ", timespec="seconds")
+    return f"[Stopped by the person at {stamp[:-6]} UTC{stamp[-6:]}, before this Turn finished.]"
+
+
+@pytest.mark.parametrize("next_input,late", [("What is 2+2?", True), ("Continue", False), ("Continue, but use Rust instead", False)])
+async def test_stop_history_precedes_the_next_request(engine, enabled, session, tmp_path, published, next_input, late):
+    from tests.test_vibey_agent import FakeTool, ToolResult
+
+    started = asyncio.Event()
+
+    async def wait(arguments, ctx):
+        started.set()
+        await ctx.cancel.wait()
+        return ToolResult((text("aborted"),), is_error=True)
+
+    harness = _Harness(engine, tmp_path, "avibe", _tool_turn(), tools=[FakeTool("echo", execute=wait)])
+    first = harness.request("List files")
+    turn_id = _turn(first.context)
+    running = asyncio.create_task(harness.agent.handle_message(first))
+    await started.wait()
+    steer, attempt = harness.open_steer("Include tests", turn_id, harness.controller.started[0])
+    if not late:
+        from core.services.agent_steering import ActiveSteerTarget, SteerOutcome, SteerRequest
+
+        native = harness.controller.started[0]
+        receipt = await harness.agent.steer_active_turn(
+            SteerRequest(session, turn_id, native, "Include tests", attempt_id=attempt),
+            ActiveSteerTarget("runtime", turn_id, first.context, first, harness.agent),
+        )
+        assert receipt.outcome is SteerOutcome.ACCEPTED
+        harness.accept_steer(steer, attempt, turn_id)
+    assert await harness.agent.handle_stop(first)
+    await running
+    assert harness.controller.terminals[0]["settled_by"] == "stopped"
+    with engine.begin() as conn:
+        turn = _stop(conn, turn_id)
+        assert not store.terminalize_turn(conn, turn_id, outcome="completed", settled_by=None, evidence_kind="late")["changed"]
+        assert len(conn.execute(select(message_deliveries.c.id)).all()) == 2
+    if late:
+        assert len(await harness.context_rows()) == 3
+        harness.accept_steer(steer, attempt, turn_id)
+    else:
+        assert (await harness.context_rows())[-1].message == UserMessage((text(_fact(turn)),))
+    harness.new_agent()
+    assert len(harness.provider.requests) == 1
+    await harness.agent.handle_message(harness.request(next_input))
+    history = harness.provider.requests[-1].messages
+    assert [row.content[-1].text for row in history[-3:]] == ["Include tests", _fact(turn), next_input]
+    assert history[-2] == UserMessage((text(_fact(turn)),))
+    assert history[-4].tool_call_id == "call_1"
+    assert json.loads(turn["terminal_evidence_json"])["ending"] == {
+        "cause": "person_stop", "at": turn["terminal_at"], "turn_id": turn_id,
+    }
+    with engine.connect() as conn:
+        visible = conn.scalars(select(messages.c.content_text).where(messages.c.type.in_(messages_service.TRANSCRIPT_TYPES)))
+        assert _fact(turn) not in list(visible)
+
+
+async def test_main_stop_waits_for_recovery_and_reset_cuts_the_fact(engine, enabled, session, tmp_path):
+    from core.agent_core.messages import ToolCallBlock
+    from tests.agent_core.fakes import assistant
+
+    sid = "ses_main"
+    with engine.begin() as conn:
+        _insert_session(conn, sid, _SCOPES["avibe"])
+    bot = _Harness(engine, tmp_path, "avibe", _tool_turn(), session_id=sid)
+    request = bot.request("check files")
+    tid = _turn(request.context)
+    bot.controller._native_start(request.context)
+    await bot.agent.store.consume_input(sid, f"dlv_{tid}", UserMessage((text("check files"),)))
+    from storage.agent_transcript import SQLiteTranscriptStore
+
+    await SQLiteTranscriptStore(engine).append_response(
+        sid, assistant("Looking.", calls=(ToolCallBlock(id="file-id", name="echo", arguments={}),)),
+        final=False, turn_id=tid,
+    )
+    with engine.begin() as conn:
+        turn = _stop(conn, tid)
+    assert [entry.kind for entry in await bot.context_rows()] == ["input", "response"]
+    bot.new_agent()
+    assert not await bot.agent.recover_runtime_state(session_id=sid)
+    assert not await bot.agent.recover_runtime_state(session_id=sid)
+    rows = await bot.context_rows()
+    assert [row.kind for row in rows] == ["input", "response", "tool_result", "input"]
+    assert rows[-1].message == UserMessage((text(_fact(turn)),))
+    assert not bot.provider.requests and not bot.agent._unconsumed_inputs(sid)
+    assert (await bot.agent.reset_conversation(sid, notice="reset"))["ok"]
+    await bot.agent.handle_message(bot.request("hello"))
+    assert _fact(turn) not in str(bot.provider.requests[0].messages)
+
+
+def test_stop_queries_only_visit_the_turn(engine):
+    from storage.agent_transcript import _STOP_TOOLS, _STOP_WAITING_INPUT
+
+    with engine.connect() as conn:
+        for query in (_STOP_TOOLS, _STOP_WAITING_INPUT):
+            plan = [row[-1] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + str(query), {"tid": "turn"})]
+            assert not any("TEMP B-TREE" in line for line in plan)
+            assert not any(line.startswith(("SCAN messages", "SCAN message_deliveries", "SCAN agent_events")) for line in plan)
+            assert sum(line.startswith("SEARCH") for line in plan) == 2, plan
+
+
+@pytest.mark.parametrize("case", ["im", "web", "refusal", "not_person", "completed", "disabled", "refresh"])
+async def test_control_winner_and_accepted_native_successor(managers, case):
+    manager, restarted, db, _, starts = managers
+    if case != "disabled":
+        _enable(db)
+    turn_id, context = await _activate(manager)
+    manager.controller.session_turns = manager
+    if case == "refusal":
+        async def refused(ctx):
+            ctx.platform_specific["stop_failure_reason"] = "refused"
+            return False
+
+        manager.controller.command_handler.handle_stop = refused
+    if case == "im":
+        handler = AsyncMock(spec=CommandHandlers)
+        handler.controller = manager.controller
+        handler._skip_bot_room.return_value = False
+        context.platform = "telegram"
+        assert await CommandHandlers.handle_im_stop(handler, context)
+        handler.handle_stop.assert_not_awaited()
+    else:
+        result = await manager.cancel("ses_fsm", person_stop=case != "not_person")
+        assert result["ok"] == (case != "refusal")
+    with db.begin() as conn:
+        before = store.get_turn(conn, turn_id)
+        assert not before["terminal_at"]
+        if case == "refusal":
+            assert before["control_state"] == "refused"
+        turn = store.terminalize_turn(
+            conn, turn_id, outcome="completed" if case == "completed" else "canceled",
+            settled_by={"refresh": "backend_refresh", "completed": "terminal_result"}.get(case, "stopped"),
+            evidence_kind="terminal_result",
+        )["turn"]
+    assert len(starts) == 1
+    if case not in {"im", "web"}:
+        assert "ending" not in json.loads(turn["terminal_evidence_json"])
+        return
+    assert json.loads(turn["terminal_evidence_json"])["ending"]["cause"] == "person_stop"
+    restarted.controller.session_turns = restarted
+    handler = SimpleNamespace(controller=restarted.controller, sessions=None)
+    config = SimpleNamespace(include_time_info=False, include_user_info=False)
+    adapter = SimpleNamespace(controller=restarted.controller, config=config)
+    for step in ("no_write", "accept", "after"):
+        ctx = _context()
+        admission = await restarted.deliver(DeliveryRequest("ses_fsm", "p3", "Next"), context=ctx)
+        tid = admission.turn_id
+        assert tid
+        ctx.platform_specific["turn_token"] = tid
+        request = SimpleNamespace(input_metadata=AgentInputMetadata(source="web"))
+        await MessageHandler._attach_backend_handoff(handler, ctx, "codex", request)
+        rendered = BaseAgent.render_input(adapter, "Next", request.input_metadata)
+        assert rendered == ("" if step == "after" else _fact(turn) + "\n") + "[Source: web]\nNext"
+        with db.begin() as conn:
+            if step == "accept":
+                owner = store.get_turn(conn, tid)
+                assert store.bind_native_start(conn, tid, expected_version=owner["version"], runtime_key="rt",
+                                               runtime_turn_id=tid, native_turn_id=tid)
+                assert store.materialize_start_acceptance(conn, turn_id=tid, evidence={})
+            assert store.terminalize_turn(conn, tid, outcome="completed" if step == "accept" else "not_written",
+                                          settled_by=None, evidence_kind="fixture")["changed"]

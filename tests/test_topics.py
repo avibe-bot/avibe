@@ -171,6 +171,34 @@ async def test_owner_input_keeps_priority_and_stop_semantics(rooms, app, source,
             assert get(older.delivery_id)["state"] == "queued"
 
 
+async def test_owner_topic_stop_is_in_the_bots_context_not_the_room(rooms, app):
+    """MESSAGE-DELIVERY-338: the Bot reads the room label, then a fact, never a new topic post."""
+    from core.agent_core.messages import UserMessage, text
+
+    db = rooms.engine
+    with db.begin() as conn:
+        conn.execute(state_meta.insert().values(key="experimental.quota_auto_continue", value_json='{"enabled":true}',
+                                                updated_at=NOW))
+    question = rooms.create_topic("main", "Old work")
+    await wake(app, question)
+    turn, context, body = accept_start(app.session_turns)
+    metadata = await app.message_handler.prepare_input_metadata(context, human=False)
+    transcript = SQLiteTranscriptStore(db)
+    with db.connect() as conn:
+        mid = deliveries.delivery_for_turn(conn, turn)["message_id"]
+    await transcript.consume_input(SID, mid, UserMessage((text(metadata.render(body, app.config)),)))
+    app.command_handler.handle_stop.return_value = True
+    assert (await app.session_turns.cancel(SID, person_stop=True))["ok"]
+    with db.begin() as conn:
+        assert deliveries.terminalize_turn(conn, turn, outcome="canceled", settled_by="stopped",
+                                           evidence_kind="terminal_result")["changed"]
+    history = (await transcript.load_for_run(SID)).entries
+    assert [row.kind for row in history] == ["input", "input"]
+    assert 'topic="Old work"' in history[0].message.content[0].text
+    assert history[1].message.content[0].text.startswith("[Stopped by the person at ")
+    assert rooms.read_messages(question["topic"]["id"])["messages"] == [question["message"]]
+
+
 async def test_accepted_owner_topic_protects_delegated_turn_without_owing_a_web_reply(rooms, app):
     manager = app.session_turns
     await manager.deliver(DeliveryRequest(SID, "p1", "delegated work", source="harness", author="harness"))

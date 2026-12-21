@@ -1110,6 +1110,7 @@ async def cancel_dispatch(
     session_id: str,
     *,
     run_id: str | None = None,
+    person_stop: bool = False,
     socket_path: Optional[Path] = None,
 ) -> dict[str, Any]:
     """Ask the controller to cancel a running ``dispatch_turn`` for
@@ -1135,7 +1136,7 @@ async def cancel_dispatch(
         ) as client:
             resp = await client.post(
                 f"/internal/cancel/{session_id}",
-                params={"run_id": run_id} if run_id is not None else None,
+                params={"run_id": run_id} if run_id is not None else ({"person_stop": True} if person_stop else None),
             )
             _validate_response(resp, endpoint)
     except _SOCKET_ERRORS as exc:

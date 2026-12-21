@@ -1849,6 +1849,9 @@ class VibeyAgent(BaseAgent):
             return True
         for item in await self._recovered_inputs(session_id):
             await self.store.consume_input(session_id, item.message_id, item.message)
+        from storage.person_stop import finish_vibey
+
+        await asyncio.to_thread(finish_vibey, self._engine, session_id)
         return True
 
     async def _deferred_continuation_open(self, session_id: str) -> bool:
