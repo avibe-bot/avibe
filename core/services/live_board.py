@@ -112,7 +112,8 @@ def _classify(roster, context, today, ids, *, synthesize=False):
             state = state or ('done', 'system', False)
             yield dict(
                 session_id=sid, title=row['title'] or sid, surfaced=row['visibility'] == 'foreground' or bool(row['pinned']),
-                dispatched_by_title=None, risen=False, synthesized=synthesize, state=state[0], state_source=state[1],
+                dispatched_by_session_id=None, dispatched_by_title=None, risen=False, synthesized=synthesize,
+                state=state[0], state_source=state[1],
                 state_at=since, blocked=state[2], asks_open=waits.asks_open,
                 line=_line(roster, row, digest, batch),
                 waits_on=next((ref['text'] for ref in digest['refs']
@@ -168,6 +169,7 @@ def _tree(conn, chat, candidates, bots):
                                            next(inbox_questions._humans(conn, mask, sid), False))):
                 card['risen'] = True
                 if len(path) > 1:
+                    card['dispatched_by_session_id'] = path[1]
                     card['dispatched_by_title'] = chat(path[1]).title
     return paths, children, tops
 
@@ -184,13 +186,17 @@ def _fold(cards, paths):
         for ancestor in path[1:]:
             if ancestor in counts:
                 counts[ancestor][own['state'][0]] += 1
+    # Keep the start for a quiet intermediate parent too: its panel can be
+    # requested even though it is neither a card nor a candidate today.
+    working = {sid: min(times, key=lambda stamp: _instant(stamp) or datetime.max.replace(tzinfo=timezone.utc))
+               for sid, times in starts.items()}
     for sid, card in cards.items():
         under = counts[sid]
         dots = chain.from_iterable(repeat(key, n) for key, n in under.items())
         card.update(under_counts=under, under_total=sum(under.values()), under=list(islice(dots, _DOTS)))
         if under['g']:
-            since = min(starts[sid], key=lambda stamp: _instant(stamp) or datetime.max.replace(tzinfo=timezone.utc))
-            card.update(state='go', state_source='system', blocked=False, state_at=since)
+            card.update(state='go', state_source='system', blocked=False, state_at=working[sid])
+    return working
 
 
 @dataclass
@@ -198,6 +204,7 @@ class Snapshot:
     feed: dict
     cards: dict
     children: dict
+    working: dict
     window_full: bool
 
 
@@ -209,19 +216,30 @@ def dispatches(conn, context, snapshot: Snapshot, sid: str) -> dict | None:
     context = require_instance_role(context, 'member')
     if not snapshot.feed['enabled']:
         return dict(enabled=False)
-    if not inbox_questions._chat(conn, context, sid):
+    lane = envelopes.lanes_for_sessions(conn, [sid], context=context).get(sid)
+    if not lane:
         return None
     target = snapshot.cards.get(sid)
     if target is None:
         # A readable parent may not have a Turn or any pending work today.
         roster = Roster(conn, None, datetime.now(timezone.utc), digests=who_digest.StoreDigests(conn))
         target = next(_classify(roster, context, roster.now.astimezone().date(), [sid], synthesize=True), None)
+        if not target:
+            return None
+        if sid in snapshot.working:
+            target.update(state='go', state_at=snapshot.working[sid], blocked=False)
+    head = {k: target[k] for k in ('session_id', 'title', 'state', 'state_at', 'blocked', 'line')}
+    head.update(dispatched_by_session_id=lane['dispatched_by_session_id'], dispatched_by_title=lane['dispatched_by_title'])
+    if lane['bot_handle']:
+        head['title'] = next((b['name'] for b in snapshot.feed['bots'] if b['handle'] == lane['bot_handle']), head['title'])
+    if not conn.exec_driver_sql('SELECT 1 FROM session_turns WHERE session_id=? LIMIT 1', (sid,)).first():
+        head['state_at'] = None
     direct = sorted(snapshot.children.get(sid, ()), key=_dispatch_priority)
     more = max(0, sum(c['state'] == 'done' for c in direct) - _FINISHED)
     fields = ('session_id', 'title', 'state', 'state_at', 'line', 'asks_open', 'blocked',
               'under', 'under_total', 'under_counts')
     rows = [{k: c[k] for k in fields} for c in direct[:len(direct) - more]]
-    return dict(enabled=True, line=target['line'] if target else None, rows=rows,
+    return dict(enabled=True, self=head, line=head['line'], rows=rows,
                 finished_more=more, truncated=snapshot.window_full)
 
 
@@ -232,7 +250,7 @@ def read_snapshot(conn: Connection, context: AuthorizationContext, language: str
         counts = dict(stuck=0, go=0, wait=0, done=0)
         if not source.enabled():
             off = dict(enabled=False, bots=[], sessions=[], truncated=False, omitted=0, omitted_by_state=counts)
-            return Snapshot(off, {}, {}, False)
+            return Snapshot(off, {}, {}, {}, False)
         roster = Roster(conn, None, now or datetime.now(timezone.utc), digests=source)
         today = roster.now.astimezone().date()
         # Resolve local midnight independently of the current DST offset.
@@ -253,7 +271,7 @@ def read_snapshot(conn: Connection, context: AuthorizationContext, language: str
             card.pop('surfaced')
             card['lane_bot_handle'] = tops[sid]
             cards[sid] = card
-        _fold(cards, paths)
+        working = _fold(cards, paths)
         for sid, bot in bots.items():
             if sid in cards:
                 cards[sid]['title'] = bot['name']
@@ -264,7 +282,7 @@ def read_snapshot(conn: Connection, context: AuthorizationContext, language: str
         omitted = max(0, len(ranked) - LIMIT)
         feed = dict(enabled=True, bots=list(bots.values()), sessions=ranked[:LIMIT], total=total,
                     truncated=window_full or omitted > 0, omitted=omitted, omitted_by_state=counts)
-        return Snapshot(feed, cards, children, window_full)
+        return Snapshot(feed, cards, children, working, window_full)
 
 
 def read_board(conn: Connection, context: AuthorizationContext, language: str, *, now: datetime | None = None) -> dict:

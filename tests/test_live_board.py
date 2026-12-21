@@ -379,6 +379,7 @@ def test_busy_day_folds_before_cutting_and_counts_each_descendants_own_state(db)
     assert board['total'] == 330 and len(cards) == 33 and not board['truncated'] and not board['omitted']
     assert {sid for sid, c in cards.items() if c['risen']} == {'orphan', 'leaf2', 'leaf3', 'leaf4', 'leaf5'}
     assert cards['orphan']['state'] == 'stuck' and cards['orphan']['dispatched_by_title'] is None
+    assert cards['leaf4']['dispatched_by_session_id'] == 'mid0'
     assert cards['leaf4']['dispatched_by_title'] == 'Lane mid0' and cards['leaf4']['lane_bot_handle'] == 'team'
     assert cards['leaf5']['blocked'] and cards['leaf5']['asks_open'] == 1
     lead = cards['lead0']
@@ -411,7 +412,10 @@ def test_dispatches_never_connect_through_a_private_chat(management_http, tmp_pa
     board = member('GET', '/api/board').get_json()
     assert board['total'] == 2
     assert {c['session_id']: c['under'] for c in board['sessions']} == {'lead': [], 'worker': []}
-    assert all(c['dispatched_by_title'] is None for c in board['sessions'])
+    assert all(c['dispatched_by_title'] is c['dispatched_by_session_id'] is None for c in board['sessions'])
+    head = member('GET', '/api/board/sessions/worker/dispatches').get_json()['self']
+    assert head['dispatched_by_session_id'] is head['dispatched_by_title'] is head['state_at'] is None
+    assert head['state'] == 'wait'
 
 
 def test_panel_lists_only_direct_dispatches_with_tree_states_then_five_latest_finishes(db):
@@ -425,11 +429,31 @@ def test_panel_lists_only_direct_dispatches_with_tree_states_then_five_latest_fi
     assert lead['rows'][1]['under_counts'] == dict(s=1, g=0, w=0, d=129)
     assert lead['rows'][1]['under_total'] == 130 and lead['rows'][1]['under'][0] == 's'
     leaves = dispatches(db, OWNER, snapshot, 'mid1')
+    assert leaves['self'] == dict(session_id='mid1', title='Lane mid1', state='go', blocked=False, line=None,
+                                  state_at=_stamp(MIDNIGHT + timedelta(seconds=1)),
+                                  dispatched_by_session_id='lead0', dispatched_by_title='Lane lead0')
     assert [c['session_id'] for c in leaves['rows']] == [f'leaf{i}' for i in (1, 5, 259, 257, 255, 253, 251)]
     assert leaves['finished_more'] == 123 and not leaves['truncated']
     assert leaves['rows'][1]['asks_open'] == 1 and leaves['rows'][1]['blocked']
     assert dispatches(db, OWNER, snapshot, 'gone') is None
     assert dispatches(db, OWNER, snapshot, 'ses_team')['rows'][0]['session_id'] == 'lead0'
+
+
+def test_dispatch_panel_knows_a_quiet_intermediate_parent_with_no_turn(db):
+    from core.services.live_board import dispatches, read_snapshot
+
+    session_digest.update_settings(db, {'enabled': True})
+    for sid in ('top', 'quiet', 'leaf'):
+        session(db, sid)
+    _run(db, 'quiet', 'top', 'dispatch')
+    _run(db, 'leaf', 'quiet', 'nested')
+    _turn(db, 'leaf', None)
+    snapshot = read_snapshot(db, MEMBER, 'en', now=NOW)
+    assert 'quiet' not in snapshot.cards
+    panel = dispatches(db, MEMBER, snapshot, 'quiet')
+    assert panel['self']['state'] == 'go' and panel['self']['state_at'] is None
+    assert panel['self']['dispatched_by_session_id'] == 'top'
+    assert [r['session_id'] for r in panel['rows']] == ['leaf']
 
 
 @pytest.mark.parametrize('start', [OLD, NOW])
@@ -547,7 +571,12 @@ def test_history_reads_are_keyed_and_live_work_survives_full_daily_window(db):
             plans.update(row[3] for row in cursor.execute('EXPLAIN QUERY PLAN ' + sql, params))
 
     event.listen(db, 'before_cursor_execute', explain)
-    board = read_board(db, OWNER, 'en', now=NOW)
+    from core.services.live_board import dispatches, read_snapshot
+
+    snapshot = read_snapshot(db, OWNER, 'en', now=NOW)
+    board = snapshot.feed
+    assert dispatches(db, OWNER, snapshot, 'overnight')['self']['state'] == 'go'
+    assert any('SEARCH session_turns ' in p and 'session_id=?' in p and 'COVERING' in p for p in plans), plans
     assert board['omitted'] == 3 and board['omitted_by_state'] == dict(stuck=0, go=0, wait=0, done=3)
     cards = {c['session_id']: c for c in board['sessions']}
     assert len(cards) == 200 and cards['overnight']['state'] == 'go'
