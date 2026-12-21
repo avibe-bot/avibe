@@ -29,6 +29,14 @@ def register(probe: SqliteInvalidationProbe, path: Path) -> None:
         _probes[probe] = path
 
 
+class _TrackedCursor(sqlite3.Cursor):
+    def close(self) -> None:
+        super().close()
+        # SQLAlchemy can retain the cursor through the result context after
+        # closing it. Only an open statement can pin a snapshot.
+        self.connection._handles.discard(self)
+
+
 class DefinitionWriter(sqlite3.Connection):
     definition_path: Path | None = None
     _path: Path | None = None
@@ -69,6 +77,8 @@ class DefinitionWriter(sqlite3.Connection):
         return cursor
 
     def cursor(self, *args, **kwargs):
+        if self._path is not None and not args and not kwargs:
+            return self._track(super().cursor(factory=_TrackedCursor))
         return self._track(super().cursor(*args, **kwargs))
 
     def execute(self, *args, **kwargs):
@@ -103,7 +113,19 @@ class DefinitionWriter(sqlite3.Connection):
                 self._last_large_commit_mtime = current
         count_logical("db_commit", commits=1, main_db_mtime_changes=changed)
 
+    _single_definition: tuple[str, int] | None = None
+
+    def note_definition_write(self, definition_id: str, changes_before: int) -> None:
+        # Called only by the single PK upsert in a fresh transaction. Extra
+        # writes (including trigger effects) invalidate this proof at commit.
+        self._single_definition = (definition_id, changes_before + 1)
+
+    def rollback(self) -> None:
+        self._single_definition = None
+        super().rollback()
+
     def commit(self) -> None:
+        hint, self._single_definition = self._single_definition, None
         if not self.in_transaction:
             return super().commit()
         if self._path is None:
@@ -111,10 +133,16 @@ class DefinitionWriter(sqlite3.Connection):
         if self._definitions:
             # Authorization happens at prepare time. Reinstalling the callback
             # expires cached statements, including the next identical UPDATE.
-            self._commit_transaction()
+            if hint is not None and self.total_changes == hint[1]:
+                self._observed_commit(hint[0])
+            else:
+                self._commit_transaction()
             super().set_authorizer(self._authorize)
             self._definitions = False
             return
+        self._observed_commit(None)
+
+    def _observed_commit(self, definition_id: str | None) -> None:
         if self._handles or self.row_factory is not None:
             return self._commit_transaction()
         with _lock:
@@ -131,7 +159,7 @@ class DefinitionWriter(sqlite3.Connection):
             observed = [(p, old, p.clean_version(require_clean=False)) for p, old in clean if old is not None]
             if before == super().execute('PRAGMA data_version').fetchone():
                 for probe, old, current in observed:
-                    probe.skip_commit(old, current)
+                    probe.skip_commit(old, current, definition_id=definition_id)
         except sqlite3.Error:
             # Instrumentation failure must never turn a successful commit into
             # an apparent failure or acknowledge an unknown version.

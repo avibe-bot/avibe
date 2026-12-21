@@ -45,7 +45,10 @@ class SessionDeliveryRecoveryHandler:
             RuntimeWorkItem(
                 observation.session_id,
                 observation,
-                cursor_only=observation.awaits_explicit_retry or (
+                # A complete Session page has no tail to poll. A later queue
+                # hint or a failed guard's deadline owns the next pass.
+                rearm_after_process=False,
+                cursor_only=observation.awaits_input or observation.awaits_explicit_retry or (
                     observation.outage_route is not None and observation.delivery_id in deferred
                 ),
             )

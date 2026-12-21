@@ -1326,12 +1326,18 @@ class Roster:
                 COUNT_WINDOW + 1,
             )
         )
+        # Even created_at can sit behind megabytes of overflow pages. Reject
+        # archived senders before touching their Runs, not just before display.
+        live = {}
+        self._prefetch_active_at(live, [p["sender_session_id"] for p in pairs])
+        pairs = [p for p in pairs if live.get(p["sender_session_id"]) and p["sender_session_id"] != self.caller
+                 and not self.hidden(p["sender_session_id"])]
         # What a sender asked is the text of the Run it sent. The pair's Message can be
         # one body several senders' requests were merged into, so it is only the fallback.
         runs = {}
         for chunk in _chunks([p["run_id"] for p in pairs if p["run_id"]], _IN_BATCH_SIZE):
             for row in self.query(
-                "SELECT id, coalesce(message,prompt) content_text, created_at at FROM agent_runs "
+                "SELECT id, created_at at FROM agent_runs "
                 f"WHERE id IN ({_placeholders(len(chunk))})",
                 *chunk,
             ):
@@ -1347,14 +1353,12 @@ class Roster:
             msg = runs.get(p["run_id"]) or bodies.get(p["message_id"])
             at = msg["at"] if msg else ""
             if msg and at >= asked.get(p["sender_session_id"], ("",))[0]:
-                if "content_text" in msg:
-                    asked[p["sender_session_id"]] = (at, _snippet(msg), "dispatch")
-                else:
-                    asked[p["sender_session_id"]] = (at, msg["id"], "message")
+                kind = "run" if p["run_id"] in runs else "message"
+                asked[p["sender_session_id"]] = (at, msg["id"], kind)
             else:
                 asked.setdefault(p["sender_session_id"], (at, "", "dispatch"))
         for row in self.query(
-            "SELECT r.source_actor, coalesce(r.message,r.prompt) content_text, r.created_at at FROM agent_runs r "
+            "SELECT r.source_actor, r.id, r.created_at at FROM agent_runs r "
             f"INDEXED BY ix_who_runs_incoming WHERE r.session_id=? AND r.status IN ({_LIVE_STATUSES_SQL}) "
             f"AND {_DISPATCH_WAIT} LIMIT ?",
             self.caller,
@@ -1362,9 +1366,8 @@ class Roster:
         ):
             sender = row["source_actor"]
             if sender and row["at"] >= asked.get(sender, ("",))[0]:
-                asked[sender] = (row["at"], _snippet(row), "dispatch")
+                asked[sender] = (row["at"], row["id"], "run")
         # An archived Session keeps its open pair; it no longer waits on anyone.
-        live = {}
         self._prefetch_active_at(live, list(asked))
         asked = {sid: v for sid, v in asked.items() if sid != self.caller and live.get(sid) and not self.hidden(sid)}
         ranked = sorted(asked.items(), key=lambda kv: (kv[1][0], kv[0]), reverse=True)
@@ -1398,9 +1401,21 @@ class Roster:
         self._prefetch_sessions(wanted)
         self._prefetch_states([sid for sid in wanted if self._sessions.get(sid)], batch)
         self._prefetch_details(wanted, batch, ask_ids=[mid for _, (_, mid, kind) in shown_asks if kind == "message"])
+        # One winning Run per visible sender, not the entire count window.
+        # Slicing raw Markdown in SQL would change labels and footer handling.
+        run_ids = [rid for _, (_, rid, kind) in shown_asks if kind == "run"]
+        run_text = {}
+        for chunk in _chunks(run_ids, _IN_BATCH_SIZE):
+            for row in self.query(
+                "SELECT id, coalesce(message,prompt) content_text FROM agent_runs "
+                f"WHERE id IN ({_placeholders(len(chunk))})", *chunk,
+            ):
+                run_text[row["id"]] = _snippet(row)
         ask_rows = []
         for sid, (at, text, kind) in shown_asks:
-            if kind == "message":
+            if kind == "run":
+                text, kind = run_text.get(text, ""), "dispatch"
+            elif kind == "message":
                 text, kind = _snippet(self._bodies[text]), "dispatch"
             if self.session(sid):
                 ask_rows.append(

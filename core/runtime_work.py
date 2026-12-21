@@ -159,7 +159,8 @@ class _Registration:
     worker_started_at: dict[str, float] = field(default_factory=dict)
     backoff_deadlines: dict[str, float] = field(default_factory=dict)
     backoff_task: asyncio.Task[None] | None = None
-    expired_backoff_rewind_pending: bool = False
+    capacity_wake_pending: bool = False
+    rewind_at_end: bool = False
     scan_continuation_task: asyncio.Task[None] | None = None
     rewind_after_partitions: set[str] = field(default_factory=set)
     scan_started_at: float | None = None
@@ -172,6 +173,11 @@ class _Registration:
         # Count wake requests (including coalesced signals), not event-loop turns.
         count_runtime(self.token.lane, reason)
         self.event.set()
+
+
+# These handlers exclude occupied keys in SQL and emit one row per
+# partition. Continue by page, not once per completing worker.
+_PAGE_DRIVEN = (RuntimeWorkLane.SESSION_DELIVERIES, RuntimeWorkLane.DELEGATION_SAFETY_NET)
 
 
 _EVENT_LANES = {
@@ -551,7 +557,12 @@ class RuntimeWorkSupervisor:
             return
         registration.rewind_after_partitions.remove(partition)
         if registration.live:
-            registration.rewind_requested = True
+            if registration.token.lane in _PAGE_DRIVEN and (
+                registration.scan_cursor is not None or registration.scan_started_at is not None
+            ):
+                registration.rewind_at_end = True
+            else:
+                registration.rewind_requested = True
             registration.wake()
 
     async def run_sync(self, operation: Callable[[], _T]) -> _T:
@@ -688,6 +699,14 @@ class RuntimeWorkSupervisor:
             if registration is not None and registration.live:
                 if reset_cursor:
                     registration.rewind_requested = True
+                if lane in _PAGE_DRIVEN:
+                    # An occupied key is invisible to these scans. Retain a
+                    # durable hint for it until its owner releases.
+                    registration.rewind_after_partitions.update(registration.workers)
+                    if not reset_cursor and (registration.scan_cursor is not None or registration.scan_started_at is not None):
+                        # A new row can sort before the page already in flight.
+                        # Finish the tail first even under continuous traffic.
+                        registration.rewind_at_end = True
                 registration.wake("timer_wakes" if periodic else "immediate_wakes")
 
     def _owns_service_instance(self) -> bool:
@@ -723,7 +742,11 @@ class RuntimeWorkSupervisor:
                     - len(registration.workers),
                 )
                 if capacity <= 0:
+                    # A non-rearming worker can still own the last slot when
+                    # a fresh durable hint arrives. Keep it until admission.
+                    registration.capacity_wake_pending = True
                     break
+                registration.capacity_wake_pending = False
                 scan_workers = frozenset(registration.workers)
                 occupied = scan_workers.union(registration.backoff_deadlines)
                 rewinding = registration.rewind_requested
@@ -776,6 +799,11 @@ class RuntimeWorkSupervisor:
                     # Reset for the next real wake. Immediately scanning from the
                     # beginning would spin on occupied rows until their owner exits.
                     registration.scan_cursor = None
+                if not has_more and lane in _PAGE_DRIVEN:
+                    # No completion poll follows a final page in these lanes.
+                    # A new hint can refer to any key, even before this page.
+                    if not any(item.rearm_after_process for item in items):
+                        registration.scan_cursor = None
                 for item in items:
                     if item.cursor_only:
                         count_runtime(lane, "cursor_only")
@@ -826,16 +854,17 @@ class RuntimeWorkSupervisor:
                     )
                     registration.workers[partition] = task
                     registration.worker_started_at[partition] = self._monotonic()
-                if not has_more and registration.expired_backoff_rewind_pending:
-                    # A retry deadline releases admission capacity but must not pull
-                    # the forward cursor back over the same unavailable prefix. Finish
-                    # the current durable scan first, then coalesce all expired retries
-                    # into one bounded rewind. The store remains the retry inventory.
-                    registration.expired_backoff_rewind_pending = False
+                if not has_more and registration.rewind_at_end:
+                    # Finish the forward scan before revisiting expired retries
+                    # or hints for keys behind the cursor.
+                    registration.rewind_at_end = False
                     registration.rewind_requested = True
-                    if not registration.workers:
+                    if not registration.workers or lane in _PAGE_DRIVEN:
                         registration.wake()
-                if not has_more or len(registration.workers) >= self._lane_capacity:
+                if not has_more:
+                    break
+                if len(registration.workers) >= self._lane_capacity:
+                    registration.capacity_wake_pending = True
                     break
                 if not page_advanced:
                     # A broken/non-keyset handler cannot advance itself. A later
@@ -918,7 +947,8 @@ class RuntimeWorkSupervisor:
                 and self._active
                 and not self._stopping
                 and (
-                    should_backoff
+                    registration.capacity_wake_pending
+                    or (should_backoff and registration.token.lane not in _PAGE_DRIVEN)
                     or item.rearm_after_process
                     or registration.rewind_requested
                 )
@@ -978,7 +1008,12 @@ class RuntimeWorkSupervisor:
                     )
                     if partition_deadline > deadline
                 }
-                registration.expired_backoff_rewind_pending = True
+                # With no forward cursor the timer wake is already a full pass.
+                registration.rewind_at_end |= (
+                    registration.token.lane not in _PAGE_DRIVEN
+                    or registration.scan_cursor is not None
+                    or registration.scan_started_at is not None
+                )
             if (
                 completed
                 and registration.live
