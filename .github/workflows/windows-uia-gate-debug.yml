@@ -219,7 +219,8 @@ jobs:
               if ([string]$Text -cmatch $Allowed) { return [string]$Text }
               return 'rejected_text'
           }
-          $pathSet = '^[A-Za-z0-9:\\._~() -]{1,1024}\z'
+          # Optional verbatim prefix (\\?\ or \\?\UNC\): GetFinalPathNameByHandleW returns it.
+          $pathSet = '^(?:\\\\\?\\(?:UNC\\)?)?[A-Za-z0-9:\\._~() -]{1,1024}\z'
           $nameSet = '^[A-Za-z0-9._() -]{1,255}\z'
 
           # Read once with a 64 KiB + 1 ceiling, strict UTF-8, strict JSON object (no
