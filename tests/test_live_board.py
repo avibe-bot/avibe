@@ -64,7 +64,7 @@ def test_board_http_switch_and_role_floor(management_http):
         assert response.status_code == 200
         assert response.headers['Cache-Control'] == 'private, no-store'
         assert response.get_json() == dict(enabled=False, bots=[], sessions=[], truncated=False, omitted=0,
-                                           omitted_by_state=dict(stuck=0, go=0, wait=0, done=0))
+                                           omitted_by_state=dict(stuck=0, go=0, b=0, wait=0, done=0))
     panel = '/api/board/sessions/absent/dispatches'
     for role in ('owner', 'member'):
         response = management_http(role)('GET', panel)
@@ -148,7 +148,8 @@ def test_running_then_day_eligibility_then_failure_then_fresh_digest_then_wait_o
         'stale': ('done', 'system'), 'other': ('done', 'system'),
     }
     assert cards['running']['state_at'] == _stamp(NOW)
-    assert cards['stale']['line'] is None and cards['stale']['waits_on'] == 'the runner'
+    assert (cards['fresh']['line'], cards['fresh']['line_at']) == ('Its own account', NOW.isoformat())
+    assert cards['stale']['line'] is cards['stale']['line_at'] is None and cards['stale']['waits_on'] == 'the runner'
     assert cards['other']['line'] is cards['other']['waits_on'] is None
 
 
@@ -290,7 +291,7 @@ def test_only_permanent_bot_sessions_take_their_lane_display_name(db):
     assert (head['dispatched_by_session_id'], head['dispatched_by_title']) == (main, '歪比')
     assert [bot['name'] for bot in board['bots']] == ['歪比', 'Team']
     assert {c['session_id']: c['title'] for c in board['sessions']} == {
-        main: '歪比', team: 'Team', 'worker': 'Lane worker',
+        main: '歪比', team: 'Team', 'worker': None,
     }
 
 
@@ -307,6 +308,7 @@ def test_bot_sentence_fallback_and_unreadable_ancestor_never_supplies_a_lane_or_
     sid = _bot(db, 'team', 'Team')
     for s in ('parent', 'worker'):
         session(db, s, at=_stamp(OLD))
+    message(db, 'parent', 'parent-goal', 'user', 'Plan release', _stamp(OLD))
     _run(db, 'parent', sid, 'a')
     _run(db, 'worker', 'parent', 'b', 'a')
     _turn(db, 'worker')
@@ -314,7 +316,7 @@ def test_bot_sentence_fallback_and_unreadable_ancestor_never_supplies_a_lane_or_
     result = read_board(db, MEMBER, 'en', now=NOW)
     assert result['bots'] == [{'handle': 'team', 'name': 'Team', 'sentence': 'From the roster'}]
     card, = [c for c in result['sessions'] if not c['synthesized']]
-    assert card['lane_bot_handle'] == 'team' and card['dispatched_by_title'] == 'Lane parent'
+    assert card['lane_bot_handle'] == 'team' and card['dispatched_by_title'] == 'Plan release'
     # A Bot's shared transcript does not make a private queue entry public.
     db.execute(message_deliveries.insert().values(
         id='private', session_id=sid, priority='p1', state='queued', dispatch_sha256='d', snapshot_sha256='s',
@@ -334,6 +336,34 @@ def test_bot_sentence_fallback_and_unreadable_ancestor_never_supplies_a_lane_or_
     assert card['lane_bot_handle'] is card['dispatched_by_title'] is None
     with pytest.raises(PermissionError):
         read_board(db, VIEWER, 'en')
+
+
+def test_board_and_panel_prefer_deliberate_titles_then_who_goals_never_auto_titles(db):
+    session_digest.update_settings(db, {'enabled': True})
+    session(db, 'lead')
+    message(db, 'lead', 'plan', 'user', 'Review changes', _stamp(OLD))
+    for sid, source in [('human', 'user'), ('named', 'agent'), ('auto', 'backend'),
+                        ('derived', 'derived_first_prompt'), ('cleared', 'user'), ('empty', None)]:
+        session(db, sid)
+        _run(db, sid, 'lead', sid)
+        _turn(db, sid)
+        db.exec_driver_sql('UPDATE agent_sessions SET metadata_json=?, title=? WHERE id=?',
+                           (json.dumps({'title_source': source}), ' ' if sid == 'cleared' else f'Lane {sid}', sid))
+        if sid != 'empty':
+            message(db, sid, sid + '-first', 'harness', 'Original goal', _stamp(OLD))
+            message(db, sid, sid + '-next', 'user', 'Check [tests](file:///a)\nMore details', _stamp(NOW))
+    set_line(db, 'auto', 'Not the goal', NOW)
+    snapshot = read_snapshot(db, MEMBER, 'en', now=NOW)
+    expected = {'human': ('Lane human', 'deliberate'), 'named': ('Lane named', 'deliberate'),
+                'auto': ('Check tests', 'goal'), 'derived': ('Check tests', 'goal'),
+                'cleared': ('Check tests', 'goal'), 'empty': (None, None)}
+    for rows in (snapshot.feed['sessions'], dispatches(db, MEMBER, snapshot, 'lead')['rows']):
+        assert {c['session_id']: (c['title'], c['title_source']) for c in rows if c['session_id'] != 'lead'} == expected
+    auto = next(c for c in dispatches(db, MEMBER, snapshot, 'lead')['rows'] if c['session_id'] == 'auto')
+    head = dispatches(db, MEMBER, snapshot, 'auto')['self']
+    assert auto['line_at'] == head['line_at'] == _stamp(NOW)
+    assert (head['title'], head['title_source']) == expected['auto']
+    assert head['line'] == 'Not the goal' and head['dispatched_by_title'] == 'Review changes'
 
 
 def _busy_day(db):
@@ -383,12 +413,14 @@ def test_busy_day_folds_before_cutting_and_counts_each_descendants_own_state(db)
     assert {sid for sid, c in cards.items() if c['risen']} == {'orphan', 'leaf2', 'leaf3', 'leaf4', 'leaf5'}
     assert cards['orphan']['state'] == 'stuck' and cards['orphan']['dispatched_by_title'] is None
     assert cards['leaf4']['dispatched_by_session_id'] == 'mid0'
-    assert cards['leaf4']['dispatched_by_title'] == 'Lane mid0' and cards['leaf4']['lane_bot_handle'] == 'team'
-    assert cards['leaf5']['blocked'] and cards['leaf5']['asks_open'] == 1
+    assert cards['leaf4']['lane_bot_handle'] == 'team'
+    assert cards['leaf5']['state'] == 'wait' and cards['leaf5']['blocked'] and cards['leaf5']['asks_open'] == 1
     lead = cards['lead0']
     assert lead['state'] == 'go' and lead['line'] == 'Review the work' and lead['dispatched_by_title'] is None
-    assert lead['under_total'] == 262 and lead['under_counts'] == dict(s=1, g=1, w=1, d=259)
-    assert lead['under'] == ['s', 'g', 'w'] + ['d'] * 57
+    assert lead['line_at'] == _stamp(NOW)
+    assert lead['under'] == ['s', 'g', 'b'] + ['d'] * 57
+    assert lead['under_total'] == 262 and lead['under_counts'] == dict(s=1, g=1, b=1, w=0, d=259)
+    assert cards['leaf4']['dispatched_by_title'] is None
     assert cards['ses_team']['under'] == [] and 'ses_quiet' not in cards and len(board['bots']) == 2
     assert cards['top0']['under_total'] == 30 and cards['top0']['lane_bot_handle'] is None
     assert cards['yesterday']['synthesized'] and cards['yesterday']['state'] == 'go'
@@ -421,21 +453,37 @@ def test_dispatches_never_connect_through_a_private_chat(management_http, tmp_pa
     assert head['state'] == 'wait'
 
 
-def test_panel_lists_only_direct_dispatches_with_tree_states_then_five_latest_finishes(db):
+def test_panel_returns_thirty_latest_of_forty_finishes_and_counts_the_rest(db):
+    session_digest.update_settings(db, {'enabled': True})
+    session(db, 'lead')
+    for i in range(40):
+        sid = f'child{i}'
+        session(db, sid)
+        _run(db, sid, 'lead', sid)
+        _turn(db, sid, at=MIDNIGHT + timedelta(seconds=i))
+    panel = dispatches(db, OWNER, read_snapshot(db, OWNER, 'en', now=NOW), 'lead')
+    assert (len(panel['rows']), panel['finished_more']) == (30, 10)
+    assert [c['session_id'] for c in panel['rows']] == [f'child{i}' for i in range(39, 9, -1)]
+
+
+def test_panel_lists_only_direct_dispatches_with_tree_states_then_latest_finishes(db):
     _busy_day(db)
+    _ask(db, 'leaf7', 'not-blocking')
     snapshot = read_snapshot(db, OWNER, 'en', now=NOW)
     lead = dispatches(db, OWNER, snapshot, 'lead0')
     assert lead['line'] == 'Review the work'
     assert [(c['session_id'], c['state']) for c in lead['rows']] == [('mid1', 'go'), ('mid0', 'done')]
-    assert lead['rows'][1]['under_counts'] == dict(s=1, g=0, w=0, d=129)
+    assert lead['rows'][0]['under'] == ['g', 'b', 'w'] + ['d'] * 57
+    assert lead['rows'][0]['under_counts'] == dict(s=0, g=1, b=1, w=1, d=127)
+    assert lead['rows'][1]['under_counts'] == dict(s=1, g=0, b=0, w=0, d=129)
     assert lead['rows'][1]['under_total'] == 130 and lead['rows'][1]['under'][0] == 's'
     leaves = dispatches(db, OWNER, snapshot, 'mid1')
-    assert leaves['self'] == dict(session_id='mid1', title='Lane mid1', state='go', blocked=False, line=None,
-                                  state_at=_stamp(MIDNIGHT + timedelta(seconds=1)),
-                                  dispatched_by_session_id='lead0', dispatched_by_title='Lane lead0')
-    assert [c['session_id'] for c in leaves['rows']] == [f'leaf{i}' for i in (1, 5, 259, 257, 255, 253, 251)]
-    assert leaves['finished_more'] == 123 and not leaves['truncated']
-    assert leaves['rows'][1]['asks_open'] == 1 and leaves['rows'][1]['blocked']
+    assert leaves['self'] == dict(session_id='mid1', title=None, title_source=None, state='go', blocked=False, line=None,
+                                  line_at=None, state_at=_stamp(MIDNIGHT + timedelta(seconds=1)),
+                                  dispatched_by_session_id='lead0', dispatched_by_title=None)
+    assert [c['session_id'] for c in leaves['rows']] == [f'leaf{i}' for i in (1, 7, 5, *range(259, 199, -2))]
+    assert leaves['finished_more'] == 97 and not leaves['truncated']
+    assert leaves['rows'][2]['asks_open'] == 1 and leaves['rows'][2]['blocked']
     assert dispatches(db, OWNER, snapshot, 'gone') is None
     assert dispatches(db, OWNER, snapshot, 'ses_team')['rows'][0]['session_id'] == 'lead0'
 
@@ -559,7 +607,12 @@ def test_board_cap_keeps_idle_failure_and_blocked_wait_ahead_of_running_turns(db
     capped = read_board(db, OWNER, 'en', now=NOW)
     assert [c['session_id'] for c in capped['sessions']] == ['failed', 'ask', *(f'live-{i}' for i in range(198))]
     assert capped['total'] == 203
-    assert capped['omitted'] == 3 and capped['omitted_by_state'] == dict(stuck=0, go=2, wait=1, done=0)
+    assert capped['omitted'] == 3 and capped['omitted_by_state'] == dict(stuck=0, go=2, b=0, wait=1, done=0)
+    # Enough failures to push both waits off the board; count the blocker only once.
+    db.exec_driver_sql("UPDATE session_turns SET state='terminal', terminal_outcome='failed', terminal_at=? "
+                       "WHERE state='active'", (_stamp(NOW),))
+    capped = read_board(db, OWNER, 'en', now=NOW)
+    assert capped['omitted'] == 3 and capped['omitted_by_state'] == dict(stuck=1, go=0, b=1, wait=1, done=0)
 
 
 def test_full_source_window_marks_board_incomplete_even_if_only_one_session_survives(db):
@@ -611,15 +664,15 @@ def test_history_reads_are_keyed_and_live_work_survives_full_daily_window(db):
     board = snapshot.feed
     assert dispatches(db, OWNER, snapshot, '0')['self']['state'] == 'done'
     assert any('SEARCH session_turns ' in p and 'session_id=?' in p and 'COVERING' in p for p in plans), plans
-    assert board['omitted'] == 3 and board['omitted_by_state'] == dict(stuck=0, go=0, wait=0, done=3)
+    assert board['omitted'] == 3 and board['omitted_by_state'] == dict(stuck=0, go=0, b=0, wait=0, done=3)
     cards = {c['session_id']: c for c in board['sessions']}
     assert len(cards) == 200 and cards['overnight']['state'] == 'go'
     assert cards['queue']['state'] == 'wait'
     for key in ('ix_session_turns_terminal_session', 'uq_session_turns_live_session', 'ix_session_turns_session_created',
                 'ix_message_deliveries_recovery_owner', 'ix_session_delegations_pending', 'ix_session_envelopes_unanswered',
-                'ix_definitions_armed_kind', 'ix_who_runs_outgoing'):
+                'ix_definitions_armed_kind', 'ix_who_runs_outgoing', 'ix_delegations_recipient_message'):
         assert any('SEARCH' in p and key in p for p in plans), sorted(plans)
-    for key in ('ix_agent_runs_session_parent_lookup', 'ix_who_messages_legacy'):
+    for key in ('ix_agent_runs_session_parent_lookup', 'ix_who_messages_legacy', 'ix_who_runs_incoming'):
         assert any('SEARCH' in p and key in p and 'session_id=?' in p for p in plans), sorted(plans)
     assert any('SEARCH w ' in p and 'session_id=?' in p for p in plans), sorted(plans)
     assert any('SEARCH r ' in p and 'status=?' in p for p in plans), sorted(plans)
