@@ -128,6 +128,11 @@ async def test_resume_reuses_the_committed_transcript_without_consuming_an_input
 
 @pytest.mark.parametrize(("protocol", "model", "tail", "expected"), [
     ("anthropic", "claude-fable-5-2", "answer", None),
+    ("anthropic", "claude-mythos", "answer", None),
+    ("anthropic", "claude-mythos-preview", "answer", None),
+    ("anthropic", "claude-mythos-preview-20260401", "answer", None),
+    ("anthropic", "claude-mythoslike", "answer", "assistant"),
+    ("anthropic", "claude-fable-5-2", "ordinary_run", "assistant"),
     ("anthropic", "claude-sonnet-4-6", "interrupted_after_answer", None),
     ("anthropic", "claude-opus-5-5", "empty", None),
     ("anthropic", "claude-opus-5-5", "checkpoint", "user"),
@@ -141,7 +146,7 @@ async def test_resume_reuses_the_committed_transcript_without_consuming_an_input
     ("google", "gemini-3-pro", "answer", "model"),
 ])
 async def test_resume_uses_the_rendered_protocol_tail(protocol, model, tail, expected):
-    """A fresh Agent resumes committed rows; the transport alone is replaced."""
+    """Check dispatch and local accounting against the actual rendered protocol tail."""
     import json
     import httpx
     from core.agent_core.ai.registry import create_adapter
@@ -173,14 +178,27 @@ async def test_resume_uses_the_rendered_protocol_tail(protocol, model, tail, exp
         bodies.append(json.loads(request.content))
         return httpx.Response(400, json={"error": {"message": "test transport"}})
 
+    class Prefill(Hooks):
+        async def before_model(self, request, ctx):
+            # Exercise the same assistant tail on a consuming run, not a transcript replay.
+            return replace(request, messages=(*request.messages, assistant("old reply")))
+
     endpoint = replace(ENDPOINT, protocol=protocol, model_id=model)
     async with httpx.AsyncClient(transport=httpx.MockTransport(capture)) as client:
         adapter = create_adapter(protocol, client=client)
-        agent = make_agent(adapter, store=store)
+        if tail == "ordinary_run":
+            agent = make_agent(adapter, store=store, hooks=[Prefill()])
+            stream = agent.run(input_row("new", "next"), turn_id="new")
+        else:
+            agent = make_agent(adapter, store=store, context=ContextConfig())
+            stream = agent.resume(input_row("control", "ignored"), turn_id="retry")
         agent.models = FakeModelRouter(adapter, [replace(SELECTION, endpoint=endpoint)])
-        events = [event async for event in agent.resume(input_row("control", "ignored"), turn_id="retry")]
+        clocks = (await store.load_for_run("session")).response_clocks
+        events = [event async for event in stream]
     if expected is None:
         assert not bodies
+        assert not agent._attempts
+        assert agent._last_model_at == clocks
         assert events[-1].reason == "error" and events[-1].cause.origin == "local"
         assert events[-1].cause.kind == "UnsupportedResume"
         return
