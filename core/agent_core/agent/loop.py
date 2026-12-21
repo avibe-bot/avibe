@@ -84,6 +84,7 @@ from core.agent_core.ai.provider import (
     ProviderError,
     Refusal,
     ThreadObservation,
+    UnsupportedResume,
     TextDelta,
     ThinkingDelta,
 )
@@ -635,9 +636,10 @@ class Agent:
             return RequestPreview(snapshot, "preparation_error", error=wire, **facts)
         return RequestPreview(snapshot, "ready", wire=wire, **facts)
 
-    def run(self, input: AgentInput, *, turn_id: str) -> AsyncIterator[AgentEvent]:
+    def run(self, input: AgentInput, *, turn_id: str, turn_inputs: Iterable[int] = ()) -> AsyncIterator[AgentEvent]:
         input = deepcopy(input)
-        return self._pump(turn_id, lambda emit: self._drive(emit, input, consume=True))
+        pins = set(turn_inputs)
+        return self._pump(turn_id, lambda emit: self._drive(emit, input, consume=True, pins=pins))
 
     def resume(
         self,
@@ -842,6 +844,7 @@ class Agent:
         input: AgentInput,
         *,
         consume: bool,
+        pins: set[int] | None = None,
     ) -> None:
         """One run of ``input`` or one transcript-only continuation."""
         loaded = False
@@ -877,7 +880,7 @@ class Agent:
                 self._committed_state = deepcopy(self._ctx.state)
                 self._unproductive = 0
                 if consume:
-                    self._turn_inputs = set()
+                    self._turn_inputs = pins or set()
                 self._attempts = []
                 # The Session's earlier opaque refusals hold from this run's first request.
                 self._refusals = _Refusals(opaque=set(projection.opaque_refused))
@@ -898,7 +901,7 @@ class Agent:
                     await self._consume(input)
                 # A resumed transcript keeps its queue behind the next response (``resume``).
                 self._outcome.primary(
-                    await self._loop(system, emit, selected, discard_silent_final=consume, steerable=consume)
+                    await self._loop(system, emit, selected, transcript_resume=not consume)
                 )
             except _Ended:
                 self._outcome.primary("ended_by_hook")
@@ -1088,6 +1091,7 @@ class Agent:
         purpose: Literal["conversation", "side_turn"] = "conversation",
         after: Sequence[Message] = (),
         steerable: bool = False,
+        transcript_resume: bool = False,
     ) -> AsyncIterator[tuple[Done | ProviderError, dict[str, Tool]]]:
         """One model request with its transient retries.
 
@@ -1167,6 +1171,7 @@ class Agent:
                         self.session_id if purpose == "conversation" else None,
                         ordinary_retry=len(self._attempts) > first,
                         carry_projection=self._carry_projection,
+                        transcript_resume=transcript_resume,
                     )
                     request = replace(request, thread_observation=observation)
                     if cache is not None:
@@ -1224,6 +1229,10 @@ class Agent:
                             await emit(AssistantThinkingDelta, delta=event.delta)
                     if terminal is None:
                         terminal = ProviderError("unknown", "Provider stream ended without a terminal event.", False)
+                    if isinstance(terminal, UnsupportedResume):
+                        # No send, attempt, source failure, or cache clock update.
+                        yield terminal, tools
+                        return
                     if self.context is not None:
                         served = terminal.message if isinstance(terminal, Done) else terminal.partial
                         upstream = served.origin if served is not None else endpoint_origin(request.endpoint)
@@ -1478,17 +1487,24 @@ class Agent:
         emit: Callable[..., Awaitable[None]],
         selected: ModelSelection,
         *,
-        discard_silent_final: bool,
-        steerable: bool,
+        transcript_resume: bool,
     ) -> RunEndReason:
         """``steerable``: the first request may take queued steers. Each later request may when the boundary before
         it drained them, so one that arrives before the request is sent still makes it (``_compose``)."""
+        discard_silent_final = steerable = not transcript_resume
         first_selection: Optional[ModelSelection] = selected
         length_tool_retries = 0
         while True:
             malformed_recovery: Optional[tuple[ProviderError, dict[str, Tool], ContextEntry]] = None
-            async with self._model(system, emit, first_selection, steerable=steerable) as (terminal, tools):
+            async with self._model(
+                system, emit, first_selection, steerable=steerable,
+                transcript_resume=transcript_resume and first_selection is not None,
+            ) as (terminal, tools):
                 first_selection = None
+                if isinstance(terminal, UnsupportedResume):
+                    decided = self._outcome.primary("error")
+                    await self._error(emit, "UnsupportedResume", terminal.message, "local", cause=decided)
+                    return "error"
                 if isinstance(terminal, ProviderError):
                     malformed = terminal.malformed_tool_calls
                     if terminal.partial is not None and malformed:

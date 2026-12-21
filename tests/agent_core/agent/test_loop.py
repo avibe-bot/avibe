@@ -126,6 +126,92 @@ async def test_resume_reuses_the_committed_transcript_without_consuming_an_input
     assert second[0].seq == first[-1].seq + 1
 
 
+@pytest.mark.parametrize(("protocol", "model", "tail", "expected"), [
+    ("anthropic", "claude-fable-5-2", "answer", None),
+    ("anthropic", "claude-mythos", "answer", None),
+    ("anthropic", "claude-mythos-preview", "answer", None),
+    ("anthropic", "claude-mythos-preview-20260401", "answer", None),
+    ("anthropic", "claude-mythoslike", "answer", "assistant"),
+    ("anthropic", "claude-fable-5-2", "ordinary_run", "assistant"),
+    ("anthropic", "claude-sonnet-4-6", "interrupted_after_answer", None),
+    ("anthropic", "claude-opus-5-5", "empty", None),
+    ("anthropic", "claude-opus-5-5", "checkpoint", "user"),
+    ("anthropic", "claude-opus-5-5", "edited_checkpoint", "user"),
+    ("anthropic", "claude-opus-5-5", "open_tool", "user"),
+    ("anthropic", "claude-opus-5-5", "interrupted", "user"),
+    ("anthropic", "claude-sonnet-4-5", "answer", "assistant"),
+    ("anthropic", "compatible", "answer", "assistant"),
+    ("openai_chat", "gpt-5", "answer", "assistant"),
+    ("openai_responses", "gpt-5", "answer", "assistant"),
+    ("google", "gemini-3-pro", "answer", "model"),
+])
+async def test_resume_uses_the_rendered_protocol_tail(protocol, model, tail, expected):
+    """Check dispatch and local accounting against the actual rendered protocol tail."""
+    import json
+    import httpx
+    from core.agent_core.ai.registry import create_adapter
+    from core.agent_core.harness.context import compaction_payload
+    from core.agent_core.harness.projection import context_view
+    from tests.agent_core.fakes import SELECTION
+
+    store = InMemoryTranscriptStore()
+    if tail != "empty":
+        await store.consume_input("session", "earlier", user("original"))
+    if tail in {"answer", "interrupted_after_answer", "checkpoint", "edited_checkpoint"}:
+        await store.append_response("session", assistant("old reply"), final=True)
+    if tail in {"interrupted", "interrupted_after_answer", "checkpoint", "edited_checkpoint"}:
+        await store.append_response("session", assistant("cut", stop_reason="error"), final=False)
+    if tail == "open_tool":
+        await store.append_response("session", assistant(calls=[ToolCallBlock("a", "echo", {})]), final=False)
+    if tail in {"checkpoint", "edited_checkpoint"}:
+        view = context_view(await store.load("session"))
+        payload = compaction_payload(
+            view, 2, mode="normal", reason="threshold", checkpoint="checkpoint body", state=(),
+            earlier_record=None, tokens_before=100, threshold=90, window=200, summarizer=None, usage=None,
+        )
+        if tail == "edited_checkpoint":
+            payload["kept_responses"] = [view.units[1].seq]
+        await store.append_payload("session", "compaction", payload)
+    bodies = []
+
+    def capture(request):
+        bodies.append(json.loads(request.content))
+        return httpx.Response(400, json={"error": {"message": "test transport"}})
+
+    class Prefill(Hooks):
+        async def before_model(self, request, ctx):
+            # Exercise the same assistant tail on a consuming run, not a transcript replay.
+            return replace(request, messages=(*request.messages, assistant("old reply")))
+
+    endpoint = replace(ENDPOINT, protocol=protocol, model_id=model)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(capture)) as client:
+        adapter = create_adapter(protocol, client=client)
+        if tail == "ordinary_run":
+            agent = make_agent(adapter, store=store, hooks=[Prefill()])
+            stream = agent.run(input_row("new", "next"), turn_id="new")
+        else:
+            agent = make_agent(adapter, store=store, context=ContextConfig())
+            stream = agent.resume(input_row("control", "ignored"), turn_id="retry")
+        agent.models = FakeModelRouter(adapter, [replace(SELECTION, endpoint=endpoint)])
+        clocks = (await store.load_for_run("session")).response_clocks
+        events = [event async for event in stream]
+    if expected is None:
+        assert not bodies
+        assert not agent._attempts
+        assert agent._last_model_at == clocks
+        assert events[-1].reason == "error" and events[-1].cause.origin == "local"
+        assert events[-1].cause.kind == "UnsupportedResume"
+        return
+    assert bodies, events[-1]
+    body = bodies[0]
+    items = body[{"openai_responses": "input", "google": "contents"}.get(protocol, "messages")]
+    assert items[-1]["role"] == expected
+    if "checkpoint" in tail:
+        assert "checkpoint body" in str(items[-1])
+    if tail == "open_tool":
+        assert items[-1]["content"][0]["type"] == "tool_result"
+
+
 async def test_resume_uses_only_explicit_source_turn_inputs_for_a_fresh_agent():
     store = InMemoryTranscriptStore()
     first = await store.consume_input("session", "first", user("first"))

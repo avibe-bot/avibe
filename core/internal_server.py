@@ -1791,6 +1791,12 @@ def create_app(
         from core.backend_failure_retry import retry_binding
 
         failure_retry = retry_binding(delivery)
+        if failure_retry and failure_retry.get("carry_wake") and (
+            delivery["state"] == "queued" or len(failure_retry["delivery_ids"]) > 1
+        ):
+            await manager.retry_carried_inputs(delivery)
+            if delivery["state"] == "queued":
+                return JSONResponse(status_code=202, content={"ok": True, "delivery_id": delivery_id})
         if delivery["state"] != "reserved" and not (
             retry_binding(delivery, unclaimed_only=True) and delivery["state"] == "queued"
         ):

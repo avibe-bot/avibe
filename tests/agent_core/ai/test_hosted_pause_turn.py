@@ -152,7 +152,11 @@ async def test_a_paused_response_continues_as_one_response_pinned_to_its_source_
                              stop_reason="end_turn", input_tokens=300, output_tokens=20, searches=1)
         return httpx.Response(200, headers=_served(), text=body)
 
-    sent, events = await _stream(answer)
+    from core.agent_core.ai.provider import ThreadObservation
+
+    # A pause inside a transcript resume is still an intentional assistant tail.
+    request = replace(_request(), thread_observation=ThreadObservation(None, transcript_resume=True))
+    sent, events = await _stream(answer, request)
 
     assert len(sent) == 2
     first, continued = (json.loads(wire.content) for wire in sent)
