@@ -1,13 +1,13 @@
 """Failed model request artifacts (``core/agent_core/ai/request_artifacts.py``).
 
-Inside a capture scope every model request ``drive_sse_stream`` sends is written before it goes out, as the exact
-``httpx.Request.content``. A semantically successful one is removed; every other ending is kept with typed facts
-and the raw response read. Outside a scope nothing is written.
+Inside a capture scope only non-successes are published, with the exact request, typed facts and bounded response.
+Successful requests never touch disk for capture. Outside a scope nothing is staged.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import subprocess
@@ -21,7 +21,7 @@ from typing import Any, Callable
 import httpx
 import pytest
 
-from core.agent_core.ai import request_artifacts
+from core.agent_core.ai import _common, request_artifacts
 from core.agent_core.ai.provider import Done, ModelEndpoint, ModelRequest, ProviderError
 from core.agent_core.ai.registry import create_adapter
 from core.agent_core.ai.request_artifacts import (
@@ -35,7 +35,8 @@ from core.agent_core.ai.request_artifacts import (
 )
 from core import private_fs
 from core.agent_core.cancel import CancelToken
-from core.agent_core.messages import TextBlock, UserMessage
+from core.agent_core.messages import AssistantMessage, Origin, TextBlock, UserMessage
+from core.read_attribution import read_stats_snapshot
 from tests.agent_core.ai.test_hosted_pause_turn import _request as _anthropic_hub_request
 from tests.agent_core.ai.test_hosted_pause_turn import _response, _served, _text
 from tests.fake_pid_helpers import fake_pid
@@ -102,6 +103,19 @@ def _kept(store: RequestArtifactStore) -> list[dict[str, Any]]:
     return store.entries()
 
 
+def _io() -> dict[str, int]:
+    return read_stats_snapshot()["logical"]["request_artifact_io"]
+
+
+def _assert_request(store, meta, wire):
+    directory = store.path(meta["id"])
+    assert (directory / REQUEST_FILE).read_bytes() == wire.content
+    assert meta["request"]["body_sha256"] == hashlib.sha256(wire.content).hexdigest()
+    assert meta["request"]["body_bytes"] == len(wire.content)
+    assert meta["finished_at"] and meta["state"] != "pending"
+    assert request_artifacts._owner_alive(meta["owner"])
+
+
 @pytest.fixture
 def store(tmp_path: Path) -> RequestArtifactStore:
     return RequestArtifactStore(tmp_path / "state" / "model-requests")
@@ -113,13 +127,14 @@ async def test_a_refused_request_keeps_the_exact_bytes_sent_with_typed_facts_onl
     """Every adapter goes through the shared driver: the kept body is the transport's own bytes, and the metadata
     names the hop without its credential, the URL's query, or the provider's message."""
 
-    sent, events = await _run(_direct_request(protocol), lambda _: httpx.Response(status, json=REFUSAL), store)
+    response = httpx.Response(status, json=REFUSAL)
+    sent, events = await _run(_direct_request(protocol), lambda _: response, store)
 
     assert isinstance(events[-1], ProviderError)
     (meta,) = _kept(store)
     directory = store.path(meta["id"])
-    assert (directory / REQUEST_FILE).read_bytes() == sent[0].content
-    assert json.loads((directory / RESPONSE_FILE).read_bytes()) == REFUSAL
+    _assert_request(store, meta, sent[0])
+    assert (directory / RESPONSE_FILE).read_bytes() == response.content
     assert meta["state"] == "failed"
     assert meta["outcome"] == {
         "kind": "http_error", "error_kind": events[-1].kind, "http_status": status, "exception_type": None,
@@ -127,7 +142,6 @@ async def test_a_refused_request_keeps_the_exact_bytes_sent_with_typed_facts_onl
     assert meta["session_id"] == "ses_artifacts" and meta["turn_id"] == "trn_artifacts"
     assert meta["avibe_version"] == "9.9.9"
     assert meta["request"]["protocol"] == protocol and meta["request"]["model"] == ENDPOINTS[protocol][1]
-    assert meta["request"]["body_bytes"] == len(sent[0].content)
     assert meta["response"]["read_to_end"] and not meta["response"]["truncated"]
     text = (directory / META_FILE).read_text()
     assert SECRET not in text and PROMPT not in text and "?" not in meta["request"]["url"]
@@ -143,7 +157,7 @@ async def test_a_request_that_never_got_a_response_is_kept_as_a_network_error(st
 
     assert isinstance(events[-1], ProviderError)
     (meta,) = _kept(store)
-    assert (store.path(meta["id"]) / REQUEST_FILE).read_bytes() == sent[0].content
+    _assert_request(store, meta, sent[0])
     assert not (store.path(meta["id"]) / RESPONSE_FILE).exists()
     assert meta["outcome"]["kind"] == "network_error" and meta["outcome"]["exception_type"] == "ConnectError"
 
@@ -171,10 +185,9 @@ async def test_a_stream_that_ends_in_an_error_after_http_200_is_kept_with_its_en
     assert meta["outcome"]["kind"] == "stream_error" and meta["outcome"]["http_status"] == 200
     assert meta["response"]["truncated"] and meta["response"]["truncation"] == "middle"
     assert meta["response"]["omitted_bytes"] == len(body.encode()) - len(kept)
-    assert kept.startswith(b'data: {"type": "message_start"')
-    assert kept.endswith(body.encode()[-200:]) and b"overloaded_error" in kept
+    assert kept == body.encode()[:STREAM_HEAD_BYTES] + body.encode()[-STREAM_TAIL_BYTES:]
     assert meta["response"]["headers"]["x-avibe-served-hop"]
-    assert (store.path(meta["id"]) / REQUEST_FILE).read_bytes() == sent[0].content
+    _assert_request(store, meta, sent[0])
 
 
 async def test_an_error_body_is_kept_whole_up_to_its_limit_and_the_cut_is_stated(store, monkeypatch):
@@ -191,8 +204,7 @@ async def test_an_error_body_is_kept_whole_up_to_its_limit_and_the_cut_is_stated
 
 
 async def test_a_successful_request_and_a_paused_sub_request_are_not_kept(store):
-    """A ``Done`` removes its request; so does an Anthropic ``pause_turn`` sub-request that ended normally, while a
-    continuation that then fails is kept on its own."""
+    """Normal pause and Done write nothing; a continuation that fails is kept on its own."""
 
     def answer(number: int) -> httpx.Response:
         if number == 1:
@@ -204,22 +216,23 @@ async def test_a_successful_request_and_a_paused_sub_request_are_not_kept(store)
         return httpx.Response(200, headers=_served(), text=body)
 
     calls = iter(range(1, 10))
+    before = _io()
     sent, events = await _run(_anthropic_hub_request(), lambda _: answer(next(calls)), store, gateway=True)
 
     assert len(sent) == 2 and isinstance(events[-1], Done)
-    assert _kept(store) == []
+    assert not store.root.exists() and _io() == before
 
     calls = iter((1, 3))
     sent, events = await _run(_anthropic_hub_request(), lambda _: answer(next(calls)), store, gateway=True)
 
     assert len(sent) == 2 and isinstance(events[-1], ProviderError)
     (meta,) = _kept(store)
-    assert (store.path(meta["id"]) / REQUEST_FILE).read_bytes() == sent[1].content
+    _assert_request(store, meta, sent[1])
 
 
 async def test_a_refusal_response_keeps_its_request_and_response_artifacts_under_failed_retention(store):
     """A model refusal ends as HTTP 200 SSE ``Done(stop_reason='refusal')``; keep its request/response artifact
-    under the same retention as a provider error while non-refusal ``Done`` responses are still deleted."""
+    under the same retention as a provider error while non-refusal ``Done`` responses are discarded."""
 
     refusal_events = [
         {"type": "message_start", "message": {"usage": {"input_tokens": 12}}},
@@ -254,11 +267,11 @@ async def test_a_refusal_response_keeps_its_request_and_response_artifacts_under
         "http_status": 200,
         "exception_type": None,
     }
-    assert (store.path(meta["id"]) / REQUEST_FILE).read_bytes() == sent[0].content
+    _assert_request(store, meta, sent[0])
     kept_response = (store.path(meta["id"]) / RESPONSE_FILE).read_bytes()
-    assert b"reasoning_extraction" in kept_response
+    assert kept_response == refusal_body.encode()
 
-    # Ordinary non-refusal Done responses are still deleted as before.
+    # Ordinary non-refusal Done responses leave the earlier failure alone.
     ok_body = _response(_text("answered"), stop_reason="end_turn", input_tokens=10, output_tokens=2)
     await _run(
         _anthropic_hub_request(),
@@ -276,10 +289,12 @@ async def test_a_cancelled_request_is_kept_as_cancelled(store):
         cancel.cancel("stop")
         return httpx.Response(200, headers=_served(), text=_response(_text("x"), stop_reason="end_turn", input_tokens=1, output_tokens=1))
 
-    _, events = await _run(_anthropic_hub_request(), answer, store, gateway=True, cancel=cancel)
+    sent, events = await _run(_anthropic_hub_request(), answer, store, gateway=True, cancel=cancel)
 
     assert isinstance(events[-1], ProviderError) and events[-1].kind == "aborted"
     (meta,) = _kept(store)
+    _assert_request(store, meta, sent[0])
+    assert not (store.path(meta["id"]) / RESPONSE_FILE).exists()
     assert meta["state"] == "cancelled" and meta["outcome"]["kind"] == "cancelled"
 
 
@@ -298,111 +313,149 @@ async def test_a_request_whose_consumer_stopped_reading_is_unknown_to_every_read
 
     (meta,) = _kept(store)
     on_disk = json.loads((store.path(meta["id"]) / META_FILE).read_text())
-    assert on_disk["state"] == "unknown" and on_disk["outcome"]["kind"] == "unknown"
-    assert (store.path(meta["id"]) / REQUEST_FILE).read_bytes() == sent[0].content
-
-
-async def test_a_request_still_streaming_is_pending_to_every_reader(store):
-    """The other side of the same rule: while the stream is open the entry is active and reads ``pending``."""
-
-    body = _response(_text("partial"), stop_reason="end_turn", input_tokens=1, output_tokens=1)
-    seen: list[tuple[str, str, bool]] = []
-
-    def look(event: Any) -> bool:
-        if not seen:
-            (meta,) = _kept(store)
-            on_disk = json.loads((store.path(meta["id"]) / META_FILE).read_text())
-            # This process reads its active set; another process reads the disk and whether the owner lives.
-            seen.append((meta["state"], on_disk["state"], request_artifacts._owner_alive(on_disk["owner"])))
-        return False
-
-    await _run(
-        _anthropic_hub_request(), lambda _: httpx.Response(200, headers=_served(), text=body), store, gateway=True,
-        consume=look,
-    )
-
-    assert seen == [("pending", "pending", True)]
-    assert _kept(store) == []
-
-
-def _blocked_begin(monkeypatch) -> tuple[threading.Event, threading.Event]:
-    entered, release = threading.Event(), threading.Event()
-    begin = RequestArtifactStore.begin
-
-    def slow(self, meta, body):
-        entered.set()
-        release.wait(5)
-        return begin(self, meta, body)
-
-    monkeypatch.setattr(RequestArtifactStore, "begin", slow)
-    return entered, release
+    assert on_disk["state"] == "unknown"
+    assert on_disk["outcome"] == {"kind": "unknown", "error_kind": None, "http_status": None, "exception_type": None}
+    assert (store.path(meta["id"]) / RESPONSE_FILE).read_bytes() == body.encode()
+    _assert_request(store, meta, sent[0])
 
 
 async def _drain_worker() -> None:
     await asyncio.get_running_loop().run_in_executor(request_artifacts._worker(), lambda: None)
 
 
-@pytest.mark.parametrize("landed_first", [False, True], ids=["cancelled-before-write-lands", "write-lands-first"])
-async def test_a_task_cancelled_while_its_pending_write_runs_sends_nothing_and_settles_it(store, monkeypatch, landed_first):
-    """Whichever comes second, the write landing or the cancellation, settles the attempt: never sent, never active,
-    and ``cancelled`` / ``not_sent`` for every reader."""
+async def test_success_neither_hashes_nor_writes_nor_waits_for_the_worker(store, monkeypatch):
+    request = _direct_request("anthropic")
+    body = _response(_text("ok"), stop_reason="end_turn", input_tokens=1, output_tokens=1)
 
-    loop = asyncio.get_running_loop()
-    entered, release = threading.Event(), threading.Event()
-    tasks: list[asyncio.Task] = []
-    begin = RequestArtifactStore.begin
+    def answer(_):
+        assert not store.root.exists()
+        return httpx.Response(200, text=body)
 
-    def slow(self, meta, body):
-        entered.set()
-        release.wait(5)
-        artifact_id = begin(self, meta, body)
-        if landed_first:
-            # Queued on the loop before the write's own result: the task sees the cancellation after it landed.
-            loop.call_soon_threadsafe(tasks[0].cancel)
-        return artifact_id
+    # Account for the adapter's JSON envelope so the actual POST is exactly 600 KiB.
+    sample, _ = await _run(request, answer, None)
+    size = 600 * 1024
+    request = replace(request, system=request.system + "x" * (size - len(sample[0].content)))
+    hashed = []
+    sha256 = hashlib.sha256
 
-    monkeypatch.setattr(RequestArtifactStore, "begin", slow)
-    sent: list[httpx.Request] = []
-    tasks.append(asyncio.create_task(
-        _run(_direct_request("anthropic"), lambda wire: sent.append(wire) or httpx.Response(400), store)
-    ))
-    await asyncio.to_thread(entered.wait, 5)
-    if not landed_first:
-        tasks[0].cancel()
-        await asyncio.sleep(0)
-    release.set()
-    with pytest.raises(asyncio.CancelledError):
-        await tasks[0]
+    def observe(data=b"", **kwargs):
+        if len(data) == size:
+            hashed.append(threading.current_thread().name)
+        return sha256(data, **kwargs)
+
+    monkeypatch.setattr(hashlib, "sha256", observe)
+    before = _io()
+    held = _Held()
+    held.hold()
+    try:
+        with capture_model_requests(store):
+            sent, events = await asyncio.wait_for(_run(request, answer, None), timeout=2)
+        assert not held.blocker.done() and isinstance(events[-1], Done)
+        assert len(sent) == 1 and len(sent[0].content) == size
+    finally:
+        await held.release()
+    assert not store.root.exists() and not hashed
+    assert _io() == before
+
+
+@pytest.mark.parametrize("ending", ["pin_unavailable", "refused", "http_error", "refusal", "close"])
+@pytest.mark.parametrize("private", [True, False])
+async def test_speculative_payloads_need_a_classified_non_private_failure(store, ending, private):
+    origin = Origin("anthropic", "anthropic", "model")
+    assembler = _common.StreamAssembler(origin=origin, protocol="anthropic")
+    sent = []
+    if ending == "pin_unavailable":
+        response = httpx.Response(409, json={"error": {"type": "model_hub_pin_unavailable", "code": ending}})
+    elif ending in ("refused", "http_error"):
+        response = httpx.Response(400, json=REFUSAL)
+    else:
+        response = httpx.Response(200, headers=_served(), content=b"data: payload\n\n")
+
+    def answer(wire):
+        sent.append(wire)
+        return response
+
+    async def translate(events):
+        async for event in events:
+            if ending == "close":
+                yield event
+            else:
+                yield Done(AssistantMessage((), origin, "refusal"))
+
+    before = _io()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(answer)) as client:
+        with capture_model_requests(store):
+            stream = _common.drive_sse_stream(
+                client, method="POST", url="https://hub.invalid/messages", json_body={"prompt": PROMPT},
+                headers={_common.PIN_SOURCE_HEADER: "src_direct0001"}, cancel=CancelToken(), assembler=assembler,
+                endpoint=_anthropic_hub_request().endpoint, resolver=None, gateway=True, translate=translate,
+                refused=lambda _: ending == "refused", private_failure=lambda: private,
+            )
+            async with aclosing(stream):
+                event = await anext(stream)
     await _drain_worker()
+    if ending == "pin_unavailable":
+        assert isinstance(event, _common.PinUnavailable)
+    elif ending == "refused":
+        assert event is _common.REFUSED
+    elif ending == "http_error":
+        assert isinstance(event, ProviderError)
+    elif ending == "refusal":
+        assert isinstance(event, Done)
+    else:
+        assert event.data == "payload"
+    if private or ending == "close":
+        assert _io() == before and not store.root.exists() and store.entries() == []
+    else:
+        (meta,) = store.entries()
+        assert meta["outcome"]["kind"] == ("http_error" if ending == "refused" else ending)
+        assert meta["outcome"]["http_status"] == response.status_code
+        _assert_request(store, meta, sent[0])
+        assert (store.path(meta["id"]) / RESPONSE_FILE).read_bytes() == response.content
 
-    assert sent == []
-    (meta,) = _kept(store)
-    assert meta["state"] == "cancelled" and meta["outcome"]["kind"] == "not_sent"
-    assert meta["id"] not in request_artifacts._ACTIVE
 
-
-async def test_a_turn_stopped_while_its_pending_write_runs_sends_nothing(store, monkeypatch):
-    """A Stop (the CancelToken) that arrives during the pending write is seen before the send: no provider work."""
-
-    entered, release = _blocked_begin(monkeypatch)
+@pytest.mark.parametrize("phase", ["headers", "http_body", "sse", "read_error"])
+async def test_unclassified_speculative_interruptions_write_nothing(store, phase):
+    """A false privacy flag before classification is not permission to persist a partial exchange."""
     cancel = CancelToken()
-    sent: list[httpx.Request] = []
+    interrupted = []
 
-    async def stop() -> None:
-        await asyncio.to_thread(entered.wait, 5)
-        cancel.cancel("stop")
-        release.set()
+    class PartialBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b": private stream\n\n" if phase == "sse" else b'{"error":"private'
+            # The transport has consumed the first chunk and asked for another.
+            interrupted.append(phase)
+            if phase == "read_error":
+                raise httpx.ReadError("connection reset")
+            cancel.cancel("stop")
+            await asyncio.Event().wait()
 
-    stopping = asyncio.create_task(stop())
-    _, events = await _run(
-        _direct_request("anthropic"), lambda wire: sent.append(wire) or httpx.Response(400), store, cancel=cancel
-    )
-    await stopping
+    async def answer(wire):
+        if phase == "headers":
+            interrupted.append(phase)
+            cancel.cancel("stop")
+            await asyncio.Event().wait()
+        return httpx.Response(200 if phase == "sse" else 400, headers=_served(), stream=PartialBody())
 
-    assert sent == [] and isinstance(events[-1], ProviderError) and events[-1].kind == "aborted"
-    (meta,) = _kept(store)
-    assert meta["state"] == "cancelled" and meta["outcome"]["kind"] == "not_sent"
-    assert meta["id"] not in request_artifacts._ACTIVE
+    origin = Origin("anthropic", "anthropic", "model")
+    before = _io()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(answer)) as client:
+        with capture_model_requests(store):
+            stream = _common.drive_sse_stream(
+                client, method="POST", url="https://hub.invalid/messages", json_body={"prompt": PROMPT},
+                headers={}, cancel=cancel, assembler=_common.StreamAssembler(origin=origin, protocol="anthropic"),
+                endpoint=_anthropic_hub_request().endpoint, resolver=None, gateway=True, translate=lambda events: events,
+                private_failure=lambda: False,
+            )
+            async with aclosing(stream):
+                event = await asyncio.wait_for(anext(stream), timeout=2)
+    await _drain_worker()
+    assert interrupted == [phase] and isinstance(event, ProviderError)
+    if phase == "read_error":
+        assert event.status == 400 and event.kind != "aborted"
+    else:
+        assert event.kind == "aborted"
+    assert _io() == before and not store.root.exists() and store.entries() == []
 
 
 async def test_task_cancellation_during_header_wait_cleanup_leaves_the_sent_request_unknown(store):
@@ -440,7 +493,7 @@ async def test_task_cancellation_during_header_wait_cleanup_leaves_the_sent_requ
 
     (meta,) = _kept(store)
     assert meta["state"] == "unknown" and meta["id"] not in request_artifacts._ACTIVE
-    assert (store.path(meta["id"]) / REQUEST_FILE).read_bytes() == sent[0].content
+    _assert_request(store, meta, sent[0])
 
 
 @pytest.mark.parametrize("phase", ["queued", "writing"])
@@ -454,7 +507,7 @@ async def test_a_final_write_queued_behind_other_work_survives_its_tasks_cancell
     writing = asyncio.Event()
     sent: list[httpx.Request] = []
     response = httpx.Response(400, json=REFUSAL)
-    failed, fail = request_artifacts.RequestAttempt.failed, store.fail
+    failed, record = request_artifacts.RequestAttempt.failed, store.record
 
     def observe_failed(attempt, **kwargs):
         future = failed(attempt, **kwargs)
@@ -462,14 +515,14 @@ async def test_a_final_write_queued_behind_other_work_survives_its_tasks_cancell
             submitted.set_result(future)
         return future
 
-    def hold_write(artifact_id, outcome, capture):
+    def hold_write(*args):
         loop.call_soon_threadsafe(writing.set)
         if not release_write.wait(5):
             raise TimeoutError("test did not release the final write")
-        return fail(artifact_id, outcome, capture)
+        return record(*args)
 
     monkeypatch.setattr(request_artifacts.RequestAttempt, "failed", observe_failed)
-    monkeypatch.setattr(store, "fail", hold_write)
+    monkeypatch.setattr(store, "record", hold_write)
 
     def answer(wire: httpx.Request) -> httpx.Response:
         sent.append(wire)
@@ -487,8 +540,7 @@ async def test_a_final_write_queued_behind_other_work_survives_its_tasks_cancell
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, timeout=5)
         assert not written.done()
-        (pending,) = _kept(store)
-        assert pending["id"] not in request_artifacts._ACTIVE
+        assert not store.root.exists()
     finally:
         release_write.set()
         if not task.done():
@@ -498,9 +550,8 @@ async def test_a_final_write_queued_behind_other_work_survives_its_tasks_cancell
 
     (meta,) = _kept(store)
     assert meta["state"] == "failed" and meta["outcome"]["http_status"] == 400
-    directory = store.path(meta["id"])
-    assert (directory / REQUEST_FILE).read_bytes() == sent[0].content
-    assert (directory / RESPONSE_FILE).read_bytes() == response.content
+    _assert_request(store, meta, sent[0])
+    assert (store.path(meta["id"]) / RESPONSE_FILE).read_bytes() == response.content
 
 
 class _PrefixThenReset(httpx.AsyncByteStream):
@@ -548,13 +599,14 @@ async def test_the_store_works_off_the_event_loop_and_its_failure_changes_no_out
     they are without capture, and logs no payload."""
 
     threads: list[str] = []
-    begin = RequestArtifactStore.begin
+    sha256 = hashlib.sha256
 
-    def record(self, meta, body):
-        threads.append(threading.current_thread().name)
-        return begin(self, meta, body)
+    def digest(data=b"", **kwargs):
+        if PROMPT.encode() in data:
+            threads.append(threading.current_thread().name)
+        return sha256(data, **kwargs)
 
-    monkeypatch.setattr(RequestArtifactStore, "begin", record)
+    monkeypatch.setattr(hashlib, "sha256", digest)
     working = RequestArtifactStore(tmp_path / "ok")
     await _run(_direct_request("anthropic"), lambda _: httpx.Response(400, json=REFUSAL), working)
     assert threads and all(name.startswith("avibe-request-artifacts") for name in threads)
@@ -562,16 +614,34 @@ async def test_the_store_works_off_the_event_loop_and_its_failure_changes_no_out
 
     (tmp_path / "blocked").write_text("not a directory")
     broken = RequestArtifactStore(tmp_path / "blocked")
-    body = _response(_text("ok"), stop_reason="end_turn", input_tokens=1, output_tokens=1)
-    answer = lambda _: httpx.Response(200, headers=_served(), text=body)  # noqa: E731
-    _, plain = await _run(_anthropic_hub_request(), answer, None, gateway=True)
-    with caplog.at_level("WARNING", logger="core.agent_core.ai.request_artifacts"):
-        _, captured = await _run(_anthropic_hub_request(), answer, broken, gateway=True)
+    def answer(_):
+        return httpx.Response(400, json=REFUSAL)
 
-    assert [type(event) for event in captured] == [type(event) for event in plain]
-    assert captured[-1].message.content == plain[-1].message.content
-    assert any("record a pending request" in record.getMessage() for record in caplog.records)
+    _, plain = await _run(_direct_request("anthropic"), answer, None)
+    with caplog.at_level("WARNING", logger="core.agent_core.ai.request_artifacts"):
+        _, captured = await _run(_direct_request("anthropic"), answer, broken)
+
+    assert isinstance(captured[-1], ProviderError)
+    assert captured[-1].message == plain[-1].message and captured[-1].status == plain[-1].status
+    assert any("keep a request" in record.getMessage() for record in caplog.records)
     assert all(PROMPT not in record.getMessage() for record in caplog.records)
+
+
+async def test_failed_publication_removes_partial_and_leaves_the_provider_outcome(store, monkeypatch, caplog):
+    write = request_artifacts._write_private
+
+    def fail_meta(path, data):
+        if path.name == META_FILE:
+            assert path.parent.name.endswith(".partial") and not store.entries()
+            assert (path.parent / REQUEST_FILE).exists() and (path.parent / RESPONSE_FILE).exists()
+            raise OSError(PROMPT)
+        write(path, data)
+
+    monkeypatch.setattr(request_artifacts, "_write_private", fail_meta)
+    _, events = await _run(_direct_request("anthropic"), lambda _: httpx.Response(503, json=REFUSAL), store)
+    assert isinstance(events[-1], ProviderError) and events[-1].status == 503
+    assert "OSError" in caplog.text and PROMPT not in caplog.text
+    assert list(store.root.iterdir()) == []
 
 
 def _write(store: RequestArtifactStore, *, created_at: str, size: int = 10, owner: dict | None = None,
@@ -629,6 +699,22 @@ def test_retention_drops_expired_and_oldest_attempts_but_never_an_active_one(tmp
     assert expired not in remaining and old not in remaining and orphan not in remaining
 
 
+def test_prune_does_not_stat_through_a_symlinked_root(tmp_path, monkeypatch):
+    target = tmp_path / "target"
+    target.mkdir()
+    root = tmp_path / "link"
+    root.symlink_to(target, target_is_directory=True)
+    stat = os.stat
+
+    def no_follow(path, *args, **kwargs):
+        if path == root or path == str(root):
+            assert not kwargs.get("follow_symlinks", True), "prune followed the root symlink"
+        return stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", no_follow)
+    RequestArtifactStore(root).prune()
+
+
 def test_an_attempt_is_read_only_from_the_store_and_exported_into_a_new_private_directory(tmp_path):
     store = RequestArtifactStore(tmp_path / "requests")
     artifact_id = _write(store, created_at=_meta_now()["created_at"])
@@ -655,12 +741,15 @@ async def test_concurrent_requests_each_keep_their_own_bytes(store):
     async def one(protocol: str) -> tuple[list[httpx.Request], list[Any]]:
         request = _direct_request(protocol)
         request = replace(request, messages=(UserMessage((TextBlock(f"{PROMPT} {protocol}"),)),))
-        return await _run(request, lambda _: httpx.Response(400, json=REFUSAL), store)
+        return await _run(request, lambda _: httpx.Response(400, content=protocol.encode()), store)
 
     results = await asyncio.gather(*(one(protocol) for protocol in sorted(ENDPOINTS)))
-
-    kept = {store.path(meta["id"]).joinpath(REQUEST_FILE).read_bytes() for meta in _kept(store)}
-    assert kept == {sent[0].content for sent, _ in results}
+    kept = {meta["request"]["protocol"]: meta for meta in _kept(store)}
+    assert len(kept) == len(results)
+    for protocol, (sent, _) in zip(sorted(ENDPOINTS), results):
+        meta = kept[protocol]
+        _assert_request(store, meta, sent[0])
+        assert (store.path(meta["id"]) / RESPONSE_FILE).read_bytes() == protocol.encode()
 
 
 def _meta_now(state: str = "pending") -> dict[str, Any]:
@@ -680,7 +769,7 @@ def test_every_kept_ending_applies_retention_and_never_removes_an_active_attempt
     active = store.begin(_meta_now(), b"in flight")
     ending_id = store.begin(_meta_now(), b"ending")
     try:
-        request_artifacts._release(ending_id)  # as ``RequestAttempt._queue`` does before the write
+        request_artifacts._release(ending_id)
         if ending == "failed":
             store.fail(ending_id, {"state": "failed", "outcome": {"kind": "http_error"}}, None)
         else:
@@ -692,31 +781,50 @@ def test_every_kept_ending_applies_retention_and_never_removes_an_active_attempt
         request_artifacts._release(active)
 
 
-def test_a_process_with_only_successes_still_expires_old_attempts_at_its_writes(tmp_path, monkeypatch):
-    """No timer: retention runs at the store's writes, and at the first one after the maintenance interval a
-    successful request's removal also removes what has expired."""
+def test_record_preserves_supplied_digest_and_applies_quota_without_mutating_metadata(store, monkeypatch):
+    body = b"kept request"
+    digest = hashlib.sha256(body).hexdigest()
+    meta = {**_meta_now(), "request": {"body_sha256": digest}}
+    outcome = {"state": "failed", "outcome": {"kind": "network_error"}}
+    original = json.loads(json.dumps(meta))
+    sha256 = hashlib.sha256
+
+    def observe(data=b"", **kwargs):
+        assert data != body, "a supplied digest should not be recomputed"
+        return sha256(data, **kwargs)
+
+    monkeypatch.setattr(hashlib, "sha256", observe)
+    before = _io()
+    artifact_id = store.record(meta, body, outcome)
+    assert meta == original
+    assert store.meta(artifact_id)["request"]["body_sha256"] == digest
+    size = len(body) + (store.path(artifact_id) / META_FILE).stat().st_size
+    assert _io() == {**before, "written_bytes": before["written_bytes"] + size, "retained": before["retained"] + 1}
+    store.quota_bytes = 1
+    store.record(meta, body, outcome)
+    assert store.entries() == []
+
+
+async def test_a_process_with_only_successes_still_expires_old_attempts(tmp_path, monkeypatch):
+    """Success queues maintenance at the interval, without writing its own payload."""
 
     clock = [1000.0]
     monkeypatch.setattr(request_artifacts, "_monotonic", lambda: clock[0])
     store = RequestArtifactStore(tmp_path / "requests", retention_s=3600)
-    expired = _write(store, created_at="2026-01-01T00:00:00+00:00")
-    first = store.begin(_meta_now(), b"ok")
-    store.succeed(first)
-    # Within the interval since the last run (the first write's): kept for now.
-    assert expired in {meta["id"] for meta in store.entries()}
-
-    clock[0] += request_artifacts.MAINTENANCE_INTERVAL_S
-    second = store.begin(_meta_now(), b"ok")
-    store.succeed(second)
-
-    assert store.entries() == []
+    expired = _write(store, created_at="2000-01-01T00:00:00+00:00")
+    before = _io()
+    body = _response(_text("ok"), stop_reason="end_turn", input_tokens=1, output_tokens=1)
+    for step in (0, request_artifacts.MAINTENANCE_INTERVAL_S):
+        clock[0] += step
+        _, events = await _run(_direct_request("anthropic"), lambda _: httpx.Response(200, text=body), store)
+        assert isinstance(events[-1], Done)
+        assert [meta["id"] for meta in store.entries()] == ([expired] if step == 0 else [])
+    assert _io() == {**before, "removed": before["removed"] + 1}
 
 
 async def test_waiting_for_the_artifact_write_never_counts_as_provider_silence(tmp_path, monkeypatch):
     """The silence policy is decided before the artifact's final write is awaited: an error just inside the silence
     bound keeps its recovery permissions even when the write takes longer than what is left of the bound."""
-
-    from core.agent_core.ai import _common
 
     clock = [5000.0]
 
@@ -731,13 +839,13 @@ async def test_waiting_for_the_artifact_write_never_counts_as_provider_silence(t
             return clock[0]
 
     monkeypatch.setattr(_common, "time", Clock())
-    fail = RequestArtifactStore.fail
+    record = RequestArtifactStore.record
 
-    def slow_fail(self, *args, **kwargs):
+    def slow_record(self, *args, **kwargs):
         clock[0] += 10  # the worker's write, past the rest of the bound
-        return fail(self, *args, **kwargs)
+        return record(self, *args, **kwargs)
 
-    monkeypatch.setattr(RequestArtifactStore, "fail", slow_fail)
+    monkeypatch.setattr(RequestArtifactStore, "record", slow_record)
 
     def answer(_: httpx.Request) -> httpx.Response:
         clock[0] += _common.PROVIDER_SILENCE_TIMEOUT_S - 1
@@ -791,7 +899,7 @@ class _Held:
 
 async def _drive_in_run_scope(request: ModelRequest, answer, store, *, cancel: CancelToken, stop, ready, trace=None):
     """Read the adapter stream the way the Agent loop does, each step owned by ``RunScope.call``; ``stop`` is called
-    once ``ready()`` says the driver waits on the held worker."""
+    once ``ready()`` signals the phase to interrupt."""
 
     from core.agent_core.agent.lifecycle import RunAborted, RunScope
 
@@ -849,18 +957,31 @@ class _Hanging(httpx.AsyncByteStream):
         await asyncio.Event().wait()
 
 
-async def test_completed_post_survives_task_cancel_during_artifact_cleanup(store, monkeypatch):
-    held = _Held()
-    deleting = threading.Event()
+async def test_silence_timeout_keeps_the_stream_prefix(store, monkeypatch):
+    monkeypatch.setattr(_common, "PROVIDER_SILENCE_TIMEOUT_S", 0.1)
+    prefix = b": keepalive\n\n"
+    response = httpx.Response(200, stream=_Hanging(prefix, threading.Event()))
+    sent, events = await _run(_direct_request("anthropic"), lambda _: response, store)
+    assert isinstance(events[-1], ProviderError) and events[-1].silence_exhausted
+    (meta,) = _kept(store)
+    _assert_request(store, meta, sent[0])
+    assert meta["outcome"]["exception_type"] == "ProviderStalled"
+    assert (store.path(meta["id"]) / RESPONSE_FILE).read_bytes() == prefix
+
+
+async def test_completed_post_survives_task_cancel_during_response_cleanup(store, monkeypatch):
+    closing = asyncio.Event()
     sent = []
-    succeed = RequestArtifactStore.succeed
+    close = _common.close_opening
 
-    def gated(self, artifact_id):
-        deleting.set()
-        held.gate.wait(10)
-        return succeed(self, artifact_id)
+    async def gated(opening):
+        try:
+            closing.set()
+            await asyncio.Event().wait()
+        finally:
+            await close(opening)
 
-    monkeypatch.setattr(RequestArtifactStore, 'succeed', gated)
+    monkeypatch.setattr(_common, "close_opening", gated)
 
     def answer(wire):
         sent.append(wire)
@@ -870,26 +991,21 @@ async def test_completed_post_survives_task_cancel_during_artifact_cleanup(store
         reading.cancel()
 
     request = replace(_direct_request('anthropic'), successful_wires=[])
-    try:
-        events, _ = await _drive_in_run_scope(request, answer, store, cancel=CancelToken(), stop=stop, ready=deleting.is_set)
-    finally:
-        await held.release()
-    assert not any(isinstance(event, Done) for event in events)  # Stop still wins public delivery.
+    events, _ = await _drive_in_run_scope(request, answer, store, cancel=CancelToken(), stop=stop, ready=closing.is_set)
+    await _drain_worker()
+    assert sum(isinstance(event, Done) for event in events) == 1
     assert [r['body_bytes'] for r in request.successful_wires] == [len(sent[0].content)]
-    assert not _kept(store)
+    assert not store.root.exists()
 
 
 @pytest.mark.parametrize("phase,stop_kind", [
-    (phase, stop) for phase in ("pending_write", "streaming", "final_write")
+    (phase, stop) for phase in ("streaming", "final_write")
     for stop in ("cancel_token", "task_cancel")
 ] + [("before_commit", "cancel_token")])
 async def test_a_stop_ends_at_once_while_the_artifact_worker_is_held(store, monkeypatch, stop_kind, phase):
-    """With the worker held (a stalled filesystem), a Stop through the loop's owner ends the read at once, in every
-    phase: a held pending write sends nothing; a stream cut mid-way only queues its ``unknown`` write; a held final
-    write is left to run. Once the worker is free, every write lands and nothing stays active."""
+    """A Stop never waits for diagnostics. Once the worker is free, the queued write lands exactly once."""
 
     from time import monotonic_ns
-    from core.agent_core.ai import _common
 
     sequence = []
     def trace(event):
@@ -899,63 +1015,40 @@ async def test_a_stop_ends_at_once_while_the_artifact_worker_is_held(store, monk
     sent: list[httpx.Request] = []
     entered = threading.Event()
     body_entered, resume_body = asyncio.Event(), asyncio.Event()
-    if phase == "pending_write":
-        begin = RequestArtifactStore.begin
+    first = b'data: {"type": "message_start", "message": {"usage": {"input_tokens": 1}}}\n\n'
+    response = httpx.Response(400, json=REFUSAL)
+    if phase == "final_write":
+        record = store.record
 
-        def gated(self, meta, body):
+        def hold_write(*args):
             entered.set()
             held.gate.wait(30)
-            return begin(self, meta, body)
+            return record(*args)
 
-        monkeypatch.setattr(RequestArtifactStore, "begin", gated)
+        monkeypatch.setattr(store, "record", hold_write)
         ready = entered.is_set
-    elif phase in {"final_write", "before_commit"}:
-        queued, writing = [], []
-        fail, failed = store.fail, request_artifacts.RequestAttempt.failed
+    elif phase == "before_commit":
         read_body = _common.read_response_body
 
         async def observe_read(response, *args, **kwargs):
-            if phase == "before_commit":
-                trace("response_read_entered")
-                body_entered.set()
-                await resume_body.wait()
-            result = await read_body(response, *args, **kwargs)
-            trace(f"response_read={response.status_code}")
-            return result
-
-        def observe_failed(attempt, **kwargs):
-            future = failed(attempt, **kwargs)
-            trace(f"queued={attempt.id}:{kwargs['kind']}/{kwargs.get('status')}")
-            if (attempt.store is store and future is not None and kwargs['kind'] == 'http_error'
-                    and kwargs.get('status') == 400):
-                queued.append(attempt.id)
-            return future
-
-        def hold_write(artifact_id, outcome, capture):
-            trace(f"store_write_entered={artifact_id}:{outcome['state']}")
-            writing.append(artifact_id)
-            entered.set()
-            held.gate.wait(30)
-            return fail(artifact_id, outcome, capture)
+            body_entered.set()
+            await resume_body.wait()
+            return await read_body(response, *args, **kwargs)
 
         monkeypatch.setattr(_common, "read_response_body", observe_read)
-        monkeypatch.setattr(request_artifacts.RequestAttempt, "failed", observe_failed)
-        monkeypatch.setattr(store, "fail", hold_write)
-        ready = (body_entered.is_set if phase == "before_commit" else
-                 lambda: entered.is_set() and len(queued) == 1 and queued == writing)
-
-    started = threading.Event()
-    if phase == "streaming":
-        ready = lambda: started.is_set() and held.blocker is not None  # noqa: E731
+        ready = body_entered.is_set
+    else:
+        started = threading.Event()
+        ready = started.is_set
 
     def answer(wire: httpx.Request) -> httpx.Response:
         sent.append(wire)
         trace("mock_POST")
-        if phase == "streaming":
+        if phase != "final_write":
             held.hold()
-            first = b'data: {"type": "message_start", "message": {"usage": {"input_tokens": 1}}}\n\n'
+        if phase == "streaming":
             return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_Hanging(first, started))
-        return httpx.Response(400, json=REFUSAL)
+        return response
 
     cancel = CancelToken()
 
@@ -979,14 +1072,18 @@ async def test_a_stop_ends_at_once_while_the_artifact_worker_is_held(store, monk
         (meta,) = _kept(store)
         trace(f"final_state={meta['id']}:{meta['state']}")
         assert meta["id"] not in request_artifacts._ACTIVE
-        if phase == "pending_write":
-            assert sent == [] and meta["state"] == "cancelled" and meta["outcome"]["kind"] == "not_sent"
-        elif phase == "streaming":
-            assert len(sent) == 1 and meta["state"] in {"unknown", "cancelled"}
+        assert len(sent) == 1
+        _assert_request(store, meta, sent[0])
+        if phase == "streaming":
+            assert meta["state"] in {"unknown", "cancelled"}
+            if stop_kind == "task_cancel":
+                assert meta["state"] == "unknown"
+            assert (store.path(meta["id"]) / RESPONSE_FILE).read_bytes() == first
         elif phase == "before_commit":
-            assert len(sent) == 1 and meta["state"] == "cancelled"
+            assert meta["state"] == "cancelled"
         else:
-            assert len(sent) == 1 and meta["state"] == "failed" and meta["outcome"]["http_status"] == 400
+            assert meta["state"] == "failed" and meta["outcome"]["http_status"] == 400
+            assert (store.path(meta["id"]) / RESPONSE_FILE).read_bytes() == response.content
     except (AssertionError, TimeoutError, ValueError):
         states = [(m['id'], m['state']) for m in _kept(store)]
         trace(f"after_drain={states}")
@@ -1008,40 +1105,30 @@ async def test_a_consumer_that_closes_the_stream_never_waits_for_the_held_worker
         with capture_model_requests(store, session_id="ses_artifacts", turn_id="trn_artifacts"):
             stream = adapter.stream(_anthropic_hub_request(), CancelToken())
             await stream.__anext__()
+            assert not store.root.exists()
             held.hold()
-            await asyncio.wait_for(stream.aclose(), timeout=1)
+            try:
+                await asyncio.wait_for(stream.aclose(), timeout=1)
+            finally:
+                await held.release()
 
-    await held.release()
     (meta,) = _kept(store)
     assert meta["state"] == "unknown" and meta["id"] not in request_artifacts._ACTIVE
 
 
-async def test_a_pending_write_that_stalls_past_its_bound_lets_the_request_go_untracked(store, monkeypatch):
-    """Diagnostics never hold a request back for long: past ``ARTIFACT_WAIT_S`` the request is sent without
-    waiting, its outcome is the same, and the late write lands as ``unknown`` / ``untracked``, never active."""
-
-    monkeypatch.setattr(request_artifacts, "ARTIFACT_WAIT_S", 0.05)
-    from core.agent_core.ai import _common
-
+async def test_a_stalled_worker_neither_delays_send_nor_loses_the_final_failure(store, monkeypatch):
     monkeypatch.setattr(_common, "ARTIFACT_WAIT_S", 0.05)
-    gate = threading.Event()
-    begin = RequestArtifactStore.begin
-
-    def stalled(self, meta, body):
-        gate.wait(30)
-        return begin(self, meta, body)
-
-    monkeypatch.setattr(RequestArtifactStore, "begin", stalled)
-
-    def answer(_: httpx.Request) -> httpx.Response:
-        # Sent while the write still stalls; it lands only now.
-        assert not gate.is_set()
-        gate.set()
-        return httpx.Response(400, json=REFUSAL)
-
-    sent, events = await _run(_direct_request("anthropic"), answer, store)
-
-    assert len(sent) == 1 and isinstance(events[-1], ProviderError) and events[-1].status == 400
+    held = _Held()
+    held.hold()
+    response = httpx.Response(400, json=REFUSAL)
+    try:
+        with capture_model_requests(store):
+            sent, events = await asyncio.wait_for(_run(_direct_request("anthropic"), lambda _: response, None), 2)
+        assert not held.blocker.done() and not store.root.exists()
+        assert len(sent) == 1 and isinstance(events[-1], ProviderError) and events[-1].status == 400
+    finally:
+        await held.release()
     (meta,) = _kept(store)
-    assert meta["state"] == "unknown" and meta["outcome"]["kind"] == "untracked"
-    assert meta["id"] not in request_artifacts._ACTIVE
+    assert meta["state"] == "failed" and meta["outcome"]["kind"] == "http_error"
+    _assert_request(store, meta, sent[0])
+    assert (store.path(meta["id"]) / RESPONSE_FILE).read_bytes() == response.content
