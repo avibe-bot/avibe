@@ -928,9 +928,10 @@ class TurnTrace:
     gateway_model_id: Optional[str] = None
     ambiguous: bool = False
     terminal_outcome: TurnOutcomeProjectionInput | None = None
-    # A native launch refused before any request has no terminal projection;
-    # its no-candidate quota evidence is kept here instead.
-    launch_quota_cut: QuotaCutEvidence | None = None
+    # The quota cut of the Turn's current ending, or None. Set only when that
+    # ending's projection qualifies; every later ending (a new attempt, a
+    # backend failure, an engine or launch refusal) replaces it.
+    ending_quota_cut: QuotaCutEvidence | None = None
     admission_closed: bool = False
     # Set once the owning turn enters terminal delivery or runner cleanup so
     # provenance readers can await the imminent ``settle()`` instead of racing
@@ -1756,13 +1757,7 @@ class TurnCorrelationRegistry:
             trace = self._readable_trace(turn_id, backend, allow_closed=True, allow_acknowledged=True)
             if trace is None or (trace.pending_attempts and not trace.outcome_frozen):
                 return None
-            projection = trace.terminal_outcome
-            if projection is not None:
-                evidence = projection.quota_cut if _is_quota_cut_ending(projection) else None
-            elif trace.model_supply_state == "waiting" and trace.served is None and trace.terminal_error is None:
-                evidence = trace.launch_quota_cut
-            else:
-                evidence = None
+            evidence = trace.ending_quota_cut
             if evidence is None:
                 return None
             reset_at = evidence.reset_at
@@ -2859,6 +2854,7 @@ class TurnCorrelationRegistry:
                 trace.served = None
                 trace.model_supply_state = None
                 trace.blockers = []
+                trace.ending_quota_cut = None
                 trace.terminal_error = {
                     "source_id": None,
                     "configured_model_id": None,
@@ -2886,6 +2882,7 @@ class TurnCorrelationRegistry:
                 return
             trace.pending_attempts.pop(request_id, None)
             trace.served = None
+            trace.ending_quota_cut = None
             trace.terminal_error = {
                 **identity.payload(),
                 "reason": reason,
@@ -2929,7 +2926,7 @@ class TurnCorrelationRegistry:
             # A native turn is one request by construction, but the Hub cannot
             # prove it gave the backend no output.
             trace.model_output_possible = True
-            trace.launch_quota_cut = None
+            trace.ending_quota_cut = None
             trace.pending_attempts[TURN_REQUEST] = AttemptIdentity(
                 source_id=source_id,
                 resolved_model_id=resolved_model_id,
@@ -2945,7 +2942,6 @@ class TurnCorrelationRegistry:
         requested_model_id: str,
         supply_state: SupplyState,
         blockers: Iterable[ExactHopBlocker] = (),
-        quota_cut: QuotaCutEvidence | None = None,
     ) -> None:
         token = self.credentials(backend, process_scope, turn_id)
         normalized_turn_id = str(turn_id or "").strip()
@@ -2973,7 +2969,9 @@ class TurnCorrelationRegistry:
             trace.requested_model_id = requested_model_id
             trace.model_supply_state = supply_state
             trace.blockers = [blocker.payload() for blocker in blockers]
-            trace.launch_quota_cut = quota_cut
+            # A refused launch is the Turn's new ending. A route that waits out
+            # a quota is launched through the gateway instead, so it is never a cut.
+            trace.ending_quota_cut = None
 
     def mark_gateway_no_candidate(
         self,
@@ -2995,6 +2993,7 @@ class TurnCorrelationRegistry:
                 trace.pending_attempts.pop(request_id, None)
                 trace.served = None
                 trace.terminal_error = None
+                trace.ending_quota_cut = None
                 trace.model_supply_state = supply_state
                 trace.blockers = [blocker.payload() for blocker in blockers]
 
@@ -3009,6 +3008,11 @@ class TurnCorrelationRegistry:
             trace = self._traces.get(turn_id)
             if trace is not None and not trace.outcome_frozen:
                 trace.terminal_outcome = turn_outcome
+                trace.ending_quota_cut = (
+                    turn_outcome.quota_cut
+                    if turn_outcome is not None and _is_quota_cut_ending(turn_outcome)
+                    else None
+                )
 
     def commit_gateway_exit(
         self,
@@ -3075,7 +3079,7 @@ class TurnCorrelationRegistry:
             trace.blockers = []
             trace.terminal_error = None
             trace.terminal_outcome = None
-            trace.launch_quota_cut = None
+            trace.ending_quota_cut = None
             trace.pending_attempts[request_id] = AttemptIdentity(
                 source_id=source_id,
                 resolved_model_id=resolved_model_id,
@@ -3108,6 +3112,7 @@ class TurnCorrelationRegistry:
             trace.pending_attempts.pop(TURN_REQUEST, None)
             trace.served = None
             trace.terminal_error = None
+            trace.ending_quota_cut = None
             trace.failed_attempts.append(
                 {**identity.payload(), "reason": reason}
             )
@@ -3184,6 +3189,8 @@ class TurnCorrelationRegistry:
             trace.outcome_frozen = "backend_failure"
             trace.pending_attempts.clear()
             trace.served = None
+            # The backend's own failure replaces whatever ended an earlier request.
+            trace.ending_quota_cut = None
             trace.terminal_error = {
                 **payload,
                 "reason": "backend_error",
@@ -3226,6 +3233,8 @@ class TurnCorrelationRegistry:
                 return
             trace.pending_attempts.pop(request_id, None)
             trace.model_output_possible |= outcome.stream_started or decision.action == "return"
+            # A settled attempt precedes its request's terminal projection, which sets this again.
+            trace.ending_quota_cut = None
             if decision.action == "return":
                 trace.served = {
                     **identity.payload(),

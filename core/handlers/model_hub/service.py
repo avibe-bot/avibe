@@ -288,6 +288,7 @@ from .retry import (
     attempt_quota_cut,
     blocked_quota_cut,
     quota_notice,
+    quota_reset_evidence,
     source_identity,
 )
 from .usage import (
@@ -8209,6 +8210,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                         upstream_retry_at=decision.retry_at,
                         quota_reset_advice=outcome.quota_reset_advice if outcome and event_reason == "quota_exhausted" else None,
                         retry_delays=decision.retry_delays,
+                        provider_reset=quota_reset_evidence(decision, outcome),
                     )
                 if not changed:
                     return event_reason, False
@@ -8371,9 +8373,11 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     model_id=source_model_id, inventory_member=inventory_member,
                 ),
             ),
+            # A route that now owes the user an action is no quota cut, even when
+            # the declined transition leaves this projection without supply facts.
             quota_cut=attempt_quota_cut(
                 decision, outcome, requested_model=model_id, source_id=source_id, source_label=source_label,
-            ),
+            ) if resolution.supply_status != "interrupted" else None,
         )
 
     @staticmethod

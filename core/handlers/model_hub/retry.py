@@ -15,7 +15,7 @@ from typing import Any, Awaitable, Callable, Mapping
 from config.v2_config import ModelHubConfig, ModelHubSourceConfig
 
 from .adapter import RawCallOutcome
-from .claude_rate_limits import _MAX_RESET_WINDOW
+from .claude_rate_limits import _MAX_RESET_WINDOW, claude_subscription_reset
 from .classification import ResolutionDecision
 from .provenance import QuotaCutEvidence, QuotaNotice, TurnUpstreamFailure, supply_blocker_reason
 from .resolver import ModelHubTurnResolution, SourceRecoveryAnnotation, parse_model_hub_timestamp
@@ -120,15 +120,25 @@ def attempt_quota_cut(
 
     if decision.reason != "quota_exhausted":
         return None
-    received = outcome.response_received_at
     return QuotaCutEvidence(
         requested_model=requested_model, source_id=source_id, source_label=source_label,
-        reset_at=(
-            provider_quota_reset(decision.retry_at, outcome.quota_reset_advice, received)
-            if received is not None and received.tzinfo is not None
-            else None
-        ),
-        stream_started=outcome.stream_started,
+        reset_at=quota_reset_evidence(decision, outcome), stream_started=outcome.stream_started,
+    )
+
+
+def quota_reset_evidence(decision: ResolutionDecision, outcome: RawCallOutcome | None) -> datetime | None:
+    """The validated reset a ``quota_exhausted`` answer carries for its own Source, for quota-cut facts only.
+
+    A quota already classified by its code still reads Claude's shared-cap
+    headers here; cooldown deadlines keep using ``decision.retry_at`` alone.
+    """
+
+    received = outcome.response_received_at if outcome is not None else None
+    if decision.reason != "quota_exhausted" or received is None or received.tzinfo is None:
+        return None
+    assert outcome is not None
+    return provider_quota_reset(
+        decision.retry_at or claude_subscription_reset(outcome), outcome.quota_reset_advice, received,
     )
 
 
@@ -136,12 +146,14 @@ def blocked_quota_cut(resolution: ModelHubTurnResolution, recovery: "RecoveryPol
     """The quota cut a route proves when every hop is waiting out its quota, or ``None``.
 
     Names the first such hop in route order. A hop blocked for another reason,
-    or a Source outside the Hub channel, leaves the cause ambiguous.
+    a Source outside the Hub channel, or a hop whose cooldown is over (a
+    half-open trial another request holds keeps only its display reason)
+    leaves the cause ambiguous.
     """
 
     hops = resolution.inspected_hops
     if resolution.supply_status != "waiting" or not hops or any(
-        hop.runnable or hop.source is None or hop.model_id is None
+        hop.runnable or not hop.cooldown or hop.source is None or hop.model_id is None
         or hop.source.supply_channel != "hub" or supply_blocker_reason(hop) != "quota_exhausted"
         for hop in hops
     ):
@@ -252,8 +264,8 @@ class _SourceRecovery:
     owner: int | None = None
     failed_generation: int | None = None
     quota: QuotaNotice | None = None
-    # Validated provider reset of a live quota failure (``provider_quota_reset``).
-    # A cooldown restored from saved state never has one.
+    # Validated provider reset of a live quota failure (``quota_reset_evidence``),
+    # for quota-cut facts only. A cooldown restored from saved state never has one.
     provider_reset: datetime | None = None
 
 
@@ -441,6 +453,7 @@ class RecoveryPolicy:
         upstream_retry_at: datetime | None = None,
         quota_reset_advice: str | None = None,
         retry_delays: tuple[int, ...] | None = None,
+        provider_reset: datetime | None = None,
     ) -> tuple[datetime, bool]:
         state = self._state(source, model_id)
         if state is not None and state.failed_generation is not None and generation <= state.failed_generation:
@@ -455,15 +468,10 @@ class RecoveryPolicy:
         if state is not None:
             eligible_at = max(eligible_at, state.eligible_at)
             deadline = max(deadline, state.retry_at, now + timedelta(seconds=eligible_at - mono))
-        received = response_received_at
         self._sources[source.id, model_id] = _SourceRecovery(
             source_identity(source), reason, failures, deadline, eligible_at,
             failed_generation=generation, quota=quota,
-            provider_reset=(
-                provider_quota_reset(upstream_retry_at, quota_reset_advice, received)
-                if reason == "quota_exhausted" and received is not None and received.tzinfo is not None
-                else None
-            ),
+            provider_reset=provider_reset if reason == "quota_exhausted" else None,
         )
         self.notify()
         return deadline, True

@@ -6,10 +6,12 @@ import time
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
+import aiohttp
 import pytest
 
 from config.v2_config import ModelHubSourceStateConfig
 from core.handlers.model_hub.adapter import RawOutcomeKind
+from core.handlers.model_hub.classification import ResolutionDecision, classify_outcome
 from core.handlers.model_hub.provenance import (
     AttemptIdentity,
     BoundedProvenanceStore,
@@ -21,9 +23,13 @@ from core.handlers.model_hub.provenance import (
     TurnSupplyFacts,
     produce_turn_outcome,
 )
+from core.handlers.model_hub.service import ModelHubError
+from core.handlers.model_hub.turn_gateway import ModelHubTurnGateway
 from core.run_settlement import SETTLED_BY_STOPPED, SETTLED_BY_TERMINAL_RESULT
-from tests.test_model_hub_l3 import _outcome, _source
+from modules.agents.model_hub import ModelHubRuntimeRouter
+from tests.test_model_hub_l3 import InvokeHandle, _outcome, _source
 from tests.test_model_hub_retry_lifecycle import configured_service, gateway_client
+from tests.test_model_hub_vibey_consumer import _vibey_service
 
 
 TURN = "turn_lifecycle"
@@ -83,6 +89,10 @@ ATTEMPT_CASES = {
             _outcome(RawOutcomeKind.HTTP_ERROR, status=429, code="rate_limit_error", source_id=TEAM),
             response_received_at=RESET_RECEIVED, claude_rate_limit_headers=_cap_headers(RESET_RECEIVED, 18000),
         )],
+        False, (TEAM, 18000, False, False), True,
+    ),
+    "explicit_quota_with_claude_cap_reset": (
+        [_quota(TEAM, response_received_at=RESET_RECEIVED, claude_rate_limit_headers=_cap_headers(RESET_RECEIVED, 18000))],
         False, (TEAM, 18000, False, False), True,
     ),
     "retry_after_is_not_a_reset": (
@@ -164,30 +174,43 @@ async def test_a_quota_cut_after_a_served_request_is_a_cut_but_not_an_unprocesse
     assert outage is None
 
 
-@pytest.mark.parametrize("case,expected_reset", [
-    ("live_quota_with_reset", 3600),
-    ("live_quota_without_reset", None),
-    ("restored_quota_cooldown", None),
-    ("restored_rate_limit_cooldown", "none"),
-    ("mixed_quota_and_rate_limit", "none"),
-])
-async def test_a_route_blocked_by_quota_names_its_first_hop_and_only_a_live_trusted_reset(tmp_path, case, expected_reset):
-    two_hops = case == "mixed_quota_and_rate_limit"
-    sources = [_source(TEAM, "Team"), *([_source(BACKUP, "Backup")] if two_hops else [])]
-    if case.startswith("restored") or two_hops:
-        retry_at = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
-        for source, reason in zip(sources, ("rate_limited" if "rate_limit" in case else "quota_exhausted", "rate_limited")):
-            source.state = ModelHubSourceStateConfig(
-                status="cooldown", retry_at=retry_at, detail_key=f"models.source.cooldown.{reason}",
-            )
-        outcomes = []
-    else:
-        advice = {"quota_reset_advice": "3600", "error_code": "usage_limit_reached"} if expected_reset else {}
-        outcomes = [_quota(TEAM, response_received_at=RESET_RECEIVED, **advice)]
-    service, clock, models = configured_service(tmp_path, sources=sources, outcomes=outcomes)
+def _cooldown(reason: str) -> ModelHubSourceStateConfig:
+    retry_at = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
+    return ModelHubSourceStateConfig(status="cooldown", retry_at=retry_at, detail_key=f"models.source.cooldown.{reason}")
+
+
+# A first Turn's refusal (or saved cooldowns per hop), then the facts of a second Turn that finds every hop blocked.
+BLOCKED_CASES = {
+    "live_quota_with_reset": (
+        _quota(TEAM, error_code="usage_limit_reached", response_received_at=RESET_RECEIVED, quota_reset_advice="3600"),
+        (), 3600,
+    ),
+    "live_quota_with_claude_cap_reset": (
+        _quota(TEAM, response_received_at=RESET_RECEIVED, claude_rate_limit_headers=_cap_headers(RESET_RECEIVED, 18000)),
+        (), 18000,
+    ),
+    "live_quota_without_reset": (_quota(TEAM, response_received_at=RESET_RECEIVED), (), None),
+    "restored_quota_cooldown": (None, ("quota_exhausted",), None),
+    "restored_rate_limit_cooldown": (None, ("rate_limited",), "none"),
+    "mixed_quota_then_rate_limit": (None, ("quota_exhausted", "rate_limited"), "none"),
+    "mixed_rate_limit_then_quota": (None, ("rate_limited", "quota_exhausted"), "none"),
+}
+
+
+@pytest.mark.parametrize("case", BLOCKED_CASES)
+async def test_a_route_blocked_by_quota_names_its_first_hop_and_only_a_live_trusted_reset(tmp_path, case):
+    refusal, saved, expected_reset = BLOCKED_CASES[case]
+    sources = [_source(TEAM, "Team"), _source(BACKUP, "Backup")][:max(1, len(saved))]
+    for source, reason in zip(sources, saved):
+        source.state = _cooldown(reason)
+    service, clock, models = configured_service(tmp_path, sources=sources, outcomes=[refusal] if refusal else [])
     clock.offset = time.time() - clock.now().timestamp()
-    if outcomes:
+    if refusal is not None:
         await _post_turn(service, models["codex"])  # An earlier Turn runs the Source out.
+        if case == "live_quota_with_claude_cap_reset":
+            # Claude's headers on an already-classified quota feed the facts only; the cooldown keeps its ladder.
+            cooled = service.store.load().sources[0].state_for("shared-model")
+            assert datetime.fromisoformat(cooled.retry_at) < RESET_RECEIVED + timedelta(seconds=1800)
 
     facts, _outage, projection = await _post_turn(service, models["codex"])
 
@@ -199,7 +222,123 @@ async def test_a_route_blocked_by_quota_names_its_first_hop_and_only_a_live_trus
     assert (facts.source_id, facts.source_label, facts.stream_started, facts.model_output_possible) == (
         TEAM, "Team", False, False,
     )
-    assert facts.reset_at == (RESET_RECEIVED + timedelta(seconds=3600) if expected_reset else None)
+    assert facts.reset_at == (RESET_RECEIVED + timedelta(seconds=expected_reset) if expected_reset else None)
+
+
+async def test_a_half_open_trial_held_by_another_request_is_not_a_quota_cut(tmp_path):
+    service, clock, models = configured_service(tmp_path, sources=[_source(TEAM, "Team")], outcomes=[_quota(TEAM)])
+    await _post_turn(service, models["codex"])
+    clock.advance(301)  # The quota cooldown is over; another request now holds the half-open trial.
+    source = service.store.load().sources[0]
+    assert service.recovery.claim(source, "shared-model", service._reserve_settlement_generation(source.id))
+
+    facts, _outage, projection = await _post_turn(service, models["codex"])
+
+    assert len(service.adapter.invocations) == 1  # This Turn attempted nothing.
+    assert projection is not None and facts is None
+
+
+async def test_a_newer_backend_failure_replaces_an_earlier_quota_cut(tmp_path):
+    service, clock, models = configured_service(tmp_path, sources=[_source(TEAM, "Team")], outcomes=[_quota(TEAM)])
+    async with gateway_client(service, "codex", models["codex"]) as (gateway, client, url, headers):
+        async with client.post(url, headers=headers, json={"model": "shared-model"}) as response:
+            await response.read()
+        registry = gateway.correlation
+        assert registry.quota_cut_facts(TURN, backend="codex") is not None
+        outage = registry.unprocessed_route_failure_facts(TURN, backend="codex")
+        # A second request opens, then the backend reports its connection failure before any attempt.
+        registry.gateway_terminalizer(backend="codex", token=headers["Authorization"].removeprefix("Bearer "))
+        assert registry.quota_cut_facts(TURN, backend="codex") is None
+        registry.fail_hub_attempt(TURN, error_kind="connection_error", diagnostic="connection reset")
+        assert registry.quota_cut_facts(TURN, backend="codex") is None
+        # The outage predicate answers exactly as it did before this change.
+        assert registry.unprocessed_route_failure_facts(TURN, backend="codex") == outage
+
+
+@pytest.mark.parametrize("backup_runnable", [False, True])
+async def test_a_streamed_quota_on_a_route_that_now_owes_an_action_is_not_a_cut(tmp_path, backup_runnable):
+    sources = [_source(TEAM, "Team"), *([_source(BACKUP, "Backup")] if backup_runnable else [])]
+    service, clock, models = configured_service(
+        tmp_path, sources=sources, outcomes=[_quota(TEAM, http_status=200, stream_started=True)],
+    )
+    service.recovery.window_seconds = 0
+    invoke = service.adapter.invoke
+
+    async def revoked_during_the_call(*args, **kwargs):
+        handle = await invoke(*args, **kwargs)
+        service.store.config.sources[0].state = ModelHubSourceStateConfig(
+            status="needs_action", detail_key="models.source.needs_action.credential_revoked",
+        )
+        return handle
+
+    service.adapter.invoke = revoked_during_the_call
+    facts, _outage, projection = await _post_turn(service, models["codex"])
+
+    assert projection.discriminator == "streamed_fallback" and projection.supply_facts is None
+    # Only a route that can still take the request makes the streamed quota a cut.
+    assert (facts is not None) is backup_runnable
+    if backup_runnable:
+        assert (facts.source_id, facts.stream_started) == (TEAM, True)
+
+
+def _vibey_router(tmp_path, handles):
+    source = _source(TEAM, "Team", vendor="anthropic", protocol="anthropic")
+    service = _vibey_service(tmp_path, [source], handles=handles)
+    gateway = ModelHubTurnGateway(service)
+    return service, gateway, ModelHubRuntimeRouter(service=service, turn_gateway=gateway)
+
+
+async def _vibey_post(router, turn_id: str):
+    hop = await router.resolve_hop("menu-alias", process_scope="vibey:quota", turn_id=turn_id)
+    async with aiohttp.ClientSession(trust_env=False) as client:
+        async with client.post(
+            f'{hop["base_url"]}/messages',
+            headers={"Authorization": f'Bearer {hop["token"]}', **hop["request_headers"]},
+            json={"model": hop["runtime_model"], "messages": [{"role": "user", "content": "ping"}]},
+        ) as response:
+            await response.read()
+
+
+async def test_a_launch_onto_a_quota_blocked_route_reaches_its_cut_through_the_gateway(tmp_path):
+    service, gateway, router = _vibey_router(tmp_path, [])
+    service.recovery.window_seconds = 0
+    source = service.store.load().sources[0]
+    received = _received()
+    await service._settle_fallback_source(
+        source, ResolutionDecision("fallback", reason="quota_exhausted", cooldown_seconds=300),
+        backend="vibey", model_id="menu-alias", target_model_id=source.models[0].id,
+        settlement_generation=service._reserve_settlement_generation(source.id, model_id=source.models[0].id),
+        outcome=_quota(TEAM, response_received_at=received, quota_reset_advice="3600"),
+    )
+    try:
+        await _vibey_post(router, "turn-blocked")
+        facts = gateway.correlation.quota_cut_facts("turn-blocked", backend="vibey")
+    finally:
+        await gateway.close()
+    assert service.adapter.invocations == []
+    assert facts is not None
+    assert (facts.backend, facts.requested_model, facts.source_id, facts.reset_at) == (
+        "vibey", "menu-alias", TEAM, received + timedelta(seconds=3600),
+    )
+
+
+async def test_a_later_launch_refusal_replaces_an_earlier_streamed_cut(tmp_path):
+    service, gateway, router = _vibey_router(
+        tmp_path, [InvokeHandle(_quota(TEAM, http_status=200, stream_started=True))],
+    )
+    service.recovery.window_seconds = 0
+    try:
+        await _vibey_post(router, "turn-relaunch")
+        registry = gateway.correlation
+        assert registry.quota_cut_facts("turn-relaunch", backend="vibey") is not None
+        service.store.config.sources[0].state = ModelHubSourceStateConfig(
+            status="needs_action", detail_key="models.source.needs_action.credential_revoked",
+        )
+        with pytest.raises(ModelHubError):
+            await router.resolve_hop("menu-alias", process_scope="vibey:quota", turn_id="turn-relaunch")
+        assert registry.quota_cut_facts("turn-relaunch", backend="vibey") is None
+    finally:
+        await gateway.close()
 
 
 def _registry(tmp_path):
@@ -278,35 +417,30 @@ def test_a_reset_is_reported_only_while_it_is_still_ahead(tmp_path, hours, kept)
     assert registry.quota_cut_facts("turn-live", backend="codex").reset_at == (reset_at if kept else None)
 
 
-@pytest.mark.parametrize("state,later,cut", [
-    ("waiting", None, True),
-    ("interrupted", None, False),
-    ("waiting", "native_attempt", False),
-    ("waiting", "gateway_attempt", False),
-])
-def test_a_refused_native_launch_keeps_its_blocked_quota_evidence_until_a_request_supersedes_it(
-    tmp_path, state, later, cut,
-):
-    registry = TurnCorrelationRegistry(BoundedProvenanceStore(tmp_path / "records.json"))
-    registry.mark_no_candidate(
-        backend="codex", process_scope="fixture", turn_id="turn-live", requested_model_id="shared-model",
-        supply_state=state, quota_cut=_evidence(),
-    )
-    if later == "native_attempt":
+@pytest.mark.parametrize("ending", ["launch_refusal", "native_attempt", "gateway_attempt", "engine_down"])
+def test_every_later_ending_replaces_a_recorded_quota_cut(tmp_path, ending):
+    registry = _registry(tmp_path)
+    registry.record_turn_outcome("turn-live", replace(EXHAUSTED, quota_cut=_evidence()))
+    assert registry.quota_cut_facts("turn-live", backend="codex") is not None
+    if ending == "launch_refusal":
+        registry.mark_no_candidate(
+            backend="codex", process_scope="fixture", turn_id="turn-live", requested_model_id="shared-model",
+            supply_state="interrupted",
+        )
+    elif ending == "native_attempt":
         registry.begin_native_attempt(
             backend="codex", process_scope="fixture", turn_id="turn-live", requested_model_id="shared-model",
             source_id="src_native01", resolved_model_id="shared-model", via_mapping=False,
         )
-    elif later == "gateway_attempt":
+        registry.fail_native_attempt("turn-live", reason="quota_exhausted")
+    elif ending == "gateway_attempt":
         registry.begin_attempt("turn-live", source_id="src_primary01", resolved_model_id="shared-model",
                                channel="hub", via_mapping=False)
-        registry._traces["turn-live"].pending_attempts.clear()
-    facts = registry.quota_cut_facts("turn-live", backend="codex")
-    assert (facts is not None) is cut
-    if cut:
-        assert (facts.stream_started, facts.model_output_possible) == (False, False)
-    # Launch evidence never feeds the outage predicate.
-    assert registry.unprocessed_route_failure_facts("turn-live", backend="codex") is None
+        quota = _quota("src_primary01")
+        registry.finish_attempt("turn-live", outcome=quota, decision=classify_outcome(quota))
+    else:
+        registry._terminalize_gateway_exit("turn-live", reason="engine_down", stream_started=False, force=True)
+    assert registry.quota_cut_facts("turn-live", backend="codex") is None
 
 
 @pytest.mark.parametrize("projection", [
