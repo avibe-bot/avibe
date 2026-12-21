@@ -100,9 +100,13 @@ async def test_stop_history_precedes_the_next_request(engine, enabled, session, 
     with engine.connect() as conn:
         visible = conn.scalars(select(messages.c.content_text).where(messages.c.type.in_(messages_service.TRANSCRIPT_TYPES)))
         assert _fact(turn) not in list(visible)
+        assert not conn.scalar(select(messages.c.id).where(
+            messages.c.id == f"stop:{turn_id}", messages_service.activity_message_filter(("agent_initiated",)),
+        ))
 
 
-async def test_main_stop_waits_for_recovery_and_reset_cuts_the_fact(engine, enabled, session, tmp_path):
+@pytest.mark.parametrize("reset_with_switch_off", [True, False])
+async def test_main_stop_waits_for_recovery_and_reset_cuts_the_fact(engine, enabled, session, tmp_path, reset_with_switch_off):
     from core.agent_core.messages import ToolCallBlock
     from tests.agent_core.fakes import assistant
 
@@ -124,13 +128,21 @@ async def test_main_stop_waits_for_recovery_and_reset_cuts_the_fact(engine, enab
         turn = _stop(conn, tid)
     assert [entry.kind for entry in await bot.context_rows()] == ["input", "response"]
     bot.new_agent()
-    assert not await bot.agent.recover_runtime_state(session_id=sid)
-    assert not await bot.agent.recover_runtime_state(session_id=sid)
-    rows = await bot.context_rows()
-    assert [row.kind for row in rows] == ["input", "response", "tool_result", "input"]
-    assert rows[-1].message == UserMessage((text(_fact(turn)),))
+    if reset_with_switch_off:
+        # Reset itself reconciles the open tool. No Stop projection may then
+        # cross the divider when an operator turns the experiment back on.
+        with engine.begin() as conn:
+            conn.execute(state_meta.delete().where(state_meta.c.key == "experimental.quota_auto_continue"))
+    else:
+        assert not await bot.agent.recover_runtime_state(session_id=sid)
+        assert not await bot.agent.recover_runtime_state(session_id=sid)
+        rows = await bot.context_rows()
+        assert [row.kind for row in rows] == ["input", "response", "tool_result", "input"]
+        assert rows[-1].message == UserMessage((text(_fact(turn)),))
     assert not bot.provider.requests and not bot.agent._unconsumed_inputs(sid)
     assert (await bot.agent.reset_conversation(sid, notice="reset"))["ok"]
+    if reset_with_switch_off:
+        _enable(engine)
     await bot.agent.handle_message(bot.request("hello"))
     assert _fact(turn) not in str(bot.provider.requests[0].messages)
 
@@ -146,7 +158,27 @@ def test_stop_queries_only_visit_the_turn(engine):
             assert sum(line.startswith("SEARCH") for line in plan) == 2, plan
 
 
-@pytest.mark.parametrize("case", ["im", "web", "refusal", "not_person", "completed", "disabled", "refresh"])
+@pytest.mark.parametrize("failure", ["terminal", "recovery"])
+async def test_optional_projection_cannot_prevent_stop_or_the_next_real_request(engine, enabled, session, tmp_path, failure):
+    harness = _Harness(engine, tmp_path, "avibe", _tool_turn())
+    first = harness.request("Old work")
+    tid = _turn(first.context)
+    harness.controller._native_start(first.context)
+    if failure == "terminal":
+        await harness.agent.store.consume_input(session, f"dlv_{tid}", UserMessage((text("Old work"),)))
+    with engine.begin() as conn:
+        conn.exec_driver_sql("CREATE TRIGGER fail_stop AFTER INSERT ON messages WHEN NEW.id LIKE 'stop:%' "
+                             "BEGIN SELECT RAISE(FAIL, 'projection fault'); END")
+        turn = _stop(conn, tid)
+        assert turn["state"] == "terminal" and json.loads(turn["terminal_evidence_json"])["ending"]["cause"] == "person_stop"
+    await harness.agent.handle_message(harness.request("Next"))
+    assert harness.provider.requests[0].messages[-1].content[-1].text == "Next"
+    with engine.connect() as conn:
+        assert not conn.scalar(select(messages.c.id).where(messages.c.id == f"stop:{tid}"))
+        assert not conn.scalar(select(state_meta.c.key).where(state_meta.c.key == f"pending_stop:{session}"))
+
+
+@pytest.mark.parametrize("case", ["im", "web", "refusal", "not_person", "completed", "disabled", "disable_at_end", "refresh"])
 async def test_control_winner_and_accepted_native_successor(managers, case):
     manager, restarted, db, _, starts = managers
     if case != "disabled":
@@ -159,12 +191,14 @@ async def test_control_winner_and_accepted_native_successor(managers, case):
             return False
 
         manager.controller.command_handler.handle_stop = refused
-    if case == "im":
+    if case in ("im", "refusal"):
         handler = AsyncMock(spec=CommandHandlers)
         handler.controller = manager.controller
         handler._skip_bot_room.return_value = False
         context.platform = "telegram"
-        assert await CommandHandlers.handle_im_stop(handler, context)
+        handler._get_im_client.return_value.send_message = AsyncMock()
+        assert await CommandHandlers.handle_im_stop(handler, context) == (case != "refusal")
+        assert handler._get_im_client.return_value.send_message.await_count == int(case == "refusal")
         handler.handle_stop.assert_not_awaited()
     else:
         result = await manager.cancel("ses_fsm", person_stop=case != "not_person")
@@ -172,6 +206,11 @@ async def test_control_winner_and_accepted_native_successor(managers, case):
     with db.begin() as conn:
         before = store.get_turn(conn, turn_id)
         assert not before["terminal_at"]
+        if case == "disable_at_end":
+            assert json.loads(before["control_receipt_json"])["origin"] == "person_stop"
+            conn.execute(state_meta.delete().where(state_meta.c.key == "experimental.quota_auto_continue"))
+        if case == "disabled":
+            assert json.loads(before["control_receipt_json"]) == {"kind": "stop_receipt"}
         if case == "refusal":
             assert before["control_state"] == "refused"
         turn = store.terminalize_turn(

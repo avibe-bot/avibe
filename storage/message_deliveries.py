@@ -2511,9 +2511,15 @@ def terminalize_turn(
     if settled is not None:
         accepted_inputs = deliveries_for_turn(conn, turn_id)
         if stopped:
-            from storage.person_stop import record
+            try:
+                from storage.person_stop import record
 
-            record(conn, settled)
+                with conn.begin_nested():
+                    record(conn, settled)
+            except Exception:
+                # The authoritative ending and ordinary carry must survive a
+                # failure of the optional model projection.
+                logging.getLogger(__name__).warning("Stop projection failed for Turn=%s", turn_id)
         if outcome == "failed" and facts:
             quota_owner = _reserve_quota_at_end(conn, turn, settled, accepted_inputs, facts)
         if device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:

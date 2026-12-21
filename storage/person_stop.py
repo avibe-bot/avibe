@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from datetime import datetime
 from typing import Any
 
@@ -66,7 +67,7 @@ def _source(conn: Connection, sid: str, pending: Row) -> Row | None:
     return None
 
 
-def finish_vibey(engine: Engine, session_id: str) -> None:
+def finish_vibey(engine: Engine, session_id: str, *, starting: bool) -> None:
     """After T2 and T3, before any successor input. The ordinary read path takes no writer lock."""
     from storage.agent_transcript import append_stop_fact
 
@@ -78,9 +79,17 @@ def finish_vibey(engine: Engine, session_id: str) -> None:
         pending = _pending(conn, session_id)
         if not quota_auto_continue_enabled(conn) or pending.get("backend") != "vibey":
             return
-        turn = _source(conn, session_id, pending)
-        if turn and not append_stop_fact(conn, turn, fact(turn["terminal_at"]).model_text):
-            raise RuntimeError("Stopped Turn still has outstanding context")
+        try:
+            with conn.begin_nested():
+                turn = _source(conn, session_id, pending)
+                if turn and not append_stop_fact(conn, turn, fact(turn["terminal_at"]).model_text, tools_settled=True):
+                    # Startup T2 can precede steer reconciliation. Retry at the
+                    # next admission, never after the successor's real input.
+                    if not starting:
+                        return
+                    logging.getLogger(__name__).warning("Stop context still outstanding for Turn=%s", turn["id"])
+        except Exception:
+            logging.getLogger(__name__).warning("Could not project pending Stop for Session=%s", session_id)
         clear(conn, session_id)
 
 
