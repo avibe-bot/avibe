@@ -106,7 +106,8 @@ INTERNAL_TIMEOUT_BUDGET_SECONDS = (
 
 ALLOWED_PLATFORMS = frozenset({"darwin", "linux", "win32"})
 ALLOWED_VERDICTS = frozenset({"PASS", "FAIL"})
-UPGRADE_STOP_PERFORMED_BY_VALUE = "old-cli"
+UPGRADE_INVOKED_BY_VALUE = "old-cli"
+ALLOWED_RESTART_SUPERVISORS = frozenset({"candidate", "old", "unknown"})
 
 BOOL_EVIDENCE_KEYS = frozenset(
     {
@@ -121,6 +122,7 @@ BOOL_EVIDENCE_KEYS = frozenset(
         "new_service_running",
         "new_version_matches_candidate",
         "new_service_version_matches_candidate",
+        "candidate_cli_version_matches",
         "same_home_db_intact",
         "restart_from_candidate_ok",
         "stop_from_candidate_ok",
@@ -146,7 +148,7 @@ INT_EVIDENCE_KEYS = frozenset(
 )
 
 CLOSED_EVIDENCE_KEYS = (
-    frozenset({"platform", "verdict", "upgrade_stop_performed_by"})
+    frozenset({"platform", "verdict", "upgrade_invoked_by", "upgrade_restart_supervisor"})
     | BOOL_EVIDENCE_KEYS
     | INT_EVIDENCE_KEYS
 )
@@ -276,9 +278,13 @@ def validate_closed_evidence(evidence: dict[str, object]) -> None:
         raise ValueError(f"unsupported platform value: {evidence['platform']!r}")
     if evidence["verdict"] not in ALLOWED_VERDICTS:
         raise ValueError(f"unsupported verdict value: {evidence['verdict']!r}")
-    if evidence["upgrade_stop_performed_by"] != UPGRADE_STOP_PERFORMED_BY_VALUE:
+    if evidence["upgrade_invoked_by"] != UPGRADE_INVOKED_BY_VALUE:
         raise ValueError(
-            f"unsupported upgrade_stop_performed_by value: {evidence['upgrade_stop_performed_by']!r}"
+            f"unsupported upgrade_invoked_by value: {evidence['upgrade_invoked_by']!r}"
+        )
+    if evidence["upgrade_restart_supervisor"] not in ALLOWED_RESTART_SUPERVISORS:
+        raise ValueError(
+            f"unsupported upgrade_restart_supervisor value: {evidence['upgrade_restart_supervisor']!r}"
         )
     for key in BOOL_EVIDENCE_KEYS:
         if type(evidence[key]) is not bool:
@@ -304,6 +310,10 @@ def evaluate_evidence(checks: dict[str, object], *, platform_name: str) -> dict[
     new_service_running = bool(checks.get("new_service_running", False))
     new_version_ok = bool(checks.get("new_version_matches_candidate", False))
     new_service_version_ok = bool(checks.get("new_service_version_matches_candidate", False))
+    candidate_cli_version_ok = bool(checks.get("candidate_cli_version_matches", False))
+    upgrade_restart_supervisor = str(checks.get("upgrade_restart_supervisor", "unknown"))
+    if upgrade_restart_supervisor not in ALLOWED_RESTART_SUPERVISORS:
+        upgrade_restart_supervisor = "unknown"
     same_home_db_intact = bool(checks.get("same_home_db_intact", False))
     db_after = int(checks.get("db_message_count_after", -1))
     restart_from_candidate_rc = int(checks.get("restart_from_candidate_rc", -1))
@@ -326,11 +336,13 @@ def evaluate_evidence(checks: dict[str, object], *, platform_name: str) -> dict[
         and db_before >= 1
         and upgrade_rc == 0
         and restart_completed
+        and upgrade_restart_supervisor == "candidate"
         and old_service_stopped
         and no_leftover_old
         and new_service_running
         and new_version_ok
         and new_service_version_ok
+        and candidate_cli_version_ok
         and same_home_db_intact
         and db_after == db_before
         and restart_from_candidate_rc == 0
@@ -347,7 +359,8 @@ def evaluate_evidence(checks: dict[str, object], *, platform_name: str) -> dict[
         "schema_version": 1,
         "platform": platform_name,
         "verdict": "PASS" if ok else "FAIL",
-        "upgrade_stop_performed_by": UPGRADE_STOP_PERFORMED_BY_VALUE,
+        "upgrade_invoked_by": UPGRADE_INVOKED_BY_VALUE,
+        "upgrade_restart_supervisor": upgrade_restart_supervisor,
         "ok": ok,
         "install_3_2_14_rc": install_rc,
         "install_3_2_14_ok": install_ok,
@@ -363,6 +376,7 @@ def evaluate_evidence(checks: dict[str, object], *, platform_name: str) -> dict[
         "new_service_running": new_service_running,
         "new_version_matches_candidate": new_version_ok,
         "new_service_version_matches_candidate": new_service_version_ok,
+        "candidate_cli_version_matches": candidate_cli_version_ok,
         "same_home_db_intact": same_home_db_intact,
         "db_message_count_after": db_after,
         "restart_from_candidate_rc": restart_from_candidate_rc,
@@ -631,6 +645,40 @@ def wait_for_home_ready(
     )
 
 
+def process_python_argv0(pid: int | None) -> str | None:
+    """Return normalized un-resolved argv[0] for a live process to identify its venv generation."""
+    if pid is None or pid <= 0:
+        return None
+    try:
+        proc = psutil.Process(pid)
+        if not proc.is_running() or proc.status() == psutil.STATUS_ZOMBIE:
+            return None
+        cmdline = proc.cmdline()
+    except (psutil.Error, OSError):
+        return None
+    if not cmdline or not cmdline[0]:
+        return None
+    return os.path.normcase(os.path.abspath(cmdline[0]))
+
+
+def classify_restart_supervisor(
+    supervisor_argv0: str | None,
+    *,
+    old_service_argv0: str | None,
+    new_service_argv0: str | None,
+) -> str:
+    """Classify the observed restart supervisor python as 'candidate', 'old', or 'unknown'."""
+    if not supervisor_argv0 or not old_service_argv0 or not new_service_argv0:
+        return "unknown"
+    if old_service_argv0 == new_service_argv0:
+        return "unknown"
+    if supervisor_argv0 == new_service_argv0:
+        return "candidate"
+    if supervisor_argv0 == old_service_argv0:
+        return "old"
+    return "unknown"
+
+
 def wait_for_restart_complete(
     avibe_home: Path,
     *,
@@ -638,28 +686,42 @@ def wait_for_restart_complete(
     old_service_pid: int,
     old_ui_pid: int,
     expected_version: str,
+    previous_job_id: str | None = None,
     timeout: float = RESTART_TIMEOUT_SECONDS,
     settle_timeout: float = SETTLE_TIMEOUT_SECONDS,
-) -> tuple[bool, HomeSnapshot]:
+) -> tuple[bool, HomeSnapshot, str | None, str | None]:
+    """Wait for a new restart job (distinct from previous_job_id) to succeed and settle.
+
+    Returns ``(ok, snap, job_id, observed_supervisor_argv0)``.
+    """
     status_path = avibe_home / "runtime" / "restart_status.json"
     deadline = time.monotonic() + timeout
     succeeded = False
+    observed_job_id: str | None = None
+    observed_supervisor_argv0: str | None = None
     while time.monotonic() < deadline:
         try:
             payload = json.loads(status_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             payload = None
         if isinstance(payload, dict):
-            state = payload.get("state")
-            if state == "succeeded" and payload.get("ok") is True:
-                succeeded = True
-                break
-            if state in {"failed", "rolled_back"}:
-                succeeded = False
-                break
-        time.sleep(0.5)
+            job_id = payload.get("job_id")
+            if isinstance(job_id, str) and job_id and job_id != previous_job_id:
+                observed_job_id = job_id
+                if observed_supervisor_argv0 is None:
+                    sup_pid = payload.get("supervisor_pid")
+                    if isinstance(sup_pid, int) and sup_pid > 0:
+                        observed_supervisor_argv0 = process_python_argv0(sup_pid)
+                state = payload.get("state")
+                if state == "succeeded" and payload.get("ok") is True:
+                    succeeded = True
+                    break
+                if state in {"failed", "rolled_back"}:
+                    succeeded = False
+                    break
+        time.sleep(0.2 if observed_supervisor_argv0 is None else 0.5)
     if not succeeded:
-        return False, snapshot_home(avibe_home, port=port)
+        return False, snapshot_home(avibe_home, port=port), observed_job_id, observed_supervisor_argv0
 
     settle_deadline = time.monotonic() + settle_timeout
     while True:
@@ -675,9 +737,9 @@ def wait_for_restart_complete(
             and not pid_alive(old_service_pid)
             and not pid_alive(old_ui_pid)
         ):
-            return True, snap
+            return True, snap, observed_job_id, observed_supervisor_argv0
         if time.monotonic() >= settle_deadline:
-            return False, snap
+            return False, snap, observed_job_id, observed_supervisor_argv0
         time.sleep(0.5)
 
 
@@ -1140,6 +1202,7 @@ def run_smoke(work_root: Path, evidence_path: Path, *, candidate_wheel_spec: str
         )
 
         # 4. Run `vibe upgrade` pointing to the verified candidate wheel.
+        old_service_argv0 = process_python_argv0(snap_before.service_pid)
         pre_upgrade_identities = snapshot_home_live_identities(
             home_primary,
             extra_pids=(snap_before.service_pid, snap_before.ui_pid),
@@ -1165,7 +1228,7 @@ def run_smoke(work_root: Path, evidence_path: Path, *, candidate_wheel_spec: str
         if upgrade_res.returncode != 0:
             raise RuntimeError(f"vibe upgrade failed (rc={upgrade_res.returncode}): {upgrade_res.stderr[-500:]}")
 
-        restart_ok, snap_after = wait_for_restart_complete(
+        restart_ok, snap_after, upgrade_job_id, upgrade_supervisor_argv0 = wait_for_restart_complete(
             home_primary,
             port=port,
             old_service_pid=snap_before.service_pid,
@@ -1173,6 +1236,12 @@ def run_smoke(work_root: Path, evidence_path: Path, *, candidate_wheel_spec: str
             expected_version=expected_version,
         )
         record_home_processes(snap_after, avibe_home=home_primary, recorded=recorded_processes)
+        new_service_argv0 = process_python_argv0(snap_after.service_pid)
+        checks["upgrade_restart_supervisor"] = classify_restart_supervisor(
+            upgrade_supervisor_argv0,
+            old_service_argv0=old_service_argv0,
+            new_service_argv0=new_service_argv0,
+        )
 
         checks["restart_completed"] = restart_ok
         checks["old_service_stopped"] = (
@@ -1199,13 +1268,28 @@ def run_smoke(work_root: Path, evidence_path: Path, *, candidate_wheel_spec: str
         checks["same_home_db_intact"] = sentinel_after and msg_count_after == msg_count_before
         sentinel_untouched_after_upgrade = snapshot_tree(home_sentinel) == sentinel_before
         print(
-            f"UPGRADE done: restart_ok={restart_ok} new_svc={snap_after.service_pid} "
-            f"new_ui={snap_after.ui_pid} ui_ver={snap_after.api_version} "
-            f"svc_ver={snap_after.service_lock_version} messages={msg_count_after}",
+            f"UPGRADE done: restart_ok={restart_ok} supervisor={checks['upgrade_restart_supervisor']} "
+            f"new_svc={snap_after.service_pid} new_ui={snap_after.ui_pid} "
+            f"ui_ver={snap_after.api_version} svc_ver={snap_after.service_lock_version} messages={msg_count_after}",
             flush=True,
         )
 
-        # 5. Run `vibe restart` FROM THE CANDIDATE CLI (exercises #5975's stop path on rc9+).
+        # Verify the active launcher binary now reports the candidate version before step 5.
+        cli_ver_res = subprocess.run(
+            [str(vibe_bin), "--version"],
+            cwd=str(work_root),
+            env=service_env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        checks["candidate_cli_version_matches"] = (
+            cli_ver_res.returncode == 0 and expected_version in cli_ver_res.stdout.strip().split()
+        )
+
+        # 5. Run `vibe restart` FROM THE CANDIDATE CLI (second exercise of candidate restart/stop).
         assert snap_after.service_pid is not None and snap_after.ui_pid is not None
         pre_restart_identities = snapshot_home_live_identities(
             home_primary,
@@ -1222,12 +1306,13 @@ def run_smoke(work_root: Path, evidence_path: Path, *, candidate_wheel_spec: str
             check=False,
         )
         checks["restart_from_candidate_rc"] = cand_restart_res.returncode
-        cand_restart_ok, snap_restarted = wait_for_restart_complete(
+        cand_restart_ok, snap_restarted, _cand_job_id, _cand_sup = wait_for_restart_complete(
             home_primary,
             port=port,
             old_service_pid=snap_after.service_pid,
             old_ui_pid=snap_after.ui_pid,
             expected_version=expected_version,
+            previous_job_id=upgrade_job_id,
         )
         record_home_processes(snap_restarted, avibe_home=home_primary, recorded=recorded_processes)
         no_pre_restart_leftover = wait_for_no_leftover_old_processes(

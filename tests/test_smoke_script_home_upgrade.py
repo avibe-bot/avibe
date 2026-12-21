@@ -39,6 +39,8 @@ def _all_passing_checks() -> dict[str, object]:
         "new_service_running": True,
         "new_version_matches_candidate": True,
         "new_service_version_matches_candidate": True,
+        "candidate_cli_version_matches": True,
+        "upgrade_restart_supervisor": "candidate",
         "same_home_db_intact": True,
         "db_message_count_after": 1,
         "restart_from_candidate_rc": 0,
@@ -170,7 +172,9 @@ def test_evaluate_evidence_passes_and_validates_closed_fields(platform_name: str
     assert evidence["ok"] is True
     assert evidence["verdict"] == "PASS"
     assert evidence["platform"] == platform_name
-    assert evidence["upgrade_stop_performed_by"] == "old-cli"
+    assert evidence["upgrade_invoked_by"] == "old-cli"
+    assert evidence["upgrade_restart_supervisor"] == "candidate"
+    assert evidence["candidate_cli_version_matches"] is True
     assert evidence["restart_from_candidate_ok"] is True
     assert evidence["stop_from_candidate_ok"] is True
     smoke.validate_closed_evidence(evidence)
@@ -190,6 +194,9 @@ def test_evaluate_evidence_passes_and_validates_closed_fields(platform_name: str
         ("new_service_running", False),
         ("new_version_matches_candidate", False),
         ("new_service_version_matches_candidate", False),
+        ("candidate_cli_version_matches", False),
+        ("upgrade_restart_supervisor", "old"),
+        ("upgrade_restart_supervisor", "unknown"),
         ("same_home_db_intact", False),
         ("db_message_count_after", 0),
         ("restart_from_candidate_rc", 1),
@@ -219,8 +226,10 @@ def test_validate_closed_evidence_rejects_extra_keys_and_bad_types():
         smoke.validate_closed_evidence({**valid, "platform": "freebsd"})
     with pytest.raises(ValueError, match="unsupported verdict"):
         smoke.validate_closed_evidence({**valid, "verdict": "MAYBE"})
-    with pytest.raises(ValueError, match="unsupported upgrade_stop_performed_by"):
-        smoke.validate_closed_evidence({**valid, "upgrade_stop_performed_by": "new-cli"})
+    with pytest.raises(ValueError, match="unsupported upgrade_invoked_by"):
+        smoke.validate_closed_evidence({**valid, "upgrade_invoked_by": "new-cli"})
+    with pytest.raises(ValueError, match="unsupported upgrade_restart_supervisor"):
+        smoke.validate_closed_evidence({**valid, "upgrade_restart_supervisor": "other"})
     with pytest.raises(ValueError, match="must be bool"):
         smoke.validate_closed_evidence({**valid, "ok": 1})
     with pytest.raises(ValueError, match="must be int"):
@@ -413,7 +422,7 @@ def test_wait_for_restart_complete_fails_closed_when_settle_predicate_never_hold
     runtime_dir = home / "runtime"
     runtime_dir.mkdir(parents=True)
     (runtime_dir / "restart_status.json").write_text(
-        json.dumps({"state": "succeeded", "ok": True}),
+        json.dumps({"job_id": "job-1", "state": "succeeded", "ok": True}),
         encoding="utf-8",
     )
     stale_snap = smoke.HomeSnapshot(
@@ -423,11 +432,12 @@ def test_wait_for_restart_complete_fails_closed_when_settle_predicate_never_hold
         ui_create_time=2000.0,
         ready_ok=True,
         api_version="3.2.14",
+        service_lock_version="3.2.14",
     )
     monkeypatch.setattr(smoke, "snapshot_home", lambda _home, *, port: stale_snap)
     monkeypatch.setattr(smoke, "pid_alive", lambda _pid: False)
 
-    ok, snap = smoke.wait_for_restart_complete(
+    ok, snap, job_id, _sup = smoke.wait_for_restart_complete(
         home,
         port=16543,
         old_service_pid=1001,
@@ -438,6 +448,31 @@ def test_wait_for_restart_complete_fails_closed_when_settle_predicate_never_hold
     )
     assert ok is False
     assert snap == stale_snap
+    assert job_id == "job-1"
+
+    # A stale succeeded record with previous_job_id must NOT satisfy a subsequent restart wait.
+    ok_prev, _snap_prev, prev_job_id, _sup2 = smoke.wait_for_restart_complete(
+        home,
+        port=16543,
+        old_service_pid=1001,
+        old_ui_pid=1002,
+        expected_version="3.2.15rc8",
+        previous_job_id="job-1",
+        timeout=0.0,
+        settle_timeout=0.0,
+    )
+    assert ok_prev is False
+    assert prev_job_id is None
+
+
+def test_classify_restart_supervisor():
+    old_py = "/tmp/home/runtime/install-generations/gen-old/bin/python"
+    new_py = "/tmp/home/runtime/install-generations/gen-new/bin/python"
+    assert smoke.classify_restart_supervisor(new_py, old_service_argv0=old_py, new_service_argv0=new_py) == "candidate"
+    assert smoke.classify_restart_supervisor(old_py, old_service_argv0=old_py, new_service_argv0=new_py) == "old"
+    assert smoke.classify_restart_supervisor("/usr/bin/python3", old_service_argv0=old_py, new_service_argv0=new_py) == "unknown"
+    assert smoke.classify_restart_supervisor(None, old_service_argv0=old_py, new_service_argv0=new_py) == "unknown"
+    assert smoke.classify_restart_supervisor(new_py, old_service_argv0=new_py, new_service_argv0=new_py) == "unknown"
 
 
 def test_wait_for_no_leftover_old_processes_tracks_pre_upgrade_identities_and_fails_closed(

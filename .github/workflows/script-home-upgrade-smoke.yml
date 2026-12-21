@@ -5,16 +5,21 @@ name: Script home upgrade smoke
 # upgrades cleanly to a candidate wheel via `vibe upgrade` on macos-26,
 # ubuntu-latest, and windows-latest, and that the upgraded candidate's own CLI
 # restarts and stops the home cleanly:
-#   - upgrade step (stop performed by the old 3.2.14 CLI, recorded as
-#     upgrade_stop_performed_by="old-cli"): old 3.2.14 service stops with no
-#     leftover old processes; new candidate service starts and serves both
-#     /api/version and runtime/service.lock avibe_version == candidate version;
-#     same home & SQLite database remain intact (message count unchanged).
-#   - candidate restart/stop step (the row that exercises #5975's stop path on
-#     rc9+): `vibe restart` from the candidate CLI replaces service & UI PIDs
-#     while keeping both versions, SQLite database, and sibling home intact
-#     (restart_from_candidate_ok), followed by `vibe stop` from the candidate
-#     CLI bringing the home cleanly down (stop_from_candidate_ok).
+#   - upgrade phase: the installed 3.2.14 CLI runs `vibe upgrade`
+#     (upgrade_invoked_by="old-cli"), installs and activates the candidate
+#     generation, and spawns the candidate's own restart supervisor
+#     (observed from restart_status supervisor_pid as
+#     upgrade_restart_supervisor="candidate") to stop the 3.2.14 service and
+#     start the candidate; both /api/version and runtime/service.lock
+#     avibe_version match the candidate, and SQLite messages remain intact.
+#   - candidate restart/stop phase (second exercise): `vibe restart` from the
+#     candidate CLI replaces service & UI PIDs while keeping both versions,
+#     SQLite database, and sibling home intact (restart_from_candidate_ok),
+#     followed by `vibe stop` bringing the home cleanly down
+#     (stop_from_candidate_ok).
+#   - On the default input (published gh-v3.2.15rc8), neither phase contains
+#     #5975 (control baseline); dispatching with rc9+ exercises #5975 in both
+#     the upgrade supervisor stop and the candidate restart/stop phase.
 #   - all CLI exit codes are 0 and the sibling sentinel second home is untouched.
 #
 # Isolation boundary: runs on ephemeral GitHub-hosted runners with no secrets
