@@ -10,6 +10,17 @@
 
 **Design.** Resolve the source Turn and retry ancestry to pending carry owners at reservation and revalidate at claim. If all its work moved, use that authorized queue in order, not an empty resume or a second copy. For transcript-only recovery check the projected request, including restart (`S:7259–7286`) and automatic continuation/pending redelivery (`modules/agents/vibey/agent.py:458–518`); never send ordinary assistant prefill. Do not alter a provider's pinned pause continuation (`core/agent_core/ai/anthropic.py:1267–1285`).
 
+## One ending record, two causes · Stop PR after Q0
+
+**Read.** Session cancel submits P0 (`S:14519–14530`); the controller marks Stop before interruption and clears it on refusal (`S:6617–6629`). A canceled outcome alone is ambiguous (`S:14874–14900`). The winning terminal write already saves `settled_by`, evidence and UTC `terminal_at` (`D:2386–2417`).
+
+**Design.** At that write keep one typed ending in `terminal_evidence_json` per Turn: `{cause: person_stop | quota_cut, at: terminal_at}` plus Q1 facts for quota. Carry explicit human Stop origin through Web/IM control and reconciliation; require actual `stopped` settlement of accepted work, not just a click, replacement, Run cancellation, reset, refresh or unwritten start. `stopped_at` is settlement time, not click time. Stop is passive history: no Delivery, model call or receipt. Only quota schedules Q2's input; it renders the same record plus recovery facts, not a second historical prompt.
+
+- **Vibey:** append one model-context Harness Message keyed by stopped Turn, with versioned `model.message` (`UserMessage` containing `<stop fact>`) and `context_seq` allocated together, not a visible human message or pending input (`storage/agent_transcript.py:122,419–428,862–876,1531–1552`). Place it after the stopped Turn's accepted steers and settled tool results, before unrelated input. If those writes are outstanding, finish the idempotent append at the recovery barrier after tool reconciliation and input consumption (`modules/agents/vibey/agent.py:1833–1862`); never split a tool exchange. Exclude this context-only row from new-work, pending-input and delegation logic; respect reset boundaries.
+- **Native backends:** a local row cannot change a CLI-owned thread. Render the same fact once as context before the next real input via `core/agent_input.py:352–386`, not a synthetic send. Bind to the successor and mark delivered on acceptance, not on attempted write. Adapter boundaries under `modules/agents/`: `claude_agent.py:576,641`, `codex/agent.py:3845–3848,4994–5027`, `opencode/agent.py:2201–2209`, `antigravity/agent.py:717–723,1313–1324,1479`.
+
+**Proof:** main chat, topic and ordinary Session; unrelated input vs explicit continuation or changed instruction, accepted steer, open tool, refusal, restart and no-write retry. Preserve unwritten human input and existing collateral Harness carries (`S:8742–8748`, `D:2993–2996`).
+
 ## Q1 · Evidence at the cut
 
 **Read.** `H/provenance.py:1623–1671,3118` guards attribution and accumulates *possible* output across requests. The unprocessed predicate is narrower than quota. `H/service.py:8153–8155,8353–8368,9920–9925,9961–9975` can name a waiting hop for display; a streamed failure can lack that notice. `H/retry.py:96–121,315–351` distinguishes reset advice, display parsing and cooldown. A restored deadline is not a reset.
