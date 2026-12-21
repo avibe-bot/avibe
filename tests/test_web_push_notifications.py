@@ -3633,12 +3633,21 @@ def test_send_to_enabled_subscriptions_skips_unowned_remote_single_owner(monkeyp
     assert sends == []
 
 
-def test_delayed_quota_push_reads_the_current_notice_not_the_scheduled_body(monkeypatch, tmp_path):
+@pytest.mark.parametrize("language", ["en", "zh"])
+def test_delayed_quota_push_reads_the_current_notice_not_the_scheduled_body(monkeypatch, tmp_path, language):
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import Mock
+
     from storage import quota_continuations as quota
     from storage.models import state_meta
     from tests.backend_failure_retry_helpers import seed_failed_notice
     from tests.test_quota_continuation import _evidence
+    from vibe.i18n import t
 
+    boundary = datetime(2033, 7, 7, 3, 5, tzinfo=timezone.utc)
+    clock = Mock(wraps=datetime)
+    monkeypatch.setattr("storage.quota_notices.datetime", clock)
+    clock.now.return_value = boundary - timedelta(seconds=1)
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     V2Config.default().save()
     ensure_sqlite_state()
@@ -3648,7 +3657,8 @@ def test_delayed_quota_push_reads_the_current_notice_not_the_scheduled_body(monk
     with engine.begin() as conn:
         scope = _push_session_fixture(conn, scope_native_id="proj_push", session_id=sid, title="Local", now=now)
         conn.execute(state_meta.insert().values(key="experimental.quota_auto_continue", value_json='{"enabled":true}', updated_at=now))
-        notice, _, _ = seed_failed_notice(conn, scope_id=scope, session_id=sid, evidence=_evidence())
+        facts = _evidence(reset_at="2033-07-07T11:05:00+08:00", notice_language=language)
+        notice, _, _ = seed_failed_notice(conn, scope_id=scope, session_id=sid, evidence=facts)
         web_push_service.upsert_subscription(conn, user_key="local", payload={
             "endpoint": "https://push.example.test/local", "keys": {"p256dh": "local-key", "auth": "local-auth"},
         })
@@ -3658,12 +3668,16 @@ def test_delayed_quota_push_reads_the_current_notice_not_the_scheduled_body(monk
     monkeypatch.setattr("core.web_push.send_web_push", lambda *, subscription, payload: sends.append(payload["body"]))
     payload = {"title": "Local", "session_id": sid, "message_id": notice["id"]}
     web_push_notifications._send_to_enabled_subscriptions({**payload, "body": "before settlement"})
+    clock.now.return_value = boundary
+    untimed = t("modelHub.recovery.quota_continue", language, source="Fixture")
+    assert untimed != notice["text"]
+    web_push_notifications._send_to_enabled_subscriptions({**payload, "body": notice["text"]})
     assert quota.cancel_queued(engine, sid)
     with engine.connect() as conn:
         restored = messages_service.get_message(conn, notice["id"])
     web_push_notifications._send_to_enabled_subscriptions({**payload, "body": notice["text"]})
     assert notice["text"] != restored["text"]
-    assert sends == [notice["text"], restored["text"]]
+    assert sends == [notice["text"], untimed, restored["text"]]
 
 
 def test_send_to_enabled_subscriptions_falls_back_to_local_owner(monkeypatch, tmp_path):
