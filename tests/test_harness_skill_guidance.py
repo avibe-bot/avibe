@@ -89,7 +89,7 @@ def test_harness_guidance_examples_parse_against_the_real_cli() -> None:
     assert any("--title" in example for example in dispatches)
     parser = cli.build_parser()
     for example in examples + dispatches:
-        argv = shlex.split(example)[1:]
+        argv = shlex.split(re.sub(r"\s*<<'MSG_END'$", "", example))[1:]  # the heredoc text is not an argument
         try:
             parser.parse_args(argv)
         except SystemExit as exc:  # argparse rejected a live caller
@@ -169,7 +169,7 @@ def test_use_avibe_harness_owns_the_extracted_harness_protocol() -> None:
     assert "### Choosing the shape" in body
     assert "Watch waiter contract" in body
     assert "`--queue` waits for the running Turn instead" in body
-    assert "`vibe agent run --bot <bot> --message ...`" in body
+    assert "`vibe agent run --bot <bot> --message-file - <<'MSG_END'`" in body
     # The resident roster (core/prompts/harness-agents.md) owns the Bot and Agent
     # rules and typed mentions; a copy here went stale once, without `--bot`.
     assert "### Agents" not in body
@@ -181,7 +181,7 @@ def test_use_avibe_harness_owns_the_extracted_harness_protocol() -> None:
 def test_background_watch_skill_defaults_to_current_session() -> None:
     body = _read("skills/background-watch-hook/SKILL.md")
 
-    assert "--message 'PR #151 has an event." in body
+    assert "--message-file - \\" in body and "\nPR #151 has an event." in body
     assert "Inside an Avibe-injected Agent shell, omitting the target continues this conversation." in body
     assert "Use `--session-id <id>` only when" in body
     assert "Use `--create-session --same-scope` for one visible sibling Session" in body
@@ -284,7 +284,7 @@ def test_agent_prompt_audit_examples_parse_against_the_real_cli() -> None:
 
     parser = cli.build_parser()
     for example in examples:
-        argv = shlex.split(re.sub(r"<[^>]+>|\.\.\.", "x", example))[1:]
+        argv = shlex.split(re.sub(r"<[^>]+>|\.\.\.", "x", re.sub(r"\s*<<'MSG_END'$", "", example)))[1:]
         try:
             parser.parse_args(argv)
         except SystemExit as exc:

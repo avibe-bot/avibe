@@ -5112,10 +5112,13 @@ def test_preferred_combined_watch_examples_parse_with_the_same_success_policy():
     module = _load_module()
     body = (Path(__file__).resolve().parents[1] / "skills/background-watch-hook/SKILL.md").read_text()
     preferred = body.split("Preferred PR + CI watch", 1)[1].split("One-shot watch:", 1)[0]
-    commands = re.findall(
-        r'uv run --no-project "\$BACKGROUND_WATCH_HOOK_DIR/scripts/wait_pr.py"[^\n]*',
-        preferred.replace("\\\n", " "),
-    )
+    commands = [
+        re.sub(r"\s*<<'MSG_END'$", "", command)  # the message text after the heredoc line is not an argument
+        for command in re.findall(
+            r'uv run --no-project "\$BACKGROUND_WATCH_HOOK_DIR/scripts/wait_pr.py"[^\n]*',
+            preferred.replace("\\\n", " "),
+        )
+    ]
     assert len(commands) == 2  # The seed and the armed waiter must share ownership.
     args = [module._build_parser().parse_args(shlex.split(command)[4:]) for command in commands]
     assert all(arg.coalesce_success and arg.actionable_only for arg in args)

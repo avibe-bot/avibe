@@ -88,7 +88,9 @@ appended to the agent turn ends with:
 
 ```
 用户在页面上提出了疑问。请优先把回答放回页面上用户指的位置（chat 里保留一句简短结论即可）：
-  vibe show reply show_evt_1a2b3c4d --message '<你的回答>'
+  vibe show reply show_evt_1a2b3c4d --message-file - <<'MSG_END'
+<你的回答>
+MSG_END
 ```
 
 Other intents get no reply exhortation (change/fix expect page edits;

@@ -129,6 +129,7 @@ def test_every_help_fits_its_budget_and_its_examples_parse(monkeypatch):
             example = line.strip()
             if not example.startswith("vibe "):
                 continue
+            example = re.sub(r"\s*<<'MSG_END'$", "", example)  # a heredoc's text is not an argument
             try:
                 cli.build_parser().parse_args(shlex.split(example, comments=True)[1:])
             except SystemExit as exc:

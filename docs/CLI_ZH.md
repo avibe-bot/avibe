@@ -25,7 +25,9 @@ vibe stop         # 停止所有服务
   没有默认值，命令以 `missing_caller_session` 失败。
 - **指定其他对象。** Agent 名称，run、task、watch、Vault secret 的 id，以及排队
   消息的 id 都是位置参数：`vibe session queue remove <message-id> --session-id <id>`。
-- **消息文本。** 所有发送或保存消息的命令都使用 `--message` 或 `--message-file`。
+- **消息文本。** 所有发送或保存消息的命令都用 `--message-file - <<'MSG_END'`：正文写在下面几行，最后一行是
+  `MSG_END`。双引号内 shell 会执行反引号和 `$`，带引号的 heredoc 不会。`--message '<一行>'` 只用于
+  不含引号、反引号和 `$` 的一行；`--message-file PATH` 读取文件。
 - **可见性。** `--visible` 让 `vibe agent run` 新建或 fork 的 Session 面向用户
   （新建的委派 Session 默认在后台）。`vibe session update` 使用 `--visible` 或
   `--hidden`。
@@ -116,6 +118,9 @@ vibe who --bot product        # 一个伙伴：它手上的事和它派出的 Se
 vibe who --session-id ses3eqbd6mtfe   # 一个 Session 的全部字段
 vibe who --json               # 同样的内容，数据格式
 vibe who set 'Waiting for review on PR 4539'   # 这个 Session 自己的一行
+vibe who set - <<'MSG_END'                         # 同一行，从 stdin 读取
+Waiting for `vibe agent run` reviewers on PR 4539
+MSG_END
 vibe who set --clear
 ```
 
@@ -158,7 +163,7 @@ Avibe 服务，由服务检查调用方并执行。读取命令（`list`、`show
   服务后再试。
 - `execution_unknown` 表示变更可能已经生效，只是响应丢失。先检查结果（`vibe runs list`、
   `vibe task show`、`vibe watch show`、`vibe session get`），不要盲目重试。
-- `--message-file` 由 CLI 自身读取，包括 stdin 和 shell 进程替换文件描述符，而且在服务
+- `--message-file` 由 CLI 自身读取，包括 stdin（`-`）和 shell 进程替换文件描述符，而且在服务
   检查请求之前读取，所以即使请求随后被服务拒绝，也会读取（并可能等待）这些输入。相对
   路径、开头的 `~` 和默认目录（`--cwd`、命令任务的目录）指你所在 shell 的目录和主目录。
 - `vibe watch add` 仍会等待新 Watch 的首个周期。这个等待由服务限定上限，在大量 waiter
@@ -672,6 +677,9 @@ vibe session get                        # 在 Avibe Agent shell 内查看调用�
 vibe session get --session-id sesk8m4q2p7x                   # 其他会话的完整明细
 vibe session update --title 'Release review'                 # 在 Avibe Agent shell 内
 vibe session update --title 'Release review' --if-untitled   # 保留用户或 Agent 已设置的标题
+vibe session update --title - <<'MSG_END'                     # 从 stdin 读取标题
+Release review: `vibe stop` fix
+MSG_END
 vibe session update --session-id sesk8m4q2p7x --title ''     # 清空标题
 vibe session update --session-id sesk8m4q2p7x --hidden       # 只在后台；--visible 恢复显示
 vibe session queue list --session-id sesk8m4q2p7x            # 按 FIFO 顺序列出排队消息
@@ -726,7 +734,9 @@ Model Hub 的字节而不是 provider 收到的字节，见
 
 ```bash
 vibe task add --session-id sesk8m4q2p7x --cron '0 * * * *' --message 'Share the hourly summary.'
-vibe task add --cron '0 * * * *' --message 'Share the hourly summary.'   # 在 Avibe Agent shell 内
+vibe task add --cron '0 * * * *' --message-file - <<'MSG_END'   # 在 Avibe Agent shell 内
+Share the hourly summary.
+MSG_END
 vibe task add --name nightly-sync --cron '0 3 * * *' --shell './scripts/sync.sh'   # 命令任务，不触发 Agent turn
 vibe task list
 vibe task update <task-id> --cron '*/30 * * * *'
@@ -783,13 +793,21 @@ Session，且在目标 Session 已存在时仍然会被拒绝。
 此命令需要正在运行的服务，见[由服务执行的变更](#由服务执行的变更)。
 
 ```bash
-vibe agent run --agent release-reviewer --title 'Deploy review' --message 'Review the latest deployment result.'
+vibe agent run --agent release-reviewer --title 'Deploy review' --message-file - <<'MSG_END'
+Review the latest deployment result.
+MSG_END
 vibe agent run --agent release-reviewer --message 'Review the deployment result and report the findings here.'
 vibe agent run --sync --agent release-reviewer --message 'Review the latest deployment result and print it here.'
-vibe agent run --session-id sesk8m4q2p7x --message 'The export finished. Share the summary.'
+vibe agent run --session-id sesk8m4q2p7x --message-file - <<'MSG_END'
+The export finished. Share the summary.
+MSG_END
 vibe agent run --session-id sesk8m4q2p7x --queue --message 'Do this after the current turn.'
-vibe agent run --bot cso --message 'Review the new login flow for security risks.'
-vibe agent run --fork-session sesk8m4q2p7x --title 'Alternate fix' --message 'Explore this alternate fix from the current context.'
+vibe agent run --bot cso --message-file - <<'MSG_END'
+Review the new login flow for security risks.
+MSG_END
+vibe agent run --fork-session sesk8m4q2p7x --title 'Alternate fix' --message-file - <<'MSG_END'
+Explore this alternate fix from the current context.
+MSG_END
 vibe agent run --bot cso --no-reply --message 'Record this deployment fact; no response is needed.'
 vibe agent run --scope-id slack::channel::C999 --visible --agent release-reviewer --message 'Post the deployment summary.'
 vibe agent run --close-after --agent release-reviewer --message 'Run a disposable batch review.'
@@ -895,17 +913,19 @@ Turn 之前（他人的修改）和之后（伙伴自己的修改）自动提交
 
 创建、查看、更新、暂停、恢复或删除一个被管理的后台 watch。watch 会运行一个
 waiter 命令（例如构建脚本或状态轮询）。当命令进入可报告状态时，Avibe
-会把 `--message` 和 waiter stdout 组合起来，并通过选定 Session 创建一次跟进
+会把消息和 waiter stdout 组合起来，并通过选定 Session 创建一次跟进
 Agent Run。
 
 ```bash
 vibe watch add \
   --session-id sesk8m4q2p7x \
-  --message 'Test run finished. Summarize the failures and propose next steps.' \
-  -- ./scripts/run_tests.sh
+  --message-file - \
+  -- ./scripts/run_tests.sh <<'MSG_END'
+Test run finished. Summarize the failures and propose next steps.
+MSG_END
 
 vibe watch add \
-  --message 'Test run finished. Summarize the failures and propose next steps.' \
+  --message 'Test run finished. Summarize the failures.' \
   -- ./scripts/run_tests.sh     # 在 Avibe Agent shell 内
 
 # 也可以通过 --shell 传入一整段 shell 命令

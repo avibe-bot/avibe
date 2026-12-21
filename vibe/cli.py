@@ -1461,6 +1461,13 @@ def _notification_limit(value: str) -> int:
     return parsed
 
 
+def _heredoc_ends_at_column_zero(text: str) -> str:
+    """A shell ends a heredoc only at a line that is exactly the terminator, so an indented example needs it at column 0."""
+    import re
+
+    return re.sub(r"^[ \t]+MSG_END$", "MSG_END", text, flags=re.MULTILINE)
+
+
 def _task_examples_text() -> str:
     return dedent(
         """\
@@ -1474,7 +1481,7 @@ def _task_examples_text() -> str:
 
 
 def _task_add_examples_text() -> str:
-    return dedent(
+    return _heredoc_ends_at_column_zero(dedent(
         """\
         A message task stores --message and sends it to the target Session on each run.
         A command task (--shell, or a command after '--') runs with no Agent turn.
@@ -1487,9 +1494,11 @@ def _task_add_examples_text() -> str:
 
         Examples:
           vibe task add --cron '0 9 * * mon-fri' --message 'Share the morning summary.'
-          vibe task add --cron '0 3 * * *' --shell './scripts/sync.sh' --on-failure agent --message 'The sync failed. Diagnose it.'
+          vibe task add --cron '0 9 * * mon-fri' --message-file - <<'MSG_END'
+          Run `git status` in $HOME; share it.
+          MSG_END
         """
-    )
+    ))
 
 
 def _task_update_examples_text() -> str:
@@ -1509,7 +1518,7 @@ def _task_update_examples_text() -> str:
 
 
 def _watch_examples_text() -> str:
-    return dedent(
+    return _heredoc_ends_at_column_zero(dedent(
         """\
         Examples:
           vibe watch add --name 'Wait for export' --message 'The export finished. Inspect it and continue.' --shell 'python3 scripts/wait_for_export.py'
@@ -1518,7 +1527,7 @@ def _watch_examples_text() -> str:
           vibe watch show 12ab34cd56ef
           vibe watch pause 12ab34cd56ef
         """
-    )
+    ))
 
 
 def _is_apple_silicon_host() -> bool:
@@ -2353,7 +2362,7 @@ def _show_update_examples_text() -> str:
 
 
 def _show_mark_examples_text() -> str:
-    return dedent(
+    return _heredoc_ends_at_column_zero(dedent(
         """\
         Add an assistant-authored mark event to the session's Show Page event stream.
         The mark is also projected into the session transcript as an assistant message.
@@ -2363,9 +2372,11 @@ def _show_mark_examples_text() -> str:
 
         Examples:
           vibe show mark mark-default-summary --session-id sesk8m4q2p7x --message 'Review this summary.'
-          vibe show mark summary --session-id sesk8m4q2p7x --scope default --message-file ./comment.txt
+          vibe show mark summary --session-id sesk8m4q2p7x --scope default --message-file - <<'MSG_END'
+          Check `make build` output.
+          MSG_END
         """
-    )
+    ))
 
 
 def _show_event_examples_text() -> str:
@@ -2400,7 +2411,7 @@ def _print_json(payload: dict) -> None:
 
 
 def _watch_add_examples_text() -> str:
-    return dedent(
+    return _heredoc_ends_at_column_zero(dedent(
         f"""\
         Waiter exit codes:
           0      one new event: start the follow-up Run
@@ -2412,13 +2423,15 @@ def _watch_add_examples_text() -> str:
 
         Examples:
           vibe watch add --name export --message 'The export finished. Check it.' -- python3 wait_export.py
-          vibe watch add --forever --timeout 0 --message 'The deploy changed.' --shell './wait_deploy.sh'
+          vibe watch add --forever --timeout 0 --shell './wait_deploy.sh' --message-file - <<'MSG_END'
+          The deploy changed. Check `vibe logs`.
+          MSG_END
         """
-    )
+    ))
 
 
 def _agent_run_examples_text() -> str:
-    return dedent(
+    return _heredoc_ends_at_column_zero(dedent(
         """\
         Failed, canceled, or interrupted runs still notify the sender.
         --no-reply rejects --sync and new/forked Sessions.
@@ -2427,9 +2440,11 @@ def _agent_run_examples_text() -> str:
 
         Examples:
           vibe agent run --session-id sesk8m4q2p7x --queue --message 'Update docs next.'
-          vibe agent run --bot reviewer --no-reply --message 'Record this fact.'
+          vibe agent run --bot reviewer --no-reply --message-file - <<'MSG_END'
+          Record this: `make test` passed on $HOME/repo.
+          MSG_END
         """
-    )
+    ))
 
 
 def _hide_subcommands(subparsers, *names: str) -> None:
@@ -2572,7 +2587,7 @@ def _read_utf8_input(path: str, *, flag: str = "--message-file") -> str:
     if (path == "-" and sys.stdin is not None and sys.stdin.isatty()) or (path == "/dev/stdin" and os.isatty(0)):
         print(
             f"{flag} {path} reads standard input, which is a terminal here; "
-            "pipe the text or write a heredoc (<<'EOF' ... EOF).",
+            "pipe the text or write a heredoc (<<'MSG_END' ... MSG_END).",
             file=sys.stderr,
         )
         raise SystemExit(1)
@@ -2623,7 +2638,7 @@ def _resolve_message_input(args, *, help_command: str, example_command: str, mat
             raise TaskCliError(
                 "message on stdin is empty" if stdin else "message file is empty",
                 code="empty_message",
-                hint=("Write the text between <<'EOF' and EOF, or pass a plain line with --message."
+                hint=("Write the text between <<'MSG_END' and MSG_END, or pass a plain line with --message."
                       if stdin else "Put the message text in the file, or pass it directly with --message."),
                 example=f"{example_command} --message 'Share the hourly summary.'",
                 help_command=help_command,
@@ -5709,7 +5724,7 @@ def _bot_examples_text() -> str:
         """\
         A Bot is an enabled Vibey Agent with one permanent Session and its own directory,
           ~/.avibe/bots/<handle>/, which is its memory. Its role is the Agent's description.
-        Message a Bot with `vibe agent run --bot <handle> --message ...`.
+        Message a Bot with `vibe agent run --bot <handle> --message-file - <<'MSG_END'`.
 
         Examples:
           vibe bot list

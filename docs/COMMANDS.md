@@ -601,7 +601,7 @@ service. They never write offline or start the service: `execution:
 not_executed` (`service_unavailable`, or `unsupported_operation` from a service
 too old for the command) means nothing was applied, and `execution_unknown`
 means the change may have been applied, so inspect it before trying again.
-`--message-file`, relative paths, a leading `~`, and default directories belong
+`--message-file` (`-` reads stdin), relative paths, a leading `~`, and default directories belong
 to the calling shell. See
 [Changes run in the service](CLI.md#changes-run-in-the-service).
 
@@ -887,7 +887,7 @@ Important options:
 - `--cron`
 - `--at`
 - `--message`
-- `--message-file`
+- `--message-file <file|->` (`-` reads stdin)
 - `--shell`
 - `--on-failure {none,agent}`
 - `--timeout <seconds>`
@@ -923,7 +923,7 @@ Important options:
 - `--cron`
 - `--at`
 - `--message`
-- `--message-file`
+- `--message-file <file|->` (`-` reads stdin)
 - `--shell`
 - `--timeout <seconds>`
 - `--cwd <dir>`
@@ -1053,7 +1053,7 @@ Important options:
 - `--callback`, `--callback-session-id`, `--no-callback` (deprecated no-ops)
 - `--sync`
 - `--message`
-- `--message-file`
+- `--message-file <file|->` (`-` reads stdin)
 
 Without `--session-id` or a fork, the run creates a new Session for `--agent`.
 It is background by default, which suits sub-agent style calls; `--visible`
@@ -1169,5 +1169,7 @@ vibe
 vibe status
 vibe doctor
 vibe task list --global
-vibe agent run --session-id sesk8m4q2p7x --message 'Share the latest build summary.'
+vibe agent run --session-id sesk8m4q2p7x --message-file - <<'MSG_END'
+Share the latest build summary.
+MSG_END
 ```

@@ -64,10 +64,12 @@ Generic shape:
 
 ```bash
 vibe watch add \
-  --message '<what the next Agent Run should do>' \
+  --message-file - \
   --name '<optional label>' \
   -- \
-  <waiter command ...>
+  <waiter command ...> <<'MSG_END'
+<what the next Agent Run should do>
+MSG_END
 ```
 
 Default behavior:
@@ -81,7 +83,7 @@ Use `--forever` when the same waiter should re-arm after each detected event ins
 
 ## `vibe watch` Parameters To Remember
 
-- `--message`: the instruction template for the follow-up Agent Run created from waiter output
+- `--message-file -`: the instruction template for the follow-up Agent Run created from waiter output, as the text below `<<'MSG_END'` (inside double quotes the shell runs backticks and `$`; a quoted heredoc does not); `--message '<line>'` only for a line without quotes, backticks or `$`
 - `--name`: optional label for later management
 - `--session-id`: only when the follow-up should continue a different explicit Agent Session
 - `--create-session --same-scope`: create a visible sibling Session for the follow-up instead of continuing this conversation
@@ -127,9 +129,11 @@ Delay:
 ```bash
 vibe watch add \
   --name 'Delay follow-up' \
-  --message 'The delayed check completed. Continue from the result below.' \
+  --message-file - \
   -- \
-  bash -lc 'sleep 120; echo "Timer finished after 120 seconds."'
+  bash -lc 'sleep 120; echo "Timer finished after 120 seconds."' <<'MSG_END'
+The delayed check completed. Continue from the result below.
+MSG_END
 ```
 
 File appears:
@@ -137,9 +141,11 @@ File appears:
 ```bash
 vibe watch add \
   --name 'Wait for export file' \
-  --message 'The export file is ready. Inspect it and continue.' \
+  --message-file - \
   -- \
-  bash -lc 'while [ ! -f /tmp/export.json ]; do sleep 10; done; echo "Detected /tmp/export.json"'
+  bash -lc 'while [ ! -f /tmp/export.json ]; do sleep 10; done; echo "Detected /tmp/export.json"' <<'MSG_END'
+The export file is ready. Inspect it and continue.
+MSG_END
 ```
 
 Log match:
@@ -147,10 +153,12 @@ Log match:
 ```bash
 vibe watch add \
   --name 'Watch app log' \
-  --message 'The expected log pattern appeared. Inspect the event and continue.' \
+  --message-file - \
   --forever \
   -- \
-  bash -lc 'tail -Fn0 /tmp/app.log | while read -r line; do case "$line" in *READY*) echo "$line"; break;; esac; done'
+  bash -lc 'tail -Fn0 /tmp/app.log | while read -r line; do case "$line" in *READY*) echo "$line"; break;; esac; done' <<'MSG_END'
+The expected log pattern appeared. Inspect the event and continue.
+MSG_END
 ```
 
 ## Session Targeting
@@ -360,14 +368,16 @@ vibe watch add \
   --name 'Watch PR 151 review and CI' \
   --forever \
   --timeout 0 \
-  --message 'PR #151 has a combined review/CI success candidate or new actionable activity. Fetch live PR, review threads, and exact-head Actions state. Handle findings/errors promptly and summarize actual fixes or blockers briefly; do not announce a half-success. For a success candidate, verify all delivery gates and send one combined final report. Keep this durable combined Watch armed until close-out. Do not post round summaries as PR comments.' \
+  --message-file - \
   -- \
   uv run --no-project "$BACKGROUND_WATCH_HOOK_DIR/scripts/wait_pr.py" \
     --repo avibe-bot/avibe --pr 151 \
     --branch "$BRANCH" \
     --workflow lint \
     --coalesce-success --actionable-only --settle 20 --state-file "$STATE_FILE" --interval 60 \
-    --timeout 0
+    --timeout 0 <<'MSG_END'
+PR #151 has a combined review/CI success candidate or new actionable activity. Fetch live PR, review threads, and exact-head Actions state. Handle findings/errors promptly and summarize actual fixes or blockers briefly; do not announce a half-success. For a success candidate, verify all delivery gates and send one combined final report. Keep this durable combined Watch armed until close-out. Do not post round summaries as PR comments.
+MSG_END
 
 # After the seeded Watch is confirmed live, push or post the review trigger.
 # Keep this same state file and Watch for every later head and review round.
@@ -386,7 +396,7 @@ uv run --no-project "$BACKGROUND_WATCH_HOOK_DIR/scripts/wait_pr.py" \
 # Push or post the review trigger only after the baseline is durable.
 vibe watch add \
   --name 'Watch PR 151 reviews' \
-  --message 'PR #151 has new review activity. Fetch the latest review state and resolve the actionable findings on the PR. Then summarise the round here in one or two lines -- which findings you resolved and what changed -- and do not post that summary as a PR comment. Save a longer message for the review passing, the loop being blocked, or a decision that needs the user.' \
+  --message-file - \
   -- \
   uv run --no-project "$BACKGROUND_WATCH_HOOK_DIR/scripts/wait_pr.py" \
     --repo avibe-bot/avibe \
@@ -394,7 +404,9 @@ vibe watch add \
     --actionable-only \
     --settle 20 \
     --state-file "$STATE_FILE" \
-    --interval 60
+    --interval 60 <<'MSG_END'
+PR #151 has new review activity. Fetch the latest review state and resolve the actionable findings on the PR. Then summarise the round here in one or two lines -- which findings you resolved and what changed -- and do not post that summary as a PR comment. Save a longer message for the review passing, the loop being blocked, or a decision that needs the user.
+MSG_END
 ```
 
 Before the first watched push or review trigger in the delivery loop, seed an
@@ -460,13 +472,15 @@ Catch up on existing activity first:
 STATE_FILE="$HOME/.avibe/state/watch-cursors/pr-151-catch-up.json"
 vibe watch add \
   --name 'Catch up PR 151 reviews' \
-  --message 'PR #151 already has review activity. Fetch the latest review state and resolve the actionable findings on the PR. Then summarise the round here in one or two lines -- which findings you resolved and what changed -- and do not post that summary as a PR comment. Save a longer message for the review passing, the loop being blocked, or a decision that needs the user.' \
+  --message-file - \
   -- \
   uv run --no-project "$BACKGROUND_WATCH_HOOK_DIR/scripts/wait_pr.py" \
     --repo avibe-bot/avibe \
     --pr 151 \
     --state-file "$STATE_FILE" \
-    --catch-up
+    --catch-up <<'MSG_END'
+PR #151 already has review activity. Fetch the latest review state and resolve the actionable findings on the PR. Then summarise the round here in one or two lines -- which findings you resolved and what changed -- and do not post that summary as a PR comment. Save a longer message for the review passing, the loop being blocked, or a decision that needs the user.
+MSG_END
 ```
 
 Stay armed for future activity:
@@ -481,7 +495,7 @@ vibe watch add \
   --forever \
   --timeout 0 \
   --lifetime-timeout 0 \
-  --message 'PR #151 has new review activity. Fetch the latest review state and resolve the actionable findings on the PR. Then summarise the round here in one or two lines -- which findings you resolved and what changed -- and do not post that summary as a PR comment. Save a longer message for the review passing, the loop being blocked, or a decision that needs the user.' \
+  --message-file - \
   -- \
   uv run --no-project "$BACKGROUND_WATCH_HOOK_DIR/scripts/wait_pr.py" \
     --repo avibe-bot/avibe \
@@ -490,7 +504,9 @@ vibe watch add \
     --settle 20 \
     --state-file "$STATE_FILE" \
     --interval 60 \
-    --timeout 0
+    --timeout 0 <<'MSG_END'
+PR #151 has new review activity. Fetch the latest review state and resolve the actionable findings on the PR. Then summarise the round here in one or two lines -- which findings you resolved and what changed -- and do not post that summary as a PR comment. Save a longer message for the review passing, the loop being blocked, or a decision that needs the user.
+MSG_END
 ```
 
 Always pass `--state-file` to a `--forever` watch. Each cycle is a fresh waiter
@@ -597,13 +613,15 @@ uv run --no-project "$BACKGROUND_WATCH_HOOK_DIR/scripts/wait_pr.py" \
 
 vibe watch add \
   --name 'Watch new PRs' \
-  --message 'The repository has new pull requests. Review the new PRs and continue as needed.' \
+  --message-file - \
   -- \
   uv run --no-project "$BACKGROUND_WATCH_HOOK_DIR/scripts/wait_pr.py" \
     --repo avibe-bot/avibe \
     --new-prs \
     --state-file "$STATE_FILE" \
-    --interval 60
+    --interval 60 <<'MSG_END'
+The repository has new pull requests. Review the new PRs and continue as needed.
+MSG_END
 ```
 
 New issues or issue comments:
@@ -618,7 +636,7 @@ Standalone GitHub Actions for a pushed commit that is not being monitored throug
 ```bash
 vibe watch add \
   --name 'Watch CI' \
-  --message 'GitHub Actions failed. Inspect the result below and fix the failures. Then summarise the round here in one or two lines -- what failed and what you changed. Save a longer message for the build going green, the loop being blocked, or a decision that needs the user.' \
+  --message-file - \
   -- \
   uv run --no-project "$BACKGROUND_WATCH_HOOK_DIR/scripts/wait_action.py" \
     --repo cyhhao/sub2api \
@@ -626,7 +644,9 @@ vibe watch add \
     --sha "$HEAD_SHA" \
     --workflow CI \
     --workflow "Security Scan" \
-    --interval 60
+    --interval 60 <<'MSG_END'
+GitHub Actions failed. Inspect the result below and fix the failures. Then summarise the round here in one or two lines -- what failed and what you changed. Save a longer message for the build going green, the loop being blocked, or a decision that needs the user.
+MSG_END
 ```
 
 For a merge gate, omit `--only-on-failure`: a successful exact-head build must

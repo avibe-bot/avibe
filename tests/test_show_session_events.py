@@ -1819,7 +1819,9 @@ def test_annotation_dispatch_text_adds_event_id_and_optional_reply_guidance(inte
     assert "Show event id: show_evt_1a2b3c4d" in dispatch_text
     guidance = (
         "如需在页面上原位回应，可执行：\n"
-        "  vibe show reply show_evt_1a2b3c4d --message '<你的回答>'\n"
+        "  vibe show reply show_evt_1a2b3c4d --message-file - <<'MSG_END'\n"
+        "<你的回答>\n"
+        "MSG_END\n"
         "（也可以直接修改页面内容来响应，按场景选择。）"
     )
     assert (guidance in dispatch_text) is expects_guidance

@@ -2,7 +2,7 @@
 name: background-watch-hook
 slug: background-watch-hook
 description: Run durable `vibe watch` waits for PR reviews, CI, files or external signals, then resume the Agent in the right Session.
-version: 0.20.7
+version: 0.20.8
 ---
 
 # Background Watch Hook
@@ -86,12 +86,14 @@ uv run --no-project "$BACKGROUND_WATCH_HOOK_DIR/scripts/wait_pr.py" \
 
 vibe watch add \
   --name 'Watch PR 151 review and CI' --forever --timeout 0 \
-  --message 'PR #151 has an event. Follow pr-delivery-loop; verify live gates, handle findings/errors, and keep half-success silent.' \
+  --message-file - \
   -- \
   uv run --no-project "$BACKGROUND_WATCH_HOOK_DIR/scripts/wait_pr.py" \
     --repo avibe-bot/avibe --pr 151 --branch "$BRANCH" \
     --workflow lint --coalesce-success --actionable-only \
-    --settle 20 --state-file "$STATE_FILE" --interval 60 --timeout 0
+    --settle 20 --state-file "$STATE_FILE" --interval 60 --timeout 0 <<'MSG_END'
+PR #151 has an event. Follow pr-delivery-loop; verify live gates, handle findings/errors, and keep half-success silent.
+MSG_END
 ```
 
 After confirming the seeded Watch is live, push or trigger review. Check exactly

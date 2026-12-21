@@ -267,8 +267,8 @@ def _address(session: str) -> tuple[str, str]:
     """How a Session is named in a hint, and the command that messages it."""
     bot = _BOT_SESSION.fullmatch(session)
     if bot:
-        return f"@<bot:{bot.group(1)}>", f"vibe agent run --bot {bot.group(1)} --message ..."
-    return f"#<{session}>", f"vibe agent run --session-id {session} --message ..."
+        return f"@<bot:{bot.group(1)}>", f"vibe agent run --bot {bot.group(1)} --message-file - <<'MSG_END'"
+    return f"#<{session}>", f"vibe agent run --session-id {session} --message-file - <<'MSG_END'"
 
 
 def is_workbench_owner(platform: str | None, user_id: str | None, metadata: Any) -> bool:

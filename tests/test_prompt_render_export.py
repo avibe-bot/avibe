@@ -115,7 +115,8 @@ _BOTS_ROSTER_INTRO = (
     "`vibe who` shows what waits on you, what you dispatched and what you wait on; `--all` adds everyone else: "
     "look there before you start or hand out work someone may be on; `--session-id <id>` shows one Session in "
     "full. Others read your line to decide whether to wait for you, so when that changes (you wait, are blocked, "
-    "change course), say so with `vibe who set '...'`.\n\n"
+    "change course), say so with `vibe who set - <<'MSG_END'` (inside double quotes the shell runs backticks and `$`, "
+    "a quoted heredoc does not; `vibe who set '<line>'` only for a line without quotes, backticks or `$`).\n\n"
     "What the user entrusted to you stays yours to see through, whoever does the parts. You hold this "
     "conversation's context and the others do not, so every exchange costs some explaining and some waiting. "
     "Working together is worth it when someone else knows what you need, when parts can move at the same time, "
@@ -126,7 +127,7 @@ _BOTS_ROSTER_INTRO = (
     "| Bot | Display Name | Role |\n| --- | --- | --- |\n\n\n"
 )
 _PREVIOUS_AGENTS_INTRO = '### Agents\nThe table below is generated from currently enabled Agents at prompt-injection time. It must reflect live Agent definitions; do not hard-code Agent names, backends, or descriptions. The `Agent Name` column is command-safe and can be used directly in `vibe agent` commands.\n\n'
-_BOT_RULES = '\nBot rules:\n- Message a Bot with `vibe agent run --bot <bot> --message ...`. The message joins its running Turn, or starts one if idle; add `--queue` to wait.\n- Reach a Bot only through `--bot`, never through `--agent` or `--session-id`. `--model` and `--reasoning-effort` do not apply.\n\nAgent rules:\n'
+_BOT_RULES = "\nBot rules:\n- Message a Bot the same way: `vibe agent run --bot <bot> --message-file - <<'MSG_END'`. The message joins its running Turn, or starts one if idle; add `--queue` to wait.\n- Reach a Bot only through `--bot`, never through `--agent` or `--session-id`. `--model` and `--reasoning-effort` do not apply.\n\nAgent rules:\n"
 _PREVIOUS_RULES = '\nRules:\n'
 _CONTINUE_SESSION_RULE = "only when the work should continue that same existing Session.\n"
 # Two Agent rules `vibe who`'s sentence replaced (each repeated another rule); restored to compare the other bytes.
@@ -159,7 +160,7 @@ _PREVIOUS_CALLBACK_RULES = (
 # `--session-id` line and the `Agent Name` instruction).
 _TITLED_AGENT_RULES = (
     "- All Agents listed are enabled. Bring one in as a fresh Session with `vibe agent run --agent <agent-name> "
-    "--title '<job>' --model <model> --reasoning-effort <effort> --message ...`, and title every new Session "
+    "--title '<job>' --model <model> --reasoning-effort <effort> --message-file - <<'MSG_END'`, and title every new Session "
     "(people see only that); `vibe agent show "
     "<agent-name>` shows one.\n"
     "- `--session-id <id>` resumes that exact Agent Session and its transcript, backend identity, Show Page, and "

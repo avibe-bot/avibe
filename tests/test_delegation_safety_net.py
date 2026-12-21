@@ -310,7 +310,7 @@ async def test_silent_only_reply_is_not_forwarded(harness, mixed):
     assert notice["prompt"] == (
         "Read. The Turn that took your message replied to the user; nothing was written back to you."
         if mixed else "[The dispatched Turn ended without writing back. Follow up with "
-        "vibe agent run --session-id sesB --message ... only if you were waiting on it.]"
+        "vibe agent run --session-id sesB --message-file - <<'MSG_END' only if you were waiting on it.]"
     )
 
 
