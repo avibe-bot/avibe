@@ -124,12 +124,24 @@ def has_dispatch_pair(conn: Connection, sender_session_id: str, recipient_sessio
 
 def candidate_query(*, limit: int, cursor: str | None = None, occupied: frozenset[str] = frozenset()):
     """Page only pending pairs, never the Run/Message history."""
-    query = select(session_delegations).where(session_delegations.c.state == "open")
+    query = (
+        select(session_delegations, agent_runs.c.metadata_json.label("dispatch_metadata"),
+               session_turns.c.state.label("dispatch_state"))
+        .select_from(session_delegations.outerjoin(agent_runs, agent_runs.c.id == session_delegations.c.run_id)
+                     .outerjoin(message_deliveries, message_deliveries.c.id == agent_runs.c.delivery_id)
+                     .outerjoin(session_turns, session_turns.c.id == message_deliveries.c.turn_id))
+        .where(session_delegations.c.state == "open")
+    )
     if cursor:
         query = query.where(session_delegations.c.run_id > cursor)
     if occupied:
         query = query.where(~session_delegations.c.run_id.in_(occupied))
     return query.order_by(session_delegations.c.run_id).limit(limit)
+
+
+def dispatch_still_busy(row) -> bool:
+    # The rollback-only no_reply pair is retired even before the Turn ends.
+    return row["dispatch_state"] != "terminal" and _object(row["dispatch_metadata"]).get("no_reply") is not True
 
 
 def _has_rows(conn: Connection, query) -> bool:

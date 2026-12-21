@@ -79,6 +79,38 @@ def run(c, rid, sid, kind, status, actor=None):
     )
 
 
+def test_inbound_bodies_are_read_only_for_visible_winners(db):
+    session(db, "caller")
+    for i in range(16):
+        sid = f"sender{i:02d}"
+        session(db, sid)
+        run(db, f"r{i}", "caller", "agent_run", "succeeded", sid)
+        db.exec_driver_sql("UPDATE agent_runs SET prompt=? WHERE id=?", (f"Ask {i}\n" + "x" * 16384, f"r{i}"))
+        db.exec_driver_sql("INSERT INTO session_delegations VALUES(?,'caller','m',?,'open',NULL,?)", (sid, f"r{i}", AT))
+    db.exec_driver_sql("UPDATE agent_sessions SET status='archived' WHERE id='sender15'")
+    queries = []
+    read_ids = set()
+
+    def trace(_conn, _cursor, sql, params, *_):
+        if "FROM agent_runs" in sql and "WHERE id IN" in sql:
+            read_ids.update(params)
+        if "FROM agent_runs" in sql and "prompt" in sql:
+            queries.append((sql, params))
+
+    event.listen(db, "before_cursor_execute", trace)
+    try:
+        result = Roster(db, "caller", NOW).snapshot()
+    finally:
+        event.remove(db, "before_cursor_execute", trace)
+    assert [r["ask"]["text"] for r in result["waiting_on_you"]] == [f"Ask {i}" for i in range(14, 2, -1)]
+    assert result["waiting_on_you_more"] == 3
+    assert "r15" not in read_ids  # Even a timestamp seek can walk overflow pages.
+    assert sum(len(db.exec_driver_sql(sql, params).all()) for sql, params in queries) == 12
+    for sql, params in queries:
+        plan = [r[3] for r in db.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)]
+        assert any("SEARCH agent_runs" in step and "(id=?)" in step for step in plan), plan
+
+
 def test_roster_uses_first_sender_last_redirect_reply_and_armed_waits(db):
     for sid in ["lead", "worker", "third"]:
         session(db, sid)

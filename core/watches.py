@@ -1502,8 +1502,10 @@ class _ManagedWatchRuntimeWorkHandler(RuntimeWorkHandler):
         self.service._note_store_reconcile_ok()
         await self.service._settle_unowned_jobs()
         if self.service._runtime_state_dirty:
-            await self.service._persist_runtime_state()
-            if self.service._runtime_state_dirty:
+            # A successful write overtaken by another revision already has an
+            # immediate wake. Only a failed write needs partition backoff.
+            persisted = await self.service._persist_runtime_state()
+            if self.service._runtime_state_dirty and not persisted:
                 count_watch("state_flush_retries")
                 return False
         return True
@@ -1540,6 +1542,9 @@ class ManagedWatchService:
         self._runtime_state_dirty = True
         self._runtime_state_revision = 0
         self._store_worker_lock = threading.Lock()
+        # Runtime snapshots own a separate store. Serialize its writers, but
+        # never park definition readers behind a slow snapshot commit.
+        self._runtime_write_lock = threading.Lock()
         self._runtime_work_token: RuntimeWorkRegistrationToken | None = None
         self._runtime_work_unregistration_task: asyncio.Task[None] | None = None
         self._legacy_probe_task: asyncio.Task[None] | None = None
@@ -2090,9 +2095,9 @@ class ManagedWatchService:
         if self._supports_runtime_work_lane() and self._running:
             self._wake_runtime_work()
 
-    async def _persist_runtime_state(self) -> None:
+    async def _persist_runtime_state(self) -> bool:
         if self._recovery_pending:
-            return
+            return False
         revision = self._runtime_state_revision
         payload = self._runtime_state_payload()
         try:
@@ -2101,13 +2106,15 @@ class ManagedWatchService:
                 self._runtime_state_dirty = False
             else:
                 self._wake_runtime_work()
+            return True
         except Exception:
             self._runtime_state_dirty = True
             logger.exception("Failed to persist watch runtime state")
+            return False
 
     def _write_runtime_state_payload(self, payload: dict[str, Any]) -> None:
         count_watch("snapshot_persist")
-        with self._store_worker_lock, track_read_op("watch_snapshot"):
+        with self._runtime_write_lock, track_read_op("watch_snapshot"):
             self.runtime_store.write(payload)
 
     def _write_runtime_state(self) -> None:
