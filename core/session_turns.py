@@ -3075,10 +3075,10 @@ class SessionTurnManager:
             admission="started" if state in {"claimed", "accepted"} else "",
         )
 
-    def _restart_holds_batch(self, conn: Connection, run_ids: list[str]) -> bool:
+    def _restart_holds_batch(self, conn: Connection, run_ids: list[str], checked: tuple[int, ...] | None) -> bool:
         from core.scheduled_restart import restart_may_be_pending
 
-        if not run_ids or not restart_may_be_pending():
+        if not run_ids or not restart_may_be_pending(checked):
             return False
         # Manual Task runs also carry trigger_kind=scheduled. Only the
         # durable linked Run distinguishes the scheduler from those callers.
@@ -3107,6 +3107,7 @@ class SessionTurnManager:
         attempt_id: str | None = None,
         explicit_retry: bool = False,
         replaying_start: bool = False,
+        checked_restart: tuple[int, ...] | None = None,
         outage_trial: tuple[tuple[str, str], str] | None = None,
     ) -> dict[str, Any] | None:
         """Claim a Delivery batch and all linked Agent Runs atomically."""
@@ -3230,7 +3231,8 @@ class SessionTurnManager:
 
             # Unknown-start replay belongs to the existing attempt; parking
             # it in FIFO here would discard its duplicate-action warning.
-            if not replaying_start and self._restart_holds_batch(conn, run_ids):
+            # Send Now and explicit retry are manual, not clock admissions.
+            if not (replaying_start or explicit_retry) and self._restart_holds_batch(conn, run_ids, checked_restart):
                 return None
             claimed_run_ids = claim_agent_runs_for_turn_in_connection(conn, run_ids)
             if claimed_run_ids != run_ids:
@@ -3615,6 +3617,7 @@ class SessionTurnManager:
         backend: str,
         expected_head_id: str | None = None,
         expected_head_version: int | None = None,
+        checked_restart: tuple[int, ...] | None = None,
         owner_factory: Callable[[Connection, list[dict[str, Any]]], ContextManager[_RuntimeStartOwner]] | None = None,
     ) -> str | None:
         """Claim the exact open FIFO head while the caller owns SQLite's writer slot."""
@@ -3683,6 +3686,7 @@ class SessionTurnManager:
                     session_id=session_id,
                     backend=backend,
                     deliveries=delivery_rows,
+                    checked_restart=checked_restart,
                     dispatch_text=dispatch_text,
                 )
             else:
@@ -3702,6 +3706,7 @@ class SessionTurnManager:
                         session_id=session_id,
                         backend=prepared_backend,
                         deliveries=delivery_rows,
+                        checked_restart=checked_restart,
                         dispatch_text=dispatch_text,
                     )
             if claimed is not None:
@@ -5352,13 +5357,6 @@ class SessionTurnManager:
                             )
                         delivery_rows = [row for row in segment if row is not None]
                         current_turn = delivery_store.active_turn(conn, session_id)
-                        if current_turn is not None and self._restart_holds_batch(conn, [
-                            run_id for row in delivery_rows for run_id in delivery_store.agent_run_ids_for_delivery(conn, row)
-                        ]):
-                            return (
-                                DeliveryResult(delivery_id, None, "refused", reason="claim_lost"),
-                                [], None, None, None, tx_steer_backend, False, _NO_START_COMPENSATION,
-                            )
                         if current_turn is None:
                             tx_turn_id = delivery_store.new_turn_id()
                             claimed = self._claim_start_batch(
@@ -7528,10 +7526,9 @@ class SessionTurnManager:
             claimable = head is not None and not delivery_store.requires_explicit_start_retry(head)
         if not claimable:
             return False
-        from core.scheduled_restart import restart_may_be_pending, scheduled_restart_pending
+        from core.scheduled_restart import check_restart_owner, restart_may_be_pending
 
-        if restart_may_be_pending():
-            await self._run_off_loop(scheduled_restart_pending)
+        checked_restart = await self._run_off_loop(check_restart_owner) if restart_may_be_pending() else None
         with self._sqlite_engine().begin() as conn:
             reserve_write_lock(conn)
             turn_id = self._claim_fifo_batch_in_transaction(
@@ -7541,6 +7538,7 @@ class SessionTurnManager:
                 backend="",
                 expected_head_id=expected_head_id,
                 expected_head_version=expected_head_version,
+                checked_restart=checked_restart,
                 owner_factory=self._delivery_runtime_owner_factory(session_id, None),
             )
             if turn_id is None:
@@ -11456,6 +11454,9 @@ class SessionTurnManager:
                     )
 
     def _claim_outage_head(self, observation: RuntimeDeliveryObservation, generation: str | None) -> str | None:
+        from core.scheduled_restart import check_restart_owner
+
+        checked_restart = check_restart_owner()
         route = observation.outage_route
         assert route is not None
         session_id = observation.session_id
@@ -11495,6 +11496,7 @@ class SessionTurnManager:
                 claimed = self._claim_start_batch(
                     conn, owner=owner, turn_id=turn_id, session_id=session_id, backend=owner.backend,
                     deliveries=[head], dispatch_text=str(head["dispatch_text"] or ""),
+                    checked_restart=checked_restart,
                     outage_trial=(route, str(episode or turn_id)),
                 )
             if claimed is None:
@@ -11538,9 +11540,6 @@ class SessionTurnManager:
                 break
         else:
             return False
-        from core.scheduled_restart import scheduled_restart_pending
-
-        await self._run_off_loop(scheduled_restart_pending)
         turn_id = await self._run_off_loop(partial(self._claim_outage_head, observation, generation))
         if turn_id is None:
             return False

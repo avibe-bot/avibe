@@ -1769,9 +1769,9 @@ def test_run_task_stays_queued_until_target_transport_is_ready(tmp_path: Path) -
     assert updated.enabled is True
 
 
-@pytest.mark.parametrize("release", ["succeeded", "failed", "cancelled", "stale"])
+@pytest.mark.parametrize("release", ["succeeded", "failed", "cancelled", "stale", "two_restarts", "token_retry"])
 def test_hfr_513_restart_holds_cron_once_and_warns_even_for_a_short_delay(tmp_path, monkeypatch, release):
-    """A shutdown-only fence misses the supervisor's delay, before the service stops."""
+    """HFR-513: a shutdown-only fence misses the supervisor's delay, before the service stops."""
     from storage.harness_delivery import late_task_hints
     from vibe import runtime
 
@@ -1812,12 +1812,35 @@ def test_hfr_513_restart_holds_cron_once_and_warns_even_for_a_short_delay(tmp_pa
     held, = service.request_store.list_pending()
     assert held.task_id == task.id
     asyncio.run(service._run_task(task.id))
+    if release == "token_retry":
+        # One failed identity probe after the five-minute grace cannot be
+        # authority for every later check of a still sleeping supervisor.
+        from core.scheduled_restart import scheduled_restart_pending
+
+        pid = os.getpid()
+        runtime.write_json(path, {"state": "scheduled", "supervisor_pid": pid, "supervisor_start_token": "live"})
+        os.utime(path, (1, 1))
+        with monkeypatch.context() as patch:
+            tokens = iter((None, "live"))
+            patch.setattr(runtime, "process_start_token", lambda _pid: next(tokens, "live"))
+            scheduled_restart_pending()
+            assert scheduled_restart_pending()
+        release = "succeeded"
+    if release == "two_restarts":
+        runtime.write_json(path, {"state": "succeeded", "job_id": "restart"})
+        service = ScheduledTaskService(controller, store=ScheduledTaskStore(), request_store=TaskExecutionStore())
+        service.recover_processing_requests()
+        runtime.write_json(path, {"state": "scheduled", "job_id": "second"})
+        asyncio.run(_drain_requests_settled(service))
+        assert not sent and [item.id for item in service.request_store.list_pending()] == [held.id]
+        release = "succeeded"
     if release == "stale":
         os.utime(path, (1, 1))
     else:
-        runtime.write_json(path, {"state": release, "job_id": "restart"})
+        runtime.write_json(path, {"state": release})
     if release == "succeeded":
         service = ScheduledTaskService(controller, store=ScheduledTaskStore(), request_store=TaskExecutionStore())
+        service.recover_processing_requests()
     asyncio.run(_drain_requests_settled(service))
     with service.request_store.sqlite_backend.engine.connect() as conn:
         hint, = late_task_hints(conn, [held.id])
@@ -1829,7 +1852,7 @@ def test_hfr_513_restart_holds_cron_once_and_warns_even_for_a_short_delay(tmp_pa
 
 
 def test_hfr_513_restart_after_claim_requeues_command_without_interrupting_running_work(tmp_path, monkeypatch):
-    """A plan can land after the scan and claim but before execution is committed."""
+    """HFR-513: a plan can land after the scan and claim but before execution is committed."""
     from vibe import runtime
 
     _command_task_env(tmp_path, monkeypatch)

@@ -4593,6 +4593,8 @@ scenarios:
       - tests/test_scheduled_tasks.py::test_hfr_513_restart_holds_cron_once_and_warns_even_for_a_short_delay
       - tests/test_scheduled_tasks.py::test_hfr_513_restart_after_claim_requeues_command_without_interrupting_running_work
       - tests/test_session_delivery_fsm.py::test_hfr_513_restart_fences_only_clock_fires_already_in_delivery_fifo
+      - tests/test_session_delivery_fsm.py::test_hfr_513_restart_delay_is_not_idle_time
+      - tests/test_session_delivery_fsm.py::test_hfr_513_an_ambiguous_start_keeps_its_replay_warning_during_a_restart
   - id: HFR-511
     name: a delegated failed start or successful reply reaches only its dispatcher
     status: covered

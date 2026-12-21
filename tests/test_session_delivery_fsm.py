@@ -7438,9 +7438,9 @@ def _insert_queued_delivery_with_run(
             )
 
 
-@pytest.mark.parametrize("source", ["scheduler", "cli"])
-def test_hfr_513_restart_fences_only_clock_fires_already_in_delivery_fifo(managers, tmp_path, monkeypatch, source):
-    """A request-only gate misses the scheduled successor released at Turn end."""
+@pytest.mark.parametrize("release", ["cancelled", "send_now", "stale", "manual"])
+def test_hfr_513_restart_fences_only_clock_fires_already_in_delivery_fifo(managers, tmp_path, monkeypatch, release):
+    """HFR-513: a request-only gate misses the scheduled successor released at Turn end."""
     from vibe import runtime
 
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
@@ -7452,6 +7452,7 @@ def test_hfr_513_restart_fences_only_clock_fires_already_in_delivery_fifo(manage
     _insert_queued_delivery_with_run(
         engine, delivery_id=delivery_id, text="digest", now="2026-08-01T00:00:01Z", run_id="digest", trigger="scheduled",
     )
+    source = "cli" if release == "manual" else "scheduler"
     with engine.begin() as conn:
         conn.execute(update(agent_runs).where(agent_runs.c.id == "digest").values(run_type="scheduled", source_kind=source))
     from sqlalchemy import event
@@ -7470,9 +7471,67 @@ def test_hfr_513_restart_fences_only_clock_fires_already_in_delivery_fifo(manage
     assert any("SEARCH agent_runs" in plan and "(id=?)" in plan for plan in plans), plans
     if source == "scheduler":
         assert not starts and _row(engine, delivery_id)["state"] == "queued"
-        runtime.write_json(path, {"state": "cancelled"})
-        asyncio.run(manager.drain_delivery_queue("ses_fsm"))
+        if release == "send_now":
+            asyncio.run(manager.send_now("ses_fsm", expected_delivery_id=delivery_id))
+        else:
+            if release == "stale":
+                import os
+
+                os.utime(path, (1, 1))
+            else:
+                runtime.write_json(path, {"state": "cancelled"})
+            asyncio.run(manager.drain_delivery_queue("ses_fsm"))
     assert [text for _, text in starts] == ["digest"]
+
+
+def test_hfr_513_restart_delay_is_not_idle_time(managers, tmp_path, monkeypatch):
+    """HFR-513: an idle Session must not retire a held Task on the five-minute sweep."""
+    from storage.background import SQLiteBackgroundTaskStore
+    from vibe import runtime
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    _, _, engine, *_ = managers
+    path = runtime.get_restart_status_path()
+    path.parent.mkdir(exist_ok=True, parents=True)
+    runtime.write_json(path, {"state": "scheduled", "job_id": "restart"})
+    _insert_queued_delivery_with_run(
+        engine, delivery_id="held", text="digest", now="2100-01-01T12:00:00Z",
+        run_id="digest", run_status="running", trigger="scheduled",
+    )
+    with engine.begin() as conn:
+        conn.execute(update(agent_runs).where(agent_runs.c.id == "digest").values(run_type="scheduled", source_kind="scheduler"))
+    store = SQLiteBackgroundTaskStore(Path(engine.url.database))
+    for minute in (0, 6, 7, 13):
+        if minute == 7:
+            runtime.write_json(path, {"state": "cancelled"})
+        store.sweep_stale_runs(owned_run_ids={"digest"}, error_texts={}, now=f"2100-01-01T12:{minute:02d}:00Z")
+        assert _row(engine, "held")["state"] == ("retired" if minute == 13 else "queued")
+
+
+def test_hfr_513_an_ambiguous_start_keeps_its_replay_warning_during_a_restart(managers, tmp_path, monkeypatch):
+    """HFR-513: requeueing an unknown start as ordinary FIFO would drop the warning."""
+    from vibe import runtime
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    first, restarted, engine, _, starts = managers
+    _insert_queued_delivery_with_run(
+        engine, delivery_id="digest", text="once", now="2026-08-01T00:00:01Z", run_id="task", trigger="scheduled",
+    )
+    with engine.begin() as conn:
+        conn.execute(update(agent_runs).where(agent_runs.c.id == "task").values(run_type="scheduled", source_kind="scheduler"))
+
+    async def ambiguous(*args, **kwargs):
+        raise OSError("connection lost after native write")
+
+    first._run = ambiguous
+    asyncio.run(first.drain_delivery_queue("ses_fsm"))
+    path = runtime.get_restart_status_path()
+    path.parent.mkdir(exist_ok=True, parents=True)
+    runtime.write_json(path, {"state": "running", "job_id": "restart"})
+    restarted._active_identity = lambda *_args: None
+    asyncio.run(restarted.recover_durable_delivery_state())
+    (_, replay), = starts
+    assert "may have been delivered before restart" in replay and replay.endswith("once")
 
 
 @pytest.mark.parametrize(("denied_when", "cancel_requested"), [("fifo_claim", 0), ("native_start", 0), ("fifo_claim", 1)])
