@@ -91,20 +91,21 @@ describe('DotRow', () => {
 
   it('builds aria-label from uncapped under_counts in both zh and en, and fades without drawing a numeral when capped', async () => {
     const under: BoardUnderLetter[] = Array.from({ length: 60 }, () => 'd');
-    const counts = { s: 1, g: 2, w: 3, d: 233 };
-    const { rerender } = render(<DotRow under={under} counts={counts} total={239} />);
+    // `b` (stopped for the reader) is its own count and part of waiting: 3 + 1 waiting, 1 stopped.
+    const counts = { s: 1, g: 2, b: 1, w: 3, d: 233 };
+    const { rerender } = render(<DotRow under={under} counts={counts} total={240} />);
 
     const zhRow = screen.getByRole('img', {
-      name: '卡住 1，推进中 2，等待中 3，今天完成 233',
+      name: '卡住 1，推进中 2，等待中 4，其中 1 个停着等，今天完成 233',
     });
     expect(zhRow.getAttribute('data-cut')).toBe('true');
     expect(zhRow.className).toContain('mask-r-from-67%');
     expect(zhRow.textContent).toBe('');
 
     await i18n.changeLanguage('en');
-    rerender(<DotRow under={under} counts={counts} total={239} />);
+    rerender(<DotRow under={under} counts={counts} total={240} />);
     const enRow = screen.getByRole('img', {
-      name: 'Stuck 1, Working 2, Waiting 3, Done today 233',
+      name: 'Stuck 1, Working 2, Waiting 4, 1 of them stopped for you, Done today 233',
     });
     expect(enRow.textContent).toBe('');
   });

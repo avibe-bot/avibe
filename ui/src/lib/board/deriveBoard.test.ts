@@ -1,7 +1,14 @@
 import { describe, expect, it } from 'vitest';
 
 import { BOARD_PHASES, OTHER_SESSIONS_LANE_KEY, type BoardBot, type BoardPhase, type BoardSession } from './boardFeed';
-import { DEFAULT_BOARD_FOLD, DEFAULT_QUIET_FOLD, deriveBoard, firstNonEmptyPhase, foldBoardColumn } from './deriveBoard';
+import {
+  DEFAULT_BOARD_FOLD,
+  DEFAULT_QUIET_FOLD,
+  deriveBoard,
+  firstNonEmptyPhase,
+  foldBoardColumn,
+  sessionDisplayTitle,
+} from './deriveBoard';
 import { deriveGlance } from './deriveGlance';
 import type { EnvelopeRow } from './types';
 
@@ -594,5 +601,36 @@ describe('deriveBoard', () => {
       ['go', ['lead_1']],
       ['wait', ['risen_1']],
     ]);
+  });
+
+  it('shows a Session with no title under its dispatcher, else the untitled word, never its id (E7 nullable title)', () => {
+    const titleWords = { from: (who: string) => `${who} 派出`, untitled: '未命名会话' };
+    expect(sessionDisplayTitle('修复登录', '发布负责人', titleWords)).toEqual({ title: '修复登录', fromIsTitle: false });
+    expect(sessionDisplayTitle(null, '发布负责人', titleWords)).toEqual({ title: '发布负责人 派出', fromIsTitle: true });
+    expect(sessionDisplayTitle('  ', null, titleWords)).toEqual({ title: '未命名会话', fromIsTitle: false });
+
+    const vm = deriveBoard({
+      bots: [bot('pm', '产品经理')],
+      sessions: [
+        session('ses_named', 'pm', 'go', { title: '修复登录', title_source: 'deliberate' }),
+        session('ses_child', 'pm', 'go', { title: null, dispatched_by_title: '发布负责人', risen: true }),
+        session('ses_orphan', 'pm', 'go', { title: null }),
+      ],
+      asks: [],
+      titleWords,
+    });
+    const byId = new Map(vm.lanes[0]!.columns.go.sessions.map((card) => [card.id, card]));
+    expect(byId.get('ses_named')).toMatchObject({ title: '修复登录', fromIsTitle: false });
+    expect(byId.get('ses_child')).toMatchObject({ title: '发布负责人 派出', fromIsTitle: true });
+    expect(byId.get('ses_orphan')).toMatchObject({ title: '未命名会话', fromIsTitle: false });
+    for (const card of byId.values()) expect(card.title).not.toContain('ses_');
+
+    const glance = deriveGlance({
+      bots: [bot('pm', '产品经理')],
+      sessions: [session('ses_orphan', 'pm', 'go', { title: null })],
+      asks: [],
+      titleWords,
+    });
+    expect(glance.lanes[0]!.columns[0]!.dots[0]!.title).toBe('未命名会话');
   });
 });

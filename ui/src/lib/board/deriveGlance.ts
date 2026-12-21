@@ -9,6 +9,7 @@ import {
   type BoardPhase,
   type BoardSession,
 } from './boardFeed';
+import { sessionDisplayTitle, type SessionTitleWords } from './deriveBoard';
 import { askCounts, askTail, listed, open } from './groupAsks';
 import type { AskCounts, AskTail, EnvelopeRow, EnvelopeWhen } from './types';
 
@@ -31,6 +32,7 @@ export interface GlanceDot {
   phase: BoardPhase;
   /** True iff `session.blocked === true` (open `when=blocked` envelope on this Session). */
   hold: boolean;
+  /** Display title from `sessionDisplayTitle`. */
   title: string;
 }
 
@@ -87,9 +89,14 @@ export interface DeriveGlanceInput {
   keepOtherLane?: boolean;
   /** Keep an otherwise-empty lane (Bot handle or `OTHER_SESSIONS_LANE_KEY`) mounted while its 找你 list stays open (e.g. for Undo). */
   keepLaneKey?: string | null;
+  /** Words for untitled Sessions (`sessionDisplayTitle`). */
+  titleWords?: SessionTitleWords;
 }
 
-function buildDotColumns(laneSessions: readonly BoardSession[]): GlanceDotColumn[] {
+function buildDotColumns(
+  laneSessions: readonly BoardSession[],
+  titleWords: SessionTitleWords | undefined,
+): GlanceDotColumn[] {
   const columns: GlanceDotColumn[] = [];
   for (const phase of BOARD_PHASES) {
     const inPhase = laneSessions.filter((s) => s.state === phase);
@@ -102,7 +109,7 @@ function buildDotColumns(laneSessions: readonly BoardSession[]): GlanceDotColumn
         sessionId: session.session_id,
         phase,
         hold: session.blocked,
-        title: session.title,
+        title: sessionDisplayTitle(session.title, session.dispatched_by_title, titleWords).title,
       }));
     columns.push({ phase, dots: ordered });
   }
@@ -148,6 +155,7 @@ export function deriveGlance({
   otherName,
   keepOtherLane = false,
   keepLaneKey = null,
+  titleWords,
 }: DeriveGlanceInput): GlanceViewModel {
   const botHandles = new Set(bots.map((bot) => bot.handle));
   const warmSessionIds = new Set<string>();
@@ -174,7 +182,7 @@ export function deriveGlance({
     if (botSessions.length === 0 && botAsks.length === 0 && keepLaneKey !== bot.handle) {
       continue;
     }
-    const columns = buildDotColumns(botSessions);
+    const columns = buildDotColumns(botSessions, titleWords);
     const topAsks = buildTopAsks(botAsks);
     const counts = askCounts(botAsks, asksTruncated);
     const tail = askTail(counts, topAsks.length);
@@ -201,7 +209,7 @@ export function deriveGlance({
     keepOtherLane ||
     keepLaneKey === OTHER_SESSIONS_LANE_KEY
   ) {
-    const columns = buildDotColumns(otherSessions);
+    const columns = buildDotColumns(otherSessions, titleWords);
     const topAsks = buildTopAsks(otherAsks);
     const counts = askCounts(otherAsks, asksTruncated);
     const tail = askTail(counts, topAsks.length);

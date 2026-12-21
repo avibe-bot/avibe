@@ -18,6 +18,7 @@ import {
   DEFAULT_QUIET_FOLD,
   MAX_ROW_DOTS_RENDERED,
   orderAndFoldDispatches,
+  sessionDisplayTitle,
   stepSpring,
   useSessionDispatches,
   type BoardPhase,
@@ -34,7 +35,7 @@ import { useRouteSurfaceActive } from '@/lib/routeSurfaceActivity';
 import { useSheetDrag } from '@/lib/sheetDrag';
 
 import { AskLine } from './AskLine';
-import { formatUnderLabel } from './glanceHelpers';
+import { formatUnderLabel, useSessionTitleWords } from './glanceHelpers';
 import { PhaseDot, PhaseMark } from './PhaseDot';
 
 const PHASE_LABEL_KEY: Record<BoardPhase, TranslationKey> = {
@@ -113,7 +114,7 @@ function PanelRowDots({
 }) {
   const { t, i18n } = useTranslation();
   const isZh = (i18n.resolvedLanguage ?? i18n.language ?? '').toLowerCase().startsWith('zh');
-  const srSummary = formatUnderLabel(under, underCounts, t, isZh);
+  const srSummary = formatUnderLabel(underCounts, t, isZh);
 
   if (under.length === 0 && !srSummary) return null;
 
@@ -333,6 +334,7 @@ export function SessionPanel({
   const isBot = lane.bot !== null;
   const laneName = isBot ? lane.name : lane.name || t('live.asks.others');
   const age = session.stateAt ? formatRelativeTime(session.stateAt, t, now) : null;
+  const titleWords = useSessionTitleWords();
 
   const ordered = React.useMemo(
     () => orderAndFoldDispatches(dispatches, finishedMore, fold),
@@ -534,7 +536,7 @@ export function SessionPanel({
                               row.state === 'done' ? 'text-foreground/70' : 'text-foreground',
                             )}
                           >
-                            {row.title}
+                            {sessionDisplayTitle(row.title, session.title, titleWords).title}
                           </span>
                           {(row.under.length > 0 || row.under_total > 0) && (
                             <PanelRowDots
@@ -772,6 +774,7 @@ export function SessionPanelContainer({
     const self = dispatches.self;
     return {
       ...session,
+      // A live record without a title keeps the display title the panel opened with.
       title: self?.title ?? session.title,
       phase: self?.state ?? session.phase,
       stateAt: self ? self.state_at : session.stateAt,

@@ -132,7 +132,7 @@ export function SessionCard({
       {t('live.card.finds')}
     </span>
   ) : null;
-  const showFrom = session.risen === true && Boolean(session.parent);
+  const showFrom = session.risen === true && Boolean(session.parent) && !session.fromIsTitle;
   const hasUnder = Boolean(session.under && session.under.length > 0);
   const underRow = hasUnder ? (
     <div className="pl-4 pt-1 pb-0.5">

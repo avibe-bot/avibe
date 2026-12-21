@@ -219,6 +219,51 @@ describe('SessionCard', () => {
     expect(onOpen).toHaveBeenCalledWith('ses_drill');
   });
 
+  it('shows 「X 派出」 once when it is the title of a risen card with no title of its own', () => {
+    const { container } = render(
+      <>
+        <SessionCard
+          session={{
+            id: 'ses_untitled_full',
+            title: '发布总控 派出',
+            fromIsTitle: true,
+            phase: 'go',
+            line: '在跑',
+            waitsOn: null,
+            stateAt: new Date(NOW).toISOString(),
+            parent: '发布总控',
+            risen: true,
+            hold: false,
+            hasAsk: false,
+          }}
+          now={NOW}
+        />
+        <SessionCard
+          dense
+          session={{
+            id: 'ses_untitled_dense',
+            title: '发布总控 派出',
+            fromIsTitle: true,
+            phase: 'done',
+            line: '已合入',
+            waitsOn: null,
+            stateAt: new Date(NOW).toISOString(),
+            parent: '发布总控',
+            risen: true,
+            hold: false,
+            hasAsk: false,
+          }}
+          now={NOW}
+        />
+      </>,
+    );
+    for (const id of ['ses_untitled_full', 'ses_untitled_dense']) {
+      const card = container.querySelector<HTMLElement>(`[data-live-card="${id}"]`)!;
+      expect(card.querySelector('[data-live-card-title]')?.textContent).toBe('发布总控 派出');
+      expect(within(card).getAllByText('发布总控 派出')).toHaveLength(1);
+    }
+  });
+
   it('renders DotRow on full and dense cards when under is non-empty, omits it when empty, and gates 「X 派出」 on risen', () => {
     const { container } = render(
       <>
