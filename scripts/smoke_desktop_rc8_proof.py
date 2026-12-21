@@ -890,8 +890,6 @@ R7_PROTECTED_DIRS = ("config", "state")
 R7_MAX_INVENTORY = 5000
 # Files a live service creates and removes on its own (SQLite side files, locks, temporaries).
 R7_TRANSIENT_SUFFIXES = ("-wal", "-shm", "-journal", ".lock", ".tmp", ".pid")
-# install.sh's INSTALLER_LAUNCHER_DIRS: relative entries are under the case HOME.
-R7_INSTALLER_LAUNCHER_DIRS = (".local/bin", "bin", "/usr/local/bin", "/opt/homebrew/bin")
 R7_SYSTEM_PATH = ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
 R7_LOGIN_AGENT_REL = Path("Library/LaunchAgents/bot.avibe.autostart.plist")
 # Tags whose checked-out install.sh predates #6017; R7 is not run for exactly these.
@@ -931,6 +929,33 @@ def _r7_uninstall_env(
     return env
 
 
+def _r7_installer_search_dirs(env: dict[str, str]) -> list[Path] | None:
+    """Ask the installer itself which directories its uninstall searches for launchers, under `env`."""
+    try:
+        source = base.INSTALL_SCRIPT.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    functions, separator, _ = source.rpartition('\nmain "$@"')
+    if not separator:
+        return None
+    try:
+        res = subprocess.run(
+            ["/bin/bash", "-c", functions + "\nlauncher_search_dirs\n"],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=60,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    dirs = [line for line in res.stdout.decode("utf-8", errors="replace").splitlines() if line]
+    if res.returncode != 0 or not dirs or not all(line.startswith("/") for line in dirs):
+        return None
+    return [Path(line) for line in dirs]
+
+
 def r7_isolation_failures(
     *, case_root: Path, home: Path, avibe_home: Path, bin_dir: Path, env: dict[str, str]
 ) -> list[str]:
@@ -954,9 +979,10 @@ def r7_isolation_failures(
     generations = avibe_home / "runtime/install-generations"
     if generations.is_symlink() or not _r7_inside(generations, case_root):
         failures.append("r7_isolation_generations_outside_case")
-    search = [Path(entry) for entry in env.get("PATH", "").split(os.pathsep) if entry]
-    search.append(Path(env.get("UV_TOOL_BIN_DIR", "/")))
-    search.extend(Path(entry) if entry.startswith("/") else home / entry for entry in R7_INSTALLER_LAUNCHER_DIRS)
+    search = _r7_installer_search_dirs(env)
+    if search is None:
+        failures.append("r7_isolation_discovery_unavailable")
+        search = []
     for directory in search:
         if _r7_inside(directory, case_root):
             continue

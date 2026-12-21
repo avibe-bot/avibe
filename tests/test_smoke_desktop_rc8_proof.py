@@ -1328,11 +1328,28 @@ def test_r7_isolation_rejects_anything_outside_the_case(tmp_path, shape, reason)
     assert reason in failures
 
 
-def test_r7_installer_dirs_are_the_installers():
-    source = (rc8.REPO_ROOT / "install.sh").read_text(encoding="utf-8")
-    line = next(text for text in source.splitlines() if text.startswith("INSTALLER_LAUNCHER_DIRS=("))
-    dirs = tuple(entry.strip('"').replace("$HOME/", "") for entry in line[len("INSTALLER_LAUNCHER_DIRS=(") : -1].split())
-    assert dirs == rc8.R7_INSTALLER_LAUNCHER_DIRS
+def test_r7_isolation_checks_every_directory_the_installer_searches(tmp_path):
+    case_root, home, avibe_home, bin_dir, env = _r7_case(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    env["PATH"] = env["PATH"] + ":" + str(outside)
+
+    searched = rc8._r7_installer_search_dirs(env)
+
+    # The installer's own answer, under the pinned env: the case bin dir and every PATH entry.
+    assert searched is not None
+    assert {bin_dir, outside, Path("/usr/bin")} <= set(searched)
+
+
+def test_r7_isolation_fails_closed_without_the_installers_answer(monkeypatch, tmp_path):
+    case_root, home, avibe_home, bin_dir, env = _r7_case(tmp_path)
+    broken = tmp_path / "install.sh"
+    broken.write_text('#!/bin/bash\nmain() { :; }\nmain "$@"\n', encoding="utf-8")
+    monkeypatch.setattr(rc8.base, "INSTALL_SCRIPT", broken)
+
+    failures = rc8.r7_isolation_failures(case_root=case_root, home=home, avibe_home=avibe_home, bin_dir=bin_dir, env=env)
+
+    assert "r7_isolation_discovery_unavailable" in failures
 
 
 @pytest.mark.parametrize("stop_at", ["preflight", "purge", None])
