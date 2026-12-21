@@ -64,6 +64,15 @@ _METADATA_FIELDS = {
     "MIGRATION_SAFETY",
     "COMPATIBILITY_EPOCH",
 }
+# Frozen 0135 shapes. Only NULL checks and an equality on existing text.
+_ENVELOPE_INDEXES = {
+    'ix_session_envelopes_unanswered': (['expects', 'created_at', 'message_id'],
+                                        'closed_at IS NULL AND answered_at IS NULL'),
+    'ix_session_envelopes_answered': (['closed_at', 'created_at', 'message_id'],
+                                      'closed_at IS NULL AND answered_at IS NOT NULL'),
+    'ix_session_envelopes_asks': (['session_id', 'created_at', 'message_id'],
+                                 "closed_at IS NULL AND answered_at IS NULL AND expects='reply'"),
+}
 # Frozen 0127 pair. ix_messages_scope_created still serves history and FK cascades.
 REDUNDANT_MESSAGE_INDEXES = frozenset({("messages", "ix_messages_scope_unread")})
 _ADDITIVE_INDEX_DROPS = REDUNDANT_BACKGROUND_INDEXES | REDUNDANT_MESSAGE_INDEXES
@@ -512,7 +521,7 @@ def _operation_safe(operation: ops.MigrateOperation) -> bool:
         )
     if isinstance(operation, ops.CreateIndexOp):
         # Predicates and expression keys run on old writers' INSERT/UPDATE.
-        # Only the two frozen, CASE-guarded job Watch shapes are proven safe.
+        # Only the frozen job Watch and envelope shapes are proven safe.
         if operation.unique is not False or type(operation.index_name) is not str:
             return False
         columns = operation.columns
@@ -533,6 +542,9 @@ def _operation_safe(operation: ops.MigrateOperation) -> bool:
             return False
         if "sqlite_where" in operation.kw:
             predicate = operation.kw["sqlite_where"]
+            if operation.table_name == 'session_envelopes':
+                return (isinstance(predicate, sa.sql.elements.TextClause) and
+                        _ENVELOPE_INDEXES.get(operation.index_name) == (columns, predicate.text))
             return (
                 operation.table_name == "run_definitions"
                 and operation.index_name == UNRELEASED_JOB_WATCH_INDEX

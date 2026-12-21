@@ -768,9 +768,10 @@ class Roster:
 
     def pending_candidate_windows(self):
         """Keep source boundaries: a full window can collapse to a single Session."""
+        from storage import envelopes
+
+        yield envelopes.unanswered_sessions(self.conn, COUNT_WINDOW)
         for sql in (
-            "SELECT DISTINCT session_id FROM session_envelopes WHERE closed_at IS NULL "
-            "AND expects='reply' AND answered_at IS NULL ORDER BY created_at DESC,message_id DESC",
             "SELECT DISTINCT session_id FROM message_deliveries WHERE state='queued'",
             "SELECT session_id FROM run_definitions WHERE definition_type='watch' AND enabled=1 "
             "AND deleted_at IS NULL AND retired_at IS NULL",

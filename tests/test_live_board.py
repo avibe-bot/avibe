@@ -191,7 +191,7 @@ def test_an_old_blocker_survives_the_envelope_display_limit(db):
     event.listen(db, 'before_cursor_execute', explain)
     row = _cards(db)['many']
     assert row['asks_open'] == 101 and row['blocked']
-    assert any('SEARCH' in p and 'ix_session_envelopes_open_session' in p for p in plans), plans
+    assert any('SEARCH' in p and 'ix_session_envelopes_asks' in p for p in plans), plans
     assert any('SEARCH m ' in p and '(id=?)' in p for p in plans), plans
     assert not any('TEMP B-TREE FOR ORDER BY' in p for p in plans), plans
 
@@ -394,7 +394,7 @@ def test_history_reads_are_keyed_and_live_work_survives_full_daily_window(db):
     assert len(cards) == 200 and cards['overnight']['state'] == 'go'
     assert cards['queue']['state'] == 'wait'
     for key in ('ix_session_turns_terminal_session', 'uq_session_turns_live_session', 'ix_session_turns_session_created',
-                'ix_message_deliveries_recovery_owner', 'ix_session_delegations_pending', 'ix_session_envelopes_open',
+                'ix_message_deliveries_recovery_owner', 'ix_session_delegations_pending', 'ix_session_envelopes_unanswered',
                 'ix_definitions_armed_kind', 'ix_who_runs_outgoing'):
         assert any('SEARCH' in p and key in p for p in plans), sorted(plans)
     assert any('SEARCH r ' in p and 'status=?' in p for p in plans), sorted(plans)
