@@ -259,6 +259,23 @@ function Test-PidAlive($PidVal) {
     }
 }
 
+# The Desktop (Tauri app_local_data_dir) keeps desktop-migration.json, current-runtime.json and
+# its extracted Runtime under the LocalApplicationData known folder plus its bundle identifier.
+# Windows resolves that folder from the environment a process starts with, USERPROFILE
+# included, so ask a fresh process started as the Desktop is: with this process's environment.
+function Resolve-DesktopAppLocalDataDir() {
+    $res = Run-Captured $pwshExe @(
+        '-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
+        '[Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)'
+    ) @{} 60
+    $base = ([string]$res.stdout).Trim()
+    if ($res.exit -ne 0 -or [string]::IsNullOrWhiteSpace($base) -or $base.Contains("`n") -or
+        -not [System.IO.Path]::IsPathFullyQualified($base)) {
+        throw 'desktop_app_local_data_unresolved'
+    }
+    return Join-Path $base 'bot.avibe.desktop'
+}
+
 function Read-HomeMigrationRecord([string]$StatePath, [string]$HomePath) {
     if (-not (Test-Path -LiteralPath $StatePath -PathType Leaf)) { return $null }
     $doc = [System.IO.File]::ReadAllText($StatePath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
@@ -687,22 +704,30 @@ if ($effectiveMode -eq 'stage2_gate') {
         $shellExe = $installed.shell_exe
         $bundledPython = $installed.bundled_python
         $runtimeId = $installed.runtime_id
-        Clean-DesktopAppState
 
-        # Isolated user profile (USERPROFILE/HOMEDRIVE/HOMEPATH/UV_TOOL_BIN_DIR), keeping
-        # LOCALAPPDATA aligned with Windows SHGetKnownFolderPath(FOLDERID_LocalAppData) so
-        # unmodified signed avibe-desktop.exe and vibe.cmd share current-runtime.json.
+        # Isolated user profile (USERPROFILE/HOMEDRIVE/HOMEPATH/APPDATA/UV_TOOL_BIN_DIR).
         $isoDrive = [System.IO.Path]::GetPathRoot($isoProfile).TrimEnd('\')
         $isoHomePath = $isoProfile.Substring($isoDrive.Length)
         $env:USERPROFILE = $isoProfile
         $env:HOMEDRIVE = $isoDrive
         $env:HOMEPATH = $isoHomePath
-        $env:LOCALAPPDATA = $origLocalAppData
         $env:APPDATA = $isoAppData
         $env:UV_TOOL_BIN_DIR = $isoBin
         $env:AVIBE_HOME = $null
         $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = $null
         $env:Path = "$isoBin;$origPath"
+
+        # Windows resolves FOLDERID_LocalAppData from the inherited USERPROFILE (rc9: the
+        # Desktop wrote under the isolated profile while this gate read the runner's
+        # LocalAppData). Take the Desktop's own answer, align LOCALAPPDATA with it as on a real
+        # machine (vibe.cmd reads %LOCALAPPDATA%), and require the answer to hold once aligned.
+        $appLocalDataDir = Resolve-DesktopAppLocalDataDir
+        $env:LOCALAPPDATA = Split-Path -Parent $appLocalDataDir
+        if ((Resolve-DesktopAppLocalDataDir) -cne $appLocalDataDir) { throw 'desktop_app_local_data_unstable' }
+        $installed.extracted_slot = Join-Path (Join-Path $appLocalDataDir 'runtime') $installed.slot_subdir
+        $installed.bundled_python = Join-Path $installed.extracted_slot $installed.manifest.python_entrypoint
+        $bundledPython = $installed.bundled_python
+        Clean-DesktopAppState
 
         $installRes = Run-Captured $pwshExe @(
             '-NoLogo', '-NoProfile', '-NonInteractive', '-File', (Join-Path $repoRoot 'install.ps1')

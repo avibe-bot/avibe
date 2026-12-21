@@ -896,6 +896,86 @@ foreach ($t in 0..16) {
 
 
 @pytest.mark.skipif(shutil.which("pwsh") is None, reason="pwsh not installed")
+def test_stage2_reads_the_migration_record_where_the_desktop_writes_it(tmp_path: Path):
+    """rc9 (run 50790044039) failed with offer_dismissed_state_invalid although "Not now" had persisted.
+
+    Windows resolves the LocalApplicationData known folder from the USERPROFILE a process
+    inherits, so the Desktop started inside the gate's isolated profile wrote
+    desktop-migration.json under that profile while the gate read the runner's %LOCALAPPDATA%.
+    The gate must take the directory from a fresh process started with the Desktop's
+    environment; an answer it cannot use, and a missing record, still fail closed.
+    """
+    runner_local = tmp_path / "runner-local"
+    iso_profile = tmp_path / "isolated-profile"
+    iso_home = iso_profile / ".avibe"
+    iso_home.mkdir(parents=True)
+    runner_local.mkdir()
+    # The LocalApplicationData known folder for a process whose profile/home is iso_profile.
+    known = {
+        "win32": iso_profile / "AppData" / "Local",
+        "darwin": iso_profile / "Library" / "Application Support",
+    }.get(sys.platform, iso_profile / ".local" / "share")
+    desktop_dir = known / "bot.avibe.desktop"
+    desktop_dir.mkdir(parents=True)
+    record = {"schema_version": 1, "homes": {str(iso_home): {"offer_dismissed": True, "updated_at": "2026-12-21T12:44:20Z"}}}
+    (desktop_dir / "desktop-migration.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+
+    fakes: dict[str, str] = {}
+    if sys.platform != "win32":
+        for name, (text, code) in {
+            "FAKE_RELATIVE": ("relative/dir", 0),
+            "FAKE_EMPTY": ("", 0),
+            "FAKE_FAILED": (str(known), 3),
+        }.items():
+            fake = tmp_path / name.lower()
+            fake.write_text(f"#!{sys.executable}\nimport sys\nprint({text!r})\nsys.exit({code})\n", encoding="utf-8")
+            fake.chmod(0o755)
+            fakes[name] = str(fake)
+
+    body = r"""
+$pwshExe = (Get-Command pwsh).Source
+$repoRoot = $env:TEST_DIR
+$env:LOCALAPPDATA = $env:RUNNER_LOCAL
+$env:USERPROFILE = $env:ISO_PROFILE
+$env:HOME = $env:ISO_PROFILE
+Remove-Item Env:XDG_DATA_HOME -ErrorAction SilentlyContinue
+$assumed = Read-HomeMigrationRecord (Join-Path (Join-Path $env:LOCALAPPDATA 'bot.avibe.desktop') 'desktop-migration.json') $env:ISO_HOME
+$dir = Resolve-DesktopAppLocalDataDir
+$rec = Read-HomeMigrationRecord (Join-Path $dir 'desktop-migration.json') $env:ISO_HOME
+$rejected = @()
+foreach ($fake in @($env:FAKE_RELATIVE, $env:FAKE_EMPTY, $env:FAKE_FAILED)) {
+    if ([string]::IsNullOrEmpty($fake)) { continue }
+    $pwshExe = $fake
+    try { $null = Resolve-DesktopAppLocalDataDir; $rejected += 'accepted' } catch { $rejected += $_.Exception.Message }
+}
+[ordered]@{
+    assumed_is_null = ($null -eq $assumed)
+    dir = $dir
+    offer_dismissed = (Get-JsonProp $rec 'offer_dismissed')
+    rejected = $rejected
+} | ConvertTo-Json -Compress
+"""
+    proc = _run_pwsh_with_functions(
+        SCRIPT_PATH,
+        ("Run-Captured", "Get-JsonProp", "Read-HomeMigrationRecord", "Resolve-DesktopAppLocalDataDir"),
+        body,
+        extra_env={
+            "TEST_DIR": str(tmp_path),
+            "RUNNER_LOCAL": str(runner_local),
+            "ISO_PROFILE": str(iso_profile),
+            "ISO_HOME": str(iso_home),
+            **fakes,
+        },
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    out = json.loads(proc.stdout)
+    assert out["assumed_is_null"] is True  # where the rc9 gate looked: no record
+    assert os.path.normcase(out["dir"]) == os.path.normcase(str(desktop_dir))
+    assert out["offer_dismissed"] is True
+    assert out["rejected"] == ["desktop_app_local_data_unresolved"] * len(fakes)
+
+
+@pytest.mark.skipif(shutil.which("pwsh") is None, reason="pwsh not installed")
 def test_stale_result_path_removed_before_early_validation_and_relative_path_rejected(tmp_path: Path):
     """B2 + L8: a pre-existing ResultPath is deleted BEFORE runner/tag validation fails
     (non-zero exit leaves no stale file), and a relative ResultPath is rejected."""
