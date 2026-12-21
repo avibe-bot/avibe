@@ -543,6 +543,7 @@ def apply_live_agent_run_cancellation_in_connection(
     detach: bool,
     suppress_callback: bool = False,
     updated_at: Optional[str] = None,
+    stopped_by: Optional[str] = None,
 ) -> str:
     """Record one live Run cancellation inside the Turn owner's transaction.
 
@@ -590,6 +591,7 @@ def apply_live_agent_run_cancellation_in_connection(
                 normalized_session_id,
                 delivery_id,
                 inline_return=normalized_run_id if suppress_callback else None,
+                stopped_by=stopped_by,
             ):
                 bg._defer_queue_updated_from_connection(conn, normalized_session_id)
                 if defer_quota_stop(conn, row):

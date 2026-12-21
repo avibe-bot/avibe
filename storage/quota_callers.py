@@ -26,9 +26,13 @@ WAITING = WAITING_PREFIX + "; its result comes to you then." + CANCEL
 WAITING_FOR_FIRE = WAITING_PREFIX + "." + CANCEL
 EXPECTED = ", expected {reset_at}"
 STOPPED = (
-    "#<{session}> was stopped while it waited for quota and will not continue. "
+    "#<{session}> was stopped{by} while it waited for quota and will not continue. "
     "What it wrote before the cut at {cut_at} is in its record."
 )
+# Only what the stop recorded: a person's Stop control, or the Session whose
+# cancel it was. Anything else leaves the actor out.
+BY, BY_PERSON, BY_YOU = " by {actor}", "the person", "you"
+PERSON_STOP = "person_stop"
 
 
 def _time(value: str) -> str:
@@ -242,15 +246,27 @@ def join_late(conn: Connection, owner: Row, row: Row, cut: Row) -> bool:
         return False
 
 
-def stop(conn: Connection, owner: Row, *, inline_return: str | None) -> None:
+def stop(conn: Connection, owner: Row, *, inline_return: str | None, stopped_by: str | None = None) -> None:
     """The exact queued group is retired before any ordinary single-Run cancel."""
     for member in group(conn, owner, stopping=True)[1:]:
         if not store.retire_not_written(conn, member["session_id"], member["id"], reason="quota_continuation_stopped"):
             logging.getLogger(__name__).warning("lost quota retirement for member %s", member["id"])
-    stop_outcomes(conn, owner, inline_return=inline_return)
+    stop_outcomes(conn, owner, inline_return=inline_return, stopped_by=stopped_by)
 
 
-def stop_outcomes(conn: Connection, owner: Row, *, inline_return: str | None = None) -> None:
+def _stopped_by(conn: Connection, run: Row, inline_return: str | None, stopped_by: str | None) -> str:
+    if run["id"] == inline_return:
+        return BY.format(actor=BY_YOU)
+    if stopped_by == PERSON_STOP:
+        return BY.format(actor=BY_PERSON)
+    if not stopped_by:
+        return ""
+    return BY.format(actor=BY_YOU if _destination(conn, run)[0] == stopped_by else f"#<{stopped_by}>")
+
+
+def stop_outcomes(
+    conn: Connection, owner: Row, *, inline_return: str | None = None, stopped_by: str | None = None,
+) -> None:
     from storage.background import _defer_run_ids_updated_from_connection
 
     now = store.turn_now_iso()
@@ -261,7 +277,8 @@ def stop_outcomes(conn: Connection, owner: Row, *, inline_return: str | None = N
                 or members.get(run["delivery_id"]) != rid):
             continue
         metadata = store._json_object(run["metadata_json"])
-        outcome = STOPPED.format(session=owner["session_id"], cut_at=_time(metadata["quota_wait"]["at"]))
+        outcome = STOPPED.format(session=owner["session_id"], cut_at=_time(metadata["quota_wait"]["at"]),
+                                 by=_stopped_by(conn, run, inline_return, stopped_by))
         metadata["quota_stopped"] = True
         if rid == inline_return:
             # The sender's cancel command returns this exact outcome itself.

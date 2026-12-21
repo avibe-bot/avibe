@@ -207,8 +207,9 @@ def _record_live_cancel_fallback(
     suppress_callback: bool = False,
     restore_callback: bool = False,
     detail: object | None = None,
+    stopped_by: str | None = None,
 ) -> dict:
-    store.cancel_run(run_id, suppress_callback=suppress_callback)
+    store.cancel_run(run_id, suppress_callback=suppress_callback, stopped_by=stopped_by)
     if restore_callback:
         store.mark_callback_pending(run_id)
     return _recorded_only_cancel_result(reason_code=reason_code, detail=detail)
@@ -274,6 +275,7 @@ async def _cancel_live_agent_run(
     turns,
     *,
     suppress_callback: bool = False,
+    stopped_by: str | None = None,
 ) -> dict:
     from vibe import cli
     from core.internal_server import cancel_status_code
@@ -286,6 +288,8 @@ async def _cancel_live_agent_run(
 
     async def _cancel_owner(owner):
         kwargs = {"agent_run_id": run_id}
+        if stopped_by:
+            kwargs["stopped_by"] = stopped_by
         if suppress_callback:
             kwargs["suppress_callback"] = True
         return await owner.cancel(session_id, **kwargs)
@@ -302,6 +306,7 @@ async def _cancel_live_agent_run(
             reason_code="internal_unavailable",
             suppress_callback=suppress_callback,
             detail=str(exc),
+            stopped_by=stopped_by,
         )
     except Exception as exc:  # noqa: BLE001
         return await cli.asyncio.to_thread(
@@ -311,6 +316,7 @@ async def _cancel_live_agent_run(
             reason_code="live_cancel_failed",
             suppress_callback=suppress_callback,
             detail=str(exc),
+            stopped_by=stopped_by,
         )
     return await cli.asyncio.to_thread(
         _settle_live_cancel,
@@ -319,6 +325,7 @@ async def _cancel_live_agent_run(
         controller_result,
         suppress_callback=suppress_callback,
         restore_callback=restore_callback,
+        stopped_by=stopped_by,
     )
 
 
@@ -329,6 +336,7 @@ def _settle_live_cancel(
     *,
     suppress_callback: bool = False,
     restore_callback: bool = False,
+    stopped_by: str | None = None,
 ) -> dict:
     """Classify the owner's answer and record the durable half, as the Stop it answered."""
     from storage.background import normalize_run_status
@@ -381,6 +389,7 @@ def _settle_live_cancel(
             reason_code=_live_cancel_failure_code(normalized_status_code, body),
             suppress_callback=suppress_callback,
             restore_callback=restore_callback,
+            stopped_by=stopped_by,
             detail={
                 "controller_status_code": normalized_status_code,
                 "controller_response": body,
@@ -424,6 +433,8 @@ def _runs_cancel(args, invocation: _ServiceInvocation):
         raise cli.TaskCliError(f"run '{run_id}' not found", code="run_not_found", details={"run_id": run_id})
     caller_context = cli.caller_context_from_env(invocation.caller_env)
     suppress_callback = _sender_is_canceling_own_run(existing, caller_context)
+    # The Session running this command, if any; never a guess at a person.
+    stopped_by = str(getattr(caller_context, "session_id", None) or "").strip() or None
     if _should_attempt_live_run_cancel(existing):
         turns = invocation.stores.session_turns
 
@@ -436,6 +447,7 @@ def _runs_cancel(args, invocation: _ServiceInvocation):
                     existing,
                     turns,
                     suppress_callback=suppress_callback,
+                    stopped_by=stopped_by,
                 )
                 return await cli.asyncio.to_thread(payload, cancel_result)
 
@@ -448,7 +460,7 @@ def _runs_cancel(args, invocation: _ServiceInvocation):
             return landed.result()
 
         return cancel_live
-    if not store.cancel_run(run_id, suppress_callback=suppress_callback):
+    if not store.cancel_run(run_id, suppress_callback=suppress_callback, stopped_by=stopped_by):
         raise cli.TaskCliError(f"run '{run_id}' not found", code="run_not_found", details={"run_id": run_id})
     return payload(_initial_cancel_result(existing))
 

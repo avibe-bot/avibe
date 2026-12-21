@@ -149,10 +149,25 @@ def cancel_as(h, run_id, caller):
     result = asyncio.run(command())
     assert result["cancel_code"] == "run_canceled_without_live_stop", result
     assert result["run"]["status"] == "canceled"
-    assert "was stopped while it waited for quota" in result["run"]["result_text"]
+    return result["run"]["result_text"]
 
 
-@pytest.mark.parametrize("path", ["store", "owner", "session", "claimed", "claimed_session"])
+def stopped(by):
+    return f"#<sesB> was stopped{by} while it waited for quota and will not continue. What it wrote before the cut at "
+
+
+# Callers sesA (first) and sesC (second). Each is named only by what the stop
+# recorded: the canceller's own Run reads "you" inline; nothing recorded, no actor.
+ACTORS = {
+    "store": ("", " by you"), "session": ("", ""), "claimed_session": ("", ""),
+    "owner": (" by #<sesC>", " by you"), "claimed": (" by #<sesC>", " by you"),
+    "person": (" by the person", " by the person"), "claimed_person": (" by the person", " by the person"),
+    "other": (" by #<sesX>", " by #<sesX>"), "caller": (" by you", " by #<sesA>"),
+    "claimed_control": (" by the person", " by the person"),
+}
+
+
+@pytest.mark.parametrize("path", list(ACTORS))
 def test_cancel_any_member_stops_the_whole_wait_and_suppresses_stale_notices(callers, path, monkeypatch):
     from core import inbox_events
     from storage import messages_service
@@ -177,23 +192,39 @@ def test_cancel_any_member_stops_the_whole_wait_and_suppresses_stale_notices(cal
     notices = events(h, "waiting")
     member_id = h.requests.get_run(second.id)["delivery_id"]
     assert len(notices) == 2 and all("expected" not in notice.prompt for notice in notices)
-    if path.startswith("claimed"):
-        claim(h)
-    if path == "store":
+    trial = claim(h) if path.startswith("claimed") else None
+    if path == "claimed_control":
+        # A live prewrite Stop: the person's Stop control is on the Turn when the
+        # runtime's cancellation settles it (the #6024 record, not a guess).
+        with h.engine.begin() as conn:
+            turn = store.get_turn(conn, trial)
+            assert store.cas_turn(conn, trial, expected_version=turn["version"], expected_states=(turn["state"],), values={
+                "control_state": "pending", "control_mode": "stop_only", "control_attempt_id": "atm_stop",
+                "control_receipt_json": '{"origin":"person_stop"}',
+            })
+        assert h.gate._terminalize_durable_turn(
+            trial, "not_written", settled_by="stopped", evidence_kind="user_stop_before_native_write",
+            evidence={"reason": "prewrite_canceled"}, retire_unwritten_attempt_outcome="canceled",
+        )["changed"]
+    elif path == "store":
         assert h.requests.cancel_run(second.id, suppress_callback=True)
-    elif path in {"owner", "claimed"}:
-        cancel_as(h, second.id, "sesC")
+    elif path in {"owner", "claimed", "other", "caller"}:
+        inline = cancel_as(h, second.id, {"other": "sesX", "caller": "sesA"}.get(path, "sesC"))
+        assert inline.startswith(stopped(ACTORS[path][1]))
     else:
-        assert asyncio.run(h.gate.cancel("sesB"))["ok"]
+        assert asyncio.run(h.gate.cancel("sesB", person_stop=path.endswith("person")))["ok"]
     assert not quota.cancel_queued(h.engine, "sesB")
     assert [row["content"].get("quota_continuation") for row in updates if row["id"] == notice["id"]] == [None]
-    for request, notice in zip((first, second), notices, strict=True):
+    for request, notice, by in zip((first, second), notices, ACTORS[path], strict=True):
         assert not h.requests.claim(notice.id)
         saved = h.requests.get_run(request.id)
-        assert saved["status"] == "canceled" and "was stopped while it waited for quota" in saved["result_text"]
+        assert saved["status"] == "canceled" and saved["result_text"].startswith(stopped(by))
         assert not h.lane._notify(_pair(h, sender=notice.session_id))
     # A sender who canceled got the outcome inline; other callers get one return.
-    assert [row.session_id for row in events(h, "stopped")] == (["sesA", "sesC"] if "session" in path else ["sesA"])
+    returns = events(h, "stopped")
+    inline = path in {"store", "owner", "claimed"}
+    assert [row.session_id for row in returns] == (["sesA"] if inline else ["sesA", "sesC"])
+    assert all(row.prompt == h.requests.get_run(row.source_actor.split(":", 1)[1])["result_text"] for row in returns)
     assert not h.requests.list_pending_callbacks()
     with h.engine.connect() as conn:
         assert store.get_delivery(conn, member_id)["state"] == "retired"
@@ -393,7 +424,7 @@ def test_automatic_fire_uses_original_failure_owner_or_result_destination(caller
         assert [row.session_id for row in events(h, "stopped")] == ["sesA"]
         return
     if outcome == "canceled":
-        cancel_as(h, fire.id, "sesA")
+        assert cancel_as(h, fire.id, "sesA").startswith(stopped(" by you"))
         assert not events(h, "stopped") and not h.requests.claim(notices[0].id)
         with h.engine.connect() as conn:
             assert not quota.pending(conn, "sesB") and not store.outage_holds(conn, ("vibey", "fixture-model"))

@@ -778,8 +778,8 @@ def dismiss_unconfirmed_steer(conn: Connection, row: dict[str, Any]) -> bool:
 
 
 def is_quota_row(row: Mapping[str, Any]) -> bool:
-    key = row.get("dedupe_key") or ""
-    return key == f"quota:{row.get('session_id')}" or key.startswith("quota-member:")
+    key = row.get("dedupe_key")
+    return isinstance(key, str) and (key == f"quota:{row.get('session_id')}" or key.startswith("quota-member:"))
 
 
 def list_queued(
@@ -1316,6 +1316,7 @@ def cas_delivery(
     values: dict[str, Any],
     history_event: dict[str, Any] | None = None,
     inline_return: str | None = None,
+    stopped_by: str | None = None,
 ) -> dict[str, Any] | None:
     current = get_delivery(conn, delivery_id)
     if current is None or int(current["version"]) != expected_version:
@@ -1350,7 +1351,7 @@ def cas_delivery(
             and current.get("dedupe_key") == f"quota:{current['session_id']}"):
         from storage.quota_callers import stop
 
-        stop(conn, current, inline_return=inline_return)
+        stop(conn, current, inline_return=inline_return, stopped_by=stopped_by)
     return get_delivery(conn, delivery_id) if result.rowcount == 1 else None
 
 
@@ -3849,6 +3850,7 @@ def retire_reserved(
 
 def retire_not_written(
     conn: Connection, session_id: str, delivery_id: str, *, reason: str, inline_return: str | None = None,
+    stopped_by: str | None = None,
 ) -> bool:
     delivery = get_delivery(conn, delivery_id)
     if (
@@ -3878,6 +3880,7 @@ def retire_not_written(
         },
         history_event={"kind": "retire", "reason": reason},
         inline_return=inline_return,
+        stopped_by=stopped_by,
     )
     return updated is not None
 
@@ -3888,6 +3891,7 @@ def retire_for_run_cancellation(
     delivery_id: str,
     *,
     inline_return: str | None = None,
+    stopped_by: str | None = None,
 ) -> bool:
     """Retire an exact Run input only when its state proves no native side effect."""
 
@@ -3906,6 +3910,7 @@ def retire_for_run_cancellation(
         delivery_id,
         reason="agent_run_canceled_before_native_write",
         inline_return=inline_return,
+        stopped_by=stopped_by,
     ):
         return True
     delivery = get_delivery(conn, delivery_id)

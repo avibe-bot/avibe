@@ -41,7 +41,9 @@ def record_closed(conn: Connection, row: Row, run_ids: list[str], reason: str) -
         raise RuntimeError("lost quota closure record")
 
 
-def cancel_queued(engine: Engine, session_id: str, delivery_id: str | None = None) -> bool:
+def cancel_queued(
+    engine: Engine, session_id: str, delivery_id: str | None = None, *, stopped_by: str | None = None,
+) -> bool:
     from storage.agent_session_rows import reserve_write_lock
 
     # Ordinary Session Stop should not contend with unrelated SQLite writers.
@@ -56,7 +58,9 @@ def cancel_queued(engine: Engine, session_id: str, delivery_id: str | None = Non
         row = pending(conn, session_id)
         if not row or row["state"] != "queued" or row["id"] != observed["id"]:
             return False
-        retired = store.retire_not_written(conn, session_id, row["id"], reason="quota_continuation_stopped")
+        retired = store.retire_not_written(
+            conn, session_id, row["id"], reason="quota_continuation_stopped", stopped_by=stopped_by,
+        )
     if retired:
         from storage import quota_notices
 

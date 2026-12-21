@@ -179,9 +179,13 @@ def test_exact_cancel_over_web_and_controller_repeat_stale_and_disabled(managers
         assert post(owner).status_code == 503
     assert post("wrong").status_code == 409
     assert _observe(gate).delivery_id == owner
+    # The Workbench Cancel on a wait is a person's Stop control, like its Stop button.
+    actors, cancel_queued = [], quota.cancel_queued
+    monkeypatch.setattr(quota, "cancel_queued", lambda *a, **k: actors.append(k.get("stopped_by")) or cancel_queued(*a, **k))
     for _ in range(2):
         response = post(owner)
         assert response.status_code == 200 and response.get_json() == {"ok": True, "status": "canceled"}
+    assert actors == ["person_stop"] * 2
     assert len(updates) == 2 and updates[-1] == _read(other, notice)
     assert updates[-1]["text"] == notice["text"] and "quota_continuation" not in updates[-1]["content"]
     next_turn, _ = asyncio.run(_activate(gate))
