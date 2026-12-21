@@ -266,6 +266,30 @@ def test_only_the_session_that_stopped_it_reads_you(callers):
     assert cancel_as(h, second.id, "sesC", repeat).startswith(stopped(ME))
 
 
+@pytest.mark.parametrize("read", ["sync", "detach"])
+def test_a_sync_caller_that_stopped_the_wait_reads_you(callers, read):
+    from vibe.cli_agent import _wait_for_run_result
+
+    h = callers
+    first, second = dispatch(h, sync=True), dispatch(h, "sesC")
+    cut(h, _accept(h, first, second, finish=False))
+    assert cancel_as(h, second.id, "sesA").startswith(stopped(ME))
+    # sesA's own synchronous Run was stopped by sesA: its waiter or its detached
+    # return says "you"; the stored record and sesC's return name sesA.
+    assert h.requests.get_run(first.id)["result_text"].startswith(stopped(" by #<sesA>"))
+    if read == "sync":
+        result = asyncio.run(_wait_for_run_result(h.requests, first.id, wait_timeout=1))
+        assert result["result_text"].startswith(stopped(ME))
+    else:
+        h.requests.mark_callback_pending(first.id)
+        for callback in h.requests.list_pending_callbacks():
+            assert asyncio.run(h.service._process_run_callback(callback))
+    sent = {row.session_id: row.prompt for row in events(h, "stopped")}
+    expected = {"sesC": " by #<sesA>", **({"sesA": ME} if read == "detach" else {})}
+    assert sent.keys() == expected.keys()
+    assert all(sent[caller].startswith(stopped(by)) for caller, by in expected.items())
+
+
 @pytest.mark.parametrize("terminal_member", [True, False])
 def test_reconcile_terminal_participant_retires_exact_group_without_replacing_failure(callers, terminal_member):
     # The scheduler reconciles a refused terminal stamp without calling cancel.

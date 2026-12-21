@@ -1349,6 +1349,12 @@ async def _wait_for_run_result(
         run = await cli.asyncio.to_thread(store.get_run, run_id)
         elapsed = cli.time.monotonic() - started
         if run and normalize_run_status(run.get("status")) in {"succeeded", "failed", "canceled"}:
+            from storage.quota_callers import stopped_for
+
+            # The waiting caller is the reader; a quota stop by that Session reads "you".
+            own = stopped_for(run, run.get("callback_session_id"))
+            if own is not None:
+                run = {**run, "result_text": own}
             try:
                 # A terminal Run can precede its Turn and an outstanding native
                 # steer receipt. If the CLI's budget expires first, return only
