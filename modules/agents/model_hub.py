@@ -1231,6 +1231,7 @@ class ModelHubRuntimeRouter:
                 requested_model_id=requested_model,
                 supply_state=supply_state,
                 blockers=exact_hop_blockers(projection_resolution),
+                quota_cut=turn_outcome.quota_cut,
             )
         # An unlisted id is not a model of this backend, so it has no supply to
         # interrupt: the turn's own refusal is the whole report.

@@ -13,7 +13,7 @@ import secrets
 import threading
 import weakref
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from time import monotonic as _monotonic
 from typing import Any, Callable, Final, Iterable, Literal, Mapping, Optional
@@ -51,7 +51,13 @@ from .events import (
     event_reason_label,
 )
 from .hosted_turn import TurnHostedTools
-from .resolver import BackendName, ModelHubTurnResolution, parse_model_hub_timestamp, source_eligible_for_backend
+from .resolver import (
+    BackendName,
+    ExactHopInspection,
+    ModelHubTurnResolution,
+    parse_model_hub_timestamp,
+    source_eligible_for_backend,
+)
 from .state_file import write_state_document
 
 
@@ -379,6 +385,39 @@ class QuotaNotice:
 
 
 @dataclass(frozen=True)
+class QuotaCutEvidence:
+    """The quota cut a terminal producer classified, naming one exact hop.
+
+    Produced only from that hop's own ``quota_exhausted`` classification, or
+    from the live quota state of every hop that blocked the route. Notice copy,
+    a bare 429 or a generic rate limit never produces one. ``reset_at`` is that
+    hop's validated provider reset in UTC, never prose, generic retry advice
+    or a restored cooldown deadline.
+    """
+
+    requested_model: str
+    source_id: str
+    source_label: str
+    reset_at: datetime | None = None
+    stream_started: bool = False
+
+
+@dataclass(frozen=True)
+class QuotaCutFacts:
+    """A Hub Turn ended because a Source's quota ran out, as its terminal producer classified it."""
+
+    cause: Literal["quota_exhausted"]
+    backend: BackendName
+    requested_model: str
+    source_id: str
+    source_label: str
+    # Still in the future when read; otherwise omitted.
+    reset_at: datetime | None
+    stream_started: bool
+    model_output_possible: bool
+
+
+@dataclass(frozen=True)
 class TurnOutcomeProjectionInput:
     outcome: str
     discriminator: str
@@ -397,6 +436,8 @@ class TurnOutcomeProjectionInput:
     refused_sources: tuple[str, ...] = ()
     unavailable_model: str | None = None
     quota_notice: QuotaNotice | None = None
+    # Classification evidence, never copy: ``quota_notice`` is display only.
+    quota_cut: QuotaCutEvidence | None = None
 
 
 def turn_outcome_failing_source_id(projection: TurnOutcomeProjectionInput) -> str | None:
@@ -617,6 +658,24 @@ def outcome_holds_input(projection: TurnOutcomeProjectionInput | None) -> bool:
     )
 
 
+# The endings a quota cut can be: every fallback walk exhausted, a route whose
+# hops were all blocked, or a stream that failed after output began.
+_QUOTA_CUT_ENDINGS: Final = frozenset(
+    (rule.outcome, rule.discriminator)
+    for decision, rule in TURN_OUTCOME_RENDERING_AUTHORITY.items()
+    if decision in {"turn.exhausted", "turn.no_candidate.blocked", "turn.streamed_fallback"}
+)
+
+
+def _is_quota_cut_ending(projection: TurnOutcomeProjectionInput) -> bool:
+    """An ending a quota cut may explain; an interrupted route owes the user an action instead."""
+
+    facts = projection.supply_facts
+    return (projection.outcome, projection.discriminator) in _QUOTA_CUT_ENDINGS and (
+        facts is None or facts.supply_state == "waiting"
+    )
+
+
 REQUEST_NONFALLBACK_TURN_OUTCOME = produce_turn_outcome(
     "turn.request_nonfallback"
 )
@@ -665,6 +724,20 @@ def supply_interruption_reason(
     return "model_unsupported"
 
 
+def supply_blocker_reason(inspection: ExactHopInspection) -> str | None:
+    """The event reason a blocked hop shows: live recovery first, then saved Source state."""
+
+    source = inspection.source
+    reason = inspection.reason
+    if reason not in EVENT_REASON_AUTHORITY and source is not None:
+        reason = (
+            inspection.cooldown_reason
+            if inspection.cooldown_reason in EVENT_REASON_AUTHORITY
+            else SOURCE_DETAIL_EVENT_REASONS.get(inspection.reason or source.state.detail_key or "", reason)
+        )
+    return reason if reason in EVENT_REASON_AUTHORITY else None
+
+
 def turn_supply_facts(
     config: ModelHubConfig,
     resolution: ModelHubTurnResolution,
@@ -685,14 +758,8 @@ def turn_supply_facts(
         if inspection.runnable:
             continue
         source = inspection.source
-        reason = inspection.reason
-        if reason not in EVENT_REASON_AUTHORITY and source is not None:
-            reason = (
-                inspection.cooldown_reason
-                if inspection.cooldown_reason in EVENT_REASON_AUTHORITY
-                else SOURCE_DETAIL_EVENT_REASONS.get(inspection.reason or source.state.detail_key or "", reason)
-            )
-        if reason not in EVENT_REASON_AUTHORITY:
+        reason = supply_blocker_reason(inspection)
+        if reason is None:
             continue
         blockers.append(
             TurnSupplyBlocker(
@@ -861,6 +928,9 @@ class TurnTrace:
     gateway_model_id: Optional[str] = None
     ambiguous: bool = False
     terminal_outcome: TurnOutcomeProjectionInput | None = None
+    # A native launch refused before any request has no terminal projection;
+    # its no-candidate quota evidence is kept here instead.
+    launch_quota_cut: QuotaCutEvidence | None = None
     admission_closed: bool = False
     # Set once the owning turn enters terminal delivery or runner cleanup so
     # provenance readers can await the imminent ``settle()`` instead of racing
@@ -1672,6 +1742,42 @@ class TurnCorrelationRegistry:
 
     def unprocessed_route_failure(self, turn_id: str, *, backend: str) -> bool:
         return self.unprocessed_route_failure_facts(turn_id, backend=backend) is not None
+
+    def quota_cut_facts(self, turn_id: str, *, backend: str) -> QuotaCutFacts | None:
+        """Positive, exact evidence that this Turn ended because a Source's quota ran out.
+
+        Separate from ``unprocessed_route_failure_facts``: a cut after possible
+        output or tools is still a quota cut, but never permission to replay the
+        input. Readable from terminal production until ``settle()`` disposes of
+        the trace, after the Turn's terminal result has been emitted.
+        """
+
+        with self._lock:
+            trace = self._readable_trace(turn_id, backend, allow_closed=True, allow_acknowledged=True)
+            if trace is None or (trace.pending_attempts and not trace.outcome_frozen):
+                return None
+            projection = trace.terminal_outcome
+            if projection is not None:
+                evidence = projection.quota_cut if _is_quota_cut_ending(projection) else None
+            elif trace.model_supply_state == "waiting" and trace.served is None and trace.terminal_error is None:
+                evidence = trace.launch_quota_cut
+            else:
+                evidence = None
+            if evidence is None:
+                return None
+            reset_at = evidence.reset_at
+            if reset_at is not None and reset_at <= datetime.now(timezone.utc):
+                reset_at = None
+            return QuotaCutFacts(
+                cause="quota_exhausted",
+                backend=trace.agent,
+                requested_model=evidence.requested_model,
+                source_id=evidence.source_id,
+                source_label=evidence.source_label,
+                reset_at=reset_at,
+                stream_started=evidence.stream_started,
+                model_output_possible=trace.model_output_possible or evidence.stream_started,
+            )
 
     def recovery_snapshot(self, turn_id: str) -> list[dict]:
         with self._lock:
@@ -2823,6 +2929,7 @@ class TurnCorrelationRegistry:
             # A native turn is one request by construction, but the Hub cannot
             # prove it gave the backend no output.
             trace.model_output_possible = True
+            trace.launch_quota_cut = None
             trace.pending_attempts[TURN_REQUEST] = AttemptIdentity(
                 source_id=source_id,
                 resolved_model_id=resolved_model_id,
@@ -2838,6 +2945,7 @@ class TurnCorrelationRegistry:
         requested_model_id: str,
         supply_state: SupplyState,
         blockers: Iterable[ExactHopBlocker] = (),
+        quota_cut: QuotaCutEvidence | None = None,
     ) -> None:
         token = self.credentials(backend, process_scope, turn_id)
         normalized_turn_id = str(turn_id or "").strip()
@@ -2865,6 +2973,7 @@ class TurnCorrelationRegistry:
             trace.requested_model_id = requested_model_id
             trace.model_supply_state = supply_state
             trace.blockers = [blocker.payload() for blocker in blockers]
+            trace.launch_quota_cut = quota_cut
 
     def mark_gateway_no_candidate(
         self,
@@ -2966,6 +3075,7 @@ class TurnCorrelationRegistry:
             trace.blockers = []
             trace.terminal_error = None
             trace.terminal_outcome = None
+            trace.launch_quota_cut = None
             trace.pending_attempts[request_id] = AttemptIdentity(
                 source_id=source_id,
                 resolved_model_id=resolved_model_id,
