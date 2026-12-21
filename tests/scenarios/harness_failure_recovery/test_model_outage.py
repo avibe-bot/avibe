@@ -379,6 +379,7 @@ async def test_quota_cut_after_output_is_one_new_input_not_a_replay(monkeypatch,
 
     async def emit():
         emitter = dispatcher_fixtures.MessageDispatcherResultFallbackTests()._terminal_lifecycle_controller()
+        emitter.config.language = "zh"
         emitter.session_turns._sqlite_engine = gate._sqlite_engine
         emitter.model_hub_turn_gateway = SimpleNamespace(correlation=correlation)
         dispatcher = ConsolidatedMessageDispatcher(emitter)
@@ -443,6 +444,9 @@ async def test_quota_cut_after_output_is_one_new_input_not_a_replay(monkeypatch,
         assert all(r.levelname == "WARNING" and turn_id in r.message and not r.exc_info for r in warnings)
         assert "private payload" not in caplog.text
         return
+    with engine.connect() as conn:
+        terminal = deliveries.get_turn(conn, turn_id)
+        assert json.loads(terminal["terminal_evidence_json"])["ending"]["notice_language"] == "zh"
     observed, = gate.scan_runtime_delivery_recovery(limit=10, occupied=frozenset())[0]
     assert not await gate.recover_outage_head(observed)
     assert len(starts) == 1

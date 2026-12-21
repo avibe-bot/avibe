@@ -1593,11 +1593,20 @@ def _send_to_enabled_subscriptions(payload: dict[str, Any]) -> None:
                     # truncation, without adding private fields to ``payload``.
                     raw_body: str | None = None
                     if payload.get("message_id"):
-                        raw_body = conn.execute(
-                            select(messages.c.content_text).where(
-                                messages.c.id == payload.get("message_id")
+                        stored = conn.execute(
+                            select(messages.c.content_text, messages.c.type, messages.c.session_id).where(
+                                messages.c.id == payload["message_id"]
                             )
-                        ).scalar_one_or_none()
+                        ).first()
+                        if stored:
+                            raw_body = stored.content_text
+                            if stored.type == "notify" and stored.session_id:
+                                # The notice may predate settlement. Recheck after the
+                                # debounce, without scheduling another push on update.
+                                from storage import quota_notices
+
+                                projection = quota_notices.text_by_id(conn, stored.session_id)
+                                raw_body = projection.get(payload["message_id"], raw_body)
                     if not isinstance(raw_body, str) or not raw_body.strip():
                         raw_body = str(payload.get("body") or "")
                     from core.mention_resolution import render_plain_mentions_in_conn

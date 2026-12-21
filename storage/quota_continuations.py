@@ -54,7 +54,24 @@ def cancel_queued(engine: Engine, session_id: str, delivery_id: str | None = Non
         row = pending(conn, session_id)
         if not row or row["state"] != "queued" or row["id"] != observed["id"]:
             return False
-        return store.retire_not_written(conn, session_id, row["id"], reason="quota_continuation_stopped")
+        retired = store.retire_not_written(conn, session_id, row["id"], reason="quota_continuation_stopped")
+    if retired:
+        from storage import quota_notices
+
+        quota_notices.publish(engine, row["id"])
+    return retired
+
+
+def canceled(engine: Engine, session_id: str, delivery_id: str) -> bool:
+    """An exact repeat is harmless, but not a cancellation of a successor."""
+    with engine.connect() as conn:
+        if not quota_auto_continue_enabled(conn) or pending(conn, session_id):
+            return False
+        row = store.get_delivery(conn, delivery_id)
+        if not row or row["session_id"] != session_id or row["state"] != "retired" or not cuts(row):
+            return False
+        last = store._history(row["delivery_history_json"])["events"][-1]
+        return last.get("kind") == "retire" and last.get("reason") == "quota_continuation_stopped"
 
 
 def wake(controller: Any, engine: Engine) -> None:
@@ -195,8 +212,8 @@ def executable(owner: Row, payload: Row) -> bool:
     )
 
 
-def current_cut(conn: Connection, owner: Row) -> Row | None:
-    """A reservation is not evidence. Only the Session's actual last ending is."""
+def current_ending(conn: Connection, owner: Row, *, for_notice: bool = False) -> tuple[Row, Row] | None:
+    """Validate the exact recorded ending, including while its trial is claimed."""
     history = cuts(owner)
     if not history:
         return None
@@ -212,14 +229,25 @@ def current_cut(conn: Connection, owner: Row) -> Row | None:
             or [cut.get("backend"), cut.get("requested_model")] != latest["original_route"]
             or not cut.get("source_id") or not cut.get("source_label")):
         return None
+    if cut.get("quota_delivery_id") != owner["id"]:
+        return None
     # A definitive no-write (including a lost trial before its native fence)
     # never took the Session forward. Any other intervening ending did.
     c = session_turns.c
-    later = conn.scalar(select(c.id).where(
+    later = select(c.id).where(
         c.session_id == owner["session_id"], c.created_at >= turn["created_at"], c.id != turn["id"],
         c.terminal_outcome.is_distinct_from("not_written"),
-    ).limit(1))
-    return None if later else cut
+    )
+    if for_notice:
+        # An in-flight Turn (including the claimed trial) isn't a later ending.
+        later = later.where(c.state == "terminal")
+    return None if conn.scalar(later.limit(1)) else (turn, cut)
+
+
+def current_cut(conn: Connection, owner: Row) -> Row | None:
+    """A reservation is not evidence. Only the Session's actual last ending is."""
+    ending = current_ending(conn, owner)
+    return ending[1] if ending else None
 
 
 def render(conn: Connection, owner: Row, language: str) -> Row | None:

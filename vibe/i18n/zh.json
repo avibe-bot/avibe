@@ -1592,6 +1592,8 @@
       "pending": "正在等待下一次模型请求…",
       "quota": "{source} 额度已用完。",
       "quota_reset": "{source} 额度已用完，预计 {month} 月 {day} 日 {time} 恢复。",
+      "quota_continue": "{source} 额度已用完，恢复后自动继续。",
+      "quota_continue_reset": "{source} 额度已用完，预计 {month} 月 {day} 日 {time} 恢复，届时自动继续。",
       "ended": "本次模型请求未完成，自动恢复已结束。你可以稍后重试或切换模型。"
     },
     "launch": {
