@@ -5705,7 +5705,10 @@ mod tests {
             ops.events().is_empty(),
             "run_takeover must execute zero ops on unsupported platforms"
         );
-        assert!(!store_path.exists(), "must write zero state files on unsupported platforms");
+        assert!(
+            !store_path.exists(),
+            "must write zero state files on unsupported platforms"
+        );
 
         let journal = InProgressTakeoverJournal {
             launcher: PathBuf::from("/Users/test/.local/bin/vibe"),
