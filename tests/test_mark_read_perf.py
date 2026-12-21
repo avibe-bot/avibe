@@ -645,11 +645,13 @@ def test_mark_read_batches_only_matching_ids_after_analyze(tmp_path: Path) -> No
         anchor, *batches = plans[:-2]
         assert anchor[1] == ("m01204",)
         assert len(batches) == 6
+        for _, _, steps in batches:
+            assert not any(step.startswith("SCAN messages") for step in steps), steps
+        # SQLite 3.45 omits COVERING for this expression-index range seek.
+        mark_range = "ix_messages_mark_read (session_id=? AND author=? AND read_at=? AND <expr><?"
+        mark_seeks = (f"SEARCH messages USING INDEX {mark_range}", f"SEARCH messages USING COVERING INDEX {mark_range}")
         for _, _, steps in batches[::2]:
-            assert any(
-                "SEARCH messages USING COVERING INDEX ix_messages_mark_read" in step and "<expr><" in step
-                for step in steps
-            ), steps
+            assert any(step.startswith(mark_seeks) for step in steps), steps
         for sql, params, steps in batches[1::2]:
             assert sql.startswith("UPDATE messages") and len(params) <= 502
             assert any("SEARCH messages USING INDEX sqlite_autoindex_messages_1 (id=?)" in step for step in steps), steps
