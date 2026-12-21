@@ -26,8 +26,14 @@ void i18n.use(initReactI18next).init({
   interpolation: { escapeValue: false },
 });
 
-const CANCEL_ROUTE = '/api/sessions/ses_q/quota-continuations/qc_1/cancel';
-const pending = { id: 'qc_1', state: 'pending', cut_turn_id: 'turn-cut', source: 'Claude', since: '2026-12-21T12:00:00Z' };
+// The shapes the backend serves (Q4a): opaque ids, ISO 8601 instants, reset_at only when trusted.
+const CANCEL_ROUTE = '/api/sessions/ses_q/quota-continuations/~quota_del_1/cancel';
+const pending = {
+  id: '~quota_del_1', state: 'pending', cut_turn_id: 'turn-cut', source: 'Claude',
+  since: '2026-12-21T13:00:00+00:00', reset_at: '2026-12-22T04:26:00+00:00',
+};
+const json = (status: number, body: Record<string, unknown>) => new Response(JSON.stringify(body), { status });
+const CANCELED = () => json(200, { ok: true, status: 'canceled' });
 
 // The line is the notice's own text, rendered by the server in the person's language.
 const NOTICE_TEXT = {
@@ -97,7 +103,7 @@ describe('QuotaContinuationCancel', () => {
     expect(apiFetch).toHaveBeenCalledExactlyOnceWith(CANCEL_ROUTE, { method: 'POST' });
     expect((button as HTMLButtonElement).disabled).toBe(true);
     expect(button.getAttribute('aria-busy')).toBe('true');
-    await act(async () => { answer(new Response('{}', { status: 200 })); });
+    await act(async () => { answer(CANCELED()); });
     expect(screen.queryByRole('button')).toBeNull();
     expect(showToast).not.toHaveBeenCalled();
     // Until the server's restored row arrives, the same pending row keeps no button.
@@ -107,22 +113,28 @@ describe('QuotaContinuationCancel', () => {
     expect(screen.queryByRole('button')).toBeNull();
   });
 
-  it('drops the button quietly when the continuation is already gone (409)', async () => {
-    apiFetch.mockResolvedValueOnce(new Response('{}', { status: 409 }));
+  it.each([
+    [409, { ok: false, code: 'stale_quota_continuation' }],
+    [404, { ok: false, code: 'quota_auto_continue_disabled' }],
+  ])('drops the button quietly on %s: nothing is left to cancel', async (status, body) => {
+    apiFetch.mockResolvedValueOnce(json(status, body));
     render(wrap(<QuotaContinuationCancel message={notice({ quota_continuation: pending })} />));
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: '不用继续' })); });
     expect(screen.queryByRole('button')).toBeNull();
     expect(showToast).not.toHaveBeenCalled();
   });
 
-  it.each([403, 503])('keeps the button and toasts the generic failure on %s', async (status) => {
-    apiFetch.mockResolvedValueOnce(new Response('{}', { status }));
+  it.each([
+    [403, { ok: false, error: 'instance_access_forbidden', required_role: 'editor' }],
+    [503, { ok: false, code: 'internal_unavailable' }],
+  ])('keeps the button and toasts the generic failure on %s', async (status, body) => {
+    apiFetch.mockResolvedValueOnce(json(status, body));
     render(wrap(<QuotaContinuationCancel message={notice({ quota_continuation: pending })} />));
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: '不用继续' })); });
     expect(showToast).toHaveBeenCalledExactlyOnceWith(zh.errorBoundary.title, 'warning');
     const button = screen.getByRole('button', { name: '不用继续' });
     expect((button as HTMLButtonElement).disabled).toBe(false);
-    apiFetch.mockResolvedValueOnce(new Response('{}', { status: 200 }));
+    apiFetch.mockResolvedValueOnce(CANCELED());
     await act(async () => { fireEvent.click(button); });
     expect(cancelCalls()).toHaveLength(2);
     expect(screen.queryByRole('button')).toBeNull();

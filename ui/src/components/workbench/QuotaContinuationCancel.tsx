@@ -13,8 +13,8 @@ import { Button } from '../ui/button';
  * the quota is back (docs/plans/quota-auto-continue.md, Q4). Pressing it cancels
  * that continuation. The notice's own text is the server's: after a cancel the
  * server restores the ordinary notice and sends the row again (`message.updated`),
- * so this only hides the button. A continuation that is already gone (409) hides it
- * too, quietly; any other failure keeps it, with a toast.
+ * so this only hides the button. A continuation that is already gone (409), or a feature
+ * turned off (404), hides it too, quietly; any other failure keeps it, with a toast (ui/design: chat/quota-continuation/*).
  */
 export function QuotaContinuationCancel({
   message,
@@ -48,7 +48,8 @@ export function QuotaContinuationCancel({
             `/api/sessions/${encodeURIComponent(sessionId)}/quota-continuations/${encodeURIComponent(continuationId)}/cancel`,
             { method: 'POST' },
           );
-          if (response.ok || response.status === 409) setSettledId(continuationId);
+          // 409: already consumed or canceled; 404: the feature is off. Neither leaves anything to cancel.
+          if (response.ok || response.status === 409 || response.status === 404) setSettledId(continuationId);
           else showToast(t('errorBoundary.title'), 'warning');
         } catch {
           showToast(t('errorBoundary.title'), 'warning');
