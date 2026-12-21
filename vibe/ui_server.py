@@ -16151,15 +16151,26 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
 
 @app.get("/api/board", include_in_schema=False)
 async def board_get(starlette_request: FastAPIRequest):
+    return await _board_read(starlette_request, None)
+
+
+@app.get("/api/board/sessions/{session_id}/dispatches", include_in_schema=False)
+async def board_dispatches_get(starlette_request: FastAPIRequest, session_id: str):
+    return await _board_read(starlette_request, session_id)
+
+
+async def _board_read(starlette_request, session_id):
     async def handler():
         context = getattr(g, "authorization_context", None)
         if context is None or not context.has_role("member"):
             return jsonify({"ok": False, "error": "instance_access_forbidden"}), 403
-        response = jsonify(await _session_db(
+        result = await _session_db(
             lambda: _projects_engine().connect(), board_cache.read, context, _request_ui_language(),
-        ))
+            dispatches_for=session_id,
+        )
+        response = jsonify(result if result is not None else {"ok": False, "error": "session_not_found"})
         response.headers["Cache-Control"] = "private, no-store"
-        return response
+        return response if result is not None else (response, 404)
 
     return await _dispatch_native_ui_request(starlette_request, handler)
 

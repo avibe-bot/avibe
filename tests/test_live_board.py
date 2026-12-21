@@ -10,12 +10,15 @@ from alembic import command
 import pytest
 from sqlalchemy import event
 
-from core.services.live_board import read_board
+from core.services.live_board import dispatches, read_board, read_snapshot
 from core.services.who import Roster, set_line
 from storage import migrations, session_digest
-from storage.models import agents, message_deliveries, run_definitions, session_envelopes, session_turns
+from storage.db import get_cached_sqlite_engine
+from storage.models import agents, message_deliveries, run_definitions, scopes, session_envelopes, session_turns
 from tests.test_inbox_questions import MEMBER, OWNER, VIEWER, _run
 from tests.test_member_management_parity import management_http  # noqa: F401
+from tests.test_open_envelopes import _ask
+from tests.test_ui_session_stream import _make_session
 from vibe.authorization import AuthorizationContext
 from tests.test_who import db, message, run, session  # noqa: F401
 
@@ -62,6 +65,12 @@ def test_board_http_switch_and_role_floor(management_http):
         assert response.headers['Cache-Control'] == 'private, no-store'
         assert response.get_json() == dict(enabled=False, bots=[], sessions=[], truncated=False, omitted=0,
                                            omitted_by_state=dict(stuck=0, go=0, wait=0, done=0))
+    panel = '/api/board/sessions/absent/dispatches'
+    for role in ('owner', 'member'):
+        response = management_http(role)('GET', panel)
+        assert response.status_code == 200 and response.get_json() == {'enabled': False}
+        assert response.headers['Cache-Control'] == 'private, no-store'
+    assert management_http('viewer')('GET', panel).status_code == 403
     assert management_http('viewer')('GET', '/api/board').status_code == 403
 
 
@@ -139,7 +148,7 @@ def test_running_then_day_eligibility_then_failure_then_fresh_digest_then_wait_o
         'stale': ('done', 'system'), 'other': ('done', 'system'),
     }
     assert cards['running']['state_at'] == _stamp(NOW)
-    assert cards['stale']['line'] == 'Its own account' and cards['stale']['waits_on'] == 'the runner'
+    assert cards['stale']['line'] is None and cards['stale']['waits_on'] == 'the runner'
     assert cards['other']['line'] is cards['other']['waits_on'] is None
 
 
@@ -274,8 +283,11 @@ def test_only_permanent_bot_sessions_take_their_lane_display_name(db):
     session(db, 'worker')
     _run(db, 'worker', main, 'dispatch')
     for sid in (main, team, 'worker'):
-        _turn(db, sid)
-    board = read_board(db, MEMBER, 'zh', now=NOW)
+        _turn(db, sid, None if sid in (main, team) else 'completed')
+    snapshot = read_snapshot(db, MEMBER, 'zh', now=NOW)
+    board = snapshot.feed
+    head = dispatches(db, MEMBER, snapshot, 'worker')['self']
+    assert (head['dispatched_by_session_id'], head['dispatched_by_title']) == (main, '歪比')
     assert [bot['name'] for bot in board['bots']] == ['歪比', 'Team']
     assert {c['session_id']: c['title'] for c in board['sessions']} == {
         main: '歪比', team: 'Team', 'worker': 'Lane worker',
@@ -301,7 +313,7 @@ def test_bot_sentence_fallback_and_unreadable_ancestor_never_supplies_a_lane_or_
     set_line(db, sid, 'From the roster', OLD)
     result = read_board(db, MEMBER, 'en', now=NOW)
     assert result['bots'] == [{'handle': 'team', 'name': 'Team', 'sentence': 'From the roster'}]
-    card, = result['sessions']
+    card, = [c for c in result['sessions'] if not c['synthesized']]
     assert card['lane_bot_handle'] == 'team' and card['dispatched_by_title'] == 'Lane parent'
     # A Bot's shared transcript does not make a private queue entry public.
     db.execute(message_deliveries.insert().values(
@@ -322,6 +334,206 @@ def test_bot_sentence_fallback_and_unreadable_ancestor_never_supplies_a_lane_or_
     assert card['lane_bot_handle'] is card['dispatched_by_title'] is None
     with pytest.raises(PermissionError):
         read_board(db, VIEWER, 'en')
+
+
+def _busy_day(db):
+    session_digest.update_settings(db, {'enabled': True})
+    team = _bot(db, 'team', 'Team')
+    _turn(db, team, None)
+    _turn(db, _bot(db, 'quiet', 'Quiet'))
+
+    def child(sid, parent, outcome='completed', offset=0):
+        session(db, sid)
+        db.exec_driver_sql("UPDATE agent_sessions SET visibility='background' WHERE id=?", (sid,))
+        _run(db, sid, parent, sid)
+        _turn(db, sid, outcome, at=MIDNIGHT + timedelta(seconds=offset))
+
+    for i in range(10):
+        child(f'lead{i}', team)
+        child(f'mid{i}', f'lead{i // 2}')
+    for i in range(260):
+        child(f'leaf{i}', f'mid{i % 2}', {0: 'failed', 1: None}.get(i, 'completed'), i)
+    for i in range(16):
+        session(db, f'top{i}')
+        _turn(db, f'top{i}')
+    session(db, 'yesterday')
+    _turn(db, 'yesterday', at=OLD)
+    for i in range(31):
+        child(f'other{i}', 'top0' if i else 'yesterday', 'completed' if i else None)
+    session(db, 'gone')
+    db.exec_driver_sql("UPDATE agent_sessions SET status='archived' WHERE id='gone'")
+    child('orphan', 'gone', 'failed')
+    db.exec_driver_sql("UPDATE agent_sessions SET visibility='foreground' WHERE id='leaf2'")
+    db.exec_driver_sql("UPDATE agent_sessions SET pinned=1 WHERE id='leaf3'")
+    message(db, 'leaf4', 'person', 'user', 'Hello', _stamp(NOW))
+    message(db, 'leaf5', 'ask', 'result', 'Question', _stamp(NOW))
+    db.execute(session_envelopes.insert().values(message_id='ask', session_id='leaf5', subject='Ask',
+               subject_key='ask', created_at=_stamp(NOW), expects='reply', when_='blocked'))
+    message(db, 'leaf6', 'automatic', 'user', 'Not a person', _stamp(NOW))
+    db.exec_driver_sql("UPDATE messages SET source='harness' WHERE id='automatic'")
+    _turn(db, 'leaf6', at=NOW)
+    set_line(db, 'lead0', 'Review the work', NOW)
+
+
+def test_busy_day_folds_before_cutting_and_counts_each_descendants_own_state(db):
+    _busy_day(db)
+    board = read_board(db, MEMBER, 'en', now=NOW)
+    cards = {c['session_id']: c for c in board['sessions']}
+    assert board['total'] == 330 and len(cards) == 33 and not board['truncated'] and not board['omitted']
+    assert {sid for sid, c in cards.items() if c['risen']} == {'orphan', 'leaf2', 'leaf3', 'leaf4', 'leaf5'}
+    assert cards['orphan']['state'] == 'stuck' and cards['orphan']['dispatched_by_title'] is None
+    assert cards['leaf4']['dispatched_by_session_id'] == 'mid0'
+    assert cards['leaf4']['dispatched_by_title'] == 'Lane mid0' and cards['leaf4']['lane_bot_handle'] == 'team'
+    assert cards['leaf5']['blocked'] and cards['leaf5']['asks_open'] == 1
+    lead = cards['lead0']
+    assert lead['state'] == 'go' and lead['line'] == 'Review the work' and lead['dispatched_by_title'] is None
+    assert lead['under_total'] == 262 and lead['under_counts'] == dict(s=1, g=1, w=1, d=259)
+    assert lead['under'] == ['s', 'g', 'w'] + ['d'] * 57
+    assert cards['ses_team']['under'] == [] and 'ses_quiet' not in cards and len(board['bots']) == 2
+    assert cards['top0']['under_total'] == 30 and cards['top0']['lane_bot_handle'] is None
+    assert cards['yesterday']['synthesized'] and cards['yesterday']['state'] == 'go'
+    assert cards['yesterday']['state_at'] == _stamp(MIDNIGHT)
+    assert lead['state_at'] == _stamp(MIDNIGHT + timedelta(seconds=1))
+    assert not cards['top0']['synthesized']
+
+
+def test_dispatches_never_connect_through_a_private_chat(management_http, tmp_path):
+    scope, private = _make_session(tmp_path)
+    with get_cached_sqlite_engine().begin() as conn:
+        session_digest.update_settings(conn, {'enabled': True})
+        conn.execute(scopes.update().where(scopes.c.id == scope).values(scope_type='private_agent_run'))
+        for sid in ('lead', 'worker'):
+            session(conn, sid)
+            _ask(conn, sid, sid)
+        _run(conn, private, 'lead', 'hidden')
+        _run(conn, 'worker', private, 'public')
+        _ask(conn, private, 'private-ask')
+    member = management_http('member')
+    assert member('GET', f'/api/board/sessions/{private}/dispatches').status_code == 404
+    panel = member('GET', '/api/board/sessions/lead/dispatches')
+    assert panel.status_code == 200 and panel.get_json()['rows'] == []
+    board = member('GET', '/api/board').get_json()
+    assert board['total'] == 2
+    assert {c['session_id']: c['under'] for c in board['sessions']} == {'lead': [], 'worker': []}
+    assert all(c['dispatched_by_title'] is c['dispatched_by_session_id'] is None for c in board['sessions'])
+    head = member('GET', '/api/board/sessions/worker/dispatches').get_json()['self']
+    assert head['dispatched_by_session_id'] is head['dispatched_by_title'] is head['state_at'] is None
+    assert head['state'] == 'wait'
+
+
+def test_panel_lists_only_direct_dispatches_with_tree_states_then_five_latest_finishes(db):
+    _busy_day(db)
+    snapshot = read_snapshot(db, OWNER, 'en', now=NOW)
+    lead = dispatches(db, OWNER, snapshot, 'lead0')
+    assert lead['line'] == 'Review the work'
+    assert [(c['session_id'], c['state']) for c in lead['rows']] == [('mid1', 'go'), ('mid0', 'done')]
+    assert lead['rows'][1]['under_counts'] == dict(s=1, g=0, w=0, d=129)
+    assert lead['rows'][1]['under_total'] == 130 and lead['rows'][1]['under'][0] == 's'
+    leaves = dispatches(db, OWNER, snapshot, 'mid1')
+    assert leaves['self'] == dict(session_id='mid1', title='Lane mid1', state='go', blocked=False, line=None,
+                                  state_at=_stamp(MIDNIGHT + timedelta(seconds=1)),
+                                  dispatched_by_session_id='lead0', dispatched_by_title='Lane lead0')
+    assert [c['session_id'] for c in leaves['rows']] == [f'leaf{i}' for i in (1, 5, 259, 257, 255, 253, 251)]
+    assert leaves['finished_more'] == 123 and not leaves['truncated']
+    assert leaves['rows'][1]['asks_open'] == 1 and leaves['rows'][1]['blocked']
+    assert dispatches(db, OWNER, snapshot, 'gone') is None
+    assert dispatches(db, OWNER, snapshot, 'ses_team')['rows'][0]['session_id'] == 'lead0'
+
+
+def test_stuck_child_does_not_reveal_whether_a_private_dispatcher_is_active(db):
+    session_digest.update_settings(db, {'enabled': True})
+    db.execute(scopes.insert().values(id='private', platform='avibe', scope_type='private_agent_run',
+               native_id='private', is_private=1, supports_threads=0, metadata_json='{}',
+               first_seen_at=_stamp(OLD), last_seen_at=_stamp(OLD), updated_at=_stamp(OLD)))
+    session(db, 'secret', scope='private')
+    session(db, 'worker')
+    _run(db, 'worker', 'secret', 'dispatch')
+    _turn(db, 'worker', 'failed')
+    before = _cards(db, MEMBER)['worker']
+    db.exec_driver_sql("UPDATE agent_sessions SET status='archived' WHERE id='secret'")
+    assert before == _cards(db, MEMBER)['worker']
+    assert before['risen'] and before['dispatched_by_session_id'] is before['dispatched_by_title'] is None
+
+
+def test_deep_path_at_the_depth_limit_cannot_erase_a_known_bot_lane(db):
+    session_digest.update_settings(db, {'enabled': True})
+    bot = _bot(db, 'team', 'Team')
+    for i in range(1, 10):
+        session(db, str(i))
+        _run(db, str(i), str(i - 1) if i > 1 else bot, f'run{i}')
+    # The nearer, live child is classified first. The last path ends at 1.
+    _turn(db, '2', None)
+    _turn(db, '9')
+    snapshot = read_snapshot(db, MEMBER, 'en', now=NOW)
+    top = next(c for c in snapshot.feed['sessions'] if c['session_id'] == '1')
+    assert top['synthesized'] and top['lane_bot_handle'] == 'team'
+    assert top['under'] == ['g', 'd']
+    assert [r['session_id'] for r in dispatches(db, MEMBER, snapshot, bot)['rows']] == ['1']
+
+
+def test_dispatch_panel_knows_a_quiet_intermediate_parent_with_no_turn(db):
+    session_digest.update_settings(db, {'enabled': True})
+    for sid in ('top', 'quiet', 'leaf'):
+        session(db, sid)
+    _run(db, 'quiet', 'top', 'dispatch')
+    _run(db, 'leaf', 'quiet', 'nested')
+    _turn(db, 'leaf', None)
+    snapshot = read_snapshot(db, MEMBER, 'en', now=NOW)
+    assert 'quiet' not in {c['session_id'] for c in snapshot.feed['sessions']}
+    top = next(c for c in snapshot.feed['sessions'] if c['session_id'] == 'top')
+    assert top['synthesized'] and top['under_total'] == 1 and snapshot.feed['total'] == 1
+    root = dispatches(db, MEMBER, snapshot, 'top')
+    assert root['self']['state_at'] == top['state_at'] == _stamp(MIDNIGHT)
+    middle, = root['rows']
+    assert middle['session_id'] == 'quiet' and middle['state'] == 'go' and middle['under'] == ['g']
+    panel = dispatches(db, MEMBER, snapshot, 'quiet')
+    assert panel['self']['state'] == 'go' and panel['self']['state_at'] == _stamp(MIDNIGHT)
+    assert panel['self']['dispatched_by_session_id'] == 'top'
+    assert [r['session_id'] for r in panel['rows']] == ['leaf']
+
+
+@pytest.mark.parametrize('start', [OLD, NOW])
+def test_working_since_includes_both_lead_and_descendant_turns(db, start):
+    session_digest.update_settings(db, {'enabled': True})
+    for sid, at in [('lead', start), ('child', MIDNIGHT)]:
+        session(db, sid)
+        _turn(db, sid, None, at=at)
+    _run(db, 'child', 'lead', 'dispatch')
+    assert _cards(db)['lead']['state_at'] == _stamp(min(start, MIDNIGHT))
+
+
+def test_tree_go_outranks_blocked_wait_but_never_lights_up_a_finished_bot(db):
+    session_digest.update_settings(db, {'enabled': True})
+    bot = _bot(db, 'team', 'Team')
+    _turn(db, bot)
+    for sid, parent in [('lead', bot), ('child', 'lead')]:
+        session(db, sid)
+        _run(db, sid, parent, sid)
+    db.exec_driver_sql("UPDATE agent_sessions SET visibility='background' WHERE id='child'")
+    _turn(db, 'child', None)
+    _ask(db, 'lead', 'q')
+    db.exec_driver_sql("UPDATE session_envelopes SET when_='blocked'")
+    cards = _cards(db)
+    assert set(cards) == {'lead'}
+    assert cards['lead']['state'] == 'go' and not cards['lead']['blocked'] and cards['lead']['asks_open'] == 1
+    db.exec_driver_sql("UPDATE session_turns SET state='terminal',terminal_at=?,terminal_outcome='completed' "
+                       "WHERE session_id='child'", (_stamp(NOW),))
+    assert _cards(db)['lead']['blocked']
+    db.exec_driver_sql('UPDATE session_envelopes SET answered_at=?', (_stamp(NOW),))
+    card, = _cards(db).values()
+    assert card['synthesized'] and card['state'] == 'done' and card['under'] == ['d']
+
+
+def test_creation_cycles_stop_before_counting_self_and_missing_dispatcher_rises(db):
+    session_digest.update_settings(db, {'enabled': True})
+    for sid, parent in [('a', 'b'), ('b', 'a'), ('failed', 'absent')]:
+        session(db, sid)
+        _run(db, sid, parent, sid)
+        _turn(db, sid, 'failed' if sid == 'failed' else 'completed')
+    db.exec_driver_sql("UPDATE agent_sessions SET visibility='background'")
+    cards = _cards(db)
+    assert cards['failed']['risen'] and cards['failed']['dispatched_by_title'] is None
+    assert cards['a']['under'] == cards['b']['under'] == ['d']
 
 
 def test_board_cap_keeps_idle_failure_and_blocked_wait_ahead_of_running_turns(db):
@@ -346,6 +558,7 @@ def test_board_cap_keeps_idle_failure_and_blocked_wait_ahead_of_running_turns(db
         ))
     capped = read_board(db, OWNER, 'en', now=NOW)
     assert [c['session_id'] for c in capped['sessions']] == ['failed', 'ask', *(f'live-{i}' for i in range(198))]
+    assert capped['total'] == 203
     assert capped['omitted'] == 3 and capped['omitted_by_state'] == dict(stuck=0, go=2, wait=1, done=0)
 
 
@@ -381,6 +594,12 @@ def test_history_reads_are_keyed_and_live_work_survives_full_daily_window(db):
         id='pending', session_id='queue', priority='p1', state='queued', snapshot_json='{}',
         dispatch_sha256='d', snapshot_sha256='s', submitted_at=_stamp(NOW), updated_at=_stamp(NOW),
     ))
+    # A background child exercises the indexed human and parent probes, not
+    # just the first-level reads. Keep the same number of cards as before.
+    session(db, 'background')
+    db.exec_driver_sql("UPDATE agent_sessions SET visibility='background' WHERE id='background'")
+    _run(db, 'background', 'overnight', 'child')
+    _turn(db, 'background')
     plans = set()
 
     def explain(conn, cursor, sql, params, *args):
@@ -388,7 +607,10 @@ def test_history_reads_are_keyed_and_live_work_survives_full_daily_window(db):
             plans.update(row[3] for row in cursor.execute('EXPLAIN QUERY PLAN ' + sql, params))
 
     event.listen(db, 'before_cursor_execute', explain)
-    board = read_board(db, OWNER, 'en', now=NOW)
+    snapshot = read_snapshot(db, OWNER, 'en', now=NOW)
+    board = snapshot.feed
+    assert dispatches(db, OWNER, snapshot, '0')['self']['state'] == 'done'
+    assert any('SEARCH session_turns ' in p and 'session_id=?' in p and 'COVERING' in p for p in plans), plans
     assert board['omitted'] == 3 and board['omitted_by_state'] == dict(stuck=0, go=0, wait=0, done=3)
     cards = {c['session_id']: c for c in board['sessions']}
     assert len(cards) == 200 and cards['overnight']['state'] == 'go'
@@ -397,6 +619,9 @@ def test_history_reads_are_keyed_and_live_work_survives_full_daily_window(db):
                 'ix_message_deliveries_recovery_owner', 'ix_session_delegations_pending', 'ix_session_envelopes_unanswered',
                 'ix_definitions_armed_kind', 'ix_who_runs_outgoing'):
         assert any('SEARCH' in p and key in p for p in plans), sorted(plans)
+    for key in ('ix_agent_runs_session_parent_lookup', 'ix_who_messages_legacy'):
+        assert any('SEARCH' in p and key in p and 'session_id=?' in p for p in plans), sorted(plans)
+    assert any('SEARCH w ' in p and 'session_id=?' in p for p in plans), sorted(plans)
     assert any('SEARCH r ' in p and 'status=?' in p for p in plans), sorted(plans)
     assert not any('TEMP B-TREE FOR ORDER BY' in p for p in plans)
 
