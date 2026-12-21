@@ -21,6 +21,7 @@ and the closed platform enum) to EVIDENCE_PATH.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 import json
 import os
@@ -34,6 +35,8 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+
+import psutil
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -78,6 +81,7 @@ INT_EVIDENCE_KEYS = frozenset(
         "step_2_restart_b_rc",
         "step_3_dead_stale_stop_rc",
         "step_4_empty_home_stop_rc",
+        "cleanup_signal_refused_count",
         "assertions_passed_count",
         "assertions_total_count",
     }
@@ -108,6 +112,14 @@ class HomeSnapshot:
     ui_lstart: str | None
     listening_pids: frozenset[int]
     ready_ok: bool
+
+
+@dataclass(frozen=True)
+class RecordedProcess:
+    pid: int
+    lstart: str
+    cmdline: tuple[str, ...]
+    avibe_home: Path
 
 
 def validate_closed_evidence(evidence: dict[str, object]) -> None:
@@ -191,6 +203,7 @@ def evaluate_evidence(checks: dict[str, object], *, platform_name: str) -> dict[
 
     cleanup_a_stopped = bool(checks.get("cleanup_a_stopped", False))
     cleanup_b_stopped = bool(checks.get("cleanup_b_stopped", False))
+    cleanup_signal_refused_count = int(checks.get("cleanup_signal_refused_count", 0))
 
     passed_count = sum(1 for item in (step_1, step_2, step_3, step_4) if item)
     ok = step_1 and step_2 and step_3 and step_4 and cleanup_a_stopped and cleanup_b_stopped
@@ -227,6 +240,7 @@ def evaluate_evidence(checks: dict[str, object], *, platform_name: str) -> dict[
         "step_4_left_a_and_b_intact": step_4_left_a_and_b_intact,
         "cleanup_a_stopped": cleanup_a_stopped,
         "cleanup_b_stopped": cleanup_b_stopped,
+        "cleanup_signal_refused_count": cleanup_signal_refused_count,
         "assertions_passed_count": passed_count,
         "assertions_total_count": 4,
     }
@@ -470,6 +484,7 @@ def wait_for_restart_complete(
     old_service_pid: int,
     old_ui_pid: int,
     timeout: float = 120.0,
+    settle_timeout: float = 30.0,
 ) -> tuple[bool, HomeSnapshot]:
     status_path = avibe_home / "runtime" / "restart_status.json"
     deadline = time.monotonic() + timeout
@@ -492,9 +507,9 @@ def wait_for_restart_complete(
         return False, snapshot_home(avibe_home, port=port)
 
     # Wait briefly for old PIDs to finish exiting and new PIDs to answer /ready.
-    settle_deadline = time.monotonic() + 30.0
+    settle_deadline = time.monotonic() + settle_timeout
     snap = snapshot_home(avibe_home, port=port)
-    while time.monotonic() < settle_deadline:
+    while True:
         snap = snapshot_home(avibe_home, port=port)
         if (
             snap.service_pid not in (None, old_service_pid)
@@ -507,8 +522,9 @@ def wait_for_restart_complete(
             and not ps_pid_alive(old_ui_pid)
         ):
             return True, snap
+        if time.monotonic() >= settle_deadline:
+            return False, snap
         time.sleep(0.5)
-    return True, snap
 
 
 def spawn_dead_pid() -> int:
@@ -517,23 +533,111 @@ def spawn_dead_pid() -> int:
     return int(proc.pid)
 
 
-def terminate_recorded_pids(pids: set[int]) -> None:
-    alive = [pid for pid in sorted(pids) if pid > 0 and ps_pid_alive(pid)]
-    for pid in alive:
+def record_live_process(pid: int | None, *, avibe_home: Path) -> RecordedProcess | None:
+    """Capture full birth identity (PID, lstart, cmdline, AVIBE_HOME) for safe cleanup."""
+    if pid is None or pid <= 0:
+        return None
+    lstart = ps_pid_lstart(pid)
+    if not lstart:
+        return None
+    try:
+        proc = psutil.Process(pid)
+        cmdline = tuple(proc.cmdline())
+        env_home = proc.environ().get("AVIBE_HOME")
+    except (psutil.Error, OSError):
+        return None
+    if not cmdline or not env_home:
+        return None
+    resolved_target = avibe_home.resolve()
+    try:
+        if Path(env_home).resolve() != resolved_target:
+            return None
+    except OSError:
+        return None
+    return RecordedProcess(pid=pid, lstart=lstart, cmdline=cmdline, avibe_home=resolved_target)
+
+
+def record_home_processes(
+    snap: HomeSnapshot,
+    *,
+    avibe_home: Path,
+    recorded: list[RecordedProcess],
+) -> None:
+    seen = {(item.pid, item.lstart, item.avibe_home) for item in recorded}
+    for pid in (snap.service_pid, snap.ui_pid):
+        entry = record_live_process(pid, avibe_home=avibe_home)
+        if entry is not None:
+            key = (entry.pid, entry.lstart, entry.avibe_home)
+            if key not in seen:
+                recorded.append(entry)
+                seen.add(key)
+
+
+def process_matches_recorded_identity(recorded: RecordedProcess) -> bool:
+    """Fail closed unless the live PID still matches start time, cmdline, and temp AVIBE_HOME."""
+    if recorded.pid <= 0 or not ps_pid_alive(recorded.pid):
+        return False
+    if ps_pid_lstart(recorded.pid) != recorded.lstart:
+        return False
+    try:
+        proc = psutil.Process(recorded.pid)
+        cmdline = tuple(proc.cmdline())
+        env_home = proc.environ().get("AVIBE_HOME")
+    except (psutil.Error, OSError):
+        return False
+    if not cmdline or cmdline != recorded.cmdline or not env_home:
+        return False
+    try:
+        return Path(env_home).resolve() == recorded.avibe_home.resolve()
+    except OSError:
+        return False
+
+
+def terminate_recorded_pids(
+    recorded: Iterable[RecordedProcess],
+    *,
+    sigterm_wait_seconds: float = 5.0,
+) -> int:
+    """Signal only live processes still proven to match their recorded temp-home identity.
+
+    Returns the count of still-alive PIDs whose identity check failed and were refused.
+    """
+    refused_count = 0
+    pending: list[RecordedProcess] = []
+    seen: set[tuple[int, str, Path]] = set()
+    for rec in recorded:
+        key = (rec.pid, rec.lstart, rec.avibe_home)
+        if key in seen or rec.pid <= 0:
+            continue
+        seen.add(key)
+        if not ps_pid_alive(rec.pid):
+            continue
+        if not process_matches_recorded_identity(rec):
+            refused_count += 1
+            continue
         try:
-            os.kill(pid, signal.SIGTERM)
+            os.kill(rec.pid, signal.SIGTERM)
+            pending.append(rec)
         except OSError:
             pass
-    deadline = time.monotonic() + 5.0
-    while alive and time.monotonic() < deadline:
-        alive = [pid for pid in alive if ps_pid_alive(pid)]
-        if alive:
+
+    deadline = time.monotonic() + sigterm_wait_seconds
+    while pending and time.monotonic() < deadline:
+        pending = [rec for rec in pending if ps_pid_alive(rec.pid)]
+        if pending:
             time.sleep(0.2)
-    for pid in alive:
+
+    for rec in pending:
+        if not ps_pid_alive(rec.pid):
+            continue
+        if not process_matches_recorded_identity(rec):
+            refused_count += 1
+            continue
         try:
-            os.kill(pid, signal.SIGKILL)
+            os.kill(rec.pid, signal.SIGKILL)
         except OSError:
             pass
+    return refused_count
 
 
 def write_evidence_atomic(path: Path, evidence: dict[str, object]) -> None:
@@ -561,7 +665,7 @@ def run_smoke(work_root: Path, evidence_path: Path) -> dict[str, object]:
     port_a: int | None = None
     port_b: int | None = None
     checks: dict[str, object] = {}
-    recorded_pids: set[int] = set()
+    recorded_processes: list[RecordedProcess] = []
 
     try:
         port_a, port_b = allocate_distinct_ports(2)
@@ -573,13 +677,13 @@ def run_smoke(work_root: Path, evidence_path: Path) -> dict[str, object]:
         if start_a.returncode != 0:
             raise RuntimeError(f"home A start exited {start_a.returncode}: {start_a.stderr.strip()}")
         snap_a1 = wait_for_home_ready(home_a, port=port_a)
-        recorded_pids.update(pid for pid in (snap_a1.service_pid, snap_a1.ui_pid) if pid)
+        record_home_processes(snap_a1, avibe_home=home_a, recorded=recorded_processes)
 
         start_b = run_vibe(["start", "--no-open-browser"], avibe_home=home_b, runner_home=runner_home, tmp_dir=tmp_dir)
         if start_b.returncode != 0:
             raise RuntimeError(f"home B start exited {start_b.returncode}: {start_b.stderr.strip()}")
         snap_b1 = wait_for_home_ready(home_b, port=port_b)
-        recorded_pids.update(pid for pid in (snap_b1.service_pid, snap_b1.ui_pid) if pid)
+        record_home_processes(snap_b1, avibe_home=home_b, recorded=recorded_processes)
 
         checks["setup_homes_started"] = True
         initial_pids = [snap_a1.service_pid, snap_a1.ui_pid, snap_b1.service_pid, snap_b1.ui_pid]
@@ -626,7 +730,7 @@ def run_smoke(work_root: Path, evidence_path: Path) -> dict[str, object]:
             old_service_pid=snap_b1.service_pid,
             old_ui_pid=snap_b1.ui_pid,
         )
-        recorded_pids.update(pid for pid in (snap_b2.service_pid, snap_b2.ui_pid) if pid)
+        record_home_processes(snap_b2, avibe_home=home_b, recorded=recorded_processes)
         snap_a_after_b_restart = snapshot_home(home_a, port=port_a)
 
         checks["step_2_restart_b_succeeded"] = restart_ok
@@ -662,7 +766,7 @@ def run_smoke(work_root: Path, evidence_path: Path) -> dict[str, object]:
         if start_a2.returncode != 0:
             raise RuntimeError(f"home A restart for step 3 exited {start_a2.returncode}: {start_a2.stderr.strip()}")
         snap_a2 = wait_for_home_ready(home_a, port=port_a)
-        recorded_pids.update(pid for pid in (snap_a2.service_pid, snap_a2.ui_pid) if pid)
+        record_home_processes(snap_a2, avibe_home=home_a, recorded=recorded_processes)
         checks["step_3_a_restarted"] = True
 
         # 3a: Dead-PID stale pid files in Home C.
@@ -712,7 +816,7 @@ def run_smoke(work_root: Path, evidence_path: Path) -> dict[str, object]:
             and (port_b is None or len(lsof_listening_pids(port_b)) == 0)
             and not (home_b / "runtime" / "vibe.pid").exists()
         )
-        terminate_recorded_pids(recorded_pids)
+        checks["cleanup_signal_refused_count"] = terminate_recorded_pids(recorded_processes)
         evidence = evaluate_evidence(checks, platform_name=platform_name)
         write_evidence_atomic(evidence_path, evidence)
         print(f"EVIDENCE_WRITTEN ok={evidence['ok']} passed={evidence['assertions_passed_count']}/4", flush=True)

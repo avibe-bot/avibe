@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import re
+import signal
 
 import pytest
 import yaml
@@ -221,3 +222,210 @@ def test_write_evidence_atomic_writes_strict_json(tmp_path: Path):
     loaded = json.loads(out.read_text(encoding="utf-8"))
     assert loaded == evidence
     smoke.validate_closed_evidence(loaded)
+
+
+@pytest.mark.parametrize(
+    ("live_lstart", "live_cmdline", "live_env"),
+    [
+        ("Mon Dec 21 12:00:05 2026", ["python3", "main.py"], {"AVIBE_HOME": "{home}"}),
+        ("Mon Dec 21 12:00:00 2026", ["/usr/bin/unrelated"], {"AVIBE_HOME": "{home}"}),
+        ("Mon Dec 21 12:00:00 2026", ["python3", "main.py"], {"AVIBE_HOME": "{other_home}"}),
+        ("Mon Dec 21 12:00:00 2026", ["python3", "main.py"], {}),
+    ],
+)
+def test_terminate_recorded_pids_refuses_recycled_pid_and_counts_refusal(
+    monkeypatch,
+    tmp_path: Path,
+    live_lstart: str,
+    live_cmdline: list[str],
+    live_env: dict[str, str],
+):
+    home_a = (tmp_path / "home-a").resolve()
+    home_b = (tmp_path / "home-b").resolve()
+    home_a.mkdir()
+    home_b.mkdir()
+    resolved_env = {
+        k: v.format(home=str(home_a), other_home=str(home_b)) for k, v in live_env.items()
+    }
+
+    class FakeProc:
+        def __init__(self, pid: int):
+            self.pid = pid
+
+        def cmdline(self) -> list[str]:
+            return list(live_cmdline)
+
+        def environ(self) -> dict[str, str]:
+            return dict(resolved_env)
+
+    killed: list[tuple[int, int]] = []
+    monkeypatch.setattr(smoke, "ps_pid_alive", lambda pid: pid == 4242)
+    monkeypatch.setattr(smoke, "ps_pid_lstart", lambda pid: live_lstart if pid == 4242 else None)
+    monkeypatch.setattr(smoke.psutil, "Process", FakeProc)
+    monkeypatch.setattr(smoke.os, "kill", lambda pid, sig: killed.append((pid, sig)))
+
+    recorded = smoke.RecordedProcess(
+        pid=4242,
+        lstart="Mon Dec 21 12:00:00 2026",
+        cmdline=("python3", "main.py"),
+        avibe_home=home_a,
+    )
+    refused = smoke.terminate_recorded_pids([recorded], sigterm_wait_seconds=0.0)
+    assert refused == 1
+    assert killed == []
+
+
+def test_terminate_recorded_pids_rechecks_identity_before_sigkill(monkeypatch, tmp_path: Path):
+    home_a = (tmp_path / "home-a").resolve()
+    home_a.mkdir()
+    phase = {"reused": False}
+
+    class FakeProc:
+        def __init__(self, pid: int):
+            self.pid = pid
+
+        def cmdline(self) -> list[str]:
+            return ["/bin/unrelated"] if phase["reused"] else ["python3", "main.py"]
+
+        def environ(self) -> dict[str, str]:
+            return {} if phase["reused"] else {"AVIBE_HOME": str(home_a)}
+
+    killed: list[tuple[int, int]] = []
+
+    def fake_kill(pid: int, sig: int) -> None:
+        killed.append((pid, sig))
+        if sig == signal.SIGTERM:
+            phase["reused"] = True
+
+    monkeypatch.setattr(smoke, "ps_pid_alive", lambda pid: pid == 4242)
+    monkeypatch.setattr(
+        smoke,
+        "ps_pid_lstart",
+        lambda pid: "Mon Dec 21 12:00:09 2026" if phase["reused"] else "Mon Dec 21 12:00:00 2026",
+    )
+    monkeypatch.setattr(smoke.psutil, "Process", FakeProc)
+    monkeypatch.setattr(smoke.os, "kill", fake_kill)
+
+    recorded = smoke.RecordedProcess(
+        pid=4242,
+        lstart="Mon Dec 21 12:00:00 2026",
+        cmdline=("python3", "main.py"),
+        avibe_home=home_a,
+    )
+    refused = smoke.terminate_recorded_pids([recorded], sigterm_wait_seconds=0.0)
+    assert killed == [(4242, signal.SIGTERM)]
+    assert refused == 1
+
+
+def test_terminate_recorded_pids_signals_matching_home_process(monkeypatch, tmp_path: Path):
+    home_a = (tmp_path / "home-a").resolve()
+    home_a.mkdir()
+    alive = {"flag": True}
+
+    class FakeProc:
+        def __init__(self, pid: int):
+            self.pid = pid
+
+        def cmdline(self) -> list[str]:
+            return ["python3", "main.py"]
+
+        def environ(self) -> dict[str, str]:
+            return {"AVIBE_HOME": str(home_a)}
+
+    killed: list[tuple[int, int]] = []
+
+    def fake_kill(pid: int, sig: int) -> None:
+        killed.append((pid, sig))
+        alive["flag"] = False
+
+    monkeypatch.setattr(smoke, "ps_pid_alive", lambda pid: pid == 4242 and alive["flag"])
+    monkeypatch.setattr(smoke, "ps_pid_lstart", lambda pid: "Mon Dec 21 12:00:00 2026")
+    monkeypatch.setattr(smoke.psutil, "Process", FakeProc)
+    monkeypatch.setattr(smoke.os, "kill", fake_kill)
+
+    recorded = smoke.RecordedProcess(
+        pid=4242,
+        lstart="Mon Dec 21 12:00:00 2026",
+        cmdline=("python3", "main.py"),
+        avibe_home=home_a,
+    )
+    refused = smoke.terminate_recorded_pids([recorded], sigterm_wait_seconds=0.1)
+    assert killed == [(4242, signal.SIGTERM)]
+    assert refused == 0
+
+
+@pytest.mark.parametrize(
+    ("snap", "old_alive"),
+    [
+        # Old service PID still alive after settle timeout.
+        (
+            smoke.HomeSnapshot(
+                service_pid=2001,
+                ui_pid=2002,
+                service_lstart="t2",
+                ui_lstart="t2",
+                listening_pids=frozenset({2002}),
+                ready_ok=True,
+            ),
+            True,
+        ),
+        # New UI listener missing from lsof.
+        (
+            smoke.HomeSnapshot(
+                service_pid=2001,
+                ui_pid=2002,
+                service_lstart="t2",
+                ui_lstart="t2",
+                listening_pids=frozenset(),
+                ready_ok=True,
+            ),
+            False,
+        ),
+        # /ready probe never succeeded.
+        (
+            smoke.HomeSnapshot(
+                service_pid=2001,
+                ui_pid=2002,
+                service_lstart="t2",
+                ui_lstart="t2",
+                listening_pids=frozenset({2002}),
+                ready_ok=False,
+            ),
+            False,
+        ),
+    ],
+)
+def test_wait_for_restart_complete_fails_closed_when_settle_predicate_never_holds(
+    monkeypatch,
+    tmp_path: Path,
+    snap: smoke.HomeSnapshot,
+    old_alive: bool,
+):
+    home_b = tmp_path / "home-b"
+    runtime_dir = home_b / "runtime"
+    runtime_dir.mkdir(parents=True)
+    (runtime_dir / "restart_status.json").write_text(
+        json.dumps({"state": "succeeded", "ok": True}),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(smoke, "snapshot_home", lambda _home, *, port: snap)
+    monkeypatch.setattr(smoke, "ps_pid_alive", lambda pid: old_alive and pid == 1001)
+
+    ok, returned_snap = smoke.wait_for_restart_complete(
+        home_b,
+        port=15432,
+        old_service_pid=1001,
+        old_ui_pid=1002,
+        timeout=1.0,
+        settle_timeout=0.0,
+    )
+    assert ok is False
+    assert returned_snap == snap
+
+    checks = _all_passing_checks()
+    checks["step_2_restart_b_succeeded"] = ok
+    evidence = smoke.evaluate_evidence(checks, platform_name="darwin")
+    assert evidence["step_2_restart_b_succeeded"] is False
+    assert evidence["step_2_restart_b_isolated"] is False
+    assert evidence["ok"] is False
