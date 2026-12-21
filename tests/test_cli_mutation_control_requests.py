@@ -9,6 +9,7 @@ controller's own stores, and waits that must not hold a runtime-work worker.
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import logging
 import math
@@ -254,6 +255,96 @@ def _parse(argv):
 
 def _err(capsys) -> dict:
     return json.loads(capsys.readouterr().err)
+
+
+@pytest.mark.usefixtures("in_process_cli_control")
+@pytest.mark.parametrize("kind", ["agent", "task", "watch"])
+def test_message_stdin_is_literal_before_service_admission(kind, tmp_path, monkeypatch, capsys):
+    from core.vibe_agents import VibeAgentStore
+    from storage.importer import ensure_sqlite_state
+
+    ensure_sqlite_state()
+    agents = VibeAgentStore()
+    agents.create(name="worker", backend="codex")
+    agents.close()
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "-").write_text("not stdin", encoding="utf-8")
+
+    async def started(store, runtime_store, watch_id, **_kwargs):
+        return store.get_watch(watch_id), None
+
+    monkeypatch.setattr(cli, "_wait_for_watch_startup", started)
+    submit = internal_client.control_request_sync
+    payload = "  `literal` $(echo nope) $VAR 'single' \"double\"\r\n完成\n"
+
+    def receive(request, **kwargs):
+        arguments = request["arguments"]
+        body = arguments["message"] if kind == "agent" else arguments["message_file_input"]["text"]
+        assert body.encode() == payload.encode()
+        return submit(request, **kwargs)
+
+    monkeypatch.setattr(internal_client, "control_request_sync", receive)
+
+    def invoke(verb, *flags):
+        monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(payload.encode()), encoding="ascii"))
+        args = _parse([kind, verb, *flags, "--message-file", "-"])
+        assert getattr(cli, f"cmd_{kind}_{verb}")(args) == 0
+        return json.loads(capsys.readouterr().out)
+
+    if kind == "agent":
+        run = invoke("run", "--agent", "worker")["run"]
+        store = cli._task_request_store()
+        try:
+            assert store.get_run(run["id"])["message"] == payload
+        finally:
+            store.sqlite_backend.close()
+    else:
+        schedule = ["--cron", "0 * * * *"] if kind == "task" else ["--shell", "true"]
+        definition = invoke("add", "--create-session-per-run", "--agent", "worker", *schedule)["definition"]
+        payload = "update: " + payload
+        invoke("update", definition["id"])
+
+
+@pytest.mark.usefixtures("in_process_cli_control")
+@pytest.mark.parametrize("data, code", [(b" \n", "empty_message"), (b"\xff", "message_file_read_failed")])
+def test_message_stdin_refuses_blank_or_invalid_utf8(monkeypatch, capsys, data, code):
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(data)))
+    assert cli.cmd_agent_run(_parse(["agent", "run", "--agent", "worker", "--message-file", "-"])) == 1
+    error = _err(capsys)
+    assert error["code"] == code
+    assert ("UTF-8" if data == b"\xff" else "stdin") in error["error"]
+
+
+@pytest.mark.parametrize("argv", [["agent", "run", "--agent", "worker", "--message-file", "-"],
+                                  ["task", "add", "--cron", "0 * * * *", "--message-file", "-"],
+                                  ["session", "update", "--title", "-"]])
+def test_terminal_stdin_fails_without_reading_or_submitting(monkeypatch, capsys, argv):
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr(internal_client, "control_request_sync", lambda *_a, **_kw: pytest.fail("sent"))
+    monkeypatch.setattr(sys, "argv", ["vibe", *argv])
+    with pytest.raises(SystemExit) as exited:
+        cli.main()
+    assert exited.value.code == 1
+    lines = capsys.readouterr().err.splitlines()
+    assert len(lines) == 1 and "terminal" in lines[0]
+
+
+def test_session_title_stdin_is_not_an_implicit_clear(monkeypatch, capsys):
+    titles = []
+
+    def receive(request):
+        titles.append(json.loads(request.content)["arguments"]["title"])
+        return httpx.Response(200, json=result({"ok": True, "kind": "agent_session"}))
+
+    _transport(monkeypatch, receive)
+    title = "`literal` $VAR $(echo nope) 'single' \"double\""
+    monkeypatch.setattr(sys, "stdin", io.StringIO(title + "\n"))
+    assert cli.cmd_session_update(_parse(["session", "update", "--title", "-", "--if-untitled"])) == 0
+    monkeypatch.setattr(sys, "stdin", io.StringIO("  \n"))
+    assert cli.cmd_session_update(_parse(["session", "update", "--title", "-"])) == 1
+    assert "empty" in _err(capsys)["error"]
+    assert cli.cmd_session_update(_parse(["session", "update", "--title", ""])) == 0
+    assert titles == [title, ""]
 
 
 @pytest.mark.usefixtures("in_process_cli_control")
