@@ -282,7 +282,8 @@ def serving_listener():
                 # The service rewrites its phase in place. No resolved PID can
                 # mean a held but truncated record, not a free home. Conversely
                 # a reserved PID alone is not proof of a running service.
-                owner = runtime.resolve_service_owner_pid(include_starting=True)
+                # Even an unreadable reservation must defer the listener.
+                owner = runtime.service_occupant_pid()
                 available, holder = runtime.service_instance_lock_available()
                 if owner is None:
                     if not available:

@@ -349,10 +349,17 @@ class RuntimeServiceLockTests(unittest.TestCase):
             pid_path = Path(tmpdir) / "service.pid"
             pid_path.write_text(str(_SPAWNED_PID), encoding="utf-8")
 
-            with patch("vibe.runtime.paths.get_runtime_pid_path", return_value=pid_path):
-                with patch("vibe.runtime.pid_alive", return_value=True):
-                    with patch("vibe.runtime._runtime_stop_target"), patch("vibe.runtime.stop_pid", return_value=True) as stop_pid:
-                        self.assertTrue(runtime.stop_service())
+            with (
+                patch("vibe.runtime.paths.get_runtime_pid_path", return_value=pid_path),
+                patch("vibe.runtime.pid_alive", return_value=True),
+                patch("vibe.runtime.psutil.Process") as process,
+                patch("vibe.runtime._runtime_stop_target"),
+                patch("vibe.runtime.stop_pid", return_value=True) as stop_pid,
+            ):
+                process.return_value.environ.return_value = {"AVIBE_HOME": str(runtime.paths.get_vibe_remote_dir())}
+                process.return_value.cmdline.return_value = [sys.executable, str(runtime.get_service_main_path())]
+                process.return_value.cwd.return_value = tmpdir
+                self.assertTrue(runtime.stop_service())
 
             stop_pid.assert_called_once_with(_SPAWNED_PID, timeout=5, process=ANY, shutdown_reason="stop_pid")
             self.assertFalse(pid_path.exists())
@@ -372,17 +379,18 @@ class RuntimeServiceLockTests(unittest.TestCase):
     def test_stop_service_prefers_lock_holder_over_live_pidfile_reservation(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             pid_path = Path(tmpdir) / "service.pid"
-            pid_path.write_text("11111", encoding="utf-8")
+            pid_path.write_text(str(_RECORDED_PID), encoding="utf-8")
 
             with patch("vibe.runtime.paths.get_runtime_pid_path", return_value=pid_path):
                 with patch("vibe.runtime.pid_alive", return_value=True):
                     with patch("vibe.runtime.service_pid_recorded", return_value=False):
                         with patch("vibe.runtime.service_instance_lock_available", return_value=(False, 22222)):
                             with patch("vibe.runtime._runtime_stop_target"), patch("vibe.runtime.stop_pid", return_value=True) as stop_pid:
-                                self.assertTrue(runtime.stop_service())
+                                # The lock holder stopped, but the other live reservation is unverified.
+                                self.assertFalse(runtime.stop_service())
 
             stop_pid.assert_called_once_with(22222, timeout=5, process=ANY, shutdown_reason="stop_pid")
-            self.assertEqual(pid_path.read_text(encoding="utf-8"), "11111")
+            self.assertEqual(pid_path.read_text(encoding="utf-8"), str(_RECORDED_PID))
 
     def test_stop_service_stops_extra_lockless_service_processes(self):
         with tempfile.TemporaryDirectory() as tmpdir:
