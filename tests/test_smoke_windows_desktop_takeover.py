@@ -288,11 +288,10 @@ def test_authorized_managed_stop_check_requires_shell_exit_and_live_precondition
     """Real-boundary pwsh behavioral tests for Stop-DesktopProcess and Invoke-AuthorizedManagedStopCheck
     using test-owned processes, loopback /health server, and executable stop helper (zero test-only hooks)."""
     import http.server
-    import signal
     import socket
-    import stat
     import threading
     import time
+    import venv
 
     def _free_port() -> int:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -362,27 +361,33 @@ def test_authorized_managed_stop_check_requires_shell_exit_and_live_precondition
         return p, f"http://127.0.0.1:{port}"
 
     def _write_stop_exe(name: str, *, exit_code: int, kill_pids: list[int], record_file: Path) -> Path:
-        exe = tmp_path / name
-        exe.write_text(
-            f"#!{sys.executable}\n"
+        venv_dir = tmp_path / f"{name}-venv"
+        venv.EnvBuilder(symlinks=(sys.platform != "win32"), with_pip=False).create(str(venv_dir))
+        site_packages = next(venv_dir.rglob("site-packages"))
+        pkg_dir = site_packages / "vibe"
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
+        (pkg_dir / "__main__.py").write_text(
             "import json, os, signal, sys\n"
             f"rec = {str(record_file)!r}\n"
             "with open(rec, 'w', encoding='utf-8') as fh:\n"
             "    json.dump({\n"
+            "        'isolated': bool(sys.flags.isolated),\n"
+            "        'dont_write_bytecode': bool(sys.flags.dont_write_bytecode),\n"
             "        'argv': sys.argv[1:],\n"
             "        'env': {k: os.environ.get(k) for k in (\n"
             "            'AVIBE_HOME', 'AVIBE_DESKTOP_SHELL', 'AVIBE_DESKTOP_MANAGED_RUNTIME',\n"
             "            'AVIBE_DESKTOP_RUNTIME_ID', 'AVIBE_DESKTOP_RUNTIME_ROOT'\n"
             "        )},\n"
             "    }, fh)\n"
+            "sig = signal.SIGTERM if sys.platform == 'win32' else signal.SIGKILL\n"
             f"for pid in {kill_pids!r}:\n"
-            "    try: os.kill(pid, signal.SIGKILL)\n"
-            "    except ProcessLookupError: pass\n"
+            "    try: os.kill(pid, sig)\n"
+            "    except (ProcessLookupError, OSError): pass\n"
             f"sys.exit({exit_code})\n",
             encoding="utf-8",
         )
-        exe.chmod(exe.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-        return exe
+        return venv_dir / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
 
     procs: list[subprocess.Popen[bytes]] = []
     srv_pre, _, origin_pre = _start_health_server()
@@ -555,7 +560,9 @@ try {
         assert not rec_never.exists()
         assert out["bad_exit_err"] == "authorized_tray_stop_failed"
         fail_call = json.loads(rec_fail.read_text(encoding="utf-8"))
-        assert fail_call["argv"] == ["-I", "-B", "-m", "vibe", "stop", "--expect-runtime-id", "rid-fail"]
+        assert fail_call["isolated"] is True
+        assert fail_call["dont_write_bytecode"] is True
+        assert fail_call["argv"] == ["stop", "--expect-runtime-id", "rid-fail"]
         assert fail_call["env"] == {
             "AVIBE_HOME": str(tmp_path),
             "AVIBE_DESKTOP_SHELL": "1",
@@ -566,7 +573,9 @@ try {
         assert out["pos_ok"] is True
         assert out["live_shell_exited"] is True
         pos_call = json.loads(rec_pos.read_text(encoding="utf-8"))
-        assert pos_call["argv"] == ["-I", "-B", "-m", "vibe", "stop", "--expect-runtime-id", "rid-pos"]
+        assert pos_call["isolated"] is True
+        assert pos_call["dont_write_bytecode"] is True
+        assert pos_call["argv"] == ["stop", "--expect-runtime-id", "rid-pos"]
         assert out["pid_alive_after_err"] == "managed_pids_still_alive_after_tray_stop"
     finally:
         srv_pre.shutdown()
@@ -574,8 +583,8 @@ try {
         for p in procs:
             if p.poll() is None:
                 try:
-                    os.kill(p.pid, signal.SIGKILL)
-                except ProcessLookupError:
+                    p.kill()
+                except OSError:
                     pass
 
 
