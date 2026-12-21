@@ -607,6 +607,8 @@ def _evaluate_release_ai_if(
     bundle_result: str = "skipped",
     finalize_result: str = "skipped",
     stage_result: str = "success",
+    uia_result: str = "success",
+    mac_stage: str = "success",
     pointer_result: str = "success",
     deferred_announcement: str = "",
     ancestors_succeeded: bool = True,
@@ -624,6 +626,8 @@ def _evaluate_release_ai_if(
     if not ancestors_succeeded and not re.search(r"\b(?:success|failure|always|cancelled)\s*\(", expression):
         return False
     replacements = {
+        "needs.windows-uia.result": "uia_result",
+        "needs.stage-macos.result": "mac_stage",
         "needs.stage-desktop.result": "stage_result",
         "needs.verify-install-pointer.result": "pointer_result",
         "needs.resolve-desktop-release.outputs.deferred_announcement": "deferred_announcement",
@@ -644,6 +648,7 @@ def _evaluate_release_ai_if(
         "inputs.tag": "input_tag",
         "github.ref_name": "ref",
         "inputs.dry_run_sha": "dry_run_sha",
+        "inputs.windows_gate_dry_run": "windows_gate_dry_run",
         "inputs.notes_range": "notes_range",
     }
     for source, target in replacements.items():
@@ -665,7 +670,10 @@ def _evaluate_release_ai_if(
         "inner_signing": "true" if inner_signing else "false",
         "bundle_result": bundle_result,
         "finalize_result": finalize_result,
+        "uia_result": uia_result,
+        "mac_stage": mac_stage,
         "stage_result": stage_result,
+        "windows_gate_dry_run": False,
         "pointer_result": pointer_result,
         "deferred_announcement": deferred_announcement,
         "input_tag": input_tag,
@@ -1102,6 +1110,7 @@ def test_release_workflows_split_core_publication_from_desktop_stage():
     stage1 = yaml.safe_load((ROOT / ".github/workflows/release_ai.yml").read_text())["jobs"]
     stage2 = yaml.safe_load((ROOT / ".github/workflows/desktop-release.yml").read_text())["jobs"]
     assert set(stage1) == {
+        "windows-gate-fixture", "windows-gate-rehearsal",
         "release-backstop", "resolve-show-runtime-ref", "resolve-show-runtime-canonical",
         "show-runtime-bundles", "build-assets", "release",
     }
@@ -1133,6 +1142,7 @@ def test_release_workflows_split_core_publication_from_desktop_stage():
     assert dispatch["env"]["RELEASE_TAG"] == "${{ needs.resolve-tag.outputs.tag }}"
     assert dispatch["env"]["SOURCE_SHA"] == "${{ needs.resolve-tag.outputs.source_sha }}"
     assert set(stage2) == {
+        "stage-macos", "windows-uia", "windows-withheld",
         "release-backstop", "resolve-desktop-release", "desktop-packages-macos", "desktop-packages-windows",
         "sign-inner", "bundle-windows", "sign-outer", "finalize-inner-windows",
         "verify-install-pointer", "announce-stable", "dispatch-mirror", "stage-desktop",
@@ -1140,12 +1150,44 @@ def test_release_workflows_split_core_publication_from_desktop_stage():
     }
     assert stage2["stage-desktop"]["needs"] == [
         "release-backstop", "resolve-desktop-release", "desktop-packages-macos", "desktop-packages-windows",
-        "certum-windows-sign", "windows-updater-finalize", "finalize-inner-windows",
+        "certum-windows-sign", "windows-updater-finalize", "finalize-inner-windows", "stage-macos", "windows-uia",
     ]
     attach = next(step for step in stage2["stage-desktop"]["steps"]
                   if step.get("name") == "Attach verified desktop assets to the same release")
     assert "desktop_release.py stage" in attach["run"]
     assert "--repo \"$GITHUB_REPOSITORY\"" in attach["run"]
+
+
+@pytest.mark.parametrize("result", ["failure", "cancelled", "skipped", ""])
+def test_signed_windows_uia_blocks_only_windows_and_reports_withholding(result):
+    jobs = yaml.safe_load((ROOT / ".github/workflows/desktop-release.yml").read_text())["jobs"]
+    mac, uia, stage = (jobs[key] for key in ("stage-macos", "windows-uia", "stage-desktop"))
+    assert set(mac["needs"]) == {"release-backstop", "resolve-desktop-release", "desktop-packages-macos"}
+    assert "--macos-only" in mac["steps"][-1]["run"]
+    assert uia["permissions"] == {"contents": "read"} and uia["runs-on"] == "windows-latest"
+    assert "environment" not in uia and "secrets." not in str(uia) and "upload-artifact" not in str(uia)
+    assert "windows-uia" in stage["needs"]
+    for tag, inner in [("v3.2.10", False), ("gh-v3.2.15rc9", True)]:
+        args = dict(tag=tag, inner_signing=inner, finalize_result="success" if inner else "skipped",
+                    certum_result="skipped" if inner else "success", ancestors_succeeded=False)
+        assert _evaluate_release_ai_if(uia["if"], **args)
+        assert not _evaluate_release_ai_if(stage["if"], **args, uia_result=result)
+        assert not _evaluate_release_ai_if(stage["if"], **args, mac_stage=result)
+        assert _evaluate_release_ai_if(jobs["windows-withheld"]["if"], **args, stage_result="skipped")
+    assert "windows_gate_dry_run" not in str(jobs)
+
+
+def test_windows_fixture_is_dispatch_only_and_cannot_acquire_release_permissions():
+    jobs = yaml.safe_load((ROOT / ".github/workflows/release_ai.yml").read_text())["jobs"]
+    for name in ("windows-gate-fixture", "windows-gate-rehearsal"):
+        assert jobs[name]["permissions"] == {"contents": "read"}
+        for event, ref, sha, expected in [("workflow_dispatch", "branch", "a", True),
+                                          ("push", "tag", "a", False), ("workflow_dispatch", "tag", "a", False),
+                                          ("workflow_dispatch", "branch", "", False)]:
+            fields = {"inputs.windows_gate_dry_run": True, "github.event_name": event, "github.ref_type": ref,
+                      "inputs.dry_run_sha": sha, "github.sha": "a"}
+            assert _workflow_value(jobs[name]["if"], fields) == expected
+            assert not _workflow_value(jobs["release-backstop"]["if"], fields)
 
 
 @pytest.mark.parametrize("dispatch_exit", [0, 1])
@@ -1394,7 +1436,7 @@ def test_release_build_jobs_and_write_boundaries(event, sha, notes_range, reused
         "notes-rehearsal-${{ github.run_attempt }}",
         "show-runtime-reused-${{ github.run_attempt }}", "show-runtime-${{ matrix.artifact }}-${{ github.run_attempt }}",
         "canonical-show-runtime-${{ needs.resolve-show-runtime-ref.outputs.ref }}-${{ matrix.artifact }}",
-        "release-dist-${{ github.run_attempt }}")}
+        "release-dist-${{ github.run_attempt }}", "windows-placeholder-${{ github.run_attempt }}")}
     assert _step(jobs["build-assets"], "Download Show Runtime bundles")["with"]["pattern"] == (
         "${{ env.ARTIFACT_PREFIX }}show-runtime-*-${{ github.run_attempt }}")
     for step in steps:
