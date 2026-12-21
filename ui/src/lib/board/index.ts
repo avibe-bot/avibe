@@ -113,12 +113,15 @@ export {
   foldBoardColumn,
   isQuietPhase,
   orderColumnCards,
+  fromPhrase,
+  fromPhraseText,
   sessionDisplayTitle,
   type BoardCard,
   type BoardLane,
   type BoardLaneColumn,
   type BoardViewModel,
   type DeriveBoardInput,
+  type FromPhrase,
   type SessionTitleWords,
 } from './deriveBoard';
 export {

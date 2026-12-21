@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import * as React from 'react';
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -21,6 +21,7 @@ import { MotionPreferenceContext } from '@/lib/motion';
 import { OWNER_INSTANCE_CAPABILITIES } from '@/lib/sessionInfo';
 
 import { LiveBoardMount } from './LivePage';
+import { useSessionTitleWords } from './glanceHelpers';
 import { SessionPanel, SessionPanelContainer } from './SessionPanel';
 
 const mockApiFetch = vi.hoisted(() => vi.fn());
@@ -1191,6 +1192,57 @@ describe('SessionPanel desktop & phone interactions', () => {
     expect(row.textContent).toContain('未命名会话');
     expect(row.textContent).not.toContain('派出');
     expect(row.textContent).not.toContain('ses_untitled_row');
+  });
+
+  it('draws 「X 派出」 on one line in the panel heading and the path line, cutting only X (walk 3 stills)', () => {
+    const long = '[产品经理 -> 看板负责人] 你负责 avibe 仓库里现场界面的搭建：先把四列看板接上真实数据';
+    const phrase = { before: '', who: long, after: ' 派出' };
+    render(
+      <SessionPanel
+        session={{
+          id: 'ses_untitled',
+          title: `${long} 派出`,
+          titleFrom: phrase,
+          phase: 'go',
+          stateAt: minsAgo(1),
+          line: null,
+          waitsOn: null,
+          hold: false,
+        }}
+        lane={{ bot: 'pm', name: '产品经理', avatar: null }}
+        parent={{ title: `${long} 派出`, titleFrom: phrase, onOpen: () => {} }}
+        now={NOW}
+        still
+        onClose={() => {}}
+        onOpenChat={() => {}}
+      />,
+    );
+    const heading = document.querySelector<HTMLElement>('[data-live-panel-title]')!;
+    expect(heading.className).not.toContain('line-clamp-2');
+    expect(heading.querySelector('.sr-only')?.textContent).toBe(`${long} 派出`);
+    const parentLink = document.querySelector<HTMLElement>('[data-live-panel-parent]')!;
+    for (const host of [heading, parentLink]) {
+      const who = host.querySelector<HTMLElement>('[data-live-from-who]')!;
+      expect(who.className).toContain('truncate');
+      expect((who.nextElementSibling as HTMLElement).textContent).toBe(' 派出');
+      expect((who.nextElementSibling as HTMLElement).className).toContain('shrink-0');
+    }
+    // The dialog keeps the whole phrase as its accessible name.
+    expect(screen.getByRole('dialog', { name: `${long} 派出` })).toBeTruthy();
+  });
+
+  it('splits 「X 派出」 / "from X" from the catalog template, not from hard-coded words', async () => {
+    const zh = renderHook(() => useSessionTitleWords());
+    expect(zh.result.current.from).toEqual({ before: '', after: ' 派出' });
+    zh.unmount();
+    await i18n.changeLanguage('en');
+    try {
+      const en = renderHook(() => useSessionTitleWords());
+      expect(en.result.current.from).toEqual({ before: 'from ', after: '' });
+      expect(en.result.current.untitled).toBe('Untitled session');
+    } finally {
+      await i18n.changeLanguage('zh');
+    }
   });
 
   it('uses distinct live.panel.showLess copy in English ("Show less") vs live.panel.close ("Close") (Nit 5)', async () => {

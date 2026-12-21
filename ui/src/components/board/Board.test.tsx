@@ -202,7 +202,7 @@ describe('SessionCard', () => {
     expect(drillLink.className).toContain('press-surface');
     expect(screen.getByText('五户隔离演练被拦下')).toBeTruthy();
     expect(screen.getByText('卡在 门禁规则')).toBeTruthy();
-    expect(screen.getByText('发布负责人 派出')).toBeTruthy();
+    expect(screen.getByTitle('发布负责人 派出')).toBeTruthy();
     expect(screen.getByText('找你')).toBeTruthy();
     expect(container.textContent).not.toContain('等你');
 
@@ -226,7 +226,7 @@ describe('SessionCard', () => {
           session={{
             id: 'ses_untitled_full',
             title: '发布总控 派出',
-            fromIsTitle: true,
+            titleFrom: { before: '', who: '发布总控', after: ' 派出' },
             phase: 'go',
             line: '在跑',
             waitsOn: null,
@@ -243,7 +243,7 @@ describe('SessionCard', () => {
           session={{
             id: 'ses_untitled_dense',
             title: '发布总控 派出',
-            fromIsTitle: true,
+            titleFrom: { before: '', who: '发布总控', after: ' 派出' },
             phase: 'done',
             line: '已合入',
             waitsOn: null,
@@ -259,9 +259,85 @@ describe('SessionCard', () => {
     );
     for (const id of ['ses_untitled_full', 'ses_untitled_dense']) {
       const card = container.querySelector<HTMLElement>(`[data-live-card="${id}"]`)!;
-      expect(card.querySelector('[data-live-card-title]')?.textContent).toBe('发布总控 派出');
-      expect(within(card).getAllByText('发布总控 派出')).toHaveLength(1);
+      expect(card.querySelector('[data-live-card-title] .sr-only')?.textContent).toBe('发布总控 派出');
+      // Once: the title is the phrase, and no second line repeats it.
+      expect(within(card).getAllByTitle('发布总控 派出')).toHaveLength(1);
     }
+  });
+
+  it('keeps 「派出」 standing and cuts only the long name, on one line, in a risen second line and a title (walk 3 stills)', () => {
+    const long = '[产品经理 -> 看板负责人] 你负责 avibe 仓库里现场界面的搭建：先把四列看板接上真实数据';
+    const { container } = render(
+      <>
+        <SessionCard
+          session={{
+            id: 'risen_full',
+            title: '邮箱界面的未读角标',
+            phase: 'go',
+            line: null,
+            waitsOn: null,
+            stateAt: new Date(NOW).toISOString(),
+            parent: long,
+            risen: true,
+            hold: false,
+            hasAsk: false,
+          }}
+          now={NOW}
+        />
+        <SessionCard
+          dense
+          session={{
+            id: 'risen_dense',
+            title: '邮箱界面的未读角标',
+            phase: 'wait',
+            line: null,
+            waitsOn: null,
+            stateAt: new Date(NOW).toISOString(),
+            parent: long,
+            risen: true,
+            hold: false,
+            hasAsk: false,
+          }}
+          now={NOW}
+        />
+        <SessionCard
+          session={{
+            id: 'from_title',
+            title: `${long} 派出`,
+            titleFrom: { before: '', who: long, after: ' 派出' },
+            phase: 'go',
+            line: null,
+            waitsOn: null,
+            stateAt: new Date(NOW).toISOString(),
+            parent: long,
+            risen: true,
+            hold: false,
+            hasAsk: false,
+          }}
+          now={NOW}
+        />
+      </>,
+    );
+    for (const id of ['risen_full', 'risen_dense', 'from_title']) {
+      const card = container.querySelector<HTMLElement>(`[data-live-card="${id}"]`)!;
+      const phrase = within(card).getByTitle(`${long} 派出`);
+      // One line: the name is the only part that cuts; 「派出」 never shrinks.
+      const who = phrase.querySelector<HTMLElement>('[data-live-from-who]')!;
+      expect(who.textContent).toBe(long);
+      expect(who.className).toContain('truncate');
+      expect(who.className).toContain('min-w-0');
+      const after = who.nextElementSibling as HTMLElement;
+      expect(after.textContent).toBe(' 派出');
+      expect(after.className).toContain('shrink-0');
+      // The whole phrase is the card's accessible text, read once.
+      expect(phrase.querySelector('.sr-only')?.textContent).toBe(`${long} 派出`);
+      expect(phrase.querySelector('[aria-hidden="true"]')).toBeTruthy();
+    }
+    // As a title it takes one line, not two.
+    const title = container.querySelector('[data-live-card="from_title"] [data-live-card-title]')!;
+    expect(title.className).not.toContain('line-clamp-2');
+    const ownTitle = container.querySelector('[data-live-card="risen_full"] [data-live-card-title]')!;
+    expect(ownTitle.className).toContain('line-clamp-2');
   });
 
   it('renders DotRow on full and dense cards when under is non-empty, omits it when empty, and gates 「X 派出」 on risen', () => {
@@ -351,7 +427,7 @@ describe('SessionCard', () => {
 
     const denseRisen = container.querySelector('[data-live-card="ses_dense_risen"]') as HTMLElement;
     // Risen dense card shows 「X 派出」 as its second line and renders its DotRow after it.
-    expect(within(denseRisen).getByText('邮件室主控 派出')).toBeTruthy();
+    expect(within(denseRisen).getByTitle('邮件室主控 派出')).toBeTruthy();
     expect(denseRisen.textContent).not.toContain('等 CI');
     expect(within(denseRisen).getByRole('img', { name: '今天完成 2' })).toBeTruthy();
 
@@ -2179,12 +2255,12 @@ describe('InboxPage integration with LiveBoardMount', () => {
     expect(boardLayer.querySelector('[data-live-m="n:done"]')?.textContent).toBe('0+');
     expect(boardLayer.querySelector('[data-live-m="n:stuck"]')?.textContent).toBe('0');
     const untitled = boardLayer.querySelector<HTMLElement>('[data-live-card="risen_untitled"]')!;
-    expect(untitled.querySelector('[data-live-card-title]')?.textContent).toBe('发布总控 派出');
-    expect(within(untitled).getAllByText('发布总控 派出')).toHaveLength(1);
+    expect(untitled.querySelector('[data-live-card-title] .sr-only')?.textContent).toBe('发布总控 派出');
+    expect(within(untitled).getAllByTitle('发布总控 派出')).toHaveLength(1);
     expect(untitled.textContent).not.toContain('risen_untitled');
     expect(
       within(boardLayer).getByRole('img', { name: '卡住 1，推进中 1，今天完成 10' }),
     ).toBeTruthy();
-    expect(within(boardLayer).getByText('主控任务 派出')).toBeTruthy();
+    expect(within(boardLayer).getByTitle('主控任务 派出')).toBeTruthy();
   });
 });
