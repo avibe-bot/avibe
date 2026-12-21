@@ -394,7 +394,8 @@ function Write-VerifiedStage2Result([string]$TargetPath, [string]$ExpectedTag, [
         New-Item -ItemType Directory -Path $parent -Force | Out-Null
     }
     $leaf = Split-Path -Leaf $TargetPath
-    $tmpPath = Join-Path (if ($parent) { $parent } else { '.' }) ('.' + $leaf + '.tmp-' + [guid]::NewGuid().ToString('N'))
+    $tmpDir = if ($parent) { $parent } else { '.' }
+    $tmpPath = Join-Path $tmpDir ('.' + $leaf + '.tmp-' + [guid]::NewGuid().ToString('N'))
     $payload = [ordered]@{
         tag = $ExpectedTag
         sha256 = $ExpectedSha256
