@@ -201,6 +201,7 @@ test('a sent message rises from the composer as the conversation glides, the wor
   await open(page, 'delay=0&sendDelay=600');
   await record(page);
   await watchSendAnimations(page);
+  await sampleNextGlide(page, 0.8);
   await send(page, 'Ship the standard strength, then open the PR.');
   const sending = '[data-testid="chat-transcript"] [aria-busy="true"][data-message-id]';
   await expect(page.locator(sending)).toBeVisible();
@@ -228,9 +229,19 @@ test('a sent message rises from the composer as the conversation glides, the wor
     .toEqual([[false, true], [true, false]]);
   // The working bubble follows one beat later.
   expect(bubble!.animations.map((animation) => animation.delay)).toEqual([await beat(page), await beat(page)]);
-  const { total, between } = travel(frames);
-  expect(total).toBeGreaterThan(40);
-  expect(between).toBeGreaterThanOrEqual(2);
+  // The conversation moved up by what the message added, and it did so as a glide: on the glide's own
+  // timeline (sampleNextGlide) the row stands between where it was and where it lands, and the way takes
+  // the glide's time. Not counted in the frames this runner happened to draw: a slow one, busy with the
+  // commits that follow the send, may draw none between the first and the last.
+  expect(travel(frames).total).toBeGreaterThan(40);
+  const sampled = await sampledGlide(page);
+  expect(sampled, 'the send starts the conversation\'s glide').not.toBeNull();
+  const glide = sampled!;
+  expect(glide.duration).toBeGreaterThanOrEqual(200);
+  const [first, last] = [glide.tops[0], glide.tops.at(-1)!];
+  expect(Math.abs(last - first)).toBeGreaterThan(40);
+  expect(glide.tops.filter((top) => Math.min(first, last) + 1 < top && top < Math.max(first, last) - 1).length).toBeGreaterThanOrEqual(2);
+  expect(glide.tops).toEqual([...glide.tops].sort((a, b) => (last < first ? b - a : a - b)));
   // Its entrance was long over when the server answered, and none starts again.
   expect(confirmed).toEqual({ connected: true, moving: 0 });
   expect(await fromBottom(page)).toBeLessThan(1);
