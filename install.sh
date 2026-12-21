@@ -1481,6 +1481,39 @@ uninstalling_default_home() {
     [ -z "${AVIBE_HOME:-}" ] || [ "$AVIBE_RUNTIME_HOME" = "$HOME/.avibe" ]
 }
 
+# Whether Avibe Desktop took this home over: it replaced the stable launcher,
+# in a directory the uninstall searches, with its trampoline and runs the
+# default home's service from its own Runtime. That service is not this
+# install's to stop.
+desktop_runs_this_home() {
+    local dir=""
+
+    uninstalling_default_home || return 1
+    while IFS= read -r dir; do
+        if is_desktop_trampoline "$dir/vibe"; then
+            return 0
+        fi
+    done < <(launcher_search_dirs)
+    return 1
+}
+
+# Whether every listed process ("pid command") runs from Avibe Desktop's own
+# data directory, so that quitting the Desktop ends them all.
+all_run_from_desktop() {
+    local item=""
+    local dir="$HOME/Library/Application Support/bot.avibe.desktop"
+    local physical=""
+
+    [ "$#" -gt 0 ] || return 1
+    physical="$(physical_path "$dir")"
+    for item in "$@"; do
+        case "${item#* }" in
+            "$dir"/*|"$physical"/*) ;;
+            *) return 1 ;;
+        esac
+    done
+}
+
 # Print this home's data paths: for the default home both default names, and
 # for an explicit AVIBE_HOME that home alone. Only a directory or a link is a
 # home; anything else under those names is not Avibe's.
@@ -1712,6 +1745,7 @@ uninstall_avibe() {
     # Nothing is removed while Avibe could still be using it: first ask it to
     # stop, then check that no process runs from or names what goes next.
     local stopped=0
+    local desktop=0
     local -a stoppers=("${launchers[@]}")
     local -a doomed=("${launchers[@]}" "$root")
     for package in "${uv_tools[@]}"; do
@@ -1719,7 +1753,12 @@ uninstall_avibe() {
         doomed+=("$tool_dir/$package")
     done
     doomed+=("${doomed_data[@]}")
-    if stop_avibe_service "${stoppers[@]}"; then
+    if desktop_runs_this_home; then
+        # Its processes name the home, which the uninstall keeps unless it
+        # purges it. A launcher left from the old install would stop the
+        # Desktop's service if asked, so none is.
+        desktop=1
+    elif stop_avibe_service "${stoppers[@]}"; then
         stopped=1
         success "Stopped the Avibe service"
     else
@@ -1746,14 +1785,20 @@ uninstall_avibe() {
         for item in "${running[@]}"; do
             echo "  pid ${item:0:200}"
         done
-        echo "  Stop them, then run the uninstall again."
+        if all_run_from_desktop "${running[@]}"; then
+            echo "  Quit Avibe Desktop, then run this again."
+        else
+            echo "  Stop them, then run the uninstall again."
+        fi
         return 1
     fi
     if [ "$listed" != "1" ]; then
         warn "No process list is available here, so the uninstall cannot confirm that nothing still uses what it deletes. Nothing was removed."
         return 1
     fi
-    if [ "$stopped" != "1" ]; then
+    if [ "$desktop" = "1" ]; then
+        info "Avibe Desktop runs this home's service, so the uninstall left it running."
+    elif [ "$stopped" != "1" ]; then
         if [ "${#stoppers[@]}" -gt 0 ]; then
             warn "The installed vibe could not stop the service. No process runs from or names what the uninstall deletes or this home."
         else

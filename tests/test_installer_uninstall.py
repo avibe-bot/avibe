@@ -496,6 +496,122 @@ def test_uninstall_waits_for_any_process_using_what_it_deletes(installed, shape,
         assert "such as a managed OpenCode server, could not be confirmed stopped" in result.stdout
 
 
+DESKTOP_TRAMPOLINE = (
+    "#!/bin/sh\n"
+    "# AVIBE_DESKTOP_TRAMPOLINE_V1\n"
+    "# Managed by Avibe Desktop. Do not edit by hand.\n"
+    "exit 1\n"
+)
+DESKTOP_TAKE_OVER_CASES = {
+    # case: (trampoline, purge, processes running, of those the ones that block, last line)
+    "keeps-the-desktop-running": (True, False, ("desktop",), (), None),
+    "purge-refuses-while-the-desktop-runs": (
+        True, True, ("desktop",), ("desktop",), "  Quit Avibe Desktop, then run this again.",
+    ),
+    "no-trampoline-counts-the-home": (
+        False, False, ("desktop", "home"), ("desktop", "home"), "  Stop them, then run the uninstall again.",
+    ),
+    "a-launcher-process-still-blocks": (
+        True, False, ("desktop", "launcher"), ("launcher",), "  Stop them, then run the uninstall again.",
+    ),
+    # The Desktop takes over the default home only; another home's install keeps today's rule.
+    "another-home-counts-the-home": (
+        True, False, ("desktop",), ("desktop",), "  Stop them, then run the uninstall again.",
+    ),
+    # Quitting the Desktop would not clear a process that is not its own.
+    "purge-with-another-blocker-says-stop-them": (
+        True, True, ("desktop", "launcher"), ("desktop", "launcher"), "  Stop them, then run the uninstall again.",
+    ),
+}
+
+
+@posix_only
+@pytest.mark.parametrize("case", DESKTOP_TAKE_OVER_CASES)
+def test_uninstall_after_a_desktop_take_over(layout, case):
+    """After Avibe Desktop takes over the default home, its live service is not the old install's to stop.
+
+    The take-over leaves Desktop's trampoline in the stable launcher directory
+    and runs the home's service from Desktop's own runtime, whose processes
+    name the home. The old install's uninstall leaves both alone; a purge,
+    which would delete the home under that service, still refuses.
+    """
+    has_trampoline, purge, running, blocking, last_line = DESKTOP_TAKE_OVER_CASES[case]
+    _stop_logging_generation(layout, layout.current)
+    # The take-over replaces the stable launcher on PATH.
+    trampoline = layout.path_dirs[0] / LAUNCHER
+    if has_trampoline:
+        _foreign(trampoline, DESKTOP_TRAMPOLINE)
+    else:
+        # The same text without the marker line is just another program.
+        _foreign(trampoline, DESKTOP_TRAMPOLINE.replace("# AVIBE_DESKTOP_TRAMPOLINE_V1\n", ""))
+    trampoline_bytes = trampoline.read_bytes()
+    # A launcher the take-over did not replace, still serving this home.
+    leftover = _copy(layout.installer_dir / LAUNCHER, layout.current, marker=True)
+    runtime = layout.home / "Library" / "Application Support" / "bot.avibe.desktop" / "runtime" / "trees.noindex" / "r1"
+    commands = {
+        "desktop": f"{runtime}/bin/python3 -m vibe.log_sink {layout.avibe_home}/logs/service.log",
+        "launcher": f"{leftover} service run",
+        "home": f"{layout.avibe_home}/bin/cloudflared tunnel run",
+    }
+    env = {
+        "VIBE_TEST_LOG": str(layout.tmp / "calls.log"),
+        "VIBE_TEST_WATCH": str(layout.root),
+        # Were the leftover launcher asked, it could not confirm a stop.
+        "VIBE_TEST_STOP_STATUS": "1",
+    }
+    managed = has_trampoline and case != "another-home-counts-the-home"
+    if case == "another-home-counts-the-home":
+        # The same directory, named as an explicit AVIBE_HOME of another user's account.
+        env.update(HOME=str(layout.tmp / "another-user"), AVIBE_HOME=str(layout.avibe_home))
+    processes = {
+        name: subprocess.Popen(["bash", "-c", f"exec -a {shlex.quote(commands[name])} sleep 60"]) for name in running
+    }
+    options = "--uninstall --purge --yes" if purge else "--uninstall"
+    try:
+        result = _installer_shell(layout, f"main {options}", **env)
+        alive = {name: process.poll() is None for name, process in processes.items()}
+    finally:
+        for process in processes.values():
+            process.kill()
+            process.wait()
+    output = result.stdout + result.stderr
+
+    # The trampoline and the Desktop's service are never the uninstall's.
+    assert trampoline.read_bytes() == trampoline_bytes
+    assert all(alive.values()), output
+    assert (layout.avibe_home / "state" / "vibe.sqlite").read_bytes() == b"user data"
+    if managed:
+        # Stopping through a leftover launcher would stop the Desktop's service.
+        assert _calls(layout) == []
+    else:
+        # Today's rule: without a confirmed stop, anything using the home blocks.
+        assert _calls(layout) == [f"stop {leftover} {layout.avibe_home} +"]
+    # Each listed process shows its first 200 characters.
+    listed = {
+        name
+        for name, process in processes.items()
+        if f"  pid {f'{process.pid} {commands[name]} 60'[:200]}\n" in result.stdout
+    }
+    assert listed == set(blocking), output
+
+    if not blocking:
+        assert result.returncode == 0, output
+        assert not leftover.exists() and not layout.root.exists()
+        assert "Avibe Desktop runs this home's service, so the uninstall left it running." in result.stdout
+        assert "could not be confirmed stopped" not in result.stdout
+        assert f"Avibe Desktop's vibe launcher remains at {trampoline}" in result.stdout
+        assert "Avibe was removed." in result.stdout
+        return
+    assert result.returncode == 1, output
+    assert "These processes still use what the uninstall would delete, so nothing was removed:" in result.stdout
+    assert result.stdout.rstrip().splitlines()[-1] == last_line
+    assert ("Stop them" in result.stdout) == ("Stop them" in last_line)
+    # Nothing was removed.
+    assert leftover.is_file() and (leftover.parent / MARKER).is_file()
+    assert {path.name for path in layout.root.iterdir()} == {"current", "older"}
+    assert (layout.avibe_home / "config" / "config.json").is_file()
+
+
 @posix_only
 def test_uninstall_removes_legacy_uv_tools_unless_uv_would_delete_a_foreign_launcher(layout):
     tool_dir = layout.tmp / "uv-tools"
