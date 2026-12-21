@@ -34,6 +34,10 @@ GOOGLE_SEARCH_REFUSED = {"error": {
     "code": 400, "status": "INVALID_ARGUMENT",
     "message": "Tool call context circulation is not enabled for models/gemini-2.5-flash",
 }}
+# Measured on gemini-4-carbon, 2026-12-16.
+GOOGLE_LEVEL_REFUSED = {"error": {
+    "code": 400, "status": "INVALID_ARGUMENT", "message": "Thinking level XHIGH is not supported for this model.",
+}}
 REPLAY_REFUSED = {
     "type": "error",
     "error": {"type": "invalid_request_error", "message": "Invalid encrypted_content in search_result block"},
@@ -99,6 +103,17 @@ CASES = [
     ),
     ("gemini-search-not-declared", "codex", "custom", "google",
      {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]}, 400, GOOGLE_SEARCH_REFUSED, None, None),
+    # Gemini names a level its model does not take in its enum case; the wire and the evidence spell it lower-case.
+    (
+        "gemini-level-refused", "codex", "custom", "google",
+        {"contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+         "generationConfig": {"thinkingConfig": {"includeThoughts": True, "thinkingLevel": "xhigh"}}}, 400,
+        GOOGLE_LEVEL_REFUSED, EvidenceFeature.effort("xhigh"), "400 invalid_request_error",
+    ),
+    ("gemini-another-level-refused", "codex", "custom", "google",
+     {"contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+      "generationConfig": {"thinkingConfig": {"includeThoughts": True, "thinkingLevel": "high"}}}, 400,
+     GOOGLE_LEVEL_REFUSED, None, None),
 ]
 
 

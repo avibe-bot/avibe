@@ -66,20 +66,28 @@ _NATIVE_TOOLS = {"google_search": {"googleSearch": {}}}
 DUMMY_THOUGHT_SIGNATURE = "skip_thought_signature_validator"
 # A thought signature is base64 bytes (TYPE_BYTES); anything else in a transcript is not Gemini's to receive.
 _SIGNATURE = re.compile(r"[A-Za-z0-9+/]+={0,2}")
-# Gemini Helium's id carries no version number (Google's model ID is `gemini-helium`; some relays say `gemini-4-helium`).
-# It takes every level from MINIMAL to XHIGH and refuses a budget (Google's "Developer's guide to Gemini Helium").
-_HELIUM = r"gemini-(?:4-)?helium(?:$|[-_])"
-# Gemini 3 and later, the aliases Google points at them, and Helium take a discrete thinking level; Gemini 2.5 a budget.
-_LEVEL_MODEL = re.compile(
-    rf"^(?:models/)?(?:gemini-(?:[3-9]|\d{{2,}})(?:\.\d+)?-|gemini-(?:flash|flash-lite|pro)-latest$|{_HELIUM})"
-)
-# Gemini 4 Neon and Hydrogen, and Helium, take native thinkingLevel="xhigh" (Carbon, Argon, and Gemini 3 cap at "high").
-_XHIGH_LEVEL_MODEL = re.compile(rf"^(?:models/)?(?:gemini-4-(?:neon|hydrogen)(?:$|[-_])|{_HELIUM})")
-# The Flash family and Helium think at MINIMAL; Pro-class models refuse it.
-_MINIMAL_LEVEL_MODEL = re.compile(rf"^(?:models/)?(?:.*flash|{_HELIUM})")
+# Gemini before 2.5 does not think and 2.5 takes a budget. Every later Gemini, numbered or not (`gemini-helium`), takes a
+# discrete level, and the loop sends only an effort the hop declares (models.dev, the catalog, or the user), so a new
+# model's declared level goes out as it is; Model Hub learns a level Gemini refuses and the menu drops it.
+_GEMINI_MODEL = re.compile(r"^(?:models/)?gemini-")
+_NO_THINKING_MODEL = re.compile(r"^(?:models/)?gemini-(?:1(?:\.\d+)?|2\.0)(?:-|$)")
 _BUDGET_MODEL = re.compile(r"^(?:models/)?gemini-2\.5-")
+# Measured limits of models released before declarations drove the wire, so a declared level they refuse goes out as
+# the nearest one they take. Gemini 3, Carbon, Argon and the -latest aliases top out at HIGH (Carbon answered XHIGH with
+# HTTP 400 on 2026-12-16, where Neon and Hydrogen answered 200) ...
+_HIGH_CAP_MODEL = re.compile(
+    r"^(?:models/)?(?:gemini-3(?:\.\d+)?-|gemini-4-(?:carbon|argon)(?:$|[-_])|gemini-(?:flash|flash-lite|pro)-latest$)"
+)
+# ... and their Pro-class models refuse MINIMAL (measured on gemini-4-argon), so Google's own OpenAI-compatible layer
+# sends LOW for them, and so does this.
+_NO_MINIMAL_MODEL = re.compile(
+    r"^(?:models/)?(?:gemini-3(?:\.\d+)?-(?!.*flash)|gemini-4-(?:neon|hydrogen|carbon|argon)(?:$|[-_])|gemini-pro-latest$)"
+)
 _MAJOR_VERSION = re.compile(r"^(?:models/)?gemini-(\d+)")
-_LEVELS = {"minimal": "minimal", "low": "low", "medium": "medium", "high": "high", "xhigh": "high", "max": "high"}
+_LEVELS = {
+    "none": "minimal", "minimal": "minimal", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh",
+    "max": "xhigh",
+}
 # Google's own effort-to-budget table for Gemini 2.5 ("OpenAI compatibility", Thinking).
 _BUDGETS = {"none": 0, "minimal": 1024, "low": 1024, "medium": 8192, "high": 24576, "xhigh": 24576, "max": 24576}
 # The effort each budget stands for, so one wire budget is one evidence key.
@@ -689,27 +697,23 @@ def _thinking_config(model: str, effort: str | None) -> dict[str, Any] | None:
     """Thoughts are always asked for on a thinking model; the effort sets its level or budget."""
 
     name = model.lower()
-    if _LEVEL_MODEL.match(name):
-        config: dict[str, Any] = {"includeThoughts": True}
-        if _XHIGH_LEVEL_MODEL.match(name) and effort in {"xhigh", "max"}:
-            level: str | None = "xhigh"
-        else:
-            level = _LEVELS.get(effort or "") or ("minimal" if effort == "none" else None)
-        if level == "minimal" and not _MINIMAL_LEVEL_MODEL.match(name):
-            # Pro-class models refuse MINIMAL, so Google's own OpenAI-compatible layer sends LOW for them, and so
-            # does this.
-            level = "low"
-        if level is not None:
-            config["thinkingLevel"] = level
-        return config
+    if not _GEMINI_MODEL.match(name) or _NO_THINKING_MODEL.match(name):
+        return None
+    config: dict[str, Any] = {"includeThoughts": True}
     if _BUDGET_MODEL.match(name):
-        config = {"includeThoughts": True}
         if effort in _BUDGETS:
             config["thinkingBudget"] = _BUDGETS[effort]
             if _BUDGETS[effort] == 0:
                 config["includeThoughts"] = False
         return config
-    return None
+    level = _LEVELS.get(effort or "")
+    if level == "xhigh" and _HIGH_CAP_MODEL.match(name):
+        level = "high"
+    elif level == "minimal" and _NO_MINIMAL_MODEL.match(name):
+        level = "low"
+    if level is not None:
+        config["thinkingLevel"] = level
+    return config
 
 
 def _normalize_stop(reason: str, message: str | None) -> tuple[str, str | None]:

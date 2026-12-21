@@ -67,7 +67,7 @@ conversion table is in `agent-core-contracts/conversion-tables.md` ("Google Gemi
 
 - **Request**: `systemInstruction`; `contents` with `user`/`model` roles; `functionDeclarations` with
   `parametersJsonSchema`; `generationConfig.maxOutputTokens`; `thinkingConfig` with `includeThoughts` and the
-  effort as `thinkingLevel` (Gemini 3 and later, the `-latest` aliases) or `thinkingBudget` (Gemini 2.5).
+  effort as `thinkingLevel` (every Gemini after 2.5, numbered or not) or `thinkingBudget` (Gemini 2.5).
 - **Signatures**: a same-origin signature goes back on the part it came on, only when it is well-formed base64 (a
   transcript written over Chat may hold Chat reasoning markers). The first function call of a current-turn step
   that has none (another origin's call, or an unverified one) carries the documented dummy, so a mid-turn failover
@@ -76,13 +76,14 @@ conversion table is in `agent-core-contracts/conversion-tables.md` ("Google Gemi
   interleaving); a result's images ride in `functionResponse.parts` on Gemini 3 and later, else in a following user
   content.
 - **Effort tokens** for a `google` hop on a public Gemini API key use the adapter's effective `thinkingConfig`
-  level or budget (`thinkingLevel` on Gemini 3+, `-latest` aliases and the unnumbered `gemini-helium`, where
-  `gemini-4-neon` and `gemini-4-hydrogen` serialize `xhigh`/`max` as native `xhigh` — verified 2026-12-16 against the
-  live public Gemini API with HTTP 200, while `gemini-4-carbon` returned HTTP 400 `INVALID_ARGUMENT` — and
-  `gemini-helium` sends all five levels, `minimal` and `xhigh` included, as Google's Helium guide documents (#6026);
-  `gemini-4-carbon`, `gemini-4-argon`, and Gemini 3 cap `xhigh`/`max` at `high`, and only Flash and Helium keep
-  `minimal`; `thinkingBudget` on Gemini 2.5) for both Model Hub refusal evidence and menu
-  deduplication. Declared choices that serialize to the same known level or budget collapse to one representative
+  level or budget for both Model Hub refusal evidence and menu deduplication. A Gemini after 2.5 sends the level its
+  hop declares (the loop sends only declared efforts; `max` → `xhigh`, `none` → `minimal`), so a new model such as
+  the unnumbered `gemini-helium` needs no code change (#6026). Only the models measured before that keep a cap:
+  `gemini-4-carbon`, `gemini-4-argon`, Gemini 3 and the `-latest` aliases send `high` for `xhigh`/`max` (Carbon
+  answered `xhigh` with HTTP 400 `INVALID_ARGUMENT` on 2026-12-16, where Neon and Hydrogen answered 200), and their
+  Pro-class models send `low` for `minimal`. Gemini 2.5 takes `thinkingBudget`. Gemini's own refusal, "Thinking level
+  <LEVEL> is not supported for this model", is learned as that effort's negative evidence for the hop, so a level a
+  new model does not take leaves its menu after the first refusal. Declared choices that serialize to the same known level or budget collapse to one representative
   (`effort_menu.aliases` maps duplicates to the declared matching spelling when present, otherwise the first declared
   spelling, while raw saved spellings survive and all-hop refusals remain in `effort_menu.omitted` rather than as
   aliases). Unknown controls, custom Google relays, and omitted efforts keep their existing behavior.

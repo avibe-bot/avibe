@@ -2804,6 +2804,9 @@ _INVALID_ENCRYPTED_CONTENT_MESSAGE = re.compile(r"Invalid `?encrypted_content`? 
 # gemini-2.5-flash and gemini-3-pro-image-preview: "Tool call context circulation is not enabled for models/…"),
 # named by the overlay's declaration type.
 _GOOGLE_SEARCH_REFUSAL_MESSAGE = re.compile(r"Tool call context circulation is not enabled")
+# Gemini's refusal of a thinking level its model does not take (measured 2026-12-16 on gemini-4-carbon: "Thinking level
+# XHIGH is not supported for this model"). It names the level in Google's enum case; the wire sends it lower-cased.
+_GOOGLE_THINKING_LEVEL_MESSAGE = re.compile(r"Thinking level ([A-Za-z_]{1,32}) is not supported")
 
 
 def _upstream_rejection(
@@ -2855,7 +2858,7 @@ def _upstream_rejection(
         code=token(error_code),
         error_type=token(error_type),
         param=token(fields.get("param")),
-        invalid_value=named(_INVALID_VALUE_MESSAGE),
+        invalid_value=named(_INVALID_VALUE_MESSAGE) or (named(_GOOGLE_THINKING_LEVEL_MESSAGE) or "").lower() or None,
         unsupported_tool_type=named(_UNSUPPORTED_TOOL_TYPE_MESSAGE) or (
             "google_search" if _GOOGLE_SEARCH_REFUSAL_MESSAGE.search(text) else None
         ),

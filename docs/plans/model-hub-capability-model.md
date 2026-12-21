@@ -98,6 +98,7 @@ no marker, and a pending one's marker becomes its generation.
   model, feature) only when it names that feature:
   - `Invalid value: '<v>'` where `<v>` is the effort the request sends on the wire, or `param` naming the effort
     field on an untranslated path → effort `<v>`;
+  - Gemini's `Thinking level <LEVEL> is not supported`, lower-cased to the level the request sends → effort `<level>`;
   - `Unsupported tool type: <type>` for a type the request declared, matched to a catalog tool through the
     overlay's declaration for that Source and model → hosted tool `call`;
   - `Invalid encrypted_content in search_result block`, with or without the backticks Anthropic puts around both
