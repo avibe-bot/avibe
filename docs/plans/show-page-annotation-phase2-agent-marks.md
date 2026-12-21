@@ -89,8 +89,8 @@ appended to the agent turn ends with:
 ```
 用户在页面上提出了疑问。请优先把回答放回页面上用户指的位置（chat 里保留一句简短结论即可）：
   vibe show reply show_evt_1a2b3c4d --message-file - <<'EOF'
-  <你的回答>
-  EOF
+<你的回答>
+EOF
 ```
 
 Other intents get no reply exhortation (change/fix expect page edits;

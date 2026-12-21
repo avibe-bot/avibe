@@ -1172,8 +1172,8 @@ def _format_dispatch_text(
                 "",
                 "如需在页面上原位回应，可执行：",
                 f"  vibe show reply {event_id} --message-file - <<'EOF'",
-                "  <你的回答>",
-                "  EOF",
+                "<你的回答>",
+                "EOF",
                 "（也可以直接修改页面内容来响应，按场景选择。）",
             ]
         )

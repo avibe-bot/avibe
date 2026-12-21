@@ -1461,6 +1461,13 @@ def _notification_limit(value: str) -> int:
     return parsed
 
 
+def _heredoc_ends_at_column_zero(text: str) -> str:
+    """A shell ends a heredoc only at a line that is exactly the terminator, so an indented example needs it at column 0."""
+    import re
+
+    return re.sub(r"^[ \t]+EOF$", "EOF", text, flags=re.MULTILINE)
+
+
 def _task_examples_text() -> str:
     return dedent(
         """\
@@ -1474,7 +1481,7 @@ def _task_examples_text() -> str:
 
 
 def _task_add_examples_text() -> str:
-    return dedent(
+    return _heredoc_ends_at_column_zero(dedent(
         """\
         A message task stores --message and sends it to the target Session on each run.
         A command task (--shell, or a command after '--') runs with no Agent turn.
@@ -1491,7 +1498,7 @@ def _task_add_examples_text() -> str:
           Run `git status` in $HOME; share it.
           EOF
         """
-    )
+    ))
 
 
 def _task_update_examples_text() -> str:
@@ -1511,7 +1518,7 @@ def _task_update_examples_text() -> str:
 
 
 def _watch_examples_text() -> str:
-    return dedent(
+    return _heredoc_ends_at_column_zero(dedent(
         """\
         Examples:
           vibe watch add --name 'Wait for export' --message 'The export finished. Inspect it and continue.' --shell 'python3 scripts/wait_for_export.py'
@@ -1520,7 +1527,7 @@ def _watch_examples_text() -> str:
           vibe watch show 12ab34cd56ef
           vibe watch pause 12ab34cd56ef
         """
-    )
+    ))
 
 
 def _is_apple_silicon_host() -> bool:
@@ -2355,7 +2362,7 @@ def _show_update_examples_text() -> str:
 
 
 def _show_mark_examples_text() -> str:
-    return dedent(
+    return _heredoc_ends_at_column_zero(dedent(
         """\
         Add an assistant-authored mark event to the session's Show Page event stream.
         The mark is also projected into the session transcript as an assistant message.
@@ -2369,7 +2376,7 @@ def _show_mark_examples_text() -> str:
           Check `make build` output.
           EOF
         """
-    )
+    ))
 
 
 def _show_event_examples_text() -> str:
@@ -2404,7 +2411,7 @@ def _print_json(payload: dict) -> None:
 
 
 def _watch_add_examples_text() -> str:
-    return dedent(
+    return _heredoc_ends_at_column_zero(dedent(
         f"""\
         Waiter exit codes:
           0      one new event: start the follow-up Run
@@ -2420,11 +2427,11 @@ def _watch_add_examples_text() -> str:
           The deploy changed. Check `vibe logs`.
           EOF
         """
-    )
+    ))
 
 
 def _agent_run_examples_text() -> str:
-    return dedent(
+    return _heredoc_ends_at_column_zero(dedent(
         """\
         Failed, canceled, or interrupted runs still notify the sender.
         --no-reply rejects --sync and new/forked Sessions.
@@ -2437,7 +2444,7 @@ def _agent_run_examples_text() -> str:
           Record this: `make test` passed on $HOME/repo.
           EOF
         """
-    )
+    ))
 
 
 def _hide_subcommands(subparsers, *names: str) -> None:
