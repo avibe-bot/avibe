@@ -13,7 +13,7 @@ import secrets
 import threading
 import weakref
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from time import monotonic as _monotonic
 from typing import Any, Callable, Final, Iterable, Literal, Mapping, Optional
@@ -51,7 +51,13 @@ from .events import (
     event_reason_label,
 )
 from .hosted_turn import TurnHostedTools
-from .resolver import BackendName, ModelHubTurnResolution, parse_model_hub_timestamp, source_eligible_for_backend
+from .resolver import (
+    BackendName,
+    ExactHopInspection,
+    ModelHubTurnResolution,
+    parse_model_hub_timestamp,
+    source_eligible_for_backend,
+)
 from .state_file import write_state_document
 
 
@@ -379,6 +385,39 @@ class QuotaNotice:
 
 
 @dataclass(frozen=True)
+class QuotaCutEvidence:
+    """The quota cut a terminal producer classified, naming one exact hop.
+
+    Produced only from that hop's own ``quota_exhausted`` classification, or
+    from the live quota state of every hop that blocked the route. Notice copy,
+    a bare 429 or a generic rate limit never produces one. ``reset_at`` is that
+    hop's validated provider reset in UTC, never prose, generic retry advice
+    or a restored cooldown deadline.
+    """
+
+    requested_model: str
+    source_id: str
+    source_label: str
+    reset_at: datetime | None = None
+    stream_started: bool = False
+
+
+@dataclass(frozen=True)
+class QuotaCutFacts:
+    """A Hub Turn ended because a Source's quota ran out, as its terminal producer classified it."""
+
+    cause: Literal["quota_exhausted"]
+    backend: BackendName
+    requested_model: str
+    source_id: str
+    source_label: str
+    # Still in the future when read; otherwise omitted.
+    reset_at: datetime | None
+    stream_started: bool
+    model_output_possible: bool
+
+
+@dataclass(frozen=True)
 class TurnOutcomeProjectionInput:
     outcome: str
     discriminator: str
@@ -397,6 +436,8 @@ class TurnOutcomeProjectionInput:
     refused_sources: tuple[str, ...] = ()
     unavailable_model: str | None = None
     quota_notice: QuotaNotice | None = None
+    # Classification evidence, never copy: ``quota_notice`` is display only.
+    quota_cut: QuotaCutEvidence | None = None
 
 
 def turn_outcome_failing_source_id(projection: TurnOutcomeProjectionInput) -> str | None:
@@ -617,6 +658,39 @@ def outcome_holds_input(projection: TurnOutcomeProjectionInput | None) -> bool:
     )
 
 
+def quota_cut_or_none(compute: Callable[[], Any], *, context: str) -> Any:
+    """Run one piece of quota-cut evidence work; a failure means no facts.
+
+    Evidence is computed while a failure is produced or settled. It must never
+    change how that failure ends, so an error is logged (type and context only)
+    and treated as "no quota cut".
+    """
+
+    try:
+        return compute()
+    except Exception as exc:
+        logger.warning("Model Hub quota-cut evidence skipped (%s): %s", context, type(exc).__name__)
+        return None
+
+
+# The endings a quota cut can be: every fallback walk exhausted, a route whose
+# hops were all blocked, or a stream that failed after output began.
+_QUOTA_CUT_ENDINGS: Final = frozenset(
+    (rule.outcome, rule.discriminator)
+    for decision, rule in TURN_OUTCOME_RENDERING_AUTHORITY.items()
+    if decision in {"turn.exhausted", "turn.no_candidate.blocked", "turn.streamed_fallback"}
+)
+
+
+def _is_quota_cut_ending(projection: TurnOutcomeProjectionInput) -> bool:
+    """An ending a quota cut may explain; an interrupted route owes the user an action instead."""
+
+    facts = projection.supply_facts
+    return (projection.outcome, projection.discriminator) in _QUOTA_CUT_ENDINGS and (
+        facts is None or facts.supply_state == "waiting"
+    )
+
+
 REQUEST_NONFALLBACK_TURN_OUTCOME = produce_turn_outcome(
     "turn.request_nonfallback"
 )
@@ -665,6 +739,20 @@ def supply_interruption_reason(
     return "model_unsupported"
 
 
+def supply_blocker_reason(inspection: ExactHopInspection) -> str | None:
+    """The event reason a blocked hop shows: live recovery first, then saved Source state."""
+
+    source = inspection.source
+    reason = inspection.reason
+    if reason not in EVENT_REASON_AUTHORITY and source is not None:
+        reason = (
+            inspection.cooldown_reason
+            if inspection.cooldown_reason in EVENT_REASON_AUTHORITY
+            else SOURCE_DETAIL_EVENT_REASONS.get(inspection.reason or source.state.detail_key or "", reason)
+        )
+    return reason if reason in EVENT_REASON_AUTHORITY else None
+
+
 def turn_supply_facts(
     config: ModelHubConfig,
     resolution: ModelHubTurnResolution,
@@ -685,14 +773,8 @@ def turn_supply_facts(
         if inspection.runnable:
             continue
         source = inspection.source
-        reason = inspection.reason
-        if reason not in EVENT_REASON_AUTHORITY and source is not None:
-            reason = (
-                inspection.cooldown_reason
-                if inspection.cooldown_reason in EVENT_REASON_AUTHORITY
-                else SOURCE_DETAIL_EVENT_REASONS.get(inspection.reason or source.state.detail_key or "", reason)
-            )
-        if reason not in EVENT_REASON_AUTHORITY:
+        reason = supply_blocker_reason(inspection)
+        if reason is None:
             continue
         blockers.append(
             TurnSupplyBlocker(
@@ -861,6 +943,10 @@ class TurnTrace:
     gateway_model_id: Optional[str] = None
     ambiguous: bool = False
     terminal_outcome: TurnOutcomeProjectionInput | None = None
+    # The quota cut of the Turn's current ending, or None. Set only when that
+    # ending's projection qualifies; every later ending (a new attempt, a
+    # backend failure, an engine or launch refusal) replaces it.
+    ending_quota_cut: QuotaCutEvidence | None = None
     admission_closed: bool = False
     # Set once the owning turn enters terminal delivery or runner cleanup so
     # provenance readers can await the imminent ``settle()`` instead of racing
@@ -1125,6 +1211,11 @@ class GatewayTurnTerminalizer:
 
     def mark_stream_started(self) -> None:
         self._stream_started = True
+
+    def record_quota_cut(self, evidence: QuotaCutEvidence) -> None:
+        """Attach a quota cut to the attempt this request just surfaced."""
+
+        self._registry.record_attempt_quota_cut(self.turn_id, request_id=self._request_id, evidence=evidence)
 
     def update_recovery(self, snapshot: dict | None) -> None:
         if self._recovery_closed:
@@ -1672,6 +1763,36 @@ class TurnCorrelationRegistry:
 
     def unprocessed_route_failure(self, turn_id: str, *, backend: str) -> bool:
         return self.unprocessed_route_failure_facts(turn_id, backend=backend) is not None
+
+    def quota_cut_facts(self, turn_id: str, *, backend: str) -> QuotaCutFacts | None:
+        """Positive, exact evidence that this Turn ended because a Source's quota ran out.
+
+        Separate from ``unprocessed_route_failure_facts``: a cut after possible
+        output or tools is still a quota cut, but never permission to replay the
+        input. Readable from terminal production until ``settle()`` disposes of
+        the trace, after the Turn's terminal result has been emitted.
+        """
+
+        with self._lock:
+            trace = self._readable_trace(turn_id, backend, allow_closed=True, allow_acknowledged=True)
+            if trace is None or (trace.pending_attempts and not trace.outcome_frozen):
+                return None
+            evidence = trace.ending_quota_cut
+            if evidence is None:
+                return None
+            reset_at = evidence.reset_at
+            if reset_at is not None and reset_at <= datetime.now(timezone.utc):
+                reset_at = None
+            return QuotaCutFacts(
+                cause="quota_exhausted",
+                backend=trace.agent,
+                requested_model=evidence.requested_model,
+                source_id=evidence.source_id,
+                source_label=evidence.source_label,
+                reset_at=reset_at,
+                stream_started=evidence.stream_started,
+                model_output_possible=trace.model_output_possible or evidence.stream_started,
+            )
 
     def recovery_snapshot(self, turn_id: str) -> list[dict]:
         with self._lock:
@@ -2753,6 +2874,7 @@ class TurnCorrelationRegistry:
                 trace.served = None
                 trace.model_supply_state = None
                 trace.blockers = []
+                trace.ending_quota_cut = None
                 trace.terminal_error = {
                     "source_id": None,
                     "configured_model_id": None,
@@ -2780,6 +2902,7 @@ class TurnCorrelationRegistry:
                 return
             trace.pending_attempts.pop(request_id, None)
             trace.served = None
+            trace.ending_quota_cut = None
             trace.terminal_error = {
                 **identity.payload(),
                 "reason": reason,
@@ -2823,6 +2946,7 @@ class TurnCorrelationRegistry:
             # A native turn is one request by construction, but the Hub cannot
             # prove it gave the backend no output.
             trace.model_output_possible = True
+            trace.ending_quota_cut = None
             trace.pending_attempts[TURN_REQUEST] = AttemptIdentity(
                 source_id=source_id,
                 resolved_model_id=resolved_model_id,
@@ -2865,6 +2989,9 @@ class TurnCorrelationRegistry:
             trace.requested_model_id = requested_model_id
             trace.model_supply_state = supply_state
             trace.blockers = [blocker.payload() for blocker in blockers]
+            # A refused launch is the Turn's new ending. A route that waits out
+            # a quota is launched through the gateway instead, so it is never a cut.
+            trace.ending_quota_cut = None
 
     def mark_gateway_no_candidate(
         self,
@@ -2886,6 +3013,7 @@ class TurnCorrelationRegistry:
                 trace.pending_attempts.pop(request_id, None)
                 trace.served = None
                 trace.terminal_error = None
+                trace.ending_quota_cut = None
                 trace.model_supply_state = supply_state
                 trace.blockers = [blocker.payload() for blocker in blockers]
 
@@ -2900,6 +3028,15 @@ class TurnCorrelationRegistry:
             trace = self._traces.get(turn_id)
             if trace is not None and not trace.outcome_frozen:
                 trace.terminal_outcome = turn_outcome
+                trace.ending_quota_cut = None
+                trace.ending_quota_cut = quota_cut_or_none(
+                    lambda: (
+                        turn_outcome.quota_cut
+                        if turn_outcome is not None and _is_quota_cut_ending(turn_outcome)
+                        else None
+                    ),
+                    context=f"turn={turn_id}",
+                )
 
     def commit_gateway_exit(
         self,
@@ -2937,6 +3074,13 @@ class TurnCorrelationRegistry:
                 )
             if has_outcome:
                 self.record_turn_outcome(turn_id, turn_outcome)
+                if (
+                    turn_outcome is not None and turn_outcome.discriminator == "streamed_fallback"
+                    and not quota_cut_or_none(lambda: self._surfaced_by(trace, request_id), context=f"turn={turn_id}")
+                ):
+                    # A later request (served, or ended on its own error) replaced
+                    # this stream's terminal error while it was still settling.
+                    trace.ending_quota_cut = None
 
     def begin_attempt(
         self,
@@ -2966,6 +3110,7 @@ class TurnCorrelationRegistry:
             trace.blockers = []
             trace.terminal_error = None
             trace.terminal_outcome = None
+            trace.ending_quota_cut = None
             trace.pending_attempts[request_id] = AttemptIdentity(
                 source_id=source_id,
                 resolved_model_id=resolved_model_id,
@@ -2998,6 +3143,7 @@ class TurnCorrelationRegistry:
             trace.pending_attempts.pop(TURN_REQUEST, None)
             trace.served = None
             trace.terminal_error = None
+            trace.ending_quota_cut = None
             trace.failed_attempts.append(
                 {**identity.payload(), "reason": reason}
             )
@@ -3074,6 +3220,8 @@ class TurnCorrelationRegistry:
             trace.outcome_frozen = "backend_failure"
             trace.pending_attempts.clear()
             trace.served = None
+            # The backend's own failure replaces whatever ended an earlier request.
+            trace.ending_quota_cut = None
             trace.terminal_error = {
                 **payload,
                 "reason": "backend_error",
@@ -3116,6 +3264,8 @@ class TurnCorrelationRegistry:
                 return
             trace.pending_attempts.pop(request_id, None)
             trace.model_output_possible |= outcome.stream_started or decision.action == "return"
+            # A settled attempt precedes its request's terminal projection, which sets this again.
+            trace.ending_quota_cut = None
             if decision.action == "return":
                 trace.served = {
                     **identity.payload(),
@@ -3173,6 +3323,35 @@ class TurnCorrelationRegistry:
                     **detail,
                 }
                 trace.terminal_error_by = (request_id, trace.terminal_error)
+
+    def record_attempt_quota_cut(
+        self, turn_id: Optional[str], *, request_id: str, evidence: QuotaCutEvidence,
+    ) -> None:
+        """Name a surfaced attempt's quota cut before its terminal projection is produced.
+
+        The caller can read the forwarded quota frame and report the failure
+        while settlement still runs; that acknowledgement freezes the Turn and
+        keeps the same terminal error, so the cut still applies to it. A
+        replacing backend error, a Stop or a newer attempt does not.
+        """
+
+        if turn_id is None:
+            return
+        with self._lock:
+            trace = self._traces.get(turn_id)
+            if trace is None or trace.outcome_frozen == "user_cancellation" or not self._surfaced_by(trace, request_id):
+                return
+            trace.ending_quota_cut = evidence
+
+    @staticmethod
+    def _surfaced_by(trace: TurnTrace, request_id: str) -> bool:
+        """Whether this request's surfaced attempt is still the Turn's current terminal error."""
+
+        owner = trace.terminal_error_by
+        return (
+            trace.terminal_error is not None and owner is not None
+            and owner[0] == request_id and owner[1] is trace.terminal_error
+        )
 
     def withdraw_terminal_error(self, turn_id: Optional[str], *, request_id: str) -> None:
         """Drop the terminal a handed-back request surfaced; it did not end the turn."""

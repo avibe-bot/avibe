@@ -8,17 +8,17 @@ import random
 import re
 import time
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Awaitable, Callable, Mapping
 
 from config.v2_config import ModelHubConfig, ModelHubSourceConfig
 
 from .adapter import RawCallOutcome
-from .claude_rate_limits import _MAX_RESET_WINDOW
+from .claude_rate_limits import _MAX_RESET_WINDOW, claude_subscription_reset
 from .classification import ResolutionDecision
-from .provenance import QuotaNotice, TurnUpstreamFailure
-from .resolver import SourceRecoveryAnnotation, parse_model_hub_timestamp
+from .provenance import QuotaCutEvidence, QuotaNotice, TurnUpstreamFailure, supply_blocker_reason
+from .resolver import ModelHubTurnResolution, SourceRecoveryAnnotation, parse_model_hub_timestamp
 
 
 logger = logging.getLogger(__name__)
@@ -93,6 +93,80 @@ def parse_retry_advice(value: str | None, received_at: datetime, *, milliseconds
     return max(future) if future else None
 
 
+def provider_quota_reset(
+    upstream_retry_at: datetime | None, quota_reset_advice: str | None, received: datetime,
+) -> datetime | None:
+    """A usage cap's own reset, from validated provider evidence only.
+
+    Two sources qualify: the shared-cap reset parsed from Claude's bounded
+    rate-limit headers (``ResolutionDecision.retry_at``) and the cap envelope's
+    own reset (``quota_reset_advice``). Retry-After, a backoff and prose never do.
+    """
+
+    candidates = (upstream_retry_at, parse_retry_advice(quota_reset_advice, received))
+    valid = [candidate for candidate in candidates if candidate and received < candidate <= received + _MAX_RESET_WINDOW]
+    return max(valid).astimezone(timezone.utc) if valid else None
+
+
+def attempt_quota_cut(
+    decision: ResolutionDecision, outcome: RawCallOutcome, *,
+    requested_model: str, source_id: str, source_label: str,
+) -> QuotaCutEvidence | None:
+    """The quota cut one attempt's own classification proves, or ``None``.
+
+    Only a ``quota_exhausted`` verdict counts; a bare 429 or a generic rate
+    limit stays ``rate_limited`` whatever its message says.
+    """
+
+    if decision.reason != "quota_exhausted":
+        return None
+    return QuotaCutEvidence(
+        requested_model=requested_model, source_id=source_id, source_label=source_label,
+        reset_at=quota_reset_evidence(decision, outcome), stream_started=outcome.stream_started,
+    )
+
+
+def quota_reset_evidence(decision: ResolutionDecision, outcome: RawCallOutcome | None) -> datetime | None:
+    """The validated reset a ``quota_exhausted`` answer carries for its own Source, for quota-cut facts only.
+
+    A quota already classified by its code still reads Claude's shared-cap
+    headers here; cooldown deadlines keep using ``decision.retry_at`` alone.
+    """
+
+    received = outcome.response_received_at if outcome is not None else None
+    if decision.reason != "quota_exhausted" or received is None or received.tzinfo is None:
+        return None
+    assert outcome is not None
+    return provider_quota_reset(
+        decision.retry_at or claude_subscription_reset(outcome), outcome.quota_reset_advice, received,
+    )
+
+
+def blocked_quota_cut(resolution: ModelHubTurnResolution, recovery: "RecoveryPolicy") -> QuotaCutEvidence | None:
+    """The quota cut a route proves when every hop is waiting out its quota, or ``None``.
+
+    Names the first such hop in route order. A hop blocked for another reason,
+    a Source outside the Hub channel, or a hop whose cooldown is over (a
+    half-open trial another request holds keeps only its display reason)
+    leaves the cause ambiguous.
+    """
+
+    hops = resolution.inspected_hops
+    if resolution.supply_status != "waiting" or not hops or any(
+        hop.runnable or not hop.cooldown or hop.source is None or hop.model_id is None
+        or hop.source.supply_channel != "hub" or supply_blocker_reason(hop) != "quota_exhausted"
+        for hop in hops
+    ):
+        return None
+    first = hops[0]
+    assert first.source is not None and first.model_id is not None
+    return QuotaCutEvidence(
+        requested_model=resolution.requested_model or resolution.target_model,
+        source_id=first.source.id, source_label=first.source.display_name,
+        reset_at=recovery.quota_reset(first.source, first.model_id),
+    )
+
+
 def quota_notice(source: str, decision: ResolutionDecision, outcome: RawCallOutcome | None) -> QuotaNotice | None:
     """Display only. Neither a 429 nor a retry deadline establishes a quota reset."""
     if decision.reason not in {"quota_exhausted", "rate_limited"}:
@@ -142,6 +216,8 @@ class RecoveryRequest:
     # Carried across walks so a later blocked walk still names what failed.
     last_upstream_failure: TurnUpstreamFailure | None = None
     quota: QuotaNotice | None = None
+    # The newest failed attempt's quota cut, carried like ``last_upstream_failure``.
+    quota_cut: QuotaCutEvidence | None = None
 
     def start(self, *, after_first_byte_cut: bool = False) -> None:
         # A previous attempt may have consumed the whole admission window.
@@ -188,6 +264,9 @@ class _SourceRecovery:
     owner: int | None = None
     failed_generation: int | None = None
     quota: QuotaNotice | None = None
+    # Validated provider reset of a live quota failure (``quota_reset_evidence``),
+    # for quota-cut facts only. A cooldown restored from saved state never has one.
+    provider_reset: datetime | None = None
 
 
 class RecoveryPolicy:
@@ -321,6 +400,16 @@ class RecoveryPolicy:
         # A restored cooldown proves its reason, never a provider reset time.
         return QuotaNotice(source.display_name) if state.reason == "quota_exhausted" else None
 
+    def quota_reset(self, source: ModelHubSourceConfig, model_id: str) -> datetime | None:
+        """This exact hop's validated provider reset while its live quota wait is still ahead."""
+        state = self._sources.get((source.id, model_id))
+        if (
+            state is None or state.identity != source_identity(source) or state.reason != "quota_exhausted"
+            or state.provider_reset is None or state.provider_reset <= self.now()
+        ):
+            return None
+        return state.provider_reset
+
     def failure_deadline(
         self,
         reason: str,
@@ -344,10 +433,9 @@ class RecoveryPolicy:
         upstream = retry_after_deadline(retry_after, received, milliseconds=retry_after_ms)
         ordinary = min(upstream, now + MAX_RETRY_AFTER) if upstream else now
         reset = now
-        if reason == "quota_exhausted":
-            for candidate in (upstream_retry_at, parse_retry_advice(quota_reset_advice, received)):
-                if candidate and received < candidate <= received + _MAX_RESET_WINDOW:
-                    reset = max(reset, min(candidate, now + _MAX_RESET_WINDOW))
+        provider_reset = provider_quota_reset(upstream_retry_at, quota_reset_advice, received) if reason == "quota_exhausted" else None
+        if provider_reset is not None:
+            reset = max(reset, min(provider_reset, now + _MAX_RESET_WINDOW))
         deadline = max(now + timedelta(seconds=local), ordinary, reset)
         return deadline, mono + (deadline - now).total_seconds()
 
@@ -365,6 +453,7 @@ class RecoveryPolicy:
         upstream_retry_at: datetime | None = None,
         quota_reset_advice: str | None = None,
         retry_delays: tuple[int, ...] | None = None,
+        provider_reset: datetime | None = None,
     ) -> tuple[datetime, bool]:
         state = self._state(source, model_id)
         if state is not None and state.failed_generation is not None and generation <= state.failed_generation:
@@ -382,6 +471,7 @@ class RecoveryPolicy:
         self._sources[source.id, model_id] = _SourceRecovery(
             source_identity(source), reason, failures, deadline, eligible_at,
             failed_generation=generation, quota=quota,
+            provider_reset=provider_reset if reason == "quota_exhausted" else None,
         )
         self.notify()
         return deadline, True
