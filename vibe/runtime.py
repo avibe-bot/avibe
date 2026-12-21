@@ -2673,12 +2673,20 @@ def service_occupant_pid() -> int | None:
     return pid if _service_reservation_home(pid) is not False else None
 
 
-def recorded_home_unverified(path: Path) -> bool:
+def recorded_home_unverified(path: Path) -> int | None:
     """Explain a refused stop without reporting an unverified PID as this home's service."""
     pid = _read_pid_file(path)
-    return bool(pid and _pid_alive_for_owner_resolution(pid) and _pid_home_matches_current(
-        pid, require_marker=path != paths.get_runtime_ui_pid_path(),
-    ) is None)
+    if (
+        pid
+        and _pid_alive_for_owner_resolution(pid)
+        and _pid_home_matches_current(
+            pid,
+            require_marker=path != paths.get_runtime_ui_pid_path(),
+        )
+        is None
+    ):
+        return pid
+    return None
 
 
 def wait_for_service_pid(pid: int, timeout: float = SERVICE_LOCK_READY_TIMEOUT_SECONDS) -> bool:

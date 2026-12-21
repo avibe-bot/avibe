@@ -13646,7 +13646,10 @@ def _runtime_process_was_running() -> bool:
 # The part of a stop that did not stop: its localized diagnostic and the
 # status detail, which stays English for machine readers.
 _STOP_FAILURES = {
-    "unverified_home": ("ERROR: A process in this home's pid file could not be shown to belong to this Avibe home, so it was left running.", "process home unverified"),
+    "unverified_home": (
+        "ERROR: Process {pid} is recorded in this home's pid file but could not be shown to belong to this Avibe home, so it was left running.",
+        "process home unverified",
+    ),
     "service": ("ERROR: Avibe service did not stop; preserving pidfile and aborting.", "service stop failed"),
     "ui": ("ERROR: Avibe UI did not stop; preserving pidfile and aborting.", "ui stop failed"),
     "installer": ("ERROR: Desktop backend installer processes did not stop.", "desktop backend install drain failed"),
@@ -13656,8 +13659,17 @@ _STOP_FAILURES = {
 }
 
 
-def _stop_failed(part: str, write_status: Callable[..., None] | None = None) -> int:
+def _stop_failed(
+    part: str,
+    write_status: Callable[..., None] | None = None,
+    *,
+    pid: int | None = None,
+) -> int:
     message, detail = _STOP_FAILURES[part]
+    if "{pid}" in message:
+        if pid is None:
+            raise ValueError(f"_stop_failed({part!r}) requires pid")
+        message = message.format(pid=pid)
     print(message, file=sys.stderr)
     (write_status or _write_status)("error", detail)
     return 2
@@ -13860,9 +13872,19 @@ def _execute_home_stop(
         _report_opencode_stopped()
 
     if service_was_running and service_stopped is False:
-        return _stop_failed("unverified_home" if runtime.recorded_home_unverified(paths.get_runtime_pid_path()) else "service")
+        unverified_pid = runtime.recorded_home_unverified(paths.get_runtime_pid_path())
+        return (
+            _stop_failed("unverified_home", pid=unverified_pid)
+            if unverified_pid is not None
+            else _stop_failed("service")
+        )
     if ui_was_running and ui_stopped is False:
-        return _stop_failed("unverified_home" if runtime.recorded_home_unverified(paths.get_runtime_ui_pid_path()) else "ui")
+        unverified_pid = runtime.recorded_home_unverified(paths.get_runtime_ui_pid_path())
+        return (
+            _stop_failed("unverified_home", pid=unverified_pid)
+            if unverified_pid is not None
+            else _stop_failed("ui")
+        )
     if not installers_reaped:
         return _stop_failed("installer")
 
