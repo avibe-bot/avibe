@@ -302,7 +302,14 @@ remain mandatory.
     -f dry_run_sha=<40-hex-sha>
   ```
 
-  The dry run refuses:
+  For **Windows gate wiring only**, add `-f windows_gate_dry_run=true` on a
+  branch whose tip is `dry_run_sha`. This runs two read-only Windows rehearsals
+  on an inert artifact (green → local copy, forced-red → skipped). Require both
+  job summaries on the exact head. This is not the pre-tag build proof: it skips
+  the normal release graph entirely and does not install or test a real app.
+  The fixture exists only in this branch-dispatch path, never in Stage 2.
+
+  The normal dry run refuses:
   - a `dry_run_sha` that is not a full 40-character SHA or is not the dispatch
     ref's own commit (dispatch from `master` while the candidate is its tip,
     otherwise from a temporary branch created at the candidate);
@@ -517,9 +524,19 @@ manifest from that same tag and checks its bytes inside the final `runtime.zip`;
 a missing or different manifest fails packaging rather than falling back to an
 older release. Untagged builds use the ordinary local wheel's latest stable
 manifest. Replaying a tag that predates this contract still runs its original
-builder with its original pin. Stage 2 attaches the verified signed desktop set to the same release.
-The updater and mirror each treat a partial desktop set as unavailable until
-Stage 2 completes.
+builder with its original pin. Stage 2 reconciles the complete macOS set
+independently. Windows requires a fresh hosted `windows-uia` job on the signed
+installer, without signing credentials. Check its six named results, SHA-256
+and wall minutes. `stage-desktop` independently hashes the same artifact by ID,
+then reconciles the full release including the Windows updater. A skipped or
+failed pass, absent proof or digest mismatch cannot publish Windows assets,
+announce stable or dispatch the Stage 2 mirror.
+
+On a blocked release check `windows-withheld`: it reads GitHub assets, the public
+mirror index and the signed manifest of the newest complete Windows update for
+that channel. A missing readback (including cancellation) is not proof. Investigate
+any mismatch; never remove or replace immutable assets from a previous run.
+The scheduled mirror may still see macOS; it has no new Windows set to ingest.
 
 **Desktop assets per target.** `P` is `Avibe_<desktop-version>_<target>`.
 
@@ -599,8 +616,8 @@ transient: one full re-run is sufficient.
 
 **Stage 2 signing window:** Desktop signing and notarization can run 20–70
 minutes after `release-backstop` without an intermediate proof check. A signed
-or notarized artifact is not publication authorization. `stage-desktop` rechecks
-before attachment; if verification fails the new artifacts remain unpublished.
+or notarized artifact is not publication authorization. `stage-macos` and
+`stage-desktop` each recheck before attachment; a failure blocks that upload.
 `announce-stable` checks again before lifting the silent marker. A failure there
 leaves already attached assets in place but does not announce the release.
 

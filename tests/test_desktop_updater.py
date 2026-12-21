@@ -577,10 +577,18 @@ def test_produced_checksum_signatures_are_required_in_stage_upload_and_readback(
             f'{hashlib.sha256((directory / name).read_bytes()).hexdigest()}  {name}\n'.encode()
             for name in sorted(expected)
         )
+    mac = tmp_path / 'mac-only'
+    mac.mkdir()
+    for path in directory.iterdir():
+        if 'apple-darwin' in path.name:
+            shutil.copyfile(path, mac / path.name)
+    desktop_release.stage(mac, tag, source, repo, updater_enabled=True, macos_only=True)
+    assert remote == {p.name: p.read_bytes() for p in mac.iterdir()}
     desktop_release.stage(directory, tag, source, repo, updater_enabled=True)
     desktop_release.stage(directory, tag, source, repo, updater_enabled=True)
     sigs = {f'Avibe_{version}_{target}.SHA256SUMS.sig' for target in targets}
-    assert len(uploads) == 1 and sigs <= set(uploads[0])
+    assert len(uploads) == 2 and sigs <= set(uploads[0] + uploads[1])
+    assert all('windows' in name for name in uploads[1])
     name = sorted(sigs)[0]
     with pytest.raises(ValueError, match='Immutable desktop release asset differs'):
         remote[name] = b'changed'

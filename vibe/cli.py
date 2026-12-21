@@ -2413,7 +2413,6 @@ def _watch_add_examples_text() -> str:
         Examples:
           vibe watch add --name export --message 'The export finished. Check it.' -- python3 wait_export.py
           vibe watch add --forever --timeout 0 --message 'The deploy changed.' --shell './wait_deploy.sh'
-          vibe watch add --create-session --scope-id slack::channel::C123 --message 'Build done.' -- make build
         """
     )
 
@@ -2568,7 +2567,27 @@ def _default_timezone_name() -> str:
     return "UTC"
 
 
-def _resolve_message_input(args, *, help_command: str, example_command: str) -> str:
+def _read_utf8_input(path: str, *, flag: str = "--message-file") -> str:
+    """Read on the invoking client, independent of the terminal's locale and newline mode."""
+    if (path == "-" and sys.stdin is not None and sys.stdin.isatty()) or (path == "/dev/stdin" and os.isatty(0)):
+        print(
+            f"{flag} {path} reads standard input, which is a terminal here; "
+            "pipe the text or write a heredoc (<<'EOF' ... EOF).",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+    if path != "-":
+        return Path(path).read_text(encoding="utf-8")
+    if sys.stdin is None:
+        return ""
+    data = getattr(sys.stdin, "buffer", sys.stdin).read()
+    try:
+        return data.decode("utf-8") if isinstance(data, bytes) else data
+    except UnicodeDecodeError as exc:
+        raise OSError(f"{flag} - is not valid UTF-8.") from exc
+
+
+def _resolve_message_input(args, *, help_command: str, example_command: str, materialized: bool = False) -> str:
     message = (getattr(args, "message", None) or "").strip()
     message_file = getattr(args, "message_file", None)
     if message and message_file:
@@ -2579,7 +2598,7 @@ def _resolve_message_input(args, *, help_command: str, example_command: str) -> 
             help_command=help_command,
         )
     if message:
-        return message
+        return args.message if materialized else message
     if getattr(args, "message", None) is not None:
         raise TaskCliError(
             "message text cannot be empty",
@@ -2589,7 +2608,7 @@ def _resolve_message_input(args, *, help_command: str, example_command: str) -> 
         )
     if message_file:
         try:
-            content = _read_message_file(args, message_file).strip()
+            content = _read_message_file(args, message_file)
         except OSError as exc:
             raise TaskCliError(
                 f"failed to read message file: {exc}",
@@ -2599,20 +2618,22 @@ def _resolve_message_input(args, *, help_command: str, example_command: str) -> 
                 help_command=help_command,
                 details={"message_file": message_file},
             ) from exc
-        if not content:
+        if not content.strip():
+            stdin = message_file in {"-", "/dev/stdin"}
             raise TaskCliError(
-                "message file is empty",
+                "message on stdin is empty" if stdin else "message file is empty",
                 code="empty_message",
-                hint="Put the message text in the file, or pass it directly with --message.",
+                hint=("Write the text between <<'EOF' and EOF, or pass a plain line with --message."
+                      if stdin else "Put the message text in the file, or pass it directly with --message."),
                 example=f"{example_command} --message 'Share the hourly summary.'",
                 help_command=help_command,
                 details={"message_file": message_file},
             )
-        return content
+        return content if message_file == "-" else content.strip()
     raise TaskCliError(
         "one of --message or --message-file is required",
         code="missing_message",
-        hint="Pass inline text with --message or load it from disk with --message-file.",
+        hint="Pass a plain line with --message, or the text with --message-file (a path, or '-' for stdin).",
         help_command=help_command,
     )
 
@@ -2633,7 +2654,7 @@ def _materialize_message_file(args) -> Optional[dict[str, str]]:
     if getattr(args, "message", None) is not None or not path:
         return None
     try:
-        return {"text": Path(path).read_text(encoding="utf-8")}
+        return {"text": _read_utf8_input(path)}
     except OSError as exc:
         return {"os_error": str(exc)}
     except Exception as exc:
@@ -2643,7 +2664,7 @@ def _materialize_message_file(args) -> Optional[dict[str, str]]:
 def _read_message_file(args, path: str) -> str:
     materialized = getattr(args, "message_file_input", None)
     if materialized is None:
-        return Path(path).read_text(encoding="utf-8")
+        return _read_utf8_input(path)
     if "os_error" in materialized:
         raise OSError(materialized["os_error"])
     if "error" in materialized:
@@ -4636,10 +4657,13 @@ def cmd_who(args) -> int:
                 help_command='vibe who set --help',
             )
         target = caller
+        line = None if args.clear else args.line or ''
+        if line == '-':
+            line = _read_utf8_input('-', flag='who set').removesuffix('\n').removesuffix('\r')
         engine = _open_session_engine(read_only=False)
         try:
             with engine.begin() as conn:
-                set_line(conn, target, None if args.clear else args.line or '', now)
+                set_line(conn, target, line, now)
             with engine.connect() as conn:
                 # sqlite3 does not begin a read transaction for a bare SELECT.
                 # Pin one snapshot before even the Bot lookup, through ranking and
@@ -16071,6 +16095,17 @@ def _cmd_restart_with_delay(delay_seconds: float) -> int:
     return 0
 
 
+def _add_message_args(group, description: str) -> None:
+    group.add_argument(
+        "--message", metavar="TEXT",
+        help=f"{description}: a plain line, no quotes, backticks or $",
+    )
+    group.add_argument(
+        "--message-file", metavar="PATH",
+        help="Read a UTF-8 file, or '-' for stdin (heredoc)",
+    )
+
+
 def build_parser():
     parser = VibeArgumentParser(prog="vibe")
     subparsers = parser.add_subparsers(dest="command")
@@ -16881,8 +16916,7 @@ def build_parser():
     agent_run_parser.add_argument("--sync", dest="sync_run", action="store_true", help="Wait and print the finished run")
     agent_run_parser.add_argument("--wait-timeout", metavar="SEC", type=float, help="With --sync: maximum seconds to wait")
     agent_message_group = agent_run_parser.add_mutually_exclusive_group(required=True)
-    agent_message_group.add_argument("--message", metavar="TEXT", help="Message for the Agent")
-    agent_message_group.add_argument("--message-file", metavar="PATH", help="Read the message from a UTF-8 file")
+    _add_message_args(agent_message_group, "Message for the Agent")
     _add_json_noop(agent_run_parser)
 
     bot_parser = subparsers.add_parser(
@@ -17182,7 +17216,7 @@ def build_parser():
     who_set = who_commands.add_parser('set', help="Write this Session's own line",
                                                                 error_help_command='vibe who set --help')
     own = who_set.add_mutually_exclusive_group()
-    own.add_argument('line', nargs='?', help='What this Session is doing (one line, at most 280 characters)')
+    own.add_argument('line', nargs='?', help="What this Session is doing: one line, at most 280 characters, without quotes, backticks or $; '-' reads it from stdin")
     own.add_argument('--clear', action='store_true', help='Remove the own line')
     who_set.add_argument('--json', action='store_true', default=argparse.SUPPRESS, help='Print the row as JSON')
 
@@ -17361,7 +17395,8 @@ def build_parser():
     )
     _add_session_target_arg(session_update_parser)
     session_update_parser.add_argument(
-        "--title", help="New title. Pass an empty string to clear it (reverts to id-based display)."
+        "--title", help="New title. Pass an empty string to clear it (reverts to id-based display). "
+        "'-' reads it from stdin; a title without quotes, backticks or $ may be passed directly."
     )
     session_update_parser.add_argument(
         "--if-untitled",
@@ -18117,11 +18152,7 @@ def build_parser():
     show_mark_parser.add_argument("--scope", default="default", help='Mark scope. Defaults to "default".')
     show_mark_parser.add_argument("target", help="Target mark id or selector.")
     mark_body_group = show_mark_parser.add_mutually_exclusive_group(required=True)
-    mark_body_group.add_argument("--message", help="Assistant mark body text.")
-    mark_body_group.add_argument(
-        "--message-file",
-        help="Read assistant mark body from a UTF-8 file, or '-' for stdin.",
-    )
+    _add_message_args(mark_body_group, "Assistant mark body text")
     show_mark_parser.add_argument("--anchor-selector", help="Optional DOM selector for the anchored element.")
     show_mark_parser.add_argument("--anchor-text", help="Optional selected or summarized anchor text.")
     _add_json_noop(show_mark_parser)
@@ -18137,8 +18168,7 @@ def build_parser():
     show_reply_parser.add_argument("show_event_id", help="Human annotation event id from the dispatched message.")
     show_reply_parser.add_argument("--session-id", help="Agent Session ID for the Show Page.")
     reply_message_group = show_reply_parser.add_mutually_exclusive_group(required=True)
-    reply_message_group.add_argument("--message", help="Reply body text.")
-    reply_message_group.add_argument("--message-file", help="Read reply text from a UTF-8 file, or '-' for stdin.")
+    _add_message_args(reply_message_group, "Reply body text")
     _add_json_noop(show_reply_parser)
 
     show_marks_parser = show_subparsers.add_parser(
@@ -18242,8 +18272,7 @@ def build_parser():
     # "message or command" choice is enforced in ``cmd_task_add`` where both inputs are
     # visible (``missing_task_action``).
     prompt_group = task_add_parser.add_mutually_exclusive_group()
-    prompt_group.add_argument("--message", metavar="TEXT", help="Message sent on each run")
-    prompt_group.add_argument("--message-file", metavar="PATH", help="Read the message from a UTF-8 file")
+    _add_message_args(prompt_group, "Message on each run")
     task_add_parser.add_argument("--timezone", metavar="TZ", help="IANA timezone for --cron and a naive --at")
     task_add_parser.add_argument("--shell", metavar="CMD", help="Command task: one shell command string")
     task_add_parser.add_argument(
@@ -18292,8 +18321,7 @@ def build_parser():
     )
     task_update_parser.add_argument("--cron", metavar="EXPR", help="Switch to this recurring cron schedule")
     task_update_parser.add_argument("--at", metavar="TIME", help="Switch to this one-shot ISO 8601 time")
-    task_update_parser.add_argument("--message", metavar="TEXT", help="Replace the message")
-    task_update_parser.add_argument("--message-file", metavar="PATH", help="Read the message from a UTF-8 file")
+    _add_message_args(task_update_parser, "Replace the message")
     task_update_parser.add_argument("--timezone", metavar="TZ", help="Set the IANA timezone")
     task_update_parser.add_argument("--shell", metavar="CMD", help="Replace the command; or pass one after '--'")
     task_update_parser.add_argument(
@@ -18426,8 +18454,7 @@ def build_parser():
     watch_add_parser.add_argument("--scope-id", metavar="ID", help="Place a created Session in this scopes.id")
     watch_add_parser.add_argument("--agent", metavar="NAME", help="Agent for the follow-up Run")
     watch_message_group = watch_add_parser.add_mutually_exclusive_group()
-    watch_message_group.add_argument("--message", metavar="TEXT", help="Follow-up instructions; waiter stdout is appended")
-    watch_message_group.add_argument("--message-file", metavar="PATH", help="Read the message from a UTF-8 file")
+    _add_message_args(watch_message_group, "Follow-up instructions (waiter stdout is appended)")
     watch_add_parser.add_argument("--cwd", metavar="DIR", help="Waiter working directory")
     watch_add_parser.add_argument(
         "--timeout",
@@ -18493,8 +18520,7 @@ def build_parser():
         help="Clear the delivery override; deliver to the Session",
     )
     watch_update_message_group = watch_update_parser.add_mutually_exclusive_group()
-    watch_update_message_group.add_argument("--message", metavar="TEXT", help="Replace the follow-up instructions")
-    watch_update_message_group.add_argument("--message-file", metavar="PATH", help="Read the message from a UTF-8 file")
+    _add_message_args(watch_update_message_group, "Replace the follow-up instructions")
     watch_update_parser.add_argument("--cwd", metavar="DIR", help="Set the waiter working directory")
     watch_update_parser.add_argument("--clear-cwd", action="store_true", help="Clear the waiter working directory")
     watch_update_parser.add_argument("--timeout", metavar="SEC", type=float, help="Per-cycle timeout; 0 = none")

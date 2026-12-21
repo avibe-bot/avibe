@@ -1159,8 +1159,12 @@ if ($effectiveMode -eq 'rc8_no_ask') {
             home_ok = ($deskHomeUia.exit -eq 0)
             home_nodes = if ($deskHomeUia.data) { $deskHomeUia.data.nodes_visited } else { 0 }
             home_forbidden_hits = if ($deskHomeUia.data) { $deskHomeUia.data.forbidden_hit_count } else { -1 }
+            home_read_errors = if ($deskHomeUia.data) { $deskHomeUia.data.read_error_count } else { -1 }
+            home_error = if ($deskHomeUia.data) { $deskHomeUia.data.error } else { $null }
             settings_ok = ($deskSetUia.exit -eq 0)
             settings_forbidden_hits = if ($deskSetUia.data) { $deskSetUia.data.forbidden_hit_count } else { -1 }
+            settings_read_errors = if ($deskSetUia.data) { $deskSetUia.data.read_error_count } else { -1 }
+            settings_error = if ($deskSetUia.data) { $deskSetUia.data.error } else { $null }
             migration_journal_absent = $deskMigAbsent
         }
         if ($deskHomeUia.exit -ne 0 -or $deskSetUia.exit -ne 0 -or -not $deskMigAbsent) {
@@ -1265,8 +1269,12 @@ if ($effectiveMode -eq 'rc8_no_ask') {
             home_ok = ($scrHomeUia.exit -eq 0)
             home_nodes = if ($scrHomeUia.data) { $scrHomeUia.data.nodes_visited } else { 0 }
             home_forbidden_hits = if ($scrHomeUia.data) { $scrHomeUia.data.forbidden_hit_count } else { -1 }
+            home_read_errors = if ($scrHomeUia.data) { $scrHomeUia.data.read_error_count } else { -1 }
+            home_error = if ($scrHomeUia.data) { $scrHomeUia.data.error } else { $null }
             settings_ok = ($scrSetUia.exit -eq 0)
             settings_forbidden_hits = if ($scrSetUia.data) { $scrSetUia.data.forbidden_hit_count } else { -1 }
+            settings_read_errors = if ($scrSetUia.data) { $scrSetUia.data.read_error_count } else { -1 }
+            settings_error = if ($scrSetUia.data) { $scrSetUia.data.error } else { $null }
             unmanaged_window_mode = $scrUnmanaged
             script_pids_unchanged = $scrPidsOk
             migration_journal_absent = $scrMigAbsent

@@ -3366,9 +3366,14 @@ async fn takeover_rollback_stops_partial_bundled_and_restores_fence_adoption_and
         "rollback must restore Adoption baseline so monitor is_serving stays true immediately"
     );
     assert!(!host.has_owned_runtime());
+    let record = store.load_for_home(&home).expect("migration record after rollback");
     assert!(
-        store.should_prompt_for_home(&home),
+        record.migrated_at.is_none(),
         "failed take-over must not mark home completed"
+    );
+    assert!(
+        record.offer_dismissed && !store.should_prompt_for_home(&home),
+        "rolled-back take-over counts as answered and must not re-prompt on next launch"
     );
     assert!(
         store.load_pending_journals().is_empty(),
