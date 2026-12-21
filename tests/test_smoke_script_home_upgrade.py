@@ -468,7 +468,9 @@ def test_wait_for_restart_complete_fails_closed_when_settle_predicate_never_hold
 def test_classify_restart_supervisor():
     old_py = "/tmp/home/runtime/install-generations/gen-old/bin/python"
     new_py = "/tmp/home/runtime/install-generations/gen-new/bin/python"
+    new_py3 = "/tmp/home/runtime/install-generations/gen-new/bin/python3"
     assert smoke.classify_restart_supervisor(new_py, old_service_argv0=old_py, new_service_argv0=new_py) == "candidate"
+    assert smoke.classify_restart_supervisor(new_py3, old_service_argv0=old_py, new_service_argv0=new_py) == "candidate"
     assert smoke.classify_restart_supervisor(old_py, old_service_argv0=old_py, new_service_argv0=new_py) == "old"
     assert smoke.classify_restart_supervisor("/usr/bin/python3", old_service_argv0=old_py, new_service_argv0=new_py) == "unknown"
     assert smoke.classify_restart_supervisor(None, old_service_argv0=old_py, new_service_argv0=new_py) == "unknown"

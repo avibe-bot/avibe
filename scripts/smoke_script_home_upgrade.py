@@ -40,6 +40,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -667,16 +668,64 @@ def classify_restart_supervisor(
     old_service_argv0: str | None,
     new_service_argv0: str | None,
 ) -> str:
-    """Classify the observed restart supervisor python as 'candidate', 'old', or 'unknown'."""
+    """Classify the observed restart supervisor python as 'candidate', 'old', or 'unknown'.
+
+    Compares the un-resolved venv bin/Scripts parent directory so ``python`` and
+    ``python3`` inside the same install generation match while distinct
+    install-generation directories never collide.
+    """
     if not supervisor_argv0 or not old_service_argv0 or not new_service_argv0:
         return "unknown"
-    if old_service_argv0 == new_service_argv0:
+    sup_dir = os.path.dirname(supervisor_argv0)
+    old_dir = os.path.dirname(old_service_argv0)
+    new_dir = os.path.dirname(new_service_argv0)
+    if not sup_dir or not old_dir or not new_dir or old_dir == new_dir:
         return "unknown"
-    if supervisor_argv0 == new_service_argv0:
+    if sup_dir == new_dir:
         return "candidate"
-    if supervisor_argv0 == old_service_argv0:
+    if sup_dir == old_dir:
         return "old"
     return "unknown"
+
+
+class _SupervisorObserver:
+    """Background poller that observes restart_status supervisor_pid during vibe upgrade."""
+
+    def __init__(self, status_path: Path, *, previous_job_id: str | None = None) -> None:
+        self._status_path = status_path
+        self._previous_job_id = previous_job_id
+        self._stop = threading.Event()
+        self.observed_argv0: str | None = None
+        self._thread = threading.Thread(target=self._run, name="supervisor-observer", daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=2.0)
+
+    def _run(self) -> None:
+        while not self._stop.is_set() and self.observed_argv0 is None:
+            try:
+                payload = json.loads(self._status_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                payload = None
+            if isinstance(payload, dict):
+                job_id = payload.get("job_id")
+                sup_pid = payload.get("supervisor_pid")
+                if (
+                    isinstance(job_id, str)
+                    and job_id
+                    and job_id != self._previous_job_id
+                    and isinstance(sup_pid, int)
+                    and sup_pid > 0
+                ):
+                    argv0 = process_python_argv0(sup_pid)
+                    if argv0:
+                        self.observed_argv0 = argv0
+                        return
+            self._stop.wait(0.05)
 
 
 def wait_for_restart_complete(
@@ -1214,27 +1263,33 @@ def run_smoke(work_root: Path, evidence_path: Path, *, candidate_wheel_spec: str
             "AVIBE_UPDATE_METADATA_URL": advertised.as_uri(),
             "AVIBE_UPGRADE_PACKAGE_SPEC": str(candidate_wheel),
         }
-        upgrade_res = subprocess.run(
-            [str(vibe_bin), "upgrade"],
-            cwd=str(work_root),
-            env=upgrade_env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=UPGRADE_TIMEOUT_SECONDS,
-            check=False,
-        )
+        observer = _SupervisorObserver(home_primary / "runtime" / "restart_status.json")
+        observer.start()
+        try:
+            upgrade_res = subprocess.run(
+                [str(vibe_bin), "upgrade"],
+                cwd=str(work_root),
+                env=upgrade_env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=UPGRADE_TIMEOUT_SECONDS,
+                check=False,
+            )
+        finally:
+            observer.stop()
         checks["upgrade_rc"] = upgrade_res.returncode
         if upgrade_res.returncode != 0:
             raise RuntimeError(f"vibe upgrade failed (rc={upgrade_res.returncode}): {upgrade_res.stderr[-500:]}")
 
-        restart_ok, snap_after, upgrade_job_id, upgrade_supervisor_argv0 = wait_for_restart_complete(
+        restart_ok, snap_after, upgrade_job_id, polled_supervisor_argv0 = wait_for_restart_complete(
             home_primary,
             port=port,
             old_service_pid=snap_before.service_pid,
             old_ui_pid=snap_before.ui_pid,
             expected_version=expected_version,
         )
+        upgrade_supervisor_argv0 = observer.observed_argv0 or polled_supervisor_argv0
         record_home_processes(snap_after, avibe_home=home_primary, recorded=recorded_processes)
         new_service_argv0 = process_python_argv0(snap_after.service_pid)
         checks["upgrade_restart_supervisor"] = classify_restart_supervisor(
@@ -1276,7 +1331,7 @@ def run_smoke(work_root: Path, evidence_path: Path, *, candidate_wheel_spec: str
 
         # Verify the active launcher binary now reports the candidate version before step 5.
         cli_ver_res = subprocess.run(
-            [str(vibe_bin), "--version"],
+            [str(vibe_bin), "version", "--json"],
             cwd=str(work_root),
             env=service_env,
             stdin=subprocess.DEVNULL,
@@ -1285,8 +1340,14 @@ def run_smoke(work_root: Path, evidence_path: Path, *, candidate_wheel_spec: str
             timeout=30,
             check=False,
         )
+        try:
+            cli_ver_doc = json.loads(cli_ver_res.stdout) if cli_ver_res.returncode == 0 else None
+        except ValueError:
+            cli_ver_doc = None
         checks["candidate_cli_version_matches"] = (
-            cli_ver_res.returncode == 0 and expected_version in cli_ver_res.stdout.strip().split()
+            cli_ver_res.returncode == 0
+            and isinstance(cli_ver_doc, dict)
+            and cli_ver_doc.get("version") == expected_version
         )
 
         # 5. Run `vibe restart` FROM THE CANDIDATE CLI (second exercise of candidate restart/stop).
