@@ -11630,7 +11630,7 @@ class SessionTurnManager:
                 if not batch:
                     # A partial group cannot authorize replay. Retiring its leader
                     # settles the remaining callers without taking a trial slot.
-                    delivery_store.retire_not_written(conn, session_id, head["id"], reason="quota_participant_lost")
+                    self._retire_delivery_not_written(conn, session_id, head["id"], reason="quota_participant_lost")
                     return None
                 rendered = quota.render(conn, head, self._controller_language())
                 if rendered is None:
