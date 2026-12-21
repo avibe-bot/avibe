@@ -17,7 +17,8 @@ import { FAILURE_RETRY_ATTRIBUTE } from './FailureRetry';
  * pending. Pressing it cancels the continuation. The notice's text is the server's:
  * once the server has answered (canceled; 409 already gone; 404 feature off), the
  * row reads the notice again (`onSettled`, which resolves once the row shows it), and
- * focus moves to the notice's Retry (or its first other action). The button stays hidden only for that read.
+ * focus moves to the notice's Retry (or its first other action) unless the person
+ * has moved it elsewhere. The button stays hidden only for that read.
  * Any other failure keeps the button, with a toast.
  */
 export function QuotaContinuationCancel({
@@ -52,7 +53,8 @@ export function QuotaContinuationCancel({
         if (pending.current || disabled) return;
         pending.current = true;
         setSending(true);
-        const actions = button.current?.parentElement ?? null;
+        const self = button.current;
+        const actions = self?.parentElement ?? null;
         let settled = false;
         try {
           const response = await apiFetch(
@@ -79,8 +81,12 @@ export function QuotaContinuationCancel({
           // A missed read leaves the row as it was; its message.updated still brings the notice.
         }
         setSettlingId(null);
-        // Retry is what the restored notice offers; without one, its first other action.
-        const next = actions?.querySelector<HTMLElement>(`[${FAILURE_RETRY_ATTRIBUTE}]`)
+        // Focus follows the cancel only if it is still here: on the page (the button went), on this
+        // button, or in this notice's actions. Never taken from anything the person moved to since.
+        const active = document.activeElement;
+        if (active && active !== document.body && active !== self && !actions?.contains(active)) return;
+        // Retry is what the restored notice offers; without one it can press, its first other action.
+        const next = actions?.querySelector<HTMLElement>(`[${FAILURE_RETRY_ATTRIBUTE}]:not(:disabled)`)
           ?? actions?.querySelector<HTMLElement>('button:not(:disabled), a[href]');
         next?.focus();
       }}

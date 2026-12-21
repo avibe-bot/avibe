@@ -3555,7 +3555,7 @@ export const ChatPage: React.FC = () => {
   const handleQuotaContinuationSettled = useCallback(async (messageId: string): Promise<void> => {
     const sid = sessionId;
     if (!sid) return;
-    const res = await api.listSessionMessages(sid, { aroundId: messageId, cache: false });
+    const res = await api.listSessionMessages(sid, { aroundId: messageId, limit: 1, cache: false });
     if (sid !== sessionIdRef.current) return;
     const fresh = res.messages.find((row) => row.id === messageId);
     if (!fresh) return;

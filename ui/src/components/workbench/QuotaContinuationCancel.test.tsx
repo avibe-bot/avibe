@@ -13,6 +13,8 @@ import { MemoryRouter } from 'react-router-dom';
 import type { WorkbenchMessage } from '../../context/ApiContext';
 import en from '../../i18n/en.json';
 import zh from '../../i18n/zh.json';
+import { InstanceAuthorizationContext } from '../../context/InstanceAuthorizationContext';
+import { DENIED_INSTANCE_CAPABILITIES } from '../../lib/sessionInfo';
 import { MessageRow } from './ChatPage';
 import { QuotaContinuationCancel } from './QuotaContinuationCancel';
 
@@ -224,28 +226,80 @@ describe('the quota notice row', () => {
   );
   const retry = () => screen.queryByRole('button', { name: zh.common.retry });
 
+  // The chat page as far as this row needs it: the transcript row, whose re-read commits the
+  // server's notice before it resolves, a composer, and the notice message.updated may bring first.
+  const authorization = {
+    remote: true, instanceKind: null, instanceRole: null,
+    capabilities: { ...DENIED_INSTANCE_CAPABILITIES, can_chat: true, can_manage_instance: true },
+  } as never;
+  function Chat({ initial, restored, updated, onSettled, beforeCommit }: {
+    initial: WorkbenchMessage;
+    restored: WorkbenchMessage;
+    updated?: WorkbenchMessage;
+    onSettled: (id: string) => void;
+    beforeCommit?: () => void;
+  }) {
+    const [message, setMessage] = useState(initial);
+    const reread = useCallback(async (id: string) => {
+      onSettled(id);
+      beforeCommit?.();
+      flushSync(() => setMessage(restored));
+    }, [onSettled, beforeCommit, restored]);
+    return (
+      <InstanceAuthorizationContext.Provider value={authorization}>
+        {row(updated ?? message, reread)}
+        <textarea aria-label="composer" />
+      </InstanceAuthorizationContext.Provider>
+    );
+  }
+  const composer = () => screen.getByRole('textbox', { name: 'composer' });
+
   it('offers only 「不用继续」 while pending, and converges on the server’s notice by its re-read', async () => {
     apiFetch.mockResolvedValueOnce(CANCELED());
-    // No message.updated arrives: only the re-read brings the restored notice, committed
-    // before it resolves (as the chat page's re-read does).
+    // No message.updated arrives: only the re-read brings the restored notice.
     const onSettled = vi.fn();
-    function Transcript() {
-      const [message, setMessage] = useState(pendingNotice);
-      const reread = useCallback(async (id: string) => {
-        onSettled(id);
-        flushSync(() => setMessage(restoredNotice()));
-      }, []);
-      return row(message, reread);
-    }
-    render(<Transcript />);
+    render(<Chat initial={pendingNotice()} restored={restoredNotice()} onSettled={onSettled} />);
     expect(screen.getByText(NOTICE_TEXT.zh, { exact: false })).toBeTruthy();
     expect(retry()).toBeNull();
+    cancelButton().focus();
     await act(async () => { fireEvent.click(cancelButton()); });
     expect(onSettled).toHaveBeenCalledExactlyOnceWith('msg_cut');
     expect(screen.getByText(RESTORED_TEXT, { exact: false })).toBeTruthy();
     expect(screen.queryByRole('button', { name: '不用继续' })).toBeNull();
-    // Focus goes to the Retry the restored notice offers.
+    // Focus follows the cancel to the Retry the restored notice offers.
     expect(document.activeElement).toBe(retry());
+  });
+
+  it('prefers Retry over a Models step drawn before it, and skips a Retry it cannot press', async () => {
+    const models = { failure_next_step: 'models' };
+    const openModels = () => screen.getByRole('button', { name: zh.chat.failureNextStep.openModels });
+    apiFetch.mockResolvedValueOnce(CANCELED());
+    const first = render(<Chat initial={pendingNotice(models)} restored={restoredNotice(models)} onSettled={vi.fn()} />);
+    await act(async () => { fireEvent.click(cancelButton()); });
+    expect(document.activeElement).toBe(retry());
+    first.unmount();
+    // A retry already started draws Retry disabled: focus goes to the next action it can press.
+    const started = notice({ failure_retry: { delivery_id: 'dlv_1', state: 'accepted' } }, RESTORED_TEXT, models);
+    apiFetch.mockResolvedValueOnce(CANCELED());
+    render(<Chat initial={pendingNotice(models)} restored={started} onSettled={vi.fn()} />);
+    await act(async () => { fireEvent.click(cancelButton()); });
+    expect(document.activeElement).toBe(openModels());
+  });
+
+  it('never takes focus from the composer the person moved to', async () => {
+    apiFetch.mockResolvedValueOnce(CANCELED());
+    render(
+      <Chat
+        initial={pendingNotice()}
+        restored={restoredNotice()}
+        onSettled={vi.fn()}
+        beforeCommit={() => composer().focus()}
+      />,
+    );
+    cancelButton().focus();
+    await act(async () => { fireEvent.click(cancelButton()); });
+    expect(retry()).toBeTruthy();
+    expect(document.activeElement).toBe(composer());
   });
 
   it('keeps the pending row after a failed re-read, without throwing', async () => {
@@ -257,18 +311,25 @@ describe('the quota notice row', () => {
     expect(showToast).not.toHaveBeenCalled();
   });
 
-  it('takes the server’s notice when message.updated arrives before the cancel answers', async () => {
+  it.each([
+    ['moves focus to Retry when the page held it', false],
+    ['leaves focus in the composer', true],
+  ])('takes the server’s notice when message.updated arrives before the cancel answers, and %s', async (_case, typing) => {
     let answer!: (response: Response) => void;
     apiFetch.mockReturnValueOnce(new Promise<Response>((resolve) => { answer = resolve; }));
-    const onSettled = vi.fn(async () => undefined);
-    const view = render(row(pendingNotice(), onSettled));
+    const onSettled = vi.fn();
+    const props = { initial: pendingNotice(), restored: restoredNotice(), onSettled };
+    const view = render(<Chat {...props} />);
+    cancelButton().focus();
     fireEvent.click(cancelButton());
-    view.rerender(row(restoredNotice(), onSettled));
+    view.rerender(<Chat {...props} updated={restoredNotice()} />);
     expect(screen.queryByRole('button', { name: '不用继续' })).toBeNull();
     expect(retry()).toBeTruthy();
+    if (typing) composer().focus();
     await act(async () => { answer(CANCELED()); });
     expect(retry()).toBeTruthy();
     expect(showToast).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(typing ? composer() : retry());
   });
 
   it('offers no Continue with Vibey while pending, and gives it back once the notice is restored', () => {
