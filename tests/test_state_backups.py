@@ -1149,6 +1149,36 @@ def test_unstamped_rollback_point_requires_no_cut_evidence(restore_state_dir, se
         assert not conn.execute("SELECT 1 FROM sqlite_schema WHERE name IN ('alembic_version','state_meta')").fetchall()
 
 
+@pytest.mark.parametrize("role", ["service", "ui"])
+def test_restore_fixture_excludes_ambient_processes(monkeypatch, request, role):
+    from types import SimpleNamespace
+
+    from tests.fake_pid_helpers import fake_pid
+    from vibe import runtime
+
+    # Another lane's child can exit between reading its argv and its home.
+    # An unverified candidate must still block real offline maintenance.
+    pid = fake_pid()
+    if role == "service":
+        argv = ["python", str(runtime.get_service_main_path())]
+        reason = "service process"
+    else:
+        argv = ["python", "-c", "from vibe.ui_server import run_ui_server; run_ui_server()"]
+        reason = "Web UI"
+    child = SimpleNamespace(pid=pid, info={"pid": pid, "cmdline": argv}, environ=lambda: {})
+    monkeypatch.setattr(runtime.psutil, "process_iter", lambda attrs: iter([child]))
+    monkeypatch.setattr(runtime, "pid_alive", lambda candidate: candidate == pid)
+    with pytest.raises(runtime.OfflineMaintenanceUnavailable, match=reason):
+        with runtime.offline_maintenance():
+            pytest.fail("could not verify the candidate's home")
+
+    # Install the fixture *after* seeding the ambient process table.
+    db = request.getfixturevalue("restore_state_dir") / "vibe.sqlite"
+    _stamp(db, "20260806_0047")
+    point = create_sqlite_migration_backup(db)
+    assert backups.restore_sqlite_backup(point, db) is not None
+
+
 def test_restoring_a_rollback_point_destroys_neither_side(restore_state_dir: Path) -> None:
     # A restore is a swap, and the property is that both sides survive it. The
     # database being rolled back FROM is the only copy of whatever the failing
@@ -1427,6 +1457,7 @@ def test_repeated_restores_to_one_rollback_point_do_not_grow_the_window(restore_
     assert ("second attempt",) in _db_contents(rollback_point / backups.REPLACED_DATABASE_NAME)[1][1]
 
 
+@pytest.mark.usefixtures("offline_restore_processes")
 @pytest.mark.parametrize("linking_available", [True, False], ids=["same-filesystem", "cross-filesystem"])
 def test_no_rename_a_swap_performs_can_cost_the_live_generation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, linking_available: bool

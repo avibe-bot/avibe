@@ -652,7 +652,20 @@ def historical_parent_writer(precut_registry, historical_parent_graph):
 
 
 @pytest.fixture
-def restore_state_dir(tmp_path, monkeypatch):
+def offline_restore_processes(monkeypatch):
+    # These database tests start no runtimes. Another lane's service/UI can
+    # disappear between argv and environ reads, leaving its home unverifiable.
+    # Keep the real offline guard, locks and pid files, but scope discovery.
+    monkeypatch.setattr(psutil, "process_iter", lambda attrs: iter(()))
+
+
+@pytest.fixture
+def restore_state_dir(managed_state_dir, offline_restore_processes):
+    return managed_state_dir
+
+
+@pytest.fixture
+def managed_state_dir(tmp_path, monkeypatch):
     """Select a real managed layout for tests which exercise offline restoration."""
     home = tmp_path / "données"
     monkeypatch.setenv("AVIBE_HOME", str(home))
