@@ -642,7 +642,7 @@ describe('BoardPhone', () => {
     expect(screen.getByTestId('sheet-host-pm').getAttribute('data-open')).toBe('true');
   });
 
-  it('shows compact head at end of front column for a Bot with asks but no card, omits idle Bots, and flattens Strip dots at 5+ Bots', () => {
+  it('shows a compact head in a phone column only where a Bot has a card, places an ask-only Bot with no card today ONCE in wait, omits idle Bots, and flattens Strip dots at 5+ Bots', () => {
     const fiveBots = [
       makeBot('b1', '伙伴一', '一线'),
       makeBot('b2', '伙伴二', '二线'),
@@ -670,18 +670,26 @@ describe('BoardPhone', () => {
 
     // Column is capped at 448 px (`max-w-md`) for narrow desktop while keeping 85% basis on phone.
     const stuckCol = container.querySelector('[data-live-column="stuck"]') as HTMLElement;
+    const goCol = container.querySelector('[data-live-column="go"]') as HTMLElement;
+    const waitCol = container.querySelector('[data-live-column="wait"]') as HTMLElement;
+    const doneCol = container.querySelector('[data-live-column="done"]') as HTMLElement;
     expect(stuckCol.className).toContain('max-w-md');
-    // b1 has the card; b2 has asks and no card -> compact head in lane order; b3-b5 omitted.
-    expect(stuckCol.querySelector('[data-live-bot="b1"]')).toBeTruthy();
-    const askOnly = stuckCol.querySelector('[data-live-bot="b2"][data-live-asks-only="true"]');
-    expect(askOnly).toBeTruthy();
-    expect(within(askOnly as HTMLElement).getByRole('button', { name: /1 件找你/ })).toBeTruthy();
-    expect(stuckCol.querySelector('[data-live-bot="b3"]')).toBeNull();
+
+    // `stuck` holds ONLY `b1` (which has the stuck card), matching its count of 1.
     expect(
       Array.from(stuckCol.querySelectorAll<HTMLElement>('section[data-live-bot]')).map(
         (el) => el.dataset.liveBot,
       ),
-    ).toEqual(['b1', 'b2']);
+    ).toEqual(['b1']);
+    expect(goCol.querySelector('section[data-live-bot]')).toBeNull();
+    expect(doneCol.querySelector('section[data-live-bot]')).toBeNull();
+
+    // `b2` has asks and NO card anywhere today -> compact head ONCE in `wait` (等待中); b3-b5 omitted everywhere.
+    const askOnly = waitCol.querySelector('[data-live-bot="b2"][data-live-asks-only="true"]');
+    expect(askOnly).toBeTruthy();
+    expect(within(askOnly as HTMLElement).getByRole('button', { name: /1 件找你/ })).toBeTruthy();
+    expect(waitCol.querySelector('[data-live-bot="b3"]')).toBeNull();
+    expect(container.querySelectorAll('section[data-live-bot="b2"]')).toHaveLength(1);
 
     // 5+ Bots flatten Strip cell into one 3-row-capped dot field (`max-h-6 overflow-hidden`).
     const stuckField = container.querySelector('[data-live-strip-field="stuck"]') as HTMLElement;
@@ -691,15 +699,26 @@ describe('BoardPhone', () => {
     expect(stuckField.querySelectorAll('[data-live-session]')).toHaveLength(1);
   });
 
-  it('keeps an ask-only Bot compact head ahead of a later Bot with cards so phone column order equals summary lane order', () => {
-    // Lane 0 (`pm`) has 0 `stuck` sessions and 1 ask; Lane 1 (`cso`) has 1 `stuck` session and 1 ask.
+  it('keeps phone heads only where a Bot has a card and places an ask-only Bot in lane order inside wait', () => {
+    // `pm` has a card in `go` and an ask (NO card in `stuck`, NO card in `wait`).
+    // `ops` has NO card today and 1 ask (placed ONCE in `wait`, ahead of `cso`).
+    // `cso` has a card in `stuck`, a card in `wait`, and 1 ask.
     const vm = deriveBoard({
-      bots: [makeBot('pm', '产品经理', '在带 2.5'), makeBot('cso', '首席安全官', '安全收尾')],
+      bots: [
+        makeBot('pm', '产品经理', '在带 2.5'),
+        makeBot('ops', '运维', '值守'),
+        makeBot('cso', '首席安全官', '安全收尾'),
+      ],
       sessions: [
         makeSession('s_go', 'pm', 'go', { title: '搜索改造' }),
         makeSession('s_stuck', 'cso', 'stuck', { title: '隔离演练' }),
+        makeSession('s_wait', 'cso', 'wait', { title: '密钥轮换', blocked: true }),
       ],
-      asks: [makeAsk('a_pm', 'pm', { when: 'blocked' }), makeAsk('a_cso', 'cso', { when: 'today' })],
+      asks: [
+        makeAsk('a_pm', 'pm', { when: 'blocked' }),
+        makeAsk('a_ops', 'ops', { when: 'today' }),
+        makeAsk('a_cso', 'cso', { when: 'blocked' }),
+      ],
     });
 
     const { container } = render(
@@ -714,15 +733,73 @@ describe('BoardPhone', () => {
       />,
     );
 
-    const stuckCol = container.querySelector('[data-live-column="stuck"]') as HTMLElement;
-    const botOrder = Array.from(stuckCol.querySelectorAll<HTMLElement>('section[data-live-bot]')).map(
-      (el) => ({ bot: el.dataset.liveBot, askOnly: el.dataset.liveAsksOnly ?? null }),
-    );
-    // `pm` (ask-only) stays BEFORE `cso` (with card), matching Glance's Bot order so names/faces never cross.
-    expect(botOrder).toEqual([
-      { bot: 'pm', askOnly: 'true' },
+    const readBots = (phase: string) =>
+      Array.from(
+        container.querySelectorAll<HTMLElement>(`[data-live-column="${phase}"] section[data-live-bot]`),
+      ).map((el) => ({ bot: el.dataset.liveBot, askOnly: el.dataset.liveAsksOnly ?? null }));
+
+    // `stuck` has only `cso`; `pm` (which has a card in `go`) does NOT show in `stuck`.
+    expect(readBots('stuck')).toEqual([{ bot: 'cso', askOnly: null }]);
+    // `go` has only `pm`, carrying its 「1 件找你」 there.
+    expect(readBots('go')).toEqual([{ bot: 'pm', askOnly: null }]);
+    expect(
+      within(container.querySelector('[data-live-column="go"] [data-live-bot="pm"]') as HTMLElement).getByRole(
+        'button',
+        { name: /1 件找你/ },
+      ),
+    ).toBeTruthy();
+    // `wait` has `ops` (ask-only, no card today) BEFORE `cso` (with card), preserving Bot order.
+    expect(readBots('wait')).toEqual([
+      { bot: 'ops', askOnly: 'true' },
       { bot: 'cso', askOnly: null },
     ]);
+    expect(readBots('done')).toEqual([]);
+  });
+
+  it('appends a plus to lane head ask counts on desktop and phone when truncated is set (zh and en)', async () => {
+    const vm = deriveBoard({
+      bots: [makeBot('pm', '产品经理', '在带 2.5')],
+      sessions: [makeSession('s_go', 'pm', 'go', { title: '搜索改造' })],
+      asks: Array.from({ length: 12 }, (_, idx) =>
+        makeAsk(`a_${idx}`, 'pm', { when: 'today', subject: `事项 ${idx}` }),
+      ),
+      asksTruncated: true,
+    });
+
+    const { rerender } = render(
+      <>
+        <Board lanes={vm.lanes} counts={vm.counts} now={NOW} />
+        <BoardPhone
+          lanes={vm.lanes}
+          counts={vm.counts}
+          botCount={vm.botCount}
+          totalSessions={vm.totalSessions}
+          firstNonEmptyPhase={vm.firstNonEmptyPhase}
+          open
+          now={NOW}
+        />
+      </>,
+    );
+
+    expect(screen.getAllByRole('button', { name: /12\+ 件找你/ })).toHaveLength(2);
+
+    await i18n.changeLanguage('en');
+    rerender(
+      <>
+        <Board lanes={vm.lanes} counts={vm.counts} now={NOW} />
+        <BoardPhone
+          lanes={vm.lanes}
+          counts={vm.counts}
+          botCount={vm.botCount}
+          totalSessions={vm.totalSessions}
+          firstNonEmptyPhase={vm.firstNonEmptyPhase}
+          open
+          now={NOW}
+        />
+      </>,
+    );
+    expect(screen.getAllByRole('button', { name: /12\+ for you/ })).toHaveLength(2);
+    await i18n.changeLanguage('zh');
   });
 });
 

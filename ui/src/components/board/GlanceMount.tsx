@@ -48,10 +48,13 @@ function GlanceMountActive({
   const asks = useAsks({ enabled: true });
   const [openLaneKey, setOpenLaneKey] = useState<string | null>(null);
 
-  const keepOtherLane =
-    openLaneKey === OTHER_SESSIONS_LANE_KEY &&
-    asks.lastDismissed !== null &&
-    (asks.lastDismissed.lane_bot_handle ?? asks.lastDismissed.bot_handle) === null;
+  const dismissedLaneKey = asks.lastDismissed
+    ? ((asks.lastDismissed.lane_bot_handle ?? asks.lastDismissed.bot_handle) ??
+      OTHER_SESSIONS_LANE_KEY)
+    : null;
+  const keepLaneKey =
+    openLaneKey !== null && dismissedLaneKey === openLaneKey ? openLaneKey : null;
+  const keepOtherLane = keepLaneKey === OTHER_SESSIONS_LANE_KEY;
 
   const viewModel = useMemo(
     () =>
@@ -60,6 +63,7 @@ function GlanceMountActive({
         sessions: board.sessions,
         asks: asks.rows,
         asksReady: asks.enabled,
+        asksTruncated: asks.truncated,
         avatarFor: (handle) => botForHandle(handle)?.avatar ?? null,
         nameFor: (handle, fallback) => {
           const found = botForHandle(handle);
@@ -67,8 +71,20 @@ function GlanceMountActive({
         },
         otherName: t('live.asks.others'),
         keepOtherLane,
+        keepLaneKey,
       }),
-    [asks.enabled, asks.rows, board.bots, board.sessions, botForHandle, displayName, keepOtherLane, t],
+    [
+      asks.enabled,
+      asks.rows,
+      asks.truncated,
+      board.bots,
+      board.sessions,
+      botForHandle,
+      displayName,
+      keepLaneKey,
+      keepOtherLane,
+      t,
+    ],
   );
 
   const handleOpenAsk = useCallback(
@@ -101,10 +117,7 @@ function GlanceMountActive({
   );
 
   const keepOpenForList =
-    openLaneKey !== null &&
-    (openLaneKey === OTHER_SESSIONS_LANE_KEY
-      ? viewModel.lanes.some((lane) => lane.id === OTHER_SESSIONS_LANE_KEY)
-      : board.bots.some((bot) => bot.handle === openLaneKey));
+    openLaneKey !== null && viewModel.lanes.some((lane) => lane.id === openLaneKey);
 
   // Wait until both `/api/board` and `/api/inbox/envelopes` settle before showing the sheet so it
   // mounts once at its final height instead of popping in and growing a second time.

@@ -6,6 +6,7 @@ import {
   askTail,
   filterAsksByBot,
   formatAskAuthor,
+  formatAskCount,
   groupAsks,
   listed,
   open,
@@ -113,8 +114,9 @@ describe('askCounts and askTail', () => {
       read: 1,
       answered: 1,
       total: 6,
+      truncated: false,
     });
-    expect(askTail(counts)).toEqual({ kind: 'reply', count: 4 });
+    expect(askTail(counts)).toEqual({ kind: 'reply', count: 4, truncated: false });
   });
 
   it('picks the summary tail fallback order: reply -> read -> answered -> null', () => {
@@ -125,12 +127,12 @@ describe('askCounts and askTail', () => {
         makeRow({ message_id: 'r2', expects: 'read' }),
         makeRow({ message_id: 'a1', answered_at: '2026-12-20T11:00:00Z' }),
       ]),
-    ).toEqual({ kind: 'read', count: 2 });
+    ).toEqual({ kind: 'read', count: 2, truncated: false });
     expect(
       askTail([
         makeRow({ message_id: 'a1', answered_at: '2026-12-20T11:00:00Z' }),
       ]),
-    ).toEqual({ kind: 'answered', count: 1 });
+    ).toEqual({ kind: 'answered', count: 1, truncated: false });
   });
 
   it('subtracts already-shown reply lines in tail(rows, shown) and falls back to read/answered when none remain', () => {
@@ -141,11 +143,37 @@ describe('askCounts and askTail', () => {
       makeRow({ message_id: 'r1', expects: 'read' }),
       makeRow({ message_id: 'a1', answered_at: '2026-12-20T11:00:00Z' }),
     ];
-    expect(tail(rows, 2)).toEqual({ kind: 'reply', count: 1 });
-    expect(tail(rows, 3)).toEqual({ kind: 'read', count: 1 });
+    expect(tail(rows, 2)).toEqual({ kind: 'reply', count: 1, truncated: false });
+    expect(tail(rows, 3)).toEqual({ kind: 'read', count: 1, truncated: false });
     expect(open(rows).map((r) => r.message_id)).toEqual(['b1', 't1', 'w1']);
     expect(tierOf(rows[0]!)).toBe('blocked');
     expect(listed(rows).map((r) => r.message_id)).toEqual(['b1', 't1', 'w1', 'r1', 'a1']);
+  });
+
+  it('threads truncated through askCounts, askTail, and formatAskCount without inventing a tail for zero counts', () => {
+    const replyRows = [
+      makeRow({ message_id: 'b1', when: 'blocked' }),
+      makeRow({ message_id: 't1', when: 'today' }),
+      makeRow({ message_id: 'w1', when: 'whenever' }),
+    ];
+    const counts = askCounts(replyRows, true);
+    expect(counts.truncated).toBe(true);
+    expect(askTail(counts, 2)).toEqual({ kind: 'reply', count: 1, truncated: true });
+    expect(askTail(replyRows, 2, true)).toEqual({ kind: 'reply', count: 1, truncated: true });
+    expect(askTail(replyRows, 3, true)).toBeNull();
+
+    const readCounts = askCounts([makeRow({ message_id: 'r1', expects: 'read' })], true);
+    expect(askTail(readCounts)).toEqual({ kind: 'read', count: 1, truncated: true });
+
+    const answeredCounts = askCounts(
+      [makeRow({ message_id: 'a1', answered_at: '2026-12-20T11:00:00Z' })],
+      true,
+    );
+    expect(askTail(answeredCounts)).toEqual({ kind: 'answered', count: 1, truncated: true });
+
+    expect(askTail([], 0, true)).toBeNull();
+    expect(formatAskCount(12, false)).toBe('12');
+    expect(formatAskCount(12, true)).toBe('12+');
   });
 });
 

@@ -18,6 +18,7 @@ export {
   compareAsksNewestFirst,
   filterAsksByBot,
   formatAskAuthor,
+  formatAskCount,
   groupAsks,
   listed,
   open,

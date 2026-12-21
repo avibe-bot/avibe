@@ -10355,6 +10355,7 @@
     "asks.clear": "清掉",
     "asks.cleared": "清掉了「{{subject}}」",
     "asks.undo": "撤销",
+    "asks.truncated": "更早的没有列出",
     "asks.failed.answer": "没发出去，再点一次",
     "asks.failed.dismiss": "没清掉，再点一次",
     "asks.failed.undo": "没撤销，再点一次",

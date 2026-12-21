@@ -54,6 +54,8 @@ export interface AsksListProps {
   lastDismissed?: EnvelopeRow | null;
   /** Latest failed action (`answer`, `dismiss`, or `undo`); renders an inline alert line at the foot. */
   actionError?: AskActionError | null;
+  /** True when the envelope read was truncated; renders a muted notice at the end of the rows. */
+  truncated?: boolean;
   /** Phone layout puts each group name above its rows; desktop puts it in the left gutter. */
   phone?: boolean;
   /** Reference epoch (ms) for relative timestamps. */
@@ -100,6 +102,7 @@ export function AsksList({
   botNameFor,
   lastDismissed = null,
   actionError = null,
+  truncated = false,
   phone = false,
   now,
   exitingIds,
@@ -224,55 +227,71 @@ export function AsksList({
 
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain">
         {visibleGroups.length === 0 ? (
-          <p className={clsx('pb-6 text-scope-lead text-muted', phone ? 'px-5' : 'px-5.5')}>
-            {t('live.clear')}
+          <p
+            data-asks-truncated={truncated ? '' : undefined}
+            className={clsx('pb-6 text-scope-lead text-muted', phone ? 'px-5' : 'px-5.5')}
+          >
+            {truncated ? t('live.asks.truncated') : t('live.clear')}
           </p>
         ) : (
-          visibleGroups.map(({ tier, rows }) => {
-            const headingId = `${listId}-tier-${tier}`;
-            return (
-              <section
-                key={tier}
-                data-tier={tier}
-                className={clsx('flex border-t border-border', phone && 'flex-col')}
+          <>
+            {visibleGroups.map(({ tier, rows }) => {
+              const headingId = `${listId}-tier-${tier}`;
+              return (
+                <section
+                  key={tier}
+                  data-tier={tier}
+                  className={clsx('flex border-t border-border', phone && 'flex-col')}
+                >
+                  <h3
+                    id={headingId}
+                    className={clsx(
+                      'flex shrink-0 items-center gap-1.75 whitespace-nowrap text-scope-sentence leading-5',
+                      isPressingTier(tier) ? 'font-semibold text-foreground' : 'font-medium text-muted',
+                      phone ? 'px-5 pt-3.5' : clsx(isZh ? 'w-23' : 'w-30', 'self-start pl-5.5 pr-3 pt-4'),
+                    )}
+                  >
+                    {isPressingTier(tier) && <WhenMark when={tier} decorative />}
+                    {t(TIER_LABEL_KEY[tier])}
+                  </h3>
+                  <ul
+                    aria-labelledby={headingId}
+                    className="flex min-w-0 flex-1 flex-col divide-y divide-border/70"
+                  >
+                    {rows.map((row) => (
+                      <li key={row.message_id}>
+                        <AsksRow
+                          row={row}
+                          tier={tier}
+                          who={formatAskAuthor(row, {
+                            scopedBotHandle: bot ? bot.handle : undefined,
+                            botNameFor,
+                          })}
+                          phone={phone}
+                          now={now}
+                          exiting={exitingIds?.has(row.message_id) ?? false}
+                          onOpen={onOpen}
+                          onAnswer={handleAnswer}
+                          onDismiss={handleDismiss}
+                        />
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              );
+            })}
+            {truncated && (
+              <p
+                data-asks-truncated=""
+                className={clsx(
+                  'border-t border-border py-3 text-scope-row text-muted',
+                  phone ? 'px-5' : 'px-5.5',
+                )}
               >
-                <h3
-                  id={headingId}
-                  className={clsx(
-                    'flex shrink-0 items-center gap-1.75 whitespace-nowrap text-scope-sentence leading-5',
-                    isPressingTier(tier) ? 'font-semibold text-foreground' : 'font-medium text-muted',
-                    phone ? 'px-5 pt-3.5' : clsx(isZh ? 'w-23' : 'w-30', 'self-start pl-5.5 pr-3 pt-4'),
-                  )}
-                >
-                  {isPressingTier(tier) && <WhenMark when={tier} decorative />}
-                  {t(TIER_LABEL_KEY[tier])}
-                </h3>
-                <ul
-                  aria-labelledby={headingId}
-                  className="flex min-w-0 flex-1 flex-col divide-y divide-border/70"
-                >
-                  {rows.map((row) => (
-                    <li key={row.message_id}>
-                      <AsksRow
-                        row={row}
-                        tier={tier}
-                        who={formatAskAuthor(row, {
-                          scopedBotHandle: bot ? bot.handle : undefined,
-                          botNameFor,
-                        })}
-                        phone={phone}
-                        now={now}
-                        exiting={exitingIds?.has(row.message_id) ?? false}
-                        onOpen={onOpen}
-                        onAnswer={handleAnswer}
-                        onDismiss={handleDismiss}
-                      />
-                    </li>
-                  ))}
-                </ul>
-              </section>
-            );
-          })
+                {t('live.asks.truncated')}
+              </p>
+            )}
+          </>
         )}
       </div>
 

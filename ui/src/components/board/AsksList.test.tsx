@@ -159,6 +159,46 @@ describe('AsksList view', () => {
     expect(exitingWrapper).not.toBeNull();
     expect(exitingWrapper?.contains(screen.getByText('正在离开'))).toBe(true);
   });
+
+  it('draws one muted truncated line at the end of rows above the undo foot in full and Bot lists (zh and en)', async () => {
+    const r1 = row({ message_id: 'm1', subject: '待决事项' });
+    const dismissed = row({ message_id: 'm_cleared', subject: '刚清掉的那条' });
+
+    const { container, rerender } = render(
+      <AsksList
+        groups={groupAsks([r1], NOW)}
+        lastDismissed={dismissed}
+        truncated
+        now={NOW}
+      />,
+    );
+
+    const truncEl = container.querySelector('[data-asks-truncated]') as HTMLElement;
+    const undoEl = container.querySelector('[data-asks-undo]') as HTMLElement;
+    const rowEl = container.querySelector('[data-ask-id="m1"]') as HTMLElement;
+    expect(truncEl).toBeTruthy();
+    expect(truncEl.textContent).toBe('更早的没有列出');
+    // At the end of rows (after the row) and above the undo foot.
+    expect(Boolean(rowEl.compareDocumentPosition(truncEl) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+    expect(Boolean(truncEl.compareDocumentPosition(undoEl) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+
+    // Also renders in a Bot-scoped list and in English.
+    await i18n.changeLanguage('en');
+    rerender(
+      <AsksList
+        groups={groupAsks([r1], NOW)}
+        bot={{ handle: 'pm', name: 'Product Manager', avatar: null }}
+        lastDismissed={dismissed}
+        truncated
+        now={NOW}
+      />,
+    );
+    expect(container.querySelector('[data-asks-truncated]')?.textContent).toBe('Earlier ones are not listed');
+
+    // Absent when truncated is false.
+    rerender(<AsksList groups={groupAsks([r1], NOW)} truncated={false} now={NOW} />);
+    expect(container.querySelector('[data-asks-truncated]')).toBeNull();
+  });
 });
 
 describe('AsksListContainer and AsksListPopover', () => {
@@ -410,5 +450,27 @@ describe('AsksListContainer and AsksListPopover', () => {
     );
     expect(screen.getByRole('heading', { level: 2 }).textContent).toBe('From Other Sessions');
     await i18n.changeLanguage('zh');
+  });
+
+  it('threads truncated from GET /api/inbox/envelopes to both the full list and a Bot list', async () => {
+    const pmAsk = row({ message_id: 'm_pm', lane_bot_handle: 'pm', subject: '截断列表里的事项' });
+    mockApiFetch
+      .mockResolvedValueOnce(jsonResponse({ enabled: true, rows: [pmAsk], truncated: true }))
+      .mockResolvedValueOnce(jsonResponse({ enabled: true, rows: [pmAsk], truncated: true }));
+
+    const { unmount } = render(
+      <MemoryRouter initialEntries={['/inbox']}>
+        <AsksListContainer enabled />
+      </MemoryRouter>,
+    );
+    await waitFor(() => expect(screen.getByText('更早的没有列出')).toBeTruthy());
+    unmount();
+
+    render(
+      <MemoryRouter initialEntries={['/inbox']}>
+        <AsksListContainer botHandle="pm" enabled />
+      </MemoryRouter>,
+    );
+    await waitFor(() => expect(screen.getByText('更早的没有列出')).toBeTruthy());
   });
 });
