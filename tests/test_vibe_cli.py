@@ -1409,8 +1409,10 @@ def test_stop_targets_the_agent_home_not_a_shared_session_name(tmp_path, monkeyp
     monkeypatch.setenv("AVIBE_BUILTIN_SKILLS_ROOT", "")  # No catalog: a copied row alone proves nothing.
     assert cli.cmd_stop() == 0
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "empty"))
+    # Isolate the new check: Desktop's own target probe can initialize runtime directories.
+    monkeypatch.setattr(runtime, "desktop_managed_target_state", lambda **kw: "absent")
     assert cli.cmd_stop() == 0
-    assert not paths.get_sqlite_state_path().exists()
+    assert not paths.get_vibe_remote_dir().exists()
     assert stops == [home, home, home, paths.get_vibe_remote_dir()]
 
 

@@ -13897,7 +13897,15 @@ def _agent_session_in_stop_home() -> str | None:
     # A copied home can have identical Session rows and stale pidfiles, but not the lock.
     from vibe import runtime
 
-    holder = runtime.service_lock_holder_pid()
+    # The usual service_lock_holder_pid() prepares the home, even for an empty guest.
+    try:
+        with runtime.get_service_lock_path().open("r", encoding="utf-8") as lock:
+            if runtime._take_lock_file(lock):
+                runtime._unlock_file(lock)
+                return None
+            holder = runtime._lock_file_pid(lock)
+    except (OSError, UnicodeError):
+        return None
     return session_id if holder is not None and holder in runtime._own_lineage() else None
 
 
