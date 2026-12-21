@@ -6060,7 +6060,8 @@ class SessionTurnManager:
                 self._settle_agent_run_ids_from_terminal_turn(accepted_run_ids, terminal_target)
                 # The source's snapshot cannot settle a late receipt transferred
                 # to a quota successor which has itself already ended.
-                if (json.loads(terminal_target.get("terminal_evidence_json") or "{}").get("ending") or {}).get("quota_delivery_id"):
+                ending = delivery_store._json_object(terminal_target.get("terminal_evidence_json")).get("ending")
+                if isinstance(ending, dict) and ending.get("quota_delivery_id"):
                     with self._sqlite_engine().connect() as conn:
                         successors = delivery_store.terminal_successors(conn, accepted_run_ids, target_turn_id)
                     for successor, ids in successors:
@@ -8800,7 +8801,7 @@ class SessionTurnManager:
                                 and settled_by == SETTLED_BY_STOPPED):
                             from storage.quota_callers import stop_outcomes
 
-                            stop_outcomes(conn, initial_batch[0])
+                            stop_outcomes(conn, initial_batch[0], inline_return=(evidence or {}).get("inline_return"))
                         for initial in initial_batch:
                             receipt = {"kind": evidence_kind, **(evidence or {})}
                             if (
@@ -14627,7 +14628,10 @@ class SessionTurnManager:
                 and owner["start_receipt_outcome"] is None and owner["initial_delivery_id"].startswith("~quota_")):
             terminal = await self._terminalize_durable_turn_async(
                 owner["id"], "not_written", settled_by=SETTLED_BY_STOPPED,
-                evidence_kind="quota_run_stop_before_fence", evidence={"run_id": normalized_agent_run_id},
+                evidence_kind="quota_run_stop_before_fence", evidence={
+                    "run_id": normalized_agent_run_id,
+                    "inline_return": normalized_agent_run_id if suppress_callback else None,
+                },
                 expected_start_attempt_id=owner["start_attempt_id"], retire_unwritten_attempt_outcome="canceled",
             )
             if terminal.get("changed"):

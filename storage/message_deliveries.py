@@ -1315,6 +1315,7 @@ def cas_delivery(
     expected_states: Iterable[str],
     values: dict[str, Any],
     history_event: dict[str, Any] | None = None,
+    inline_return: str | None = None,
 ) -> dict[str, Any] | None:
     current = get_delivery(conn, delivery_id)
     if current is None or int(current["version"]) != expected_version:
@@ -1349,7 +1350,7 @@ def cas_delivery(
             and current.get("dedupe_key") == f"quota:{current['session_id']}"):
         from storage.quota_callers import stop
 
-        stop(conn, current)
+        stop(conn, current, inline_return=inline_return)
     return get_delivery(conn, delivery_id) if result.rowcount == 1 else None
 
 
@@ -3113,7 +3114,15 @@ def carry_accepted_inputs(
             joined = quota_callers.join_late(conn, owner, row, ending)
         else:
             joined = False
-        if envelope is not None and (quota_owned or joined):
+        # A refused transfer is not authority to re-enqueue the prompt as a
+        # Run-less outage carry. In particular, a replay can reach this writer
+        # after the original Run has already been reported terminal.
+        closed_quota_input = (
+            envelope is not None and not quota_owned and isinstance(ending, dict)
+            and ending.get("cause") == "quota_cut" and agent_run_ids_for_delivery(conn, row)
+            and not _carriable_run_ids(conn, row)
+        )
+        if envelope is not None and (quota_owned or joined or closed_quota_input):
             # The accepted input stays in context. The quota owner sends only
             # facts; discard the carry envelope rather than creating a replay.
             conn.execute(update(message_deliveries).where(message_deliveries.c.id == row["id"]).values(
@@ -3679,6 +3688,7 @@ def retire_queued_with_run(
         delivery is None
         or delivery["session_id"] != session_id
         or delivery["state"] != "queued"
+        or is_quota_row(delivery)
     ):
         return False
     run_ids = agent_run_ids_for_delivery(conn, delivery)
@@ -3800,7 +3810,9 @@ def retire_reserved(
     return updated is not None
 
 
-def retire_not_written(conn: Connection, session_id: str, delivery_id: str, *, reason: str) -> bool:
+def retire_not_written(
+    conn: Connection, session_id: str, delivery_id: str, *, reason: str, inline_return: str | None = None,
+) -> bool:
     delivery = get_delivery(conn, delivery_id)
     if (
         delivery is None
@@ -3828,6 +3840,7 @@ def retire_not_written(conn: Connection, session_id: str, delivery_id: str, *, r
             "current_attempt_opened_at": None,
         },
         history_event={"kind": "retire", "reason": reason},
+        inline_return=inline_return,
     )
     return updated is not None
 
@@ -3836,6 +3849,8 @@ def retire_for_run_cancellation(
     conn: Connection,
     session_id: str,
     delivery_id: str,
+    *,
+    inline_return: str | None = None,
 ) -> bool:
     """Retire an exact Run input only when its state proves no native side effect."""
 
@@ -3853,6 +3868,7 @@ def retire_for_run_cancellation(
         session_id,
         delivery_id,
         reason="agent_run_canceled_before_native_write",
+        inline_return=inline_return,
     ):
         return True
     delivery = get_delivery(conn, delivery_id)
@@ -3945,7 +3961,11 @@ def retire_for_archive(conn: Connection, session_id: str) -> dict[str, Any]:
     ]
     retired = 0
     retired_delivery_ids: list[str] = []
+    # The leader retires its own members; do not let SQLite's scan order
+    # retire a member first and split the group.
     for row in rows:
+        if is_quota_row(row) and (turn_carry(row) or {}).get("quota_leader"):
+            continue
         if cas_delivery(
             conn,
             str(row["id"]),

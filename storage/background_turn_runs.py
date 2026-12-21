@@ -570,9 +570,10 @@ def apply_live_agent_run_cancellation_in_connection(
                 conn,
                 normalized_session_id,
                 delivery_id,
+                inline_return=normalized_run_id if suppress_callback else None,
             ):
                 bg._defer_queue_updated_from_connection(conn, normalized_session_id)
-                if bg._json_loads(row["metadata_json"], {}).get("quota_wait"):
+                if delivery_store._json_object(row["metadata_json"]).get("quota_wait"):
                     return "run_detached"  # Group retirement already committed its outcome.
         values.update(status="canceled", completed_at=now)
     callback_session_id = str(row["callback_session_id"] or "").strip()

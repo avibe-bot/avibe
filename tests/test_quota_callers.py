@@ -97,9 +97,17 @@ def test_one_claim_one_message_two_live_runs_and_one_outcome_each(callers):
         _accept(h, h.requests.claim(notice.id))
         assert _pair(h, sender=notice.session_id)["state"] == "open"
         assert not _pair(h, sender="sesB", recipient=notice.session_id)
+    from vibe import cli
+
+    page = h.bg.list_runs_page(page_request=None)
+    live = {item["id"]: cli._cli_run_result_payload(h.requests, item, brief=True).get("wait_state")
+            for item in page.items if item["id"] in ids}
+    assert live == dict.fromkeys(ids, "waiting_for_quota")
     with h.engine.connect() as conn:
         assert not store.list_queued(conn, "sesB")
         assert not store.claimable_fifo_head(conn, "sesB")
+        held = quota.pending(conn, "sesB")
+        assert not store.retire_queued_with_run(conn, "sesB", held["id"])
         assert len(store.outage_holds(conn, ("vibey", "fixture-model"))) == 1
     trial = claim(h)
     with h.engine.connect() as conn:
@@ -111,6 +119,7 @@ def test_one_claim_one_message_two_live_runs_and_one_outcome_each(callers):
     h.gate._terminalize_durable_turn(trial, "not_written", settled_by="pre_write_failure", evidence_kind="fixture")
     trial = claim(h)
     accepted = accept(h, trial)
+    assert all(not h.requests.get_run(rid).get("wait_state") for rid in ids)
     assert len(accepted) == 2 and accepted[0]["message_id"] == accepted[1]["message_id"]
     with h.engine.connect() as conn:
         assert store.accepted_agent_run_ids_for_turn(conn, trial) == ids
@@ -130,6 +139,19 @@ def test_one_claim_one_message_two_live_runs_and_one_outcome_each(callers):
     assert all(h.requests.get_run(rid)["result_text"] == "successor reply" for rid in ids)
 
 
+def cancel_as(h, run_id, caller):
+    from types import SimpleNamespace
+    from vibe.cli_data_runs import _runs_cancel
+
+    invocation = SimpleNamespace(stores=SimpleNamespace(request_store=h.requests, session_turns=h.gate),
+                                 caller_env={"AVIBE_SESSION_ID": caller})
+    command = _runs_cancel(SimpleNamespace(run_id=run_id), invocation)
+    result = asyncio.run(command())
+    assert result["cancel_code"] == "run_canceled_without_live_stop", result
+    assert result["run"]["status"] == "canceled"
+    assert "was stopped while it waited for quota" in result["run"]["result_text"]
+
+
 @pytest.mark.parametrize("path", ["store", "owner", "session", "claimed", "claimed_session"])
 def test_cancel_any_member_stops_the_whole_wait_and_suppresses_stale_notices(callers, path):
     h = callers
@@ -142,8 +164,7 @@ def test_cancel_any_member_stops_the_whole_wait_and_suppresses_stale_notices(cal
     if path == "store":
         assert h.requests.cancel_run(second.id, suppress_callback=True)
     elif path in {"owner", "claimed"}:
-        result = asyncio.run(h.gate.cancel("sesB", agent_run_id=second.id, suppress_callback=True))
-        assert result["ok"], result
+        cancel_as(h, second.id, "sesC")
     else:
         assert asyncio.run(h.gate.cancel("sesB"))["ok"]
     assert not quota.cancel_queued(h.engine, "sesB")
@@ -152,7 +173,8 @@ def test_cancel_any_member_stops_the_whole_wait_and_suppresses_stale_notices(cal
         saved = h.requests.get_run(request.id)
         assert saved["status"] == "canceled" and "was stopped while it waited for quota" in saved["result_text"]
         assert not h.lane._notify(_pair(h, sender=notice.session_id))
-    assert [row.session_id for row in events(h, "stopped")] == ["sesA", "sesC"]
+    # A sender who canceled got the outcome inline; other callers get one return.
+    assert [row.session_id for row in events(h, "stopped")] == (["sesA", "sesC"] if "session" in path else ["sesA"])
     assert not h.requests.list_pending_callbacks()
     with h.engine.connect() as conn:
         assert not quota.pending(conn, "sesB") and not store.outage_holds(conn, ("vibey", "fixture-model"))
@@ -188,7 +210,7 @@ def test_terminal_waiter_or_detached_return_but_not_both(callers, mode):
     assert not h.requests.list_pending_callbacks()
 
 
-@pytest.mark.parametrize("fault", ["before", "after", "terminal"])
+@pytest.mark.parametrize("fault", ["before", "after", "transferred", "terminal"])
 def test_no_wait_for_terminal_or_failed_reservation(callers, monkeypatch, fault):
     from storage import quota_callers
 
@@ -198,6 +220,14 @@ def test_no_wait_for_terminal_or_failed_reservation(callers, monkeypatch, fault)
     if fault == "terminal":
         h.bg.record_turn_run_outputs([run.id], output_id="terminal", text="failed", terminal_status="failed",
                                      provenance={"turn_id": turn})
+    elif fault == "transferred":
+        transfer = quota_callers.transfer
+
+        def crash_after_transfer(*args):
+            transfer(*args)
+            raise RuntimeError("crash after ownership change")
+
+        monkeypatch.setattr(quota_callers, "transfer", crash_after_transfer)
     else:
         notify = quota_callers._notify
 
@@ -207,7 +237,16 @@ def test_no_wait_for_terminal_or_failed_reservation(callers, monkeypatch, fault)
             raise RuntimeError("notification fault")
 
         monkeypatch.setattr(quota_callers, "_notify", crash)
-    cut(h, turn)
+    if fault == "terminal":
+        with h.engine.begin() as conn:
+            store.terminalize_turn(conn, turn, outcome="failed", settled_by="terminal_result", evidence_kind="terminal_result",
+                                   evidence={**_evidence(backend="vibey"), "output_provenance": {
+                                       "unprocessed_model_route_failure": True, "outage_route": ["vibey", "fixture-model"],
+                                   }})
+            assert not store.outage_holds(conn, ("vibey", "fixture-model"))
+            assert not store.list_queued(conn, "sesB")
+    else:
+        cut(h, turn)
     assert h.requests.get_run(run.id)["status"] == "failed"
     assert not events(h, "waiting") and len(h.requests.list_pending_callbacks()) == 1
     with h.engine.connect() as conn:
@@ -216,7 +255,7 @@ def test_no_wait_for_terminal_or_failed_reservation(callers, monkeypatch, fault)
 
 
 @pytest.mark.parametrize("kind", ["watch", "scheduled"])
-@pytest.mark.parametrize("outcome", ["failed", "succeeded", "canceled", "self"])
+@pytest.mark.parametrize("outcome", ["failed", "succeeded", "canceled", "external_stop", "self"])
 def test_automatic_fire_uses_original_failure_owner_or_result_destination(callers, kind, outcome):
     from core.scheduled_tasks_models import TaskExecutionRequest
     from storage.background import snapshot_task_failure_owner
@@ -231,10 +270,20 @@ def test_automatic_fire_uses_original_failure_owner_or_result_destination(caller
                                 metadata=metadata, deliver_key="avibe::channel::sesC")
     h.requests.enqueue(fire)
     cut(h, _accept(h, fire, finish=False))
-    assert [row.session_id for row in events(h, "waiting")] == ([] if outcome == "self" else ["sesA"])
-    if outcome == "canceled":
+    notices = events(h, "waiting")
+    assert [row.session_id for row in notices] == ([] if outcome == "self" else ["sesA"])
+    if notices:
+        assert notices[0].prompt.endswith("It continues by itself when its route is available again.\n"
+                                          "To end it instead: `vibe runs cancel fire`.")
+    if outcome == "external_stop":
         assert h.requests.cancel_run(fire.id)
         assert [row.session_id for row in events(h, "stopped")] == ["sesA"]
+        return
+    if outcome == "canceled":
+        cancel_as(h, fire.id, "sesA")
+        assert not events(h, "stopped") and not h.requests.claim(notices[0].id)
+        with h.engine.connect() as conn:
+            assert not quota.pending(conn, "sesB") and not store.outage_holds(conn, ("vibey", "fixture-model"))
         return
     trial = claim(h)
     accept(h, trial)
@@ -282,12 +331,15 @@ def test_stop_during_sync_wait_has_one_terminal_reader(callers, outcome):
     h = callers
     run = dispatch(h, sync=True)
     cut(h, _accept(h, run, finish=False))
-    assert h.requests.cancel_run(run.id, suppress_callback=True)
+    # Stop came from outside the waiting caller (no inline cancel response).
+    assert h.requests.cancel_run(run.id)
     saved = h.requests.get_run(run.id)
     assert "was stopped while it waited" in saved["result_text"]
     assert not events(h, "stopped")
     if outcome == "ack":
         h.requests.record_sync_return(run.id)
+        # A stale detach handoff after the terminal read must not duplicate it.
+        h.requests.mark_callback_pending(run.id, deliver_result=True)
     else:
         h.requests.mark_callback_pending(run.id)
     for callback in h.requests.list_pending_callbacks():

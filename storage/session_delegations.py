@@ -285,17 +285,20 @@ def acknowledge_sync_return(engine, run_id: str) -> None:
     with run_update_event_transaction(engine) as conn:
         reserve_write_lock(conn)
         run = conn.execute(select(
-            agent_runs.c.source_actor, agent_runs.c.session_id, agent_runs.c.metadata_json,
+            agent_runs.c.source_actor, agent_runs.c.session_id, agent_runs.c.metadata_json, message_deliveries.c.state,
         ).select_from(agent_runs.join(message_deliveries, agent_runs.c.delivery_id == message_deliveries.c.id)).where(
             agent_runs.c.id == run_id, agent_runs.c.source_kind == "agent",
-            agent_runs.c.status.in_(("succeeded", "failed", "canceled")), message_deliveries.c.state == "accepted",
+            agent_runs.c.status.in_(("succeeded", "failed", "canceled")),
         )).mappings().first()
         if run is not None:
             metadata = _object(run["metadata_json"])
-            if metadata.get("quota_wait"):
+            if metadata.get("quota_wait") and (run["state"] == "accepted" or metadata.get("quota_stopped")):
                 conn.execute(update(agent_runs).where(agent_runs.c.id == run_id).values(
                     metadata_json=json.dumps({**metadata, "quota_sync_read": True}), callback_status="skipped",
                 ))
+            if run["state"] != "accepted":
+                # Stop retired its own pair. Never answer a newer dispatch.
+                return
             conn.execute(update(session_delegations).where(
                 session_delegations.c.sender_session_id == run["source_actor"],
                 session_delegations.c.recipient_session_id == run["session_id"],

@@ -3978,13 +3978,6 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
             # The shell consumes the same registry-backed category as Inbox,
             # never a scope heuristic. No concrete Bot Session means session.
             run["notification_category"] = row["notification_category"]
-            wait = (run.get("metadata") or {}).get("quota_wait")
-            if isinstance(wait, dict) and run["status"] in {"queued", "running"}:
-                from storage.quota_continuations import pending
-
-                owner = pending(conn, run["session_id"])
-                if owner and owner["id"] == wait.get("leader"):
-                    run["wait_state"] = "waiting_for_quota"
             return self._enrich_runs([run], conn)[0]
 
     def watch_fence_run(self, run_id: str) -> Optional[dict[str, Any]]:
@@ -4107,8 +4100,9 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                     conn,
                     str(row["session_id"] or ""),
                     delivery_id,
+                    inline_return=run_id if suppress_callback else None,
                 )
-                if retired_delivery and _json_loads(row["metadata_json"], {}).get("quota_wait"):
+                if retired_delivery and message_deliveries._json_object(row["metadata_json"]).get("quota_wait"):
                     return True  # Group retirement also owns every terminal return.
             # Once a Delivery exists its matrix policy outranks a stale Run
             # projection. A Turn-owned Delivery may have written natively and
@@ -7449,14 +7443,31 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
         workbench session stays linkable and an IM session stays labelled),
         plus the originating definition's name.
 
-        Batched by construction — three queries for the whole page regardless
-        of its size — because the list endpoint pages 30 rows at a time and a
-        per-row resolve would be 60+ round trips. Sites are grouped by source
+        Batched by construction — three queries plus a bounded hold lookup
+        only on pages containing quota participants — because the list endpoint
+        pages 30 rows at a time and a per-row resolve would be 60+ round trips. Sites are grouped by source
         rather than resolved one at a time, so adding a site to
         ``_RUN_PROJECTIONS`` costs no extra round trip.
         """
         if not runs:
             return runs
+        waits = [
+            (run, wait["leader"]) for run in runs
+            if run["status"] in ("queued", "running") and isinstance(metadata := run.get("metadata"), dict)
+            and isinstance(wait := metadata.get("quota_wait"), dict) and isinstance(wait.get("leader"), str)
+        ]
+        if waits:
+            from storage.state_switches import quota_auto_continue_enabled
+
+            if quota_auto_continue_enabled(conn):
+                c = message_deliveries.c
+                held = set(conn.execute(select(c.session_id, c.id).where(
+                    c.id.in_({leader for _, leader in waits}), c.state.in_(("queued", "claimed")),
+                    c.dedupe_key == "quota:" + c.session_id,
+                )))
+                for run, leader in waits:
+                    if (run["session_id"], leader) in held:
+                        run["wait_state"] = "waiting_for_quota"
         session_sites = [site for site in _RUN_PROJECTIONS if site.source == "session"]
         definition_sites = [site for site in _RUN_PROJECTIONS if site.source == "definition"]
         try:

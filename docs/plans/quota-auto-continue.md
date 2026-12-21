@@ -85,6 +85,7 @@ Call beside `core/message_dispatcher.py:3238–3251,3284–3299` only on the cur
 ## Stated limits and open checks
 
 - **Q3 · Caller retention.** The terminal writer makes the transfer decision, not the earlier Run-output writer. The original Runs remain live, one per Delivery; a re-cut carries their original status-notice receipt. A status still pending when its delegation closes is suppressed. A status already accepted is history. Unavailable or self-bound Sessions do not receive a new cross-Session callback. The existing latest-open-pair rule still applies to repeated dispatches from one sender. A failed reservation rolls back the optional work, not the Turn ending.
+- A Task/Watch failure owner learns about the wait without a promise of receiving the result. Success still follows the original result destination. A caller canceling its own Run gets the stopped outcome in the command response; other waiting callers get their own returns. Membership is checked against the exact recorded group. Manual database edits that remove or split members are outside automatic recovery.
 - **Still to exercise before enablement:** real backend and IM routing, including a mixed two-caller Turn across service restart, a detached sync waiter, a delayed status, cancellation on both sides of the native fence, and Task/Watch result destinations. These are not delivery acknowledgements from a transport. This change does not exempt unstarted followers from expiry or implement the separate automatic-firing bound.
 
 ## Proof required (not run)

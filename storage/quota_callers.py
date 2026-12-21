@@ -14,11 +14,15 @@ from storage.models import agent_runs, message_deliveries, session_delegations
 Row = dict[str, Any]
 LIVE = ("queued", "pending", "running", "processing")
 MEMBER = "quota-member:"
-WAITING = (
+AUTOMATIC = ("scheduled", "task_run", "watch")
+
+WAITING_PREFIX = (
     "#<{session}> was cut at {cut_at}: the quota of {cause_source} ran out. "
-    "It continues by itself when its route is available again{expected}; its result comes to you then.\n"
-    "To end it instead: `vibe runs cancel {run_id}`."
+    "It continues by itself when its route is available again{expected}"
 )
+CANCEL = "\nTo end it instead: `vibe runs cancel {run_id}`."
+WAITING = WAITING_PREFIX + "; its result comes to you then." + CANCEL
+WAITING_FOR_FIRE = WAITING_PREFIX + "." + CANCEL
 EXPECTED = ", expected {reset_at}"
 STOPPED = (
     "#<{session}> was stopped while it waited for quota and will not continue. "
@@ -46,7 +50,7 @@ def _destination(conn: Connection, run: Row) -> tuple[str | None, Any]:
     metadata = store._json_object(run["metadata_json"])
     if metadata.get("no_reply") or not _open(conn, run):
         return None, None
-    if run["run_type"] in {"scheduled", "task_run", "watch"}:
+    if run["run_type"] in AUTOMATIC:
         caller, authority = ScheduledTaskService._definition_failure_owner({**run, "metadata": metadata})
     elif run["source_kind"] == "agent":
         caller = run["callback_session_id"] or run["source_actor"]
@@ -188,7 +192,8 @@ def transfer(conn: Connection, owner: Row, runs: list[Row], cut: Row) -> None:
         waiting = prior.get("notice")
         if not waiting and owner["state"] != "accepted":
             reset = cut.get("reset_at")
-            waiting = _notify(conn, run, "waiting", WAITING.format(
+            template = WAITING_FOR_FIRE if run["run_type"] in AUTOMATIC else WAITING
+            waiting = _notify(conn, run, "waiting", template.format(
                 session=run["session_id"], cut_at=_time(cut["at"]), run_id=rid,
                 cause_source=" ".join(cut["source_label"].splitlines()),
                 expected=EXPECTED.format(reset_at=_time(reset)) if reset and store._utc_instant(reset) > store._utc_instant(cut["at"]) else "",
@@ -232,16 +237,16 @@ def join_late(conn: Connection, owner: Row, row: Row, cut: Row) -> bool:
         return False
 
 
-def stop(conn: Connection, owner: Row) -> None:
+def stop(conn: Connection, owner: Row, *, inline_return: str | None) -> None:
     """The exact queued group is retired before any ordinary single-Run cancel."""
     rows = group(conn, owner)
     for member in rows[1:]:
         if not store.retire_not_written(conn, member["session_id"], member["id"], reason="quota_continuation_stopped"):
             raise RuntimeError("lost quota retirement")
-    stop_outcomes(conn, owner)
+    stop_outcomes(conn, owner, inline_return=inline_return)
 
 
-def stop_outcomes(conn: Connection, owner: Row) -> None:
+def stop_outcomes(conn: Connection, owner: Row, *, inline_return: str | None = None) -> None:
     from storage.background import _defer_run_ids_updated_from_connection
 
     now = store.turn_now_iso()
@@ -253,8 +258,11 @@ def stop_outcomes(conn: Connection, owner: Row) -> None:
         metadata = store._json_object(run["metadata_json"])
         outcome = STOPPED.format(session=owner["session_id"], cut_at=_time(metadata["quota_wait"]["at"]))
         metadata["quota_stopped"] = True
-        sync = run["callback_session_id"] and run["callback_status"] is None
-        callback = None if sync else _notify(conn, run, "stopped", outcome)
+        if rid == inline_return:
+            # The sender's cancel command returns this exact outcome itself.
+            metadata["quota_sync_read"] = True
+        sync = run["callback_session_id"] and run["callback_status"] is None and rid != inline_return
+        callback = None if sync or rid == inline_return else _notify(conn, run, "stopped", outcome)
         conn.execute(update(agent_runs).where(agent_runs.c.id == rid).values(
             status="canceled", cancel_requested=1, cancel_requested_at=now, updated_at=now, completed_at=now,
             result_text=outcome, metadata_json=store._canonical_json(metadata), callback_run_id=callback,
