@@ -1,0 +1,1806 @@
+"""Hosted macOS signed-DMG RC8 migration proof runner (`mode=rc8_proof` / `rc8_migration_rows`).
+
+Exercises all signed-DMG macOS acceptance rows on ephemeral hosted `macos-26` using
+pure-stdlib ctypes macOS Accessibility (`scripts/macos_ax_helper.py`), real `install.sh`,
+real `vibe`, and real signed/notarized `Avibe.app` binaries with zero screenshots:
+
+- R1a (`r1a_script_home_accept`): Running script home -> Ask appears once -> AX click
+  "Switch to Desktop" -> 3 take-over steps -> completion toast -> Desktop manages Runtime,
+  terminal `vibe` trampoline works & `vibe stop` refuses (exit 3), Settings > General shows
+  "On", relaunch shows 0 ask.
+- R1b (`r1b_script_home_decline_and_settings`): Running script home -> Ask appears once ->
+  AX click "Not now" -> dialog closes, `offer_dismissed=true`, relaunch shows 0 ask ->
+  Settings > General shows take-over row -> AX click Settings row re-opens Ask dialog ->
+  dismissing leaves script service untouched.
+- R2 (`r2_desktop_only_home`): Fresh Desktop-only home starts cleanly -> Workbench +
+  Settings > General + Desktop-shell settings hydrated -> 0 ask, 0 take-over row, and
+  0 `desktop-migration.json` created.
+- R3 (`r3_unrecovered_fault_and_literal_recovery`): Real host-level filesystem fault
+  (`$AVIBE_HOME/attachments` replaced with a regular file after attach) + live AX click
+  "Switch to Desktop" -> real binary writes `in_progress`, stops script service, fails
+  `start_bundled` and rollback `start_script` -> `migration.rollback outcome=incomplete` ->
+  exact state-table `takeover_unrecovered_cli` card shown with `in_progress` preserved ->
+  clearing the obstruction and literally following the card (`vibe start` + AX click `#retry`)
+  clears `in_progress` and exits the card onto hydrated Workbench (and stays there on relaunch).
+- R5 (`r5_desktop_upgrade_from_prev`): Existing Desktop-only home created by prior signed
+  Desktop (e.g. rc7) upgraded/handed over by candidate signed Desktop (e.g. rc8) ->
+  candidate Runtime serves, Workbench + Settings > General hydrated, 0 ask, 0 take-over row,
+  and 0 `desktop-migration.json` created.
+- R6 (`r6_lock_30s_migrating_card`): Fresh Desktop home with `fcntl.flock(LOCK_EX)` held on
+  `$AVIBE_HOME/state/migration.lock` for 30s -> `/ready` answers HTTP 503 `database_migrating`
+  and Desktop bootstrap card shows its second line after `SLOW_START_MS=15s` without `#retry` ->
+  releasing the lock causes Desktop to open hydrated Workbench by itself (0 clicks), with
+  0 `desktop-migration.json` created.
+"""
+from __future__ import annotations
+
+import ctypes
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import time
+from typing import Any
+import urllib.error
+import urllib.request
+
+try:
+    from scripts import macos_ax_helper as ax_helper
+    from scripts import smoke_desktop_case_d as case_d
+    from scripts import smoke_desktop_first_open_attach as base
+    from scripts import smoke_desktop_migration_matrix as matrix
+    from scripts import smoke_desktop_migration_smoke as mig
+    from scripts import smoke_published_intel_desktop as intel_smoke
+except ImportError:  # pragma: no cover - direct invocation from scripts/
+    import macos_ax_helper as ax_helper  # type: ignore[no-redef]
+    import smoke_desktop_case_d as case_d  # type: ignore[no-redef]
+    import smoke_desktop_first_open_attach as base  # type: ignore[no-redef]
+    import smoke_desktop_migration_matrix as matrix  # type: ignore[no-redef]
+    import smoke_desktop_migration_smoke as mig  # type: ignore[no-redef]
+    import smoke_published_intel_desktop as intel_smoke  # type: ignore[no-redef]
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+K_CG_EVENT_FLAG_MASK_COMMAND = 0x100000
+K_CG_HID_EVENT_TAP = 0
+COMMA_KEYCODE = 43
+LOCK_HOLD_SECONDS = 30.0
+R6_STARTUP_DEADLINE_SECONDS = 180.0
+R6_SECOND_LINE_SLACK_SECONDS = 15.0
+MIN_WORKBENCH_WEB_NODES = 25
+
+
+def _lookup_dotted(obj: dict[str, Any], dotted: str) -> str:
+    cur: Any = obj
+    for seg in dotted.split("."):
+        if not isinstance(cur, dict) or seg not in cur:
+            raise ValueError(f"Missing i18n key: {dotted}")
+        cur = cur[seg]
+    if not isinstance(cur, str) or not cur.strip():
+        raise ValueError(f"Non-string/empty i18n key: {dotted}")
+    return cur.strip()
+
+
+def load_rc8_i18n_contract(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
+    """Read all user-facing UI strings directly from `ui/src/i18n/{en,zh}.json`."""
+    en = json.loads((repo_root / "ui/src/i18n/en.json").read_text(encoding="utf-8"))
+    zh = json.loads((repo_root / "ui/src/i18n/zh.json").read_text(encoding="utf-8"))
+
+    forbidden_keys = (
+        "desktopTakeover.dialog.title",
+        "desktopTakeover.dialog.accept",
+        "desktopTakeover.dialog.decline",
+        "desktopTakeover.dialog.bodyFirst",
+        "desktopTakeover.settings.title",
+        "desktopTakeover.settings.action",
+        "desktopTakeover.settings.managedDescription",
+    )
+    forbidden_takeover_labels: list[str] = []
+    for catalog in (en, zh):
+        for key in forbidden_keys:
+            val = _lookup_dotted(catalog, key)
+            if val not in forbidden_takeover_labels:
+                forbidden_takeover_labels.append(val)
+
+    return {
+        "dialog_title": _lookup_dotted(en, "desktopTakeover.dialog.title"),
+        "dialog_accept": _lookup_dotted(en, "desktopTakeover.dialog.accept"),
+        "dialog_decline": _lookup_dotted(en, "desktopTakeover.dialog.decline"),
+        "dialog_body_first": _lookup_dotted(en, "desktopTakeover.dialog.bodyFirst"),
+        "toast_finished": _lookup_dotted(en, "desktopTakeover.toast.finished"),
+        "settings_title": _lookup_dotted(en, "desktopTakeover.settings.title"),
+        "settings_action": _lookup_dotted(en, "desktopTakeover.settings.action"),
+        "settings_managed": _lookup_dotted(en, "desktopTakeover.settings.managed"),
+        "settings_managed_description": _lookup_dotted(en, "desktopTakeover.settings.managedDescription"),
+        "progress_stopping": _lookup_dotted(en, "desktopBootstrap.notices.takeover_stopping"),
+        "progress_starting": _lookup_dotted(en, "desktopBootstrap.notices.takeover_starting"),
+        "progress_updating_cli": _lookup_dotted(en, "desktopBootstrap.notices.takeover_updating_cli"),
+        "unrecovered_cli_do": _lookup_dotted(en, "desktopBootstrap.notices.takeover_unrecovered_cli.do"),
+        "unrecovered_cli_why": _lookup_dotted(en, "desktopBootstrap.notices.takeover_unrecovered_cli.why"),
+        "bootstrap_retry": _lookup_dotted(en, "desktopBootstrap.retry"),
+        "bootstrap_starting": _lookup_dotted(en, "desktopBootstrap.notices.starting"),
+        "bootstrap_database_migrating": _lookup_dotted(en, "desktopBootstrap.notices.database_migrating"),
+        "settings_general_language": _lookup_dotted(en, "settings.general.languageTitle"),
+        "settings_general_appearance": _lookup_dotted(en, "settings.general.appearanceTitle"),
+        "settings_general_autosaved": _lookup_dotted(en, "settings.general.autosaved"),
+        "settings_general_remote_installs": _lookup_dotted(en, "settings.general.remoteInstallTitle"),
+        "settings_general_desktop_mini": _lookup_dotted(en, "settings.general.desktopMini.title"),
+        "settings_general_app_lock": _lookup_dotted(en, "settings.general.appLock.title"),
+        "open_settings_label": _lookup_dotted(en, "appShell.openControlPanel"),
+        "forbidden_takeover_labels": tuple(forbidden_takeover_labels),
+    }
+
+
+_WS_RE = re.compile(r"\s+")
+_PUNCT_SPACE_RE = re.compile(r"\s+([.,!?;:。，！？；：])")
+
+
+def _normalize_ax_text(text: str) -> str:
+    collapsed = _WS_RE.sub(" ", text).strip().lower()
+    return _PUNCT_SPACE_RE.sub(r"\1", collapsed)
+
+
+def _web_area_blobs(nodes: list[Any]) -> list[str]:
+    return [n.label_blob for n in nodes if n.in_web_area and n.label_blob]
+
+
+def _web_area_joined(nodes: list[Any]) -> str:
+    return _normalize_ax_text(" ".join(_web_area_blobs(nodes)))
+
+
+def _contains_label(nodes: list[Any], needle: str) -> bool:
+    norm_needle = _normalize_ax_text(needle)
+    if not norm_needle:
+        return False
+    blobs = _web_area_blobs(nodes)
+    if any(norm_needle in _normalize_ax_text(blob) for blob in blobs):
+        return True
+    # WebKit splits inline <span> fragments (such as `vibe start` in bootstrapView.ts
+    # or `Settings › General` in DesktopTakeoverDialog.tsx) into separate AXStaticText
+    # siblings; match normalized text across AXWebArea descendants as well.
+    return norm_needle in _normalize_ax_text(" ".join(blobs))
+
+
+def _find_label_hits(nodes: list[Any], needles: tuple[str, ...]) -> list[str]:
+    return [needle for needle in needles if _contains_label(nodes, needle)]
+
+
+def _settings_general_state(nodes: list[Any], copy: dict[str, Any]) -> dict[str, Any]:
+    joined = _web_area_joined(nodes)
+    has_language = copy["settings_general_language"].lower() in joined
+    has_appearance = copy["settings_general_appearance"].lower() in joined
+    has_autosaved = copy["settings_general_autosaved"].lower() in joined
+    has_remote_installs = copy["settings_general_remote_installs"].lower() in joined
+    has_desktop_mini = copy["settings_general_desktop_mini"].lower() in joined
+    has_app_lock = copy["settings_general_app_lock"].lower() in joined
+    return {
+        "web_area_nodes": sum(1 for n in nodes if n.in_web_area),
+        "has_language": has_language,
+        "has_appearance": has_appearance,
+        "has_autosaved": has_autosaved,
+        "has_remote_installs": has_remote_installs,
+        "has_desktop_mini": has_desktop_mini,
+        "has_app_lock": has_app_lock,
+        "hydrated": has_language and has_appearance and has_autosaved,
+        "desktop_shell_setting_visible": has_remote_installs or has_desktop_mini or has_app_lock,
+    }
+
+
+def _send_cmd_comma() -> None:
+    rt = ax_helper._rt()
+    rt.cg.CGEventSetFlags.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+    rt.cg.CGEventSetFlags.restype = None
+    for down in (True, False):
+        ev = rt.cg.CGEventCreateKeyboardEvent(None, COMMA_KEYCODE, down)
+        if ev:
+            try:
+                rt.cg.CGEventSetFlags(ev, K_CG_EVENT_FLAG_MASK_COMMAND)
+                rt.cg.CGEventPost(K_CG_HID_EVENT_TAP, ev)
+            finally:
+                rt.cf.CFRelease(ev)
+        time.sleep(0.08)
+
+
+def _seed_workbench_config(avibe_home: Path) -> None:
+    cfg_dir = avibe_home / "config"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    cfg_path = cfg_dir / "config.json"
+    data = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else {}
+    data["setup_completed"] = True
+    data.setdefault("platforms", {"enabled": [], "primary": "avibe"})
+    ui = data.setdefault("ui", {})
+    if isinstance(ui, dict):
+        ui.setdefault("setup_host", "127.0.0.1")
+        ui["setup_port"] = base.PORT
+    cfg_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+def _probe_ready_status(timeout: float = 2.0) -> tuple[int | None, dict[str, Any]]:
+    """Probe `http://127.0.0.1:<PORT>/ready`, returning `(http_status, json_body)` even on HTTP 503."""
+    url = f"http://127.0.0.1:{base.PORT}/ready"
+    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+            payload = json.loads(raw) if raw else {}
+            return resp.status, payload if isinstance(payload, dict) else {}
+    except urllib.error.HTTPError as err:
+        try:
+            raw = err.read()
+            payload = json.loads(raw) if raw else {}
+        except Exception:
+            payload = {}
+        return err.code, payload if isinstance(payload, dict) else {}
+    except Exception:
+        return None, {}
+
+
+def _wait_for_workbench_ax(pid: int, *, timeout: float = 35.0, min_nodes: int = MIN_WORKBENCH_WEB_NODES) -> list[Any]:
+    ax_helper.activate_app(pid)
+    nodes: list[Any] = []
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        nodes = ax_helper.walk_app_ax_tree(pid)
+        if sum(1 for n in nodes if n.in_web_area) >= min_nodes:
+            return nodes
+        time.sleep(1.2)
+    return nodes
+
+
+def _open_settings_general_via_ax(pid: int, copy: dict[str, Any]) -> tuple[str, list[Any], dict[str, Any]]:
+    ax_helper.activate_app(pid)
+    time.sleep(0.4)
+    _send_cmd_comma()
+    nav_method = "cmd_comma"
+    nodes: list[Any] = []
+    state: dict[str, Any] = {}
+    deadline = time.monotonic() + 12.0
+    while time.monotonic() < deadline:
+        nodes = ax_helper.walk_app_ax_tree(pid)
+        state = _settings_general_state(nodes, copy)
+        if state["hydrated"]:
+            break
+        time.sleep(0.8)
+
+    if not state.get("hydrated"):
+        click_res = ax_helper.click_matching_element(
+            pid,
+            roles=frozenset({"AXLink", "AXButton"}),
+            in_web_area=True,
+            label_substrings=(copy["open_settings_label"].lower(), "settings", "设置"),
+            require_frame=True,
+            verify_after=lambda cur: _settings_general_state(cur, copy)["hydrated"],
+            settle_seconds=2.0,
+        )
+        nav_method = f"ax_settings_click:{click_res.get('method')}"
+        nodes = ax_helper.walk_app_ax_tree(pid)
+        state = _settings_general_state(nodes, copy)
+
+    time.sleep(2.5)
+    nodes = ax_helper.walk_app_ax_tree(pid)
+    state = _settings_general_state(nodes, copy)
+    return nav_method, nodes, state
+
+
+def _wait_bundled_ready(app_proc: subprocess.Popen[bytes], runtime_id: str, timeout: float = 180.0) -> None:
+    def probe() -> bool:
+        if app_proc.poll() is not None:
+            raise base.AttachAssertionError(f"desktop_exited_early_{app_proc.returncode}")
+        status, ready = _probe_ready_status()
+        if status != 200:
+            return False
+        if ready.get("ready") is not True or ready.get("desktop_runtime_id") != runtime_id:
+            return False
+        health = intel_smoke.local_json("/health")
+        return isinstance(health, dict) and health.get("status") == "ok"
+
+    intel_smoke.wait_for(probe, timeout)
+
+
+def _bootstrap_migration_steps_ok(bootstrap_text: str) -> dict[str, bool]:
+    events = mig.parse_migration_bootstrap_events(bootstrap_text)
+    return {
+        "precheck_ok": any(e["event"] == "migration.precheck" and e["outcome"] == "ok" for e in events),
+        "stop_script_ok": any(e["event"] == "migration.step" and e["step"] == "stop_script" and e["outcome"] == "ok" for e in events),
+        "start_bundled_ok": any(e["event"] == "migration.step" and e["step"] == "start_bundled" and e["outcome"] == "ok" for e in events),
+        "install_trampoline_ok": any(e["event"] == "migration.step" and e["step"] == "install_trampoline" and e["outcome"] == "ok" for e in events),
+        "completed_logged": any(e["event"] == "migration.completed" for e in events),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Pure evaluators (unit-tested fail-closed contracts for every RC8 row)
+# ---------------------------------------------------------------------------
+
+
+def evaluate_r1a_script_accept(
+    *,
+    ask_seen: bool,
+    pre_accept_destructive_events: list[dict[str, str]],
+    accept_clicked: bool,
+    accept_click_method: str,
+    bootstrap_steps: dict[str, bool],
+    ax_progress_notices_seen: list[str],
+    toast_seen: bool,
+    ready_payload: dict[str, Any],
+    expected_runtime_id: str,
+    version_payload: dict[str, Any],
+    expected_version: str,
+    home_record: dict[str, Any] | None,
+    trampoline_version_ok: bool,
+    trampoline_stop_summary: dict[str, Any],
+    settings_managed_visible: bool,
+    settings_offer_action_absent: bool,
+    relaunch_ask_absent: bool,
+) -> dict[str, Any]:
+    failures: list[str] = []
+    if not ask_seen:
+        failures.append("r1a_ask_dialog_not_shown")
+    if pre_accept_destructive_events:
+        failures.append("r1a_destructive_migration_before_accept")
+    if not accept_clicked:
+        failures.append("r1a_accept_button_not_clicked")
+    for step_key in ("precheck_ok", "stop_script_ok", "start_bundled_ok", "install_trampoline_ok", "completed_logged"):
+        if not bootstrap_steps.get(step_key):
+            failures.append(f"r1a_missing_{step_key}")
+    if not toast_seen:
+        failures.append("r1a_completion_toast_not_observed")
+    if not (
+        isinstance(ready_payload, dict)
+        and ready_payload.get("ready") is True
+        and ready_payload.get("desktop_runtime_id") == expected_runtime_id
+    ):
+        failures.append("r1a_bundled_runtime_not_serving")
+    if not (
+        isinstance(version_payload, dict)
+        and version_payload.get("managed_by") == "desktop"
+        and version_payload.get("current") == expected_version
+    ):
+        failures.append("r1a_version_not_desktop_managed")
+    migrated_at = home_record.get("migrated_at") if isinstance(home_record, dict) else None
+    in_progress = home_record.get("in_progress") if isinstance(home_record, dict) else None
+    if not (isinstance(migrated_at, str) and migrated_at.strip()) or in_progress is not None:
+        failures.append("r1a_migration_state_not_completed")
+    if not trampoline_version_ok:
+        failures.append("r1a_trampoline_version_failed")
+    if not (
+        trampoline_stop_summary.get("plain_refused_code")
+        and trampoline_stop_summary.get("agent_refused_code")
+        and trampoline_stop_summary.get("plain_refusal_text_ok")
+        and trampoline_stop_summary.get("agent_refusal_text_ok")
+        and trampoline_stop_summary.get("pids_and_starts_unchanged")
+    ):
+        failures.append("r1a_trampoline_stop_refusal_failed")
+    if not settings_managed_visible or not settings_offer_action_absent:
+        failures.append("r1a_settings_not_showing_managed")
+    if not relaunch_ask_absent:
+        failures.append("r1a_ask_reappeared_on_relaunch")
+
+    summary = {
+        "ask_seen": ask_seen,
+        "accept_clicked": accept_clicked,
+        "accept_click_method": accept_click_method,
+        "bootstrap_steps": bootstrap_steps,
+        "ax_progress_notices_seen": ax_progress_notices_seen,
+        "toast_seen": toast_seen,
+        "managed_by": version_payload.get("managed_by") if isinstance(version_payload, dict) else None,
+        "running_version": version_payload.get("current") if isinstance(version_payload, dict) else None,
+        "migrated_at_recorded": isinstance(migrated_at, str) and bool(migrated_at.strip()),
+        "in_progress_cleared": in_progress is None,
+        "trampoline_version_ok": trampoline_version_ok,
+        "trampoline_stop_refusal": trampoline_stop_summary,
+        "settings_managed_visible": settings_managed_visible,
+        "settings_offer_action_absent": settings_offer_action_absent,
+        "relaunch_ask_absent": relaunch_ask_absent,
+        "failures": failures,
+    }
+    if failures:
+        raise base.AttachAssertionError(failures[0], summary)
+    return summary
+
+
+def evaluate_r1b_decline_and_settings(
+    *,
+    ask_seen: bool,
+    decline_clicked: bool,
+    decline_click_method: str,
+    dialog_closed_after_decline: bool,
+    home_record: dict[str, Any] | None,
+    service_pids_unchanged: bool,
+    version_payload: dict[str, Any],
+    expected_version: str,
+    relaunch_ask_absent: bool,
+    settings_hydrated: bool,
+    settings_row_visible: bool,
+    settings_action_clicked: bool,
+    settings_action_click_method: str,
+    reopened_dialog_visible: bool,
+    second_decline_clicked: bool,
+    final_service_pids_unchanged: bool,
+) -> dict[str, Any]:
+    failures: list[str] = []
+    if not ask_seen:
+        failures.append("r1b_ask_dialog_not_shown")
+    if not decline_clicked or not dialog_closed_after_decline:
+        failures.append("r1b_decline_did_not_close_dialog")
+    dismissed = bool(home_record.get("offer_dismissed")) if isinstance(home_record, dict) else False
+    in_progress = home_record.get("in_progress") if isinstance(home_record, dict) else None
+    migrated_at = home_record.get("migrated_at") if isinstance(home_record, dict) else None
+    if not dismissed or in_progress is not None or migrated_at is not None:
+        failures.append("r1b_offer_dismissed_state_invalid")
+    if not service_pids_unchanged:
+        failures.append("r1b_service_mutated_after_decline")
+    if not (
+        isinstance(version_payload, dict)
+        and version_payload.get("current") == expected_version
+        and version_payload.get("managed_by") is None
+    ):
+        failures.append("r1b_service_not_unmanaged_script")
+    if not relaunch_ask_absent:
+        failures.append("r1b_ask_reappeared_after_decline")
+    if not settings_hydrated or not settings_row_visible:
+        failures.append("r1b_settings_takeover_row_missing")
+    if not settings_action_clicked or not reopened_dialog_visible:
+        failures.append("r1b_settings_row_did_not_reopen_dialog")
+    if not second_decline_clicked or not final_service_pids_unchanged:
+        failures.append("r1b_post_reopen_close_failed")
+
+    summary = {
+        "ask_seen": ask_seen,
+        "decline_clicked": decline_clicked,
+        "decline_click_method": decline_click_method,
+        "dialog_closed_after_decline": dialog_closed_after_decline,
+        "offer_dismissed": dismissed,
+        "service_pids_unchanged": service_pids_unchanged,
+        "relaunch_ask_absent": relaunch_ask_absent,
+        "settings_hydrated": settings_hydrated,
+        "settings_row_visible": settings_row_visible,
+        "settings_action_clicked": settings_action_clicked,
+        "settings_action_click_method": settings_action_click_method,
+        "reopened_dialog_visible": reopened_dialog_visible,
+        "second_decline_clicked": second_decline_clicked,
+        "final_service_pids_unchanged": final_service_pids_unchanged,
+        "failures": failures,
+    }
+    if failures:
+        raise base.AttachAssertionError(failures[0], summary)
+    return summary
+
+
+def evaluate_r2_desktop_only(
+    *,
+    ax_trusted: bool,
+    ready_payload: dict[str, Any],
+    expected_runtime_id: str,
+    version_payload: dict[str, Any],
+    expected_version: str,
+    home_web_area_nodes: int,
+    home_takeover_hits: list[str],
+    settings_state: dict[str, Any],
+    settings_takeover_hits: list[str],
+    migration_state_file_exists: bool,
+) -> dict[str, Any]:
+    failures: list[str] = []
+    if not ax_trusted:
+        failures.append("r2_ax_not_trusted")
+    if not (
+        isinstance(ready_payload, dict)
+        and ready_payload.get("ready") is True
+        and ready_payload.get("desktop_runtime_id") == expected_runtime_id
+    ):
+        failures.append("r2_bundled_runtime_not_serving")
+    if not (
+        isinstance(version_payload, dict)
+        and version_payload.get("managed_by") == "desktop"
+        and version_payload.get("current") == expected_version
+    ):
+        failures.append("r2_version_not_desktop_managed")
+    if home_web_area_nodes < MIN_WORKBENCH_WEB_NODES:
+        failures.append("r2_home_web_area_not_hydrated")
+    if home_takeover_hits:
+        failures.append("r2_home_takeover_dialog_appeared")
+    if not settings_state.get("hydrated"):
+        failures.append("r2_settings_general_not_hydrated")
+    if not settings_state.get("desktop_shell_setting_visible"):
+        failures.append("r2_desktop_shell_setting_missing")
+    if settings_takeover_hits:
+        failures.append("r2_settings_takeover_row_appeared")
+    if migration_state_file_exists:
+        failures.append("r2_unexpected_migration_journal_created")
+
+    summary = {
+        "ax_trusted": ax_trusted,
+        "managed_by": version_payload.get("managed_by") if isinstance(version_payload, dict) else None,
+        "running_version": version_payload.get("current") if isinstance(version_payload, dict) else None,
+        "home_web_area_nodes": home_web_area_nodes,
+        "home_takeover_hits_count": len(home_takeover_hits),
+        "settings_general": settings_state,
+        "settings_takeover_hits_count": len(settings_takeover_hits),
+        "migration_journal_absent": not migration_state_file_exists,
+        "failures": failures,
+    }
+    if failures:
+        raise base.AttachAssertionError(failures[0], summary)
+    return summary
+
+
+def evaluate_r3_unrecovered_fault_and_recovery(
+    *,
+    ask_seen: bool,
+    accept_clicked: bool,
+    rollback_incomplete_logged: bool,
+    unrecovered_card_do_seen: bool,
+    unrecovered_card_why_seen: bool,
+    unrecovered_retry_visible: bool,
+    journal_preserved_while_unrecovered: bool,
+    vibe_start_exit_code: int,
+    retry_clicked: bool,
+    retry_click_method: str,
+    journal_recovery_rolled_back_logged: bool,
+    journal_cleared_after_recovery: bool,
+    recovered_workbench_nodes: int,
+    recovered_unrecovered_card_absent: bool,
+    recovered_ready_unmanaged: bool,
+    relaunch_workbench_nodes: int,
+    relaunch_unrecovered_card_absent: bool,
+) -> dict[str, Any]:
+    failures: list[str] = []
+    if not ask_seen:
+        failures.append("r3_ask_dialog_not_shown")
+    if not accept_clicked:
+        failures.append("r3_accept_not_clicked")
+    if not rollback_incomplete_logged:
+        failures.append("r3_rollback_incomplete_not_logged")
+    if not (unrecovered_card_do_seen and unrecovered_card_why_seen and unrecovered_retry_visible):
+        failures.append("r3_unrecovered_cli_card_not_shown")
+    if not journal_preserved_while_unrecovered:
+        failures.append("r3_journal_not_preserved_on_unrecovered")
+    if vibe_start_exit_code != 0:
+        failures.append(f"r3_literal_vibe_start_exit_{vibe_start_exit_code}")
+    if not retry_clicked:
+        failures.append("r3_literal_retry_not_clicked")
+    if not journal_recovery_rolled_back_logged:
+        failures.append("r3_journal_recovery_rolled_back_not_logged")
+    if not journal_cleared_after_recovery:
+        failures.append("r3_journal_not_cleared_after_recovery")
+    if recovered_workbench_nodes < MIN_WORKBENCH_WEB_NODES or not recovered_unrecovered_card_absent:
+        failures.append("r3_did_not_exit_unrecovered_card_to_workbench")
+    if not recovered_ready_unmanaged:
+        failures.append("r3_recovered_service_not_unmanaged")
+    if relaunch_workbench_nodes < MIN_WORKBENCH_WEB_NODES or not relaunch_unrecovered_card_absent:
+        failures.append("r3_relaunch_returned_to_unrecovered_card")
+
+    summary = {
+        "fault_injected": "obstructed_avibe_attachments_dir_with_regular_file",
+        "expected_state_table_card": "takeover_unrecovered_cli",
+        "ask_seen": ask_seen,
+        "accept_clicked": accept_clicked,
+        "rollback_incomplete_logged": rollback_incomplete_logged,
+        "unrecovered_card_do_seen": unrecovered_card_do_seen,
+        "unrecovered_card_why_seen": unrecovered_card_why_seen,
+        "unrecovered_retry_visible": unrecovered_retry_visible,
+        "journal_preserved_while_unrecovered": journal_preserved_while_unrecovered,
+        "literal_vibe_start_exit_code": vibe_start_exit_code,
+        "literal_retry_clicked": retry_clicked,
+        "literal_retry_click_method": retry_click_method,
+        "journal_recovery_rolled_back_logged": journal_recovery_rolled_back_logged,
+        "journal_cleared_after_recovery": journal_cleared_after_recovery,
+        "recovered_workbench_nodes": recovered_workbench_nodes,
+        "recovered_unrecovered_card_absent": recovered_unrecovered_card_absent,
+        "recovered_ready_unmanaged": recovered_ready_unmanaged,
+        "relaunch_workbench_nodes": relaunch_workbench_nodes,
+        "relaunch_unrecovered_card_absent": relaunch_unrecovered_card_absent,
+        "failures": failures,
+    }
+    if failures:
+        raise base.AttachAssertionError(failures[0], summary)
+    return summary
+
+
+def evaluate_r5_desktop_upgrade_from_prev(
+    *,
+    prev_version: str,
+    prev_ready_ok: bool,
+    prev_migration_journal_absent: bool,
+    new_version: str,
+    new_ready_payload: dict[str, Any],
+    expected_new_runtime_id: str,
+    new_version_payload: dict[str, Any],
+    home_web_area_nodes: int,
+    home_takeover_hits: list[str],
+    settings_state: dict[str, Any],
+    settings_takeover_hits: list[str],
+    new_migration_state_file_exists: bool,
+) -> dict[str, Any]:
+    failures: list[str] = []
+    if not prev_ready_ok:
+        failures.append("r5_prev_desktop_failed_to_start")
+    if not prev_migration_journal_absent:
+        failures.append("r5_prev_desktop_created_migration_journal")
+    if not (
+        isinstance(new_ready_payload, dict)
+        and new_ready_payload.get("ready") is True
+        and new_ready_payload.get("desktop_runtime_id") == expected_new_runtime_id
+    ):
+        failures.append("r5_new_desktop_runtime_not_serving")
+    if not (
+        isinstance(new_version_payload, dict)
+        and new_version_payload.get("managed_by") == "desktop"
+        and new_version_payload.get("current") == new_version
+    ):
+        failures.append("r5_new_version_not_desktop_managed")
+    if home_web_area_nodes < MIN_WORKBENCH_WEB_NODES:
+        failures.append("r5_home_web_area_not_hydrated")
+    if home_takeover_hits:
+        failures.append("r5_home_takeover_dialog_appeared")
+    if not settings_state.get("hydrated") or not settings_state.get("desktop_shell_setting_visible"):
+        failures.append("r5_settings_general_not_hydrated")
+    if settings_takeover_hits:
+        failures.append("r5_settings_takeover_row_appeared")
+    if new_migration_state_file_exists:
+        failures.append("r5_unexpected_migration_journal_created")
+
+    summary = {
+        "prev_version": prev_version,
+        "new_version": new_version,
+        "prev_ready_ok": prev_ready_ok,
+        "prev_migration_journal_absent": prev_migration_journal_absent,
+        "new_managed_by": new_version_payload.get("managed_by") if isinstance(new_version_payload, dict) else None,
+        "new_running_version": new_version_payload.get("current") if isinstance(new_version_payload, dict) else None,
+        "home_web_area_nodes": home_web_area_nodes,
+        "home_takeover_hits_count": len(home_takeover_hits),
+        "settings_general": settings_state,
+        "settings_takeover_hits_count": len(settings_takeover_hits),
+        "migration_journal_absent": not new_migration_state_file_exists,
+        "failures": failures,
+    }
+    if failures:
+        raise base.AttachAssertionError(failures[0], summary)
+    return summary
+
+
+def evaluate_r6_lock_30s_migrating_card(
+    *,
+    ready_503_database_migrating_seen: bool,
+    lock_held_seconds: float,
+    first_line_starting_seen: bool,
+    second_line_migrating_seen: bool,
+    retry_absent_while_migrating: bool,
+    auto_opened_ready_ok: bool,
+    workbench_web_area_nodes: int,
+    migrating_line_gone_after_open: bool,
+    migration_state_file_exists: bool,
+) -> dict[str, Any]:
+    failures: list[str] = []
+    if not ready_503_database_migrating_seen:
+        failures.append("r6_ready_503_database_migrating_not_observed")
+    if lock_held_seconds < LOCK_HOLD_SECONDS:
+        failures.append("r6_lock_held_less_than_30s")
+    if not first_line_starting_seen:
+        failures.append("r6_starting_first_line_not_seen")
+    if not second_line_migrating_seen:
+        failures.append("r6_database_migrating_second_line_not_seen")
+    if not retry_absent_while_migrating:
+        failures.append("r6_unexpected_retry_button_while_migrating")
+    if not auto_opened_ready_ok:
+        failures.append("r6_did_not_become_ready_after_lock_release")
+    if workbench_web_area_nodes < MIN_WORKBENCH_WEB_NODES or not migrating_line_gone_after_open:
+        failures.append("r6_did_not_open_workbench_by_itself")
+    if migration_state_file_exists:
+        failures.append("r6_unexpected_migration_journal_created")
+
+    summary = {
+        "ready_503_database_migrating_seen": ready_503_database_migrating_seen,
+        "lock_held_seconds": round(lock_held_seconds, 2),
+        "first_line_starting_seen": first_line_starting_seen,
+        "second_line_migrating_seen": second_line_migrating_seen,
+        "retry_absent_while_migrating": retry_absent_while_migrating,
+        "auto_opened_ready_ok": auto_opened_ready_ok,
+        "workbench_web_area_nodes": workbench_web_area_nodes,
+        "migrating_line_gone_after_open": migrating_line_gone_after_open,
+        "migration_journal_absent": not migration_state_file_exists,
+        "failures": failures,
+    }
+    if failures:
+        raise base.AttachAssertionError(failures[0], summary)
+    return summary
+
+
+# ---------------------------------------------------------------------------
+# Live macOS runners (signed notarized Avibe.app + real install.sh + AX)
+# ---------------------------------------------------------------------------
+
+
+def _wait_for_ask_dialog(pid: int, copy: dict[str, Any], *, timeout: float = 35.0) -> tuple[bool, list[Any]]:
+    ax_helper.activate_app(pid)
+    nodes: list[Any] = []
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        nodes = ax_helper.walk_app_ax_tree(pid)
+        if (
+            _contains_label(nodes, copy["dialog_title"])
+            and _contains_label(nodes, copy["dialog_accept"])
+            and _contains_label(nodes, copy["dialog_decline"])
+        ):
+            return True, nodes
+        time.sleep(1.0)
+    return False, nodes
+
+
+def _poll_r1a_takeover_and_toast(
+    *,
+    pid: int,
+    poll_exited: Any,
+    bootstrap_log: Path,
+    skip_lines: int,
+    runtime_id: str,
+    copy: dict[str, Any],
+    deadline_seconds: float = 180.0,
+    now_fn: Any = time.monotonic,
+    sleep_fn: Any = time.sleep,
+    walk_ax_fn: Any = None,
+    activate_fn: Any = None,
+    probe_ready_fn: Any = None,
+) -> tuple[list[str], bool]:
+    """Poll R1a take-over progress, bundled `/ready`, completion log, and 3s AX toast.
+
+    Fails closed if the deadline expires without observing both bundled `/ready`
+    for `runtime_id` and `migration.completed` inside the polling loop.
+    """
+    walk_ax = walk_ax_fn or ax_helper.walk_app_ax_tree
+    activate = activate_fn or ax_helper.activate_app
+    probe_ready = probe_ready_fn or _probe_ready_status
+
+    activate(pid)
+    progress_map = {
+        "takeover_stopping": copy["progress_stopping"],
+        "takeover_starting": copy["progress_starting"],
+        "takeover_updating_cli": copy["progress_updating_cli"],
+    }
+    ax_progress_seen: list[str] = []
+    toast_seen = False
+    bundled_ready_at: float | None = None
+    workbench_reload_at: float | None = None
+    deadline = now_fn() + deadline_seconds
+    while now_fn() < deadline:
+        rc = poll_exited()
+        if rc is not None:
+            raise base.AttachAssertionError(f"r1a_desktop_exited_{rc}")
+        if workbench_reload_at is None and bootstrap_log.is_file():
+            cur_post = "\n".join(
+                bootstrap_log.read_text(encoding="utf-8", errors="replace").splitlines()[skip_lines:]
+            )
+            if _bootstrap_migration_steps_ok(cur_post)["completed_logged"]:
+                workbench_reload_at = now_fn()
+                activate(pid)
+        nodes = walk_ax(pid)
+        for code, text in progress_map.items():
+            if code not in ax_progress_seen and _contains_label(nodes, text):
+                ax_progress_seen.append(code)
+        if _contains_label(nodes, copy["toast_finished"]):
+            toast_seen = True
+        if bundled_ready_at is None:
+            status_code, ready = probe_ready(timeout=1.5)
+            if status_code == 200 and ready.get("ready") is True and ready.get("desktop_runtime_id") == runtime_id:
+                bundled_ready_at = now_fn()
+                activate(pid)
+        if bundled_ready_at is not None and workbench_reload_at is not None:
+            if toast_seen or (now_fn() - workbench_reload_at) >= 12.0:
+                break
+        elif bundled_ready_at is not None and (now_fn() - bundled_ready_at) >= 50.0:
+            break
+        sleep_fn(0.15 if (bundled_ready_at is not None or workbench_reload_at is not None) else 0.25)
+
+    if bundled_ready_at is None:
+        raise base.AttachAssertionError("r1a_poll_timeout_bundled_ready_not_observed")
+    if workbench_reload_at is None:
+        raise base.AttachAssertionError("r1a_poll_timeout_migration_completed_not_observed")
+    return ax_progress_seen, toast_seen
+
+
+def _run_r1a(
+    *,
+    main_bundle: matrix.VerifiedReleaseBundle,
+    case_root: Path,
+    uv_cache: Path,
+    uv_python: Path,
+    copy: dict[str, Any],
+) -> dict[str, Any]:
+    intel_smoke.require(not intel_smoke.occupied())
+    home, avibe_home, bin_dir, _la, service_env, desktop_env = base._isolated_envs(
+        case_root, uv_cache=uv_cache, uv_python=uv_python
+    )
+    case_d._seed_disable_auto_update(home)
+    vibe_bin = case_d._install_cli_wheel(main_bundle.wheel, case_root, avibe_home, bin_dir, service_env)
+    _seed_workbench_config(avibe_home)
+    runtime_id = str(main_bundle.manifest["archive_sha256"])
+
+    app_proc: subprocess.Popen[bytes] | None = None
+    app_pgid: int | None = None
+    app_known: dict[int, str] = {}
+    service_started = False
+    try:
+        case_d._start_cli_service(vibe_bin, case_root, service_env)
+        service_started = True
+        app_proc, app_pgid, app_known = matrix._launch_desktop(main_bundle.binary, desktop_env, case_root)
+        bootstrap_log = home / base.BOOTSTRAP_LOG_REL
+        pre_bootstrap = matrix._wait_desktop_attach(app_proc, bootstrap_log)
+        app_known.update(base.pgid_member_entries(app_pgid))
+
+        ask_seen, _ = _wait_for_ask_dialog(app_proc.pid, copy)
+        pre_events = mig.parse_migration_bootstrap_events(pre_bootstrap)
+        pre_destructive = [e for e in pre_events if e["event"] in mig.MIGRATION_CONTRACT["destructive_events"]]
+
+        skip_lines = len(bootstrap_log.read_text(encoding="utf-8", errors="replace").splitlines()) if bootstrap_log.is_file() else 0
+        accept_res = ax_helper.click_matching_element(
+            app_proc.pid,
+            roles=frozenset({"AXButton"}),
+            in_web_area=True,
+            label_substrings=(copy["dialog_accept"].lower(),),
+            require_frame=True,
+            settle_seconds=0.3,
+        )
+
+        ax_progress_seen, toast_seen = _poll_r1a_takeover_and_toast(
+            pid=app_proc.pid,
+            poll_exited=app_proc.poll,
+            bootstrap_log=bootstrap_log,
+            skip_lines=skip_lines,
+            runtime_id=runtime_id,
+            copy=copy,
+        )
+
+        post_lines = bootstrap_log.read_text(encoding="utf-8", errors="replace").splitlines()[skip_lines:]
+        post_bootstrap = "\n".join(post_lines)
+        bootstrap_steps = _bootstrap_migration_steps_ok(post_bootstrap)
+        _, ready_payload = _probe_ready_status()
+        version_payload = intel_smoke.local_json("/api/version")
+        _, home_rec = mig.read_home_migration_record(mig.isolated_migration_state_path(home), avibe_home)
+
+        # Verify installed terminal `vibe` trampoline: `vibe version --json` ok + `vibe stop` refuses.
+        plain_env = {
+            "PATH": f"{bin_dir}:/usr/bin:/bin",
+            "HOME": str(home),
+            "AVIBE_HOME": str(avibe_home),
+            "TMPDIR": str(case_root / "t"),
+        }
+        agent_env = {**plain_env, "AVIBE_SESSION_ID": "ses_r1a_agent_probe", "VIBE_AGENT_SHELL": "1"}
+        ver_cmd = mig._run_trampoline_cmd(vibe_bin, ("version", "--json"), env=plain_env, cwd=case_root, redact_paths=(home, case_root))
+        trampoline_version_ok = ver_cmd["exit_code"] == 0 and main_bundle.package_version in ver_cmd["output_tail"]
+
+        before_svc = base.read_pid_file(avibe_home / "runtime/vibe.pid")
+        before_ui = base.read_pid_file(avibe_home / "runtime/vibe-ui.pid")
+        before_svc_lstart = mig._pid_lstart(before_svc)
+        before_ui_lstart = mig._pid_lstart(before_ui)
+        plain_stop = mig._run_trampoline_cmd(vibe_bin, ("stop",), env=plain_env, cwd=case_root, redact_paths=(home, case_root))
+        agent_stop = mig._run_trampoline_cmd(vibe_bin, ("stop",), env=agent_env, cwd=case_root, redact_paths=(home, case_root))
+        time.sleep(1.0)
+        after_svc = base.read_pid_file(avibe_home / "runtime/vibe.pid")
+        after_ui = base.read_pid_file(avibe_home / "runtime/vibe-ui.pid")
+        trampoline_stop_summary = mig.evaluate_m5_trampoline_stop_refusal(
+            expected_runtime_id=runtime_id,
+            before_service_pid=before_svc,
+            before_ui_pid=before_ui,
+            before_service_lstart=before_svc_lstart,
+            before_ui_lstart=before_ui_lstart,
+            plain_stop=plain_stop,
+            agent_stop=agent_stop,
+            after_service_pid=after_svc,
+            after_ui_pid=after_ui,
+            after_service_lstart=mig._pid_lstart(after_svc),
+            after_ui_lstart=mig._pid_lstart(after_ui),
+            after_service_alive=base.pid_alive(after_svc),
+            after_ui_alive=base.pid_alive(after_ui),
+            after_ready=intel_smoke.local_json("/ready"),
+        )
+
+        # Open Settings > General and confirm "On" / managed description (and no offer action button).
+        _, settings_nodes, _ = _open_settings_general_via_ax(app_proc.pid, copy)
+        settings_managed_visible = (
+            _contains_label(settings_nodes, copy["settings_title"])
+            and _contains_label(settings_nodes, copy["settings_managed_description"])
+        )
+        settings_offer_action_absent = not _contains_label(settings_nodes, copy["settings_action"])
+
+        # Terminate Desktop shell (leaving bundled Runtime running) and relaunch -> 0 ask dialog.
+        base.cleanup_app_process_group(app_proc, app_pgid, app_known)
+        app_proc, app_pgid, app_known = None, None, {}
+        time.sleep(1.0)
+        app_proc, app_pgid, app_known = matrix._launch_desktop(main_bundle.binary, desktop_env, case_root)
+        _wait_bundled_ready(app_proc, runtime_id, timeout=90.0)
+        app_known.update(base.pgid_member_entries(app_pgid))
+        _wait_for_workbench_ax(app_proc.pid)
+        time.sleep(3.0)
+        relaunch_nodes = ax_helper.walk_app_ax_tree(app_proc.pid)
+        relaunch_ask_absent = not _contains_label(relaunch_nodes, copy["dialog_title"])
+
+        details = evaluate_r1a_script_accept(
+            ask_seen=ask_seen,
+            pre_accept_destructive_events=pre_destructive,
+            accept_clicked=bool(accept_res.get("clicked")),
+            accept_click_method=str(accept_res.get("method") or "none"),
+            bootstrap_steps=bootstrap_steps,
+            ax_progress_notices_seen=ax_progress_seen,
+            toast_seen=toast_seen,
+            ready_payload=ready_payload,
+            expected_runtime_id=runtime_id,
+            version_payload=version_payload,
+            expected_version=main_bundle.package_version,
+            home_record=home_rec,
+            trampoline_version_ok=trampoline_version_ok,
+            trampoline_stop_summary=trampoline_stop_summary,
+            settings_managed_visible=settings_managed_visible,
+            settings_offer_action_absent=settings_offer_action_absent,
+            relaunch_ask_absent=relaunch_ask_absent,
+        )
+
+        base.cleanup_app_process_group(app_proc, app_pgid, app_known)
+        app_proc, app_pgid, app_known = None, None, {}
+        intel_smoke.stop_bundled_runtime(home, main_bundle.manifest, desktop_env)
+        intel_smoke.wait_for(lambda: not intel_smoke.occupied(), 30)
+        return {
+            "id": "R1a",
+            "status": "pass",
+            "what_a_user_gets": (
+                f"Script home showed Ask once; AX click ({accept_res.get('method')}) ran all 3 steps "
+                f"(stop_script/start_bundled/install_trampoline), showed completion toast, switched to Desktop-managed "
+                f"{main_bundle.package_version}, wired trampoline (`vibe stop` refused exit {plain_stop['exit_code']}), "
+                "showed Settings managed state, and stayed quiet on relaunch."
+            ),
+            "details": details,
+        }
+    finally:
+        cleanup_error: BaseException | None = None
+        try:
+            base.cleanup_app_process_group(app_proc, app_pgid, app_known)
+        except BaseException as exc:
+            cleanup_error = exc
+        try:
+            intel_smoke.stop_bundled_runtime(home, main_bundle.manifest, desktop_env)
+        except Exception:
+            pass
+        if service_started and vibe_bin.is_file():
+            subprocess.run([str(vibe_bin), "stop"], cwd=case_root, env=service_env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=False)
+        if cleanup_error is not None:
+            raise cleanup_error
+
+
+def _run_r1b(
+    *,
+    main_bundle: matrix.VerifiedReleaseBundle,
+    case_root: Path,
+    uv_cache: Path,
+    uv_python: Path,
+    copy: dict[str, Any],
+) -> dict[str, Any]:
+    intel_smoke.require(not intel_smoke.occupied())
+    home, avibe_home, bin_dir, _la, service_env, desktop_env = base._isolated_envs(
+        case_root, uv_cache=uv_cache, uv_python=uv_python
+    )
+    case_d._seed_disable_auto_update(home)
+    vibe_bin = case_d._install_cli_wheel(main_bundle.wheel, case_root, avibe_home, bin_dir, service_env)
+    _seed_workbench_config(avibe_home)
+
+    app_proc: subprocess.Popen[bytes] | None = None
+    app_pgid: int | None = None
+    app_known: dict[int, str] = {}
+    service_started = False
+    service_stopped = False
+    try:
+        case_d._start_cli_service(vibe_bin, case_root, service_env)
+        service_started = True
+        init_svc = base.read_pid_file(avibe_home / "runtime/vibe.pid")
+        init_ui = base.read_pid_file(avibe_home / "runtime/vibe-ui.pid")
+
+        app_proc, app_pgid, app_known = matrix._launch_desktop(main_bundle.binary, desktop_env, case_root)
+        bootstrap_log = home / base.BOOTSTRAP_LOG_REL
+        matrix._wait_desktop_attach(app_proc, bootstrap_log)
+        app_known.update(base.pgid_member_entries(app_pgid))
+
+        ask_seen, _ = _wait_for_ask_dialog(app_proc.pid, copy)
+        decline_res = ax_helper.click_matching_element(
+            app_proc.pid,
+            roles=frozenset({"AXButton"}),
+            in_web_area=True,
+            label_substrings=(copy["dialog_decline"].lower(),),
+            require_frame=True,
+            verify_after=lambda nodes: not _contains_label(nodes, copy["dialog_title"]),
+            settle_seconds=1.5,
+        )
+        after_decline_nodes = ax_helper.walk_app_ax_tree(app_proc.pid)
+        dialog_closed_after_decline = not _contains_label(after_decline_nodes, copy["dialog_title"])
+        _, home_rec = mig.read_home_migration_record(mig.isolated_migration_state_path(home), avibe_home)
+        pids_after_decline_ok = (
+            base.read_pid_file(avibe_home / "runtime/vibe.pid") == init_svc
+            and base.read_pid_file(avibe_home / "runtime/vibe-ui.pid") == init_ui
+            and base.pid_alive(init_svc)
+            and base.pid_alive(init_ui)
+        )
+        ver_payload = intel_smoke.local_json("/api/version")
+
+        # Quit gracefully and relaunch -> Ask must NOT re-open automatically.
+        base.quit_app_gracefully(app_proc, app_pgid, app_known)
+        app_proc, app_pgid, app_known = None, None, {}
+        skip_lines = len(bootstrap_log.read_text(encoding="utf-8", errors="replace").splitlines()) if bootstrap_log.is_file() else 0
+        app_proc, app_pgid, app_known = matrix._launch_desktop(main_bundle.binary, desktop_env, case_root)
+        matrix._wait_desktop_attach(app_proc, bootstrap_log, skip_lines=skip_lines)
+        app_known.update(base.pgid_member_entries(app_pgid))
+        _wait_for_workbench_ax(app_proc.pid)
+        time.sleep(3.0)
+        relaunch_nodes = ax_helper.walk_app_ax_tree(app_proc.pid)
+        relaunch_ask_absent = not _contains_label(relaunch_nodes, copy["dialog_title"])
+
+        # Open Settings > General -> take-over row must be present and clicking it re-opens Ask.
+        _, settings_nodes, settings_state = _open_settings_general_via_ax(app_proc.pid, copy)
+        settings_row_visible = (
+            _contains_label(settings_nodes, copy["settings_title"])
+            and _contains_label(settings_nodes, copy["settings_action"])
+        )
+        settings_click = ax_helper.click_matching_element(
+            app_proc.pid,
+            roles=frozenset({"AXButton"}),
+            in_web_area=True,
+            label_substrings=(copy["settings_action"].lower(),),
+            require_frame=True,
+            verify_after=lambda nodes: _contains_label(nodes, copy["dialog_title"]),
+            settle_seconds=1.5,
+        )
+        reopened_nodes = ax_helper.walk_app_ax_tree(app_proc.pid)
+        reopened_dialog_visible = (
+            _contains_label(reopened_nodes, copy["dialog_title"])
+            and _contains_label(reopened_nodes, copy["dialog_decline"])
+            and _contains_label(reopened_nodes, copy["dialog_accept"])
+        )
+
+        # Close reopened dialog cleanly via "Not now" and verify script PIDs still untouched.
+        second_decline = ax_helper.click_matching_element(
+            app_proc.pid,
+            roles=frozenset({"AXButton"}),
+            in_web_area=True,
+            label_substrings=(copy["dialog_decline"].lower(),),
+            require_frame=True,
+            verify_after=lambda nodes: not _contains_label(nodes, copy["dialog_title"]),
+            settle_seconds=1.0,
+        )
+        final_pids_ok = (
+            base.read_pid_file(avibe_home / "runtime/vibe.pid") == init_svc
+            and base.read_pid_file(avibe_home / "runtime/vibe-ui.pid") == init_ui
+            and base.pid_alive(init_svc)
+            and base.pid_alive(init_ui)
+        )
+
+        details = evaluate_r1b_decline_and_settings(
+            ask_seen=ask_seen,
+            decline_clicked=bool(decline_res.get("clicked")),
+            decline_click_method=str(decline_res.get("method") or "none"),
+            dialog_closed_after_decline=dialog_closed_after_decline,
+            home_record=home_rec,
+            service_pids_unchanged=pids_after_decline_ok,
+            version_payload=ver_payload,
+            expected_version=main_bundle.package_version,
+            relaunch_ask_absent=relaunch_ask_absent,
+            settings_hydrated=bool(settings_state.get("hydrated")),
+            settings_row_visible=settings_row_visible,
+            settings_action_clicked=bool(settings_click.get("clicked")),
+            settings_action_click_method=str(settings_click.get("method") or "none"),
+            reopened_dialog_visible=reopened_dialog_visible,
+            second_decline_clicked=bool(second_decline.get("clicked")),
+            final_service_pids_unchanged=final_pids_ok,
+        )
+
+        base.quit_app_gracefully(app_proc, app_pgid, app_known)
+        app_proc, app_pgid, app_known = None, None, {}
+        matrix._stop_cli_service(vibe_bin, case_root, service_env, (init_svc, init_ui))
+        service_stopped = True
+        return {
+            "id": "R1b",
+            "status": "pass",
+            "what_a_user_gets": (
+                f"Clicking 'Not now' ({decline_res.get('method')}) dismissed the Ask permanently across relaunch, "
+                f"Settings > General offered the take-over row, and clicking it ({settings_click.get('method')}) "
+                "re-opened the Ask dialog without disturbing the running script service."
+            ),
+            "details": details,
+        }
+    finally:
+        cleanup_error: BaseException | None = None
+        try:
+            base.cleanup_app_process_group(app_proc, app_pgid, app_known)
+        except BaseException as exc:
+            cleanup_error = exc
+        if service_started and not service_stopped and vibe_bin.is_file():
+            subprocess.run([str(vibe_bin), "stop"], cwd=case_root, env=service_env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=False)
+        if cleanup_error is not None:
+            raise cleanup_error
+
+
+def _run_r2(
+    *,
+    main_bundle: matrix.VerifiedReleaseBundle,
+    case_root: Path,
+    uv_cache: Path,
+    uv_python: Path,
+    copy: dict[str, Any],
+) -> dict[str, Any]:
+    intel_smoke.require(not intel_smoke.occupied())
+    home, avibe_home, _bin_dir, _la, _service_env, desktop_env = base._isolated_envs(
+        case_root, uv_cache=uv_cache, uv_python=uv_python
+    )
+    case_d._seed_disable_auto_update(home)
+    _seed_workbench_config(avibe_home)
+    runtime_id = str(main_bundle.manifest["archive_sha256"])
+
+    app_proc: subprocess.Popen[bytes] | None = None
+    app_pgid: int | None = None
+    app_known: dict[int, str] = {}
+    bundled_started = False
+    bundled_stopped = False
+    try:
+        app_proc, app_pgid, app_known = matrix._launch_desktop(main_bundle.binary, desktop_env, case_root)
+        bundled_started = True
+        _wait_bundled_ready(app_proc, runtime_id, timeout=180.0)
+        app_known.update(base.pgid_member_entries(app_pgid))
+
+        _, ready_payload = _probe_ready_status()
+        version_payload = intel_smoke.local_json("/api/version")
+        _wait_for_workbench_ax(app_proc.pid)
+        time.sleep(3.0)
+        home_nodes = ax_helper.walk_app_ax_tree(app_proc.pid)
+        home_hits = _find_label_hits(home_nodes, copy["forbidden_takeover_labels"])
+
+        _, settings_nodes, settings_state = _open_settings_general_via_ax(app_proc.pid, copy)
+        settings_hits = _find_label_hits(settings_nodes, copy["forbidden_takeover_labels"])
+        mig_exists = mig.isolated_migration_state_path(home).exists()
+
+        details = evaluate_r2_desktop_only(
+            ax_trusted=ax_helper.is_ax_trusted(),
+            ready_payload=ready_payload,
+            expected_runtime_id=runtime_id,
+            version_payload=version_payload,
+            expected_version=main_bundle.package_version,
+            home_web_area_nodes=sum(1 for n in home_nodes if n.in_web_area),
+            home_takeover_hits=home_hits,
+            settings_state=settings_state,
+            settings_takeover_hits=settings_hits,
+            migration_state_file_exists=mig_exists,
+        )
+
+        base.cleanup_app_process_group(app_proc, app_pgid, app_known)
+        app_proc, app_pgid, app_known = None, None, {}
+        intel_smoke.stop_bundled_runtime(home, main_bundle.manifest, desktop_env)
+        intel_smoke.wait_for(lambda: not intel_smoke.occupied(), 30)
+        bundled_stopped = True
+        return {
+            "id": "R2",
+            "status": "pass",
+            "what_a_user_gets": (
+                f"Fresh Desktop-only home started built-in {main_bundle.package_version}, hydrated Workbench "
+                "and Settings > General with Desktop-shell controls, showed 0 ask dialog and 0 take-over row, "
+                "and created no desktop-migration.json."
+            ),
+            "details": details,
+        }
+    finally:
+        cleanup_error: BaseException | None = None
+        try:
+            base.cleanup_app_process_group(app_proc, app_pgid, app_known)
+        except BaseException as exc:
+            cleanup_error = exc
+        if bundled_started and not bundled_stopped:
+            try:
+                intel_smoke.stop_bundled_runtime(home, main_bundle.manifest, desktop_env)
+            except Exception:
+                pass
+        if cleanup_error is not None:
+            raise cleanup_error
+
+
+def _run_r3(
+    *,
+    main_bundle: matrix.VerifiedReleaseBundle,
+    case_root: Path,
+    uv_cache: Path,
+    uv_python: Path,
+    copy: dict[str, Any],
+) -> dict[str, Any]:
+    intel_smoke.require(not intel_smoke.occupied())
+    home, avibe_home, bin_dir, _la, service_env, desktop_env = base._isolated_envs(
+        case_root, uv_cache=uv_cache, uv_python=uv_python
+    )
+    case_d._seed_disable_auto_update(home)
+    vibe_bin = case_d._install_cli_wheel(main_bundle.wheel, case_root, avibe_home, bin_dir, service_env)
+    _seed_workbench_config(avibe_home)
+
+    fault_path = avibe_home / "attachments"
+    fault_active = False
+    app_proc: subprocess.Popen[bytes] | None = None
+    app_pgid: int | None = None
+    app_known: dict[int, str] = {}
+    service_started = False
+    service_stopped = False
+    try:
+        case_d._start_cli_service(vibe_bin, case_root, service_env)
+        service_started = True
+
+        app_proc, app_pgid, app_known = matrix._launch_desktop(main_bundle.binary, desktop_env, case_root)
+        bootstrap_log = home / base.BOOTSTRAP_LOG_REL
+        matrix._wait_desktop_attach(app_proc, bootstrap_log)
+        app_known.update(base.pgid_member_entries(app_pgid))
+
+        ask_seen, _ = _wait_for_ask_dialog(app_proc.pid, copy)
+
+        # Inject a real host-level filesystem fault obstructing `$AVIBE_HOME/attachments`
+        # so both `start_bundled` and rollback's `start_script` fail cleanly in `ensure_data_dirs()`.
+        if fault_path.is_dir():
+            shutil.rmtree(fault_path)
+        elif fault_path.exists() or fault_path.is_symlink():
+            fault_path.unlink()
+        fault_path.write_text("rc8-host-fault-injection\n", encoding="utf-8")
+        fault_active = True
+
+        skip_lines_click = len(bootstrap_log.read_text(encoding="utf-8", errors="replace").splitlines()) if bootstrap_log.is_file() else 0
+        accept_res = ax_helper.click_matching_element(
+            app_proc.pid,
+            roles=frozenset({"AXButton"}),
+            in_web_area=True,
+            label_substrings=(copy["dialog_accept"].lower(),),
+            require_frame=True,
+            settle_seconds=0.5,
+        )
+
+        # Wait for real rollback failure (`migration.rollback outcome=incomplete`) AND
+        # the exact state-table `takeover_unrecovered_cli` card in AXWebArea.
+        unrecovered_do_seen = False
+        unrecovered_why_seen = False
+        unrecovered_retry_visible = False
+        rollback_incomplete_logged = False
+        deadline = time.monotonic() + 120.0
+        while time.monotonic() < deadline:
+            if app_proc.poll() is not None:
+                raise base.AttachAssertionError(f"r3_desktop_exited_{app_proc.returncode}")
+            cur_log = "\n".join(bootstrap_log.read_text(encoding="utf-8", errors="replace").splitlines()[skip_lines_click:])
+            mig_events = mig.parse_migration_bootstrap_events(cur_log)
+            if any(e["event"] == "migration.rollback" and e["outcome"] == "incomplete" for e in mig_events):
+                rollback_incomplete_logged = True
+            nodes = ax_helper.walk_app_ax_tree(app_proc.pid)
+            unrecovered_do_seen = _contains_label(nodes, copy["unrecovered_cli_do"])
+            unrecovered_why_seen = _contains_label(nodes, copy["unrecovered_cli_why"])
+            unrecovered_retry_visible = bool(
+                ax_helper.match_nodes(
+                    nodes,
+                    roles=frozenset({"AXButton"}),
+                    in_web_area=True,
+                    dom_ids=frozenset({"retry"}),
+                    label_substrings=(copy["bootstrap_retry"].lower(),),
+                    require_frame=True,
+                )
+            )
+            if rollback_incomplete_logged and unrecovered_do_seen and unrecovered_why_seen and unrecovered_retry_visible:
+                break
+            time.sleep(1.0)
+
+        _, mid_rec = mig.read_home_migration_record(mig.isolated_migration_state_path(home), avibe_home)
+        journal_preserved = isinstance(mid_rec, dict) and mid_rec.get("in_progress") is not None
+
+        # Clear the injected host fault, then FOLLOW THE CARD LITERALLY:
+        # 1) Run `vibe start` in a terminal; 2) Press `Try again` (#retry).
+        if fault_path.is_file():
+            fault_path.unlink()
+        fault_active = False
+
+        skip_lines_retry = len(bootstrap_log.read_text(encoding="utf-8", errors="replace").splitlines()) if bootstrap_log.is_file() else 0
+        start_res = subprocess.run(
+            [str(vibe_bin), "start", "--no-open-browser"],
+            cwd=case_root,
+            env=service_env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=120,
+            check=False,
+        )
+        if start_res.returncode == 0:
+            intel_smoke.wait_for(
+                lambda: base.is_unmanaged_ready(intel_smoke.local_json("/ready"))
+                and intel_smoke.local_json("/health").get("status") == "ok",
+                60,
+            )
+
+        retry_res = ax_helper.click_matching_element(
+            app_proc.pid,
+            roles=frozenset({"AXButton"}),
+            in_web_area=True,
+            dom_ids=frozenset({"retry"}),
+            label_substrings=(copy["bootstrap_retry"].lower(),),
+            require_frame=True,
+            verify_after=lambda nodes: not _contains_label(nodes, copy["unrecovered_cli_do"]),
+            settle_seconds=2.5,
+        )
+
+        # Wait for journal recovery (including bounded 55s S3 stop_dispatched_at settle window)
+        # + live Workbench hydration (NOT the same unrecovered card).
+        recovered_nodes: list[Any] = []
+        journal_rolled_back_logged = False
+        rec_deadline = time.monotonic() + 120.0
+        while time.monotonic() < rec_deadline:
+            cur_log = "\n".join(bootstrap_log.read_text(encoding="utf-8", errors="replace").splitlines()[skip_lines_retry:])
+            mig_events = mig.parse_migration_bootstrap_events(cur_log)
+            if any(e["event"] == "migration.journal_recovery" and e["outcome"] == "rolled_back" for e in mig_events):
+                journal_rolled_back_logged = True
+            recovered_nodes = ax_helper.walk_app_ax_tree(app_proc.pid)
+            if (
+                journal_rolled_back_logged
+                and sum(1 for n in recovered_nodes if n.in_web_area) >= MIN_WORKBENCH_WEB_NODES
+                and not _contains_label(recovered_nodes, copy["unrecovered_cli_do"])
+            ):
+                break
+            time.sleep(1.0)
+
+        _, post_rec = mig.read_home_migration_record(mig.isolated_migration_state_path(home), avibe_home)
+        journal_cleared = isinstance(post_rec, dict) and post_rec.get("in_progress") is None
+        recovered_ready_unmanaged = base.is_unmanaged_ready(intel_smoke.local_json("/ready"))
+
+        # Quit and relaunch to prove recovery is durable (does not return to unrecovered card).
+        base.quit_app_gracefully(app_proc, app_pgid, app_known)
+        app_proc, app_pgid, app_known = None, None, {}
+        skip_lines_relaunch = len(bootstrap_log.read_text(encoding="utf-8", errors="replace").splitlines()) if bootstrap_log.is_file() else 0
+        app_proc, app_pgid, app_known = matrix._launch_desktop(main_bundle.binary, desktop_env, case_root)
+        matrix._wait_desktop_attach(app_proc, bootstrap_log, skip_lines=skip_lines_relaunch)
+        app_known.update(base.pgid_member_entries(app_pgid))
+        relaunch_nodes = _wait_for_workbench_ax(app_proc.pid)
+        time.sleep(2.0)
+        relaunch_nodes = ax_helper.walk_app_ax_tree(app_proc.pid)
+
+        details = evaluate_r3_unrecovered_fault_and_recovery(
+            ask_seen=ask_seen,
+            accept_clicked=bool(accept_res.get("clicked")),
+            rollback_incomplete_logged=rollback_incomplete_logged,
+            unrecovered_card_do_seen=unrecovered_do_seen,
+            unrecovered_card_why_seen=unrecovered_why_seen,
+            unrecovered_retry_visible=unrecovered_retry_visible,
+            journal_preserved_while_unrecovered=journal_preserved,
+            vibe_start_exit_code=start_res.returncode,
+            retry_clicked=bool(retry_res.get("clicked")),
+            retry_click_method=str(retry_res.get("method") or "none"),
+            journal_recovery_rolled_back_logged=journal_rolled_back_logged,
+            journal_cleared_after_recovery=journal_cleared,
+            recovered_workbench_nodes=sum(1 for n in recovered_nodes if n.in_web_area),
+            recovered_unrecovered_card_absent=not _contains_label(recovered_nodes, copy["unrecovered_cli_do"]),
+            recovered_ready_unmanaged=recovered_ready_unmanaged,
+            relaunch_workbench_nodes=sum(1 for n in relaunch_nodes if n.in_web_area),
+            relaunch_unrecovered_card_absent=not _contains_label(relaunch_nodes, copy["unrecovered_cli_do"]),
+        )
+
+        base.quit_app_gracefully(app_proc, app_pgid, app_known)
+        app_proc, app_pgid, app_known = None, None, {}
+        matrix._stop_cli_service(vibe_bin, case_root, service_env)
+        service_stopped = True
+        return {
+            "id": "R3",
+            "status": "pass",
+            "what_a_user_gets": (
+                "Host-level obstruction during live take-over produced `takeover_unrecovered_cli` with `in_progress` "
+                f"preserved; clearing the fault and following the card literally (`vibe start` + AX click `#retry` "
+                f"via {retry_res.get('method')}) cleared `in_progress` and exited the card to hydrated Workbench."
+            ),
+            "details": details,
+        }
+    finally:
+        if fault_active and fault_path.is_file():
+            try:
+                fault_path.unlink()
+            except OSError:
+                pass
+        cleanup_error: BaseException | None = None
+        try:
+            base.cleanup_app_process_group(app_proc, app_pgid, app_known)
+        except BaseException as exc:
+            cleanup_error = exc
+        try:
+            intel_smoke.stop_bundled_runtime(home, main_bundle.manifest, desktop_env)
+        except Exception:
+            pass
+        if service_started and not service_stopped and vibe_bin.is_file():
+            subprocess.run([str(vibe_bin), "stop"], cwd=case_root, env=service_env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=False)
+        if cleanup_error is not None:
+            raise cleanup_error
+
+
+def _run_r5(
+    *,
+    prev_bundle: matrix.VerifiedReleaseBundle,
+    main_bundle: matrix.VerifiedReleaseBundle,
+    case_root: Path,
+    uv_cache: Path,
+    uv_python: Path,
+    copy: dict[str, Any],
+) -> dict[str, Any]:
+    intel_smoke.require(not intel_smoke.occupied())
+    home, avibe_home, _bin_dir, _la, _service_env, desktop_env = base._isolated_envs(
+        case_root, uv_cache=uv_cache, uv_python=uv_python
+    )
+    case_d._seed_disable_auto_update(home)
+    _seed_workbench_config(avibe_home)
+    prev_rid = str(prev_bundle.manifest["archive_sha256"])
+    new_rid = str(main_bundle.manifest["archive_sha256"])
+
+    app_proc: subprocess.Popen[bytes] | None = None
+    app_pgid: int | None = None
+    app_known: dict[int, str] = {}
+    bundled_stopped = False
+    try:
+        # Step 1: Prior signed Desktop (e.g. rc7) creates and runs an existing Desktop-only home.
+        app_proc, app_pgid, app_known = matrix._launch_desktop(prev_bundle.binary, desktop_env, case_root)
+        _wait_bundled_ready(app_proc, prev_rid, timeout=180.0)
+        app_known.update(base.pgid_member_entries(app_pgid))
+        prev_ver = intel_smoke.local_json("/api/version")
+        prev_ready_ok = (
+            isinstance(prev_ver, dict)
+            and prev_ver.get("managed_by") == "desktop"
+            and prev_ver.get("current") == prev_bundle.package_version
+        )
+        prev_mig_absent = not mig.isolated_migration_state_path(home).exists()
+
+        # Terminate prior shell while leaving prior bundled Runtime live (real in-place Desktop upgrade hand-over).
+        base.cleanup_app_process_group(app_proc, app_pgid, app_known)
+        app_proc, app_pgid, app_known = None, None, {}
+        time.sleep(1.0)
+
+        # Step 2: Candidate signed Desktop (e.g. rc8) opens the existing Desktop home and hands over.
+        app_proc, app_pgid, app_known = matrix._launch_desktop(main_bundle.binary, desktop_env, case_root)
+        _wait_bundled_ready(app_proc, new_rid, timeout=180.0)
+        app_known.update(base.pgid_member_entries(app_pgid))
+
+        _, new_ready = _probe_ready_status()
+        new_ver = intel_smoke.local_json("/api/version")
+        _wait_for_workbench_ax(app_proc.pid)
+        time.sleep(3.0)
+        home_nodes = ax_helper.walk_app_ax_tree(app_proc.pid)
+        home_hits = _find_label_hits(home_nodes, copy["forbidden_takeover_labels"])
+
+        _, settings_nodes, settings_state = _open_settings_general_via_ax(app_proc.pid, copy)
+        settings_hits = _find_label_hits(settings_nodes, copy["forbidden_takeover_labels"])
+        new_mig_exists = mig.isolated_migration_state_path(home).exists()
+
+        details = evaluate_r5_desktop_upgrade_from_prev(
+            prev_version=prev_bundle.package_version,
+            prev_ready_ok=prev_ready_ok,
+            prev_migration_journal_absent=prev_mig_absent,
+            new_version=main_bundle.package_version,
+            new_ready_payload=new_ready,
+            expected_new_runtime_id=new_rid,
+            new_version_payload=new_ver,
+            home_web_area_nodes=sum(1 for n in home_nodes if n.in_web_area),
+            home_takeover_hits=home_hits,
+            settings_state=settings_state,
+            settings_takeover_hits=settings_hits,
+            new_migration_state_file_exists=new_mig_exists,
+        )
+
+        base.cleanup_app_process_group(app_proc, app_pgid, app_known)
+        app_proc, app_pgid, app_known = None, None, {}
+        intel_smoke.stop_bundled_runtime(home, main_bundle.manifest, desktop_env)
+        intel_smoke.wait_for(lambda: not intel_smoke.occupied(), 30)
+        bundled_stopped = True
+        return {
+            "id": "R5",
+            "status": "pass",
+            "what_a_user_gets": (
+                f"Existing Desktop home upgraded from {prev_bundle.package_version} to {main_bundle.package_version} "
+                "via live hand-over with 0 ask dialog, 0 take-over row, and no desktop-migration.json created."
+            ),
+            "details": details,
+        }
+    finally:
+        cleanup_error: BaseException | None = None
+        try:
+            base.cleanup_app_process_group(app_proc, app_pgid, app_known)
+        except BaseException as exc:
+            cleanup_error = exc
+        if not bundled_stopped:
+            for bundle in (main_bundle, prev_bundle):
+                try:
+                    intel_smoke.stop_bundled_runtime(home, bundle.manifest, desktop_env)
+                except Exception:
+                    pass
+        if cleanup_error is not None:
+            raise cleanup_error
+
+
+def _observe_r6_migrating_window(
+    *,
+    pid: int,
+    poll_exited: Any,
+    copy: dict[str, Any],
+    now_fn: Any = time.monotonic,
+    sleep_fn: Any = time.sleep,
+    walk_ax_fn: Any = None,
+    activate_fn: Any = None,
+    probe_ready_fn: Any = None,
+) -> dict[str, Any]:
+    """Wait up to 180s for HTTP 503 `database_migrating`, then hold >= 30s (+15s slack).
+
+    Positive migrating-card labels (`first_line_starting_seen` and
+    `second_line_migrating_seen`) MUST be observed inside the confirmed
+    migration hold window AFTER the first matching 503 `database_migrating` —
+    never latched from pre-503 cold startup. Any `#retry` sighting in either
+    phase fails closed.
+    """
+    walk_ax = walk_ax_fn or ax_helper.walk_app_ax_tree
+    activate = activate_fn or ax_helper.activate_app
+    probe_ready = probe_ready_fn or _probe_ready_status
+
+    def _has_retry(nodes: list[Any]) -> bool:
+        return bool(
+            ax_helper.match_nodes(
+                nodes,
+                roles=frozenset({"AXButton"}),
+                in_web_area=True,
+                dom_ids=frozenset({"retry"}),
+                label_substrings=(copy["bootstrap_retry"].lower(),),
+                require_frame=True,
+            )
+        )
+
+    # Phase 1: Wait up to 180s for Desktop runtime preparation + `/ready` HTTP 503
+    # `database_migrating`. Never latch migrating-card labels before 503 arrives,
+    # while still failing closed if `#retry` appears.
+    migrating_started_at: float | None = None
+    ready_503_seen = False
+    retry_seen_while_migrating = False
+    startup_deadline = now_fn() + R6_STARTUP_DEADLINE_SECONDS
+    while now_fn() < startup_deadline:
+        rc = poll_exited()
+        if rc is not None:
+            raise base.AttachAssertionError(f"r6_desktop_exited_{rc}")
+        status_code, ready = probe_ready(timeout=1.5)
+        nodes = walk_ax(pid)
+        if _has_retry(nodes):
+            retry_seen_while_migrating = True
+        if status_code == 503 and ready.get("code") == "database_migrating":
+            ready_503_seen = True
+            migrating_started_at = now_fn()
+            break
+        sleep_fn(1.0)
+
+    # Phase 2: Confirmed migration hold window (>= 30s, +15s slack). Only AX
+    # observations inside this post-503 window count as positive migrating-card proof.
+    first_line_seen = False
+    second_line_seen = False
+    if migrating_started_at is not None:
+        activate(pid)
+        hold_deadline = migrating_started_at + LOCK_HOLD_SECONDS + R6_SECOND_LINE_SLACK_SECONDS
+        while now_fn() < hold_deadline:
+            rc = poll_exited()
+            if rc is not None:
+                raise base.AttachAssertionError(f"r6_desktop_exited_{rc}")
+            nodes = walk_ax(pid)
+            if _contains_label(nodes, copy["bootstrap_starting"]):
+                first_line_seen = True
+            if _contains_label(nodes, copy["bootstrap_database_migrating"]):
+                second_line_seen = True
+            if _has_retry(nodes):
+                retry_seen_while_migrating = True
+            if (now_fn() - migrating_started_at) >= LOCK_HOLD_SECONDS and first_line_seen and second_line_seen:
+                break
+            sleep_fn(1.0)
+
+    lock_held_seconds = (now_fn() - migrating_started_at) if migrating_started_at is not None else 0.0
+    return {
+        "ready_503_seen": ready_503_seen,
+        "lock_held_seconds": lock_held_seconds,
+        "first_line_seen": first_line_seen,
+        "second_line_seen": second_line_seen,
+        "retry_seen_while_migrating": retry_seen_while_migrating,
+    }
+
+
+def _run_r6(
+    *,
+    main_bundle: matrix.VerifiedReleaseBundle,
+    case_root: Path,
+    uv_cache: Path,
+    uv_python: Path,
+    copy: dict[str, Any],
+) -> dict[str, Any]:
+    intel_smoke.require(not intel_smoke.occupied())
+    home, avibe_home, _bin_dir, _la, _service_env, desktop_env = base._isolated_envs(
+        case_root, uv_cache=uv_cache, uv_python=uv_python
+    )
+    case_d._seed_disable_auto_update(home)
+    _seed_workbench_config(avibe_home)
+    runtime_id = str(main_bundle.manifest["archive_sha256"])
+
+    state_dir = avibe_home / "state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = state_dir / "migration.lock"
+
+    lock_handle = None
+    app_proc: subprocess.Popen[bytes] | None = None
+    app_pgid: int | None = None
+    app_known: dict[int, str] = {}
+    bundled_stopped = False
+    try:
+        lock_handle = lock_path.open("a+", encoding="utf-8")
+        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+
+        app_proc, app_pgid, app_known = matrix._launch_desktop(main_bundle.binary, desktop_env, case_root)
+        ax_helper.activate_app(app_proc.pid)
+
+        obs = _observe_r6_migrating_window(
+            pid=app_proc.pid,
+            poll_exited=app_proc.poll,
+            copy=copy,
+        )
+        ready_503_seen = obs["ready_503_seen"]
+        lock_held_seconds = obs["lock_held_seconds"]
+        first_line_seen = obs["first_line_seen"]
+        second_line_seen = obs["second_line_seen"]
+        retry_seen_while_migrating = obs["retry_seen_while_migrating"]
+
+        # Release the migration lock; Desktop MUST open Workbench by itself with zero clicks.
+        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+        lock_handle.close()
+        lock_handle = None
+
+        _wait_bundled_ready(app_proc, runtime_id, timeout=120.0)
+        app_known.update(base.pgid_member_entries(app_pgid))
+        wb_nodes = _wait_for_workbench_ax(app_proc.pid, timeout=45.0)
+        time.sleep(2.0)
+        wb_nodes = ax_helper.walk_app_ax_tree(app_proc.pid)
+        mig_exists = mig.isolated_migration_state_path(home).exists()
+
+        details = evaluate_r6_lock_30s_migrating_card(
+            ready_503_database_migrating_seen=ready_503_seen,
+            lock_held_seconds=lock_held_seconds,
+            first_line_starting_seen=first_line_seen,
+            second_line_migrating_seen=second_line_seen,
+            retry_absent_while_migrating=not retry_seen_while_migrating,
+            auto_opened_ready_ok=True,
+            workbench_web_area_nodes=sum(1 for n in wb_nodes if n.in_web_area),
+            migrating_line_gone_after_open=not _contains_label(wb_nodes, copy["bootstrap_database_migrating"]),
+            migration_state_file_exists=mig_exists,
+        )
+
+        base.cleanup_app_process_group(app_proc, app_pgid, app_known)
+        app_proc, app_pgid, app_known = None, None, {}
+        intel_smoke.stop_bundled_runtime(home, main_bundle.manifest, desktop_env)
+        intel_smoke.wait_for(lambda: not intel_smoke.occupied(), 30)
+        bundled_stopped = True
+        return {
+            "id": "R6",
+            "status": "pass",
+            "what_a_user_gets": (
+                f"With migration.lock held {lock_held_seconds:.1f}s, `/ready` answered 503 `database_migrating`, "
+                "the Desktop bootstrap card showed its second line without `#retry`, and releasing the lock "
+                "opened hydrated Workbench automatically with no desktop-migration.json created."
+            ),
+            "details": details,
+        }
+    finally:
+        if lock_handle is not None:
+            try:
+                fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                lock_handle.close()
+            except OSError:
+                pass
+        cleanup_error: BaseException | None = None
+        try:
+            base.cleanup_app_process_group(app_proc, app_pgid, app_known)
+        except BaseException as exc:
+            cleanup_error = exc
+        if not bundled_stopped:
+            try:
+                intel_smoke.stop_bundled_runtime(home, main_bundle.manifest, desktop_env)
+            except Exception:
+                pass
+        if cleanup_error is not None:
+            raise cleanup_error
+
+
+def render_rc8_proof_markdown(tag: str, peer_tag: str, records: list[dict[str, Any]]) -> str:
+    lines = [
+        f"## Signed-DMG RC8 migration proof ({tag}, prior Desktop {peer_tag})",
+        "",
+        "| Row | Status | What a user gets |",
+        "| --- | --- | --- |",
+    ]
+    for rec in records:
+        what = str(rec.get("what_a_user_gets", "")).replace("|", "/").replace("\n", " ")
+        lines.append(f"| {rec['id']} | {str(rec['status']).upper()} | {what} |")
+    return "\n".join(lines) + "\n"
+
+
+def run_rc8_proof(
+    *,
+    evidence: base.Evidence,
+    root: Path,
+    main_bundle: matrix.VerifiedReleaseBundle,
+    peer_bundle: matrix.VerifiedReleaseBundle,
+    long_gap_seconds: int,
+    post_gap_poll_seconds: int,
+    include_case_d: bool = True,
+) -> list[dict[str, Any]]:
+    copy = load_rc8_i18n_contract(REPO_ROOT)
+    uv_cache = root / "rc8-uv-cache"
+    uv_python = root / "rc8-uv-python"
+    uv_cache.mkdir(parents=True, exist_ok=True)
+    uv_python.mkdir(parents=True, exist_ok=True)
+
+    specs = (
+        ("r1a_script_home_accept", "R1a", lambda: _run_r1a(main_bundle=main_bundle, case_root=root / "rc8-r1a", uv_cache=uv_cache, uv_python=uv_python, copy=copy)),
+        ("r1b_script_home_decline_and_settings", "R1b", lambda: _run_r1b(main_bundle=main_bundle, case_root=root / "rc8-r1b", uv_cache=uv_cache, uv_python=uv_python, copy=copy)),
+        ("r2_desktop_only_home", "R2", lambda: _run_r2(main_bundle=main_bundle, case_root=root / "rc8-r2", uv_cache=uv_cache, uv_python=uv_python, copy=copy)),
+        ("r3_unrecovered_fault_and_literal_recovery", "R3", lambda: _run_r3(main_bundle=main_bundle, case_root=root / "rc8-r3", uv_cache=uv_cache, uv_python=uv_python, copy=copy)),
+        ("r5_desktop_upgrade_from_prev", "R5", lambda: _run_r5(prev_bundle=peer_bundle, main_bundle=main_bundle, case_root=root / "rc8-r5", uv_cache=uv_cache, uv_python=uv_python, copy=copy)),
+        ("r6_lock_30s_migrating_card", "R6", lambda: _run_r6(main_bundle=main_bundle, case_root=root / "rc8-r6", uv_cache=uv_cache, uv_python=uv_python, copy=copy)),
+    )
+
+    records: list[dict[str, Any]] = []
+    any_failed = False
+    for stage_name, row_id, fn in specs:
+        started = time.monotonic()
+        evidence.data["verdicts"][stage_name] = "fail"
+        try:
+            rec = fn()
+            evidence.data["verdicts"][stage_name] = "pass"
+        except Exception as exc:
+            any_failed = True
+            reason = exc.reason if isinstance(exc, base.AttachAssertionError) else type(exc).__name__
+            if not evidence.data.get("failure_reason"):
+                evidence.data["failure_reason"] = f"{stage_name}_{reason}"
+            rec = {
+                "id": row_id,
+                "status": "fail",
+                "failure_reason": reason,
+                "what_a_user_gets": f"Row {row_id} failed ({reason}).",
+                "details": exc.details if isinstance(exc, base.AttachAssertionError) else {},
+            }
+        finally:
+            evidence.data["ms"][stage_name] = round((time.monotonic() - started) * 1000)
+        records.append(rec)
+        try:
+            intel_smoke.wait_for(lambda: not intel_smoke.occupied(), 15)
+        except TimeoutError:
+            pass
+
+    if include_case_d:
+        try:
+            case_d.run_case_d(
+                evidence=evidence,
+                root=root,
+                tag=main_bundle.tag,
+                desktop_version=main_bundle.desktop_version,
+                package_version=main_bundle.package_version,
+                upgrade_tag=peer_bundle.tag,
+                upgrade_package_version=peer_bundle.package_version,
+                initial_wheel=main_bundle.wheel,
+                upgrade_wheel=peer_bundle.wheel,
+                app=main_bundle.app,
+                binary=main_bundle.binary,
+                manifest=main_bundle.manifest,
+                long_gap_seconds=long_gap_seconds,
+                post_gap_poll_seconds=post_gap_poll_seconds,
+                include_retry_variant=True,
+            )
+        except Exception as exc:
+            any_failed = True
+            reason = exc.reason if isinstance(exc, base.AttachAssertionError) else type(exc).__name__
+            if not evidence.data.get("failure_reason"):
+                evidence.data["failure_reason"] = f"case_d_{reason}"
+
+    evidence.data["rc8_proof"] = {
+        "contract": mig.MIGRATION_CONTRACT["source_pr"],
+        "tag": main_bundle.tag,
+        "peer_tag": peer_bundle.tag,
+        "rows": records,
+    }
+    evidence.data["rc8_proof_markdown"] = render_rc8_proof_markdown(main_bundle.tag, peer_bundle.tag, records)
+    if any_failed:
+        raise base.AttachAssertionError(evidence.data.get("failure_reason") or "rc8_proof_failed")
+    return records

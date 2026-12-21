@@ -29,6 +29,7 @@ def test_isolated_journal_preseed_and_readback_stays_strictly_inside_isolated_ho
         avibe_home=avibe_home,
         launcher=launcher,
         autostart_was_on=False,
+        attempted_runtime_id="c" * 64,
     )
     assert state_path.resolve().is_relative_to(home.resolve())
     assert stat.S_IMODE(state_path.stat().st_mode) == 0o600
@@ -40,6 +41,7 @@ def test_isolated_journal_preseed_and_readback_stays_strictly_inside_isolated_ho
     assert rec["in_progress"]["launcher"] == str(launcher)
     assert rec["in_progress"]["autostart_was_on"] is False
     assert rec["in_progress"]["origin"] == f"http://127.0.0.1:{attach.PORT}"
+    assert rec["in_progress"]["attempted_runtime_id"] == "c" * 64
 
     # Symlink escaping isolated home must fail closed.
     outside = tmp_path / "outside"

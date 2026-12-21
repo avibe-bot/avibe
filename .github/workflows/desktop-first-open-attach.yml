@@ -29,12 +29,12 @@ on:
         required: true
         type: string
       mode:
-        description: Rehearsal mode (auto, first_open, case_d, case_d_retry, all, case_a, case_b, case_c, case_e, cases_a_e, cases_a_e_with_d, or migration_smoke)
+        description: Rehearsal mode (auto, first_open, case_d, case_d_retry, all, case_a, case_b, case_c, case_e, cases_a_e, cases_a_e_with_d, migration_smoke, rc8_proof, rc8_migration_rows, or browser_phone)
         required: false
         default: auto
         type: string
       upgrade_release_tag:
-        description: Second release tag for Case D upgrade or Case C version skew (e.g. gh-v3.2.15rc5)
+        description: Second release tag for Case D upgrade, Case C skew, or RC8 prior-Desktop upgrade (e.g. gh-v3.2.15rc7)
         required: false
         default: ''
         type: string
@@ -58,9 +58,9 @@ concurrency:
 
 jobs:
   attach:
-    if: github.repository == 'avibe-bot/avibe'
+    if: github.repository == 'avibe-bot/avibe' && inputs.mode != 'browser_phone'
     runs-on: macos-26
-    timeout-minutes: 45
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -81,5 +81,44 @@ jobs:
         with:
           name: desktop-first-open-attach-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/desktop-first-open-attach.json
+          if-no-files-found: error
+          retention-days: 7
+
+  browser-and-phone:
+    if: github.repository == 'avibe-bot/avibe' && (inputs.mode == 'rc8_proof' || inputs.mode == 'browser_phone')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    container:
+      image: mcr.microsoft.com/playwright:v1.64.1-noble
+      options: --init --ipc=host
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        with:
+          node-version: '22.23.4'
+          cache: 'npm'
+          cache-dependency-path: ui/package-lock.json
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
+        with:
+          enable-cache: false
+      - name: Install Playwright npm client from locked ui/package-lock.json
+        run: (cd ui && npm ci)
+      - name: Verify Browser and Phone Web View against published release wheel (zero screenshots)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: python3 scripts/run_desktop_browser_phone_check.py
+      - name: Upload only the closed-field browser/phone verdict
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: desktop-browser-phone-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/desktop-browser-phone.json
           if-no-files-found: error
           retention-days: 7

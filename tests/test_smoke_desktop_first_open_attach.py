@@ -97,28 +97,41 @@ def test_workflow_is_dispatch_only_pinned_minimal_and_actionlint_guarded():
     assert "ephemeral" in raw.lower()
     assert "keychain" in raw.lower()
 
-    assert list(wf["jobs"]) == ["attach"]
+    assert list(wf["jobs"]) == ["attach", "browser-and-phone"]
     job = wf["jobs"]["attach"]
     assert job["runs-on"] == "macos-26"
-    assert job["if"] == "github.repository == 'avibe-bot/avibe'"
+    assert job["if"] == "github.repository == 'avibe-bot/avibe' && inputs.mode != 'browser_phone'"
     assert "environment" not in job
 
+    bp_job = wf["jobs"]["browser-and-phone"]
+    assert bp_job["runs-on"] == "ubuntu-latest"
+    assert bp_job["if"] == "github.repository == 'avibe-bot/avibe' && (inputs.mode == 'rc8_proof' || inputs.mode == 'browser_phone')"
+    assert "environment" not in bp_job
+    assert bp_job["container"]["image"] == "mcr.microsoft.com/playwright:v1.64.1-noble"
+    assert bp_job["defaults"]["run"]["shell"] == "bash"
+
     intel_wf = yaml.safe_load((ROOT / ".github/workflows/desktop-published-intel-smoke.yml").read_text(encoding="utf-8"))
-    intel_pins = {
+    pkg_wf = yaml.safe_load((ROOT / ".github/workflows/desktop-package.yml").read_text(encoding="utf-8"))
+    allowed_pins = {
         step["uses"].split("@", 1)[0]: step["uses"]
-        for step in intel_wf["jobs"]["smoke"]["steps"]
+        for src_wf in (intel_wf, pkg_wf)
+        for src_job in src_wf["jobs"].values()
+        for step in src_job.get("steps", [])
         if "uses" in step
     }
-    for step in job["steps"]:
-        if "uses" in step:
-            assert SHA_PIN_RE.fullmatch(step["uses"]), step["uses"]
-            action = step["uses"].split("@", 1)[0]
-            assert step["uses"] == intel_pins[action], (action, step["uses"], intel_pins[action])
-        run_cmd = step.get("run", "")
-        assert "inputs." not in run_cmd, "release_tag must pass through env, not shell interpolation"
+    for checked_job in (job, bp_job):
+        for step in checked_job["steps"]:
+            if "uses" in step:
+                assert SHA_PIN_RE.fullmatch(step["uses"]), step["uses"]
+                action = step["uses"].split("@", 1)[0]
+                assert step["uses"] == allowed_pins[action], (action, step["uses"], allowed_pins[action])
+            run_cmd = step.get("run", "")
+            assert "inputs." not in run_cmd, "release_tag must pass through env, not shell interpolation"
 
     checkout = next(step for step in job["steps"] if step.get("uses", "").startswith("actions/checkout@"))
     assert checkout["with"] == {"ref": "${{ github.sha }}", "persist-credentials": False}
+    bp_checkout = next(step for step in bp_job["steps"] if step.get("uses", "").startswith("actions/checkout@"))
+    assert bp_checkout["with"] == {"ref": "${{ github.sha }}", "persist-credentials": False}
 
     run_step = next(step for step in job["steps"] if "smoke_desktop_first_open_attach.py" in step.get("run", ""))
     assert run_step["env"] == {
@@ -134,6 +147,16 @@ def test_workflow_is_dispatch_only_pinned_minimal_and_actionlint_guarded():
     assert upload["if"] == "always()"
     assert upload["with"]["path"] == "${{ runner.temp }}/desktop-first-open-attach.json"
     assert upload["with"]["if-no-files-found"] == "error"
+
+    bp_run = next(step for step in bp_job["steps"] if "run_desktop_browser_phone_check.py" in step.get("run", ""))
+    assert bp_run["env"] == {
+        "GITHUB_TOKEN": "${{ github.token }}",
+        "RELEASE_TAG": "${{ inputs.release_tag }}",
+    }
+    bp_upload = next(step for step in bp_job["steps"] if step.get("uses", "").startswith("actions/upload-artifact@"))
+    assert bp_upload["if"] == "always()"
+    assert bp_upload["with"]["path"] == "${{ runner.temp }}/desktop-browser-phone.json"
+    assert bp_upload["with"]["if-no-files-found"] == "error"
 
 
 @pytest.mark.parametrize(
