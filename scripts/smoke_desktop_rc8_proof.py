@@ -542,9 +542,10 @@ def _r3_enforces_no_relaunch_ask(release_tag: str) -> bool:
     """Enforce Product's post-rollback no-ask + Settings-row contract on rc9+ and stable.
 
     Only exact legacy rc8 tags (`gh-v3.2.15rc8` / `v3.2.15rc8`) retain the pre-fix
-    compatibility branch; every other tag enforces the strict post-rc8 contract.
+    compatibility branch; every other tag (including malformed/whitespace-padded
+    strings) enforces the strict post-rc8 contract.
     """
-    return release_tag.strip() not in {"gh-v3.2.15rc8", "v3.2.15rc8"}
+    return release_tag not in {"gh-v3.2.15rc8", "v3.2.15rc8"}
 
 
 def evaluate_r3_unrecovered_fault_and_recovery(
@@ -1385,6 +1386,13 @@ def _observe_r3_relaunch(
         _track_nodes(nodes)
         return not _has_reopened_ask_evidence(nodes) and _settings_general_state(nodes, copy)["hydrated"]
 
+    def _track_before_row_click(nodes: list[Any]) -> list[Any]:
+        nonlocal ask_seen_during_relaunch
+        _track_nodes(nodes)
+        if _has_reopened_ask_evidence(nodes):
+            ask_seen_during_relaunch = True
+        return nodes
+
     ax_helper.activate_app(pid)
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -1433,14 +1441,21 @@ def _observe_r3_relaunch(
             and relaunch_workbench_nodes >= MIN_WORKBENCH_WEB_NODES
         ):
             _, settings_nodes, settings_state = _open_settings_general_via_ax(
-                pid, copy, on_walk=_track_nodes
+                pid, copy, on_walk=_track_before_row_click
             )
-            relaunch_settings_hydrated = bool(settings_state.get("hydrated"))
-            relaunch_settings_row_visible = (
-                _contains_label(settings_nodes, copy["settings_title"])
-                and _contains_label(settings_nodes, copy["settings_action"])
-            )
-            if relaunch_settings_hydrated and relaunch_settings_row_visible:
+            if ask_seen_during_relaunch:
+                relaunch_ask_dialog_visible = True
+            else:
+                relaunch_settings_hydrated = bool(settings_state.get("hydrated"))
+                relaunch_settings_row_visible = (
+                    _contains_label(settings_nodes, copy["settings_title"])
+                    and _contains_label(settings_nodes, copy["settings_action"])
+                )
+            if (
+                not relaunch_ask_dialog_visible
+                and relaunch_settings_hydrated
+                and relaunch_settings_row_visible
+            ):
                 settings_click = ax_helper.click_matching_element(
                     pid,
                     roles=frozenset({"AXButton"}),
@@ -1450,6 +1465,7 @@ def _observe_r3_relaunch(
                     verify_after=_verify_ask_reopened,
                     on_walk=_track_nodes,
                     settle_seconds=1.5,
+                    allow_cgevent_fallback=False,
                 )
                 relaunch_settings_action_clicked = bool(settings_click.get("clicked"))
                 relaunch_settings_action_click_method = str(settings_click.get("method") or "none")
@@ -1465,6 +1481,7 @@ def _observe_r3_relaunch(
                         verify_after=_verify_reopened_decline,
                         on_walk=_track_nodes,
                         settle_seconds=1.0,
+                        allow_cgevent_fallback=False,
                     )
                     if bool(close_res.get("clicked")):
                         close_deadline = time.monotonic() + 5.0

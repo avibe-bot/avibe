@@ -863,6 +863,8 @@ def test_r3_rc9_strict_relaunch_forbids_ask_and_requires_settings_row_reopen(mon
 
     assert rc8._r3_enforces_no_relaunch_ask("gh-v3.2.15rc8") is False
     assert rc8._r3_enforces_no_relaunch_ask("v3.2.15rc8") is False
+    assert rc8._r3_enforces_no_relaunch_ask(" gh-v3.2.15rc8") is True
+    assert rc8._r3_enforces_no_relaunch_ask("v3.2.15rc8\n") is True
     assert rc8._r3_enforces_no_relaunch_ask("gh-v3.2.15rc9") is True
     assert rc8._r3_enforces_no_relaunch_ask("gh-v3.2.15") is True
     assert rc8._r3_enforces_no_relaunch_ask("v3.2.16") is True
@@ -914,6 +916,7 @@ def test_r3_rc9_strict_relaunch_forbids_ask_and_requires_settings_row_reopen(mon
     ) -> dict[str, object]:
         clock = [0.0]
         state = {"phase": "relaunch", "r_idx": 0, "step": "settings"}
+        cgevent_flags: list[bool] = []
 
         def walk_ax(_pid: int) -> list[object]:
             if state["phase"] == "relaunch":
@@ -933,6 +936,8 @@ def test_r3_rc9_strict_relaunch_forbids_ask_and_requires_settings_row_reopen(mon
             on_walk = kwargs.get("on_walk")
             verify_after = kwargs.get("verify_after")
             subs = kwargs.get("label_substrings") or ()
+            if copy["settings_action"].lower() in subs or copy["dialog_decline"].lower() in subs:
+                cgevent_flags.append(bool(kwargs.get("allow_cgevent_fallback", True)))
             if copy["settings_action"].lower() in subs:
                 if callable(on_walk):
                     on_walk(settings_nodes)
@@ -940,11 +945,15 @@ def test_r3_rc9_strict_relaunch_forbids_ask_and_requires_settings_row_reopen(mon
                 if settings_click_ok and callable(verify_after):
                     verify_after(reopen_nodes)
                 return {"clicked": settings_click_ok, "method": "ax_press" if settings_click_ok else "none"}
-            state["step"] = "closed"
-            after_nodes = post_close_nodes if post_close_nodes is not None else settings_with_row
-            if close_click_ok and callable(verify_after):
-                verify_after(after_nodes)
-            return {"clicked": close_click_ok, "method": "ax_press" if close_click_ok else "none"}
+            if copy["dialog_decline"].lower() in subs:
+                state["step"] = "closed"
+                after_nodes = post_close_nodes if post_close_nodes is not None else settings_with_row
+                if close_click_ok and callable(verify_after):
+                    verify_after(after_nodes)
+                return {"clicked": close_click_ok, "method": "ax_press" if close_click_ok else "none"}
+            if callable(on_walk):
+                on_walk(settings_nodes)
+            return {"clicked": False, "method": "none"}
 
         monkeypatch.setattr(rc8.time, "monotonic", lambda: clock[0])
         monkeypatch.setattr(rc8.time, "sleep", lambda dt: clock.__setitem__(0, clock[0] + dt))
@@ -953,7 +962,9 @@ def test_r3_rc9_strict_relaunch_forbids_ask_and_requires_settings_row_reopen(mon
         monkeypatch.setattr(ax_helper, "walk_app_ax_tree", walk_ax)
         monkeypatch.setattr(ax_helper, "click_matching_element", fake_click)
 
-        return rc8._observe_r3_relaunch(pid=1234, copy=copy, enforce_no_relaunch_ask=True, timeout=5.0, settle_seconds=3.0)
+        obs = rc8._observe_r3_relaunch(pid=1234, copy=copy, enforce_no_relaunch_ask=True, timeout=5.0, settle_seconds=3.0)
+        assert all(flag is False for flag in cgevent_flags), cgevent_flags
+        return obs
 
     # Positive: clean relaunch (no Ask) -> Settings > General offers row -> clicking row opens Ask.
     obs_ok = run_strict([workbench_nodes])
@@ -1007,3 +1018,11 @@ def test_r3_rc9_strict_relaunch_forbids_ask_and_requires_settings_row_reopen(mon
     with pytest.raises(attach.AttachAssertionError) as close_sticky_exc:
         rc8.evaluate_r3_unrecovered_fault_and_recovery(**base_kw, **obs_close_sticky, enforce_no_relaunch_ask=True)
     assert close_sticky_exc.value.reason == "r3_relaunch_settings_reopened_dialog_not_dismissed"
+
+    # Negative 6 [L3]: spontaneous Ask dialog appears during Settings navigation (before row click)
+    # -> fails accurately as r3_relaunch_unexpected_ask_dialog (not settings_takeover_row_missing).
+    obs_late_ask_in_settings = run_strict([workbench_nodes], settings_nodes=ask_nodes)
+    assert obs_late_ask_in_settings["relaunch_ask_dialog_visible"] is True
+    with pytest.raises(attach.AttachAssertionError) as late_ask_exc:
+        rc8.evaluate_r3_unrecovered_fault_and_recovery(**base_kw, **obs_late_ask_in_settings, enforce_no_relaunch_ask=True)
+    assert late_ask_exc.value.reason == "r3_relaunch_unexpected_ask_dialog"
