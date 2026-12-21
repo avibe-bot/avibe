@@ -13316,6 +13316,8 @@ async def sessions_update(session_id: str):
     # Broadcast so other surfaces (e.g. the sidebar session list) reflect the
     # edit live. The local CLI route below uses this same sequence after its
     # out-of-process DB write.
+    if "model" in updatable:
+        await _wake_quota_after_selection(session_id)
     _publish_session_update_activity(
         broker,
         session_id=session_id,
@@ -13325,8 +13327,29 @@ async def sessions_update(session_id: str):
     return jsonify(session)
 
 
+async def _wake_quota_after_selection(session_id: str) -> None:
+    """An update is a hint, not admission. A missed hint is covered by the delivery scan."""
+    from storage.quota_continuations import pending
+    from storage.state_switches import quota_auto_continue_enabled
+    from vibe import internal_client
+
+    def parked_id():
+        with engine.connect() as conn:
+            row = pending(conn, session_id)
+            return row["id"] if row and row["state"] == "queued" else None
+
+    try:
+        engine = _projects_engine()
+        if not quota_auto_continue_enabled(engine):
+            return
+        if delivery_id := await asyncio.to_thread(parked_id):
+            await internal_client.dispatch_async({"session_id": session_id, "user_message_id": delivery_id}, timeout=1)
+    except Exception:
+        logger.warning("Quota wake after selection failed")
+
+
 @app.route("/api/sessions/<session_id>/cli-activity", methods=["POST"])
-def sessions_cli_activity(session_id: str):
+async def sessions_cli_activity(session_id: str):
     """Internal: a local CLI (e.g. ``vibe session update``) already wrote the DB in
     its own process, so it can't reach this in-process SSE broker. It pings here and
     we re-read the row and broadcast the SAME ``session.activity`` `updated` event the
@@ -13343,6 +13366,7 @@ def sessions_cli_activity(session_id: str):
         broker.publish("queue.updated", {"session_id": session_id})
         return jsonify({"ok": True})
 
+    await _wake_quota_after_selection(session_id)
     previous_session = None
     if "previous_scope_id" in payload and "previous_visibility" in payload:
         previous_session = {
@@ -13350,10 +13374,12 @@ def sessions_cli_activity(session_id: str):
             "visibility": payload.get("previous_visibility"),
         }
 
-    engine = _projects_engine()
+    def read_selection():
+        with _projects_engine().connect() as conn:
+            return workbench_sessions_service.get_session(conn, session_id)
+
     try:
-        with engine.connect() as conn:
-            session = workbench_sessions_service.get_session(conn, session_id)
+        session = await asyncio.to_thread(read_selection)
     except LookupError:
         return jsonify({"error": "not found"}), 404
     _publish_session_update_activity(
@@ -14771,9 +14797,11 @@ async def sessions_messages_create(session_id: str):
             status = 409
         return {"_response": {"body": body, "status": status}}
 
+    quota_wake = False
+
     def _persist_user_row() -> dict | None:
         """Atomically persist one unaccepted submission as a Delivery."""
-        nonlocal reserved_answer
+        nonlocal reserved_answer, quota_wake
 
         from core.input_admission import InputEnvelope, InputProvenance, InputSender, admit_input
         from storage import message_deliveries
@@ -14924,6 +14952,8 @@ async def sessions_messages_create(session_id: str):
                     language=retry_language,
                     allow_retained_input=allow_retained_input,
                 )
+                # Only the live, flag-gated Retry lookup can supply this owner.
+                quota_wake = row.get("dedupe_key") == f"quota:{session_id}"
             else:
                 row = admit_input(
                     conn, envelope, delivery_id=delivery_id, dedupe_key=dedupe_key,
@@ -15002,6 +15032,7 @@ async def sessions_messages_create(session_id: str):
         and not attachment_specs
         and not (retry_for and message.get("state") == "accepted")
         and not internal_resume
+        and not quota_wake
     ):
         from storage import message_deliveries
 
@@ -15028,6 +15059,9 @@ async def sessions_messages_create(session_id: str):
         "message_id": message.get("id"),
         "message_kind": message_kind,
     }
+
+    if quota_wake:
+        dispatch_payload = {"session_id": session_id, "user_message_id": message["id"]}
 
     def _current_delivery_response() -> dict:
         from storage import message_deliveries

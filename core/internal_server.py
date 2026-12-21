@@ -1791,6 +1791,10 @@ def create_app(
         from core.backend_failure_retry import retry_binding
 
         failure_retry = retry_binding(delivery)
+        if delivery.get("dedupe_key") == f"quota:{session_id}" and delivery["state"] == "queued":
+            from storage.quota_continuations import try_wake
+
+            try_wake(controller, get_cached_sqlite_engine())
         if failure_retry and failure_retry.get("carry_wake") and (
             delivery["state"] == "queued" or len(failure_retry["delivery_ids"]) > 1
         ):

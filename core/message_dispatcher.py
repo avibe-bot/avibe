@@ -15,7 +15,7 @@ import tempfile
 import time
 from collections import OrderedDict
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Mapping, Optional, Sequence
@@ -88,6 +88,7 @@ from storage.background import (
     normalize_run_status,
 )
 from storage.session_delegations import turn_took_person_input
+from storage.state_switches import quota_auto_continue_enabled
 from vibe.i18n import t as i18n_t
 from vibe.message_types import TRANSCRIPT_COPY_KEY
 
@@ -3235,6 +3236,7 @@ class ConsolidatedMessageDispatcher:
             text = enhanced.visible_text
         else:
             text = strip_silent_blocks(raw_text)
+        quota_evidence = {}
         if canonical_type == "result" and output_semantics.completes_turn:
             if is_error and mutates_turn_lifecycle and output_semantics.settled_by not in SETTLEMENTS_WITHOUT_RESULT:
                 payload = context.platform_specific or {}
@@ -3242,7 +3244,18 @@ class ConsolidatedMessageDispatcher:
                 failure_facts = getattr(registry, "unprocessed_route_failure_facts", None)
                 target = payload.get("agent_session_target") or {}
                 backend = str(payload.get("agent_backend") or (target.get("agent_backend") if isinstance(target, dict) else "") or "")
-                facts = failure_facts(str(payload.get("turn_token") or ""), backend=backend) if callable(failure_facts) else None
+                turn_id = str(payload.get("turn_token") or "")
+                facts = failure_facts(turn_id, backend=backend) if callable(failure_facts) else None
+                # A quota cut can follow output. Keep Hub facts private to the
+                # terminal writer, independent of unprocessed-input recovery.
+                try:
+                    engine = getattr(getattr(self.controller, "session_turns", None), "_sqlite_engine", None)
+                    if registry is not None and callable(engine) and quota_auto_continue_enabled(engine()):
+                        cut = registry.quota_cut_facts(turn_id, backend=backend)
+                        if cut is not None and cut.cause == "quota_exhausted":
+                            quota_evidence["quota_cut"] = {**asdict(cut), "reset_at": cut.reset_at and cut.reset_at.isoformat()}
+                except Exception:
+                    logger.warning("Quota evidence unavailable for Turn=%s", turn_id)
                 if facts is not None and isinstance(facts.backend, str) and isinstance(facts.model, str):
                     output_semantics = replace(output_semantics, metadata={
                         **output_semantics.metadata,
@@ -3295,6 +3308,7 @@ class ConsolidatedMessageDispatcher:
                         ),
                         "terminal_error": terminal_error,
                         "settles_run": output_semantics.settles_run,
+                        **quota_evidence,
                         "output_provenance": output_semantics.provenance(context),
                     },
                 )

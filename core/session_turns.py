@@ -74,6 +74,7 @@ from core.services.agent_steering import (
 )
 from storage import messages_service
 from storage import message_deliveries as delivery_store
+from storage import quota_continuations as quota
 from storage.delivery_states import ENQUEUED_SUBMISSION_STATES
 from storage.agent_transcript import last_response, recovered_watch_ids
 from storage.agent_session_rows import accept_backend_handoff, decode_session_value, reserve_write_lock
@@ -3816,6 +3817,8 @@ class SessionTurnManager:
         delivery: dict[str, Any],
     ) -> bool:
         payload = delivery_store.delivery_payload(delivery)
+        if delivery.get("dedupe_key") == f"quota:{delivery['session_id']}":
+            return quota.executable(delivery, payload)
         if delivery_store.is_vibey_resume_payload(payload):
             return True
         from core.workbench_media import resolve_attachment_specs
@@ -7131,10 +7134,11 @@ class SessionTurnManager:
                     return delivery_store.outage_route(conn, deliveries[0])
 
             route = await self._run_off_loop(read_route)
-            if route is not None and (
+            inactive_wait = route is None and deliveries[0].get("dedupe_key") == f"quota:{session_id}"
+            if inactive_wait or (route is not None and (
                 not await self._outage_binding_matches(session_id, route)
                 or not await self.controller.model_hub_service.route_eligible_for_held_trial(*route)
-            ):
+            )):
                 await self._terminalize_durable_turn_async(
                     turn_id, "not_written", settled_by="pre_write_failure",
                     evidence_kind="outage_route_not_eligible_before_dispatch",
@@ -8489,6 +8493,7 @@ class SessionTurnManager:
     def _publish_terminalize_effects(
         self,
         *,
+        turn_id: str,
         owner_session_id: str,
         result: dict[str, Any],
         materialized_id: str | None,
@@ -8499,6 +8504,8 @@ class SessionTurnManager:
         if materialized_id:
             self._publish_materialized_delivery(materialized_id)
         if result.get("changed"):
+            if result.get("quota_owner"):
+                quota.try_wake(self.controller, self._sqlite_engine(), turn_id=turn_id)
             if prompt := result.get("browser_wait_prompt"):
                 from core.inbox_events import bus
 
@@ -8782,7 +8789,9 @@ class SessionTurnManager:
                                 settled_by == SETTLED_BY_STOPPED and receipt.get("retire_input") is not True
                                 and delivery_store.person_input(conn, initial)
                             )
-                            retire_unwritten = str(initial["id"]) in forced_retire_ids and not stopped_person
+                            retire_unwritten = (str(initial["id"]) in forced_retire_ids and not stopped_person) or (
+                                settled_by == SETTLED_BY_STOPPED and initial.get("dedupe_key") == f"quota:{session_id}"
+                            )
                             if retire_unwritten and settled_by == "remote_authorization_denied":
                                 reason = receipt["denials"].get(str(initial["id"]), settled_by)
                                 self._fail_unaccepted_reports(conn, initial, reason)
@@ -9097,6 +9106,7 @@ class SessionTurnManager:
                         "defer_queue_resume": start_deferred,
                         "unknown_start_exhausted": unknown_start_exhausted,
                         "browser_wait_prompt": browser_wait_prompt,
+                        **({"quota_owner": settled["quota_owner"]} if settled.get("quota_owner") else {}),
                     }
                     terminal_run_ids = (
                         unknown_start_run_ids
@@ -9288,6 +9298,7 @@ class SessionTurnManager:
 
         def publish() -> None:
             self._publish_terminalize_effects(
+                turn_id=turn_id,
                 owner_session_id=owner_session_id,
                 result=result,
                 materialized_id=tx.materialized_id,
@@ -9720,6 +9731,7 @@ class SessionTurnManager:
 
                 def publish() -> None:
                     self._publish_terminalize_effects(
+                        turn_id=turn_id,
                         owner_session_id=owner_session_id,
                         result=result,
                         materialized_id=tx.materialized_id,
@@ -11506,17 +11518,27 @@ class SessionTurnManager:
         if await self._run_off_loop(release):
             await self.drain_delivery_queue(sid)
 
-    def _unpark_switched_outage_holds(self, session_id: str, route: tuple[str, str]) -> None:
+    def _unpark_switched_outage_holds(
+        self, session_id: str, route: tuple[str, str], replacement: tuple[str, str] | None = None,
+    ) -> None:
         with self._sqlite_engine().begin() as conn:
             reserve_write_lock(conn)
-            self._release_switched_holds(conn, session_id, {route})
+            marker = quota.pending(conn, session_id)
+            if marker and (not replacement or replacement == route):
+                return  # Unresolved, archived and direct are not a model switch.
+            if (replacement and marker and marker["state"] == "queued"
+                    and delivery_store.outage_route(conn, marker) == route):
+                delivery_store.park_outage_action_delivery(conn, marker["id"], replacement, state="queued")
+            self._release_switched_holds(conn, session_id, {route}, release=bool(marker))
 
     @staticmethod
-    def _release_switched_holds(conn: Connection, session_id: str, switched: set[tuple[str, str]]) -> None:
+    def _release_switched_holds(
+        conn: Connection, session_id: str, switched: set[tuple[str, str]], *, release: bool = False,
+    ) -> None:
         for row in delivery_store.list_queued(conn, session_id):
             current = delivery_store.get_delivery(conn, str(row["delivery_id"]))
             if current is not None and delivery_store.outage_route(conn, current) in switched:
-                kind = (delivery_store.TURN_CARRY_RELEASE_KIND if delivery_store.is_outage_action_delivery(current)
+                kind = (delivery_store.TURN_CARRY_RELEASE_KIND if release or delivery_store.is_outage_action_delivery(current)
                         else "outage_binding_changed")
                 delivery_store.cas_delivery(
                     conn, current["id"], expected_version=int(current["version"]), expected_states=("queued",),
@@ -11547,6 +11569,11 @@ class SessionTurnManager:
                 return None
             if delivery_store.requires_explicit_start_retry(head) or not delivery_store.is_session_outage_head(conn, head):
                 return None
+            if head.get("dedupe_key") == f"quota:{session_id}":
+                rendered = quota.render(conn, head, self._controller_language())
+                if rendered is None:
+                    return None
+                head = {**head, **rendered}
             if not self._has_resolvable_delivery_input(conn, head):
                 self._retire_delivery_not_written(conn, session_id, head["id"], reason="invalid_input")
                 return None
@@ -11595,7 +11622,12 @@ class SessionTurnManager:
         if route is None or self._defer_for_pending_terminal(observation.session_id):
             return False
         if not await self._outage_binding_matches(observation.session_id, route):
-            await self._run_off_loop(partial(self._unpark_switched_outage_holds, observation.session_id, route))
+            replacement = None
+            if await self.has_quota_wait(observation.session_id):
+                replacement = await quota.selected_route(self.controller, observation.session_id)
+            await self._run_off_loop(partial(self._unpark_switched_outage_holds, observation.session_id, route, replacement))
+            if replacement and replacement != route:
+                quota.try_wake(self.controller, self._sqlite_engine())
             return False
         hub = self.controller.model_hub_service
         if not await hub.route_eligible_for_held_trial(*route):
@@ -14504,6 +14536,13 @@ class SessionTurnManager:
             return True
         return False
 
+    async def has_quota_wait(self, session_id: str) -> bool:
+        def check() -> bool:
+            with self._sqlite_engine().connect() as conn:
+                return quota.pending(conn, session_id) is not None
+
+        return await self._run_off_loop(check)
+
     async def cancel(
         self,
         session_id: str,
@@ -14540,8 +14579,17 @@ class SessionTurnManager:
                     "reason": "durable_turn_ownership_unavailable",
                 }
             return await self._cancel_legacy_turn(session_id, turn)
+        canceled_wait = False
+        if not agent_run_id and reset_turn_id is None:
+            try:
+                canceled_wait = await self._run_off_loop(partial(quota.cancel_queued, self._sqlite_engine(), session_id))
+            except Exception:
+                logger.warning("Quota wait cancellation failed")
         with self._sqlite_engine().connect() as conn:
             owner = delivery_store.active_turn(conn, session_id)
+        if canceled_wait and owner is None:
+            quota.try_wake(self.controller, self._sqlite_engine())
+            return {"ok": True, "session_id": session_id, "status": "canceled"}
         if reset_turn_id is not None and (owner is None or owner["id"] != reset_turn_id):
             return {"ok": False, "code": "not_in_flight", "session_id": session_id}
         if owner is None and not agent_run_id:

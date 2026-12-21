@@ -217,6 +217,11 @@ def existing_retry(
     second one. A link to a Delivery this notice does not own is refused.
     """
     notice = notice if notice is not None else _notice(conn, session_id, notice_id)
+    from storage import quota_continuations
+
+    owner = quota_continuations.pending(conn, session_id)
+    if owner and any(event["cut_turn_id"] == notice["metadata"]["turn_id"] for event in quota_continuations.cuts(owner)):
+        return owner
     link = notice["content"].get("failure_retry") or {}
     existing = deliveries.get_delivery(conn, str(link.get("delivery_id") or ""))
     if existing is None or existing["session_id"] != session_id:

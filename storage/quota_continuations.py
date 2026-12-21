@@ -1,0 +1,241 @@
+"""A quota wait is one inert, Session-owned Delivery on the outage lane."""
+
+from __future__ import annotations
+
+import logging
+from collections import Counter
+from datetime import datetime
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.engine import Connection, Engine
+
+from core.agent_input import format_harness_time
+from core.input_admission import HarnessFact, InputEnvelope, InputProvenance, InputSender, decide_admission, reserve_input
+from storage import message_deliveries as store
+from storage.models import agent_events, session_turns
+from storage.state_switches import quota_auto_continue_enabled
+
+KIND = "quota_continuation"
+Row = dict[str, Any]
+
+
+def pending(conn: Connection, session_id: str) -> Row | None:
+    if not quota_auto_continue_enabled(conn):
+        return None
+    row = store.get_delivery_by_dedupe(conn, f"quota:{session_id}")
+    return row if row and row["session_id"] == session_id and row["state"] in ("queued", "claimed") else None
+
+
+def record_closed(conn: Connection, row: Row, run_ids: list[str], reason: str) -> None:
+    """Keep references, never prompts; the later recovery renderer resolves them."""
+    owner = pending(conn, row["session_id"])
+    if owner is None or owner["id"] == row["id"]:
+        return
+    saved = store.cas_delivery(
+        conn, owner["id"], expected_version=owner["version"], expected_states=(owner["state"],), values={},
+        history_event={"kind": "quota_closed_input", "delivery_id": row["id"], "run_ids": run_ids,
+                       "written_at": row["submitted_at"], "disposition": reason},
+    )
+    if not saved:
+        raise RuntimeError("lost quota closure record")
+
+
+def cancel_queued(engine: Engine, session_id: str, delivery_id: str | None = None) -> bool:
+    from storage.agent_session_rows import reserve_write_lock
+
+    # Ordinary Session Stop should not contend with unrelated SQLite writers.
+    with engine.connect() as conn:
+        observed = pending(conn, session_id)
+    if not observed or observed["state"] != "queued" or (delivery_id is not None and observed["id"] != delivery_id):
+        return False
+    with engine.begin() as conn:
+        reserve_write_lock(conn)
+        row = pending(conn, session_id)
+        if not row or row["state"] != "queued" or row["id"] != observed["id"]:
+            return False
+        return store.retire_not_written(conn, session_id, row["id"], reason="quota_continuation_stopped")
+
+
+def wake(controller: Any, engine: Engine) -> None:
+    from core.runtime_work import RuntimeWorkLane
+
+    if not quota_auto_continue_enabled(engine):
+        return
+    supervisor = getattr(controller, "runtime_work_supervisor", None)
+    if supervisor is not None:
+        supervisor.notify(RuntimeWorkLane.SESSION_DELIVERIES, reset_cursor=True)
+
+
+def try_wake(controller: Any, engine: Engine, *, turn_id: str | None = None) -> None:
+    """A missed hint is covered by the regular delivery scan."""
+    try:
+        wake(controller, engine)
+    except Exception:
+        logging.getLogger(__name__).warning("Quota wake failed for Turn=%s", turn_id or "-")
+
+
+async def selected_route(controller: Any, session_id: str) -> tuple[str, str] | None:
+    import asyncio
+
+    from core.scheduled_tasks import UnresolvableSessionTarget
+
+    scheduler = getattr(controller, "scheduled_task_service", None)
+    resolve = getattr(getattr(controller, "model_hub_service", None), "_managed_recovery_route", None)
+    if scheduler is None or resolve is None:
+        return None
+    try:
+        selected = await asyncio.to_thread(scheduler._failure_notice_route, session_id)
+    except UnresolvableSessionTarget:
+        return None
+    current = await resolve(*selected)
+    return (current.backend, current.requested_model) if current else None
+
+
+def cuts(row: Row) -> list[Row]:
+    return [event for event in store._history(row.get("delivery_history_json"))["events"]
+            if isinstance(event, dict) and event.get("kind") == KIND]
+
+
+def ending(conn: Connection, turn: Row, facts: Row, at: str) -> Row | None:
+    from core.restart_resume import stop_requested
+
+    if (facts.get("cause") != "quota_exhausted" or facts.get("backend") != turn["backend"]
+            or turn["start_receipt_outcome"] != "accepted" or stop_requested(conn, turn)):
+        return None
+    counts = Counter(conn.scalars(select(agent_events.c.event_type).where(
+        agent_events.c.turn_id == turn["id"], agent_events.c.event_type.in_(("tool_call", "tool_result")),
+    )))
+    return {
+        **facts, "cause": "quota_cut", "at": at, "turn_id": turn["id"],
+        "reply": store.turn_last_reply(conn, turn["id"]) is not None,
+        "tool_calls": counts["tool_call"], "tool_results": counts["tool_result"],
+    }
+
+
+def reserve(conn: Connection, turn: Row, inputs: list[Row], cut: Row) -> str | None:
+    """Called only after winning the terminal CAS, before carry/Run settlement."""
+    accepted = [row for row in inputs if row["state"] == "accepted"]
+    # Until the Run transfer is atomic with this write, never wake a caller's
+    # work after the existing failure owner has already reported it failed.
+    if not accepted or any(store.agent_run_ids_for_delivery(conn, row) for row in accepted):
+        return None
+    payloads = [store.execution_delivery_payload(conn, row) for row in accepted]
+    first = payloads[0]
+    if not first["message_id"] or not first["platform"]:
+        return None
+    metadata = first["metadata"]
+    authority = metadata.get("resource_user_context")
+    if any(item["metadata"].get("resource_user_context") != authority for item in payloads):
+        return None
+    sid = turn["session_id"]
+    route = (cut["backend"], cut["requested_model"])
+    owner = pending(conn, sid)
+    predecessor = cuts(accepted[0])
+    event = {
+        "kind": KIND, "version": 1, "cut_turn_id": turn["id"], "original_route": list(route),
+        "input_ids": [row["id"] for row in accepted], "at": cut["at"],
+        "episode_turn_id": (cuts(owner)[0]["episode_turn_id"] if owner else
+                            predecessor[0]["episode_turn_id"] if predecessor else turn["id"]),
+    }
+    if isinstance(authority, dict) and store.WEB_BOT_CONVERSATION in authority:
+        # Preserve classification only from an existing authorized Web input;
+        # a Harness snapshot with copied metadata is not a Bot conversation.
+        if not all(store.web_bot_conversation_identity({**row, **payload}) is not None
+                   for row, payload in zip(accepted, payloads, strict=True)):
+            return None
+        event["web_bot_input"] = True
+    if owner:
+        if owner["state"] != "queued" or store.delivery_payload(owner)["metadata"].get("resource_user_context") != authority:
+            return None
+        owner = store.cas_delivery(conn, owner["id"], expected_version=owner["version"], expected_states=("queued",),
+                                   values={}, history_event=event)
+        if owner is None:
+            raise RuntimeError("lost pending quota owner")
+    else:
+        preserved = {key: metadata[key] for key in ("resource_user_context", "delegated_memory_owner") if key in metadata}
+        preserved["scheduled_provenance"] = {"platform_specific": {"task_trigger_kind": KIND}}
+        envelope = InputEnvelope(
+            session_id=sid, scope_id=first["scope_id"], sender=InputSender("harness", name=KIND), kind="harness",
+            provenance=InputProvenance("harness", platform=first["platform"], origin="harness", trigger=KIND),
+            metadata=preserved, requested_intent="queue",
+        )
+        # The ordinary queue stamps to seconds. Sort after retained inputs in
+        # the same second, without changing the ordering of existing rows.
+        owner = reserve_input(conn, envelope, decide_admission(envelope), delivery_id="~quota_" + store.new_delivery_id(),
+                              dedupe_key=f"quota:{sid}", history=event)
+    store.park_outage_action_delivery(conn, owner["id"], route, state=owner["state"])
+    return owner["id"]
+
+
+def fact(cut: Row, available: datetime, callers: tuple[str, ...] = ()) -> HarnessFact:
+    at = format_harness_time(datetime.fromisoformat(cut["at"].replace("Z", "+00:00")).astimezone())
+    source = " ".join(cut["source_label"].splitlines())
+    activity = "written nothing"
+    if cut["reply"] or cut["model_output_possible"] or cut["tool_calls"] or cut["tool_results"]:
+        count = cut["tool_results"]
+        activity = f"written output and completed {count} tool call{'s' if count != 1 else ''}"
+    text = (
+        f"Your last Turn was cut at {at}: the quota of {source} ran out before it finished. "
+        f"Before the cut it had {activity}.\n"
+        f"The route is available again since {format_harness_time(available.astimezone())}."
+    )
+    for caller in callers:
+        text += f"\n#<{caller}> is still waiting for the result of this work."
+    return HarnessFact(model_text=text, display_key="harness.quotaContinuation")
+
+
+def executable(owner: Row, payload: Row) -> bool:
+    """A parked marker or transcript-only resume is never a quota input."""
+    provenance = store.scheduled_delivery_provenance(payload) or {}
+    return bool(
+        payload["author"] == payload["type"] == payload["source"] == "harness"
+        and provenance.get("platform_specific", {}).get("task_trigger_kind") == KIND
+        and payload["text"] and (owner.get("dispatch_text") or "").strip()
+    )
+
+
+def current_cut(conn: Connection, owner: Row) -> Row | None:
+    """A reservation is not evidence. Only the Session's actual last ending is."""
+    history = cuts(owner)
+    if not history:
+        return None
+    latest = history[-1]
+    turn = store.get_turn(conn, latest["cut_turn_id"])
+    if (not turn or turn["session_id"] != owner["session_id"] or turn["state"] != "terminal"
+            or turn["terminal_outcome"] != "failed" or turn["start_receipt_outcome"] != "accepted"
+            or turn["settled_by"] in {"stopped", "canceled", "replaced"}):
+        return None
+    cut = store._json_object(turn["terminal_evidence_json"]).get("ending")
+    if (not isinstance(cut, dict) or cut.get("cause") != "quota_cut" or cut.get("turn_id") != turn["id"]
+            or cut.get("at") != turn["terminal_at"] or cut.get("at") != latest["at"]
+            or [cut.get("backend"), cut.get("requested_model")] != latest["original_route"]
+            or not cut.get("source_id") or not cut.get("source_label")):
+        return None
+    # A definitive no-write (including a lost trial before its native fence)
+    # never took the Session forward. Any other intervening ending did.
+    c = session_turns.c
+    later = conn.scalar(select(c.id).where(
+        c.session_id == owner["session_id"], c.created_at >= turn["created_at"], c.id != turn["id"],
+        c.terminal_outcome.is_distinct_from("not_written"),
+    ).limit(1))
+    return None if later else cut
+
+
+def render(conn: Connection, owner: Row, language: str) -> Row | None:
+    """Materialize only under the trial claim writer, never on a queue read."""
+    cut = current_cut(conn, owner)
+    if not cut:
+        store.retire_not_written(conn, owner["session_id"], owner["id"], reason="quota_ending_superseded")
+        return None
+    value = fact(cut, datetime.fromisoformat(store.turn_now_iso().replace("Z", "+00:00")))
+    return body(owner, value.model_text, value.display_text(language))
+
+
+def body(owner: Row, text: str = "", display: str | None = None) -> Row:
+    snapshot = store._verified_snapshot(owner)
+    snapshot["content_text"] = display
+    snapshot["content_json"] = store._canonical_json({"text": display} if display else {})
+    saved = store._canonical_json(snapshot)
+    return {"snapshot_json": saved, "snapshot_sha256": store._sha256_text(saved),
+            "dispatch_text": text, "dispatch_sha256": store._sha256_text(text)}

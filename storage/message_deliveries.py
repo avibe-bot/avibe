@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import time
 import uuid
 from collections.abc import Iterator, Mapping
@@ -34,6 +35,7 @@ from core.read_attribution import track_read_op
 from core.agent_input import HARNESS_SOURCE_FIELDS, RETRY_HARNESS_SOURCE, is_voice_input
 from core.input_source import source_label
 from core.delivery_target import normalize_message_kind
+from storage.state_switches import quota_auto_continue_enabled
 from storage.delivery_states import (
     CLAIMABLE_QUEUE_STATES,
     FENCE_STATES,
@@ -82,6 +84,13 @@ def web_bot_conversation_identity(row: Mapping[str, Any]) -> dict[str, Any] | No
     if not isinstance(identity, dict):
         return None
     if payload.get("author") == "user" and payload.get("source") == "user":
+        return identity
+    # Only a server-bound continuation of an already authorized Bot input
+    # can inherit its classification. The native fence still checks the grant.
+    if (payload.get("author") == payload.get("source") == "harness"
+            and payload.get("author_name") == "quota_continuation"
+            and any(event.get("kind") == "quota_continuation" and event.get("web_bot_input") is True
+                    for event in _history(row.get("delivery_history_json"))["events"] if isinstance(event, dict))):
         return identity
     # A signed Web Retry can be a Harness-authored input or an older hidden
     # resume. Both require the server-written action binding.
@@ -790,6 +799,8 @@ def list_queued(
     # priority slot to a queued P1, keeping other projections chronological.
     first = and_(c.state == "queued", c.priority == "p1").desc()
     for row in conn.execute(query.order_by(first, c.submitted_at, c.id)).mappings():
+        if row.get("dedupe_key") == f"quota:{session_id}":
+            continue  # A wait has its own Stop, not a queue item to edit or send.
         payload = _unconfirmed_input_payload(dict(row)) if row["state"] == "retired" else delivery_payload(dict(row))
         if payload is not None:
             result.append(payload)
@@ -1030,6 +1041,7 @@ def list_queued_page(conn: Connection, session_id: str, *, page_request: Any) ->
         select(message_deliveries)
         .where(message_deliveries.c.session_id == session_id)
         .where(message_deliveries.c.state == "queued")
+        .where(message_deliveries.c.dedupe_key.is_distinct_from(f"quota:{session_id}"))
         .order_by(message_deliveries.c.priority != "p1", message_deliveries.c.submitted_at, message_deliveries.c.id)
         .limit(page_request.limit + 1)
         .offset(page_request.offset)
@@ -1302,6 +1314,13 @@ def cas_delivery(
     if current is None or int(current["version"]) != expected_version:
         return None
     next_values = dict(values)
+    if current.get("dedupe_key") == f"quota:{current['session_id']}":
+        if values.get("state") in ("accepted", "retired"):
+            next_values["dedupe_key"] = None
+        if current["state"] == "claimed" and values.get("state") == "queued":
+            from storage.quota_continuations import body
+
+            next_values.update(body(current))
     # All fallback paths (including a replaced target or retired generation)
     # converge here. A failed steer changes readiness, not a person's Bot priority.
     if (values.get("state") == "queued" and values.get("priority") == "p3"
@@ -1399,12 +1418,18 @@ def claim_start_batch(
     )
     claimed: list[dict[str, Any]] = []
     for position, delivery in enumerate(deliveries):
+        # The quota owner has an inert parked snapshot. Commit its rendered
+        # fact and hashes only together with the claim, never as queued text.
+        rendered = {}
+        if delivery.get("dedupe_key") == f"quota:{session_id}":
+            rendered = {key: delivery[key] for key in ("snapshot_json", "snapshot_sha256", "dispatch_text", "dispatch_sha256")}
         row = cas_delivery(
             conn,
             str(delivery["id"]),
             expected_version=int(delivery["version"]),
             expected_states=("reserved", "queued", "interrupt_waiting"),
             values={
+                **rendered,
                 "state": "claimed",
                 "turn_id": turn_id,
                 "turn_role": "initial",
@@ -2387,6 +2412,32 @@ def record_definitive_attempt(
     )
 
 
+def _reserve_quota_at_end(
+    conn: Connection, turn: dict[str, Any], settled: dict[str, Any], inputs: list[dict[str, Any]], facts: dict[str, Any],
+) -> str | None:
+    """The normal terminal CAS already won. Only optional work belongs in the savepoint."""
+    if not quota_auto_continue_enabled(conn):
+        return None
+    try:
+        from storage import quota_continuations as quota
+
+        with conn.begin_nested():
+            cut = quota.ending(conn, turn, facts, settled["terminal_at"])
+            if not cut:
+                return None
+            owner = quota.reserve(conn, settled, inputs, cut)
+            if owner:
+                cut["quota_delivery_id"] = owner
+            evidence = _json_object(settled["terminal_evidence_json"])
+            saved = _canonical_json({**evidence, "ending": cut})
+            conn.execute(update(session_turns).where(session_turns.c.id == turn["id"]).values(terminal_evidence_json=saved))
+    except Exception:
+        logging.getLogger(__name__).warning("Quota continuation reservation failed for Turn=%s", turn["id"])
+        return None
+    settled["terminal_evidence_json"] = saved
+    return owner
+
+
 def terminalize_turn(
     conn: Connection,
     turn_id: str,
@@ -2405,6 +2456,7 @@ def terminalize_turn(
 
     # Every end this version writes says so; ends from older versions are history.
     evidence = {**(evidence or {}), RECEIPT_ELIGIBLE_EVIDENCE_KEY: True}
+    facts = evidence.pop("quota_cut", None)
     values = {
         "state": "terminal",
         "terminal_outcome": outcome,
@@ -2433,8 +2485,11 @@ def terminalize_turn(
     )
     carried: dict[str, Any] = {}
     browser_parked: list[str] = []
+    quota_owner = None
     if settled is not None:
         accepted_inputs = deliveries_for_turn(conn, turn_id)
+        if outcome == "failed" and facts:
+            quota_owner = _reserve_quota_at_end(conn, turn, settled, accepted_inputs, facts)
         if device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
             from core.restart_resume import stop_requested
             from storage.browser_handover_grants import settle_turn
@@ -2447,7 +2502,9 @@ def terminalize_turn(
                 conn, turn, terminal_at=settled["terminal_at"], now=int(time.time()),
                 restart_cut=restart_cut, cancelled=cancelled,
             )
-        carried = carry_accepted_inputs(conn, settled, accepted_inputs)
+        carried = carry_accepted_inputs(conn, settled, accepted_inputs, quota_owned=bool(quota_owner))
+        if quota_owner:
+            carried["quota_owner"] = quota_owner
     return {"changed": settled is not None, "turn": settled or turn, "browser_parked": browser_parked, **carried}
 
 
@@ -2517,6 +2574,7 @@ def _carry_envelope(delivery: dict[str, Any]) -> dict[str, Any]:
         snapshot.get("source") != "harness"
         or snapshot.get("type") != "harness"
         or snapshot.get("author_name") == "show_intent"
+        or delivery.get("dedupe_key") == f"quota:{delivery.get('session_id')}"
         or (snapshot.get("author_name") == RETRY_HARNESS_SOURCE and failure_retry_binding(delivery))
         or _owner_topic(delivery)
     ):
@@ -2617,6 +2675,8 @@ def is_failure_notice_run(source_kind: Any, source_actor: Any) -> bool:
 def outage_route(conn: Connection, delivery: dict[str, Any]) -> tuple[str, str] | None:
     """Exact outage carries only; PR 1's ordinary parked rows do not qualify."""
     carry = current_parked_carry(delivery)
+    if carry and carry.get("quota_wait") and not quota_auto_continue_enabled(conn):
+        return None
     if not carry or any(
         isinstance(event, dict) and event.get("kind") == "outage_binding_changed"
         for event in _history(delivery.get("delivery_history_json"))["events"]
@@ -2682,6 +2742,7 @@ def park_outage_action_delivery(conn: Connection, delivery_id: str, route: tuple
         values={"state": "queued"} if state == "reserved" else {}, history_event={
             "kind": TURN_CARRY_HISTORY_KIND, "source_turn_id": None,
             "original_id": delivery_id, "wait_for_input": True, "outage_route": list(route), "outage_episode": episode,
+            **({"quota_wait": True} if row.get("dedupe_key") == f"quota:{row['session_id']}" else {}),
         },
     )
     if updated is None:
@@ -2908,7 +2969,8 @@ def release_parked_inputs(conn: Connection, session_id: str, *, turn_id: str) ->
         message_deliveries.c.delivery_history_json.like('%"wait_for_input":true%'),
     ).order_by(message_deliveries.c.submitted_at, message_deliveries.c.id)).mappings().all():
         row = dict(row)
-        if waiting_for_external_input(row) and outage_route(conn, row) is None:
+        carry = current_parked_carry(row)
+        if carry and not carry.get("quota_wait") and outage_route(conn, row) is None:
             cas_delivery(
                 conn, str(row["id"]), expected_version=int(row["version"]), expected_states=("queued",),
                 values={}, history_event={"kind": TURN_CARRY_RELEASE_KIND, "turn_id": turn_id},
@@ -2961,7 +3023,7 @@ def _vibey_empty_reply_consumed_input(
 
 
 def carry_accepted_inputs(
-    conn: Connection, turn: dict[str, Any], rows: list[dict[str, Any]], *, late: bool = False,
+    conn: Connection, turn: dict[str, Any], rows: list[dict[str, Any]], *, late: bool = False, quota_owned: bool = False,
 ) -> dict[str, Any]:
     """Under the terminal writer: what a failed or stopped Turn accepted is not lost.
 
@@ -2981,7 +3043,20 @@ def carry_accepted_inputs(
     exhausted_runs: dict[str, dict[str, Any]] = {}
     outage_runs: dict[str, dict[str, Any]] = {}
     retained_run_ids: list[str] = []
-    provenance = _json_object(_json_object(turn.get("terminal_evidence_json")).get("output_provenance"))
+    evidence = _json_object(turn.get("terminal_evidence_json"))
+    late_owner = None
+    ending = evidence.get("ending")
+    if (late and isinstance(ending, dict) and ending.get("turn_id") == turn_id
+            and ending.get("cause") == "quota_cut" and ending.get("quota_delivery_id")
+            and quota_auto_continue_enabled(conn)):
+        # A later wait in this Session cannot take over this Turn's steers.
+        # A retired wait cannot take them either. Acceptance consumes the key
+        # but preserves the owner's authority in its materialized Message.
+        owner = get_delivery(conn, ending["quota_delivery_id"])
+        if (owner and owner["session_id"] == turn["session_id"]
+                and owner["state"] in {"queued", "claimed", "accepted"}):
+            late_owner = message_for_delivery(conn, owner) if owner["message_id"] else owner["snapshot_json"]
+    provenance = _json_object(evidence.get("output_provenance"))
     recorded_outage = reason == "failed" and provenance.get("unprocessed_model_route_failure") is True
     initial = get_delivery(conn, turn["initial_delivery_id"])
     trial = outage_trial_claim(initial, turn_id) if initial else None
@@ -3011,6 +3086,17 @@ def carry_accepted_inputs(
         envelope = next(
             (event.pop(_CARRY_ENVELOPE_KEY) for event in history["events"] if _CARRY_ENVELOPE_KEY in event), None
         )
+        if envelope is not None and (quota_owned or (
+            late_owner is not None and admitted_authority(envelope[0]) == admitted_authority(late_owner)
+            # A late Run missed the reservation check. Keep its carry and rebind below.
+            and not agent_run_ids_for_delivery(conn, row)
+        )):
+            # The accepted input stays in context. The quota owner sends only
+            # facts; discard the carry envelope rather than creating a replay.
+            conn.execute(update(message_deliveries).where(message_deliveries.c.id == row["id"]).values(
+                delivery_history_json=_canonical_json(history),
+            ))
+            continue
         prior = turn_carry(row) or {}
         eligible = provider_failed or (
             (not owns_outage_failure or reason == "stopped") and row["id"] != turn["initial_delivery_id"] and not prior
@@ -3370,6 +3456,7 @@ def retire_queued(conn: Connection, session_id: str, delivery_id: str) -> bool:
         delivery is None
         or delivery["session_id"] != session_id
         or delivery["state"] != "queued"
+        or delivery.get("dedupe_key") == f"quota:{session_id}"
     ):
         return False
     updated = cas_delivery(

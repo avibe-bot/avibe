@@ -1511,7 +1511,39 @@ async def test_retry_tracks_the_still_waiting_sibling(isolated_state, tmp_path, 
         assert not store.waiting_for_external_input(store.get_delivery(conn, second["id"]))
 
 
-def test_retry_fact_keeps_web_bot_identity_without_becoming_new_carried_work(isolated_state, tmp_path):
+def test_web_retry_of_quota_wait_is_a_wake_not_an_empty_submission(isolated_state, tmp_path, monkeypatch):
+    from storage import quota_continuations as quota
+    from storage.models import state_meta
+    from tests.test_internal_server import _dispatch_round_trip
+    from tests.test_quota_continuation import _evidence
+    from vibe import ui_server
+
+    scope, sid = _make_session(tmp_path, agent_backend="codex")
+    engine = create_sqlite_engine()
+    with engine.begin() as conn:
+        conn.execute(state_meta.insert().values(key="experimental.quota_auto_continue", value_json='{"enabled":true}',
+                                                updated_at=message_deliveries.turn_now_iso()))
+        notice, _, _ = seed_failed_notice(conn, scope_id=scope, session_id=sid, evidence=_evidence())
+        owner = quota.pending(conn, sid)
+    wakes = []
+    monkeypatch.setattr(quota, "wake", lambda *_: wakes.append(True))
+
+    async def dispatch(payload):
+        assert payload == {"session_id": sid, "user_message_id": owner["id"]}
+        response = await _dispatch_round_trip(payload)
+        return {"status_code": response.status_code, "body": response.json()}
+
+    monkeypatch.setattr("vibe.internal_client.dispatch_async", dispatch)
+    client = ui_server.app.test_client()
+    response = client.post(f"/api/sessions/{sid}/messages", json={"retry_for": notice["id"]}, headers=csrf_headers(client))
+    assert response.status_code == 202 and response.get_json()["id"] == owner["id"]
+    assert wakes == [True]
+    with engine.connect() as conn:
+        assert quota.pending(conn, sid) == owner and not owner["dispatch_text"]
+
+
+@pytest.mark.parametrize("quota_cut", [False, True])
+def test_retry_fact_keeps_web_bot_identity_without_becoming_new_carried_work(isolated_state, tmp_path, quota_cut):
     from core.backend_failure_retry import reserve_retry
     from core.input_admission import InputEnvelope, InputProvenance, InputSender
     from storage import message_deliveries as store
@@ -1531,9 +1563,25 @@ def test_retry_fact_keeps_web_bot_identity_without_becoming_new_carried_work(iso
                                 dispatch_text=retry["dispatch_text"])
         store.bind_native_start(conn, "retry", expected_version=store.get_turn(conn, "retry")["version"],
                                 runtime_key="test", runtime_turn_id="retry", native_turn_id="retry")
-        store.materialize_start_acceptance(conn, turn_id="retry", evidence={})
+        accepted, = store.materialize_start_acceptance(conn, turn_id="retry", evidence={})
+        evidence = {"output_provenance": {"error_kind": "network"}}
+        if quota_cut:
+            from storage import quota_continuations as quota
+            from storage.models import state_meta
+            from tests.test_quota_continuation import _evidence
+
+            conn.execute(state_meta.insert().values(key="experimental.quota_auto_continue", value_json='{"enabled":true}',
+                                                    updated_at=store.turn_now_iso()))
+            evidence = _evidence(backend="vibey")
+            # The same accepted Harness Message, without its server Retry binding,
+            # must not convert a copied member identity into Bot authority.
+            turn = store.get_turn(conn, "retry")
+            cut = quota.ending(conn, turn, evidence["quota_cut"], store.turn_now_iso())
+            assert cut and quota.reserve(conn, turn, [{**accepted, "delivery_history_json": "{}"}], cut) is None
         store.terminalize_turn(conn, "retry", outcome="failed", settled_by="terminal_result", evidence_kind="terminal_result",
-                               evidence={"output_provenance": {"error_kind": "network"}})
+                               evidence=evidence)
+        if quota_cut:
+            assert store.web_bot_conversation_identity(quota.pending(conn, sid)) == identity
         assert store.list_queued(conn, sid) == []
 
 

@@ -5,6 +5,7 @@ import logging
 import os
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from typing import Any, Optional, TypeVar
 from config.platform_registry import get_platform_descriptor
 from core.bind_security import BindAttemptLimiter
@@ -1098,6 +1099,29 @@ class CommandHandlers(BaseHandler):
     @agent_room_command
     async def handle_im_stop(self, context: MessageContext, args: str = ""):
         """Only an incoming room command is subject to the current room route."""
+        from storage.state_switches import quota_auto_continue_enabled
+
+        payload = context.platform_specific or {}
+        sid = payload.get("agent_session_id")
+        gate = getattr(self.controller, "session_turns", None)
+        try:
+            if not sid and gate is not None and quota_auto_continue_enabled(gate._sqlite_engine()):
+                # A slash trigger is not a thread root. Look up only an existing
+                # binding; resolving a new target could create or rebind a Session.
+                room = context
+                if context.platform == "slack" and context.message_id and context.message_id == payload.get("trigger_id"):
+                    room = replace(context, message_id=None)
+                anchor = self.controller.session_handler.get_base_session_id(room)
+                existing = await asyncio.to_thread(self.sessions.find_session_for_anchor, self._get_session_key(room), anchor)
+                sid = existing and existing["id"]
+            waiting = sid and gate is not None and await gate.has_quota_wait(sid)
+        except Exception:
+            logger.warning("Quota wait lookup failed during IM Stop")
+            waiting = False
+        if waiting:
+            result = await gate.cancel(sid)
+            if result.get("code") != "not_in_flight":
+                return result.get("ok", False)
         return await self.handle_stop(context, args)
 
     async def handle_stop(self, context: MessageContext, args: str = ""):

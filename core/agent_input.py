@@ -215,6 +215,8 @@ def harness_source(spec: Mapping[str, Any]) -> str:
     if isinstance(im, Mapping):
         return _im_label(im)
     trigger = _token(spec.get("task_trigger_kind"))
+    if trigger == "quota_continuation":
+        return "continuation after a quota stop"
     run_id = _token(spec.get("task_execution_id"))
     definition = _token(spec.get("task_definition_id"))
     name = _token(spec.get("task_definition_name")).replace('"', "'")
