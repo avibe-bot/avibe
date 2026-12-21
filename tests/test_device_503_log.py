@@ -23,6 +23,15 @@ def test_device_503_allows_only_known_values(caplog, reason):
                         message)
 
 
+@pytest.mark.parametrize('stage', ['private@example.test device=123', ['precheck_no_witness']])
+def test_device_503_rejects_unknown_stage(caplog, stage):
+    error = MobileError('instance_eligibility_unavailable', 503, details={'stage': stage})
+    health_refusal_log.log_device_503(routes.CLAIM_PATH, error, time.monotonic(), None)
+    message, = caplog.messages
+    assert re.fullmatch(r'device_503 route=claim code=instance_eligibility_unavailable reason=none stage=none '
+                        r'site=none elapsed_ms=\d+ retry_after=none', message)
+
+
 def test_registry_site_skips_external_frames(caplog, tmp_path):
     with pytest.raises(FileNotFoundError) as caught:
         Path(tmp_path, 'private').read_bytes()
@@ -59,7 +68,7 @@ def test_manifest_503_diagnostic_preserves_reply(monkeypatch, caplog):
     assert len(caplog.records) == 1
     record, = caplog.records
     assert (record.name, record.levelname) == ('vibe.health_refusal_log', 'WARNING')
-    assert re.fullmatch(r'device_503 route=manifest code=instance_eligibility_unavailable reason=cloud_unavailable '
+    assert re.fullmatch(r'device_503 route=manifest code=instance_eligibility_unavailable reason=cloud_unavailable stage=none '
                         rf'site=test_device_503_log\.py:{unavailable.__code__.co_firstlineno + 1} elapsed_ms=\d+ retry_after=none', record.getMessage())
 
     def broken(*args, **kwargs):

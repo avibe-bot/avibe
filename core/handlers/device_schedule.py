@@ -165,8 +165,11 @@ def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False
                 identity = queue.install(store)
                 registry.execute(state_meta.insert().values(key=_QUEUE_KEY, value_json=json.dumps(identity),
                                                            updated_at=queue._instant(stamp)))
-    if not prepared and not mobile_read_proof.prepare_schedule_proof():
-        raise MobileError('instance_eligibility_unavailable', 503)
+    if not prepared:
+        hint = mobile_read_proof.prepare_schedule_proof()
+        if not hint:
+            stage = 'precheck_no_witness' if hint is None else 'precheck_refresh_failed'
+            raise MobileError('instance_eligibility_unavailable', 503, details={'stage': stage})
     engine = get_cached_sqlite_engine()
     if callback:
         from storage.background import run_update_event_transaction
@@ -181,7 +184,7 @@ def _release(*, ctx=None, token=None, existing_queue=False, registry_write=False
         proof = mobile_read_proof.validate_schedule_proof_locked(config, db)
         if not proof or (proof.instance_id, proof.binding, proof.pairing_epoch) != (instance, binding, pairing) or not (
                 proof.owner_subject and 0 <= proof.age_seconds < 180):
-            raise MobileError('instance_eligibility_unavailable', 503)
+            raise MobileError('instance_eligibility_unavailable', 503, details={'stage': 'locked_proof_unavailable'})
         owner = links.Owner(binding, instance, proof.owner_subject, pairing)
         admission = admission or Admission()
         now = time.time()
