@@ -699,14 +699,43 @@ foreach ($t in 0..16) {
     }
 }
 
-# 2. Read error occurs at t=4s AFTER hydration -> must FAIL closed.
-$sLateErr = New-HoldState
-foreach ($t in 0..16) {
+# 2. Transient read error at t=4s resets the 15s hold timer (inconclusive, not fatal):
+#    must NOT complete at t=15s, and MUST complete only after a full 15s clean window (t=5..20 -> t=20).
+$sTransientErr = New-HoldState
+$transientAt15 = $false
+$transientCompletedAt = -1
+foreach ($t in 0..25) {
     $snap = if ($t -eq 4) { New-ReadErrSnap } else { New-CleanSnap }
     $ev = Evaluate-UiaSnapshot $snap 'check-text' @() $forbidden 15
-    $sLateErr = Step-CheckTextHoldState $sLateErr $ev 15 ([double]$t)
-    if ($sLateErr.failed -or $sLateErr.hold_completed) { break }
+    $sTransientErr = Step-CheckTextHoldState $sTransientErr $ev 15 ([double]$t)
+    if ($t -eq 15) { $transientAt15 = [bool]$sTransientErr.hold_completed }
+    if ($sTransientErr.failed -or $sTransientErr.hold_completed) {
+        $transientCompletedAt = $t
+        break
+    }
 }
+
+# 2b. Persistent read errors across the entire window NEVER complete (fail closed).
+$sPersistErr = New-HoldState
+foreach ($t in 0..20) {
+    $ev = Evaluate-UiaSnapshot (New-ReadErrSnap) 'check-text' @() $forbidden 15
+    $sPersistErr = Step-CheckTextHoldState $sPersistErr $ev 15 ([double]$t)
+    if ($sPersistErr.failed -or $sPersistErr.hold_completed) { break }
+}
+
+# 2c. Forbidden Ask + read error on the SAME poll still fails immediately as forbidden.
+$bothSnap = @{
+    document_count = 1
+    visible_nodes_visited = 18
+    read_error_count = 1
+    visible_norm_blobs = @('switch to avibe desktop')
+    visible_joined_norm = 'switch to avibe desktop'
+    all_norm_blobs = @('switch to avibe desktop')
+    all_joined_norm = 'switch to avibe desktop'
+}
+$sBoth = New-HoldState
+$evBoth = Evaluate-UiaSnapshot $bothSnap 'check-text' @() $forbidden 15
+$sBoth = Step-CheckTextHoldState $sBoth $evBoth 15 3.0
 
 # 3. Clean across entire 15s hold window -> hold_completed=$true, failed=$false.
 $sClean = New-HoldState
@@ -725,8 +754,14 @@ foreach ($t in 0..16) {
     late_ask_completed = $sLateAsk.hold_completed
     late_ask_error = $sLateAsk.error
     late_ask_stopped_at = $stoppedAtSec
-    late_err_failed = $sLateErr.failed
-    late_err_error = $sLateErr.error
+    transient_failed = $sTransientErr.failed
+    transient_at_15 = $transientAt15
+    transient_completed_at = $transientCompletedAt
+    transient_read_errors = $sTransientErr.read_errors_total
+    persist_completed = $sPersistErr.hold_completed
+    persist_read_errors = $sPersistErr.read_errors_total
+    both_failed = $sBoth.failed
+    both_error = $sBoth.error
     clean_failed = $sClean.failed
     clean_completed = $sClean.hold_completed
     clean_completed_at = $cleanCompletedAt
@@ -748,8 +783,14 @@ foreach ($t in 0..16) {
     assert out["late_ask_completed"] is False
     assert out["late_ask_error"] == "forbidden_text_seen_during_hold"
     assert out["late_ask_stopped_at"] == 3
-    assert out["late_err_failed"] is True
-    assert out["late_err_error"] == "uia_read_errors_during_absence_check"
+    assert out["transient_failed"] is False
+    assert out["transient_at_15"] is False
+    assert out["transient_completed_at"] == 20
+    assert out["transient_read_errors"] == 1
+    assert out["persist_completed"] is False
+    assert out["persist_read_errors"] == 21
+    assert out["both_failed"] is True
+    assert out["both_error"] == "forbidden_text_seen_during_hold"
     assert out["clean_failed"] is False
     assert out["clean_completed"] is True
     assert out["clean_completed_at"] == 15
