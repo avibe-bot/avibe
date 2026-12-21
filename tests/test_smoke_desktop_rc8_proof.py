@@ -1040,7 +1040,14 @@ def _r7_snapshot(**overrides):
         "ui_alive": True,
         "home_is_dir": True,
         "home_entries": ["config", "logs", "runtime", "state"],
+        "protected_inventory": {
+            "config": ["config.json"],
+            "state": ["r7-uninstall-sentinel.bin", "vibe.sqlite", "vibe.sqlite-wal", "sessions", "sessions/a.json"],
+        },
+        "config_sha256": "c" * 64,
+        "sentinel_sha256": "e" * 64,
         "generations_present": True,
+        "generations_inventory": ["g1", "g1/bin", "g1/uv"],
         "ready_runtime_id": "a" * 64,
     }
     snap.update(overrides)
@@ -1066,7 +1073,7 @@ def _r7_kwargs():
             "kept_running_line_seen": True,
             "output_tail": [],
         },
-        after_plain=_r7_snapshot(generations_present=False),
+        after_plain=_r7_snapshot(generations_present=False, generations_inventory=[]),
     )
 
 
@@ -1091,6 +1098,18 @@ def test_evaluate_r7_uninstall_after_takeover_passes():
         ("after_purge", {"home_entries": ["config", "runtime"]}, "r7_purge_deleted_something"),
         ("after_purge", {"home_is_dir": False}, "r7_purge_deleted_something"),
         ("after_purge", {"generations_present": False}, "r7_purge_deleted_something"),
+        ("after_purge", {"generations_inventory": ["g1"]}, "r7_purge_deleted_something"),
+        ("after_purge", {"generations_inventory": None}, "r7_purge_deleted_something"),
+        ("after_purge", {"protected_inventory": {"config": [], "state": []}}, "r7_purge_deleted_something"),
+        ("after_purge", {"config_sha256": ""}, "r7_purge_deleted_something"),
+        (
+            "after_purge",
+            {"protected_inventory": {"config": ["config.json"], "state": ["r7-uninstall-sentinel.bin", "vibe.sqlite"]}},
+            "r7_purge_deleted_something",
+        ),
+        ("after_plain", {"sentinel_sha256": "f" * 64}, "r7_uninstall_deleted_data"),
+        ("after_plain", {"protected_inventory": None}, "r7_uninstall_deleted_data"),
+        ("before", {"protected_inventory": {"config": None, "state": []}}, "r7_uninstall_deleted_data"),
         ("after_purge", {"trampoline_sha256": "c" * 64}, "r7_purge_trampoline_changed"),
         ("after_purge", {"service_pid": 4999}, "r7_purge_service_disturbed"),
         ("after_purge", {"ui_alive": False}, "r7_purge_service_disturbed"),
@@ -1143,10 +1162,201 @@ def test_r7_row_fails_unless_r1a_produced_a_passing_r7():
     assert rc8._r7_from_r1a({"record": record}) is record
 
 
-def test_r7_row_follows_r1a_in_the_proof_order():
-    source = Path(rc8.__file__).read_text(encoding="utf-8")
-    r1a = source.index('("r1a_script_home_accept", "R1a"')
-    r7 = source.index('("r7_old_install_uninstall_after_takeover", "R7"')
-    r1b = source.index('("r1b_script_home_decline_and_settings", "R1b"')
-    assert r1a < r7 < r1b
-    assert "r7_sink=r7_sink" in source[r1a:r7]
+def test_r7_tolerates_a_live_service_rotating_its_transient_files():
+    kwargs = _r7_kwargs()
+    rotated = {
+        "config": ["config.json"],
+        "state": ["r7-uninstall-sentinel.bin", "vibe.sqlite", "sessions", "sessions/a.json", "sessions/b.json"],
+    }
+    kwargs["after_plain"] = {**kwargs["after_plain"], "protected_inventory": rotated}
+    assert rc8.evaluate_r7_uninstall_after_takeover(**kwargs)["failures"] == []
+
+
+def _stub_rows(monkeypatch, order, *, r1a_gives_r7):
+    def row(row_id):
+        def run(**kwargs):
+            order.append(row_id)
+            if row_id == "R1a":
+                sink = kwargs["r7_sink"]
+                if r1a_gives_r7:
+                    sink["record"] = {"id": "R7", "status": "pass", "what_a_user_gets": "kept", "details": {}}
+            return {"id": row_id, "status": "pass", "what_a_user_gets": row_id, "details": {}}
+
+        return run
+
+    for name, row_id in (
+        ("_run_r1a", "R1a"),
+        ("_run_r1b", "R1b"),
+        ("_run_r2", "R2"),
+        ("_run_r3", "R3"),
+        ("_run_r5", "R5"),
+        ("_run_r6", "R6"),
+    ):
+        monkeypatch.setattr(rc8, name, row(row_id))
+    monkeypatch.setattr(rc8, "load_rc8_i18n_contract", lambda _root: {})
+    monkeypatch.setattr(rc8.intel_smoke, "wait_for", lambda *_args, **_kwargs: None)
+
+
+def _bundle(tag):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(tag=tag)
+
+
+def test_run_rc8_proof_reports_r7_from_r1a_right_after_it(monkeypatch, tmp_path):
+    order: list[str] = []
+    _stub_rows(monkeypatch, order, r1a_gives_r7=True)
+    evidence = attach.Evidence()
+    evidence.data.setdefault("verdicts", {})
+    evidence.data.setdefault("ms", {})
+
+    records = rc8.run_rc8_proof(
+        evidence=evidence,
+        root=tmp_path,
+        main_bundle=_bundle("v-main"),
+        peer_bundle=_bundle("v-peer"),
+        long_gap_seconds=0,
+        post_gap_poll_seconds=0,
+        include_case_d=False,
+    )
+
+    assert [rec["id"] for rec in records] == ["R1a", "R7", "R1b", "R2", "R3", "R5", "R6"]
+    assert order == ["R1a", "R1b", "R2", "R3", "R5", "R6"]
+    assert records[1] == {"id": "R7", "status": "pass", "what_a_user_gets": "kept", "details": {}}
+    assert evidence.data["verdicts"]["r7_old_install_uninstall_after_takeover"] == "pass"
+
+
+def test_run_rc8_proof_fails_r7_when_r1a_did_not_reach_it(monkeypatch, tmp_path):
+    order: list[str] = []
+    _stub_rows(monkeypatch, order, r1a_gives_r7=False)
+    evidence = attach.Evidence()
+    evidence.data.setdefault("verdicts", {})
+    evidence.data.setdefault("ms", {})
+
+    with pytest.raises(attach.AttachAssertionError) as exc:
+        rc8.run_rc8_proof(
+            evidence=evidence,
+            root=tmp_path,
+            main_bundle=_bundle("v-main"),
+            peer_bundle=_bundle("v-peer"),
+            long_gap_seconds=0,
+            post_gap_poll_seconds=0,
+            include_case_d=False,
+        )
+
+    assert exc.value.reason == "r7_old_install_uninstall_after_takeover_r7_takeover_not_reached"
+    rows = {row["id"]: row for row in evidence.data["rc8_proof"]["rows"]}
+    assert rows["R1a"]["status"] == "pass"
+    assert rows["R7"]["status"] == "fail" and rows["R7"]["failure_reason"] == "r7_takeover_not_reached"
+    assert evidence.data["verdicts"]["r7_old_install_uninstall_after_takeover"] == "fail"
+
+
+def _stub_r1a_runtime(monkeypatch, tmp_path, calls, r7):
+    """Replace every host action in `_run_r1a` so its own sequencing runs for real."""
+    from types import SimpleNamespace
+
+    home = tmp_path / "h"
+    avibe_home = home / ".avibe"
+    bin_dir = home / ".local" / "bin"
+    bootstrap_log = home / attach.BOOTSTRAP_LOG_REL
+    bootstrap_log.parent.mkdir(parents=True)
+    bootstrap_log.write_text("", encoding="utf-8")
+    envs = (home, avibe_home, bin_dir, home / "la", {"svc": "1"}, {"desk": "1"})
+    app = SimpleNamespace(pid=4242, poll=lambda: None)
+
+    def note(name, result=None):
+        def stub(*_args, **_kwargs):
+            calls.append(name)
+            return result() if callable(result) else result
+
+        return stub
+
+    for module, name, result in (
+        (rc8.intel_smoke, "require", None),
+        (rc8.intel_smoke, "occupied", False),
+        (rc8.intel_smoke, "local_json", lambda: {}),
+        (rc8.intel_smoke, "stop_bundled_runtime", None),
+        (rc8.intel_smoke, "wait_for", None),
+        (rc8.base, "_isolated_envs", envs),
+        (rc8.base, "pgid_member_entries", lambda: {}),
+        (rc8.base, "read_pid_file", 1),
+        (rc8.base, "pid_alive", True),
+        (rc8.base, "cleanup_app_process_group", None),
+        (rc8.case_d, "_seed_disable_auto_update", None),
+        (rc8.case_d, "_install_cli_wheel", bin_dir / "vibe"),
+        (rc8.case_d, "_start_cli_service", None),
+        (rc8.matrix, "_launch_desktop", lambda: (app, 4242, {})),
+        (rc8.matrix, "_wait_desktop_attach", ""),
+        (rc8.mig, "parse_migration_bootstrap_events", lambda: []),
+        (rc8.mig, "read_home_migration_record", (None, {})),
+        (rc8.mig, "isolated_migration_state_path", tmp_path / "m.json"),
+        (rc8.mig, "_run_trampoline_cmd", lambda: {"exit_code": 0, "output_tail": "3.2.15rc9"}),
+        (rc8.mig, "_pid_lstart", "start"),
+        (rc8.mig, "evaluate_m5_trampoline_stop_refusal", lambda: {}),
+        (rc8.ax_helper, "click_matching_element", lambda: {"clicked": True, "method": "ax_press"}),
+        (rc8.ax_helper, "walk_app_ax_tree", lambda: []),
+        (rc8, "_seed_workbench_config", None),
+        (rc8, "_wait_for_ask_dialog", (True, [])),
+        (rc8, "_poll_r1a_takeover_and_toast", ([], True)),
+        (rc8, "_bootstrap_migration_steps_ok", lambda: {}),
+        (rc8, "_probe_ready_status", (200, {})),
+        (rc8, "_open_settings_general_via_ax", (None, [], None)),
+        (rc8, "_contains_label", False),
+        (rc8, "_wait_bundled_ready", None),
+        (rc8, "_wait_for_workbench_ax", None),
+        (rc8, "evaluate_r1a_script_accept", lambda: {"failures": []}),
+    ):
+        monkeypatch.setattr(module, name, note(name, result))
+    monkeypatch.setattr(rc8.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(rc8, "_run_r7_uninstall_after_takeover", r7)
+    return SimpleNamespace(
+        wheel=tmp_path / "w.whl",
+        manifest={"archive_sha256": "a" * 64},
+        package_version="3.2.15rc9",
+        binary=tmp_path / "Avibe",
+    )
+
+
+@pytest.mark.parametrize("r7_fails", [False, True])
+def test_run_r1a_runs_r7_on_its_take_over_before_tearing_the_desktop_down(monkeypatch, tmp_path, r7_fails):
+    calls: list[str] = []
+    seen: dict[str, object] = {}
+    failure = attach.AttachAssertionError("r7_purge_not_refused")
+
+    def r7(**kwargs):
+        calls.append("R7")
+        seen.update(kwargs)
+        if r7_fails:
+            raise failure
+        return {"id": "R7", "status": "pass", "what_a_user_gets": "kept", "details": {}}
+
+    bundle = _stub_r1a_runtime(monkeypatch, tmp_path, calls, r7)
+    sink: dict[str, object] = {}
+
+    record = rc8._run_r1a(
+        main_bundle=bundle,
+        case_root=tmp_path,
+        uv_cache=tmp_path,
+        uv_python=tmp_path,
+        copy=rc8.load_rc8_i18n_contract(rc8.REPO_ROOT),
+        r7_sink=sink,
+    )
+
+    assert record["id"] == "R1a" and record["status"] == "pass"
+    # On the taken-over home, after R1a's checks and relaunch, while the Desktop still runs it.
+    r7_at = calls.index("R7")
+    assert calls.index("evaluate_r1a_script_accept") < r7_at
+    assert max(i for i, name in enumerate(calls) if name == "_wait_bundled_ready") < r7_at
+    assert r7_at < calls.index("stop_bundled_runtime")
+    assert calls[r7_at + 1] == "cleanup_app_process_group"
+    assert seen["avibe_home"] == tmp_path / "h" / ".avibe"
+    assert seen["bin_dir"] == tmp_path / "h" / ".local" / "bin"
+    assert seen["service_env"] == {"svc": "1"}
+    assert seen["expected_runtime_id"] == "a" * 64
+    if r7_fails:
+        assert sink == {"error": failure}
+        with pytest.raises(attach.AttachAssertionError) as exc:
+            rc8._r7_from_r1a(sink)
+        assert exc.value is failure
+    else:
+        assert rc8._r7_from_r1a(sink)["id"] == "R7"

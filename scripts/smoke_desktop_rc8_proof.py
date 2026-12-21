@@ -875,6 +875,13 @@ R7_REFUSAL_HEADER = "These processes still use what the uninstall would delete, 
 R7_QUIT_LINE = "  Quit Avibe Desktop, then run this again."
 R7_KEPT_RUNNING_LINE = "Avibe Desktop runs this home's service, so the uninstall left it running."
 R7_TRAMPOLINE_MARKER_LINE = "# AVIBE_DESKTOP_TRAMPOLINE_V1"
+# Written by R7 before either uninstall; its bytes stand for the user's data.
+R7_SENTINEL_REL = Path("state/r7-uninstall-sentinel.bin")
+# Data the uninstall must never delete, inventoried file by file (the service may add files).
+R7_PROTECTED_DIRS = ("config", "state")
+R7_MAX_INVENTORY = 5000
+# Files a live service creates and removes on its own (SQLite side files, locks, temporaries).
+R7_TRANSIENT_SUFFIXES = ("-wal", "-shm", "-journal", ".lock", ".tmp", ".pid")
 
 
 def _r7_pid(path: Path) -> int:
@@ -882,6 +889,31 @@ def _r7_pid(path: Path) -> int:
         return base.read_pid_file(path)
     except (OSError, ValueError):
         return 0
+
+
+def _r7_file_sha256(path: Path) -> str:
+    if path.is_symlink() or not path.is_file():
+        return ""
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _r7_inventory(root: Path, *, max_depth: int | None = None) -> list[str] | None:
+    """Relative paths of every entry beneath `root` (never following links), or None when unreadable."""
+    if root.is_symlink() or not root.is_dir():
+        return []
+    found: list[str] = []
+    try:
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            rel_dir = Path(dirpath).relative_to(root)
+            if max_depth is not None and len(rel_dir.parts) >= max_depth:
+                dirnames[:] = []
+            for name in [*dirnames, *filenames]:
+                found.append((rel_dir / name).as_posix())
+                if len(found) > R7_MAX_INVENTORY:
+                    return None
+    except OSError:
+        return None
+    return sorted(found)
 
 
 def _r7_snapshot(avibe_home: Path, trampoline: Path) -> dict[str, Any]:
@@ -908,7 +940,13 @@ def _r7_snapshot(avibe_home: Path, trampoline: Path) -> dict[str, Any]:
         "ui_alive": base.pid_alive(ui_pid),
         "home_is_dir": home_is_dir,
         "home_entries": sorted(entry.name for entry in avibe_home.iterdir()) if home_is_dir else [],
+        "protected_inventory": {
+            name: _r7_inventory(avibe_home / name) if home_is_dir else [] for name in R7_PROTECTED_DIRS
+        },
+        "config_sha256": _r7_file_sha256(avibe_home / "config/config.json"),
+        "sentinel_sha256": _r7_file_sha256(avibe_home / R7_SENTINEL_REL),
         "generations_present": (avibe_home / "runtime/install-generations").is_dir(),
+        "generations_inventory": _r7_inventory(avibe_home / "runtime/install-generations", max_depth=2),
         "ready_runtime_id": ready.get("desktop_runtime_id") if isinstance(ready, dict) else None,
     }
 
@@ -964,12 +1002,36 @@ def _r7_trampoline_unchanged(before: dict[str, Any], after: dict[str, Any]) -> b
 
 
 def _r7_data_kept(before: dict[str, Any], after: dict[str, Any]) -> bool:
+    """Nothing the user had is gone: top-level entries, every config/state path, config and sentinel bytes."""
     entries = before.get("home_entries")
-    return (
+    if not (
         after.get("home_is_dir") is True
         and isinstance(entries, list)
         and bool(entries)
         and set(entries) <= set(after.get("home_entries") or [])
+    ):
+        return False
+    before_inventory = before.get("protected_inventory")
+    after_inventory = after.get("protected_inventory")
+    if not (isinstance(before_inventory, dict) and isinstance(after_inventory, dict)):
+        return False
+    for name in R7_PROTECTED_DIRS:
+        kept = before_inventory.get(name)
+        now = after_inventory.get(name)
+        if not (isinstance(kept, list) and kept and isinstance(now, list)):
+            return False
+        durable = {path for path in kept if not path.endswith(R7_TRANSIENT_SUFFIXES)}
+        if not durable <= set(now):
+            return False
+    config_sha = before.get("config_sha256")
+    sentinel_sha = before.get("sentinel_sha256")
+    return (
+        isinstance(config_sha, str)
+        and len(config_sha) == 64
+        and after.get("config_sha256") == config_sha
+        and isinstance(sentinel_sha, str)
+        and len(sentinel_sha) == 64
+        and after.get("sentinel_sha256") == sentinel_sha
     )
 
 
@@ -1004,7 +1066,14 @@ def evaluate_r7_uninstall_after_takeover(
         failures.append("r7_purge_refusal_header_missing")
     if purge_run.get("last_line") != R7_QUIT_LINE:
         failures.append("r7_purge_last_line_wrong")
-    if not (_r7_data_kept(before, after_purge) and after_purge.get("generations_present") is True):
+    generations = before.get("generations_inventory")
+    if not (
+        _r7_data_kept(before, after_purge)
+        and after_purge.get("generations_present") is True
+        and isinstance(generations, list)
+        and bool(generations)
+        and after_purge.get("generations_inventory") == generations
+    ):
         failures.append("r7_purge_deleted_something")
     if not _r7_trampoline_unchanged(before, after_purge):
         failures.append("r7_purge_trampoline_changed")
@@ -1058,6 +1127,9 @@ def _run_r7_uninstall_after_takeover(
     """R7 on R1a's taken-over script home, with the Desktop still running it: purge first, then plain."""
     trampoline = bin_dir / "vibe"
     redact = (home, case_root)
+    sentinel = avibe_home / R7_SENTINEL_REL
+    sentinel.parent.mkdir(parents=True, exist_ok=True)
+    sentinel.write_bytes(os.urandom(64))
     before = _r7_snapshot(avibe_home, trampoline)
     purge_run = _r7_run_uninstall(purge=True, service_env=service_env, case_root=case_root, redact_paths=redact)
     after_purge = _r7_snapshot(avibe_home, trampoline)
