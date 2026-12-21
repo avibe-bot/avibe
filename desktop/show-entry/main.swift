@@ -2,6 +2,7 @@
 // sealed only after its local name, icon and nonsecret launch receipt exist.
 import AppKit
 import CryptoKit
+import Darwin
 import Foundation
 
 struct Install: Decodable {
@@ -81,12 +82,13 @@ func launcherDigest() throws -> String {
 /// An entry installed by an earlier Avibe keeps its own launcher program.
 /// Replace only that program, then reseal the entry the same way a new one is
 /// sealed; key, name, icon, receipt and bundle identity stay as they are.
-func refreshLauncher(_ destination: URL) throws {
+func refreshLauncher(_ destination: URL, bundleIdentifier: String) throws {
     let fm = FileManager.default
     let digest = try launcherDigest()
     let plist = destination.appendingPathComponent("Contents/Info.plist")
     guard var info = NSDictionary(contentsOf: plist) as? [String: Any] else { throw Failure.invalidRequest }
     if info["AvibeLauncherDigest"] as? String == digest { return }
+    guard NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier).isEmpty else { return }
     let stage = destination.deletingLastPathComponent().appendingPathComponent(".show-\(UUID().uuidString).app")
     defer { try? fm.removeItem(at: stage) }
     try fm.copyItem(at: destination, to: stage)
@@ -98,7 +100,14 @@ func refreshLauncher(_ destination: URL) throws {
         .write(to: stage.appendingPathComponent("Contents/Info.plist"), options: .atomic)
     try run("/usr/bin/codesign", ["--force", "--sign", "-", "--options", "runtime", stage.path])
     try run("/usr/bin/codesign", ["--verify", "--strict", stage.path])
-    _ = try fm.replaceItemAt(destination, withItemAt: stage)
+    // Keep the app directory's file identity so existing Dock bookmarks
+    // continue to resolve across a launcher refresh and a subsequent rename.
+    guard NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier).isEmpty else { return }
+    let contents = destination.appendingPathComponent("Contents").path
+    let replacement = stage.appendingPathComponent("Contents").path
+    guard renamex_np(contents, replacement, UInt32(RENAME_SWAP)) == 0 else {
+        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
 }
 
 func install(_ request: Install) throws -> URL {
@@ -119,7 +128,7 @@ func install(_ request: Install) throws -> URL {
               info?["CFBundleIdentifier"] as? String == "bot.avibe.show.\(request.key)"
         else { throw Failure.conflictingEntry }
         try run("/usr/bin/codesign", ["--verify", "--strict", destination.path])
-        try refreshLauncher(destination)
+        try refreshLauncher(destination, bundleIdentifier: "bot.avibe.show.\(request.key)")
         return destination
     }
     guard request.refreshOnly != true else { throw Failure.invalidRequest }
@@ -159,7 +168,9 @@ func install(_ request: Install) throws -> URL {
     // distribution and not a Developer ID or notarization claim.
     try run("/usr/bin/codesign", ["--force", "--sign", "-", "--options", "runtime", stage.path])
     try run("/usr/bin/codesign", ["--verify", "--strict", stage.path])
-    try fm.moveItem(at: stage, to: destination)
+    guard renamex_np(stage.path, destination.path, UInt32(RENAME_EXCL)) == 0 else {
+        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
     return destination
 }
 
