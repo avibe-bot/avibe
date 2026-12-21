@@ -1868,11 +1868,6 @@ fn install_in_generation(
                                 }
                                 publish_status(&before_exit_app);
                             }
-                            // A record a reader held open must land before exit.
-                            let updater = before_exit_app.state::<Updater>();
-                            if !updater.status.flush(Duration::from_secs(2)) {
-                                eprintln!("desktop update status: exiting before the restart record landed");
-                            }
                         },
                     )
                 })
