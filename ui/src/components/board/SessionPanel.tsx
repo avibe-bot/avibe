@@ -805,9 +805,11 @@ export function SessionPanelContainer({
       ...session,
       title: self?.title ?? session.title,
       phase: self?.state ?? session.phase,
-      stateAt: self?.state_at || session.stateAt,
+      stateAt: self ? self.state_at : session.stateAt,
       hold: self ? self.blocked : session.hold,
-      line: dispatches.line ?? self?.line ?? session.line,
+      // When the live E6 `self` record is present, its `line` (including explicit `null`) is
+      // authoritative; reserve `dispatches.line` / `session.line` fallback for responses without `self`.
+      line: self ? self.line : (dispatches.line ?? session.line),
     };
   }, [dispatches.line, dispatches.self, open, session]);
 

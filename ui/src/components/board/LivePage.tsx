@@ -1180,6 +1180,13 @@ function LiveBoardInteractive({
     fallback?.focus({ preventScroll: true });
   }, []);
 
+  const handleAsksListNavigate = React.useCallback(
+    (to: string, options?: { replace?: boolean; state?: unknown }) => {
+      runAuthorizedNavigation(() => ({ to, options }));
+    },
+    [runAuthorizedNavigation],
+  );
+
   const renderAsksTrigger = React.useCallback(
     (botHandle: string | null, trigger: React.ReactElement, options?: LiveAsksTriggerOptions) => {
       const laneKey = botHandle ?? OTHER_SESSIONS_LANE_KEY;
@@ -1197,6 +1204,7 @@ function LiveBoardInteractive({
             useSheet ? (event) => restoreSheetTriggerFocus(laneKey, event) : undefined
           }
           onBeforeNavigate={markNavigatedAwayIfOpen}
+          onNavigate={handleAsksListNavigate}
           replaceNavigation={onBoardHistoryEntry}
           trigger={trigger}
         />
@@ -1204,6 +1212,7 @@ function LiveBoardInteractive({
     },
     [
       asks,
+      handleAsksListNavigate,
       markNavigatedAwayIfOpen,
       onBoardHistoryEntry,
       openLaneKey,

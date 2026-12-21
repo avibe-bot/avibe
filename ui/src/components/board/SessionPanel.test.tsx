@@ -124,8 +124,9 @@ function renderLiveBoard(options: { phone?: boolean; initialOpen?: boolean } = {
           readerPrincipal: principal,
         }}
       >
-        <MemoryRouter initialEntries={['/inbox']}>
+        <MemoryRouter initialEntries={['/home', '/inbox']}>
           <Routes>
+            <Route path="/home" element={<RouteAndBackProbe />} />
             <Route path="/inbox" element={<Harness />} />
             <Route path="/chat/:sessionId" element={<RouteAndBackProbe />} />
           </Routes>
@@ -974,5 +975,121 @@ describe('SessionPanel desktop & phone interactions', () => {
     fireEvent.click(screen.getByRole('button', { name: '1 more' }));
     expect(screen.getByRole('button', { name: 'Show less' })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Close' })).toBeTruthy();
+  });
+
+  it('clears a stale captured line when the live E6 self record returns line: null', async () => {
+    mockApiFetch.mockResolvedValueOnce(
+      jsonResponse({
+        self: {
+          session_id: 'ses_cleared_line',
+          title: '已清空描述的会话',
+          state: 'done',
+          state_at: minsAgo(3),
+          blocked: false,
+          line: null,
+          dispatched_by_session_id: null,
+          dispatched_by_title: null,
+        },
+        line: null,
+        finished_more: 0,
+        truncated: false,
+        rows: [],
+      }),
+    );
+
+    render(
+      <InstanceAuthorizationContext.Provider
+        value={{
+          remote: false,
+          instanceKind: null,
+          instanceRole: 'owner',
+          capabilities: OWNER_INSTANCE_CAPABILITIES,
+          sessionWhiteboard: true,
+        }}
+      >
+        <SessionPanelContainer
+          form="side"
+          session={{
+            id: 'ses_cleared_line',
+            title: '已清空描述的会话',
+            phase: 'go',
+            stateAt: minsAgo(10),
+            line: '旧的点击快照文案',
+            waitsOn: null,
+            hold: false,
+          }}
+          lane={{ bot: 'pm', name: '产品经理', avatar: null }}
+          now={NOW}
+          still
+          onClose={() => {}}
+          onOpenChat={() => {}}
+        />
+      </InstanceAuthorizationContext.Provider>,
+    );
+
+    const dialog = await screen.findByRole('dialog', { name: '已清空描述的会话' });
+    await waitFor(() => expect(within(dialog).getByText('今天完成')).toBeTruthy());
+    expect(within(dialog).queryByText('旧的点击快照文案')).toBeNull();
+    expect(within(dialog).queryByText('在做')).toBeNull();
+  });
+
+  it('unwinds open desktop panel history when navigating from a lane asks list so Back lands directly on closed Inbox', async () => {
+    mockApiFetch.mockImplementation(async (url: string) => {
+      if (url === '/api/board') {
+        return jsonResponse({ enabled: true, bots: BOTS, sessions: SESSIONS });
+      }
+      if (url === '/api/inbox/envelopes') {
+        return jsonResponse({ enabled: true, rows: ASKS, truncated: false });
+      }
+      if (url === '/api/board/sessions/ses_lead/dispatches') {
+        return jsonResponse({
+          line: '2.5 列车推进中',
+          finished_more: 0,
+          truncated: false,
+          rows: [makeDispatchRow('ses_c1', '子任务一', 'go', { line: '推进中' })],
+        });
+      }
+      if (url === '/api/board/sessions/ses_c1/dispatches') {
+        return jsonResponse({ line: '推进中', finished_more: 0, truncated: false, rows: [] });
+      }
+      return jsonResponse({ error: 'not_found' }, 404);
+    });
+
+    const { container } = renderLiveBoard({ phone: false, initialOpen: false });
+    await waitFor(() =>
+      expect(container.querySelector('[data-live-handle="closed"]')).toBeTruthy(),
+    );
+
+    // Open board (L1), open Session panel (L2), and drill one level deeper (L3, panelDepth 2).
+    fireEvent.click(container.querySelector('[data-live-handle="closed"]')!);
+    await waitFor(() =>
+      expect(container.querySelector('[data-live-card="ses_lead"]')).toBeTruthy(),
+    );
+    fireEvent.click(container.querySelector('[data-live-card="ses_lead"]')!);
+    let dialog = await screen.findByRole('dialog', { name: '发布负责人' });
+    const childRow = await within(dialog).findByRole('button', { name: /子任务一/ });
+    fireEvent.click(childRow);
+    dialog = await screen.findByRole('dialog', { name: '子任务一' });
+    expect(dialog).toBeTruthy();
+
+    // While the non-modal desktop panel is open, open the lane's 找你 list and click an ask row.
+    const asksTrigger = container.querySelector<HTMLButtonElement>('[data-board-asks="pm"]')!;
+    fireEvent.click(asksTrigger);
+    const askRow = await screen.findByRole('button', { name: /把签名密码改为保护档/ });
+    fireEvent.click(askRow);
+
+    await waitFor(() =>
+      expect(screen.getByTestId('route-probe').textContent).toBe('/chat/ses_risen?msg=msg_sign_1'),
+    );
+
+    // One Back press returns directly to closed /inbox (no leftover panel or board entries).
+    fireEvent.click(screen.getByTestId('browser-back'));
+    await waitFor(() => expect(screen.getByTestId('route-probe').textContent).toBe('/inbox'));
+    expect(container.querySelector('[data-live-page]')?.getAttribute('data-state')).toBe('closed');
+    expect(screen.queryByRole('dialog')).toBeNull();
+
+    // A second Back press leaves /inbox cleanly to /home (zero synthetic Inbox entries left).
+    fireEvent.click(screen.getByTestId('browser-back'));
+    await waitFor(() => expect(screen.getByTestId('route-probe').textContent).toBe('/home'));
   });
 });
