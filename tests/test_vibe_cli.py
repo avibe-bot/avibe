@@ -1388,7 +1388,8 @@ def test_stop_targets_the_agent_home_not_a_shared_session_name(tmp_path, monkeyp
 
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "target"))
     home = paths.get_vibe_remote_dir()
-    db = sqlite_db_factory(paths.get_sqlite_state_path())
+    # Explicit fixture path: a default SQLite lookup opts this entire module into eager home seeding.
+    db = sqlite_db_factory(home / "state" / "vibe.sqlite")
     with sqlite_engine_scope(db) as engine, engine.begin() as conn:
         create_agent_session_row(
             conn, session_id="ses_main", scope_id=None, session_anchor=None,
