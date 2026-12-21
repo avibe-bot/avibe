@@ -135,7 +135,8 @@ def test_claim_proof_refusal_stage(channel, monkeypatch, caplog, stage):
     token, _ = enroll(channel)
     if stage == 'locked_proof_unavailable':
         assert proof.prepare_schedule_proof() and validated(cfg)
-        stale = proof._slot()['verified'] + 180
+        # Not + 180: (verified + 180) - verified can round below 180 when the sum crosses a power of two.
+        stale = proof._slot()['verified'] + 181
         monkeypatch.setattr(proof, 'suspend_elapsed', lambda: stale)
         monkeypatch.setattr(proof, '_registry', _busy_registry)
     elif stage == 'precheck_no_witness':
