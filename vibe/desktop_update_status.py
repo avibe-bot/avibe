@@ -19,19 +19,29 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import json
 import logging
+import os
 from pathlib import Path
 import re
+import time
 from typing import Any, TypedDict
 from uuid import UUID
 
 import psutil
 
+from config.atomic_io import read_snapshot
 from core.computer_use import desktop_computer_use_dir
 
 logger = logging.getLogger(__name__)
 
 UPDATE_STATUS_SCHEMA_VERSION = 1
 UPDATE_STATUS_FILE = "update-status.json"
+# The shell replaces the file by renaming a new one onto it and never deletes
+# it. On Windows that rename is not atomic for a concurrent opener: for a moment
+# the name can be missing or refuse access. So once this process has read the
+# file, a failed open is tried again before it reads as no record; a file never
+# seen (no completed check yet) costs one open.
+_TRANSIENT_OPEN_PAUSES = (0.002, 0.004, 0.008, 0.016, 0.032) if os.name == "nt" else ()
+_READ_BEFORE: set[str] = set()
 
 
 class DesktopUpdateStatus(TypedDict):
@@ -285,7 +295,7 @@ def read_desktop_update_status(path: Path | None = None) -> DesktopUpdateStatus 
 
     target = path or desktop_update_status_path()
     try:
-        payload = json.loads(target.read_text(encoding="utf-8"))
+        payload = json.loads(_read_status_text(target))
     except FileNotFoundError:
         return None
     except (OSError, UnicodeError, ValueError, RecursionError) as exc:
@@ -295,6 +305,21 @@ def read_desktop_update_status(path: Path | None = None) -> DesktopUpdateStatus 
     if status is None:
         logger.debug("Ignoring invalid desktop update status %s", target)
     return status
+
+
+def _read_status_text(target: Path) -> str:
+    # A delete-sharing read, so the shell's rename never fails while this reads.
+    key = os.fspath(target)
+    for pause in _TRANSIENT_OPEN_PAUSES if key in _READ_BEFORE else ():
+        try:
+            text = read_snapshot(target, encoding="utf-8")
+            break
+        except (FileNotFoundError, PermissionError):
+            time.sleep(pause)
+    else:
+        text = read_snapshot(target, encoding="utf-8")
+    _READ_BEFORE.add(key)
+    return text
 
 
 def desktop_update_snapshot(runtime_version: str, path: Path | None = None) -> dict[str, Any]:
