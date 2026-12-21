@@ -190,6 +190,28 @@ def test_build_isolated_env_strips_tokens_and_desktop_vars(monkeypatch, tmp_path
     assert "VIBE_CURRENT_EXECUTABLE" not in env
     assert env["AVIBE_HOME"] == str(tmp_path / "home-a")
     assert env["HOME"] == str(tmp_path / "runner-home")
+    assert env["VIBE_STARTUP_DEPENDENCY_RECONCILE"] == "0"
+    assert env["VIBE_ASKILL_AUTO_UPDATE"] == "0"
+    assert env["VIBE_INSTALL_SKIP_ASKILL"] == "1"
+
+
+def test_seed_home_config_writes_isolated_config_without_avibe_home_env(monkeypatch, tmp_path: Path):
+    monkeypatch.delenv("AVIBE_HOME", raising=False)
+    target_home = tmp_path / "home-a"
+    runner_home = tmp_path / "runner-home"
+    tmp_dir = tmp_path / "tmp"
+    for directory in (target_home, runner_home, tmp_dir):
+        directory.mkdir(parents=True, exist_ok=True)
+    smoke.seed_home_config(target_home, port=15432, runner_home=runner_home, tmp_dir=tmp_dir)
+    cfg_path = target_home / "config" / "config.json"
+    payload = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert payload["ui"]["setup_host"] == "127.0.0.1"
+    assert payload["ui"]["setup_port"] == 15432
+    assert payload["ui"]["open_browser"] is False
+    assert payload["model_hub"]["enabled"] is False
+    assert payload["update"]["auto_update"] is False
+    assert payload["update"]["check_interval_minutes"] == 0
+    assert payload["update"]["model_hub_engine_auto_update"] is False
 
 
 def test_write_evidence_atomic_writes_strict_json(tmp_path: Path):

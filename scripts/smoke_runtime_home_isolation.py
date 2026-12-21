@@ -271,24 +271,47 @@ def build_isolated_env(*, avibe_home: Path, runner_home: Path, tmp_dir: Path) ->
             "PYTHONPATH": str(REPO_ROOT),
             "NO_PROXY": "127.0.0.1,localhost",
             "no_proxy": "127.0.0.1,localhost",
+            "VIBE_STARTUP_DEPENDENCY_RECONCILE": "0",
+            "VIBE_ASKILL_AUTO_UPDATE": "0",
+            "VIBE_INSTALL_SKIP_ASKILL": "1",
         }
     )
     return env
 
 
-def seed_home_config(avibe_home: Path, *, port: int) -> None:
-    """Write a minimal credential-free, hub-disabled V2Config on a dedicated loopback port."""
+def _write_config_in_isolated_process(*, port: int) -> None:
+    """Persist a credential-free, hub-disabled V2Config into the active AVIBE_HOME."""
     from config.v2_config import V2Config
 
-    config_dir = avibe_home / "config"
-    config_dir.mkdir(parents=True, exist_ok=True)
+    avibe_home = os.environ.get("AVIBE_HOME")
+    if not avibe_home:
+        raise RuntimeError("AVIBE_HOME must be set before seeding config")
     cfg = V2Config.default()
     cfg.ui.setup_host = "127.0.0.1"
     cfg.ui.setup_port = port
     cfg.ui.open_browser = False
     cfg.model_hub.enabled = False
     cfg.model_hub.runtime_default_applied = True
-    cfg.save(config_dir / "config.json")
+    cfg.update.auto_update = False
+    cfg.update.check_interval_minutes = 0
+    cfg.update.model_hub_engine_auto_update = False
+    cfg.save(Path(avibe_home) / "config" / "config.json")
+
+
+def seed_home_config(avibe_home: Path, *, port: int, runner_home: Path, tmp_dir: Path) -> None:
+    """Seed V2Config inside a subprocess with isolated HOME and AVIBE_HOME."""
+    env = build_isolated_env(avibe_home=avibe_home, runner_home=runner_home, tmp_dir=tmp_dir)
+    result = subprocess.run(
+        [sys.executable, str(Path(__file__).resolve()), "--seed-config-port", str(port)],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"seed_home_config failed ({result.returncode}): {result.stderr.strip()}")
 
 
 def read_pid_file(path: Path) -> int | None:
@@ -535,14 +558,16 @@ def run_smoke(work_root: Path, evidence_path: Path) -> dict[str, object]:
     for directory in (runner_home, tmp_dir, home_a, home_b, home_c, home_d):
         directory.mkdir(parents=True, exist_ok=True)
 
-    port_a, port_b = allocate_distinct_ports(2)
-    seed_home_config(home_a, port=port_a)
-    seed_home_config(home_b, port=port_b)
-
+    port_a: int | None = None
+    port_b: int | None = None
     checks: dict[str, object] = {}
     recorded_pids: set[int] = set()
 
     try:
+        port_a, port_b = allocate_distinct_ports(2)
+        seed_home_config(home_a, port=port_a, runner_home=runner_home, tmp_dir=tmp_dir)
+        seed_home_config(home_b, port=port_b, runner_home=runner_home, tmp_dir=tmp_dir)
+
         # Setup: start Home A and Home B from the checked-out source.
         start_a = run_vibe(["start", "--no-open-browser"], avibe_home=home_a, runner_home=runner_home, tmp_dir=tmp_dir)
         if start_a.returncode != 0:
@@ -679,12 +704,12 @@ def run_smoke(work_root: Path, evidence_path: Path) -> dict[str, object]:
         stop_b_final = run_vibe(["stop"], avibe_home=home_b, runner_home=runner_home, tmp_dir=tmp_dir)
         checks["cleanup_a_stopped"] = (
             stop_a_final.returncode == 0
-            and len(lsof_listening_pids(port_a)) == 0
+            and (port_a is None or len(lsof_listening_pids(port_a)) == 0)
             and not (home_a / "runtime" / "vibe.pid").exists()
         )
         checks["cleanup_b_stopped"] = (
             stop_b_final.returncode == 0
-            and len(lsof_listening_pids(port_b)) == 0
+            and (port_b is None or len(lsof_listening_pids(port_b)) == 0)
             and not (home_b / "runtime" / "vibe.pid").exists()
         )
         terminate_recorded_pids(recorded_pids)
@@ -695,7 +720,12 @@ def run_smoke(work_root: Path, evidence_path: Path) -> dict[str, object]:
     return evidence
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    if len(args) == 2 and args[0] == "--seed-config-port":
+        _write_config_in_isolated_process(port=int(args[1]))
+        return 0
+
     runner_temp = Path(os.environ.get("RUNNER_TEMP") or tempfile.gettempdir()).resolve()
     evidence_env = os.environ.get("EVIDENCE_PATH")
     evidence_path = (
