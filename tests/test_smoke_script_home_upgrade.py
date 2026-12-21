@@ -466,15 +466,23 @@ def test_wait_for_restart_complete_fails_closed_when_settle_predicate_never_hold
 
 
 def test_classify_restart_supervisor():
-    old_py = "/tmp/home/runtime/install-generations/gen-old/bin/python"
-    new_py = "/tmp/home/runtime/install-generations/gen-new/bin/python"
-    new_py3 = "/tmp/home/runtime/install-generations/gen-new/bin/python3"
-    assert smoke.classify_restart_supervisor(new_py, old_service_argv0=old_py, new_service_argv0=new_py) == "candidate"
-    assert smoke.classify_restart_supervisor(new_py3, old_service_argv0=old_py, new_service_argv0=new_py) == "candidate"
-    assert smoke.classify_restart_supervisor(old_py, old_service_argv0=old_py, new_service_argv0=new_py) == "old"
-    assert smoke.classify_restart_supervisor("/usr/bin/python3", old_service_argv0=old_py, new_service_argv0=new_py) == "unknown"
-    assert smoke.classify_restart_supervisor(None, old_service_argv0=old_py, new_service_argv0=new_py) == "unknown"
-    assert smoke.classify_restart_supervisor(new_py, old_service_argv0=new_py, new_service_argv0=new_py) == "unknown"
+    assert (
+        smoke.extract_install_generation_id(
+            r"C:\tmp\home\runtime\install-generations\gen-new\uv\tools\avibe-os\Scripts\python.exe"
+        )
+        == "gen-new"
+    )
+    assert (
+        smoke.extract_install_generation_id(
+            "/private/var/folders/x/home/runtime/install-generations/gen-old/uv/tools/avibe-os/bin/python"
+        )
+        == "gen-old"
+    )
+    assert smoke.classify_restart_supervisor("gen-new", old_service_gen="gen-old", new_service_gen="gen-new") == "candidate"
+    assert smoke.classify_restart_supervisor("gen-old", old_service_gen="gen-old", new_service_gen="gen-new") == "old"
+    assert smoke.classify_restart_supervisor("gen-other", old_service_gen="gen-old", new_service_gen="gen-new") == "unknown"
+    assert smoke.classify_restart_supervisor(None, old_service_gen="gen-old", new_service_gen="gen-new") == "unknown"
+    assert smoke.classify_restart_supervisor("gen-new", old_service_gen="gen-new", new_service_gen="gen-new") == "unknown"
 
 
 def test_wait_for_no_leftover_old_processes_tracks_pre_upgrade_identities_and_fails_closed(

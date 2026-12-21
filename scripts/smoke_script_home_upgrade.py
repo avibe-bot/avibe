@@ -646,56 +646,75 @@ def wait_for_home_ready(
     )
 
 
-def process_python_argv0(pid: int | None) -> str | None:
-    """Return normalized un-resolved argv[0] for a live process to identify its venv generation."""
+_INSTALL_GEN_RE = re.compile(r"install-generations[/\\]([A-Za-z0-9._-]+)")
+
+
+def extract_install_generation_id(text: str | None) -> str | None:
+    """Extract the install-generations/<gen-id> segment from a path or command line."""
+    if not text:
+        return None
+    match = _INSTALL_GEN_RE.search(text)
+    return match.group(1) if match else None
+
+
+def process_install_generation(pid: int | None) -> str | None:
+    """Return the install-generations/<gen-id> running inside pid (or its venv launcher parent)."""
     if pid is None or pid <= 0:
         return None
     try:
         proc = psutil.Process(pid)
         if not proc.is_running() or proc.status() == psutil.STATUS_ZOMBIE:
             return None
-        cmdline = proc.cmdline()
+        candidates: list[str] = list(proc.cmdline())
+        try:
+            env = proc.environ()
+            for key in ("VIRTUAL_ENV", "__PYVENV_LAUNCHER__"):
+                val = env.get(key)
+                if val:
+                    candidates.append(val)
+        except (psutil.Error, OSError):
+            pass
+        try:
+            parent = proc.parent()
+            if parent is not None:
+                candidates.extend(parent.cmdline())
+        except (psutil.Error, OSError):
+            pass
     except (psutil.Error, OSError):
         return None
-    if not cmdline or not cmdline[0]:
-        return None
-    return os.path.normcase(os.path.abspath(cmdline[0]))
+    for item in candidates:
+        gen = extract_install_generation_id(item)
+        if gen:
+            return gen
+    return None
 
 
 def classify_restart_supervisor(
-    supervisor_argv0: str | None,
+    supervisor_gen: str | None,
     *,
-    old_service_argv0: str | None,
-    new_service_argv0: str | None,
+    old_service_gen: str | None,
+    new_service_gen: str | None,
 ) -> str:
-    """Classify the observed restart supervisor python as 'candidate', 'old', or 'unknown'.
-
-    Compares the un-resolved venv bin/Scripts parent directory so ``python`` and
-    ``python3`` inside the same install generation match while distinct
-    install-generation directories never collide.
-    """
-    if not supervisor_argv0 or not old_service_argv0 or not new_service_argv0:
+    """Classify the observed restart supervisor generation as 'candidate', 'old', or 'unknown'."""
+    if not supervisor_gen or not old_service_gen or not new_service_gen:
         return "unknown"
-    sup_dir = os.path.dirname(supervisor_argv0)
-    old_dir = os.path.dirname(old_service_argv0)
-    new_dir = os.path.dirname(new_service_argv0)
-    if not sup_dir or not old_dir or not new_dir or old_dir == new_dir:
+    if old_service_gen == new_service_gen:
         return "unknown"
-    if sup_dir == new_dir:
+    if supervisor_gen == new_service_gen:
         return "candidate"
-    if sup_dir == old_dir:
+    if supervisor_gen == old_service_gen:
         return "old"
     return "unknown"
 
 
 class _SupervisorObserver:
-    """Background poller that observes restart_status supervisor_pid during vibe upgrade."""
+    """Background poller that observes restart_status supervisor_pid generation during upgrade."""
 
     def __init__(self, status_path: Path, *, previous_job_id: str | None = None) -> None:
         self._status_path = status_path
         self._previous_job_id = previous_job_id
         self._stop = threading.Event()
-        self.observed_argv0: str | None = None
+        self.observed_gen: str | None = None
         self._thread = threading.Thread(target=self._run, name="supervisor-observer", daemon=True)
 
     def start(self) -> None:
@@ -706,7 +725,7 @@ class _SupervisorObserver:
         self._thread.join(timeout=2.0)
 
     def _run(self) -> None:
-        while not self._stop.is_set() and self.observed_argv0 is None:
+        while not self._stop.is_set() and self.observed_gen is None:
             try:
                 payload = json.loads(self._status_path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
@@ -721,9 +740,9 @@ class _SupervisorObserver:
                     and isinstance(sup_pid, int)
                     and sup_pid > 0
                 ):
-                    argv0 = process_python_argv0(sup_pid)
-                    if argv0:
-                        self.observed_argv0 = argv0
+                    gen = process_install_generation(sup_pid)
+                    if gen:
+                        self.observed_gen = gen
                         return
             self._stop.wait(0.05)
 
@@ -741,13 +760,13 @@ def wait_for_restart_complete(
 ) -> tuple[bool, HomeSnapshot, str | None, str | None]:
     """Wait for a new restart job (distinct from previous_job_id) to succeed and settle.
 
-    Returns ``(ok, snap, job_id, observed_supervisor_argv0)``.
+    Returns ``(ok, snap, job_id, observed_supervisor_gen)``.
     """
     status_path = avibe_home / "runtime" / "restart_status.json"
     deadline = time.monotonic() + timeout
     succeeded = False
     observed_job_id: str | None = None
-    observed_supervisor_argv0: str | None = None
+    observed_supervisor_gen: str | None = None
     while time.monotonic() < deadline:
         try:
             payload = json.loads(status_path.read_text(encoding="utf-8"))
@@ -757,10 +776,10 @@ def wait_for_restart_complete(
             job_id = payload.get("job_id")
             if isinstance(job_id, str) and job_id and job_id != previous_job_id:
                 observed_job_id = job_id
-                if observed_supervisor_argv0 is None:
+                if observed_supervisor_gen is None:
                     sup_pid = payload.get("supervisor_pid")
                     if isinstance(sup_pid, int) and sup_pid > 0:
-                        observed_supervisor_argv0 = process_python_argv0(sup_pid)
+                        observed_supervisor_gen = process_install_generation(sup_pid)
                 state = payload.get("state")
                 if state == "succeeded" and payload.get("ok") is True:
                     succeeded = True
@@ -768,9 +787,9 @@ def wait_for_restart_complete(
                 if state in {"failed", "rolled_back"}:
                     succeeded = False
                     break
-        time.sleep(0.2 if observed_supervisor_argv0 is None else 0.5)
+        time.sleep(0.1 if observed_supervisor_gen is None else 0.5)
     if not succeeded:
-        return False, snapshot_home(avibe_home, port=port), observed_job_id, observed_supervisor_argv0
+        return False, snapshot_home(avibe_home, port=port), observed_job_id, observed_supervisor_gen
 
     settle_deadline = time.monotonic() + settle_timeout
     while True:
@@ -786,9 +805,9 @@ def wait_for_restart_complete(
             and not pid_alive(old_service_pid)
             and not pid_alive(old_ui_pid)
         ):
-            return True, snap, observed_job_id, observed_supervisor_argv0
+            return True, snap, observed_job_id, observed_supervisor_gen
         if time.monotonic() >= settle_deadline:
-            return False, snap, observed_job_id, observed_supervisor_argv0
+            return False, snap, observed_job_id, observed_supervisor_gen
         time.sleep(0.5)
 
 
@@ -1251,7 +1270,7 @@ def run_smoke(work_root: Path, evidence_path: Path, *, candidate_wheel_spec: str
         )
 
         # 4. Run `vibe upgrade` pointing to the verified candidate wheel.
-        old_service_argv0 = process_python_argv0(snap_before.service_pid)
+        old_service_gen = process_install_generation(snap_before.service_pid)
         pre_upgrade_identities = snapshot_home_live_identities(
             home_primary,
             extra_pids=(snap_before.service_pid, snap_before.ui_pid),
@@ -1276,26 +1295,26 @@ def run_smoke(work_root: Path, evidence_path: Path, *, candidate_wheel_spec: str
                 timeout=UPGRADE_TIMEOUT_SECONDS,
                 check=False,
             )
+            checks["upgrade_rc"] = upgrade_res.returncode
+            if upgrade_res.returncode != 0:
+                raise RuntimeError(f"vibe upgrade failed (rc={upgrade_res.returncode}): {upgrade_res.stderr[-500:]}")
+
+            restart_ok, snap_after, upgrade_job_id, polled_supervisor_gen = wait_for_restart_complete(
+                home_primary,
+                port=port,
+                old_service_pid=snap_before.service_pid,
+                old_ui_pid=snap_before.ui_pid,
+                expected_version=expected_version,
+            )
         finally:
             observer.stop()
-        checks["upgrade_rc"] = upgrade_res.returncode
-        if upgrade_res.returncode != 0:
-            raise RuntimeError(f"vibe upgrade failed (rc={upgrade_res.returncode}): {upgrade_res.stderr[-500:]}")
-
-        restart_ok, snap_after, upgrade_job_id, polled_supervisor_argv0 = wait_for_restart_complete(
-            home_primary,
-            port=port,
-            old_service_pid=snap_before.service_pid,
-            old_ui_pid=snap_before.ui_pid,
-            expected_version=expected_version,
-        )
-        upgrade_supervisor_argv0 = observer.observed_argv0 or polled_supervisor_argv0
+        upgrade_supervisor_gen = observer.observed_gen or polled_supervisor_gen
         record_home_processes(snap_after, avibe_home=home_primary, recorded=recorded_processes)
-        new_service_argv0 = process_python_argv0(snap_after.service_pid)
+        new_service_gen = process_install_generation(snap_after.service_pid)
         checks["upgrade_restart_supervisor"] = classify_restart_supervisor(
-            upgrade_supervisor_argv0,
-            old_service_argv0=old_service_argv0,
-            new_service_argv0=new_service_argv0,
+            upgrade_supervisor_gen,
+            old_service_gen=old_service_gen,
+            new_service_gen=new_service_gen,
         )
 
         checks["restart_completed"] = restart_ok
