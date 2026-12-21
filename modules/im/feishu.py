@@ -3045,6 +3045,10 @@ class FeishuBot(BaseIMClient):
             # However the start ended, no connection it made outlives it.
             self._stop_connection()
 
+    # The aggregate signals the other transports before waiting for this
+    # socket thread. Direct stop and hot removal must still join it here.
+    stop_joins_thread = True
+
     def stop(self) -> None:
         """Signal the bot to stop."""
         self._stop_requested.set()

@@ -4073,26 +4073,29 @@ class Controller:
         # A models.dev copy is another snapshot input: rows written before one
         # was cached take their limits from it (backfill_models_dev_limits).
         set_models_dev_copy_arrived(self._model_hub_snapshot_refresh_completed)
+
+        async def reconcile_startup() -> None:
+            # One temporary loop, still three ordered, independently fallible
+            # operations. Each reads the state left by the preceding repair.
+            try:
+                await self.model_hub_service.repair_google_model_prefixes()
+            except Exception:
+                logger.warning("Model Hub could not repair Google model ids during startup", exc_info=True)
+            try:
+                await self.model_hub_service.reconcile_builtin_models(notify=False)
+            except Exception:
+                logger.warning("Model Hub built-in reconciliation failed during startup", exc_info=True)
+            try:
+                await self.model_hub_service.reconcile_source_reasoning_tiers()
+            except Exception:
+                logger.warning("Model Hub could not derive saved Source tiers again during startup", exc_info=True)
+
         try:
-            asyncio.run(self.model_hub_service.repair_google_model_prefixes())
+            asyncio.run(reconcile_startup())
         except Exception:
-            logger.warning("Model Hub could not repair Google model ids during startup", exc_info=True)
-        try:
-            asyncio.run(
-                self.model_hub_service.reconcile_builtin_models(notify=False)
-            )
-        except Exception:
-            logger.warning(
-                "Model Hub built-in reconciliation failed during startup",
-                exc_info=True,
-            )
-        try:
-            asyncio.run(self.model_hub_service.reconcile_source_reasoning_tiers())
-        except Exception:
-            logger.warning(
-                "Model Hub could not derive saved Source tiers again during startup",
-                exc_info=True,
-            )
+            # As with the individual repairs, failure to start or close the
+            # temporary loop must not prevent backend registration.
+            logger.warning("Model Hub startup reconciliation loop failed", exc_info=True)
         self.model_hub_turn_gateway = ModelHubTurnGateway(
             self.model_hub_service,
             language_provider=lambda: self.config.language,
