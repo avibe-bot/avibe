@@ -331,6 +331,153 @@ function makeC12Fixtures(lang: 'zh' | 'en'): WorkbenchFixtures {
   });
 }
 
+const tallBotsZh: BoardBot[] = [
+  { handle: 'main', name: '歪比', sentence: '日常协调与收尾' },
+  { handle: 'pm', name: '产品经理', sentence: '2.4 已发布；在带 2.5 和新手引导' },
+  { handle: 'cso', name: '首席安全官', sentence: '依赖、权限和密钥的收尾' },
+  { handle: 'auditor', name: '审计', sentence: '在审阅 3.2.15 发布清单' },
+  { handle: 'observer', name: '观察', sentence: '全链路指标采样' },
+  { handle: 'regression', name: '回归', sentence: '多平台回归矩阵' },
+  { handle: 'release', name: '发布', sentence: '3.2.15 发版检查' },
+  { handle: 'security', name: '安全', sentence: '密钥与签名巡检' },
+  { handle: 'ops', name: '运维', sentence: '网关与磁盘巡检' },
+];
+
+const tallRosterZh = [
+  ...zhBots.filter((b) => b.handle !== 'pub' && b.handle !== 'ops'),
+  bot('auditor', '审计', '发布清单审阅', { kind: 'emoji', emoji: '📋', hue: 140 }),
+  bot('observer', '观察', '异常观察', { kind: 'emoji', emoji: '🔭', hue: 260 }),
+  bot('regression', '回归', '回归测试', { kind: 'emoji', emoji: '🧪', hue: 160 }),
+  bot('release', '发布', '发版管理', { kind: 'emoji', emoji: '🚀', hue: 15 }),
+  bot('security', '安全', '安全门禁', { kind: 'emoji', emoji: '🔐', hue: 340 }),
+  bot('ops', '运维', '巡检与监控', { kind: 'emoji', emoji: '⚙️', hue: 220 }),
+];
+
+function makeTallFixtures(): WorkbenchFixtures {
+  const baseSessions = buildSessions('zh', false, true);
+  const extraSessions: BoardSession[] = [
+    {
+      session_id: 'tall-main',
+      title: '晨会待办汇总',
+      lane_bot_handle: 'main',
+      dispatched_by_title: null,
+      state: 'done',
+      state_source: 'digest',
+      state_at: minsAgo(25),
+      line: '已整理今日优先级',
+      waits_on: null,
+      blocked: false,
+      asks_open: 0,
+    },
+    {
+      session_id: 'tall-auditor',
+      title: '3.2.15 变更审阅',
+      lane_bot_handle: 'auditor',
+      dispatched_by_title: null,
+      state: 'go',
+      state_source: 'system',
+      state_at: minsAgo(8),
+      line: '核对发布清单',
+      waits_on: null,
+      blocked: false,
+      asks_open: 0,
+    },
+    {
+      session_id: 'tall-observer',
+      title: '延迟采样巡检',
+      lane_bot_handle: 'observer',
+      dispatched_by_title: null,
+      state: 'done',
+      state_source: 'digest',
+      state_at: minsAgo(18),
+      line: '两次采样均正常',
+      waits_on: null,
+      blocked: false,
+      asks_open: 0,
+    },
+    {
+      session_id: 'tall-reg',
+      title: '3.2.15 回归窗口',
+      lane_bot_handle: 'regression',
+      dispatched_by_title: null,
+      state: 'wait',
+      state_source: 'digest',
+      state_at: minsAgo(12),
+      line: '等待批准回归发版窗口',
+      waits_on: null,
+      blocked: true,
+      asks_open: 1,
+    },
+    {
+      session_id: 'tall-release',
+      title: '安装包构建校验',
+      lane_bot_handle: 'release',
+      dispatched_by_title: null,
+      state: 'go',
+      state_source: 'system',
+      state_at: minsAgo(6),
+      line: '生成签名摘要',
+      waits_on: null,
+      blocked: false,
+      asks_open: 0,
+    },
+    {
+      session_id: 'tall-security',
+      title: '证书与门禁核查',
+      lane_bot_handle: 'security',
+      dispatched_by_title: null,
+      state: 'wait',
+      state_source: 'digest',
+      state_at: minsAgo(14),
+      line: '等外部扫描回执',
+      waits_on: '扫描服务',
+      blocked: false,
+      asks_open: 0,
+    },
+    {
+      session_id: 'tall-ops',
+      title: '外置盘巡检',
+      lane_bot_handle: 'ops',
+      dispatched_by_title: null,
+      state: 'go',
+      state_source: 'system',
+      state_at: minsAgo(4),
+      line: null,
+      waits_on: null,
+      blocked: false,
+      asks_open: 0,
+    },
+  ];
+  const extraAsks: EnvelopeRow[] = [
+    askRow('tall-reg-ask', 'regression', '是否批准 3.2.15 回归发版窗口？', 15, {
+      session_id: 'tall-reg',
+      when: 'blocked',
+      session_title: '3.2.15 回归窗口',
+    }),
+    askRow('tall-obs-read', 'observer', '已完成今日两次采样', 35, {
+      session_id: 'ses_observer',
+      expects: 'read',
+      answered_at: minsAgo(20),
+    }),
+  ];
+  const api: Record<string, unknown> = {
+    ...agentsApi,
+    ...vaultApi({ grants: [], requests: [] }),
+    '/api/devices/requests/pending': { requests: [], current_device_id: null },
+    '/api/config': { ...settingsConfig, language: 'zh' },
+    '/api/session': { remote: true, authenticated: true, email: 'owner@example.com', session_whiteboard: true },
+    '/api/board': { enabled: true, bots: tallBotsZh, sessions: [...baseSessions, ...extraSessions] },
+    '/api/inbox/envelopes': { enabled: true, rows: [...BUSY_ASKS_ZH, ...OTHER_ASKS_ZH, ...extraAsks], truncated: false },
+  };
+  return vaultFixtures(api, {
+    sessionWhiteboard: true,
+    bots: tallRosterZh,
+    botStatus: { ses_pm: 'running' },
+    inboxSessions: teamInbox,
+    unreadBySession: { ses_main: 1, ses_cso: 2, ses_demo_cache: 3 },
+  });
+}
+
 const desktopOver = (node: React.ReactNode) => () => (
   <div className="relative h-full">
     <DesktopScreen page={<InboxPage onOpenSearch={() => {}} />} />
@@ -347,7 +494,6 @@ const phoneOver = (node: React.ReactNode) => {
     </div>
   );
 };
-
 const desktopInbox = () => <DesktopScreen page={<InboxPage onOpenSearch={() => {}} />} />;
 const PhoneInbox = phoneShell('/inbox', <InboxPage onOpenSearch={() => {}} />);
 const phoneInbox = () => <PhoneInbox />;
@@ -658,6 +804,24 @@ const designFrames: FrameSpec[] = frames([
     fixtures: makeC12Fixtures('en'),
     click: ['[data-ask-id="ops_dns"] button[aria-label="{t:live.asks.clear}"]'],
     render: phoneOver(<AsksListMount botHandle="ops" enabled surface="sheet" />),
+  },
+  {
+    ...base,
+    width: 1440,
+    height: 900,
+    name: 'desktop-tall',
+    title: '现场（实装）· 桌面 · 9 位伙伴 + 其他会话（摘要高于 900 px 视口）',
+    fixtures: makeTallFixtures(),
+    render: desktopInbox,
+  },
+  {
+    ...base,
+    width: 390,
+    height: 844,
+    name: 'phone-tall',
+    title: '现场（实装）· 手机 · 9 位伙伴 + 其他会话（摘要高于 844 px 视口）',
+    fixtures: makeTallFixtures(),
+    render: phoneInbox,
   },
 ]);
 

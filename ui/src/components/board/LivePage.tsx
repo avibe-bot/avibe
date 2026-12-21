@@ -27,7 +27,6 @@ import {
   type GlanceLane,
   type GlanceViewModel,
 } from '@/lib/board';
-import { APP_SHELL_SCROLL_ID, writeAppShellScrollTop } from '@/lib/mobileProjectsListMemory';
 import { useMotionPreference } from '@/lib/motion';
 import { useIsMobile } from '@/lib/useIsMobile';
 import { useLatestRef } from '@/lib/useLatestRef';
@@ -146,13 +145,6 @@ function LivePageHistorySync({
   }, [active, onBackClose, onTokenEntry]);
 
   return null;
-}
-
-function scrollOwner(root: HTMLElement): HTMLElement | null {
-  const shell = root.closest<HTMLElement>(`#${APP_SHELL_SCROLL_ID}`);
-  return shell && getComputedStyle(shell).overflowY !== 'visible'
-    ? shell
-    : (root.ownerDocument.scrollingElement as HTMLElement | null);
 }
 
 /**
@@ -393,15 +385,6 @@ export function LivePage({
       }
     };
   }, [backCloseRef, handleBackClose]);
-
-  const prevOpenForScrollRef = React.useRef(open);
-  React.useLayoutEffect(() => {
-    const wasOpen = prevOpenForScrollRef.current;
-    prevOpenForScrollRef.current = open;
-    if (wasOpen && !open && !phone && rootRef.current) {
-      writeAppShellScrollTop(scrollOwner(rootRef.current), 0);
-    }
-  }, [open, phone]);
 
   // Move focus cleanly across open/close transitions so inerting the outgoing layer never drops focus to body.
   const prevOpenForFocusRef = React.useRef(open);
