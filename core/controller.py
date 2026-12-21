@@ -230,7 +230,7 @@ def _run_agent_core_disk_retention_pass(*, in_flight_sessions: AbstractSet[str] 
 
     from core.agent_core.tools.jobs import call_instance, prune_finished_jobs
     from modules.agents.vibey.prompt_snapshot import prune_prompt_snapshots
-    from storage.agent_transcript import call_instance_result
+    from storage.agent_transcript import has_call_instance_result
     from storage.background import SQLiteBackgroundTaskStore
     from storage.models import agent_sessions
 
@@ -265,14 +265,15 @@ def _run_agent_core_disk_retention_pass(*, in_flight_sessions: AbstractSet[str] 
         try:
             watches = SQLiteBackgroundTaskStore(db_path=db_path, read_only=True, track_changes=False)
 
-            def _settled(meta: Any) -> bool:
-                call = call_instance(meta)
-                if call is None:
-                    return False
-                with engine.connect() as conn:
-                    return call_instance_result(conn, call.session_id, call.response_seq, call.tool_call_id) is not None
+            # Pruning calls the predicate synchronously. Reuse the connection,
+            # not a read snapshot, across filesystem work.
+            with track_read_op("controller_job_pruning"), engine.connect() as conn:
+                def _settled(meta: Any) -> bool:
+                    call = call_instance(meta)
+                    if call is None:
+                        return False
+                    return has_call_instance_result(conn, call.session_id, call.response_seq, call.tool_call_id)
 
-            with track_read_op("controller_job_pruning"):
                 job_stats = prune_finished_jobs(
                     jobs_dir,
                     settled=_settled,
