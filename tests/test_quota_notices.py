@@ -90,6 +90,22 @@ def test_notice_before_terminal_is_projected_after_commit_and_stop_restores_it(m
     assert "quota_continuation" not in updates[-1]["content"]
 
 
+def test_elapsed_reset_with_real_clock_keeps_the_pending_notice_and_preview(managers, updates):
+    # A mocked now() accepting any arguments misses a naive/aware comparison failure.
+    gate, _, engine, other, _ = managers
+    turn, _ = asyncio.run(_activate(gate))
+    original = _notice(engine, turn)
+    elapsed = datetime.now(timezone.utc) - timedelta(seconds=5)
+    _cut(gate, turn, notice_language="en", reset_at=elapsed.isoformat())
+    current = _read(other, original)
+    expected = t("modelHub.recovery.quota_continue", "en", source="Fixture")
+    assert current["text"] == current["content"]["text"] == expected
+    field = current["content"]["quota_continuation"]
+    assert field["state"] == "pending" and "reset_at" not in field
+    with other.connect() as conn:
+        assert messages_service.get_inbox_session(conn, SID)["preview_text"] == expected
+
+
 def test_late_notice_join_and_consumption_move_one_action(managers, updates, monkeypatch):
     gate, _, engine, other, _ = managers
     first, _ = asyncio.run(_activate(gate))
