@@ -635,9 +635,10 @@ class Agent:
             return RequestPreview(snapshot, "preparation_error", error=wire, **facts)
         return RequestPreview(snapshot, "ready", wire=wire, **facts)
 
-    def run(self, input: AgentInput, *, turn_id: str) -> AsyncIterator[AgentEvent]:
+    def run(self, input: AgentInput, *, turn_id: str, turn_inputs: Iterable[int] = ()) -> AsyncIterator[AgentEvent]:
         input = deepcopy(input)
-        return self._pump(turn_id, lambda emit: self._drive(emit, input, consume=True))
+        pins = set(turn_inputs)
+        return self._pump(turn_id, lambda emit: self._drive(emit, input, consume=True, pins=pins))
 
     def resume(
         self,
@@ -842,6 +843,7 @@ class Agent:
         input: AgentInput,
         *,
         consume: bool,
+        pins: set[int] | None = None,
     ) -> None:
         """One run of ``input`` or one transcript-only continuation."""
         loaded = False
@@ -877,7 +879,18 @@ class Agent:
                 self._committed_state = deepcopy(self._ctx.state)
                 self._unproductive = 0
                 if consume:
-                    self._turn_inputs = set()
+                    self._turn_inputs = pins or set()
+                else:
+                    # Transform omits interrupted responses and their tool results.
+                    # Check the last replayable unit, not a rehydration or compaction
+                    # header. A pinned Anthropic pause stays inside its provider call.
+                    tail = next((
+                        unit.messages[-1] for unit in reversed(projection.units)
+                        if not (isinstance(unit.lead.message, AssistantMessage)
+                                and unit.lead.message.stop_reason in {"aborted", "error"})
+                    ), None)
+                    if not isinstance(tail, (UserMessage, ToolResultMessage)):
+                        raise ValueError("No input or tool result to resume")
                 self._attempts = []
                 # The Session's earlier opaque refusals hold from this run's first request.
                 self._refusals = _Refusals(opaque=set(projection.opaque_refused))

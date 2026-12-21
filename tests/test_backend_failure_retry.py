@@ -26,6 +26,7 @@ from tests.backend_failure_retry_helpers import previous_process as _previous_pr
 from tests.backend_failure_retry_helpers import reserve_failure_retry, seed_failed_notice
 from tests.test_session_delivery_fsm import _context, _fsm_schema_template, managers  # noqa: F401
 from tests.test_ui_session_stream import _accepted_dispatch, _make_session, isolated_state  # noqa: F401
+from tests.test_vibey_agent import published  # noqa: F401
 from tests.ui_server_test_helpers import csrf_headers
 
 
@@ -1007,11 +1008,12 @@ def test_failure_retry_canonical_continue_and_draft(isolated_state, tmp_path, ba
         )
     assert response.status_code == 201
     body = response.get_json()
-    expected_text = "" if backend == "vibey" else "continue"
-    assert body["text"] == expected_text
     if backend == "vibey":
-        assert body["type"] == "agent_initiated"
-        assert body["metadata"]["vibey_resume"] is True
+        assert body["type"] == body["source"] == body["author"] == "harness"
+        assert "Backend interrupted. Retry was requested at " in body["text"]
+        assert "vibey_resume" not in body["metadata"]
+    else:
+        assert body["text"] == "continue"
     assert body["draft"] == draft
     assert body["retry_notice"]["content"]["failure_retry"]["state"] == "accepted"
     assert dispatch.await_args.args[0]["files"] == []
@@ -1218,11 +1220,7 @@ def test_failure_retry_unwritten_original_batch(managers, texts):
 @pytest.mark.parametrize("backend", AGENT_BACKENDS)
 @pytest.mark.parametrize("not_written", [False, True])
 def test_failure_retry_web_controller_round_trip(isolated_state, tmp_path, monkeypatch, not_written, backend):
-    """MESSAGE-DELIVERY-026: include hidden resume across both real HTTP consumers.
-
-    A mocked internal client misses empty-input rejection and loss of durable
-    provenance when submit constructs a user DeliveryRequest.
-    """
+    """MESSAGE-DELIVERY-026: the real Web and controller must agree about retry provenance."""
     import httpx
     from core import internal_server
     from tests.test_internal_server import _bind_test_native_start, _build_controller_double
@@ -1266,15 +1264,134 @@ def test_failure_retry_web_controller_round_trip(isolated_state, tmp_path, monke
     duplicate = client.post(url, json={"retry_for": notice["id"]}, headers=headers)
     assert first.status_code == duplicate.status_code == 201
     assert first.get_json()["id"] == duplicate.get_json()["id"]
-    resume = backend == "vibey" and not not_written
-    assert starts == [(session_id, "检查这张图" if not_written else "" if resume else "continue")]
-    assert contexts[0].platform_specific["vibey_resume"] is resume
-    assert contexts[0].platform_specific["vibey_source_turn_id"] == (_turn["id"] if resume else None)
+    facts = backend == "vibey" and not not_written
+    if facts:
+        from datetime import datetime
+        from core.agent_input import format_harness_time, harness_label
+
+        failed_at = format_harness_time(datetime.fromisoformat(_turn["terminal_at"]).astimezone())
+        assert starts[0][1].startswith(f"Your previous Turn failed at {failed_at}: Backend interrupted. Retry was requested at ")
+        assert harness_label(contexts[0].platform_specific) == "retry"
+    assert starts == [(session_id, "检查这张图" if not_written else first.get_json()["text"] if facts else "continue")]
+    assert contexts[0].platform_specific["vibey_resume"] is False
+    assert contexts[0].platform_specific["vibey_source_turn_id"] == (_turn["id"] if facts else None)
     with engine.connect() as conn:
         accepted = messages_service.get_message(conn, first.get_json()["id"])
         retry = message_deliveries.get_delivery(conn, first.get_json()["id"])
     assert retry["state"] == "accepted"
-    assert accepted["type"] == ("agent_initiated" if resume else "user")
+    assert accepted["type"] == ("harness" if facts else "user")
+
+
+@pytest.mark.parametrize("scenario", ["held", "switched", "legacy_retry"])
+async def test_retry_wakes_held_work_through_fifo(isolated_state, tmp_path, published, monkeypatch, scenario):
+    """MESSAGE-DELIVERY-026: the controller must send real successors, not the old assistant tail."""
+    import httpx
+    from dataclasses import replace
+    from core import internal_server
+    from core.agent_core.ai.provider import Done, ProviderError
+    from core.agent_core.messages import UserMessage
+    from storage.models import agent_runs
+    from tests.agent_core.fakes import assistant
+    from tests.test_internal_server import _build_controller_double
+    from tests.test_turn_input_handoff import _record
+    from tests.test_vibey_agent import _Harness, _SCOPES, _turn
+
+    scope, sid = _make_session(tmp_path, agent_backend="vibey")
+    monkeypatch.setitem(_SCOPES, "avibe", scope)
+    engine = create_sqlite_engine()
+    failed = [ProviderError("invalid_request", "refused", False)]
+    harness = _Harness(engine, tmp_path, "avibe", [
+        [Done(assistant("old reply"))], failed, failed, [Done(assistant("one"))], [Done(assistant("two"))],
+    ], session_id=sid)
+    await harness.agent.handle_message(harness.request("old task"))
+    with engine.begin() as conn:
+        conn.execute(update(agent_sessions).where(agent_sessions.c.id == sid).values(model="old"))
+    for kind, body in [("scheduled", "older task"), ("agent_run", "real work")]:
+        request = harness.request(body, author="harness", author_name=kind, metadata={
+            "scheduled_provenance": {"platform_specific": {"task_trigger_kind": kind}},
+        })
+        await harness.agent.handle_message(request)
+        with engine.begin() as conn:
+            turn_id = _turn(request.context)
+            initial = message_deliveries.get_turn(conn, turn_id)["initial_delivery_id"]
+            now = message_deliveries.utc_now_iso()
+            conn.execute(agent_runs.insert().values(
+                id=kind, run_type=kind, session_id=sid, status="running", created_at=now, updated_at=now,
+                delivery_id=initial, cancel_requested=0, metadata_json="{}",
+            ))
+            message_deliveries.terminalize_turn(
+                conn, turn_id, outcome="failed", settled_by="terminal_result", evidence_kind="terminal_result",
+                evidence={"output_provenance": {"unprocessed_model_route_failure": True, "outage_route": ["vibey", "old"]}},
+            )
+            notice = next(row for row in messages_service.list_session_messages(conn, session_id=sid)["messages"]
+                          if row["type"] == "notify" and row["metadata"].get("turn_id") == turn_id)
+    switched = scenario != "held"
+    with engine.begin() as conn:
+        if switched:
+            conn.execute(update(agent_sessions).where(agent_sessions.c.id == sid).values(model="new"))
+        if scenario == "legacy_retry":
+            # A released version attempted a textless resume. Its own failure notice is now the latest.
+            control = message_deliveries.insert_delivery(
+                conn, delivery_id="legacy", session_id=sid, priority="p3", state="queued", dispatch_text="",
+                snapshot=message_deliveries.message_snapshot(
+                    scope_id=scope, session_id=sid, platform="avibe", author="harness", source="harness",
+                    message_type="agent_initiated", text=None,
+                    metadata={"vibey_resume": True, "vibey_source_turn_id": turn_id},
+                ),
+            )
+            message_deliveries.claim_start_batch(
+                conn, turn_id="cut", session_id=sid, backend="vibey", deliveries=[control], dispatch_text="",
+            )
+            message_deliveries.bind_native_start(
+                conn, "cut", expected_version=message_deliveries.get_turn(conn, "cut")["version"],
+                runtime_key="legacy", runtime_turn_id="cut", native_turn_id="cut",
+            )
+            message_deliveries.materialize_start_acceptance(conn, turn_id="cut", evidence={})
+            message_deliveries.terminalize_turn(
+                conn, "cut", outcome="failed", settled_by="terminal_result", evidence_kind="terminal_result",
+            )
+            notice = messages_service.append(
+                conn, session_id=sid, scope_id=scope, platform="avibe", author="agent", source="agent",
+                message_type="notify", text="Rejected",
+                metadata={"event": "backend_failure", "turn_id": "cut", "failure_id": "turn:cut"},
+            )
+        retry = reserve_failure_retry(conn, notice)
+        assert retry["id"] == initial + "~carry"
+        assert reserve_failure_retry(conn, notice)["id"] == retry["id"]
+    controller = _build_controller_double()
+    app = internal_server.create_app(controller)
+    manager = controller.session_turns
+    controller.scheduled_task_service = SimpleNamespace(_failure_notice_route=lambda _: ("vibey", "new" if switched else "old"))
+    controller.model_hub_service = SimpleNamespace(held_trial_matches_route=AsyncMock(side_effect=lambda *args, route: args == route))
+    settlements = []
+
+    async def run(sid, context, text, *, logical_turn_id, **kwargs):
+        await harness.agent.handle_message(replace(request, context=context, message=text, user_message=text))
+        owned = context.platform_specific["accepted_agent_run_ids"]
+        assert _record(engine, owned, logical_turn_id, "completed") == {run: "succeeded" for run in owned}
+        assert manager._terminalize_durable_turn(
+            logical_turn_id, "completed", settled_by="terminal_result", evidence_kind="test",
+        )["changed"]
+        settlements.append(owned)
+
+    manager._run = run
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+        for _ in range(2):
+            response = await client.post("/internal/dispatch_async", json={"session_id": sid, "user_message_id": retry["id"]})
+            assert response.status_code == 202, response.text
+    # The narrow runner above omits the ordinary post-terminal FIFO wake.
+    await manager._resume_post_terminal(sid)
+    outgoing = harness.provider.requests[3:]
+    assert len(outgoing) == (2 if switched else 0)
+    assert settlements == ([["scheduled"], ["agent_run"]] if switched else [])
+    if switched:
+        for wire, expected in zip(outgoing, ["older task", "real work"]):
+            assert isinstance(wire.messages[-1], UserMessage)
+            assert wire.messages[-1].content[-1].text.endswith(expected)
+        inputs = [m.content[-1].text for m in outgoing[-1].messages if isinstance(m, UserMessage)]
+        assert inputs == ["old task", "older task", "real work"]
+    with engine.connect() as conn:
+        assert len(message_deliveries.list_queued(conn, sid)) == (0 if switched else 2)
 
 
 @pytest.mark.parametrize("change", ["newer_turn", "backend_after_unwritten_start"])
@@ -1283,7 +1400,7 @@ def test_failure_retry_queue_drain_rechecks_the_boundary(managers, change):
 
     Once a start was claimed, no-write recovery belongs to the Turn FSM rather
     than the notice's unclaimed-retry guard. That path still must not dispatch a
-    hidden resume to a newly selected native backend.
+    Vibey-specific retry to a newly selected native backend.
     """
     manager, _other, engine, _engine_b, starts = managers
     backend = "codex" if change == "newer_turn" else "vibey"
@@ -1311,7 +1428,7 @@ def test_failure_retry_queue_drain_rechecks_the_boundary(managers, change):
             await manager.end_backend_drain(backend)
         else:
             assert admitted.state == "claimed"
-            assert [text for _turn, text in starts] == [""]
+            assert [text for _turn, text in starts] == [retry["dispatch_text"]]
             manager._terminalize_durable_turn(
                 admitted.turn_id, "not_written", settled_by="pre_write_failure",
                 evidence_kind="definitive_prewrite_failure",

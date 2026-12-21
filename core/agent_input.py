@@ -386,7 +386,8 @@ class AgentInputMetadata:
             lines.extend(f"[{hint}]" for hint in self.harness_hints)
         elif self.im_origin:
             lines.append(f"[{_im_label(self.im_origin, show_sender=show_sender)}]")
-        if getattr(config, "include_time_info", True):
+        # A retry already carries both event times, frozen at the press.
+        if self.harness_source != "retry" and getattr(config, "include_time_info", True):
             current = now or datetime.now().astimezone()
             lines.append(f"[Now: {format_harness_time(current)}]")
         if self.user_id and show_sender and not self.im_origin:

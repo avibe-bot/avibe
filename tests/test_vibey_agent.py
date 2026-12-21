@@ -2165,7 +2165,8 @@ async def test_silent_only_result_for_accepted_turn_inputs(
             assert all(channel != "watch-output" for channel, _, _ in harness.controller.im_client.routes)
         with engine.begin() as conn:
             retry = reserve_failure_retry(conn, notice)
-        assert message_deliveries.is_vibey_resume_payload(message_deliveries.delivery_payload(retry))
+        assert message_deliveries.delivery_payload(retry)["type"] == "harness"
+        assert i18n_t("vibeyAgent.error.emptyResponse", "en").rstrip(".") in retry["dispatch_text"]
     else:
         assert harness.controller.im_client.sent == []
         assert not harness.rows("notify") and not harness.rows("result")
@@ -2474,35 +2475,24 @@ async def test_vibey_retry_resumes_the_existing_transcript_without_a_continue_me
             session_id=SESSION,
             backend="vibey",
             deliveries=[retry],
-            dispatch_text="",
+            dispatch_text=retry["dispatch_text"],
         )
         retry_delivery = claimed["deliveries"][0]
 
     retry_context = _context("avibe", SESSION, turn_id=turn_id, delivery_id=retry_delivery["id"])
-    retry_context.platform_specific["vibey_resume"] = True
-    retry_context.platform_specific["vibey_source_turn_id"] = _turn(first.context)
+    from core.agent_input import AgentInputMetadata, harness_source
+
+    payload = message_deliveries.delivery_payload(retry)
+    label = harness_source(payload["metadata"]["scheduled_provenance"]["platform_specific"])
+    retry_context.platform_specific["vibey_source_turn_id"] = message_deliveries.vibey_retry_source(payload)
     retry_context.message_id = retry_delivery["id"]
-    with engine.begin() as conn:
-        current_turn = message_deliveries.get_turn(conn, turn_id)
-        assert message_deliveries.bind_native_start(
-            conn,
-            turn_id,
-            expected_version=int(current_turn["version"]),
-            runtime_key="runtime",
-            runtime_turn_id=turn_id,
-            native_turn_id=f"vibey:{harness.agent._instance}:{turn_id}",
-        )
-        assert message_deliveries.materialize_start_acceptance(
-            conn,
-            turn_id=turn_id,
-            evidence={"kind": "test_acceptance"},
-        )
     retry_request = AgentRequest(
         **{
             **first.__dict__,
             "context": retry_context,
-            "message": "",
-            "user_message": "",
+            "message": retry["dispatch_text"],
+            "user_message": retry["dispatch_text"],
+            "input_metadata": AgentInputMetadata(harness_source=label),
         }
     )
 
@@ -2510,8 +2500,12 @@ async def test_vibey_retry_resumes_the_existing_transcript_without_a_continue_me
 
     assert harness.controller.im_client.sent[-1] == "recovered"
     assert len(harness.rows("user")) == 1
-    [resume_row] = harness.rows("agent_initiated")
-    assert resume_row["context_seq"] is None
+    [facts] = harness.rows("harness")
+    assert facts["context_seq"] is not None
+    outgoing = harness.provider.requests[-1].messages[-1]
+    assert isinstance(outgoing, UserMessage)
+    assert outgoing.content[-1].text == "[Harness: retry]\n" + retry["dispatch_text"]
+    assert notice["text"].rstrip(".") in outgoing.content[-1].text
     assert harness.agent._sessions_with_unconsumed_inputs() == []
     assert "continue" not in [row["content_text"] or "" for row in harness.rows("user")]
 

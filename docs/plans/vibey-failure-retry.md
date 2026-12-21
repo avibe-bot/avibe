@@ -1,0 +1,7 @@
+# Retrying a failed Vibey Turn
+
+A failed Turn can leave its real input in a queued successor, already hidden from transcript projection. A new textless resume can then replay an unrelated assistant tail. The failure notice is an action on the existing work, not permission to replay an accepted input or to bypass a route hold.
+
+- Keep pre-write retry and refusal of uncertain acceptance. On accepted failures, find queued carries of the source and prior retries, including later generations. Bind the press to the waiting Delivery; reconcile changed model bindings and wake the ordinary FIFO, retaining Run identity, access checks and same-route recovery. Test two held Runs and duplicate presses with SQLite and the Vibey request builder; the existing Web tests stop at dispatch and do not cover carry projection.
+- Otherwise admit one Harness input from the public notice and the two times. Keep original and steer compaction pins across retries. Test Web → controller and actual outgoing requests: old assertions expected a hidden control and would miss a human-authored continuation. Native backends' continuation is separate.
+- Refuse a transcript-only start without a projected input or result. Test absent and assistant tails (including behind an interrupted attempt); existing continuation tests supply valid input. The provider's pinned pause continuation is inside an existing request and never goes through this gate.

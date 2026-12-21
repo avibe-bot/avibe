@@ -126,6 +126,21 @@ async def test_resume_reuses_the_committed_transcript_without_consuming_an_input
     assert second[0].seq == first[-1].seq + 1
 
 
+@pytest.mark.parametrize("tail", ["empty", "answer", "interrupted_after_answer"])
+async def test_resume_refuses_a_transcript_without_a_provider_input(tail):
+    store = InMemoryTranscriptStore()
+    if tail != "empty":
+        await store.consume_input("session", "earlier", user("done already"))
+        await store.append_response("session", assistant("old reply"), final=True)
+    if tail == "interrupted_after_answer":
+        await store.append_response("session", assistant("cut", stop_reason="error"), final=False)
+    provider = ScriptedProvider([[Done(assistant("must not run"))]])
+    agent = make_agent(provider, store=store)
+    events = [event async for event in agent.resume(input_row("control", "ignored"), turn_id="retry")]
+    assert not provider.requests
+    assert events[-1].reason == "error"
+
+
 async def test_resume_uses_only_explicit_source_turn_inputs_for_a_fresh_agent():
     store = InMemoryTranscriptStore()
     first = await store.consume_input("session", "first", user("first"))

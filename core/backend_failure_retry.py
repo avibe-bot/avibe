@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
-from typing import Any, Callable
+from datetime import datetime
+from typing import Any, Callable, Iterator
 
 from sqlalchemy import and_, or_, select, update
 from sqlalchemy.engine import Connection
 
-from core.input_admission import InputEnvelope, admit_input
+from core.agent_input import format_harness_time
+from core.input_admission import InputEnvelope, InputSender, admit_input
 from storage import message_deliveries as deliveries, messages_service
 from storage.delivery_states import policy_for
 from storage.message_deliveries import (
@@ -214,6 +216,58 @@ def existing_retry(
     return None
 
 
+def vibey_retry_ancestry(conn: Connection, session_id: str, turn_id: str) -> Iterator[str]:
+    """Trace both legacy transcript resumes and admitted retry facts, never across Sessions."""
+    seen = set()
+    while turn_id and turn_id not in seen:
+        turn = deliveries.get_turn(conn, turn_id)
+        if not turn or turn["session_id"] != session_id or turn["backend"] != "vibey":
+            return
+        seen.add(turn_id)
+        yield turn_id
+        initial = deliveries.get_delivery(conn, turn["initial_delivery_id"])
+        if not initial:
+            return
+        payload = deliveries.execution_delivery_payload(conn, initial)
+        turn_id = deliveries.vibey_retry_source(payload)
+
+
+def _carried_inputs(conn: Connection, turn: dict[str, Any]) -> list[dict[str, Any]]:
+    """Match live successors by their root, including steers and multiple generations."""
+    sid = turn["session_id"]
+    queued = conn.execute(select(message_deliveries).where(
+        message_deliveries.c.session_id == sid, message_deliveries.c.state == "queued",
+    ).order_by(message_deliveries.c.submitted_at, message_deliveries.c.id)).mappings()
+    carries = [(dict(row), carry) for row in queued if (carry := deliveries.turn_carry(dict(row)))]
+    if not carries:
+        return []
+    roots = {
+        (deliveries.turn_carry(row) or {}).get("original_id", row["id"])
+        for ancestor in vibey_retry_ancestry(conn, sid, turn["id"])
+        for row in deliveries.deliveries_for_turn(conn, ancestor) if row["state"] == "accepted"
+    }
+    return [row for row, carry in carries if carry.get("original_id") in roots]
+
+
+def _continuation_input(envelope: InputEnvelope, turn: dict[str, Any], notice: dict[str, Any]) -> InputEnvelope:
+    if turn["backend"] != "vibey":
+        return replace(envelope, dispatch_text="continue")
+    failed_at = format_harness_time(datetime.fromisoformat(turn["terminal_at"]).astimezone())
+    retry_at = format_harness_time(datetime.now().astimezone())
+    # The public notice, never local error detail, provider diagnostics or the POST body.
+    reason = notice["text"].strip().rstrip(".")
+    facts = f"Your previous Turn failed at {failed_at}: {reason}. Retry was requested at {retry_at}."
+    return replace(
+        envelope, sender=InputSender("harness", name="retry"), kind="harness", message_kind="system",
+        provenance=replace(envelope.provenance, origin="harness"), dispatch_text=facts, text=facts, content=None,
+        metadata={
+            **(envelope.metadata or {}), "retry_notice_id": notice["id"],
+            deliveries.VIBEY_SOURCE_TURN_METADATA_KEY: turn["id"],
+            "scheduled_provenance": {"platform_specific": {"task_trigger_kind": "retry"}},
+        },
+    )
+
+
 def reserve_retry(
     conn: Connection,
     *,
@@ -239,28 +293,33 @@ def reserve_retry(
         return existing
 
     source_turn = deliveries.get_turn(conn, str(notice["metadata"]["turn_id"]))
-    original = (
-        _retained_inputs(conn, source_turn)
-        if source_turn is not None
-        and source_turn["session_id"] == session_id
-        and source_turn["state"] == "terminal"
-        and source_turn["terminal_outcome"] == "not_written"
-        else []
-    )
+    original = []
+    carried = False
+    if source_turn and source_turn["session_id"] == session_id and source_turn["state"] == "terminal":
+        if source_turn["terminal_outcome"] == "not_written":
+            original = _retained_inputs(conn, source_turn)
+        elif source_turn["backend"] == "vibey" and source_turn["terminal_outcome"] == "failed":
+            original = _carried_inputs(conn, source_turn)
+            carried = bool(original)
     if allow_retained_input is not None and any(not allow_retained_input(row) for row in original):
         raise RetryUnavailable("retry_not_available")
-    backend = conn.execute(
-        select(agent_sessions.c.agent_backend).where(agent_sessions.c.id == session_id)
-    ).scalar_one_or_none()
-    vibey_resume = backend == "vibey" and not original
     turn = _validate_boundary(conn, notice, exclude_ids={row["id"] for row in original})
-    delivery_id = str(turn["initial_delivery_id"]) if original else deliveries.new_delivery_id()
+    if carried:
+        delivery_id = original[0]["id"]
+    elif original:
+        delivery_id = turn["initial_delivery_id"]
+    else:
+        delivery_id = deliveries.new_delivery_id()
     binding = {
         "kind": FAILURE_RETRY_HISTORY_KIND,
         "notice_id": notice_id,
         "source_turn_id": turn["id"],
         "delivery_ids": [row["id"] for row in original] or [delivery_id],
     }
+    if carried:
+        # The Delivery is already admitted. This is a wake, not a new owner.
+        binding["carry_wake"] = True
+        original = original[:1]
     if original:
         for row in original:
             saved = deliveries.cas_delivery(
@@ -274,31 +333,7 @@ def reserve_retry(
             if saved is None:
                 raise RuntimeError("retry retained input claim lost")
     else:
-        retry_input = replace(envelope, dispatch_text="continue")
-        if vibey_resume:
-            # Vibey resumes its committed transcript. Keep the Delivery as the
-            # durable ownership record, but do not create a visible user input.
-            metadata = json.loads(str(envelope.snapshot().get("metadata_json") or "{}"))
-            if not isinstance(metadata, dict):
-                metadata = {}
-            metadata.update(
-                {
-                    deliveries.VIBEY_RESUME_METADATA_KEY: True,
-                    "retry_notice_id": notice_id,
-                    deliveries.VIBEY_SOURCE_TURN_METADATA_KEY: turn["id"],
-                }
-            )
-            retry_input = replace(
-                envelope,
-                sender=replace(envelope.sender, kind="harness"),
-                kind="agent_initiated",
-                provenance=replace(envelope.provenance, origin="harness"),
-                dispatch_text="",
-                text=None,
-                content=None,
-                metadata=metadata,
-            )
-        admit_input(conn, retry_input, delivery_id=delivery_id, history=binding)
+        admit_input(conn, _continuation_input(envelope, turn, notice), delivery_id=delivery_id, history=binding)
     content = dict(notice["content"])
     # ``failure_source`` is read, never stored (``messages_service._row_to_payload``).
     content.pop("failure_source", None)
@@ -313,9 +348,11 @@ def reserve_retry(
     return saved
 
 
-def admission_denial(conn: Connection, delivery: dict[str, Any]) -> str | None:
+def admission_denial(
+    conn: Connection, delivery: dict[str, Any], *, binding: dict[str, Any] | None = None,
+) -> str | None:
     """Recheck before queue admission AND every queue-drain native start."""
-    binding = retry_binding(delivery, unclaimed_only=True)
+    binding = binding or retry_binding(delivery, unclaimed_only=True)
     if binding is None:
         return None
     try:
