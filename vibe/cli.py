@@ -2963,6 +2963,7 @@ _CLI_INTERNAL_RUN_METADATA_KEYS = frozenset(
         "quota_wait",
         "quota_sync_read",
         "quota_stopped",
+        "quota_stopped_by",
         "turn_failure_notification",
         "watch_recent_event_timestamps",
         "watch_lifetime_started_at",

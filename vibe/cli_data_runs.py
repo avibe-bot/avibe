@@ -420,6 +420,9 @@ def _runs_cancel(args, invocation: _ServiceInvocation):
 
     def payload(cancel_result: dict) -> dict:
         run = store.get_run(run_id)
+        own = stopped_for(run or {}, getattr(caller_context, "session_id", None))
+        if own is not None:
+            run = {**run, "result_text": own}
         return cli._cli_payload(
             "agent_run",
             cancel_requested=True,
@@ -431,10 +434,12 @@ def _runs_cancel(args, invocation: _ServiceInvocation):
     existing = store.get_run(run_id)
     if existing is None:
         raise cli.TaskCliError(f"run '{run_id}' not found", code="run_not_found", details={"run_id": run_id})
+    from storage.quota_callers import session_actor, stopped_for
+
     caller_context = cli.caller_context_from_env(invocation.caller_env)
     suppress_callback = _sender_is_canceling_own_run(existing, caller_context)
-    # The Session running this command, if any; never a guess at a person.
-    stopped_by = str(getattr(caller_context, "session_id", None) or "").strip() or None
+    # The Session running this command, if any; a terminal is no one in particular.
+    stopped_by = session_actor(getattr(caller_context, "session_id", None))
     if _should_attempt_live_run_cancel(existing):
         turns = invocation.stores.session_turns
 

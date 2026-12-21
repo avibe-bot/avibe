@@ -2458,9 +2458,9 @@ def create_app(
         if not all(isinstance(key, str) and key for key in (session_id, delivery_id)):
             return {"ok": False, "code": "stale_quota_continuation"}
         # Only the Workbench's Cancel on the wait calls this, the same control as its Stop.
-        from storage.quota_callers import PERSON_STOP
+        from storage.quota_callers import PERSON
 
-        if await asyncio.to_thread(quota.cancel_queued, engine, session_id, delivery_id, stopped_by=PERSON_STOP):
+        if await asyncio.to_thread(quota.cancel_queued, engine, session_id, delivery_id, stopped_by=PERSON):
             quota.try_wake(controller, engine)
         elif not await asyncio.to_thread(quota.canceled, engine, session_id, delivery_id):
             return {"ok": False, "code": "stale_quota_continuation"}

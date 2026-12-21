@@ -8827,12 +8827,16 @@ class SessionTurnManager:
                     elif outcome == "not_written":
                         if (initial_batch and delivery_store.is_quota_row(initial_batch[0])
                                 and settled_by == SETTLED_BY_STOPPED):
-                            from storage.quota_callers import PERSON_STOP, stop_outcomes
+                            from storage.quota_callers import PERSON, stop_outcomes
 
+                            # A control already on the Turn owns the stop, whoever ends
+                            # it; otherwise only this stop's own record names someone.
                             stop = evidence or {}
-                            person = stop.get("origin") == PERSON_STOP or delivery_store.person_stop_origin(turn)
-                            stop_outcomes(conn, initial_batch[0], inline_return=stop.get("inline_return"),
-                                          stopped_by=stop.get("stopped_by") or (PERSON_STOP if person else None))
+                            if turn.get("control_mode"):
+                                actor = PERSON if delivery_store.person_stop_origin(turn) else None
+                            else:
+                                actor = PERSON if stop.get("origin") == "person_stop" else stop.get("stopped_by")
+                            stop_outcomes(conn, initial_batch[0], inline_return=stop.get("inline_return"), stopped_by=actor)
                         for initial in initial_batch:
                             receipt = {"kind": evidence_kind, **(evidence or {})}
                             if (
@@ -14673,8 +14677,10 @@ class SessionTurnManager:
         canceled_wait = False
         if not agent_run_id and reset_turn_id is None:
             try:
+                from storage.quota_callers import PERSON
+
                 canceled_wait = await self._run_off_loop(partial(
-                    quota.cancel_queued, self._sqlite_engine(), session_id, stopped_by="person_stop" if person_stop else None,
+                    quota.cancel_queued, self._sqlite_engine(), session_id, stopped_by=PERSON if person_stop else None,
                 ))
             except Exception:
                 logger.warning("Quota wait cancellation failed")
