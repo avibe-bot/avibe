@@ -342,6 +342,31 @@ def test_no_wait_for_terminal_or_failed_reservation(callers, monkeypatch, fault)
         assert store.accepted_agent_run_ids_for_turn(conn, turn) == [run.id]
 
 
+@pytest.mark.parametrize("kind", ["terminal_result", "terminal_reconciliation"])
+async def test_async_reservation_rollback_settles_before_completion(callers, monkeypatch, kind):
+    """Neither async tail may leave a deferred failure to the stale-Run sweep."""
+    from storage import quota_callers
+
+    h = callers
+    run = dispatch(h)
+    turn = _accept(h, run, finish=False)
+
+    def crash(*args):
+        raise RuntimeError("notification fault")
+
+    monkeypatch.setattr(quota_callers, "_notify", crash)
+    result = await h.gate._terminalize_durable_turn_async(
+        turn, "failed", settled_by="terminal_result", evidence_kind=kind,
+        evidence={**_evidence(backend="vibey"), "settles_run": True, "result_text": "first failure",
+                  "output_provenance": {"turn_id": turn}},
+    )
+    if result.get("completion_pending"):
+        await asyncio.wait_for(h.gate._join_terminal_cleanup(turn), 5)
+    assert h.requests.get_run(run.id)["status"] == "failed"
+    assert [item["id"] for item in h.requests.list_pending_callbacks()] == [run.id]
+    assert not events(h, "waiting")
+
+
 @pytest.mark.parametrize("kind", ["watch", "scheduled"])
 @pytest.mark.parametrize("outcome", ["failed", "succeeded", "canceled", "external_stop", "self"])
 def test_automatic_fire_uses_original_failure_owner_or_result_destination(callers, kind, outcome):

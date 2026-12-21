@@ -781,6 +781,12 @@ class _InFlightAdmission:
     steer_attempt_id: str | None = None
 
 
+def _needs_run_settlement(settled_by: str | None, evidence: dict[str, Any] | None) -> bool:
+    # Quota evidence deferred the early writer. Runs still bound after the
+    # terminal CAS need its snapshot even if the reservation rolled back.
+    return settled_by in SETTLEMENTS_WITHOUT_RESULT or bool((evidence or {}).get("quota_cut"))
+
+
 @dataclass
 class _TerminalizeTxResult:
     """Pure DB outcome of one terminalization transaction before post-commit effects."""
@@ -9326,7 +9332,7 @@ class SessionTurnManager:
         def settle_runs(*, retire_job: bool = True) -> list[str]:
             if not result.get("changed"):
                 return []
-            if tx.terminal_turn_snapshot is not None and (run_settled_by in SETTLEMENTS_WITHOUT_RESULT or (evidence or {}).get("quota_cut")):
+            if tx.terminal_turn_snapshot is not None and _needs_run_settlement(run_settled_by, evidence):
                 return self._settle_agent_run_ids_from_terminal_turn(
                     tx.terminal_run_ids,
                     {**tx.terminal_turn_snapshot, "settled_by": run_settled_by},
@@ -9756,10 +9762,14 @@ class SessionTurnManager:
                     else (tx.terminal_turn_snapshot or {}).get("settled_by", settled_by)
                 )
 
+                settle_remaining = bool(
+                    result.get("changed") and tx.terminal_run_ids and _needs_run_settlement(run_settled_by, evidence)
+                )
+
                 def settle_runs(*, retire_job: bool = True) -> list[str]:
-                    if not result.get("changed"):
+                    if not settle_remaining:
                         return []
-                    if tx.terminal_turn_snapshot is not None and (run_settled_by in SETTLEMENTS_WITHOUT_RESULT or (evidence or {}).get("quota_cut")):
+                    if tx.terminal_turn_snapshot is not None:
                         return self._settle_agent_run_ids_from_terminal_turn(
                             tx.terminal_run_ids,
                             {**tx.terminal_turn_snapshot, "settled_by": run_settled_by},
@@ -9780,14 +9790,14 @@ class SessionTurnManager:
 
                 if pending is not None:
                     pending.result = result
-                    if result.get("changed") and tx.terminal_run_ids and run_settled_by in SETTLEMENTS_WITHOUT_RESULT:
+                    if settle_remaining:
                         pending.settle_runs = lambda: settle_runs(retire_job=False)
                         pending.publish = publish
                         self._ensure_terminal_completion(pending)
                         if caught_cancel and not suppress_cancel_rearm:
                             rearm_caught_cancellation()
                         return {"changed": False, "defer_queue_resume": True, "completion_pending": True}
-                elif result.get("changed") and tx.terminal_run_ids and run_settled_by in SETTLEMENTS_WITHOUT_RESULT:
+                elif settle_remaining:
                     try:
                         settle_step, settle_cancelled = await land_step(
                             self._run_off_loop(lambda: settle_runs(retire_job=False))
