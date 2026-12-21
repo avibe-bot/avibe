@@ -817,7 +817,11 @@ if ($effectiveMode -eq 'stage2_gate') {
             if ($failedDialog.exit -ne 0) { throw 'failed_restored_dialog_not_shown' }
             if (-not (Wait-UnmanagedReady $scriptOrigin 60)) { throw 'script_service_not_running_after_failed_completion' }
             $verAfterFault = Get-VersionJson $scriptOrigin
-            if ((Get-JsonProp $verAfterFault 'managed_by') -eq 'desktop') { throw 'unexpected_desktop_managed_after_fault' }
+            if ($null -eq $verAfterFault -or
+                (Get-JsonProp $verAfterFault 'managed_by') -eq 'desktop' -or
+                (Get-JsonProp $verAfterFault 'current') -cne $packageVer) {
+                throw 'unexpected_desktop_managed_after_fault'
+            }
             if (-not (Test-Path -LiteralPath $stableExe -PathType Leaf) -or (Test-Path -LiteralPath $trampCmd)) {
                 throw 'launcher_not_intact_after_fault'
             }
@@ -1215,6 +1219,10 @@ if ($effectiveMode -eq 'rc8_no_ask') {
         $scrVer = Get-VersionJson $scriptOrigin
         $scrReady = Get-ReadyJson $scriptOrigin
         $scrUnmanaged = (
+            $null -ne $scrVer -and
+            $null -ne $scrReady -and
+            (Get-JsonProp $scrReady 'ready') -eq $true -and
+            (Get-JsonProp $scrVer 'current') -ceq $packageVer -and
             (Get-JsonProp $scrVer 'managed_by') -ne 'desktop' -and
             [string]::IsNullOrWhiteSpace([string](Get-JsonProp $scrReady 'desktop_runtime_id'))
         )
