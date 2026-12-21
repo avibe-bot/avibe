@@ -32,8 +32,8 @@ from core.agent_core.ai.request_artifacts import (
     ARTIFACT_WAIT_S,
     RequestAttempt,
     ResponseCapture,
-    begin_attempt,
     note_slow_artifact_write,
+    stage_attempt,
 )
 from core.agent_core.ai.sse import SSEEvent, SSEParseError, SSEParser
 from core.agent_core.cancel import CancelToken
@@ -1940,8 +1940,7 @@ async def drive_sse_stream(
 
     ``refused`` names an HTTP error the adapter answers by sending again: the driver yields ``REFUSED`` for it in place
     of a terminal, as for ``pin_unavailable``, so nothing the response already holds is lost.
-    ``private_failure`` delays writing an artifact until the failure is classified.
-    A true result discards the in-memory capture instead of writing protocol payloads.
+    ``private_failure`` protects speculative protocol payloads: discard on a true result or no classification.
 
     Protocol adapters provide only ``translate``. It receives the shared SSE
     iterator and yields canonical deltas or a candidate ``Done``/
@@ -1956,7 +1955,6 @@ async def drive_sse_stream(
     # The request's bytes, kept until it succeeds (``request_artifacts``), when a capture scope is active.
     attempt: RequestAttempt | None = None
     request: httpx.Request | None = None
-    deferred_capture = ResponseCapture() if capture_artifact and private_failure is not None else None
 
     receipt = None
     hops = None
@@ -1981,23 +1979,14 @@ async def drive_sse_stream(
             sent_at is not None and not assembler.streamed and time.monotonic() - sent_at >= PROVIDER_SILENCE_TIMEOUT_S
         )
 
-    async def capture_failed_attempt() -> None:
-        nonlocal attempt
-        if deferred_capture is None or request is None or sent_at is None or private_failure():
-            return
-        pending = begin_attempt(request, endpoint=endpoint, protocol=assembler.protocol)
-        if pending is None:
-            return
-        try:
-            await _await_artifact(pending.written, cancel)
-        except asyncio.CancelledError:
-            pending.give_up(sent=True)
-            raise
-        attempt = pending.attempt()
+    async def record_failure(kind: str, error_kind: str | None = None) -> None:
         if attempt is None:
-            pending.give_up(sent=True)
-        else:
-            attempt.capture = deferred_capture
+            return
+        if private_failure is not None and private_failure():
+            attempt.discard()
+            return
+        status = response.status_code if response is not None else None
+        await _await_artifact(attempt.failed(kind=kind, error_kind=error_kind, status=status), cancel)
 
     assembler.begin_driver()
     try:
@@ -2020,37 +2009,20 @@ async def drive_sse_stream(
                     ),
                     cancel,
                 )
-                # Durable before it is sent: a crash mid-request leaves it pending, never a success. A Stop ends
-                # the wait at once and nothing is sent; a write that stalls past its bound is not waited for.
-                pending = (
-                    begin_attempt(request, endpoint=endpoint, protocol=assembler.protocol)
-                    if capture_artifact and deferred_capture is None and request is not None and not cancel.cancelled
-                    else None
-                )
-                if pending is not None:
-                    try:
-                        await _await_artifact(pending.written, cancel)
-                    except asyncio.CancelledError:
-                        pending.give_up(sent=False)
-                        raise
-                    attempt = pending.attempt()
-                    if attempt is None:
-                        pending.give_up(sent=not cancel.cancelled)
-            if cancel.cancelled:
-                # Stopped before the send, possibly while the pending write ran: nothing goes out.
-                if attempt is not None:
-                    attempt.not_sent()
+            if request is not None and not cancel.cancelled and on_send is not None:
+                on_send(len(request.content))
+            if cancel.cancelled or request is None:
                 candidate = assembler.aborted(cancel.reason)
             else:
-                capture = attempt.capture if attempt is not None else deferred_capture
-                # Retain the opening task even if cancellation wins the await:
-                # its successful result still belongs to this driver's finally.
-                sent_at = time.monotonic()
                 body_bytes = len(request.content)
-                if on_send is not None:
-                    on_send(body_bytes)
+                if capture_artifact:
+                    attempt = stage_attempt(request, endpoint=endpoint, protocol=assembler.protocol)
+                capture = attempt.capture if attempt is not None else None
+                sent_at = time.monotonic()
                 # Wall clock for reporting only; never use it for deadlines or retry decisions.
                 sent_at_us = time.time_ns() // 1000 if successful_wires is not None else None
+                # Retain the opening task even if cancellation wins the await:
+                # its successful result still belongs to this driver's finally.
                 opening = asyncio.create_task(client.send(request, stream=True))
                 response = await _await_network(
                     opening,
@@ -2095,11 +2067,7 @@ async def drive_sse_stream(
                         ):
                             # The pinned Source cannot serve this content; nothing reached a model. The adapter
                             # decides what follows (§3.5, §4.3), so no terminal is committed here.
-                            await capture_failed_attempt()
-                            if attempt is not None:
-                                await _await_artifact(
-                                    attempt.failed(kind="pin_unavailable", status=response.status_code), cancel
-                                )
+                            await record_failure("pin_unavailable")
                             yield handed_back
                             return
                         else:
@@ -2109,11 +2077,7 @@ async def drive_sse_stream(
                                 headers=response.headers,
                             )
                             if refused is not None and refused(candidate):
-                                await capture_failed_attempt()
-                                if attempt is not None:
-                                    await _await_artifact(
-                                        attempt.failed(kind="http_error", error_kind=candidate.kind), cancel
-                                    )
+                                await record_failure("http_error", candidate.kind)
                                 yield REFUSED
                                 return
                             refused_payloads = opaque_refusal(body or "") if response.status_code == 400 else ()
@@ -2157,11 +2121,10 @@ async def drive_sse_stream(
                                 break
                             if item is PAUSE_TURN:
                                 complete_wire()
+                                if attempt is not None:
+                                    attempt.succeeded()
                             elif isinstance(item, HandOff):
                                 finish_stream(answered=False)
-                            if item is PAUSE_TURN and attempt is not None:
-                                # A paused response's request ended normally; its continuation is another request.
-                                await _await_artifact(attempt.succeeded(), cancel)
                             yield item
                             if isinstance(item, HandOff):
                                 return
@@ -2197,20 +2160,12 @@ async def drive_sse_stream(
             # Decided before the artifact's write is awaited: diagnostic storage never counts as provider silence.
             # A model refusal arrives as HTTP 200 SSE ``Done(stop_reason="refusal")``; keep its request/response
             # artifact under the same retention and limits as a provider error so the classifier input is inspectable.
-            refusal_done = isinstance(candidate, Done) and candidate.message.stop_reason == "refusal"
-            if isinstance(candidate, ProviderError) or refusal_done:
-                await capture_failed_attempt()
-            if attempt is not None:
-                await _await_artifact(
-                    attempt.succeeded()
-                    if isinstance(candidate, Done) and not refusal_done
-                    else attempt.failed(
-                        kind="refusal" if refusal_done else _attempt_failure_kind(candidate, response),
-                        error_kind="refusal" if refusal_done else candidate.kind,
-                        status=response.status_code if response is not None else None,
-                    ),
-                    cancel,
-                )
+            if isinstance(candidate, ProviderError):
+                await record_failure(_attempt_failure_kind(candidate, response), candidate.kind)
+            elif candidate.message.stop_reason == "refusal":
+                await record_failure("refusal", "refusal")
+            elif attempt is not None:
+                attempt.succeeded()
             # Translator terminals are candidates, not public errors. Commit
             # and sanitize exactly once at the shared driver boundary.
             assembler.end_driver()
@@ -2219,10 +2174,12 @@ async def drive_sse_stream(
                 yield terminal
     finally:
         assembler.end_driver()
-        if attempt is not None:
-            # Ended without a terminal (its consumer closed it, or its task was cancelled): out of the active set
-            # and its ``unknown`` state queued, synchronously. Nothing here waits for diagnostics.
-            attempt.abandon()
+        if attempt is not None and not attempt.ended:
+            # No terminal: never persist an unclassified speculative payload. Cleanup never waits for diagnostics.
+            if private_failure is not None:
+                attempt.discard()
+            else:
+                attempt.abandon()
         if opening is not None:
             await close_opening(opening)
 
@@ -2272,7 +2229,7 @@ async def _await_artifact(written: asyncio.Future[Any] | None, cancel: CancelTok
     task's cancellation). The write itself always runs to its end on the artifact worker, which retrieves its
     outcome; diagnostics never hold up a request, its terminal, or a Stop."""
 
-    if written is None:
+    if written is None or cancel.cancelled:
         return
     try:
         await _await_network(asyncio.shield(written), cancel, timeout_s=ARTIFACT_WAIT_S)
