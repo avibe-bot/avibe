@@ -954,7 +954,7 @@ describe('SessionPanel desktop & phone interactions', () => {
     const row = makeDispatchRow('ses_many_dots', '大任务', 'go', {
       under: sixtyUnder,
       under_total: 75,
-      under_counts: { s: 1, g: 2, w: 1, d: 71 },
+      under_counts: { s: 1, g: 2, b: 1, w: 0, d: 71 },
     });
 
     render(
@@ -1024,7 +1024,7 @@ describe('SessionPanel desktop & phone interactions', () => {
             makeDispatchRow('ses_row', '子任务', 'go', {
               under,
               under_total: 5,
-              under_counts: { s: 0, g: 1, w: 0, d: 4 },
+              under_counts: { s: 0, g: 1, b: 0, w: 0, d: 4 },
             }),
           ]}
           now={NOW}
@@ -1046,6 +1046,32 @@ describe('SessionPanel desktop & phone interactions', () => {
     } finally {
       await i18n.changeLanguage('zh');
     }
+  });
+
+  it('titles a panel row with no title of its own by this Session, never by its id (E7 nullable title)', () => {
+    render(
+      <SessionPanel
+        session={{
+          id: 'ses_owner',
+          title: '总控',
+          phase: 'go',
+          stateAt: minsAgo(1),
+          line: null,
+          waitsOn: null,
+          hold: false,
+        }}
+        lane={{ bot: 'pm', name: '产品经理', avatar: null }}
+        dispatchesAvailable
+        dispatches={[makeDispatchRow('ses_untitled_row', '', 'go', { title: null })]}
+        now={NOW}
+        still
+        onClose={() => {}}
+        onOpenChat={() => {}}
+      />,
+    );
+    const row = document.querySelector<HTMLElement>('[data-live-dispatch-row="ses_untitled_row"]')!;
+    expect(row.textContent).toContain('总控 派出');
+    expect(row.textContent).not.toContain('ses_untitled_row');
   });
 
   it('uses distinct live.panel.showLess copy in English ("Show less") vs live.panel.close ("Close") (Nit 5)', async () => {

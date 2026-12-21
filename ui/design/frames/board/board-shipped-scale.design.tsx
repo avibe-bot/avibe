@@ -95,7 +95,7 @@ const SCALE_RAW: ScaleRawSession[] = [
     minutesAgo: 3 * 24 * 60,
     under: ['g', 'd'],
     under_total: 2,
-    under_counts: { s: 0, g: 1, w: 0, d: 1 },
+    under_counts: { s: 0, g: 1, b: 0, w: 0, d: 1 },
   },
   {
     id: 'sc_board_lead',
@@ -106,7 +106,7 @@ const SCALE_RAW: ScaleRawSession[] = [
     minutesAgo: 2,
     under: [...repeat('g', 2), ...repeat('d', 13)],
     under_total: 15,
-    under_counts: { s: 0, g: 2, w: 0, d: 13 },
+    under_counts: { s: 0, g: 2, b: 0, w: 0, d: 13 },
   },
   {
     id: 'sc_pm_self',
@@ -125,7 +125,7 @@ const SCALE_RAW: ScaleRawSession[] = [
     minutesAgo: 2,
     under: ['s', 'g', 'g', ...repeat('d', 6)],
     under_total: 9,
-    under_counts: { s: 1, g: 2, w: 0, d: 6 },
+    under_counts: { s: 1, g: 2, b: 0, w: 0, d: 6 },
   },
   {
     id: 'sc_risen_wait',
@@ -156,7 +156,7 @@ const SCALE_RAW: ScaleRawSession[] = [
     minutesAgo: 48,
     under: ['s', 'd', 'd', 'd'],
     under_total: 4,
-    under_counts: { s: 1, g: 0, w: 0, d: 3 },
+    under_counts: { s: 1, g: 0, b: 0, w: 0, d: 3 },
   },
   {
     id: 'sc_merge',
@@ -183,7 +183,7 @@ const SCALE_RAW: ScaleRawSession[] = [
     minutesAgo: 90,
     under: ['d'],
     under_total: 1,
-    under_counts: { s: 0, g: 0, w: 0, d: 1 },
+    under_counts: { s: 0, g: 0, b: 0, w: 0, d: 1 },
   },
   {
     id: 'sc_copy',
@@ -202,7 +202,7 @@ const SCALE_RAW: ScaleRawSession[] = [
     minutesAgo: 150,
     under: repeat('d', 60),
     under_total: 239,
-    under_counts: { s: 0, g: 0, w: 0, d: 239 },
+    under_counts: { s: 0, g: 0, b: 0, w: 0, d: 239 },
   },
   {
     id: 'sc_extra_done',
@@ -264,7 +264,7 @@ const SCALE_RAW: ScaleRawSession[] = [
     minutesAgo: 8,
     under: ['s', 's', 'g', 'g', 'b', ...repeat('d', 16)],
     under_total: 21,
-    under_counts: { s: 2, g: 2, w: 1, d: 16 },
+    under_counts: { s: 2, g: 2, b: 1, w: 0, d: 16 },
   },
   {
     id: 'other_d1',
@@ -299,7 +299,7 @@ const SCALE_RAW: ScaleRawSession[] = [
     minutesAgo: 140,
     under: repeat('d', 8),
     under_total: 8,
-    under_counts: { s: 0, g: 0, w: 0, d: 8 },
+    under_counts: { s: 0, g: 0, b: 0, w: 0, d: 8 },
   },
   {
     id: 'other_d5',
@@ -318,7 +318,7 @@ const SCALE_RAW: ScaleRawSession[] = [
     minutesAgo: 260,
     under: ['d', 'd'],
     under_total: 2,
-    under_counts: { s: 0, g: 0, w: 0, d: 2 },
+    under_counts: { s: 0, g: 0, b: 0, w: 0, d: 2 },
   },
   {
     id: 'other_d7',

@@ -296,11 +296,8 @@ function makeDispatchRow(
   extra: Partial<SessionDispatchRow> = {},
 ): SessionDispatchRow {
   const under: BoardUnderCode[] = extra.under ?? [];
-  const counts = { s: 0, g: 0, w: 0, d: 0 };
-  for (const code of under) {
-    if (code === 'b') counts.w += 1;
-    else counts[code] += 1;
-  }
+  const counts = { s: 0, g: 0, b: 0, w: 0, d: 0 };
+  for (const code of under) counts[code] += 1;
   return {
     session_id,
     title,

@@ -8,6 +8,7 @@ import {
   BOARD_PHASES,
   OTHER_SESSIONS_LANE_KEY,
   countUnderLetters,
+  underCountsTotal,
   type BoardBot,
   type BoardPhase,
   type BoardSession,
@@ -61,12 +62,44 @@ export function firstNonEmptyPhase(counts: Record<BoardPhase, number>): BoardPha
   return BOARD_PHASES.find((phase) => counts[phase] > 0) ?? BOARD_PHASES[0];
 }
 
+/** Localized words for a Session with no title of its own (views pass them; data stays i18n-free). */
+export interface SessionTitleWords {
+  /** 「X 派出」 / "from X". */
+  from: (who: string) => string;
+  /** The shipped word for an untitled Session. */
+  untitled: string;
+}
+
+/**
+ * The one place a Session's display title is decided: its own title (a deliberate name or its
+ * goal line), else 「X 派出」 by its dispatcher, else the untitled word; never its id.
+ * `fromIsTitle` tells a risen card not to repeat 「X 派出」 as its second line.
+ * Without `words` (data-only callers) an absent title is the empty string.
+ */
+export function sessionDisplayTitle(
+  title: string | null | undefined,
+  dispatcherTitle: string | null | undefined,
+  words?: SessionTitleWords,
+): { title: string; fromIsTitle: boolean } {
+  const own = trimOrNull(title);
+  if (own) return { title: own, fromIsTitle: false };
+  if (!words) return { title: '', fromIsTitle: false };
+  const who = trimOrNull(dispatcherTitle);
+  if (who) return { title: words.from(who), fromIsTitle: true };
+  return { title: words.untitled, fromIsTitle: false };
+}
+
 export interface BoardCard {
   id: string;
+  /** Display title from `sessionDisplayTitle`. */
   title: string;
+  /** True when `title` is 「X 派出」 (no title of its own): a risen card shows no second 「X 派出」. */
+  fromIsTitle?: boolean;
   phase: BoardPhase;
   /** One-line self-description; null when absent (e.g. non-Vibey Sessions render title alone). */
   line: string | null;
+  /** When the Session wrote `line`; null when absent. */
+  lineAt?: string | null;
   /** Whom or what the Session is stuck on or waiting for; null when absent. */
   waitsOn: string | null;
   /** ISO timestamp of the Session's current state (empty string if omitted by feed). */
@@ -143,6 +176,8 @@ export interface DeriveBoardInput {
   total?: number;
   avatarFor?: (handle: string) => BotAvatar | null;
   nameFor?: (handle: string, fallback: string) => string;
+  /** Words for untitled Sessions (`sessionDisplayTitle`); without them an absent title is empty. */
+  titleWords?: SessionTitleWords;
   /** Localized display name for the 「其他会话」 lane (optional; views fall back to `t('live.asks.others')`). */
   otherName?: string;
   /** Keep an otherwise-empty 「其他会话」 lane mounted while its 找你 list stays open (e.g. for Undo). */
@@ -162,6 +197,7 @@ function buildLaneColumns(
   openAskSessionIds: ReadonlySet<string>,
   fold: number,
   counts: Record<BoardPhase, number>,
+  titleWords: SessionTitleWords | undefined,
 ): Record<BoardPhase, BoardLaneColumn> {
   const columns = {} as Record<BoardPhase, BoardLaneColumn>;
 
@@ -177,24 +213,28 @@ function buildLaneColumns(
           openAskSessionIds.has(session.session_id);
         const under = session.under ?? [];
         const underCounts = session.under_counts ?? countUnderLetters(under);
-        const countsSum = underCounts.s + underCounts.g + underCounts.w + underCounts.d;
+        const countsSum = underCountsTotal(underCounts);
         const underTotal =
           typeof session.under_total === 'number' &&
           Number.isFinite(session.under_total) &&
           session.under_total >= 0
             ? Math.max(Math.floor(session.under_total), under.length)
             : Math.max(countsSum, under.length);
+        const parent = trimOrNull(session.dispatched_by_title);
+        const { title, fromIsTitle } = sessionDisplayTitle(session.title, parent, titleWords);
         return {
           index,
           card: {
             id: session.session_id,
-            title: session.title,
+            title,
+            fromIsTitle,
             phase,
             line: trimOrNull(session.line),
+            lineAt: trimOrNull(session.line_at),
             waitsOn: trimOrNull(session.waits_on),
             stateAt: session.state_at,
             parentId: trimOrNull(session.dispatched_by_session_id),
-            parent: trimOrNull(session.dispatched_by_title),
+            parent,
             risen: session.risen === true,
             under,
             underTotal,
@@ -250,6 +290,7 @@ export function deriveBoard({
   asks,
   asksTruncated = false,
   total,
+  titleWords,
   avatarFor,
   nameFor,
   otherName,
@@ -286,7 +327,7 @@ export function deriveBoard({
 
   const lanes: BoardLane[] = bots.map((bot) => {
     const botSessions = sessionsByBot.get(bot.handle) ?? [];
-    const columns = buildLaneColumns(botSessions, openAskSessionIds, fold, counts);
+    const columns = buildLaneColumns(botSessions, openAskSessionIds, fold, counts, titleWords);
     const botAsks = listed(asks, bot.handle);
     listedAskTotal += botAsks.length;
     const botAskCounts = askCounts(botAsks, asksTruncated);
@@ -315,7 +356,7 @@ export function deriveBoard({
       avatar: null,
       askCount: otherAskCounts.reply,
       asksTruncated: otherAskCounts.truncated,
-      columns: buildLaneColumns(otherSessions, openAskSessionIds, fold, counts),
+      columns: buildLaneColumns(otherSessions, openAskSessionIds, fold, counts, titleWords),
     });
   }
 
