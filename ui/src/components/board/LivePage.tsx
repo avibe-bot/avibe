@@ -1184,17 +1184,24 @@ function LiveBoardMountActive({
 
   const activePanelParent = React.useMemo<SessionPanelParentLink | null>(() => {
     if (!activePanelRef) return null;
+    if (!activePanelRef.parentId && !activePanelRef.parentTitle) return null;
     if (panelStack.length >= 2) {
       const prev = resolveLivePanelRef(panelStack[panelStack.length - 2], boardVm);
-      return {
-        title: prev.title,
-        onOpen: () => setPanelStack((stack) => (stack.length > 1 ? stack.slice(0, -1) : stack)),
-      };
+      const matchesPrev = activePanelRef.parentId
+        ? prev.id === activePanelRef.parentId
+        : prev.title === activePanelRef.parentTitle;
+      if (matchesPrev) {
+        return {
+          title: prev.title,
+          onOpen: () => setPanelStack((stack) => (stack.length > 1 ? stack.slice(0, -1) : stack)),
+        };
+      }
     }
-    if (!activePanelRef.parentTitle) return null;
     const resolved = resolveParentTarget(activePanelRef, boardVm);
+    const title = resolved?.title ?? activePanelRef.parentTitle;
+    if (!title) return null;
     return {
-      title: activePanelRef.parentTitle,
+      title,
       onOpen: resolved ? () => handleOpenPanelRef(resolved) : undefined,
     };
   }, [activePanelRef, boardVm, handleOpenPanelRef, panelStack]);

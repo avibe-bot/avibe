@@ -433,12 +433,88 @@ describe('SessionPanel desktop & phone interactions', () => {
     const risenParentLink = within(dialog).getByRole('button', { name: '发布负责人' });
     fireEvent.click(risenParentLink);
     dialog = await screen.findByRole('dialog', { name: '发布负责人' });
+    // After climbing from a risen child to its top-level parent, the parent header must NOT show
+    // the child as its dispatcher (ancestry, not navigation history).
+    expect(dialog.querySelector('[data-live-panel-parent]')).toBeNull();
 
     // 「去它的对话」 navigates to /chat/ses_lead with no ?msg parameter.
     fireEvent.click(within(dialog).getByRole('button', { name: '去它的对话' }));
     await waitFor(() =>
       expect(screen.getByTestId('route-probe').textContent).toBe('/chat/ses_lead'),
     );
+  });
+
+  it('climbs multi-level ancestry from a directly opened risen card without showing children as parents', async () => {
+    const nestedSessions: BoardSession[] = [
+      {
+        session_id: 'ses_gp',
+        title: '发布总控',
+        lane_bot_handle: 'pm',
+        dispatched_by_title: null,
+        state: 'go',
+        state_source: 'digest',
+        state_at: minsAgo(2),
+        line: '统筹整条发布线',
+        waits_on: null,
+        blocked: false,
+        asks_open: 0,
+      },
+      {
+        session_id: 'ses_parent',
+        title: '构建负责人',
+        lane_bot_handle: 'pm',
+        dispatched_by_session_id: 'ses_gp',
+        dispatched_by_title: '发布总控',
+        state: 'go',
+        state_source: 'digest',
+        state_at: minsAgo(5),
+        line: '负责三平台出包',
+        waits_on: null,
+        blocked: false,
+        asks_open: 0,
+      },
+      {
+        session_id: 'ses_leaf',
+        title: '签名子任务',
+        lane_bot_handle: 'pm',
+        dispatched_by_session_id: 'ses_parent',
+        dispatched_by_title: '构建负责人',
+        state: 'wait',
+        state_source: 'digest',
+        state_at: minsAgo(10),
+        line: '等待审批',
+        waits_on: null,
+        blocked: true,
+        asks_open: 0,
+      },
+    ];
+
+    mockApiFetch.mockImplementation(async (url: string) => {
+      if (url === '/api/board') {
+        return jsonResponse({ enabled: true, bots: BOTS, sessions: nestedSessions });
+      }
+      if (url === '/api/inbox/envelopes') {
+        return jsonResponse({ enabled: true, rows: [], truncated: false });
+      }
+      return jsonResponse({ error: 'not_found' }, 404);
+    });
+
+    const { container } = renderLiveBoard({ phone: false });
+    await waitFor(() =>
+      expect(container.querySelector('[data-live-card="ses_leaf"]')).toBeTruthy(),
+    );
+
+    fireEvent.click(container.querySelector('[data-live-card="ses_leaf"]')!);
+    let dialog = await screen.findByRole('dialog', { name: '签名子任务' });
+    fireEvent.click(within(dialog).getByRole('button', { name: '构建负责人' }));
+
+    dialog = await screen.findByRole('dialog', { name: '构建负责人' });
+    // Header shows true ancestor 「发布总控」, never the child 「签名子任务」.
+    expect(within(dialog).queryByRole('button', { name: '签名子任务' })).toBeNull();
+    fireEvent.click(within(dialog).getByRole('button', { name: '发布总控' }));
+
+    dialog = await screen.findByRole('dialog', { name: '发布总控' });
+    expect(dialog.querySelector('[data-live-panel-parent]')).toBeNull();
   });
 
   it('unfolds local finished rows in place with 「还有 N」 and folds back with 「收起」', () => {
