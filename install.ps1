@@ -1533,6 +1533,25 @@ function Confirm-Purge {
     return $false
 }
 
+# Whether every listed process runs from the Avibe desktop app's own data
+# directory, which holds the Runtime it runs a taken-over home's service from.
+function Test-DesktopAppProcesses {
+    param([string[]]$Running)
+
+    $base = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+    if (-not $base -or $Running.Count -eq 0) {
+        return $false
+    }
+    $desktop = (Join-Path $base "bot.avibe.desktop") + "\"
+    foreach ($item in $Running) {
+        $text = @($item -split " ", 2)[-1]
+        if (-not $text.StartsWith($desktop, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $false
+        }
+    }
+    return $true
+}
+
 # Name a vibe left on PATH, other than a managed launcher that could not be
 # removed, which is reported as such.
 function Write-RemainingVibe {
@@ -1628,15 +1647,23 @@ function Uninstall-Avibe {
 
     # Nothing is removed while Avibe could still be using it: first ask it to
     # stop, then check that no process runs from or names what goes next.
-    # Never invoke retained old install-generations stoppers when no managed
-    # stable launcher owns the home (e.g. after Desktop take-over): an older
-    # generation may predate managed-stop refusal and stop Desktop's live service.
-    $stoppers = @($launchers) + @($uvTools | ForEach-Object { Join-Path $toolDirectory "$_\Scripts\vibe.exe" })
+    # Retained install-generations launchers are never stoppers. After a take-over
+    # the Avibe desktop app runs this home's service from its own Runtime, which
+    # nothing here deletes, and its vibe.cmd stands where the launcher was: then no
+    # leftover launcher is asked to stop (an older one may predate the managed-stop
+    # refusal and stop the desktop app's service), and only what goes may block;
+    # a purge deletes the home.
+    $desktopRunsHome = (Test-UninstallingDefaultHome $runtimeHome) -and
+        (Test-DesktopTrampoline (Join-Path (Get-StableBinDirectory) "vibe.cmd"))
+    $stoppers = @()
+    if (-not $desktopRunsHome) {
+        $stoppers = @($launchers) + @($uvTools | ForEach-Object { Join-Path $toolDirectory "$_\Scripts\vibe.exe" })
+    }
     $doomed = @($launchers) + @($root) + @($uvTools | ForEach-Object { Join-Path $toolDirectory $_ }) + @($doomedData)
     $stopped = Stop-AvibeService -Launchers $stoppers -RuntimeHome $runtimeHome
     if ($stopped) {
         Write-Success "Stopped the Avibe service"
-    } else {
+    } elseif (-not $desktopRunsHome) {
         # Without a confirmed stop, anything still using the home counts too.
         $doomed += $runtimeHome
     }
@@ -1658,10 +1685,16 @@ function Uninstall-Avibe {
         foreach ($item in $running) {
             Write-Host "  pid $($item.Substring(0, [Math]::Min(200, $item.Length)))"
         }
-        Write-Host "  Stop them, then run the uninstall again."
+        if (Test-DesktopAppProcesses $running) {
+            Write-Host "  Quit Avibe from its icon in the system tray, then run this again."
+        } else {
+            Write-Host "  Stop them, then run the uninstall again."
+        }
         return 1
     }
-    if (-not $stopped) {
+    if ($desktopRunsHome) {
+        Write-Info "Avibe Desktop runs this home's service, so the uninstall left it running."
+    } elseif (-not $stopped) {
         if ($stoppers.Count -gt 0) {
             Write-Warning "The installed vibe could not stop the service. No process runs from or names what the uninstall deletes or this home."
         } else {

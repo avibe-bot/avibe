@@ -246,7 +246,7 @@ def test_install_ps1_uninstall_keeps_desktop_trampoline_and_ignores_old_generati
     # Plant an invalid PE under the retained generation: if install.ps1 ever
     # tried to invoke it as a stopper, Stop-AvibeService would print a
     # "'...old-gen-1\bin\vibe.exe stop' failed" warning instead of reporting
-    # "No installed vibe could be asked to stop the service."
+    # that Avibe Desktop runs the home's service.
     old_vibe = old_gen_bin / "vibe.exe"
     old_vibe.write_bytes(b"not-a-valid-pe-should-never-be-executed")
     out_of_scope_marker = out_of_scope_tool / "keep.txt"
@@ -278,7 +278,7 @@ def test_install_ps1_uninstall_keeps_desktop_trampoline_and_ignores_old_generati
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
     assert trampoline.is_file(), "install.ps1 -Uninstall must leave Desktop trampoline vibe.cmd in place"
     assert "Avibe Desktop's vibe launcher remains at" in proc.stdout
-    assert "No installed vibe could be asked to stop the service." in proc.stdout
+    assert "Avibe Desktop runs this home's service, so the uninstall left it running." in proc.stdout
     assert "old-gen-1" not in proc.stdout and "old-gen-1" not in proc.stderr
     assert out_of_scope_marker.is_file(), "out-of-scope uv tools must never be touched"
     assert not (avibe_home / "runtime" / "install-generations").exists()
