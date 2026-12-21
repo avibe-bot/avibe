@@ -6,6 +6,7 @@ import signal
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import pytest
 
@@ -17,6 +18,7 @@ from tests.fixtures.ready_child import READY_SLEEP, SLEEPER_ARGS, ready_child
 
 @pytest.fixture
 def home(tmp_path, monkeypatch):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     monkeypatch.setattr(paths, "get_vibe_remote_dir", lambda: tmp_path)
     paths.get_runtime_dir().mkdir(parents=True, exist_ok=True)
     # Never discover other processes, even if the machine is running Avibe.
@@ -118,6 +120,91 @@ def test_foreign_pid_survives_restart_stop(home, monkeypatch, role, legacy):
             assert reads == ["readable-mismatch"], diagnostic
 
 
+@pytest.mark.parametrize("platform", ["darwin", "win32"])
+@pytest.mark.parametrize("case", ["foreign", "denied", "stamped", "extra", "ui", "same", "dead"])
+def test_stop_requires_this_home_even_when_the_entry_matches(tmp_path, monkeypatch, platform, case, caplog):
+    # A and B run the very same checkout. C's free lock and stale record
+    # must not authorize a stop of B, even if its birth token also matches.
+    current = tmp_path / "C"
+    monkeypatch.setenv("AVIBE_HOME", str(current))
+    paths.get_runtime_dir().mkdir(parents=True, exist_ok=True)
+    a, b = fake_pid(), fake_pid(1)
+    argv = ["python", str(runtime.get_service_main_path())]
+    if case == "ui":
+        argv = runtime.ui_server_argv("python", "127.0.0.1", 5123)
+    homes = {a: tmp_path / "A", b: current if case == "same" else tmp_path / "B"}
+
+    def environment(pid):
+        if pid == b and case == "denied":
+            raise runtime.psutil.AccessDenied(pid)
+        return {"AVIBE_HOME": str(homes[pid])}
+
+    def process(pid):
+        if pid == b and case == "dead":
+            raise runtime.psutil.NoSuchProcess(pid)
+        return SimpleNamespace(pid=pid, info={"pid": pid, "cmdline": argv}, environ=lambda: environment(pid),
+                               cmdline=lambda: argv, cwd=lambda: str(tmp_path), is_running=lambda: True)
+
+    signals = []
+    monkeypatch.setattr(runtime, "sys", SimpleNamespace(platform=platform))
+    monkeypatch.setattr(runtime.psutil, "Process", process)
+    visible = [process(a)] if case == "dead" else [process(a), process(b)]
+    monkeypatch.setattr(runtime.psutil, "process_iter", lambda **_: visible)
+    monkeypatch.setattr(runtime, "pid_alive", lambda pid: pid == a or (pid == b and case != "dead"))
+    monkeypatch.setattr(runtime, "process_start_token", lambda pid: f"birth-{pid}")
+    monkeypatch.setattr(runtime, "stop_pid", lambda pid, **kw: signals.append(pid) or True)
+    path = paths.get_runtime_ui_pid_path() if case == "ui" else paths.get_runtime_pid_path()
+    if case in {"stamped", "ui"}:
+        runtime._write_runtime_pid(path, b)
+    elif case == "extra":
+        # The scan observed an earlier execution. Recheck the process selected for signalling.
+        monkeypatch.setattr(runtime, "extra_service_process_pids", lambda **_: [b])
+    else:
+        path.write_text(str(b))
+    owner = runtime.resolve_service_owner_pid()
+    if case == "ui":
+        stopped = runtime.stop_ui(stop_remote_access=False)
+    else:
+        stopped, _ = restart_supervisor._stop_service_for_restart(frozenset())
+    assert signals == ([b] if case == "same" else [])
+    assert owner == (b if case == "same" else None)
+    assert stopped is (case == "same")
+    assert path.exists() is (case not in {"same", "dead", "extra"})
+    if case in {"foreign", "denied", "stamped"}:
+        from vibe import cli
+
+        assert "home_unproved" in caplog.text
+        assert cli._pid_file_points_to_live_process(path)
+        assert restart_supervisor._remaining_service_pids_after_stop() == [b]
+
+
+@pytest.mark.parametrize("lease", ["owner", "recycled", "free", "lost-owner"])
+def test_stop_rechecks_home_when_the_environment_is_unavailable(home, monkeypatch, lease):
+    # Also exercise selection races: this stop selected the owner before
+    # the lock was released, or the PID was inherited by another service.
+    pid = fake_pid()
+    path = paths.get_runtime_pid_path()
+    path.write_text(str(pid))
+    monkeypatch.setattr(runtime, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(runtime, "resolve_service_owner_pid", lambda: pid)
+    monkeypatch.setattr(runtime, "pid_alive", lambda _: True)
+    monkeypatch.setattr(runtime, "process_start_token", lambda _: "now")
+    monkeypatch.setattr(runtime.psutil, "Process", lambda _: SimpleNamespace(
+        cmdline=lambda: ["python", str(runtime.get_service_main_path())], cwd=lambda: str(home),
+        environ=lambda: {}, is_running=lambda: True,
+    ))
+    signals = []
+    monkeypatch.setattr(runtime, "stop_pid", lambda target, **_: signals.append(target) or True)
+    with runtime.get_service_lock_path().open("w+") as lock:
+        if lease != "free":
+            assert runtime._take_lock_file(lock)
+        json.dump({"pid": pid + (lease == "lost-owner"), "start_token": "then" if lease == "recycled" else "now"}, lock)
+        lock.flush()
+        assert runtime.stop_service() is (lease == "owner")
+    assert signals == ([pid] if lease == "owner" else [])
+    assert path.exists() is (lease != "owner")
+
+
 @pytest.mark.parametrize("unreadable", ["empty", "denied"])
 def test_legacy_ui_stop_keeps_unverifiable_live_record(home, monkeypatch, unreadable):
     path = paths.get_runtime_ui_pid_path()
@@ -157,7 +244,6 @@ def test_restricted_legacy_stop_requires_this_homes_live_service(home, monkeypat
     # Model the Linux kernel boundary, not the stop decision. A real 3.2.10
     # home has a decimal pidfile AND a separate service.lock birth token.
     from pathlib import Path
-    from types import SimpleNamespace
 
     pid = fake_pid()
     path = paths.get_runtime_pid_path()
@@ -205,6 +291,10 @@ def test_restricted_legacy_stop_requires_this_homes_live_service(home, monkeypat
         raise runtime.psutil.AccessDenied(pid)
 
     signals = []
+    # Model contention as well as /proc/locks: a free lock exercises the
+    # separate environment proof, not the restricted holder path below.
+    held = lock.open("r")
+    assert runtime._take_lock_file(held)
     read_fd, write_fd = os.pipe()
     try:
         monkeypatch.setattr(runtime, "sys", SimpleNamespace(platform="linux"))
@@ -263,11 +353,12 @@ def test_restricted_legacy_stop_requires_this_homes_live_service(home, monkeypat
             assert path.read_text() == str(recorded)
             assert refusal in caplog.text
     finally:
+        held.close()
         os.close(read_fd)
         os.close(write_fd)
 
 
-@pytest.mark.parametrize("record_kind", ["legacy", "current", "stale"])
+@pytest.mark.parametrize("record_kind", ["legacy", "current", "stale", "foreign"])
 def test_service_stop_checks_generation_even_when_entry_matches(home, monkeypatch, record_kind):
     # The released checkout entry form, with an inert tree instead of a live service.
     for marker in ("vibe/runtime.py", "core/controller.py"):
@@ -275,8 +366,10 @@ def test_service_stop_checks_generation_even_when_entry_matches(home, monkeypatc
         (home / marker).touch()
     (home / "main.py").write_text(READY_SLEEP, encoding="utf-8")
     path = paths.get_runtime_pid_path()
+    if record_kind == "foreign":
+        monkeypatch.setenv("AVIBE_HOME", str(home / "elsewhere"))
     with ready_child([str(home / "main.py")], home) as service:
-        if record_kind == "legacy":
+        if record_kind in {"legacy", "foreign"}:
             path.write_text(str(service.pid), encoding="utf-8")
         elif record_kind == "stale":
             with monkeypatch.context() as m:
@@ -284,7 +377,7 @@ def test_service_stop_checks_generation_even_when_entry_matches(home, monkeypatc
                 runtime._record_service_pid_reservation(service.pid)
         else:
             runtime._record_service_pid_reservation(service.pid)
-        if record_kind == "legacy" and sys.platform == "linux":
+        if record_kind == "foreign":
             # Even a genuine-looking checkout entry has no authority over this home.
             assert not runtime.stop_service()
             assert service.poll() is None

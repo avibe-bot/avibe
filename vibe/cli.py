@@ -13604,9 +13604,7 @@ def _pid_file_points_to_live_process(pid_path: Path) -> bool:
     from vibe import runtime
 
     if pid_path == paths.get_runtime_pid_path():
-        return runtime.resolve_service_owner_pid(include_starting=True) is not None or bool(
-            runtime.extra_service_process_pids()
-        )
+        return runtime.service_stop_blocker_pid() is not None or bool(runtime.extra_service_process_pids())
     try:
         raw_pid = read_snapshot(pid_path, encoding="utf-8").strip()
         pid = int(raw_pid)

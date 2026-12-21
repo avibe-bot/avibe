@@ -349,10 +349,17 @@ class RuntimeServiceLockTests(unittest.TestCase):
             pid_path = Path(tmpdir) / "service.pid"
             pid_path.write_text(str(_SPAWNED_PID), encoding="utf-8")
 
-            with patch("vibe.runtime.paths.get_runtime_pid_path", return_value=pid_path):
-                with patch("vibe.runtime.pid_alive", return_value=True):
-                    with patch("vibe.runtime._runtime_stop_target"), patch("vibe.runtime.stop_pid", return_value=True) as stop_pid:
-                        self.assertTrue(runtime.stop_service())
+            with (
+                patch("vibe.runtime.paths.get_runtime_pid_path", return_value=pid_path),
+                patch("vibe.runtime.pid_alive", return_value=True),
+                patch("vibe.runtime.psutil.Process") as process,
+                patch("vibe.runtime._runtime_stop_target"),
+                patch("vibe.runtime.stop_pid", return_value=True) as stop_pid,
+            ):
+                process.return_value.environ.return_value = {"AVIBE_HOME": str(runtime.paths.get_vibe_remote_dir())}
+                process.return_value.cmdline.return_value = [sys.executable, str(runtime.get_service_main_path())]
+                process.return_value.cwd.return_value = tmpdir
+                self.assertTrue(runtime.stop_service())
 
             stop_pid.assert_called_once_with(_SPAWNED_PID, timeout=5, process=ANY, shutdown_reason="stop_pid")
             self.assertFalse(pid_path.exists())
