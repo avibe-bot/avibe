@@ -8671,7 +8671,7 @@ async def _wait_for_desktop_update_ack(request_id: str):
     loop = asyncio.get_running_loop()
     deadline = loop.time() + _DESKTOP_UPDATE_ACK_TIMEOUT_SECONDS
     while True:
-        acknowledged = acknowledged_remote_request(request_id)
+        acknowledged = await asyncio.to_thread(acknowledged_remote_request, request_id)
         if acknowledged is not None:
             return acknowledged
         remaining = deadline - loop.time()
@@ -8801,7 +8801,7 @@ async def desktop_update_request():
         return _upgrade_confirmation_response(interruptions)
 
     try:
-        decision = create_or_reuse_desktop_update_request(target)
+        decision = await asyncio.to_thread(create_or_reuse_desktop_update_request, target)
     except DesktopUpdateRequestError as exc:
         return jsonify({"ok": False, "error": exc.code}), 409
     if decision.needs_nudge:
@@ -8814,7 +8814,7 @@ async def desktop_update_request():
         decision.request["request_id"]
     )
     if acknowledged is None:
-        expire_desktop_update_request(decision.request["request_id"])
+        await asyncio.to_thread(expire_desktop_update_request, decision.request["request_id"])
         return (
             jsonify({"ok": False, "error": "desktop_shell_unavailable"}),
             503,
