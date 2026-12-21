@@ -320,6 +320,27 @@ def test_failed_refresh_preserves_only_original_deadline(channel, monkeypatch):
     assert validated(cfg) is None and len(calls) == 1
 
 
+async def test_busy_witness_probe_preserves_owner_sweep(monkeypatch):
+    from core.scheduled_tasks import ScheduledTaskService, _LINK_OWNER_JOB
+
+    ensure_sqlite_state()
+    service = ScheduledTaskService(controller=SimpleNamespace())
+
+    async def reconcile(answer):
+        probe = Mock(return_value=answer)
+        monkeypatch.setattr(links, 'has_witness', probe)
+        service._mobile_dirty = True
+        await service._reconcile_mobile_jobs()
+        probe.assert_called_once_with()
+        return service.scheduler.get_job(_LINK_OWNER_JOB)
+
+    assert await reconcile(None) is None
+    job = await reconcile(True)
+    assert job is not None
+    assert await reconcile(None) is job  # Replacing the job would restart its interval.
+    assert await reconcile(False) is None
+
+
 @pytest.mark.parametrize('channel', ['started'], indirect=True)
 def test_link_only_sweep_installed_only_while_needed(channel, tmp_path, monkeypatch):
     import asyncio

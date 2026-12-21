@@ -1553,7 +1553,7 @@ class ScheduledTaskService:
                     if wanted_link and job is None:
                         self.scheduler.add_job(self._link_owner_sweep, 'interval', seconds=60, id=_LINK_OWNER_JOB, args=[],
                                                replace_existing=True, coalesce=True, max_instances=1)
-                    elif not wanted_link and job is not None:
+                    elif wanted_link is False and job is not None:
                         self.scheduler.remove_job(_LINK_OWNER_JOB)
                 if self._mobile_deliver and not self._mobile_dirty:
                     self._mobile_deliver = False
