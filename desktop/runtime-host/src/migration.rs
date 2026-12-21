@@ -64,10 +64,10 @@ pub const MIGRATION_STATE_FILE_NAME: &str = "desktop-migration.json";
 /// version are never overwritten.
 pub const MIGRATION_STATE_SCHEMA_VERSION: u32 = 1;
 
-/// CLI-to-Desktop Runtime take-over is enabled on macOS only in 3.2.15;
-/// Windows and other platforms stay in window mode with zero take-over actions.
+/// CLI-to-Desktop Runtime take-over is enabled on macOS and Windows;
+/// Linux and other platforms stay in window mode with zero take-over actions.
 pub const fn is_takeover_supported_platform() -> bool {
-    cfg!(target_os = "macos")
+    cfg!(any(target_os = "macos", target_os = "windows"))
 }
 
 /// How long take-over waits for `service.lock` release and `/ready` `Absent`
@@ -5616,6 +5616,63 @@ mod tests {
         assert!(ready.is_none());
     }
 
+    #[tokio::test]
+    async fn host_takeover_ops_default_platform_gate_matches_target_os() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join(".avibe");
+        fs::create_dir_all(&home).unwrap();
+        let store = MigrationStore::new(root.path().join(MIGRATION_STATE_FILE_NAME));
+        let host = Arc::new(
+            crate::bundled_runtime_host(
+                root.path().join("bundle"),
+                root.path().join("runtime"),
+                root.path().join("backends"),
+                BootstrapLog::disabled(),
+            )
+            .unwrap(),
+        );
+        let origin = LoopbackOrigin::parse("http://127.0.0.1:5123").unwrap();
+        let ops = HostTakeoverOps::new(host, origin, Some(home.clone())).unwrap();
+        let fake_ops = FakeTakeoverOps::new(
+            home.clone(),
+            FaultConfig {
+                unsupported_platform: !is_takeover_supported_platform(),
+                ..Default::default()
+            },
+        );
+
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            assert!(is_takeover_supported_platform());
+            assert!(ops.is_supported_platform());
+            let host_status = inspect_offer_status(&ops, &store, true, false, None).await;
+            assert_ne!(host_status.refusal_code.as_deref(), Some("unsupported_platform"));
+
+            let status = inspect_offer_status(&fake_ops, &store, true, false, None).await;
+            assert!(status.eligible);
+            assert!(status.should_prompt);
+            assert_eq!(status.refusal_code, None);
+        }
+
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            assert!(!is_takeover_supported_platform());
+            assert!(!ops.is_supported_platform());
+            let host_status = inspect_offer_status(&ops, &store, true, false, None).await;
+            assert!(!host_status.eligible);
+            assert!(!host_status.should_prompt);
+            assert_eq!(host_status.refusal_code.as_deref(), Some("unsupported_platform"));
+            let (outcome, ready) = run_takeover(&ops, &store, &BootstrapLog::disabled(), fast_timeouts(), |_| {}).await;
+            assert_eq!(outcome, TakeoverOutcome::RefusedUnsupportedPlatform);
+            assert!(ready.is_none());
+
+            let status = inspect_offer_status(&fake_ops, &store, true, false, None).await;
+            assert!(!status.eligible);
+            assert!(!status.should_prompt);
+            assert_eq!(status.refusal_code.as_deref(), Some("unsupported_platform"));
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn unsupported_platform_stub_refuses_status_takeover_and_recovery_with_zero_actions() {
         let root = tempfile::tempdir().unwrap();
@@ -5636,13 +5693,19 @@ mod tests {
         assert!(!status.eligible);
         assert!(!status.should_prompt);
         assert_eq!(status.refusal_code.as_deref(), Some("unsupported_platform"));
-        assert!(ops.events().is_empty(), "status check must execute zero ops on Windows");
+        assert!(
+            ops.events().is_empty(),
+            "status check must execute zero ops on unsupported platforms"
+        );
 
         let (outcome, ready) = run_takeover(&ops, &store, &BootstrapLog::disabled(), fast_timeouts(), |_| {}).await;
         assert_eq!(outcome, TakeoverOutcome::RefusedUnsupportedPlatform);
         assert!(ready.is_none());
-        assert!(ops.events().is_empty(), "run_takeover must execute zero ops on Windows");
-        assert!(!store_path.exists(), "must write zero state files on Windows");
+        assert!(
+            ops.events().is_empty(),
+            "run_takeover must execute zero ops on unsupported platforms"
+        );
+        assert!(!store_path.exists(), "must write zero state files on unsupported platforms");
 
         let journal = InProgressTakeoverJournal {
             launcher: PathBuf::from("/Users/test/.local/bin/vibe"),
