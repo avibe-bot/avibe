@@ -13,7 +13,7 @@ import { VoiceMark } from '../voice/VoiceMark';
 import { isVoiceMessage } from '../../lib/voiceMessage';
 import type { VaultRequest, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
 import { normalizeChatMessageFontSize } from '../../lib/chatDisplay';
-import { isConversationResetNotice, offersContinueOnVibey } from '../../lib/chatMessageTypes';
+import { isConversationResetNotice, offersContinueOnVibey, pendingQuotaContinuationId } from '../../lib/chatMessageTypes';
 import { chatRowKind, drawsEmptyBodyPlaceholder, isAgentAuthored } from '../../lib/chatRowKind';
 import { readMessageAttachments } from '../../lib/messageAttachments';
 import type { LocalFileLinkTarget } from '../../lib/localFileLinks';
@@ -23,6 +23,7 @@ import { chatTriggerLink, harnessChipLabelKey, isVaultCallback, turnCarryLabelKe
 import { AnnotationMessage } from './AnnotationMessage';
 import { FailureDetails } from './FailureDetails';
 import { FailureRetry, type FailureRetryOptions } from './FailureRetry';
+import { QuotaContinuationCancel } from './QuotaContinuationCancel';
 import { FailureResetConversation } from './FailureResetConversation';
 import { WorkspaceNoticeActions } from './WorkspaceNoticeActions';
 import { workspaceNoticeSource } from '../../lib/workspaceNoticeSource';
@@ -205,6 +206,8 @@ export type MessageRowProps = {
   messageFontSize?: number;
   onQuickReply?: (messageId: string, choice: string) => boolean | void | Promise<boolean | void>;
   onFailureRetry?: (messageId: string, options?: FailureRetryOptions) => Promise<boolean>;
+  /** Reads a notice again once its quota continuation was canceled; resolves when the row shows it. */
+  onQuotaContinuationSettled?: (messageId: string) => Promise<void>;
   onResetConversation?: () => void;
   retryDisabled?: boolean;
   vaultRequests?: VaultRequest[];
@@ -323,6 +326,7 @@ const MessageRowInner = memo(function MessageRowInner({
   messageFontSize,
   onQuickReply,
   onFailureRetry,
+  onQuotaContinuationSettled,
   onResetConversation,
   retryDisabled,
   vaultRequests,
@@ -564,6 +568,7 @@ const MessageRowInner = memo(function MessageRowInner({
   if (isNotify) {
     // A notice in the workspace thread reports on another Session (ui/design: chat/workspace-notices/*).
     const failureSource = workspaceNoticeSource(message);
+    const continuationPending = pendingQuotaContinuationId(message) !== null;
     return (
       <div data-message-id={message.id} className={rowClass('justify-start')}>
         <div className="group/message flex max-w-[min(92%,860px)] flex-col items-start gap-1">
@@ -615,9 +620,18 @@ const MessageRowInner = memo(function MessageRowInner({
               message={message}
               readOnly={readOnly}
               disabled={retryDisabled}
-              onRetry={onFailureRetry}
+              onRetry={continuationPending ? undefined : onFailureRetry}
             />
-            {onFailureRetry && !offersContinueOnVibey(message) && (
+            {/* A Session that continues by itself once the quota is back needs no Retry:
+                while that continuation is pending the notice offers to cancel it instead. */}
+            {continuationPending && onQuotaContinuationSettled && !readOnly && (
+              <QuotaContinuationCancel
+                message={message}
+                disabled={retryDisabled}
+                onSettled={onQuotaContinuationSettled}
+              />
+            )}
+            {onFailureRetry && !continuationPending && !offersContinueOnVibey(message) && (
               <FailureRetry
                 message={message}
                 readOnly={readOnly}

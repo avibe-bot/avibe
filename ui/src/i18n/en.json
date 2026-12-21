@@ -7101,6 +7101,10 @@
       "continuedOnVibey": "Switched to Vibey"
     },
     "retryFailed": "Could not request retry. You can try again safely.",
+    "quotaContinuation": {
+      "cancel": "Don't continue",
+      "cancelFailed": "Couldn't cancel. You can try again."
+    },
     "collapse": "Collapse",
     "harnessGroup": {
       "count": "{{count}} Harness messages",

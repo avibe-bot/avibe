@@ -214,6 +214,7 @@ interface TranscriptProps {
   messageFontSize: number;
   onQuickReply: (messageId: string, choice: string) => boolean | void | Promise<boolean | void>;
   onFailureRetry?: (messageId: string, options?: FailureRetryOptions) => Promise<boolean>;
+  onQuotaContinuationSettled?: (messageId: string) => Promise<void>;
   onResetConversation?: () => void;
   provisionRequestsByMessage: Map<string, VaultRequest[]>;
   onVaultRequestResolved: () => void;
@@ -324,6 +325,7 @@ export const Transcript = memo(function Transcript({
   messageFontSize,
   onQuickReply,
   onFailureRetry,
+  onQuotaContinuationSettled,
   onResetConversation,
   provisionRequestsByMessage,
   onVaultRequestResolved,
@@ -935,6 +937,7 @@ export const Transcript = memo(function Transcript({
           messageFontSize={messageFontSize}
           onQuickReply={onQuickReply}
           onFailureRetry={onFailureRetry}
+          onQuotaContinuationSettled={onQuotaContinuationSettled}
           onResetConversation={
             onResetConversation && index === latestResetFailureIndex ? onResetConversation : undefined
           }
@@ -1871,6 +1874,7 @@ export const Transcript = memo(function Transcript({
   // leave the column untouched and skip forced-sync layout reads & motion passes.
   const hasResetConversation = Boolean(onResetConversation);
   const hasFailureRetry = Boolean(onFailureRetry);
+  const hasQuotaContinuationSettled = Boolean(onQuotaContinuationSettled);
   const hasQuickReply = Boolean(onQuickReply);
   const contentCommitToken = useMemo(
     () => ({}),
@@ -1917,6 +1921,7 @@ export const Transcript = memo(function Transcript({
       forkSourceSessionTitle,
       hasResetConversation,
       hasFailureRetry,
+      hasQuotaContinuationSettled,
       hasQuickReply,
       instanceKind,
     ],
