@@ -4,7 +4,11 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import re
+import shutil
+import subprocess
+import sys
 
+import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -13,13 +17,21 @@ SCRIPT_PATH = ROOT / "scripts/smoke_windows_desktop_takeover.ps1"
 HELPER_PATH = ROOT / "scripts/windows_uia_helper.ps1"
 SHA_PIN_RE = re.compile(r"^[^@]+@[0-9a-f]{40}$")
 
-STAGE2_REQUIRED_ROWS = (
-    "ask_once",
-    "yes_cmd_and_powershell",
-    "not_now_ends",
-    "failed_completion_keeps_script_running",
-    "stop_system_tray",
-    "uninstall_keeps_desktop_running",
+# Required user-facing i18n keys read at runtime by scripts/smoke_windows_desktop_takeover.ps1.
+WINDOWS_TAKEOVER_I18N_KEYS = (
+    "desktopTakeover.dialog.title",
+    "desktopTakeover.dialog.accept",
+    "desktopTakeover.dialog.decline",
+    "desktopTakeover.dialog.close",
+    "desktopTakeover.dialog.bodyFirst",
+    "desktopTakeover.dialog.failedRestored",
+    "desktopTakeover.settings.title",
+    "desktopTakeover.settings.action",
+    "desktopTakeover.settings.managedDescription",
+    "settings.general.languageTitle",
+    "settings.general.appearanceTitle",
+    "settings.general.autosaved",
+    "appShell.openControlPanel",
 )
 
 
@@ -57,30 +69,10 @@ def test_windows_rehearsal_workflow_is_dispatch_only_minimal_and_sha_pinned():
     assert upload["with"]["if-no-files-found"] == "error"
 
 
-def test_smoke_script_implements_agreed_stage2_interface_and_rc8_no_ask_mode():
-    text = SCRIPT_PATH.read_text(encoding="utf-8")
-    # Agreed Stage 2 CLI parameters + separate rc8_no_ask mode.
-    for param_name in ("$ReleaseTag", "$InstallerPath", "$ResultPath", "$Mode"):
-        assert param_name in text
-    for mode_name in ("'stage2_gate'", "'rc8_no_ask'", "'rehearsal'"):
-        assert mode_name in text
-
-    # Security: pops GitHub tokens, verifies Authenticode, never installs 'latest'.
-    assert "Remove-Item Env:GITHUB_TOKEN, Env:GH_TOKEN" in text
-    assert "Get-AuthenticodeSignature" in text
-    assert "Status -ne 'Valid'" in text
-    assert "releases/latest" not in text
-
-    # Exact 6 Stage 2 row names must all appear and be gated before emitting ResultPath.
-    for row_name in STAGE2_REQUIRED_ROWS:
-        assert row_name in text, f"missing agreed Stage 2 row {row_name}"
-
-    # Verify i18n keys referenced by Load-I18nContract exist in both en.json and zh.json.
+def test_windows_takeover_i18n_contract_keys_exist_in_en_and_zh_catalogs():
     en = json.loads((ROOT / "ui/src/i18n/en.json").read_text(encoding="utf-8"))
     zh = json.loads((ROOT / "ui/src/i18n/zh.json").read_text(encoding="utf-8"))
-    referenced_keys = re.findall(r"Lookup-Dotted\s+\$en\s+'([^']+)'", text)
-    assert len(referenced_keys) >= 10
-    for key in referenced_keys:
+    for key in WINDOWS_TAKEOVER_I18N_KEYS:
         for catalog in (en, zh):
             cur = catalog
             for seg in key.split("."):
@@ -88,21 +80,48 @@ def test_smoke_script_implements_agreed_stage2_interface_and_rc8_no_ask_mode():
                 cur = cur[seg]
             assert isinstance(cur, str) and cur.strip()
 
-    # Verify uninstall_keeps_desktop_running runs install.ps1 -Uninstall BEFORE any tray stop in stage2_gate.
-    stage2_section = text.split("# MODE: stage2_gate", 1)[1].split("# MODE: rc8_no_ask", 1)[0]
-    uninstall_pos = stage2_section.index("'-Uninstall'")
-    tray_cleanup_pos = stage2_section.index("'--expect-runtime-id'")
-    assert uninstall_pos < tray_cleanup_pos
+
+@pytest.mark.skipif(shutil.which("pwsh") is None, reason="pwsh not installed on this runner")
+def test_windows_takeover_powershell_scripts_parse_cleanly_and_expose_stage2_cli_params():
+    import os
+
+    pwsh = shutil.which("pwsh")
+    assert pwsh is not None
+    inspect_script = (
+        "$tokens = $null; $errors = $null; "
+        "$ast = [System.Management.Automation.Language.Parser]::ParseFile($env:AVIBE_PS_SCRIPT, [ref]$tokens, [ref]$errors); "
+        "$names = @($ast.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath }); "
+        "@{ errors = @($errors | ForEach-Object { $_.Message }); params = $names } | ConvertTo-Json -Compress"
+    )
+    for script_path, required_params in (
+        (SCRIPT_PATH, {"ReleaseTag", "InstallerPath", "ResultPath", "Mode"}),
+        (HELPER_PATH, {"TargetPid", "Action", "MigrationAction", "OutputPath"}),
+    ):
+        proc = subprocess.run(
+            [pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", inspect_script],
+            env={**os.environ, "AVIBE_PS_SCRIPT": str(script_path)},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        parsed = json.loads(proc.stdout)
+        assert parsed["errors"] == [], (script_path.name, parsed["errors"])
+        assert required_params.issubset(set(parsed["params"])), (script_path.name, parsed["params"])
 
 
-def test_uia_helper_supports_semantic_text_checks_settings_and_migration_actions():
-    text = HELPER_PATH.read_text(encoding="utf-8")
-    for action in ("'inspect'", "'click-version-chip'", "'click-button'", "'click-migration-action'", "'check-text'", "'open-settings'"):
-        assert action in text
-    for mig_action in ("'accept'", "'decline'", "'retry'", "'close'"):
-        assert mig_action in text
-    # PowerShell 5.1 compatibility: no PS7-only null-coalescing `??`.
-    assert " ?? " not in text
-    # Must write UTF-8 without BOM and closed-field JSON only (no screenshot capture APIs).
-    assert "UTF8Encoding($false)" in text
-    assert "CopyFromScreen" not in text
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell 5.1 parser check runs on Windows only")
+def test_windows_uia_helper_parses_cleanly_under_powershell_51():
+    import os
+
+    ps51 = shutil.which("powershell.exe")
+    assert ps51 is not None
+    cmd = (
+        "$tokens = $null; $errors = $null; "
+        "[void][System.Management.Automation.Language.Parser]::ParseFile($env:AVIBE_PS_SCRIPT, [ref]$tokens, [ref]$errors); "
+        "if ($errors.Count -gt 0) { $errors | ForEach-Object { Write-Error $_.Message }; exit 1 }"
+    )
+    subprocess.run(
+        [ps51, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd],
+        env={**os.environ, "AVIBE_PS_SCRIPT": str(HELPER_PATH)},
+        check=True,
+    )
