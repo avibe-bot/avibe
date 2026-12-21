@@ -25,6 +25,7 @@ APP_SUPPORT_REL = Path("Library/Application Support/bot.avibe.desktop")
 PRIVATE_RUNTIME_REL = APP_SUPPORT_REL / "runtime/trees.noindex"
 AUTO_UPDATE_REL = APP_SUPPORT_REL / "update-auto.json"
 UPDATE_STATUS_REL = APP_SUPPORT_REL / "update-status.json"
+MIGRATION_STATE_REL = APP_SUPPORT_REL / "desktop-migration.json"
 UPDATER_ACTIVE_PHASES = frozenset({"downloading", "installing", "installed"})
 PRIVATE_RUNTIME_SPAWN_EVENTS = frozenset(
     {
@@ -68,10 +69,22 @@ VALID_MODES = frozenset(
         "cases_a_e",
         "cases_a_e_with_d",
         "migration_smoke",
+        "rc8_proof",
+        "rc8_migration_rows",
+        "browser_phone",
     }
 )
 SECOND_TAG_REQUIRED_MODES = frozenset(
-    {"case_d", "case_d_retry", "all", "case_c", "cases_a_e", "cases_a_e_with_d"}
+    {
+        "case_d",
+        "case_d_retry",
+        "all",
+        "case_c",
+        "cases_a_e",
+        "cases_a_e_with_d",
+        "rc8_proof",
+        "rc8_migration_rows",
+    }
 )
 
 
@@ -730,6 +743,7 @@ def evaluate_variant(
     private_tree_diff: dict[str, Any] | None = None,
     upgrade_checks: dict[str, Any] | None = None,
     retry_checks: dict[str, Any] | None = None,
+    migration_journal_exists: bool = False,
 ) -> dict[str, Any]:
     """Evaluate one Case D variant; returns a structured PASS/FAIL verdict with exact failure reasons."""
     failures: list[str] = []
@@ -760,6 +774,8 @@ def evaluate_variant(
         failures.append("bootstrap_private_runtime_spawn_logged")
     if tree_diff.get("mutated"):
         failures.append("private_tree_mutated")
+    if migration_journal_exists:
+        failures.append("unexpected_migration_journal_created")
     if poll_summary["ready_ever_had_desktop_runtime_id"]:
         failures.append("ready_had_desktop_runtime_id")
     if not desktop_alive or poll_summary["app_died_during_poll"]:
@@ -882,6 +898,7 @@ def evaluate_variant(
         "bootstrap_events_during_variant": bootstrap_lines_during_variant[:40],
         "bootstrap_private_spawn_events": spawn_events,
         "private_tree_diff": tree_diff,
+        "migration_journal_absent": not migration_journal_exists,
         "upgrade_checks": upgrade_checks,
         "retry_checks": retry_checks,
     }
@@ -1471,6 +1488,7 @@ def _run_one_variant(
             private_tree_diff=private_tree_diff,
             upgrade_checks=upgrade_checks,
             retry_checks=retry_checks,
+            migration_journal_exists=(home / MIGRATION_STATE_REL).exists(),
         )
     finally:
         if poller is not None:

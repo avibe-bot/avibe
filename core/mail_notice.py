@@ -5,9 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from datetime import datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import and_, or_, select, union_all
+from sqlalchemy import or_, select, union_all
 from sqlalchemy.engine import Connection, Engine
 
 from core.agent_input import mail_notice_text
@@ -48,21 +49,30 @@ def _latest_unread_letter(conn: Connection, bot: str) -> dict | None:
     return {"date": row.date, "id": row.id} if row else None
 
 
-def _has_newer_unread_letter(conn: Connection, bot: str, boundary: object) -> bool:
+def _has_newer_unread_letter(conn: Connection, bot: str, boundary: object, *, terminal_at: str | None = None) -> bool:
+    latest = _latest_unread_letter(conn, bot)
+    if not latest:
+        return False
+    if terminal_at is not None:
+        # Mail uses UTC isoformat(), Turns use Z. A delayed scan must not
+        # mistake an arrival during the notice Turn for one after it ended.
+        try:
+            ended = datetime.fromisoformat(terminal_at.replace("Z", "+00:00"))
+            if datetime.fromisoformat(latest["date"]) <= ended:
+                return False
+        except (TypeError, ValueError):
+            return False  # Bad timestamps must not block reconciliation for other Bots.
+        if boundary is None:  # Pre-counter markers only stored the Delivery ID.
+            return True
     if not isinstance(boundary, dict):
         return False
     date, letter_id = boundary.get("date"), boundary.get("id")
     if not isinstance(date, str) or not isinstance(letter_id, str):
         return False
-    return conn.scalar(select(letters.c.id).where(
-        letters.c.to_bot == bot, letters.c.read_at.is_(None),
-        or_(letters.c.date > date, and_(letters.c.date == date, letters.c.id > letter_id)),
-    ).limit(1)) is not None
+    return (latest["date"], latest["id"]) > (date, letter_id)
 
 
-def _retired_unseen_delivery(conn: Connection, bot: str, delivery_id: str | None) -> bool:
-    if not delivery_id:
-        return False
+def _retired_unseen_delivery(conn: Connection, bot: str, delivery_id: str) -> bool:
     d = message_deliveries.c
     history = conn.scalar(select(d.delivery_history_json).where(
         d.id == delivery_id, d.session_id == bot_session_id(bot), d.state == "retired", d.message_id.is_(None),
@@ -118,13 +128,24 @@ def _owed(conn: Connection, bot: str) -> bool:
         return bool(marker and marker.record_type == NOTICE_WAITING)
 
     payload = _marker_payload(marker.payload_json)
-    delivery_id = payload.get("delivery_id") if isinstance(payload.get("delivery_id"), str) else None
-    if not _retired_unseen_delivery(conn, bot, delivery_id):
+    delivery_id = payload.get("delivery_id")
+    if not isinstance(delivery_id, str) or not delivery_id:
         return False
-    renotices = _count_value(payload, _NOTICE_RENOTICE_COUNT) or 0
-    if renotices < NOTICE_MAX_RENOTICES:
-        return True
-    return _has_newer_unread_letter(conn, bot, payload.get(_NOTICE_CYCLE_LAST_LETTER))
+    boundary = payload.get(_NOTICE_CYCLE_LAST_LETTER)
+    if _retired_unseen_delivery(conn, bot, delivery_id):
+        renotices = _count_value(payload, _NOTICE_RENOTICE_COUNT) or 0
+        return renotices < NOTICE_MAX_RENOTICES or _has_newer_unread_letter(conn, bot, boundary)
+
+    # Acceptance rules out automatic retries. Only a new arrival after this
+    # particular Turn ended can spend the next slot in the same retry budget.
+    d, t = message_deliveries.c, session_turns.c
+    terminal_at = conn.scalar(select(t.terminal_at).join_from(
+        message_deliveries, session_turns, t.id == d.turn_id,
+    ).where(
+        d.id == delivery_id, d.session_id == bot_session_id(bot), d.state == "accepted",
+        t.session_id == d.session_id, t.state == "terminal", t.start_receipt_outcome == "accepted",
+    ))
+    return bool(terminal_at) and _has_newer_unread_letter(conn, bot, boundary, terminal_at=terminal_at)
 
 
 def _reserve(conn: Connection, bot: str) -> dict | None:

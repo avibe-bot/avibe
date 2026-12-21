@@ -1,4 +1,4 @@
-"""Read-only consumer of the Session whiteboard switch. Never seed or repair it."""
+"""Read-only consumers of the independent card and topic switches. Never seed or repair them."""
 
 import json
 
@@ -6,6 +6,14 @@ from sqlalchemy import select
 from sqlalchemy.engine import Connection
 
 from storage.models import state_meta
+from storage.state_switches import enabled_switches
+
+
+def topics_enabled(conn: Connection) -> bool:
+    try:
+        return bool(enabled_switches(conn, {"experimental.topics"}))
+    except Exception:
+        return False
 
 
 def _unique(pairs: list) -> dict:

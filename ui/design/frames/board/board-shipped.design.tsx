@@ -3,9 +3,16 @@
 // (`GET /api/board` and `GET /api/inbox/envelopes`) with `sessionWhiteboard: true`, opened via
 // real pointer clicks on the summary's foot handle (`[data-live-handle="closed"]`).
 // Light theme only: `live` tokens currently define light values only (plan §12).
-import { LiveBoardMount } from '@/components/board';
+import { AsksListMount, LiveBoardMount } from '@/components/board';
 import { InboxPage } from '@/components/workbench/InboxPage';
-import type { BoardBot, BoardPhase, BoardSession, EnvelopeRow } from '@/lib/board';
+import type {
+  BoardBot,
+  BoardPhase,
+  BoardSession,
+  BoardUnderCode,
+  EnvelopeRow,
+  SessionDispatchRow,
+} from '@/lib/board';
 
 import { frames, type FrameSpec } from '../../frame';
 import { DESIGN_NOW } from '../../shell/clock';
@@ -21,12 +28,16 @@ const minsAgo = (minutes: number) => new Date(DESIGN_NOW - minutes * 60_000).toI
 const zhBots = [
   mainBot,
   bot('pm', '产品经理', '需求池整理与优先级', { kind: 'emoji', emoji: '🧭', hue: 42 }),
+  bot('pub', '发布', '发版节奏与渠道同步', { kind: 'emoji', emoji: '📦', hue: 145 }),
+  bot('ops', '运维', '机器巡检与值守', { kind: 'emoji', emoji: '🛠️', hue: 280 }),
   bot('cso', '首席安全官', '依赖与权限的安全审计，每周汇报', { kind: 'emoji', emoji: '🛡️', hue: 200 }),
 ];
 
 const enBots = [
   mainBot,
   bot('pm', 'Product Manager', 'Backlog and priorities', { kind: 'emoji', emoji: '🧭', hue: 42 }),
+  bot('pub', 'Release', 'Release train and channels', { kind: 'emoji', emoji: '📦', hue: 145 }),
+  bot('ops', 'Ops', 'Host checks and on-call', { kind: 'emoji', emoji: '🛠️', hue: 280 }),
   bot('cso', 'Security Lead', 'Weekly dependency and permission audits', { kind: 'emoji', emoji: '🛡️', hue: 200 }),
 ];
 
@@ -40,6 +51,20 @@ const boardBotsEn: BoardBot[] = [
   { handle: 'cso', name: 'Security Lead', sentence: 'Wrapping up dependencies, permissions and keys' },
 ];
 
+const boardBotsC12Zh: BoardBot[] = [
+  { handle: 'pm', name: '产品经理', sentence: '2.4 已发布；在带 2.5 和新手引导' },
+  { handle: 'pub', name: '发布', sentence: '今天暂无发版会话' },
+  { handle: 'ops', name: '运维', sentence: '机房维护与证书提醒' },
+  { handle: 'cso', name: '首席安全官', sentence: '依赖、权限和密钥的收尾' },
+];
+
+const boardBotsC12En: BoardBot[] = [
+  { handle: 'pm', name: 'Product Manager', sentence: '2.4 is out; running 2.5 and onboarding' },
+  { handle: 'pub', name: 'Release', sentence: 'No release sessions today' },
+  { handle: 'ops', name: 'Ops', sentence: 'Host maintenance and certificate checks' },
+  { handle: 'cso', name: 'Security Lead', sentence: 'Wrapping up dependencies, permissions and keys' },
+];
+
 type T = [zh: string, en: string];
 interface RawSession {
   id: string;
@@ -49,6 +74,7 @@ interface RawSession {
   line: T | null;
   minutesAgo: number;
   waits?: T;
+  parentId?: string;
   parent?: T;
   blocked?: boolean;
 }
@@ -57,7 +83,7 @@ const RELEASE: T = ['发布负责人', 'Release lead'];
 
 const BUSY_RAW: RawSession[] = [
   // pm: 4 go, 10 wait (signing blocked), 9 done
-  { id: 'signing', bot: 'pm', state: 'wait', title: ['安装包签名', 'Release signing'], line: ['签名流程已整条跑通', 'Signing flow ran end to end'], minutesAgo: 24 * 60, parent: RELEASE, blocked: true },
+  { id: 'signing', bot: 'pm', state: 'wait', title: ['安装包签名', 'Release signing'], line: ['签名流程已整条跑通', 'Signing flow ran end to end'], minutesAgo: 24 * 60, parentId: 'release', parent: RELEASE, blocked: true },
   { id: 'search', bot: 'pm', state: 'go', title: ['搜索改造', 'Search rework'], line: ['索引重建到一半，还要 20 分钟', 'Index rebuild half-way, 20 min left'], minutesAgo: 0 },
   { id: 'onboard', bot: 'pm', state: 'go', title: ['新手引导', 'Onboarding'], line: ['三步引导已接上；在补空状态的文案', 'Three steps wired; writing the empty-state copy'], minutesAgo: 5 },
   { id: 'release', bot: 'pm', state: 'go', title: RELEASE, line: ['2.5 列车：主干比 2.4 多 7 个提交', '2.5 train: main is 7 commits ahead of 2.4'], minutesAgo: 0 },
@@ -127,6 +153,7 @@ function buildSessions(lang: 'zh' | 'en', quiet = false, includeOther = false): 
       session_id: row.id,
       title: pick(row.title),
       lane_bot_handle: row.bot,
+      ...(row.parentId ? { dispatched_by_session_id: row.parentId } : {}),
       dispatched_by_title: row.parent ? pick(row.parent) : null,
       state: backToWork ? 'go' : row.state,
       state_source: row.line ? 'digest' : 'system',
@@ -247,6 +274,96 @@ const OTHER_ASKS_EN: EnvelopeRow[] = [
   }),
 ];
 
+const OPS_ASKS_ZH: EnvelopeRow[] = [
+  askRow('ops_window', 'ops', '今晚 23:00 重启备用构建机吗', 40, { when: 'today', buttons: ['重启', '改天'] }),
+  askRow('ops_backup', 'ops', '冷备份保留周期从 30 天改到 14 天吗', 120, { buttons: ['同意', '维持 30 天'] }),
+  askRow('ops_dns', 'ops', '清理两条过期测试域名记录', 240),
+  askRow('ops_report', 'ops', '昨晚全量备份校验通过', 300, { expects: 'read' }),
+];
+
+const OPS_ASKS_EN: EnvelopeRow[] = [
+  askRow('ops_window', 'ops', 'Restart the standby build host tonight at 23:00?', 40, { when: 'today', buttons: ['Restart', 'Later'] }),
+  askRow('ops_backup', 'ops', 'Trim cold backup retention from 30 days to 14?', 120, { buttons: ['Approve', 'Keep 30 days'] }),
+  askRow('ops_dns', 'ops', 'Remove two stale test DNS records', 240),
+  askRow('ops_report', 'ops', 'Last night’s full backup check passed', 300, { expects: 'read' }),
+];
+
+function makeDispatchRow(
+  session_id: string,
+  title: string,
+  state: BoardPhase,
+  minutesAgo: number,
+  extra: Partial<SessionDispatchRow> = {},
+): SessionDispatchRow {
+  const under: BoardUnderCode[] = extra.under ?? [];
+  const counts = { s: 0, g: 0, w: 0, d: 0 };
+  for (const code of under) {
+    if (code === 'b') counts.w += 1;
+    else counts[code] += 1;
+  }
+  return {
+    session_id,
+    title,
+    state,
+    state_at: minsAgo(minutesAgo),
+    line: null,
+    asks_open: 0,
+    blocked: false,
+    under,
+    under_total: extra.under_total ?? under.length,
+    under_counts: extra.under_counts ?? counts,
+    ...extra,
+  };
+}
+
+function panelDispatchesApi(lang: 'zh' | 'en'): Record<string, unknown> {
+  const pick = (zhText: string, enText: string) => (lang === 'en' ? enText : zhText);
+  return {
+    '/api/board/sessions/release/dispatches': {
+      line: pick(
+        '2.5 列车：主干比 2.4 多 7 个提交；三平台安装包构建、审读与签名并行推进',
+        '2.5 train: main is 7 commits ahead of 2.4; installers, review rounds and signing running in parallel',
+      ),
+      finished_more: 1,
+      truncated: false,
+      rows: [
+        makeDispatchRow('rel_cert', pick('签名证书校验', 'Signing certificate check'), 'stuck', 7 * 60),
+        makeDispatchRow('rel_build', pick('三平台安装包构建', 'Three-platform installer build'), 'go', 2, {
+          line: pick('macOS 与 Linux 已出包，Windows 签名队列中', 'macOS and Linux built; Windows signing queued'),
+          under: ['g', 'd', 'd'],
+          under_total: 3,
+        }),
+        makeDispatchRow('rel_notes', pick('更新公告与改动汇总', 'Release notes & changelog'), 'go', 15, {
+          under: ['g', 'w', 'd', 'd', 'd', 'd', 'd', 'd', 'd', 'd'],
+          under_total: 10,
+        }),
+        makeDispatchRow('rel_export', pick('导出页重构复查', 'Export page redo check'), 'done', 32),
+        makeDispatchRow('rel_copy', pick('收件箱空态文案', 'Inbox empty-state copy'), 'done', 4 * 60),
+        makeDispatchRow('rel_scan', pick('依赖安全扫描', 'Dependency security scan'), 'done', 5 * 60),
+        makeDispatchRow('rel_smoke', pick('本地回归冒烟', 'Local regression smoke'), 'done', 5 * 60),
+        makeDispatchRow('rel_upgrade', pick('升级路径验证', 'Upgrade path check'), 'done', 6 * 60),
+      ],
+    },
+    '/api/board/sessions/rel_build/dispatches': {
+      line: pick(
+        'macOS 与 Linux 已出包，Windows 签名队列中；构建产物校验全部通过',
+        'macOS and Linux installers built; Windows signing queued; artifact checksums all green',
+      ),
+      finished_more: 0,
+      truncated: false,
+      rows: [
+        makeDispatchRow('rel_win', pick('Windows 签名打包', 'Windows signed package'), 'go', 2),
+        makeDispatchRow('rel_mac', pick('macOS 公证与打包', 'macOS notarize & bundle'), 'done', 24),
+        makeDispatchRow('rel_linux', pick('Linux 发行包校验', 'Linux package verify'), 'done', 40),
+      ],
+    },
+    '/api/board/sessions/signing/dispatches': new Response(
+      JSON.stringify({ error: 'not_found' }),
+      { status: 404, headers: { 'content-type': 'application/json' } },
+    ),
+  };
+}
+
 function makeFixtures(lang: 'zh' | 'en', quiet = false, includeOther = false): WorkbenchFixtures {
   const bots = lang === 'en' ? boardBotsEn : boardBotsZh;
   const roster = lang === 'en' ? enBots : zhBots;
@@ -262,6 +379,7 @@ function makeFixtures(lang: 'zh' | 'en', quiet = false, includeOther = false): W
     '/api/session': { remote: true, authenticated: true, email: 'owner@example.com', session_whiteboard: true },
     '/api/board': { enabled: true, bots, sessions },
     '/api/inbox/envelopes': { enabled: true, rows, truncated: false },
+    ...panelDispatchesApi(lang),
   };
   return vaultFixtures(api, {
     sessionWhiteboard: true,
@@ -272,6 +390,240 @@ function makeFixtures(lang: 'zh' | 'en', quiet = false, includeOther = false): W
   });
 }
 
+const C15_EXTRA_GO_RAW: RawSession[] = [
+  { id: 'c15-go-5', bot: 'pm', state: 'go', title: ['导出页动效验收', 'Export motion check'], line: ['对照设计帧核对桌面与手机过渡曲线', 'Checking desktop and phone curves against frames'], minutesAgo: 12 },
+  { id: 'c15-go-6', bot: 'pm', state: 'go', title: ['多语言文案校对', 'Locale copy audit'], line: ['补齐英文字段折行与截断宽度', 'Reviewing English wrap and truncation widths'], minutesAgo: 18 },
+  { id: 'c15-go-7', bot: 'pm', state: 'go', title: ['安装包增量升级', 'Delta updater'], line: ['在测 macOS 签名包差分回退', 'Testing signed macOS delta rollback'], minutesAgo: 25 },
+  { id: 'c15-go-8', bot: 'pm', state: 'go', title: ['离线队列重放', 'Offline queue replay'], line: ['核对断网恢复后的消息顺序', 'Verifying message order after reconnect'], minutesAgo: 35 },
+  { id: 'c15-go-9', bot: 'pm', state: 'go', title: ['快捷键引导层', 'Shortcut hints'], line: ['按平台分流 macOS 与 Windows 提示', 'Splitting macOS and Windows shortcut hints'], minutesAgo: 48 },
+];
+
+function makeC15FoldFixtures(): WorkbenchFixtures {
+  const pick = (text: T) => text[0];
+  // 9 cards in 推进中 (`go`) for pm (4 from BUSY_RAW + 5 extra), 0 stuck so phone lands straight on 推进中.
+  const baseSessions = buildSessions('zh', false, false).filter((s) => s.state !== 'stuck');
+  const extraGo: BoardSession[] = C15_EXTRA_GO_RAW.map((row) => ({
+    session_id: row.id,
+    title: pick(row.title),
+    lane_bot_handle: row.bot,
+    dispatched_by_title: null,
+    state: row.state,
+    state_source: 'digest',
+    state_at: minsAgo(row.minutesAgo),
+    line: row.line ? pick(row.line) : null,
+    waits_on: null,
+    blocked: false,
+    asks_open: 0,
+  }));
+  const sessions = [...baseSessions, ...extraGo];
+  const api: Record<string, unknown> = {
+    ...agentsApi,
+    ...vaultApi({ grants: [], requests: [] }),
+    '/api/devices/requests/pending': { requests: [], current_device_id: null },
+    '/api/config': { ...settingsConfig, language: 'zh' },
+    '/api/session': { remote: true, authenticated: true, email: 'owner@example.com', session_whiteboard: true },
+    '/api/board': { enabled: true, bots: boardBotsZh, sessions },
+    '/api/inbox/envelopes': { enabled: true, rows: BUSY_ASKS_ZH, truncated: false },
+  };
+  return vaultFixtures(api, {
+    sessionWhiteboard: true,
+    bots: zhBots,
+    botStatus: { ses_pm: 'running' },
+    inboxSessions: teamInbox,
+    unreadBySession: { ses_main: 1, ses_cso: 2, ses_demo_cache: 3 },
+  });
+}
+
+function makeC12Fixtures(lang: 'zh' | 'en'): WorkbenchFixtures {
+  const bots = lang === 'en' ? boardBotsC12En : boardBotsC12Zh;
+  const roster = lang === 'en' ? enBots : zhBots;
+  const sessions = buildSessions(lang, false, false);
+  const baseRows = lang === 'en' ? BUSY_ASKS_EN : BUSY_ASKS_ZH;
+  const opsRows = lang === 'en' ? OPS_ASKS_EN : OPS_ASKS_ZH;
+  const rows = [...baseRows, ...opsRows];
+  const api: Record<string, unknown> = {
+    ...agentsApi,
+    ...vaultApi({ grants: [], requests: [] }),
+    '/api/devices/requests/pending': { requests: [], current_device_id: null },
+    '/api/config': { ...settingsConfig, language: lang },
+    '/api/session': { remote: true, authenticated: true, email: 'owner@example.com', session_whiteboard: true },
+    '/api/board': { enabled: true, bots, sessions },
+    '/api/inbox/envelopes': { enabled: true, rows, truncated: true },
+    'POST /api/inbox/envelopes/ops_dns/dismiss': { ok: true },
+    'POST /api/inbox/envelopes/ops_dns/reopen': { ok: true },
+  };
+  return vaultFixtures(api, {
+    sessionWhiteboard: true,
+    bots: roster,
+    botStatus: { ses_pm: 'running' },
+    inboxSessions: teamInbox,
+    unreadBySession: { ses_main: 1, ses_cso: 2, ses_demo_cache: 3 },
+  });
+}
+
+const tallBotsZh: BoardBot[] = [
+  { handle: 'main', name: '歪比', sentence: '日常协调与收尾' },
+  { handle: 'pm', name: '产品经理', sentence: '2.4 已发布；在带 2.5 和新手引导' },
+  { handle: 'cso', name: '首席安全官', sentence: '依赖、权限和密钥的收尾' },
+  { handle: 'auditor', name: '审计', sentence: '在审阅 3.2.15 发布清单' },
+  { handle: 'observer', name: '观察', sentence: '全链路指标采样' },
+  { handle: 'regression', name: '回归', sentence: '多平台回归矩阵' },
+  { handle: 'release', name: '发布', sentence: '3.2.15 发版检查' },
+  { handle: 'security', name: '安全', sentence: '密钥与签名巡检' },
+  { handle: 'ops', name: '运维', sentence: '网关与磁盘巡检' },
+];
+
+const tallRosterZh = [
+  ...zhBots.filter((b) => b.handle !== 'pub' && b.handle !== 'ops'),
+  bot('auditor', '审计', '发布清单审阅', { kind: 'emoji', emoji: '📋', hue: 140 }),
+  bot('observer', '观察', '异常观察', { kind: 'emoji', emoji: '🔭', hue: 260 }),
+  bot('regression', '回归', '回归测试', { kind: 'emoji', emoji: '🧪', hue: 160 }),
+  bot('release', '发布', '发版管理', { kind: 'emoji', emoji: '🚀', hue: 15 }),
+  bot('security', '安全', '安全门禁', { kind: 'emoji', emoji: '🔐', hue: 340 }),
+  bot('ops', '运维', '巡检与监控', { kind: 'emoji', emoji: '⚙️', hue: 220 }),
+];
+
+function makeTallFixtures(): WorkbenchFixtures {
+  const baseSessions = buildSessions('zh', false, true);
+  const extraSessions: BoardSession[] = [
+    {
+      session_id: 'tall-main',
+      title: '晨会待办汇总',
+      lane_bot_handle: 'main',
+      dispatched_by_title: null,
+      state: 'done',
+      state_source: 'digest',
+      state_at: minsAgo(25),
+      line: '已整理今日优先级',
+      waits_on: null,
+      blocked: false,
+      asks_open: 0,
+    },
+    {
+      session_id: 'tall-auditor',
+      title: '3.2.15 变更审阅',
+      lane_bot_handle: 'auditor',
+      dispatched_by_title: null,
+      state: 'go',
+      state_source: 'system',
+      state_at: minsAgo(8),
+      line: '核对发布清单',
+      waits_on: null,
+      blocked: false,
+      asks_open: 0,
+    },
+    {
+      session_id: 'tall-observer',
+      title: '延迟采样巡检',
+      lane_bot_handle: 'observer',
+      dispatched_by_title: null,
+      state: 'done',
+      state_source: 'digest',
+      state_at: minsAgo(18),
+      line: '两次采样均正常',
+      waits_on: null,
+      blocked: false,
+      asks_open: 0,
+    },
+    {
+      session_id: 'tall-reg',
+      title: '3.2.15 回归窗口',
+      lane_bot_handle: 'regression',
+      dispatched_by_title: null,
+      state: 'wait',
+      state_source: 'digest',
+      state_at: minsAgo(12),
+      line: '等待批准回归发版窗口',
+      waits_on: null,
+      blocked: true,
+      asks_open: 1,
+    },
+    {
+      session_id: 'tall-release',
+      title: '安装包构建校验',
+      lane_bot_handle: 'release',
+      dispatched_by_title: null,
+      state: 'go',
+      state_source: 'system',
+      state_at: minsAgo(6),
+      line: '生成签名摘要',
+      waits_on: null,
+      blocked: false,
+      asks_open: 0,
+    },
+    {
+      session_id: 'tall-security',
+      title: '证书与门禁核查',
+      lane_bot_handle: 'security',
+      dispatched_by_title: null,
+      state: 'wait',
+      state_source: 'digest',
+      state_at: minsAgo(14),
+      line: '等外部扫描回执',
+      waits_on: '扫描服务',
+      blocked: false,
+      asks_open: 0,
+    },
+    {
+      session_id: 'tall-ops',
+      title: '外置盘巡检',
+      lane_bot_handle: 'ops',
+      dispatched_by_title: null,
+      state: 'go',
+      state_source: 'system',
+      state_at: minsAgo(4),
+      line: null,
+      waits_on: null,
+      blocked: false,
+      asks_open: 0,
+    },
+  ];
+  const extraAsks: EnvelopeRow[] = [
+    askRow('tall-reg-ask', 'regression', '是否批准 3.2.15 回归发版窗口？', 15, {
+      session_id: 'tall-reg',
+      when: 'blocked',
+      session_title: '3.2.15 回归窗口',
+    }),
+    askRow('tall-obs-read', 'observer', '已完成今日两次采样', 35, {
+      session_id: 'ses_observer',
+      expects: 'read',
+      answered_at: minsAgo(20),
+    }),
+  ];
+  const api: Record<string, unknown> = {
+    ...agentsApi,
+    ...vaultApi({ grants: [], requests: [] }),
+    '/api/devices/requests/pending': { requests: [], current_device_id: null },
+    '/api/config': { ...settingsConfig, language: 'zh' },
+    '/api/session': { remote: true, authenticated: true, email: 'owner@example.com', session_whiteboard: true },
+    '/api/board': { enabled: true, bots: tallBotsZh, sessions: [...baseSessions, ...extraSessions] },
+    '/api/inbox/envelopes': { enabled: true, rows: [...BUSY_ASKS_ZH, ...OTHER_ASKS_ZH, ...extraAsks], truncated: false },
+  };
+  return vaultFixtures(api, {
+    sessionWhiteboard: true,
+    bots: tallRosterZh,
+    botStatus: { ses_pm: 'running' },
+    inboxSessions: teamInbox,
+    unreadBySession: { ses_main: 1, ses_cso: 2, ses_demo_cache: 3 },
+  });
+}
+
+const desktopOver = (node: React.ReactNode) => () => (
+  <div className="relative h-full">
+    <DesktopScreen page={<InboxPage onOpenSearch={() => {}} />} />
+    {node}
+  </div>
+);
+
+const phoneOver = (node: React.ReactNode) => {
+  const Phone = phoneShell('/inbox', <InboxPage onOpenSearch={() => {}} />);
+  return () => (
+    <div className="relative h-full overflow-hidden">
+      <Phone />
+      {node}
+    </div>
+  );
+};
 const desktopInbox = () => <DesktopScreen page={<InboxPage onOpenSearch={() => {}} />} />;
 const PhoneInbox = phoneShell('/inbox', <InboxPage onOpenSearch={() => {}} />);
 const phoneInbox = () => <PhoneInbox />;
@@ -455,6 +807,241 @@ const designFrames: FrameSpec[] = frames([
     name: 'glance-other-phone-en',
     title: '现场（实装）· 摘要 · 手机 · 英文 · 含 Other Sessions 末条',
     fixtures: makeFixtures('en', false, true),
+    render: phoneInbox,
+  },
+  // C12: summary omits idle Bot (发布), board keeps all lanes in order, phone heads only where a Bot has a card (ask-only Bot 运维 once in 等待中), and truncated counts (+) + list notice.
+  {
+    ...D_OTHER,
+    height: 1060,
+    name: 'glance-c12',
+    title: '现场（实装）· 摘要 · 桌面 · 闲置伙伴（发布）不出现，仅找你伙伴（运维）保留，截断计数带加号（还有 7+ 件）',
+    fixtures: makeC12Fixtures('zh'),
+    render: desktopInbox,
+  },
+  {
+    ...D_OTHER,
+    height: 1060,
+    name: 'glance-c12-en',
+    title: '现场（实装）· 摘要 · 桌面 · 英文 · 省略闲置伙伴与截断计数加号',
+    fixtures: makeC12Fixtures('en'),
+    render: desktopInbox,
+  },
+  {
+    ...P_OTHER,
+    height: 1120,
+    name: 'glance-c12-phone',
+    title: '现场（实装）· 摘要 · 手机 · 省略闲置伙伴（发布）、保留仅找你伙伴（运维）与截断加号',
+    fixtures: makeC12Fixtures('zh'),
+    render: phoneInbox,
+  },
+  {
+    ...P_OTHER,
+    height: 1120,
+    name: 'glance-c12-phone-en',
+    title: '现场（实装）· 摘要 · 手机 · 英文 · 省略闲置伙伴与截断加号',
+    fixtures: makeC12Fixtures('en'),
+    render: phoneInbox,
+  },
+  {
+    ...D_OTHER,
+    height: 1320,
+    name: 'desktop-c12',
+    title: '现场（实装）· 看板 · 桌面 · 闲置伙伴（发布）仍按原序保留为单头泳道，找你计数带加号（9+ 件找你 / 3+ 件找你）',
+    fixtures: makeC12Fixtures('zh'),
+    click: ['[data-live-handle="closed"]'],
+    render: desktopInbox,
+  },
+  {
+    ...D_OTHER,
+    height: 1320,
+    name: 'desktop-c12-en',
+    title: '现场（实装）· 看板 · 桌面 · 英文 · 全泳道保序与截断加号（9+ for you / 3+ for you）',
+    fixtures: makeC12Fixtures('en'),
+    render: desktopStandaloneOpen,
+  },
+  {
+    ...P_OTHER,
+    height: 844,
+    name: 'phone-c12',
+    title: '现场（实装）· 看板 · 手机 · 卡住列只显示有卡的伙伴（首席安全官 6+ 件找你），列内容与计数一致',
+    fixtures: makeC12Fixtures('zh'),
+    click: ['[data-live-handle="closed"]'],
+    render: phoneInbox,
+  },
+  {
+    ...P_OTHER,
+    height: 844,
+    name: 'phone-c12-en',
+    title: '现场（实装）· 看板 · 手机 · 英文 · Stuck 列只显示有卡的伙伴',
+    fixtures: makeC12Fixtures('en'),
+    click: ['[data-live-handle="closed"]'],
+    render: phoneInbox,
+  },
+  {
+    ...P_OTHER,
+    height: 980,
+    name: 'phone-c12-wait',
+    title: '现场（实装）· 看板 · 手机 · 等待中列：无今日会话但有找你的伙伴（运维 3+ 件找你）按原序单次出现',
+    fixtures: makeC12Fixtures('zh'),
+    click: ['[data-live-handle="closed"]', '[data-live-count="wait"]'],
+    render: phoneInbox,
+  },
+  {
+    ...P_OTHER,
+    height: 980,
+    name: 'phone-c12-wait-en',
+    title: '现场（实装）· 看板 · 手机 · 英文 · Waiting 列中仅找你伙伴按原序单次出现',
+    fixtures: makeC12Fixtures('en'),
+    click: ['[data-live-handle="closed"]', '[data-live-count="wait"]'],
+    render: phoneInbox,
+  },
+  {
+    ...D_OTHER,
+    height: 900,
+    name: 'asks-truncated',
+    title: '现场（实装）· 找你清单 · 桌面 · 截断列表末尾「更早的没有列出」位于底部撤销行上方',
+    fixtures: makeC12Fixtures('zh'),
+    click: ['[data-ask-id="ops_dns"] button[aria-label="{t:live.asks.clear}"]'],
+    render: desktopOver(
+      <AsksListMount botHandle="ops" enabled surface="popover" className="absolute right-46 top-28 z-40" />,
+    ),
+  },
+  {
+    ...D_OTHER,
+    height: 900,
+    name: 'asks-truncated-en',
+    title: '现场（实装）· 找你清单 · 桌面 · 英文 · 截断提示 Earlier ones are not listed 位于撤销行上方',
+    fixtures: makeC12Fixtures('en'),
+    click: ['[data-ask-id="ops_dns"] button[aria-label="{t:live.asks.clear}"]'],
+    render: desktopOver(
+      <AsksListMount botHandle="ops" enabled surface="popover" className="absolute right-46 top-28 z-40" />,
+    ),
+  },
+  {
+    ...P_OTHER,
+    height: 844,
+    name: 'asks-truncated-phone',
+    title: '现场（实装）· 找你清单 · 手机 · 截断提示「更早的没有列出」位于底部撤销行上方',
+    fixtures: makeC12Fixtures('zh'),
+    click: ['[data-ask-id="ops_dns"] button[aria-label="{t:live.asks.clear}"]'],
+    render: phoneOver(<AsksListMount botHandle="ops" enabled surface="sheet" />),
+  },
+  {
+    ...P_OTHER,
+    height: 844,
+    name: 'asks-truncated-phone-en',
+    title: '现场（实装）· 找你清单 · 手机 · 英文 · 截断提示位于底部撤销行上方',
+    fixtures: makeC12Fixtures('en'),
+    click: ['[data-ask-id="ops_dns"] button[aria-label="{t:live.asks.clear}"]'],
+    render: phoneOver(<AsksListMount botHandle="ops" enabled surface="sheet" />),
+  },
+  {
+    ...base,
+    width: 1440,
+    height: 900,
+    name: 'desktop-tall',
+    title: '现场（实装）· 桌面 · 9 位伙伴 + 其他会话（摘要高于 900 px 视口）',
+    fixtures: makeTallFixtures(),
+    render: desktopInbox,
+  },
+  {
+    ...base,
+    width: 390,
+    height: 844,
+    name: 'phone-tall',
+    title: '现场（实装）· 手机 · 9 位伙伴 + 其他会话（摘要高于 844 px 视口）',
+    fixtures: makeTallFixtures(),
+    render: phoneInbox,
+  },
+  // C15: fold at 5 in every column (including 卡住 / 推进中), on both desktop and phone; head counts & strip dots count all cards.
+  {
+    ...D_OTHER,
+    height: 1260,
+    name: 'desktop-c15-fold',
+    title: '现场（实装）· 看板 · 桌面 · 推进中 9 张卡按 5 张折叠并显示「还有 4」，列头计数仍为全部 10 张',
+    fixtures: makeC15FoldFixtures(),
+    click: ['[data-live-handle="closed"]'],
+    render: desktopInbox,
+  },
+  {
+    ...P_OTHER,
+    height: 960,
+    name: 'phone-c15-fold',
+    title: '现场（实装）· 看板 · 手机 · 推进中 9 张卡按 5 张折叠并显示「还有 4」，顶条计数 10 与全部圆点保留',
+    fixtures: makeC15FoldFixtures(),
+    click: ['[data-live-handle="closed"]'],
+    render: phoneInbox,
+  },
+  {
+    ...P_OTHER,
+    height: 1420,
+    name: 'phone-c15-unfolded',
+    title: '现场（实装）· 看板 · 手机 · 点「还有 4」就地展开推进中全部 9 张卡，底部变为「收起」',
+    fixtures: makeC15FoldFixtures(),
+    click: ['[data-live-handle="closed"]', '[data-board-more="pm:go"]'],
+    render: phoneInbox,
+  },
+  {
+    ...D,
+    themes: BOTH_THEMES,
+    name: 'panel-desktop',
+    title: '现场（实装）· 会话面板 · 桌面 · 点开「发布负责人」卡：右侧浮层玻璃面板（不挤看板）、卡上薄荷色描边、在做、它派出的（卡住/推进中在前，最近 5 条已完成与「还有 1」）、底部「去它的对话」',
+    fixtures: makeFixtures('zh', false),
+    click: ['[data-live-handle="closed"]', '[data-live-card="release"]'],
+    render: desktopInbox,
+  },
+  {
+    ...D,
+    themes: BOTH_THEMES,
+    name: 'panel-desktop-en',
+    title: '现场（实装）· 会话面板 · 桌面 · 英文 · 点开 Release lead 卡：右侧玻璃面板与 It started 列表',
+    fixtures: makeFixtures('en', false),
+    click: ['[data-live-handle="closed"]', '[data-live-card="release"]'],
+    render: desktopInbox,
+  },
+  {
+    ...D,
+    themes: BOTH_THEMES,
+    name: 'panel-desktop-child',
+    title: '现场（实装）· 会话面板 · 桌面 · 点开「它派出的」子行：同一面板切到该会话，顶行「产品经理 › 发布负责人」可点回上级',
+    fixtures: makeFixtures('zh', false),
+    click: ['[data-live-handle="closed"]', '[data-live-card="release"]', '[data-live-dispatch-row="rel_build"]'],
+    render: desktopInbox,
+  },
+  {
+    ...D,
+    themes: BOTH_THEMES,
+    name: 'panel-desktop-ask',
+    title: '现场（实装）· 会话面板 · 桌面 · 点开停着等你的「安装包签名」：顶行上级链接、黄点状态、找你那一行，dispatches 404 时仅展示文案与「去它的对话」',
+    fixtures: makeFixtures('zh', false),
+    click: ['[data-live-handle="closed"]', '[data-live-card="signing"]'],
+    render: desktopInbox,
+  },
+  {
+    ...P,
+    themes: BOTH_THEMES,
+    name: 'panel-phone',
+    title: '现场（实装）· 会话面板 · 手机 · 底部弹层（无自身模糊，背景遮罩模糊，最高 5/6 屏，内容可滚，「去它的对话」固定在底）',
+    fixtures: makeFixtures('zh', false),
+    click: ['[data-live-handle="closed"]', '[data-live-count="go"]', '[data-live-card="release"]'],
+    render: phoneInbox,
+  },
+  {
+    ...P,
+    themes: BOTH_THEMES,
+    name: 'panel-phone-child',
+    title: '现场（实装）· 会话面板 · 手机 · 在弹层里点开一行：同一弹层切换内容与高度，顶行上级会话名带细下划线可点回',
+    fixtures: makeFixtures('zh', false),
+    click: ['[data-live-handle="closed"]', '[data-live-count="go"]', '[data-live-card="release"]', '[data-live-dispatch-row="rel_build"]'],
+    render: phoneInbox,
+  },
+  {
+    ...P,
+    themes: BOTH_THEMES,
+    name: 'panel-phone-en',
+    title: '现场（实装）· 会话面板 · 手机 · 英文 · 底部弹层',
+    fixtures: makeFixtures('en', false),
+    click: ['[data-live-handle="closed"]', '[data-live-count="go"]', '[data-live-card="release"]'],
     render: phoneInbox,
   },
 ]);

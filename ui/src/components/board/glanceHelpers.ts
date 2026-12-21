@@ -4,7 +4,7 @@ import clsx from 'clsx';
 import type { TFunction } from 'i18next';
 
 import type { TranslationKey } from '@/i18n/types';
-import type { AskTail, BoardPhase, GlanceDotColumn } from '@/lib/board';
+import { formatAskCount, type AskTail, type BoardPhase, type GlanceDotColumn } from '@/lib/board';
 
 const PULSE_CYCLE_MS = 3200;
 
@@ -37,9 +37,10 @@ export const glanceMarkColumn = (phone: boolean) =>
 /** Format the summary tail from PR A's `askTail` result. */
 export function formatAskTail(tail: AskTail, t: TFunction): string | null {
   if (!tail) return null;
-  if (tail.kind === 'reply') return t('live.asks.more', { n: tail.count });
-  if (tail.kind === 'read') return t('live.asks.looks', { n: tail.count });
-  return t('live.asks.replied', { n: tail.count });
+  const n = formatAskCount(tail.count, tail.truncated);
+  if (tail.kind === 'reply') return t('live.asks.more', { n });
+  if (tail.kind === 'read') return t('live.asks.looks', { n });
+  return t('live.asks.replied', { n });
 }
 
 /**

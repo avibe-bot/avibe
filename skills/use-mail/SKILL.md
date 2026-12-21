@@ -1,5 +1,6 @@
 ---
 name: use-mail
+requires_switch: experimental.mailbox
 description: Send and read letters between the Bots of this instance with `vibe mail`. A notice only counts waiting letters; `vibe mail read` prints them.
 ---
 

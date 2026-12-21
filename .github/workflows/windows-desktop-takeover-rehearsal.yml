@@ -1,0 +1,69 @@
+name: Windows Desktop CLI take-over rehearsal
+
+# Dispatch-only rehearsal on a $0 GitHub-hosted windows-latest runner
+# (contents: read, no secrets). Supports:
+# - mode=rehearsal (default): full Windows CLI-to-Desktop take-over rehearsal
+#   (signed Desktop UIA smoke, install.ps1 script install, host-level DECLINE,
+#   FAILED COMPLETION rollback, ACCEPT, cmd/pwsh/powershell.exe stop refusal,
+#   uninstall trampoline preservation, reinstall script restoration).
+# - mode=rc8_no_ask: published signed Windows Desktop .exe proof verifying
+#   SHA256 + Authenticode + 0 Ask dialog + 0 Settings > General take-over row +
+#   0 desktop-migration.json on both a fresh Desktop-only home and an
+#   install.ps1 script home (zero screenshots, closed-field JSON only).
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Published signed Windows Desktop release tag (e.g. gh-v3.2.15rc8)
+        required: true
+        type: string
+      mode:
+        description: Rehearsal mode (rehearsal or rc8_no_ask)
+        required: false
+        default: rehearsal
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-desktop-takeover-rehearsal
+  cancel-in-progress: false
+
+jobs:
+  windows-takeover-rehearsal:
+    if: github.repository == 'avibe-bot/avibe'
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        if: inputs.mode != 'rc8_no_ask'
+        with:
+          node-version: "22.23.4"
+          cache: "npm"
+          cache-dependency-path: ui/package-lock.json
+      - name: Build packaged Web UI assets for wheel
+        if: inputs.mode != 'rc8_no_ask'
+        working-directory: ui
+        run: |
+          npm ci
+          npm run build
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+      - name: Run Windows CLI-to-Desktop take-over rehearsal
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          REHEARSAL_MODE: ${{ inputs.mode }}
+        run: ./scripts/smoke_windows_desktop_takeover.ps1 -ReleaseTag $env:RELEASE_TAG -Mode $env:REHEARSAL_MODE
+      - name: Upload closed-field Windows rehearsal evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: windows-takeover-rehearsal-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/windows-takeover-rehearsal.json
+          if-no-files-found: error
+          retention-days: 7

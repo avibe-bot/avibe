@@ -6,6 +6,7 @@
 // window shows the shell's start-up card, because the Workbench has no server then. Declined: the window
 // stays a window, nothing is asked again, and the row in Settings › General is the way back in.
 import { InboxPage } from '@/components/workbench/InboxPage';
+import { DesktopTakeoverSettingRow } from '@/components/settings/DesktopTakeoverSetting';
 import { SettingsGeneralPage } from '@/components/settings/SettingsGeneralPage';
 import { BootstrapCardView } from '@/desktop/BootstrapCardView';
 import type { BootstrapStatus } from '@/desktop/bootstrapView';
@@ -14,6 +15,7 @@ import type { DesktopTakeoverStatus } from '@/lib/desktopShell';
 import { frames, type FrameSpec } from '../../frame';
 import { DesktopScreen } from '../../shell/DesktopScreen';
 import { inboxRow } from '../../shell/fixtures';
+import { PatchedScreen } from '../../shell/PatchedScreen';
 import { settingsFixtures, settingsPage } from '../settings/fixtures';
 import { workbenchFixtures } from '../workbench/fixtures';
 import { ShippedTakeoverDialog, type TakeoverDialogFrameState } from './takeover-fixtures';
@@ -43,12 +45,28 @@ const unrecoveredCard = (code: BootstrapStatus['notice']['code'], retryable: boo
   card({ phase: 'failed', origin: '', attempt: 0, notice: { code }, retryable });
 
 const general = settingsPage('general', <SettingsGeneralPage />);
-const settingsWithTakeover = (desktopTakeoverStatus: DesktopTakeoverStatus) =>
-  settingsFixtures({}, { desktopShell: true, desktopTakeoverStatus });
+/** Settings › General as Desktop shows it, with the shipped row drawn from the status the shell would
+ *  answer. A design page has no bridge to the shell (the capture browser pins it absent), so the page's own
+ *  reader of that status renders nothing here; the row is put where the page renders it: after the last
+ *  preference panel. */
+const settings = (status: DesktopTakeoverStatus) => () => (
+  <PatchedScreen
+    patches={[
+      {
+        key: 'takeover-row',
+        find: (root) => [...root.querySelectorAll('section.rounded-lg')].at(-1) ?? null,
+        place: 'after',
+        node: <DesktopTakeoverSettingRow status={status} />,
+      },
+    ]}
+  >
+    {general()}
+  </PatchedScreen>
+);
 
 const W = { width: 1200, height: 760, status: 'shipped' as const, route: '/inbox', fixtures: workbench };
 const C = { width: 880, height: 600, status: 'shipped' as const };
-const S = { width: 1440, height: 1140, status: 'shipped' as const, route: '/settings/general', render: general };
+const S = { width: 1440, height: 1140, status: 'shipped' as const, route: '/settings/general', fixtures: settingsFixtures({}, { desktopShell: true }) };
 /** The Workbench the built-in Avibe now serves, saying once that the switch is done. */
 const finished = { ...workbench, toasts: [{ key: 'desktopTakeover.toast.finished' as const, type: 'success' as const }] };
 
@@ -71,19 +89,19 @@ const designFrames: FrameSpec[] = frames([
     ...S,
     name: 'settings-offer',
     title: '设置 › 常规 · 连着命令行版 Avibe：这一行是以后再切换的入口，按下打开同一个弹窗',
-    fixtures: settingsWithTakeover({ eligible: true, should_prompt: false, in_progress: false, managed_by_desktop: false }),
+    render: settings({ eligible: true, should_prompt: false, in_progress: false, managed_by_desktop: false }),
   },
   {
     ...S,
     name: 'settings-refused',
     title: '设置 › 常规 · 现在不能切换（桌面应用比命令行版旧）：按钮不可按，旁边一句为什么',
-    fixtures: settingsWithTakeover({ eligible: true, should_prompt: false, in_progress: false, managed_by_desktop: false, refusal_code: 'newer_runtime' }),
+    render: settings({ eligible: true, should_prompt: false, in_progress: false, managed_by_desktop: false, refusal_code: 'newer_runtime' }),
   },
   {
     ...S,
     name: 'settings-managed',
     title: '设置 › 常规 · 已由桌面端管理：同一行变成状态，没有按钮，也没有回去的开关',
-    fixtures: settingsWithTakeover({ eligible: false, should_prompt: false, in_progress: false, managed_by_desktop: true }),
+    render: settings({ eligible: false, should_prompt: false, in_progress: false, managed_by_desktop: true }),
   },
 ]);
 

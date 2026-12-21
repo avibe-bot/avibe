@@ -73,6 +73,7 @@ OPENER_NEEDS_NOTHING = frozenset({
     '20261220_0127',
     '20261220_0129',  # No-op. rc7's optional indexes are harmless to rc6, rc7 and rc8.
     '20261221_0131',  # Optional Turn-end index; no table, column or hard hint change.
+    '20261221_0135',  # Optional envelope class seeks; missing index hints retry unhinted.
 })
 OPENER_REQUIRES_REFUSAL = frozenset({
     '20261209_0109',
@@ -87,6 +88,7 @@ OPENER_REQUIRES_REFUSAL = frozenset({
     '20261220_0130',  # Head admission requires session_envelopes.answered_at in model metadata.
     '20261221_0133',  # Head admission requires the mail_letters table even with the switch off.
     '20261221_0134',  # Ordinary open and Session deletion require session_digest_runs.
+    '20261221_0136',  # Head admission requires topics and topic_messages even with the switch off.
 })  # Required model schema needs a service update before opening.
 EXTRA = {"opaque": ["future", {"value": 7}]}
 TABLES = ("scope_settings", "agent_sessions", "runtime_records", "run_definitions", "messages", "agent_events", "state_meta")

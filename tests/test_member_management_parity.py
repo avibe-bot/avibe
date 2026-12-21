@@ -196,6 +196,13 @@ _RETAINED_OWNER_ROUTES = {
     ("POST", "/api/lark/temp_ws/start"),
     ("POST", "/api/lark/temp_ws/stop"),
     ("GET", "/api/platforms/connected-accounts"),
+    ("GET", "/api/topics/capability"),
+    ("GET", "/api/topics"),
+    ("POST", "/api/topics"),
+    ("GET", "/api/topics/{topic_id}/messages"),
+    ("POST", "/api/topics/{topic_id}/messages"),
+    ("PATCH", "/api/topics/{topic_id}"),
+    ("POST", "/api/topics/{topic_id}/read"),
     ("GET", "/api/rooms/capability"),
     ("GET", "/api/rooms/summary"),
     ("GET", "/api/rooms/{room_id}/messages"),
@@ -409,8 +416,11 @@ def test_complete_registered_api_management_inventory():
     # + 2 Owner-only desktop control setting methods.
     # + 5 Owner-only card room methods.
     # + the open envelope list and its two row mutations.
-    # + 1 Member live board read, with per-Session visibility.
-    assert len(endpoints) == 493
+    # + 2 Member live board reads, with per-Session visibility.
+    # + 7 direct Owner topic methods.
+    assert len(endpoints) == 501
+    assert ("GET", "/api/board/sessions/{session_id}/dispatches") in endpoints
+    assert http_authorization_policy("GET", "/api/board/sessions/ses_test/dispatches").minimum_role == "member"
     assert ("GET", "/api/board") in endpoints
     assert http_authorization_policy("GET", "/api/board").minimum_role == "member"
     for method, suffix in [('GET', ''), ('POST', '/{message_id}/dismiss'), ('POST', '/{message_id}/reopen')]:

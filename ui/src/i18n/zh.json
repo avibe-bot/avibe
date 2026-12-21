@@ -10341,6 +10341,7 @@
       "stuck": "卡住",
       "go": "推进中",
       "wait": "等待中",
+      "waitBlocked": "等待中 {{wait}}，其中 {{blocked}} 个停着等",
       "done": "今天完成"
     },
     "asks": "{{n}} 件找你",
@@ -10355,6 +10356,7 @@
     "asks.clear": "清掉",
     "asks.cleared": "清掉了「{{subject}}」",
     "asks.undo": "撤销",
+    "asks.truncated": "更早的没有列出",
     "asks.failed.answer": "没发出去，再点一次",
     "asks.failed.dismiss": "没清掉，再点一次",
     "asks.failed.undo": "没撤销，再点一次",
@@ -10376,6 +10378,16 @@
       "remove": "不作为回复",
       "stale": "这件事已经变了，可按普通消息再发",
       "conflict": "没发出去，再发一次"
+    },
+    "panel": {
+      "wrote": "它{{age}}写的",
+      "doing": "在做",
+      "stuckAt": "停在哪",
+      "finds": "找你",
+      "dispatched": "它派出的",
+      "showLess": "收起",
+      "toChat": "去它的对话",
+      "close": "关闭"
     }
   }
 }

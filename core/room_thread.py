@@ -165,6 +165,8 @@ def _project(conn, room, session_id, cursor=None):
 
 
 def thread(conn: Connection, room: str, session_id: str, params: dict) -> dict:
+    if room.startswith("avibe::channel::top_"):
+        raise Refused("invalid_room")
     try:
         limit = int(params.get("limit", 50))
         if not 1 <= limit <= 200:
@@ -188,7 +190,8 @@ def _stats(asked, waits, ended, truncated):
 def summary(conn: Connection) -> dict:
     rooms, waits, asked, ended = {}, [], 0, 0
     s = scope_settings.c
-    cards = or_(s.scope_id.op("GLOB")("avibe::channel::*"), s.scope_id.op("GLOB")("avibe::closed::*"))
+    # Restrict the index ranges before LIMIT so topics cannot displace cards.
+    cards = or_(s.scope_id.op("GLOB")("avibe::channel::ses_*.*"), s.scope_id.op("GLOB")("avibe::closed::ses_*.*"))
     rows = conn.execute(select(s.scope_id, s.settings_json).where(cards)
                         .order_by(s.updated_at.desc(), s.scope_id).limit(21)).all()
     for room, settings in rows[:20]:

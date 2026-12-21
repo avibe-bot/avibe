@@ -625,6 +625,13 @@ def resolve_workspace_notice_session(
     )
 
 
+def deliberate_session_title(title: Any, *, metadata: dict[str, Any], source: str, now: str) -> str | None:
+    """Record ownership even for a deliberate clear, so backfill and --if-untitled leave it alone."""
+    metadata["title_source"] = source
+    metadata["title_user_modified_at"] = now
+    return str(title or "").strip() or None
+
+
 def create_agent_session_row(
     conn: Connection,
     *,
@@ -640,6 +647,7 @@ def create_agent_session_row(
     workdir: str | None = None,
     native_session_id: Any = "",
     title: str | None = None,
+    agent_title: str | None = None,
     status: str = "active",
     visibility: str = "foreground",
     agent_status: str = "idle",
@@ -668,11 +676,15 @@ def create_agent_session_row(
     now_value = now or utc_now_iso()
     backend = str(agent_backend or "")
     variant = str(agent_variant or backend or "default")
-    title_value = title.strip() if (title or "").strip() else None
     from storage.assistant_history import SESSION_NAME, remember_binding
     from storage.configured_assistants import configured_id
 
     metadata_value = dict(metadata or {})
+    # An explicit Agent title overrides even a fork's generated title in the initial INSERT.
+    title_value = (
+        deliberate_session_title(agent_title, metadata=metadata_value, source="agent", now=now_value)
+        if agent_title is not None else (title or "").strip() or None
+    )
     metadata_value.pop(SESSION_NAME, None)  # Never inherit this server-owned fact from create/fork input.
     project_base = normalize_session_project_base(
         resolved_workdir,

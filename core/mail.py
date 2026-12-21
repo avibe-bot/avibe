@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import json
 import math
 import re
-import secrets
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, fields
 from datetime import datetime, timedelta, timezone
@@ -19,9 +17,11 @@ from sqlalchemy.engine import Connection, Engine
 
 from config.v2_config import V2Config
 from core.bots import BOT_BACKEND, bot_handle_for_session_id, is_valid_handle, list_bots_in
+from core.ulid import ulid
 from core.vibe_agents import MAIN_BOT_HANDLE
 from storage.agent_session_rows import SYSTEM_BOT_HANDLES, reserve_write_lock, visible_bot_session_agent_id
-from storage.models import mail_letters as letters, runtime_records, state_meta
+from storage.models import mail_letters as letters, runtime_records
+from storage.state_switches import enabled_switches
 
 MAX_BODY_BYTES = 32 * 1024
 MAX_SUBJECT_CHARS = 200
@@ -45,18 +45,9 @@ class MailError(ValueError):
         self.hops = hops
 
 
-def _unique(pairs: list) -> dict:
-    value = dict(pairs)
-    if len(value) != len(pairs):
-        raise ValueError("Duplicate setting")
-    return value
-
-
 def mailbox_enabled(conn: Connection) -> bool:
     try:
-        raw = conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == "experimental.mailbox"))
-        value = json.loads(raw, object_pairs_hook=_unique, parse_constant=int)
-        return isinstance(value, dict) and value.get("enabled") is True
+        return bool(enabled_switches(conn, {"experimental.mailbox"}))
     except Exception:
         return False
 
@@ -139,12 +130,6 @@ class Letter(Envelope):
 
 def _envelopes():
     return select(*(letters.c[field.name] for field in fields(Envelope)))
-
-
-def _ulid(now: datetime) -> str:
-    # 48 bits of UTC milliseconds followed by 80 random bits, Crockford base32.
-    value = (int(now.timestamp() * 1000) << 80) | secrets.randbits(80)
-    return "".join("0123456789ABCDEFGHJKMNPQRSTVWXYZ"[(value >> shift) & 31] for shift in range(125, -1, -5))
 
 
 def _now() -> datetime:
@@ -274,7 +259,7 @@ class MailStore:
             if unread >= MAX_UNREAD:
                 raise MailError("mailbox_full")
 
-            uid = _ulid(now)
+            uid = ulid(now)
             message_id = f"{uid}@{label}{_SUFFIX}"
             envelope = Envelope(
                 id=uid, message_id=message_id, in_reply_to=parent.message_id if parent else None,

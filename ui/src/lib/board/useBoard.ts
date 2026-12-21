@@ -3,9 +3,22 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useApi } from '@/context/ApiContext';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 import { getLocalSnapshotEpoch } from '@/lib/localSnapshots';
+import { useRouteSurfaceActive } from '@/lib/routeSurfaceActivity';
+import { useLatestRef } from '@/lib/useLatestRef';
 
-import { boardFeedApi, type BoardBot, type BoardSession } from './boardFeed';
+import {
+  boardFeedApi,
+  type BoardBot,
+  type BoardOmittedByState,
+  type BoardSession,
+} from './boardFeed';
 import { subscribeLocalEnvelopeMutation } from './envelopesApi';
+import {
+  createReadThrottle,
+  isDocumentHidden,
+  type ReadPriority,
+  type ReadThrottle,
+} from './readThrottle';
 import { createBoardSummaryCache } from './summaryCache';
 import { useWhiteboardEnabled } from './useWhiteboardEnabled';
 
@@ -20,6 +33,14 @@ export interface UseBoardResult {
   loading: boolean;
   bots: BoardBot[];
   sessions: BoardSession[];
+  /** True uncapped Session count today when provided by `GET /api/board`; undefined when absent. */
+  total?: number;
+  /** Count of Sessions omitted by the server cap; 0 when absent. */
+  omitted: number;
+  /** True when the server truncated the feed response; false when absent. */
+  truncated: boolean;
+  /** Optional per-state omitted counts when provided by the server. */
+  omittedByState?: BoardOmittedByState;
   /** Re-read `GET /api/board`. */
   refresh: () => Promise<void>;
 }
@@ -30,149 +51,388 @@ const EMPTY_SESSIONS: BoardSession[] = [];
 interface BoardSnapshot {
   bots: BoardBot[];
   sessions: BoardSession[];
+  total?: number;
+  omitted: number;
+  truncated: boolean;
+  omittedByState?: BoardOmittedByState;
 }
 
+interface BoardStoreState {
+  serverEnabled: boolean | null;
+  loading: boolean;
+  bots: BoardBot[];
+  sessions: BoardSession[];
+  total?: number;
+  omitted: number;
+  truncated: boolean;
+  omittedByState?: BoardOmittedByState;
+}
+
+interface BoardConsumer {
+  active: boolean;
+  api: object;
+  onUpdate: (state: BoardStoreState) => void;
+}
+
+type ConnectWorkbenchEventsFn = ReturnType<typeof useApi>['connectWorkbenchEvents'];
+
 const boardCache = createBoardSummaryCache<BoardSnapshot>();
+const boardStores = new WeakMap<ConnectWorkbenchEventsFn, Map<string, BoardStore>>();
+
+function peekBoardStore(
+  connectWorkbenchEvents: ConnectWorkbenchEventsFn,
+  principal: string,
+): BoardStore | null {
+  return boardStores.get(connectWorkbenchEvents)?.get(principal) ?? null;
+}
+
+class BoardStore {
+  private readonly connectWorkbenchEvents: ConnectWorkbenchEventsFn;
+  private readonly principal: string;
+  private readonly consumers = new Set<BoardConsumer>();
+  private readonly throttle: ReadThrottle;
+  private cacheOwner: object;
+  private state: BoardStoreState;
+  private fetchGeneration = 0;
+  private abortController: AbortController | null = null;
+  private unsubscribeEvents: (() => void) | null = null;
+  private unsubscribeLocalEnvelope: (() => void) | null = null;
+  private visibilityListener: (() => void) | null = null;
+  private started = false;
+  private disposed = false;
+
+  constructor(
+    connectWorkbenchEvents: ConnectWorkbenchEventsFn,
+    principal: string,
+    api: object,
+    initialCache: BoardSnapshot | null,
+  ) {
+    this.connectWorkbenchEvents = connectWorkbenchEvents;
+    this.principal = principal;
+    this.cacheOwner = api;
+    this.state = {
+      serverEnabled: initialCache ? true : null,
+      loading: !initialCache,
+      bots: initialCache?.bots ?? EMPTY_BOTS,
+      sessions: initialCache?.sessions ?? EMPTY_SESSIONS,
+      total: initialCache?.total,
+      omitted: initialCache?.omitted ?? 0,
+      truncated: initialCache?.truncated ?? false,
+      omittedByState: initialCache?.omittedByState,
+    };
+    this.throttle = createReadThrottle({
+      run: () => this.performFetch(),
+      isActive: () => this.isActive(),
+    });
+  }
+
+  getState(): BoardStoreState {
+    return this.state;
+  }
+
+  attach(consumer: BoardConsumer): void {
+    this.consumers.add(consumer);
+    this.cacheOwner = consumer.api;
+    if (!this.started) {
+      this.started = true;
+      this.subscribeVisibility();
+      this.subscribeEvents();
+      this.throttle.request('normal');
+    } else {
+      this.syncActive();
+    }
+  }
+
+  detach(consumer: BoardConsumer): void {
+    this.consumers.delete(consumer);
+    if (this.consumers.size === 0) {
+      this.dispose();
+      const byPrincipal = boardStores.get(this.connectWorkbenchEvents);
+      if (byPrincipal?.get(this.principal) === this) {
+        byPrincipal.delete(this.principal);
+      }
+      return;
+    }
+    const nextConsumer = this.consumers.values().next().value;
+    if (nextConsumer) this.cacheOwner = nextConsumer.api;
+    this.syncActive();
+  }
+
+  syncActive(): void {
+    if (this.state.serverEnabled === false) return;
+    this.throttle.syncActive();
+  }
+
+  refresh(): Promise<void> {
+    return this.throttle.runNow();
+  }
+
+  private isActive(): boolean {
+    if (this.disposed || isDocumentHidden()) return false;
+    for (const consumer of this.consumers) {
+      if (consumer.active) return true;
+    }
+    return false;
+  }
+
+  private setState(partial: Partial<BoardStoreState>): void {
+    this.state = { ...this.state, ...partial };
+    for (const consumer of [...this.consumers]) {
+      consumer.onUpdate(this.state);
+    }
+  }
+
+  private subscribeVisibility(): void {
+    if (typeof document === 'undefined' || this.visibilityListener) return;
+    const handler = () => {
+      this.syncActive();
+    };
+    this.visibilityListener = handler;
+    document.addEventListener('visibilitychange', handler);
+  }
+
+  private unsubscribeVisibility(): void {
+    if (typeof document !== 'undefined' && this.visibilityListener) {
+      document.removeEventListener('visibilitychange', this.visibilityListener);
+      this.visibilityListener = null;
+    }
+  }
+
+  private subscribeEvents(): void {
+    if (this.unsubscribeEvents || this.state.serverEnabled === false) return;
+    const requestIfNotDisabled = (priority: ReadPriority) => {
+      if (this.state.serverEnabled !== false) {
+        this.throttle.request(priority);
+      }
+    };
+    const requestNormal = () => requestIfNotDisabled('normal');
+    const requestBypass = () => requestIfNotDisabled('bypass');
+
+    this.unsubscribeEvents = this.connectWorkbenchEvents({
+      onConnected: requestBypass,
+      onInboxSessionUpdated: requestNormal,
+      onTurnStart: requestNormal,
+      onTurnEnd: requestNormal,
+      onSessionStatus: requestNormal,
+      onSessionActivity: requestNormal,
+      onRunsUpdated: requestNormal,
+      onDefinitionsUpdated: requestNormal,
+      onQueueUpdated: requestNormal,
+      onBotsChanged: requestNormal,
+      onAuthorizationChanged: () => {
+        boardCache.write(this.cacheOwner, this.principal, null);
+        this.fetchGeneration += 1;
+        this.abortController?.abort();
+        this.setState({
+          serverEnabled: null,
+          bots: EMPTY_BOTS,
+          sessions: EMPTY_SESSIONS,
+          total: undefined,
+          omitted: 0,
+          truncated: false,
+          omittedByState: undefined,
+        });
+        this.throttle.request('bypass');
+      },
+    });
+    this.unsubscribeLocalEnvelope = subscribeLocalEnvelopeMutation(requestBypass);
+  }
+
+  private disconnectEvents(): void {
+    this.unsubscribeEvents?.();
+    this.unsubscribeEvents = null;
+    this.unsubscribeLocalEnvelope?.();
+    this.unsubscribeLocalEnvelope = null;
+  }
+
+  private async performFetch(): Promise<void> {
+    if (this.disposed) return;
+    const generation = ++this.fetchGeneration;
+    const readEpoch = getLocalSnapshotEpoch();
+    const controller = new AbortController();
+    this.abortController = controller;
+    if (this.state.serverEnabled === null && !this.state.loading) {
+      this.setState({ loading: true });
+    }
+    try {
+      const result = await boardFeedApi.get(controller.signal);
+      if (this.disposed || this.fetchGeneration !== generation) return;
+      if (readEpoch !== getLocalSnapshotEpoch()) return;
+      if (!result.enabled) {
+        boardCache.write(this.cacheOwner, this.principal, null);
+        this.disconnectEvents();
+        this.throttle.resetPending();
+        this.setState({
+          serverEnabled: false,
+          loading: false,
+          bots: EMPTY_BOTS,
+          sessions: EMPTY_SESSIONS,
+          total: undefined,
+          omitted: 0,
+          truncated: false,
+          omittedByState: undefined,
+        });
+      } else {
+        const snapshot: BoardSnapshot = {
+          bots: result.bots,
+          sessions: result.sessions,
+          total: result.total,
+          omitted: result.omitted ?? 0,
+          truncated: result.truncated ?? false,
+          omittedByState: result.omitted_by_state,
+        };
+        boardCache.write(this.cacheOwner, this.principal, snapshot, readEpoch);
+        this.setState({
+          serverEnabled: true,
+          loading: false,
+          ...snapshot,
+        });
+      }
+    } catch (error) {
+      if (controller.signal.aborted || this.disposed) return;
+      // Preserve current snapshot on transient errors; never flip a known-on feature off.
+      console.debug('[board] failed to fetch board feed', error);
+      if (this.fetchGeneration === generation && this.state.loading) {
+        this.setState({ loading: false });
+      }
+    } finally {
+      if (this.abortController === controller) {
+        this.abortController = null;
+      }
+    }
+  }
+
+  private dispose(): void {
+    this.disposed = true;
+    this.throttle.dispose();
+    this.abortController?.abort();
+    this.abortController = null;
+    this.disconnectEvents();
+    this.unsubscribeVisibility();
+  }
+}
+
+function acquireBoardStore(
+  connectWorkbenchEvents: ConnectWorkbenchEventsFn,
+  principal: string,
+  api: object,
+): BoardStore {
+  let byPrincipal = boardStores.get(connectWorkbenchEvents);
+  if (!byPrincipal) {
+    byPrincipal = new Map();
+    boardStores.set(connectWorkbenchEvents, byPrincipal);
+  }
+  let store = byPrincipal.get(principal);
+  if (!store) {
+    const initialCache = boardCache.read(api, principal);
+    store = new BoardStore(connectWorkbenchEvents, principal, api, initialCache);
+    byPrincipal.set(principal, store);
+  }
+  return store;
+}
+
+function initialBoardState(
+  callerEnabled: boolean,
+  connectWorkbenchEvents: ConnectWorkbenchEventsFn,
+  principal: string,
+  api: object,
+): BoardStoreState {
+  if (!callerEnabled) {
+    return {
+      serverEnabled: null,
+      loading: false,
+      bots: EMPTY_BOTS,
+      sessions: EMPTY_SESSIONS,
+      total: undefined,
+      omitted: 0,
+      truncated: false,
+      omittedByState: undefined,
+    };
+  }
+  const existing = peekBoardStore(connectWorkbenchEvents, principal);
+  if (existing) return existing.getState();
+  const cached = boardCache.read(api, principal);
+  return {
+    serverEnabled: cached ? true : null,
+    loading: !cached,
+    bots: cached?.bots ?? EMPTY_BOTS,
+    sessions: cached?.sessions ?? EMPTY_SESSIONS,
+    total: cached?.total,
+    omitted: cached?.omitted ?? 0,
+    truncated: cached?.truncated ?? false,
+    omittedByState: cached?.omittedByState,
+  };
+}
 
 export function useBoard(options: UseBoardOptions = {}): UseBoardResult {
   const whiteboardEnabled = useWhiteboardEnabled();
   const callerEnabled = options.enabled ?? whiteboardEnabled;
+  const routeSurfaceActive = useRouteSurfaceActive();
   const api = useApi();
   const { connectWorkbenchEvents } = api;
   const principal = useInstanceAuthorization().readerPrincipal ?? '__default__';
-  const cacheOwnerRef = useRef<object>(api);
 
-  const initialCache = callerEnabled ? boardCache.read(api, principal) : null;
+  const apiRef = useLatestRef<object>(api);
+  const routeSurfaceActiveRef = useLatestRef(routeSurfaceActive);
 
-  // `null` = not yet checked, `true` = active, `false` = server reported off (404/403/enabled:false).
-  const [serverEnabled, setServerEnabled] = useState<boolean | null>(() => (initialCache ? true : null));
-  const [loading, setLoading] = useState<boolean>(() => callerEnabled && !initialCache);
-  const [bots, setBots] = useState<BoardBot[]>(() => initialCache?.bots ?? EMPTY_BOTS);
-  const [sessions, setSessions] = useState<BoardSession[]>(() => initialCache?.sessions ?? EMPTY_SESSIONS);
+  const [storeState, setStoreState] = useState<BoardStoreState>(() =>
+    initialBoardState(callerEnabled, connectWorkbenchEvents, principal, api),
+  );
 
-  const mountedRef = useRef(true);
-  const serverEnabledRef = useRef<boolean | null>(initialCache ? true : null);
-  const fetchInFlightRef = useRef(false);
-  const fetchPendingRef = useRef(false);
-  const fetchGenerationRef = useRef(0);
-  const abortRef = useRef<AbortController | null>(null);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      abortRef.current?.abort();
-    };
-  }, []);
-
-  const runFetch = useCallback(async () => {
-    if (!callerEnabled) return;
-    if (fetchInFlightRef.current) {
-      fetchPendingRef.current = true;
-      return;
-    }
-    fetchInFlightRef.current = true;
-    try {
-      do {
-        fetchPendingRef.current = false;
-        const generation = ++fetchGenerationRef.current;
-        const readEpoch = getLocalSnapshotEpoch();
-        const controller = new AbortController();
-        abortRef.current = controller;
-        if (serverEnabledRef.current === null && mountedRef.current) {
-          setLoading(true);
-        }
-        try {
-          const result = await boardFeedApi.get(controller.signal);
-          if (!mountedRef.current || fetchGenerationRef.current !== generation) continue;
-          if (readEpoch !== getLocalSnapshotEpoch()) continue;
-          if (!result.enabled) {
-            boardCache.write(cacheOwnerRef.current, principal, null);
-            serverEnabledRef.current = false;
-            setServerEnabled(false);
-            setBots(EMPTY_BOTS);
-            setSessions(EMPTY_SESSIONS);
-          } else {
-            boardCache.write(
-              cacheOwnerRef.current,
-              principal,
-              { bots: result.bots, sessions: result.sessions },
-              readEpoch,
-            );
-            serverEnabledRef.current = true;
-            setServerEnabled(true);
-            setBots(result.bots);
-            setSessions(result.sessions);
-          }
-        } catch (error) {
-          if (controller.signal.aborted || !mountedRef.current) continue;
-          // Preserve current snapshot on transient errors; never flip a known-on feature off.
-          console.debug('[board] failed to fetch board feed', error);
-        } finally {
-          if (mountedRef.current && fetchGenerationRef.current === generation) {
-            setLoading(false);
-          }
-        }
-      } while (fetchPendingRef.current && mountedRef.current && callerEnabled);
-    } finally {
-      fetchInFlightRef.current = false;
-    }
-  }, [callerEnabled, principal]);
+  const storeRef = useRef<BoardStore | null>(null);
+  const consumerRef = useRef<BoardConsumer | null>(null);
 
   useEffect(() => {
     if (!callerEnabled) {
-      abortRef.current?.abort();
-      fetchPendingRef.current = false;
-      serverEnabledRef.current = null;
+      storeRef.current = null;
+      consumerRef.current = null;
       return;
     }
-    void runFetch();
-  }, [callerEnabled, runFetch]);
 
-  // Refresh on SSE lifecycle and status signals (including turn.start / session.status so
-  // working dots update as soon as a Session starts running) with zero polling loop.
-  // Subscribe only while enabled and the server has not explicitly reported off (`false`).
-  const sseActive = callerEnabled && serverEnabled !== false;
-  useEffect(() => {
-    if (!sseActive) return;
-    const refreshIfNotDisabled = () => {
-      if (serverEnabledRef.current !== false) void runFetch();
-    };
-    const unsubscribeEvents = connectWorkbenchEvents({
-      onConnected: refreshIfNotDisabled,
-      onInboxSessionUpdated: refreshIfNotDisabled,
-      onTurnStart: refreshIfNotDisabled,
-      onTurnEnd: refreshIfNotDisabled,
-      onSessionStatus: refreshIfNotDisabled,
-      onSessionActivity: refreshIfNotDisabled,
-      onRunsUpdated: refreshIfNotDisabled,
-      onDefinitionsUpdated: refreshIfNotDisabled,
-      onQueueUpdated: refreshIfNotDisabled,
-      onBotsChanged: refreshIfNotDisabled,
-      onAuthorizationChanged: () => {
-        boardCache.write(cacheOwnerRef.current, principal, null);
-        fetchGenerationRef.current += 1;
-        setBots(EMPTY_BOTS);
-        setSessions(EMPTY_SESSIONS);
-        serverEnabledRef.current = null;
-        setServerEnabled(null);
-        void runFetch();
+    const store = acquireBoardStore(connectWorkbenchEvents, principal, apiRef.current);
+    const consumer: BoardConsumer = {
+      active: routeSurfaceActiveRef.current,
+      api: apiRef.current,
+      onUpdate: (nextState) => {
+        setStoreState(nextState);
       },
-    });
-    const unsubscribeLocalEnvelope = subscribeLocalEnvelopeMutation(refreshIfNotDisabled);
-    return () => {
-      unsubscribeEvents();
-      unsubscribeLocalEnvelope();
     };
-  }, [connectWorkbenchEvents, principal, runFetch, sseActive]);
+    storeRef.current = store;
+    consumerRef.current = consumer;
+    store.attach(consumer);
+    setStoreState(store.getState());
 
-  const isEnabled = callerEnabled && serverEnabled === true;
+    return () => {
+      store.detach(consumer);
+      if (storeRef.current === store) storeRef.current = null;
+      if (consumerRef.current === consumer) consumerRef.current = null;
+    };
+  }, [callerEnabled, connectWorkbenchEvents, principal]);
+
+  useEffect(() => {
+    const consumer = consumerRef.current;
+    const store = storeRef.current;
+    if (!consumer || !store) return;
+    consumer.active = routeSurfaceActive;
+    store.syncActive();
+  }, [routeSurfaceActive]);
+
+  const refresh = useCallback(async () => {
+    if (!callerEnabled || !storeRef.current) return;
+    await storeRef.current.refresh();
+  }, [callerEnabled]);
+
+  const isEnabled = callerEnabled && storeState.serverEnabled === true;
 
   return {
     enabled: isEnabled,
-    loading: callerEnabled ? loading : false,
-    bots: isEnabled ? bots : EMPTY_BOTS,
-    sessions: isEnabled ? sessions : EMPTY_SESSIONS,
-    refresh: runFetch,
+    loading: callerEnabled ? storeState.loading : false,
+    bots: isEnabled ? storeState.bots : EMPTY_BOTS,
+    sessions: isEnabled ? storeState.sessions : EMPTY_SESSIONS,
+    total: isEnabled ? storeState.total : undefined,
+    omitted: isEnabled ? storeState.omitted : 0,
+    truncated: isEnabled ? storeState.truncated : false,
+    omittedByState: isEnabled ? storeState.omittedByState : undefined,
+    refresh,
   };
 }

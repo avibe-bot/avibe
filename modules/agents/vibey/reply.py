@@ -86,11 +86,12 @@ class ReplyTool:
                 envelope = receipt.pop('_envelope', None)
                 failure = await asyncio.to_thread(
                     claim, self.engine, call, receipt, reply_to=arguments.get('reply_to'), room_envelope=envelope,
+                    room_text=arguments['text'].strip(),
                 )
                 if failure:
                     return receipt_result(failure)
-                if 'message_id' not in receipt:
-                    return receipt_result(receipt)  # A silent close has no room event.
+                if 'message_id' not in receipt or receipt['room'].startswith('avibe::channel::top_'):
+                    return receipt_result(receipt)  # Silent close or topic (claim published its own hint).
                 try:
                     bus.publish("room.message", {"room": receipt["room"], "message_id": receipt["message_id"], "direction": "out"})
                 except Exception:

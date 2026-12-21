@@ -1475,7 +1475,139 @@ def _process_cwd(proc) -> str | None:
         return None
 
 
-def _process_home_matches_current(proc, *, require_marker: bool = True) -> bool | None:
+class _AmbiguousEnvError(ValueError):
+    """Raised when a case-insensitive Windows environment has conflicting duplicates."""
+
+
+def _process_env_lookup(
+    env: Mapping[str, str],
+    key: str,
+    *,
+    case_insensitive: bool,
+) -> tuple[bool, str | None]:
+    if not case_insensitive:
+        if key not in env:
+            return False, None
+        return True, env.get(key)
+    target = key.casefold()
+    found = False
+    matched_value: str | None = None
+    for name, value in env.items():
+        if name.casefold() != target:
+            continue
+        if not found:
+            found = True
+            matched_value = value
+        elif value != matched_value:
+            raise _AmbiguousEnvError(key)
+    return found, matched_value
+
+
+def _process_env_value(env: Mapping[str, str], key: str, *, case_insensitive: bool) -> str | None:
+    found, value = _process_env_lookup(env, key, case_insensitive=case_insensitive)
+    return value if (found and value) else None
+
+
+def _is_windows_env() -> bool:
+    return os.name == "nt"
+
+
+def _is_unambiguous_absolute_path(raw: str, *, is_windows: bool) -> bool:
+    """Return True iff *raw* is an unambiguous absolute path on the target OS.
+
+    On Windows this requires a drive letter or UNC share root AND an absolute
+    rooted path (rejecting drive-less rooted paths such as ``\\Users\\alice``
+    and drive-relative paths such as ``C:Users\\alice`` so the verifier never
+    silently inherits its own current drive or CWD).
+    """
+    if not raw:
+        return False
+    if is_windows:
+        import ntpath
+
+        drive, _ = ntpath.splitdrive(raw)
+        return bool(drive) and ntpath.isabs(raw)
+    import posixpath
+
+    return posixpath.isabs(raw)
+
+
+def _process_user_home_dir(env: Mapping[str, str], *, is_windows: bool | None = None) -> str | None:
+    """Resolve the target process's unambiguous absolute home directory.
+
+    Matches Python's ``Path.home()`` / ``os.path.expanduser('~')``:
+    - POSIX: ``HOME`` only.
+    - Windows: ``USERPROFILE`` if present in *env* (never falling through when
+      present but empty/invalid), else ``HOMEDRIVE`` + ``HOMEPATH`` (never
+      ``HOME`` on Windows, matching ``ntpath.expanduser``). Drive-less rooted
+      ``HOMEPATH`` returns ``None`` rather than inheriting the verifier's drive.
+    """
+    windows = _is_windows_env() if is_windows is None else is_windows
+    if not windows:
+        value = _process_env_value(env, "HOME", case_insensitive=False)
+        if not value or not _is_unambiguous_absolute_path(value, is_windows=False):
+            return None
+        return value
+
+    import ntpath
+
+    found_up, userprofile = _process_env_lookup(env, "USERPROFILE", case_insensitive=True)
+    if found_up:
+        if not userprofile or not _is_unambiguous_absolute_path(userprofile, is_windows=True):
+            return None
+        return userprofile
+
+    found_hp, homepath = _process_env_lookup(env, "HOMEPATH", case_insensitive=True)
+    if not found_hp or not homepath:
+        return None
+    found_hd, homedrive = _process_env_lookup(env, "HOMEDRIVE", case_insensitive=True)
+    drive_prefix = homedrive if (found_hd and homedrive) else ""
+    combined = ntpath.join(drive_prefix, homepath)
+    if not _is_unambiguous_absolute_path(combined, is_windows=True):
+        return None
+    return combined
+
+
+def _expand_process_explicit_home(raw: str, env: Mapping[str, str], *, is_windows: bool) -> str | None:
+    """Expand explicit ``AVIBE_HOME`` using *env*'s own home (never verifier's)."""
+    if raw == "~" or raw.startswith("~/") or (is_windows and raw.startswith("~\\")):
+        user_home = _process_user_home_dir(env, is_windows=is_windows)
+        if not user_home:
+            return None
+        if is_windows:
+            import ntpath
+
+            suffix = raw[1:].lstrip("/\\")
+            if suffix and ntpath.splitdrive(suffix)[0]:
+                return None
+            expanded = ntpath.join(user_home, suffix) if suffix else user_home
+        else:
+            import posixpath
+
+            suffix = raw[1:].lstrip("/")
+            expanded = posixpath.join(user_home, suffix) if suffix else user_home
+        return expanded if _is_unambiguous_absolute_path(expanded, is_windows=is_windows) else None
+    if raw.startswith("~"):
+        return None
+    if not _is_unambiguous_absolute_path(raw, is_windows=is_windows):
+        return None
+    return raw
+
+
+def _paths_equal_for_os(left: Path, right: Path, *, is_windows: bool) -> bool:
+    if is_windows:
+        import ntpath
+
+        return ntpath.normcase(ntpath.normpath(str(left))) == ntpath.normcase(ntpath.normpath(str(right)))
+    return left == right
+
+
+def _process_home_matches_current(
+    proc,
+    *,
+    require_marker: bool = True,
+    is_windows: bool | None = None,
+) -> bool | None:
     current_home = _safe_resolve_path(paths.get_vibe_remote_dir())
     if current_home is None:
         return None
@@ -1483,40 +1615,54 @@ def _process_home_matches_current(proc, *, require_marker: bool = True) -> bool 
         env = proc.environ()
     except (psutil.Error, OSError, AttributeError):
         return None
-    explicit_home = env.get(paths.AVIBE_HOME_ENV)
-    if explicit_home:
-        if explicit_home == "~" or explicit_home.startswith("~/"):
-            home = env.get("HOME")
-            if not home or not os.path.isabs(home):
+    windows = _is_windows_env() if is_windows is None else is_windows
+    try:
+        explicit_home = _process_env_value(env, paths.AVIBE_HOME_ENV, case_insensitive=windows)
+        if explicit_home:
+            if windows and os.name != "nt":
                 return None
-            expanded = Path(home) / explicit_home[2:] if explicit_home.startswith("~/") else Path(home)
-            return _safe_resolve_path(expanded) == current_home
-        if not os.path.isabs(explicit_home):
+            expanded = _expand_process_explicit_home(explicit_home, env, is_windows=windows)
+            if expanded is None:
+                return None
+            resolved = _safe_resolve_path(expanded)
+            if resolved is None:
+                return None
+            return _paths_equal_for_os(resolved, current_home, is_windows=windows)
+        has_avibe_marker = (
+            str(_process_env_value(env, SHUTDOWN_INTENT_ENV, case_insensitive=windows) or "").lower()
+            in {"1", "true", "yes"}
+        )
+        has_avibe_marker = has_avibe_marker or (
+            str(_process_env_value(env, "VIBE_DISABLE_STDOUT_LOGGING", case_insensitive=windows) or "").lower()
+            in {"1", "true", "yes"}
+        )
+        if require_marker and not has_avibe_marker:
             return None
-        return _safe_resolve_path(explicit_home) == current_home
-    has_avibe_marker = str(env.get(SHUTDOWN_INTENT_ENV, "")).lower() in {"1", "true", "yes"}
-    has_avibe_marker = has_avibe_marker or str(env.get("VIBE_DISABLE_STDOUT_LOGGING", "")).lower() in {
-        "1",
-        "true",
-        "yes",
-    }
-    if require_marker and not has_avibe_marker:
+        home = _process_user_home_dir(env, is_windows=windows)
+        if not home:
+            return None
+        if windows and os.name != "nt":
+            return None
+        # Match config.paths.get_vibe_remote_dir() precedence exactly: when both
+        # `.avibe` and `.vibe_remote` exist as distinct entries, `.avibe` wins.
+        home_path = Path(home)
+        avibe_dir = home_path / paths.AVIBE_HOME_DIRNAME
+        legacy_dir = home_path / paths.LEGACY_HOME_DIRNAME
+        try:
+            if avibe_dir.exists() or avibe_dir.is_symlink():
+                effective_home = avibe_dir
+            elif legacy_dir.exists() or legacy_dir.is_symlink():
+                effective_home = legacy_dir
+            else:
+                effective_home = avibe_dir
+        except OSError:
+            return None
+        resolved = _safe_resolve_path(effective_home)
+        if resolved is None:
+            return None
+        return _paths_equal_for_os(resolved, current_home, is_windows=windows)
+    except _AmbiguousEnvError:
         return None
-    home = env.get("HOME")
-    if not home or not os.path.isabs(home):
-        return None
-    # Match config.paths.get_vibe_remote_dir() precedence exactly: when both
-    # `.avibe` and `.vibe_remote` exist as distinct entries, `.avibe` wins.
-    home_path = Path(home)
-    avibe_dir = home_path / paths.AVIBE_HOME_DIRNAME
-    legacy_dir = home_path / paths.LEGACY_HOME_DIRNAME
-    if avibe_dir.exists() or avibe_dir.is_symlink():
-        effective_home = avibe_dir
-    elif legacy_dir.exists() or legacy_dir.is_symlink():
-        effective_home = legacy_dir
-    else:
-        effective_home = avibe_dir
-    return _safe_resolve_path(effective_home) == current_home
 
 
 def service_processes(*, include_unverified: bool = False) -> list[dict]:

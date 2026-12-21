@@ -688,3 +688,45 @@ def test_select_forward_upgrade_pair_always_upgrades_older_to_newer(tmp_path: Pa
     assert case_d.select_forward_upgrade_pair("3.2.15rc5", w5, "3.2.15rc6", w6) == ("3.2.15rc5", w5, "3.2.15rc6", w6)
     assert case_d.select_forward_upgrade_pair("3.2.15rc6", w6, "3.2.15rc5", w5) == ("3.2.15rc5", w5, "3.2.15rc6", w6)
     assert case_d.select_forward_upgrade_pair("3.2.15", w6, "3.2.15rc6", w5) == ("3.2.15rc6", w5, "3.2.15", w6)
+
+
+def test_case_d_evaluator_rejects_created_migration_journal_and_resolves_rc8_modes():
+    assert case_d.resolve_mode("rc8_proof", "gh-v3.2.15rc7") == "rc8_proof"
+    assert case_d.resolve_mode("rc8_migration_rows", "gh-v3.2.15rc7") == "rc8_migration_rows"
+    assert case_d.resolve_mode("browser_phone", "") == "browser_phone"
+    with pytest.raises(ValueError, match="requires upgrade_release_tag"):
+        case_d.resolve_mode("rc8_proof", "")
+
+    verdict = case_d.evaluate_variant(
+        variant_id="restart",
+        expected_version="3.2.15rc8",
+        initial_service_pid=100,
+        action_exit_code=0,
+        poll_summary={
+            "ticks": 30,
+            "desktop_private_ever_appeared": False,
+            "max_desktop_private_count": 0,
+            "desktop_private_processes_seen": [],
+            "ready_ever_had_desktop_runtime_id": False,
+            "app_died_during_poll": False,
+        },
+        final_service_pid=200,
+        final_ui_pid=201,
+        final_service_alive=True,
+        final_ui_alive=True,
+        final_service_origin={"origin": "script_install_generation"},
+        final_ui_origin={"origin": "script_install_generation"},
+        final_service_count=1,
+        final_ui_count=1,
+        final_port_listeners=(201,),
+        final_ready={"schema_version": 1, "product": "avibe", "ready": True},
+        final_health={"status": "ok"},
+        final_version={"current": "3.2.15rc8", "managed_by": None},
+        desktop_alive=True,
+        bootstrap_lines_during_variant=[],
+        final_desktop_private_count=0,
+        migration_journal_exists=True,
+    )
+    assert verdict["status"] == "fail"
+    assert verdict["migration_journal_absent"] is False
+    assert "unexpected_migration_journal_created" in verdict["failures"]

@@ -23,7 +23,7 @@ import threading
 import time
 from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timezone
 from enum import Enum
 from html.parser import HTMLParser
@@ -93,7 +93,7 @@ from modules.agents.catalog import (
     NATIVE_CLI_BACKENDS,
     display_name_for_backend,
 )
-from vibe import direct_path_use
+from vibe import board_cache, direct_path_use
 from vibe.direct_ingress import DIRECT_INGRESS_SCOPE_KEY
 from vibe import declared_proxy, ui_network_access
 from vibe.network_position import BindingState, binding_state, position_snapshot
@@ -6451,6 +6451,75 @@ def platforms_get():
     from vibe import api
 
     return jsonify(api.get_platform_catalog())
+
+
+async def _topic_endpoint(starlette_request: FastAPIRequest, action: str, topic_id: str = ""):
+    async def handler():
+        from core.handlers.topics import Refused, retired_send, topic_request
+        from vibe import internal_client
+        from vibe.authorization import InstanceAuthorizationError
+        from vibe.sse_broker import broker
+
+        if request.method == "GET":
+            data = dict(request.args) if len(request.args.multi_items()) == len(request.args) else None
+        else:
+            data = request.json
+        try:
+            result = await asyncio.to_thread(
+                topic_request, _projects_engine(), _request_authorization_context(), action,
+                topic_id=topic_id, data=data, publisher=broker,
+            )
+        except InstanceAuthorizationError as exc:
+            return jsonify({"error": exc.code}), 403
+        except Refused as exc:
+            code = str(exc)
+            status = 400
+            if code in {"topics_disabled", "topics_unavailable", "bot_unavailable", "not_bound", "topic_archived"}:
+                status = 409
+            elif code in {"topic_not_found", "unknown_bot"}:
+                status = 404
+            return jsonify({"code": code}), status
+        if dispatch := result.get("dispatch"):
+            try:
+                wake = await internal_client.dispatch_async(dispatch)
+                if wake["status_code"] == 409 or wake["body"].get("delivery_state") == "retired":
+                    return jsonify(retired_send(result, topic_id)), 409
+            except (internal_client.InternalServerUnavailable, internal_client.InternalServerTimeout):
+                logger.debug("Topic delivery pending controller recovery")
+            if action == "new":
+                result.pop("dispatch")
+        response = jsonify(result)
+        response.headers["Cache-Control"] = "private, no-store"
+        return response
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
+@app.get("/api/topics/capability", include_in_schema=False)
+async def topic_capability(starlette_request: FastAPIRequest):
+    return await _topic_endpoint(starlette_request, "capability")
+
+
+@app.get("/api/topics", include_in_schema=False)
+@app.post("/api/topics", include_in_schema=False)
+async def topic_collection(starlette_request: FastAPIRequest):
+    return await _topic_endpoint(starlette_request, "new" if starlette_request.method == "POST" else "list")
+
+
+@app.get("/api/topics/{topic_id}/messages", include_in_schema=False)
+@app.post("/api/topics/{topic_id}/messages", include_in_schema=False)
+async def topic_messages(starlette_request: FastAPIRequest, topic_id: str):
+    return await _topic_endpoint(starlette_request, "send" if starlette_request.method == "POST" else "show", topic_id)
+
+
+@app.patch("/api/topics/{topic_id}", include_in_schema=False)
+async def topic_update(starlette_request: FastAPIRequest, topic_id: str):
+    return await _topic_endpoint(starlette_request, "update", topic_id)
+
+
+@app.post("/api/topics/{topic_id}/read", include_in_schema=False)
+async def topic_read(starlette_request: FastAPIRequest, topic_id: str):
+    return await _topic_endpoint(starlette_request, "read", topic_id)
 
 
 async def _room_endpoint(starlette_request: FastAPIRequest, action: str, room_id: str = ""):
@@ -14712,7 +14781,7 @@ async def sessions_messages_create(session_id: str):
 
         # Read before the writer reservation, never inside it.
         steer_user_input = _steer_session_messages_enabled()
-        with engine.begin() as conn:
+        with ExitStack() as after_write, engine.begin() as conn:
             reserve_write_lock(conn)
             if workbench_sessions_service.is_session_archived(conn, session_id):
                 return None
@@ -14733,7 +14802,9 @@ async def sessions_messages_create(session_id: str):
                     # Released clients dispatch unmatched targets/options as ordinary input.
                     reserved_answer = None
                 elif refused is not None:
-                    # Return after the transaction commits the immutable refusal receipt.
+                    # A replay can acknowledge an interrupted dispatch under this lock.
+                    if refused.get('publish_answer'):
+                        after_write.callback(board_cache.invalidate)
                     return {"_response": refused}
             # The notice action has its own durable identity. Ordinary sends take
             # their 24h key under the same write lock as the new reservation.
@@ -15044,15 +15115,19 @@ async def sessions_messages_create(session_id: str):
     body = result.get("body") or {}
     answer_receipt = None
     if status == 202 and reserved_answer is not None:
-        def acknowledge(conn):
+        def acknowledge():
             from storage.agent_session_rows import reserve_write_lock
 
-            reserve_write_lock(conn)
-            return message_answers.acknowledge(
-                conn, session_id, web_push_user_key, reserved_answer, str(message["id"]),
-            )
+            with engine.begin() as conn:
+                reserve_write_lock(conn)
+                receipt, changed = message_answers.acknowledge(
+                    conn, session_id, web_push_user_key, reserved_answer, str(message["id"]),
+                )
+            if changed:
+                board_cache.invalidate()
+            return receipt, changed
 
-        answer_receipt, newly_acknowledged = await _session_db(engine.begin, acknowledge)
+        answer_receipt, newly_acknowledged = await asyncio.to_thread(acknowledge)
         if newly_acknowledged:
             await asyncio.to_thread(_publish_answered_message)
     if status == 202:
@@ -16145,15 +16220,26 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
 
 @app.get("/api/board", include_in_schema=False)
 async def board_get(starlette_request: FastAPIRequest):
-    async def handler():
-        from core.services.live_board import read_board
+    return await _board_read(starlette_request, None)
 
+
+@app.get("/api/board/sessions/{session_id}/dispatches", include_in_schema=False)
+async def board_dispatches_get(starlette_request: FastAPIRequest, session_id: str):
+    return await _board_read(starlette_request, session_id)
+
+
+async def _board_read(starlette_request, session_id):
+    async def handler():
         context = getattr(g, "authorization_context", None)
         if context is None or not context.has_role("member"):
             return jsonify({"ok": False, "error": "instance_access_forbidden"}), 403
-        response = jsonify(await _session_db(lambda: _projects_engine().connect(), read_board, context, _request_ui_language()))
+        result = await _session_db(
+            lambda: _projects_engine().connect(), board_cache.read, context, _request_ui_language(),
+            dispatches_for=session_id,
+        )
+        response = jsonify(result if result is not None else {"ok": False, "error": "session_not_found"})
         response.headers["Cache-Control"] = "private, no-store"
-        return response
+        return response if result is not None else (response, 404)
 
     return await _dispatch_native_ui_request(starlette_request, handler)
 
@@ -16176,12 +16262,12 @@ async def inbox_questions_get(starlette_request: FastAPIRequest):
 @app.get('/api/inbox/envelopes', include_in_schema=False)
 async def inbox_envelopes_get(starlette_request: FastAPIRequest):
     async def handler():
-        from storage.envelopes import open_rows
-
         context = getattr(g, 'authorization_context', None)
         if context is None or not context.has_role('member'):
             return jsonify({'ok': False, 'error': 'instance_access_forbidden'}), 403
-        response = jsonify(await _session_db(lambda: _projects_engine().connect(), open_rows, context))
+        response = jsonify(await _session_db(
+            lambda: _projects_engine().connect(), board_cache.read, context, _request_ui_language(), inbox=True,
+        ))
         response.headers['Cache-Control'] = 'private, no-store'
         return response
 
@@ -16216,6 +16302,7 @@ async def _change_envelope(starlette_request, message_id, *, reopen):
             with _projects_engine().begin() as conn:
                 result, changed_sid = change(conn, context, message_id, reopen=reopen, check_target=check_target)
             if changed_sid:
+                board_cache.invalidate()
                 _publish_inbox_session_update(changed_sid, activity_fallback=True)
             return result
 

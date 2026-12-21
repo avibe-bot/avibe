@@ -1526,6 +1526,14 @@ def _load_migration_smoke():
     return migration_smoke
 
 
+def _load_rc8_proof():
+    try:
+        from scripts import smoke_desktop_rc8_proof as rc8_proof
+    except ImportError:  # pragma: no cover - direct invocation from scripts/
+        import smoke_desktop_rc8_proof as rc8_proof  # type: ignore[no-redef]
+    return rc8_proof
+
+
 def _verify_extracted_app(
     dmg: Path,
     desktop_version: str,
@@ -1670,7 +1678,7 @@ def run(evidence: Evidence, root: Path) -> None:
 
     peer_app_tuple: tuple[Path, Path, dict[str, Any]] | None = None
     selected_matrix_cases = _matrix_cases_for_mode(mode)
-    if "C" in selected_matrix_cases:
+    if "C" in selected_matrix_cases or mode in {"rc8_proof", "rc8_migration_rows"}:
         peer_dl = root / "dl-peer"
         peer_dl.mkdir()
         peer_extract = root / "peer-app"
@@ -2008,6 +2016,42 @@ def run(evidence: Evidence, root: Path) -> None:
         if current_launchctl_labels() != pre_install_launchctl_labels:
             raise AttachAssertionError("launchctl_labels_changed")
 
+    if mode in {"rc8_proof", "rc8_migration_rows"}:
+        intel_smoke.require(upgrade_wheel is not None and peer_app_tuple is not None)
+        assert upgrade_wheel is not None and peer_app_tuple is not None
+        matrix = _load_matrix()
+        rc8_proof = _load_rc8_proof()
+        main_bundle = matrix.VerifiedReleaseBundle(
+            tag=tag,
+            desktop_version=desktop_version,
+            package_version=package_version,
+            wheel=wheel,
+            app=app,
+            binary=binary,
+            manifest=manifest,
+        )
+        peer_bundle = matrix.VerifiedReleaseBundle(
+            tag=upgrade_tag,
+            desktop_version=upgrade_desktop_version,
+            package_version=upgrade_package_version,
+            wheel=upgrade_wheel,
+            app=peer_app_tuple[0],
+            binary=peer_app_tuple[1],
+            manifest=peer_app_tuple[2],
+        )
+        rc8_proof.run_rc8_proof(
+            evidence=evidence,
+            root=root,
+            main_bundle=main_bundle,
+            peer_bundle=peer_bundle,
+            long_gap_seconds=long_gap_seconds,
+            post_gap_poll_seconds=post_gap_poll_seconds,
+            include_case_d=(mode == "rc8_proof"),
+        )
+        _assert_real_launch_agents_unchanged(evidence, pre_install_real_launch_agents, real_launch_agents)
+        if current_launchctl_labels() != pre_install_launchctl_labels:
+            raise AttachAssertionError("launchctl_labels_changed")
+
     if deferred_matrix_error is not None:
         raise deferred_matrix_error
 
@@ -2030,6 +2074,7 @@ def main() -> int:
         case_d_md = evidence.data.pop("case_d_markdown", None)
         matrix_md = evidence.data.pop("matrix_markdown", None)
         mig_smoke_md = evidence.data.pop("migration_smoke_markdown", None)
+        rc8_proof_md = evidence.data.pop("rc8_proof_markdown", None)
         text = json.dumps(evidence.data, indent=2) + "\n"
         (temp / RESULT_FILENAME).write_text(text, encoding="utf-8")
         summaries: list[str] = []
@@ -2042,6 +2087,8 @@ def main() -> int:
             summaries.append(case_d_md)
         if isinstance(mig_smoke_md, str) and mig_smoke_md:
             summaries.append(mig_smoke_md)
+        if isinstance(rc8_proof_md, str) and rc8_proof_md:
+            summaries.append(rc8_proof_md)
         if exit_code != 0:
             reason = str(evidence.data.get("failure_reason") or "unknown_failure")
             summaries.append(f"FAILURE_REASON={reason}\n")

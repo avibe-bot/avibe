@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 
 _AGENT_RUN_STRINGS = frozenset({
     "agent", "bot", "session_id", "fork_session", "fork_after_message", "scope_id", "project", "visibility",
-    "model", "reasoning_effort", "speed", "cwd", "callback_session_id", "message", "message_file",
+    "model", "reasoning_effort", "speed", "title", "cwd", "callback_session_id", "message", "message_file",
 })
 _AGENT_RUN_BOOLS = frozenset({
     "queue", "fork_self", "same_scope", "callback", "no_callback", "no_reply", "close_after", "sync_run", "json",

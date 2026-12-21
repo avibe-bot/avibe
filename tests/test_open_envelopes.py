@@ -69,10 +69,106 @@ def test_open_reads_share_visibility_order_and_tap_evidence_without_history_scan
         with pytest.raises(PermissionError):
             envelopes.open_rows(conn, VIEWER)
     assert not any('message_answer_operations' in line for line in plans)
-    for index in ('ix_session_envelopes_open (', 'ix_session_envelopes_open_session', 'ix_agent_runs_session_parent_lookup'):
+    for index in ('ix_session_envelopes_unanswered (', 'ix_session_envelopes_open_session', 'ix_agent_runs_session_parent_lookup'):
         assert any('SEARCH' in line and index in line for line in plans), plans
     # Shared Bot access checks consult the small Agent catalog, never transcript history.
     assert not [line for line in plans if ('SCAN ' in line and line != 'SCAN agents') or 'TEMP B-TREE' in line]
+
+
+def test_newer_answered_rows_cannot_hide_an_old_ask_or_read(isolated_state):
+    with get_cached_sqlite_engine().begin() as conn:
+        session_digest.update_settings(conn, {'enabled': True})
+        _chat(conn, 'chat')
+        for i in range(101):
+            _ask(conn, 'chat', f'answered-{i}', t=i)
+        conn.exec_driver_sql('UPDATE session_envelopes SET answered_at=?', (_at(200),))
+        _ask(conn, 'chat', 'waiting', t=-3)
+        _ask(conn, 'chat', 'older', t=-2, expects='read')
+        _ask(conn, 'chat', 'newer', t=-1, expects='read')
+        scans = []
+
+        def check_index(conn, cursor, sql, params, *rest):
+            if 'FROM session_envelopes' in sql and 'ORDER BY' in sql:
+                scans.append([r[3] for r in cursor.execute('EXPLAIN QUERY PLAN ' + sql, params)])
+
+        event.listen(conn, 'before_cursor_execute', check_index)
+        result = envelopes.open_rows(conn, OWNER)
+        assert len(scans) == 3
+        for plan, name in zip(scans, ('unanswered', 'unanswered', 'answered')):
+            assert any('SEARCH' in step and f'ix_session_envelopes_{name} (' in step for step in plan), plan
+            assert not any('TEMP B-TREE' in step for step in plan), plan
+        assert result['truncated'] and len(result['rows']) == 100
+        assert {r['message_id'] for r in result['rows']} == {
+            'waiting', 'older', 'newer', *(f'answered-{i}' for i in range(4, 101)),
+        }
+        assert {r['message_id'] for r in envelopes.open_rows(conn, OWNER, 2)['rows']} == {'waiting', 'newer'}
+
+
+def test_hidden_replies_cannot_crowd_out_a_visible_ask_or_other_classes(isolated_state):
+    with get_cached_sqlite_engine().begin() as conn:
+        session_digest.update_settings(conn, {'enabled': True})
+        _chat(conn, 'visible')
+        _chat(conn, 'hidden', status='archived')
+        _ask(conn, 'visible', 'answered', t=0)
+        conn.exec_driver_sql('UPDATE session_envelopes SET answered_at=?', (_at(1),))
+        _ask(conn, 'visible', 'ask', t=1)
+        _ask(conn, 'visible', 'notice', t=2, expects='read')
+        conn.exec_driver_sql('''WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<2049)
+            INSERT INTO session_envelopes(message_id,session_id,subject,subject_key,created_at,expects,when_)
+            SELECT 'm'||i,'hidden','ask'||i,'ask'||i,?,'reply','today' FROM n''', (_at(3),))
+        result = envelopes.open_rows(conn, MEMBER)
+        assert [row['message_id'] for row in result['rows']] == ['notice', 'ask', 'answered']
+        assert not result['truncated']
+
+
+def test_unanswered_replies_can_exceed_the_display_limit_until_the_safety_ceiling(isolated_state):
+    with get_cached_sqlite_engine().begin() as conn:
+        session_digest.update_settings(conn, {'enabled': True})
+        _chat(conn, 'chat')
+        conn.exec_driver_sql('''WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1000)
+            INSERT INTO session_envelopes(message_id,session_id,subject,subject_key,created_at,expects,when_)
+            SELECT 'm'||i,'chat','ask'||i,'ask'||i,?,'reply','today' FROM n''', (_at(1),))
+        conn.exec_driver_sql('''INSERT INTO messages(id,session_id,platform,author,type,content_json,
+                                                     metadata_json,created_at,updated_at)
+            SELECT message_id,session_id,'avibe','agent','result','{}','{}',created_at,created_at FROM session_envelopes''')
+        full = envelopes.open_rows(conn, OWNER)
+        assert len(full['rows']) == 1000 and not full['truncated']
+        _ask(conn, 'chat', 'oldest', t=0)
+        cut = envelopes.open_rows(conn, OWNER)
+        assert cut['rows'] == full['rows'] and cut['truncated']
+
+
+def test_category_indexes_are_optional_and_round_trip_without_data_change(isolated_state, tmp_path):
+    from storage.migration_policy import startup_migration_problem
+
+    source = Path('storage/alembic/versions/20261221_0135_envelope_categories.py').read_text()
+    assert startup_migration_problem(source) is None
+    assert classify_migration_source(source).permitted == 'additive'
+    assert classify_migration_source(source.replace('closed_at IS NULL', 'closed_at IS NOT NULL')).permitted != 'additive'
+    engine = get_cached_sqlite_engine()
+    cfg = migrations.alembic_config(tmp_path / 'state' / 'vibe.sqlite')
+    with engine.begin() as conn:
+        session_digest.update_settings(conn, {'enabled': True})
+        _chat(conn, 'chat')
+        _ask(conn, 'chat', 'ask')
+        _ask(conn, 'chat', 'notice', expects='read')
+        _ask(conn, 'chat', 'answered')
+        envelopes.record_answer(conn, 'chat', 'answered')
+        original = envelopes.open_rows(conn, OWNER)
+    for indexed in (False, True):
+        if indexed:
+            command.upgrade(cfg, '20261221_0135')
+        else:
+            command.downgrade(cfg, '20261221_0134')
+        with engine.connect() as conn:
+            names = {r[1] for r in conn.exec_driver_sql('PRAGMA index_list(session_envelopes)') if r[4]}
+            for suffix in ('unanswered', 'answered', 'asks'):
+                assert (f'ix_session_envelopes_{suffix}' in names) is indexed
+            assert envelopes.open_rows(conn, OWNER) == original
+            assert envelopes.unanswered_sessions(conn, 10) == ['chat']
+            totals = {}
+            envelopes.open_for_sessions(conn, ['chat'], context=OWNER, limit=1, overflow_totals=totals)
+            assert totals == {'chat': (1, False)}
 
 
 def test_answer_time_advances_only_on_the_matching_open_row(isolated_state):

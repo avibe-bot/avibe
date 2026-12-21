@@ -1,0 +1,67 @@
+name: Runtime home isolation smoke
+
+# Dispatch-only proof that vibe/runtime.py's _process_home_matches_current
+# isolates vibe stop and vibe restart across distinct AVIBE_HOME directories on
+# the same host (both macos-26 and ubuntu-latest).
+#
+# Isolation boundary: runs on ephemeral GitHub-hosted runners with no secrets
+# and permissions: contents: read. All AVIBE_HOME directories, HOME, XDG_*, and
+# TMPDIR live under $RUNNER_TEMP. No real credentials, no Model Hub, and no
+# network beyond the locked uv package sync. Only closed-field JSON evidence
+# (booleans, integer counts/codes, and the platform enum) is uploaded.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: runtime-home-isolation-smoke-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  isolation-smoke:
+    name: runtime-home-isolation (${{ matrix.os }})
+    if: github.repository == 'avibe-bot/avibe'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, ubuntu-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.7"
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+          prune-cache: true
+
+      - name: Sync isolated Python runtime dependencies
+        run: uv sync --python 3.12 --locked --no-install-project --no-dev
+
+      - name: Verify multi-home vibe stop and restart isolation
+        env:
+          EVIDENCE_PATH: ${{ runner.temp }}/runtime-home-isolation-${{ matrix.os }}.json
+        run: uv run --no-sync python scripts/smoke_runtime_home_isolation.py
+
+      - name: Upload closed-field isolation evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: runtime-home-isolation-${{ matrix.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/runtime-home-isolation-${{ matrix.os }}.json
+          if-no-files-found: error
+          retention-days: 7

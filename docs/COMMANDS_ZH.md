@@ -913,6 +913,7 @@ vibe agent run (--session-id <session_id> | --fork-session <session_id> | --fork
 - `--visible`
 - `--model`
 - `--reasoning-effort`
+- `--title`
 - `--close-after`
 - `--no-reply`
 - `--callback`、`--callback-session-id`、`--no-callback`（已弃用，不改变行为）

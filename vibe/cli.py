@@ -1393,6 +1393,11 @@ def _control_command(operation: str, args) -> int:
             "execution_unknown", f"`{command}` may have been applied; its result could not be confirmed",
             execution="execution_unknown",
         )
+    if operation.startswith("topic."):
+        from vibe.topic_cli import render_response
+
+        if render_response(args, response["payload"]):
+            return response["exit_code"]
     if operation.startswith("mail."):
         from vibe.mail_cli import render_response
 
@@ -2418,8 +2423,8 @@ def _agent_run_examples_text() -> str:
         """\
         Failed, canceled, or interrupted runs still notify the sender.
         --no-reply rejects --sync and new/forked Sessions.
-        --model, --reasoning-effort, --speed, --visible, --same-scope, --scope-id, and
-          --close-after apply only to a new or forked Session.
+        --model, --reasoning-effort, --speed, --title, --visible, --same-scope,
+          --scope-id, and --close-after apply only to a new or forked Session.
 
         Examples:
           vibe agent run --session-id sesk8m4q2p7x --queue --message 'Update docs next.'
@@ -5540,6 +5545,7 @@ def _reserve_forked_cli_session(
     authorization_context=None,
     self_fork: bool = False,
     after_message_id: Optional[str] = None,
+    agent_title: Optional[str] = None,
 ):
     from vibe.cli_agent import _reserve_forked_cli_session as _impl
 
@@ -5553,6 +5559,7 @@ def _reserve_forked_cli_session(
         authorization_context=authorization_context,
         self_fork=self_fork,
         after_message_id=after_message_id,
+        agent_title=agent_title,
     )
 
 
@@ -16022,7 +16029,9 @@ def build_parser():
     subparsers = parser.add_subparsers(dest="command")
     from vibe.cli_device_channel import add_device_parser
     from vibe.mail_cli import add_mail_parser
+    from vibe.topic_cli import add_topic_parser
 
+    add_topic_parser(subparsers)
     add_device_parser(subparsers)
     add_mail_parser(subparsers)
     # ``vibe mcp`` is dispatched from raw argv in ``main`` (server and tool names
@@ -16804,6 +16813,7 @@ def build_parser():
         const="foreground",
         help="Make the new Session user-facing",
     )
+    agent_run_parser.add_argument("--title", metavar="TITLE", help="Name the new or forked Session; people see its title")
     agent_run_parser.add_argument("--model", help="The new Session's model ('vibe agent models')")
     agent_run_parser.add_argument("--reasoning-effort", metavar="EFFORT", help="Its reasoning effort")
     agent_run_parser.add_argument("--speed", choices=SESSION_SPEED_CHOICES, metavar="SPEED", help="fast or standard")
@@ -18900,6 +18910,14 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("agent", "import"): "member",
     ("agent", "default"): "member",
     # Bots are the instance Owner's (docs/plans/bots.md D1); ``agent run --bot`` asks the same in the Bot service.
+    ("topic", "list"): "owner",
+    ("topic", "show"): "owner",
+    ("topic", "new"): "owner",
+    ("topic", "send"): "owner",
+    ("topic", "rename"): "owner",
+    ("topic", "archive"): "owner",
+    ("topic", "unarchive"): "owner",
+    ("topic", "read"): "owner",
     ("mail", "send"): "owner",
     ("mail", "read"): "owner",
     ("mail", "list"): "owner",
@@ -19116,6 +19134,12 @@ def _require_internal_activation_admission(command: str) -> None:
         sys.exit(1)
 
 
+def _topic_operation(args, invocation: _ServiceInvocation):
+    from core.handlers.topics import topic_operation
+
+    return topic_operation(args, invocation)
+
+
 def _mail_operation(args, invocation: _ServiceInvocation) -> dict:
     from core.handlers.mail import execute_mail
 
@@ -19127,6 +19151,7 @@ def _mail_operation(args, invocation: _ServiceInvocation) -> dict:
 #: invocation. A result is the payload, or a coroutine function to await when the
 #: command must still wait on other work; failures raise the command's error.
 _SERVICE_COMMANDS: dict[str, Callable[[Any, _ServiceInvocation], Any]] = {
+    **{f"topic.{verb}": _topic_operation for verb in ("list", "show", "new", "send", "rename", "archive", "unarchive", "read")},
     "mail.send": _mail_operation,
     "mail.list": _mail_operation,
     "mail.read": _mail_operation,
@@ -19304,6 +19329,8 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
         from vibe.cli_device_channel import cmd_device
 
         sys.exit(cmd_device(args))
+    if args.command == "topic":
+        sys.exit(_control_command(f"topic.{args.topic_command}", args))
     if args.command == "mail":
         sys.exit(_control_command(f"mail.{args.mail_command}", args))
     if args.command == "computer":
