@@ -57,16 +57,22 @@ def check_package(command: str, tag: str) -> None:
     append('GITHUB_OUTPUT', f'tested_sha256={pin}')
 
 
+def _mirror_request(path: str, method: str) -> urllib.request.Request:
+    # Cloudflare rejects the default Python-urllib agent for both GET and HEAD.
+    return urllib.request.Request(f'https://dl.avibe.bot/{path}', method=method,
+                                  headers={'User-Agent': 'avibe-windows-uia-gate/1'})
+
+
 def _mirror(path: str) -> bytes:
-    with urllib.request.urlopen(f'https://dl.avibe.bot/{path}', timeout=30) as response:
+    with urllib.request.urlopen(_mirror_request(path, 'GET'), timeout=30) as response:
         return response.read()
 
 
 def _require_no_mirror_object(tag: str) -> None:
     # An unindexed public object would still be a usable download URL.
-    url = f'https://dl.avibe.bot/releases/{tag}/{installer(tag)}'
+    request = _mirror_request(f'releases/{tag}/{installer(tag)}', 'HEAD')
     try:
-        with urllib.request.urlopen(urllib.request.Request(url, method='HEAD'), timeout=30):
+        with urllib.request.urlopen(request, timeout=30):
             raise ValueError('Windows installer already downloadable from the mirror')
     except urllib.error.HTTPError as exc:
         if exc.code != 404:

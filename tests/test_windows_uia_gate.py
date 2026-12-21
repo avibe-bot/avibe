@@ -1,8 +1,11 @@
 """Exercise Windows publication admission without executing the installer or using the network."""
 import hashlib
+import io
 import json
 import subprocess
 import sys
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 import pytest
@@ -64,6 +67,30 @@ def test_attach_rechecks_exe_against_signing_and_uia(tmp_path, fault):
                                'INSTALLER_SHA256': '' if fault == 'empty-pin' else DIGEST,
                                'TESTED_SHA256': {'empty-proof': '', 'wrong-proof': 'a' * 64}.get(fault, DIGEST)})
     assert (proc.returncode == 0) == (fault == 'none'), proc.stderr
+
+
+@pytest.mark.parametrize('status', [200, 403, 404])
+def test_mirror_readback_identifies_both_requests_and_only_accepts_404_for_absence(monkeypatch, status):
+    # The public mirror rejects Python-urllib's default User-Agent, including on HEAD.
+    requests = []
+
+    def open_request(request, timeout):
+        assert isinstance(request, urllib.request.Request)
+        assert request.get_header('User-agent') == 'avibe-windows-uia-gate/1'
+        requests.append((request.get_method(), request.full_url))
+        if request.get_method() == 'HEAD' and status != 200:
+            raise urllib.error.HTTPError(request.full_url, status, 'fixture', {}, None)
+        return io.BytesIO(b'index')
+
+    monkeypatch.setattr(urllib.request, 'urlopen', open_request)
+    assert gate._mirror('index/releases.json') == b'index'
+    if status == 404:
+        gate._require_no_mirror_object(TAG)
+    else:
+        with pytest.raises(ValueError if status == 200 else urllib.error.HTTPError):
+            gate._require_no_mirror_object(TAG)
+    assert requests == [('GET', 'https://dl.avibe.bot/index/releases.json'),
+                        ('HEAD', f'https://dl.avibe.bot/releases/{TAG}/{EXE}')]
 
 
 @pytest.mark.parametrize('fault', ['none', 'github-exe', 'github-manifest', 'mirror-exe', 'mirror-manifest',

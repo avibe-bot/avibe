@@ -744,6 +744,12 @@ def test_workflow_uv_pins_match_regression_tooling(workflow_name):
         assert cached_version == expected
 
 
+def test_windows_uia_uses_reviewed_setup_uv_pin():
+    job = _job("desktop-release.yml", "windows-uia")
+    installs = [s["uses"] for s in job["steps"] if s.get("uses", "").startswith("astral-sh/setup-uv@")]
+    assert installs == ["astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951"]
+
+
 def test_release_installer_job_provisions_the_same_uv_as_its_ci_consumer():
     job = _job("publish.yml", "build")
     lint = _job("lint.yml", "install-upgrade-shards")
