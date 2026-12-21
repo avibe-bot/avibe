@@ -468,6 +468,7 @@ def click_matching_element(
     label_substrings: tuple[str, ...] = (),
     require_frame: bool = False,
     verify_after: Callable[[list[AXNode]], bool] | None = None,
+    on_walk: Callable[[list[AXNode]], None] | None = None,
     settle_seconds: float = 1.5,
     allow_cgevent_fallback: bool = True,
 ) -> dict[str, Any]:
@@ -483,6 +484,8 @@ def click_matching_element(
     pairs = rt.walk_with_refs(app_el)
     try:
         nodes = [node for node, _ref in pairs]
+        if on_walk is not None:
+            on_walk(nodes)
         matched = match_nodes(
             nodes,
             roles=roles,
@@ -501,6 +504,8 @@ def click_matching_element(
             time.sleep(1.5)
             pairs = rt.walk_with_refs(app_el)
             nodes = [node for node, _ref in pairs]
+            if on_walk is not None:
+                on_walk(nodes)
             matched = match_nodes(
                 nodes,
                 roles=roles,
@@ -518,7 +523,10 @@ def click_matching_element(
             if verify_after is None:
                 return True
             time.sleep(settle_seconds)
-            return bool(verify_after(walk_app_ax_tree(pid)))
+            verified_nodes = walk_app_ax_tree(pid)
+            if on_walk is not None:
+                on_walk(verified_nodes)
+            return bool(verify_after(verified_nodes))
 
         outcome = dispatch_click_strategy(
             node=chosen_node,
