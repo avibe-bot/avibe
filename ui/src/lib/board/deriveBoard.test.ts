@@ -539,4 +539,60 @@ describe('deriveBoard', () => {
     expect(board.lanes[3]).toMatchObject({ key: 'cso', askCount: 1, asksTruncated: true });
     expect(board.lanes[0]).toMatchObject({ key: 'pub', askCount: 0, asksTruncated: true });
   });
+
+  it('uses top-level total as given (including when synthesized cards are present) and passes one-level fields to BoardCard while deriveGlance tolerates them unchanged', () => {
+    const bots = [bot('pm', '产品经理', '带队中')];
+    const sessions: BoardSession[] = [
+      session('lead_1', 'pm', 'go', {
+        title: '主控任务',
+        under: ['s', 'g', 'g', 'd'],
+        under_total: 25,
+        under_counts: { s: 1, g: 2, w: 0, d: 22 },
+        synthesized: true,
+      }),
+      session('risen_1', 'pm', 'wait', {
+        title: '深层等待',
+        dispatched_by_title: '主控任务',
+        risen: true,
+        blocked: true,
+        asks_open: 1,
+      }),
+    ];
+
+    const boardWithTotal = deriveBoard({ bots, sessions, asks: [], total: 331 });
+    expect(boardWithTotal.totalSessions).toBe(331);
+    expect(boardWithTotal.counts).toEqual({ stuck: 0, go: 1, wait: 1, done: 0 });
+    expect(boardWithTotal.lanes[0]!.columns.go.sessions[0]).toMatchObject({
+      id: 'lead_1',
+      under: ['s', 'g', 'g', 'd'],
+      underTotal: 25,
+      underCounts: { s: 1, g: 2, w: 0, d: 22 },
+      risen: false,
+      synthesized: true,
+    });
+    expect(boardWithTotal.lanes[0]!.columns.wait.sessions[0]).toMatchObject({
+      id: 'risen_1',
+      parent: '主控任务',
+      risen: true,
+      under: [],
+      underTotal: 0,
+      hold: true,
+    });
+
+    // When synthesized cards exist, server `total` can be smaller than rendered card count: use `total` as given.
+    const boardSynthesizedTotal = deriveBoard({ bots, sessions, asks: [], total: 1 });
+    expect(boardSynthesizedTotal.totalSessions).toBe(1);
+
+    // When top-level `total` is omitted, fall back to rendered card count.
+    const boardWithoutTotal = deriveBoard({ bots, sessions, asks: [] });
+    expect(boardWithoutTotal.totalSessions).toBe(2);
+
+    // deriveGlance tolerates the new fields unchanged: a card is a card, column from `state`.
+    const glance = deriveGlance({ bots, sessions, asks: [] });
+    expect(glance.visible).toBe(true);
+    expect(glance.lanes[0]!.columns.map((c) => [c.phase, c.dots.map((d) => d.sessionId)])).toEqual([
+      ['go', ['lead_1']],
+      ['wait', ['risen_1']],
+    ]);
+  });
 });

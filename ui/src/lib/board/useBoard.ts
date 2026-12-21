@@ -6,7 +6,12 @@ import { getLocalSnapshotEpoch } from '@/lib/localSnapshots';
 import { useRouteSurfaceActive } from '@/lib/routeSurfaceActivity';
 import { useLatestRef } from '@/lib/useLatestRef';
 
-import { boardFeedApi, type BoardBot, type BoardSession } from './boardFeed';
+import {
+  boardFeedApi,
+  type BoardBot,
+  type BoardOmittedByState,
+  type BoardSession,
+} from './boardFeed';
 import { subscribeLocalEnvelopeMutation } from './envelopesApi';
 import {
   createReadThrottle,
@@ -28,6 +33,14 @@ export interface UseBoardResult {
   loading: boolean;
   bots: BoardBot[];
   sessions: BoardSession[];
+  /** True uncapped Session count today when provided by `GET /api/board`; undefined when absent. */
+  total?: number;
+  /** Count of Sessions omitted by the server cap; 0 when absent. */
+  omitted: number;
+  /** True when the server truncated the feed response; false when absent. */
+  truncated: boolean;
+  /** Optional per-state omitted counts when provided by the server. */
+  omittedByState?: BoardOmittedByState;
   /** Re-read `GET /api/board`. */
   refresh: () => Promise<void>;
 }
@@ -38,6 +51,10 @@ const EMPTY_SESSIONS: BoardSession[] = [];
 interface BoardSnapshot {
   bots: BoardBot[];
   sessions: BoardSession[];
+  total?: number;
+  omitted: number;
+  truncated: boolean;
+  omittedByState?: BoardOmittedByState;
 }
 
 interface BoardStoreState {
@@ -45,6 +62,10 @@ interface BoardStoreState {
   loading: boolean;
   bots: BoardBot[];
   sessions: BoardSession[];
+  total?: number;
+  omitted: number;
+  truncated: boolean;
+  omittedByState?: BoardOmittedByState;
 }
 
 interface BoardConsumer {
@@ -94,6 +115,10 @@ class BoardStore {
       loading: !initialCache,
       bots: initialCache?.bots ?? EMPTY_BOTS,
       sessions: initialCache?.sessions ?? EMPTY_SESSIONS,
+      total: initialCache?.total,
+      omitted: initialCache?.omitted ?? 0,
+      truncated: initialCache?.truncated ?? false,
+      omittedByState: initialCache?.omittedByState,
     };
     this.throttle = createReadThrottle({
       run: () => this.performFetch(),
@@ -202,6 +227,10 @@ class BoardStore {
           serverEnabled: null,
           bots: EMPTY_BOTS,
           sessions: EMPTY_SESSIONS,
+          total: undefined,
+          omitted: 0,
+          truncated: false,
+          omittedByState: undefined,
         });
         this.throttle.request('bypass');
       },
@@ -238,19 +267,25 @@ class BoardStore {
           loading: false,
           bots: EMPTY_BOTS,
           sessions: EMPTY_SESSIONS,
+          total: undefined,
+          omitted: 0,
+          truncated: false,
+          omittedByState: undefined,
         });
       } else {
-        boardCache.write(
-          this.cacheOwner,
-          this.principal,
-          { bots: result.bots, sessions: result.sessions },
-          readEpoch,
-        );
+        const snapshot: BoardSnapshot = {
+          bots: result.bots,
+          sessions: result.sessions,
+          total: result.total,
+          omitted: result.omitted ?? 0,
+          truncated: result.truncated ?? false,
+          omittedByState: result.omitted_by_state,
+        };
+        boardCache.write(this.cacheOwner, this.principal, snapshot, readEpoch);
         this.setState({
           serverEnabled: true,
           loading: false,
-          bots: result.bots,
-          sessions: result.sessions,
+          ...snapshot,
         });
       }
     } catch (error) {
@@ -303,7 +338,16 @@ function initialBoardState(
   api: object,
 ): BoardStoreState {
   if (!callerEnabled) {
-    return { serverEnabled: null, loading: false, bots: EMPTY_BOTS, sessions: EMPTY_SESSIONS };
+    return {
+      serverEnabled: null,
+      loading: false,
+      bots: EMPTY_BOTS,
+      sessions: EMPTY_SESSIONS,
+      total: undefined,
+      omitted: 0,
+      truncated: false,
+      omittedByState: undefined,
+    };
   }
   const existing = peekBoardStore(connectWorkbenchEvents, principal);
   if (existing) return existing.getState();
@@ -313,6 +357,10 @@ function initialBoardState(
     loading: !cached,
     bots: cached?.bots ?? EMPTY_BOTS,
     sessions: cached?.sessions ?? EMPTY_SESSIONS,
+    total: cached?.total,
+    omitted: cached?.omitted ?? 0,
+    truncated: cached?.truncated ?? false,
+    omittedByState: cached?.omittedByState,
   };
 }
 
@@ -381,6 +429,10 @@ export function useBoard(options: UseBoardOptions = {}): UseBoardResult {
     loading: callerEnabled ? storeState.loading : false,
     bots: isEnabled ? storeState.bots : EMPTY_BOTS,
     sessions: isEnabled ? storeState.sessions : EMPTY_SESSIONS,
+    total: isEnabled ? storeState.total : undefined,
+    omitted: isEnabled ? storeState.omitted : 0,
+    truncated: isEnabled ? storeState.truncated : false,
+    omittedByState: isEnabled ? storeState.omittedByState : undefined,
     refresh,
   };
 }

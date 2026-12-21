@@ -7,9 +7,12 @@ import type { BotAvatar } from '@/lib/bots';
 import {
   BOARD_PHASES,
   OTHER_SESSIONS_LANE_KEY,
+  countUnderLetters,
   type BoardBot,
   type BoardPhase,
   type BoardSession,
+  type BoardUnderCounts,
+  type BoardUnderLetter,
 } from './boardFeed';
 import { askCounts, listed, open } from './groupAsks';
 import type { EnvelopeRow } from './types';
@@ -70,6 +73,16 @@ export interface BoardCard {
   stateAt: string;
   /** Dispatching Session's title when another Session dispatched this one; null otherwise. */
   parent: string | null;
+  /** True when a deeper Session rose to its Bot's lane as a card of its own (renders 「X 派出」). */
+  risen?: boolean;
+  /** Subtree Session states today in display order, capped at 60. */
+  under?: readonly BoardUnderLetter[];
+  /** True uncapped count of Sessions in this card's subtree today. */
+  underTotal?: number;
+  /** Uncapped per-state counts of Sessions in this card's subtree today. */
+  underCounts?: BoardUnderCounts;
+  /** True for a first-level lead with no Turn today whose descendants ran today. */
+  synthesized?: boolean;
   /** True strictly when `session.blocked === true` on the board feed (renders the flat warm dot and solid card). */
   hold: boolean;
   /** True when `hold` is true, `session.asks_open > 0`, or this Session has an open unanswered reply ask (renders 「找你」 on full or dense cards). */
@@ -124,6 +137,8 @@ export interface DeriveBoardInput {
   asks: readonly EnvelopeRow[];
   /** True when `GET /api/inbox/envelopes` reported `truncated: true`. */
   asksTruncated?: boolean;
+  /** True uncapped Session count today when provided by `GET /api/board` (used as given for header count). */
+  total?: number;
   avatarFor?: (handle: string) => BotAvatar | null;
   nameFor?: (handle: string, fallback: string) => string;
   /** Localized display name for the 「其他会话」 lane (optional; views fall back to `t('live.asks.others')`). */
@@ -158,6 +173,15 @@ function buildLaneColumns(
           hold ||
           (session.asks_open ?? 0) > 0 ||
           openAskSessionIds.has(session.session_id);
+        const under = session.under ?? [];
+        const underCounts = session.under_counts ?? countUnderLetters(under);
+        const countsSum = underCounts.s + underCounts.g + underCounts.w + underCounts.d;
+        const underTotal =
+          typeof session.under_total === 'number' &&
+          Number.isFinite(session.under_total) &&
+          session.under_total >= 0
+            ? Math.max(Math.floor(session.under_total), under.length)
+            : Math.max(countsSum, under.length);
         return {
           index,
           card: {
@@ -168,6 +192,11 @@ function buildLaneColumns(
             waitsOn: trimOrNull(session.waits_on),
             stateAt: session.state_at,
             parent: trimOrNull(session.dispatched_by_title),
+            risen: session.risen === true,
+            under,
+            underTotal,
+            underCounts,
+            synthesized: session.synthesized === true,
             hold,
             hasAsk,
           },
@@ -217,6 +246,7 @@ export function deriveBoard({
   sessions,
   asks,
   asksTruncated = false,
+  total,
   avatarFor,
   nameFor,
   otherName,
@@ -286,9 +316,13 @@ export function deriveBoard({
     });
   }
 
-  const totalSessions = counts.stuck + counts.go + counts.wait + counts.done;
+  const renderedSessions = counts.stuck + counts.go + counts.wait + counts.done;
+  const totalSessions =
+    typeof total === 'number' && Number.isFinite(total) && total >= 0
+      ? Math.floor(total)
+      : renderedSessions;
   const botCount = lanes.filter((lane) => lane.bot !== null).length;
-  const visible = lanes.length > 0 && (totalSessions > 0 || listedAskTotal > 0);
+  const visible = lanes.length > 0 && (renderedSessions > 0 || listedAskTotal > 0);
 
   return {
     lanes,

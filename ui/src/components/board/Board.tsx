@@ -27,6 +27,7 @@ import { useMotionPreference } from '@/lib/motion';
 import { formatRelativeTime } from '@/lib/relativeTime';
 
 import { BoardPhaseTravel } from './BoardPhaseTravel';
+import { DotRow } from './DotRow';
 import { HandleWords } from './Glance';
 import { PhaseDot, PhaseMark } from './PhaseDot';
 
@@ -123,13 +124,27 @@ export function SessionCard({
       {t('live.card.finds')}
     </span>
   ) : null;
+  const showFrom = session.risen === true && Boolean(session.parent);
+  const hasUnder = Boolean(session.under && session.under.length > 0);
+  const underRow = hasUnder ? (
+    <div className="pl-4 pt-1 pb-0.5">
+      <DotRow
+        under={session.under!}
+        counts={session.underCounts}
+        total={session.underTotal}
+        sessionId={session.id}
+        still={still}
+      />
+    </div>
+  ) : null;
 
   let cardClassName: string;
   let content: React.ReactNode;
 
   if (dense) {
-    const subtitle =
-      session.phase === 'wait' && session.waitsOn
+    const subtitle = showFrom
+      ? t('live.card.from', { who: session.parent! })
+      : session.phase === 'wait' && session.waitsOn
         ? t('live.card.waitFor', { what: session.waitsOn })
         : session.line;
     cardClassName = clsx(
@@ -158,6 +173,7 @@ export function SessionCard({
           {finds}
         </div>
         {subtitle && <span className="truncate pl-4 text-scope-meta text-muted">{subtitle}</span>}
+        {underRow}
       </>
     );
   } else {
@@ -200,12 +216,13 @@ export function SessionCard({
             {t('live.card.stuckOn', { what: session.waitsOn })}
           </p>
         )}
-        {session.parent && (
+        {showFrom && (
           <span className="flex min-w-0 items-center gap-1 text-scope-meta text-muted">
             <CornerDownRight className="size-3 shrink-0" />
-            <span className="truncate">{t('live.card.from', { who: session.parent })}</span>
+            <span className="truncate">{t('live.card.from', { who: session.parent! })}</span>
           </span>
         )}
+        {underRow}
       </>
     );
   }

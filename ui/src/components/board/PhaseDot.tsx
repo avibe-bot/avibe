@@ -72,8 +72,10 @@ export interface PhaseDotProps {
   phase: BoardPhase;
   /** True when the Session has an open `when=blocked` envelope: draws the flat warm dot. */
   hold?: boolean;
-  /** Session id for staggering the working dot's pulse phase. */
+  /** Session id for staggering the working dot's pulse phase and tagging top-level dots. */
   sessionId?: string;
+  /** Optional pulse stagger seed when a dot should not carry `data-live-session` (e.g. inside `DotRow`). */
+  pulseKey?: string;
   /** Render still at full opacity (e.g. static captures). */
   still?: boolean;
   className?: string;
@@ -88,6 +90,7 @@ export function PhaseDot({
   phase,
   hold = false,
   sessionId,
+  pulseKey,
   still = false,
   className,
 }: PhaseDotProps) {
@@ -97,7 +100,7 @@ export function PhaseDot({
       aria-hidden="true"
       data-phase={hold ? 'blocked' : phase}
       data-live-session={sessionId}
-      style={pulsing ? pulseDelayStyle(sessionId) : undefined}
+      style={pulsing ? pulseDelayStyle(pulseKey ?? sessionId) : undefined}
       className={clsx(
         'inline-block size-1.5 shrink-0 rounded-full',
         hold ? 'bg-warm' : LOOK[phase],
