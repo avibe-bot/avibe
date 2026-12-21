@@ -459,7 +459,7 @@ def required_workbench_event_role(event_type: str) -> str:
     not exposed to remote Members or Viewers before their policy is defined.
     """
 
-    if event_type == "room.message":
+    if event_type in {"room.message", "topic.updated"}:
         return "owner"
     if event_type in _VIEWER_WORKBENCH_EVENTS:
         return "viewer"
@@ -475,7 +475,7 @@ def can_receive_workbench_event(
     """Return whether an SSE subscriber may receive a workbench event."""
 
     try:
-        if event_type == "room.message":
+        if event_type in {"room.message", "topic.updated"}:
             require_room_owner(context)
         else:
             require_instance_role(context, required_workbench_event_role(event_type))
@@ -826,7 +826,7 @@ def http_authorization_policy(
     if (normalized_method == 'POST' and device_channel_release.SHIPS_V1
             and path in {'/api/devices/self/link', '/api/devices/self/health-approval'}):
         return HttpAuthorizationPolicy('viewer')  # Signed SID/installation checked by the handler.
-    if _path_in_namespaces(path, ("/api/rooms",)):
+    if _path_in_namespaces(path, ("/api/rooms", "/api/topics")):
         return HttpAuthorizationPolicy("owner")
     if path == "/api/platforms/connected-accounts":
         # Live IM identities are not part of the Viewer-readable platform catalog.

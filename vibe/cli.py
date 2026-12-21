@@ -1393,6 +1393,11 @@ def _control_command(operation: str, args) -> int:
             "execution_unknown", f"`{command}` may have been applied; its result could not be confirmed",
             execution="execution_unknown",
         )
+    if operation.startswith("topic."):
+        from vibe.topic_cli import render_response
+
+        if render_response(args, response["payload"]):
+            return response["exit_code"]
     if operation.startswith("mail."):
         from vibe.mail_cli import render_response
 
@@ -16024,7 +16029,9 @@ def build_parser():
     subparsers = parser.add_subparsers(dest="command")
     from vibe.cli_device_channel import add_device_parser
     from vibe.mail_cli import add_mail_parser
+    from vibe.topic_cli import add_topic_parser
 
+    add_topic_parser(subparsers)
     add_device_parser(subparsers)
     add_mail_parser(subparsers)
     # ``vibe mcp`` is dispatched from raw argv in ``main`` (server and tool names
@@ -18903,6 +18910,14 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("agent", "import"): "member",
     ("agent", "default"): "member",
     # Bots are the instance Owner's (docs/plans/bots.md D1); ``agent run --bot`` asks the same in the Bot service.
+    ("topic", "list"): "owner",
+    ("topic", "show"): "owner",
+    ("topic", "new"): "owner",
+    ("topic", "send"): "owner",
+    ("topic", "rename"): "owner",
+    ("topic", "archive"): "owner",
+    ("topic", "unarchive"): "owner",
+    ("topic", "read"): "owner",
     ("mail", "send"): "owner",
     ("mail", "read"): "owner",
     ("mail", "list"): "owner",
@@ -19119,6 +19134,12 @@ def _require_internal_activation_admission(command: str) -> None:
         sys.exit(1)
 
 
+def _topic_operation(args, invocation: _ServiceInvocation):
+    from core.handlers.topics import topic_operation
+
+    return topic_operation(args, invocation)
+
+
 def _mail_operation(args, invocation: _ServiceInvocation) -> dict:
     from core.handlers.mail import execute_mail
 
@@ -19130,6 +19151,7 @@ def _mail_operation(args, invocation: _ServiceInvocation) -> dict:
 #: invocation. A result is the payload, or a coroutine function to await when the
 #: command must still wait on other work; failures raise the command's error.
 _SERVICE_COMMANDS: dict[str, Callable[[Any, _ServiceInvocation], Any]] = {
+    **{f"topic.{verb}": _topic_operation for verb in ("list", "show", "new", "send", "rename", "archive", "unarchive", "read")},
     "mail.send": _mail_operation,
     "mail.list": _mail_operation,
     "mail.read": _mail_operation,
@@ -19307,6 +19329,8 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
         from vibe.cli_device_channel import cmd_device
 
         sys.exit(cmd_device(args))
+    if args.command == "topic":
+        sys.exit(_control_command(f"topic.{args.topic_command}", args))
     if args.command == "mail":
         sys.exit(_control_command(f"mail.{args.mail_command}", args))
     if args.command == "computer":

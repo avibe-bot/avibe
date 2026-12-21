@@ -233,6 +233,7 @@ def claim(engine: Engine, call: CallInstance, receipt: dict | None = None, *, re
     owner = (messages.c.id == call.response_id, messages.c.session_id == call.session_id,
              messages.c.context_seq == call.response_seq, messages.c.author == "agent")
     previous = func.json_extract(meta, path)
+    topic_message = None
     with engine.begin() as conn:
         room_send = receipt and receipt.get('ok') and receipt['room'].startswith('avibe::channel::')
         evidence = receipt or {'ok': False, 'code': 'uncertain'}
@@ -261,8 +262,10 @@ def claim(engine: Engine, call: CallInstance, receipt: dict | None = None, *, re
             if topic_id and receipt.get('message_id'):
                 from core.topics import record_bot_reply
 
-                record_bot_reply(conn, topic_id, receipt, receipt_key=f'{call.response_id}:{path}',
-                                 text=room_envelope[0] if room_envelope else room_text, reply_to=reply_to)
+                topic_message = record_bot_reply(
+                    conn, topic_id, receipt, receipt_key=f'{call.response_id}:{path}',
+                    text=room_envelope[0] if room_envelope else room_text, reply_to=reply_to,
+                )
             if room_envelope:
                 from core.message_mirror import persist_room_envelope
 
@@ -271,6 +274,12 @@ def claim(engine: Engine, call: CallInstance, receipt: dict | None = None, *, re
                     # One model response can contain several independent reply calls.
                     value = json.dumps({**evidence, 'silent_envelope': observation})
                     conn.execute(messages.update().where(*owner).values(metadata_json=func.json_set(meta, path, value)))
-            return None
-        saved = conn.scalar(select(previous).where(*owner))
-        return _public_receipt(saved) if saved else {"ok": False, "code": "bot_unavailable"}
+        else:
+            saved = conn.scalar(select(previous).where(*owner))
+            return _public_receipt(saved) if saved else {"ok": False, "code": "bot_unavailable"}
+    if topic_message:
+        from core.inbox_events import bus
+        from core.topics import publish_topic_message
+
+        publish_topic_message(bus, topic_id, topic_message)
+    return None

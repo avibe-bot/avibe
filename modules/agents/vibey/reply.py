@@ -90,8 +90,8 @@ class ReplyTool:
                 )
                 if failure:
                     return receipt_result(failure)
-                if 'message_id' not in receipt:
-                    return receipt_result(receipt)  # A silent close has no room event.
+                if 'message_id' not in receipt or receipt['room'].startswith('avibe::channel::top_'):
+                    return receipt_result(receipt)  # Silent close or topic (claim published its own hint).
                 try:
                     bus.publish("room.message", {"room": receipt["room"], "message_id": receipt["message_id"], "direction": "out"})
                 except Exception:
