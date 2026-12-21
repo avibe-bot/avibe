@@ -1622,3 +1622,16 @@ def test_run_rc8_proof_does_not_run_r7_for_a_pre_fix_tag(monkeypatch, tmp_path):
     assert r7["id"] == "R7" and r7["status"] == "not_run"
     assert evidence.data["verdicts"]["r7_old_install_uninstall_after_takeover"] == "not_run"
     assert "| R7 | NOT_RUN |" in evidence.data["rc8_proof_markdown"]
+
+
+def test_r7_expects_the_lines_the_installer_prints():
+    """R7 compares install.sh's user-facing lines; they must be the ones install.sh prints."""
+    source = (rc8.REPO_ROOT / "install.sh").read_text(encoding="utf-8")
+    for line in (
+        rc8.R7_REFUSAL_HEADER,
+        rc8.R7_QUIT_LINE,
+        rc8.R7_STOP_THEM_LINE,
+        rc8.R7_KEPT_RUNNING_LINE,
+        rc8.R7_TRAMPOLINE_MARKER_LINE,
+    ):
+        assert line.strip() in source
