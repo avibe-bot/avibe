@@ -1277,54 +1277,41 @@ def _observe_r3_relaunch(
     copy: dict[str, Any],
     timeout: float = 35.0,
     settle_seconds: float = 2.0,
-    now_fn: Any = time.monotonic,
-    sleep_fn: Any = time.sleep,
-    walk_ax_fn: Any = None,
-    activate_fn: Any = None,
-    click_decline_fn: Any = None,
 ) -> dict[str, Any]:
     """Observe R3 post-recovery relaunch AX state strictly across every walked tree.
 
-    Requires the unrecovered-card copy to stay absent in EVERY walked tree.
+    Requires the unrecovered-card copy to stay absent in EVERY walked tree
+    (including the verification walk inside `click_matching_element`).
     If the settled AX tree has `< MIN_WORKBENCH_WEB_NODES` because the normal Ask
     modal opened over the live Workbench (Radix Dialog sets `aria-hidden="true"`
     on background Workbench nodes because `offer_dismissed` stays `false` after a
     rolled-back take-over), clicks "Not now" and requires `>= MIN_WORKBENCH_WEB_NODES`
     Workbench nodes afterwards with the Ask dialog closed and unrecovered card absent.
     """
-    walk_ax = walk_ax_fn or ax_helper.walk_app_ax_tree
-    activate = activate_fn or ax_helper.activate_app
-
-    def _default_click_decline() -> dict[str, Any]:
-        return ax_helper.click_matching_element(
-            pid,
-            roles=frozenset({"AXButton"}),
-            in_web_area=True,
-            label_substrings=(copy["dialog_decline"].lower(),),
-            require_frame=True,
-            verify_after=lambda nodes: not _contains_label(nodes, copy["dialog_title"]),
-            settle_seconds=1.5,
-        )
-
-    click_decline = click_decline_fn or _default_click_decline
     unrecovered_seen_ever = False
 
-    def _walk_and_track() -> list[Any]:
+    def _track_nodes(nodes: list[Any]) -> list[Any]:
         nonlocal unrecovered_seen_ever
-        nodes = walk_ax(pid)
         if _has_unrecovered_cli_card(nodes, copy):
             unrecovered_seen_ever = True
         return nodes
 
-    activate(pid)
-    deadline = now_fn() + timeout
-    while now_fn() < deadline:
+    def _walk_and_track() -> list[Any]:
+        return _track_nodes(ax_helper.walk_app_ax_tree(pid))
+
+    def _verify_decline(nodes: list[Any]) -> bool:
+        _track_nodes(nodes)
+        return not _contains_label(nodes, copy["dialog_title"])
+
+    ax_helper.activate_app(pid)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
         nodes = _walk_and_track()
         if sum(1 for n in nodes if n.in_web_area) >= MIN_WORKBENCH_WEB_NODES or _has_ask_dialog(nodes, copy):
             break
-        sleep_fn(1.2)
+        time.sleep(1.2)
 
-    sleep_fn(settle_seconds)
+    time.sleep(settle_seconds)
     settled_nodes = _walk_and_track()
     relaunch_workbench_nodes = sum(1 for n in settled_nodes if n.in_web_area)
     relaunch_ask_dialog_visible = _has_ask_dialog(settled_nodes, copy)
@@ -1332,11 +1319,19 @@ def _observe_r3_relaunch(
     relaunch_post_dismiss_workbench_nodes = 0
 
     if relaunch_workbench_nodes < MIN_WORKBENCH_WEB_NODES and relaunch_ask_dialog_visible:
-        decline_res = click_decline()
+        decline_res = ax_helper.click_matching_element(
+            pid,
+            roles=frozenset({"AXButton"}),
+            in_web_area=True,
+            label_substrings=(copy["dialog_decline"].lower(),),
+            require_frame=True,
+            verify_after=_verify_decline,
+            settle_seconds=1.5,
+        )
         if bool(decline_res.get("clicked")):
-            post_deadline = now_fn() + 10.0
+            post_deadline = time.monotonic() + 10.0
             post_nodes: list[Any] = []
-            while now_fn() < post_deadline:
+            while time.monotonic() < post_deadline:
                 post_nodes = _walk_and_track()
                 relaunch_post_dismiss_workbench_nodes = sum(1 for n in post_nodes if n.in_web_area)
                 if (
@@ -1345,7 +1340,7 @@ def _observe_r3_relaunch(
                 ):
                     relaunch_ask_dismissed = True
                     break
-                sleep_fn(0.5)
+                time.sleep(0.5)
 
     return {
         "relaunch_workbench_nodes": relaunch_workbench_nodes,

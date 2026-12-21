@@ -574,9 +574,12 @@ def test_r3_fault_injection_waits_for_stop_script_ok_and_fails_closed_if_missed(
     assert att_late.is_dir()
 
 
-def test_r3_relaunch_predicate_and_observer_strict_negative_and_positive():
+def test_r3_relaunch_predicate_and_observer_strict_negative_and_positive(monkeypatch: pytest.MonkeyPatch):
     """R3 relaunch allows direct Workbench (>=25) OR Ask-over-Workbench dismissed to >=25,
-    while failing closed on unrecovered card in any walked tree, blank tree, or failed Ask dismissal."""
+    while failing closed on unrecovered card in any walked tree (including click verify_after),
+    blank tree, or failed Ask dismissal."""
+    from scripts import macos_ax_helper as ax_helper
+
     copy = rc8.load_rc8_i18n_contract(rc8.REPO_ROOT)
     base_kw = dict(
         ask_seen=True,
@@ -605,7 +608,12 @@ def test_r3_relaunch_predicate_and_observer_strict_negative_and_positive():
     blank_nodes = [_ax_text(f"blank-{i}") for i in range(5)]
     unrecovered_nodes = [_ax_text(copy["unrecovered_cli_do"]), _ax_text(copy["unrecovered_cli_why"])]
 
-    def run_obs(walks: list[list[object]], *, click_ok: bool = True) -> dict[str, object]:
+    def run_obs(
+        walks: list[list[object]],
+        *,
+        click_ok: bool = True,
+        verify_walk: list[object] | None = None,
+    ) -> dict[str, object]:
         clock = [0.0]
         idx = [0]
 
@@ -614,17 +622,19 @@ def test_r3_relaunch_predicate_and_observer_strict_negative_and_positive():
             idx[0] += 1
             return cur
 
-        return rc8._observe_r3_relaunch(
-            pid=1234,
-            copy=copy,
-            timeout=5.0,
-            settle_seconds=1.0,
-            now_fn=lambda: clock[0],
-            sleep_fn=lambda dt: clock.__setitem__(0, clock[0] + dt),
-            walk_ax_fn=walk_ax,
-            activate_fn=lambda _pid: True,
-            click_decline_fn=lambda: {"clicked": click_ok, "method": "ax_press" if click_ok else "none"},
-        )
+        def fake_click(_pid: int, **kwargs: object) -> dict[str, object]:
+            verify_after = kwargs.get("verify_after")
+            if click_ok and callable(verify_after):
+                verify_after(verify_walk if verify_walk is not None else workbench_nodes)
+            return {"clicked": click_ok, "method": "ax_press" if click_ok else "none"}
+
+        monkeypatch.setattr(rc8.time, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(rc8.time, "sleep", lambda dt: clock.__setitem__(0, clock[0] + dt))
+        monkeypatch.setattr(ax_helper, "activate_app", lambda _pid: True)
+        monkeypatch.setattr(ax_helper, "walk_app_ax_tree", walk_ax)
+        monkeypatch.setattr(ax_helper, "click_matching_element", fake_click)
+
+        return rc8._observe_r3_relaunch(pid=1234, copy=copy, timeout=5.0, settle_seconds=1.0)
 
     # Positive 1: Ask modal appears over live Workbench after settle (18 nodes);
     # dismissing via "Not now" reveals >= 25 Workbench nodes with unrecovered card absent.
@@ -665,7 +675,19 @@ def test_r3_relaunch_predicate_and_observer_strict_negative_and_positive():
         rc8.evaluate_r3_unrecovered_fault_and_recovery(**base_kw, **obs_click_fail)
     assert click_fail_exc.value.reason == "r3_relaunch_returned_to_unrecovered_card"
 
-    # Negative 4: unrecovered card appears after dismissing Ask modal -> fails closed.
+    # Negative 4a: unrecovered card appears during click_matching_element's verify_after walk
+    # even though subsequent observer walk returns Workbench -> fails closed.
+    obs_unrec_verify = run_obs(
+        [workbench_nodes, ask_nodes, workbench_nodes],
+        click_ok=True,
+        verify_walk=unrecovered_nodes,
+    )
+    assert obs_unrec_verify["relaunch_unrecovered_card_absent"] is False
+    with pytest.raises(attach.AttachAssertionError) as unrec_verify_exc:
+        rc8.evaluate_r3_unrecovered_fault_and_recovery(**base_kw, **obs_unrec_verify)
+    assert unrec_verify_exc.value.reason == "r3_relaunch_returned_to_unrecovered_card"
+
+    # Negative 4b: unrecovered card appears after dismissing Ask modal -> fails closed.
     obs_unrec_after = run_obs([workbench_nodes, ask_nodes, unrecovered_nodes + workbench_nodes], click_ok=True)
     assert obs_unrec_after["relaunch_unrecovered_card_absent"] is False
     with pytest.raises(attach.AttachAssertionError) as unrec_after_exc:
