@@ -6142,11 +6142,13 @@ def test_definite_handler_prewrite_exit_requeues_through_terminal_boundary(
     assert turn["settled_by"] == "no_terminal_result"
 
 
+@pytest.mark.parametrize("contended", [False, True])
 @pytest.mark.parametrize("input_fate", ["held", "requeued", "retired"])
 def test_a_prewrite_failure_notice_settles_its_turn_as_unwritten(
     managers,
     monkeypatch,
     input_fate,
+    contended,
 ) -> None:
     """A failure reported before the backend was reached (its Agent is disabled) ends
     with a failure notice, whose terminal write cannot land on a start never accepted.
@@ -6185,6 +6187,26 @@ def test_a_prewrite_failure_notice_settles_its_turn_as_unwritten(
             dispatch_text="hello",
         )
 
+    manager.controller.emit_agent_message = AsyncMock()
+    if contended:
+        terminalize = manager._run_terminalize_transaction
+        attempts = []
+
+        def contend_once(**kwargs):
+            if kwargs["evidence_kind"] != "terminal_result":
+                return terminalize(**kwargs)
+            if not attempts:
+                # Hold a real writer just for the runner's first terminal write.
+                with engine.connect() as blocker:
+                    blocker.exec_driver_sql("BEGIN IMMEDIATE")
+                    tx = terminalize(**kwargs)
+            else:
+                tx = terminalize(**kwargs)
+            attempts.append((tx.contended, tx.start_acceptance_unproven))
+            return tx
+
+        monkeypatch.setattr(manager, "_run_terminalize_transaction", contend_once)
+
     async def failure_notice_before_backend(_controller, context, *_args, **_kwargs):
         set_dispatch_phase(context, DISPATCH_PHASE_PREWRITE)
         if input_fate == "held":
@@ -6222,16 +6244,21 @@ def test_a_prewrite_failure_notice_settles_its_turn_as_unwritten(
 
     asyncio.run(run())
 
+    if contended:
+        assert attempts == [(True, False), (False, True)]
+    assert "ses_fsm" not in manager.in_flight
+    assert turn_id not in manager._pending_terminals
+    with engine.connect() as conn:
+        turn = delivery_store.get_turn(conn, turn_id)
+    assert turn is not None
+    assert (turn["state"], turn["terminal_outcome"]) == ("terminal", "not_written")
+    assert turn["start_receipt_outcome"] == "not_written"
     row = _row(engine, delivery_id)
     assert row["state"] == ("retired" if input_fate == "retired" else "queued")
     # An open Workbench view drops a retired input from its queue strip.
     if input_fate == "retired":
         assert "ses_fsm" in queue_updates
     assert delivery_store.requires_explicit_start_retry(row) is (input_fate == "held")
-    with engine.connect() as conn:
-        turn = delivery_store.get_turn(conn, turn_id)
-    assert turn is not None
-    assert (turn["state"], turn["terminal_outcome"]) == ("terminal", "not_written")
 
 
 @pytest.mark.parametrize("with_terminal_commit, stopped", [(True, False), (False, False), (False, True)])
