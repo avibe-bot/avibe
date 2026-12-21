@@ -283,6 +283,68 @@ export function evaluateReducedCrossfade(p: number): {
   };
 }
 
+/**
+ * Opacity curves for phone shell chrome and backdrop during pull-open / close flights (C9b):
+ * - Inbox chrome (`[data-live-inbox-chrome]`: search field, filter, rows) and the mobile tab bar
+ *   (`[data-mobile-tab-bar]`) count as "what only the summary has" and go out on `1 - ss(0, 0.35)`.
+ * - In scrolled phone `noPairMode`, the brand bar outlasts the summary: it stays whole (`1`) until
+ *   the summary is out (`p = 0.35`) and fades on `1 - ss(0.35, 0.5)`, while the board title enters
+ *   from `0.5` so nothing meets; the full-screen backdrop waits until `0.5` (`ss(0.5, 1)`) so it
+ *   never washes out the brand bar early and sits at `1` on settle.
+ * - From the top of the summary (`noPairMode === false`), the backdrop stays on `ss(0, 0.45)` and
+ *   the brand bar is untouched (`null`).
+ */
+export function evaluatePhoneFlightChrome(
+  progress: number,
+  noPairMode: boolean,
+): {
+  inboxChromeOpacity: number;
+  tabBarOpacity: number;
+  brandBarOpacity: number | null;
+  backdropOpacity: number;
+} {
+  const outWithSummary = 1 - smoothstep(0, 0.35, progress);
+  if (noPairMode) {
+    return {
+      inboxChromeOpacity: outWithSummary,
+      tabBarOpacity: outWithSummary,
+      brandBarOpacity: 1 - smoothstep(0.35, 0.5, progress),
+      backdropOpacity: smoothstep(0.5, 1, progress),
+    };
+  }
+  return {
+    inboxChromeOpacity: outWithSummary,
+    tabBarOpacity: outWithSummary,
+    brandBarOpacity: null,
+    backdropOpacity: smoothstep(0, 0.45, progress),
+  };
+}
+
+function findPhoneShellChrome(root: HTMLElement): {
+  brandBar: HTMLElement | null;
+  tabBar: HTMLElement | null;
+} {
+  const main = root.closest<HTMLElement>('main');
+  const shell = main?.parentElement ?? null;
+  let brandBar: HTMLElement | null = null;
+  let tabBar: HTMLElement | null = null;
+  if (shell) {
+    for (const child of Array.from(shell.children)) {
+      if (!(child instanceof HTMLElement)) continue;
+      if (!brandBar && child.tagName === 'HEADER') {
+        brandBar = child;
+      }
+      if (!tabBar && child.hasAttribute('data-mobile-tab-bar')) {
+        tabBar = child;
+      }
+    }
+  }
+  if (!tabBar && root.ownerDocument) {
+    tabBar = root.ownerDocument.querySelector<HTMLElement>('[data-mobile-tab-bar]');
+  }
+  return { brandBar, tabBar };
+}
+
 /** Progress window over which the handle's opaque `live-raised` backing enters as the foot leaves the sheet. */
 const HANDLE_BACKING_START = 0.05;
 const HANDLE_BACKING_END = 0.35;
@@ -2088,14 +2150,22 @@ export class BoardMorphController {
       });
     }
 
-    if (!this.callbacks.getPhone()) {
-      const inboxRoot = root.closest<HTMLElement>('[data-live-inbox]');
-      inboxRoot?.querySelectorAll<HTMLElement>('[data-live-inbox-chrome]').forEach((el) => {
-        const s = this.touch(el);
-        ops.push((p) => {
-          s.opacity = String(1 - clamp(p, 0, 1));
-        });
+    const inboxRoot = root.closest<HTMLElement>('[data-live-inbox]');
+    inboxRoot?.querySelectorAll<HTMLElement>('[data-live-inbox-chrome]').forEach((el) => {
+      const s = this.touch(el);
+      ops.push((p) => {
+        s.opacity = String(1 - clamp(p, 0, 1));
       });
+    });
+
+    if (this.callbacks.getPhone()) {
+      const { tabBar } = findPhoneShellChrome(root);
+      if (tabBar) {
+        const sTab = this.touch(tabBar);
+        ops.push((p) => {
+          sTab.opacity = String(1 - clamp(p, 0, 1));
+        });
+      }
     }
 
     this.ops = ops;
@@ -2378,12 +2448,27 @@ export class BoardMorphController {
       }
     }
 
+    const phoneShellChrome = phone ? findPhoneShellChrome(root) : { brandBar: null, tabBar: null };
+
     // C9 ruling (c): scrolled phone summary whose head strip is out of view fades layers in place
     // (`1 - ss(0, 0.35)` for summary, `ss(0.5, 1)` for board) while only the opaque handle travels.
     // Mark `data-no-pair="true"` so full-morph CSS overrides preserve real plate surfaces, sheen,
     // and the phone Strip's picked cell while cross-fading in place.
+    // Clip `layerA` at the brand bar's bottom edge so rows scrolled above `<main>` never paint
+    // over or through the brand bar while it outlasts the summary (C9b).
     if (plan.noPairMode) {
       root.dataset.noPair = 'true';
+      const brandBarRect = phoneShellChrome.brandBar ? rectOf(phoneShellChrome.brandBar) : null;
+      const clipTop = Math.max(
+        viewportTop,
+        brandBarRect && brandBarRect.h > 0 ? brandBarRect.y + brandBarRect.h : 0,
+      );
+      const clipInsetTop = Math.max(0, clipTop - rectOf(layerA).y);
+      if (clipInsetTop > 0) {
+        this.overrideStyle(layerA, {
+          clipPath: `inset(${roundPx(clipInsetTop)} -120px -120px -120px)`,
+        });
+      }
       const sa = this.touch(layerA);
       const sb = this.touch(layerB);
       const closedHandleBtn = layerA.querySelector<HTMLElement>('[data-live-handle="closed"]');
@@ -2414,25 +2499,45 @@ export class BoardMorphController {
       });
     }
 
-    // Phone full-screen aurora backdrop fades over BrandHeader, TabBar, and Inbox.
     const backdrop = root.querySelector<HTMLElement>('[data-live-backdrop]');
-    if (backdrop) {
-      const sBack = this.touch(backdrop);
-      ops.push((p) => {
-        sBack.opacity = String(smoothstep(0, 0.45, p));
-      });
-    }
+    const inboxRoot = root.closest<HTMLElement>('[data-live-inbox]');
+    const inboxChromeStyles = Array.from(
+      inboxRoot?.querySelectorAll<HTMLElement>('[data-live-inbox-chrome]') ?? [],
+    ).map((el) => this.touch(el));
 
-    // Desktop Inbox header and list fade out on open (1 - ss(0, 0.35)) and fade in on close
-    // (ss(0.65, 1, 1 - p) === 1 - ss(0, 0.35, p)) so Inbox never pops in on the last frame.
-    if (!this.callbacks.getPhone()) {
-      const inboxRoot = root.closest<HTMLElement>('[data-live-inbox]');
-      inboxRoot?.querySelectorAll<HTMLElement>('[data-live-inbox-chrome]').forEach((el) => {
-        const s = this.touch(el);
+    if (phone) {
+      const sBack = backdrop ? this.touch(backdrop) : null;
+      const sBrand =
+        plan.noPairMode && phoneShellChrome.brandBar
+          ? this.touch(phoneShellChrome.brandBar)
+          : null;
+      const sTab = phoneShellChrome.tabBar ? this.touch(phoneShellChrome.tabBar) : null;
+      const noPair = Boolean(plan.noPairMode);
+      ops.push((p) => {
+        const chrome = evaluatePhoneFlightChrome(p, noPair);
+        if (sBack) sBack.opacity = String(chrome.backdropOpacity);
+        if (sBrand && chrome.brandBarOpacity !== null) {
+          sBrand.opacity = String(chrome.brandBarOpacity);
+        }
+        if (sTab) sTab.opacity = String(chrome.tabBarOpacity);
+        for (const s of inboxChromeStyles) {
+          s.opacity = String(chrome.inboxChromeOpacity);
+        }
+      });
+    } else {
+      if (backdrop) {
+        const sBack = this.touch(backdrop);
+        ops.push((p) => {
+          sBack.opacity = String(smoothstep(0, 0.45, p));
+        });
+      }
+      // Desktop Inbox header and list fade out on open (1 - ss(0, 0.35)) and fade in on close
+      // (ss(0.65, 1, 1 - p) === 1 - ss(0, 0.35, p)) so Inbox never pops in on the last frame.
+      for (const s of inboxChromeStyles) {
         ops.push((p) => {
           s.opacity = String(1 - smoothstep(0, 0.35, p));
         });
-      });
+      }
     }
 
     // Two-layer glass plates (summary look fades out, board look fades in).

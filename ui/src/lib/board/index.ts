@@ -114,6 +114,7 @@ export {
   decideReleaseTarget,
   dragProgress,
   evaluateHandleMorph,
+  evaluatePhoneFlightChrome,
   evaluateReducedCrossfade,
   gateFadeInByTravellers,
   horizontalOverlap,
