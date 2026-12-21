@@ -1155,6 +1155,7 @@ def find_in_session(
     )
 
     needle = raw_query.lower()
+    projected: dict[str, str] | None = None
     matched: list[dict[str, Any]] = []
     total = 0
 
@@ -1174,6 +1175,12 @@ def find_in_session(
                 content = _parse_json_dict(row.get("content_json"))
                 fallback = content.get("text") if isinstance(content.get("text"), str) else ""
                 text = row.get("content_text") or fallback or ""
+                if row["type"] == NOTIFY_TYPE and metadata.get("event") == "backend_failure":
+                    if projected is None:
+                        from storage import quota_notices
+
+                        projected = quota_notices.text_by_id(conn, session_id)
+                    text = projected.get(row["id"], text)
                 if not text:
                     continue
                 # Never trust persisted mention display names or openable flags before live
@@ -2609,6 +2616,7 @@ def list_inbox_sessions(
             transcript_order_value(terminal_msg).label("last_terminal_at"),
             terminal_turn.c.id.label("last_turn_terminal_id"),
             terminal_turn.c.terminal_at.label("last_turn_terminal_at"),
+            preview_msg.c.type.label("preview_type"),
             preview_msg.c.content_text.label("preview_text"),
             preview_msg.c.content_json.label("preview_json"),
         )
@@ -2626,6 +2634,10 @@ def list_inbox_sessions(
     sessions: list[dict[str, Any]] = []
     for row in rows[:effective_limit]:
         preview = row["preview_text"]
+        if row["preview_type"] == NOTIFY_TYPE:
+            from storage import quota_notices
+
+            preview = quota_notices.text_by_id(conn, row["session_id"]).get(row["preview_id"], preview)
         if not preview and row["preview_json"]:
             try:
                 preview = (json.loads(row["preview_json"]) or {}).get("text") or ""

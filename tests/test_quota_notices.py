@@ -96,6 +96,7 @@ def test_late_notice_join_and_consumption_move_one_action(managers, updates, mon
     assert pending["id"] == new["id"] and pending["content"]["quota_continuation"]["cut_turn_id"] == second
     assert pending["content"]["quota_continuation"]["id"] == owner
     trial = _claim(gate, _observe(gate))
+    assert _read(other, new)["content"]["quota_continuation"]["id"] == owner
     context = _context()
     context.platform_specific["turn_token"] = trial
     gate.on_native_start(context, backend="codex", runtime_key="runtime", runtime_turn_id="active")
@@ -134,6 +135,9 @@ def test_exact_cancel_over_web_and_controller_repeat_stale_and_disabled(managers
         conn.execute(state_meta.delete().where(state_meta.c.key == "experimental.quota_auto_continue"))
     assert post(owner).status_code == 404
     assert _read(other, notice)["text"] == notice["text"] and "quota_continuation" not in _read(other, notice)["content"]
+    with other.connect() as conn:
+        assert messages_service.get_inbox_session(conn, SID)["preview_text"] == notice["text"]
+        assert messages_service.find_in_session(conn, session_id=SID, query=notice["text"])["total"] == 1
     with engine.begin() as conn:
         conn.execute(state_meta.insert().values(key="experimental.quota_auto_continue", value_json='{"enabled":true}',
                                                 updated_at=store.turn_now_iso()))
@@ -181,9 +185,34 @@ def test_retirement_without_materialization_clears_the_live_ending(managers, upd
         if reason == "superseded":
             later, _ = asyncio.run(_activate(gate, text="other work"))
             gate._terminalize_durable_turn(later, "completed", settled_by="result", evidence_kind="terminal_result")
+            assert "quota_continuation" not in _read(other, original)["content"]
+            with engine.connect() as conn:
+                assert quota.pending(conn, SID)  # The next scan has not retired the stale marker yet.
         assert not _claim(gate, seen)
     assert len(updates) == 2 and updates[-1] == _read(other, original)
     assert updates[-1]["text"] == original["text"] and "quota_continuation" not in updates[-1]["content"]
+
+
+def test_pending_text_is_searchable_and_is_the_inbox_preview_until_stop(managers, updates):
+    gate, _, engine, other, _ = managers
+    turn, _ = asyncio.run(_activate(gate))
+    original = _notice(engine, turn)
+    _cut(gate, turn, reset_at="2033-07-07T03:05:00")
+    live = _read(other, original)
+    assert "reset_at" not in live["content"]["quota_continuation"]
+    with engine.begin() as conn:
+        conn.execute(messages.update().where(messages.c.id == original["id"]).values(content_json=json.dumps({
+            "text": original["text"], "quota_continuation": {"id": "not-an-owner"},
+        })))
+    for pending in (True, False):
+        if not pending:
+            assert asyncio.run(gate.cancel(SID))["ok"]
+        expected = live["text"] if pending else original["text"]
+        with other.connect() as conn:
+            for query, count in (("continues by itself", int(pending)), (original["text"], int(not pending))):
+                assert messages_service.find_in_session(conn, session_id=SID, query=query)["total"] == count
+            assert messages_service.get_inbox_session(conn, SID)["preview_text"] == expected
+        assert ("quota_continuation" in _read(other, original)["content"]) is pending
 
 
 def test_only_the_linked_failure_is_projected_and_lookups_are_by_turn(managers, updates):

@@ -212,7 +212,7 @@ def executable(owner: Row, payload: Row) -> bool:
     )
 
 
-def linked_cut(conn: Connection, owner: Row) -> tuple[Row, Row] | None:
+def current_ending(conn: Connection, owner: Row, *, for_notice: bool = False) -> tuple[Row, Row] | None:
     """Validate the exact recorded ending, including while its trial is claimed."""
     history = cuts(owner)
     if not history:
@@ -229,23 +229,25 @@ def linked_cut(conn: Connection, owner: Row) -> tuple[Row, Row] | None:
             or [cut.get("backend"), cut.get("requested_model")] != latest["original_route"]
             or not cut.get("source_id") or not cut.get("source_label")):
         return None
-    return (turn, cut) if cut.get("quota_delivery_id") == owner["id"] else None
+    if cut.get("quota_delivery_id") != owner["id"]:
+        return None
+    # A definitive no-write (including a lost trial before its native fence)
+    # never took the Session forward. Any other intervening ending did.
+    c = session_turns.c
+    later = select(c.id).where(
+        c.session_id == owner["session_id"], c.created_at >= turn["created_at"], c.id != turn["id"],
+        c.terminal_outcome.is_distinct_from("not_written"),
+    )
+    if for_notice:
+        # An in-flight Turn (including the claimed trial) isn't a later ending.
+        later = later.where(c.state == "terminal")
+    return None if conn.scalar(later.limit(1)) else (turn, cut)
 
 
 def current_cut(conn: Connection, owner: Row) -> Row | None:
     """A reservation is not evidence. Only the Session's actual last ending is."""
-    linked = linked_cut(conn, owner)
-    if not linked:
-        return None
-    turn, cut = linked
-    # A definitive no-write (including a lost trial before its native fence)
-    # never took the Session forward. Any other intervening ending did.
-    c = session_turns.c
-    later = conn.scalar(select(c.id).where(
-        c.session_id == owner["session_id"], c.created_at >= turn["created_at"], c.id != turn["id"],
-        c.terminal_outcome.is_distinct_from("not_written"),
-    ).limit(1))
-    return None if later else cut
+    ending = current_ending(conn, owner)
+    return ending[1] if ending else None
 
 
 def render(conn: Connection, owner: Row, language: str) -> Row | None:

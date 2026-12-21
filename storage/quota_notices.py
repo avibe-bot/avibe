@@ -46,16 +46,36 @@ def project(conn: Connection, row: Row, metadata: Row, content: Row) -> str | No
     sid, turn_id = row.get("session_id"), metadata.get("turn_id")
     if not sid or not turn_id or not metadata.get("failure_id") or metadata.get("detached"):
         return None
-    owner = quota.pending(conn, sid)
-    if not owner:
+    projected = _projection(conn, sid)
+    if not projected:
         return None
-    linked = quota.linked_cut(conn, owner)
+    message_id, text, field = projected
+    if field["cut_turn_id"] != turn_id or row["id"] != message_id:
+        return None
+    content.update(quota_continuation=field, text=text)
+    return text
+
+
+def text_by_id(conn: Connection, sid: str) -> dict[str, str]:
+    """One lookup per Session, including for Find over a long transcript."""
+    try:
+        projected = _projection(conn, sid)
+        return {projected[0]: projected[1]} if projected else {}
+    except Exception:
+        logger.warning("Could not project quota ending for Session=%s", sid)
+        return {}
+
+
+def _projection(conn: Connection, sid: str) -> tuple[str, str, Row] | None:
+    owner = quota.pending(conn, sid)
+    linked = quota.current_ending(conn, owner, for_notice=True) if owner else None
     if not linked:
         return None
     turn, cut = linked
-    if turn["id"] != turn_id or _notice_ids(conn, turn)[:1] != [row["id"]]:
+    ids = _notice_ids(conn, turn)
+    if not ids:
         return None
-    field = {"id": owner["id"], "state": "pending", "cut_turn_id": turn_id,
+    field = {"id": owner["id"], "state": "pending", "cut_turn_id": turn["id"],
              "source": cut["source_label"], "since": cut["at"]}
     language = cut.get("notice_language", "en")
     try:
@@ -69,8 +89,7 @@ def project(conn: Connection, row: Row, metadata: Row, content: Row) -> str | No
                  month=local.month if language == "zh" else local.strftime("%b"), day=local.day, time=local.strftime("%H:%M"))
     else:
         text = t("modelHub.recovery.quota_continue", language, source=field["source"])
-    content.update(quota_continuation=field, text=text)
-    return text
+    return ids[0], text, field
 
 
 def refresh_new(engine: Engine, row: Row) -> Row:
@@ -119,5 +138,7 @@ def publish(engine: Engine, delivery_id: str, *, joined: bool = False, retired_o
                 ids = _notice_ids(conn, turn)
                 if ids and (row := messages_service.get_message(conn, ids[0], session_id=sid)):
                     bus.publish("message.updated", row)
+            if not joined and (inbox := messages_service.get_inbox_session(conn, sid)):
+                bus.publish("inbox.session.updated", inbox)
     except Exception:
         logger.warning("Could not refresh quota ending for Delivery=%s", delivery_id)
