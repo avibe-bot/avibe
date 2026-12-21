@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import logging
 import os
+from queue import Queue
 import sqlite3
 import sys
 import threading
@@ -196,7 +197,23 @@ def test_bound_listener_waits_for_starting_owner_and_schema_without_repair(monke
 
     config = _bound(monkeypatch, tmp_path)
     db = paths.get_sqlite_state_path()
-    monkeypatch.setattr(cutover, '_POLICY_CHECK_INTERVAL', .01)
+    # Step the real checker one poll at a time, including while the service
+    # record is empty. Returning to wait means the entire check has finished.
+    commands = Queue()
+    idle = threading.Event()
+
+    def wait(timeout):
+        idle.set()
+        return commands.get()
+
+    def tick():
+        assert idle.wait(10)
+        idle.clear()
+        commands.put(False)
+        assert idle.wait(10)
+
+    stop = SimpleNamespace(wait=wait, set=lambda: commands.put(True))
+    monkeypatch.setattr(cutover, 'threading', SimpleNamespace(Thread=threading.Thread, Event=lambda: stop))
     bootstrap = Mock(side_effect=AssertionError('listener must not bootstrap'))
     monkeypatch.setattr(importer, 'ensure_sqlite_state', bootstrap)
     runtime.acquire_service_instance_lock()
@@ -206,22 +223,31 @@ def test_bound_listener_waits_for_starting_owner_and_schema_without_repair(monke
         with cutover.serving_listener():
             assert time.monotonic() - start < 1
             assert cutover.attestation_pending() and not db.exists()
-            time.sleep(.15)
+            tick()
             assert cutover.attestation_pending() and not db.exists()
             bootstrap.assert_not_called()
             # The service, not the listener, now prepares this bound home.
             with runtime.service_database_preparation():
                 ensure_sqlite_state()
-            time.sleep(.15)
+            tick()
+            assert cutover.attestation_pending()
+            # Reproduce the truncate-to-flush gap on the same locked inode.
+            runtime.get_service_lock_path().write_text('')
+            assert runtime.service_instance_lock_available() == (False, None)
+            tick()
             assert cutover.attestation_pending()
             bootstrap.assert_not_called()
             runtime.mark_service_instance_started()
-            deadline = time.monotonic() + 3
-            while cutover.attestation_pending():
-                assert time.monotonic() < deadline
-                time.sleep(.01)
-            # Exercise steady-state polls too, not just the tick clearing the marker.
-            time.sleep(.15)
+            with monkeypatch.context() as reused:
+                reused.setattr(runtime, 'process_start_token', lambda pid: 'wrong-birth')
+                tick()
+                assert cutover.attestation_pending()
+            tick()
+            assert not cutover.attestation_pending()
+            # Exercise steady-state polls and a later restart after attestation.
+            tick()
+            runtime.get_service_lock_path().write_text('')
+            tick()
             bootstrap.assert_not_called()
             with get_cached_sqlite_engine().connect() as conn:
                 assert cutover.receipt_current(conn, config)
@@ -242,6 +268,15 @@ def test_listener_before_service_never_repairs_and_retries_contention(monkeypatc
     assert not importer.probe_current_sqlite_state(db)
     assert not importer.probe_current_sqlite_state(db, pending_instance='another-instance')
     assert importer.probe_current_sqlite_state(db, pending_instance='fixture')
+    with monkeypatch.context() as reserved:
+        # The service PID is reserved but the child hasn't taken the lock yet.
+        reserved.setattr(runtime, '_pid_mismatches_service', lambda pid: False)
+        paths.get_runtime_pid_path().write_text(str(os.getpid()))
+        try:
+            with cutover.serving_listener():
+                assert cutover.attestation_pending()
+        finally:
+            paths.get_runtime_pid_path().unlink()
     with monkeypatch.context() as busy:
         busy.setattr(cutover, 'get_cached_sqlite_engine', Mock(side_effect=ServiceUpdatePending()))
         with cutover.serving_listener():
