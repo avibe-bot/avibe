@@ -20,7 +20,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from apscheduler.events import EVENT_JOB_ERROR, EVENT_JOB_MISSED, JobExecutionEvent
+from apscheduler.events import EVENT_JOB_ERROR, EVENT_JOB_MISSED, EVENT_JOB_SUBMITTED, JobExecutionEvent, JobSubmissionEvent
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.date import DateTrigger
 from sqlalchemy import case, func, select
@@ -699,6 +699,8 @@ class ScheduledTaskService:
         self.scheduler.add_listener(
             self._on_scheduler_event, EVENT_JOB_MISSED | EVENT_JOB_ERROR
         )
+        self._cron_due: dict[str, datetime] = {}
+        self.scheduler.add_listener(self._remember_cron_due, EVENT_JOB_SUBMITTED)
         self._scheduler_event_tasks: set[asyncio.Task[None]] = set()
         self._reconcile_task: Optional[asyncio.Task] = None
         self._service_teardown_task: Optional["asyncio.Task[None]"] = None
@@ -2623,6 +2625,7 @@ class ScheduledTaskService:
                 self._one_shot_job_identities.pop(job.id, None)
         for task_id in set(self._job_ids) - desired_ids:
             job_id = self._job_ids.pop(task_id)
+            self._cron_due.pop(job_id, None)
             self._one_shot_job_identities.pop(job_id, None)
             self._job_signatures.pop(task_id, None)
 
@@ -2639,6 +2642,12 @@ class ScheduledTaskService:
             # time the row shows is the time this trigger fires.
             return DateTrigger(run_date=resolve_run_at(task.run_at, task.timezone))
         raise ValueError(f"unknown schedule type: {task.schedule_type}")
+
+    def _remember_cron_due(self, event: JobSubmissionEvent) -> None:
+        # AsyncIOScheduler announces submission on this loop before the coroutine
+        # runs. Coalescing and max_instances=1 leave one due instant per job.
+        if self._job_ids.get(event.job_id) == event.job_id and event.scheduled_run_times:
+            self._cron_due[event.job_id] = event.scheduled_run_times[-1]
 
     def _on_scheduler_event(self, event: JobExecutionEvent) -> None:
         if str(event.job_id) not in self._one_shot_job_identities:
@@ -2789,6 +2798,7 @@ class ScheduledTaskService:
     ) -> None:
         if not self._owns_service_instance():
             return
+        due = self._cron_due.pop(task_id, None) if expected_job_id == task_id else None
         if expected_job_id is not None and self._job_ids.get(task_id) != expected_job_id:
             if expected_run_at is not None:
                 await self._reconcile_rejected_one_shot_fire(task_id)
@@ -2836,6 +2846,7 @@ class ScheduledTaskService:
                 expected_timezone=expected_timezone,
                 expected_updated_at=expected_updated_at,
                 expected_job_id=enqueue_job_id,
+                **({"cron_due_at": due.isoformat()} if due else {}),
             )
         except Exception as exc:
             if expected_run_at is None or expected_job_id is None:

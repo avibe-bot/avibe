@@ -138,9 +138,16 @@ def _utc_now_iso() -> str:
     return utc_now_iso_z(timespec="seconds")
 
 
-def _session_payloads(conn, rows, *, include_local_details):
+def _session_payloads(conn, rows, *, include_local_details, context):
+    from storage import quota_waits
+
     names = assistant_history.binding_names(conn, rows)
-    return [_row_to_payload(row, names=names, include_local_details=include_local_details) for row in rows]
+    payloads = [_row_to_payload(row, names=names, include_local_details=include_local_details) for row in rows]
+    holds = quota_waits.pending_heads(conn, (row["id"] for row in rows if row["status"] == "active"), context=context)
+    for payload in payloads:
+        if wait := holds.get(payload["id"]):
+            payload.update(agent_status="waiting_for_quota", waiting_for_quota=wait)
+    return payloads
 
 
 def _row_to_payload(
@@ -334,7 +341,7 @@ def list_sessions(
     )
     query = query.order_by(*order_columns).limit(effective_limit)
     rows = [dict(row) for row in conn.execute(query).mappings().all()]
-    sessions = _session_payloads(conn, rows, include_local_details=_include_local_details(context))
+    sessions = _session_payloads(conn, rows, include_local_details=_include_local_details(context), context=context)
     # Use the clamped page size for the cursor check — comparing against
     # the raw ``limit`` would emit ``next_before_id=null`` for callers who
     # requested > 200 and force them to stop paginating mid-history.
@@ -369,7 +376,7 @@ def list_project_sessions_for_cli(
             agent_sessions.c.id.desc(),
         ).limit(effective_limit)
     ).mappings().all()
-    return _session_payloads(conn, rows, include_local_details=_include_local_details(context))
+    return _session_payloads(conn, rows, include_local_details=_include_local_details(context), context=context)
 
 
 def get_session(
@@ -395,7 +402,7 @@ def get_session(
         ):
             raise LookupError(f"Session not found: {session_id}")
     include_details = _include_local_details(context) and (context.is_instance_owner or not bot)
-    return _session_payloads(conn, [row], include_local_details=include_details)[0]
+    return _session_payloads(conn, [row], include_local_details=include_details, context=context)[0]
 
 
 def get_active_session(
@@ -659,7 +666,7 @@ def list_sessions_page(
         .offset(request.offset)
     )
     rows = [dict(row) for row in conn.execute(query).mappings().all()]
-    payloads = _session_payloads(conn, rows, include_local_details=_include_local_details(context))
+    payloads = _session_payloads(conn, rows, include_local_details=_include_local_details(context), context=context)
     statuses = _session_statuses(conn, [str(row["id"]) for row in rows])
     for payload in payloads:
         status = statuses.get(str(payload["id"]))

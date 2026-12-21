@@ -1963,6 +1963,33 @@ def _status_query_values(status: str) -> list[str]:
     return values or [normalized]
 
 
+def _skip_unstarted_cron(conn, definition, values, due_at: Optional[str]) -> bool:
+    """The writer serializes automatic Agent ticks with Turn acceptance and rebinding."""
+    r, d = agent_runs.c, message_deliveries.c
+    accepted = select(d.id).where(d.id == r.delivery_id, d.state == "accepted").exists()
+    blocker = conn.execute(select(r.id, r.metadata_json).where(
+        r.definition_id == values["definition_id"], literal_column("+agent_runs.source_kind") == "scheduler",
+        literal_column("+agent_runs.run_type") == "scheduled",
+        func.unlikely(r.status.in_(_status_query_values("queued") + _status_query_values("running"))),
+        ~accepted,
+    ).limit(1)).first()
+    if blocker is None:
+        return False
+    metadata = _json_loads(blocker.metadata_json, {})
+    if not isinstance(metadata, dict):
+        return True
+    from storage.harness_delivery import due_time
+
+    instant = _parse_iso_instant(due_at) or due_time({}, values["created_at"])
+    tick = {"due_at": instant.astimezone(timezone.utc).isoformat(), "cron": definition["cron"],
+            "timezone": definition["timezone"], "generation": definition["updated_at"]}
+    skipped = metadata.setdefault("quota_skipped_ticks", [])
+    if isinstance(skipped, list) and tick not in skipped:
+        skipped.append(tick)
+        conn.execute(update(agent_runs).where(r.id == blocker.id).values(metadata_json=_json_dumps(metadata)))
+    return True
+
+
 def _like_contains_pattern(value: str) -> str:
     """A contains-match pattern that tolerates whatever whitespace the row shows.
 
@@ -2666,6 +2693,7 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
         self,
         payload: dict[str, Any],
         *,
+        cron_due_at: Optional[str] = None,
         suppress_scheduler_successor: bool = False,
         expected_run_at: Optional[str] = None,
         expected_timezone: Optional[str] = None,
@@ -2807,6 +2835,16 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                     metadata[COMMAND_SNAPSHOT_METADATA_KEY] = snapshot
                 else:
                     metadata.pop(COMMAND_SNAPSHOT_METADATA_KEY, None)
+                if (suppress_scheduler_successor and values["source_kind"] == "scheduler"
+                        and values["run_type"] == definition["definition_type"] == "scheduled"
+                        and definition["schedule_type"] == "cron" and snapshot is None):
+                    from storage.state_switches import quota_auto_continue_enabled
+
+                    if quota_auto_continue_enabled(conn):
+                        metadata.pop("quota_skipped_ticks", None)
+                        if _skip_unstarted_cron(conn, definition, values, cron_due_at):
+                            return None
+                        suppress_scheduler_successor = False
                 run_prompt = definition["prompt"] or message
                 session_policy = definition["session_policy"]
                 values.update(

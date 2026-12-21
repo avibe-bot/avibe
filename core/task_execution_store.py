@@ -479,6 +479,7 @@ class TaskExecutionStore:
         *,
         source_kind: str = "cli",
         task: Optional[ScheduledTask] = None,
+        cron_due_at: Optional[str] = None,
         suppress_scheduler_successor: bool = False,
         expected_run_at: Optional[str] = None,
         expected_timezone: Optional[str] = None,
@@ -537,6 +538,7 @@ class TaskExecutionStore:
             session_policy=task.session_policy,
             metadata=metadata,
             drop_definition_resource_context=True,
+            cron_due_at=cron_due_at,
             suppress_scheduler_successor=suppress_scheduler_successor,
             expected_run_at=expected_run_at,
             expected_timezone=expected_timezone,
@@ -567,6 +569,7 @@ class TaskExecutionStore:
         parent_run_id: Optional[str] = None,
         metadata: Optional[dict[str, Any]] = None,
         drop_definition_resource_context: bool = False,
+        cron_due_at: Optional[str] = None,
         suppress_scheduler_successor: bool = False,
         expected_run_at: Optional[str] = None,
         expected_timezone: Optional[str] = None,
@@ -611,6 +614,7 @@ class TaskExecutionStore:
                 return self.enqueue(request)
         snapshot = self._sqlite.enqueue_definition_run(
             self.queued_run_payload(request),
+            cron_due_at=cron_due_at,
             suppress_scheduler_successor=suppress_scheduler_successor,
             expected_run_at=expected_run_at,
             expected_timezone=expected_timezone,

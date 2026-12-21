@@ -110,6 +110,11 @@ def expire_idle_task(
                 or deliveries.recovery_turns(conn, session_id)):
             idle.pop(delivery_id, None)
             return None
+        from storage.quota_waits import pending_heads
+
+        if session_id in pending_heads(conn, [session_id], now=now):
+            idle.pop(delivery_id, None)
+            return None
         # Even a Turn that began AND ended between scans resets the clock.
         # Use the newest identity, not its terminal_at (ends can be out of order).
         latest = conn.execute(select(session_turns.c.id).where(
