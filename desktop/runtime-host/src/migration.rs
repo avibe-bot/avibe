@@ -5179,10 +5179,19 @@ mod tests {
         )
         .await;
         assert_eq!(outcome2, JournalRecoveryOutcome::RolledBack);
+        // `fast_timeouts().stop_settle_window()` is 3 s (2 s + 1 s), but
+        // `mark_stop_dispatched` writes whole-second RFC 3339 (truncating up to
+        // 999 ms) and flushes to disk before `recover_pending_journal` reads
+        // wall-clock `SystemTime::now()` in `remaining_stop_settle_duration`.
+        // On Windows (NTFS `sync_all` latency + ~15.6 ms timer granularity),
+        // crossing a second boundary can leave `remaining_settle` slightly
+        // below 2 s (observed 1.975 s). Assert a lower bound with explicit
+        // tolerance that still proves the settle wait ran (skipping it elapses
+        // 0 ms under paused Tokio time).
+        let elapsed = t0.elapsed();
         assert!(
-            t0.elapsed() >= Duration::from_secs(2),
-            "must wait out the stop settle window before clearing (elapsed={:?})",
-            t0.elapsed()
+            elapsed >= Duration::from_millis(1500),
+            "must wait out the stop settle window before clearing (elapsed={elapsed:?})",
         );
         assert!(
             !ops_stayed_healthy.events().contains(&"start_script".to_owned()),
