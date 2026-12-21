@@ -1,4 +1,4 @@
-param(
+﻿param(
     [Parameter(Mandatory)][string] $ReleaseTag,
     [string] $InstallerPath = '',
     [string] $ResultPath = '',
@@ -831,7 +831,8 @@ if ($effectiveMode -eq 'stage2_gate') {
         $rows.ask_once = $true
 
         # -------------------------------------------------------------------
-        # Row 5: stop_system_tray
+        # Row 5a: stop_system_tray (CLI refusal part — authorized stop verified
+        # in Row 5b below AFTER Row 6 proves live-service uninstall survival).
         # -------------------------------------------------------------------
         $liveSvcPid = Read-PidFile (Join-Path $isoHome 'runtime\vibe.pid')
         $liveUiPid = Read-PidFile (Join-Path $isoHome 'runtime\vibe-ui.pid')
@@ -855,7 +856,7 @@ if ($effectiveMode -eq 'stage2_gate') {
             (Get-JsonProp $readyAfterStopRefusal 'desktop_runtime_id') -ne $runtimeId) {
             throw 'managed_service_disturbed_by_stop_refusal'
         }
-        $rows.stop_system_tray = $true
+        $cliStopRefusedOk = $true
 
         # -------------------------------------------------------------------
         # Row 6: uninstall_keeps_desktop_running
@@ -879,6 +880,39 @@ if ($effectiveMode -eq 'stage2_gate') {
             throw 'uninstall_stopped_live_desktop_service'
         }
         $rows.uninstall_keeps_desktop_running = $true
+
+        # -------------------------------------------------------------------
+        # Row 5b: stop_system_tray (actual authorized managed stop).
+        # Close the Desktop shell window first so the monitor cannot auto-restart
+        # the Runtime, then invoke the Desktop tray's authorized stop command
+        # (`--expect-runtime-id`) and verify exit 0, `/health` down, and both
+        # managed PIDs terminated before marking `stop_system_tray = $true`.
+        # -------------------------------------------------------------------
+        Stop-DesktopProcess $desktopProc
+        $desktopProc = $null
+        if (-not ($bundledPython -and (Test-Path -LiteralPath $bundledPython -PathType Leaf))) {
+            throw 'managed_stop_bundled_python_missing'
+        }
+        $trayStopRes = Run-Captured $bundledPython @('-I', '-B', '-m', 'vibe', 'stop', '--expect-runtime-id', $runtimeId) @{
+            AVIBE_HOME = $isoHome
+            AVIBE_DESKTOP_SHELL = '1'
+            AVIBE_DESKTOP_MANAGED_RUNTIME = '1'
+            AVIBE_DESKTOP_RUNTIME_ID = $runtimeId
+            AVIBE_DESKTOP_RUNTIME_ROOT = $installed.extracted_slot
+        } 60
+        if ($trayStopRes.exit -ne 0) { throw 'authorized_tray_stop_failed' }
+        if (-not (Wait-HealthDown $scriptOrigin 30)) { throw 'service_still_healthy_after_tray_stop' }
+        $pidWaitDeadline = (Get-Date).AddSeconds(15)
+        while ((Get-Date) -lt $pidWaitDeadline) {
+            if (-not (Test-PidAlive $liveSvcPid) -and -not (Test-PidAlive $liveUiPid)) { break }
+            Start-Sleep -Milliseconds 500
+        }
+        if ((Test-PidAlive $liveSvcPid) -or (Test-PidAlive $liveUiPid)) {
+            throw 'managed_pids_still_alive_after_tray_stop'
+        }
+        if ($cliStopRefusedOk) {
+            $rows.stop_system_tray = $true
+        }
     } catch {
         $msg = $_.Exception.Message
         $failureCode = if ($msg -cmatch '^[a-z][a-z0-9_]{2,79}$') { $msg } else { $_.Exception.GetType().Name }
