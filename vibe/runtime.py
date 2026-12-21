@@ -1594,12 +1594,20 @@ def _expand_process_explicit_home(raw: str, env: Mapping[str, str], *, is_window
     return raw
 
 
-def _paths_equal_for_os(left: Path, right: Path, *, is_windows: bool) -> bool:
+def _paths_equal_for_os(left: Path, right: Path, *, is_windows: bool) -> bool | None:
     if is_windows:
         import ntpath
 
         return ntpath.normcase(ntpath.normpath(str(left))) == ntpath.normcase(ntpath.normpath(str(right)))
-    return left == right
+    if left == right:
+        return True
+    # Let the volume decide case and filesystem aliases, not a blanket case fold.
+    try:
+        return left.samefile(right)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
 
 
 def _process_home_matches_current(
@@ -2389,7 +2397,8 @@ def _runtime_stop_target(
     # the selected process, not the earlier scan or the pidfile's location.
     # UIs don't inherit the service-only markers on default-home launches.
     home = _process_home_matches_current(process, require_marker=role != "ui")
-    if home is False and record is not None:
+    # A conflicting environment cannot establish that a selected owner is gone.
+    if home is False and record is not None and role != "service-owner":
         raise psutil.NoSuchProcess(pid)  # The recorded execution isn't this home's. Forget only its stamped record.
     if home is not True and not (
         home is None and role in {"service-owner", "service"} and _verified_service_stop_lock(pid)

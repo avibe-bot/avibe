@@ -192,6 +192,42 @@ def test_stop_requires_this_home_even_when_the_entry_matches(tmp_path, monkeypat
         assert signals == []
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows normalizes case separately")
+def test_home_alias_follows_the_volumes_case_policy(tmp_path, monkeypatch):
+    actual, alias = tmp_path / "Home", tmp_path / "home"
+    actual.mkdir()
+    try:
+        alias.mkdir()
+        same = False
+    except FileExistsError:
+        same = True
+    monkeypatch.setenv("AVIBE_HOME", str(actual))
+    proc = SimpleNamespace(environ=lambda: {"AVIBE_HOME": str(alias)})
+    assert runtime._process_home_matches_current(proc) is same
+
+
+@pytest.mark.skipif(os.name == "nt", reason="test child holds a POSIX flock")
+def test_conflicting_home_does_not_forget_a_live_lock_owner(home, monkeypatch, caplog):
+    # A home renamed while its service runs can disagree with the original
+    # environment. That doesn't make the live holder a stale pidfile.
+    script = (
+        "import fcntl, json, os\n"
+        "lock = open('runtime/service.lock', 'w')\n"
+        "fcntl.flock(lock, fcntl.LOCK_EX)\n"
+        "json.dump({'pid': os.getpid()}, lock)\n"
+        "lock.flush()\n"
+    )
+    path = paths.get_runtime_pid_path()
+    with ready_child(["-c", script + READY_SLEEP], home) as child:
+        runtime._record_service_pid_reservation(child.pid)
+        assert runtime.service_lock_held_by(child.pid)
+        monkeypatch.setattr(runtime, "_process_home_matches_current", lambda *a, **kw: False)
+        monkeypatch.setattr(runtime, "stop_pid", lambda *a, **kw: pytest.fail("conflicting proofs must refuse"))
+        assert not runtime.stop_service()
+        assert path.read_text() == str(child.pid) and child.poll() is None
+        assert "home_unproved" in caplog.text
+
+
 @pytest.mark.parametrize("lease", ["owner", "recycled", "free", "lost-owner"])
 def test_stop_rechecks_home_when_the_environment_is_unavailable(home, monkeypatch, lease):
     # Also exercise selection races: this stop selected the owner before
