@@ -330,13 +330,15 @@ async def apply_model_and_effort(
     options = tuple(dict(item) for item in config_options)
 
     model_option = _find_config_option(options, categories=("model",), ids=("model",))
-    if model_option is None or not isinstance(model_option.get("id"), str):
+    allowed_models = {value for value, _ in _extract_option_choices_ordered(model_option or {})}
+    if (
+        model_option is None or not isinstance(model_option.get("id"), str) or not model_option["id"].strip()
+        or (isinstance(model_option.get("options"), list) and not allowed_models)
+    ):
         raise AntigravityModelSelectionError(
             f"Antigravity ACP server did not advertise a selectable 'model' config option for {selected_model!r}.",
             reason="model_option_unavailable",
         )
-
-    allowed_models = {value for value, _ in _extract_option_choices_ordered(model_option)}
     if allowed_models and selected_model not in allowed_models:
         raise AntigravityModelSelectionError(
             f"Antigravity model {selected_model!r} is not supported by this session "

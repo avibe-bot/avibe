@@ -99,6 +99,16 @@ def enroll_from_host(config: V2Config) -> None:
 
 def adopt_host_enrollment() -> None:
     """First-start adoption only. A tombstone prevents guessing eligibility after re-pair."""
+    # Existing records (including an explicit opt-out or an unreadable
+    # marker) are never adopted. Don't contend with service startup for the
+    # config writer lock just to discover this. Only absence *under* that
+    # lock can authorize a write; neither check grants relay eligibility.
+    try:
+        _relay_enrollment_path().lstat()
+    except OSError:
+        pass
+    else:
+        return
     with config_file_lock():
         config = V2Config.load()
         if relay_enrollment_status(config) == 'absent':

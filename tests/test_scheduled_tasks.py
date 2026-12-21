@@ -1770,7 +1770,7 @@ def test_run_task_stays_queued_until_target_transport_is_ready(tmp_path: Path) -
 
 
 @pytest.mark.parametrize("release", ["succeeded", "failed", "cancelled", "stale"])
-def test_hfr_511_restart_holds_cron_once_and_warns_even_for_a_short_delay(tmp_path, monkeypatch, release):
+def test_hfr_513_restart_holds_cron_once_and_warns_even_for_a_short_delay(tmp_path, monkeypatch, release):
     """A shutdown-only fence misses the supervisor's delay, before the service stops."""
     from storage.harness_delivery import late_task_hints
     from vibe import runtime
@@ -1828,7 +1828,7 @@ def test_hfr_511_restart_holds_cron_once_and_warns_even_for_a_short_delay(tmp_pa
     assert restarted.request_store.get_run(held.id)["status"] == "succeeded"
 
 
-def test_hfr_511_restart_after_claim_requeues_command_without_interrupting_running_work(tmp_path, monkeypatch):
+def test_hfr_513_restart_after_claim_requeues_command_without_interrupting_running_work(tmp_path, monkeypatch):
     """A plan can land after the scan and claim but before execution is committed."""
     from vibe import runtime
 

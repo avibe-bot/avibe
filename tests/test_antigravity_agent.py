@@ -573,7 +573,75 @@ async def test_cross_process_resume_and_explicit_missing_resume_failure(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_missing_model_option_on_resume_refreshes_only_on_next_turn(tmp_path: Path) -> None:
+@pytest.mark.parametrize("catalog", ["missing", "empty", "reduced"])
+@pytest.mark.parametrize("recovers", [True, False])
+async def test_catalog_refresh_before_first_prompt(tmp_path: Path, monkeypatch, catalog, recovers) -> None:
+    options = make_model_config_options()
+    options[0]["options"] = [] if catalog == "empty" else [{"value": "model-alpha"}]
+    incomplete = [] if catalog == "missing" else options
+    if recovers:
+        # Only the first transport sees a bad snapshot. The real stdio peer
+        # retains the full catalog for the resume and subsequent selection.
+        new = agy_agent_module.AcpClient.session_new
+
+        async def cold_snapshot(client, *args, **kwargs):
+            return {**await new(client, *args, **kwargs), "configOptions": incomplete}
+
+        monkeypatch.setattr(agy_agent_module.AcpClient, "session_new", cold_snapshot)
+    config = {} if recovers else {"configOptions": incomplete}
+    async with make_agent_harness(tmp_path, record_rpc=True, server_config=config) as h:
+        req = make_request(message="send once", workdir=h.workdir, model="model-beta", effort="high")
+        set_dispatch_phase(req.context, DISPATCH_PHASE_PREWRITE)
+        await h.agent.handle_message(req)
+        assert len(h.launches()) == 2
+        assert len(h.rpcs("session/new")) == 1
+        assert [rpc["params"]["sessionId"] for rpc in h.rpcs("session/resume")] == ["sess-1"]
+        writes = [(rpc["params"]["configId"], rpc["params"]["value"]) for rpc in h.rpcs("session/set_config_option")]
+        (result,) = h.controller.events("result")
+        if recovers:
+            assert writes == [("model", "model-beta"), ("thought_level", "high")]
+            (prompt,) = h.rpcs("session/prompt")
+            assert prompt["params"]["sessionId"] == "sess-1"
+            assert prompt["params"]["prompt"][0]["text"] == "send once"
+            assert "model=model-beta" in result[1] and not h.controller.events("notify")
+        else:
+            assert not writes and not h.rpcs("session/prompt")
+            assert result[2].get("is_error") is True and len(h.controller.events("notify")) == 1
+            reason = "model_unsupported" if catalog == "reduced" else "model_option_unavailable"
+            assert prewrite_failure_evidence(req.context).get("reason") == reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["timeout", "different_session"])
+async def test_catalog_refresh_fails_closed(tmp_path: Path, monkeypatch, fault) -> None:
+    resume = agy_agent_module.AcpClient.session_resume
+    stalled = asyncio.Event()
+
+    async def bad_resume(client, *args, **kwargs):
+        response = await resume(client, *args, **kwargs)
+        if fault == "timeout":
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stalled.set()
+        return {**response, "sessionId": "unrelated", "configOptions": make_model_config_options()}
+
+    monkeypatch.setattr(agy_agent_module.AcpClient, "session_resume", bad_resume)
+    monkeypatch.setattr(agy_agent_module, "_CATALOG_REFRESH_TIMEOUT_SECONDS", 3.0)
+    async with make_agent_harness(tmp_path, record_rpc=True, server_config={"configOptions": []}) as h:
+        req = make_request(message="never-send", workdir=h.workdir)
+        set_dispatch_phase(req.context, DISPATCH_PHASE_PREWRITE)
+        await asyncio.wait_for(h.agent.handle_message(req), timeout=12)
+        assert stalled.is_set() == (fault == "timeout")
+        assert len(h.rpcs("session/new")) == len(h.rpcs("session/resume")) == 1
+        assert not h.rpcs("session/set_config_option") and not h.rpcs("session/prompt")
+        assert not h.agent._sessions
+        assert len(h.controller.events("notify")) == len(h.controller.events("result")) == 1
+        assert prewrite_failure_evidence(req.context).get("reason") == "model_option_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_missing_model_option_on_resume_retries_once_and_recovers_next_turn(tmp_path: Path) -> None:
     async with make_agent_harness(tmp_path, record_rpc=True) as h:
         first = make_request(message="original", workdir=h.workdir)
         await h.agent.handle_message(first)
@@ -590,13 +658,13 @@ async def test_missing_model_option_on_resume_refreshes_only_on_next_turn(tmp_pa
         assert prewrite_failure_evidence(failed.context).get("reason") == "model_option_unavailable"
         assert "Antigravity returned no selectable models. This turn did not start." in h.controller.events("notify")[-1][1]
         assert "did not advertise" not in h.controller.events("notify")[-1][1]
-        assert len(h.rpcs("session/resume")) == 1
+        assert len(h.rpcs("session/resume")) == 2
         assert len(h.rpcs("session/prompt")) == 1  # Only the original.
 
         h.state_file.write_text(healthy, encoding="utf-8")
         await h.agent.handle_message(make_request(message="next-turn", workdir=h.workdir))
-        assert len(h.launches()) == 3  # New, incomplete resume, fresh resume.
-        assert [rpc["params"]["sessionId"] for rpc in h.rpcs("session/resume")] == ["sess-1", "sess-1"]
+        assert len(h.launches()) == 4  # New, incomplete resume, retry, next turn.
+        assert [rpc["params"]["sessionId"] for rpc in h.rpcs("session/resume")] == ["sess-1"] * 3
         _, prompt = h.rpcs("session/prompt")
         assert prompt["params"]["sessionId"] == "sess-1"
         assert prompt["params"]["prompt"][0]["text"] == "next-turn"

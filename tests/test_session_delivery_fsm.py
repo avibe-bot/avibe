@@ -7439,7 +7439,7 @@ def _insert_queued_delivery_with_run(
 
 
 @pytest.mark.parametrize("source", ["scheduler", "cli"])
-def test_hfr_511_restart_fences_only_clock_fires_already_in_delivery_fifo(managers, tmp_path, monkeypatch, source):
+def test_hfr_513_restart_fences_only_clock_fires_already_in_delivery_fifo(managers, tmp_path, monkeypatch, source):
     """A request-only gate misses the scheduled successor released at Turn end."""
     from vibe import runtime
 
