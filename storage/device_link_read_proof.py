@@ -52,7 +52,8 @@ def _select(reg, scope):
 
 
 @_optional
-def has_witness():
+def has_witness() -> bool | None:
+    """None means the speculative read failed, not that the pool is empty."""
     with try_config_file_lock():
         scope = proof._scope(V2Config.load(), health=False)
         if scope:
@@ -316,7 +317,8 @@ def endorse(store, reservation, *, open_source=None):
 
 
 @_optional
-def ready():
+def ready() -> bool | None:
+    """None means the speculative read failed, not that a refresh is needed."""
     record = proof._slot()
     if proof._age(record) is None:
         return False
