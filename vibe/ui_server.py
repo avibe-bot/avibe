@@ -6453,6 +6453,75 @@ def platforms_get():
     return jsonify(api.get_platform_catalog())
 
 
+async def _topic_endpoint(starlette_request: FastAPIRequest, action: str, topic_id: str = ""):
+    async def handler():
+        from core.handlers.topics import Refused, retired_send, topic_request
+        from vibe import internal_client
+        from vibe.authorization import InstanceAuthorizationError
+        from vibe.sse_broker import broker
+
+        if request.method == "GET":
+            data = dict(request.args) if len(request.args.multi_items()) == len(request.args) else None
+        else:
+            data = request.json
+        try:
+            result = await asyncio.to_thread(
+                topic_request, _projects_engine(), _request_authorization_context(), action,
+                topic_id=topic_id, data=data, publisher=broker,
+            )
+        except InstanceAuthorizationError as exc:
+            return jsonify({"error": exc.code}), 403
+        except Refused as exc:
+            code = str(exc)
+            status = 400
+            if code in {"topics_disabled", "topics_unavailable", "bot_unavailable", "not_bound", "topic_archived"}:
+                status = 409
+            elif code in {"topic_not_found", "unknown_bot"}:
+                status = 404
+            return jsonify({"code": code}), status
+        if dispatch := result.get("dispatch"):
+            try:
+                wake = await internal_client.dispatch_async(dispatch)
+                if wake["status_code"] == 409 or wake["body"].get("delivery_state") == "retired":
+                    return jsonify(retired_send(result, topic_id)), 409
+            except (internal_client.InternalServerUnavailable, internal_client.InternalServerTimeout):
+                logger.debug("Topic delivery pending controller recovery")
+            if action == "new":
+                result.pop("dispatch")
+        response = jsonify(result)
+        response.headers["Cache-Control"] = "private, no-store"
+        return response
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
+@app.get("/api/topics/capability", include_in_schema=False)
+async def topic_capability(starlette_request: FastAPIRequest):
+    return await _topic_endpoint(starlette_request, "capability")
+
+
+@app.get("/api/topics", include_in_schema=False)
+@app.post("/api/topics", include_in_schema=False)
+async def topic_collection(starlette_request: FastAPIRequest):
+    return await _topic_endpoint(starlette_request, "new" if starlette_request.method == "POST" else "list")
+
+
+@app.get("/api/topics/{topic_id}/messages", include_in_schema=False)
+@app.post("/api/topics/{topic_id}/messages", include_in_schema=False)
+async def topic_messages(starlette_request: FastAPIRequest, topic_id: str):
+    return await _topic_endpoint(starlette_request, "send" if starlette_request.method == "POST" else "show", topic_id)
+
+
+@app.patch("/api/topics/{topic_id}", include_in_schema=False)
+async def topic_update(starlette_request: FastAPIRequest, topic_id: str):
+    return await _topic_endpoint(starlette_request, "update", topic_id)
+
+
+@app.post("/api/topics/{topic_id}/read", include_in_schema=False)
+async def topic_read(starlette_request: FastAPIRequest, topic_id: str):
+    return await _topic_endpoint(starlette_request, "read", topic_id)
+
+
 async def _room_endpoint(starlette_request: FastAPIRequest, action: str, room_id: str = ""):
     async def handler():
         from core.handlers.avibe_rooms import Refused, room_request

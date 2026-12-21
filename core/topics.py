@@ -115,8 +115,16 @@ def check_topic_destination(conn: Connection, topic_id: str, handle: str, reply_
         raise Refused("unknown_reply_to")
 
 
+def publish_topic_message(publisher, topic_id: str, message: dict) -> None:
+    """A refetch hint must never change a committed send's outcome."""
+    try:
+        publisher.publish("topic.updated", {"topic_id": topic_id, "seq": message["seq"], "direction": message["direction"]})
+    except Exception:
+        pass
+
+
 def record_bot_reply(conn: Connection, topic_id: str, receipt: dict, *, receipt_key: str, text: str,
-                     reply_to: str | None) -> None:
+                     reply_to: str | None) -> dict | None:
     """Inside claim's write lock, after live destination authorization. Never commit separately."""
     if not topics_enabled(conn):
         raise Refused("topics_disabled")
@@ -128,8 +136,8 @@ def record_bot_reply(conn: Connection, topic_id: str, receipt: dict, *, receipt_
         return
     _validate_text(text)
     topic = _topic(conn, topic_id)
-    _append(conn, topic, receipt["message_id"], text, deliveries.turn_now_iso(), bot=json.loads(topic.bot_handles_json)[0],
-            receipt_key=receipt_key, reply_to=reply_to)
+    return _append(conn, topic, receipt["message_id"], text, deliveries.turn_now_iso(),
+                   bot=json.loads(topic.bot_handles_json)[0], receipt_key=receipt_key, reply_to=reply_to)
 
 
 def _post(conn: Connection, topic, text: str, now: str) -> dict:

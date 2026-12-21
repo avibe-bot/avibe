@@ -39,6 +39,14 @@ from core.handlers.cli_requests import _command_arguments, handle_control_reques
 from vibe import cli, internal_client
 
 _ARGV = {
+    "topic.new": ["topic", "new", "--bot", "main", "--text", "hi", "--json"],
+    "topic.list": ["topic", "list", "--json"],
+    "topic.show": ["topic", "show", "top_1", "--before", "3", "--json"],
+    "topic.send": ["topic", "send", "top_1", "--text", "hi", "--json"],
+    "topic.rename": ["topic", "rename", "top_1", "--title", "Title", "--json"],
+    "topic.archive": ["topic", "archive", "top_1", "--json"],
+    "topic.unarchive": ["topic", "unarchive", "top_1", "--json"],
+    "topic.read": ["topic", "read", "top_1", "--seq", "2", "--json"],
     "mail.send": ["mail", "send", "--to", "bob", "--subject", "hello", "--body", "hi", "--json"],
     "mail.reply": ["mail", "reply", "letter", "--body", "hi", "--json"],
     "mail.list": ["mail", "list", "--json"],
