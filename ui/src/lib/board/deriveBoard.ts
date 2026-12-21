@@ -66,37 +66,59 @@ export function firstNonEmptyPhase(counts: Record<BoardPhase, number>): BoardPha
 
 /** Localized words for a Session with no title of its own (views pass them; data stays i18n-free). */
 export interface SessionTitleWords {
-  /** 「X 派出」 / "from X". */
-  from: (who: string) => string;
+  /** The words around the name in 「X 派出」 / "from X", split from the catalog's template. */
+  from: { before: string; after: string };
   /** The shipped word for an untitled Session. */
   untitled: string;
 }
 
 /**
+ * 「X 派出」 in its parts, so a view can cut the name alone and keep the words around it standing
+ * (`before` + `who` + `after` is the whole phrase).
+ */
+export interface FromPhrase {
+  before: string;
+  who: string;
+  after: string;
+}
+
+export function fromPhrase(who: string, words: SessionTitleWords): FromPhrase {
+  return { before: words.from.before, who, after: words.from.after };
+}
+
+export function fromPhraseText(phrase: FromPhrase): string {
+  return `${phrase.before}${phrase.who}${phrase.after}`;
+}
+
+/**
  * The one place a Session's display title is decided: its own title (a deliberate name or its
  * goal line), else 「X 派出」 by its dispatcher, else the untitled word; never its id.
- * `fromIsTitle` tells a risen card not to repeat 「X 派出」 as its second line.
+ * `from` is set when the title is 「X 派出」: views draw it on one line with only X cut, and a
+ * risen card does not repeat it as its second line.
  * Without `words` (data-only callers) an absent title is the empty string.
  */
 export function sessionDisplayTitle(
   title: string | null | undefined,
   dispatcherTitle: string | null | undefined,
   words?: SessionTitleWords,
-): { title: string; fromIsTitle: boolean } {
+): { title: string; from: FromPhrase | null } {
   const own = trimOrNull(title);
-  if (own) return { title: own, fromIsTitle: false };
-  if (!words) return { title: '', fromIsTitle: false };
+  if (own) return { title: own, from: null };
+  if (!words) return { title: '', from: null };
   const who = trimOrNull(dispatcherTitle);
-  if (who) return { title: words.from(who), fromIsTitle: true };
-  return { title: words.untitled, fromIsTitle: false };
+  if (who) {
+    const from = fromPhrase(who, words);
+    return { title: fromPhraseText(from), from };
+  }
+  return { title: words.untitled, from: null };
 }
 
 export interface BoardCard {
   id: string;
   /** Display title from `sessionDisplayTitle`. */
   title: string;
-  /** True when `title` is 「X 派出」 (no title of its own): a risen card shows no second 「X 派出」. */
-  fromIsTitle?: boolean;
+  /** Set when `title` is 「X 派出」 (no title of its own): drawn on one line, X cut; no second 「X 派出」. */
+  titleFrom?: FromPhrase | null;
   phase: BoardPhase;
   /** One-line self-description; null when absent (e.g. non-Vibey Sessions render title alone). */
   line: string | null;
@@ -259,11 +281,11 @@ function buildLaneColumns(
             ? Math.max(Math.floor(session.under_total), under.length)
             : Math.max(countsSum, under.length);
         const parent = trimOrNull(session.dispatched_by_title);
-        const { title, fromIsTitle } = sessionDisplayTitle(session.title, parent, titleWords);
+        const { title, from: titleFrom } = sessionDisplayTitle(session.title, parent, titleWords);
         return {
           id: session.session_id,
           title,
-          fromIsTitle,
+          titleFrom,
           phase,
           line: trimOrNull(session.line),
           lineAt: trimOrNull(session.line_at),

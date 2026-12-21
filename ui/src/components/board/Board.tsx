@@ -17,6 +17,7 @@ import {
   buildBoardPhaseMap,
   foldBoardColumn,
   formatAskCount,
+  fromPhrase,
   isQuietPhase,
   useArrivalCue,
   type BoardCard,
@@ -28,7 +29,9 @@ import { formatRelativeTime } from '@/lib/relativeTime';
 
 import { BoardPhaseTravel } from './BoardPhaseTravel';
 import { DotRow } from './DotRow';
+import { FromLine } from './FromLine';
 import { HandleWords } from './Glance';
+import { useSessionTitleWords } from './glanceHelpers';
 import { PhaseDot, PhaseMark } from './PhaseDot';
 
 /** What a Bot has waiting on the reader, as a count on its board lane head (matches kit name). */
@@ -111,6 +114,7 @@ export function SessionCard({
   className,
 }: SessionCardProps) {
   const { t } = useTranslation();
+  const titleWords = useSessionTitleWords();
   const inRouter = useInRouterContext();
   const href = `/chat/${encodeURIComponent(session.id)}`;
 
@@ -132,7 +136,9 @@ export function SessionCard({
       {t('live.card.finds')}
     </span>
   ) : null;
-  const showFrom = session.risen === true && Boolean(session.parent) && !session.fromIsTitle;
+  const showFrom = session.risen === true && Boolean(session.parent) && !session.titleFrom;
+  const fromLine = showFrom ? <FromLine phrase={fromPhrase(session.parent!, titleWords)} /> : null;
+  const titleText = session.titleFrom ? <FromLine phrase={session.titleFrom} /> : session.title;
   const hasUnder = Boolean(session.under && session.under.length > 0);
   const underRow = hasUnder ? (
     <div className="pl-4 pt-1 pb-0.5">
@@ -151,7 +157,7 @@ export function SessionCard({
 
   if (dense) {
     const subtitle = showFrom
-      ? t('live.card.from', { who: session.parent! })
+      ? fromLine
       : session.phase === 'wait' && session.waitsOn
         ? t('live.card.waitFor', { what: session.waitsOn })
         : session.line;
@@ -176,7 +182,7 @@ export function SessionCard({
               session.phase === 'done' ? 'text-foreground/70' : 'text-foreground',
             )}
           >
-            {session.title}
+            {titleText}
           </span>
           {finds}
         </div>
@@ -203,9 +209,13 @@ export function SessionCard({
           />
           <span
             data-live-card-title=""
-            className="line-clamp-2 min-w-0 flex-1 text-scope-lead font-semibold leading-5 text-foreground"
+            className={clsx(
+              'min-w-0 flex-1 text-scope-lead font-semibold leading-5 text-foreground',
+              // 「X 派出」 as the title is one line, X cut; a title of its own takes two.
+              !session.titleFrom && 'line-clamp-2',
+            )}
           >
-            {session.title}
+            {titleText}
           </span>
           {(finds || age) && (
             <span className="flex h-5 max-w-[40%] min-w-0 shrink items-center gap-1.5 text-scope-meta tabular-nums text-muted">
@@ -227,7 +237,7 @@ export function SessionCard({
         {showFrom && (
           <span className="flex min-w-0 items-center gap-1 text-scope-meta text-muted">
             <CornerDownRight className="size-3 shrink-0" />
-            <span className="truncate">{t('live.card.from', { who: session.parent! })}</span>
+            {fromLine}
           </span>
         )}
         {underRow}

@@ -75,16 +75,24 @@ export function formatDotFieldLabel(
   return parts.join(isZh ? '，' : ', ');
 }
 
-/** Words `sessionDisplayTitle` uses for a Session with no title: 「X 派出」, else the shipped untitled word. */
+const WHO_MARK = '\u2063who\u2063';
+
+/**
+ * Words `sessionDisplayTitle` uses for a Session with no title: 「X 派出」 (its words around the
+ * name, split from the catalog's template, so no language's word order is assumed), else the
+ * shipped untitled word.
+ */
 export function useSessionTitleWords(): SessionTitleWords {
   const { t } = useTranslation();
-  return useMemo(
-    () => ({
-      from: (who: string) => t('live.card.from', { who }),
-      untitled: t('workbench.untitledSession'),
-    }),
-    [t],
-  );
+  return useMemo(() => {
+    const template = t('live.card.from', { who: WHO_MARK });
+    const at = template.indexOf(WHO_MARK);
+    const from =
+      at < 0
+        ? { before: '', after: '' }
+        : { before: template.slice(0, at), after: template.slice(at + WHO_MARK.length) };
+    return { from, untitled: t('workbench.untitledSession') };
+  }, [t]);
 }
 
 /**

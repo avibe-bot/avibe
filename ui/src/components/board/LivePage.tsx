@@ -26,6 +26,7 @@ import {
   type BoardLane,
   type BoardPhase,
   type BoardViewModel,
+  type FromPhrase,
   type GlanceAskItem,
   type GlanceLane,
   type GlanceViewModel,
@@ -719,6 +720,8 @@ export interface LiveBoardMountProps {
 interface PanelSessionRef {
   id: string;
   title: string;
+  /** Set when `title` is 「X 派出」: drawn on one line with only X cut. */
+  titleFrom?: FromPhrase | null;
   /** Session state, or null when not yet known (never fabricated). */
   phase: BoardPhase | null;
   stateAt: string;
@@ -752,6 +755,7 @@ function cardToPanelRef(card: BoardCard, lane: BoardLane): PanelSessionRef {
   return {
     id: card.id,
     title: card.title,
+    titleFrom: card.titleFrom ?? null,
     phase: card.phase,
     stateAt: card.stateAt,
     line: card.line,
@@ -1060,6 +1064,7 @@ function LiveBoardInteractive({
     return {
       id: activePanelRef.id,
       title: activePanelRef.title,
+      titleFrom: activePanelRef.titleFrom ?? null,
       phase: activePanelRef.phase,
       stateAt: activePanelRef.stateAt,
       line: activePanelRef.line,
@@ -1104,6 +1109,7 @@ function LiveBoardInteractive({
     (row: SessionDispatchRow) => {
       if (!activePanelRef) return;
       const onBoard = findBoardCardAndLane(boardVm, row.session_id);
+      const rowTitle = sessionDisplayTitle(row.title, activePanelRef.title, titleWords);
       const nextRef: PanelSessionRef = onBoard
         ? {
             ...cardToPanelRef(onBoard.card, onBoard.lane),
@@ -1112,7 +1118,8 @@ function LiveBoardInteractive({
           }
         : {
             id: row.session_id,
-            title: sessionDisplayTitle(row.title, activePanelRef.title, titleWords).title,
+            title: rowTitle.title,
+            titleFrom: rowTitle.from,
             phase: row.state,
             stateAt: row.state_at,
             line: row.line,
@@ -1153,7 +1160,7 @@ function LiveBoardInteractive({
       }
       if (prev) {
         if (prev.id === parentId) {
-          return { title: prev.title, onOpen: popToPrev };
+          return { title: prev.title, titleFrom: prev.titleFrom ?? null, onOpen: popToPrev };
         }
       }
       const resolved = resolveParentTargetById(
@@ -1167,6 +1174,7 @@ function LiveBoardInteractive({
       if (!title) return null;
       return {
         title,
+        titleFrom: resolved?.titleFrom ?? null,
         onOpen: resolved ? () => handleOpenPanelRef(resolved) : undefined,
       };
     },

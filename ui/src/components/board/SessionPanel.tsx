@@ -24,6 +24,7 @@ import {
   type BoardPhase,
   type BoardUnderCounts,
   type BoardUnderLetter,
+  type FromPhrase,
   type GlanceAskItem,
   type SessionDispatchRow,
   type SessionDispatchSelf,
@@ -35,6 +36,7 @@ import { useRouteSurfaceActive } from '@/lib/routeSurfaceActivity';
 import { useSheetDrag } from '@/lib/sheetDrag';
 
 import { AskLine } from './AskLine';
+import { FromLine } from './FromLine';
 import { formatUnderLabel, useSessionTitleWords } from './glanceHelpers';
 import { PhaseDot, PhaseMark } from './PhaseDot';
 
@@ -77,6 +79,8 @@ const PANEL_HEIGHT_SPRING = {
 export interface SessionPanelSession {
   id: string;
   title: string;
+  /** Set when `title` is 「X 派出」: drawn on one line with only X cut. */
+  titleFrom?: FromPhrase | null;
   /** Session state, or null when not yet known (draws no mark or phase label). */
   phase: BoardPhase | null;
   stateAt: string;
@@ -100,6 +104,8 @@ export interface SessionPanelParentLink {
   onOpen?: () => void;
   /** The parent is the lane Bot's own Session: the Bot's name itself is the link, said once. */
   isLane?: boolean;
+  /** Set when `title` is 「X 派出」: drawn on one line with only X cut. */
+  titleFrom?: FromPhrase | null;
 }
 
 /**
@@ -387,9 +393,12 @@ export function SessionPanel({
     <h2
       id={titleId}
       data-live-panel-title=""
-      className="line-clamp-2 text-xl font-bold tracking-tight text-foreground"
+      className={clsx(
+        'text-xl font-bold tracking-tight text-foreground',
+        !session.titleFrom && 'line-clamp-2',
+      )}
     >
-      {session.title}
+      {session.titleFrom ? <FromLine phrase={session.titleFrom} /> : session.title}
     </h2>
   );
 
@@ -427,11 +436,11 @@ export function SessionPanel({
                   onClick={parent.onOpen}
                   className={clsx(PARENT_LINK, 'min-w-0 truncate font-medium')}
                 >
-                  {parent.title}
+                  {parent.titleFrom ? <FromLine phrase={parent.titleFrom} /> : parent.title}
                 </button>
               ) : (
-                <span data-live-panel-parent="" className="truncate">
-                  {parent.title}
+                <span data-live-panel-parent="" className="min-w-0 truncate">
+                  {parent.titleFrom ? <FromLine phrase={parent.titleFrom} /> : parent.title}
                 </span>
               )}
             </span>
@@ -741,6 +750,8 @@ function isSameSheetSnapshot(
     a.lane.name === b.lane.name &&
     a.parent?.title === b.parent?.title &&
     a.parent?.isLane === b.parent?.isLane &&
+    a.session.titleFrom === b.session.titleFrom &&
+    a.parent?.titleFrom === b.parent?.titleFrom &&
     Boolean(a.parent?.onOpen) === Boolean(b.parent?.onOpen) &&
     a.asks === b.asks &&
     a.dispatchesAvailable === b.dispatchesAvailable &&
@@ -812,6 +823,7 @@ export function SessionPanelContainer({
       ...session,
       // A live record without a title keeps the display title the panel opened with.
       title: self?.title ?? session.title,
+      titleFrom: self?.title ? null : session.titleFrom,
       phase: self?.state ?? session.phase,
       stateAt: self ? self.state_at : session.stateAt,
       hold: self ? self.blocked : session.hold,

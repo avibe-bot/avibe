@@ -599,10 +599,17 @@ describe('deriveBoard', () => {
   });
 
   it('shows a Session with no title under its dispatcher, else the untitled word, never its id (E7 nullable title)', () => {
-    const titleWords = { from: (who: string) => `${who} 派出`, untitled: '未命名会话' };
-    expect(sessionDisplayTitle('修复登录', '发布负责人', titleWords)).toEqual({ title: '修复登录', fromIsTitle: false });
-    expect(sessionDisplayTitle(null, '发布负责人', titleWords)).toEqual({ title: '发布负责人 派出', fromIsTitle: true });
-    expect(sessionDisplayTitle('  ', null, titleWords)).toEqual({ title: '未命名会话', fromIsTitle: false });
+    const titleWords = { from: { before: '', after: ' 派出' }, untitled: '未命名会话' };
+    expect(sessionDisplayTitle('修复登录', '发布负责人', titleWords)).toEqual({ title: '修复登录', from: null });
+    expect(sessionDisplayTitle(null, '发布负责人', titleWords)).toEqual({
+      title: '发布负责人 派出',
+      from: { before: '', who: '发布负责人', after: ' 派出' },
+    });
+    expect(sessionDisplayTitle('  ', null, titleWords)).toEqual({ title: '未命名会话', from: null });
+    // English puts its word before the name; the parts follow the template, whatever the order.
+    expect(
+      sessionDisplayTitle(null, 'Release lead', { from: { before: 'from ', after: '' }, untitled: 'Untitled session' }),
+    ).toEqual({ title: 'from Release lead', from: { before: 'from ', who: 'Release lead', after: '' } });
 
     const vm = deriveBoard({
       bots: [bot('pm', '产品经理')],
@@ -615,9 +622,12 @@ describe('deriveBoard', () => {
       titleWords,
     });
     const byId = new Map(vm.lanes[0]!.columns.go.sessions.map((card) => [card.id, card]));
-    expect(byId.get('ses_named')).toMatchObject({ title: '修复登录', fromIsTitle: false });
-    expect(byId.get('ses_child')).toMatchObject({ title: '发布负责人 派出', fromIsTitle: true });
-    expect(byId.get('ses_orphan')).toMatchObject({ title: '未命名会话', fromIsTitle: false });
+    expect(byId.get('ses_named')).toMatchObject({ title: '修复登录', titleFrom: null });
+    expect(byId.get('ses_child')).toMatchObject({
+      title: '发布负责人 派出',
+      titleFrom: { before: '', who: '发布负责人', after: ' 派出' },
+    });
+    expect(byId.get('ses_orphan')).toMatchObject({ title: '未命名会话', titleFrom: null });
     for (const card of byId.values()) expect(card.title).not.toContain('ses_');
 
     const glance = deriveGlance({
