@@ -283,6 +283,7 @@
     }
   },
   "harness": {
+    "retried": "Retried",
     "turnCarry": {
       "exhausted": "Carried forward once, then the next Turn failed too. Not retried again; resend your message if it still matters — {inputs}",
       "exhaustedOther": "Carried forward once, then the next Turn failed too. Not retried again — {inputs}",

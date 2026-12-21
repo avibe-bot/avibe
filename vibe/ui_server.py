@@ -14916,6 +14916,7 @@ async def sessions_messages_create(session_id: str):
                     session_id=session_id,
                     notice_id=retry_for,
                     envelope=envelope,
+                    language=_request_ui_language(),
                     allow_retained_input=allow_retained_input,
                 )
             else:

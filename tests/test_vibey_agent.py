@@ -1480,13 +1480,11 @@ async def test_resume_keeps_an_accepted_backend_handoff_before_input_commit(engi
     assert any("one extra detail" in body for body in blocks)
 
 
-async def test_resume_renders_a_recovered_steer_as_the_live_path_would(engine, session, tmp_path, published) -> None:
+def _wire_recovery_metadata(harness, engine):
     from types import MethodType
 
     from core.handlers.message_handler import MessageHandler
-    from core.session_turns import SessionTurnManager
 
-    harness = _Harness(engine, tmp_path, "avibe", [[Done(assistant("ok"))]])
     # The live steer path's owner of sender facts: the Turn owner and the message handler.
     owner = SessionTurnManager(
         harness.controller, build_context=lambda sid: _context("avibe", sid, turn_id="", delivery_id="")
@@ -1497,6 +1495,11 @@ async def test_resume_renders_a_recovered_steer_as_the_live_path_would(engine, s
     harness.controller.message_handler = SimpleNamespace(
         prepare_input_metadata=MethodType(MessageHandler.prepare_input_metadata, handler)
     )
+
+
+async def test_resume_renders_a_recovered_steer_as_the_live_path_would(engine, session, tmp_path, published) -> None:
+    harness = _Harness(engine, tmp_path, "avibe", [[Done(assistant("ok"))]])
+    _wire_recovery_metadata(harness, engine)
     first = harness.request("watch the deploy")
     turn_id = _turn(first.context)
     harness.controller._native_start(first.context)
@@ -2435,8 +2438,9 @@ async def test_a_continuation_reuses_a_committed_tool_result_without_rerunning_t
     assert harness.controller.im_client.sent == ["🔧 echo {}", "done"]
 
 
+@pytest.mark.parametrize("cut", [False, True])
 async def test_vibey_retry_resumes_the_existing_transcript_without_a_continue_message(
-    engine, session, tmp_path, published
+    engine, session, tmp_path, published, cut
 ) -> None:
     from core.agent_core.ai.provider import ProviderError
     from storage import messages_service
@@ -2496,12 +2500,27 @@ async def test_vibey_retry_resumes_the_existing_transcript_without_a_continue_me
         }
     )
 
+    if cut:
+        # Accepted but not yet consumed: T3 must use dispatch_text, not the display line.
+        from dataclasses import replace
+
+        harness.controller._native_start(retry_context)
+        with engine.begin() as conn:
+            turn = message_deliveries.get_turn(conn, turn_id)
+            assert message_deliveries.rotate_restart_generation(
+                conn, turn_id, expected_version=turn["version"], streak=1, response_seq=0,
+            )
+        harness.new_agent()
+        _wire_recovery_metadata(harness, engine)
+        retry_context.platform_specific.update(vibey_resume=True, vibey_source_turn_id=turn_id)
+        retry_request = replace(retry_request, message="", user_message="", input_metadata=None)
     await harness.agent.handle_message(retry_request)
 
     assert harness.controller.im_client.sent[-1] == "recovered"
     assert len(harness.rows("user")) == 1
     [facts] = harness.rows("harness")
     assert facts["context_seq"] is not None
+    assert facts["content_text"] == "Retried"
     outgoing = harness.provider.requests[-1].messages[-1]
     assert isinstance(outgoing, UserMessage)
     assert outgoing.content[-1].text == "[Harness: retry]\n" + retry["dispatch_text"]

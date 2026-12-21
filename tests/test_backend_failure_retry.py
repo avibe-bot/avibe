@@ -952,7 +952,7 @@ def test_retry_notice_preserves_authorized_local_details(isolated_state, tmp_pat
     from vibe import ui_server
     from vibe.sse_broker import broker
 
-    session_id, notice, _turn, _inputs = _retry_notice(tmp_path)
+    session_id, notice, _turn, _inputs = _retry_notice(tmp_path, backend="vibey")
     detail = "[Errno 28] No space left on device"
     with create_sqlite_engine().begin() as conn:
         conn.execute(
@@ -964,12 +964,13 @@ def test_retry_notice_preserves_authorized_local_details(isolated_state, tmp_pat
     published = []
     monkeypatch.setattr(broker, "publish", lambda event, data: published.append((event, data)))
     client = ui_server.app.test_client()
-    with patch("vibe.internal_client.dispatch_async", _accepted_dispatch(session_id)):
+    with patch("vibe.internal_client.dispatch_async", _accepted_dispatch(session_id)) as dispatch:
         response = client.post(
             f"/api/sessions/{session_id}/messages", headers=csrf_headers(client),
             json={"retry_for": notice["id"]},
         )
     assert response.status_code == 201
+    assert detail not in dispatch.await_args.args[0]["text"]
     returned = response.get_json()["retry_notice"]
     assert ("local_error_detail" in returned["metadata"]) is can_manage
     if can_manage:
@@ -1010,7 +1011,8 @@ def test_failure_retry_canonical_continue_and_draft(isolated_state, tmp_path, ba
     body = response.get_json()
     if backend == "vibey":
         assert body["type"] == body["source"] == body["author"] == "harness"
-        assert "Backend interrupted. Retry was requested at " in body["text"]
+        assert body["text"] == "Retried"
+        assert "Backend interrupted. Retry was requested at " in dispatch.await_args.args[0]["text"]
         assert "vibey_resume" not in body["metadata"]
     else:
         assert body["text"] == "continue"
@@ -1255,7 +1257,7 @@ def test_failure_retry_web_controller_round_trip(isolated_state, tmp_path, monke
 
     monkeypatch.setattr("vibe.internal_client.dispatch_async", dispatch)
     client = ui_server.app.test_client()
-    headers = csrf_headers(client)
+    headers = {**csrf_headers(client), "Accept-Language": "zh-CN"}
     url = f"/api/sessions/{session_id}/messages"
     first = client.post(
         url, json={"retry_for": notice["id"], "text": "不要重放工具调用", "metadata": {"vibey_resume": False}},
@@ -1270,9 +1272,12 @@ def test_failure_retry_web_controller_round_trip(isolated_state, tmp_path, monke
         from core.agent_input import format_harness_time, harness_label
 
         failed_at = format_harness_time(datetime.fromisoformat(_turn["terminal_at"]).astimezone())
+        assert first.get_json()["text"] == duplicate.get_json()["text"] == "已重试"
+        assert len(starts) == 1
         assert starts[0][1].startswith(f"Your previous Turn failed at {failed_at}: Backend interrupted. Retry was requested at ")
         assert harness_label(contexts[0].platform_specific) == "retry"
-    assert starts == [(session_id, "检查这张图" if not_written else first.get_json()["text"] if facts else "continue")]
+    else:
+        assert starts == [(session_id, "检查这张图" if not_written else "continue")]
     assert contexts[0].platform_specific["vibey_resume"] is False
     assert contexts[0].platform_specific["vibey_source_turn_id"] == (_turn["id"] if facts else None)
     with engine.connect() as conn:

@@ -15,7 +15,7 @@ from sqlalchemy import and_, or_, select, update
 from sqlalchemy.engine import Connection
 
 from core.agent_input import format_harness_time
-from core.input_admission import InputEnvelope, InputSender, admit_input
+from core.input_admission import HarnessFact, InputEnvelope, InputSender, admit_input
 from storage import message_deliveries as deliveries, messages_service
 from storage.delivery_states import policy_for
 from storage.message_deliveries import (
@@ -249,17 +249,23 @@ def _carried_inputs(conn: Connection, turn: dict[str, Any]) -> list[dict[str, An
     return [row for row, carry in carries if carry.get("original_id") in roots]
 
 
-def _continuation_input(envelope: InputEnvelope, turn: dict[str, Any], notice: dict[str, Any]) -> InputEnvelope:
+def _continuation_input(
+    envelope: InputEnvelope, turn: dict[str, Any], notice: dict[str, Any], language: str,
+) -> InputEnvelope:
     if turn["backend"] != "vibey":
         return replace(envelope, dispatch_text="continue")
     failed_at = format_harness_time(datetime.fromisoformat(turn["terminal_at"]).astimezone())
     retry_at = format_harness_time(datetime.now().astimezone())
     # The public notice, never local error detail, provider diagnostics or the POST body.
     reason = notice["text"].strip().rstrip(".")
-    facts = f"Your previous Turn failed at {failed_at}: {reason}. Retry was requested at {retry_at}."
+    fact = HarnessFact(
+        model_text=f"Your previous Turn failed at {failed_at}: {reason}. Retry was requested at {retry_at}.",
+        display_key="harness.retried",
+    )
     return replace(
         envelope, sender=InputSender("harness", name="retry"), kind="harness", message_kind="system",
-        provenance=replace(envelope.provenance, origin="harness"), dispatch_text=facts, text=facts, content=None,
+        provenance=replace(envelope.provenance, origin="harness"),
+        dispatch_text=fact.model_text, text=fact.display_text(language), content=None,
         metadata={
             **(envelope.metadata or {}), "retry_notice_id": notice["id"],
             deliveries.VIBEY_SOURCE_TURN_METADATA_KEY: turn["id"],
@@ -274,6 +280,7 @@ def reserve_retry(
     session_id: str,
     notice_id: str,
     envelope: InputEnvelope,
+    language: str = "en",
     allow_retained_input: Callable[[dict[str, Any]], bool] | None = None,
 ) -> dict[str, Any]:
     """Resolve duplicate clicks or reserve one canonical, draft-independent input.
@@ -333,7 +340,8 @@ def reserve_retry(
             if saved is None:
                 raise RuntimeError("retry retained input claim lost")
     else:
-        admit_input(conn, _continuation_input(envelope, turn, notice), delivery_id=delivery_id, history=binding)
+        retry_input = _continuation_input(envelope, turn, notice, language)
+        admit_input(conn, retry_input, delivery_id=delivery_id, history=binding)
     content = dict(notice["content"])
     # ``failure_source`` is read, never stored (``messages_service._row_to_payload``).
     content.pop("failure_source", None)
