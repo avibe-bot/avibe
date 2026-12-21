@@ -6757,6 +6757,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         config: ModelHubConfig,
         snapshots: Mapping[str, Mapping[str, Any]],
     ) -> list[BackendName]:
+        # All rows in this reconciliation use the same bundled admission
+        # menu. Reload it on the next pass, not once per model.
+        claude_builtin_ids = _builtin_model_ids("claude")
         changed: list[BackendName] = []
         for backend in ("claude", "codex"):
             agent = config.agents[backend]
@@ -6775,7 +6778,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                         "display_name": display_name,
                         "reasoning_efforts": reasoning_efforts,
                     },
-                    claude_builtin_ids=_builtin_model_ids("claude"),
+                    claude_builtin_ids=claude_builtin_ids,
                 )
                 if admitted is not None:
                     snapshot.append(admitted)

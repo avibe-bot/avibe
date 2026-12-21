@@ -36,6 +36,26 @@ def test_feishu_stop_ends_its_long_connection():
     assert bot.verify_stopped() is True
 
 
+def test_aggregate_signals_peers_before_joining_the_long_connection():
+    from types import SimpleNamespace
+
+    signaled = threading.Event()
+    observed = []
+
+    class Connection(_Connection):
+        def stop(self, timeout=5.0):
+            observed.append(signaled.is_set())
+            return super().stop(timeout)
+
+    bot = FeishuBot(LarkConfig(app_id="cli_a", app_secret="secret"))
+    bot._connection = Connection(stops=True)
+    peer = SimpleNamespace(stop=signaled.set)
+    MultiIMClient({"lark": bot, "peer": peer}, primary_platform="lark").stop()
+
+    assert observed == [True]
+    assert bot._connection.stop_timeouts == [5.0]
+
+
 def test_feishu_long_connection_that_does_not_stop_fails_hot_remove():
     stop_outer = threading.Event()
     outer = threading.Thread(target=stop_outer.wait, daemon=True, name="feishu-outer-test")
