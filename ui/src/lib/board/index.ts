@@ -31,8 +31,19 @@ export {
   MAX_ENVELOPE_BUTTONS,
   envelopesApi,
   normalizeEnvelopeRow,
+  notifyLocalEnvelopeMutation,
+  subscribeLocalEnvelopeMutation,
+  type LocalEnvelopeMutation,
   type ReopenEnvelopeResult,
 } from './envelopesApi';
+export {
+  BOARD_READ_BYPASS_MS,
+  BOARD_READ_THROTTLE_MS,
+  createReadThrottle,
+  type ReadPriority,
+  type ReadThrottle,
+  type ReadThrottleOptions,
+} from './readThrottle';
 export {
   DEFAULT_REPLY_HOLD_MS,
   scopeAsksResult,

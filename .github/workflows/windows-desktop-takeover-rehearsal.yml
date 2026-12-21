@@ -1,0 +1,62 @@
+name: Windows Desktop CLI take-over rehearsal
+
+# Dispatch-only rehearsal on a $0 GitHub-hosted windows-latest runner
+# (contents: read, no secrets). Verifies:
+# - published signed Windows Desktop RC silent install + built-in .NET UIA
+#   semantic activation inside WebView2 (zero CDP, zero third-party deps),
+# - script install via install.ps1 inside an isolated Windows user profile,
+# - host-level Windows take-over DECLINE, FAILED COMPLETION rollback (must leave
+#   the real script service running and vibe.exe restored), and ACCEPT,
+# - managed-mode `vibe stop` refusal from cmd.exe, pwsh, and powershell.exe
+#   (Windows system tray copy) while tray stop still works,
+# - `install.ps1 -Uninstall` leaving Desktop trampoline and `install.ps1`
+#   reinstall restoring script mode.
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Published signed Windows Desktop release tag (e.g. gh-v3.2.15rc6)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-desktop-takeover-rehearsal
+  cancel-in-progress: false
+
+jobs:
+  windows-takeover-rehearsal:
+    if: github.repository == 'avibe-bot/avibe'
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        with:
+          node-version: "22.23.4"
+          cache: "npm"
+          cache-dependency-path: ui/package-lock.json
+      - name: Build packaged Web UI assets for wheel
+        working-directory: ui
+        run: |
+          npm ci
+          npm run build
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
+      - name: Run Windows CLI-to-Desktop take-over rehearsal
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: ./scripts/smoke_windows_desktop_takeover.ps1 -ReleaseTag $env:RELEASE_TAG
+      - name: Upload closed-field Windows rehearsal evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: windows-takeover-rehearsal-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/windows-takeover-rehearsal.json
+          if-no-files-found: error
+          retention-days: 7

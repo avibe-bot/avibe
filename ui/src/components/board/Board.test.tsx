@@ -1033,8 +1033,8 @@ describe('LivePage dual-layout mount & toggle', () => {
     let feedEnabled = true;
     const refreshHandlers: (() => void)[] = [];
     mockConnectWorkbenchEvents.mockImplementation(
-      (handlers: { onSessionActivity?: () => void }) => {
-        if (handlers.onSessionActivity) refreshHandlers.push(handlers.onSessionActivity);
+      (handlers: { onConnected?: () => void }) => {
+        if (handlers.onConnected) refreshHandlers.push(handlers.onConnected);
         return () => {};
       },
     );

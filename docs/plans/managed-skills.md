@@ -70,6 +70,12 @@ marker shown to the Agent. Availability-gated built-ins (`requires:`) whose
 requirements are unmet remain omitted from both prompt and CLI Catalogs while
 staying loadable by exact name.
 
+`requires_switch: KEY` names a dotted state key (for example `example.flag`)
+and controls presence for any source, before name precedence. The `state_meta` value for KEY must be a JSON object with
+`enabled` set to boolean `true`. Otherwise the candidate is absent even for
+explicit loads, and cannot shadow a same-name candidate. Loading rechecks
+the live switch. Publication and static source inspection do not filter files.
+
 Invalid or unreadable candidates are omitted independently. Discovery and load
 use bounded input and output so one compatibility directory or file cannot
 make a Turn unbounded. Exact resource ceilings and race-resistant filesystem

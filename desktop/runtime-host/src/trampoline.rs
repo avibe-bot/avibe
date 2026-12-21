@@ -1,18 +1,21 @@
 //! Terminal `vibe` trampoline, `current-runtime.json` pointer, and atomic
-//! launcher backup/restore for CLI-to-Desktop Runtime take-over (macOS/POSIX).
+//! launcher backup/restore for CLI-to-Desktop Runtime take-over (macOS/POSIX
+//! and Windows).
 //!
 //! After an opt-in take-over, the user's verified stable `vibe` path on `PATH`
-//! becomes a lightweight POSIX `/bin/sh` trampoline that reads
-//! `<app_local_data_dir>/current-runtime.json` in a single open, injects
-//! Desktop's managed-runtime provenance environment, and `exec`s Desktop's
-//! bundled Python (`-I -B -m vibe "$@"`) so terminal and IDE commands survive
-//! Desktop self-updates and `prune_superseded`.
+//! becomes a lightweight trampoline (POSIX `/bin/sh` or Windows `vibe.cmd`)
+//! that reads `<app_local_data_dir>/current-runtime.json`, injects Desktop's
+//! managed-runtime provenance environment, and executes Desktop's bundled
+//! Python (`-I -B -m vibe ...`) so terminal and IDE commands survive Desktop
+//! self-updates and `prune_superseded`.
 
 use std::fs::{self, File};
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::io::{ErrorKind, Read, Write};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
+#[cfg(windows)]
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -31,25 +34,31 @@ pub const CURRENT_RUNTIME_POINTER_SCHEMA_VERSION: u32 = 1;
 /// before trampoline replacement.
 pub const LAUNCHER_BACKUPS_DIR_NAME: &str = "launcher-backups";
 
-/// Marker embedded in Desktop-owned POSIX trampolines so `install.sh` and
-/// take-over verification recognize them unambiguously.
+/// Marker embedded in Desktop-owned POSIX and Windows trampolines so
+/// `install.sh`, `install.ps1`, and take-over verification recognize them
+/// unambiguously.
 pub const TRAMPOLINE_MARKER: &str = "AVIBE_DESKTOP_TRAMPOLINE_V1";
 
 const UNIX_TRAMPOLINE_MARKER_LINE: &str = "# AVIBE_DESKTOP_TRAMPOLINE_V1";
+const WINDOWS_TRAMPOLINE_MARKER_LINE: &str = "rem AVIBE_DESKTOP_TRAMPOLINE_V1";
 const BACKUP_METADATA_FILE: &str = "backup.json";
 const BACKUP_BINARY_FILE: &str = "backup.bin";
 const BACKUP_SCHEMA_VERSION: u32 = 1;
-#[cfg(unix)]
 const MAX_LAUNCHER_BACKUP_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_MARKER_READ_BYTES: u64 = 4 * 1024;
 const MAX_POINTER_READ_BYTES: u64 = 64 * 1024;
+#[cfg(windows)]
+const WINDOWS_TRAMPOLINE_SMOKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrampolineError {
     InvalidPointer,
     NewerSchema,
     AlreadyTrampoline,
+    Collision,
+    NotReversible,
     BackupFailed,
+    SmokeTestFailed,
     InstallFailed,
 }
 
@@ -66,6 +75,20 @@ pub struct CurrentRuntimePointer {
     pub backends_root: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_bundle_dir: Option<PathBuf>,
+    /// Optional pure-ASCII relative paths under `<app_local_data_dir>` /
+    /// `runtime_root` so Windows `vibe.cmd` composes UTF-16 paths from
+    /// `%LOCALAPPDATA%` without decoding non-ASCII profile names through an
+    /// OEM code page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_root_rel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub python_rel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_rel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub npm_cli_rel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backends_root_rel: Option<String>,
     pub updated_at: String,
 }
 
@@ -79,6 +102,14 @@ impl CurrentRuntimePointer {
         npm_cli: PathBuf,
         backends_root: PathBuf,
     ) -> Self {
+        let app_data_dir = backends_root
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty() && runtime_root.starts_with(parent));
+        let runtime_root_rel = app_data_dir.and_then(|base| safe_ascii_relative_path(base, &runtime_root));
+        let python_rel = safe_ascii_relative_path(&runtime_root, &python);
+        let node_rel = safe_ascii_relative_path(&runtime_root, &node);
+        let npm_cli_rel = safe_ascii_relative_path(&runtime_root, &npm_cli);
+        let backends_root_rel = app_data_dir.and_then(|base| safe_ascii_relative_path(base, &backends_root));
         Self {
             schema_version: CURRENT_RUNTIME_POINTER_SCHEMA_VERSION,
             runtime_version,
@@ -89,6 +120,11 @@ impl CurrentRuntimePointer {
             npm_cli,
             backends_root,
             app_bundle_dir: None,
+            runtime_root_rel,
+            python_rel,
+            node_rel,
+            npm_cli_rel,
+            backends_root_rel,
             updated_at: utc_now_rfc3339(),
         }
     }
@@ -97,6 +133,121 @@ impl CurrentRuntimePointer {
         self.app_bundle_dir = Some(app_bundle_dir);
         self
     }
+}
+
+fn safe_ascii_relative_path(base: &Path, child: &Path) -> Option<String> {
+    let rel = child.strip_prefix(base).ok()?;
+    let mut parts = Vec::new();
+    for component in rel.components() {
+        match component {
+            Component::Normal(part) => {
+                let s = part.to_str()?;
+                if s.is_empty() || !s.is_ascii() || has_windows_batch_metachar(s) || s.contains(':') {
+                    return None;
+                }
+                parts.push(s);
+            }
+            _ => return None,
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let sep = if cfg!(windows) { "\\" } else { "/" };
+    Some(parts.join(sep))
+}
+
+/// Returns the Windows sibling `<dir>\vibe.cmd` path for a verified `vibe.exe`.
+pub fn windows_trampoline_sibling_path(launcher: &Path) -> Option<PathBuf> {
+    let parent = launcher.parent()?;
+    if parent.as_os_str().is_empty() {
+        return None;
+    }
+    Some(parent.join("vibe.cmd"))
+}
+
+/// Returns the installed trampoline file path corresponding to `launcher`
+/// (`<dir>\vibe.cmd` on Windows when `launcher` is `vibe.exe`, else `launcher`).
+pub fn installed_trampoline_path_for(launcher: &Path, is_windows: bool) -> Option<PathBuf> {
+    if is_windows {
+        windows_trampoline_sibling_path(launcher)
+    } else {
+        Some(launcher.to_path_buf())
+    }
+}
+
+/// Returns `true` unless a sibling `vibe.cmd` is affirmatively proved absent
+/// (`ErrorKind::NotFound`). Access/sharing errors fail closed as a collision.
+/// Must be checked BEFORE stopping any service.
+pub fn has_windows_trampoline_collision(launcher: &Path) -> bool {
+    let Some(sibling) = windows_trampoline_sibling_path(launcher) else {
+        return true;
+    };
+    if sibling == launcher {
+        return true;
+    }
+    !matches!(fs::symlink_metadata(&sibling), Err(err) if err.kind() == ErrorKind::NotFound)
+}
+
+/// Checks BEFORE any service stop whether `launcher` can be reversibly backed
+/// up and restored on Windows (file symlink requires live symlink creation
+/// privilege and a non-dangling target; regular copy requires readable size
+/// within budget; sibling `vibe.cmd` must not collide).
+pub fn check_windows_launcher_preconditions(launcher: &Path, is_windows: bool) -> Result<(), TrampolineError> {
+    if !is_windows {
+        return Ok(());
+    }
+    if is_desktop_trampoline(launcher) {
+        return Err(TrampolineError::AlreadyTrampoline);
+    }
+    if has_windows_trampoline_collision(launcher) {
+        return Err(TrampolineError::Collision);
+    }
+    let sym_meta = fs::symlink_metadata(launcher).map_err(|_| TrampolineError::NotReversible)?;
+    if sym_meta.file_type().is_symlink() {
+        let target = fs::read_link(launcher).map_err(|_| TrampolineError::NotReversible)?;
+        let target_meta = fs::metadata(launcher).map_err(|_| TrampolineError::NotReversible)?;
+        if !target_meta.is_file() {
+            return Err(TrampolineError::NotReversible);
+        }
+        #[cfg(windows)]
+        {
+            let parent = launcher.parent().ok_or(TrampolineError::NotReversible)?;
+            if !probe_windows_symlink_privilege(parent, &target) {
+                return Err(TrampolineError::NotReversible);
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = target;
+        Ok(())
+    } else if sym_meta.is_file() {
+        if sym_meta.len() > MAX_LAUNCHER_BACKUP_BYTES {
+            return Err(TrampolineError::NotReversible);
+        }
+        File::open(launcher).map_err(|_| TrampolineError::NotReversible)?;
+        Ok(())
+    } else {
+        Err(TrampolineError::NotReversible)
+    }
+}
+
+#[cfg(windows)]
+fn probe_windows_symlink_privilege(dir: &Path, target: &Path) -> bool {
+    let unique = format!(
+        ".avibe-symlink-probe-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let probe = dir.join(unique);
+    let _ = fs::remove_file(&probe);
+    if std::os::windows::fs::symlink_file(target, &probe).is_err() {
+        return false;
+    }
+    let _ = fs::remove_file(&probe);
+    true
 }
 
 /// Resolves `<app_local_data_dir>/current-runtime.json` from Desktop's private
@@ -291,12 +442,25 @@ fn validate_pointer(pointer: &CurrentRuntimePointer) -> Result<(), TrampolineErr
     Ok(())
 }
 
+fn has_windows_batch_metachar(s: &str) -> bool {
+    s.bytes().any(|b| {
+        matches!(
+            b,
+            b'\0' | b'\n' | b'\r' | b'"' | b'%' | b'&' | b'|' | b'<' | b'>' | b'^' | b'!'
+        )
+    })
+}
+
 fn validate_pointer_path(path: &Path) -> Result<(), TrampolineError> {
     if !path.is_absolute() {
         return Err(TrampolineError::InvalidPointer);
     }
     let s = path.to_str().ok_or(TrampolineError::InvalidPointer)?;
     if s.is_empty() || s.bytes().any(|b| matches!(b, b'\0' | b'\n' | b'\r' | b'"')) {
+        return Err(TrampolineError::InvalidPointer);
+    }
+    #[cfg(windows)]
+    if has_windows_batch_metachar(s) {
         return Err(TrampolineError::InvalidPointer);
     }
     #[cfg(not(windows))]
@@ -321,9 +485,10 @@ fn regular_file_has_trampoline_marker(path: &Path) -> bool {
         return false;
     }
     let text = String::from_utf8_lossy(&buf);
-    text.lines()
-        .take(5)
-        .any(|line| line.trim_end_matches('\r') == UNIX_TRAMPOLINE_MARKER_LINE)
+    text.lines().take(5).any(|line| {
+        let trimmed = line.trim_end_matches('\r');
+        trimmed == UNIX_TRAMPOLINE_MARKER_LINE || trimmed == WINDOWS_TRAMPOLINE_MARKER_LINE
+    })
 }
 
 /// Whether `path` itself is a regular (non-symlink) Desktop trampoline wrapper.
@@ -473,11 +638,227 @@ exec "$PYTHON_BIN" -I -B -m vibe "$@"
     ))
 }
 
+fn windows_app_data_expr(
+    pointer_path: &Path,
+    local_app_data: Option<&Path>,
+) -> Result<(String, String), TrampolineError> {
+    let raw_full = pointer_path.to_str().ok_or(TrampolineError::InvalidPointer)?;
+    let normalized = raw_full.replace('/', "\\");
+    let (raw_app_data, pointer_name) = normalized.rsplit_once('\\').ok_or(TrampolineError::InvalidPointer)?;
+    if raw_app_data.is_empty()
+        || pointer_name.is_empty()
+        || !pointer_name.is_ascii()
+        || has_windows_batch_metachar(pointer_name)
+    {
+        return Err(TrampolineError::InvalidPointer);
+    }
+
+    if let Some(base) = local_app_data {
+        if let Some(rel) = strip_windows_prefix_case_insensitive(Path::new(raw_app_data), base) {
+            if !rel.is_empty() && rel.is_ascii() && !has_windows_batch_metachar(&rel) {
+                return Ok((format!("%LOCALAPPDATA%\\{rel}"), pointer_name.to_owned()));
+            }
+        }
+    }
+
+    if has_windows_batch_metachar(raw_app_data) {
+        return Err(TrampolineError::InvalidPointer);
+    }
+    Ok((raw_app_data.to_owned(), pointer_name.to_owned()))
+}
+
+fn strip_windows_prefix_case_insensitive(path: &Path, prefix: &Path) -> Option<String> {
+    let path_str = path.to_str()?.replace('/', "\\");
+    let prefix_str = prefix.to_str()?.replace('/', "\\");
+    let trimmed_prefix = prefix_str.trim_end_matches('\\');
+    if trimmed_prefix.is_empty() {
+        return None;
+    }
+    let path_lower = path_str.to_lowercase();
+    let prefix_lower = trimmed_prefix.to_lowercase();
+    if path_lower.len() <= prefix_lower.len() || !path_lower.starts_with(&prefix_lower) {
+        return None;
+    }
+    let rest = &path_str[trimmed_prefix.len()..];
+    let rest = rest.strip_prefix('\\')?;
+    if rest.is_empty() {
+        return None;
+    }
+    Some(rest.to_owned())
+}
+
+/// Renders the Windows `vibe.cmd` batch trampoline that reads `pointer_path`
+/// (`current-runtime.json`), sets Desktop managed-runtime provenance, clears
+/// inherited `PYTHON*` / shell variables, and invokes Desktop's bundled Python
+/// (`-I -B -m vibe %*`).
+///
+/// Uses `%LOCALAPPDATA%` indirection plus pure-ASCII relative pointer fields
+/// (with UTF-8 `chcp 65001` save/restore fallback for non-`LOCALAPPDATA` paths)
+/// so non-ASCII Windows profiles (e.g. `C:\Users\张三`) execute reliably on any
+/// console code page and in headless `CREATE_NO_WINDOW` invocations.
+pub fn render_windows_trampoline(pointer_path: &Path) -> Result<String, TrampolineError> {
+    let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    render_windows_trampoline_with_local_app_data(pointer_path, local_app_data.as_deref())
+}
+
+pub(crate) fn render_windows_trampoline_with_local_app_data(
+    pointer_path: &Path,
+    local_app_data: Option<&Path>,
+) -> Result<String, TrampolineError> {
+    let raw_full = pointer_path.to_str().ok_or(TrampolineError::InvalidPointer)?;
+    if raw_full.is_empty() || has_windows_batch_metachar(raw_full) {
+        return Err(TrampolineError::InvalidPointer);
+    }
+    let (app_data_expr, pointer_name) = windows_app_data_expr(pointer_path, local_app_data)?;
+    let needs_utf8_cp = !app_data_expr.is_ascii();
+    let cp_prelude = if needs_utf8_cp {
+        "set \"_AVIBE_ORIG_CP=\"\r\n\
+for /f \"tokens=2 delims=:\" %%C in ('chcp 2^>nul') do for /f \"tokens=1\" %%N in (\"%%C\") do set \"_AVIBE_ORIG_CP=%%N\"\r\n\
+if defined _AVIBE_ORIG_CP set \"_AVIBE_ORIG_CP=%_AVIBE_ORIG_CP:.=%\"\r\n\
+if defined _AVIBE_ORIG_CP chcp 65001 >nul 2>nul\r\n"
+    } else {
+        "set \"_AVIBE_ORIG_CP=\"\r\n"
+    };
+    Ok(format!(
+        "@echo off\r\n\
+{marker}\r\n\
+rem Managed by Avibe Desktop. Do not edit by hand.\r\n\
+setlocal EnableExtensions DisableDelayedExpansion\r\n\
+{cp_prelude}\
+set \"AVIBE_APP_DATA={app_data_expr}\"\r\n\
+set \"AVIBE_POINTER=%AVIBE_APP_DATA%\\{pointer_name}\"\r\n\
+if not exist \"%AVIBE_POINTER%\" goto :missing_pointer\r\n\
+set \"RUNTIME_ROOT=\"\r\n\
+set \"RUNTIME_ID=\"\r\n\
+set \"PYTHON_BIN=\"\r\n\
+set \"NODE_BIN=\"\r\n\
+set \"NPM_CLI=\"\r\n\
+set \"BACKENDS_ROOT=\"\r\n\
+set \"RUNTIME_ROOT_REL=\"\r\n\
+set \"PYTHON_REL=\"\r\n\
+set \"NODE_REL=\"\r\n\
+set \"NPM_CLI_REL=\"\r\n\
+set \"BACKENDS_ROOT_REL=\"\r\n\
+for /f tokens^=2^,4^ delims^=^\"^ usebackq %%A in (\"%AVIBE_POINTER%\") do call :assign_kv \"%%A\" \"%%B\"\r\n\
+if defined RUNTIME_ROOT_REL (\r\n\
+  call :check_rel \"%RUNTIME_ROOT_REL%\" || goto :invalid_pointer\r\n\
+  set \"RUNTIME_ROOT=%AVIBE_APP_DATA%\\%RUNTIME_ROOT_REL%\"\r\n\
+)\r\n\
+if defined BACKENDS_ROOT_REL (\r\n\
+  call :check_rel \"%BACKENDS_ROOT_REL%\" || goto :invalid_pointer\r\n\
+  set \"BACKENDS_ROOT=%AVIBE_APP_DATA%\\%BACKENDS_ROOT_REL%\"\r\n\
+)\r\n\
+if not defined RUNTIME_ROOT goto :invalid_pointer\r\n\
+if defined PYTHON_REL (\r\n\
+  call :check_rel \"%PYTHON_REL%\" || goto :invalid_pointer\r\n\
+  set \"PYTHON_BIN=%RUNTIME_ROOT%\\%PYTHON_REL%\"\r\n\
+)\r\n\
+if defined NODE_REL (\r\n\
+  call :check_rel \"%NODE_REL%\" || goto :invalid_pointer\r\n\
+  set \"NODE_BIN=%RUNTIME_ROOT%\\%NODE_REL%\"\r\n\
+)\r\n\
+if defined NPM_CLI_REL (\r\n\
+  call :check_rel \"%NPM_CLI_REL%\" || goto :invalid_pointer\r\n\
+  set \"NPM_CLI=%RUNTIME_ROOT%\\%NPM_CLI_REL%\"\r\n\
+)\r\n\
+if not defined RUNTIME_ID goto :invalid_pointer\r\n\
+if not defined PYTHON_BIN goto :invalid_pointer\r\n\
+if not defined NODE_BIN goto :invalid_pointer\r\n\
+if not defined NPM_CLI goto :invalid_pointer\r\n\
+if not defined BACKENDS_ROOT goto :invalid_pointer\r\n\
+if not exist \"%RUNTIME_ROOT%\\.avibe-runtime.json\" goto :invalid_pointer\r\n\
+if not exist \"%PYTHON_BIN%\" goto :invalid_pointer\r\n\
+call :check_python_under_root || goto :invalid_pointer\r\n\
+set \"PYTHONPATH=\"\r\n\
+set \"PYTHONHOME=\"\r\n\
+set \"PYTHONSTARTUP=\"\r\n\
+set \"PYTHONUSERBASE=\"\r\n\
+set \"PYTHONEXECUTABLE=\"\r\n\
+set \"PYTHONNOUSERSITE=\"\r\n\
+set \"PYTHONOPTIMIZE=\"\r\n\
+set \"PYTHONDEBUG=\"\r\n\
+set \"PYTHONINSPECT=\"\r\n\
+set \"PYTHONVERBOSE=\"\r\n\
+set \"PYTHONCASEOK=\"\r\n\
+set \"PYTHONIOENCODING=\"\r\n\
+set \"PYTHONHASHSEED=\"\r\n\
+set \"PYTHONWARNINGS=\"\r\n\
+set \"AVIBE_DESKTOP_SHELL=\"\r\n\
+set \"VIBE_CURRENT_EXECUTABLE=\"\r\n\
+set \"AVIBE_DESKTOP_MANAGED_RUNTIME=1\"\r\n\
+set \"AVIBE_DESKTOP_RUNTIME_ROOT=%RUNTIME_ROOT%\"\r\n\
+set \"AVIBE_DESKTOP_RUNTIME_ID=%RUNTIME_ID%\"\r\n\
+set \"VIBE_SHOW_RUNTIME_NODE_BIN=%NODE_BIN%\"\r\n\
+set \"AVIBE_DESKTOP_NPM_CLI=%NPM_CLI%\"\r\n\
+set \"AVIBE_DESKTOP_BACKENDS_ROOT=%BACKENDS_ROOT%\"\r\n\
+set \"PYTHONDONTWRITEBYTECODE=1\"\r\n\
+if defined PATH (\r\n\
+  set \"PATH=%RUNTIME_ROOT%\\bin;%PATH:\"=%\"\r\n\
+) else (\r\n\
+  set \"PATH=%RUNTIME_ROOT%\\bin\"\r\n\
+)\r\n\
+\"%PYTHON_BIN%\" -I -B -m vibe %*\r\n\
+set \"_AVIBE_EC=%ERRORLEVEL%\"\r\n\
+if defined _AVIBE_ORIG_CP chcp %_AVIBE_ORIG_CP% >nul 2>nul\r\n\
+exit /b %_AVIBE_EC%\r\n\
+:missing_pointer\r\n\
+echo Avibe Desktop runtime pointer is missing. Open Avibe Desktop to repair, or reinstall the CLI (re-run the install script).>&2\r\n\
+if defined _AVIBE_ORIG_CP chcp %_AVIBE_ORIG_CP% >nul 2>nul\r\n\
+exit /b 1\r\n\
+:invalid_pointer\r\n\
+echo Avibe Desktop runtime pointer is invalid. Open Avibe Desktop to repair, or reinstall the CLI (re-run the install script).>&2\r\n\
+if defined _AVIBE_ORIG_CP chcp %_AVIBE_ORIG_CP% >nul 2>nul\r\n\
+exit /b 1\r\n\
+:check_rel\r\n\
+set \"_R=%~1\"\r\n\
+if not defined _R exit /b 1\r\n\
+if \"%_R:~0,1%\"==\"\\\" exit /b 1\r\n\
+if \"%_R:~0,1%\"==\"/\" exit /b 1\r\n\
+if not \"%_R:..=%\"==\"%_R%\" exit /b 1\r\n\
+if not \"%_R::=%\"==\"%_R%\" exit /b 1\r\n\
+exit /b 0\r\n\
+:check_python_under_root\r\n\
+set \"_PREFIX=%RUNTIME_ROOT%\\\"\r\n\
+call set \"_REST=%%PYTHON_BIN:%_PREFIX%=%%\"\r\n\
+if /i \"%_REST%\"==\"%PYTHON_BIN%\" exit /b 1\r\n\
+if /i not \"%_PREFIX%%_REST%\"==\"%PYTHON_BIN%\" exit /b 1\r\n\
+exit /b 0\r\n\
+:assign_kv\r\n\
+set \"K=%~1\"\r\n\
+set \"V=%~2\"\r\n\
+if not defined K goto :eof\r\n\
+if not defined V goto :eof\r\n\
+set \"V=%V:\\\\=\\%\"\r\n\
+if /i \"%K%\"==\"runtime_root\" set \"RUNTIME_ROOT=%V%\"\r\n\
+if /i \"%K%\"==\"runtime_id\" set \"RUNTIME_ID=%V%\"\r\n\
+if /i \"%K%\"==\"python\" set \"PYTHON_BIN=%V%\"\r\n\
+if /i \"%K%\"==\"node\" set \"NODE_BIN=%V%\"\r\n\
+if /i \"%K%\"==\"npm_cli\" set \"NPM_CLI=%V%\"\r\n\
+if /i \"%K%\"==\"backends_root\" set \"BACKENDS_ROOT=%V%\"\r\n\
+if /i \"%K%\"==\"runtime_root_rel\" set \"RUNTIME_ROOT_REL=%V%\"\r\n\
+if /i \"%K%\"==\"python_rel\" set \"PYTHON_REL=%V%\"\r\n\
+if /i \"%K%\"==\"node_rel\" set \"NODE_REL=%V%\"\r\n\
+if /i \"%K%\"==\"npm_cli_rel\" set \"NPM_CLI_REL=%V%\"\r\n\
+if /i \"%K%\"==\"backends_root_rel\" set \"BACKENDS_ROOT_REL=%V%\"\r\n\
+goto :eof\r\n",
+        marker = WINDOWS_TRAMPOLINE_MARKER_LINE,
+        cp_prelude = cp_prelude,
+        app_data_expr = app_data_expr,
+        pointer_name = pointer_name,
+    ))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum BackupLauncherKind {
-    Symlink { target: PathBuf },
-    File { mode: Option<u32> },
+    Symlink {
+        target: PathBuf,
+    },
+    File {
+        mode: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sha256: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -485,8 +866,12 @@ struct LauncherBackupMetadata {
     schema_version: u32,
     original_path: PathBuf,
     installed_trampoline_path: PathBuf,
+    #[serde(default)]
+    is_windows: bool,
     #[serde(flatten)]
     kind: BackupLauncherKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trampoline_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     generation_marker_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -494,20 +879,173 @@ struct LauncherBackupMetadata {
     backed_up_at: String,
 }
 
-/// Whether `backup_dir` contains a valid schema-v1 backup metadata record.
-pub fn trampoline_backup_exists(backup_dir: &Path) -> bool {
+/// Result of reconciling a pending take-over journal's trampoline state during
+/// startup recovery when the bundled Runtime is already running (`Presence::Mine`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrampolineRecoveryState {
+    /// Trampoline is cleanly installed and verified (and on Windows `vibe.exe`
+    /// is removed and `vibe.cmd` matches backup).
+    Installed,
+    /// Original launcher is untouched and no trampoline exists yet; caller may
+    /// re-verify and run normal trampoline installation.
+    NeedsInstall,
+    /// Trampoline or launcher state is unexpected or finishing removal failed;
+    /// caller must keep the journal without tearing down the healthy bundle.
+    Incomplete,
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn file_sha256_hex(path: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_LAUNCHER_BACKUP_BYTES {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    Some(sha256_hex(&bytes))
+}
+
+fn read_backup_metadata(backup_dir: &Path) -> Option<LauncherBackupMetadata> {
     let meta_path = backup_dir.join(BACKUP_METADATA_FILE);
-    let Ok(sym) = fs::symlink_metadata(&meta_path) else {
+    let sym = fs::symlink_metadata(&meta_path).ok()?;
+    if sym.file_type().is_symlink() || !sym.is_file() {
+        return None;
+    }
+    let raw = fs::read(&meta_path).ok()?;
+    let meta = serde_json::from_slice::<LauncherBackupMetadata>(&raw).ok()?;
+    if meta.schema_version != BACKUP_SCHEMA_VERSION {
+        return None;
+    }
+    Some(meta)
+}
+
+fn original_matches_backup(path: &Path, kind: &BackupLauncherKind) -> bool {
+    let Ok(sym_meta) = fs::symlink_metadata(path) else {
         return false;
     };
-    if sym.file_type().is_symlink() || !sym.is_file() {
+    match kind {
+        BackupLauncherKind::Symlink { target } => {
+            sym_meta.file_type().is_symlink() && fs::read_link(path).ok().as_deref() == Some(target.as_path())
+        }
+        BackupLauncherKind::File { sha256, .. } => {
+            if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+                return false;
+            }
+            match sha256 {
+                Some(expected) => file_sha256_hex(path).as_deref() == Some(expected.as_str()),
+                None => !is_desktop_trampoline(path),
+            }
+        }
+    }
+}
+
+fn trampoline_matches_backup(path: &Path, expected_sha256: Option<&str>) -> bool {
+    if !is_desktop_trampoline_file(path) {
         return false;
     }
-    let Ok(raw) = fs::read(&meta_path) else {
+    match expected_sha256 {
+        Some(expected) => file_sha256_hex(path).as_deref() == Some(expected),
+        None => true,
+    }
+}
+
+fn windows_metadata_is_complete(meta: &LauncherBackupMetadata, expected_launcher: Option<&Path>) -> bool {
+    if !meta.is_windows {
+        return false;
+    }
+    if let Some(expected) = expected_launcher {
+        if meta.original_path != expected {
+            return false;
+        }
+    }
+    let Some(expected_cmd) = windows_trampoline_sibling_path(&meta.original_path) else {
         return false;
     };
-    serde_json::from_slice::<LauncherBackupMetadata>(&raw)
-        .is_ok_and(|meta| meta.schema_version == BACKUP_SCHEMA_VERSION)
+    if meta.installed_trampoline_path != expected_cmd {
+        return false;
+    }
+    if meta.trampoline_sha256.as_deref().is_none_or(|h| h.len() != 64) {
+        return false;
+    }
+    if let BackupLauncherKind::File { sha256, .. } = &meta.kind {
+        if sha256.as_deref().is_none_or(|h| h.len() != 64) {
+            return false;
+        }
+    }
+    if let Some(ref marker_name) = meta.generation_marker_name {
+        let expected_marker = meta
+            .original_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| format!(".{n}.avibe-generation"));
+        if expected_marker.as_deref() != Some(marker_name.as_str()) {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(windows)]
+fn smoke_test_windows_trampoline(cmd_path: &Path) -> bool {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    // Invoke `.cmd` directly via std::process::Command (Rust 1.77.2+ safely
+    // wraps `.cmd`/`.bat` arguments even when the path contains spaces and
+    // special characters like `(` `)` `&`).
+    let mut cmd = Command::new(cmd_path);
+    cmd.args(["version", "--json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+    for (key, _) in std::env::vars_os() {
+        let upper = key.to_string_lossy().to_ascii_uppercase();
+        if upper.starts_with("PYTHON") || upper == "AVIBE_DESKTOP_SHELL" || upper == "VIBE_CURRENT_EXECUTABLE" {
+            cmd.env_remove(&key);
+        }
+    }
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    let deadline = Instant::now() + WINDOWS_TRAMPOLINE_SMOKE_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn smoke_test_windows_trampoline(_cmd_path: &Path) -> bool {
+    true
+}
+
+/// Whether `backup_dir` contains a valid schema-v1 backup metadata record.
+pub fn trampoline_backup_exists(backup_dir: &Path) -> bool {
+    read_backup_metadata(backup_dir).is_some()
 }
 
 /// Backs up the verified original script launcher under `backup_root` BEFORE
@@ -549,10 +1087,11 @@ pub fn backup_and_install_trampoline(
             return Err(TrampolineError::BackupFailed);
         }
         let bytes = fs::read(launcher).map_err(|_| TrampolineError::BackupFailed)?;
+        let sha256 = Some(sha256_hex(&bytes));
         let mode = Some(sym_meta.permissions().mode());
         atomic_write_bytes(&backup_dir.join(BACKUP_BINARY_FILE), &bytes, false, mode)
             .map_err(|_| TrampolineError::BackupFailed)?;
-        (BackupLauncherKind::File { mode }, None)
+        (BackupLauncherKind::File { mode, sha256 }, None)
     } else {
         return Err(TrampolineError::BackupFailed);
     };
@@ -572,7 +1111,9 @@ pub fn backup_and_install_trampoline(
         schema_version: BACKUP_SCHEMA_VERSION,
         original_path: launcher.to_path_buf(),
         installed_trampoline_path: launcher.to_path_buf(),
+        is_windows: false,
         kind,
+        trampoline_sha256: Some(sha256_hex(trampoline_body.as_bytes())),
         generation_marker_name,
         generation_marker_content,
         backed_up_at: utc_now_rfc3339(),
@@ -615,13 +1156,224 @@ pub fn backup_and_install_trampoline(
     Ok(backup_dir)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub fn backup_and_install_trampoline(
+    launcher: &Path,
+    pointer_path: &Path,
+    backup_root: &Path,
+) -> Result<PathBuf, TrampolineError> {
+    backup_and_install_windows_trampoline_core(launcher, pointer_path, backup_root, smoke_test_windows_trampoline)
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn backup_and_install_trampoline(
     _launcher: &Path,
     _pointer_path: &Path,
     _backup_root: &Path,
 ) -> Result<PathBuf, TrampolineError> {
     Err(TrampolineError::InstallFailed)
+}
+
+/// Windows implementation: reserves `<dir>\vibe.cmd` exclusively via
+/// `create_new(true)` (never clobbering an existing sibling `.cmd`), smoke-
+/// tests `vibe.cmd version --json` BEFORE removing `vibe.exe`, revalidates
+/// BOTH `vibe.exe` and `vibe.cmd` immediately before the destructive delete so
+/// a concurrent `install.ps1` activation cannot be deleted, then removes
+/// `vibe.exe` and its stale generation marker.
+#[cfg(any(windows, test))]
+fn backup_and_install_windows_trampoline_core(
+    launcher: &Path,
+    pointer_path: &Path,
+    backup_root: &Path,
+    smoke_fn: impl FnOnce(&Path) -> bool,
+) -> Result<PathBuf, TrampolineError> {
+    check_windows_launcher_preconditions(launcher, true)?;
+    let parent = launcher.parent().ok_or(TrampolineError::InstallFailed)?;
+    let file_name = launcher
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or(TrampolineError::InstallFailed)?;
+    let installed_trampoline_path = windows_trampoline_sibling_path(launcher).ok_or(TrampolineError::InstallFailed)?;
+    let sym_meta = fs::symlink_metadata(launcher).map_err(|_| TrampolineError::BackupFailed)?;
+    let trampoline_body = render_windows_trampoline(pointer_path)?;
+    let trampoline_sha256 = sha256_hex(trampoline_body.as_bytes());
+
+    let backup_dir = backup_dir_for_launcher(backup_root, launcher);
+    fs::create_dir_all(&backup_dir).map_err(|_| TrampolineError::BackupFailed)?;
+
+    let kind = if sym_meta.file_type().is_symlink() {
+        let target = fs::read_link(launcher).map_err(|_| TrampolineError::BackupFailed)?;
+        BackupLauncherKind::Symlink { target }
+    } else if sym_meta.is_file() {
+        if sym_meta.len() > MAX_LAUNCHER_BACKUP_BYTES {
+            return Err(TrampolineError::BackupFailed);
+        }
+        let bytes = fs::read(launcher).map_err(|_| TrampolineError::BackupFailed)?;
+        let original_sha256 = sha256_hex(&bytes);
+        atomic_write_bytes(&backup_dir.join(BACKUP_BINARY_FILE), &bytes, false, None)
+            .map_err(|_| TrampolineError::BackupFailed)?;
+        BackupLauncherKind::File {
+            mode: None,
+            sha256: Some(original_sha256),
+        }
+    } else {
+        return Err(TrampolineError::BackupFailed);
+    };
+
+    let marker_name = format!(".{file_name}.avibe-generation");
+    let marker_path = parent.join(&marker_name);
+    let (generation_marker_name, generation_marker_content) = match fs::symlink_metadata(&marker_path) {
+        Ok(m) if m.is_file() && !m.file_type().is_symlink() => match fs::read_to_string(&marker_path) {
+            Ok(content) => (Some(marker_name), Some(content)),
+            Err(_) => (None, None),
+        },
+        _ => (None, None),
+    };
+
+    let metadata = LauncherBackupMetadata {
+        schema_version: BACKUP_SCHEMA_VERSION,
+        original_path: launcher.to_path_buf(),
+        installed_trampoline_path: installed_trampoline_path.clone(),
+        is_windows: true,
+        kind,
+        trampoline_sha256: Some(trampoline_sha256.clone()),
+        generation_marker_name,
+        generation_marker_content,
+        backed_up_at: utc_now_rfc3339(),
+    };
+    let encoded_meta = serde_json::to_vec_pretty(&metadata).map_err(|_| TrampolineError::BackupFailed)?;
+    atomic_write_bytes(&backup_dir.join(BACKUP_METADATA_FILE), &encoded_meta, true, None)
+        .map_err(|_| TrampolineError::BackupFailed)?;
+
+    // Exclusively publish complete `<dir>\vibe.cmd` atomically without
+    // clobbering any sibling file or leaving a partial file on crash/power loss.
+    write_bytes_atomic_noclobber(&installed_trampoline_path, trampoline_body.as_bytes()).map_err(|err| {
+        if err.kind() == ErrorKind::AlreadyExists {
+            TrampolineError::Collision
+        } else {
+            TrampolineError::InstallFailed
+        }
+    })?;
+
+    if !smoke_fn(&installed_trampoline_path) {
+        if trampoline_matches_backup(&installed_trampoline_path, Some(&trampoline_sha256)) {
+            let _ = fs::remove_file(&installed_trampoline_path);
+        }
+        return Err(TrampolineError::SmokeTestFailed);
+    }
+
+    // Revalidate BOTH `vibe.exe` and `vibe.cmd` immediately before the
+    // destructive delete so a concurrent `install.ps1` activation during the
+    // smoke test can never have its replacement `vibe.exe` deleted.
+    if !original_matches_backup(launcher, &metadata.kind)
+        || !trampoline_matches_backup(&installed_trampoline_path, Some(&trampoline_sha256))
+    {
+        if trampoline_matches_backup(&installed_trampoline_path, Some(&trampoline_sha256)) {
+            let _ = fs::remove_file(&installed_trampoline_path);
+        }
+        return Err(TrampolineError::InstallFailed);
+    }
+
+    if installed_trampoline_path != launcher && fs::remove_file(launcher).is_err() {
+        if trampoline_matches_backup(&installed_trampoline_path, Some(&trampoline_sha256)) {
+            let _ = fs::remove_file(&installed_trampoline_path);
+        }
+        return Err(TrampolineError::InstallFailed);
+    }
+
+    if let (Some(_), Some(expected_marker)) = (&metadata.generation_marker_name, &metadata.generation_marker_content) {
+        if fs::read_to_string(&marker_path).ok().as_deref() == Some(expected_marker.as_str()) {
+            let _ = fs::remove_file(&marker_path);
+        }
+    }
+
+    Ok(backup_dir)
+}
+
+/// Reconciles the trampoline state during startup recovery when the bundled
+/// Runtime is already running (`Presence::Mine`), closing the Windows crash
+/// window between writing `vibe.cmd` and removing `vibe.exe`.
+pub fn reconcile_installed_trampoline_on_mine_recovery(
+    launcher: &Path,
+    backup_dir: Option<&Path>,
+    is_windows: bool,
+) -> TrampolineRecoveryState {
+    reconcile_installed_trampoline_on_mine_recovery_core(
+        launcher,
+        backup_dir,
+        is_windows,
+        smoke_test_windows_trampoline,
+    )
+}
+
+fn reconcile_installed_trampoline_on_mine_recovery_core(
+    launcher: &Path,
+    backup_dir: Option<&Path>,
+    is_windows: bool,
+    smoke_fn: impl FnOnce(&Path) -> bool,
+) -> TrampolineRecoveryState {
+    let Some(installed_path) = installed_trampoline_path_for(launcher, is_windows) else {
+        return TrampolineRecoveryState::Incomplete;
+    };
+    let meta = backup_dir.and_then(read_backup_metadata);
+
+    if is_windows {
+        let exe_exists = !matches!(fs::symlink_metadata(launcher), Err(e) if e.kind() == ErrorKind::NotFound);
+        let cmd_exists = !matches!(fs::symlink_metadata(&installed_path), Err(e) if e.kind() == ErrorKind::NotFound);
+        match (exe_exists, cmd_exists, meta) {
+            (false, true, Some(meta))
+                if windows_metadata_is_complete(&meta, Some(launcher))
+                    && trampoline_matches_backup(&installed_path, meta.trampoline_sha256.as_deref()) =>
+            {
+                TrampolineRecoveryState::Installed
+            }
+            // Crashed between writing `vibe.cmd` and removing `vibe.exe`:
+            // verify both match our backup, smoke-test `vibe.cmd`, revalidate
+            // both IMMEDIATELY before deleting `vibe.exe`, then remove `vibe.exe`.
+            (true, true, Some(meta))
+                if windows_metadata_is_complete(&meta, Some(launcher))
+                    && original_matches_backup(launcher, &meta.kind)
+                    && trampoline_matches_backup(&installed_path, meta.trampoline_sha256.as_deref()) =>
+            {
+                if !smoke_fn(&installed_path) {
+                    return TrampolineRecoveryState::Incomplete;
+                }
+                if !original_matches_backup(launcher, &meta.kind)
+                    || !trampoline_matches_backup(&installed_path, meta.trampoline_sha256.as_deref())
+                {
+                    return TrampolineRecoveryState::Incomplete;
+                }
+                if fs::remove_file(launcher).is_err() {
+                    return TrampolineRecoveryState::Incomplete;
+                }
+                if let (Some(parent), Some(marker_name), Some(expected_marker)) = (
+                    launcher.parent(),
+                    &meta.generation_marker_name,
+                    &meta.generation_marker_content,
+                ) {
+                    let mp = parent.join(marker_name);
+                    if fs::read_to_string(&mp).ok().as_deref() == Some(expected_marker.as_str()) {
+                        let _ = fs::remove_file(&mp);
+                    }
+                }
+                if !matches!(fs::symlink_metadata(launcher), Err(e) if e.kind() == ErrorKind::NotFound)
+                    || !trampoline_matches_backup(&installed_path, meta.trampoline_sha256.as_deref())
+                {
+                    TrampolineRecoveryState::Incomplete
+                } else {
+                    TrampolineRecoveryState::Installed
+                }
+            }
+            (true, false, _) if !is_desktop_trampoline(launcher) => TrampolineRecoveryState::NeedsInstall,
+            _ => TrampolineRecoveryState::Incomplete,
+        }
+    } else if is_desktop_trampoline_file(&installed_path) {
+        TrampolineRecoveryState::Installed
+    } else if fs::symlink_metadata(launcher).is_ok() && !is_desktop_trampoline(launcher) {
+        TrampolineRecoveryState::NeedsInstall
+    } else {
+        TrampolineRecoveryState::Incomplete
+    }
 }
 
 /// Verifies that the backup target described by `meta` is still usable BEFORE
@@ -653,18 +1405,29 @@ fn backup_target_is_restorable(backup_dir: &Path, meta: &LauncherBackupMetadata)
 }
 
 /// Restores the original script launcher (and optional generation marker) from
-/// `backup_dir`. Verifies the backup target exists and is executable BEFORE
-/// touching the installed trampoline, and returns `true` iff restored.
+/// `backup_dir`, binding to `expected_launcher` when provided.
+///
+/// - On Windows (`installed_trampoline_path != original_path`): requires
+///   complete backup metadata (hashes + exact sibling `vibe.cmd`), checks both
+///   `vibe.exe` and `vibe.cmd` against `backup.json` before writing or deleting,
+///   and creates restored `vibe.exe` without overwriting any concurrently
+///   arrived file.
+/// - On POSIX (`installed_trampoline_path == original_path`): NEVER overwrites
+///   a repaired/reinstalled non-trampoline launcher; only replaces an intact
+///   Desktop trampoline (matching `trampoline_sha256` when recorded) or an
+///   absent destination.
 pub fn restore_trampoline_from_backup(backup_dir: &Path) -> bool {
-    let meta_path = backup_dir.join(BACKUP_METADATA_FILE);
-    let Ok(raw_meta) = fs::read(&meta_path) else {
+    restore_trampoline_from_backup_for_launcher(backup_dir, None)
+}
+
+pub fn restore_trampoline_from_backup_for_launcher(backup_dir: &Path, expected_launcher: Option<&Path>) -> bool {
+    let Some(meta) = read_backup_metadata(backup_dir) else {
         return false;
     };
-    let Ok(meta) = serde_json::from_slice::<LauncherBackupMetadata>(&raw_meta) else {
-        return false;
-    };
-    if meta.schema_version != BACKUP_SCHEMA_VERSION {
-        return false;
+    if let Some(expected) = expected_launcher {
+        if meta.original_path != expected {
+            return false;
+        }
     }
     if !backup_target_is_restorable(backup_dir, &meta) {
         return false;
@@ -676,12 +1439,96 @@ pub fn restore_trampoline_from_backup(backup_dir: &Path) -> bool {
         return false;
     }
 
+    if meta.is_windows || meta.installed_trampoline_path != meta.original_path {
+        if !windows_metadata_is_complete(&meta, expected_launcher) {
+            return false;
+        }
+        let orig_exists =
+            !matches!(fs::symlink_metadata(&meta.original_path), Err(e) if e.kind() == ErrorKind::NotFound);
+        let cmd_exists =
+            !matches!(fs::symlink_metadata(&meta.installed_trampoline_path), Err(e) if e.kind() == ErrorKind::NotFound);
+        if orig_exists {
+            if !original_matches_backup(&meta.original_path, &meta.kind) {
+                return false;
+            }
+            if cmd_exists {
+                if !trampoline_matches_backup(&meta.installed_trampoline_path, meta.trampoline_sha256.as_deref()) {
+                    return false;
+                }
+                if fs::remove_file(&meta.installed_trampoline_path).is_err() {
+                    return false;
+                }
+            }
+            if let (Some(marker_name), Some(content)) = (&meta.generation_marker_name, &meta.generation_marker_content)
+            {
+                let _ = atomic_write_bytes(&parent.join(marker_name), content.as_bytes(), false, None);
+            }
+            return original_matches_backup(&meta.original_path, &meta.kind)
+                && matches!(fs::symlink_metadata(&meta.installed_trampoline_path), Err(e) if e.kind() == ErrorKind::NotFound);
+        }
+
+        if !cmd_exists || !trampoline_matches_backup(&meta.installed_trampoline_path, meta.trampoline_sha256.as_deref())
+        {
+            return false;
+        }
+        // Publish restored `vibe.exe` to an ABSENT destination without
+        // overwriting any concurrently arrived file (e.g. racing `install.ps1`).
+        let restored = match &meta.kind {
+            BackupLauncherKind::Symlink { target } => restore_windows_symlink_no_clobber(&meta.original_path, target),
+            BackupLauncherKind::File { sha256, .. } => {
+                let bin_path = backup_dir.join(BACKUP_BINARY_FILE);
+                match fs::read(&bin_path) {
+                    Ok(bytes) => {
+                        let Some(expected) = sha256.as_deref() else {
+                            return false;
+                        };
+                        if sha256_hex(&bytes) != expected {
+                            return false;
+                        }
+                        write_bytes_atomic_noclobber(&meta.original_path, &bytes).is_ok()
+                    }
+                    Err(_) => false,
+                }
+            }
+        };
+        if !restored || !original_matches_backup(&meta.original_path, &meta.kind) {
+            return false;
+        }
+        if let (Some(marker_name), Some(content)) = (&meta.generation_marker_name, &meta.generation_marker_content) {
+            let _ = atomic_write_bytes(&parent.join(marker_name), content.as_bytes(), false, None);
+        }
+        if fs::remove_file(&meta.installed_trampoline_path).is_err() {
+            return false;
+        }
+        return matches!(fs::symlink_metadata(&meta.installed_trampoline_path), Err(e) if e.kind() == ErrorKind::NotFound);
+    }
+
+    // POSIX in-place restore: NEVER overwrite a non-trampoline launcher (e.g. a
+    // newer `install.sh` repair or upgrade). Only replace our own Desktop
+    // trampoline (verifying hash when recorded) or an absent destination.
+    let dest_exists = !matches!(fs::symlink_metadata(&meta.original_path), Err(e) if e.kind() == ErrorKind::NotFound);
+    if dest_exists {
+        if !is_desktop_trampoline_file(&meta.original_path) {
+            return false;
+        }
+        if !trampoline_matches_backup(&meta.original_path, meta.trampoline_sha256.as_deref()) {
+            return false;
+        }
+    }
+
     let restored = match &meta.kind {
         BackupLauncherKind::Symlink { target } => restore_symlink_atomic(&meta.original_path, target),
-        BackupLauncherKind::File { mode } => {
+        BackupLauncherKind::File { mode, sha256 } => {
             let bin_path = backup_dir.join(BACKUP_BINARY_FILE);
             match fs::read(&bin_path) {
-                Ok(bytes) => atomic_write_bytes(&meta.original_path, &bytes, false, *mode).is_ok(),
+                Ok(bytes) => {
+                    if let Some(expected) = sha256 {
+                        if sha256_hex(&bytes) != *expected {
+                            return false;
+                        }
+                    }
+                    atomic_write_bytes(&meta.original_path, &bytes, false, *mode).is_ok()
+                }
                 Err(_) => false,
             }
         }
@@ -698,17 +1545,46 @@ pub fn restore_trampoline_from_backup(backup_dir: &Path) -> bool {
     true
 }
 
+/// Stages complete `bytes` into a same-directory temporary file, syncs it to
+/// disk, and publishes it to `dest` atomically ONLY IF `dest` does not exist
+/// (`persist_noclobber`). Never leaves a zero-byte or partial file at `dest`
+/// and never unlinks or clobbers a concurrently arrived file at `dest`.
+fn write_bytes_atomic_noclobber(dest: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    let mut temp = NamedTempFile::new_in(parent)?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist_noclobber(dest).map_err(|err| err.error)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn restore_windows_symlink_no_clobber(dest: &Path, target: &Path) -> bool {
+    if std::os::windows::fs::symlink_file(target, dest).is_err() {
+        return false;
+    }
+    fs::symlink_metadata(dest)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+        && fs::read_link(dest).ok().as_deref() == Some(target)
+}
+
+#[cfg(not(windows))]
+fn restore_windows_symlink_no_clobber(_dest: &Path, _target: &Path) -> bool {
+    false
+}
+
 /// Reconciles Desktop-owned terminal trampolines and `current-runtime.json`
 /// BEFORE Desktop's private Runtime trees are deleted on uninstall.
 ///
 /// - For each home recorded in `<app_local_data_dir>/desktop-migration.json`
-///   whose launcher is still a regular Desktop trampoline file:
+///   whose installed trampoline is still a regular Desktop trampoline file:
 ///   - Restores the original script launcher from backup if its backup target
 ///     still exists and is executable.
 ///   - If the backup cannot be restored, keeps the trampoline in place so `vibe`
 ///     prints explicit repair-or-reinstall guidance instead of disappearing.
 /// - Retires `current-runtime.json` (only if it is a regular, non-symlink file).
-/// - Never touches a non-trampoline launcher (e.g., if the user reinstalled via `install.sh`).
+/// - Never touches a non-trampoline launcher (e.g., if the user reinstalled via `install.sh` / `install.ps1`).
 pub(crate) fn reconcile_trampolines_on_uninstall(install_root: &Path) {
     let Some(app_dir) = install_root.parent() else {
         return;
@@ -722,11 +1598,14 @@ pub(crate) fn reconcile_trampolines_on_uninstall(install_root: &Path) {
                     let Some(orig_launcher) = record.original_launcher.as_deref() else {
                         continue;
                     };
-                    if !is_desktop_trampoline_file(orig_launcher) {
+                    let Some(installed_trampoline) = installed_trampoline_path_for(orig_launcher, cfg!(windows)) else {
+                        continue;
+                    };
+                    if !is_desktop_trampoline_file(&installed_trampoline) {
                         continue;
                     }
                     if let Some(backup_dir) = record.launcher_backup_path.as_deref() {
-                        let _ = restore_trampoline_from_backup(backup_dir);
+                        let _ = restore_trampoline_from_backup_for_launcher(backup_dir, Some(orig_launcher));
                     }
                 }
             }
@@ -778,7 +1657,35 @@ fn restore_symlink_atomic(dest: &Path, target: &Path) -> bool {
     true
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn restore_symlink_atomic(dest: &Path, target: &Path) -> bool {
+    let Some(parent) = dest.parent() else {
+        return false;
+    };
+    let unique = format!(
+        ".avibe-restore-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let tmp = parent.join(unique);
+    let _ = fs::remove_file(&tmp);
+    if std::os::windows::fs::symlink_file(target, &tmp).is_err() {
+        return false;
+    }
+    if fs::rename(&tmp, dest).is_err() {
+        let _ = fs::remove_file(&tmp);
+        return false;
+    }
+    fs::symlink_metadata(dest)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+        && fs::read_link(dest).ok().as_deref() == Some(target)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn restore_symlink_atomic(_dest: &Path, _target: &Path) -> bool {
     false
 }
@@ -1131,6 +2038,333 @@ printf '\n'
         );
     }
 
+    #[test]
+    fn windows_trampoline_refuses_existing_sibling_cmd_without_clobbering() {
+        let root = tempfile::tempdir().unwrap();
+        let app_dir = root.path().join("bot.avibe.desktop");
+        let pointer_path = app_dir.join(CURRENT_RUNTIME_POINTER_FILE_NAME);
+        let backup_root = app_dir.join(LAUNCHER_BACKUPS_DIR_NAME);
+
+        let stable_dir = root.path().join("win-bin");
+        fs::create_dir_all(&stable_dir).unwrap();
+        let vibe_exe = stable_dir.join("vibe.exe");
+        let vibe_cmd = stable_dir.join("vibe.cmd");
+        fs::write(&vibe_exe, b"MZ-original-vibe-exe").unwrap();
+        fs::write(&vibe_cmd, b"@echo off\r\necho user-custom-cmd\r\n").unwrap();
+
+        assert!(has_windows_trampoline_collision(&vibe_exe));
+        assert_eq!(
+            check_windows_launcher_preconditions(&vibe_exe, true),
+            Err(TrampolineError::Collision)
+        );
+        assert_eq!(
+            backup_and_install_windows_trampoline_core(&vibe_exe, &pointer_path, &backup_root, |_| true),
+            Err(TrampolineError::Collision)
+        );
+        assert_eq!(fs::read(&vibe_cmd).unwrap(), b"@echo off\r\necho user-custom-cmd\r\n");
+        assert_eq!(fs::read(&vibe_exe).unwrap(), b"MZ-original-vibe-exe");
+    }
+
+    #[test]
+    fn windows_trampoline_backup_install_rollback_crash_window_and_repair_install_safety() {
+        let root = tempfile::tempdir().unwrap();
+        let app_dir = root.path().join("bot.avibe.desktop");
+        let pointer_path = app_dir.join(CURRENT_RUNTIME_POINTER_FILE_NAME);
+        let backup_root = app_dir.join(LAUNCHER_BACKUPS_DIR_NAME);
+
+        let stable_dir = root.path().join("win-bin");
+        fs::create_dir_all(&stable_dir).unwrap();
+        let vibe_exe = stable_dir.join("vibe.exe");
+        let vibe_cmd = stable_dir.join("vibe.cmd");
+        let gen_marker = stable_dir.join(".vibe.exe.avibe-generation");
+        fs::write(&vibe_exe, b"MZ-original-vibe-exe").unwrap();
+        fs::write(&gen_marker, "C:\\gen\n").unwrap();
+
+        let backup_dir = backup_and_install_windows_trampoline_core(&vibe_exe, &pointer_path, &backup_root, |_| true)
+            .expect("install windows trampoline");
+        assert!(!vibe_exe.exists(), "vibe.exe must be removed on Windows install");
+        assert!(is_desktop_trampoline_file(&vibe_cmd));
+        assert!(!gen_marker.exists());
+
+        // Post-crash repair install placing a NEWER vibe.exe while stale vibe.cmd remains:
+        // restore MUST refuse rather than overwriting the newer vibe.exe with the old backup!
+        fs::write(&vibe_exe, b"MZ-newer-repaired-vibe-exe").unwrap();
+        assert!(
+            !restore_trampoline_from_backup_for_launcher(&backup_dir, Some(&vibe_exe)),
+            "must refuse to clobber a newer repaired vibe.exe"
+        );
+        assert_eq!(fs::read(&vibe_exe).unwrap(), b"MZ-newer-repaired-vibe-exe");
+
+        // Crash window between writing vibe.cmd and removing ORIGINAL vibe.exe:
+        // Mine recovery closes the window by removing vibe.exe!
+        fs::write(&vibe_exe, b"MZ-original-vibe-exe").unwrap();
+        assert_eq!(
+            reconcile_installed_trampoline_on_mine_recovery_core(&vibe_exe, Some(&backup_dir), true, |_| true),
+            TrampolineRecoveryState::Installed
+        );
+        assert!(
+            !vibe_exe.exists(),
+            "Mine recovery must close the vibe.cmd+vibe.exe crash window"
+        );
+        assert!(is_desktop_trampoline_file(&vibe_cmd));
+
+        // Normal rollback restores vibe.exe bytes + marker and removes vibe.cmd!
+        assert!(restore_trampoline_from_backup_for_launcher(
+            &backup_dir,
+            Some(&vibe_exe)
+        ));
+        assert_eq!(fs::read(&vibe_exe).unwrap(), b"MZ-original-vibe-exe");
+        assert_eq!(fs::read_to_string(&gen_marker).unwrap(), "C:\\gen\n");
+        assert!(
+            !vibe_cmd.exists(),
+            "rollback must remove vibe.cmd after vibe.exe returns"
+        );
+
+        // Concurrent replacement during smoke test: must NOT unlink the newly activated vibe.exe!
+        let vibe_exe_for_race = vibe_exe.clone();
+        let race_res =
+            backup_and_install_windows_trampoline_core(&vibe_exe, &pointer_path, &backup_root, move |_cmd_path| {
+                fs::write(&vibe_exe_for_race, b"MZ-concurrent-install-ps1").unwrap();
+                true
+            });
+        assert_eq!(race_res, Err(TrampolineError::InstallFailed));
+        assert_eq!(
+            fs::read(&vibe_exe).unwrap(),
+            b"MZ-concurrent-install-ps1",
+            "concurrently activated vibe.exe must NEVER be unlinked"
+        );
+        assert!(
+            !vibe_cmd.exists(),
+            "transient vibe.cmd must be cleaned up when post-smoke revalidation fails"
+        );
+
+        // Hashless Windows backup metadata must be refused (SL2).
+        let meta_path = backup_dir.join(BACKUP_METADATA_FILE);
+        let mut raw_meta: serde_json::Value = serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
+        raw_meta.as_object_mut().unwrap().remove("trampoline_sha256");
+        fs::write(&meta_path, serde_json::to_vec_pretty(&raw_meta).unwrap()).unwrap();
+        assert!(!restore_trampoline_from_backup_for_launcher(
+            &backup_dir,
+            Some(&vibe_exe)
+        ));
+    }
+
+    #[test]
+    fn write_bytes_atomic_noclobber_publishes_complete_bytes_and_refuses_occupied_dest() {
+        let root = tempfile::tempdir().unwrap();
+        let dest = root.path().join("vibe.exe");
+
+        // Fresh destination receives complete bytes atomically.
+        write_bytes_atomic_noclobber(&dest, b"MZ-complete-payload").expect("publish to absent dest");
+        assert_eq!(fs::read(&dest).unwrap(), b"MZ-complete-payload");
+
+        // Occupied destination fails with AlreadyExists and leaves existing bytes untouched.
+        let err = write_bytes_atomic_noclobber(&dest, b"MZ-must-not-clobber").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&dest).unwrap(), b"MZ-complete-payload");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn posix_restore_refuses_to_overwrite_repaired_non_trampoline_launcher() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let app_dir = root.path().join("bot.avibe.desktop");
+        let pointer_path = app_dir.join(CURRENT_RUNTIME_POINTER_FILE_NAME);
+        let backup_root = app_dir.join(LAUNCHER_BACKUPS_DIR_NAME);
+
+        let old_target = root.path().join("gen-old").join("vibe");
+        let new_target = root.path().join("gen-new").join("vibe");
+        fs::create_dir_all(old_target.parent().unwrap()).unwrap();
+        fs::create_dir_all(new_target.parent().unwrap()).unwrap();
+        fs::write(&old_target, "#!/bin/sh\necho old\n").unwrap();
+        fs::write(&new_target, "#!/bin/sh\necho new\n").unwrap();
+        fs::set_permissions(&old_target, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&new_target, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let stable = root.path().join("bin").join("vibe");
+        fs::create_dir_all(stable.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&old_target, &stable).unwrap();
+
+        let backup_dir = backup_and_install_trampoline(&stable, &pointer_path, &backup_root).unwrap();
+        assert!(is_desktop_trampoline_file(&stable));
+
+        // User repairs/upgrades CLI via install.sh -> replaces trampoline with symlink to new_target!
+        fs::remove_file(&stable).unwrap();
+        std::os::unix::fs::symlink(&new_target, &stable).unwrap();
+
+        assert!(
+            !restore_trampoline_from_backup_for_launcher(&backup_dir, Some(&stable)),
+            "POSIX restore must NEVER overwrite a repaired non-trampoline launcher"
+        );
+        assert_eq!(fs::read_link(&stable).unwrap(), new_target);
+    }
+
+    #[test]
+    fn windows_trampoline_uses_localappdata_pure_ascii_for_non_ascii_profile() {
+        let local_app_data = PathBuf::from(r"C:\Users\张三\AppData\Local");
+        let pointer_path = PathBuf::from(r"C:\Users\张三\AppData\Local\bot.avibe.desktop\current-runtime.json");
+        let rendered = render_windows_trampoline_with_local_app_data(&pointer_path, Some(&local_app_data))
+            .expect("render pure-ASCII trampoline");
+        assert!(
+            rendered.is_ascii(),
+            "trampoline under non-ASCII LOCALAPPDATA must remain pure ASCII: {rendered}"
+        );
+        assert!(rendered.contains(r#"set "AVIBE_APP_DATA=%LOCALAPPDATA%\bot.avibe.desktop""#));
+        assert!(rendered.contains("PYTHONWARNINGS="));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_trampoline_executes_with_spaces_parens_and_non_ascii_profile_on_real_cmd_exe() {
+        use std::process::Command;
+
+        let root = tempfile::tempdir().unwrap();
+        let fake_local_app_data = root.path().join("Users").join("张三 (Local)");
+        let app_dir = fake_local_app_data.join("bot.avibe.desktop");
+        let rt_root = app_dir
+            .join("runtime")
+            .join("trees.noindex")
+            .join("3.2.15")
+            .join("aaaaaaaaaaaaaaaa");
+        let py_dir = rt_root.join("python");
+        let rt_bin = rt_root.join("bin");
+        fs::create_dir_all(&py_dir).unwrap();
+        fs::create_dir_all(&rt_bin).unwrap();
+        fs::write(rt_root.join(".avibe-runtime.json"), "{}\r\n").unwrap();
+
+        let fake_py = py_dir.join("python.cmd");
+        fs::write(
+            &fake_py,
+            "@echo off\r\n\
+echo MANAGED=%AVIBE_DESKTOP_MANAGED_RUNTIME%\r\n\
+echo SHELL=%AVIBE_DESKTOP_SHELL%\r\n\
+echo ID=%AVIBE_DESKTOP_RUNTIME_ID%\r\n\
+echo ROOT=%AVIBE_DESKTOP_RUNTIME_ROOT%\r\n\
+echo PYPATH=%PYTHONPATH%\r\n\
+echo PYWARN=%PYTHONWARNINGS%\r\n\
+echo ARGS=%*\r\n",
+        )
+        .unwrap();
+
+        let pointer_path = app_dir.join(CURRENT_RUNTIME_POINTER_FILE_NAME);
+        let pointer = CurrentRuntimePointer::new(
+            "3.2.15".into(),
+            sample_runtime_id(),
+            rt_root.clone(),
+            fake_py,
+            rt_root.join("tools").join("bin").join("node.exe"),
+            rt_root.join("tools").join("npm").join("bin").join("npm-cli.js"),
+            app_dir.join("backends"),
+        );
+        write_current_runtime_pointer(&pointer_path, &pointer).unwrap();
+
+        let stable_dir = root.path().join("win-bin");
+        fs::create_dir_all(&stable_dir).unwrap();
+        let vibe_cmd = stable_dir.join("vibe.cmd");
+        let rendered =
+            render_windows_trampoline_with_local_app_data(&pointer_path, Some(&fake_local_app_data)).expect("render");
+        assert!(rendered.is_ascii());
+        fs::write(&vibe_cmd, rendered).unwrap();
+
+        let out = Command::new("cmd")
+            .args(["/D", "/C", vibe_cmd.to_str().unwrap(), "status", "--json"])
+            .env("LOCALAPPDATA", &fake_local_app_data)
+            .env("PYTHONPATH", "C:\\bad\\py")
+            .env("PYTHONWARNINGS", "default")
+            .env("AVIBE_DESKTOP_SHELL", "1")
+            .output()
+            .expect("run vibe.cmd");
+        assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("MANAGED=1"), "{stdout}");
+        assert!(stdout.contains(&format!("ID={}", sample_runtime_id())), "{stdout}");
+        assert!(
+            stdout.contains("PYPATH=\r\n") || stdout.contains("PYPATH=\n"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("PYWARN=\r\n") || stdout.contains("PYWARN=\n"),
+            "{stdout}"
+        );
+        assert!(stdout.contains("ARGS=-I -B -m vibe status --json"), "{stdout}");
+
+        // Behavioral negative check 1: relative-path traversal (`..`) in pointer is rejected.
+        let mut traversal_ptr = pointer.clone();
+        traversal_ptr.python_rel = Some(r"..\escape\python.cmd".to_owned());
+        write_current_runtime_pointer(&pointer_path, &traversal_ptr).unwrap();
+        let bad_rel = Command::new(&vibe_cmd)
+            .args(["version", "--json"])
+            .env("LOCALAPPDATA", &fake_local_app_data)
+            .output()
+            .expect("run traversal vibe.cmd");
+        assert!(
+            !bad_rel.status.success(),
+            "trampoline must reject '..' in relative pointer field"
+        );
+
+        // Behavioral negative check 2: python outside runtime_root (without *_rel) is rejected.
+        let outside_py = root.path().join("outside.cmd");
+        fs::write(&outside_py, "@echo off\r\necho ESCAPED\r\n").unwrap();
+        let escaped_json = serde_json::json!({
+            "schema_version": CURRENT_RUNTIME_POINTER_SCHEMA_VERSION,
+            "runtime_version": "3.2.15",
+            "runtime_id": sample_runtime_id(),
+            "runtime_root": rt_root,
+            "python": outside_py,
+            "node": rt_root.join("tools").join("bin").join("node.exe"),
+            "npm_cli": rt_root.join("tools").join("npm").join("bin").join("npm-cli.js"),
+            "backends_root": app_dir.join("backends"),
+            "updated_at": "2026-12-21T00:00:00Z",
+        });
+        fs::write(&pointer_path, serde_json::to_vec_pretty(&escaped_json).unwrap()).unwrap();
+        let bad_root = Command::new(&vibe_cmd)
+            .args(["version", "--json"])
+            .env("LOCALAPPDATA", &fake_local_app_data)
+            .output()
+            .expect("run outside-root vibe.cmd");
+        assert!(
+            !bad_root.status.success(),
+            "trampoline must reject python outside runtime_root"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_symlink_launcher_reversibility_and_atomic_restore() {
+        let root = tempfile::tempdir().unwrap();
+        let app_dir = root.path().join("bot.avibe.desktop");
+        let pointer_path = app_dir.join(CURRENT_RUNTIME_POINTER_FILE_NAME);
+        let backup_root = app_dir.join(LAUNCHER_BACKUPS_DIR_NAME);
+
+        let gen_target = root.path().join("gen-bin").join("vibe.exe");
+        fs::create_dir_all(gen_target.parent().unwrap()).unwrap();
+        fs::write(&gen_target, b"MZ-gen-vibe-exe").unwrap();
+
+        let stable_dir = root.path().join("win-bin");
+        fs::create_dir_all(&stable_dir).unwrap();
+        let vibe_exe = stable_dir.join("vibe.exe");
+        let vibe_cmd = stable_dir.join("vibe.cmd");
+
+        if std::os::windows::fs::symlink_file(&gen_target, &vibe_exe).is_err() {
+            return;
+        }
+        assert!(check_windows_launcher_preconditions(&vibe_exe, true).is_ok());
+        let backup_dir = backup_and_install_windows_trampoline_core(&vibe_exe, &pointer_path, &backup_root, |_| true)
+            .expect("backup and install over Windows symlink");
+        assert!(!vibe_exe.exists());
+        assert!(is_desktop_trampoline_file(&vibe_cmd));
+
+        assert!(restore_trampoline_from_backup_for_launcher(
+            &backup_dir,
+            Some(&vibe_exe)
+        ));
+        assert!(fs::symlink_metadata(&vibe_exe).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_link(&vibe_exe).unwrap(), gen_target);
+        assert!(!vibe_cmd.exists());
+    }
+
     #[cfg(unix)]
     #[test]
     fn pointer_usability_matches_trampoline_runtime_checks() {
@@ -1157,6 +2391,11 @@ printf '\n'
             npm_cli: PathBuf::from("/usr/bin/npm"),
             backends_root: PathBuf::from("/tmp/backends"),
             app_bundle_dir: None,
+            runtime_root_rel: None,
+            python_rel: None,
+            node_rel: None,
+            npm_cli_rel: None,
+            backends_root_rel: None,
             updated_at: "2026-12-21T00:00:00Z".to_owned(),
         };
         write_current_runtime_pointer(&pointer_path, &pointer).unwrap();

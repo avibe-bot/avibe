@@ -92,14 +92,14 @@ export type ReopenEnvelopeResult =
 
 export interface LocalEnvelopeMutation {
   messageId: string;
-  action: 'dismiss' | 'reopen';
+  action: 'dismiss' | 'reopen' | 'answer';
 }
 
 type LocalEnvelopeMutationListener = (event: LocalEnvelopeMutation) => void;
 
 const localEnvelopeMutationListeners = new Set<LocalEnvelopeMutationListener>();
 
-function notifyLocalEnvelopeMutation(event: LocalEnvelopeMutation): void {
+export function notifyLocalEnvelopeMutation(event: LocalEnvelopeMutation): void {
   for (const listener of [...localEnvelopeMutationListeners]) {
     listener(event);
   }

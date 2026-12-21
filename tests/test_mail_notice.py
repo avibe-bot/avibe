@@ -86,9 +86,14 @@ async def test_busy_bot_never_steered_and_only_current_count_reaches_dispatch_an
         captured = json.dumps([dict(row), notice, text, context.platform_specific], default=str)
         assert all(value not in captured for value in ("alice", "secret subject", "private body"))
     assert await manager.terminalize_turn(notice["turn_id"])
+    assert not _items(handler)  # Completion alone is not a new arrival.
     _send(store)
-    assert not _items(handler)  # delivered, no read yet
+    pending, = _items(handler)
     store.read_unread("bob", 1, "ses_bob")
+    await handler.process(pending)
+    assert store.unread_count("bob") == 6 and _marker_payload(store) is None
+    assert not _items(handler)
+    manager._run.assert_awaited_once()
     _send(store)
     after_read(store.engine, "bob")  # A delayed post-commit hook cannot cancel a later arrival.
     assert len(_items(handler)) == 1
@@ -343,7 +348,95 @@ async def test_retry_counter_survives_restart(mailbox, managers):
     assert _marker_payload(store)["renotice_count"] == 2
 
 
-async def test_retired_before_native_start_rearms_but_accepted_notice_is_final(mailbox):
+async def _accept_notice(store, handler):
+    item, = _items(handler)
+    await handler.process(item)
+    claimed, = [row for row in _rows(store.engine) if row["state"] == "claimed"]
+    _accept(handler.manager, _context("ses_bob"), claimed["turn_id"])
+    return claimed["turn_id"]
+
+
+async def _stop_notice(handler, turn_id):
+    manager = handler.manager
+    assert (await manager.cancel("ses_bob"))["status"] == "cancel_requested"
+    # The capture-only runner has no native terminal callback.
+    result = await manager._terminalize_durable_turn_async(
+        turn_id, "canceled", settled_by=SETTLED_BY_STOPPED, evidence_kind="native_terminal",
+    )
+    assert result["changed"]
+
+
+async def test_stop_after_acceptance_then_arrival_during_owner_turn_notifies_once_when_idle(mailbox):
+    # S5b -> S3: Stop after native acceptance, before the Bot reads the letter.
+    store, handler = mailbox
+    _send(store)
+    notice = await _accept_notice(store, handler)
+    await _stop_notice(handler, notice)
+    first, = _rows(store.engine)
+    assert first["state"] == "accepted" and first["turn_id"] == notice
+    assert store.unread_count("bob") == 1 and not _items(handler)
+
+    manager = handler.manager
+    owner = await manager.deliver(DeliveryRequest("ses_bob", "p3", content="owner"))
+    _accept(manager, _context("ses_bob"), owner.turn_id)
+    _send(store)
+    assert not _items(handler)
+    assert await manager.terminalize_turn(owner.turn_id)
+    item, = _items(handler)
+    await handler.process(item)
+    await handler.process(item)
+    assert [r["dispatch_text"] for r in _rows(store.engine) if r["state"] == "claimed"] == [mail_notice_text(2)]
+    assert _marker_payload(store)["renotice_count"] == 1
+
+
+async def test_stop_arrivals_share_cap_across_restart_and_coalesce_at_claim(mailbox, managers):
+    store, handler = mailbox
+    _send(store)
+    for attempt in range(4):
+        turn_id = await _accept_notice(store, handler)
+        assert _marker_payload(store)["renotice_count"] == attempt
+        if attempt in (0, 3):
+            _send(store)
+            with store.engine.connect() as conn:
+                assert not _owed(conn, "bob")  # Even without the idle guard.
+        await _stop_notice(handler, turn_id)
+        assert not _items(handler)  # An in-Turn arrival cannot wake it later either.
+        store.create("ses_alice", "bob", "", "")  # No post-commit wake.
+        if attempt == 1:
+            handler = MailNoticeHandler(managers[1])
+        if attempt == 2:
+            _send(store)  # A burst still spends just one slot.
+
+    assert len(_rows(store.engine)) == 4
+    await _accept_notice(store, handler)
+    assert _marker_payload(store)["renotice_count"] == 0
+    assert len(_rows(store.engine)) == 5
+
+
+async def test_accepted_legacy_marker_seeks_delivery_turn_and_latest_unread(mailbox):
+    store, handler = mailbox
+    _send(store)
+    turn_id = await _accept_notice(store, handler)
+    delivery, = _rows(store.engine)
+    with store.engine.begin() as conn:
+        conn.execute(runtime_records.update().where(runtime_records.c.id == "mail_notice:bob").values(
+            payload_json=json.dumps({"delivery_id": delivery["id"]}),
+        ))
+    await _stop_notice(handler, turn_id)
+    assert not _items(handler)
+    _send(store)
+    statements = []
+    with store.engine.connect() as conn:
+        event.listen(conn, "before_cursor_execute", lambda c, cur, sql, args, *rest: statements.append((sql, args)))
+        assert _owed(conn, "bob")
+        plans = [row[3] for sql, args in statements.copy()
+                 for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, args)]
+    for table in ("message_deliveries", "session_turns", "mail_letters"):
+        assert any(f"SEARCH {table} " in step for step in plans), plans
+    assert not any("SCAN " in step or "TEMP B-TREE" in step for step in plans), plans
+
+
+async def test_retired_before_native_start_rearms_but_accepted_requires_later_arrival(mailbox):
     store, handler = mailbox
     _send(store)
     first, = _items(handler)
@@ -362,9 +455,12 @@ async def test_retired_before_native_start_rearms_but_accepted_notice_is_final(m
     assert claimed["dispatch_text"] == mail_notice_text(2)
     _accept(handler.manager, _context("ses_bob"), claimed["turn_id"])
     assert await handler.manager.terminalize_turn(claimed["turn_id"], outcome="failed")
-    _send(store)
     await handler.process(retry)
     assert not _items(handler) and len(_rows(store.engine)) == 2
+    _send(store)
+    item, = _items(handler)
+    await handler.process(item)
+    assert _marker_payload(store)["renotice_count"] == 2
 
 
 @pytest.mark.parametrize("change", ["off", "archive_bot"])
