@@ -5498,7 +5498,8 @@ def test_a_start_identifies_a_serving_ui_without_an_external_lookup_so_a_stop_en
     stop`` left it running.
     """
 
-    monkeypatch.setattr(paths, "get_vibe_remote_dir", lambda: tmp_path / ".vibe_remote")
+    # The recorded UI and its stopper must actually share the same home.
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / ".vibe_remote"))
     runtime.ensure_dirs()
     stub = tmp_path / "vibe"
     stub.mkdir()
