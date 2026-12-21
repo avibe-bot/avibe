@@ -63,7 +63,7 @@ function groupConsecutiveDots(under: readonly BoardUnderLetter[]): DotGroup[] {
  * keys in column order. Stopped Sessions are folded into the waiting count so one Session is
  * never announced as two (e.g. `等待中 1，其中 1 个停着等` / `Waiting 1, 1 of them stopped for you`).
  */
-export function formatUnderLabel(
+function formatUnderLabel(
   counts: BoardUnderCounts,
   t: TFunction,
   isZh: boolean,
