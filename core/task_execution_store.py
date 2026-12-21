@@ -1350,9 +1350,9 @@ class TaskExecutionStore:
             return []
         return self._sqlite.record_run_activity(run_ids)
 
-    def cancel_run(self, run_id: str, *, suppress_callback: bool = False) -> bool:
+    def cancel_run(self, run_id: str, *, suppress_callback: bool = False, stopped_by: str | None = None) -> bool:
         if self._sqlite is not None:
-            return self._sqlite.cancel_run(run_id, suppress_callback=suppress_callback)
+            return self._sqlite.cancel_run(run_id, suppress_callback=suppress_callback, stopped_by=stopped_by)
         now = _utc_now_iso()
         pending_path = self._request_path(run_id, state="pending")
         if pending_path.exists():

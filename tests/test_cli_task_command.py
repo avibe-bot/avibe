@@ -2249,7 +2249,7 @@ def test_runs_cancel_running_agent_run_restores_own_callback_when_backend_refuse
 
     assert result == 0
     owner_cancel.assert_awaited_once_with(
-        "ses_stop_failed", agent_run_id=request.id, suppress_callback=True
+        "ses_stop_failed", agent_run_id=request.id, suppress_callback=True, stopped_by="session:ses_stop_failed"
     )
     saved = request_store.get_run(request.id)
     assert saved is not None

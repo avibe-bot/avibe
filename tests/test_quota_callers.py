@@ -139,20 +139,60 @@ def test_one_claim_one_message_two_live_runs_and_one_outcome_each(callers):
     assert all(h.requests.get_run(rid)["result_text"] == "successor reply" for rid in ids)
 
 
-def cancel_as(h, run_id, caller):
+def cancel_as(h, run_id, caller, code="run_canceled_without_live_stop"):
     from types import SimpleNamespace
     from vibe.cli_data_runs import _runs_cancel
 
     invocation = SimpleNamespace(stores=SimpleNamespace(request_store=h.requests, session_turns=h.gate),
-                                 caller_env={"AVIBE_SESSION_ID": caller})
+                                 caller_env={"AVIBE_SESSION_ID": caller} if caller else {})
     command = _runs_cancel(SimpleNamespace(run_id=run_id), invocation)
-    result = asyncio.run(command())
-    assert result["cancel_code"] == "run_canceled_without_live_stop", result
+    # A live Run returns the owner call; a settled one returns its payload.
+    result = asyncio.run(command()) if callable(command) else command
+    assert result["cancel_code"] == code, result
     assert result["run"]["status"] == "canceled"
-    assert "was stopped while it waited for quota" in result["run"]["result_text"]
+    return result["run"]["result_text"]
 
 
-@pytest.mark.parametrize("path", ["store", "owner", "session", "claimed", "claimed_session"])
+def stopped(by):
+    return f"#<sesB> was stopped{by} while it waited for quota and will not continue. What it wrote before the cut at "
+
+
+def control(h, trial, origin):
+    with h.engine.begin() as conn:
+        turn = store.get_turn(conn, trial)
+        assert store.cas_turn(conn, trial, expected_version=turn["version"], expected_states=(turn["state"],), values={
+            "control_state": "pending", "control_mode": "stop_only", "control_attempt_id": "atm_stop",
+            "control_receipt_json": json.dumps({"origin": origin} if origin else {}),
+        })
+
+
+ME, PERSON = " by you", " by the person"
+# Callers sesA (first Run) and sesC (second Run). Each path: the stored line,
+# the line the cancelling command returns (None: no command), and each caller's
+# return. Only an actor the stop recorded is named; "you" only for that Session.
+ACTORS = {
+    "store": ("", None, {"sesA": ""}),
+    "session": ("", None, {"sesA": "", "sesC": ""}),
+    "claimed_session": ("", None, {"sesA": "", "sesC": ""}),
+    "person": (PERSON, None, {"sesA": PERSON, "sesC": PERSON}),
+    "claimed_person": (PERSON, None, {"sesA": PERSON, "sesC": PERSON}),
+    "claimed_control": (PERSON, None, {"sesA": PERSON, "sesC": PERSON}),
+    "owner": (" by #<sesC>", ME, {"sesA": " by #<sesC>"}),
+    "claimed": (" by #<sesC>", ME, {"sesA": " by #<sesC>"}),
+    "other": (" by #<sesX>", ME, {"sesA": " by #<sesX>", "sesC": " by #<sesX>"}),
+    "caller": (" by #<sesA>", ME, {"sesA": ME, "sesC": " by #<sesA>"}),
+    # A Session ID that spells the person marker is still just a Session.
+    "spoof": (" by #<person_stop>", ME, {"sesA": " by #<person_stop>", "sesC": " by #<person_stop>"}),
+    # A later person Stop does not own a stop another control already holds,
+    "claimed_late_person": ("", None, {"sesA": "", "sesC": ""}),
+    # and a later Run cancel does not take over a person's pending Stop.
+    "claimed_fence": (PERSON, PERSON, {"sesA": PERSON}),
+}
+CANCELLER = {"owner": "sesC", "claimed": "sesC", "claimed_fence": "sesC", "other": "sesX", "caller": "sesA",
+             "spoof": "person_stop"}
+
+
+@pytest.mark.parametrize("path", list(ACTORS))
 def test_cancel_any_member_stops_the_whole_wait_and_suppresses_stale_notices(callers, path, monkeypatch):
     from core import inbox_events
     from storage import messages_service
@@ -177,28 +217,77 @@ def test_cancel_any_member_stops_the_whole_wait_and_suppresses_stale_notices(cal
     notices = events(h, "waiting")
     member_id = h.requests.get_run(second.id)["delivery_id"]
     assert len(notices) == 2 and all("expected" not in notice.prompt for notice in notices)
-    if path.startswith("claimed"):
-        claim(h)
-    if path == "store":
+    trial = claim(h) if path.startswith("claimed") else None
+    stored, inline, returns = ACTORS[path]
+    if path in {"claimed_late_person", "claimed_fence"}:
+        control(h, trial, "person_stop" if path == "claimed_fence" else None)
+    if path == "claimed_control":
+        # A live prewrite Stop: the person's Stop control is on the Turn when the
+        # runtime's cancellation settles it (the #6024 record, not a guess).
+        control(h, trial, "person_stop")
+        assert h.gate._terminalize_durable_turn(
+            trial, "not_written", settled_by="stopped", evidence_kind="user_stop_before_native_write",
+            evidence={"reason": "prewrite_canceled"}, retire_unwritten_attempt_outcome="canceled",
+        )["changed"]
+    elif path == "store":
         assert h.requests.cancel_run(second.id, suppress_callback=True)
-    elif path in {"owner", "claimed"}:
-        cancel_as(h, second.id, "sesC")
+    elif path in CANCELLER:
+        assert cancel_as(h, second.id, CANCELLER[path]).startswith(stopped(inline))
     else:
-        assert asyncio.run(h.gate.cancel("sesB"))["ok"]
+        assert asyncio.run(h.gate.cancel("sesB", person_stop=path.endswith("person")))["ok"]
     assert not quota.cancel_queued(h.engine, "sesB")
     assert [row["content"].get("quota_continuation") for row in updates if row["id"] == notice["id"]] == [None]
     for request, notice in zip((first, second), notices, strict=True):
         assert not h.requests.claim(notice.id)
         saved = h.requests.get_run(request.id)
-        assert saved["status"] == "canceled" and "was stopped while it waited for quota" in saved["result_text"]
+        assert saved["status"] == "canceled" and saved["result_text"].startswith(stopped(stored))
         assert not h.lane._notify(_pair(h, sender=notice.session_id))
-    # A sender who canceled got the outcome inline; other callers get one return.
-    assert [row.session_id for row in events(h, "stopped")] == (["sesA", "sesC"] if "session" in path else ["sesA"])
+    # A sender who canceled got the outcome inline; other callers get one return each.
+    sent = {row.session_id: row.prompt for row in events(h, "stopped")}
+    assert sent.keys() == returns.keys()
+    assert all(prompt.startswith(stopped(returns[caller])) for caller, prompt in sent.items())
     assert not h.requests.list_pending_callbacks()
     with h.engine.connect() as conn:
         assert store.get_delivery(conn, member_id)["state"] == "retired"
         assert not quota.pending(conn, "sesB") and not store.outage_holds(conn, ("vibey", "fixture-model"))
         assert not store.claimable_fifo_head(conn, "sesB")
+
+
+def test_only_the_session_that_stopped_it_reads_you(callers):
+    h = callers
+    first, second = dispatch(h), dispatch(h, "sesC")
+    cut(h, _accept(h, first, second, finish=False))
+    assert cancel_as(h, second.id, "sesC").startswith(stopped(ME))
+    # A repeat stops nothing; each reader sees the stored actor, and "you" only
+    # for the Session the record names.
+    repeat = "cancel_request_recorded_only"
+    assert cancel_as(h, second.id, "sesA", repeat).startswith(stopped(" by #<sesC>"))
+    assert cancel_as(h, second.id, None, repeat).startswith(stopped(" by #<sesC>"))
+    assert cancel_as(h, second.id, "sesC", repeat).startswith(stopped(ME))
+
+
+@pytest.mark.parametrize("read", ["sync", "detach"])
+def test_a_sync_caller_that_stopped_the_wait_reads_you(callers, read):
+    from vibe.cli_agent import _wait_for_run_result
+
+    h = callers
+    first, second = dispatch(h, sync=True), dispatch(h, "sesC")
+    cut(h, _accept(h, first, second, finish=False))
+    assert cancel_as(h, second.id, "sesA").startswith(stopped(ME))
+    # sesA's own synchronous Run was stopped by sesA: its waiter or its detached
+    # return says "you"; the stored record and sesC's return name sesA.
+    assert h.requests.get_run(first.id)["result_text"].startswith(stopped(" by #<sesA>"))
+    if read == "sync":
+        result = asyncio.run(_wait_for_run_result(h.requests, first.id, wait_timeout=1))
+        assert result["result_text"].startswith(stopped(ME))
+    else:
+        h.requests.mark_callback_pending(first.id)
+        for callback in h.requests.list_pending_callbacks():
+            assert asyncio.run(h.service._process_run_callback(callback))
+    sent = {row.session_id: row.prompt for row in events(h, "stopped")}
+    expected = {"sesC": " by #<sesA>", **({"sesA": ME} if read == "detach" else {})}
+    assert sent.keys() == expected.keys()
+    assert all(sent[caller].startswith(stopped(by)) for caller, by in expected.items())
 
 
 @pytest.mark.parametrize("terminal_member", [True, False])
@@ -393,7 +482,7 @@ def test_automatic_fire_uses_original_failure_owner_or_result_destination(caller
         assert [row.session_id for row in events(h, "stopped")] == ["sesA"]
         return
     if outcome == "canceled":
-        cancel_as(h, fire.id, "sesA")
+        assert cancel_as(h, fire.id, "sesA").startswith(stopped(" by you"))
         assert not events(h, "stopped") and not h.requests.claim(notices[0].id)
         with h.engine.connect() as conn:
             assert not quota.pending(conn, "sesB") and not store.outage_holds(conn, ("vibey", "fixture-model"))

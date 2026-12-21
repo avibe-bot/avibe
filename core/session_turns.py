@@ -641,6 +641,8 @@ class DeliveryRequest:
     # A sender that cancels its own delegated Run already knows the outcome; persist
     # callback suppression before the live owner is asked to stop.
     suppress_agent_run_callback: bool = False
+    # The Session whose cancel this is, when the caller is one.
+    cancel_agent_run_by: str | None = None
     scope_id: str | None = None
     platform: str = "avibe"
     source: str = "user"
@@ -6181,6 +6183,7 @@ class SessionTurnManager:
                             session_id=request.session_id,
                             detach=True,
                             suppress_callback=request.suppress_agent_run_callback,
+                            stopped_by=request.cancel_agent_run_by,
                         )
                         return DeliveryResult(
                             None,
@@ -6266,6 +6269,7 @@ class SessionTurnManager:
                         session_id=request.session_id,
                         detach=not stops_turn,
                         suppress_callback=request.suppress_agent_run_callback,
+                        stopped_by=request.cancel_agent_run_by,
                     )
                     if replacement_terminalized and cancellation != "run_detached":
                         raise RuntimeError(
@@ -8823,9 +8827,16 @@ class SessionTurnManager:
                     elif outcome == "not_written":
                         if (initial_batch and delivery_store.is_quota_row(initial_batch[0])
                                 and settled_by == SETTLED_BY_STOPPED):
-                            from storage.quota_callers import stop_outcomes
+                            from storage.quota_callers import PERSON, stop_outcomes
 
-                            stop_outcomes(conn, initial_batch[0], inline_return=(evidence or {}).get("inline_return"))
+                            # A control already on the Turn owns the stop, whoever ends
+                            # it; otherwise only this stop's own record names someone.
+                            stop = evidence or {}
+                            if turn.get("control_mode"):
+                                actor = PERSON if delivery_store.person_stop_origin(turn) else None
+                            else:
+                                actor = PERSON if stop.get("origin") == "person_stop" else stop.get("stopped_by")
+                            stop_outcomes(conn, initial_batch[0], inline_return=stop.get("inline_return"), stopped_by=actor)
                         for initial in initial_batch:
                             receipt = {"kind": evidence_kind, **(evidence or {})}
                             if (
@@ -14633,6 +14644,7 @@ class SessionTurnManager:
         suppress_callback: bool = False,
         reset_turn_id: str | None = None,
         person_stop: bool = False,
+        stopped_by: str | None = None,
     ) -> dict:
         """Cancel a Session Turn, or one exact Run.
 
@@ -14665,7 +14677,11 @@ class SessionTurnManager:
         canceled_wait = False
         if not agent_run_id and reset_turn_id is None:
             try:
-                canceled_wait = await self._run_off_loop(partial(quota.cancel_queued, self._sqlite_engine(), session_id))
+                from storage.quota_callers import PERSON
+
+                canceled_wait = await self._run_off_loop(partial(
+                    quota.cancel_queued, self._sqlite_engine(), session_id, stopped_by=PERSON if person_stop else None,
+                ))
             except Exception:
                 logger.warning("Quota wait cancellation failed")
         with self._sqlite_engine().connect() as conn:
@@ -14680,6 +14696,7 @@ class SessionTurnManager:
                 evidence_kind="quota_run_stop_before_fence", evidence={
                     "run_id": normalized_agent_run_id,
                     "inline_return": normalized_agent_run_id if suppress_callback else None,
+                    "stopped_by": stopped_by,
                 },
                 expected_start_attempt_id=owner["start_attempt_id"], retire_unwritten_attempt_outcome="canceled",
             )
@@ -14731,7 +14748,8 @@ class SessionTurnManager:
                         "not_written",
                         settled_by=SETTLED_BY_STOPPED,
                         evidence_kind="runtime_gone",
-                        evidence={"reason": "stop_with_no_live_runtime"},
+                        evidence={"reason": "stop_with_no_live_runtime",
+                                  **({"origin": "person_stop"} if person_stop else {})},
                         retire_unwritten_delivery_ids=initial_delivery_ids,
                         retire_unwritten_attempt_outcome="canceled",
                     )
@@ -14785,6 +14803,7 @@ class SessionTurnManager:
             person_stop=person_stop,
             cancel_agent_run_id=normalized_agent_run_id,
             suppress_agent_run_callback=suppress_callback,
+            cancel_agent_run_by=stopped_by,
         )
         context = turn.context if turn is not None else None
         result = await self.deliver(request, context=context)

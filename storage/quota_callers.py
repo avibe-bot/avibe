@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import logging
+import re
 from datetime import datetime
+from functools import partial
 from typing import Any
 
 from sqlalchemy import func, select, update
@@ -26,9 +28,39 @@ WAITING = WAITING_PREFIX + "; its result comes to you then." + CANCEL
 WAITING_FOR_FIRE = WAITING_PREFIX + "." + CANCEL
 EXPECTED = ", expected {reset_at}"
 STOPPED = (
-    "#<{session}> was stopped while it waited for quota and will not continue. "
+    "#<{session}> was stopped{by} while it waited for quota and will not continue. "
     "What it wrote before the cut at {cut_at} is in its record."
 )
+# Only what the stop recorded: a person's Stop control, or the Session whose
+# cancel it was. Anything else leaves the actor out. The stored result names a
+# Session; only that Session reads "you".
+BY, BY_PERSON, BY_YOU = " by {actor}", "the person", "you"
+PERSON, SESSION = "person", "session:"
+_SESSION_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+def session_actor(session_id: Any) -> str | None:
+    sid = str(session_id or "").strip()
+    return SESSION + sid if _SESSION_ID.fullmatch(sid) else None
+
+
+def _by(actor: Any, reader: Any = None) -> str:
+    if actor == PERSON:
+        return BY.format(actor=BY_PERSON)
+    sid = actor[len(SESSION):] if isinstance(actor, str) and actor.startswith(SESSION) else ""
+    if not _SESSION_ID.fullmatch(sid):
+        return ""
+    return BY.format(actor=BY_YOU if reader == sid else f"#<{sid}>")
+
+
+def stopped_for(run: Row, reader: Any) -> str | None:
+    """The stored outcome as the Session that stopped it reads it."""
+    metadata = run.get("metadata")
+    actor = metadata.get("quota_stopped_by") if isinstance(metadata, dict) else None
+    text = run.get("result_text")
+    if not isinstance(text, str) or not _by(actor):
+        return None
+    return text.replace(_by(actor), _by(actor, reader), 1)
 
 
 def _time(value: str) -> str:
@@ -242,15 +274,17 @@ def join_late(conn: Connection, owner: Row, row: Row, cut: Row) -> bool:
         return False
 
 
-def stop(conn: Connection, owner: Row, *, inline_return: str | None) -> None:
+def stop(conn: Connection, owner: Row, *, inline_return: str | None, stopped_by: str | None = None) -> None:
     """The exact queued group is retired before any ordinary single-Run cancel."""
     for member in group(conn, owner, stopping=True)[1:]:
         if not store.retire_not_written(conn, member["session_id"], member["id"], reason="quota_continuation_stopped"):
             logging.getLogger(__name__).warning("lost quota retirement for member %s", member["id"])
-    stop_outcomes(conn, owner, inline_return=inline_return)
+    stop_outcomes(conn, owner, inline_return=inline_return, stopped_by=stopped_by)
 
 
-def stop_outcomes(conn: Connection, owner: Row, *, inline_return: str | None = None) -> None:
+def stop_outcomes(
+    conn: Connection, owner: Row, *, inline_return: str | None = None, stopped_by: str | None = None,
+) -> None:
     from storage.background import _defer_run_ids_updated_from_connection
 
     now = store.turn_now_iso()
@@ -261,13 +295,19 @@ def stop_outcomes(conn: Connection, owner: Row, *, inline_return: str | None = N
                 or members.get(run["delivery_id"]) != rid):
             continue
         metadata = store._json_object(run["metadata_json"])
-        outcome = STOPPED.format(session=owner["session_id"], cut_at=_time(metadata["quota_wait"]["at"]))
+        line = partial(STOPPED.format, session=owner["session_id"], cut_at=_time(metadata["quota_wait"]["at"]))
+        outcome = line(by=_by(stopped_by))
         metadata["quota_stopped"] = True
+        if _by(stopped_by):
+            metadata["quota_stopped_by"] = stopped_by
         if rid == inline_return:
             # The sender's cancel command returns this exact outcome itself.
             metadata["quota_sync_read"] = True
         sync = run["callback_session_id"] and run["callback_status"] is None and rid != inline_return
-        callback = None if sync or rid == inline_return else _notify(conn, run, "stopped", outcome)
+        # Each return is addressed to one caller, so it may say "you".
+        callback = None if sync or rid == inline_return else _notify(conn, run, "stopped", line(
+            by=_by(stopped_by, _destination(conn, run)[0] if "quota_stopped_by" in metadata else None),
+        ))
         conn.execute(update(agent_runs).where(agent_runs.c.id == rid).values(
             status="canceled", cancel_requested=1, cancel_requested_at=now, updated_at=now, completed_at=now,
             result_text=outcome, metadata_json=store._canonical_json(metadata), callback_run_id=callback,

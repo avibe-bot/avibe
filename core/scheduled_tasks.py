@@ -5244,8 +5244,12 @@ class ScheduledTaskService:
         )
         if status == "canceled" and isinstance(run_metadata, Mapping) and run_metadata.get("quota_stopped"):
             # A sync waiter can detach after Stop won, before reading the result.
+            # The stored line names a stopping Session; to that Session it reads "you".
+            from storage.quota_callers import stopped_for
+
+            own = stopped_for({"metadata": dict(run_metadata), "result_text": run["result_text"]}, callback_session_id)
             return enqueue_session_callback(
-                self.request_store, session_id=callback_session_id, message=run["result_text"],
+                self.request_store, session_id=callback_session_id, message=own or run["result_text"],
                 source_actor=f"quota-stopped:{run_id}", parent_run_id=run_id,
                 metadata={**callback_metadata, "quota_event": "stopped", "no_reply": True, "outcome_only": True},
             )

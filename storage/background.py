@@ -4156,6 +4156,7 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
         *,
         requested_at: Optional[str] = None,
         suppress_callback: bool = False,
+        stopped_by: Optional[str] = None,
     ) -> bool:
         now = requested_at or _utc_now_iso()
         row_to_publish = None
@@ -4190,6 +4191,7 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                     str(row["session_id"] or ""),
                     delivery_id,
                     inline_return=run_id if suppress_callback else None,
+                    stopped_by=stopped_by,
                 )
                 if retired_delivery and defer_quota_stop(conn, row):
                     return True  # Group retirement also owns every terminal return.
