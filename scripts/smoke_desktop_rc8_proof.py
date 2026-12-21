@@ -8,6 +8,11 @@ real `vibe`, and real signed/notarized `Avibe.app` binaries with zero screenshot
   "Switch to Desktop" -> 3 take-over steps -> completion toast -> Desktop manages Runtime,
   terminal `vibe` trampoline works & `vibe stop` refuses (exit 3), Settings > General shows
   "On", relaunch shows 0 ask.
+- R7 (`r7_old_install_uninstall_after_takeover`, run inside R1a after its take-over, with the
+  Desktop still running the home): the old install's own `install.sh --uninstall --purge --yes`
+  refuses (non-zero exit, nothing deleted, trampoline and Desktop service pids unchanged, last
+  line `Quit Avibe Desktop, then run this again.`); then `install.sh --uninstall` exits 0, removes
+  the install generations, keeps the trampoline and leaves the Desktop service pids alive.
 - R1b (`r1b_script_home_decline_and_settings`): Running script home -> Ask appears once ->
   AX click "Not now" -> dialog closes, `offer_dismissed=true`, relaunch shows 0 ask ->
   Settings > General shows take-over row -> AX click Settings row re-opens Ask dialog ->
@@ -36,6 +41,7 @@ from __future__ import annotations
 
 import ctypes
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -865,6 +871,230 @@ def _poll_r1a_takeover_and_toast(
     return ax_progress_seen, toast_seen
 
 
+R7_REFUSAL_HEADER = "These processes still use what the uninstall would delete, so nothing was removed:"
+R7_QUIT_LINE = "  Quit Avibe Desktop, then run this again."
+R7_KEPT_RUNNING_LINE = "Avibe Desktop runs this home's service, so the uninstall left it running."
+R7_TRAMPOLINE_MARKER_LINE = "# AVIBE_DESKTOP_TRAMPOLINE_V1"
+
+
+def _r7_pid(path: Path) -> int:
+    try:
+        return base.read_pid_file(path)
+    except (OSError, ValueError):
+        return 0
+
+
+def _r7_snapshot(avibe_home: Path, trampoline: Path) -> dict[str, Any]:
+    """What R7 compares before and after each uninstall: launcher, service, data, generations."""
+    trampoline_sha256 = ""
+    trampoline_marked = False
+    if trampoline.is_file() and not trampoline.is_symlink():
+        raw = trampoline.read_bytes()
+        trampoline_sha256 = hashlib.sha256(raw).hexdigest()
+        head = raw.decode("utf-8", errors="replace").splitlines()[:5]
+        trampoline_marked = R7_TRAMPOLINE_MARKER_LINE in head
+    service_pid = _r7_pid(avibe_home / "runtime/vibe.pid")
+    ui_pid = _r7_pid(avibe_home / "runtime/vibe-ui.pid")
+    home_is_dir = avibe_home.is_dir() and not avibe_home.is_symlink()
+    ready = intel_smoke.local_json("/ready")
+    return {
+        "trampoline_sha256": trampoline_sha256,
+        "trampoline_marked": trampoline_marked,
+        "service_pid": service_pid,
+        "ui_pid": ui_pid,
+        "service_lstart": mig._pid_lstart(service_pid),
+        "ui_lstart": mig._pid_lstart(ui_pid),
+        "service_alive": base.pid_alive(service_pid),
+        "ui_alive": base.pid_alive(ui_pid),
+        "home_is_dir": home_is_dir,
+        "home_entries": sorted(entry.name for entry in avibe_home.iterdir()) if home_is_dir else [],
+        "generations_present": (avibe_home / "runtime/install-generations").is_dir(),
+        "ready_runtime_id": ready.get("desktop_runtime_id") if isinstance(ready, dict) else None,
+    }
+
+
+def _r7_run_uninstall(
+    *, purge: bool, service_env: dict[str, str], case_root: Path, redact_paths: tuple[Path, ...]
+) -> dict[str, Any]:
+    """Run the old install's own uninstall: the install.sh the script home was installed with."""
+    args = ["/bin/bash", str(base.INSTALL_SCRIPT), "--uninstall", *(("--purge", "--yes") if purge else ())]
+    res = subprocess.run(
+        args,
+        cwd=case_root,
+        env=service_env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        timeout=180,
+        check=False,
+    )
+    output = res.stdout.decode("utf-8", errors="replace")
+    for path in redact_paths:
+        output = output.replace(str(path), "<redacted>")
+    lines = output.rstrip().splitlines()
+    return {
+        "exit_code": res.returncode,
+        "last_line": lines[-1] if lines else "",
+        "refusal_header_seen": R7_REFUSAL_HEADER in output,
+        "kept_running_line_seen": R7_KEPT_RUNNING_LINE in output,
+        "output_tail": lines[-12:],
+    }
+
+
+def _r7_service_unchanged(before: dict[str, Any], after: dict[str, Any]) -> bool:
+    return (
+        type(before.get("service_pid")) is int
+        and type(before.get("ui_pid")) is int
+        and before["service_pid"] > 0
+        and before["ui_pid"] > 0
+        and after.get("service_pid") == before["service_pid"]
+        and after.get("ui_pid") == before["ui_pid"]
+        and bool(before.get("service_lstart"))
+        and bool(before.get("ui_lstart"))
+        and after.get("service_lstart") == before["service_lstart"]
+        and after.get("ui_lstart") == before["ui_lstart"]
+        and after.get("service_alive") is True
+        and after.get("ui_alive") is True
+    )
+
+
+def _r7_trampoline_unchanged(before: dict[str, Any], after: dict[str, Any]) -> bool:
+    sha = before.get("trampoline_sha256")
+    return isinstance(sha, str) and len(sha) == 64 and after.get("trampoline_sha256") == sha and after.get("trampoline_marked") is True
+
+
+def _r7_data_kept(before: dict[str, Any], after: dict[str, Any]) -> bool:
+    entries = before.get("home_entries")
+    return (
+        after.get("home_is_dir") is True
+        and isinstance(entries, list)
+        and bool(entries)
+        and set(entries) <= set(after.get("home_entries") or [])
+    )
+
+
+def evaluate_r7_uninstall_after_takeover(
+    *,
+    expected_runtime_id: str,
+    before: dict[str, Any],
+    purge_run: dict[str, Any],
+    after_purge: dict[str, Any],
+    plain_run: dict[str, Any],
+    after_plain: dict[str, Any],
+) -> dict[str, Any]:
+    """R7: after R1a's take-over, the old install's uninstall refuses a purge and otherwise leaves the Desktop alone."""
+    failures: list[str] = []
+    if not (
+        before.get("trampoline_marked") is True
+        and before.get("service_alive") is True
+        and before.get("ui_alive") is True
+        and before.get("home_is_dir") is True
+        and before.get("generations_present") is True
+        and isinstance(expected_runtime_id, str)
+        and bool(expected_runtime_id)
+        and before.get("ready_runtime_id") == expected_runtime_id
+    ):
+        failures.append("r7_precondition_not_desktop_managed")
+
+    # (i) --purge while the Desktop runs: refuses, deletes nothing, names the Desktop.
+    purge_exit = purge_run.get("exit_code")
+    if not (type(purge_exit) is int and purge_exit != 0):
+        failures.append("r7_purge_not_refused")
+    if purge_run.get("refusal_header_seen") is not True:
+        failures.append("r7_purge_refusal_header_missing")
+    if purge_run.get("last_line") != R7_QUIT_LINE:
+        failures.append("r7_purge_last_line_wrong")
+    if not (_r7_data_kept(before, after_purge) and after_purge.get("generations_present") is True):
+        failures.append("r7_purge_deleted_something")
+    if not _r7_trampoline_unchanged(before, after_purge):
+        failures.append("r7_purge_trampoline_changed")
+    if not _r7_service_unchanged(before, after_purge):
+        failures.append("r7_purge_service_disturbed")
+
+    # (ii) without --purge: removes the old install only; the Desktop keeps running.
+    plain_exit = plain_run.get("exit_code")
+    if not (type(plain_exit) is int and plain_exit == 0):
+        failures.append("r7_uninstall_failed")
+    if plain_run.get("kept_running_line_seen") is not True:
+        failures.append("r7_uninstall_kept_running_line_missing")
+    if after_plain.get("generations_present") is not False:
+        failures.append("r7_uninstall_generations_kept")
+    if not _r7_data_kept(before, after_plain):
+        failures.append("r7_uninstall_deleted_data")
+    if not _r7_trampoline_unchanged(before, after_plain):
+        failures.append("r7_uninstall_trampoline_changed")
+    if not _r7_service_unchanged(before, after_plain):
+        failures.append("r7_uninstall_service_disturbed")
+    if after_plain.get("ready_runtime_id") != expected_runtime_id or not expected_runtime_id:
+        failures.append("r7_uninstall_runtime_not_serving")
+
+    summary = {
+        "purge_exit_code": purge_exit,
+        "purge_last_line": purge_run.get("last_line"),
+        "purge_output_tail": purge_run.get("output_tail"),
+        "plain_exit_code": plain_exit,
+        "plain_output_tail": plain_run.get("output_tail"),
+        "service_pid_before": before.get("service_pid"),
+        "service_pid_after": after_plain.get("service_pid"),
+        "ui_pid_before": before.get("ui_pid"),
+        "ui_pid_after": after_plain.get("ui_pid"),
+        "generations_removed": after_plain.get("generations_present") is False,
+        "failures": failures,
+    }
+    if failures:
+        raise base.AttachAssertionError(failures[0], summary)
+    return summary
+
+
+def _run_r7_uninstall_after_takeover(
+    *,
+    home: Path,
+    avibe_home: Path,
+    bin_dir: Path,
+    case_root: Path,
+    service_env: dict[str, str],
+    expected_runtime_id: str,
+) -> dict[str, Any]:
+    """R7 on R1a's taken-over script home, with the Desktop still running it: purge first, then plain."""
+    trampoline = bin_dir / "vibe"
+    redact = (home, case_root)
+    before = _r7_snapshot(avibe_home, trampoline)
+    purge_run = _r7_run_uninstall(purge=True, service_env=service_env, case_root=case_root, redact_paths=redact)
+    after_purge = _r7_snapshot(avibe_home, trampoline)
+    plain_run = _r7_run_uninstall(purge=False, service_env=service_env, case_root=case_root, redact_paths=redact)
+    time.sleep(1.0)
+    after_plain = _r7_snapshot(avibe_home, trampoline)
+    details = evaluate_r7_uninstall_after_takeover(
+        expected_runtime_id=expected_runtime_id,
+        before=before,
+        purge_run=purge_run,
+        after_purge=after_purge,
+        plain_run=plain_run,
+        after_plain=after_plain,
+    )
+    return {
+        "id": "R7",
+        "status": "pass",
+        "what_a_user_gets": (
+            "After the take-over, the old install's `install.sh --uninstall --purge` refused while Avibe Desktop ran "
+            f"(exit {purge_run['exit_code']}, nothing deleted, told to quit Avibe Desktop); `--uninstall` removed the "
+            "old install, kept Desktop's `vibe` trampoline and left the Desktop service running with the same pids."
+        ),
+        "details": details,
+    }
+
+
+def _r7_from_r1a(sink: dict[str, Any]) -> dict[str, Any]:
+    """R7 runs inside R1a, on its take-over; without that take-over it has no result and fails."""
+    error = sink.get("error")
+    if isinstance(error, BaseException):
+        raise error
+    record = sink.get("record")
+    if not (isinstance(record, dict) and record.get("id") == "R7" and record.get("status") == "pass"):
+        raise base.AttachAssertionError("r7_takeover_not_reached")
+    return record
+
+
 def _run_r1a(
     *,
     main_bundle: matrix.VerifiedReleaseBundle,
@@ -872,6 +1102,7 @@ def _run_r1a(
     uv_cache: Path,
     uv_python: Path,
     copy: dict[str, Any],
+    r7_sink: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     intel_smoke.require(not intel_smoke.occupied())
     home, avibe_home, bin_dir, _la, service_env, desktop_env = base._isolated_envs(
@@ -1000,6 +1231,20 @@ def _run_r1a(
             settings_offer_action_absent=settings_offer_action_absent,
             relaunch_ask_absent=relaunch_ask_absent,
         )
+
+        # R7: the old install's uninstall on this taken-over home, Desktop still running it.
+        if r7_sink is not None:
+            try:
+                r7_sink["record"] = _run_r7_uninstall_after_takeover(
+                    home=home,
+                    avibe_home=avibe_home,
+                    bin_dir=bin_dir,
+                    case_root=case_root,
+                    service_env=service_env,
+                    expected_runtime_id=runtime_id,
+                )
+            except Exception as exc:
+                r7_sink["error"] = exc
 
         base.cleanup_app_process_group(app_proc, app_pgid, app_known)
         app_proc, app_pgid, app_known = None, None, {}
@@ -2089,8 +2334,10 @@ def run_rc8_proof(
     uv_cache.mkdir(parents=True, exist_ok=True)
     uv_python.mkdir(parents=True, exist_ok=True)
 
+    r7_sink: dict[str, Any] = {}
     specs = (
-        ("r1a_script_home_accept", "R1a", lambda: _run_r1a(main_bundle=main_bundle, case_root=root / "rc8-r1a", uv_cache=uv_cache, uv_python=uv_python, copy=copy)),
+        ("r1a_script_home_accept", "R1a", lambda: _run_r1a(main_bundle=main_bundle, case_root=root / "rc8-r1a", uv_cache=uv_cache, uv_python=uv_python, copy=copy, r7_sink=r7_sink)),
+        ("r7_old_install_uninstall_after_takeover", "R7", lambda: _r7_from_r1a(r7_sink)),
         ("r1b_script_home_decline_and_settings", "R1b", lambda: _run_r1b(main_bundle=main_bundle, case_root=root / "rc8-r1b", uv_cache=uv_cache, uv_python=uv_python, copy=copy)),
         ("r2_desktop_only_home", "R2", lambda: _run_r2(main_bundle=main_bundle, case_root=root / "rc8-r2", uv_cache=uv_cache, uv_python=uv_python, copy=copy)),
         ("r3_unrecovered_fault_and_literal_recovery", "R3", lambda: _run_r3(main_bundle=main_bundle, case_root=root / "rc8-r3", uv_cache=uv_cache, uv_python=uv_python, copy=copy)),

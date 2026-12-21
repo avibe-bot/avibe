@@ -1026,3 +1026,127 @@ def test_r3_rc9_strict_relaunch_forbids_ask_and_requires_settings_row_reopen(mon
     with pytest.raises(attach.AttachAssertionError) as late_ask_exc:
         rc8.evaluate_r3_unrecovered_fault_and_recovery(**base_kw, **obs_late_ask_in_settings, enforce_no_relaunch_ask=True)
     assert late_ask_exc.value.reason == "r3_relaunch_unexpected_ask_dialog"
+
+
+def _r7_snapshot(**overrides):
+    snap = {
+        "trampoline_sha256": "b" * 64,
+        "trampoline_marked": True,
+        "service_pid": 4101,
+        "ui_pid": 4102,
+        "service_lstart": "Mon Dec 21 21:00:00 2026",
+        "ui_lstart": "Mon Dec 21 21:00:01 2026",
+        "service_alive": True,
+        "ui_alive": True,
+        "home_is_dir": True,
+        "home_entries": ["config", "logs", "runtime", "state"],
+        "generations_present": True,
+        "ready_runtime_id": "a" * 64,
+    }
+    snap.update(overrides)
+    return snap
+
+
+def _r7_kwargs():
+    return dict(
+        expected_runtime_id="a" * 64,
+        before=_r7_snapshot(),
+        purge_run={
+            "exit_code": 1,
+            "last_line": "  Quit Avibe Desktop, then run this again.",
+            "refusal_header_seen": True,
+            "kept_running_line_seen": False,
+            "output_tail": [],
+        },
+        after_purge=_r7_snapshot(),
+        plain_run={
+            "exit_code": 0,
+            "last_line": "",
+            "refusal_header_seen": False,
+            "kept_running_line_seen": True,
+            "output_tail": [],
+        },
+        after_plain=_r7_snapshot(generations_present=False),
+    )
+
+
+def test_evaluate_r7_uninstall_after_takeover_passes():
+    summary = rc8.evaluate_r7_uninstall_after_takeover(**_r7_kwargs())
+    assert summary["failures"] == []
+    assert summary["generations_removed"] is True
+
+
+@pytest.mark.parametrize(
+    "field, change, reason",
+    [
+        ("before", {"trampoline_marked": False}, "r7_precondition_not_desktop_managed"),
+        ("before", {"generations_present": False}, "r7_precondition_not_desktop_managed"),
+        ("before", {"ready_runtime_id": None}, "r7_precondition_not_desktop_managed"),
+        ("purge_run", {"exit_code": 0}, "r7_purge_not_refused"),
+        ("purge_run", {"exit_code": None}, "r7_purge_not_refused"),
+        ("purge_run", {"exit_code": True}, "r7_purge_not_refused"),
+        ("purge_run", {"refusal_header_seen": "yes"}, "r7_purge_refusal_header_missing"),
+        ("purge_run", {"last_line": "  Stop them, then run the uninstall again."}, "r7_purge_last_line_wrong"),
+        ("purge_run", {"last_line": "Quit Avibe Desktop, then run this again."}, "r7_purge_last_line_wrong"),
+        ("after_purge", {"home_entries": ["config", "runtime"]}, "r7_purge_deleted_something"),
+        ("after_purge", {"home_is_dir": False}, "r7_purge_deleted_something"),
+        ("after_purge", {"generations_present": False}, "r7_purge_deleted_something"),
+        ("after_purge", {"trampoline_sha256": "c" * 64}, "r7_purge_trampoline_changed"),
+        ("after_purge", {"service_pid": 4999}, "r7_purge_service_disturbed"),
+        ("after_purge", {"ui_alive": False}, "r7_purge_service_disturbed"),
+        ("plain_run", {"exit_code": 1}, "r7_uninstall_failed"),
+        ("plain_run", {"exit_code": None}, "r7_uninstall_failed"),
+        ("plain_run", {"kept_running_line_seen": None}, "r7_uninstall_kept_running_line_missing"),
+        ("after_plain", {"generations_present": True}, "r7_uninstall_generations_kept"),
+        ("after_plain", {"generations_present": None}, "r7_uninstall_generations_kept"),
+        ("after_plain", {"home_entries": []}, "r7_uninstall_deleted_data"),
+        ("after_plain", {"trampoline_marked": False}, "r7_uninstall_trampoline_changed"),
+        ("after_plain", {"service_lstart": "Mon Dec 21 21:05:00 2026"}, "r7_uninstall_service_disturbed"),
+        ("after_plain", {"service_alive": False}, "r7_uninstall_service_disturbed"),
+        ("after_plain", {"ready_runtime_id": "d" * 64}, "r7_uninstall_runtime_not_serving"),
+    ],
+)
+def test_evaluate_r7_uninstall_after_takeover_fails_closed(field, change, reason):
+    kwargs = _r7_kwargs()
+    kwargs[field] = {**kwargs[field], **change}
+    with pytest.raises(attach.AttachAssertionError) as exc:
+        rc8.evaluate_r7_uninstall_after_takeover(**kwargs)
+    assert reason in exc.value.details["failures"]
+
+
+def test_evaluate_r7_fails_closed_on_empty_facts():
+    with pytest.raises(attach.AttachAssertionError) as exc:
+        rc8.evaluate_r7_uninstall_after_takeover(
+            expected_runtime_id="",
+            before={},
+            purge_run={},
+            after_purge={},
+            plain_run={},
+            after_plain={},
+        )
+    assert exc.value.reason == "r7_precondition_not_desktop_managed"
+    assert len(exc.value.details["failures"]) >= 12
+
+
+def test_r7_row_fails_unless_r1a_produced_a_passing_r7():
+    with pytest.raises(attach.AttachAssertionError) as exc:
+        rc8._r7_from_r1a({})
+    assert exc.value.reason == "r7_takeover_not_reached"
+    with pytest.raises(attach.AttachAssertionError) as exc:
+        rc8._r7_from_r1a({"record": {"id": "R7", "status": "fail"}})
+    assert exc.value.reason == "r7_takeover_not_reached"
+    error = attach.AttachAssertionError("r7_purge_not_refused")
+    with pytest.raises(attach.AttachAssertionError) as exc:
+        rc8._r7_from_r1a({"error": error, "record": {"id": "R7", "status": "pass"}})
+    assert exc.value is error
+    record = {"id": "R7", "status": "pass", "what_a_user_gets": "x", "details": {}}
+    assert rc8._r7_from_r1a({"record": record}) is record
+
+
+def test_r7_row_follows_r1a_in_the_proof_order():
+    source = Path(rc8.__file__).read_text(encoding="utf-8")
+    r1a = source.index('("r1a_script_home_accept", "R1a"')
+    r7 = source.index('("r7_old_install_uninstall_after_takeover", "R7"')
+    r1b = source.index('("r1b_script_home_decline_and_settings", "R1b"')
+    assert r1a < r7 < r1b
+    assert "r7_sink=r7_sink" in source[r1a:r7]
