@@ -770,6 +770,8 @@ def list_queued(
     # priority slot to a queued P1, keeping other projections chronological.
     first = and_(c.state == "queued", c.priority == "p1").desc()
     for row in conn.execute(query.order_by(first, c.submitted_at, c.id)).mappings():
+        if row.get("dedupe_key") == f"quota:{session_id}":
+            continue  # A wait has its own Stop, not a queue item to edit or send.
         payload = _unconfirmed_input_payload(dict(row)) if row["state"] == "retired" else delivery_payload(dict(row))
         if payload is not None:
             result.append(payload)
@@ -1010,6 +1012,7 @@ def list_queued_page(conn: Connection, session_id: str, *, page_request: Any) ->
         select(message_deliveries)
         .where(message_deliveries.c.session_id == session_id)
         .where(message_deliveries.c.state == "queued")
+        .where(message_deliveries.c.dedupe_key.is_distinct_from(f"quota:{session_id}"))
         .order_by(message_deliveries.c.priority != "p1", message_deliveries.c.submitted_at, message_deliveries.c.id)
         .limit(page_request.limit + 1)
         .offset(page_request.offset)
@@ -1282,6 +1285,13 @@ def cas_delivery(
     if current is None or int(current["version"]) != expected_version:
         return None
     next_values = dict(values)
+    if current.get("dedupe_key") == f"quota:{current['session_id']}":
+        if values.get("state") in ("accepted", "retired"):
+            next_values["dedupe_key"] = None
+        if current["state"] == "claimed" and values.get("state") == "queued":
+            from storage.quota_continuations import body
+
+            next_values.update(body(current))
     # All fallback paths (including a replaced target or retired generation)
     # converge here. A failed steer changes readiness, not a person's Bot priority.
     if (values.get("state") == "queued" and values.get("priority") == "p3"
@@ -1385,6 +1395,7 @@ def claim_start_batch(
             expected_version=int(delivery["version"]),
             expected_states=("reserved", "queued", "interrupt_waiting"),
             values={
+                **delivery.get("quota_render", {}),
                 "state": "claimed",
                 "turn_id": turn_id,
                 "turn_role": "initial",
@@ -2385,13 +2396,22 @@ def terminalize_turn(
 
     # Every end this version writes says so; ends from older versions are history.
     evidence = {**(evidence or {}), RECEIPT_ELIGIBLE_EVIDENCE_KEY: True}
+    at = turn_now_iso()
+    cut = None
+    facts = evidence.pop("quota_cut", None)
+    if outcome == "failed" and facts:
+        from storage import quota_continuations
+
+        cut = quota_continuations.ending(conn, turn, facts, at)
+        if cut:
+            evidence["ending"] = cut
     values = {
         "state": "terminal",
         "terminal_outcome": outcome,
         "settled_by": settled_by,
         "terminal_evidence_kind": evidence_kind,
         "terminal_evidence_json": _canonical_json(evidence or {}),
-        "terminal_at": turn_now_iso(),
+        "terminal_at": at,
     }
     if outcome == "not_written" and turn.get("start_attempt_id"):
         if turn.get("start_receipt_outcome") == "accepted":
@@ -2413,8 +2433,11 @@ def terminalize_turn(
     )
     carried: dict[str, Any] = {}
     browser_parked: list[str] = []
+    quota_owner = None
     if settled is not None:
         accepted_inputs = deliveries_for_turn(conn, turn_id)
+        if cut:
+            quota_owner = quota_continuations.reserve(conn, settled, accepted_inputs, cut)
         if device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
             from core.restart_resume import stop_requested
             from storage.browser_handover_grants import settle_turn
@@ -2427,7 +2450,9 @@ def terminalize_turn(
                 conn, turn, terminal_at=settled["terminal_at"], now=int(time.time()),
                 restart_cut=restart_cut, cancelled=cancelled,
             )
-        carried = carry_accepted_inputs(conn, settled, accepted_inputs)
+        carried = carry_accepted_inputs(conn, settled, accepted_inputs, quota_owned=bool(quota_owner))
+        if quota_owner:
+            carried["quota_owner"] = quota_owner
     return {"changed": settled is not None, "turn": settled or turn, "browser_parked": browser_parked, **carried}
 
 
@@ -2496,7 +2521,7 @@ def _carry_envelope(delivery: dict[str, Any]) -> dict[str, Any]:
     if (
         snapshot.get("source") != "harness"
         or snapshot.get("type") != "harness"
-        or snapshot.get("author_name") == "show_intent"
+        or snapshot.get("author_name") in {"show_intent", "quota_continuation"}
         or _owner_topic(delivery)
     ):
         return {}
@@ -2940,7 +2965,7 @@ def _vibey_empty_reply_consumed_input(
 
 
 def carry_accepted_inputs(
-    conn: Connection, turn: dict[str, Any], rows: list[dict[str, Any]], *, late: bool = False,
+    conn: Connection, turn: dict[str, Any], rows: list[dict[str, Any]], *, late: bool = False, quota_owned: bool = False,
 ) -> dict[str, Any]:
     """Under the terminal writer: what a failed or stopped Turn accepted is not lost.
 
@@ -2990,6 +3015,13 @@ def carry_accepted_inputs(
         envelope = next(
             (event.pop(_CARRY_ENVELOPE_KEY) for event in history["events"] if _CARRY_ENVELOPE_KEY in event), None
         )
+        if quota_owned and envelope is not None:
+            # The accepted input stays in context. The quota owner sends only
+            # facts; discard the carry envelope rather than creating a replay.
+            conn.execute(update(message_deliveries).where(message_deliveries.c.id == row["id"]).values(
+                delivery_history_json=_canonical_json(history),
+            ))
+            continue
         prior = turn_carry(row) or {}
         eligible = provider_failed or (
             (not owns_outage_failure or reason == "stopped") and row["id"] != turn["initial_delivery_id"] and not prior
@@ -3349,6 +3381,7 @@ def retire_queued(conn: Connection, session_id: str, delivery_id: str) -> bool:
         delivery is None
         or delivery["session_id"] != session_id
         or delivery["state"] != "queued"
+        or delivery.get("dedupe_key") == f"quota:{session_id}"
     ):
         return False
     updated = cas_delivery(

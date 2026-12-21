@@ -31,6 +31,9 @@ def _retire(conn: Connection, row: dict[str, Any], run_ids: list[str], reason: s
         outcome=reason, next_state="retired",
     ):
         raise RuntimeError("Retirement lost its Delivery")
+    from storage.quota_continuations import record_closed
+
+    record_closed(conn, row, run_ids, reason)
     if run_ids:
         settle_agent_runs_for_turn_in_connection(
             conn, run_ids, ok=False, error=reason,

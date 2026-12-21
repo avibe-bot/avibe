@@ -14,6 +14,7 @@ def seed_failed_notice(
     not_written=False,
     content=None,
     texts=None,
+    evidence=None,
 ):
     inputs = [
         deliveries.insert_delivery(
@@ -62,6 +63,7 @@ def seed_failed_notice(
         outcome="not_written" if not_written else "failed",
         settled_by="terminal_result",
         evidence_kind="definitive_prewrite_failure" if not_written else "terminal_result",
+        evidence=evidence,
     )
     if not_written:
         for row in inputs:

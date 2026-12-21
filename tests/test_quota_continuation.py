@@ -1,0 +1,251 @@
+"""A quota cut consumes its input. Only a new Harness fact may start its successor."""
+
+import asyncio
+import json
+
+import pytest
+
+from sqlalchemy import event
+
+from core.agent_input import AgentInputMetadata, harness_label
+from storage import message_deliveries as store
+from storage import quota_continuations as quota
+from storage.models import session_turns
+from tests.backend_failure_retry_helpers import reserve_failure_retry, seed_failed_notice
+from tests.test_session_delivery_fsm import _activate, _fsm_schema_template, _seed_session, managers  # noqa: F401
+
+SID = "ses_fsm"
+ROUTE = ("codex", "fixture-model")
+
+
+def _evidence(**facts):
+    return {"quota_cut": {
+        "cause": "quota_exhausted", "backend": ROUTE[0], "requested_model": ROUTE[1],
+        "source_id": "private", "source_label": "Fixture", "stream_started": False,
+        "model_output_possible": False, **facts,
+    }}
+
+
+def _cut(manager, turn_id, **facts):
+    return manager._terminalize_durable_turn(
+        turn_id, "failed", settled_by="result", evidence_kind="terminal_result", evidence=_evidence(**facts),
+    )
+
+
+def test_only_winning_cut_reserves_one_inert_delivery(managers):
+    gate, other, engine, _, starts = managers
+    turn, _ = asyncio.run(_activate(gate, text="never repeat this"))
+    _cut(gate, turn)
+    _cut(other, turn, source_label="late")
+    with engine.connect() as conn:
+        pending = store.get_delivery_by_dedupe(conn, f"quota:{SID}")
+        assert pending and pending["state"] == "queued" and pending["priority"] == "p3"
+        assert store.outage_route(conn, pending) == ROUTE
+        assert not pending["dispatch_text"] and not store.delivery_payload(pending)["text"]
+        assert not store.is_vibey_resume_payload(store.delivery_payload(pending))
+        assert "never repeat this" not in str(pending)
+        assert len(store.outage_holds(conn, ROUTE)) == 1
+        source = store.get_turn(conn, turn)
+        ending = json.loads(source["terminal_evidence_json"])["ending"]
+        assert ending["cause"] == "quota_cut" and ending["at"] == source["terminal_at"]
+        assert ending["source_label"] == "Fixture"
+    assert len(starts) == 1
+
+
+def _observe(gate):
+    observations, _ = gate.scan_runtime_delivery_recovery(limit=50, occupied=frozenset())
+    return next(row for row in observations if row.session_id == SID)
+
+
+def _claim(gate, observation):
+    generation, _ = gate._outage_candidates(observation.outage_route)
+    return gate._claim_outage_head(observation, generation)
+
+
+def test_restart_claim_refreshes_one_input_and_acceptance_consumes_it(managers, monkeypatch):
+    gate, other, engine, _, _ = managers
+    turn, _ = asyncio.run(_activate(gate))
+    _cut(gate, turn, model_output_possible=True, reset_at="2099-01-01T00:00:00Z")
+    observed = _observe(other)
+    assert observed.outage_route == ROUTE
+    trial = _claim(other, observed)
+    assert trial and _claim(gate, observed) is None
+    with engine.connect() as conn:
+        row = quota.pending(conn, SID)
+        assert row["state"] == "claimed"
+        payload = store.delivery_payload(row)
+        assert payload["source"] == payload["author"] == payload["type"] == "harness"
+        assert payload["text"] == "Continued by itself"
+        spec = store.scheduled_delivery_provenance(payload)["platform_specific"]
+        label = harness_label(spec)
+        rendered = AgentInputMetadata(harness_source=label).render(row["dispatch_text"], None)
+        assert rendered.splitlines()[0] == "[Harness: continuation after a quota stop]"
+        assert "written output and completed 0 tool calls." in row["dispatch_text"]
+        assert "2099" not in str(row["dispatch_text"]) and "private" not in row["dispatch_text"]
+    other._terminalize_durable_turn(trial, "not_written", settled_by="pre_write_failure", evidence_kind="fixture")
+    with engine.connect() as conn:
+        row = quota.pending(conn, SID)
+        assert row["state"] == "queued" and not row["dispatch_text"]
+        assert not store.delivery_payload(row)["text"]
+    assert not _claim(gate, observed)
+    monkeypatch.setattr(gate, "_controller_language", lambda: "zh")
+    trial = _claim(gate, _observe(gate))
+    with engine.begin() as conn:
+        assert store.bind_native_start(conn, trial, expected_version=store.get_turn(conn, trial)["version"],
+                                       runtime_key="runtime", runtime_turn_id="active", native_turn_id="native")
+        accepted, = store.materialize_start_acceptance(conn, turn_id=trial, evidence={"kind": "fixture"})
+        assert not quota.pending(conn, SID)
+        assert store.execution_delivery_payload(conn, accepted)["text"] == "已自动继续"
+    gate._terminalize_durable_turn(trial, "failed", settled_by="result", evidence_kind="fixture",
+                                   evidence={"output_provenance": {"unprocessed_model_route_failure": True}})
+    with engine.connect() as conn:
+        assert not store.list_queued(conn, SID)
+
+
+@pytest.mark.parametrize("claim_first", [True, False])
+def test_session_stop_beats_stale_recovery_before_native_write(managers, claim_first):
+    gate, other, engine, _, _ = managers
+    turn, _ = asyncio.run(_activate(gate))
+    _cut(gate, turn)
+    observed = _observe(other)
+    if claim_first:
+        assert _claim(other, observed)
+    assert asyncio.run(other.cancel(SID))["ok"]
+    assert not _claim(gate, observed)
+    with engine.connect() as conn:
+        assert not quota.pending(conn, SID)
+        assert store.get_delivery(conn, observed.delivery_id)["state"] == "retired"
+        assert not store.active_turn(conn, SID)
+
+
+@pytest.mark.parametrize("change", ["served", "reclassified", "later_success", "later_failure"])
+def test_claim_rechecks_actual_ending_before_render(managers, change):
+    gate, other, engine, _, starts = managers
+    source, _ = asyncio.run(_activate(gate))
+    _cut(gate, source)
+    observation = _observe(other)
+    if change.startswith("later_"):
+        later, _ = asyncio.run(_activate(other, text="separate work"))
+        outcome = "completed" if change == "later_success" else "failed"
+        other._terminalize_durable_turn(later, outcome, settled_by="result", evidence_kind="terminal_result")
+    else:
+        with engine.begin() as conn:
+            values = {"terminal_outcome": "completed"} if change == "served" else {"terminal_evidence_json": "{}"}
+            conn.execute(session_turns.update().where(session_turns.c.id == source).values(**values))
+    before = list(starts)
+    assert _claim(other, observation) is None
+    with engine.connect() as conn:
+        retired = store.get_delivery(conn, observation.delivery_id)
+        assert retired["state"] == "retired" and "quota_ending_superseded" in retired["delivery_history_json"]
+        assert not retired["dispatch_text"] and not retired["message_id"]
+        assert not quota.pending(conn, SID) and not store.active_turn(conn, SID)
+    assert starts == before
+
+
+def test_human_bypasses_wait_and_a_new_cut_joins_the_same_owner(managers):
+    gate, other, engine, _, starts = managers
+    first, _ = asyncio.run(_activate(gate))
+    _cut(gate, first)
+    stale = _observe(other)
+    second, _ = asyncio.run(_activate(other, text="new work"))
+    assert starts[-1][1] == "new work"
+    assert not _claim(gate, stale)
+    _cut(other, second, source_label="Replacement")
+    assert not _claim(gate, stale)
+    fresh = _observe(gate)
+    assert fresh.delivery_id == stale.delivery_id
+    assert _claim(gate, fresh)
+    with engine.connect() as conn:
+        row = quota.pending(conn, SID)
+        assert [item["cut_turn_id"] for item in quota.cuts(row)] == [first, second]
+        assert "the quota of Replacement ran out" in row["dispatch_text"]
+        assert "written nothing." in row["dispatch_text"]
+
+
+def test_scoped_read_plans_and_remote_authority_loss(managers):
+    gate, _, engine, _, _ = managers
+    plans = []
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def capture(conn, cursor, statement, parameters, context, executemany):
+        if statement.startswith("SELECT") and any(term in statement for term in (
+            "WHERE message_deliveries.dedupe_key =", "WHERE agent_events.turn_id =", "session_turns.created_at >=",
+        )):
+            plans.extend(row[3] for row in cursor.connection.execute("EXPLAIN QUERY PLAN " + statement, parameters))
+
+    source, _ = asyncio.run(_activate(gate))
+    with engine.begin() as conn:
+        from storage.models import messages
+
+        # Persisted remote origin no longer grants access. It must not become
+        # an ordinary local Harness input just because the sender changed.
+        message_id = store.get_turn(conn, source)["initial_delivery_id"]
+        conn.execute(messages.update().where(messages.c.id == message_id).values(
+            metadata_json=json.dumps({"resource_user_context": {"source": "remote", "can_chat": False}}),
+        ))
+    _cut(gate, source)
+    seen = _observe(gate)
+    assert _claim(gate, seen) is None
+    with engine.connect() as conn:
+        assert not quota.pending(conn, SID)
+        retired = store.get_delivery(conn, seen.delivery_id)
+        assert retired["state"] == "retired" and "quota_ending_superseded" not in retired["delivery_history_json"]
+    assert all("SEARCH" in plan for plan in plans), plans
+    for key in ("dedupe_key=?", "turn_id=?", "session_id=? AND created_at>"):
+        assert any(key in plan for plan in plans), plans
+
+
+def test_retry_and_queue_controls_cannot_bypass_recovery(managers):
+    gate, _, engine, _, _ = managers
+    with engine.begin() as conn:
+        notice, _, _ = seed_failed_notice(conn, session_id=SID, evidence=_evidence())
+        owner = quota.pending(conn, SID)
+        assert not store.list_queued(conn, SID)
+        assert not store.retire_queued(conn, SID, owner["id"])
+        assert reserve_failure_retry(conn, notice)["id"] == owner["id"]
+    assert _claim(gate, _observe(gate))
+    with engine.begin() as conn:
+        assert reserve_failure_retry(conn, notice)["id"] == owner["id"]
+        assert not store.claimable_fifo_head(conn, SID)
+
+
+def test_thirty_sessions_share_one_trial_until_verified(managers):
+    gate, other, engine, _, _ = managers
+    for number in range(30):
+        sid = f"held-{number:02d}"
+        _seed_session(engine, sid)
+        with engine.begin() as conn:
+            seed_failed_notice(conn, session_id=sid, evidence=_evidence())
+    observed, _ = gate.scan_runtime_delivery_recovery(limit=50, occupied=frozenset())
+    indexed = {o.delivery_id: o for o in observed}
+    generation, candidates = gate._outage_candidates(ROUTE)
+    assert len(indexed) == len(candidates) == 30
+    first, second = [indexed[row["id"]] for row in candidates[:2]]
+    trial = gate._claim_outage_head(first, generation)
+    assert trial and other._claim_outage_head(second, generation) is None
+    with engine.begin() as conn:
+        assert store.bind_native_start(conn, trial, expected_version=store.get_turn(conn, trial)["version"],
+                                       runtime_key="first", runtime_turn_id="first", native_turn_id="first")
+        store.materialize_start_acceptance(conn, turn_id=trial, evidence={"kind": "fixture"})
+    assert other._claim_outage_head(second, generation) is None
+    with engine.begin() as conn:
+        assert store.record_outage_route_success(conn, ROUTE, store.turn_now_iso())
+    assert _claim(other, second)
+
+
+def test_no_write_for_stale_generation_or_switched_route(managers):
+    gate, other, engine, _, _ = managers
+    with engine.begin() as conn:
+        seed_failed_notice(conn, session_id=SID, evidence=_evidence())
+    old = _observe(gate)
+    generation, _ = gate._outage_candidates(ROUTE)
+    replacement = ("codex", "replacement")
+    other._unpark_switched_outage_holds(SID, ROUTE, replacement)
+    assert not gate._claim_outage_head(old, generation)
+    new = _observe(gate)
+    assert new.outage_route == replacement and new.delivery_id == old.delivery_id
+    generation, _ = gate._outage_candidates(replacement)
+    with engine.begin() as conn:
+        store.mark_outage_route_waiting(conn, replacement)
+    assert not gate._claim_outage_head(new, generation)
+    assert _claim(gate, new)

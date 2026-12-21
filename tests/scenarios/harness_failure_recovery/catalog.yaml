@@ -4597,6 +4597,13 @@ scenarios:
     layer: scenario
     backend: shared
     test: tests/test_delegation_safety_net.py::test_failed_start_notice_boundaries
+  - id: HFR-513
+    name: a streamed quota cut waits for its route and starts once with facts instead of the consumed prompt
+    status: covered
+    kind: failure_recovery
+    layer: scenario
+    backend: shared
+    test: tests/scenarios/harness_failure_recovery/test_model_outage.py::test_quota_cut_after_output_is_one_new_input_not_a_replay
 manual_evidence:
   - local Incus backend process death after prompt acceptance
   - local Incus controller restart with persisted queued successor

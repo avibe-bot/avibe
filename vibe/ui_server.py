@@ -13316,6 +13316,8 @@ async def sessions_update(session_id: str):
     # Broadcast so other surfaces (e.g. the sidebar session list) reflect the
     # edit live. The local CLI route below uses this same sequence after its
     # out-of-process DB write.
+    if "model" in updatable:
+        await _wake_quota_after_selection(session_id)
     _publish_session_update_activity(
         broker,
         session_id=session_id,
@@ -13325,8 +13327,25 @@ async def sessions_update(session_id: str):
     return jsonify(session)
 
 
+async def _wake_quota_after_selection(session_id: str) -> None:
+    """An update is a hint, not admission. A missed hint is covered by the delivery scan."""
+    from storage.quota_continuations import pending
+    from vibe import internal_client
+
+    def parked_id():
+        with _projects_engine().connect() as conn:
+            row = pending(conn, session_id)
+            return row["id"] if row and row["state"] == "queued" else None
+
+    try:
+        if delivery_id := await asyncio.to_thread(parked_id):
+            await internal_client.dispatch_async({"session_id": session_id, "user_message_id": delivery_id}, timeout=1)
+    except (internal_client.InternalServerUnavailable, internal_client.InternalServerTimeout):
+        pass
+
+
 @app.route("/api/sessions/<session_id>/cli-activity", methods=["POST"])
-def sessions_cli_activity(session_id: str):
+async def sessions_cli_activity(session_id: str):
     """Internal: a local CLI (e.g. ``vibe session update``) already wrote the DB in
     its own process, so it can't reach this in-process SSE broker. It pings here and
     we re-read the row and broadcast the SAME ``session.activity`` `updated` event the
@@ -13343,6 +13362,7 @@ def sessions_cli_activity(session_id: str):
         broker.publish("queue.updated", {"session_id": session_id})
         return jsonify({"ok": True})
 
+    await _wake_quota_after_selection(session_id)
     previous_session = None
     if "previous_scope_id" in payload and "previous_visibility" in payload:
         previous_session = {
@@ -13350,10 +13370,12 @@ def sessions_cli_activity(session_id: str):
             "visibility": payload.get("previous_visibility"),
         }
 
-    engine = _projects_engine()
+    def read_selection():
+        with _projects_engine().connect() as conn:
+            return workbench_sessions_service.get_session(conn, session_id)
+
     try:
-        with engine.connect() as conn:
-            session = workbench_sessions_service.get_session(conn, session_id)
+        session = await asyncio.to_thread(read_selection)
     except LookupError:
         return jsonify({"error": "not found"}), 404
     _publish_session_update_activity(

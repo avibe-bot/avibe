@@ -15,7 +15,7 @@ import tempfile
 import time
 from collections import OrderedDict
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Mapping, Optional, Sequence
@@ -3235,6 +3235,7 @@ class ConsolidatedMessageDispatcher:
             text = enhanced.visible_text
         else:
             text = strip_silent_blocks(raw_text)
+        quota_evidence = {}
         if canonical_type == "result" and output_semantics.completes_turn:
             if is_error and mutates_turn_lifecycle and output_semantics.settled_by not in SETTLEMENTS_WITHOUT_RESULT:
                 payload = context.platform_specific or {}
@@ -3243,6 +3244,12 @@ class ConsolidatedMessageDispatcher:
                 target = payload.get("agent_session_target") or {}
                 backend = str(payload.get("agent_backend") or (target.get("agent_backend") if isinstance(target, dict) else "") or "")
                 facts = failure_facts(str(payload.get("turn_token") or ""), backend=backend) if callable(failure_facts) else None
+                # A quota cut can follow output. Keep Hub facts private to the
+                # terminal writer, independent of unprocessed-input recovery.
+                quota_facts = getattr(registry, "quota_cut_facts", None)
+                cut = quota_facts(str(payload.get("turn_token") or ""), backend=backend) if callable(quota_facts) else None
+                if cut is not None and cut.cause == "quota_exhausted":
+                    quota_evidence["quota_cut"] = {**asdict(cut), "reset_at": cut.reset_at and cut.reset_at.isoformat()}
                 if facts is not None and isinstance(facts.backend, str) and isinstance(facts.model, str):
                     output_semantics = replace(output_semantics, metadata={
                         **output_semantics.metadata,
@@ -3295,6 +3302,7 @@ class ConsolidatedMessageDispatcher:
                         ),
                         "terminal_error": terminal_error,
                         "settles_run": output_semantics.settles_run,
+                        **quota_evidence,
                         "output_provenance": output_semantics.provenance(context),
                     },
                 )
