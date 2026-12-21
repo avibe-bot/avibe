@@ -402,11 +402,11 @@ def _read_cli_text_argument(
 ) -> str:
     from vibe import cli
     if file_path:
-        source = sys.stdin.read() if file_path == "-" else Path(file_path).read_text(encoding="utf-8")
-        text = source.strip()
+        source = cli._read_utf8_input(file_path, flag="--message-file" if field_name == "--message" else field_name)
+        text = source if file_path == "-" else source.strip()
     else:
         text = (value or "").strip()
-    if not text:
+    if not text.strip():
         raise cli.TaskCliError(
             f"{field_name} is required",
             code="invalid_arguments",

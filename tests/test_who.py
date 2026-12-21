@@ -333,6 +333,14 @@ def test_cli_set_clear_and_bot_memory_are_local_to_the_test_home(tmp_path, monke
         "error": "Keep it to one line of at most 280 characters; it is what others see about you.",
         "help_command": "vibe who set --help",
     }
+    from io import StringIO
+
+    line = "`literal` $(echo nope) $VAR 'single' \"double\"".ljust(280, "x")
+    monkeypatch.setattr("sys.stdin", StringIO(line + "\r\n"))
+    assert json.loads(invoke("set", "-", "--json")[1])["session"]["doing"] == line
+    for invalid in (line + "x\n", "one\ntwo\n", "one\n\n"):
+        monkeypatch.setattr("sys.stdin", StringIO(invalid))
+        assert "one line of at most 280" in invoke("set", "-")[1]
     max_line = "x" * 280
     ok_code, ok_out = invoke("set", max_line, "--json")
     assert ok_code == 0 and json.loads(ok_out)["session"]["doing"] == max_line
