@@ -173,7 +173,7 @@ async def test_kept_internal_turn_is_an_anchor_not_a_chat_bubble(engine, session
 
 
 async def test_display_mask_before_windows_limits_index_fallback_and_fork(engine, session, transcript, fork):
-    await _turn(engine, transcript, session, 'common ancient')
+    ancient = await _turn(engine, transcript, session, 'common ancient')
     await _turn(engine, transcript, session, 'recent')
     await _condense(transcript, session, 'active memo')
     first = _save(engine, session)
@@ -209,7 +209,9 @@ async def test_display_mask_before_windows_limits_index_fallback_and_fork(engine
             ]
             assert [m['id'] for m in messages.list_session_messages(conn, session_id=child)['messages']] == [own]
             assert page(tail=True, limit=1)['messages'][0]['text'] == 'answer recent'
-            assert messages.session_unread_summary(conn, session)['first_unread_message_id'] not in (hidden.row_id, late)
+            assert messages.session_unread_summary(conn, session) == {
+                'unread_count': 2, 'first_unread_message_id': ancient.row_id,
+            }
             for anchor in ({'around_id': hidden.row_id}, {'around_id': late}, {'around_native_id': 'native'}):
                 assert page(**anchor) == {'messages': [], 'next_before_id': None, 'next_after_id': None}
             head = page(limit=2)

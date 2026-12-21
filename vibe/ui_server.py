@@ -15382,6 +15382,9 @@ def sessions_mark_read(session_id: str):
                 hidden_session_ids=hidden_session_ids, only_session=session_id,
                 include_visible_bots=authorization_context.can_read_instance,
             )
+            # sqlite3's legacy SELECT mode does not start a transaction.
+            # Prevent promotion from moving an ID between selection and UPDATE.
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
             updated = messages_service.mark_session_read(
                 conn, session_id, until_message_id=until_message_id
             )
@@ -15981,15 +15984,11 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str)
 
     engine = _projects_engine()
     with engine.connect() as conn:
+        # Project access, both unread maps and Bot classification must agree.
+        conn.exec_driver_sql("BEGIN")
         scope_ids = _accessible_project_scope_ids_for_context(conn, context)
         hidden_session_ids = _hidden_bot_session_ids(conn, context)
-        unread_counts = messages_service.unread_counts(
-            conn,
-            platform="avibe",
-            scope_ids=scope_ids,
-            hidden_session_ids=hidden_session_ids,
-        )
-        unread_by_session = messages_service.unread_counts_by_session(
+        unread_counts, unread_by_session = messages_service.unread_summary(
             conn,
             platform="avibe",
             scope_ids=scope_ids,

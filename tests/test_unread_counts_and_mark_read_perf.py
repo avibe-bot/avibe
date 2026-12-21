@@ -5,7 +5,7 @@ Protects:
    ``ix_messages_unread_scope (platform, type, author, read_at, scope_id, session_id)``.
 2. ``messages_service.unread_counts()`` scanning ``COVERING INDEX ix_messages_unread_scope``
    with zero table heap lookups and zero ``TEMP B-TREE FOR GROUP BY`` on all
-   ``platform="avibe"`` branches while preserving exact result parity.
+   platform-specific and cross-platform branches while preserving exact result parity.
 3. ``POST /api/sessions/<id>/mark-read`` committing and releasing SQLite's write lock
    immediately after ``mark_session_read()`` before running post-update
    ``unread_counts()`` / ``unread_counts_by_session()`` queries, while preserving
@@ -71,7 +71,7 @@ def _seed_unread_fixture(db_path: Path) -> dict[str, str]:
                 ("ses_a_arch", scope_a, "anchor_a_arch", "A Arch", "archived", "foreground", now, now, now),
                 ("ses_b_fg", scope_b, "anchor_b_fg", "B FG", "active", "foreground", now, now, now),
                 ("ses_b_bg", scope_b, "anchor_b_bg", "B BG", "active", "background", now, now, now),
-                ("ses_c_fg", scope_c, "anchor_c_fg", "C FG", "active", "foreground", now, now, now),
+                ("ses_c_system", scope_c, "anchor_c_system", "C System", "active", "system", now, now, now),
             ],
         )
         conn.executemany(
@@ -92,8 +92,8 @@ def _seed_unread_fixture(db_path: Path) -> dict[str, str]:
                 ("m_b_orphan", scope_b, "ses_legacy_orphan", "avibe", "agent", "result", now, now, None),
                 ("m_b_bg", scope_b, "ses_b_bg", "avibe", "agent", "result", now, now, None),
                 # scope_c: 1 avibe unread + 1 slack unread (only visible when platform=None)
-                ("m_c_1", scope_c, "ses_c_fg", "avibe", "agent", "result", now, now, None),
-                ("m_c_slack", scope_c, "ses_c_fg", "slack", "agent", "result", now, now, None),
+                ("m_c_1", scope_c, "ses_c_system", "avibe", "agent", "result", now, now, None),
+                ("m_c_slack", scope_c, "ses_c_system", "slack", "agent", "result", now, now, None),
                 # NULL scope_id: omitted from unread_counts()
                 ("m_null_scope", None, "ses_a_fg", "avibe", "agent", "result", now, now, None),
             ],
@@ -206,6 +206,7 @@ def test_unread_counts_covering_index_plan_and_parity(tmp_path: Path) -> None:
                     engine,
                     lambda conn, kw=kwargs: messages_service.unread_counts(conn, **kw),
                 )
+                assert all("HAVING" in sql for sql, _ in plans), name
                 results[name] = res
                 plans_by_case[name] = [step for _sql, steps in plans for step in steps]
             return results, plans_by_case
@@ -238,8 +239,7 @@ def test_unread_counts_covering_index_plan_and_parity(tmp_path: Path) -> None:
                 f"SEARCH messages USING COVERING INDEX {INDEX_NAME}" in step for step in steps
             ), (name, run_analyze, steps)
             assert not any(step.startswith("SCAN messages") for step in steps), (name, run_analyze, steps)
-            if name != "all_platforms":
-                assert not any("TEMP B-TREE" in step for step in steps), (name, run_analyze, steps)
+            assert not any("TEMP B-TREE" in step for step in steps), (name, run_analyze, steps)
 
     # Confirm unread_counts_by_session still picks ix_messages_unread_session cleanly.
     engine = create_sqlite_engine(db_path)
@@ -253,7 +253,7 @@ def test_unread_counts_covering_index_plan_and_parity(tmp_path: Path) -> None:
             "ses_a_hidden": 1,
             "ses_b_fg": 1,
             "ses_legacy_orphan": 1,
-            "ses_c_fg": 1,
+            "ses_c_system": 1,
         }
         flat_steps = [step for _sql, steps in session_plans for step in steps]
         assert any("COVERING INDEX ix_messages_unread_session" in step for step in flat_steps), flat_steps
