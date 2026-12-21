@@ -33,6 +33,7 @@ WORKFLOW_NAMES = {
     "desktop-native-update-acceptance.yml",
     "desktop-first-open-attach.yml",
     "runtime-home-isolation-smoke.yml",
+    "script-home-upgrade-smoke.yml",
     "web-fetch-runtime.yml",
     "ui-browser-main-flow-smoke.yml",
     "release_ai.yml",

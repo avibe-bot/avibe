@@ -1,0 +1,82 @@
+name: Script home upgrade smoke
+
+# Dispatch-only proof that a real published 3.2.14 script home (installed via
+# the published v3.2.14 install.sh on macOS/Linux and install.ps1 on Windows)
+# upgrades cleanly to a candidate wheel via `vibe upgrade` on macos-26,
+# ubuntu-latest, and windows-latest:
+#   - old 3.2.14 service stops with no leftover old processes
+#   - new candidate service starts and serves /api/version == candidate version
+#   - same home & SQLite database remain intact (message count unchanged)
+#   - sibling sentinel second home is untouched
+#   - all CLI exit codes are 0
+#
+# Isolation boundary: runs on ephemeral GitHub-hosted runners with no secrets
+# and permissions: contents: read. All AVIBE_HOME directories, isolated profile
+# directories, UV_TOOL_BIN_DIR, and TMPDIR live under $RUNNER_TEMP. Downloaded
+# installer scripts, the 3.2.14 baseline wheel, and the candidate wheel are
+# verified against exact SHA-256 digests before execution. Only closed-field
+# JSON evidence (PASS/FAIL verdict, booleans, integer counts/codes, and the
+# platform enum) is uploaded.
+on:
+  workflow_dispatch:
+    inputs:
+      wheel_url:
+        description: Candidate wheel URL with #sha256=<64-hex> (default published gh-v3.2.15rc8 wheel)
+        required: false
+        default: 'https://github.com/avibe-bot/avibe/releases/download/gh-v3.2.15rc8/avibe_os-3.2.15rc8-py3-none-any.whl#sha256=9883812c5bd92c0544f61a3363a94feada5686e0581e9695c689a5c6107b4111'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: script-home-upgrade-smoke-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  upgrade-smoke:
+    name: script-home-upgrade (${{ matrix.os }})
+    if: github.repository == 'avibe-bot/avibe'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, ubuntu-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.7"
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+          prune-cache: true
+
+      - name: Sync isolated Python runtime dependencies
+        run: uv sync --python 3.12 --locked --no-install-project --no-dev
+
+      - name: Verify 3.2.14 script home upgrade via vibe upgrade
+        env:
+          CANDIDATE_WHEEL_URL: ${{ inputs.wheel_url }}
+          EVIDENCE_PATH: ${{ runner.temp }}/script-home-upgrade-${{ matrix.os }}.json
+        run: uv run --no-sync python scripts/smoke_script_home_upgrade.py
+
+      - name: Upload closed-field upgrade evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: script-home-upgrade-${{ matrix.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/script-home-upgrade-${{ matrix.os }}.json
+          if-no-files-found: error
+          retention-days: 7
