@@ -106,6 +106,7 @@ Always on is the target. The build defaults `experimental.quota_auto_continue` t
 
 - [ ] Q4b (#6014): The retry hint also covers 403, but a lost role requires restored access. Two focus guards lack coverage; the `around_id` callback was a stand-in. Verify the real read and `message.updated` with Q4a, including phone width.
 - [ ] Q4a: Global search matches stored text, not the pending line. A claimed trial can still show pending but rejects queued cancellation (409). A missed live update needs a fresh read.
+- [ ] **Required before flag removal:** At or after `reset_at`, a still-pending notice must use the no-time line and omit `reset_at` on read. Check both languages, Inbox preview and delayed push at the boundary.
 - [ ] Push can only reflect settlement committed by send time. Verify the early-send case and one unread Bot ending and push per episode across restart and repeated cuts.
 - [ ] Run the local Incus matrix below. Controlled gateway and SQLite tests, including 30 Sessions, are not live recovery, push, installed downgrade or load evidence.
 
