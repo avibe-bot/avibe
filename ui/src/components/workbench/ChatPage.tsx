@@ -68,6 +68,7 @@ import {
   revisionOf,
   SEEN_REVISIONS_COALESCE_MS,
   type HeldRevision,
+  type VisitRevisionTracker,
 } from '../../lib/messageRevision';
 import { useReviseLatestEnabled } from '../../lib/useReviseLatestEnabled';
 import { useLatestRef } from '../../lib/useLatestRef';
@@ -222,6 +223,40 @@ const RESTORE_RETRY_MAX_MS = 60_000;
 // module load — the platform can't change mid-session — and shown as the archive
 // row's hint so the shortcut is discoverable instead of folklore.
 const ARCHIVE_SHORTCUT_LABEL = archiveSessionShortcutLabel();
+
+// Drain unsent seen_revisions in <=20-item batches via standalone `mark_read: false` calls.
+// Kept at module scope so the recursive continuation never triggers a React Compiler bailout.
+function drainSeenRevisionsBatches(
+  api: ReturnType<typeof useApi>,
+  sid: string,
+  tracker: VisitRevisionTracker,
+  rows: readonly WorkbenchMessage[],
+  getActiveRows: (targetSessionId: string) => readonly WorkbenchMessage[] | null,
+): void {
+  const batch = tracker.takeUnsentSeenRevisions(rows);
+  if (batch.entries.length === 0) return;
+  void api
+    .markSessionRead(sid, undefined, {
+      handleError: false,
+      seenRevisions: batch.entries,
+      markRead: false,
+    })
+    .then(
+      (result) =>
+        typeof result?.updated === 'number' ||
+        Boolean(result?.unread_by_session) ||
+        Boolean((result as { ok?: boolean } | null)?.ok),
+      () => false,
+    )
+    .then((ok) => {
+      batch.finish(ok);
+      // After a success, drain any remaining >20 batch for the same Session
+      // (including after switching away); after a failure, do not loop.
+      if (ok) {
+        drainSeenRevisionsBatches(api, sid, tracker, getActiveRows(sid) ?? rows, getActiveRows);
+      }
+    });
+}
 
 const INLINE_MEDIA_IMAGE_RE = /!\[[^\]]*\]\((\/api\/media\/[^)\s]+)\)/g;
 const EMPTY_IMAGE_URLS: readonly string[] = [];
@@ -4118,33 +4153,10 @@ export const ChatPage: React.FC = () => {
     visitRevisions,
   });
   const flushSeenRevisions = useCallback(
-    (sid: string, tracker: typeof visitRevisions, rows: readonly WorkbenchMessage[]) => {
-      const batch = tracker.takeUnsentSeenRevisions(rows);
-      if (batch.entries.length === 0) return;
-      // Standalone seen_revisions call sends `{ seen_revisions, mark_read: false }`
-      // directly via `api.markSessionRead` (never `markInboxRead`), so nothing is
-      // marked read, unread counts stay untouched, and failures stay silent.
-      void api
-        .markSessionRead(sid, undefined, {
-          handleError: false,
-          seenRevisions: batch.entries,
-          markRead: false,
-        })
-        .then(
-          (result) =>
-            typeof result?.updated === 'number' ||
-            Boolean(result?.unread_by_session) ||
-            Boolean((result as { ok?: boolean } | null)?.ok),
-          () => false,
-        )
-        .then((ok) => {
-          batch.finish(ok);
-          // After a success, drain any remaining >20 batch; after a failure,
-          // do not loop — the next return to the window retries naturally.
-          if (ok && sid === sessionIdRef.current) {
-            scheduleSeenRevisionsFlushRef.current();
-          }
-        });
+    (sid: string, tracker: VisitRevisionTracker, rows: readonly WorkbenchMessage[]) => {
+      drainSeenRevisionsBatches(api, sid, tracker, rows, (targetSessionId) =>
+        targetSessionId === sessionIdRef.current ? messagesRef.current : null,
+      );
     },
     [api],
   );

@@ -81,7 +81,6 @@ vi.mock('../../context/InstanceAuthorizationContext', () => ({
     },
     readerPrincipal: 'local',
     reviseLatest: true,
-    sessionWhiteboard: false,
   }),
 }));
 

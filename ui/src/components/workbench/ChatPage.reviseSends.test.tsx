@@ -97,7 +97,6 @@ vi.mock('../../context/InstanceAuthorizationContext', () => ({
     capabilities: mocks.capabilities,
     readerPrincipal: mocks.readerPrincipal,
     reviseLatest: mocks.reviseLatest,
-    sessionWhiteboard: false,
   }),
 }));
 
@@ -837,6 +836,39 @@ describe('ChatPage revise-latest sends (held_revision + seen_revisions)', () => 
     await flushMicrotasks();
     expect(mocks.api.markSessionRead).toHaveBeenCalledTimes(2);
     expect(new Set(allSentIds()).size).toBe(25);
+  });
+
+  it('B4b drains all >20 shown revisions for the old session when switching away mid-coalesce', async () => {
+    vi.useFakeTimers();
+    const observed = installObserverHarness();
+    const rows = Array.from({ length: 25 }, (_, i) => revRow(`m_${i}`));
+    mocks.api.getSessionBootstrap.mockImplementation(async (sid: string) => ({
+      ...makeBootstrap(sid === BOT_SESSION ? rows : []),
+      session: makeSession(sid),
+    }));
+    let goTo!: (path: string) => void;
+    function Switcher() {
+      goTo = useNavigate();
+      return <ChatPage />;
+    }
+    render(
+      <MemoryRouter initialEntries={[`/chat/${BOT_SESSION}`]}>
+        <Routes>
+          <Route path="/chat/:sessionId" element={<Switcher />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+    await flushMicrotasks();
+    seeAll(observed);
+    act(() => {
+      goTo('/chat/ses_other');
+    });
+    await flushMicrotasks();
+    expect(mocks.api.markSessionRead).toHaveBeenCalledTimes(2);
+    expect(
+      mocks.api.markSessionRead.mock.calls.every((call) => call[0] === BOT_SESSION),
+    ).toBe(true);
+    expect(new Set(allSentIds().filter((id) => id.startsWith('m_'))).size).toBe(25);
   });
 
   it('B5 retries a failed standalone seen_revisions call silently on the next return to the window without looping', async () => {

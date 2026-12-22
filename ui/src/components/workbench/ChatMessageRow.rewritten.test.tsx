@@ -233,7 +233,7 @@ describe('ChatMessageRow rewritten and withdrawn states', () => {
         text: 'Original words remain readable.',
         content: { quick_replies: ['按建议，用浅色', '用深色'] },
       }),
-      ['revis' + 'ing']: 'op_legacy',
+      revising: 'op_legacy',
     } as WorkbenchMessage;
 
     const { container } = renderRow(rowWithLegacyField, { lng: 'zh', onQuickReply });
