@@ -385,11 +385,13 @@ def get_session(
     *,
     authorization_context: AuthorizationContext | Mapping[str, Any] | None = None,
     bot_conversation: bool = False,
+    reply_admission=None,
 ) -> dict[str, Any]:
     context = require_instance_role(authorization_context, "viewer")
-    row = conn.execute(
-        select(agent_sessions).where(agent_sessions.c.id == session_id)
-    ).mappings().first()
+    query = select(agent_sessions).where(agent_sessions.c.id == session_id)
+    if reply_admission is not None:
+        query = query.add_columns(message_revisions.setting_column())
+    row = conn.execute(query).mappings().first()
     if row is None:
         raise LookupError(f"Session not found: {session_id}")
     bot = is_bot_session(conn, session_id)
@@ -401,6 +403,9 @@ def get_session(
             "viewer",
         ):
             raise LookupError(f"Session not found: {session_id}")
+    if reply_admission is not None:
+        row = dict(row)
+        reply_admission.generation = message_revisions.web_generation(row.pop('_revision_setting'))
     include_details = _include_local_details(context) and (context.is_instance_owner or not bot)
     return _session_payloads(conn, [row], include_local_details=include_details, context=context)[0]
 

@@ -2924,6 +2924,11 @@ class Controller:
                 restore_points.maintain(engine)
             except Exception:
                 logger.warning("Restore point maintenance deferred")
+            try:
+                from storage import revision_replies
+                self._revision_cursor = revision_replies.maintain(engine, getattr(self, '_revision_cursor', ''))
+            except Exception as exc:
+                logger.warning('Reply maintenance deferred: %s', type(exc).__name__)
         for cleanup in (device_activity.prune, device_health_registry.maintain):
             try:
                 cleanup(engine, int(time.time()), cancel_event)

@@ -9,16 +9,11 @@ import json
 import os
 from pathlib import Path
 import sqlite3
-import sys
 from typing import Any
 
-if __name__ == '__main__':
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-
-from core.agent_input import ANSWER_INPUT_LINE  # noqa: E402
-
 PROMPT_PATH = Path(__file__).resolve().parents[1] / "core/prompts/message-envelope.md"
-ANSWER_LINE = ANSWER_INPUT_LINE.format(time='MM-DD HH:MM', separator=',', quote='...')
+# Historical measurement sample, not a dependency on the live input renderer.
+ANSWER_LINE = '[Answers: your message of MM-DD HH:MM, "..."]'
 
 
 def token_count(text: str) -> int:
