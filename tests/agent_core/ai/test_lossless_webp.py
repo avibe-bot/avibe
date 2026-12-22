@@ -7,6 +7,7 @@ import hashlib
 import io
 import random
 import struct
+import weakref
 import zlib
 from typing import Any, Iterator
 
@@ -443,6 +444,46 @@ def test_malformed_exif_chunk_falls_back_cleanly(before_idat: bool) -> None:
         "image/png",
         "[Image omitted: 1200x2400 is too large to downscale to 2000x2000 for this request.]",
     )
+
+
+def test_idle_downscales_release_payloads_without_refreshing_fresh_entries() -> None:
+    # LoadedImage is a tuple; observe its last reference through its payload.
+    class Payload(str):
+        pass
+
+    now = 0.0
+    cache = image_limits._Downscales(1024, ttl_seconds=10, clock=lambda: now)
+    active = LoadedImage("kept", "image/webp", "note")
+    cache.put(b"active", active)
+    data = Payload("released")
+    held = weakref.ref(data)
+    cache.put(b"idle", LoadedImage(data, "image/webp"))
+    del data
+    now = 6.0
+    assert cache.get(b"active") is active
+    assert held() is not None
+    now = 10.0
+    assert cache.prune_expired() == 1
+    assert held() is None
+    assert cache._size == image_limits._ENTRY_OVERHEAD + 8
+    now = 16.0  # The sweep at 10 did not extend the hit at 6.
+    assert cache.lookup(b"active") == (False, None)
+    assert cache._size == 0
+
+
+def test_downscale_passthrough_expires_on_put_and_lookup() -> None:
+    now = 0.0
+    cache = image_limits._Downscales(1024, clock=lambda: now)
+    cache.put(b"png", None)
+    now = 899.0
+    assert cache.lookup(b"png") == (True, None)
+    now += 900.0
+    cache.put(b"next", None)
+    assert cache._size == image_limits._ENTRY_OVERHEAD
+    assert cache.lookup(b"png") == (False, None)
+    now += 900.0
+    assert cache.lookup(b"next") == (False, None)
+    assert cache._size == 0
 
 
 def test_cache_hit_returns_identical_bytes_without_reencoding(monkeypatch: pytest.MonkeyPatch) -> None:

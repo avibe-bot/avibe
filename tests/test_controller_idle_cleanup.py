@@ -55,6 +55,14 @@ def test_a_saved_idle_timeout_applies_without_a_backend_restart(monkeypatch) -> 
     import asyncio
     from unittest.mock import AsyncMock, Mock
 
+    from core.agent_core.ai import image_limits
+
+    # No later image request should be necessary to release an idle payload.
+    now = 0.0
+    cache = image_limits._Downscales(1024, clock=lambda: now)
+    cache.put(b"idle", image_limits.LoadedImage("image", "image/webp"))
+    monkeypatch.setattr(image_limits, "_DOWNSCALES", cache)
+    now = 900.0
     controller = object.__new__(Controller)
     controller.config = SimpleNamespace(claude=SimpleNamespace(idle_timeout_seconds=86400), codex=None)
     controller.session_handler = SimpleNamespace(
@@ -88,5 +96,6 @@ def test_a_saved_idle_timeout_applies_without_a_backend_restart(monkeypatch) -> 
     ]
     assert reap.await_count == 2
     assert sent.prune_expired.call_count == 2
+    assert cache._size == 0
     # A one-day timeout must not stretch the interval before the new value is read.
     assert sweeps == [60, 60, 60]
