@@ -1647,32 +1647,17 @@ jobs:
           if (-not $wheel) {
             throw "Missing wheel artifact"
           }
+          & .\scripts\ci_windows_install_smoke.ps1 -WheelPath $wheel -DiagDir windows-install-stall-diag -SilenceTimeoutSeconds 480
+          if ($LASTEXITCODE -ne 0) { throw "Windows installer smoke failed with exit code $LASTEXITCODE" }
 
-          $env:AVIBE_INSTALL_PACKAGE_SPEC = $wheel
-          & .\install.ps1 *>&1 | Tee-Object -FilePath install-output.log
-
-          if (-not (Select-String -Path install-output.log -Pattern 'avibe-os installed successfully \(from custom package spec\)' -Quiet)) {
-            throw "Installer output missing custom package success message"
-          }
-          if (-not (Select-String -Path install-output.log -Pattern 'install.ps1))) -Uninstall' -SimpleMatch -Quiet)) {
-            throw "Installer output does not point to the uninstall owner"
-          }
-
-          # One replacement exercises retirement through the real Windows
-          # hardlink/copy launcher. Repeating the identical wheel three times
-          # asserts the same selected-generation transition at installation cost.
-          & .\install.ps1
-          if ($LASTEXITCODE -ne 0) { throw "Replacement installer failed" }
-          $generations = @(Get-ChildItem "$env:USERPROFILE\.avibe\runtime\install-generations" -Directory)
-          if ($generations.Count -ne 1) {
-            $names = ($generations | ForEach-Object { $_.Name }) -join ", "
-            $logPath = Join-Path $env:USERPROFILE ".avibe\logs\vibe_remote.log"
-            if (Test-Path -LiteralPath $logPath) {
-              Write-Host "Retention log tail:"
-              Get-Content -LiteralPath $logPath -Tail 120
-            }
-            throw "Expected one selected generation, found $($generations.Count): $names"
-          }
+      - name: Upload Windows installer stall diagnostics
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: windows-install-smoke-${{ matrix.runner }}-stall-diag
+          path: windows-install-stall-diag
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Verify vibe in fresh PowerShell session
         shell: pwsh
@@ -1741,6 +1726,13 @@ jobs:
           if ($platform -ne $expected) {
             throw "The engine would install $platform, expected $expected"
           }
+
+      - name: Verify Windows smoke stall diagnostics watchdog
+        shell: pwsh
+        run: |
+          $python = @(Get-ChildItem "$env:USERPROFILE\.avibe\runtime\install-generations\*\uv\tools\avibe-os\Scripts\python.exe")[0].FullName
+          & $python -m unittest -v tests/test_ci_windows_install_smoke.py
+          if ($LASTEXITCODE -ne 0) { throw "Windows smoke stall diagnostics test failed" }
 
       # Windows PowerShell 5.1 is what `irm ... | iex` runs for most users, so
       # the uninstall owner runs there, in both its file and script-block forms.
