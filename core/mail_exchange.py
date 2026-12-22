@@ -73,6 +73,7 @@ class Result:
     outcome: Outcome
     letter_id: str | None = None
     row_id: str | None = None
+    to_addr: str | None = None
 
 
 class _Pause(Exception):
@@ -103,7 +104,7 @@ def _future(stamp: float) -> bool:
 
 
 def _outcome(store: PeerMailStore, session_id: str, letter_id: str) -> Result:
-    status = store.status(letter_id, session_id=session_id)
+    status, to_addr = store.receipt(letter_id, session_id=session_id)
     if not status:
         raise LookupError
     try:
@@ -112,7 +113,7 @@ def _outcome(store: PeerMailStore, session_id: str, letter_id: str) -> Result:
         outcome = Outcome.FAILED
     if status.state == "failed" and outcome in (Outcome.WAITING, Outcome.HELD, Outcome.ACCEPTED):
         outcome = Outcome.FAILED
-    return Result(outcome, letter_id, status.row_id)
+    return Result(outcome, letter_id, status.row_id, to_addr)
 
 
 @dataclass
@@ -204,6 +205,8 @@ class _Round:
         self.state = State.READY
         self.attested = False
         self.submission: Result | None = None
+        self.target: Address | None = None
+        self.author: str | None = None
         self.snapshot: identity.MailKeySnapshot | None = None
         with self.engine.connect() as conn:
             self.switch = conn.execute(_SWITCH_ROW).first()
@@ -527,7 +530,25 @@ class _Round:
                                  content=b"\0", config=self.config)
 
     def preflight(self, session_id, address, subject, body, reply_to) -> None:
-        self.commit(self.store.preflight, session_id, address, subject, body, reply_to=reply_to)
+        self.target, self.author = self.commit(
+            self.store.preflight, session_id, address, subject, body, reply_to=reply_to)
+
+    def unqueued(self, outcome: Outcome) -> Result:
+        return Result(outcome, to_addr=str(self.target) if self.target else None)
+
+    def enqueue(self, session_id, peer, subject, body, reply_to) -> Result:
+        if self.author and peer.instance_id != self.author:
+            raise MailError("not_found")
+        self.target = Address(self.target.bot, peer.label)
+        try:
+            queued = self.commit(self.store.queue, session_id, peer, self.target.bot, subject, body, reply_to=reply_to)
+        except MailError as exc:
+            if exc.code == "blocked":
+                return self.unqueued(Outcome.BLOCKED)
+            raise
+        # Once queued, even a lost first answer must return the handle.
+        self.submission = Result(Outcome(queued.state), queued.letter_id, queued.envelope.id, queued.envelope.to_addr)
+        return self.submission
 
     def from_pin(self, session_id, address, subject, body, reply_to) -> Result:
         # A busy pull may own the network lane, not the database. Never guess
@@ -535,15 +556,14 @@ class _Round:
         with config_file_lock():
             self.preflight(session_id, address, subject, body, reply_to)
             with self.engine.connect() as conn:
-                owner = conn.scalar(select(mail_pins.addresses.c.instance_id).filter_by(
+                owner = self.author if address is None else conn.scalar(select(mail_pins.addresses.c.instance_id).filter_by(
                     **asdict(self.binding), label=address.label))
                 peer = mail_pins._pin(conn, self.binding, owner) if owner else None
-            if not peer or peer.label != address.label:
-                return Result(Outcome.UNAVAILABLE)
-            queued = self.commit(self.store.queue, session_id, peer, address.bot, subject, body, reply_to=reply_to)
-            return Result(Outcome(queued.state), queued.letter_id, queued.envelope.id)
+            if not peer or (address is not None and peer.label != address.label):
+                return self.unqueued(Outcome.UNAVAILABLE)
+            return self.enqueue(session_id, peer, subject, body, reply_to)
 
-    def queue(self, session_id: str, address: Address, subject: str, body: str, reply_to: str | None) -> Result:
+    def queue(self, session_id: str, address: Address | None, subject: str, body: str, reply_to: str | None) -> Result:
         # Failed selectors spend no sender slots. Bound these separately per
         # Bot so a stream of misses cannot drain everyone's lookup budget.
         misses = self.exchange.misses
@@ -551,21 +571,21 @@ class _Round:
         if len(recent) >= 10:
             raise MailError("rate_limited", retry_after=max(1, int(recent[0] - _now()) + 1))
         try:
-            peer = self.relay.lookup(label=address.label)
+            peer = (self.relay.lookup(instance_id=self.author) if address is None
+                    else self.relay.lookup(label=address.label))
+            if self.author and peer.instance_id != self.author:
+                raise MailError("not_found")
             self.validate_target(peer)
         except (RelayError, MailError, custody.MailCustodyError):
             misses[session_id] = [*recent, _now() + 60]
             if len(misses) > 512:
                 misses.pop(next(iter(misses)))
             raise
-        queued = self.commit(self.store.queue, session_id, peer, address.bot, subject, body, reply_to=reply_to)
-        # Once queued, even a lost first answer must return the handle, not
-        # invite the caller to submit the same content under a fresh UUID.
-        self.submission = Result(Outcome(queued.state), queued.letter_id, queued.envelope.id)
-        if queued.state == "waiting" and self.relay.available("send"):
-            self.work("send", self.attempt, queued.letter_id, peer, item=queued.letter_id)
-            return self.commit(_outcome, self.store, session_id, queued.letter_id)
-        return self.submission
+        result = self.enqueue(session_id, peer, subject, body, reply_to)
+        if result.outcome == Outcome.WAITING and self.relay.available("send"):
+            self.work("send", self.attempt, result.letter_id, peer, item=result.letter_id)
+            return self.commit(_outcome, self.store, session_id, result.letter_id)
+        return result
 
     def attempt(self, letter_id: str, expected: Peer) -> None:
         status = self.store.status(letter_id)
@@ -762,9 +782,9 @@ class MailExchange:
         except RelayError as exc:
             if submit and self.active and not round_.submission and round_.label == self.label:
                 if exc.code == Failure.NO_MAILBOX:
-                    return Result(Outcome.NO_MAILBOX)
+                    return round_.unqueued(Outcome.NO_MAILBOX)
                 if exc.code in (Failure.LIMIT, Failure.NETWORK, Failure.UNAVAILABLE, Failure.PROTOCOL):
-                    return Result(Outcome.UNAVAILABLE)
+                    return round_.unqueued(Outcome.UNAVAILABLE)
             state = {Failure.REBIND: State.REBIND, Failure.ABSENT: State.ABSENT,
                      Failure.UNAUTHORIZED: State.AUTH, Failure.FORBIDDEN: State.AUTH,
                      Failure.REPLACE: State.OWNER}.get(exc.code, State.RETRY)
@@ -780,7 +800,7 @@ class MailExchange:
                 self.retry_at = round_.marker.absent_until
         except custody.MailCustodyError as exc:
             if submit and self.active and not exc.authorization_required:
-                return round_.submission or Result(Outcome.UNAVAILABLE)
+                return round_.submission or round_.unqueued(Outcome.UNAVAILABLE)
             self._pause(State.KEYCHAIN if exc.authorization_required else State.CUSTODY)
         except identity.MailForeignSlotError:
             self._pause(State.OWNER)
@@ -795,7 +815,7 @@ class MailExchange:
             self.state = round_.state
             self.failures = self.retry_at = 0
             return result
-        return round_.submission
+        return round_.submission or (round_.unqueued(Outcome.UNAVAILABLE) if submit else None)
 
     def tick(self, *, wake: bool = False) -> float:
         """Run on the supervisor's worker; never let data-bearing exceptions reach its logger."""
@@ -817,8 +837,9 @@ class MailExchange:
             return 1
         return max(1, min(30, due - _now()))
 
-    def send(self, session_id: str, address: Address, subject: str, body: str, *, reply_to: str | None = None) -> Result:
+    def send(self, session_id: str, address: Address | None, subject: str, body: str, *, reply_to: str | None = None) -> Result:
         """Bot submission. No acceptance claim until the relay answers. Local validation uses MailError."""
+        destination = str(address) if address is not None else None
         try:
             MailStore(self.engine).caller(session_id)
             self.submitting.set()
@@ -831,15 +852,15 @@ class MailExchange:
                     try:
                         with MigrationFileLock(get_state_dir() / "mail-exchange.lock", timeout_seconds=min(.1, remaining)):
                             result = self._cycle((session_id, address, subject, body, reply_to))
-                            return result or Result(Outcome.UNAVAILABLE)
+                            return result or Result(Outcome.UNAVAILABLE, to_addr=destination)
                     except MigrationLockTimeout:
                         continue
-                return Result(Outcome.UNAVAILABLE)
+                return Result(Outcome.UNAVAILABLE, to_addr=destination)
             finally:
                 self.submitting.clear()
         except MailError as exc:
             if exc.code == "blocked":
-                return Result(Outcome.BLOCKED)
+                return Result(Outcome.BLOCKED, to_addr=destination)
             if exc.code not in ("mailbox_disabled", "directory_unusable"):
                 raise
         except LookupError:
@@ -848,7 +869,7 @@ class MailExchange:
             pass
         except Exception as exc:
             _unexpected("send", exc)
-        return Result(Outcome.UNAVAILABLE)
+        return Result(Outcome.UNAVAILABLE, to_addr=destination)
 
     def status(self, session_id: str, letter_id: str) -> Result:
         """Local, sender-scoped read. Never use a relay call to infer collection."""

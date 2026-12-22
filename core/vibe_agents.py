@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
@@ -832,11 +833,12 @@ class VibeAgentStore:
         include_disabled: bool = True,
         include_archived: bool = False,
         user_context: Any = None,
+        connection: Connection | None = None,
     ) -> list[VibeAgent]:
         from storage import resource_access_service
 
         context = resolve_resource_access_context(user_context)
-        with self.engine.connect() as conn:
+        with nullcontext(connection) if connection is not None else self.engine.connect() as conn:
             stmt = select(agents).order_by(agents.c.name)
             if not include_disabled:
                 if include_archived:
@@ -1035,11 +1037,13 @@ class VibeAgentStore:
             )
         return agent
 
-    def require_accessible(self, name: str, *, user_context: Any = None, enabled_only: bool = False) -> VibeAgent:
+    def require_accessible(
+        self, name: str, *, user_context: Any = None, enabled_only: bool = False, connection: Connection | None = None,
+    ) -> VibeAgent:
         """Return an Agent only when the caller may use its ACL resource."""
 
         try:
-            with self.engine.connect() as conn:
+            with nullcontext(connection) if connection is not None else self.engine.connect() as conn:
                 agent = ensure_agent_selection_access(
                     conn,
                     agent_name=name,

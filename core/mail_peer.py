@@ -277,28 +277,42 @@ class PeerMailStore:
             self._end_hold(conn, hold, result)
             return result
 
-    def preflight(self, session_id: str, address: Address, subject: str, body: str,
-                  *, reply_to: str | None = None) -> None:
-        """Reject locally invalid submissions before lookup. Does not reserve a send."""
+    def preflight(self, session_id: str, address: Address | None, subject: str, body: str,
+                  *, reply_to: str | None = None) -> tuple[Address, str | None]:
+        """Return the requested address and, for a reply, the immutable author instance.
+
+        The old address is a display fallback only. The writer transaction
+        independently rechecks the parent, its binding and its recipient.
+        """
         with self.store._connection() as conn:
-            self._draft(conn, session_id, address, subject, body, reply_to, None)
+            author = None
+            if reply_to is not None:
+                sender = mail._sender(conn, session_id)
+                parent = conn.execute(select(letters.c.peer_instance_id, letters.c.from_addr).filter_by(
+                    id=reply_to, route="incoming", to_bot=sender)).first()
+                if not parent or not parent.peer_instance_id:
+                    raise LookupError(reply_to)
+                author = parent.peer_instance_id
+                if address is None:
+                    bot, _, domain = parent.from_addr.partition("@")
+                    address = Address(bot, domain.removesuffix(mail._SUFFIX))
+            if address is None:
+                raise MailError("not_found")
+            self._draft(conn, session_id, address, subject, body, reply_to, author)
+            return address, author
 
     def _draft(self, conn: Connection, session_id: str, target: Address, subject: str, body: str,
-               reply_to: str | None, peer: Peer | None) -> tuple[Envelope, str, str | None, str | None]:
+               reply_to: str | None, instance_id: str | None) -> tuple[Envelope, str, str | None, str | None]:
         sender = mail._sender(conn, session_id)
         to_bot = target.bot
-        if peer is None and target.label in ("local", self.local_label):
+        if instance_id is None and target.label in ("local", self.local_label):
             raise MailError("not_this_instance")
-        # Before lookup only sender-wide and already known reply facts
-        # are authoritative. Never infer a current instance from its label.
-        scope = asdict(self.binding)
-        if peer is not None:
-            if blocked(conn, self.binding, peer.instance_id):
-                raise MailError(mail_holds.BLOCKED)
-            scope = _ref_scope(self.binding, peer.instance_id)
+        # An authenticated reply already knows its peer. A label alone never
+        # supplies an immutable identity before lookup.
+        scope = _ref_scope(self.binding, instance_id) if instance_id else asdict(self.binding)
         exchanged = select(refs.c.row_id).filter_by(**scope).where(refs.c.row_id == letters.c.id).exists()
         now = mail._now()
-        hops = mail._inherited_hops(conn, session_id, now, peer_match=exchanged if peer is not None else None)
+        hops = mail._inherited_hops(conn, session_id, now, peer_match=exchanged if instance_id else None)
         uid = ulid(now)
         message_id = f"{uid}@{self.local_label}.avibe.email"
         parent_id = wire_parent = None
@@ -318,7 +332,7 @@ class PeerMailStore:
             wire_thread = conn.scalar(select(refs.c.wire_id).filter_by(**scope).where(refs.c.row_id == root))
         if hops > mail.MAX_HOPS:
             raise MailError("hop_limit", hops=hops)
-        qualified = f"{to_bot}@{peer.instance_id}" if peer is not None else ""
+        qualified = f"{to_bot}@{instance_id}" if instance_id else ""
         queued_here = select(outbox.c.row_id).filter_by(**asdict(self.binding)).where(outbox.c.row_id == letters.c.id)
         mail._check_rates(conn, sender, qualified, now, peer_match=queued_here.exists())
         try:
@@ -338,8 +352,10 @@ class PeerMailStore:
         """Queue against a fresh, validated directory result. This is not the CLI send path."""
         with self.store._connection(write=True) as conn:
             validate_peer(peer, self.binding, self.local_label)
+            if blocked(conn, self.binding, peer.instance_id):
+                raise MailError(mail_holds.BLOCKED)
             envelope, qualified, wire_parent, wire_thread = self._draft(
-                conn, session_id, Address(to_bot, peer.label), subject, body, reply_to, peer,
+                conn, session_id, Address(to_bot, peer.label), subject, body, reply_to, peer.instance_id,
             )
             uid = envelope.id
             # Freeze wire references so purging the parent cannot change a retry.
@@ -361,6 +377,11 @@ class PeerMailStore:
 
     def status(self, letter_id: str, *, session_id: str | None = None) -> Outgoing | None:
         """No Session means the trusted exchange service, not an anonymous Bot."""
+        status, _ = self.receipt(letter_id, session_id=session_id)
+        return status
+
+    def receipt(self, letter_id: str, *, session_id: str | None) -> tuple[Outgoing | None, str | None]:
+        """Read address and state under the same ownership check, including detached history."""
         with self.store._connection() as conn:
             c = outbox.c
             query = select(c.state, c.reason, c.queued_at, c.row_id, c.waiting_since, c.attempted_at).where(
@@ -370,10 +391,12 @@ class PeerMailStore:
             )
             if session_id is not None:
                 sender = mail._sender(conn, session_id)
-                query = query.join(letters, letters.c.id == c.row_id).where(letters.c.route == "outgoing",
-                                                                          letters.c.from_bot == sender)
+                query = query.add_columns(letters.c.to_addr).join(letters, letters.c.id == c.row_id).where(
+                    letters.c.route == "outgoing", letters.c.from_bot == sender)
             row = conn.execute(query).first()
-            return Outgoing(*row) if row else None
+            if not row:
+                return None, None
+            return (Outgoing(*row[:-1]), row.to_addr) if session_id is not None else (Outgoing(*row), None)
 
     def last_accepted(self) -> datetime | None:
         """Newest acceptance awaiting a possible failure note for this binding."""

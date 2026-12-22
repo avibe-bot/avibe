@@ -955,11 +955,11 @@ class AnthropicAdapter(ProviderAdapter):
                 # delta. A pinned pause_turn continuation must end in assistant.
                 if (not continuations and observation is not None and observation.transcript_resume
                         and rejects_assistant_prefill(sending.endpoint.model_id)):
-                    messages = wire.body["messages"]
-                    if not messages or messages[-1]["role"] != "user":
+                    if not wire.body["messages"] or wire.body["messages"][-1]["role"] != "user":
                         yield UnsupportedResume("invalid_request", "No input or tool result to resume", False)
                         return
-                full_wire = wire
+                full_message_count = len(wire.body["messages"])
+                full_pinned = PIN_SOURCE_HEADER in wire.headers
                 if observation is not None:
                     attempt = await threads.plan_send(
                         wire,
@@ -976,6 +976,20 @@ class AnthropicAdapter(ProviderAdapter):
                     if replacement and attempt.mode == "create":
                         attempt.record["reason"] = "recovery_create"
                     wire = attempt.wire
+                    # Retries render afresh from the prepared prefix; the thread witness only
+                    # needs the count above, the sent terminal mark and the plan's digests.
+                    attempt.wire = replace(wire, body={})
+                terminal_mark = threads.terminal_mark(wire.body) if attempt else False
+                encoded_body: bytes | None = None
+
+                def remember_body(body: bytes) -> None:
+                    nonlocal encoded_body
+                    encoded_body = body
+
+                async def uploaded(body: bytes, source: str | None) -> None:
+                    if attempt and attempt.full_body:
+                        body, attempt.full_body = attempt.full_body, None
+                    await request.on_upload(body, source)
 
                 def binding(reason: str) -> None:
                     nonlocal parent_state
@@ -1038,9 +1052,8 @@ class AnthropicAdapter(ProviderAdapter):
                     translate=translate,
                     successful_wires=request.successful_wires,
                     stream_requests=request.stream_requests,
-                    on_upload=(lambda body, source: request.on_upload(
-                        attempt.full_body if attempt and attempt.full_body else body, source,
-                    )) if request.on_upload and not continuations else None,
+                    on_encoded=remember_body,
+                    on_upload=uploaded if request.on_upload and not continuations else None,
                     # The endpoint refused the lifetime before answering: sent again below, with nothing lost.
                     bound_pin_handback=speculative,
                     on_send=record_send if attempt else None,
@@ -1049,6 +1062,7 @@ class AnthropicAdapter(ProviderAdapter):
                     capture_artifact=not recovering_thread,
                     private_failure=(lambda: explicit_thread_refusal) if speculative else None,
                 )
+                del wire
                 rejected = continued = paused = message_started = message_stopped = False
                 unavailable: PinUnavailable | None = None
                 stop_reason = refusal_detail = None
@@ -1150,9 +1164,15 @@ class AnthropicAdapter(ProviderAdapter):
                                     if event.partial else None,
                                 )
                                 return
+                            # An SSE refusal can arrive well after headers. Inspect the actual
+                            # submitted delta, not a re-render under possibly changed policy.
+                            refused_body = {}
+                            if encoded_body and (event.status == 400 or (event.kind == "invalid_request" and event.status is None)):
+                                refused_body = await asyncio.to_thread(json.loads, encoded_body)
                             if event.status == 400:
-                                _log_refused_request_shape(sending, wire.body, continuations)
-                            repair = search_replay_refusal(event, sending, wire.body)
+                                _log_refused_request_shape(sending, refused_body, continuations)
+                            repair = search_replay_refusal(event, sending, refused_body)
+                            del refused_body
                             if repair != event.refusal:
                                 event = replace(event, refusal=repair)
                             if repair is not None:
@@ -1209,14 +1229,14 @@ class AnthropicAdapter(ProviderAdapter):
                                     threads.Parent(
                                         route,
                                         attempt.fixed,
-                                        len(full_wire.body["messages"]),
+                                        full_message_count,
                                         attempt.history,
                                         assistant_hash,
                                         response_id if speculative else None,
                                         (u.input_tokens + u.cache_read_tokens + u.cache_write_tokens + u.output_tokens)
                                         if speculative and u is not None else None,
                                         time.monotonic() + threads.PARENT_SECONDS,
-                                        threads.terminal_mark(wire.body),
+                                        terminal_mark,
                                         attempt.pinned_drop_block,
                                         observation.carry_projection,
                                     ),
@@ -1265,7 +1285,7 @@ class AnthropicAdapter(ProviderAdapter):
                 elif unavailable is not None or (
                     continued
                     and self._gateway
-                    and (PIN_SOURCE_HEADER not in full_wire.headers or not assembler.verified_origin)
+                    and (not full_pinned or not assembler.verified_origin)
                 ):
                     # A pin added only to try threads must never authorize an ordinary pause follow-up.
                     # A paused response continues only on the Source that served it, pinned, so it stays one origin's
