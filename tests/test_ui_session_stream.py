@@ -416,6 +416,37 @@ def test_workbench_dispatch_propagates_attachment_and_resolved_identity(
     assert Path(payload["files"][0]["path"]).read_bytes() == b"attachment-bytes"
 
 
+@pytest.mark.parametrize("lookup", [1, 2], ids=["target", "writer"])
+def test_wait_view_failure_does_not_block_workbench_send(isolated_state, tmp_path, caplog, lookup):
+    from sqlalchemy import event
+    from sqlalchemy.engine import Engine
+    from tests.test_quota_waits import _enable
+    from vibe.ui_server import app
+
+    _, sid = _make_session(tmp_path)
+    with create_sqlite_engine().begin() as conn:
+        _enable(conn)
+    reads = 0
+
+    def fail(conn, cursor, sql, args, *rest):
+        nonlocal reads
+        if f"quota:{sid}" in args and "dedupe_key IN" in sql:
+            reads += 1
+            if reads == lookup:
+                raise RuntimeError("private view failure")
+
+    client = app.test_client()
+    event.listen(Engine, "before_cursor_execute", fail)
+    try:
+        with patch("vibe.internal_client.dispatch_async", _accepted_dispatch(sid)) as sent:
+            response = client.post(f"/api/sessions/{sid}/messages", json={"text": "hello"}, headers=csrf_headers(client))
+    finally:
+        event.remove(Engine, "before_cursor_execute", fail)
+    assert response.status_code == 201 and reads >= lookup
+    sent.assert_awaited_once()
+    assert caplog.text.count("Quota wait view unavailable") == 1 and "private view failure" not in caplog.text
+
+
 def test_workbench_send_keeps_its_client_message_id_on_the_answer_and_the_message(
     isolated_state,
     tmp_path,

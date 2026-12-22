@@ -79,6 +79,28 @@ def finish(h, trial, status="succeeded"):
     assert [h.requests.get_run(rid)["status"] for rid in ids] == [status] * len(ids)
 
 
+def test_failed_wait_leader_lookup_preserves_the_run(callers, caplog):
+    from sqlalchemy import event
+
+    h = callers
+    run = dispatch(h)
+    cut(h, _accept(h, run, finish=False))
+    before = h.requests.get_run(run.id)
+    assert before.pop("wait_state") == "waiting_for_quota"
+
+    def fail(conn, cursor, sql, args, *rest):
+        if "message_deliveries.dedupe_key =" in sql and "quota:" in args:
+            raise RuntimeError("private view failure")
+
+    event.listen(h.bg.engine, "before_cursor_execute", fail)
+    try:
+        assert h.requests.get_run(run.id) == before
+    finally:
+        event.remove(h.bg.engine, "before_cursor_execute", fail)
+    assert caplog.text.count("Quota wait view unavailable") == 1 and "private view failure" not in caplog.text
+    assert h.requests.get_run(run.id)["wait_state"] == "waiting_for_quota"
+
+
 def test_one_claim_one_message_two_live_runs_and_one_outcome_each(callers):
     h = callers
     first, second = dispatch(h), dispatch(h, "sesC")

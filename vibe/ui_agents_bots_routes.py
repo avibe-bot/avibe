@@ -221,9 +221,9 @@ def bots_list():
         with get_cached_sqlite_engine(read_only=True).connect() as conn:
             conn.exec_driver_sql("BEGIN")
             bots = BotService.roster(conn, authorization_context=context)
-            from storage.quota_waits import pending_heads
+            from storage.quota_waits import visible_heads
 
-            holds = pending_heads(conn, (bot.session_id for bot in bots), context=context)
+            holds = visible_heads(conn, (bot.session_id for bot in bots), context=context)
             if not context.is_instance_owner:
                 statuses = dict(conn.execute(
                     select(agent_sessions.c.id, agent_sessions.c.agent_status)

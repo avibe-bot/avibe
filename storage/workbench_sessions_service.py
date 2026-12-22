@@ -143,7 +143,7 @@ def _session_payloads(conn, rows, *, include_local_details, context):
 
     names = assistant_history.binding_names(conn, rows)
     payloads = [_row_to_payload(row, names=names, include_local_details=include_local_details) for row in rows]
-    holds = quota_waits.pending_heads(conn, (row["id"] for row in rows if row["status"] == "active"), context=context)
+    holds = quota_waits.visible_heads(conn, (row["id"] for row in rows if row["status"] == "active"), context=context)
     for payload in payloads:
         if wait := holds.get(payload["id"]):
             payload.update(agent_status="waiting_for_quota", waiting_for_quota=wait)
