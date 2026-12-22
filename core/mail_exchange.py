@@ -641,7 +641,7 @@ class _Round:
                 return
             except RelayError as exc:
                 if dispatch and not exc.code.uncertain_after_write:
-                    self.commit(self.store.declined, letter_id, dispatch)
+                    self.store.declined(letter_id, dispatch)
                 if exc.code in (Failure.NO_MAILBOX, Failure.FULL):
                     # Only the *first* definitive answer describes this letter.
                     # A prior dispatch could have succeeded despite a lost reply.

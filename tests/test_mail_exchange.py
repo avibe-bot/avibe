@@ -622,6 +622,32 @@ def test_terminal_send_reasons(homes, code, outcome):
     assert homes.relay.calls["send"] == 1 and not homes.relay.rows
 
 
+@pytest.mark.parametrize("change", ["stop", "off"])
+def test_refusal_rolls_back_reservation_even_after_admission_closes(homes, monkeypatch, change):
+    homes.start()
+    server = homes.relay
+    server.override["send"] = 429, {"error": "rate_limited"}
+    dispatch = server.dispatch
+
+    def close_after_reply(caller, action, body):
+        answer = dispatch(caller, action, body)
+        if action == "send":
+            if change == "stop":
+                homes.services["One"].stop.set()
+            else:
+                homes.switch_off("One")
+        return answer
+
+    monkeypatch.setattr(server, "dispatch", close_after_reply)
+    sent = homes.send()
+    assert sent.letter_id and server.calls["send"] == 1
+    with homes.services["One"].engine.connect() as conn:
+        box, limits = models.mail_outbox, models.mail_open_limits
+        row = conn.execute(box.select().filter_by(letter_id=sent.letter_id)).one()
+        assert row.attempted_at is None
+        assert not conn.execute(limits.select().filter_by(kind="note", entry_id=sent.letter_id)).first()
+
+
 def test_retry_by_identity_not_reallocated_name(homes):
     homes.start()
     server = homes.relay

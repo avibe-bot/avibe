@@ -491,7 +491,10 @@ class PeerMailStore:
 
     def declined(self, letter_id: str, dispatch: Dispatch) -> None:
         """Undo this dispatch alone after a definitive refusal. Never resurrect a blocked send."""
-        with self.store._connection(write=True) as conn:
+        # Rollback is not a new admission. A stop or switch change cannot make
+        # the refusal uncertain. The first write matches this binding and try;
+        # a reset which already retired the reservation leaves nothing to undo.
+        with self.store.engine.begin() as conn:
             scope = asdict(self.binding)
             note = dict(**scope, kind="note", entry_id=letter_id)
             expiry = (datetime.fromisoformat(dispatch.stamp) + timedelta(days=21)).isoformat()
