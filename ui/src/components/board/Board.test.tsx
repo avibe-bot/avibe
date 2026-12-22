@@ -4,10 +4,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { InboxPage } from '@/components/workbench/InboxPage';
 import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationContext';
 import { MotionPreferenceContext } from '@/lib/motion';
-import { WorkbenchInboxContext, type InboxState } from '@/context/WorkbenchInboxContext';
 import i18n from '@/i18n';
 import {
   OTHER_SESSIONS_LANE_KEY,
@@ -131,23 +129,6 @@ function RouteProbe() {
     </>
   );
 }
-
-const emptyInboxState: InboxState = {
-  inboxSessions: [],
-  unreadBySession: {},
-  totalUnread: 0,
-  unreadSessions: 0,
-  unreadByCategory: { bot: 0, session: 0 },
-  badgeTotal: 0,
-  nextCursor: null,
-  feedStatus: 'loaded',
-  loading: false,
-  loadingMore: false,
-  refresh: async () => {},
-  loadMore: async () => {},
-  markRead: async () => true,
-  activateFeed: () => () => {},
-};
 
 describe('SessionCard', () => {
   beforeEach(async () => {
@@ -1345,10 +1326,9 @@ describe('LivePage dual-layout mount & toggle', () => {
             instanceKind: null,
             instanceRole: 'owner',
             capabilities: OWNER_INSTANCE_CAPABILITIES,
-            sessionWhiteboard: true,
           }}
         >
-          <LiveBoardMount open phone onOpenChange={() => {}} />
+          <LiveBoardMount enabled open phone onOpenChange={() => {}} />
         </InstanceAuthorizationContext.Provider>
       </MemoryRouter>,
     );
@@ -1472,7 +1452,7 @@ describe('LivePage dual-layout mount & toggle', () => {
           <button type="button" data-testid="go-back" onClick={() => navigate(-1)}>
             Back
           </button>
-          <LiveBoardMount open={open} onOpenChange={setOpen} />
+          <LiveBoardMount enabled open={open} onOpenChange={setOpen} />
         </>
       );
     }
@@ -1485,7 +1465,6 @@ describe('LivePage dual-layout mount & toggle', () => {
             instanceKind: null,
             instanceRole: 'owner',
             capabilities: OWNER_INSTANCE_CAPABILITIES,
-            sessionWhiteboard: true,
           }}
         >
           <Routes>
@@ -1544,7 +1523,7 @@ describe('LivePage dual-layout mount & toggle', () => {
       return (
         <>
           <BackButton />
-          <LiveBoardMount open={open} onOpenChange={setOpen} />
+          <LiveBoardMount enabled open={open} onOpenChange={setOpen} />
         </>
       );
     }
@@ -1557,7 +1536,6 @@ describe('LivePage dual-layout mount & toggle', () => {
             instanceKind: null,
             instanceRole: 'owner',
             capabilities: OWNER_INSTANCE_CAPABILITIES,
-            sessionWhiteboard: true,
           }}
         >
           <Routes>
@@ -1631,7 +1609,7 @@ describe('LivePage dual-layout mount & toggle', () => {
 
     function InboxHarness() {
       const [open, setOpen] = React.useState(false);
-      return <LiveBoardMount open={open} onOpenChange={setOpen} />;
+      return <LiveBoardMount enabled open={open} onOpenChange={setOpen} />;
     }
 
     render(
@@ -1642,7 +1620,6 @@ describe('LivePage dual-layout mount & toggle', () => {
             instanceKind: null,
             instanceRole: 'owner',
             capabilities: OWNER_INSTANCE_CAPABILITIES,
-            sessionWhiteboard: true,
           }}
         >
           <Routes>
@@ -1678,13 +1655,12 @@ describe('LivePage dual-layout mount & toggle', () => {
             instanceKind: null,
             instanceRole: 'owner',
             capabilities: OWNER_INSTANCE_CAPABILITIES,
-            sessionWhiteboard: true,
           }}
         >
           <Routes>
             <Route
               path="/inbox"
-              element={<LiveBoardMount open phone onOpenChange={() => {}} />}
+              element={<LiveBoardMount enabled open phone onOpenChange={() => {}} />}
             />
             <Route path="/chat/:sessionId" element={<RouteProbe />} />
           </Routes>
@@ -1719,13 +1695,12 @@ describe('LivePage dual-layout mount & toggle', () => {
             instanceKind: null,
             instanceRole: 'owner',
             capabilities: OWNER_INSTANCE_CAPABILITIES,
-            sessionWhiteboard: true,
           }}
         >
           <Routes>
             <Route
               path="/inbox"
-              element={<LiveBoardMount open phone onOpenChange={() => {}} />}
+              element={<LiveBoardMount enabled open phone onOpenChange={() => {}} />}
             />
             <Route path="/chat/:sessionId" element={<RouteProbe />} />
           </Routes>
@@ -1788,7 +1763,7 @@ describe('LivePage dual-layout mount & toggle', () => {
 
     function InboxHarness() {
       const [open, setOpen] = React.useState(true);
-      return <LiveBoardMount open={open} onOpenChange={setOpen} phone={false} />;
+      return <LiveBoardMount enabled open={open} onOpenChange={setOpen} phone={false} />;
     }
 
     const { container } = render(
@@ -1799,7 +1774,6 @@ describe('LivePage dual-layout mount & toggle', () => {
             instanceKind: null,
             instanceRole: 'owner',
             capabilities: OWNER_INSTANCE_CAPABILITIES,
-            sessionWhiteboard: true,
           }}
         >
           <Routes>
@@ -1882,7 +1856,7 @@ describe('LivePage dual-layout mount & toggle', () => {
           >
             Back
           </button>
-          <LiveBoardMount open={open} onOpenChange={setOpen} phone={false} />
+          <LiveBoardMount enabled open={open} onOpenChange={setOpen} phone={false} />
         </>
       );
     }
@@ -1911,7 +1885,6 @@ describe('LivePage dual-layout mount & toggle', () => {
                 instanceKind: null,
                 instanceRole: 'owner',
                 capabilities: OWNER_INSTANCE_CAPABILITIES,
-                sessionWhiteboard: true,
               }}
             >
               <React.Suspense fallback={null}>
@@ -1973,7 +1946,7 @@ describe('LivePage dual-layout mount & toggle', () => {
   });
 });
 
-describe('InboxPage integration with LiveBoardMount', () => {
+describe('LiveBoardMount lanes and counts', () => {
   beforeEach(async () => {
     await i18n.changeLanguage('zh');
     mockApiFetch.mockReset();
@@ -1982,89 +1955,6 @@ describe('InboxPage integration with LiveBoardMount', () => {
   });
 
   afterEach(cleanup);
-
-  function renderInbox(sessionWhiteboard: boolean) {
-    return render(
-      <MemoryRouter initialEntries={['/inbox']}>
-        <InstanceAuthorizationContext.Provider
-          value={{
-            remote: false,
-            instanceKind: null,
-            instanceRole: 'owner',
-            capabilities: OWNER_INSTANCE_CAPABILITIES,
-            sessionWhiteboard,
-          }}
-        >
-          <WorkbenchInboxContext.Provider value={emptyInboxState}>
-            <Routes>
-              <Route path="/inbox" element={<InboxPage onOpenSearch={() => {}} />} />
-              <Route path="/chat/:sessionId" element={<RouteProbe />} />
-            </Routes>
-          </WorkbenchInboxContext.Provider>
-        </InstanceAuthorizationContext.Provider>
-      </MemoryRouter>,
-    );
-  }
-
-  it('expands from summary to four-column board, opens Bot asks list from lane head, navigates on card click, and collapses back', async () => {
-    mockApiFetch.mockImplementation(async (url: string) => {
-      if (url === '/api/board') {
-        return jsonResponse({
-          enabled: true,
-          bots: [makeBot('pm', '产品经理', '在带 2.5')],
-          sessions: [
-            makeSession('ses_signing', 'pm', 'wait', {
-              title: '安装包签名',
-              line: '签名流程已跑通',
-              blocked: true,
-            }),
-            makeSession('ses_search', 'pm', 'go', {
-              title: '搜索改造',
-              line: '索引重建到一半',
-            }),
-          ],
-        });
-      }
-      if (url === '/api/inbox/envelopes') {
-        return jsonResponse({
-          enabled: true,
-          rows: [
-            makeAsk('pm_1', 'pm', {
-              session_id: 'ses_signing',
-              when: 'blocked',
-              subject: '安装包签名的密码改为保护档',
-            }),
-          ],
-          truncated: false,
-        });
-      }
-      return jsonResponse({ ok: true });
-    });
-
-    const { container } = renderInbox(true);
-    await waitFor(() => expect(screen.getByRole('button', { name: '展开' })).toBeTruthy());
-
-    // Open board via foot handle.
-    fireEvent.click(screen.getByRole('button', { name: '展开' }));
-    expect(container.querySelector('[data-live-page]')?.getAttribute('data-state')).toBe('open');
-
-    // Open Bot's 找你 list from lane head 「1 件找你」.
-    fireEvent.click(screen.getByRole('button', { name: /1 件找你/ }));
-    await waitFor(() => expect(screen.getByText('产品经理 找你')).toBeTruthy());
-
-    // Close board via floating pill 「收起」.
-    fireEvent.click(screen.getByRole('button', { name: '收起' }));
-    expect(container.querySelector('[data-live-page]')?.getAttribute('data-state')).toBe('closed');
-
-    // Reopen and click a Session card -> opens its Session panel, then 「去它的对话」 navigates to chat.
-    fireEvent.click(screen.getByRole('button', { name: '展开' }));
-    fireEvent.click(screen.getByRole('button', { name: /搜索改造/ }));
-    const panel = await screen.findByRole('dialog', { name: '搜索改造' });
-    fireEvent.click(within(panel).getByRole('button', { name: '去它的对话' }));
-    await waitFor(() =>
-      expect(screen.getByTestId('route-probe').textContent).toBe('/chat/ses_search'),
-    );
-  });
 
   it('renders the 其他会话 lane on desktop and phone with matching counts, Bots-only title count, and opens 其他会话 找你 from lane head', async () => {
     mockApiFetch.mockImplementation(async (url: string) => {
@@ -2116,10 +2006,9 @@ describe('InboxPage integration with LiveBoardMount', () => {
             instanceKind: null,
             instanceRole: 'owner',
             capabilities: OWNER_INSTANCE_CAPABILITIES,
-            sessionWhiteboard: true,
           }}
         >
-          <LiveBoardMount open phone={false} onOpenChange={() => {}} />
+          <LiveBoardMount enabled open phone={false} onOpenChange={() => {}} />
         </InstanceAuthorizationContext.Provider>
       </MemoryRouter>,
     );
@@ -2166,10 +2055,9 @@ describe('InboxPage integration with LiveBoardMount', () => {
             instanceKind: null,
             instanceRole: 'owner',
             capabilities: OWNER_INSTANCE_CAPABILITIES,
-            sessionWhiteboard: true,
           }}
         >
-          <LiveBoardMount open phone onOpenChange={() => {}} />
+          <LiveBoardMount enabled open phone onOpenChange={() => {}} />
         </InstanceAuthorizationContext.Provider>
       </MemoryRouter>,
     );
@@ -2240,10 +2128,9 @@ describe('InboxPage integration with LiveBoardMount', () => {
             instanceKind: null,
             instanceRole: 'owner',
             capabilities: OWNER_INSTANCE_CAPABILITIES,
-            sessionWhiteboard: true,
           }}
         >
-          <LiveBoardMount open phone={false} onOpenChange={() => {}} />
+          <LiveBoardMount enabled open phone={false} onOpenChange={() => {}} />
         </InstanceAuthorizationContext.Provider>
       </MemoryRouter>,
     );

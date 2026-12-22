@@ -81,7 +81,6 @@ import {
   workbenchUploadErrorTranslationKey,
 } from '../../lib/workbenchUpload';
 import { Button } from '../ui/button';
-import { ReplyChip } from '../board/ReplyChip';
 import { useImageViewer } from '../ui/image-viewer-context';
 import { inForegroundSurface } from './chatShortcuts';
 import { useRouteSurfaceWindowEvent } from '../../lib/routeSurfaceActivity';
@@ -547,14 +546,6 @@ export interface ComposerProps {
    *  message), read when a dictation starts (a tap, ⌥Z, or a hold) and sent to recognition.
    *  Surfaces without a conversation leave it unset. */
   readVoiceContext?: () => VoiceContextSource;
-  /** Armed 找你 ask that the next send answers (chat page only). */
-  replyTarget?: { messageId: string; subject: string } | null;
-  /** True while the previously armed ask's closed notice is shown in the chip's place. */
-  replyClosed?: boolean;
-  /** Dismiss the armed 找你 reply chip so the next send is an ordinary message. */
-  onDismissReply?: () => void;
-  /** Polite screen-reader announcement when a reply chip arms or closes meanwhile. */
-  replyAnnouncement?: string | null;
 }
 
 /** A message given back to the composer: what it held when it was sent. */
@@ -653,10 +644,6 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   onSearchAgents,
   onSearchSessions,
   readVoiceContext,
-  replyTarget = null,
-  replyClosed = false,
-  onDismissReply,
-  replyAnnouncement = null,
 }, ref) {
   const { t } = useTranslation();
   const { voiceInput: voiceInputShortcut } = useActionShortcuts();
@@ -1742,8 +1729,6 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   // its "is there text?" signal comes from ``hasText``; the textarea path reads
   // ``value`` directly.
   const hasComposerText = useMentions ? hasText : trimmed.length > 0;
-  const activeReplyTarget = disabled ? null : replyTarget;
-  const activeReplyClosed = !disabled && !activeReplyTarget && replyClosed;
   // Send on text OR a ready attachment (attachment-only runs a turn so the agent
   // reads the files); blocked while an upload is still in flight, and while
   // recording so neither the Send button nor the Enter key can fire mid-record.
@@ -2882,20 +2867,9 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       className={cn('relative mx-auto flex w-full max-w-[1080px] flex-col gap-2', holdBusy && 'z-50', className)}
     >
       {holdLayer}
-      {(activeReplyTarget || activeReplyClosed || (mediaEnabled && attachments.length > 0)) && (
+      {mediaEnabled && attachments.length > 0 && (
         <div className="flex flex-wrap gap-2">
-          {(activeReplyTarget || activeReplyClosed) && (
-            <ReplyChip
-              closed={!activeReplyTarget}
-              subject={activeReplyTarget?.subject}
-              onDismiss={() => {
-                onDismissReply?.();
-                focusInput();
-              }}
-              disabled={disabled}
-            />
-          )}
-          {mediaEnabled && attachments.map((att) => (
+          {attachments.map((att) => (
             <div
               key={att.localId}
               className="flex items-center gap-2 rounded-lg border border-edge bg-surface-2 py-1 pl-1.5 pr-1 text-[12px] shadow-elevation-0"
@@ -2932,9 +2906,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         </div>
       )}
       <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
-        {realtimeAnnouncement
-          ? `${t('chat.compose.voicePreview')}: ${realtimeAnnouncement}`
-          : replyAnnouncement ?? ''}
+        {realtimeAnnouncement ? `${t('chat.compose.voicePreview')}: ${realtimeAnnouncement}` : ''}
       </div>
       {holdHandsFreeControl}
       {stacked ? (

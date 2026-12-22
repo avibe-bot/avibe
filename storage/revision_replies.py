@@ -193,6 +193,8 @@ def _restore(conn, sid, mid, source, did):
     _one(conn.exec_driver_sql('''UPDATE message_revision_heads SET revision=?,state=?
         WHERE session_id=? AND message_id=? AND freeze_delivery_id=?''',
         (n, 'withdrawn' if display.get('withdrawn') else 'live', sid, mid, did)))
+    from core import revision_events
+    revision_events.defer(conn, sid, mid, revision=n)
     return n
 
 
@@ -290,6 +292,8 @@ def _successor(conn, split, at, user_id=None, ordinal=0):
     body = {key: value for key, value in display.items()
             if key not in ('revision', 'revised_at', 'frozen_from', 'model', 'revising', 'revising_until', 'seen_revision')}
     body['kind'] = 'output'
+    if body.get('withdrawn') and display.get('revised_at'):
+        body['revised_at'] = display['revised_at']
     # Binary ID tiebreaker, even on recovery long after the original acceptance.
     successor_id = f'{user_id}~r{ordinal:08d}' if user_id else f'{did}~retired'
     _one(conn.exec_driver_sql('''
@@ -299,12 +303,15 @@ def _successor(conn, split, at, user_id=None, ordinal=0):
     stamp_message(conn, sid, successor_id)
     _one(conn.exec_driver_sql("UPDATE message_revision_splits SET state=?,successor_id=? WHERE delivery_id=? AND state='pending'",
                               ('materialized' if user_id else 'retired', successor_id, did)))
+    return successor_id
 
 
 def _owns_unanswered_head(conn, split):
-    # A second reply shares the fence. Keep both button checks too: a tap
-    # while disabled leaves no shared marker and its ACK may still be pending.
-    return conn.exec_driver_sql('''
+    from storage.messages_service import TRANSCRIPT_TYPES
+
+    # Accepted input from any route protects the display. A queued owner
+    # reply shares the fence; disabled taps still need the choice/ACK guards.
+    return conn.exec_driver_sql(f'''
         SELECT 1 FROM message_revision_heads h JOIN messages m ON m.id=h.message_id AND m.session_id=h.session_id
         WHERE h.session_id=? AND h.message_id=? AND h.freeze_delivery_id=? AND h.state IN ('live','withdrawn')
           AND h.reason IS NULL AND json_extract(m.content_json,'$.quick_reply_chosen') IS NULL
@@ -313,7 +320,13 @@ def _owns_unanswered_head(conn, split):
               WHERE a.session_id=h.session_id AND a.request_id=h.message_id AND a.delivery_id IS NOT NULL
                 AND d.state!='retired'
           )
-    ''', (split['session_id'], split['message_id'], split['delivery_id'])).first() is not None
+          AND NOT EXISTS (
+              SELECT 1 FROM messages later WHERE later.session_id=h.session_id
+                AND coalesce(later.delivered_at,later.created_at) >= coalesce(m.delivered_at,m.created_at)
+                AND (coalesce(later.delivered_at,later.created_at),later.id) > (coalesce(m.delivered_at,m.created_at),m.id)
+                AND later.type IN ({','.join('?' for _ in TRANSCRIPT_TYPES)})
+          )
+    ''', (split['session_id'], split['message_id'], split['delivery_id'], *TRANSCRIPT_TYPES)).first() is not None
 
 
 def _resume(conn, split):
@@ -339,7 +352,10 @@ def _retire(conn, row, split, event):
         if _restore(conn, sid, mid, _snapshot(conn, sid, mid, split['newer_revision']), did):
             _one(conn.exec_driver_sql("UPDATE message_revision_splits SET state='suspended' WHERE delivery_id=?", (did,)))
     else:
-        _successor(conn, split, row.get('retired_at') or turn_now_iso())
+        from core import revision_events
+        mid = _successor(conn, split, row.get('retired_at') or turn_now_iso())
+        if mid:
+            revision_events.defer(conn, split['session_id'], mid, new=True)
 
 
 def transition(conn, row, state, event):
@@ -361,15 +377,19 @@ def transition(conn, row, state, event):
 
 
 def materialize(conn, sid, members, user_id, at):
+    # Only the actual insert returns an effect, never replay of its Delivery.
     if not isinstance(members, list):
-        return
+        return ()
+    created = []
     for ordinal, did in enumerate(members):
         if not isinstance(did, str):
             continue
         with message_revisions.optional(conn):
             split = _split(conn, sid, did)
             if split and split['state'] == 'pending' and split['user_id'] in (None, user_id):
-                _successor(conn, split, at, user_id, ordinal)
+                if mid := _successor(conn, split, at, user_id, ordinal):
+                    created.append(mid)
+    return tuple(created)
 
 
 _PENDING = '''SELECT delivery_id,session_id FROM message_revision_splits
@@ -383,11 +403,13 @@ def maintain(engine: Engine, cursor: str = '') -> str:
     starving later receipts; no writer lock for an empty page or a waiting send.
     """
     from storage import message_deliveries as deliveries
+    from storage.background import run_update_event_transaction
+    from core import revision_events
 
     with engine.connect() as conn:
         page = conn.exec_driver_sql(_PENDING, (cursor,)).all()
     for did, sid in page:
-        with engine.begin() as conn:
+        with run_update_event_transaction(engine) as conn:
             row = deliveries.get_delivery(conn, did)
             if not row or row['state'] not in ('accepted', 'retired'):
                 continue
@@ -408,7 +430,9 @@ def maintain(engine: Engine, cursor: str = '') -> str:
                     if user:
                         members = json.loads(user.metadata_json).get(FACTS, [])
                         if did in members:
-                            _successor(conn, split, user.delivered_at, row['message_id'], members.index(did))
+                            mid = _successor(conn, split, user.delivered_at, row['message_id'], members.index(did))
+                            if mid:
+                                revision_events.defer(conn, sid, mid, new=True)
                             continue
                 # Only a successful terminal lookup can prove the source,
                 # branch or accepted user is gone. Errors leave the key pending.

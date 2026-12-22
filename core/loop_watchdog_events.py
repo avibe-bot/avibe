@@ -77,6 +77,11 @@ def _shipped_hashes() -> dict[str, str]:
 
 @functools.lru_cache(maxsize=512)
 def shipped_vocabulary(path: str) -> dict[str, frozenset[int]]:
+    """Cache repeated offline event lookups, not the watchdog's one-pass index."""
+    return _load_shipped_vocabulary(path)
+
+
+def _load_shipped_vocabulary(path: str) -> dict[str, frozenset[int]]:
     """Qualified names defined in shipped source ``path``, each with its possible first lines."""
     expected = _shipped_hashes().get(path) if type(path) is str else None
     if expected is None:
@@ -96,23 +101,24 @@ def shipped_vocabulary(path: str) -> dict[str, frozenset[int]]:
         for decorator in getattr(node, "decorator_list", ()):
             lines.add(decorator.lineno)
 
-    def visit(node: ast.AST, prefix: str) -> None:
+    # Avoid a recursive closure retaining every mutable line set until cyclic GC.
+    pending = [(tree, "")]
+    while pending:
+        node, prefix = pending.pop()
         for child in ast.iter_child_nodes(node):
             if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 add(prefix + child.name, child)
-                visit(child, f"{prefix}{child.name}.<locals>.")
+                pending.append((child, f"{prefix}{child.name}.<locals>."))
             elif isinstance(child, ast.ClassDef):
-                visit(child, f"{prefix}{child.name}.")
+                pending.append((child, f"{prefix}{child.name}."))
             elif isinstance(child, ast.Lambda):
                 add(prefix + "<lambda>", child)
-                visit(child, f"{prefix}<lambda>.<locals>.")
+                pending.append((child, f"{prefix}<lambda>.<locals>."))
             elif type(child) in _COMPREHENSIONS:
                 add(prefix + _COMPREHENSIONS[type(child)], child)
-                visit(child, f"{prefix}{_COMPREHENSIONS[type(child)]}.<locals>.")
+                pending.append((child, f"{prefix}{_COMPREHENSIONS[type(child)]}.<locals>."))
             else:
-                visit(child, prefix)
-
-    visit(tree, "")
+                pending.append((child, prefix))
     return {name: frozenset(lines) for name, lines in names.items()}
 
 

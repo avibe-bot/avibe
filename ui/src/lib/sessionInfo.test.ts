@@ -184,4 +184,38 @@ describe('normalizeSessionInfo', () => {
       instance_kind: expectedKind,
     });
   });
+
+  it('ignores unknown session_whiteboard from older servers while keeping revise_latest', () => {
+    const local = normalizeSessionInfo({
+      remote: false,
+      session_whiteboard: true,
+      revise_latest: true,
+    });
+    expect(local).toEqual({
+      remote: false,
+      instance_kind: null,
+      instance_role: 'owner',
+      capabilities: OWNER_INSTANCE_CAPABILITIES,
+      revise_latest: true,
+    });
+    expect('session_whiteboard' in local).toBe(false);
+
+    const remote = normalizeSessionInfo({
+      remote: true,
+      authenticated: true,
+      email: 'owner@example.com',
+      authorization_state: 'current',
+      instance_role: 'owner',
+      capabilities: OWNER_INSTANCE_CAPABILITIES,
+      session_whiteboard: true,
+      revise_latest: true,
+    });
+    expect(remote).toMatchObject({
+      remote: true,
+      authenticated: true,
+      authorization_state: 'current',
+      revise_latest: true,
+    });
+    expect('session_whiteboard' in remote).toBe(false);
+  });
 });

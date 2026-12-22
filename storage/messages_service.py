@@ -39,7 +39,7 @@ from core.notification_categories import (
     normalize_category,
     split_unread_counts,
 )
-from storage import assistant_history, context_visibility
+from storage import assistant_history, context_visibility, revision_display
 from storage.db import escape_sql_like, try_read_index
 from storage.models import (
     agent_runs,
@@ -115,7 +115,9 @@ def _row_to_payload(
     include_private_metadata: bool = False,
     include_local_error_detail: bool = False,
     conn: Connection | None = None,
+    revisions: revision_display.Projection | None = None,
 ) -> dict[str, Any]:
+    coordinates = {}
     try:
         content = json.loads(row.get("content_json") or "{}")
     except json.JSONDecodeError:
@@ -124,11 +126,8 @@ def _row_to_payload(
         # A transcript row's model payload (the Avibe Agent's context) is not display:
         # no reader of a message payload uses it, and it can be large or private.
         content.pop("model", None)
-        # These are durable display coordinates, not nested public content.
-        # In particular a disabled experiment must not leak old coordinates.
-        if 'revision' in content and row.get('type') == 'result':
-            for key in ('revision', 'revised_at', 'withdrawn', 'revising', 'revising_until', 'frozen_from'):
-                content.pop(key, None)
+        if row.get('type') in ('result', 'output'):
+            coordinates = (revisions or revision_display.Projection(conn)).take(content, row.get('session_id'), row['type'])
         if isinstance(content.get("quick_replies"), list) and content["quick_replies"]:
             from core.message_answers import revision
 
@@ -199,6 +198,7 @@ def _row_to_payload(
 
         metadata = public_message_metadata(metadata, include_local_error_detail=include_local_error_detail)
     return {
+        **coordinates,
         "id": row["id"],
         "scope_id": row.get("scope_id"),
         "session_id": row.get("session_id"),
@@ -1161,6 +1161,7 @@ def find_in_session(
 
     needle = raw_query.lower()
     projected: dict[str, str] | None = None
+    revisions = revision_display.Projection(conn, authorization_context)
     matched: list[dict[str, Any]] = []
     total = 0
 
@@ -1229,7 +1230,8 @@ def find_in_session(
                 count = normalized.lower().count(needle)
                 if count <= 0:
                     continue
-                matched.append({"message_id": entry["id"], "count": count})
+                matched.append({'message_id': entry['id'], 'count': count,
+                                **revisions.take(entry['content'], session_id, entry['type'])})
                 total += count
     finally:
         result.close()
@@ -1411,7 +1413,7 @@ def get_native_message(
     ).mappings().first()
     if row is None:
         return None
-    payload = _row_to_payload(dict(row), include_local_error_detail=include_local_error_detail)
+    payload = _row_to_payload(dict(row), revisions=revision_display.Projection(conn), include_local_error_detail=include_local_error_detail)
     return assistant_history.present_message_authors(conn, [payload])[0]
 
 
@@ -1641,12 +1643,13 @@ def _hydrate_history(conn, ids):
 
 def _tail_page(conn, records, limit, include_private_metadata, include_local_error_detail, authorization_context):
     # Newest rows first, then flip back to chronological for the caller.
+    revisions = revision_display.Projection(conn, authorization_context)
     rows = _attach_transcript_identity(
         conn,
         [
             _row_to_payload(
                 dict(row), include_private_metadata=include_private_metadata,
-                include_local_error_detail=include_local_error_detail, conn=conn,
+                include_local_error_detail=include_local_error_detail, conn=conn, revisions=revisions,
             )
             for row in records
         ],
@@ -1738,6 +1741,7 @@ def list_session_messages(
     membership = context_visibility.visible(_mask, messages, context=context)
     anchor_membership = context_visibility.visible(_mask, messages, context=True)
     order_value = _history_order(None if context else _mask, session_id)
+    revisions = revision_display.Projection(conn, authorization_context)
     query = select(messages).where(messages.c.session_id == session_id, *membership)
     if allowed is not None:
         query = query.where(messages.c.type.in_(allowed))
@@ -1776,7 +1780,7 @@ def list_session_messages(
         return [
             _row_to_payload(
                 dict(row), include_private_metadata=include_private_metadata,
-                include_local_error_detail=include_local_error_detail, conn=conn,
+                include_local_error_detail=include_local_error_detail, conn=conn, revisions=revisions,
             )
             for row in records
         ]
@@ -2646,9 +2650,30 @@ def list_inbox_sessions(
     ).order_by(
         func.julianday(session_turns.c.terminal_at).desc(), session_turns.c.id.desc(),
     ).limit(1).correlate(limited_sessions).scalar_subquery()
+    # Only a withdrawn winner needs a second index seek. LIMIT before the JSON
+    # filter: even an arbitrarily long run of withdrawals costs at most 20 rows.
+    older = messages.alias()
+    stamp = transcript_order_value(older)
+    candidates = select(older.c.id, older.c.type, older.c.content_text, older.c.content_json, stamp.label('at')).where(
+        older.c.session_id == page.session_id,
+        older.c.type.in_(bindparam('preview_types', _INBOX_PREVIEW_TYPES, expanding=True, literal_execute=True)),
+    ).correlate(limited_sessions)
+    if platform is not None:
+        candidates = candidates.where(older.c.platform == platform)
+    prior = candidates.order_by(stamp.desc(), older.c.id.desc()).offset(1).limit(20).subquery()
+
+    def withdrawn(body):
+        return case((func.json_valid(body), func.json_extract(body, '$.withdrawn')))
+
+    predecessor = select(func.json_array(prior.c.id, prior.c.type, prior.c.content_text, prior.c.content_json, prior.c.at)
+                         ).where(withdrawn(prior.c.content_json).is_not(1)).limit(1).scalar_subquery()
+    # Distinguish a skipped probe (NULL) from an exhausted window (empty array).
+    fallback = case((preview_msg.c.content_text == '', case((withdrawn(preview_msg.c.content_json) == 1,
+                                                             func.coalesce(predecessor, '[]')))))
     query = (
         select(
             limited_sessions,
+            fallback.label('previous_preview'),
             transcript_order_value(preview_msg).label("preview_at"),
             transcript_order_value(input_msg).label("last_input_at"),
             terminal_msg.c.id.label("last_terminal_id"),
@@ -2671,8 +2696,15 @@ def list_inbox_sessions(
     rows = conn.execute(query).mappings().all()
     has_more = len(rows) > effective_limit
     sessions: list[dict[str, Any]] = []
+    revisions = revision_display.Projection(conn, authorization_context)
     for row in rows[:effective_limit]:
+        if row['previous_preview'] is not None:
+            previous = json.loads(row['previous_preview']) or [None] * 5
+            row = dict(row, **dict(zip(('preview_id', 'preview_type', 'preview_text', 'preview_json', 'preview_at'), previous)))
         preview = row["preview_text"]
+        coordinates = {}
+        if row['preview_type'] == 'result' and '"revision"' in (row['preview_json'] or ''):
+            coordinates = revisions.take(_parse_json_dict(row['preview_json']), row['session_id'], 'result')
         if row["preview_type"] == NOTIFY_TYPE:
             from storage import quota_notices
 
@@ -2722,6 +2754,7 @@ def list_inbox_sessions(
                 "last_activity_at": row["last_activity_at"],
                 "last_message_author": row["last_author"],
                 "replied": awaiting_reply,
+                **({'message_id': row['preview_id'], **coordinates} if coordinates else {}),
                 "preview_text": preview or "",
                 "preview_at": row["preview_at"],
                 "unread_count": unread,
@@ -2871,5 +2904,6 @@ def list_messages_for_inbox_scope(
         .order_by(transcript_order_value().desc(), messages.c.id.desc())
         .limit(min(max(int(limit), 1), 50))
     )
-    rows = [_row_to_payload(dict(row)) for row in conn.execute(query).mappings().all()]
+    revisions = revision_display.Projection(conn)
+    rows = [_row_to_payload(dict(row), revisions=revisions) for row in conn.execute(query).mappings().all()]
     return assistant_history.present_message_authors(conn, rows)

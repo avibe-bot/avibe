@@ -410,6 +410,56 @@ async def test_refresh_explains_discarded_upload_instead_of_reusing_old_input_or
 
 
 @pytest.mark.asyncio
+async def test_idle_wire_expires_on_read_capture_and_sweep_without_late_usage_reviving_it(engine, monkeypatch):
+    import weakref
+    from modules.agents.vibey import side_question
+
+    now = 0.0
+    monkeypatch.setattr(side_question, 'monotonic', lambda: now)
+    service = Digests(engine, None)
+    with engine.begin() as conn:
+        store.update_settings(conn, {'enabled': True})
+    await service.initialize()
+    upload, measured = _capture(service)
+    await upload(b'x' * 1024**2, 'src_abcdefgh')
+    prefix = weakref.ref(service.sent.latest['parent'])
+    assert service.sent.size == 1024**2
+    now = 900.0
+    reply = await service.refresh('parent', None, False, authority=instance_owner_context())
+    assert reply['code'] == 'evicted'
+    measured(42)
+    assert prefix() is None and service.sent.size == 0
+
+    await upload(b'old', 'src_abcdefgh')
+    now += 899.0
+    measured(7)
+    assert service.sent.latest['parent'].input_tokens == 7
+    now += 1.0
+    fresh, _ = _capture(service, 'fresh')
+    assert service.sent.size == 0
+    await fresh(b'new', 'src_abcdefgh')
+    assert service.sent.prune_expired(now + 899) == 0
+    assert service.sent.prune_expired(now + 900) == 1
+    assert service.sent.size == 0 and not service.sent.latest
+
+
+@pytest.mark.asyncio
+async def test_archiving_session_forgets_its_wire_immediately(engine, monkeypatch):
+    from contextlib import nullcontext
+    from core.controller import Controller
+
+    controller = object.__new__(Controller)
+    service = Digests(engine, controller)
+    service.configure(True)
+    controller.agent_service = SimpleNamespace(agents={'vibey': SimpleNamespace(digests=service)})
+    monkeypatch.setattr('core.controller._sqlite_engine_scope', lambda: nullcontext(engine))
+    upload, _ = _capture(service)
+    await upload(b'parent', 'src_abcdefgh')
+    assert (await controller.archive_session('parent'))['status'] == 'archived'
+    assert not service.sent.latest and not service.sent.misses and service.sent.size == 0
+
+
+@pytest.mark.asyncio
 async def test_four_32_mib_uploads_fit_and_one_more_byte_evicts_only_the_oldest(engine):
     service = Digests(engine, None)
     service.configure(True)

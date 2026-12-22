@@ -94,10 +94,16 @@ def revision_author(conn: Connection, sid: str) -> str | None:
 @contextmanager
 def optional(conn: Connection, *, invalidate: str | None = None):
     """A nonessential index must not undo the authoritative message write."""
+    driver = conn.connection.driver_connection
+    had_transaction = driver.in_transaction
     try:
         with conn.begin_nested():
             yield
     except Exception as exc:
+        # SQLite can roll back the entire transaction, not just this savepoint.
+        # SQLAlchemy's outer transaction object can still look active then.
+        if had_transaction and not driver.in_transaction:
+            raise
         # SQLite exceptions can contain the message text and model payload.
         log = logging.getLogger(__name__)
         log.warning('Optional revision bookkeeping failed: %s', type(exc).__name__)
@@ -108,6 +114,8 @@ def optional(conn: Connection, *, invalidate: str | None = None):
                         revision=NULL, reason=NULL, attempt_fence=NULL, revising_until=NULL WHERE session_id=?''',
                         (invalidate,))
             except Exception as fault:
+                if had_transaction and not driver.in_transaction:
+                    raise
                 log.warning('Revision invalidation failed: %s', type(fault).__name__)
 
 
@@ -206,15 +214,16 @@ def _unsupported(conn: Connection, row: dict, *, files: bool, secrets: bool) -> 
     return None
 
 
-def receipt(conn: Connection, row: dict, **facts) -> None:
+def receipt(conn: Connection, row: dict, **facts) -> dict | None:
     sid = row['session_id']
     if is_bot_session_id(sid) and conn.engine not in _disabled:
         with optional(conn, invalidate=sid):
-            _receipt(conn, row, **facts)
+            return _receipt(conn, row, **facts)
+    return None
 
 
 def _receipt(conn: Connection, row: dict, *, final: bool, committed: bool, files: bool, secrets: bool,
-            author_id: str | None, turn_token: str | None = None) -> None:
+            author_id: str | None, turn_token: str | None = None) -> dict | None:
     """Only a new outward Web receipt, never a retry or a model-only insert."""
     sid, mid = row['session_id'], row['id']
     if not is_bot_session_id(sid):
@@ -277,3 +286,4 @@ def _receipt(conn: Connection, row: dict, *, final: bool, committed: bool, files
         WHERE id=? AND session_id=?
     ''', (mid, sid))
     _replace(conn, sid, mid, author, generation, root, 'live')
+    return display

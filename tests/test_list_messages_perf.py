@@ -103,11 +103,11 @@ def test_window_queries_are_covering_then_bounded_pk_seeks(engine, session):
                     assert page["messages"]
                     selects = hydrations = 0
                     for sql, params in calls:
-                        plan = [r[3] for r in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)]
+                        plan = [r[3] for r in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params).all()]
                         if any("ix_who_messages_legacy" in p for p in plan):
                             # Some SQLite versions don't spell out COVERING. No table cursor is stronger.
                             assert not any(r[1] == "OpenRead" and r[3] == root
-                                           for r in conn.exec_driver_sql("EXPLAIN " + sql, params)), plan
+                                           for r in conn.exec_driver_sql("EXPLAIN " + sql, params).all()), plan
                             assert not any("SCAN messages" in p for p in plan), plan
                             if "ORDER BY" in sql.upper():
                                 selects += 1

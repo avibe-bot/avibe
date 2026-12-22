@@ -160,12 +160,18 @@ def prepare(conn, session_id: str, principal: str, answer: Answer, *, context=No
     # answers or answers to private mirrors. Plain sends retain their upload path.
     if answer.file_count:
         return {'status': 400, 'body': {'error': {'code': 'invalid_answer'}}}
-    if target['type'] not in messages_service.TRANSCRIPT_TYPES:
+
+    def private_target():
+        if answer.legacy:
+            return {'legacy_passthrough': True, 'private_target': True}
         return refuse('not_found', 404)
+
+    if target['type'] not in messages_service.TRANSCRIPT_TYPES:
+        return private_target()
     if context is not None:
         with context_visibility.scope(conn, session_id) as mask:
             if mask and not mask.message(session_id, answer.request_id, target['context_seq']):
-                return refuse('not_found', 404)
+                return private_target()
     if reply is not None:
         reply.load(conn, answer.request_id)
     content = json.loads(target["content_json"] or "{}")
