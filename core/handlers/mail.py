@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import functools
 import re
 from argparse import Namespace
 from dataclasses import asdict
+from time import monotonic as _monotonic
 from typing import Any
 
 from sqlalchemy.engine import Engine
@@ -29,6 +31,17 @@ from core.vibe_agents import MAIN_BOT_HANDLE
 from vibe.mail_cli import NON_ERROR_OUTCOMES
 
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+# Headroom above _SUBMIT_BUDGET so an exchange send plus IPC response finishes inside the CLI timeout.
+_REMOTE_SEND_MARGIN_SECONDS = 10.0
+
+
+def _remote_queue_budget(verb: str) -> float:
+    from core.control_requests import ADMISSION_SECONDS, EXECUTION_SECONDS, OPERATION_WAIT_SECONDS
+    from core.mail_exchange import _SUBMIT_BUDGET
+
+    wait = OPERATION_WAIT_SECONDS.get(f"mail.{verb}") or 0.0
+    cli_timeout = ADMISSION_SECONDS + wait + EXECUTION_SECONDS
+    return max(0.0, cli_timeout - _SUBMIT_BUDGET - _REMOTE_SEND_MARGIN_SECONDS)
 
 
 def _resolve_send_target(to: str, current_label: str) -> tuple[str, Address | None]:
@@ -87,8 +100,13 @@ def _deliver_remote(
     body: str,
     reply_to: str | None,
     verb: str,
+    *,
+    queued_at: float | None = None,
+    queue_budget: float | None = None,
 ) -> dict:
     if exchange is None:
+        return _no_exchange(fallback_to_addr)
+    if queued_at is not None and queue_budget is not None and _monotonic() - queued_at >= queue_budget:
         return _no_exchange(fallback_to_addr)
     try:
         outcome_result = exchange.send(session_id, target, subject, body, reply_to=reply_to)
@@ -177,18 +195,26 @@ def _execute(
         if exchange is None:
             return _no_exchange(fallback_to_addr)
         if defer_remote:
+            # Acquire the dedicated pool and record queue entry here on the worker thread;
+            # _finish runs on the controller loop and must not take WarmCliStores._lock.
+            executor = send_executor() if callable(send_executor) else send_executor
+            if executor is None:
+                return _no_exchange(fallback_to_addr)
+            queued_at = _monotonic()
+            queue_budget = _remote_queue_budget(verb)
+
             async def _finish() -> dict:
-                executor = send_executor() if callable(send_executor) else send_executor
-                if executor is None:
-                    return _no_exchange(fallback_to_addr)
                 loop = asyncio.get_running_loop()
                 ctx = contextvars.copy_context()
                 try:
                     future = loop.run_in_executor(
                         executor,
                         ctx.run,
-                        _deliver_remote,
-                        exchange, session_id, remote, fallback_to_addr, subject, args.body, reply_to, verb,
+                        functools.partial(
+                            _deliver_remote,
+                            exchange, session_id, remote, fallback_to_addr, subject, args.body, reply_to, verb,
+                            queued_at=queued_at, queue_budget=queue_budget,
+                        ),
                     )
                 except RuntimeError:
                     return _no_exchange(fallback_to_addr)

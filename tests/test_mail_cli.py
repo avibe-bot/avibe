@@ -833,3 +833,149 @@ async def test_waiting_remote_sends_use_dedicated_four_thread_pool_and_stop_clea
         assert "outcome" not in boom_resp["payload"]
     finally:
         boom_stores.close()
+
+
+@pytest.mark.asyncio
+async def test_remote_send_never_blocks_controller_loop_when_stores_lock_is_held(store, monkeypatch):
+    import asyncio
+    import threading
+    import time
+
+    from core.handlers.cli_requests import WarmCliStores, handle_control_request
+    from core.handlers.mail import execute_mail
+
+    exchange = _FakeExchange(
+        lambda *_a: Result(
+            Outcome.ACCEPTED, letter_id="u", row_id="01JLOCK0000000000000000000", to_addr="bob@other.avibe.email",
+        )
+    )
+    controller = SimpleNamespace(mail_exchange=exchange)
+    stores = controller.cli_control_stores = WarmCliStores(controller)
+    monkeypatch.setenv("AVIBE_SESSION_ID", "ses_alice")
+
+    lock_held = threading.Event()
+    release_lock = threading.Event()
+
+    def hold_stores_lock():
+        with stores._lock:
+            lock_held.set()
+            release_lock.wait(timeout=5)
+
+    holder = threading.Thread(target=hold_stores_lock, daemon=True)
+    holder.start()
+    try:
+        assert await asyncio.to_thread(lock_held.wait, 5)
+        send_task = asyncio.create_task(
+            handle_control_request(
+                controller,
+                new_request("mail.send", {
+                    "command": "mail", "mail_command": "send", "json": True,
+                    "to": "bob@other.avibe.email", "subject": "hi", "body": "hello",
+                    "body_file": None, "body_stdin": False, "reply_to": None,
+                }).to_payload(),
+            )
+        )
+        ticks = 0
+        t0 = time.monotonic()
+        for _ in range(5):
+            await asyncio.sleep(0.01)
+            ticks += 1
+        assert ticks == 5 and (time.monotonic() - t0) < 0.5
+        assert not send_task.done()
+
+        release_lock.set()
+        resp = await asyncio.wait_for(send_task, timeout=5)
+        assert resp["exit_code"] == 0 and resp["payload"]["outcome"] == "accepted"
+
+        # Once _execute hands back _finish, _finish itself never takes WarmCliStores._lock on the loop.
+        args = cli.build_parser().parse_args(
+            ["mail", "send", "--to", "bob@other.avibe.email", "--subject", "s", "--body", "b"]
+        )
+        finish = execute_mail(
+            store.engine, "ses_alice", args, exchange=exchange, defer_remote=True,
+            send_executor=stores.acquire_mail_send_executor,
+        )
+        assert callable(finish)
+        with stores._lock:
+            finished = await asyncio.wait_for(finish(), timeout=2)
+        assert finished["ok"] is True and finished["outcome"] == "accepted"
+    finally:
+        release_lock.set()
+        holder.join(timeout=5)
+        stores.close()
+
+
+@pytest.mark.asyncio
+async def test_remote_send_queue_budget_rejects_expired_waiters_and_admits_brief_ones(store, monkeypatch):
+    import asyncio
+    import threading
+
+    from core.handlers import mail as mail_handler
+    from core.handlers.cli_requests import WarmCliStores, handle_control_request
+
+    assert mail_handler._remote_queue_budget("send") == 45.0
+    assert mail_handler._remote_queue_budget("reply") == 45.0
+
+    clock = [1000.0]
+    monkeypatch.setattr(mail_handler, "_monotonic", lambda: clock[0])
+
+    four_active = threading.Event()
+    release_blockers = threading.Event()
+    lock = threading.Lock()
+    entered = []
+
+    class ControlledExchange:
+        def send(self, session_id, address, subject, body, *, reply_to=None):
+            with lock:
+                entered.append(subject)
+                if len(entered) == 4:
+                    four_active.set()
+            if subject.startswith("block-"):
+                release_blockers.wait(timeout=5)
+            return Result(Outcome.ACCEPTED, letter_id="u", row_id="01JQ0000000000000000000000", to_addr=str(address))
+
+    def send_req(subject: str):
+        return new_request("mail.send", {
+            "command": "mail", "mail_command": "send", "json": True,
+            "to": "bob@other.avibe.email", "subject": subject, "body": "hi",
+            "body_file": None, "body_stdin": False, "reply_to": None,
+        }).to_payload()
+
+    controller = SimpleNamespace(mail_exchange=ControlledExchange())
+    stores = controller.cli_control_stores = WarmCliStores(controller)
+    monkeypatch.setenv("AVIBE_SESSION_ID", "ses_alice")
+
+    try:
+        blockers = [asyncio.create_task(handle_control_request(controller, send_req(f"block-{i}"))) for i in range(4)]
+        assert await asyncio.to_thread(four_active.wait, 5)
+        executor = stores._mail_send_executor
+        assert executor is not None
+
+        too_late = asyncio.create_task(handle_control_request(controller, send_req("too-late")))
+        for _ in range(200):
+            if executor._work_queue.qsize() >= 1:
+                break
+            await asyncio.sleep(0.005)
+        assert executor._work_queue.qsize() == 1
+
+        clock[0] = 1045.0
+        brief = asyncio.create_task(handle_control_request(controller, send_req("brief")))
+        for _ in range(200):
+            if executor._work_queue.qsize() >= 2:
+                break
+            await asyncio.sleep(0.005)
+        assert executor._work_queue.qsize() == 2
+
+        clock[0] = 1046.0
+        release_blockers.set()
+        blocker_res, too_late_res, brief_res = await asyncio.gather(
+            asyncio.gather(*blockers), too_late, brief,
+        )
+        assert all(r["exit_code"] == 0 for r in blocker_res)
+        assert too_late_res["exit_code"] == 1 and too_late_res["payload"]["outcome"] == "no_exchange"
+        assert "too-late" not in entered
+        assert brief_res["exit_code"] == 0 and brief_res["payload"]["outcome"] == "accepted"
+        assert "brief" in entered
+    finally:
+        release_blockers.set()
+        stores.close()
