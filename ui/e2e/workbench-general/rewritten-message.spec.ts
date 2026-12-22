@@ -276,15 +276,12 @@ function buildLongConversation(lang: Lang): {
   anchorId: string;
   latestId: string;
 } {
-  const now = new Date();
-  const y = now.getFullYear();
-  const mo = now.getMonth();
-  const d = now.getDate();
+  const nowMs = Date.now();
 
   const messages: FixtureMessage[] = [];
   for (let i = 1; i <= 26; i += 1) {
     const id = `m_${String(i).padStart(2, '0')}`;
-    const created = localIso(y, mo, d, 9, i, 0);
+    const created = new Date(nowMs - (30 - i) * 60_000).toISOString();
     if (i === 6) {
       // Tall multi-paragraph row above the anchor for scenario (iii).
       messages.push(
@@ -433,6 +430,46 @@ for (const viewportCase of [
         expect(denied).toEqual([]);
       });
 
+      test('(i-b) unfocused visible window does not count as watched land: since-line is shown', async ({
+        page,
+      }) => {
+        const { messages, latestId } = buildLongConversation(lang);
+        const latest = messages.find((m) => m.id === latestId)!;
+        const { denied, emitMessageUpdated } = await serveReviseChat(page, { lang, messages });
+        await page.setViewportSize(viewportCase.size);
+        await open(page, `/chat/${BOT_SESSION_ID}`, { lang, theme: 'light' });
+
+        const transcript = page.getByTestId('chat-transcript');
+        const latestRow = transcript.locator(`[data-message-id="${latestId}"]`);
+        await expect(latestRow).toBeVisible();
+
+        // Simulate switching to another app while the browser stays visible (hasFocus -> false + window blur).
+        await page.evaluate(() => {
+          document.hasFocus = () => false;
+          window.dispatchEvent(new Event('blur'));
+        });
+
+        await emitMessageUpdated({
+          ...latest,
+          text: tText(
+            lang,
+            '窗口失焦期间改写的内容：上线时间调整为周三。',
+            'Rewritten while window was unfocused: launch moved to Wednesday.',
+          ),
+          revision: 2,
+          revised_at: new Date(Date.now() + 60_000).toISOString(),
+          seen_revision: null,
+        });
+
+        await expect(latestRow).toContainText(
+          tText(lang, '窗口失焦期间改写的内容', 'Rewritten while window was unfocused'),
+        );
+        await expect(latestRow.locator('[data-since-line]')).toHaveText(
+          tText(lang, '你上次看过之后改写过', 'Rewritten since you last looked'),
+        );
+        expect(denied).toEqual([]);
+      });
+
       test('(ii) scrolled up far above message: scrollTop unchanged, no divider/line while scrolled up, since-line shows on return', async ({
         page,
       }) => {
@@ -506,26 +543,38 @@ for (const viewportCase of [
         const anchorRow = transcript.locator(`[data-message-id="${anchorId}"]`);
         await expect(transcript.locator(`[data-message-id="${latestId}"]`)).toBeVisible();
 
-        // Leave tail with wheel input, then position `anchorRow` near the top of the viewport so `aboveId` sits completely above it.
+        // Leave tail via a tiny upward wheel input (no large smooth-scroll momentum),
+        // then place `anchorRow` near the top of the viewport with `aboveId` completely above it.
         const box = (await transcript.boundingBox())!;
         await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
-        await page.mouse.wheel(0, -300);
-        await page.waitForTimeout(80);
+        await page.mouse.wheel(0, -20);
+        await page.waitForTimeout(150);
         await transcript.evaluate((el, targetId) => {
           const target = el.querySelector<HTMLElement>(`[data-message-id="${targetId}"]`);
           if (!target) return;
           const elRect = el.getBoundingClientRect();
           const tRect = target.getBoundingClientRect();
-          el.scrollTop += tRect.top - elRect.top - 24;
+          el.scrollTop += tRect.top - elRect.top - 16;
         }, anchorId);
-        // Dispatch one more tiny wheel step so Transcript captures `anchorRow` as its fresh scroll anchor.
-        await page.mouse.wheel(0, -10);
-        await page.waitForTimeout(150);
+        // Wait for the scroll event + anchor capture to settle with `aboveId` strictly above the viewport.
+        await page.waitForTimeout(200);
 
-        const bottomGap = await transcript.evaluate(
-          (el) => el.scrollHeight - el.scrollTop - el.clientHeight,
+        const geometry = await transcript.evaluate(
+          (el, ids) => {
+            const view = el.getBoundingClientRect();
+            const aboveEl = el.querySelector<HTMLElement>(`[data-message-id="${ids.aboveId}"]`)!;
+            const anchorEl = el.querySelector<HTMLElement>(`[data-message-id="${ids.anchorId}"]`)!;
+            return {
+              bottomGap: el.scrollHeight - el.scrollTop - el.clientHeight,
+              aboveBelowTop: aboveEl.getBoundingClientRect().bottom - view.top,
+              anchorOffset: anchorEl.getBoundingClientRect().top - view.top,
+            };
+          },
+          { aboveId, anchorId },
         );
-        expect(bottomGap).toBeGreaterThan(100);
+        expect(geometry.bottomGap).toBeGreaterThan(100);
+        expect(geometry.aboveBelowTop).toBeLessThan(0);
+        expect(geometry.anchorOffset).toBeGreaterThanOrEqual(0);
 
         const beforeAnchorTop = await anchorRow.evaluate((el) => el.getBoundingClientRect().top);
         const beforeAboveHeight = await transcript
@@ -568,17 +617,16 @@ for (const viewportCase of [
 
         const box = (await transcript.boundingBox())!;
         await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
-        await page.mouse.wheel(0, -300);
-        await page.waitForTimeout(80);
+        await page.mouse.wheel(0, -20);
+        await page.waitForTimeout(150);
         await transcript.evaluate((el, targetId) => {
           const target = el.querySelector<HTMLElement>(`[data-message-id="${targetId}"]`);
           if (!target) return;
           const elRect = el.getBoundingClientRect();
           const tRect = target.getBoundingClientRect();
-          el.scrollTop += tRect.top - elRect.top - 24;
+          el.scrollTop += tRect.top - elRect.top - 16;
         }, anchorId);
-        await page.mouse.wheel(0, -10);
-        await page.waitForTimeout(150);
+        await page.waitForTimeout(200);
 
         const beforeAnchorTop = await anchorRow.evaluate((el) => el.getBoundingClientRect().top);
 

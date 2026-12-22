@@ -2648,8 +2648,11 @@ export const ChatPage: React.FC = () => {
     installServerSession,
     reviseLatestEnabled,
     visitRevisions,
+    pagePresented,
     routeSurfaceActive,
     showPageActive,
+    isDesktop,
+    foregroundAppWindowId,
   });
 
   useEffect(() => {
@@ -2689,9 +2692,10 @@ export const ChatPage: React.FC = () => {
             (heldRev === null || nextRev > heldRev)
           ) {
             const surfaceVisible =
+              cb.pagePresented &&
               cb.routeSurfaceActive &&
               !cb.showPageActive &&
-              (typeof document === 'undefined' || document.visibilityState !== 'hidden');
+              !(cb.isDesktop && cb.foregroundAppWindowId !== null);
             const scroller = transcriptScrollRef.current;
             const bubble =
               surfaceVisible && scroller
