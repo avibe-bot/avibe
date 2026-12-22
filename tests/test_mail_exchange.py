@@ -520,7 +520,8 @@ def test_attempt_means_relay_may_have_the_letter(homes, monkeypatch, failure):
     assert sent.outcome == (Outcome.GIVEN_UP if failure == "deadline" else Outcome.WAITING)
     assert server.calls["send"] == int(failure in ("key_changed", "unavailable", "broken"))
     possible = failure in ("broken", "unavailable")
-    assert bool(store.status(sent.letter_id).attempted_at) == possible
+    assert bool(sent.attempted_at) == possible
+    assert sent.attempted_at == store.status(sent.letter_id).attempted_at
     assert bool(store.last_note_source()) == possible
 
 
@@ -644,6 +645,7 @@ def test_refusal_rolls_back_reservation_even_after_admission_closes(homes, monke
     monkeypatch.setattr(server, "dispatch", close_after_reply)
     sent = homes.send()
     assert sent.outcome == Outcome.WAITING and sent.letter_id and server.calls["send"] == 1
+    assert sent.attempted_at is None
     with homes.services["One"].engine.connect() as conn:
         box, limits = models.mail_outbox, models.mail_open_limits
         row = conn.execute(box.select().filter_by(letter_id=sent.letter_id)).one()
