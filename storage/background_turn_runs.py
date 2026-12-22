@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import logging
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any, Iterable, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Optional, Sequence
 
 from sqlalchemy import Integer, and_, cast, func, insert, or_, select, update
 
@@ -167,8 +167,10 @@ def pop_deferred_run_event_rows_from_connection(conn: Any) -> list[dict[str, Any
 
 
 @contextmanager
-def run_update_event_transaction(engine: Any):
-    """Commit DB writes before publishing deferred ``runs.updated`` snapshots."""
+def run_update_event_transaction(
+    engine: Any, *, defer_publish: Callable[[Callable[[], None]], None] | None = None,
+):
+    """Commit before publishing, optionally handing publication back to the owning loop."""
     bg = _background()
 
     pending_rows: list[dict[str, Any]] = []
@@ -190,16 +192,23 @@ def run_update_event_transaction(engine: Any):
         finally:
             conn.info.pop(revision_events.PENDING, None)
             quota_stops = conn.info.pop(_DEFERRED_QUOTA_STOPS, ())
-    for (sid, mid), flags in changes.items():
-        revision_events.publish(engine, sid, mid, **flags)
-    bg._publish_run_rows_updated(pending_rows)
-    if quota_stops:
-        from storage import quota_notices
 
-        for leader in quota_stops:
-            quota_notices.publish(engine, leader, retired_only=True)
-    for session_id in pending_queue_session_ids:
-        bg._publish_queue_updated(session_id)
+    def publish() -> None:
+        for (sid, mid), flags in changes.items():
+            revision_events.publish(engine, sid, mid, **flags)
+        bg._publish_run_rows_updated(pending_rows)
+        if quota_stops:
+            from storage import quota_notices
+
+            for leader in quota_stops:
+                quota_notices.publish(engine, leader, retired_only=True)
+        for session_id in pending_queue_session_ids:
+            bg._publish_queue_updated(session_id)
+
+    if defer_publish is None:
+        publish()
+    else:
+        defer_publish(publish)
 
 
 def _retry_run_update_write(engine: Any, write: Any, *, retry_busy: bool = True) -> Any:
