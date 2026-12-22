@@ -2,17 +2,110 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from argparse import Namespace
 from dataclasses import asdict
+from typing import Any
 
 from sqlalchemy.engine import Engine
 
+from config.v2_config import V2Config
 from core import mail_notice
-from core.mail import MAX_HOPS, MAX_SUBJECT_CHARS, READ_BATCH, MailError, MailStore
+from core.bots import is_valid_handle
+from core.mail import (
+    _LABEL,
+    _SUFFIX,
+    MAX_HOPS,
+    MAX_SUBJECT_CHARS,
+    READ_BATCH,
+    Address,
+    MailError,
+    MailStore,
+    instance_label,
+)
+from core.vibe_agents import MAIN_BOT_HANDLE
+from vibe.mail_cli import NON_ERROR_OUTCOMES
+
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 
 
-def _execute(store: MailStore, session_id: str, args: Namespace) -> dict:
+def _resolve_send_target(to: str, current_label: str) -> tuple[str, Address | None]:
+    """Classify ``--to`` as local (returns ``None``) or remote (returns ``Address``)."""
+    if "@" in to:
+        normalized = to.translate(_ASCII_LOWER)
+        bot, _, domain = normalized.partition("@")
+        if not domain.endswith(_SUFFIX):
+            raise MailError("invalid_address")
+        label = domain.removesuffix(_SUFFIX)
+        if not _LABEL.fullmatch(label) or not is_valid_handle(bot):
+            raise MailError("invalid_address")
+        if label in (current_label, "local"):
+            return str(Address(bot, label)), None
+        return normalized, Address(bot, label)
+    if to.endswith(_SUFFIX):
+        label = to.removesuffix(_SUFFIX)
+        if label not in (current_label, "local") and _LABEL.fullmatch(label):
+            return to, Address(MAIN_BOT_HANDLE, label)
+    return to, None
+
+
+def _parse_incoming_sender(from_addr: str) -> Address:
+    bot, at, domain = from_addr.partition("@")
+    if not at or not domain.endswith(_SUFFIX):
+        raise MailError("invalid_address")
+    label = domain.removesuffix(_SUFFIX)
+    if not _LABEL.fullmatch(label) or not is_valid_handle(bot):
+        raise MailError("invalid_address")
+    return Address(bot, label)
+
+
+def _error_response(exc: Exception) -> dict:
+    if isinstance(exc, MailError):
+        details = {}
+        if exc.retry_after is not None:
+            details["retry_after"] = exc.retry_after
+        if exc.hops is not None:
+            details.update(hops=exc.hops, max_hops=MAX_HOPS)
+        return {"schema_version": 1, "ok": False, "kind": "error", "code": exc.code, **details}
+    if isinstance(exc, LookupError):
+        return {"schema_version": 1, "ok": False, "kind": "error", "code": "not_found"}
+    raise exc
+
+
+def _deliver_remote(
+    engine: Engine,
+    exchange: Any,
+    session_id: str,
+    target: Address,
+    subject: str,
+    body: str,
+    reply_to: str | None,
+    verb: str,
+) -> dict:
+    try:
+        if exchange is None:
+            from core.mail_exchange import MailExchange
+
+            exchange = MailExchange(engine)
+        outcome_result = exchange.send(session_id, target, subject, body, reply_to=reply_to)
+    except (MailError, LookupError) as exc:
+        return _error_response(exc)
+    code = outcome_result.outcome.value
+    letter_id = outcome_result.row_id or outcome_result.letter_id
+    to_addr = str(target)
+    if code in NON_ERROR_OUTCOMES:
+        payload = {"schema_version": 1, "ok": True, "kind": f"mail.{verb}", "outcome": code, "to_addr": to_addr}
+        if letter_id:
+            payload["id"] = letter_id
+        return payload
+    payload = {"schema_version": 1, "ok": False, "kind": "error", "code": code, "outcome": code, "to_addr": to_addr}
+    if letter_id:
+        payload["id"] = letter_id
+    return payload
+
+
+def _execute(store: MailStore, session_id: str, args: Namespace, *, exchange: Any = None, defer_remote: bool = False):
     verb = args.mail_command
     bot = store.caller(session_id, owner=verb in {"log", "purge"})
     if verb == "purge":
@@ -43,31 +136,54 @@ def _execute(store: MailStore, session_id: str, args: Namespace) -> dict:
     # consume stdin here, even for a hand-written control request.
     if args.body is None or args.body_file is not None or args.body_stdin:
         raise MailError("invalid_body")
+    remote: Address | None = None
     if verb == "reply":
         parents = store.list_for(bot, letter_id=args.id)
         if not parents:
             raise MailError("not_found")
         parent = parents[0]
-        to, reply_to = parent.from_bot, parent.id
         subject = "Re: " + re.sub(r"^(?:re:\s*)+", "", parent.subject, flags=re.IGNORECASE)
         subject = subject[:MAX_SUBJECT_CHARS]
+        if parent.route == "local":
+            to, reply_to = parent.from_bot, parent.id
+        elif parent.route == "incoming":
+            remote = _parse_incoming_sender(parent.from_addr)
+            to, reply_to = str(remote), parent.id
+        else:
+            raise MailError("not_this_instance")
     else:
-        to, subject, reply_to = args.to, args.subject, args.reply_to
+        config = store.config or V2Config.load(recover=False)
+        store = MailStore(store.engine, config)
+        to, remote = _resolve_send_target(args.to, instance_label(config))
+        subject, reply_to = args.subject, args.reply_to
+    if remote is not None:
+        if defer_remote:
+            async def _finish() -> dict:
+                return await asyncio.to_thread(
+                    _deliver_remote, store.engine, exchange, session_id, remote, subject, args.body, reply_to, verb,
+                )
+
+            return _finish
+        return _deliver_remote(store.engine, exchange, session_id, remote, subject, args.body, reply_to, verb)
     sent = store.create(session_id, to, subject, args.body, reply_to=reply_to)
     mail_notice.notify_arrival(store.engine, sent.to_bot)
     return {"id": sent.id, "message_id": sent.message_id, "hops": sent.hops}
 
 
-def execute_mail(engine: Engine, session_id: str, args: Namespace) -> dict:
+def execute_mail(
+    engine: Engine,
+    session_id: str,
+    args: Namespace,
+    *,
+    exchange: Any = None,
+    defer_remote: bool = False,
+):
     try:
-        result = _execute(MailStore(engine), session_id, args)
-    except MailError as exc:
-        details = {}
-        if exc.retry_after is not None:
-            details["retry_after"] = exc.retry_after
-        if exc.hops is not None:
-            details.update(hops=exc.hops, max_hops=MAX_HOPS)
-        return {"schema_version": 1, "ok": False, "kind": "error", "code": exc.code, **details}
-    except LookupError:
-        return {"schema_version": 1, "ok": False, "kind": "error", "code": "not_found"}
+        result = _execute(MailStore(engine), session_id, args, exchange=exchange, defer_remote=defer_remote)
+    except (MailError, LookupError) as exc:
+        return _error_response(exc)
+    if callable(result):
+        return result
+    if "schema_version" in result:
+        return result
     return {"schema_version": 1, "ok": True, "kind": f"mail.{args.mail_command}", **result}

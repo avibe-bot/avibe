@@ -19299,11 +19299,17 @@ def _topic_operation(args, invocation: _ServiceInvocation):
     return topic_operation(args, invocation)
 
 
-def _mail_operation(args, invocation: _ServiceInvocation) -> dict:
+def _mail_operation(args, invocation: _ServiceInvocation):
     from core.handlers.mail import execute_mail
 
     caller = caller_context_from_env(invocation.caller_env)
-    return execute_mail(invocation.stores.session_engine, _default_session_id_from_caller(caller) or "", args)
+    return execute_mail(
+        invocation.stores.session_engine,
+        _default_session_id_from_caller(caller) or "",
+        args,
+        exchange=invocation.stores.mail_exchange,
+        defer_remote=True,
+    )
 
 
 def _room_operation(args, invocation: _ServiceInvocation):

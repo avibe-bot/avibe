@@ -340,6 +340,13 @@ class WarmCliStores:
     def session_turns(self):
         return getattr(self._controller, "session_turns", None)
 
+    @property
+    def mail_exchange(self):
+        work = getattr(self._controller, "mail_exchange", None)
+        if work is None:
+            return None
+        return work if callable(getattr(work, "send", None)) else getattr(work, "service", None)
+
     def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         """The controller loop, which owns Model Hub's recovery state; set by each request on that loop."""
         self._loop = loop

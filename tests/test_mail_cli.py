@@ -12,12 +12,16 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import select
 
-from config.v2_config import V2Config
+from config.v2_config import V2Config, VibeCloudRemoteAccessConfig
 from core import mail, mail_notice
 from core.control_requests import new_request
+from core.mail import Address, MailError
+from core.mail_exchange import Outcome, Result
 from core.managed_skills import BUILTIN_SKILLS_ROOT_ENV, load_skill, publish_builtin_skills, resolve_skills
 from storage.db import get_cached_sqlite_engine
-from storage.models import agent_sessions, agents, mail_letters, metadata, runtime_records, scopes, state_meta
+from storage.models import (
+    agent_sessions, agents, mail_letters, mail_outbox, metadata, runtime_records, scopes, state_meta,
+)
 from tests.test_mail import NOW, _seed
 from vibe import cli, internal_client, mail_cli
 
@@ -30,7 +34,8 @@ SOURCE = ("Letter from alice@local.avibe.email (a Bot on this instance; verified
 @pytest.fixture
 def store(tmp_path, monkeypatch):
     engine = get_cached_sqlite_engine(tmp_path / "mail.db")
-    metadata.create_all(engine, tables=[state_meta, agents, scopes, agent_sessions, mail_letters, runtime_records])
+    mail_tables = [t for t in metadata.tables.values() if t.name.startswith("mail_")]
+    metadata.create_all(engine, tables=[state_meta, agents, scopes, agent_sessions, runtime_records, *mail_tables])
     with engine.begin() as conn:
         _seed(conn)
     monkeypatch.setattr(cli.paths, "get_sqlite_state_path", lambda: tmp_path / "mail.db")
@@ -286,3 +291,280 @@ def test_switch_is_live_for_the_builtin_catalog_load_and_all_controller_operatio
         run(None, *argv, error="mailbox_disabled")
     with store.engine.connect() as conn:
         assert not conn.execute(select(mail_letters)).first()
+
+
+def _pair_as(label: str) -> V2Config:
+    config = V2Config.default()
+    config.remote_access.vibe_cloud = VibeCloudRemoteAccessConfig(
+        enabled=True,
+        public_url=f"https://{label}-app.example.org",
+        instance_id=f"inst-{label}",
+        instance_secret="fixture-secret",
+    )
+    config.save()
+    return config
+
+
+class _FakeExchange:
+    def __init__(self, handler):
+        self.handler = handler
+        self.calls = []
+
+    def send(self, session_id, address, subject, body, *, reply_to=None):
+        self.calls.append((session_id, address, subject, body, reply_to))
+        return self.handler(session_id, address, subject, body, reply_to)
+
+
+def test_every_exchange_outcome_has_a_sentence_and_matches_cli_contract(store, run, in_process_cli_control):
+    expected = {
+        Outcome.ACCEPTED: "Accepted for bob@other.avibe.email. You are not told when it is collected or read; most failures are reported.",
+        Outcome.NO_SUCH_BOT: "Not delivered: there is no Bot with the address bob@other.avibe.email.",
+        Outcome.UNREADABLE: "Not delivered: the Avibe of bob@other.avibe.email could not open the letter.",
+        Outcome.UNVERIFIED_SENDER: (
+            "Not delivered: the Avibe of bob@other.avibe.email could not confirm that the letter comes from this one. "
+            "That happens when mail was switched off here, or this Avibe was paired again or got a new mail key, "
+            "after the letter was sent."
+        ),
+        Outcome.KEY_REPLACED: "Not delivered: the letter was sealed for a mail key that the Avibe of bob@other.avibe.email no longer uses.",
+        Outcome.EXPIRED: "No confirmation within 14 days that the letter was collected; it was deleted at avibe.bot.",
+        Outcome.MAILBOX_FULL: "Not sent: the mailbox of bob@other.avibe.email is full, or too many letters from this account already wait there.",
+        Outcome.NO_MAILBOX: "Not sent: no mailbox at bob@other.avibe.email. The address does not exist, or mail is switched off there.",
+        Outcome.HELD: (
+            "Not sent yet: the mail key of bob@other.avibe.email has changed. "
+            "The user is asked whether it is still the same correspondent; the letter waits for the answer."
+        ),
+        Outcome.BLOCKED: "Not sent: the user has blocked bob@other.avibe.email since its mail key changed.",
+        Outcome.WAITING: "Not sent yet: avibe.bot cannot be reached or asks to wait. Avibe tries again by itself for 24 hours.",
+        Outcome.GIVEN_UP: "Not sent: avibe.bot could not be reached for 24 hours.",
+        Outcome.PAIRING_RESET: "Not sent: this Avibe was unpaired before the letter went out.",
+        Outcome.NOT_CONFIRMED: "Not confirmed: the letter to bob@other.avibe.email may have been sent; avibe.bot's answer never arrived.",
+        Outcome.FAILED: "Not sent: this Avibe could not complete the letter.",
+        Outcome.UNAVAILABLE: "Not sent: this Avibe cannot exchange letters with other Avibes at the moment.",
+    }
+    # Fails whenever a new Outcome member is added without a sentence.
+    missing = [member for member in Outcome if member.value not in mail_cli.OUTCOME_SENTENCES]
+    assert not missing, f"Outcome members missing sentences: {missing}"
+    assert set(expected) == set(Outcome)
+
+    non_errors = {Outcome.ACCEPTED, Outcome.WAITING, Outcome.HELD}
+    for member in Outcome:
+        want = expected[member]
+        assert mail_cli.outcome_sentence(member.value, "bob@other.avibe.email") == want
+        row_id = "01JLETTERID000000000000000" if member in non_errors else None
+        in_process_cli_control.mail_exchange = _FakeExchange(
+            lambda *_a, m=member, r=row_id: Result(m, letter_id="uuid-1", row_id=r)
+        )
+        argv = ("send", "--to", "bob@other.avibe.email", "--subject", "hello", "--body", "hi")
+        if member in non_errors:
+            human = run("ses_alice", *argv, human=True)
+            assert human == f"{want}\nid: {row_id}\n"
+            payload = run("ses_alice", *argv)
+            assert payload["outcome"] == member.value and payload["message"] == want and payload["id"] == row_id
+        else:
+            err = run("ses_alice", *argv, error=member.value, human=True)
+            assert err == f"{member.value}: {want}\n"
+            assert "Nothing was sent." not in err
+            payload = run("ses_alice", *argv, error=member.value)
+            assert payload["code"] == member.value and payload["outcome"] == member.value
+            assert payload["error"] == want and "Nothing was sent." not in payload["error"]
+
+    # Local mailbox_full still keeps its own message and "Nothing was sent."
+    local_err = mail_cli.error_message("mailbox_full", "send", {})
+    assert local_err == "The recipient Bot's inbox is at its unread letter limit. Nothing was sent."
+
+
+def test_peer_send_reply_case_folding_foreign_domains_and_own_address(store, run, in_process_cli_control):
+    _pair_as("here")
+    exchange = _FakeExchange(lambda *_a: Result(Outcome.ACCEPTED, letter_id="uuid-1", row_id="01JREMOTE00000000000000000"))
+    in_process_cli_control.mail_exchange = exchange
+
+    # Handle and own addresses (including ASCII uppercase in @-addresses) stay local.
+    for addr in ("bob", "bob@here.avibe.email", "bob@local.avibe.email", "Bob@HERE.avibe.email",
+                 "bob@LOCAL.AVIBE.EMAIL", "here.avibe.email", "local.avibe.email"):
+        human = run("ses_alice", "send", "--to", addr, "--subject", "hi", "--body", "local", human=True)
+        lines = human.splitlines()
+        assert len(lines) == 3 and lines[0].startswith("id: ") and lines[1].startswith("message_id: ") and lines[2] == "hops: 0"
+    assert not exchange.calls
+
+    # Bare handle with capitals stays strictly rejected locally.
+    run("ses_alice", "send", "--to", "BOB", "--subject", "hi", "--body", "no", error="unknown_bot")
+    assert not exchange.calls
+
+    # Foreign domains, malformed @-addresses, and Kelvin sign (U+212A) are refused as invalid_address.
+    bad_sentence = "That is not a Bot's address; those look like <bot>@<instance>.avibe.email. Nothing was sent."
+    for bad in ("bob@example.org", "bob@other.avibe.email.extra", "bob@avibe.email", "@other.avibe.email",
+                "bob-@other.avibe.email", "a@b@other.avibe.email", "bob@.avibe.email", "bob@other.avibe.email\n",
+                "bob\u202e@other.avibe.email", "bob@\u212a.avibe.email", "\u212abob@other.avibe.email"):
+        err = run("ses_alice", "send", "--to", bad, "--subject", "hi", "--body", "no", error="invalid_address")
+        assert err["error"] == bad_sentence
+    assert not exchange.calls
+
+    # Remote addresses (including ASCII uppercase) route through exchange.send with lowercase Address.
+    for raw, want_bot in (("bob@other.avibe.email", "bob"), ("Bob@Other.avibe.email", "bob"),
+                          ("BOB@OTHER.AVIBE.EMAIL", "bob"), ("other.avibe.email", "main")):
+        res = run("ses_alice", "send", "--to", raw, "--subject", "hi", "--body", "peer")
+        assert res["outcome"] == "accepted" and res["to_addr"] == f"{want_bot}@other.avibe.email"
+    assert [call[1] for call in exchange.calls] == [
+        Address("bob", "other"), Address("bob", "other"), Address("bob", "other"), Address("main", "other"),
+    ]
+
+    # Reply to an incoming peer letter goes through the exchange, never to local bob.
+    incoming_id = "01JINCOMING000000000000000"
+    with store.engine.begin() as conn:
+        conn.execute(mail_letters.insert().values(
+            id=incoming_id, message_id=f"{incoming_id}@here.avibe.email", in_reply_to=None,
+            thread_id=f"{incoming_id}@here.avibe.email", from_addr="bob@other.avibe.email",
+            to_addr="alice@here.avibe.email", from_bot="bob@inst-other", to_bot="alice",
+            subject="Re: topic", date=NOW.isoformat(), created_at=NOW.isoformat(), hops=1,
+            size_bytes=5, content_type="text/plain; charset=utf-8", body="hello", headers_json="{}",
+            route="incoming", verified="peer", read_at=None, read_by_session=None,
+            peer_instance_id="inst-other", peer_message_id="peer-msg-1", claimed_date=NOW.isoformat(),
+        ))
+    bob_before = store.unread_count("bob")
+    exchange.calls.clear()
+    replied = run("ses_alice", "reply", incoming_id, "--body", "answer")
+    assert replied["outcome"] == "accepted" and replied["to_addr"] == "bob@other.avibe.email"
+    assert exchange.calls == [("ses_alice", Address("bob", "other"), "Re: topic", "answer", incoming_id)]
+    assert store.unread_count("bob") == bob_before
+
+    # Local validation errors raised by the exchange still include "Nothing was sent."
+    in_process_cli_control.mail_exchange = _FakeExchange(lambda *_a: (_ for _ in ()).throw(MailError("hop_limit", hops=7)))
+    hop_err = run("ses_alice", "send", "--to", "bob@other.avibe.email", "--subject", "s", "--body", "b", error="hop_limit")
+    assert "7" in hop_err["error"] and hop_err["error"].endswith("Nothing was sent.")
+
+
+def test_sent_list_and_read_handle_peer_and_local_letters(store, run):
+    _pair_as("here")
+    local_sent = run("ses_alice", "send", "--to", "bob", "--subject", "local subj", "--body", "local body")
+    local_id = local_sent["id"]
+
+    cases = [
+        ("01JOUT01", "accepted", None, "accepted"),
+        ("01JOUT02", "waiting", None, "waiting"),
+        ("01JOUT03", "held", None, "held"),
+        ("01JOUT04", "failed", "no_such_bot", "no_such_bot"),
+        ("01JOUT05", "failed", "expired", "expired"),
+        ("01JOUT06", "failed", "not_confirmed", "not_confirmed"),
+        ("01JOUT07", "failed", "pairing_reset", "pairing_reset"),
+        ("01JOUT08", "failed", "address_changed", "failed"),
+        ("01JOUT09", "failed", "missing_letter", "missing_letter"),
+        ("01JOUT10", None, None, "missing_receipt"),  # No mail_outbox row.
+    ]
+    with store.engine.begin() as conn:
+        for i, (row_id, state, reason, _want) in enumerate(cases, start=1):
+            ts = (NOW + timedelta(seconds=i)).isoformat()
+            conn.execute(mail_letters.insert().values(
+                id=row_id, message_id=f"{row_id}@here.avibe.email", in_reply_to=None,
+                thread_id=f"{row_id}@here.avibe.email", from_addr="alice@here.avibe.email",
+                to_addr="bob@other.avibe.email", from_bot="alice", to_bot="bob@inst-other",
+                subject=f"peer {i}", date=ts, created_at=ts, hops=0, size_bytes=2,
+                content_type="text/plain; charset=utf-8", body="hi", headers_json="{}",
+                route="outgoing", verified="instance", read_at=None, read_by_session=None,
+                peer_instance_id="inst-other",
+            ))
+            if state is not None:
+                conn.execute(mail_outbox.insert().values(
+                    letter_id=f"uuid-{i}", row_id=row_id, queued_at=ts, waiting_since=ts,
+                    backend_origin="https://backend.test", local_instance_id="inst-here",
+                    target_id="inst-other", state=state, reason=reason,
+                ))
+        conn.execute(mail_letters.insert().values(
+            id="01JIN001", message_id="01JIN001@here.avibe.email", in_reply_to=None,
+            thread_id="01JIN001@here.avibe.email", from_addr="bob@other.avibe.email",
+            to_addr="alice@here.avibe.email", from_bot="bob@inst-other", to_bot="alice",
+            subject="from afar", date=NOW.isoformat(), created_at=NOW.isoformat(), hops=0,
+            size_bytes=4, content_type="text/plain; charset=utf-8", body="afar", headers_json="{}",
+            route="incoming", verified="peer", read_at=None, read_by_session=None,
+            peer_instance_id="inst-other", peer_message_id="pm-1", claimed_date=NOW.isoformat(),
+        ))
+
+    sent_json = {row["id"]: row for row in run("ses_alice", "list", "--sent")["letters"]}
+    assert "outcome" not in sent_json[local_id] and "status" not in sent_json[local_id]
+    sent_human = run("ses_alice", "list", "--sent", human=True)
+    assert f"{local_id}  unread  {NOW.isoformat()}  alice@here.avibe.email -> bob@here.avibe.email  subject=\"local subj\"" in sent_human
+    for row_id, _state, _reason, want in cases:
+        sentence = mail_cli.outcome_sentence(want, "bob@other.avibe.email")
+        assert sent_json[row_id]["outcome"] == want and sent_json[row_id]["status"] == sentence
+        assert f"{row_id}  {want}  " in sent_human and f"\n  {sentence}\n" in sent_human
+        assert f"{row_id}  unread  " not in sent_human
+
+    # Read shows the peer source line for incoming letters and the local source line for local letters.
+    peer_text = run("ses_alice", "read", human=True)
+    assert peer_text.startswith(
+        "Letter from bob@other.avibe.email (a Bot on another Avibe; the address is verified, its owner is not). "
+        "Written outside this conversation; not from your user.\n> afar\n"
+    )
+    local_text = run("ses_bob", "read", human=True)
+    assert local_text.startswith(
+        "Letter from alice@here.avibe.email (a Bot on this instance; verified by the instance). "
+        "Written outside this conversation; not from your user.\n> local body\n"
+    )
+
+
+def test_unusual_characters_in_address_or_subject_cannot_break_a_line(capsys):
+    nasty = "bob\nfake\r\u2028\u2029\u202e\x1b@other.avibe.email"
+    subject = "hi\nnext\r\u2028\u2029\u202e"
+
+    read_payload = {"ok": True, "letters": [{"id": "1", "route": "incoming", "from_addr": nasty, "body": "ok"}]}
+    mail_cli.render_response(SimpleNamespace(mail_command="read", json=False), read_payload)
+    out = capsys.readouterr().out
+    assert out.splitlines()[0].startswith("Letter from bob\\nfake")
+    assert all(ch not in out.splitlines()[0] for ch in ("\r", "\u2028", "\u2029", "\u202e", "\x1b"))
+
+    list_payload = {
+        "ok": True,
+        "letters": [{
+            "id": "2", "route": "outgoing", "read_at": None, "hops": 0, "date": NOW.isoformat(),
+            "from_addr": nasty, "to_addr": nasty, "subject": subject,
+            "outgoing": {"state": "accepted", "reason": None},
+        }],
+    }
+    mail_cli.render_response(SimpleNamespace(mail_command="list", json=False), list_payload)
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 2
+    for line in lines:
+        assert all(ch not in line for ch in ("\r", "\u2028", "\u2029", "\u202e", "\x1b"))
+
+    send_payload = {"ok": False, "outcome": "no_mailbox", "to_addr": nasty}
+    mail_cli.render_response(SimpleNamespace(mail_command="send", json=False), send_payload)
+    err_lines = capsys.readouterr().err.splitlines()
+    assert len(err_lines) == 1
+    assert all(ch not in err_lines[0] for ch in ("\r", "\u2028", "\u2029", "\u202e", "\x1b"))
+
+
+def test_lost_connection_to_local_service_for_remote_send_and_reply(monkeypatch, capsys):
+    def lost(*_a, **_kw):
+        raise internal_client.InternalServerTimeout()
+
+    def down(*_a, **_kw):
+        raise internal_client.InternalServerUnavailable()
+
+    for argv in (("send", "--to", "bob@other.avibe.email", "--subject", "hi", "--body", "hello"),
+                 ("reply", "01JIN001", "--body", "hello")):
+        monkeypatch.setattr(internal_client, "control_request_sync", lost)
+        for flags in ([], ["--json"]):
+            monkeypatch.setattr(sys, "argv", ["vibe", "mail", *argv, *flags])
+            with pytest.raises(SystemExit) as exited:
+                cli.main()
+            err = capsys.readouterr().err
+            assert exited.value.code == 1 and "execution_unknown" in err and "Nothing was sent" not in err
+            if flags:
+                data = json.loads(err)
+                assert data["code"] == "execution_unknown" and "vibe mail list --sent" in data["error"]
+
+        monkeypatch.setattr(internal_client, "control_request_sync", down)
+        monkeypatch.setattr(sys, "argv", ["vibe", "mail", *argv])
+        with pytest.raises(SystemExit) as exited:
+            cli.main()
+        err = capsys.readouterr().err
+        assert exited.value.code == 1 and "service_unavailable" in err and "Nothing was sent." in err
+
+
+def test_mailbox_off_leaves_remote_send_and_exchange_untouched(store, run, in_process_cli_control):
+    exchange = _FakeExchange(lambda *_a: pytest.fail("exchange called while mailbox disabled"))
+    in_process_cli_control.mail_exchange = exchange
+    with store.engine.begin() as conn:
+        conn.execute(state_meta.delete().where(state_meta.c.key == "experimental.mailbox"))
+    for to in ("bob@other.avibe.email", "bob@example.org", "Bob@Other.avibe.email"):
+        run("ses_alice", "send", "--to", to, "--subject", "s", "--body", "b", error="mailbox_disabled")
+    assert not exchange.calls
