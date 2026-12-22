@@ -14780,6 +14780,12 @@ async def sessions_messages_create(session_id: str):
             engine.connect, resolve_attachment_specs, session_id=session_id, attachments=raw_attachments,
         )
 
+    # Do not freeze a reply or advance a draft for an empty composer. Retry
+    # resolves its retained input later; old file-only answers still need their
+    # operation replay check before refusing a fresh retired shape.
+    if not retry_for and not answer and not dispatch_text.strip() and not attachment_specs:
+        return jsonify({'error': 'empty submission'}), 400
+
     switched: dict[str, Any] = {}
 
     reserved_answer = answer

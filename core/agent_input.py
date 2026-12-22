@@ -106,27 +106,26 @@ class OwnerReply:
                 case = 'unknown'
             elif not fact.get('k'):
                 case = 'current'
-            elif not fact.get('split'):
-                case = 'stale_older'
-            elif fact.get('withdrawn'):
+            elif fact.get('withdrawn') and fact.get('frozen_on_held'):
                 case = 'withdrawn'
             elif fact.get('tap'):
                 case = 'tap'
             else:
-                case = 'split' if fact.get('shown') else 'not_shown'
+                case = 'split' if fact.get('split') else 'stale_older'
             try:
                 sent = datetime.fromisoformat(fact['sent'].replace('Z', '+00:00'))
-                slots = dict(fact, T=format_harness_time(sent.astimezone()), shown=bool(fact.get('shown')))
+                slots = dict(fact, T=format_harness_time(sent.astimezone()))
             except (ValueError, OSError, OverflowError):
                 continue
             replies.append(cls(case, slots))
         return tuple(replies)
 
     def line(self, include_time_info: bool) -> str | None:
-        from core.revision_reply_lines import render
+        from core import revision_reply_lines
 
         try:
-            return render(self.case, self.slots, include_time_info=include_time_info)
+            return revision_reply_lines.render(self.case, self.slots, set=revision_reply_lines.DEFAULT_SET,
+                                               include_time_info=include_time_info)
         except (ValueError, TypeError, KeyError):
             return None
 

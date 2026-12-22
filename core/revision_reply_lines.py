@@ -18,28 +18,27 @@ Slots: ``{id}`` stored message id; ``{r}`` the verified held revision, already r
 restores); ``{k}`` the newer revision (the Bot's own, from the split record); ``{T}``
 admission time of the reply; ``{i}``/``{n}`` position and count of owner messages merged in
 the input (all of them, also those without a line); ``{first_line}`` first line of the held
-version's display (set C only; ignored by A and B). Optional ``shown`` (bool, default True):
-whether the newer revision has been shown (the successor row exists); only ``tap`` and
-``withdrawn`` read it, and only where a set has a status in the string (A both; B and C: tap).
-``split`` / ``not_shown`` carry that fact in the case key.
+version's display (set C only; ignored by A and B). Optional ``split`` (bool, default True):
+whether THIS reply split the message, so that revision k is shown right below it. Only ``tap``
+and ``withdrawn`` read it, and only where a set has a tail (A both; B and C: tap).
+
+The input is rendered just before the reply is accepted, and k's row is written at acceptance.
+A Bot reads the line after that, so the tail needs no check that the row exists yet.
 
 Cases, and where each applies (the caller picks the key from stored facts; ``render`` returns
 ``None`` where no line is owed, so a caller may call it for every owner message):
     current    the verified held revision is the message's newest AND the message was
                revised (r > 1). r == 1 (never revised): None. A tap on a current message
                is the same case.
-    split      typed reply; held r < the message's newest k (a freeze split the message);
-               the successor with k's words is shown after the reply.
-    not_shown  as split, but the successor is not shown yet. B/C: the line stops after
-               "is newer", no status; A: "has not been shown yet".
-    tap        a tap on a button of the held revision r, r < k. ``shown`` False drops the tail.
+    split      typed reply; held r < the message's newest k, and this reply split the message.
+    tap        a tap on a button of the held revision r, r < k, on a split or an older message.
+               ``split`` False drops the tail.
     withdrawn  k is a withdrawal of the message (the Bot withdrew after the version held).
     unknown    NO verified held version came with the reply (none sent, unknown, foreign,
                malformed) on a message that WAS revised: B/C a line saying so; A none.
                Slot ``revised`` (bool) is required: False (never revised) -> None.
-    stale_older  verified held revision of an OLDER message that is no longer the head
-               (witness only, no split): B same string as not_shown; A its own string
-               with no status; C as B with the quote.
+    stale_older  typed reply; verified held r < k, but this reply did not split the message:
+               an older message, or one an earlier reply already split.
 
 Rules:
     BATCH label: ``Reply`` when ``n`` is absent or 1, else ``Reply {i} of {n}``.
@@ -52,26 +51,24 @@ import unicodedata
 
 SETS = ("A", "B", "C")
 DEFAULT_SET = "B"
-CASES = ("current", "split", "not_shown", "tap", "withdrawn", "unknown", "stale_older")
+CASES = ("current", "split", "tap", "withdrawn", "unknown", "stale_older")
 
 # Every template begins "[{label}{sent}: ..." so one label rule and one time rule cover all.
 # ``{sent}`` is " sent {T}" or "". ``{quote}`` is "" (A, B) or ' ("...")' (C, after {id}).
 _A = {
     "current": "[{label}: the device held {id}@{r}, your latest version of it.]",
     "split": "[{label}{sent}: the device held {id}@{r}. Its revision {k} is newer; it was shown after this message.]",
-    "not_shown": "[{label}{sent}: the device held {id}@{r}. Its revision {k} is newer; it has not been shown yet.]",
-    "tap": "[{label}{sent}: a tap on a button of {id}@{r}, which the device held. Its revision {k} is newer; {tail}.]",
-    "withdrawn": "[{label}{sent}: the device held {id}@{r}. Your withdrawal of it, revision {k}, is newer; {tail}. Revision {r} stays displayed.]",
+    "tap": "[{label}{sent}: a tap on a button of {id}@{r}, which the device held. Its revision {k} is newer{tail}.]",
+    "withdrawn": "[{label}{sent}: the device held {id}@{r}. Your withdrawal of it, revision {k}, is newer{tail}. Revision {r} stays displayed.]",
     "unknown": None,
     "stale_older": "[{label}{sent}: the device held {id}@{r}. Its revision {k} is newer.]",
 }
 _B = {
-    "current": "[{label}: the sending device had revision {r} of your message {id}, the latest.]",
-    "split": "[{label}{sent}: the sending device had revision {r} of your message {id}. Revision {k} is newer and is shown after this reply.]",
-    "not_shown": "[{label}{sent}: the sending device had revision {r} of your message {id}. Revision {k} is newer.]",
+    "current": "[{label}: the sending device had revision {r} of your message {id}, its latest revision.]",
+    "split": "[{label}{sent}: the sending device had revision {r} of your message {id}. Revision {k} is newer and is shown below the user's reply.]",
     "tap": "[{label}{sent}: a tap on a button of revision {r} of your message {id}. Revision {k} is newer{tail}.]",
     "withdrawn": "[{label}{sent}: the sending device had revision {r} of your message {id}. Your withdrawal of it (revision {k}) is newer; revision {r} stays displayed.]",
-    "unknown": "[{label}: which revision of your message {id} the sending device had is not recorded.]",
+    "unknown": "[{label}: it is not recorded which revision of your message {id} the sending device had.]",
     "stale_older": "[{label}{sent}: the sending device had revision {r} of your message {id}. Revision {k} is newer.]",
 }
 # C is B with the held version's first line quoted after the id (not on ``unknown``: no held version).
@@ -79,23 +76,22 @@ _C = {case: (text if case == "unknown" else text.replace("{id}", "{id}{quote}"))
       for case, text in _B.items()}
 TABLE = {"A": _A, "B": _B, "C": _C}
 
-# Tails that depend on ``shown`` (the case key does not carry it).
+# Tails that depend on ``split`` (the case key does not carry it).
 _TAIL = {
-    "A": {True: "it was shown after this message", False: "it has not been shown yet"},
-    "B": {True: " and is shown after this reply", False: ""},
-    "C": {True: " and is shown after this reply", False: ""},
+    "A": {True: "; it was shown after this message", False: ""},
+    "B": {True: " and is shown below the user's reply", False: ""},
+    "C": {True: " and is shown below the user's reply", False: ""},
 }
 
 _REQUIRED = {
     "current": ("id", "r"),
     "split": ("id", "r", "k"),
-    "not_shown": ("id", "r", "k"),
     "tap": ("id", "r", "k"),
     "withdrawn": ("id", "r", "k"),
     "unknown": ("id", "revised"),
     "stale_older": ("id", "r", "k"),
 }
-_NEEDS_TIME = {"split", "not_shown", "tap", "withdrawn", "stale_older"}
+_NEEDS_TIME = {"split", "tap", "withdrawn", "stale_older"}
 
 
 def batch_label(i=None, n=None):
@@ -151,5 +147,5 @@ def render(case, slots, set="B", include_time_info=True):
     values["sent"] = f" sent {slots['T']}" if case in _NEEDS_TIME and include_time_info else ""
     quote = first_line_quote(slots.get("first_line")) if set == "C" and case != "unknown" else ""
     values["quote"] = f' ("{quote}")' if quote else ""
-    values["tail"] = _TAIL[set][bool(slots.get("shown", True))]
+    values["tail"] = _TAIL[set][bool(slots.get("split", True))]
     return template.format(**values)

@@ -195,7 +195,8 @@ def prepare(conn, session_id: str, principal: str, answer: Answer, *, context=No
         )
     displayed = reply.answer_display(answer.request_id) if reply is not None else None
     options = (displayed or content).get('quick_replies')
-    if (displayed and not reply.held and answer.revision is not None
+    revised = displayed is not None and reply.current['revision'] > 1
+    if (revised and not reply.held and answer.revision is not None
             and (not isinstance(options, list) or answer.revision != revision(options))):
         # Older clients can prove neither version nor choice. Keep the owner's
         # words and operation identity, never mark unrelated buttons as chosen.
@@ -211,7 +212,9 @@ def prepare(conn, session_id: str, principal: str, answer: Answer, *, context=No
         if answer.legacy:
             return {"legacy_passthrough": True}
         return {"status": 400, "body": {"error": {"code": "invalid_answer"}}}
-    if answer.legacy or displayed is not None:
+    # Only revised displays carry an attribution line. A bare answer to
+    # an unrevised question must still pass both existing freshness fences.
+    if answer.legacy or revised:
         return None
     order_value = messages_service.transcript_order_value()
     target_order = target.get("delivered_at") or target["created_at"]

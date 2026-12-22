@@ -48,12 +48,18 @@ input, model message, Run or notification. Never rebuild a deleted source.
 
 A queue or ambiguous receipt keeps the split. A final retirement releases the
 newer display without inventing a user. A retryable composer rejection instead
-restores the newer display on the original row; reclaiming that same key must
-re-pin the held version before dispatch. The freeze survives both transitions.
+restores the newer display on the original row; reclaiming the same key
+re-pins the held version. Both rewrites require this Delivery's frozen head
+and no acknowledged or pending answer winner. If overtaken, suspension
+publishes once instead; reclaim keeps only the witness. A restored display
+and its immediate predecessor retain both original versions even after later
+speech. Unrevised questions still require ordinary freshness checks.
 Receipt, pending, clear, retirement and acceptance bookkeeping use savepoints;
 errors do not undo ordinary writes. Failed publication stays pending. The
 maintenance worker revisits at most 32 keys per pass, even after disable,
-without resending anything or scanning historical messages.
+without resending anything or scanning historical messages. A successful
+terminal lookup proving that the source, branch or user link is gone closes
+the pending entry. A lookup failure leaves it retryable.
 
 ## Dependent work
 

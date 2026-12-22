@@ -138,12 +138,12 @@ class Admission:
         frozen = self.head['revision'] if self.head else None
         r = _origin(self.held) if self.held else None
         k = _origin(self.current) if self.current else None
-        if self.held and self.head and self.head['freeze_delivery_id'] and self.target == self.head['message_id']:
-            # A second device may still hold the pre-split display. Don't call
-            # the restored version the latest one, or stage another successor.
-            first = _split(conn, self.sid, self.head['freeze_delivery_id'])
-            if first and first['newer_revision'] and first['state'] != 'witness':
-                k = first['newer_revision']
+        if self.held and self.current.get('frozen_from'):
+            # A restore covers its predecessor. Suspend and re-pin alternate
+            # the same two origins, even after this message loses the head.
+            previous = _snapshot(conn, self.sid, self.target, self.current['revision'] - 1)
+            if previous:
+                k = max(k, _origin(previous))
         split = False
         if self.head and not self.head['freeze_delivery_id']:
             _one(conn.exec_driver_sql('''
@@ -152,7 +152,7 @@ class Admission:
             ''', (did, self.sid, mid, self.generation, frozen)))
             if self.target == mid and r < k:
                 split = True
-                frozen = _restore(conn, self.sid, mid, self.held, did, require_head=True)
+                frozen = _restore(conn, self.sid, mid, self.held, did)
             elif frozen:
                 conn.exec_driver_sql('''UPDATE messages SET content_json=json_remove(content_json,'$.revising','$.revising_until')
                     WHERE id=? AND session_id=? AND json_type(content_json,'$.revising') IS NOT NULL''', (mid, self.sid))
@@ -164,7 +164,7 @@ class Admission:
               answer.choice if kind == 'choice' else None, kind, 'pending' if split else 'witness')))
 
 
-def _restore(conn, sid, mid, source, did, *, require_head=False):
+def _restore(conn, sid, mid, source, did):
     from storage.message_deliveries import turn_now_iso
 
     row = conn.exec_driver_sql('''SELECT content_json,json_extract(metadata_json,'$.author_agent_id')
@@ -183,20 +183,16 @@ def _restore(conn, sid, mid, source, did, *, require_head=False):
     body.pop('frozen_from')  # Private provenance, not a public Message field.
     _one(conn.exec_driver_sql('''UPDATE messages SET content_text=?,content_json=?,updated_at=? WHERE id=? AND session_id=?''',
                               (body.get('text') or '', json.dumps(body), now, mid, sid)))
-    # Later speech may own the head by the time a pre-dispatch failure retires.
-    result = conn.exec_driver_sql('''UPDATE message_revision_heads SET revision=?,state=?
+    _one(conn.exec_driver_sql('''UPDATE message_revision_heads SET revision=?,state=?
         WHERE session_id=? AND message_id=? AND freeze_delivery_id=?''',
-        (n, 'withdrawn' if display.get('withdrawn') else 'live', sid, mid, did))
-    if require_head:
-        _one(result)
+        (n, 'withdrawn' if display.get('withdrawn') else 'live', sid, mid, did)))
     return n
 
 
 def _split(conn, sid, did):
     """Never use a split as evidence for a different Delivery, Bot, or branch."""
     row = conn.exec_driver_sql('''
-        SELECT s.*,d.submitted_at,d.message_id AS user_id,d.state AS delivery_state,
-               EXISTS(SELECT 1 FROM messages WHERE id=s.successor_id AND session_id=s.session_id) AS shown
+        SELECT s.*,d.submitted_at,d.message_id AS user_id,d.state AS delivery_state
         FROM message_revision_splits s JOIN message_deliveries d ON d.id=s.delivery_id AND d.session_id=s.session_id
         WHERE s.delivery_id=? AND s.session_id=?
     ''', (did, sid)).mappings().first()
@@ -206,10 +202,14 @@ def _split(conn, sid, did):
     if not author:
         return None
     cut = latest(conn, [(sid, None)])
-    for mid in {row['message_id'], row['answered_message_id']} - {None}:
-        if _visible(conn, sid, mid, author, cut, pending=not row['frozen_revision'] and mid != row['answered_message_id']) is None:
+    target = row['answered_message_id'] or row['message_id']
+    for mid in {row['message_id'], target}:
+        number = _visible(conn, sid, mid, author, cut, pending=not row['frozen_revision'] and mid != row['answered_message_id'])
+        if number is None:
             return None
-    return row
+        if mid == target:
+            target_revision = number
+    return dict(row, target_revision=target_revision)
 
 
 def member_keys(rows):
@@ -245,8 +245,11 @@ def execution_facts(conn, sid, members, *, user_id=None):
                 newer = _snapshot(conn, sid, mid, k)
                 if not newer:
                     continue
-                fact.update(k=k, split=row['state'] != 'witness', tap=row['answer_kind'] == 'choice',
-                            withdrawn=bool(newer.get('withdrawn')), shown=bool(row['shown']))
+                fact.update(k=k, split=row['state'] in ('pending', 'materialized'), tap=row['answer_kind'] == 'choice',
+                            withdrawn=bool(newer.get('withdrawn')))
+                if fact['withdrawn']:
+                    display = _snapshot(conn, sid, mid, row['target_revision'])
+                    fact['frozen_on_held'] = bool(display and display.get('frozen_from') and _origin(display) == r)
             result.append(fact)
         except Exception as exc:
             logging.getLogger(__name__).warning('Optional reply context unavailable: %s', type(exc).__name__)
@@ -265,13 +268,14 @@ def answer_projection(conn, row, mid):
         return split['message_id'] == mid
     if mid != split['answered_message_id']:
         return False
-    number = conn.exec_driver_sql("SELECT json_extract(content_json,'$.revision') FROM messages WHERE id=? AND session_id=?",
-                                  (mid, sid)).scalar()
-    display = _snapshot(conn, sid, mid, number)
+    display = _snapshot(conn, sid, mid, split['target_revision'])
     return bool(display and _origin(display) == split['answered_revision'])
 
 
 def _successor(conn, split, at, user_id=None, ordinal=0):
+    from storage.messages_service import canonical_message_timestamp
+
+    at = canonical_message_timestamp(at)
     sid, mid, did = split['session_id'], split['message_id'], split['delivery_id']
     display = _snapshot(conn, sid, mid, split['newer_revision'])
     if not display:
@@ -290,8 +294,29 @@ def _successor(conn, split, at, user_id=None, ordinal=0):
                               ('materialized' if user_id else 'retired', successor_id, did)))
 
 
+def _owns_unanswered_head(conn, split):
+    # Either an acknowledged choice (including an empty text marker) or an
+    # admitted answer awaiting its ACK prevents a late rewrite of the block.
+    return conn.exec_driver_sql('''
+        SELECT 1 FROM message_revision_heads h JOIN messages m ON m.id=h.message_id AND m.session_id=h.session_id
+        WHERE h.session_id=? AND h.message_id=? AND h.freeze_delivery_id=? AND h.state IN ('live','withdrawn')
+          AND json_extract(m.content_json,'$.quick_reply_chosen') IS NULL
+          AND NOT EXISTS (
+              SELECT 1 FROM message_answer_operations a JOIN message_deliveries d ON d.id=a.delivery_id
+              WHERE a.session_id=h.session_id AND a.request_id=h.message_id AND a.delivery_id IS NOT NULL
+                AND d.state!='retired'
+          )
+    ''', (split['session_id'], split['message_id'], split['delivery_id'])).first() is not None
+
+
 def _resume(conn, split):
     sid, mid, did = split['session_id'], split['message_id'], split['delivery_id']
+    if not _owns_unanswered_head(conn, split):
+        # The newer words are already on the original row. The retry still
+        # refers to the same held version, but must not post those words again.
+        _one(conn.exec_driver_sql("UPDATE message_revision_splits SET state='witness' WHERE delivery_id=? AND state='suspended'",
+                                  (did,)))
+        return
     source = _snapshot(conn, sid, mid, split['answered_revision'])
     revision = _restore(conn, sid, mid, source, did)
     if revision is not None:
@@ -299,9 +324,18 @@ def _resume(conn, split):
                                   (revision, did)))
 
 
-def transition(conn, row, state, event):
+def _retire(conn, row, split, event):
     from storage.message_deliveries import retryable_composer_rejection, turn_now_iso
 
+    if row.get('dedupe_key') and retryable_composer_rejection(event) and _owns_unanswered_head(conn, split):
+        sid, mid, did = split['session_id'], split['message_id'], split['delivery_id']
+        if _restore(conn, sid, mid, _snapshot(conn, sid, mid, split['newer_revision']), did):
+            _one(conn.exec_driver_sql("UPDATE message_revision_splits SET state='suspended' WHERE delivery_id=?", (did,)))
+    else:
+        _successor(conn, split, row.get('retired_at') or turn_now_iso())
+
+
+def transition(conn, row, state, event):
     if state == 'reserved':
         # Like first admission, a reclaim has no ordinary Message to preserve.
         # A failed re-pin must leave the same retirement retryable.
@@ -315,14 +349,8 @@ def transition(conn, row, state, event):
         return
     with message_revisions.optional(conn):
         split = _split(conn, row['session_id'], row['id'])
-        if not split or split['state'] != 'pending':
-            return
-        if row.get('dedupe_key') and retryable_composer_rejection(event):
-            sid, mid, did = split['session_id'], split['message_id'], split['delivery_id']
-            if _restore(conn, sid, mid, _snapshot(conn, sid, mid, split['newer_revision']), did):
-                _one(conn.exec_driver_sql("UPDATE message_revision_splits SET state='suspended' WHERE delivery_id=?", (did,)))
-        else:
-            _successor(conn, split, row.get('retired_at') or turn_now_iso())
+        if split and split['state'] == 'pending':
+            _retire(conn, row, split, event)
 
 
 def materialize(conn, sid, members, user_id, at):
@@ -358,16 +386,25 @@ def maintain(engine: Engine, cursor: str = '') -> str:
                 continue
             reserve_write_lock(conn)
             row = deliveries.get_delivery(conn, did)
-            if not row or row['session_id'] != sid:
+            if not row or row['session_id'] != sid or row['state'] not in ('accepted', 'retired'):
                 continue
-            if row['state'] == 'retired':
-                event = deliveries.last_history_event(row)
-                transition(conn, row, 'retired', event)
-            elif row['state'] == 'accepted':
-                user = conn.exec_driver_sql('''SELECT delivered_at,metadata_json FROM messages
-                    WHERE id=? AND session_id=? AND author='user' ''', (row['message_id'], sid)).first()
-                if user and user.delivered_at:
-                    members = json.loads(user.metadata_json).get(FACTS, [])
-                    if did in members:
-                        materialize(conn, sid, members, row['message_id'], user.delivered_at)
+            with message_revisions.optional(conn):
+                split = _split(conn, sid, did)
+                if split:
+                    if split['state'] != 'pending':
+                        continue
+                    if row['state'] == 'retired':
+                        _retire(conn, row, split, deliveries.last_history_event(row))
+                        continue
+                    user = conn.exec_driver_sql('''SELECT delivered_at,metadata_json FROM messages
+                        WHERE id=? AND session_id=? AND author='user' ''', (row['message_id'], sid)).first()
+                    if user:
+                        members = json.loads(user.metadata_json).get(FACTS, [])
+                        if did in members:
+                            _successor(conn, split, user.delivered_at, row['message_id'], members.index(did))
+                            continue
+                # Only a successful terminal lookup can prove the source,
+                # branch or accepted user is gone. Errors leave the key pending.
+                conn.exec_driver_sql("UPDATE message_revision_splits SET state='discarded' "
+                                     "WHERE delivery_id=? AND session_id=? AND state='pending'", (did, sid))
     return page[-1][0] if len(page) == 32 else ''

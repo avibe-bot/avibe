@@ -54,17 +54,17 @@ def queue(monkeypatch):
     return calls
 
 
-def _post(mid, *, tap=False, held=2, key='device-1'):
+def _post(mid, *, tap=False, held=2, key='device-1', text='then'):
     from vibe.ui_server import app
 
     client = app.test_client()
     metadata = {'client_message_id': key}
     if held is not None:
         metadata['held_revision'] = {'message_id': mid, 'revision': held}
-    payload = {'text': 'then', 'metadata': metadata}
+    payload = {'text': text, 'metadata': metadata}
     if tap:
         metadata['quick_reply_for'] = mid
-        payload.update(operation_id=key, revision=revision(['then']))
+        payload.update(operation_id=key, revision=revision([text]))
     return client.post(f'/api/sessions/{SID}/messages', json=payload, headers=csrf_headers(client))
 
 
@@ -113,8 +113,8 @@ async def test_admission_freezes_before_queued_start_and_recovery_posts_one_succ
                                     'FROM message_revision_splits WHERE delivery_id=?', (did,)).one() == (2, 3, 4, 'pending')
     prepared, lines = await _input(engine, queue)
     assert lines[0].startswith('[Reply sent ') and lines[1].startswith('[Now:') and lines[-1] == 'then'
-    assert prepared.replies[0].case == ('tap' if tap else 'not_shown')
-    assert not prepared.replies[0].slots['shown']
+    assert prepared.replies[0].case == ('tap' if tap else 'split')
+    assert prepared.replies[0].slots['split']
     assert prepared.replies[0].slots['first_line'] == 'held'
     engine.dispose()  # lose the ACK and reconnect using the file, not cached objects
     replay = await asyncio.to_thread(_post, mid, tap=tap, held=3)
@@ -135,7 +135,7 @@ async def test_admission_freezes_before_queued_start_and_recovery_posts_one_succ
                                     (did,)).one() == (successor[0], 'materialized')
     recovered, lines = await _input(engine, queue)
     fact, = recovered.replies
-    assert (fact.case, fact.slots['shown'], fact.slots['r'], fact.slots['k']) == ('tap' if tap else 'split', True, 2, 3)
+    assert (fact.case, fact.slots['split'], fact.slots['r'], fact.slots['k']) == ('tap' if tap else 'split', True, 2, 3)
     assert fact.slots['T'] == prepared.replies[0].slots['T'] and 'revision 4' not in lines[0]
 
 
@@ -196,6 +196,7 @@ async def test_optional_split_fault_commits_real_input_and_retries_once_after_re
             BEGIN SELECT RAISE(ABORT,'injected'); END''')
         if retire:
             assert deliveries.retire_queued(conn, SID, did)
+            conn.exec_driver_sql("UPDATE message_deliveries SET retired_at='2026-12-23T01:02:03Z' WHERE id=?", (did,))
         else:
             _accept(conn, [did])
     engine.dispose()
@@ -212,6 +213,10 @@ async def test_optional_split_fault_commits_real_input_and_retries_once_after_re
     with engine.connect() as conn:
         row = conn.exec_driver_sql("SELECT content_text,read_at,context_seq FROM messages WHERE type='output'").one()
         assert row[0] == 'newer' and row[1] and row[2] is None
+        if retire:
+            stamps = conn.exec_driver_sql("SELECT created_at,updated_at,delivered_at,read_at FROM messages WHERE type='output'").one()
+            assert tuple(stamps) == ('2026-12-23T01:02:03.000000Z',) * 4
+            assert stamps.delivered_at < '2026-12-23T01:02:03.000001Z'
         assert conn.exec_driver_sql('SELECT state FROM message_revision_splits').scalar_one() == (
             'retired' if retire else 'materialized')
     assert queue == [did] and _head(engine)['freeze_delivery_id'] == did
@@ -232,6 +237,67 @@ async def test_missing_source_does_not_freeze_or_publish_an_orphan(question, que
         _accept(conn, queue)
         assert conn.exec_driver_sql('SELECT content_text FROM messages WHERE id=?', (queue[0],)).scalar_one() == 'then'
         assert not conn.exec_driver_sql("SELECT 1 FROM messages WHERE type='output'").first()
+    from storage import revision_replies
+    revision_replies.maintain(engine)
+    with engine.connect() as conn:
+        assert not conn.exec_driver_sql("SELECT 1 FROM message_revision_splits WHERE state='pending'").first()
+
+
+async def test_repair_distinguishes_unavailable_read_from_missing_user_link(question, queue, monkeypatch):
+    """No permanent writer churn on a dead receipt; a failed probe is not deletion evidence."""
+    from storage import revision_replies
+
+    engine, mid = question
+    assert (await asyncio.to_thread(_post, mid)).status_code == 202
+    with engine.begin() as conn:
+        conn.exec_driver_sql('''CREATE TRIGGER defer_output BEFORE INSERT ON messages WHEN NEW.type='output'
+            BEGIN SELECT RAISE(ABORT,'injected'); END''')
+        _accept(conn, queue)
+        conn.exec_driver_sql('DROP TRIGGER defer_output')
+    def unavailable(*args, **kwargs):
+        raise RuntimeError('fault')
+    with monkeypatch.context() as patch:
+        patch.setattr(revision_replies, '_visible', unavailable)
+        revision_replies.maintain(engine)
+    with engine.begin() as conn:
+        assert conn.exec_driver_sql('SELECT state FROM message_revision_splits').scalar_one() == 'pending'
+        # The accepted Delivery FK prevents a standalone user deletion. A
+        # missing membership link must also fail closed, without bypassing it.
+        conn.exec_driver_sql("UPDATE messages SET metadata_json='{}' WHERE id=?", (queue[0],))
+    revision_replies.maintain(engine)
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql('SELECT state FROM message_revision_splits').scalar_one() == 'discarded'
+        assert not conn.exec_driver_sql("SELECT 1 FROM messages WHERE type='output'").first()
+
+
+@pytest.mark.parametrize('enabled', [True, False])
+async def test_empty_send_does_not_reserve_freeze_or_clear_draft(question, queue, enabled):
+    engine, mid = question
+    if not enabled:
+        _put(engine, False)
+    with engine.begin() as conn:
+        deliveries.set_draft(conn, SID, 'still typing')
+    response = await asyncio.to_thread(_post, mid, text='  \n ')
+    assert response.status_code == 400 and not queue
+    assert _head(engine)['freeze_delivery_id'] is None
+    with engine.connect() as conn:
+        assert not conn.exec_driver_sql('SELECT 1 FROM message_deliveries WHERE session_id=?', (SID,)).first()
+        assert not conn.exec_driver_sql('SELECT 1 FROM message_revision_splits').first()
+        assert 'still typing' in str(deliveries.get_draft_state(conn, SID))
+    def valid_input():
+        from vibe.ui_server import app
+        client = app.test_client()
+        headers = csrf_headers(client)
+        upload = client.post(f'/api/sessions/{SID}/attachments', data={'upload_id': 'upload-id-123456'},
+                             files={'file': ('note.txt', b'words', 'text/plain')}, headers=headers)
+        assert upload.status_code == 201
+        for payload in ({'text': 'dictated', 'metadata': {'input': 'voice'}},
+                        {'content': {'attachments': [{'token': upload.get_json()['token']}]}}):
+            assert client.post(f'/api/sessions/{SID}/messages', json=payload, headers=headers).status_code == 202
+    await asyncio.to_thread(valid_input)
+    assert len(queue) == 2
+    assert _head(engine)['freeze_delivery_id'] == (queue[0] if enabled else None)
+    assert (await _input(engine, queue[:1]))[0].voice
 
 
 async def test_unverified_tap_admits_only_words_and_is_not_a_winner(question, queue):
@@ -283,7 +349,7 @@ async def test_merged_nonleader_keeps_its_ordinal_and_real_user_link(question, q
     assert (await asyncio.to_thread(_post, mid, key='late')).status_code == 202
     prepared, _ = await _input(engine, queue)
     fact, = prepared.replies
-    assert (fact.slots['i'], fact.slots['n'], fact.case) == (2, 2, 'not_shown')
+    assert (fact.slots['i'], fact.slots['n'], fact.case) == (2, 2, 'split')
     with engine.begin() as conn:
         if steer:
             rows = [deliveries.get_delivery(conn, did) for did in queue]
@@ -297,7 +363,7 @@ async def test_merged_nonleader_keeps_its_ordinal_and_real_user_link(question, q
         assert conn.exec_driver_sql("SELECT content_text FROM messages WHERE type='output'").all() == [('newer',)]
     engine.dispose()
     recovered, lines = await _input(engine, queue[:1])
-    assert lines[0].startswith('[Reply 2 of 2 sent ') and recovered.replies[0].slots['shown']
+    assert lines[0].startswith('[Reply 2 of 2 sent ') and recovered.replies[0].slots['split']
 
 
 async def test_rejected_composer_reclaims_same_split_monotonically(question, queue, monkeypatch):
@@ -323,6 +389,55 @@ async def test_rejected_composer_reclaims_same_split_monotonically(question, que
         assert conn.exec_driver_sql("SELECT content_text FROM messages WHERE type='output'").all() == [('newer',)]
 
 
+@pytest.mark.parametrize('intervene', ['tap_before_reject', 'tap_before_reclaim', 'winner_before_ack', 'speech_before_reclaim'])
+async def test_rejection_never_overwrites_an_answer_or_a_superseded_message(bot, question, queue, monkeypatch, intervene):
+    """The normal 502 test has no device racing the suspend or reclaim."""
+    from vibe import internal_client
+    engine, mid = question
+    enqueue = internal_client.dispatch_async
+    before = intervene == 'tap_before_reject'
+    async def unavailable(payload):
+        if before:
+            # The first HTTP request has committed the freeze but has no dispatch receipt yet.
+            monkeypatch.setattr(internal_client, 'dispatch_async', enqueue)
+            tap = await asyncio.to_thread(_post, mid, key='tap', held=4, tap=True)
+            assert tap.status_code == 202
+        raise internal_client.InternalServerUnavailable('not connected')
+    with monkeypatch.context() as patch:
+        patch.setattr(internal_client, 'dispatch_async', unavailable)
+        assert (await asyncio.to_thread(_post, mid)).status_code == 502
+    did = _head(engine)['freeze_delivery_id']
+    if intervene in ('tap_before_reclaim', 'winner_before_ack'):
+        if intervene == 'winner_before_ack':
+            # Simulate a lost HTTP receipt after the winner was durably admitted.
+            async def lost_ack(payload):
+                await enqueue(payload)
+                raise internal_client.InternalServerTimeout('lost ack')
+            with monkeypatch.context() as patch:
+                patch.setattr(internal_client, 'dispatch_async', lost_ack)
+                assert (await asyncio.to_thread(_post, mid, key='tap', held=5, tap=True, text='now')).status_code == 504
+        else:
+            assert (await asyncio.to_thread(_post, mid, key='tap', held=5, tap=True, text='now')).status_code == 202
+    elif intervene == 'speech_before_reclaim':
+        await persist_agent_message_async(bot, 'result', 'later', final_reply=True)
+    assert (await asyncio.to_thread(_post, mid)).status_code == 202
+    assert queue[-1] == did
+    if intervene == 'winner_before_ack':
+        replay = await asyncio.to_thread(_post, mid, key='tap', held=5, tap=True, text='now')
+        assert replay.get_json()['answer']['original_outcome'] == 'accepted'
+    fact, = (await _input(engine, [did]))[0].replies
+    assert fact.case == 'stale_older' and not fact.slots['split']
+    with engine.begin() as conn:
+        _accept(conn, [did])
+        body = json.loads(conn.exec_driver_sql('SELECT content_json FROM messages WHERE id=?', (mid,)).scalar_one())
+        if intervene != 'speech_before_reclaim':
+            assert body['quick_reply_chosen'] == ('then' if before else 'now')
+        assert body['revision'] == (4 if before else 5)
+        assert conn.exec_driver_sql("SELECT count(*) FROM messages WHERE content_text='newer'").scalar_one() == 1
+        state = conn.exec_driver_sql('SELECT state FROM message_revision_splits WHERE delivery_id=?', (did,)).scalar_one()
+        assert state == ('retired' if before else 'witness')
+
+
 async def test_pending_receipt_is_frozen_at_authorized_send(bot, queue):
     """Exercise the real Web send in the pre-receipt gap, not a seeded freeze id."""
     from storage.agent_transcript import SQLiteTranscriptStore
@@ -346,7 +461,8 @@ async def test_later_speech_freezes_current_but_attributes_verified_older_target
     head = _head(engine)
     assert (head['message_id'], head['freeze_delivery_id'], head['revision']) == (later['id'], queue[0], 1)
     fact, = (await _input(engine, queue))[0].replies
-    assert (fact.case, fact.slots['id'], fact.slots['r'], fact.slots['k']) == ('stale_older', mid, 2, 3)
+    assert (fact.case, fact.slots['id'], fact.slots['r'], fact.slots['k']) == ('tap', mid, 2, 3)
+    assert not fact.slots['split']
     with engine.begin() as conn:
         _accept(conn, queue)
         assert not conn.exec_driver_sql("SELECT 1 FROM messages WHERE type='output'").first()
@@ -354,7 +470,7 @@ async def test_later_speech_freezes_current_but_attributes_verified_older_target
         assert json.loads(raw)['text'] == 'newer' and 'quick_reply_chosen' not in raw
 
 
-async def test_withdrawal_and_later_device_do_not_duplicate_or_overwrite_model(question, queue):
+async def test_withdrawal_and_later_device_do_not_duplicate_or_overwrite_model(bot, question, queue):
     engine, mid = question
     with engine.begin() as conn:
         tombstone = json.dumps(dict(kind='result', revision=3, withdrawn=True, text=''))
@@ -369,6 +485,7 @@ async def test_withdrawal_and_later_device_do_not_duplicate_or_overwrite_model(q
     assert _head(engine)['freeze_delivery_id'] == queue[0]
     facts = (await _input(engine, queue))[0].replies
     assert [fact.slots['r'] for fact in facts] == [2, 2]
+    assert [(fact.case, fact.slots['split']) for fact in facts] == [('withdrawn', True), ('withdrawn', False)]
     with engine.begin() as conn:
         _accept(conn, queue)
         raw, stamp = conn.exec_driver_sql('SELECT content_json,read_at FROM messages WHERE id=?', (mid,)).one()
@@ -376,6 +493,12 @@ async def test_withdrawal_and_later_device_do_not_duplicate_or_overwrite_model(q
         assert (body['revision'], body['text'], body['model'], body['seen_revision'], stamp) == (4, 'held', 'immutable', 2, 'seen')
         extra = conn.exec_driver_sql("SELECT content_json FROM messages WHERE type='output'").scalar_one()
         assert json.loads(extra) == {'kind': 'output', 'withdrawn': True, 'text': ''}
+    await persist_agent_message_async(bot, 'result', 'later', final_reply=True)
+    for held in (4, 1):
+        assert (await asyncio.to_thread(_post, mid, held=held, key=f'later-{held}')).status_code == 202
+        later, = (await _input(engine, queue[-1:]))[0].replies
+        assert (later.case, later.slots['r'], later.slots['k']) == (
+            ('withdrawn', 2, 3) if held == 4 else ('stale_older', 1, 3))
 
 
 async def test_send_probes_and_repair_are_bounded_and_off_adds_no_statement(question, queue):
@@ -393,11 +516,17 @@ async def test_send_probes_and_repair_are_bounded_and_off_adds_no_statement(ques
     try:
         assert (await asyncio.to_thread(_post, mid)).status_code == 202
         revision_replies.maintain(engine)
+        with engine.begin() as conn:
+            # Pin the real guarded suspension path, including the live-winner seek.
+            row = deliveries.get_delivery(conn, queue[0])
+            assert deliveries.cas_delivery(conn, row['id'], expected_version=row['version'], expected_states=('queued',),
+                values={'state': 'retired'}, history_event={'kind': 'retire', 'reason': 'internal_dispatch_unavailable'})
         with engine.connect() as conn:
             plans = [line[3] for sql, params in trace if sql.lstrip().upper().startswith('SELECT')
                      for line in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + sql, params).all()]
         assert not [p for p in plans if 'USE TEMP B-TREE' in p or ('SCAN ' in p and 'CONSTANT' not in p)]
-        for key in ('state_meta', 'message_revision_heads', 'message_revisions', 'messages', 'ix_message_revision_splits_pending'):
+        for key in ('state_meta', 'message_revision_heads', 'message_revisions', 'messages',
+                    'ix_message_revision_splits_pending', 'ix_message_answer_operations_winner'):
             assert any(key in line and 'SEARCH' in line for line in plans), plans
         _put(engine, False)
         trace.clear()
@@ -407,6 +536,73 @@ async def test_send_probes_and_repair_are_bounded_and_off_adds_no_statement(ques
         assert not (await _input(engine, queue[1:]))[0].replies
     finally:
         event.remove(engine, 'before_cursor_execute', capture)
+
+
+@pytest.mark.parametrize('r', [1, 2])
+@pytest.mark.parametrize('later', [False, True])
+async def test_restored_origin_outlives_its_head(bot, question, queue, r, later):
+    """New speech or a generation change cannot make a restored @1 silent or @2 latest."""
+    engine, mid = question
+    assert (await asyncio.to_thread(_post, mid, held=r)).status_code == 202
+    with engine.begin() as conn:
+        _accept(conn, queue)
+    if later:
+        await persist_agent_message_async(bot, 'result', 'later', final_reply=True)
+    else:
+        _put(engine, False)
+        _put(engine, True)
+    assert (await asyncio.to_thread(_post, mid, held=4, key='second')).status_code == 202
+    prepared, lines = await _input(engine, queue[1:])
+    fact, = prepared.replies
+    assert (fact.case, fact.slots['id'], fact.slots['r'], fact.slots['k']) == ('stale_older', mid, r, 3)
+    assert lines[0].startswith('[Reply ') and 'latest' not in lines[0]
+
+
+async def test_split_and_later_tap_match_supplied_f8_from_admission(question, queue, monkeypatch):
+    """F8: a second member can be a tap without owning another split or tail."""
+    from core import revision_reply_lines
+
+    engine, mid = question
+    assert (await asyncio.to_thread(_post, mid)).status_code == 202
+    assert (await asyncio.to_thread(_post, mid, held=4, tap=True, key='button')).status_code == 202
+    prepared, _ = await _input(engine, queue)
+    assert [(fact.case, fact.slots['split']) for fact in prepared.replies] == [('split', True), ('tap', False)]
+    fixtures = json.loads((Path(__file__).parent / 'fixtures' / 'revision_reply.json').read_text())
+    f8 = next(item for item in fixtures['fixtures'] if item['name'] == 'F8')
+    for variant, expected in f8['expected'].items():
+        monkeypatch.setattr(revision_reply_lines, 'DEFAULT_SET', variant)
+        lines = prepared.render('then', None).splitlines()
+        for i, member in enumerate(f8['members']):
+            sample = member['slots']
+            line = expected[i].replace(sample['id'], mid).replace(sample['first_line'], 'held')
+            assert lines[i] == line.replace(sample['T'], prepared.replies[i].slots['T'])
+
+
+@pytest.mark.parametrize('later', [False, True])
+async def test_never_revised_tap_keeps_pending_and_newer_fences(bot, queue, later):
+    """No attribution line for @1: a stale Yes must not answer the next question."""
+    engine = get_cached_sqlite_engine()
+    _put(engine, True)
+    item = await persist_agent_message_async(bot, 'result', 'first', quick_replies=['then'], final_reply=True)
+    if later:
+        await persist_agent_message_async(bot, 'result', 'other', final_reply=True)
+    else:
+        assert (await asyncio.to_thread(_post, item['id'], held=1, key='pending')).status_code == 202
+    response = await asyncio.to_thread(_post, item['id'], held=1, tap=True)
+    assert response.status_code == 409 and response.get_json()['answer']['outcome'] == 'stale'
+    assert len(queue) == (0 if later else 1)
+
+
+async def test_unfrozen_older_withdrawal_does_not_claim_held_words_remain(bot, question, queue):
+    engine, mid = question
+    with engine.begin() as conn:
+        body = json.dumps(dict(kind='result', revision=3, withdrawn=True, text=''))
+        conn.exec_driver_sql('UPDATE message_revisions SET display_json=? WHERE message_id=? AND revision=3', (body, mid))
+        conn.exec_driver_sql("UPDATE messages SET content_json=?, content_text='' WHERE id=?", (body, mid))
+    await persist_agent_message_async(bot, 'result', 'next', final_reply=True)
+    assert (await asyncio.to_thread(_post, mid)).status_code == 202
+    fact, = (await _input(engine, queue))[0].replies
+    assert fact.case == 'stale_older' and not fact.slots['split']
 
 
 def test_reply_formatter_supplied_cases():
