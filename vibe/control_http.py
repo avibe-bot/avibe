@@ -1,6 +1,8 @@
 """Reuse control-plane connections, never request identity or responses."""
 
 import threading
+import weakref
+from contextlib import suppress
 from http.cookiejar import DefaultCookiePolicy
 
 import requests
@@ -17,6 +19,12 @@ class DiscardCookies(DefaultCookiePolicy):
 _worker = threading.local()
 
 
+def _close_adapters(adapters: tuple[requests.adapters.BaseAdapter, ...]) -> None:
+    for adapter in adapters:
+        with suppress(Exception):
+            adapter.close()
+
+
 def _session() -> requests.Session:
     # Session is mutable. Keep one small pool per worker, with Requests' normal
     # environment, proxy and TLS settings and no session-level credentials.
@@ -26,6 +34,8 @@ def _session() -> requests.Session:
         session.cookies.set_policy(DiscardCookies())
         for scheme in ('https://', 'http://'):
             session.mount(scheme, requests.adapters.HTTPAdapter(pool_connections=2, pool_maxsize=4, max_retries=0))
+        # A bound session.close callback would keep the worker's session alive.
+        weakref.finalize(session, _close_adapters, tuple(session.adapters.values()))
         _worker.session = session
     return session
 

@@ -122,6 +122,8 @@ def test_unary_windows_descriptor_rotation_and_shutdown(monkeypatch):
 
     async def close(mock):
         closed.append(mock)
+        # Cleanup must not abort a replacement request or mask a stale reply.
+        raise RuntimeError("close failed")
 
     monkeypatch.setattr(internal_client, "_platform_name", lambda: "nt")
     monkeypatch.setattr(control_ipc, "resolve_client_endpoint", resolve)
@@ -617,6 +619,24 @@ def test_turn_state_os_error_raises_unavailable(tmp_path, socket_path):
             asyncio.run(internal_client.turn_state("ses_x", socket_path=sock))
 
     assert "Operation not supported" in str(exc.value)
+
+
+@pytest.mark.parametrize(("failure", "expected"), [
+    (httpx.RemoteProtocolError, internal_client.InternalServerUnavailable),
+    (httpx.ReadError, internal_client.InternalServerUnavailable),
+    (httpx.WriteError, internal_client.InternalServerUnavailable),
+    (httpx.ConnectTimeout, internal_client.InternalServerUnavailable),
+    (httpx.PoolTimeout, internal_client.InternalServerTimeout),
+    (httpx.WriteTimeout, internal_client.InternalServerTimeout),
+])
+def test_turn_state_translates_transport_failures(socket_path, monkeypatch, failure, expected):
+    def fail(request):
+        raise failure("turn probe failed")
+
+    monkeypatch.setattr(internal_client, "_async_transport", lambda _: httpx.MockTransport(fail))
+    with pytest.raises(expected, match="turn probe failed") as caught:
+        asyncio.run(internal_client.turn_state("ses_x", socket_path=socket_path))
+    assert isinstance(caught.value.__cause__, failure)
 
 
 def test_turn_state_uses_short_timeout(tmp_path, socket_path):

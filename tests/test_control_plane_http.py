@@ -1,13 +1,40 @@
 """Exercise the live request boundaries, not just mocked HTTP responses."""
 
+import gc
 import threading
+import weakref
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
 import pytest
 import requests
 
-from vibe import permissions, remote_access
+from vibe import control_http, permissions, remote_access
+
+
+def test_worker_exit_closes_both_adapters_without_retaining_session(monkeypatch):
+    adapters = []
+    closed = []
+    refs = []
+    original = requests.adapters.HTTPAdapter.close
+
+    def close(adapter):
+        closed.append(adapter)
+        original(adapter)
+
+    def worker():
+        session = control_http._session()
+        adapters.extend(session.adapters.values())
+        refs.append(weakref.ref(session))
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, 'close', close)
+    thread = threading.Thread(target=worker)
+    thread.start()
+    thread.join()
+    gc.collect()
+    assert refs[0]() is None
+    assert len(adapters) == 2
+    assert all(closed.count(adapter) == 1 for adapter in adapters)
 
 
 def test_control_requests_reuse_tcp_not_credentials(monkeypatch):

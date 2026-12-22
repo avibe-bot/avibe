@@ -202,7 +202,11 @@ class _UnaryClient:
             if self.reaper is not asyncio.current_task():
                 self.reaper.cancel()
         if not self.active and not self.client.is_closed:
-            await self.client.aclose()
+            try:
+                await self.client.aclose()
+            except Exception:
+                # Cleanup must not replace a probe result or abort a new generation.
+                logger.debug("Failed to close retired control IPC client", exc_info=True)
 
 
 async def _unary_get(path: str, socket_path: Optional[Path], timeout: httpx.Timeout) -> httpx.Response:
@@ -1388,14 +1392,14 @@ async def send_now(
 async def turn_state(session_id: str, *, socket_path: Optional[Path] = None) -> dict[str, Any]:
     """Query whether a turn is in flight for ``session_id`` so a freshly loaded /
     reconnected Chat page can restore its Stop/working state. Returns
-    ``{status_code, body}``; raises ``InternalServerUnavailable`` on socket
-    failure so the route can degrade (assume idle)."""
+    ``{status_code, body}``; socket failures become ``InternalServerUnavailable``
+    and non-connect timeouts become ``InternalServerTimeout`` so routes can degrade."""
 
     try:
         resp = await _unary_get(f"/internal/turn-state/{session_id}", socket_path, httpx.Timeout(1.0, connect=0.2))
-    except httpx.ReadTimeout as exc:
+    except (httpx.ReadTimeout, httpx.WriteTimeout, httpx.PoolTimeout) as exc:
         raise InternalServerTimeout(str(exc)) from exc
-    except _SOCKET_CONNECT_ERRORS as exc:
+    except _SOCKET_ERRORS as exc:
         raise InternalServerUnavailable(str(exc)) from exc
     return {"status_code": resp.status_code, "body": resp.json() if resp.content else {}}
 
