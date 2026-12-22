@@ -144,7 +144,6 @@ def _verified_socket(socket_path: Optional[Path]) -> tuple[Path, os.stat_result]
     return target, info
 
 
-_ORIGINAL_ASYNC_CLIENT = httpx.AsyncClient
 # An open socket can itself hold the event loop alive. Only active callers and
 # the loop's idle timer task own a strong reference, never this registry.
 _unary_clients: weakref.WeakValueDictionary[int, _UnaryClient] = weakref.WeakValueDictionary()
@@ -221,15 +220,6 @@ async def _unary_get(path: str, socket_path: Optional[Path], timeout: httpx.Time
     for attempt in range(2):
         key = await asyncio.to_thread(_resolve_generation, socket_path)
         endpoint, _ = key
-        if httpx.AsyncClient is not _ORIGINAL_ASYNC_CLIENT:
-            async with httpx.AsyncClient(
-                transport=_async_transport(endpoint), base_url=endpoint.base_url,
-                headers=endpoint.headers, timeout=timeout,
-            ) as client:
-                response = await client.get(path)
-                _validate_response(response, endpoint)
-                return response
-
         holder = _unary_clients.get(id(loop))
         previous = None
         if holder is None or holder.loop() is not loop or holder.key != key:

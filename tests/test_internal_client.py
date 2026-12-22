@@ -597,28 +597,17 @@ def test_notify_vault_request_created_sync_round_trip(tmp_path, socket_path):
     assert result["body"] == {"ok": True, "queued": True}
 
 
-def test_turn_state_os_error_raises_unavailable(tmp_path, socket_path):
+def test_turn_state_os_error_raises_unavailable(monkeypatch, socket_path):
     """Socket files can exist on Docker Desktop bind mounts while connection
     operations raise platform ``OSError`` values (for example errno 95). The UI
     route must see the same unavailable signal as a missing socket and degrade
     instead of returning 500."""
-    sock = socket_path
+    def unsupported(request):
+        raise OSError(95, "Operation not supported")
 
-    class FailingClient:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_args):
-            return None
-
-        async def get(self, _path):
-            raise OSError(95, "Operation not supported")
-
-    with patch("vibe.internal_client.httpx.AsyncClient", return_value=FailingClient()):
-        with pytest.raises(internal_client.InternalServerUnavailable) as exc:
-            asyncio.run(internal_client.turn_state("ses_x", socket_path=sock))
-
-    assert "Operation not supported" in str(exc.value)
+    monkeypatch.setattr(internal_client, "_async_transport", lambda _: httpx.MockTransport(unsupported))
+    with pytest.raises(internal_client.InternalServerUnavailable, match="Operation not supported"):
+        asyncio.run(internal_client.turn_state("ses_x", socket_path=socket_path))
 
 
 @pytest.mark.parametrize(("failure", "expected"), [
@@ -639,29 +628,24 @@ def test_turn_state_translates_transport_failures(socket_path, monkeypatch, fail
     assert isinstance(caught.value.__cause__, failure)
 
 
-def test_turn_state_uses_short_timeout(tmp_path, socket_path):
-    sock = socket_path
-    captured: dict = {}
+def test_turn_state_uses_short_timeout(monkeypatch, socket_path):
+    def slow(request):
+        timeout = request.extensions["timeout"]
+        if request.url.path == "/internal/health":
+            assert timeout["connect"] == 1.0 and timeout["read"] == 2.0
+            return httpx.Response(200, json={"ok": True, "service": "vibe-remote-internal", "version": 1})
+        assert timeout["connect"] == 0.2 and timeout["read"] == 1.0
+        raise httpx.ReadTimeout("slow internal turn-state")
 
-    class CapturingClient:
-        def __init__(self, *args, **kwargs):
-            captured["timeout"] = kwargs.get("timeout")
+    monkeypatch.setattr(internal_client, "_async_transport", lambda _: httpx.MockTransport(slow))
 
-        async def __aenter__(self):
-            return self
+    async def exercise():
+        # A previous health probe must not leave its longer deadline on the shared client.
+        assert await internal_client.health_identity(socket_path)
+        with pytest.raises(internal_client.InternalServerTimeout, match="slow internal turn-state"):
+            await internal_client.turn_state("ses_x", socket_path=socket_path)
 
-        async def __aexit__(self, *_args):
-            return None
-
-        async def get(self, _path):
-            raise httpx.ReadTimeout("slow internal turn-state")
-
-    with patch("vibe.internal_client.httpx.AsyncClient", CapturingClient):
-        with pytest.raises(internal_client.InternalServerTimeout):
-            asyncio.run(internal_client.turn_state("ses_x", socket_path=sock))
-
-    assert captured["timeout"].connect == 0.2
-    assert captured["timeout"].read == 1.0
+    asyncio.run(exercise())
 
 
 def test_socket_verifier_accepts_umask_created_owner_only_mode(socket_path) -> None:
