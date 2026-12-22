@@ -49,8 +49,10 @@ input, model message, Run or notification. Never rebuild a deleted source.
 A queue or ambiguous receipt keeps the split. A final retirement releases the
 newer display without inventing a user. A retryable composer rejection instead
 restores the newer display on the original row; reclaiming the same key
-re-pins the held version. Both rewrites require this Delivery's frozen head
-and no acknowledged or pending answer winner. If overtaken, suspension
+re-pins the held version. Both rewrites require this Delivery's frozen head,
+no second owner reservation and no acknowledged or pending answer winner.
+A second reservation marks the head shared even if the input later retires.
+Replaying or reclaiming the original Delivery does not. If overtaken, suspension
 publishes once instead; reclaim keeps only the witness. A restored display
 and its immediate predecessor retain both original versions even after later
 speech. Unrevised questions still require ordinary freshness checks.

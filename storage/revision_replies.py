@@ -156,6 +156,13 @@ class Admission:
             elif frozen:
                 conn.exec_driver_sql('''UPDATE messages SET content_json=json_remove(content_json,'$.revising','$.revising_until')
                     WHERE id=? AND session_id=? AND json_type(content_json,'$.revising') IS NOT NULL''', (mid, self.sid))
+        elif self.head and self.head['freeze_delivery_id'] != did and self.head['reason'] is None:
+            # Another reply now relies on this display. Even if it retires,
+            # the original Delivery can no longer undo or re-pin the split.
+            _one(conn.exec_driver_sql('''
+                UPDATE message_revision_heads SET reason='shared'
+                WHERE session_id=? AND message_id=? AND freeze_delivery_id=? AND reason IS NULL
+            ''', (self.sid, mid, self.head['freeze_delivery_id'])))
         kind = 'choice_unverified' if self.unverified else ('choice' if answer.quick else 'text') if answer else None
         _one(conn.exec_driver_sql('''
             INSERT INTO message_revision_splits(delivery_id,session_id,message_id,answered_message_id,answered_revision,
@@ -295,12 +302,12 @@ def _successor(conn, split, at, user_id=None, ordinal=0):
 
 
 def _owns_unanswered_head(conn, split):
-    # Either an acknowledged choice (including an empty text marker) or an
-    # admitted answer awaiting its ACK prevents a late rewrite of the block.
+    # A second reply shares the fence. Keep both button checks too: a tap
+    # while disabled leaves no shared marker and its ACK may still be pending.
     return conn.exec_driver_sql('''
         SELECT 1 FROM message_revision_heads h JOIN messages m ON m.id=h.message_id AND m.session_id=h.session_id
         WHERE h.session_id=? AND h.message_id=? AND h.freeze_delivery_id=? AND h.state IN ('live','withdrawn')
-          AND json_extract(m.content_json,'$.quick_reply_chosen') IS NULL
+          AND h.reason IS NULL AND json_extract(m.content_json,'$.quick_reply_chosen') IS NULL
           AND NOT EXISTS (
               SELECT 1 FROM message_answer_operations a JOIN message_deliveries d ON d.id=a.delivery_id
               WHERE a.session_id=h.session_id AND a.request_id=h.message_id AND a.delivery_id IS NOT NULL

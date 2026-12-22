@@ -119,6 +119,7 @@ async def test_admission_freezes_before_queued_start_and_recovery_posts_one_succ
     engine.dispose()  # lose the ACK and reconnect using the file, not cached objects
     replay = await asyncio.to_thread(_post, mid, tap=tap, held=3)
     assert replay.status_code in (200, 202) and queue == [did]
+    assert _head(engine)['reason'] is None  # A replay is not a second reply.
     with engine.begin() as conn:
         _accept(conn, [did])
         rows = conn.exec_driver_sql('SELECT id,author,type,content_text,read_at,metadata_json,context_seq FROM messages '
@@ -383,31 +384,46 @@ async def test_rejected_composer_reclaims_same_split_monotonically(question, que
     assert _head(engine)['revision'] == 5
     assert (await asyncio.to_thread(_post, mid, held=3)).status_code == 202
     assert queue == [did] and _head(engine)['revision'] == 6
+    assert _head(engine)['reason'] is None  # Nor is reclaiming the original Delivery.
     with engine.begin() as conn:
         assert conn.exec_driver_sql('SELECT content_text FROM messages WHERE id=?', (mid,)).scalar_one() == 'held'
         _accept(conn, queue)
         assert conn.exec_driver_sql("SELECT content_text FROM messages WHERE type='output'").all() == [('newer',)]
 
 
-@pytest.mark.parametrize('intervene', ['tap_before_reject', 'tap_before_reclaim', 'winner_before_ack', 'speech_before_reclaim'])
+@pytest.mark.parametrize('intervene', [
+    'tap_before_reject', 'tap_before_reclaim', 'winner_before_ack', 'speech_before_reclaim',
+    'plain_before_reject', 'plain_before_reclaim', 'retired_plain_before_reclaim',
+])
 async def test_rejection_never_overwrites_an_answer_or_a_superseded_message(bot, question, queue, monkeypatch, intervene):
     """The normal 502 test has no device racing the suspend or reclaim."""
     from vibe import internal_client
     engine, mid = question
     enqueue = internal_client.dispatch_async
-    before = intervene == 'tap_before_reject'
+    before = intervene.endswith('_before_reject')
+    plain = 'plain' in intervene
+
     async def unavailable(payload):
         if before:
             # The first HTTP request has committed the freeze but has no dispatch receipt yet.
-            monkeypatch.setattr(internal_client, 'dispatch_async', enqueue)
-            tap = await asyncio.to_thread(_post, mid, key='tap', held=4, tap=True)
-            assert tap.status_code == 202
+            patch.setattr(internal_client, 'dispatch_async', enqueue)
+            second = await asyncio.to_thread(_post, mid, key='second', held=4, tap=not plain)
+            assert second.status_code == 202
         raise internal_client.InternalServerUnavailable('not connected')
     with monkeypatch.context() as patch:
         patch.setattr(internal_client, 'dispatch_async', unavailable)
         assert (await asyncio.to_thread(_post, mid)).status_code == 502
     did = _head(engine)['freeze_delivery_id']
-    if intervene in ('tap_before_reclaim', 'winner_before_ack'):
+    if plain and before:
+        assert _head(engine)['revision'] == 4  # The 502 itself cannot suspend over device two.
+    if plain and not before:
+        assert (await asyncio.to_thread(_post, mid, key='second', held=5, text='another reply')).status_code == 202
+        if intervene == 'retired_plain_before_reclaim':
+            with engine.begin() as conn:
+                assert deliveries.retire_queued(conn, SID, queue[0])
+    elif intervene in ('tap_before_reclaim', 'winner_before_ack'):
+        # An off-switch tap leaves no shared marker: both answer guards still matter.
+        _put(engine, False)
         if intervene == 'winner_before_ack':
             # Simulate a lost HTTP receipt after the winner was durably admitted.
             async def lost_ack(payload):
@@ -425,12 +441,20 @@ async def test_rejection_never_overwrites_an_answer_or_a_superseded_message(bot,
     if intervene == 'winner_before_ack':
         replay = await asyncio.to_thread(_post, mid, key='tap', held=5, tap=True, text='now')
         assert replay.get_json()['answer']['original_outcome'] == 'accepted'
+    if plain:
+        with engine.connect() as conn:
+            display = conn.exec_driver_sql("SELECT content_text,json_extract(content_json,'$.revision') "
+                                           'FROM messages WHERE id=?', (mid,)).one()
+            assert display == (('held', 4) if before else ('newer', 5))
+        assert (_head(engine)['freeze_delivery_id'], _head(engine)['reason']) == (did, 'shared')
     fact, = (await _input(engine, [did]))[0].replies
     assert fact.case == 'stale_older' and not fact.slots['split']
     with engine.begin() as conn:
         _accept(conn, [did])
         body = json.loads(conn.exec_driver_sql('SELECT content_json FROM messages WHERE id=?', (mid,)).scalar_one())
-        if intervene != 'speech_before_reclaim':
+        if plain:
+            assert (body['text'], body['revision']) == display
+        elif intervene != 'speech_before_reclaim':
             assert body['quick_reply_chosen'] == ('then' if before else 'now')
         assert body['revision'] == (4 if before else 5)
         assert conn.exec_driver_sql("SELECT count(*) FROM messages WHERE content_text='newer'").scalar_one() == 1
@@ -521,7 +545,11 @@ async def test_send_probes_and_repair_are_bounded_and_off_adds_no_statement(ques
             row = deliveries.get_delivery(conn, queue[0])
             assert deliveries.cas_delivery(conn, row['id'], expected_version=row['version'], expected_states=('queued',),
                 values={'state': 'retired'}, history_event={'kind': 'retire', 'reason': 'internal_dispatch_unavailable'})
+        assert (await asyncio.to_thread(_post, mid, key='second', held=5)).status_code == 202
         with engine.connect() as conn:
+            shared, = [(sql, params) for sql, params in trace if "SET reason='shared'" in sql]
+            assert any('SEARCH message_revision_heads' in line[3] and 'session_id=?' in line[3]
+                       for line in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + shared[0], shared[1]).all())
             plans = [line[3] for sql, params in trace if sql.lstrip().upper().startswith('SELECT')
                      for line in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + sql, params).all()]
         assert not [p for p in plans if 'USE TEMP B-TREE' in p or ('SCAN ' in p and 'CONSTANT' not in p)]
@@ -533,7 +561,7 @@ async def test_send_probes_and_repair_are_bounded_and_off_adds_no_statement(ques
         assert (await asyncio.to_thread(_post, mid, key='off')).status_code == 202
         relevant = [sql for sql, params in trace if '_revision_setting' in sql or 'message_revision' in sql]
         assert len(relevant) == 1 and 'agent_sessions' in relevant[0] and 'state_meta' in relevant[0]
-        assert not (await _input(engine, queue[1:]))[0].replies
+        assert not (await _input(engine, queue[-1:]))[0].replies
     finally:
         event.remove(engine, 'before_cursor_execute', capture)
 
