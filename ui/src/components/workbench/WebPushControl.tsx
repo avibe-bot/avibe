@@ -17,6 +17,7 @@ import {
 } from '@/lib/webPush';
 import { hasNativeCapability, nativePushStatus } from '@/lib/native';
 import { onPageReactivated } from '@/lib/pageActivity';
+import { normalBlockedKey } from './webPushNormalBlocked';
 
 type Status = 'checking' | WebPushReconcileStatus;
 type DisableFeedback = 'not_saved';
@@ -171,14 +172,10 @@ export const WebPushControl: React.FC = () => {
         const blocked = result.normal_delivery;
         if (blocked && blocked.authorized === false) {
           // The channel works, but the normal-path authorization gate would
-          // currently skip this owner — explain which gate decided.
+          // currently skip this owner: say so in one plain sentence.
           showToast(
             `${t('workbench.inbox.notifications.testSent')} — ${t(
-              'workbench.inbox.notifications.normalBlocked',
-              {
-                disposition: blocked.disposition ?? 'unknown',
-                policy: blocked.policy ?? 'unknown',
-              },
+              normalBlockedKey(blocked.disposition, blocked.policy),
             )}`,
             'warning',
           );

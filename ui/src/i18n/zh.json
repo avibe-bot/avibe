@@ -5176,7 +5176,14 @@
         "testSent": "测试通知已发送",
         "testFailed": "测试通知发送失败",
         "testRegistering": "还在登记这台设备，稍等一下再试",
-        "normalBlocked": "但普通通知当前会跳过你（{{policy}} 策略：{{disposition}}）"
+        "normalBlocked": {
+          "signInAgain": "但普通通知现在不会发给你：这台设备的登录信息需要更新，请重新登录。",
+          "checkLater": "但普通通知现在可能发不到你：暂时无法确认你的访问权限，请稍后再试。",
+          "revoked": "但普通通知现在不会发给你：这台设备的登录已不适用于当前这个 Avibe，请重新登录。",
+          "revokedOrganization": "但普通通知现在不会发给你：你的访问权限有变动，这台设备的登录已失效，请重新登录。",
+          "unavailable": "但普通通知现在可能发不到你：Avibe 暂时无法确认这台设备的登录，请稍后再试。",
+          "other": "但普通通知现在可能发不到你。可以试试在这台设备上重新登录。"
+        }
       },
       "navUnread": "收件箱，{{count}} 条未读",
       "navRequests_one": "收件箱，{{count}} 个待处理请求",

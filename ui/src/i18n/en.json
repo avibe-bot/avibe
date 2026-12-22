@@ -5176,7 +5176,14 @@
         "testSent": "Test notification sent",
         "testFailed": "Test notification failed",
         "testRegistering": "Still registering this device; try again in a moment",
-        "normalBlocked": "normal notifications are currently skipped for you ({{policy}} policy: {{disposition}})"
+        "normalBlocked": {
+          "signInAgain": "But normal notifications are not reaching you right now: this device's sign-in needs to be refreshed. Sign in again.",
+          "checkLater": "But normal notifications may not reach you right now: your access could not be checked just now. Try again in a moment.",
+          "revoked": "But normal notifications are not reaching you right now: this device's sign-in no longer matches this Avibe. Sign in again.",
+          "revokedOrganization": "But normal notifications are not reaching you right now: your access has changed, so this device's sign-in is no longer valid. Sign in again.",
+          "unavailable": "But normal notifications may not reach you right now: Avibe cannot confirm this device's sign-in at the moment. Try again in a moment.",
+          "other": "But normal notifications may not reach you right now. Signing in again on this device may help."
+        }
       },
       "navUnread": "Inbox, {{count}} unread",
       "navRequests_one": "Inbox, {{count}} pending request",
