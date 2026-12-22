@@ -4197,16 +4197,11 @@ class ScheduledTaskService:
         # * an INBOX CARD (``list_inbox_sessions`` accepts a terminal ``notify``) and the
         #   ``inbox.session.updated`` realtime event that patches an open browser — the
         #   two surfaces the plan's "readable inbox row" is about;
-        # * a LOCAL Web Push, via ``maybe_notify_inbox_message``.
-        #
-        # Residuals, all three properties of pre-existing policy rather than of this rung:
-        # the notice does NOT bump the unread badge (``notify`` carries no ``unread`` in
-        # ``vibe/message_types.json`` and the unread counts are ``result``-only, on purpose
-        # — a failure report is not an unread reply); it is NOT reachable by message
-        # search, which is also ``result``-scoped; and on a REMOTE-ACCESS install push can
-        # find no owner to address, because owner resolution falls back to the local user
-        # only while remote access is off (``core/web_push_notifications.py``). The inbox
-        # card and the realtime event are unaffected by all three.
+        # * Web Push for failures on a positively unbound install. On a
+        #   paired install only explicitly marked last-resort replays may
+        #   reach the verified instance Owner; the general rung below does
+        #   not grant that authority. Neither route requires a push receipt
+        #   to retain the Inbox card and its realtime event.
         #
         # WHEN. UNCONDITIONALLY, ONCE, LAST. One distinct workspace-notifications rung
         # after every person/context target, on every attempt, whether or not the four

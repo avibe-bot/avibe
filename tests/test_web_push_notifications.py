@@ -665,6 +665,386 @@ def test_maybe_notify_inbox_message_skips_non_notifiable(monkeypatch):
     assert calls == []
 
 
+@pytest.fixture
+def workspace_push(monkeypatch, tmp_path, request):
+    from types import SimpleNamespace
+    from storage import device_push_registry, remote_access_authorization_service as grants
+    from storage.agent_session_rows import resolve_workspace_notice_session
+    from vibe import permissions
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    kind = getattr(request, "param", "personal")
+    config = _paired_revision_config(41, instance_kind=kind)
+    config.remote_access.vibe_cloud.session_secret = "test-registry-key"
+    config.save()
+    ensure_sqlite_state()
+    assert remote_access.binding_is_ready(config)
+    engine = create_sqlite_engine()
+    user_key = "remote:alice"
+    sent = []
+    projection = {"instance": {"id": "inst-push"}, "access": {"owner": {"user_id": "alice", "role": "owner"}}}
+    issuer = SimpleNamespace(source="live", projection=projection)
+    monkeypatch.setattr(permissions, "get_current_permissions", lambda config: issuer)
+    monkeypatch.setattr(web_push_notifications, "WEB_PUSH_NOTIFICATION_DELAY_SECONDS", 0)
+    monkeypatch.setattr("core.web_push.send_web_push", lambda **kwargs: sent.append(kwargs))
+    claims = dict(vibe_instance_role="owner", vibe_instance_access_source="owner",
+                  vibe_instance_id="inst-push", vibe_instance_kind=kind,
+                  vibe_instance_authorization_revision=41, claims_issued_at=1700000000)
+
+    def grant(**changes):
+        grants.upsert_scoped(reference=None, instance_id="inst-push", subject="alice", email="alice@example.test",
+                             scope_kind="instance", scope_ref="inst-push", authorization_state="current",
+                             claims={**claims, **changes}, last_checked_at=1700000000, updated_at=1700000000)
+
+    grant()
+    with engine.begin() as conn:
+        sid = resolve_workspace_notice_session(conn)
+        _upsert_subscriptions(conn, "local", "remote:bob")
+        sub = web_push_service.upsert_subscription(conn, user_key=user_key, payload={
+            "endpoint": "https://push.example.test/a", "keys": {"auth": "test", "p256dh": "key"},
+        })
+        device_push_registry.attest(conn, sub, "s", remote_access.device_binding(config), "alice", "phone",
+                                    "alice@example.test", "owner")
+
+    def notice(*, session=sid, scope=None, marked=True, **extra):
+        metadata = {"event": "backend_failure", "replayed": True}
+        if marked:
+            metadata["workspace_creator_session_id"] = ""
+        with engine.begin() as conn:
+            msg = messages_service.append(conn, scope_id=scope, session_id=session, platform="avibe", author="agent",
+                                          source="agent", message_type="notify", text="x" * 260,
+                                          metadata={**metadata, **extra})
+        return {"message_id": msg["id"], "session_id": session, "title": "title"}
+
+    yield SimpleNamespace(config=config, issuer=issuer, engine=engine, sent=sent, grant=grant, notice=notice, claims=claims,
+                          sub=sub, sid=sid, send=web_push_notifications._send_to_enabled_subscriptions)
+    engine.dispose()
+
+
+@pytest.mark.parametrize("workspace_push", ["personal", "organization"], indirect=True)
+def test_workspace_last_resort_push(workspace_push, monkeypatch):
+    """HFR-515: only the marked last resort, never a general missing-owner fallback."""
+    w = workspace_push
+    with w.engine.begin() as conn:
+        scope = _push_session_fixture(conn, scope_native_id="proj", session_id="ordinary", title="test",
+                                      now="2026-07-11T00:00:00Z")
+    w.send(w.notice(session="ordinary", scope=scope))
+    w.send(w.notice(replayed=False))
+    w.send(w.notice(marked=False))
+    assert not w.sent
+    # Exercise the existing per-endpoint dedupe with overlapping selection.
+    select_enabled = web_push_service.list_enabled
+    monkeypatch.setattr(web_push_service, "list_enabled", lambda *a, **kw: select_enabled(*a, **kw) * 2)
+    for creator in ("", "ses-creator"):
+        w.send(w.notice(workspace_creator_session_id=creator))
+    assert [x["subscription"]["user_key"] for x in w.sent] == ["remote:alice"] * 2
+    assert w.sent[0]["payload"]["body"] == "x" * 240
+
+
+@pytest.mark.parametrize("case", ["member", "viewer", "delegate", "revoked", "cache", "down", "email_only",
+                                  "wrong_instance", "wrong_subject", "unlinked", "wrong_binding", "wrong_device",
+                                  "no_subscription", "muted", "read", "disabled_cloud"])
+def test_workspace_push_requires_current_owner(workspace_push, case, monkeypatch):
+    from storage.models import remote_access_authorizations as grants, remote_device_push_links as links
+    from vibe import permissions
+
+    w = workspace_push
+    payload = w.notice()
+    if case in {"member", "viewer"}:
+        w.grant(vibe_instance_role=case)
+    elif case == "delegate":
+        w.grant(vibe_instance_access_source="email")
+    elif case == "cache":
+        w.issuer.source = "cache"
+    elif case == "down":
+        def offline(config):
+            raise OSError("unreachable")
+        monkeypatch.setattr(permissions, "get_current_permissions", offline)
+    elif case == "email_only":
+        w.issuer.projection["access"]["owner"] = {"email": "alice@example.test"}
+    elif case == "wrong_instance":
+        w.issuer.projection["instance"]["id"] = "other"
+    elif case == "wrong_subject":
+        w.issuer.projection["access"]["owner"]["user_id"] = "bob"
+    elif case == "disabled_cloud":
+        w.config.remote_access.vibe_cloud.enabled = False
+        w.config.save()
+    elif case == "muted":
+        monkeypatch.setattr("core.notification_preferences.category_is_loud", lambda *args: False)
+    else:
+        with w.engine.begin() as conn:
+            if case == "revoked":
+                conn.execute(grants.update().values(authorization_state="revoked"))
+            elif case == "unlinked":
+                conn.execute(links.delete())
+            elif case == "wrong_binding":
+                conn.execute(links.update().values(binding="old"))
+            elif case == "wrong_device":
+                conn.execute(links.update().values(push_id="other"))
+            elif case == "no_subscription":
+                web_push_service.disable_subscription(conn, endpoint=w.sub["endpoint"])
+            else:
+                assert case == "read"
+                conn.execute(messages.update().where(messages.c.id == payload["message_id"]).values(read_at="now"))
+    w.send(payload)
+    assert not w.sent
+    reasons = {"disabled_cloud": "workspace_remote_disabled", "down": "workspace_issuer_unavailable",
+               "revoked": "workspace_grant_unavailable", "delegate": "workspace_not_owner",
+               "unlinked": "workspace_device_unlinked", "email_only": "workspace_owner_subject_missing"}
+    attempt = web_push_notifications.recent_delivery_dispositions()[0]
+    if case in reasons:
+        assert attempt["reason"] == reasons[case]
+    elif case == "no_subscription":
+        assert attempt["disposition"] == "no_subscription"
+
+
+@pytest.mark.parametrize("workspace_push", ["organization"], indirect=True)
+@pytest.mark.parametrize("change", ["binding", "claims", "revision", "subscription", "device", "pause", "read"])
+def test_workspace_push_rechecks_under_delivery_lock(workspace_push, monkeypatch, change):
+    from contextlib import contextmanager
+    from storage.models import remote_device_push_links as links
+
+    w = workspace_push
+    locked = []
+    lock = web_push_notifications._owner_delivery_lock
+
+    @contextmanager
+    def changed(key):
+        with lock(key):
+            locked.append(key)
+            if change == "binding":
+                w.config.remote_access.vibe_cloud.session_secret = "different-test-key"
+                w.config.save()
+            elif change == "claims":
+                w.grant(vibe_instance_access_source="email")
+            elif change == "revision":
+                remote_access._replace_authorization_revision(w.config, 42)
+            else:
+                with w.engine.begin() as conn:
+                    if change == "read":
+                        conn.execute(messages.update().where(messages.c.id == payload["message_id"]).values(read_at="now"))
+                    elif change == "pause":
+                        from storage.device_functions import preference
+                        preference(conn, remote_access.device_binding(w.config), "alice", "phone", notifications_on=0)
+                    elif change == "device":
+                        conn.execute(links.update().values(device_id="replacement"))
+                    else:
+                        web_push_service.disable_subscription(conn, endpoint=w.sub["endpoint"])
+            yield
+
+    monkeypatch.setattr(web_push_notifications, "_owner_delivery_lock", changed)
+    payload = w.notice()
+    w.send(payload)
+    assert locked == ["remote:alice"]
+    assert not w.sent
+    attempt = web_push_notifications.recent_delivery_dispositions()[0]
+    if change == "read":
+        assert attempt["disposition"] == "suppressed_read"
+        return
+    assert attempt["disposition"] == "authorization_refresh_required"
+    if change == "revision":
+        assert attempt["reason"] == "workspace_authorization_changed"
+    if change == "pause":
+        assert attempt["reason"] == "workspace_device_changed"
+
+
+@pytest.mark.parametrize("fail_at", [1, 2])
+def test_workspace_link_error_is_recorded(workspace_push, monkeypatch, fail_at):
+    original = web_push_notifications.linked_push_device
+    calls = 0
+
+    def busy(*args):
+        nonlocal calls
+        calls += 1
+        if calls == fail_at:
+            raise RuntimeError("unavailable")
+        return original(*args)
+
+    monkeypatch.setattr(web_push_notifications, "linked_push_device", busy)
+    workspace_push.send(workspace_push.notice())
+    assert not workspace_push.sent
+    attempt = web_push_notifications.recent_delivery_dispositions()[0]
+    assert attempt["reason"] == ("workspace_link_lookup_failed" if fail_at == 1 else "workspace_recheck_failed")
+    assert attempt["disposition"] != "no_subscription"
+
+
+@pytest.mark.parametrize("burst,devices,offline", [(1, 1, True), (5, 3, False)])
+def test_stalled_workspace_issuer_never_holds_up_an_ordinary_push(workspace_push, monkeypatch, burst, devices, offline):
+    """A five-notice cloud stall must leave the same owner's normal sender free."""
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import contextmanager
+    from time import monotonic
+    from storage import device_push_registry
+    from vibe import permissions
+
+    w = workspace_push
+    key = "remote:alice"
+    with w.engine.begin() as conn:
+        for index in range(1, devices):
+            sub = web_push_service.upsert_subscription(conn, user_key=key, payload={
+                "endpoint": f"https://push.example.test/{index}", "keys": {"auth": "test", "p256dh": "key"},
+            })
+            device_push_registry.attest(conn, sub, "s", remote_access.device_binding(w.config), "alice",
+                                        f"phone-{index}", "alice@example.test", "owner")
+        scope = _push_session_fixture(conn, scope_native_id="proj", session_id="ordinary", title="test",
+                                      now="2026-07-11T00:00:00Z")
+        _append_user_prompt(conn, scope_id=scope, session_id="ordinary", user_keys=[key],
+                            records=[{**w.claims, "user_key": key, "sub": "alice"}])
+        ordinary = _append_result(conn, scope_id=scope, session_id="ordinary")
+    ready = threading.Event()
+    release = threading.Event()
+    calls, held = [], []
+    lock = web_push_notifications._owner_delivery_lock
+    main = threading.get_ident()
+
+    def stalled(config):
+        calls.append(1)
+        if len(calls) == burst:
+            ready.set()
+        release.wait(10)
+        if offline:
+            raise OSError("issuer down")
+        return w.issuer
+
+    @contextmanager
+    def measured(owner):
+        with lock(owner):
+            start = monotonic()
+            try:
+                yield
+            finally:
+                if threading.get_ident() != main:
+                    held.append(monotonic() - start)
+
+    monkeypatch.setattr(permissions, "get_current_permissions", stalled)
+    monkeypatch.setattr(web_push_notifications, "_owner_delivery_lock", measured)
+    payloads = [w.notice() for _ in range(burst)]
+    with ThreadPoolExecutor(max_workers=burst) as workers:
+        notices = [workers.submit(w.send, payload) for payload in payloads]
+        try:
+            assert ready.wait(5)
+            start = monotonic()
+            w.send({"message_id": ordinary["id"], "session_id": "ordinary"})
+            elapsed = monotonic() - start
+            assert elapsed < 3
+            assert not held and len(w.sent) == devices
+        finally:
+            release.set()
+        for pending in notices:
+            pending.result(timeout=10)
+    assert len(calls) == burst
+    assert len(held) == (0 if offline else devices * burst)
+    assert len(w.sent) == devices * (1 if offline else 1 + burst)
+    assert sum(held) < 3
+    print(f"notices={burst} devices={devices} ordinary={elapsed:.4f}s max_hold={max(held, default=0):.4f}s total={sum(held):.4f}s")
+
+
+def test_workspace_local_grant_does_not_follow_pairing(workspace_push, monkeypatch):
+    """Local cutover can independently allow host delivery; this route still requires UNBOUND."""
+    from contextlib import contextmanager
+    from core.services.settings import default_config
+
+    w = workspace_push
+    default_config().save()
+    lock = web_push_notifications._owner_delivery_lock
+
+    @contextmanager
+    def pair(key):
+        with lock(key):
+            w.config.save()
+            yield
+
+    monkeypatch.setattr(web_push_notifications, "_owner_delivery_lock", pair)
+    monkeypatch.setattr(web_push_notifications, "may_dispatch", lambda *_: True)
+    w.send(w.notice())
+    assert not w.sent
+    assert web_push_notifications.recent_delivery_dispositions()[0]["reason"] == "workspace_binding_changed"
+
+
+def test_workspace_expired_issuer_answer_skips_late_device(workspace_push, monkeypatch):
+    """A slow earlier endpoint must not extend a single issuer answer indefinitely."""
+    from types import SimpleNamespace
+    from storage import device_push_registry
+
+    w = workspace_push
+    with w.engine.begin() as conn:
+        other = web_push_service.upsert_subscription(conn, user_key="remote:alice", payload={
+            "endpoint": "https://push.example.test/other", "keys": {"auth": "test", "p256dh": "key"},
+        })
+        device_push_registry.attest(conn, other, "s", remote_access.device_binding(w.config), "alice", "other",
+                                    "alice@example.test", "owner")
+    monkeypatch.setattr(web_push_notifications, "time", SimpleNamespace(monotonic=lambda: 16.0 * len(w.sent)))
+    w.send(w.notice())
+    assert len(w.sent) == 1
+    assert web_push_notifications.recent_delivery_dispositions()[0]["reason"] == "workspace_issuer_expired"
+
+
+def test_workspace_native_delivery_does_not_schedule_a_blocking_badge(workspace_push, monkeypatch):
+    """The issuer-stall case misses a second relay trip after a native badge changes."""
+    from concurrent.futures import ThreadPoolExecutor
+    from time import monotonic
+    from storage.models import web_push_subscriptions
+
+    w = workspace_push
+    endpoint = f"https://avibe.bot/api/push/apns/{'D' * 43}"
+    with w.engine.begin() as conn:
+        conn.execute(web_push_subscriptions.update().where(web_push_subscriptions.c.id == w.sub["id"]).values(
+            endpoint=endpoint))
+        scope = _push_session_fixture(conn, scope_native_id="proj", session_id="ordinary", title="test",
+                                      now="2026-07-11T00:00:00Z")
+        _append_user_prompt(conn, scope_id=scope, session_id="ordinary", user_keys=["remote:alice"],
+                            records=[{**w.claims, "user_key": "remote:alice", "sub": "alice"}])
+    workspace = w.notice()
+    ready, release, badge_started = threading.Event(), threading.Event(), threading.Event()
+    ordinary = {}
+
+    def notify(*, subscription, payload):
+        assert subscription["endpoint"] == endpoint
+        w.sent.append(payload)
+        if payload["session_id"] == w.sid:
+            # Change the badge while the native push is in flight, so a
+            # follow-up reconciliation would actually hit the relay.
+            with w.engine.begin() as conn:
+                reply = _append_result(conn, scope_id=scope, session_id="ordinary")
+                ordinary.update(session_id="ordinary", message_id=reply["id"])
+
+    def stalled_badge(**kwargs):
+        badge_started.set()
+        ready.set()
+        release.wait(9)
+
+    # Run any scheduled reconciliation immediately; its real sender takes the
+    # same lock as the ordinary push. No timing race with a debounce timer.
+    monkeypatch.setattr(web_push_notifications, "schedule_badge_reconciliation",
+                        web_push_notifications._reconcile_badge_for_owner)
+    monkeypatch.setattr("core.web_push.send_badge_update", stalled_badge)
+    monkeypatch.setattr("core.web_push.send_web_push", notify)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        first = workers.submit(w.send, workspace)
+        first.add_done_callback(lambda _: ready.set())
+        try:
+            assert ready.wait(5) and ordinary
+            start = monotonic()
+            workers.submit(w.send, ordinary).result(timeout=3)
+            elapsed = monotonic() - start
+        finally:
+            release.set()
+        first.result(timeout=5)
+    assert len(w.sent) == 2 and w.sent[1]["badge_count"] != w.sent[0]["badge_count"]
+    assert elapsed < 3 and not badge_started.is_set()
+    print(f"native ordinary={elapsed:.4f}s")
+
+
+def test_workspace_push_local_only_when_unbound(workspace_push):
+    from core.services.settings import default_config
+
+    w = workspace_push
+    default_config().save()
+    w.send(w.notice(marked=False))
+    w.send(w.notice())
+    assert [x["subscription"]["user_key"] for x in w.sent] == ["local", "local"]
+
+
 def test_backend_failure_notify_passes_durable_web_push_gates(monkeypatch, tmp_path):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     ensure_sqlite_state()
@@ -3830,6 +4210,14 @@ def test_owner_delivery_lock_orders_ordinary_notification_before_read_clear(
     )
     ordinary_thread.start()
     assert ordinary_started.wait(5)
+    # Probe the real gate from another thread while provider I/O is in
+    # flight. Scheduling the badge thread second alone does not prove order.
+    from storage.lock import MigrationFileLock, MigrationLockTimeout
+
+    path = web_push_notifications._owner_delivery_lock("local").lock_path
+    with pytest.raises(MigrationLockTimeout):
+        with MigrationFileLock(path, timeout_seconds=0):
+            pass
 
     with engine.begin() as conn:
         assert messages_service.mark_session_read(conn, "ses_badge_order") == 1
