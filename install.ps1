@@ -817,15 +817,9 @@ function Invoke-MonitoredNativeCommand {
         if ($null -ne $proc) {
             try {
                 if (-not $proc.HasExited) {
-                    $treeKilled = $false
-                    try {
-                        $killMethod = $proc.GetType().GetMethod("Kill", [type[]]@([bool]))
-                        if ($null -ne $killMethod) {
-                            $null = $killMethod.Invoke($proc, @($true))
-                            $treeKilled = $true
-                        }
-                    } catch {}
-                    if (-not $treeKilled -and $procId -gt 0) {
+                    if ($procId -gt 0) {
+                        # Terminate the full descendant tree bottom-up while $procId
+                        # is still alive so nested children cannot be orphaned.
                         try {
                             $tk = [System.Diagnostics.ProcessStartInfo]::new()
                             $tk.FileName = "taskkill.exe"
@@ -843,9 +837,20 @@ function Invoke-MonitoredNativeCommand {
                     }
                     try {
                         if (-not $proc.HasExited) {
-                            $proc.Kill()
+                            $killMethod = $proc.GetType().GetMethod("Kill", [type[]]@([bool]))
+                            if ($null -ne $killMethod) {
+                                $null = $killMethod.Invoke($proc, [object[]]@($true))
+                            } else {
+                                $proc.Kill()
+                            }
                         }
-                    } catch {}
+                    } catch {
+                        try {
+                            if (-not $proc.HasExited) {
+                                $proc.Kill()
+                            }
+                        } catch {}
+                    }
                     try { $null = $proc.WaitForExit(5000) } catch {}
                 }
             } catch {}
