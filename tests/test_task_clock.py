@@ -28,6 +28,7 @@ def _fire(store, minute, key="job"):
     return store.enqueue_definition_run(
         dict(id=f"{key}-{minute}", task_id=key, source_kind="scheduler", run_type="scheduled", status="queued",
              created_at=at(minute)), suppress_scheduler_successor=True, cron_due_at=at(minute),
+        cron_fire=next(store.cron_fire_steps(key, at(minute)), None),
     )
 
 
@@ -97,6 +98,7 @@ def test_intent_changes_generation_but_completion_and_a_repeated_resume_do_not(t
         assert store.set_definition_enabled(task.id, True)
         assert _clock(store, task.id) == initial
         tasks.set_enabled(task.id, False)
+        assert _clock(store, task.id) is None
         tasks.set_enabled(task.id, True)
         resumed = _clock(store, task.id)
         assert resumed.generation != initial.generation
@@ -136,13 +138,17 @@ def test_old_generation_cannot_cover_a_tick_but_a_command_escalation_is_a_skip(a
     armed.upsert_scheduled_task(dict(id="job", created_at=BASE, schedule_type="cron", cron="* * * * *", prompt="new"))
     assert not _fire(armed, 3)
     assert _clock(armed).through_utc == BASE
-    with armed.engine.begin() as conn:
-        conn.execute(agent_runs.update().values(run_type="task_escalation"))
     armed.upsert_scheduled_task(dict(id="job", created_at=BASE, schedule_type="cron", cron="* * * * *",
                                      shell_command="true", metadata={"on_failure": "agent"}))
     assert not _fire(armed, 1)
-    assert _clock(armed).through_utc == at(1)
-    assert not armed.get_run("job-1")
+    assert _clock(armed).through_utc == BASE  # The old scheduled Run is NOT an escalation.
+    with armed.engine.begin() as conn:
+        conn.execute(agent_runs.update().values(run_type="task_escalation"))
+    assert not _fire(armed, 3)
+    assert _clock(armed).through_utc == at(3)
+    assert not armed.get_run("job-3")
+    skip = armed.get_run("job-0")["metadata"]["cron_command_skip"]
+    assert (skip["first_due"], skip["latest_due"], skip["missed_count"]) == (at(0), at(2), 3)
 
 
 @pytest.mark.parametrize(("expr", "start", "due", "first", "last", "count"), [
@@ -156,10 +162,20 @@ def test_live_fire_records_apscheduler_gap_and_both_overlap_instants(store, monk
                                      timezone="America/New_York"))
     row = store.enqueue_definition_run(
         dict(id="live", task_id="job", source_kind="scheduler", run_type="scheduled", status="queued", created_at=due),
-        suppress_scheduler_successor=True, cron_due_at=due,
+        suppress_scheduler_successor=True, cron_due_at=due, cron_fire=next(store.cron_fire_steps("job", due)),
     )
     assert row["metadata"]["cron_fire"] == dict(generation=_clock(store).generation, live_due=due, through_utc=due,
                                                 first_due=first, latest_due=last, missed_count=count)
+
+
+def test_long_gap_yields_without_holding_a_snapshot_and_counts_exactly(armed):
+    steps = armed.cron_fire_steps("job", "2026-11-02T05:00:00+00:00")
+    assert next(steps) is None
+    with armed.engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE run_definitions SET last_error=NULL WHERE id='job'")
+    assert next(steps) is None
+    fire = next(steps)
+    assert fire.missed == {"first_due": at(0), "latest_due": "2026-11-02T04:59:00+00:00", "missed_count": 1440}
 
 
 def test_refused_insert_does_not_advance_coverage(armed):
@@ -186,14 +202,47 @@ def test_cursor_failure_cannot_lose_live_run_or_count_it_again(armed):
     assert _clock(armed).through_utc == at(2)
 
 
-def test_legacy_scheduler_run_beneath_manual_tail_repairs_gap_in_indexed_pages(armed):
+@pytest.mark.parametrize("quota", [True, False])
+def test_failed_clock_update_repairs_from_blocker_even_when_skip_has_no_new_run(armed, quota):
+    if quota:
+        from tests.test_quota_waits import _enable
+
+        with armed.engine.begin() as conn:
+            _enable(conn)
+    assert _fire(armed, 0)
+    with armed.engine.begin() as conn:
+        conn.exec_driver_sql("CREATE TRIGGER fault BEFORE UPDATE ON task_clock BEGIN SELECT raise(abort,'fault'); END")
+    assert not _fire(armed, 1)
+    assert _clock(armed).through_utc == at(0)
+    assert armed.get_run("job-0")["metadata"]["cron_fire"]["through_utc"] == at(1)
+    with armed.engine.begin() as conn:
+        conn.exec_driver_sql("DROP TRIGGER fault")
+        conn.execute(agent_runs.update().values(status="succeeded"))
+    assert _fire(armed, 2)
+    assert "missed_count" not in armed.get_run("job-2")["metadata"]["cron_fire"]
+
+
+def test_predecessor_schedule_change_cannot_spend_stale_cursor_before_seed(armed):
+    with armed.engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE run_definitions SET cron='*/5 * * * *' WHERE id='job'")
+    assert _fire(armed, 5)
+    assert "cron_fire" not in armed.get_run("job-5")["metadata"]
+    assert _clock(armed).through_utc == BASE
+
+
+def test_legacy_scheduler_run_beneath_manual_tail_repairs_gap_in_indexed_pages(armed, monkeypatch):
     with armed.engine.begin() as conn:
         conn.exec_driver_sql("""INSERT INTO agent_runs
             (id,definition_id,run_type,source_kind,status,created_at,updated_at,metadata_json)
             VALUES (?,'job','scheduled',?,'succeeded',?,'then','{}')""",
             [("old", "scheduler", at(2))] + [(f"manual{i}", "cli", at(3)) for i in range(70)])
+    monkeypatch.setattr(clock, "utc_now_iso", lambda: at(5))
     with _reads(armed.engine) as reads:
+        clock.seed_cron_clocks(armed.engine)
+    assert _clock(armed).through_utc == at(2)
+    with _reads(armed.engine) as live:
         assert _fire(armed, 5)
+    assert not any("ORDER BY agent_runs.created_at DESC" in sql for sql, _ in live)
     facts = armed.get_run("job-5")["metadata"]["cron_fire"]
     assert (facts["first_due"], facts["latest_due"], facts["missed_count"]) == (at(3), at(4), 2)
     pages = [(sql, args) for sql, args in reads if "ORDER BY agent_runs.created_at DESC" in sql]

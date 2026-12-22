@@ -362,7 +362,7 @@ class ScheduledTaskStore:
                     expected_schedule_generation=expected_schedule_generation,
                     expected_terminal_run_id=expected_terminal_run_id,
                     retry_busy=retry_busy,
-                    reset_clock=reset_clock,
+                    reset_clock=reset_clock or (expect.enabled and not task.enabled and task.schedule_type == "cron"),
                 )
             else:
                 # No agent-guard kwargs: the only caller that passes a queued run is

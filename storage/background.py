@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from itertools import islice
 from pathlib import Path
-from typing import Any, Callable, Iterable, Optional, Sequence, TypeVar
+from typing import Any, Callable, Iterable, Iterator, Optional, Sequence, TypeVar
 from zoneinfo import ZoneInfo
 
 from apscheduler.triggers.cron import CronTrigger
@@ -2071,9 +2071,9 @@ def _skip_unstarted_cron(conn, definition, values, due_at: Optional[str], fire: 
         "count": history["count"] + 1, "samples": samples,
         "first_due_at": samples[0]["due_at"], "last_due_at": tick["due_at"],
     }
-    conn.execute(update(agent_runs).where(r.id == blocker.id).values(metadata_json=_json_dumps(metadata)))
     if fire:
-        task_clock.advance(conn, values["definition_id"], fire, blocker=blocker.id)
+        fire.fold(conn, blocker.id, metadata)
+    conn.execute(update(agent_runs).where(r.id == blocker.id).values(metadata_json=_json_dumps(metadata)))
     return True
 
 
@@ -2111,6 +2111,7 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
         self, db_path: Optional[Path] = None, *, include_private_metadata: bool = True, read_only: bool = False,
         track_changes: bool = True, present_harness_agents: bool = False,
     ):
+        self._cron_repairs: dict[str, str] = {}
         self._idle_scheduled: dict[str, tuple[str | None, datetime]] = {}
         self._present_harness_agents = present_harness_agents
         self._include_private_metadata = include_private_metadata
@@ -2781,12 +2782,16 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
             _defer_run_ids_updated_from_connection(conn, [parent_run_id])
         return str(callback_run_id)
 
+    def cron_fire_steps(self, definition_id: str, due_at: str) -> Iterator[task_clock.CronFire | None]:
+        return task_clock.live_fire_steps(self.engine, definition_id, due_at, self._cron_repairs)
+
     @track_read_op("scheduler_enqueue")
     def enqueue_definition_run(
         self,
         payload: dict[str, Any],
         *,
         cron_due_at: Optional[str] = None,
+        cron_fire: task_clock.CronFire | None = None,
         suppress_scheduler_successor: bool = False,
         expected_run_at: Optional[str] = None,
         expected_timezone: Optional[str] = None,
@@ -2817,12 +2822,11 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
         if not definition_id:
             raise ValueError("definition id is required")
         fire = None
-        if (cron_due_at and suppress_scheduler_successor and expected_run_at is None
+        if (cron_fire and cron_due_at and cron_fire.clock.definition_id == definition_id
+                and cron_fire.due == _cron_tick_time(cron_due_at, values["created_at"])
+                and suppress_scheduler_successor and expected_run_at is None
                 and values["source_kind"] == "scheduler" and values["run_type"] == "scheduled"):
-            try:
-                fire = task_clock.plan_live_fire(self.engine, definition_id, cron_due_at)
-            except Exception:
-                logger.warning("Cron coverage lookup failed for definition_id=%s", definition_id)
+            fire = cron_fire
         with run_update_event_transaction(self.engine) as conn:
             # Cron callbacks carry no one-shot identity. Recheck the current
             # definition below only after obtaining the writer, as before.
@@ -2907,6 +2911,8 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                 ):
                     return None
 
+                if fire and (definition["cron"], definition["timezone"]) != (fire.clock.cron, fire.clock.timezone):
+                    fire = None
                 current_name = str(definition["agent_name"] or "").strip() or None
                 identity = _resolve_agent_identity_by_name(conn, current_name)
                 message = definition["message"] or definition["prompt"]
@@ -3031,7 +3037,7 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                 blocker = conn.execute(unstarted_stmt.limit(1)).scalar_one_or_none()
                 if blocker is not None:
                     if fire and definition is not None:
-                        task_clock.advance(conn, definition_id, fire, blocker=blocker, command=snapshot is not None)
+                        fire.cover_blocker(conn, blocker, command=snapshot is not None)
                     return None
             schedule_consumed = bool(
                 definition is not None
@@ -3116,7 +3122,7 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                         if notice_metadata.get(OWED_FAILURE_NOTICE_KEY):
                             notice_metadata[OWED_FAILURE_NOTICE_KEY]["schedule_missed"] = True
                             values["metadata_json"] = _json_dumps(notice_metadata)
-            if fire and definition is not None and task_clock.advance(conn, definition_id, fire):
+            if fire and definition is not None and fire.advance(conn, values["id"]):
                 metadata[task_clock.CLOCK_KEY] = fire.facts()
                 values["metadata_json"] = _json_dumps(metadata)
             enqueue_run_in_connection(conn, values)

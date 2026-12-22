@@ -1462,6 +1462,13 @@ class ScheduledTaskService:
         ):
             raise ValueError(f"unsupported task platform: {platform}")
 
+    async def prepare_cron_clocks(self) -> None:
+        from storage.task_clock import seed_cron_clocks
+
+        backend = self.store.sqlite_backend
+        if backend is not None:
+            await self._run_runtime_sync(seed_cron_clocks, backend.engine)
+
     def start(self) -> None:
         if self._running:
             return
@@ -1498,12 +1505,6 @@ class ScheduledTaskService:
             self._begin_stop()
             raise
         self._running = True
-        if self.store.sqlite_backend is not None:
-            from storage.task_clock import seed_cron_clocks
-
-            seed = asyncio.create_task(self._run_runtime_sync(seed_cron_clocks, self.store.sqlite_backend.engine))
-            self._scheduler_event_tasks.add(seed)
-            seed.add_done_callback(self._scheduler_event_finished)
         if not self._supports_runtime_work_lanes():
             self._spawn_watch_store()
         else:
@@ -2841,6 +2842,17 @@ class ScheduledTaskService:
         # the definition, and the store requires that identity whole or absent. A
         # cron fire has no run_at, so it must not present a partial one.
         enqueue_job_id = expected_job_id if expected_run_at is not None else None
+        fire = None
+        if due and self.request_store.sqlite_backend is not None:
+            try:
+                steps = self.request_store.sqlite_backend.cron_fire_steps(task.id, due.isoformat())
+                # A large wall-clock jump must not pin a runtime worker or
+                # hold shutdown for the entire interval. None means yield.
+                while (step := await self._run_runtime_sync(next, steps, False)) is None:
+                    await asyncio.sleep(0)
+                fire = step or None
+            except Exception:
+                logger.warning("Cron coverage lookup failed for definition_id=%s", task.id)
         try:
             queued = await self._run_runtime_sync(
                 self.request_store.enqueue_task_run,
@@ -2852,7 +2864,7 @@ class ScheduledTaskService:
                 expected_timezone=expected_timezone,
                 expected_updated_at=expected_updated_at,
                 expected_job_id=enqueue_job_id,
-                **({"cron_due_at": due.isoformat()} if due else {}),
+                **({"cron_due_at": due.isoformat(), "cron_fire": fire} if due else {}),
             )
         except Exception as exc:
             if expected_run_at is None or expected_job_id is None:
