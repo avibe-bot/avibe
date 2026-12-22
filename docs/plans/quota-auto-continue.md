@@ -138,6 +138,7 @@ Always on is the target. The build defaults `experimental.quota_auto_continue` t
 - [ ] Q4a: Global search matches stored text, not the pending line. A claimed trial can still show pending but rejects queued cancellation (409). A missed live update needs a fresh read.
 - [x] **Required before flag removal:** At or after `reset_at`, a still-pending notice uses the no-time line and omits `reset_at` on the next read, not on a timer. Fixed-clock tests cover both languages, Inbox preview, Find and delayed push (`test_quota_notices.py`, `test_web_push_notifications.py`).
 - [ ] Push can only reflect settlement committed by send time. Verify the early-send case and one unread Bot ending and push per episode across restart and repeated cuts.
+- [ ] The continuation input text and the late and stopped lines were probed only on Claude Sonnet 5.5, Claude Opus 5.5 and GPT-6.3 Astra. Gemini was not probed.
 - [ ] Run the local Incus matrix below. Controlled gateway and SQLite tests, including 30 Sessions, are not live recovery, push, installed downgrade or load evidence.
 
 ## Proof required (not run)
