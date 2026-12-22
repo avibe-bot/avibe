@@ -339,9 +339,27 @@ def list_sessions(
             agent_sessions.c.id.desc(),
         ]
     )
-    query = query.order_by(*order_columns).limit(effective_limit)
-    rows = [dict(row) for row in conn.execute(query).mappings().all()]
-    sessions = _session_payloads(conn, rows, include_local_details=_include_local_details(context), context=context)
+    if status is None or status == "all":
+        # Lifecycle is active/archived, but imported databases have no CHECK.
+        # Seek distinct index prefixes in the same snapshot as the merge; keep
+        # the original unrestricted query for an unexpected third status.
+        with conn.begin_nested():
+            statuses = conn.exec_driver_sql("""
+                WITH RECURSIVE lifecycle(value) AS (
+                    SELECT min(status) FROM agent_sessions
+                    UNION ALL
+                    SELECT (SELECT min(status) FROM agent_sessions WHERE status > value)
+                    FROM lifecycle WHERE value IS NOT NULL LIMIT 3
+                ) SELECT value FROM lifecycle WHERE value IS NOT NULL
+            """).scalars().all()
+            if not statuses:
+                return {"sessions": [], "next_before_id": None}
+            if len(statuses) <= 2:
+                query = union_all(*(query.where(agent_sessions.c.status == value) for value in statuses))
+            rows = conn.execute(query.order_by(*order_columns).limit(effective_limit)).mappings().all()
+    else:
+        rows = conn.execute(query.order_by(*order_columns).limit(effective_limit)).mappings().all()
+    sessions = _session_payloads(conn, [dict(row) for row in rows], include_local_details=_include_local_details(context), context=context)
     # Use the clamped page size for the cursor check — comparing against
     # the raw ``limit`` would emit ``next_before_id=null`` for callers who
     # requested > 200 and force them to stop paginating mid-history.

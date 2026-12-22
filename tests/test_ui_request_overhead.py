@@ -87,6 +87,69 @@ def test_cookie_guard_reads_current_network_without_copying_config(monkeypatch):
     assert response.status_code == 503 and response.get_json()["error"] == "remote_access_host_mismatch"
 
 
+def test_bootstrap_overlaps_only_after_session_access(monkeypatch, tmp_path):
+    from storage import messages_service
+    from tests.test_ui_project_access import _get, _remote_client
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    config, ids = _setup_state(tmp_path)
+    owner = ui_server.app.test_client()
+    viewer = _remote_client(config, role="viewer", email="alice@example.com")
+    started = threading.Event()
+    calls = []
+
+    async def turn_state(sid):
+        calls.append(sid)
+        started.set()
+        return {"body": {"foreground": "idle"}}
+
+    original = messages_service.list_session_messages
+
+    def read(*args, **kwargs):
+        assert started.wait(3), "message read waited for serial controller dispatch"
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(internal_client, "turn_state", turn_state)
+    monkeypatch.setattr(messages_service, "list_session_messages", read)
+    assert owner.get("/api/sessions/missing/bootstrap", base_url="http://localhost").status_code == 404
+    assert _get(viewer, f"/api/sessions/{ids['session_b']}/bootstrap").status_code in (403, 404)
+    assert not calls
+    assert owner.get(f"/api/sessions/{ids['session_a']}/bootstrap", base_url="http://localhost").status_code == 200
+    assert calls == [ids["session_a"]]
+
+
+def test_bootstrap_config_detaches_before_role_filter_and_tracks_hostname(monkeypatch, tmp_path):
+    from vibe.authorization import AuthorizationContext
+    from vibe import api
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    config = _save_config()
+    owner, member, viewer = [AuthorizationContext(instance_role=role) for role in ("owner", "member", "viewer")]
+    monkeypatch.setattr(api.socket, "gethostname", lambda: "first")
+    expected = [ui_server._config_payload_for_context(V2Config.load(), role) for role in (owner, member, viewer)]
+    copies = []
+    original = copy.deepcopy
+
+    def observe(value, *args, **kwargs):
+        if isinstance(value, V2Config):
+            copies.append(True)
+        return original(value, *args, **kwargs)
+
+    monkeypatch.setattr(copy, "deepcopy", observe)
+    first = ui_server._bootstrap_config(owner)
+    assert first == expected[0]
+    first["ui"].clear()
+    copies.clear()
+    for role, payload in zip((member, viewer, owner), (expected[1], expected[2], expected[0])):
+        assert ui_server._bootstrap_config(role) == payload
+    assert not copies
+    monkeypatch.setattr(api.socket, "gethostname", lambda: "second")
+    assert ui_server._bootstrap_config(owner)["ui"]["system_hostname"] == "second"
+    config.ui.instance_name = "updated"
+    config.save()
+    assert ui_server._bootstrap_config(viewer)["ui"]["instance_name"] == "updated"
+
+
 def test_bootstrap_reuses_only_unchanged_agent_repair(monkeypatch, tmp_path):
     calls = []
     original = VibeAgentStore.ensure_builtin_default_agents
@@ -116,12 +179,20 @@ def test_bootstrap_reuses_only_unchanged_agent_repair(monkeypatch, tmp_path):
     def collect(_conn, _cursor, statement, *_):
         queries.append(statement)
 
+    checkouts = []
+
+    def checkout(*_):
+        checkouts.append(True)
+
     event.listen(engine, "before_cursor_execute", collect)
+    event.listen(engine, "checkout", checkout)
     try:
         calls.clear()
         bootstrap()
         warm = len(queries)
         assert not calls
+        # Access gate, Chat read, repair receipt and catalog plus request hooks.
+        assert 0 < len(checkouts) <= 5
         config.agents.codex.enabled = not config.agents.codex.enabled
         config.save()
         queries.clear()
@@ -129,6 +200,7 @@ def test_bootstrap_reuses_only_unchanged_agent_repair(monkeypatch, tmp_path):
         assert len(queries) > warm and calls == [paths.get_sqlite_state_path()]
     finally:
         event.remove(engine, "before_cursor_execute", collect)
+        event.remove(engine, "checkout", checkout)
 
     bootstrap()
     calls.clear()

@@ -123,6 +123,49 @@ def test_window_queries_are_covering_then_bounded_pk_seeks(engine, session):
                     assert selects == hydrations == (2 if "around_id" in opts else 1)
 
 
+def test_activity_covers_keys_and_refills_filtered_pages(engine, session, monkeypatch):
+    from storage import agent_activity_service as activity
+
+    monkeypatch.setattr(activity, "MESSAGE_SCAN_LIMIT", 5)
+    with engine.begin() as conn:
+        rows = [_row(session, f"m{i:03}", f"{i:03}", "070" if i % 2 else None, kind="assistant")
+                for i in range(70)]
+        rows.extend(_row(session, f"stop:{i}", "080", kind="user") for i in range(8))
+        rows.extend(dict(_row(session, f"mirror{i}", "090", kind="assistant"),
+                         metadata_json='{"reply_tool_envelope":true}') for i in range(9))
+        conn.execute(messages.insert(), rows)
+        root = conn.exec_driver_sql("SELECT rootpage FROM sqlite_master WHERE name='messages'").scalar_one()
+        calls = _capture(conn)
+        expected = ["m061", "m063", "m065", "m067", "m069"]
+
+        def read():
+            return (activity._timeline_summary(conn, session),
+                    service.activity_tail(conn, session, activity._RELEVANT_MESSAGE_TYPES, 5, None, None))
+
+        for analyzed in (False, True):
+            if analyzed:
+                conn.exec_driver_sql("ANALYZE")
+            calls.clear()
+            result = read()
+            assert [[row["id"] for row in page] for page in result] == [expected, expected]
+            merges = hydrations = 0
+            for sql, params in calls:
+                plan = [r[3] for r in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params).all()]
+                if "ix_who_messages_legacy" in sql:
+                    assert not any(r[1] == "OpenRead" and r[3] == root
+                                   for r in conn.exec_driver_sql("EXPLAIN " + sql, params).all()), plan
+                    if "ORDER BY" in sql:
+                        assert any("MERGE" in p for p in plan), plan
+                        assert not any(p == "USE TEMP B-TREE FOR ORDER BY" for p in plan), plan
+                        merges += 1
+                elif "sqlite_autoindex_messages_1" in sql:
+                    assert any("sqlite_autoindex_messages_1 (id=?)" in p for p in plan), plan
+                    hydrations += 1
+            assert merges == hydrations >= 8
+        conn.exec_driver_sql("DROP INDEX ix_who_messages_legacy")
+        assert read() == result
+
+
 async def test_returned_window_filters_before_limit_and_sorts_without_bodies(engine, session, transcript):
     kept = await _turn(engine, transcript, session, "kept")
     point = _save(engine, session)

@@ -57,6 +57,7 @@ from vibe.ui_compat import (
 
 from config import paths
 from config.atomic_io import read_snapshot
+from core.services.settings import load_config_or_default as _default_config_reader
 from config.v2_config import CONFIG_LOCK, V2Config
 from core.read_attribution import requested_read_stats, track_read_op
 from core.live_database_files import require_non_database_file
@@ -5902,8 +5903,13 @@ def _config_payload_for_context(config: Any, authorization_context: Any) -> dict
 
     from vibe import api
 
+    return _filter_client_config(api.client_config_payload(config), authorization_context)
+
+
+def _filter_client_config(result, authorization_context):
+    from vibe import api
+
     if authorization_context is None or authorization_context.can_manage_instance:
-        result = api.client_config_payload(config)
         if authorization_context is None or not authorization_context.is_instance_owner:
             for key in ("direct", "public_relay_trial"):
                 result["remote_access"]["vibe_cloud"].pop(key, None)
@@ -5914,7 +5920,7 @@ def _config_payload_for_context(config: Any, authorization_context: Any) -> dict
             web_search.pop("source_filter_policy", None)
             web_search.pop("source_filter", None)
         return result
-    return api.non_owner_config_payload(config)
+    return api.non_owner_client_payload(result)
 
 
 def _routing_name_for_backend(backend: str) -> str:
@@ -12766,18 +12772,25 @@ async def sessions_bootstrap(session_id: str):
     from vibe import internal_client
 
     authorization_context = getattr(g, "authorization_context", None)
-    payload = await asyncio.to_thread(_read_session_bootstrap, session_id, authorization_context)
-    if not isinstance(payload, dict):
-        return payload  # session not found
+    # turn_state can repair a running projection. Even for owners, resolve
+    # existence and access before dispatching any controller work.
     try:
-        turn_result = await internal_client.turn_state(session_id)
-        turn_body = turn_result.get("body") or {}
-        controller_available = True
-    except internal_client.InternalServerUnavailable:
-        turn_body, controller_available = None, False
-    except internal_client.InternalServerTimeout:
-        turn_body, controller_available = None, None
-    authorization_context = getattr(g, "authorization_context", None)
+        session = await asyncio.to_thread(_bootstrap_session, session_id, authorization_context)
+    except LookupError as err:
+        return jsonify({"error": str(err)}), 404
+
+    async def runtime():
+        try:
+            turn_result = await internal_client.turn_state(session_id)
+            return turn_result.get("body") or {}, True
+        except internal_client.InternalServerUnavailable:
+            return None, False
+        except internal_client.InternalServerTimeout:
+            return None, None
+
+    payload, (turn_body, controller_available) = await asyncio.gather(
+        asyncio.to_thread(_read_session_bootstrap, session_id, authorization_context, session), runtime(),
+    )
     payload["turn_state"] = _session_runtime_projection(
         turn_body, pending_input_count=_web_pending_input_count(payload["queued"]),
         controller_available=controller_available, authorization_context=authorization_context,
@@ -12786,26 +12799,66 @@ async def sessions_bootstrap(session_id: str):
     return jsonify(payload)
 
 
-@track_read_op("ui_messages_tail")
-def _read_session_bootstrap(session_id, authorization_context):
+def _bootstrap_session(session_id, authorization_context):
     from core.services import sessions as workbench_sessions_service
-    from core.services import settings as settings_service
+
+    with _projects_engine().connect() as conn:
+        return workbench_sessions_service.get_session(
+            conn, session_id, authorization_context=authorization_context, bot_conversation=True,
+        )
+
+
+_bootstrap_config_cache = None
+
+
+def _bootstrap_config(authorization_context):
+    """Detach the private client template before applying any role redactions."""
+    from copy import deepcopy
+    from config.platform_registry import platform_descriptors
+    from core.services import settings
+    from modules.agents import catalog
+    from vibe import api
+
+    global _bootstrap_config_cache
+    if settings.load_config_or_default is not _default_config_reader or V2Config.load != _DEFAULT_CONFIG_LOAD:
+        return _config_payload_for_context(settings.load_config_or_default(), authorization_context)
+    try:
+        token = V2Config.read_revision_token()
+    except FileNotFoundError:
+        return _config_payload_for_context(settings.load_config_or_default(), authorization_context)
+
+    # Setup and pairing are presence checks over this config and the static
+    # registries. The machine name is live, independent of the file revision.
+    hostname = api._system_hostname()
+    key = (
+        token, hostname, tuple(platform_descriptors()), tuple(catalog.agent_backend_descriptors()),
+        api.client_config_payload, V2Config.setup_state, V2Config.platform_catalog, catalog.agent_backend_catalog_payload,
+    )
+    cached = _bootstrap_config_cache
+    if cached is not None and cached[0] == key:
+        return _filter_client_config(deepcopy(cached[1]), authorization_context)
+    config = settings.load_config_or_default()
+    payload = api.client_config_payload(config)
+    # Never certify a load racing replacement/deletion as the earlier revision.
+    if not config.load_warnings and payload.get("ui", {}).get("system_hostname") == hostname:
+        try:
+            if V2Config.read_revision_token() is token:
+                _bootstrap_config_cache = key, deepcopy(payload)
+        except OSError:
+            pass
+    return _filter_client_config(payload, authorization_context)
+
+
+@track_read_op("ui_messages_tail")
+def _read_session_bootstrap(session_id, authorization_context, session):
     from storage import messages_service
+    from storage.agent_session_rows import is_bot_session
     from vibe import api as vibe_api
 
     engine = _projects_engine()
     with engine.connect() as conn:
-        try:
-            session = workbench_sessions_service.get_session(
-                conn,
-                session_id,
-                authorization_context=authorization_context,
-                bot_conversation=True,
-            )
-        except LookupError as err:
-            return jsonify({"error": str(err)}), 404
         can_chat = _session_can_chat(conn, authorization_context, session_id)
-        shared_bot = bool(authorization_context and not authorization_context.is_instance_owner and _is_bot_session(session_id))
+        shared_bot = bool(authorization_context and not authorization_context.is_instance_owner and is_bot_session(conn, session_id))
         if can_chat:
             accessible_scope_ids = _accessible_project_scope_ids_for_context(conn, authorization_context)
             hidden_session_ids = _hidden_bot_session_ids(conn, authorization_context)
@@ -12881,8 +12934,7 @@ def _read_session_bootstrap(session_id, authorization_context):
             logger.exception("sessions_bootstrap: failed to load Vibe Agents")
 
     try:
-        config = settings_service.load_config_or_default()
-        config_payload = _config_payload_for_context(config, authorization_context)
+        config_payload = _bootstrap_config(authorization_context)
     except Exception:
         logger.exception("sessions_bootstrap: failed to load config")
         config_payload = None

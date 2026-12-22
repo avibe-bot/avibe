@@ -1623,7 +1623,18 @@ def _history_keys(conn, session_id, streams, limit, older, anchor, anchor_id):
     return conn.exec_driver_sql(sql, params).all()
 
 
-def _hydrate_history(conn, ids):
+def _history_page_keys(conn, session_id, streams, limit, older, anchor, anchor_id):
+    # Normally one batch. Imported prefixes may need more; only each batch's
+    # best limit keys can enter the final page.
+    best = []
+    for start in range(0, len(streams), _HISTORY_STREAM_BATCH):
+        batch = streams[start:start + _HISTORY_STREAM_BATCH]
+        keys = _history_keys(conn, session_id, batch, limit, older, anchor, anchor_id)
+        best = sorted(best + keys, reverse=older)[:limit] if best else keys
+    return best
+
+
+def _hydrate_history(conn, ids, project=None):
     # context_visibility.masked pins one read snapshot across selection and
     # hydration. IN does not retain the selected order, and ids are global PKs.
     if not ids:
@@ -1632,13 +1643,16 @@ def _hydrate_history(conn, ids):
     stmt = text(f"SELECT * FROM messages INDEXED BY {pk} WHERE id IN :ids").bindparams(
         bindparam("ids", expanding=True)
     )
+    if project is not None:
+        stmt = project(stmt.columns(*messages.c).subquery())
     rows = None
     with try_read_index(pk):
         rows = conn.execute(stmt, {"ids": ids}).mappings().all()
     if rows is None:
-        rows = conn.execute(select(messages).where(messages.c.id.in_(ids))).mappings().all()
+        query = project(messages) if project is not None else select(messages)
+        rows = conn.execute(query.where(messages.c.id.in_(ids))).mappings().all()
     by_id = {row["id"]: row for row in rows}
-    return [by_id[mid] for mid in ids]
+    return [by_id[mid] for mid in ids if project is None or mid in by_id]
 
 
 def _tail_page(conn, records, limit, include_private_metadata, include_local_error_detail, authorization_context):
@@ -1665,22 +1679,45 @@ def _tail_page(conn, records, limit, include_private_metadata, include_local_err
     }
 
 
-def activity_message_filter(types):
+def activity_message_filter(types, table=messages):
     """Exclude private room mirrors before the shared summary/detail scan limit."""
-    stamp = case((func.json_valid(messages.c.metadata_json),
-                  func.json_type(messages.c.metadata_json, '$.reply_tool_envelope')))
-    return and_(messages.c.type.in_(types), messages.c.id.not_like("stop:%"),
-                or_(messages.c.type != 'assistant', stamp.is_distinct_from('true')))
+    c = table.c
+    stamp = case((func.json_valid(c.metadata_json), func.json_type(c.metadata_json, '$.reply_tool_envelope')))
+    return and_(c.type.in_(types), c.id.not_like("stop:%"),
+                or_(c.type != 'assistant', stamp.is_distinct_from('true')))
+
+
+def activity_rows(conn, session_id, types, limit, mask, projection=select):
+    """Newest qualifying rows inside Activity's pinned read snapshot."""
+    def project(table):
+        return projection(table).where(activity_message_filter(types, table))
+
+    streams = _history_streams(conn, session_id, types) if mask is None else None
+    if streams is None:
+        query = project(messages).where(messages.c.session_id == session_id,
+                                        *context_visibility.visible_activity(mask, messages))
+        query = query.order_by(transcript_order_value().desc(), messages.c.id.desc()).limit(limit)
+        return list(conn.execute(query).mappings().all())
+
+    rows = []
+    anchor = anchor_id = None
+    while len(rows) < limit:
+        # Advance by the last candidate, even if the entire batch was private.
+        size = min(limit, max(32, limit - len(rows)))
+        keys = _history_page_keys(conn, session_id, streams, size, True, anchor, anchor_id)
+        rows.extend(_hydrate_history(conn, [key.id for key in keys], project))
+        if len(keys) < size:
+            break
+        anchor, anchor_id = keys[-1]
+    return rows[:limit]
 
 
 def activity_tail(conn, session_id, types, limit, authorization_context, mask):
     """Inside Activity's pinned snapshot. No change to Chat, search or SQL recall."""
     local = authorization_context is not None and require_instance_role(authorization_context, "viewer").can_manage_instance
-    query = select(messages).where(messages.c.session_id == session_id, activity_message_filter(types),
-                                   *context_visibility.visible_activity(mask, messages))
     limit = min(max(int(limit), 1), 500)
-    query = query.order_by(transcript_order_value().desc(), messages.c.id.desc()).limit(limit + 1)
-    return _tail_page(conn, conn.execute(query).mappings().all(), limit, False, local, authorization_context)["messages"]
+    records = activity_rows(conn, session_id, types, limit + 1, mask)
+    return _tail_page(conn, records, limit, False, local, authorization_context)["messages"]
 
 
 @context_visibility.masked
@@ -1750,13 +1787,7 @@ def list_session_messages(
 
     def window(*, older, anchor=None, anchor_id=None):
         if streams is not None:
-            # Normally one batch. Imported author/type combinations may need
-            # more; only each batch's best limit+1 can enter the final page.
-            best = []
-            for start in range(0, len(streams), _HISTORY_STREAM_BATCH):
-                batch = streams[start:start + _HISTORY_STREAM_BATCH]
-                keys = _history_keys(conn, session_id, batch, effective_limit + 1, older, anchor, anchor_id)
-                best = sorted(best + keys, reverse=older)[:effective_limit + 1] if best else keys
+            best = _history_page_keys(conn, session_id, streams, effective_limit + 1, older, anchor, anchor_id)
             ids = [row.id for row in best]
         else:
             # Returned Sessions need context_seq for membership and may have

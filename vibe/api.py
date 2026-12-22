@@ -1907,7 +1907,11 @@ def non_owner_config_payload(config: V2Config) -> dict:
     fall back to defaults that do not match the instance.
     """
 
-    payload = client_config_payload(config)
+    return non_owner_client_payload(client_config_payload(config))
+
+
+def non_owner_client_payload(payload: dict) -> dict:
+    """Apply the same allowlist to a detached client projection."""
     ui_payload = payload.get("ui")
     return {
         "mode": payload.get("mode"),
@@ -2403,24 +2407,28 @@ def get_vibe_agents(
         _ensure_catalog_defaults(store)
         user_context = resolve_resource_access_context(user_context)
         normalized_backend = validate_agent_backend(backend) if backend else None
-        agents = store.list_agents(
-            include_disabled=include_disabled,
-            include_archived=include_archived,
-            user_context=user_context,
-        )
-        if normalized_backend:
-            agents = [agent for agent in agents if agent.backend == normalized_backend]
-        default_agent = store.get_default_agent(for_projection=True)
-        if default_agent is not None:
-            try:
-                default_agent = store.require_accessible(default_agent.name, user_context=user_context)
-            except VibeAgentAccessError:
-                default_agent = None
-        rows = _catalog_agent_payloads(store, agents, brief=True)
+        from core.vibe_agents import resolve_effective_default_agent
         from storage.configured_assistants import picker_metadata
 
+        # Repair may write; borrow only after it returns. Keep the independent
+        # default ACL check even when the list is filtered by backend.
         with store.engine.connect() as conn:
+            agents = store.list_agents(
+                include_disabled=include_disabled,
+                include_archived=include_archived,
+                user_context=user_context,
+                connection=conn,
+            )
+            if normalized_backend:
+                agents = [agent for agent in agents if agent.backend == normalized_backend]
+            default_agent = resolve_effective_default_agent(conn, for_projection=True)
+            if default_agent is not None:
+                try:
+                    default_agent = store.require_accessible(default_agent.name, user_context=user_context, connection=conn)
+                except VibeAgentAccessError:
+                    default_agent = None
             configured = picker_metadata(conn, {agent.backend for agent in agents})
+        rows = _catalog_agent_payloads(store, agents, brief=True)
         for row in rows:
             capabilities = configured.get(row["backend"])
             if capabilities is not None:
