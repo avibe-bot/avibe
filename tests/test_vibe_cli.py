@@ -2487,7 +2487,7 @@ def test_cmd_start_leaves_no_ui_running_when_the_ui_pid_record_cannot_be_written
 
 
 def _real_ui_children(monkeypatch, tmp_path, ui_pid_path):
-    """Let cmd_start's real `start_ui` spawn a real UI child that only sleeps.
+    """Let cmd_start's real `start_ui` spawn a child that reports readiness and sleeps.
 
     Everything else stays as `_ui_refuses_to_start` wired it. The returned list
     fills with every UI child spawned, so a test can check the process itself.
@@ -2495,7 +2495,13 @@ def _real_ui_children(monkeypatch, tmp_path, ui_pid_path):
 
     # macOS may hide the environment of platform binaries such as /bin/sleep.
     sleeper = tmp_path / "ui_sleep.py"
-    sleeper.write_text("import time\ntime.sleep(60)\n", encoding="utf-8")
+    sleeper.write_text(
+        "import os, time\n"
+        "with open(os.environ['AVIBE_UI_BIND_RESULT_PATH'], 'x', encoding='ascii') as result:\n"
+        "    result.write('listening')\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
     monkeypatch.setattr(vibe.runtime, "start_ui", _REAL_START_UI)
     monkeypatch.setattr(runtime, "ui_server_argv", lambda *args: [sys.executable, str(sleeper)])
     monkeypatch.setattr(runtime.paths, "get_runtime_ui_pid_path", lambda: ui_pid_path)
@@ -2629,9 +2635,9 @@ def test_cmd_start_rolls_back_a_real_ui_it_captured_through_its_record(monkeypat
     started = _ui_refuses_to_start(monkeypatch, reused=False, on_wait=KeyboardInterrupt())
     ui_pid_path = tmp_path / "vibe-ui.pid"
     children = _real_ui_children(monkeypatch, tmp_path, ui_pid_path)
-    # This test child is a sleeper: reach the post-launch interruption without
-    # asking it to emulate the separate listener-bind contract.
-    monkeypatch.setattr(runtime, "_wait_for_ui_bind", lambda *args: None)
+    # Keep the real bind wait: a PID record alone doesn't mean the child has
+    # reached its entry point when rollback checks its home. Stub only HTTP.
+    monkeypatch.setattr(runtime, "SERVICE_SLOW_START_TIMEOUT_SECONDS", 5)
     monkeypatch.setattr(runtime, "wait_for_ui_server", lambda host, port: True)
 
     def stop_ui(**kwargs):
@@ -2646,6 +2652,7 @@ def test_cmd_start_rolls_back_a_real_ui_it_captured_through_its_record(monkeypat
             cli.cmd_start()
 
         assert len(children) == 1, children
+        assert "wait_for_service_ready" in started.calls, started.calls
         # Stopped by the rollback's managed SIGTERM, not by this test's cleanup.
         assert children[0].wait(timeout=5) == -signal.SIGTERM
         assert not ui_pid_path.exists()
