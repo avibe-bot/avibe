@@ -823,7 +823,16 @@ class MailExchange:
                      Failure.REPLACE: State.OWNER}.get(exc.code, State.RETRY)
             if exc.code == Failure.ABSENT:
                 round_.marker.absent_until = _now() + 3600
-                round_.commit(round_.marker.save, self.engine)
+                try:
+                    round_.commit(round_.marker.save, self.engine)
+                except Exception as failure:
+                    # The cooldown is secondary. If admission just closed,
+                    # never tell a Bot its durable submission did not happen.
+                    if not round_.submission:
+                        raise
+                    if not isinstance(failure, (_Pause, identity.MailIdentityUnavailableError)):
+                        _unexpected("cooldown", failure)
+                    return round_.submission
             if exc.code in (Failure.STATE, Failure.PROTOCOL, Failure.NO_MAILBOX):
                 self.active = None
             self._pause(state, exc.retry_after)
