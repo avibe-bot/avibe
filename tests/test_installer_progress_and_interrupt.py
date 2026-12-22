@@ -358,14 +358,14 @@ import time
 def main() -> int:
     spec = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
     k32 = ctypes.windll.kernel32
-    # Ignore CTRL_C_EVENT in this driver while letting the child inherit normal Ctrl+C handling.
-    k32.SetConsoleCtrlHandler(None, True)
 
     out_path = Path(spec["stdout_file"])
     err_path = Path(spec["stderr_file"])
     ready_path = Path(spec["ready_file"])
     wait_for_text = spec.get("wait_for_text")
 
+    # Spawn the child BEFORE registering our Ctrl+C handler: SetConsoleCtrlHandler(None, True)
+    # is inherited by child processes on Windows, which would make PowerShell ignore CTRL_C_EVENT.
     with out_path.open("wb") as out_fh, err_path.open("wb") as err_fh:
         proc = subprocess.Popen(
             spec["command"],
@@ -375,7 +375,15 @@ def main() -> int:
             stdout=out_fh,
             stderr=err_fh,
         )
-        deadline = time.monotonic() + 45.0
+        handler_type = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_uint)
+
+        def _handle_ctrl(ctrl_type: int) -> bool:
+            return ctrl_type == 0
+
+        handler_ref = handler_type(_handle_ctrl)
+        k32.SetConsoleCtrlHandler(handler_ref, True)
+
+        deadline = time.monotonic() + 30.0
         ready_seen = False
         text_seen = wait_for_text is None
         while time.monotonic() < deadline and proc.poll() is None:
@@ -403,11 +411,12 @@ def main() -> int:
 
         timed_out = False
         try:
-            proc.wait(timeout=30)
+            proc.wait(timeout=20)
         except subprocess.TimeoutExpired:
             timed_out = True
             proc.kill()
             proc.wait(timeout=10)
+        k32.SetConsoleCtrlHandler(handler_ref, False)
 
     Path(spec["result_file"]).write_text(
         json.dumps({
@@ -449,11 +458,33 @@ def _pid_is_alive(pid: int) -> bool:
             k32.CloseHandle(handle)
     try:
         os.kill(pid, 0)
-        return True
     except ProcessLookupError:
         return False
     except PermissionError:
         return True
+    proc_stat = Path(f"/proc/{pid}/stat")
+    if proc_stat.is_file():
+        try:
+            raw = proc_stat.read_text(encoding="utf-8", errors="replace")
+            after_comm = raw.rsplit(")", 1)[-1].lstrip()
+            if after_comm and after_comm[0] in ("Z", "X"):
+                return False
+        except OSError:
+            return False
+        return True
+    try:
+        ps = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        state = ps.stdout.strip()
+        if not state or state.startswith("Z"):
+            return False
+    except OSError:
+        pass
+    return True
 
 
 def _wait_pids_dead(pids: list[int], timeout: float = 8.0) -> list[int]:
@@ -607,7 +638,17 @@ class PosixInstallerProgressAndInterruptTests(unittest.TestCase):
 
         harness = tmp / "run_install_vibe.sh"
         body = INSTALL_SH.read_text(encoding="utf-8").split("\n# Run main\nmain \"$@\"", 1)[0]
-        harness.write_text(body + '\ninstall_vibe "${1:-180}"\n', encoding="utf-8")
+        # Pin launcher selection to the test-owned directory so root or PATH order
+        # can never write into /usr/local/bin or fake-bin.
+        escaped_bin = str(stable_bin).replace("'", "'\\''")
+        override = (
+            f"\nROOT_TOOL_BIN_DIR='{escaped_bin}'\n"
+            f"INSTALLER_LAUNCHER_DIRS=('{escaped_bin}')\n"
+            f"VIBE_TOOL_BIN_DIR='{escaped_bin}'\n"
+            f"choose_tool_bin_dir() {{ printf '%s\\n' '{escaped_bin}'; }}\n"
+            'install_vibe "${1:-180}"\n'
+        )
+        harness.write_text(body + override, encoding="utf-8")
 
         env = {
             "HOME": str(home),
@@ -927,6 +968,36 @@ class PosixInstallerProgressAndInterruptTests(unittest.TestCase):
         for moment in ("download", "write_generation", "activation"):
             with self.subTest(moment=moment):
                 self._run_posix_ctrl_c_case(moment=moment, with_existing_old=False)
+
+    def test_posix_launcher_points_to_generation_canonicalizes_symlinked_parents(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            real_home = tmp / "real-home"
+            link_home = tmp / "link-home"
+            gen = real_home / "runtime" / "install-generations" / "gen-1"
+            cand = gen / "bin" / "vibe"
+            cand.parent.mkdir(parents=True, exist_ok=True)
+            cand.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+            cand.chmod(cand.stat().st_mode | stat.S_IEXEC)
+            link_home.symlink_to(real_home)
+            launcher = tmp / "stable-bin" / "vibe"
+            launcher.parent.mkdir(parents=True, exist_ok=True)
+            # Point launcher through the symlinked parent alias while checking against real path.
+            launcher.symlink_to(link_home / "runtime" / "install-generations" / "gen-1" / "bin" / "vibe")
+
+            body = INSTALL_SH.read_text(encoding="utf-8").split("\n# Run main\nmain \"$@\"", 1)[0]
+            probe = tmp / "check_points.sh"
+            probe.write_text(
+                body + '\nlauncher_points_to_generation "$1" "$2"\n',
+                encoding="utf-8",
+            )
+            res = subprocess.run(
+                ["bash", str(probe), str(launcher), str(gen)],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
 
 
 @unittest.skipIf(os.name != "nt", "Windows install.ps1 tests run on Windows runners")
