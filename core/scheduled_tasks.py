@@ -3480,7 +3480,23 @@ class ScheduledTaskService:
         # read failure propagates to the drain loop's per-row handler and the row is
         # retried later, which errs toward one message rather than two.
         turn_id = failure_notices.notice_turn_id(notice)
-        if origin_id:
+        dispatch = None
+        callback_id = run.get("callback_run_id")
+        if not origin_id and not failure_notices.is_binding_change(notice):
+            from storage.session_delegations import dispatch_failure_origin, dispatch_return_state
+
+            # A bare Run error can carry Turn provenance without a shared
+            # notification. Do not turn that provenance into a new fallback id.
+            provenance = turn_id or (run.get("metadata") or {}).get("turn_id")
+            if provenance:
+                dispatch = await self._run_runtime_sync(dispatch_failure_origin, provenance, run.get("session_id"))
+        if dispatch == run_id:
+            # The sender's own callback may fail independently. Wait for that
+            # outcome, not another participant's successful callback.
+            callback_status, callback_id = await self._run_runtime_sync(
+                dispatch_return_state, store.engine, run_id, waiting=run_id in self.sync_waiting_run_ids,
+            )
+        elif origin_id:
             # A steered participant's callback answers its sender, not the owner
             # of the automation that started the failed Turn.
             callback_status = None
@@ -3505,7 +3521,6 @@ class ScheduledTaskService:
         ):
             # Missing or hidden delivery receipts can make a successful callback
             # ineffective too. Only a failed callback Run is a failed Session.
-            callback_id = run.get("callback_run_id")
             callback = await self._run_runtime_sync(store.get_run, callback_id) if callback_id else None
             if callback and callback.get("status") == "failed":
                 independent_source = callback.get("session_id") or run.get("callback_session_id")
@@ -3515,6 +3530,9 @@ class ScheduledTaskService:
                 )}
         if independent_source:
             notice = {**notice, "independent_failure_source": independent_source}
+        if dispatch and independent_source and notice.get("turn_fallback_run_id") == dispatch:
+            # A dispatcher cannot discharge an independent automation obligation.
+            notice = {**notice, "turn_fallback_run_id": None}
         decision = failure_notices.decide(
             run_id=run_id,
             definition_id=streak_definition_id,
@@ -3523,6 +3541,7 @@ class ScheduledTaskService:
             earlier_unsettled=earlier_unsettled,
             callback_status=callback_status,
             independent_owner_notice=bool(independent_source),
+            dispatcher_owned=dispatch == run_id,
         )
         if decision.action == failure_notices.ACTION_DEFER:
             # No attempt consumed — this row has not been tried. But the deferral is

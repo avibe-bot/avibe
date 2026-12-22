@@ -4609,6 +4609,13 @@ scenarios:
     layer: scenario
     backend: shared
     test: tests/test_delegation_safety_net.py::test_failed_start_notice_boundaries
+  - id: HFR-516
+    name: an initiating Agent or Bot sender owns a failed Agent Turn without losing separate obligations
+    status: covered
+    kind: failure_recovery
+    layer: scenario
+    backend: shared
+    test: tests/test_delegation_safety_net.py::test_dispatch_failure_routes
   - id: HFR-514
     name: a streamed quota cut waits for its route and starts once with facts instead of the consumed prompt
     status: covered
