@@ -14,7 +14,7 @@ from typing import Any
 
 from sqlalchemy import and_, func, literal_column, or_, select
 
-from storage import context_visibility, inbox_questions, message_deliveries as deliveries, messages_service, session_digest
+from storage import context_visibility, message_deliveries as deliveries, messages_service
 from storage.delivery_states import DELIVERY_STATE_MATRIX
 from storage.models import MESSAGE_TURN_ID_SQL, message_answer_operations as operations, message_deliveries, messages
 
@@ -99,7 +99,7 @@ def _key(session_id: str, principal: str, answer: Answer):
     )
 
 
-def prepare(conn, session_id: str, principal: str, answer: Answer, *, context=None, metadata=None, resolved_files=0) -> dict | None:
+def prepare(conn, session_id: str, principal: str, answer: Answer, *, context=None, reply=None) -> dict | None:
     """Return refusal/replay or legacy passthrough; None reserves an answer Delivery."""
     existing = conn.execute(select(operations).where(_key(session_id, principal, answer))).mappings().first()
     if existing:
@@ -109,10 +109,12 @@ def prepare(conn, session_id: str, principal: str, answer: Answer, *, context=No
         original = (receipt or {}).get("outcome")
         return {
             "status": 200 if receipt else 202,
-            "publish_answer": existing["receipt_json"] is None and original == "accepted",
+            "publish_answer": existing['receipt_json'] is None and original == 'accepted' and bool(existing['request_id']),
             "body": {
                 "answer": {
-                    **(receipt or answer.receipt(None, existing["delivery_id"])),
+                    **(receipt or answer.receipt(None, existing['delivery_id'])),
+                    **({'choice': None, 'answer_kind': 'text', 'choice_unverified': True}
+                       if not existing['request_id'] else {}),
                     "outcome": "duplicate",
                     "original_outcome": original,
                 },
@@ -154,28 +156,18 @@ def prepare(conn, session_id: str, principal: str, answer: Answer, *, context=No
         if answer.legacy:
             return {"legacy_passthrough": True}
         return refuse("not_found", 404)
-    # Only the authenticated chat POST passes its reader, after rechecking
-    # send rights under this writer lock. A guessed id on a discarded branch
-    # must never grant the exception, even if the envelope record survived.
-    visible = open_text = False
-    subject = None
-    if context is not None and context.has_role('member') and session_digest.enabled(conn):
-        from storage import envelopes
-
-        with context_visibility.scope(conn, session_id) as mask:
-            visible = envelopes.visible_target(
-                conn, mask, session_id, answer.request_id, target['author'], target['type'], target['context_seq'],
-                context=context,
-            ) and inbox_questions._chat(conn, context, session_id) is not None
-        if not visible:
-            if answer.legacy:
-                return {'legacy_passthrough': True}
-            return refuse('not_found', 404)
-        subject, is_open = envelopes.answer_target(conn, session_id, answer.request_id)
-        open_text = not answer.quick and is_open
-    # An accepted operation can replay after media expires. Never reserve a new partial answer.
-    if answer.file_count and (not visible or answer.file_count != resolved_files):
+    # Preserve operation replay for released clients, but no new attachment-bound
+    # answers or answers to private mirrors. Plain sends retain their upload path.
+    if answer.file_count:
         return {'status': 400, 'body': {'error': {'code': 'invalid_answer'}}}
+    if target['type'] not in messages_service.TRANSCRIPT_TYPES:
+        return refuse('not_found', 404)
+    if context is not None:
+        with context_visibility.scope(conn, session_id) as mask:
+            if mask and not mask.message(session_id, answer.request_id, target['context_seq']):
+                return refuse('not_found', 404)
+    if reply is not None:
+        reply.load(conn, answer.request_id)
     content = json.loads(target["content_json"] or "{}")
     chosen = content.get("quick_reply_chosen")
     winner = (
@@ -201,10 +193,16 @@ def prepare(conn, session_id: str, principal: str, answer: Answer, *, context=No
                 if winner else content.get("quick_reply_answer_kind", "choice")
             ),
         )
-    options = content.get("quick_replies")
-    if open_text and options is None:
-        options = []
-    if not isinstance(options, list) or (not options and not open_text):
+    displayed = reply.answer_display(answer.request_id) if reply is not None else None
+    options = (displayed or content).get('quick_replies')
+    revised = displayed is not None and reply.current['revision'] > 1
+    if (revised and not reply.held and answer.revision is not None
+            and (not isinstance(options, list) or answer.revision != revision(options))):
+        # Older clients can prove neither version nor choice. Keep the owner's
+        # words and operation identity, never mark unrelated buttons as chosen.
+        reply.unverified = True
+        return None
+    if not isinstance(options, list) or not options:
         if answer.legacy:
             return {"legacy_passthrough": True}
         return refuse("stale", 409)
@@ -214,17 +212,10 @@ def prepare(conn, session_id: str, principal: str, answer: Answer, *, context=No
         if answer.legacy:
             return {"legacy_passthrough": True}
         return {"status": 400, "body": {"error": {"code": "invalid_answer"}}}
-    def admit():
-        if visible and metadata is not None:
-            from core.agent_input import answer_reference
-
-            metadata['answers_message'] = answer.request_id
-            text = target['content_text'] or content.get('text') or ''
-            metadata['_answer_reference'] = answer_reference(target['created_at'], str(text), subject=subject)
+    # Only revised displays carry an attribution line. A bare answer to
+    # an unrevised question must still pass both existing freshness fences.
+    if answer.legacy or revised:
         return None
-
-    if answer.legacy:
-        return admit()
     order_value = messages_service.transcript_order_value()
     target_order = target.get("delivered_at") or target["created_at"]
     newer = conn.execute(
@@ -260,22 +251,22 @@ def prepare(conn, session_id: str, principal: str, answer: Answer, *, context=No
             message_deliveries.c.turn_id.is_distinct_from(question_turn_id),
         ))
     pending = conn.execute(pending_query).first()
-    # A named open question outlives intervening conversation. An unaccepted
-    # live input still owns ordering and must settle before this reservation.
-    if (newer and not open_text) or pending:
+    if newer or pending:
         return refuse("stale", 409)
-    return admit()
+    return None
 
 
-def bind(conn, session_id: str, principal: str, answer: Answer, delivery_id: str) -> None:
+def bind(conn, session_id: str, principal: str, answer: Answer, delivery_id: str, *, unverified=False) -> None:
     conn.execute(
         operations.insert().values(
             session_id=session_id,
             principal=principal,
             operation_id=answer.operation_id,
-            request_id=answer.request_id,
+            # The operation is replayable, but owns no question. The exact
+            # target remains in its fingerprint and its receipt, not the winner index.
+            request_id='' if unverified else answer.request_id,
             fingerprint=answer.fingerprint,
-            choice=answer.choice,
+            choice='' if unverified else answer.choice,
             delivery_id=delivery_id,
         )
     )
@@ -283,18 +274,23 @@ def bind(conn, session_id: str, principal: str, answer: Answer, delivery_id: str
 
 def acknowledge(conn, session_id: str, principal: str, answer: Answer, delivery_id: str) -> tuple[dict[str, Any], bool]:
     from storage.delivery_states import policy_for
-    from storage.envelopes import record_answer
+    from storage.revision_replies import answer_projection
 
-    saved = conn.execute(select(operations.c.receipt_json).where(_key(session_id, principal, answer))).scalar_one()
+    saved, request_id = conn.execute(select(operations.c.receipt_json, operations.c.request_id)
+                                     .where(_key(session_id, principal, answer))).one()
     if saved is not None:
         return json.loads(saved), False
     current = deliveries.get_delivery(conn, delivery_id)
     if current is None or policy_for(current["state"]).submission != "admitted":
         return answer.receipt(None, delivery_id), False
     receipt = answer.receipt("accepted", delivery_id)
+    if not request_id:
+        receipt.update(choice=None, answer_kind='text', choice_unverified=True)
     conn.execute(
         operations.update().where(_key(session_id, principal, answer)).values(receipt_json=json.dumps(receipt))
     )
+    if not answer_projection(conn, current, answer.request_id):
+        return receipt, False
     # Ordinary text owns the same question, but remains an ordinary user input.
     # Mutate only answer fields in the raw JSON. A public projection omits model context.
     conn.execute(
@@ -312,8 +308,6 @@ def acknowledge(conn, session_id: str, principal: str, answer: Answer, delivery_
             )
         )
     )
-    # Reservation alone is not evidence. Lost acknowledgements take this same path on replay.
-    record_answer(conn, session_id, answer.request_id)
     return receipt, True
 
 

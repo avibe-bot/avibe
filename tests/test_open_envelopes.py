@@ -245,10 +245,8 @@ def test_shared_bot_does_not_share_room_envelopes(isolated_state, role, source, 
             assert totals == {sid: (1, False)}
         elif action == 'answer':
             answer = message_answers.parse(dict(in_reply_to='room', text='Yes', operation_id='guess', revision=revision([])))
-            metadata = {}
-            result = message_answers.prepare(conn, sid, 'reader', answer, context=reader, metadata=metadata)
+            result = message_answers.prepare(conn, sid, 'reader', answer, context=reader)
             assert result and result['status'] == 404 and result['body']['answer']['outcome'] == 'not_found'
-            assert not metadata
         else:
             if action == 'reopen':
                 assert envelopes.change(conn, direct, 'room', reopen=False, check_target=lambda *_: None) == ('ok', sid)

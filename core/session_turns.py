@@ -3880,6 +3880,20 @@ class SessionTurnManager:
             raise RuntimeError("a durable Turn has no initial Delivery batch")
         first = self._hydrate_delivery_context(context, deliveries[0])
         payloads = [delivery_store.delivery_payload(row) for row in deliveries]
+        # One merged user input can own several independent witnesses. Supply
+        # them before native dispatch; the accepted Message keeps the same order.
+        from storage import revision_replies
+
+        # Never consume reply facts supplied by an input surface. Resolve only
+        # the host's admission ids, including a merged non-leader after restart.
+        members = (first.get('metadata') or {}).get(revision_replies.FACTS) if deliveries[0].get('message_id') else (
+            revision_replies.member_keys(deliveries))
+        context.platform_specific.pop('owner_reply_facts', None)
+        if isinstance(members, list) and members and first.get('source') == 'user' and first.get('platform') == 'avibe':
+            with self._sqlite_engine().connect() as conn:
+                context.platform_specific['owner_reply_facts'] = revision_replies.execution_facts(
+                    conn, deliveries[0]['session_id'], members, user_id=deliveries[0].get('message_id'),
+                )
         attachments = [
             attachment
             for payload in payloads

@@ -69,13 +69,13 @@ def test_needs_owner_without_an_owner_ref_is_not_a_warning():
     assert result['warnings'] == []
 
 
-def test_answer_and_open_envelope_share_the_harness_clock(monkeypatch):
-    """A UTC year boundary catches a roster or answer using the storage date instead of the local date."""
+def test_open_envelope_uses_the_harness_clock(monkeypatch):
+    """A UTC year boundary catches roster time using the storage date instead of the local date."""
     import time
 
     import pytest
 
-    from core.agent_input import AgentInputMetadata, answer_reference
+    from core.agent_input import AgentInputMetadata
     from core.services import who
 
     if not hasattr(time, 'tzset'):
@@ -86,9 +86,7 @@ def test_answer_and_open_envelope_share_the_harness_clock(monkeypatch):
         with monkeypatch.context() as tz:
             tz.setenv('TZ', 'UTC-05:45')
             time.tzset()
-            answer = answer_reference(created_at, 'body', subject='topic')
-            metadata = AgentInputMetadata(answer=answer)
-            header, reference, _ = metadata.render('ok', None, now=instant.astimezone()).splitlines()
+            header, _ = AgentInputMetadata().render('ok', None, now=instant.astimezone()).splitlines()
             row = who._open_envelope({
                 'message_id': 'm1', 'created_at': created_at, 'subject': 'topic',
                 'expects': 'reply', 'when': 'today',
@@ -96,8 +94,7 @@ def test_answer_and_open_envelope_share_the_harness_clock(monkeypatch):
     finally:
         time.tzset()
     assert header == '[Now: 2027-01-01 01:08:45 UTC+05:45]'
-    assert row['sent_time'] == answer['time'] == '01-01 01:08'
-    assert row['sent_time'] in reference
+    assert row['sent_time'] == '01-01 01:08'
     assert row['age_seconds'] == 2 * 86400
 
 
@@ -235,22 +232,6 @@ def test_waits_cap_open_envelopes_and_name_them_as_open_envelopes(tmp_path, monk
             envelopes.record_answer(conn, 'worker', f'q{n}')
         assert Roster(conn, 'worker', NOW).detail('worker')['waits'] == ['+2 more']
     engine.dispose()
-
-
-def test_answer_line_marks_a_cut_subject_and_first_line_with_an_ellipsis():
-    """A cut subject looks whole; an Agent copying it into `closes` fails silently unless the cut shows."""
-    from core.agent_input import answer_reference, input_answer
-
-    created = '2026-12-20T10:00:00Z'
-    whole = answer_reference(created, 'x', subject='S' * 80)
-    assert whole['subject'] == 'S' * 80
-    cut = answer_reference(created, 'x', subject='S' * 81)
-    assert cut['subject'] == 'S' * 79 + '…' and len(cut['subject']) == 80
-    line = answer_reference(created, 'long\n' + 'y' * 90)['first_line']
-    assert line == 'long'
-    line = answer_reference(created, '继' * 90)['first_line']
-    assert line == '继' * 79 + '…'
-    assert input_answer({'answers_message': 'm', '_answer_reference': cut}) == cut
 
 
 def test_roster_waits_use_unanswered_rows_and_indexed_queue_counts(tmp_path, monkeypatch):
