@@ -1387,11 +1387,18 @@ async def end_running_agent(
         claude_pid = (
             _claude_pid_for(controller, composite_key, base_session_id) if backend == "claude" else None
         )
+        # These adapters must release the Session even when Stop fails.
+        end_session = None
+        if backend == "codex":
+            end_session = _end_codex
+        elif backend == "antigravity":
+            end_session = _end_antigravity
+
         manager = getattr(controller, "session_turns", None)
         quota_enabled = None
         # Share the Workbench switch decision with teardown. Do not issue a
         # second switch query or probe waits when the experiment is disabled.
-        if backend in ("codex", "antigravity") and session_id and manager is not None:
+        if end_session is not None and session_id and manager is not None:
             try:
                 quota_enabled = _quota_stop_enabled(manager)
             except Exception:
@@ -1409,11 +1416,10 @@ async def end_running_agent(
         # the turn's own context — verified in Incus) but does NOT free the rest of
         # the runtime. Finish the teardown so the row clears instead of forcing a
         # second Disconnect.
-        if backend in ("codex", "antigravity"):
+        if end_session is not None:
             # A stale active row must still be clearable when its runtime died.
             # Freeing that runtime does not retire a durable continuation.
-            end = _end_codex if backend == "codex" else _end_antigravity
-            teardown = await end(controller, base_session_id)
+            teardown = await end_session(controller, base_session_id)
             if not isinstance(teardown, dict) or not teardown.get("ok"):
                 return teardown if isinstance(teardown, dict) else stop_result
             result = dict(stop_result)
