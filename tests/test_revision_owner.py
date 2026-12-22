@@ -614,6 +614,9 @@ async def test_first_stale_send_splits_even_after_a_harness_or_member_input(ques
 
 
 async def test_withdrawal_and_later_device_do_not_duplicate_or_overwrite_model(bot, question, queue):
+    from vibe.authorization import instance_owner_context
+    from vibe.ui_server import _workbench_payload_for_delivery
+
     engine, mid = question
     with engine.begin() as conn:
         tombstone = json.dumps(dict(kind='result', revision=3, withdrawn=True, text=''))
@@ -634,14 +637,27 @@ async def test_withdrawal_and_later_device_do_not_duplicate_or_overwrite_model(b
         raw, stamp = conn.exec_driver_sql('SELECT content_json,read_at FROM messages WHERE id=?', (mid,)).one()
         body = json.loads(raw)
         assert (body['revision'], body['text'], body['model'], body['seen_revision'], stamp) == (4, 'held', 'immutable', 2, 'seen')
-        extra = conn.exec_driver_sql("SELECT content_json FROM messages WHERE type='output'").scalar_one()
-        assert json.loads(extra) == {'kind': 'output', 'withdrawn': True, 'text': ''}
+        extra_id, extra = conn.exec_driver_sql("SELECT id,content_json FROM messages WHERE type='output'").one()
+        assert json.loads(extra) == {'kind': 'output', 'withdrawn': True, 'text': '', 'revision_successor': True}
+        output = messages_service.get_message(conn, extra_id)
+    assert output['revision_successor'] is True and output['withdrawn'] is True
+    held_event = json.dumps({'type': 'message.new', 'data': output})
     await persist_agent_message_async(bot, 'result', 'later', final_reply=True)
     for held in (4, 1):
         assert (await asyncio.to_thread(_post, mid, held=held, key=f'later-{held}')).status_code == 202
         later, = (await _input(engine, queue[-1:]))[0].replies
         assert (later.case, later.slots['r'], later.slots['k']) == (
             ('withdrawn', 2, 3) if held == 4 else ('stale_older', 1, 3))
+
+    # Both streams project a queued frame again at delivery, after the switch can change.
+    _put(engine, False)
+    with engine.connect() as conn:
+        reread = messages_service.get_message(conn, extra_id)
+    frame = json.loads(_workbench_payload_for_delivery(instance_owner_context(), 'message.new', held_event))['data']
+    for item in (reread, frame):
+        assert item['revision_successor'] is True and item['text'] == ''
+        assert item['content'] == {'kind': 'output', 'text': ''}
+        assert {'withdrawn', 'revised_at', 'revision', 'seen_revision'}.isdisjoint(item)
 
 
 async def test_send_probes_and_repair_are_bounded_and_off_adds_no_statement(question, queue):

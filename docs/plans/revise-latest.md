@@ -76,6 +76,7 @@ onto eligible messages. Edits are atomic; no operation in progress is exposed.
 Server snapshots and attempt details are not display data. A revision never
 orders the conversation. Clients discard strictly older revisions and accept
 equal-revision updates such as a button choice.
+Only a split's successor `output` carries top-level `revision_successor: true`, for every reader even with editing disabled.
 
 The first served revision and `mark_read: false` ship together. Only literal
 false on the existing mark-read POST observes without clearing unread messages.
