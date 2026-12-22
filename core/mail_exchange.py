@@ -76,12 +76,17 @@ class Result:
     to_addr: str | None = None
 
 
+class _NotWaiting(Exception):
+    """The writer found no dispatchable letter at the final fence."""
+
+
 class _Pause(Exception):
     def __init__(self, state: State):
         self.state = state
 
 
 _SUBMIT_WAIT = 30
+_SUBMIT_BUDGET = 95  # Shared by lock wait, registration, lookup and one send.
 _SWITCH = "experimental.mailbox"
 _SWITCH_ROW = select(state_meta.c.value_json, state_meta.c.updated_at).filter_by(key=_SWITCH)
 _MARKER = "mail.exchange"
@@ -144,7 +149,7 @@ class _Marker:
             stamp = data.get("absent_until")
             if type(stamp) in (int, float) and _now() < stamp <= _now() + 3600:
                 saved.absent_until = stamp
-        return saved
+        return saved, data.get("binding", tag) != tag
 
     def save(self, engine):
         with engine.begin() as conn:
@@ -183,7 +188,7 @@ class _InHand:
 class _Round:
     """One live admission. Never hold a config or database writer lock across network/helper I/O."""
 
-    def __init__(self, exchange: MailExchange):
+    def __init__(self, exchange: MailExchange, deadline: float | None = None):
         self.exchange = exchange
         self.engine = exchange.engine
         self.config = V2Config.load(recover=False)
@@ -200,8 +205,10 @@ class _Round:
         self.label = mail.instance_label(self.config)
         self.binding = Binding(origin, instance)
         self.store = PeerMailStore(MailStore(self.engine, self.config), self.binding, self.label)
-        self.marker = _Marker.read(self.engine, self.binding)
+        self.marker, self.stale_marker = _Marker.read(self.engine, self.binding)
+        self.network_failed = False
         self.relay = Relay(credentials, self.check, limits=exchange.limits, stop=exchange.stop)
+        self.relay.deadline = deadline
         self.state = State.READY
         self.attested = False
         self.submission: Result | None = None
@@ -215,6 +222,8 @@ class _Round:
 
     def check(self) -> None:
         service = self.exchange
+        if self.relay.deadline is not None and time.monotonic() >= self.relay.deadline:
+            raise _Pause(State.RETRY)
         if service.stop.is_set() or (service.requires_lease and not runtime.current_process_owns_service_instance()):
             raise _Pause(State.OFF)
         with config_file_lock(), self.engine.connect() as conn:
@@ -261,6 +270,8 @@ class _Round:
         except RelayError as exc:
             if exc.code in (Failure.ABSENT, Failure.UNAUTHORIZED, Failure.FORBIDDEN, Failure.REBIND, Failure.REPLACE):
                 raise
+            if exc.code == Failure.NETWORK:
+                self.network_failed = True
             if exc.code == Failure.STATE:
                 self.exchange.active = None
             retry = exc.retry_after
@@ -352,6 +363,9 @@ class _Round:
 
     def withdraw(self) -> None:
         if not self.marker.withdraw:
+            if self.stale_marker:
+                # A different pairing cannot withdraw the old publication.
+                self.commit(self.marker.save, self.engine)
             return
         if self.exchange.in_hand:
             try:
@@ -481,7 +495,7 @@ class _Round:
     def notes_due(self) -> bool:
         if self.marker.collecting:
             return True  # The last kept batch may still need confirmation.
-        last = self.store.last_accepted()
+        last = self.store.last_note_source()
         if last is None:
             return False
         age = mail._now() - last
@@ -540,12 +554,7 @@ class _Round:
         if self.author and peer.instance_id != self.author:
             raise MailError("not_found")
         self.target = Address(self.target.bot, peer.label)
-        try:
-            queued = self.commit(self.store.queue, session_id, peer, self.target.bot, subject, body, reply_to=reply_to)
-        except MailError as exc:
-            if exc.code == "blocked":
-                return self.unqueued(Outcome.BLOCKED)
-            raise
+        queued = self.commit(self.store.queue, session_id, peer, self.target.bot, subject, body, reply_to=reply_to)
         # Once queued, even a lost first answer must return the handle.
         self.submission = Result(Outcome(queued.state), queued.letter_id, queued.envelope.id, queued.envelope.to_addr)
         return self.submission
@@ -559,6 +568,9 @@ class _Round:
                 owner = self.author if address is None else conn.scalar(select(mail_pins.addresses.c.instance_id).filter_by(
                     **asdict(self.binding), label=address.label))
                 peer = mail_pins._pin(conn, self.binding, owner) if owner else None
+                if peer and address is None and conn.scalar(select(mail_pins.addresses.c.instance_id).filter_by(
+                        **asdict(self.binding), label=peer.label)) != peer.instance_id:
+                    return self.unqueued(Outcome.UNAVAILABLE)
             if not peer or (address is not None and peer.label != address.label):
                 return self.unqueued(Outcome.UNAVAILABLE)
             return self.enqueue(session_id, peer, subject, body, reply_to)
@@ -576,12 +588,14 @@ class _Round:
             if self.author and peer.instance_id != self.author:
                 raise MailError("not_found")
             self.validate_target(peer)
-        except (RelayError, MailError, custody.MailCustodyError):
+            result = self.enqueue(session_id, peer, subject, body, reply_to)
+        except (RelayError, MailError, LookupError, custody.MailCustodyError) as exc:
             misses[session_id] = [*recent, _now() + 60]
             if len(misses) > 512:
                 misses.pop(next(iter(misses)))
+            if isinstance(exc, MailError) and exc.code == "blocked":
+                return self.unqueued(Outcome.BLOCKED)
             raise
-        result = self.enqueue(session_id, peer, subject, body, reply_to)
         if result.outcome == Outcome.WAITING and self.relay.available("send"):
             self.work("send", self.attempt, result.letter_id, peer, item=result.letter_id)
             return self.commit(_outcome, self.store, session_id, result.letter_id)
@@ -592,7 +606,19 @@ class _Round:
         if not status or status.state != "waiting":
             return
         deadline = datetime.fromisoformat(status.waiting_since) + _TTL
+        dispatch = None
+
+        def before_write(request_deadline: float) -> None:
+            nonlocal dispatch
+            dispatch = self.commit(self.store.attempting, letter_id, waiting_since=status.waiting_since)
+            if dispatch is None:
+                raise _NotWaiting
+            if time.monotonic() >= request_deadline or self.exchange.stop.is_set():
+                self.store.declined(letter_id, dispatch)
+                raise RelayError(Failure.NETWORK)
+
         for attempt in range(2):
+            dispatch = None
             if mail._now() >= deadline:
                 self.expire_one(letter_id)
                 return
@@ -607,24 +633,29 @@ class _Round:
                 self.check()
                 sealed = identity.seal_letter(self.snapshot, recipient=self._recipient(peer), letter_id=letter_id,
                                               content=content, config=self.config)
-                self.commit(self.store.attempting, letter_id)
-                current = self.store.status(letter_id)
-                if not current or current.state != "waiting" or current.waiting_since != status.waiting_since:
-                    return
-                if mail._now() >= deadline:
-                    self.expire_one(letter_id)
-                    return
-                self.relay.send(self.snapshot.current.key_id, peer, letter_id, sealed)
+                self.relay.send(self.snapshot.current.key_id, peer, letter_id, sealed, before_write=before_write)
                 self.commit(self.store.finish, letter_id)
                 return
+            except _NotWaiting:
+                self.expire_one(letter_id)
+                return
             except RelayError as exc:
+                if dispatch and not exc.code.uncertain_after_write:
+                    self.commit(self.store.declined, letter_id, dispatch)
                 if exc.code in (Failure.NO_MAILBOX, Failure.FULL):
                     # Only the *first* definitive answer describes this letter.
                     # A prior dispatch could have succeeded despite a lost reply.
                     if status.attempted_at and exc.code == Failure.FULL:
                         raise
-                    self.commit(self.store.finish, letter_id, reason=exc.code.value, first_rejection=not status.attempted_at)
+                    self.commit(self.store.finish, letter_id, reason=exc.code.value)
                     return
+                if self.submission and exc.code in (Failure.KEY, Failure.STATE, Failure.NOTES):
+                    if exc.code == Failure.STATE:
+                        self.exchange.active = None
+                    if exc.code == Failure.NOTES:
+                        self.marker.collecting = True
+                        self.commit(self.marker.save, self.engine)
+                    return  # Reconciliation and retries belong to the service lane.
                 if attempt:
                     raise
                 if exc.code == Failure.NOTES:
@@ -695,7 +726,7 @@ class _Round:
     def outbox(self) -> None:
         # Skip paused letters, not just a fixed prefix of the oldest page.
         for letter_id, peer in self.store.pending(limit=min(1024, 16 + len(self.exchange.delays))):
-            if self.exchange.submitting.is_set() or not self.relay.available("send"):
+            if self.network_failed or self.exchange.submitting.is_set() or not self.relay.available("send"):
                 break
             self.work("send", self.attempt, letter_id, peer, item=letter_id)
 
@@ -738,6 +769,8 @@ class MailExchange:
         self.engine = engine
         self.stop = RelayStop()
         self.submitting = threading.Event()
+        self._submit_lock = threading.Lock()
+        self._submitters = 0
         self.resume = False
         self.requires_lease = runtime.service_instance_lock_attached_to_process()
         self.state = State.OFF
@@ -759,8 +792,8 @@ class MailExchange:
         if state not in (State.RETRY, State.CUSTODY, State.KEYCHAIN):
             self.active = None
 
-    def _cycle(self, submit=None, *, wake=False) -> Result | None:
-        round_ = _Round(self)
+    def _cycle(self, submit=None, *, wake=False, deadline=None) -> Result | None:
+        round_ = _Round(self, deadline)
         scope = (round_.scope, round_.switch, round_.label)
         if self._scope != scope:
             self._scope = scope
@@ -839,25 +872,32 @@ class MailExchange:
 
     def send(self, session_id: str, address: Address | None, subject: str, body: str, *, reply_to: str | None = None) -> Result:
         """Bot submission. No acceptance claim until the relay answers. Local validation uses MailError."""
+        started = time.monotonic()
+        end = started + _SUBMIT_BUDGET
         destination = str(address) if address is not None else None
         try:
             MailStore(self.engine).caller(session_id)
-            self.submitting.set()
+            with self._submit_lock:
+                self._submitters += 1
+                self.submitting.set()
             try:
-                deadline = time.monotonic() + _SUBMIT_WAIT
+                deadline = started + _SUBMIT_WAIT
                 while not self.stop.is_set():
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
-                        return _Round(self).from_pin(session_id, address, subject, body, reply_to)
+                        return _Round(self, end).from_pin(session_id, address, subject, body, reply_to)
                     try:
                         with MigrationFileLock(get_state_dir() / "mail-exchange.lock", timeout_seconds=min(.1, remaining)):
-                            result = self._cycle((session_id, address, subject, body, reply_to))
+                            result = self._cycle((session_id, address, subject, body, reply_to), deadline=end)
                             return result or Result(Outcome.UNAVAILABLE, to_addr=destination)
                     except MigrationLockTimeout:
                         continue
                 return Result(Outcome.UNAVAILABLE, to_addr=destination)
             finally:
-                self.submitting.clear()
+                with self._submit_lock:
+                    self._submitters -= 1
+                    if not self._submitters:
+                        self.submitting.clear()
         except MailError as exc:
             if exc.code == "blocked":
                 return Result(Outcome.BLOCKED, to_addr=destination)
@@ -870,17 +910,3 @@ class MailExchange:
         except Exception as exc:
             _unexpected("send", exc)
         return Result(Outcome.UNAVAILABLE, to_addr=destination)
-
-    def status(self, session_id: str, letter_id: str) -> Result:
-        """Local, sender-scoped read. Never use a relay call to infer collection."""
-        try:
-            # The store reserves session_id=None for trusted service reads.
-            MailStore(self.engine).caller(session_id)
-            with config_file_lock():
-                cloud = V2Config.read_network(recover=False).remote_access.vibe_cloud
-                credentials = cloud.runtime_credentials()
-                binding = Binding(*credentials[:2]) if credentials and not reset_in_progress() else Binding("", "")
-                store = PeerMailStore(MailStore(self.engine), binding, "local")
-                return _outcome(store, session_id, letter_id)
-        except LookupError:
-            raise MailError("not_found") from None
