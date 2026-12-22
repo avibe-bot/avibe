@@ -4555,6 +4555,11 @@ class V2Config:
         return cls._read_revision(config_path, network_only=True, recover=recover).network
 
     @classmethod
+    def read_revision_token(cls) -> object:
+        """Compare read-only projections without exposing the mutable template."""
+        return cls._read_revision(None).token
+
+    @classmethod
     def read_builtin_agent_inputs(cls) -> tuple[object, tuple[str, ...]]:
         """Opaque config revision and enabled backend names, never the shared AgentsConfig."""
         revision = cls._read_revision(None)
