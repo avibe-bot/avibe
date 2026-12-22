@@ -443,12 +443,16 @@ async def test_inline_stop_exception_reports_stop_failed_and_returns_false():
 
 
 @pytest.mark.parametrize("sid_source", ["payload", "anchor"])
-@pytest.mark.parametrize("cancel_case", ["ok", "not_in_flight", "quota_wait_not_canceled", "interrupt_accepted"])
+@pytest.mark.parametrize(
+    "cancel_case",
+    ["ok_turn", "ok_wait", "not_in_flight", "quota_wait_not_canceled", "interrupt_accepted"],
+)
 async def test_slash_stop_routes_through_gate_when_wait_lookup_raises(
     sid_source, cancel_case
 ):
     cancel_results = {
-        "ok": {"ok": True, "status": "canceled"},
+        "ok_turn": {"ok": True, "status": "cancel_requested"},
+        "ok_wait": {"ok": True, "status": "canceled"},
         "not_in_flight": {"ok": False, "code": "not_in_flight"},
         "quota_wait_not_canceled": {
             "ok": False,
@@ -474,10 +478,15 @@ async def test_slash_stop_routes_through_gate_when_wait_lookup_raises(
     ok = await handler.handle_im_stop(ctx)
 
     gate.cancel.assert_awaited_once_with("ses_1", person_stop=True)
-    if cancel_case == "ok":
+    if cancel_case == "ok_turn":
         assert ok is True
         fallback.assert_not_awaited()
         assert send.await_count == 0
+    elif cancel_case == "ok_wait":
+        assert ok is True
+        fallback.assert_not_awaited()
+        assert send.await_count == 1
+        assert send.await_args.args[1] == "Stopped. It will not continue when the quota returns."
     elif cancel_case == "not_in_flight":
         assert ok is True
         fallback.assert_awaited_once_with(ctx, "")
@@ -606,3 +615,183 @@ async def test_inline_stop_real_sqlite_failed_wait_retirement_reports_error_and_
     with engine.connect() as conn:
         assert quota.pending(conn, SID) is None
         assert store.get_delivery(conn, wait_id)["state"] == "retired"
+
+
+@pytest.mark.parametrize(
+    ("lang", "expected"),
+    [
+        ("en", "Stopped. It will not continue when the quota returns."),
+        ("zh", "已停止，额度恢复后不会自动继续。"),
+    ],
+)
+async def test_slash_stop_wait_only_sends_localized_confirmation_once(lang, expected):
+    fallback = AsyncMock(return_value=True)
+    handler, gate, send = _slash_handler(
+        owned_wait=True,
+        owned_turn=False,
+        cancel_result={"ok": True, "session_id": "ses_1", "status": "canceled"},
+        handle_stop_mock=fallback,
+    )
+    translator = get_translator(lang)
+    handler._t = lambda key, **kwargs: translator(key, **kwargs)
+    channel_ctx = _slash_context()
+    handler._get_channel_context = Mock(return_value=channel_ctx)
+    ctx = _slash_context()
+
+    ok = await handler.handle_im_stop(ctx)
+
+    assert ok is True
+    gate.cancel.assert_awaited_once_with("ses_1", person_stop=True)
+    fallback.assert_not_awaited()
+    handler._get_channel_context.assert_called_once_with(ctx)
+    send.assert_awaited_once_with(channel_ctx, expected)
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        {"ok": True, "session_id": "ses_1", "status": "cancel_requested"},
+        {"ok": True, "session_id": "ses_1", "status": "cancel_requested", "interrupt_accepted": True},
+        {"ok": True, "session_id": "ses_1", "status": "stale_released"},
+    ],
+    ids=["cancel_requested", "interrupt_accepted", "stale_released"],
+)
+async def test_slash_stop_active_turn_ok_sends_no_wait_line(result):
+    fallback = AsyncMock(return_value=True)
+    handler, gate, send = _slash_handler(
+        owned_wait=False,
+        owned_turn=True,
+        cancel_result=result,
+        handle_stop_mock=fallback,
+    )
+    ctx = _slash_context()
+
+    ok = await handler.handle_im_stop(ctx)
+
+    assert ok is True
+    gate.cancel.assert_awaited_once_with("ses_1", person_stop=True)
+    fallback.assert_not_awaited()
+    assert send.await_count == 0
+
+
+async def test_slash_stop_wait_only_respects_suppress_notice_flag():
+    fallback = AsyncMock(return_value=True)
+    handler, gate, send = _slash_handler(
+        owned_wait=True,
+        owned_turn=False,
+        cancel_result={"ok": True, "session_id": "ses_1", "status": "canceled"},
+        handle_stop_mock=fallback,
+    )
+    ctx = _slash_context()
+    ctx.platform_specific["suppress_stop_no_active_notice"] = True
+
+    ok = await handler.handle_im_stop(ctx)
+
+    assert ok is True
+    gate.cancel.assert_awaited_once_with("ses_1", person_stop=True)
+    fallback.assert_not_awaited()
+    assert send.await_count == 0
+
+
+@pytest.mark.parametrize(
+    ("lang", "expected_wait", "expected_idle"),
+    [
+        (
+            "en",
+            "Stopped. It will not continue when the quota returns.",
+            "No active session to stop for this channel.",
+        ),
+        (
+            "zh",
+            "已停止，额度恢复后不会自动继续。",
+            "此频道没有要停止的活动会话。",
+        ),
+    ],
+)
+async def test_slash_stop_real_sqlite_wait_only_then_repeat_and_active_turn(
+    managers, lang, expected_wait, expected_idle
+):
+    from tests.backend_failure_retry_helpers import seed_failed_notice
+    from tests.test_quota_continuation import SID, _evidence
+    from tests.test_session_delivery_fsm import _activate
+
+    gate, _, engine, _, _ = managers
+    with engine.begin() as conn:
+        seed_failed_notice(conn, session_id=SID, evidence=_evidence())
+
+    gate.controller.session_turns = gate
+    gate.controller.config = SimpleNamespace(language=lang)
+    gate.controller.session_handler = SimpleNamespace(
+        get_base_session_id=lambda _ctx: "telegram_C1",
+        get_session_info=lambda _ctx: ("telegram_C1", "/tmp", "telegram_C1:/tmp"),
+    )
+    gate.controller.agent_service.handle_stop = AsyncMock(return_value=False)
+
+    handler = CommandHandlers.__new__(CommandHandlers)
+    handler.controller = gate.controller
+    handler.config = gate.controller.config
+    handler._skip_bot_room = AsyncMock(return_value=False)
+    handler._get_session_key = Mock(return_value="telegram::C1")
+    handler.sessions = SimpleNamespace(find_session_for_anchor=Mock(return_value=None))
+    send = AsyncMock()
+    handler._get_im_client = lambda _ctx: SimpleNamespace(send_message=send)
+
+    ctx = _slash_context(session_id=SID)
+
+    # 1. Wait-only /stop retires the wait and sends the localized confirmation once.
+    assert await handler.handle_im_stop(ctx) is True
+    assert send.await_count == 1
+    assert send.await_args.args[1] == expected_wait
+
+    # 2. Repeated /stop after retirement falls back to ordinary noActiveSession, not the wait line.
+    assert await handler.handle_im_stop(ctx) is False
+    assert send.await_count == 2
+    assert expected_idle in send.await_args.args[1]
+    assert expected_wait not in send.await_args.args[1]
+
+    # 3. Active Turn + wait: Turn end answers as before, so no extra wait-canceled line.
+    with engine.begin() as conn:
+        seed_failed_notice(conn, session_id=SID, evidence=_evidence())
+    await _activate(gate)
+    assert await handler.handle_im_stop(ctx) is True
+    assert send.await_count == 2
+
+
+async def test_slash_stop_real_sqlite_failed_wait_retirement_never_sends_wait_line(managers):
+    from storage import quota_continuations as quota
+    from tests.backend_failure_retry_helpers import seed_failed_notice
+    from tests.test_quota_continuation import SID, _evidence
+
+    gate, _, engine, _, _ = managers
+    with engine.begin() as conn:
+        seed_failed_notice(conn, session_id=SID, evidence=_evidence())
+        conn.exec_driver_sql(
+            "CREATE TRIGGER fail_retire AFTER UPDATE ON message_deliveries "
+            "WHEN NEW.state='retired' BEGIN SELECT RAISE(ABORT, 'retirement fault'); END"
+        )
+
+    gate.controller.session_turns = gate
+    gate.controller.config = SimpleNamespace(language="en")
+    gate.controller.session_handler = SimpleNamespace(
+        get_base_session_id=lambda _ctx: "telegram_C1",
+        get_session_info=lambda _ctx: ("telegram_C1", "/tmp", "telegram_C1:/tmp"),
+    )
+    gate.controller.agent_service.handle_stop = AsyncMock(return_value=False)
+
+    handler = CommandHandlers.__new__(CommandHandlers)
+    handler.controller = gate.controller
+    handler.config = gate.controller.config
+    handler._skip_bot_room = AsyncMock(return_value=False)
+    handler._get_session_key = Mock(return_value="telegram::C1")
+    handler.sessions = SimpleNamespace(find_session_for_anchor=Mock(return_value=None))
+    send = AsyncMock()
+    handler._get_im_client = lambda _ctx: SimpleNamespace(send_message=send)
+
+    ctx = _slash_context(session_id=SID)
+    assert await handler.handle_im_stop(ctx) is False
+    assert send.await_count == 1
+    sent = send.await_args.args[1]
+    assert "Error sending stop command:" in sent
+    assert "Stopped. It will not continue when the quota returns." not in sent
+    with engine.connect() as conn:
+        assert quota.pending(conn, SID) is not None

@@ -211,10 +211,11 @@ async def test_im_stop_reaches_the_same_idle_owner(managers):
         seed_failed_notice(conn, session_id=SID, evidence=_evidence())
         wait = quota.pending(conn, SID)["id"]
     interrupt = AsyncMock(return_value=True)
-    handler, incoming, _ = _im_stop(gate, interrupt)
+    handler, incoming, send = _im_stop(gate, interrupt)
     failed = _fail_first_wait_probe(engine)
     assert await handler.handle_im_stop(incoming)
     assert failed and not interrupt.await_count
+    assert send.await_count == 1 and send.await_args.args[1] == "command.stop.waitCanceled"
     with engine.connect() as conn:
         assert not quota.pending(conn, SID)
         assert store.get_delivery(conn, wait)["state"] == "retired"
@@ -576,18 +577,26 @@ def test_fresh_slash_stop_uses_only_the_existing_room_anchor(managers, case):
     context = MessageContext(user_id="U1", channel_id="C1", platform="slack", message_id="trigger",
                              thread_id="T1" if case == "thread" else None,
                              platform_specific={"command": "/stop", "trigger_id": "trigger", "is_dm": False})
+    from types import SimpleNamespace
+
     handler = CommandHandlers.__new__(CommandHandlers)
     handler.controller = gate.controller
+    handler.config = gate.controller.config
     handler.controller.session_turns = gate
     handler.controller.session_handler = SessionHandler.__new__(SessionHandler)
     handler.controller.session_handler.controller = gate.controller
     handler._skip_bot_room = AsyncMock(return_value=False)
     handler._get_session_key = Mock(return_value="slack::C1")
+    send = AsyncMock()
+    handler._get_im_client = lambda _ctx: SimpleNamespace(send_message=send)
     handler.sessions = Mock(spec_set=["find_session_for_anchor"])
     handler.sessions.find_session_for_anchor.return_value = None if case == "missing" else {"id": SID}
     handler.handle_stop = AsyncMock(return_value=False)
     canceled = case in {"room", "thread"}
     assert asyncio.run(handler.handle_im_stop(context)) is canceled
+    assert send.await_count == int(canceled)
+    if canceled:
+        assert send.await_args.args[1] == "Stopped. It will not continue when the quota returns."
     handler.sessions.find_session_for_anchor.assert_called_once_with("slack::C1", "slack_T1" if case == "thread" else "slack_C1")
     assert context.message_id == "trigger" and "agent_session_id" not in context.platform_specific
     assert handler.handle_stop.await_count == int(not canceled)
