@@ -82,8 +82,9 @@ export const ToastProvider: React.FC<{ children: React.ReactNode; initial?: Init
     (message: string, type: ToastType = 'success', action?: ToastAction, options?: ToastOptions) => {
       const now = Date.now();
       const replaceKey = options?.replaceKey;
+      const plainMs = options?.durationMs ?? PLAIN_TOAST_MS;
       if (replaceKey) {
-        const delay = action ? ACTION_TOAST_MS : PLAIN_TOAST_MS;
+        const delay = action ? ACTION_TOAST_MS : plainMs;
         const existing = replacedRef.current.get(replaceKey);
         const id = existing ? existing.id : ++toastId;
         if (existing) {
@@ -119,7 +120,7 @@ export const ToastProvider: React.FC<{ children: React.ReactNode; initial?: Init
           leave(existing!.id);
           const tracked = recentRef.current.get(message);
           if (tracked && tracked.id === existing!.id) recentRef.current.delete(message);
-        }, PLAIN_TOAST_MS);
+        }, plainMs);
         recentRef.current.set(message, {
           id: existing!.id,
           expiresAt: now + DEDUPE_WINDOW_MS,
@@ -138,7 +139,7 @@ export const ToastProvider: React.FC<{ children: React.ReactNode; initial?: Init
         // re-issued under a different id during the window.
         const tracked = recentRef.current.get(message);
         if (tracked && tracked.id === id) recentRef.current.delete(message);
-      }, action ? ACTION_TOAST_MS : PLAIN_TOAST_MS);
+      }, action ? ACTION_TOAST_MS : plainMs);
       if (!action) recentRef.current.set(message, {
         id,
         expiresAt: now + DEDUPE_WINDOW_MS,

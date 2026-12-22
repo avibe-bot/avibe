@@ -175,9 +175,12 @@ export const WebPushControl: React.FC = () => {
           // currently skip this owner: say so in one plain sentence.
           showToast(
             `${t('workbench.inbox.notifications.testSent')} — ${t(
-              normalBlockedKey(blocked.disposition, blocked.policy),
+              normalBlockedKey(blocked.disposition),
             )}`,
             'warning',
+            undefined,
+            // A longer sentence than a plain toast: leave time to read it.
+            { durationMs: 6000 },
           );
         } else {
           showToast(t('workbench.inbox.notifications.testSent'), 'success');

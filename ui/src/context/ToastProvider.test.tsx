@@ -152,6 +152,37 @@ describe('ToastProvider', () => {
     act(() => vi.advanceTimersByTime(1));
     expect(screen.queryByRole('status')).toBeNull();
   });
+
+  it('keeps a toast for the duration it asks for, and every other toast for 3 s', () => {
+    vi.useFakeTimers();
+    const Durations = () => {
+      const { showToast } = useToast();
+      return (
+        <div>
+          <button type="button" onClick={() => showToast('Default')}>Default</button>
+          <button
+            type="button"
+            onClick={() => showToast('Longer', 'warning', undefined, { durationMs: 6000 })}
+          >
+            Longer
+          </button>
+        </div>
+      );
+    };
+    render(<ToastProvider><Durations /></ToastProvider>);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Default' }));
+    act(() => vi.advanceTimersByTime(2999));
+    expect(screen.getByRole('status')).toBeTruthy();
+    act(() => vi.advanceTimersByTime(1));
+    expect(screen.queryByRole('status')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Longer' }));
+    act(() => vi.advanceTimersByTime(5999));
+    expect(screen.getByRole('status')).toBeTruthy();
+    act(() => vi.advanceTimersByTime(1));
+    expect(screen.queryByRole('status')).toBeNull();
+  });
 });
 
 

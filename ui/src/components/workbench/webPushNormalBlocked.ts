@@ -1,25 +1,18 @@
 /**
- * The plain sentence for "the test arrived, but normal notifications would skip
+ * The plain clause for "the test arrived, but normal notifications would skip
  * you". The server reports a disposition and a policy; both are internal tokens
- * and are never shown. Each pair maps to one catalog key that says what is the
- * case and, where there is one, what the person does. Anything unrecognized
- * (including a missing disposition) gets the generic sentence.
+ * and are never shown. The disposition alone picks one of three clauses (the
+ * person signs in again, tries again later, or gets the generic one); anything
+ * unrecognized, including a missing disposition, gets the generic one.
  */
-export function normalBlockedKey(
-  disposition: string | null | undefined,
-  policy: string | null | undefined,
-) {
+export function normalBlockedKey(disposition: string | null | undefined) {
   switch (disposition) {
     case 'authorization_refresh_required':
-      return 'workbench.inbox.notifications.normalBlocked.signInAgain' as const;
-    case 'revision_unavailable':
-      return 'workbench.inbox.notifications.normalBlocked.checkLater' as const;
     case 'revoked':
-      return policy === 'organization'
-        ? ('workbench.inbox.notifications.normalBlocked.revokedOrganization' as const)
-        : ('workbench.inbox.notifications.normalBlocked.revoked' as const);
+      return 'workbench.inbox.notifications.normalBlocked.signIn' as const;
+    case 'revision_unavailable':
     case 'config_unavailable':
-      return 'workbench.inbox.notifications.normalBlocked.unavailable' as const;
+      return 'workbench.inbox.notifications.normalBlocked.later' as const;
     default:
       return 'workbench.inbox.notifications.normalBlocked.other' as const;
   }

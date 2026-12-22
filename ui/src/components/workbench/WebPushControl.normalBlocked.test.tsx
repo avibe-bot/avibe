@@ -57,21 +57,24 @@ const TOKENS = [
   'unknown',
   'disposition',
   'policy',
+  '策略',
+  '授权',
+  'authorization',
 ];
 
 // Every (policy, disposition) the server can report with authorized false, and
-// the sentence each one gets.
+// the clause each one gets.
 const CASES: Array<[string | undefined, string | null | undefined, string]> = [
-  ['unknown', 'authorization_refresh_required', 'signInAgain'],
-  ['personal', 'authorization_refresh_required', 'signInAgain'],
-  ['organization', 'authorization_refresh_required', 'signInAgain'],
-  ['organization', 'revision_unavailable', 'checkLater'],
-  ['personal', 'revoked', 'revoked'],
-  ['organization', 'revoked', 'revokedOrganization'],
-  ['personal', 'config_unavailable', 'unavailable'],
-  ['organization', 'config_unavailable', 'unavailable'],
+  ['unknown', 'authorization_refresh_required', 'signIn'],
+  ['personal', 'authorization_refresh_required', 'signIn'],
+  ['organization', 'authorization_refresh_required', 'signIn'],
+  ['organization', 'revision_unavailable', 'later'],
+  ['personal', 'revoked', 'signIn'],
+  ['organization', 'revoked', 'signIn'],
+  ['personal', 'config_unavailable', 'later'],
+  ['organization', 'config_unavailable', 'later'],
   // Never reported today, but never shown as a token either.
-  ['unknown', 'revoked', 'revoked'],
+  ['unknown', 'revoked', 'signIn'],
   ['personal', 'something_new', 'other'],
   ['organization', null, 'other'],
   [undefined, undefined, 'other'],
@@ -107,6 +110,8 @@ describe('WebPushControl test toast when normal notifications would be skipped',
         const clause = lookup(`workbench.inbox.notifications.normalBlocked.${key}`);
 
         expect(kind).toBe('warning');
+        expect(toast.showToast.mock.calls[0][2]).toBeUndefined();
+        expect(toast.showToast.mock.calls[0][3]).toEqual({ durationMs: 6000 });
         expect(message).toBe(`${lookup('workbench.inbox.notifications.testSent')} — ${clause}`);
         for (const token of TOKENS) expect(message).not.toContain(token);
         expect(message).not.toContain('{{');
@@ -114,21 +119,29 @@ describe('WebPushControl test toast when normal notifications would be skipped',
     }
   }
 
-  it('gives every case a sentence of its own where the person acts differently', () => {
-    const keys = new Set(CASES.map(([policy, disposition]) => normalBlockedKey(disposition, policy)));
-    expect(keys.size).toBe(5 + 1);
+  it('maps each disposition to its own clause key, and every catalog key is reachable', () => {
+    const base = 'workbench.inbox.notifications.normalBlocked.';
+    const reached = new Set(CASES.map(([, disposition]) => normalBlockedKey(disposition)));
+    expect([...reached].sort()).toEqual(
+      ['later', 'other', 'signIn'].map((key) => `${base}${key}`),
+    );
+    const blocked = (en as { workbench: { inbox: { notifications: { normalBlocked: object } } } })
+      .workbench.inbox.notifications.normalBlocked;
+    expect(Object.keys(blocked).sort()).toEqual(['later', 'other', 'signIn']);
   });
 
   it('keeps the success toast unchanged when normal notifications are authorized', async () => {
     const [message, kind] = await runTest({ authorized: true, policy: 'personal', disposition: null });
     expect(message).toBe(lookup('workbench.inbox.notifications.testSent'));
     expect(kind).toBe('success');
+    expect(toast.showToast.mock.calls[0]).toHaveLength(2);
   });
 
   it('keeps the success toast unchanged when the server sent no evaluation', async () => {
     const [message, kind] = await runTest(undefined);
     expect(message).toBe(lookup('workbench.inbox.notifications.testSent'));
     expect(kind).toBe('success');
+    expect(toast.showToast.mock.calls[0]).toHaveLength(2);
   });
 
   it('catalogs have the same keys and no leftover template', () => {
