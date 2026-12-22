@@ -1981,10 +1981,14 @@ class MessageHandler(BaseHandler):
                     result = await cancel(session_id)
                 handled = bool(isinstance(result, dict) and result.get("ok"))
                 if not handled:
-                    await self._get_im_client(context).send_message(
-                        context,
-                        f"ℹ️ {self._t('command.stop.noActiveSession')}",
-                    )
+                    code = result.get("code") if isinstance(result, dict) else None
+                    if code == "not_in_flight":
+                        notice = f"ℹ️ {self._t('command.stop.noActiveSession')}"
+                    else:
+                        reason = result.get("reason") if isinstance(result, dict) else None
+                        detail = str(reason or code or "stop_failed").strip() or "stop_failed"
+                        notice = f"❌ {self._t('error.stopFailed', error=detail)}"
+                    await self._get_im_client(context).send_message(context, notice)
                 return handled
             request = AgentRequest(
                 context=context,

@@ -619,6 +619,20 @@ class ComputerUseAdmission:
     logical_turn_id: str | None = None
 
 
+class _AcceptedInterruptError(Exception):
+    """The backend accepted this interrupt, but recording its receipt failed."""
+
+
+@contextmanager
+def _interrupt_receipt(accepted: bool) -> Iterator[None]:
+    try:
+        yield
+    except Exception as exc:
+        if not accepted:
+            raise
+        raise _AcceptedInterruptError from exc
+
+
 @dataclass(frozen=True)
 class DeliveryRequest:
     """Private P0/P1/P3 admission contract owned by ``SessionTurnManager``."""
@@ -6514,6 +6528,7 @@ class SessionTurnManager:
             request.session_id,
             interrupt_target_id,
             conversation_reset=request.conversation_reset,
+            person_stop=request.person_stop,
         )
         return DeliveryResult(
             delivery_id,
@@ -6594,6 +6609,7 @@ class SessionTurnManager:
         logical_turn_id: str | None,
         *,
         conversation_reset: bool = False,
+        person_stop: bool = False,
     ) -> dict[str, Any]:
         turn = self.in_flight.get(session_id)
         runtime_turn = turn
@@ -6699,7 +6715,7 @@ class SessionTurnManager:
             # Stop, a natural completion, or stale-owner cleanup cannot grant replay.
             self._reset_stopped_turns[session_id] = logical_turn_id
         terminal_proven = False
-        with self._sqlite_engine().begin() as conn:
+        with _interrupt_receipt(person_stop and stopped), self._sqlite_engine().begin() as conn:
             reserve_write_lock(conn)
             durable_turn = delivery_store.get_turn(conn, str(logical_turn_id or ""))
             if durable_turn is None:
@@ -14675,6 +14691,7 @@ class SessionTurnManager:
                 }
             return await self._cancel_legacy_turn(session_id, turn)
         canceled_wait = False
+        wait_failure = None
         if not agent_run_id and reset_turn_id is None:
             try:
                 from storage.quota_callers import PERSON
@@ -14684,8 +14701,38 @@ class SessionTurnManager:
                 ))
             except Exception:
                 logger.warning("Quota wait cancellation failed")
+                # A runtime interrupt cannot retire a queued continuation. Still
+                # stop a live owner, but never let its success hide this failure.
+                wait_failure = {"ok": False, "code": "stop_failed", "session_id": session_id,
+                                "reason": "quota_wait_not_canceled"}
+        try:
+            result = await self._cancel_durable_owner(
+                session_id, turn, canceled_wait=canceled_wait, wait_failed=wait_failure is not None,
+                normalized_agent_run_id=normalized_agent_run_id, suppress_callback=suppress_callback,
+                reset_turn_id=reset_turn_id, person_stop=person_stop, stopped_by=stopped_by,
+            )
+        except _AcceptedInterruptError:
+            # Never replay a confirmed interrupt against a possible successor.
+            logger.warning("Stop accepted but receipt persistence failed")
+            result = {"ok": True, "session_id": session_id, "status": "cancel_requested", "interrupt_accepted": True}
+        except Exception:
+            if not wait_failure:
+                raise
+            # A second fault (e.g. the same busy writer) must not turn the first
+            # into a recoverable runtime-only failure at the caller.
+            logger.warning("Turn Stop also failed after quota wait cancellation failed")
+            return wait_failure
+        return wait_failure or result
+
+    async def _cancel_durable_owner(
+        self, session_id: str, turn: Turn | None, *, canceled_wait: bool, wait_failed: bool,
+        normalized_agent_run_id: str | None, suppress_callback: bool,
+        reset_turn_id: str | None, person_stop: bool, stopped_by: str | None,
+    ) -> dict:
         with self._sqlite_engine().connect() as conn:
             owner = delivery_store.active_turn(conn, session_id)
+        if wait_failed and owner is None:
+            return {"ok": False, "code": "stop_failed", "session_id": session_id}
         # The claim may exist before there is a runtime to interrupt. Compete
         # with its native-write fence under the same terminal writer. If the
         # fence won, fall through to the usual whole-Turn Stop.
@@ -14707,7 +14754,7 @@ class SessionTurnManager:
             return {"ok": True, "session_id": session_id, "status": "canceled"}
         if reset_turn_id is not None and (owner is None or owner["id"] != reset_turn_id):
             return {"ok": False, "code": "not_in_flight", "session_id": session_id}
-        if owner is None and not agent_run_id:
+        if owner is None and not normalized_agent_run_id:
             return {
                 "ok": False,
                 "code": "not_in_flight",
@@ -14718,10 +14765,10 @@ class SessionTurnManager:
             }
         from storage.state_switches import quota_auto_continue_enabled
 
-        person_stop = (person_stop and reset_turn_id is None and agent_run_id is None
+        person_stop = (person_stop and reset_turn_id is None and normalized_agent_run_id is None
                        and quota_auto_continue_enabled(self._sqlite_engine()))
         memory_dead = turn is None or turn.task.done()
-        if owner is not None and memory_dead and not agent_run_id:
+        if owner is not None and memory_dead and not normalized_agent_run_id:
             owner_id = str(owner["id"])
             restored_identity = self._active_identity(
                 str(owner["backend"]),

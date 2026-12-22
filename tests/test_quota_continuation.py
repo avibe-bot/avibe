@@ -257,31 +257,250 @@ def test_selection_hint_and_internal_dispatch_are_optional(managers, monkeypatch
     assert dispatch.await_count == 1
 
 
-def test_im_stop_reaches_the_same_idle_owner(managers, monkeypatch):
+async def test_im_stop_reaches_the_same_idle_owner(managers):
+    gate, _, engine, _, _ = managers
+    with engine.begin() as conn:
+        seed_failed_notice(conn, session_id=SID, evidence=_evidence())
+        wait = quota.pending(conn, SID)["id"]
+    interrupt = AsyncMock(return_value=True)
+    handler, incoming, _ = _im_stop(gate, interrupt)
+    failed = _fail_first_wait_probe(engine)
+    assert await handler.handle_im_stop(incoming)
+    assert failed and not interrupt.await_count
+    with engine.connect() as conn:
+        assert not quota.pending(conn, SID)
+        assert store.get_delivery(conn, wait)["state"] == "retired"
+
+
+def _fail_first_wait_probe(engine):
+    failed = []
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def fail(conn, cursor, sql, params, *rest):
+        if not failed and sql.startswith("SELECT") and f"quota:{SID}" in params:
+            failed.append(True)
+            raise RuntimeError("wait lookup failed")
+
+    return failed
+
+
+def _im_stop(gate, interrupt):
+    from types import SimpleNamespace
     from core.handlers.command_handlers import CommandHandlers
     from tests.test_session_delivery_fsm import _context
+
+    incoming = _context()
+    incoming.platform = "telegram"
+    handler = CommandHandlers.__new__(CommandHandlers)
+    controller = handler.controller = gate.controller
+    controller.command_handler = handler
+    controller.session_turns = gate
+    controller.session_handler = SimpleNamespace(get_session_info=lambda _: (SID, "/", SID))
+    controller.agent_service.handle_stop = interrupt
+    handler._skip_bot_room = AsyncMock(return_value=False)
+    handler._get_session_key = Mock(return_value="telegram::room")
+    handler._t = lambda key, **kwargs: key
+    send = AsyncMock()
+    handler._get_im_client = lambda _: SimpleNamespace(send_message=send)
+    return handler, incoming, send
+
+
+@pytest.mark.parametrize("fault", ["claim", "lookup_claim", "busy", "refused", "unknown", "receipt", "both", "exception", "cancelled"])
+async def test_im_stop_reaches_the_backend_once_or_reports_failure(managers, fault):
+    gate, _, engine, _, _ = managers
+    turn, _ = await _activate(gate)
+    attempts, accepted = [], []
+
+    async def interrupt(backend, request):
+        attempts.append(request.context)
+        assert backend == "codex"
+        if fault == "cancelled":
+            raise asyncio.CancelledError
+        if fault in {"refused", "unknown"} and request.context is not incoming:
+            request.stop_failure_reason = fault
+            return False
+        if fault == "exception":
+            raise RuntimeError("private fault")
+        if fault == "both":
+            return False
+        accepted.append(request.context)
+        return True
+
+    handler, incoming, send = _im_stop(gate, interrupt)
+    if fault == "lookup_claim":
+        failed = _fail_first_wait_probe(engine)
+    if fault in {"claim", "receipt", "both", "lookup_claim"}:
+        state = "waiting_terminal" if fault == "receipt" else "interrupting"
+
+        @event.listens_for(engine, "before_cursor_execute")
+        def fail(conn, cursor, sql, params, *rest):
+            if sql.startswith("UPDATE session_turns") and state in params:
+                raise RuntimeError("private fault")
+
+    with engine.connect() as lock:
+        if fault == "busy":
+            event.listen(engine, "checkout", lambda db, *_: db.execute("PRAGMA busy_timeout=10"))
+            lock.exec_driver_sql("BEGIN IMMEDIATE")
+        if fault == "cancelled":
+            with pytest.raises(asyncio.CancelledError):
+                await handler.handle_im_stop(incoming)
+            assert not accepted and not send.await_count
+            return
+        ok = await handler.handle_im_stop(incoming)
+    if fault == "lookup_claim":
+        assert failed and accepted == [incoming] and not ok and send.await_count == 1
+    elif fault in {"both", "exception"}:
+        assert attempts[-1] is incoming
+        assert not ok and not accepted and send.await_count == 1
+        assert "error.stopFailed" in send.await_args.args[1] and "private fault" not in send.await_args.args[1]
+    else:
+        assert ok and len(accepted) == 1 and not send.await_count
+        if fault == "receipt":
+            with engine.connect() as conn:
+                assert store.get_turn(conn, turn)["control_state"] == "interrupting"
+        else:
+            assert accepted[0] is incoming
+
+
+@pytest.mark.parametrize("active", [False, True])
+@pytest.mark.parametrize("entry", ["session", "im"])
+async def test_failed_wait_stop_is_retryable_even_if_a_turn_stopped(managers, active, entry):
+    from core.internal_server import cancel_status_code
 
     gate, _, engine, _, _ = managers
     with engine.begin() as conn:
         seed_failed_notice(conn, session_id=SID, evidence=_evidence())
-    context = _context()
-    context.platform = "slack"
-    handler = AsyncMock(spec=CommandHandlers)
-    handler.controller = gate.controller
-    gate.controller.session_turns = gate
-    handler._skip_bot_room.return_value = False
-    with monkeypatch.context() as fault:
-        fault.setattr(gate, "has_quota_wait", AsyncMock(side_effect=RuntimeError("lookup")))
-        handler.handle_stop.return_value = True
-        assert asyncio.run(CommandHandlers.handle_im_stop(handler, context)) is True
-        handler.handle_stop.assert_awaited_once_with(context, "")
-        handler.handle_stop.reset_mock()
-        fault.setattr(quota, "cancel_queued", Mock(side_effect=RuntimeError("cancel")))
-        assert asyncio.run(gate.cancel(SID))["code"] == "not_in_flight"
-    assert asyncio.run(CommandHandlers.handle_im_stop(handler, context)) is True
-    handler.handle_stop.assert_not_awaited()
+        wait = quota.pending(conn, SID)["id"]
+    if active:
+        turn, _ = await _activate(gate)
+    interrupt = AsyncMock(return_value=True)
+    handler, incoming, send = _im_stop(gate, interrupt)
+    with engine.begin() as conn:
+        conn.exec_driver_sql("CREATE TRIGGER fail_retire AFTER UPDATE ON message_deliveries "
+                             "WHEN NEW.state='retired' BEGIN SELECT RAISE(ABORT, 'retirement fault'); END")
+    if entry == "session":
+        result = await gate.cancel(SID, person_stop=True)
+        assert not result["ok"] and result["code"] == "stop_failed" and cancel_status_code(result) == 409
+    else:
+        assert not await handler.handle_im_stop(incoming)
+        assert send.await_count == 1 and "error.stopFailed" in send.await_args.args[1]
+    with engine.begin() as conn:
+        assert quota.pending(conn, SID)["id"] == wait
+        conn.exec_driver_sql("DROP TRIGGER fail_retire")
+        if active:
+            assert store.get_turn(conn, turn)["control_receipt_outcome"] == "accepted"
+    assert (await gate.cancel(SID, person_stop=True))["ok"]
+    assert interrupt.await_count == int(active)
     with engine.connect() as conn:
+        assert quota.pending(conn, SID) is None and store.get_delivery(conn, wait)["state"] == "retired"
+
+
+@pytest.mark.parametrize("failed_wait", [False, True])
+async def test_accepted_interrupt_survives_lost_control_receipt_once(managers, failed_wait):
+    gate, _, engine, _, _ = managers
+    if failed_wait:
+        with engine.begin() as conn:
+            seed_failed_notice(conn, session_id=SID, evidence=_evidence())
+    turn, _ = await _activate(gate)
+    pointers = []
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def observe(conn, cursor, sql, params, *rest):
+        if sql.startswith("INSERT INTO state_meta") and f"pending_stop:{SID}" in params:
+            pointers.append(turn)
+
+    with engine.begin() as conn:
+        conn.exec_driver_sql("CREATE TRIGGER lose_receipt AFTER UPDATE ON session_turns "
+                             "WHEN NEW.control_state='waiting_terminal' BEGIN SELECT RAISE(ABORT, 'receipt'); END")
+        if failed_wait:
+            conn.exec_driver_sql("CREATE TRIGGER fail_retire AFTER UPDATE ON message_deliveries "
+                                 "WHEN NEW.state='retired' BEGIN SELECT RAISE(ABORT, 'retirement'); END")
+    result = await gate.cancel(SID, person_stop=True)
+    if failed_wait:
+        assert not result["ok"] and result["reason"] == "quota_wait_not_canceled"
+        with engine.begin() as conn:
+            assert quota.pending(conn, SID)
+            conn.exec_driver_sql("DROP TRIGGER fail_retire")
+    else:
+        assert result["ok"] and result["interrupt_accepted"]
+    assert (await gate.cancel(SID, person_stop=True))["ok"]
+    gate.controller.command_handler.handle_stop.assert_awaited_once()
+    with engine.begin() as conn:
         assert not quota.pending(conn, SID)
+        assert store.get_turn(conn, turn)["control_state"] == "interrupting"
+        for expected in (True, False):
+            assert store.terminalize_turn(conn, turn, outcome="canceled", settled_by="stopped",
+                                          evidence_kind="terminal_result")["changed"] is expected
+        assert json.loads(store.get_turn(conn, turn)["terminal_evidence_json"])["ending"]["cause"] == "person_stop"
+    assert pointers == [turn]
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+async def test_wait_stop_retries_one_real_writer_timeout(managers, persistent):
+    gate, _, engine, _, _ = managers
+    with engine.begin() as conn:
+        seed_failed_notice(conn, session_id=SID, evidence=_evidence())
+    busy = []
+    with engine.connect() as lock:
+        lock.exec_driver_sql("BEGIN IMMEDIATE")
+        event.listen(engine, "checkout", lambda db, *_: db.execute("PRAGMA busy_timeout=10"))
+
+        @event.listens_for(engine, "handle_error")
+        def release(error):
+            if error.statement == "BEGIN IMMEDIATE" and "locked" in str(error.original_exception):
+                busy.append(error.statement)
+                if not persistent:
+                    lock.rollback()
+
+        result = await gate.cancel(SID, person_stop=True)
+    assert len(busy) == (2 if persistent else 1)
+    assert result["ok"] is not persistent
+    if persistent:
+        assert result["code"] == "stop_failed"
+        assert (await gate.cancel(SID, person_stop=True))["ok"]
+    with engine.connect() as conn:
+        assert quota.pending(conn, SID) is None
+
+
+@pytest.mark.parametrize("phase", ["exact", "after_write", "after_commit"])
+def test_stop_retries_only_a_rolled_back_session_retirement(managers, phase):
+    import sqlite3
+
+    _, _, engine, _, _ = managers
+    with engine.begin() as conn:
+        seed_failed_notice(conn, session_id=SID, evidence=_evidence())
+        wait = quota.pending(conn, SID)["id"]
+    writes = []
+
+    @event.listens_for(engine, "after_cursor_execute")
+    def after_write(conn, cursor, sql, params, *rest):
+        if sql.startswith("UPDATE message_deliveries") and "retired" in params:
+            writes.append(wait)
+            if phase != "after_commit" and len(writes) == 1:
+                raise sqlite3.OperationalError("database is locked")
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def after_commit(conn, cursor, sql, params, *rest):
+        if phase == "after_commit" and writes and sql.startswith("SELECT") and f"quota:{SID}" in params:
+            pytest.fail("a post-commit fault retried the wait lookup")
+
+    if phase == "after_write":
+        assert quota.cancel_queued(engine, SID)
+        assert len(writes) == 2
+    elif phase == "exact":
+        from sqlalchemy.exc import OperationalError
+        with pytest.raises(OperationalError, match="locked"):
+            quota.cancel_queued(engine, SID, wait)
+        assert len(writes) == 1
+    else:
+        from storage import quota_notices
+        from unittest.mock import patch
+        with patch.object(quota_notices, "publish", side_effect=sqlite3.OperationalError("database is locked")):
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                quota.cancel_queued(engine, SID)
+        assert len(writes) == 1
+    with engine.connect() as conn:
+        assert store.get_delivery(conn, wait)["state"] == ("queued" if phase == "exact" else "retired")
 
 
 @pytest.mark.parametrize("case", ["room", "thread", "missing", "off"])
