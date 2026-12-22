@@ -1,0 +1,1005 @@
+"""Two real stores and identities, deterministic lost answers at the HTTP boundary."""
+
+import asyncio
+import http.client
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, replace
+from datetime import timedelta
+from pathlib import Path
+
+import pytest
+
+from config.v2_config import V2Config
+from core import mail, mail_exchange, mail_peer, mail_relay
+from core.mail import Address, MailStore
+from core.mail_exchange import MailExchange, Outcome, State
+from core.mail_exchange_work import ExchangeWork
+from core.mail_peer import PeerMailStore
+from core.mail_pins import Binding
+from core.mail_relay import Failure, Receipt, Relay, RelayError
+from core.runtime_work import RuntimeWorkLane, RuntimeWorkSupervisor
+from storage import models
+from storage.db import get_cached_sqlite_engine
+from tests.mail_relay_double import Connection, Pipes, RelayDouble, key_id, uid
+from tests.test_mail import _seed
+from tests.test_mail_peer import _owner
+from vibe import mail_custody as custody, mail_identity as identity
+
+
+class Homes:
+    def __init__(self, root, monkeypatch, *, binary=None):
+        self.root = root
+        self.patch = monkeypatch
+        self.relay = RelayDouble(monkeypatch)
+        self.pipes = Pipes()
+        if binary:
+            from core import avault_verification as verifier
+            from vibe import api
+            monkeypatch.setattr(verifier, "_os_staging_fallback_candidates", lambda: [])
+            monkeypatch.setattr(api, "_avault_store_args", lambda: ["--store", "file"])
+        else:
+            monkeypatch.setattr(custody, "_call", self.pipes)
+        monkeypatch.setattr(mail, "_now", lambda: self.relay.now)
+        self.services = {}
+        for name in ("One", "Two"):
+            self.use(name)
+            config = V2Config.default()
+            cloud = config.remote_access.vibe_cloud
+            cloud.enabled, cloud.instance_id = True, name
+            cloud.instance_secret = self.relay.devices[name] = uid()
+            cloud.session_secret = uid()
+            cloud.backend_url, cloud.public_url = "https://backend.test", f"https://{name.lower()}-app.example.test"
+            if binary:
+                config.agents.avault.cli_path = str(binary)
+            config.save()
+            engine = get_cached_sqlite_engine()
+            tables = [t for t in models.metadata.tables.values() if t.name.startswith("mail_")]
+            models.metadata.create_all(engine, tables=[models.state_meta, models.agents, models.scopes, models.agent_sessions,
+                                                       models.runtime_records, *tables])
+            with engine.begin() as conn:
+                _seed(conn)
+            self.services[name] = MailExchange(engine)
+
+    def use(self, name):
+        home = self.root / name
+        home.mkdir(exist_ok=True)
+        for key in ("HOME", "AVIBE_HOME", "USERPROFILE", "TMP", "TEMP"):
+            self.patch.setenv(key, str(home))
+        self.patch.setenv("AVAULT_HOME", str(home / "vault"))
+        self.patch.setenv("AVAULT_STORE", "file")
+        assert identity.mail_key_path() == home / "state/mail-key.json"
+        return self.services.get(name)
+
+    def tick(self, name, *, restart=False):
+        service = self.use(name)
+        if restart:
+            service = self.services[name] = MailExchange(service.engine)
+        service.tick(wake=True)
+        return service.state
+
+    def start(self):
+        for name in self.services:
+            assert self.tick(name) == State.READY
+
+    def send(self, bot="bob"):
+        return self.use("One").send("ses_alice", Address(bot, "two"), "subject", "private message")
+
+    def received(self):
+        return [letter for letter in MailStore(self.use("Two").engine).log(bot="bob", full=True) if letter.route == "incoming"]
+
+    def switch_off(self, name):
+        with self.services[name].engine.begin() as conn:
+            conn.execute(models.state_meta.delete().filter_by(key="experimental.mailbox"))
+
+
+@pytest.fixture
+def homes(tmp_path, monkeypatch):
+    return Homes(tmp_path, monkeypatch)
+
+
+def _round_trip(homes):
+    homes.start()
+    sent = homes.send()
+    assert sent.outcome == Outcome.ACCEPTED
+    assert homes.tick("One") == State.READY
+    one = homes.use("One")
+    assert one.status("ses_alice", sent.letter_id).outcome == Outcome.ACCEPTED
+    with pytest.raises(mail.MailError, match="not_found"):
+        one.status("ses_bob", sent.letter_id)
+    assert homes.tick("Two") == State.READY
+    incoming, = homes.received()
+    assert incoming.body == "private message" and incoming.from_addr == "alice@one.avibe.email"
+    answer = homes.use("Two").send("ses_bob", Address("alice", "one"), "Re", "acknowledged", reply_to=incoming.id)
+    assert answer.outcome == Outcome.ACCEPTED
+    assert homes.tick("Two") == homes.tick("One") == State.READY
+    store = MailStore(homes.use("One").engine)
+    original, = store.list_for("alice", sent=True)
+    reply, = store.read_unread("alice", 1, "ses_alice")
+    assert reply.body == "acknowledged" and reply.in_reply_to == original.message_id
+    assert not homes.relay.rows and not homes.relay.notes
+
+
+def test_two_way(homes):
+    _round_trip(homes)
+    assert homes.pipes.calls["seal"] == 3  # One trial before first pin. Receipt already pinned the reply target.
+
+
+def test_verified_interop(tmp_path, monkeypatch):
+    path = os.environ.get("AVIBE_TEST_MAIL_AVAULT")
+    if not path:
+        pytest.skip("Requires the verified avault mail interop binary")
+    binary = tmp_path / Path(path).name
+    shutil.copy2(Path(path).resolve(strict=True), binary)
+    _round_trip(Homes(tmp_path, monkeypatch, binary=binary))
+
+
+@pytest.mark.parametrize("side", ["before", "after"])
+def test_lost_answers_and_restarts(homes, side):
+    server = homes.relay
+    server.losses.update(get=side, put=side)
+    assert homes.tick("One") == State.RETRY
+    assert homes.tick("One", restart=True) == State.RETRY
+    candidate = identity.read_snapshot().candidate
+    assert candidate and homes.tick("One", restart=True) == State.READY
+    assert identity.read_snapshot().current == candidate and homes.pipes.calls["provision"] == 1
+    assert homes.tick("Two") == State.READY
+    server.losses["send"] = side
+    good, refused = homes.send(), homes.send("absent")
+    assert good.letter_id and refused.letter_id and good.outcome == Outcome.WAITING
+    server.losses["lookup"] = side
+    assert homes.tick("One", restart=True) == State.RETRY
+    assert homes.tick("One", restart=True) == State.READY
+    assert {r.row["letter_id"] for r in server.rows.values()} == {good.letter_id, refused.letter_id}
+    server.losses.update(pull=side, ack=side, refuse=side)
+    for _ in range(4):
+        server.advance(600)
+        homes.tick("Two", restart=True)
+    assert not server.rows and len(homes.received()) == 1
+    assert server.notes and {n[1]["letter_id"] for n in server.notes.values()} == {refused.letter_id}
+    assert server.calls["ack"] >= 1
+    server.losses.update(notes=side, kept=side)
+    for _ in range(3):
+        homes.tick("One", restart=True)
+    one = homes.use("One")
+    assert one.status("ses_alice", good.letter_id).outcome == Outcome.ACCEPTED
+    assert one.status("ses_alice", refused.letter_id).outcome == Outcome.NO_SUCH_BOT
+    assert not server.notes
+    homes.switch_off("One")
+    server.losses["delete"] = side
+    assert homes.tick("One") == State.RETRY
+    assert homes.tick("One", restart=True) == State.OFF
+    assert not server.live("One") and not server.losses
+    before = server.calls.copy()
+    homes.tick("One", restart=True)
+    assert server.calls == before
+
+
+def test_unusable_slot_and_directory_outage_never_dispose(homes):
+    homes.start()
+    homes.send()
+    homes.tick("One")
+    server = homes.relay
+    pulls = server.calls["pull"]
+    homes.pipes.locked = True
+    assert homes.tick("Two") == State.KEYCHAIN
+    homes.pipes.locked = False
+    server.advance(310)
+    server.override["pull"] = (503, {"error": "unavailable"})
+    assert homes.tick("Two") == State.RETRY and server.calls["pull"] == pulls + 1
+    del server.override["pull"]
+    server.advance()
+    server.override["lookup"] = (503, {"error": "unavailable"})
+    assert homes.tick("Two", restart=True) == State.RETRY
+    assert not homes.received() and not server.calls["refuse"] and not server.calls["ack"]
+    del server.override["lookup"]
+    server.advance(61)  # Still inside the first lease. Do not await re-delivery.
+    assert homes.tick("Two") == State.READY and len(homes.received()) == 1
+    assert not server.rows
+
+
+def test_locked_after_pull_resumes_sealed_in_memory_and_acks_late(homes):
+    homes.start()
+    homes.send()
+    server = homes.relay
+    server.after["pull"] = lambda: setattr(homes.pipes, "locked", True)
+    assert homes.tick("Two") == State.KEYCHAIN and not server.calls["refuse"]
+    row, = server.rows.values()
+    token = row.row["lease_token"]
+    server.advance(301)
+    homes.pipes.locked = False
+    assert homes.tick("Two") == State.READY and len(homes.received()) == 1
+    assert row.row["lease_token"] == token and not server.rows
+
+
+def test_unmatched_restore_never_replaces_or_refuses(homes):
+    homes.start()
+    homes.send()
+    homes.tick("One")
+    homes.use("Two")
+    original = identity.mail_key_path().read_bytes()
+    identity.mail_key_path().unlink()
+    pulls = homes.relay.calls["pull"]
+    assert homes.tick("Two") == State.OWNER
+    identity.install_candidate(identity.create_candidate())  # Restored a different, working pair for this same name.
+    assert homes.tick("Two", restart=True) == State.OWNER
+    assert homes.relay.calls["pull"] == pulls and not homes.pipes.calls["open"]
+    identity.mail_key_path().write_bytes(original)
+    assert homes.tick("Two", restart=True) == State.READY
+    assert len(homes.received()) == 1 and not homes.relay.calls["refuse"]
+
+
+def test_off_unpaired_and_missing_relay_are_helper_free(homes):
+    server = homes.relay
+    homes.switch_off("One")
+    one = homes.use("One")
+    assert ExchangeWork(one.engine, None).scan(limit=1, occupied=set(), cursor=None) == ([], False)
+    assert homes.tick("One") == State.OFF
+    homes.use("Two")
+    config = V2Config.load()
+    config.remote_access.vibe_cloud.enabled = False
+    config.save()
+    assert homes.tick("Two") == State.UNPAIRED
+    assert not homes.pipes.calls and not server.calls
+    config.remote_access.vibe_cloud.enabled = True
+    config.save()
+    server.override["get"] = 404, b"not deployed"
+    assert homes.tick("Two") == State.ABSENT
+    server.advance(3599)
+    assert homes.tick("Two", restart=True) == State.ABSENT
+    assert server.calls == {"get": 1} and not homes.pipes.calls
+    server.advance(1)
+    assert homes.tick("Two") == State.ABSENT and server.calls == {"get": 2}
+
+
+def test_a3_malformed_inner_fields_are_not_ambiguous_leases(homes):
+    homes.start()
+    server = homes.relay
+    key = server.keys["Two"].key_id
+    server.override["pull"] = 200, (f'{{"letters":[{{"id":"{uid()}","key_id":"{key}","lease_token":"{uid()}",'
+        f'"sealed":"x","sealed":"y","letter_id":"{uid()}"}}],"poll_after_seconds":30}}').encode()
+    homes.tick("Two")
+    assert homes.pipes.calls["open"] == server.calls["refuse"] == 1
+    base = dict(id=uid(), lease_token=uid(), key_id=key, sealed="x", letter_id=uid())
+    for rows in ([base, base], [dict(base, key_id=server.keys["One"].key_id)], [dict(base, lease_token=None)]):
+        server.override["pull"] = 200, dict(letters=rows, poll_after_seconds=30)
+        assert homes.tick("Two", restart=True) == State.RETRY
+    assert homes.pipes.calls["open"] == server.calls["refuse"] == 1 and not server.calls["ack"]
+
+
+def test_reject_crossed_and_unbounded_answers(homes):
+    homes.start()
+    server = homes.relay
+    relay = Relay(("https://backend.test", "One", server.devices["One"]), lambda: None)
+    key = server.keys["One"].key_id
+    receipts = [Receipt(uid(), uid(), None), Receipt(uid(), uid(), None)]
+    server.override["ack"] = 200, dict(results=[dict(id=r.id, status=200) for r in reversed(receipts)])
+    with pytest.raises(RelayError, match="malformed"):
+        relay.settle(key, receipts)
+    for status, answer in [(200, b" " * 1_572_865), (302, {}), (200, b'{"letters":[],"letters":[],"poll_after_seconds":30}'),
+                           (200, {"letters": [], "poll_after_seconds": True})]:
+        server.override["pull"] = status, answer
+        with pytest.raises(RelayError, match="malformed"):
+            relay.pull(key)
+    server.override["lookup"] = 200, asdict(server.keys["One"])
+    with pytest.raises(RelayError, match="malformed"):
+        relay.lookup(label="two")
+    server.override["send"] = 429, {"error": "rate_limited"}
+    with pytest.raises(RelayError) as failure:
+        relay.send(key, server.keys["Two"], uid(), "x")
+    assert failure.value.code == Failure.LIMIT and failure.value.retry_after == 73
+
+
+def test_update_overlap_owns_both_registration_and_disposition(homes):
+    # A separate interpreter must miss the cross-process try-lock before it
+    # could provision another candidate, or answer a shared lease a second time.
+    code = """
+import sys
+from storage.db import get_cached_sqlite_engine
+from core.mail_exchange import MailExchange
+from vibe import remote_access
+remote_access._normalize_pairing_backend_url = lambda _: sys.exit(3)
+assert MailExchange(get_cached_sqlite_engine()).tick() == 2
+"""
+    attempts = []
+
+    def overlap():
+        child = subprocess.run([sys.executable, "-c", code], timeout=25, check=True)
+        attempts.append(child.returncode)
+
+    homes.relay.after.update(get=overlap, ack=overlap)
+    homes.start()
+    homes.send()
+    homes.tick("Two")
+    homes.tick("Two", restart=True)
+    assert attempts == [0, 0] and homes.pipes.calls["provision"] == 2
+    assert homes.relay.calls["ack"] == 1 and len(homes.received()) == 1
+
+
+def test_boundaries_recheck_pairing_and_switch_before_release(homes):
+    homes.start()
+    homes.send()
+    server = homes.relay
+
+    def repair():
+        config = V2Config.load()
+        config.remote_access.vibe_cloud.instance_secret = server.devices["Two"] = uid()
+        config.save()
+
+    prior = server.keys["Two"]
+    server.after["lookup"] = repair  # The open has returned but admission is no longer valid.
+    assert homes.tick("Two") == State.UNPAIRED
+    assert not homes.received() and not server.calls["ack"] and not server.calls["refuse"]
+    server.advance(121)
+    assert homes.tick("Two") == State.READY
+    assert server.live("Two") and server.keys["Two"] == prior and len(homes.received()) == 1
+    assert homes.pipes.calls["provision"] == 2
+    homes.send()
+    server.after["pull"] = lambda: homes.switch_off("Two")
+    opens = homes.pipes.calls["open"]
+    homes.tick("Two")
+    assert homes.pipes.calls["open"] == opens and len(server.rows) == 1
+    assert homes.tick("Two") == State.OFF and not server.live("Two")
+
+
+def test_off_settles_pending_batch_before_withdrawal(homes):
+    homes.start()
+    homes.send()
+    homes.send("absent")
+    server = homes.relay
+    server.losses["ack"] = "before"
+    assert homes.tick("Two") == State.RETRY and len(server.rows) == 1
+    assert server.calls["refuse"] == 1  # The failed ACK did not hold up refusal.
+    homes.switch_off("Two")
+    assert homes.tick("Two") == State.OFF
+    assert not server.rows and not server.live("Two") and len(server.notes) == 1
+    assert server.calls["ack"] == 2 and server.calls["refuse"] == server.calls["delete"] == 1
+
+
+@pytest.mark.parametrize("status,code,expected", [
+    (409, "rebind_required", State.REBIND), (401, "invalid_device_secret", State.AUTH),
+    (503, "unavailable", State.RETRY), (404, "not_found", State.ABSENT),
+])
+def test_unavailable_before_registration_keeps_local_mail(homes, status, code, expected):
+    server = homes.relay
+    server.override["get"] = status, {"error": code}
+    assert homes.tick("One") == expected
+    assert homes.send().outcome == Outcome.UNAVAILABLE
+    assert server.calls == {"get": 1} and not homes.pipes.calls
+    local = MailStore(homes.use("One").engine)
+    assert local.create("ses_alice", "bob", "local", "works").route == "local"
+    assert local.read_unread("bob", 1, "ses_bob")[0].body == "works"
+
+
+def test_existing_slot_and_empty_directory_are_not_permission_to_rotate(homes):
+    homes.start()
+    server = homes.relay
+    original = server.keys["Two"]
+    del server.keys["Two"], server.registered["Two"]
+    assert homes.tick("Two", restart=True) == State.READY and server.keys["Two"] == original
+    del server.keys["Two"], server.registered["Two"]
+    server.override["put"] = 409, {"error": "new_key_required"}
+    assert homes.tick("Two", restart=True) == State.OWNER
+    puts = server.calls["put"]
+    server.advance(3600)
+    assert homes.tick("Two", restart=True) == State.OWNER and server.calls["put"] == puts
+    assert homes.pipes.calls["provision"] == 2 and not identity.read_snapshot().candidate
+
+
+def test_send_backoff_does_not_delay_incoming_or_extend_deadline(homes):
+    homes.start()
+    server = homes.relay
+    server.override["send"] = 429, {"error": "rate_limited"}
+    pending = homes.send()
+    assert pending.outcome == Outcome.WAITING and pending.letter_id
+    server.advance(72)
+    homes.tick("One")
+    assert server.calls["send"] == 1 and server.calls["pull"] == 3
+    server.advance(1)
+    homes.tick("One")
+    assert server.calls["send"] == 2
+    server.advance(86400)
+    server.override["get"] = 503, {"error": "unavailable"}
+    homes.tick("One", restart=True)
+    assert homes.use("One").status("ses_alice", pending.letter_id).outcome == Outcome.NOT_CONFIRMED
+    assert server.calls["send"] == 2
+
+
+def test_state_notes_and_key_change_relookup(homes):
+    homes.start()
+    server = homes.relay
+    server.registered["One"] = "earlier"
+    assert homes.send().outcome == Outcome.ACCEPTED and server.live("One")
+    assert server.calls["send"] == 2 and server.calls["put"] == 3
+    for _ in range(500):
+        key = uid()
+        server.notes[key] = ("One", dict(id=key, letter_id=uid(), reason="expired"))
+    assert homes.send().outcome == Outcome.ACCEPTED and not server.notes
+    assert server.calls["kept"] == 8
+    homes.use("Two")
+    candidate = identity.create_candidate()
+    rotated = candidate.candidate
+    server.after["lookup"] = lambda: server.keys.update(Two=type(server.keys["Two"])(
+        "Two", "two", rotated.seal_key, rotated.sign_key, rotated.key_id))
+    calls = server.calls["send"]
+    assert homes.send().outcome == Outcome.HELD and server.calls["send"] == calls
+    assert len(server.rows) == 2
+
+
+def test_sender_checked_once_per_pull_and_first_note_wins(homes):
+    homes.start()
+    server = homes.relay
+    sent = homes.send()
+    homes.send()
+    lookups = server.calls["lookup"]
+    homes.tick("Two")
+    assert len(homes.received()) == 2 and server.calls["lookup"] == lookups + 1
+    homes.send()
+    homes.tick("Two")
+    assert server.calls["lookup"] == lookups + 4
+    for reason in ("expired", "key_replaced"):
+        key = uid()
+        server.notes[key] = ("One", dict(id=key, letter_id=sent.letter_id, reason=reason))
+    homes.tick("One")
+    assert not server.notes and homes.use("One").status("ses_alice", sent.letter_id).outcome == Outcome.EXPIRED
+
+
+@pytest.mark.parametrize("code,outcome", [("no_mailbox", Outcome.NO_MAILBOX), ("mailbox_full", Outcome.MAILBOX_FULL)])
+def test_terminal_send_reasons(homes, code, outcome):
+    homes.start()
+    homes.relay.override["send"] = (404 if code == "no_mailbox" else 409), {"error": code}
+    result = homes.send()
+    assert result.outcome == outcome and result.letter_id
+    homes.tick("One")
+    assert homes.relay.calls["send"] == 1 and not homes.relay.rows
+
+
+def test_retry_by_identity_not_reallocated_name(homes):
+    homes.start()
+    server = homes.relay
+    server.losses["send"] = "before"
+    sent = homes.send()
+    assert sent.outcome == Outcome.WAITING
+    server.keys["Two"] = replace(server.keys["Two"], label="renamed")
+    server.advance()
+    assert homes.tick("One") == State.READY
+    assert homes.use("One").status("ses_alice", sent.letter_id).outcome == Outcome.ACCEPTED
+    row, = server.rows.values()
+    assert row.to == "Two" and row.row["letter_id"] == sent.letter_id
+
+
+def _hold_after_rotation(homes):
+    homes.start()
+    homes.send()
+    homes.tick("Two")
+    homes.use("One")
+    identity.install_candidate(identity.create_candidate())
+    del homes.relay.keys["One"], homes.relay.registered["One"]
+    assert homes.tick("One", restart=True) == State.READY
+    assert homes.send().outcome == Outcome.ACCEPTED
+    assert homes.tick("Two") == State.READY and len(homes.received()) == 1
+    binding = Binding("https://backend.test", "Two")
+    return PeerMailStore(MailStore(homes.use("Two").engine), binding, "two")
+
+
+def test_approved_hold_survives_restart_without_second_disposition(homes):
+    store = _hold_after_rotation(homes)
+    owner = _owner(store)
+    peer = homes.relay.keys["One"]
+    owner.approve(peer.instance_id, peer.key_id, peer.label, peer)
+    before = homes.relay.calls["ack"]
+    assert homes.tick("Two", restart=True) == State.READY
+    assert not store.ready_holds() and len(homes.received()) == 2
+    assert homes.relay.calls["ack"] == before
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_foreign_slot_needs_owner_only_if_it_would_strand_held_mail(homes, held):
+    if held:
+        _hold_after_rotation(homes)
+    else:
+        homes.start()
+    homes.use("Two")
+    previous = identity.mail_key_path().read_bytes()
+    config = V2Config.load()
+    cloud = config.remote_access.vibe_cloud
+    cloud.instance_id = "Third"
+    cloud.instance_secret = homes.relay.devices["Third"] = uid()
+    cloud.public_url = "https://third-app.example.test"
+    config.save()
+    if held:
+        assert homes.tick("Two") == State.OWNER and identity.mail_key_path().read_bytes() == previous
+        assert not homes.relay.live("Third")
+    else:
+        assert homes.tick("Two") == State.READY and homes.relay.live("Third")
+        assert identity.read_snapshot().current.instance_id == "Third"
+
+
+@pytest.mark.asyncio
+async def test_runtime_lane_poll_and_stop(homes):
+    service = homes.use("One")
+    supervisor = RuntimeWorkSupervisor(reconcile_interval=3600)
+    work = ExchangeWork(service.engine, supervisor)
+    token = supervisor.register(RuntimeWorkLane.MAIL_EXCHANGE, work)
+    loop = asyncio.get_running_loop()
+    pulled = asyncio.Event()
+    signal = lambda: loop.call_soon_threadsafe(pulled.set)
+    homes.relay.after["pull"] = signal
+    try:
+        await supervisor.activate()
+        await asyncio.wait_for(pulled.wait(), 5)
+        assert homes.relay.calls == {"get": 1, "put": 1, "self": 1, "pull": 1}
+        await supervisor.unregister(token)
+        assert work.service.state == State.READY
+    finally:
+        work.stop()
+        await supervisor.stop()
+    assert work.service.stop.is_set()
+
+
+def test_stop_interrupts_a_one_byte_per_second_pull_and_replays(homes, monkeypatch):
+    homes.start()
+    homes.send()
+    service = homes.use("Two")
+    work = ExchangeWork(service.engine, None)
+    work.service = service
+    homes.relay.advance(33)  # Beyond even the longest jittered poll.
+    started, done = threading.Event(), threading.Event()
+    reader, writer = socket.socketpair()
+    original = Connection.request
+
+    with reader, writer, ThreadPoolExecutor(max_workers=2) as pool:
+        def drip(data):
+            headers, body = data.split(b"\r\n\r\n", 1)
+            writer.sendall(headers + b"\r\n\r\n")
+            for byte in body:
+                writer.sendall(bytes([byte]))
+                started.set()
+                if done.wait(1):
+                    return
+
+        def request(conn, method, path, data, headers):
+            original(conn, method, path, data, headers)
+            assert path.endswith("/pull")
+            pool.submit(drip, conn.data)
+
+        def response(conn):
+            result = http.client.HTTPResponse(reader)
+            result.begin()
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Connection, "connect", lambda conn: setattr(conn, "sock", reader))
+            patch.setattr(Connection, "request", request)
+            patch.setattr(Connection, "getresponse", response)
+            worker = pool.submit(work._tick)
+            try:
+                assert started.wait(3) and not worker.done()
+                work.stop()
+                worker.result(timeout=1)
+            finally:
+                done.set()
+                writer.close()
+    assert not homes.received() and not homes.relay.calls["ack"]
+    homes.relay.advance(121)
+    homes.tick("Two", restart=True)
+    homes.tick("Two")
+    assert len(homes.received()) == 1 and not homes.relay.rows
+
+
+def test_stop_interrupts_connect_before_sending(homes, monkeypatch):
+    service = homes.use("One")
+    work = ExchangeWork(service.engine, None)
+    work.service = service
+    started, ended = threading.Event(), threading.Event()
+
+    def connect(conn):
+        started.set()
+        if conn.interrupted.wait(3):
+            ended.set()
+        raise TimeoutError
+
+    monkeypatch.setattr(Connection, "connect", connect)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        worker = pool.submit(work._tick)
+        assert started.wait(3)
+        work.stop()
+        worker.result(timeout=1)
+        assert ended.wait(1) and not homes.relay.calls
+
+
+def test_release_rejection_ends_locally(homes):
+    store = _hold_after_rotation(homes)
+    peer = homes.relay.keys["One"]
+    _owner(store).approve(peer.instance_id, peer.key_id, peer.label, peer)
+    assert store.ready_holds()
+    homes.pipes.letters.clear()
+    homes.tick("Two")
+    attempts = homes.pipes.calls["open"]
+    homes.tick("Two")
+    assert homes.pipes.calls["open"] == attempts and not store.ready_holds()
+    assert len(homes.received()) == 1 and not homes.relay.calls["refuse"]
+
+
+def test_submission_can_run_between_two_opens(homes):
+    homes.start()
+    homes.send()
+    homes.send()
+    service = homes.use("Two")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        def submit():
+            nonlocal future
+            future = pool.submit(service.send, "ses_bob", Address("alice", "one"), "hello", "reply")
+            assert service.submitting.wait(5)
+
+        future = None
+        homes.relay.after["lookup"] = submit
+        homes.tick("Two")
+        assert future.result(timeout=5).outcome == Outcome.ACCEPTED
+    assert homes.pipes.calls["open"] == 1
+    homes.tick("Two")
+    assert homes.pipes.calls["open"] == 2
+
+
+def test_idle_and_note_poll_intervals(homes):
+    homes.start()
+    server = homes.relay
+    server.calls.clear()
+    homes.tick("One")
+    assert server.calls == {"pull": 1}
+    homes.send()
+    for _ in range(2):
+        server.advance(31)
+        homes.tick("One")
+    assert server.calls["notes"] == 2
+    server.advance(600)
+    homes.tick("One")
+    assert server.calls["notes"] == 2
+    server.advance(300)
+    homes.tick("One")
+    assert server.calls["notes"] == 3
+    server.advance(21 * 86400)
+    homes.tick("One")
+    assert server.calls["notes"] == 3
+
+
+def test_validation_precedes_even_first_registration_and_helper(homes, monkeypatch):
+    service = homes.use("One")
+    target = Address("bob", "two")
+    with pytest.raises(mail.MailError, match="too_large"):
+        service.send("ses_alice", target, "\n", "letter")
+    with pytest.raises(mail.MailError, match="not_found"):
+        service.send("ses_alice", target, "Re", "private", reply_to="nonexistent")
+    with pytest.raises(mail.MailError, match="not_a_bot"):
+        service.send("not-a-session", target, "valid", "body")
+    monkeypatch.setattr(mail, "SENDER_HOURLY", 1)
+    MailStore(service.engine).create("ses_alice", "carol", "local", "text")
+    with pytest.raises(mail.MailError, match="rate_limited"):
+        homes.send()
+    assert not homes.relay.calls and not homes.pipes.calls
+
+
+def test_miss_limit_is_per_bot(homes):
+    homes.start()
+    service = homes.use("One")
+    for _ in range(10):
+        assert service.send("ses_alice", Address("bob", "unknown"), "test", "text").outcome == Outcome.NO_MAILBOX
+    calls = homes.relay.calls.copy()
+    with pytest.raises(mail.MailError, match="rate_limited"):
+        homes.send()
+    assert homes.relay.calls == calls
+    assert service.send("ses_carol", Address("bob", "two"), "test", "text").outcome == Outcome.ACCEPTED
+    homes.relay.advance(60)
+    assert homes.send().outcome == Outcome.ACCEPTED
+
+
+def test_one_bad_sender_and_notes_do_not_stop_other_letters_or_outbox(homes):
+    homes.start()
+    relay = homes.relay
+    homes.send()
+    homes.send()
+    bad, good = relay.rows.values()
+    # One verified sender has an unusable label, the other is healthy.
+    relay.keys["Other"] = replace(relay.keys["One"], instance_id="Other", label="two")
+    relay.devices["Other"] = relay.registered["Other"] = uid()
+    homes.pipes.letters[bad.row["sealed"]][2]["sender_id"] = "Other"
+    service = homes.use("Two")
+    dest = Address("alice", "one")
+    assert service.send("ses_bob", dest, "hello", "message").outcome == Outcome.ACCEPTED
+    relay.losses["send"] = "before"
+    outgoing = service.send("ses_bob", dest, "hello", "message")
+    assert outgoing.outcome == Outcome.WAITING
+    relay.advance(32)
+    relay.override["notes"] = 429, {"error": "rate_limited"}
+    assert homes.tick("Two") == State.RETRY
+    assert good.row["id"] not in relay.rows and bad.row["id"] in relay.rows
+    assert service.status("ses_bob", outgoing.letter_id).outcome == Outcome.ACCEPTED
+    homes.send()
+    relay.advance(35)
+    homes.tick("Two")
+    assert len(homes.received()) == 2 and relay.calls["notes"] == 1
+    relay.keys["Other"] = replace(relay.keys["Other"], label="other")
+    relay.advance(61)
+    homes.tick("Two")
+    assert bad.row["id"] not in relay.rows and len(homes.received()) == 3
+
+
+def test_bad_curve_cannot_pin_or_stall_retries(homes):
+    homes.start()
+    relay = homes.relay
+    old = relay.keys["Two"]
+    relay.keys["Third"] = replace(old, instance_id="Third", label="third")
+    relay.devices["Third"] = relay.registered["Third"] = uid()
+    relay.global_bytes = 1024**3
+    bad = homes.send()
+    service = homes.use("One")
+    good = service.send("ses_alice", Address("bob", "third"), "hello", "letter")
+    assert bad.outcome == good.outcome == Outcome.WAITING
+    x = custody.encode_field(bytes(32))
+    relay.keys["Two"] = replace(old, seal_key=x, key_id=key_id(x, old.sign_key))
+    relay.global_bytes = 0
+    relay.advance(40)
+    homes.tick("One")
+    assert service.status("ses_alice", bad.letter_id).outcome == Outcome.WAITING
+    assert service.status("ses_alice", good.letter_id).outcome == Outcome.ACCEPTED
+    assert homes.send().outcome == Outcome.UNAVAILABLE
+    relay.keys["Two"] = old
+    assert homes.send().outcome == Outcome.ACCEPTED
+
+
+def test_open_refill_resumes_same_token_and_does_not_pull_again_while_full(homes, monkeypatch):
+    homes.start()
+    monkeypatch.setattr(mail_peer, "OPENS_PER_MINUTE", 1)
+    homes.send()
+    homes.send()
+    homes.tick("Two")
+    row, = homes.relay.rows.values()
+    pulls, token = homes.relay.calls["pull"], row.row["lease_token"]
+    homes.relay.advance(31)
+    homes.tick("Two")
+    assert homes.relay.calls["pull"] == pulls and len(homes.received()) == 1
+    homes.relay.advance(30)
+    homes.tick("Two")
+    assert len(homes.received()) == 2 and row.row["lease_token"] == token
+    assert not homes.relay.rows and homes.relay.calls["pull"] == pulls
+
+
+@pytest.mark.parametrize("damage", ["unreadable", "extended", "cooldown"])
+def test_off_even_when_snapshot_or_marker_unusable(homes, damage):
+    homes.start()
+    homes.send()
+    relay = homes.relay
+    relay.losses["ack"] = "before"
+    homes.tick("Two")
+    service = homes.use("Two")
+    if damage == "cooldown":
+        relay.override["pull"] = 404, {"error": "not_found"}
+        assert homes.tick("Two") == State.ABSENT
+    else:
+        with service.engine.begin() as conn:
+            table = models.state_meta
+            marker = json.loads(conn.scalar(table.select().with_only_columns(table.c.value_json).filter_by(key="mail.exchange")))
+            raw = "[" if damage == "unreadable" else json.dumps(dict(marker, future=1))
+            conn.execute(table.update().filter_by(key="mail.exchange").values(value_json=raw))
+    identity.mail_key_path().write_bytes(b"unreadable")
+    homes.switch_off("Two")
+    assert homes.tick("Two") == State.OFF
+    assert not relay.live("Two") and relay.calls["delete"] == 1
+
+
+def test_off_dormant_marker_needs_no_worker(homes):
+    homes.relay.override["get"] = 404, {"error": "not_found"}
+    assert homes.tick("One") == State.ABSENT
+    homes.switch_off("One")
+    work = ExchangeWork(homes.use("One").engine, None)
+    assert work.scan(limit=1, occupied=set(), cursor=None) == ([], False)
+    assert homes.relay.calls == {"get": 1} and not homes.pipes.calls
+
+
+def test_detached_status_is_sender_scoped_without_live_pairing(homes):
+    homes.start()
+    sent = homes.send()
+    service = homes.use("One")
+    box = models.mail_outbox
+    with service.engine.begin() as conn:
+        conn.execute(box.update().values(backend_origin=None, local_instance_id=None))
+    V2Config.default().save()
+    assert service.status("ses_alice", sent.letter_id) == sent
+    with pytest.raises(mail.MailError, match="not_found"):
+        service.status("ses_bob", sent.letter_id)
+    with service.engine.begin() as conn:
+        conn.execute(box.update().values(state="failed", reason="future"))
+    assert service.status("ses_alice", sent.letter_id).outcome == Outcome.FAILED
+
+
+def test_lost_send_then_full_then_off_is_not_a_definite_failure(homes):
+    homes.start()
+    relay = homes.relay
+    relay.losses["send"] = "after"
+    sent = homes.send()
+    assert sent.outcome == Outcome.WAITING and len(relay.rows) == 1
+    relay.override["send"] = 409, {"error": "mailbox_full"}
+    homes.tick("One", restart=True)
+    assert homes.use("One").status("ses_alice", sent.letter_id).outcome == Outcome.WAITING
+    homes.tick("Two")
+    homes.switch_off("Two")
+    homes.tick("Two")
+    relay.advance()
+    homes.tick("One")
+    assert homes.use("One").status("ses_alice", sent.letter_id).outcome == Outcome.NOT_CONFIRMED
+
+
+def test_approved_outbox_gets_full_deadline(homes):
+    homes.start()
+    homes.send()
+    homes.use("Two")
+    next_slot = identity.install_candidate(identity.create_candidate()).current
+    peer = replace(homes.relay.keys["Two"], seal_key=next_slot.seal_key, sign_key=next_slot.sign_key, key_id=next_slot.key_id)
+    homes.relay.keys["Two"] = peer
+    sent = homes.send()
+    assert sent.outcome == Outcome.HELD
+    homes.relay.advance(25 * 3600)
+    service = homes.use("One")
+    store = PeerMailStore(MailStore(service.engine), Binding("https://backend.test", "One"), "one")
+    _owner(store).approve(peer.instance_id, peer.key_id, peer.label, peer)
+    homes.tick("One")
+    assert service.status("ses_alice", sent.letter_id).outcome == Outcome.ACCEPTED
+
+
+def test_slow_pull_queues_only_from_known_pin(homes, monkeypatch):
+    homes.start()
+    homes.send()
+    service = homes.use("One")
+    monkeypatch.setattr(mail_exchange, "_SUBMIT_WAIT", .05)
+    results = []
+
+    def contend():
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            for name in ("two", "new"):
+                results.append(pool.submit(service.send, "ses_alice", Address("bob", name), "hello", "letter").result(3))
+
+    homes.relay.after["pull"] = contend
+    homes.tick("One")
+    assert [r.outcome for r in results] == [Outcome.WAITING, Outcome.UNAVAILABLE]
+    homes.tick("One")
+    assert service.status("ses_alice", results[0].letter_id).outcome == Outcome.ACCEPTED
+
+
+def test_clock_correction_and_hourly_address_guard(homes):
+    homes.start()
+    relay = homes.relay
+    relay.now -= timedelta(days=30)
+    homes.use("One").tick()
+    assert relay.calls["pull"] == relay.calls["self"] == 3
+    relay.advance(3601)
+    relay.keys["One"] = replace(relay.keys["One"], label="renamed")
+    assert homes.tick("One") == State.RETRY
+    assert relay.calls["self"] == 4 and relay.calls["pull"] == 3
+
+
+def test_header_deadline_rate_limit_and_post_connect_fence(homes, monkeypatch):
+    relay = homes.relay
+    relay.chunked = True
+    homes.start()
+    checks = []
+
+    def fence():
+        checks.append(1)
+        if len(checks) == 2:
+            raise identity.MailStateConflictError()
+
+    conn = Relay(("https://backend.test", "One", relay.devices["One"]), fence)
+    with pytest.raises(identity.MailStateConflictError):
+        conn.get()
+    assert relay.calls["get"] == 2
+    relay.override["send"] = (429, {"error": "rate_limited"})
+    for delay, expected in ((None, 0), (999999, 3600)):
+        relay.retry = delay
+        with pytest.raises(RelayError) as failure:
+            conn.send(relay.keys["One"].key_id, relay.keys["Two"], uid(), "sealed")
+        assert failure.value.retry_after == expected
+        relay.advance(3600)
+    relay.stall = True
+    monkeypatch.setattr(mail_relay, "_DEADLINE", .1)
+    with pytest.raises(RelayError, match="unreachable"):
+        conn.get()
+    assert relay.interrupted
+
+
+def test_transfer_bars_old_device_and_retires_published_key(homes):
+    homes.start()
+    sent = homes.send()
+    server = homes.relay
+    server.retire("Two", transfer=True)
+    assert homes.tick("Two", restart=True) == State.REBIND
+    config = V2Config.load()
+    config.remote_access.vibe_cloud.instance_secret = server.devices["Two"] = uid()
+    config.save()
+    assert homes.tick("Two") == State.OWNER
+    assert homes.pipes.calls["provision"] == 2 and not server.live("Two")
+    homes.tick("One")
+    assert homes.use("One").status("ses_alice", sent.letter_id).outcome == Outcome.KEY_REPLACED
+
+
+def test_day_fourteen_is_expired_not_delivered(homes):
+    homes.start()
+    sent = homes.send()
+    server = homes.relay
+    row, = server.rows.values()
+    server.advance(14 * 86400 - 550)
+    # Final ten minutes ignore the normal handout pause but not a live lease.
+    row.next = row.expires
+    relay = Relay(("https://backend.test", "Two", server.devices["Two"]), lambda: None)
+    key = server.keys["Two"].key_id
+    first, = relay.pull(key).letters
+    assert not relay.pull(key).letters
+    server.advance(121)
+    last, = relay.pull(key).letters
+    stale = relay.settle(key, [Receipt(first.id, first.lease_token, None)])
+    assert stale == {first.id}
+    server.advance(310)
+    assert not relay.pull(key).letters
+    server.advance(120)
+    assert relay.settle(key, [Receipt(last.id, last.lease_token, None)]) == {last.id}
+    homes.tick("One")
+    assert homes.use("One").status("ses_alice", sent.letter_id).outcome == Outcome.EXPIRED
+    assert not server.rows
+
+
+def test_same_owner_repair_can_settle_while_withdrawn(homes):
+    homes.start()
+    homes.send()
+    homes.send("absent")
+    server = homes.relay
+    key = server.keys["Two"].key_id
+    relay = Relay(("https://backend.test", "Two", server.devices["Two"]), lambda: None)
+    first, second = relay.pull(key).letters
+    relay.delete(relay.get().state)
+    server.devices["Two"] = uid()
+    relay = Relay(("https://backend.test", "Two", server.devices["Two"]), lambda: None)
+    assert not relay.settle(key, [Receipt(first.id, first.lease_token, None)])
+    assert not relay.settle(key, [Receipt(second.id, second.lease_token, "no_such_bot")])
+    assert not server.rows and len(server.notes) == 1
+
+
+def test_relay_checks_proof_and_not_just_key_id(homes):
+    homes.start()
+    slot = identity.read_snapshot().current
+    relay = Relay(("https://backend.test", "Two", homes.relay.devices["Two"]), lambda: None)
+    with pytest.raises(RelayError, match="invalid_request"):
+        relay.put(relay.get().state, slot, custody.encode_field(bytes(64)))
+
+
+def test_account_limit_does_not_extend_across_routes(homes):
+    homes.start()
+    server = homes.relay
+    homes.send()
+    row, = server.rows.values()
+    row.to, row.size = "Third", 16 * 1024**2  # Existing occupancy, no bulk fixture.
+    pending = homes.send()
+    assert pending.outcome == Outcome.WAITING
+    row.size = 4144
+    server.advance(3599)
+    homes.tick("One")
+    assert server.calls["send"] == 2 and server.calls["pull"] == 3
+    server.advance(1)
+    homes.tick("One")
+    assert homes.use("One").status("ses_alice", pending.letter_id).outcome == Outcome.ACCEPTED
+
+
+def test_unexpected_failure_reports_only_type_and_place(homes, monkeypatch, caplog):
+    homes.start()
+
+    def fail(*args):
+        raise TypeError("do not log this data")
+
+    monkeypatch.setattr(PeerMailStore, "ready_holds", fail)
+    assert homes.tick("One") == State.RETRY
+    assert "holds: TypeError" in caplog.text and "do not log" not in caplog.text
+    assert homes.relay.calls["pull"] == 3
