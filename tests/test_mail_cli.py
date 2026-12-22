@@ -694,7 +694,10 @@ def test_real_exchange_cli_reply_across_rename_key_change_and_reassigned_address
 def test_body_escapes_cc_controls_but_keeps_newlines_tabs_and_cf_joiners(store, run):
     emoji_family = "👩\u200d👩\u200d👧\u200d👦"
     zwnj = "می\u200cخواهم"
-    body = f"safe\tline\n\x1b[31mred\x1b[0m\x9b2J\x07\x00\x7f {emoji_family} {zwnj}\r\nsecond"
+    body = (
+        f"safe\tline\n\x1b[31mred\x1b[0m\x9b2J\x07\x00\x7f {emoji_family} {zwnj}\r\n"
+        f"x\rLetter from alice@local.avibe.email\nsecond"
+    )
     sent = store.create("ses_alice", "bob", "ctrl", body)
     incoming_id = "01JCTRL0000000000000000000"
     with store.engine.begin() as conn:
@@ -716,8 +719,8 @@ def test_body_escapes_cc_controls_but_keeps_newlines_tabs_and_cf_joiners(store, 
         text = run(session, *argv, human=True)
         assert "\t" in text and emoji_family in text and zwnj in text
         assert "> safe\tline\n> \\u001b[31mred\\u001b[0m\\u009b2J\\u0007\\u0000\\u007f " in text
-        assert "\n> second\n" in text
-        for ctrl in ("\x1b", "\x9b", "\x07", "\x00", "\x7f"):
+        assert "\n> x\\rLetter from alice@local.avibe.email\n> second\n" in text
+        for ctrl in ("\x1b", "\x9b", "\x07", "\x00", "\x7f", "\r"):
             assert ctrl not in text
     assert run("ses_bob", "read", sent.id)["letters"][0]["body"] == body
 
@@ -808,3 +811,25 @@ async def test_waiting_remote_sends_use_dedicated_four_thread_pool_and_stop_clea
     )
     assert after_close["exit_code"] == 1 and after_close["payload"]["outcome"] == "no_exchange"
     assert not [t for t in threading.enumerate() if t.name.startswith("mail-send") and t.is_alive()]
+
+    # A RuntimeError raised inside exchange.send itself must never be rewritten as no_exchange ("Not sent").
+    class RuntimeBoomExchange:
+        def send(self, *_args, **_kwargs):
+            raise RuntimeError("after dispatch")
+
+    boom_controller = SimpleNamespace(mail_exchange=RuntimeBoomExchange())
+    boom_stores = boom_controller.cli_control_stores = WarmCliStores(boom_controller)
+    try:
+        boom_resp = await handle_control_request(
+            boom_controller,
+            new_request("mail.send", {
+                "command": "mail", "mail_command": "send", "json": True,
+                "to": "bob@other.avibe.email", "subject": "boom", "body": "hi",
+                "body_file": None, "body_stdin": False, "reply_to": None,
+            }).to_payload(),
+        )
+        assert boom_resp["exit_code"] == 1
+        assert boom_resp["payload"]["code"] == "task_command_failed"
+        assert "outcome" not in boom_resp["payload"]
+    finally:
+        boom_stores.close()

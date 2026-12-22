@@ -33,7 +33,7 @@ def source_line(letter: dict) -> str:
 _SEND_VERBS = frozenset({"send", "reply"})
 _AMBIGUOUS = frozenset({"execution_unknown", "task_command_failed"})
 _ESCAPED_CATEGORIES = frozenset({"Cf", "Cc", "Zl", "Zp"})
-_BODY_KEEP_CC = frozenset({"\n", "\r", "\t"})
+_BODY_KEEP_CC = frozenset({"\n", "\t"})
 NON_ERROR_OUTCOMES = frozenset({"accepted", "waiting", "held"})
 OUTCOME_SENTENCES: dict[str, str] = {
     "accepted": "Accepted for {to_addr}. You are not told when it is collected or read; `vibe mail list --sent` shows a failure once it is known.",
@@ -158,9 +158,10 @@ def error_message(code: str, verb: str, details: dict) -> str:
 def _quote(body: str) -> str:
     from core.agent_input import im_dispatch_text
 
+    normalized = body.replace("\r\n", "\n")
     safe = "".join(
         _escape_char(ch) if unicodedata.category(ch) == "Cc" and ch not in _BODY_KEEP_CC else ch
-        for ch in body
+        for ch in normalized
     )
     return im_dispatch_text({}, safe)
 

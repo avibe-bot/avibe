@@ -184,7 +184,7 @@ def _execute(
                 loop = asyncio.get_running_loop()
                 ctx = contextvars.copy_context()
                 try:
-                    return await loop.run_in_executor(
+                    future = loop.run_in_executor(
                         executor,
                         ctx.run,
                         _deliver_remote,
@@ -192,6 +192,7 @@ def _execute(
                     )
                 except RuntimeError:
                     return _no_exchange(fallback_to_addr)
+                return await future
 
             return _finish
         return _deliver_remote(exchange, session_id, remote, fallback_to_addr, subject, args.body, reply_to, verb)
