@@ -180,7 +180,7 @@ def web_only(conn: Connection, sid: str, turn: str, *, require_input: bool = Fal
                 # is checked once, regardless of traversal order.
                 pending.update(parents - visited)
         return True
-    except Exception as exc:
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
         logging.getLogger(__name__).warning('Cannot establish revision route: %s', type(exc).__name__)
         return False
 
