@@ -4228,4 +4228,187 @@ describe('sendMetadata captured at press (revise-latest held_revision)', () => {
     expect(send).not.toHaveBeenCalled();
     expect(hold.phase).toBe('idle');
   });
+
+  it('keeps the first press version when a card without a take is cancelled and undone once more', async () => {
+    let current: Record<string, unknown> | null = v(1);
+    const el = await mountArc({ sendMetadata: () => current });
+
+    down(el, 798, 'touch');
+    await elapse(200);
+    await flush();
+    await elapse(0);
+    await flush();
+    speak('kept');
+    current = v(2);
+
+    const lock = pointOf('lock');
+    move(el, lock.y, lock.x);
+    fireEvent.pointerUp(el, { pointerId: 1, clientX: lock.x, clientY: lock.y });
+    expect(hold.phase).toBe('locked');
+
+    act(() => hold.cancelLocked());
+    pipeline.captureActive = true;
+    act(() => hold.undoCancel());
+    expect(hold.phase).toBe('interrupted');
+
+    // Cancel and undo the take-less interrupted card once more, then fail send once and retry Send.
+    act(() => hold.cancelLocked());
+    act(() => hold.undoCancel());
+    expect(hold.phase).toBe('interrupted');
+
+    send.mockResolvedValueOnce(false);
+    act(() => hold.sendInterrupted());
+    await flush();
+    act(() => hold.sendInterrupted());
+    await flush();
+
+    // Subsequent press with nothing captured must not inherit the prior detached metadata.
+    pipeline.captureActive = false;
+    current = null;
+    down(el, 798, 'touch');
+    await elapse(200);
+    await flush();
+    await elapse(0);
+    await flush();
+    await elapse(600);
+    up(el, 798);
+    await flush();
+    await act(async () => pipeline.takes.at(-1)!.resolve('next take'));
+    await flush();
+
+    expect(
+      send.mock.calls.map(([, m]) => (m.held_revision as { revision: number } | undefined)?.revision ?? null),
+    ).toEqual([1, 1, null]);
+  });
+
+  it('carries the press version on Android native capture', async () => {
+    native.android.mockReturnValue(true);
+    native.capture.mockReturnValue(true);
+    native.permission.mockResolvedValue('granted');
+    let current: Record<string, unknown> | null = v(1);
+    const el = await mountArc({ sendMetadata: () => current });
+
+    down(el, 798, 'touch');
+    current = v(2);
+    await elapse(200);
+    await flush();
+    await elapse(0);
+    await flush();
+    await elapse(600);
+    up(el, 798);
+    await flush();
+    await act(async () => pipeline.takes[0].resolve('android words'));
+    await flush();
+
+    expect(send).toHaveBeenCalledExactlyOnceWith('android words', {
+      input: 'voice',
+      held_revision: { message_id: 'm1', revision: 1 },
+    });
+  });
+
+  it.each([false, true])("carries the press version on the App's own take (adoptHold) and on restartTake, gone=%s", async (gone) => {
+    const meta = document.createElement('meta');
+    meta.setAttribute('name', 'viewport');
+    meta.setAttribute('content', 'width=device-width, initial-scale=1.0, viewport-fit=cover');
+    document.head.append(meta);
+    native.hold.mockReturnValue(true);
+    native.capture.mockReturnValue(true);
+    native.permission.mockResolvedValue('granted');
+    let current: Record<string, unknown> | null = v(1);
+    const el = await mount({ sendMetadata: () => current });
+    el.getBoundingClientRect = () => new DOMRect(0, 470, 300, 60);
+    document.elementFromPoint = () => el;
+    try {
+      await flush();
+      await elapse(20);
+      await flush();
+      if (gone) pipeline.startError = Object.assign(new Error('gone'), { name: NATIVE_HOLD_GONE });
+      down(el);
+      current = v(2);
+      await elapse(200);
+      const surface = native.surfaces.mock.calls.at(-1)![0][0].id;
+      act(() => {
+        for (const listener of [...native.holdListeners]) {
+          listener({ phase: 'recognised', take: 'n1', surface });
+        }
+      });
+      pipeline.startError = null;
+      await flush();
+      await elapse(0);
+      await flush();
+      await flush();
+      await elapse(0);
+      await flush();
+      expect(pipeline.takes).toHaveLength(gone ? 2 : 1);
+      await elapse(700);
+      up(el);
+      await flush();
+      await act(async () => pipeline.takes.at(-1)!.resolve('app hold words'));
+      await flush();
+
+      expect(send).toHaveBeenCalledExactlyOnceWith('app hold words', {
+        input: 'voice',
+        held_revision: { message_id: 'm1', revision: 1 },
+      });
+    } finally {
+      meta.remove();
+    }
+  });
+
+  it.each([false, true])('carries the press version on macOS Desktop native capture and on restartTake, gone=%s', async (gone) => {
+    const win = window as unknown as Record<string, unknown>;
+    noteAppVoice({ app_hold: true, mouse_hold_start_ms: 200 });
+    Object.assign(win, {
+      __AVIBE_DESKTOP_SHELL__: true,
+      __AVIBE_DESKTOP_VOICE__: 1,
+      __AVIBE_DESKTOP_MIC__: 'authorized',
+      __TAURI_INTERNALS__: {
+        invoke: vi.fn(async (cmd: string) => (
+          cmd === 'desktop_voice_permission'
+            ? { state: 'granted' }
+            : cmd === 'desktop_voice_start'
+              ? { sampleRate: 16000, early: true }
+              : null
+        )),
+      },
+    });
+    native.capture.mockReturnValue(true);
+    native.permission.mockResolvedValue('granted');
+    let current: Record<string, unknown> | null = v(1);
+    try {
+      if (gone) pipeline.startError = Object.assign(new Error('gone'), { name: NATIVE_HOLD_GONE });
+      const el = await mount({
+        gesture: MOUSE_HOLD_GESTURE,
+        holdSurface: 'composer',
+        sendMetadata: () => current,
+      });
+      down(el, 500, 'mouse');
+      current = v(2);
+      await elapse(200);
+      await flush();
+      await elapse(150);
+      await flush();
+      pipeline.startError = null;
+      await elapse(1);
+      await flush();
+      await elapse(0);
+      await flush();
+      expect(pipeline.takes).toHaveLength(gone ? 2 : 1);
+      await elapse(900);
+      up(el, 500);
+      await flush();
+      await act(async () => pipeline.takes.at(-1)!.resolve('desktop native words'));
+      await flush();
+
+      expect(send).toHaveBeenCalledExactlyOnceWith('desktop native words', {
+        input: 'voice',
+        held_revision: { message_id: 'm1', revision: 1 },
+      });
+    } finally {
+      for (const key of ['__AVIBE_DESKTOP_SHELL__', '__AVIBE_DESKTOP_VOICE__', '__AVIBE_DESKTOP_MIC__', '__TAURI_INTERNALS__']) {
+        delete win[key];
+      }
+      noteAppVoice({ app_hold: true, mouse_hold_start_ms: undefined });
+    }
+  });
 });

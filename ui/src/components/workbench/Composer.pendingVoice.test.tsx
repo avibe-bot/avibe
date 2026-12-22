@@ -340,4 +340,22 @@ describe('Composer pending voice items', () => {
       Reflect.deleteProperty(navigator, 'locks');
     }
   });
+
+  it('swallows a throwing readHeldRevision on kept-take Send so the words still send without held_revision', async () => {
+    await saveVoiceTake(kept({ id: 'kept-take-throw' }));
+    const onSend = vi.fn(() => true);
+    renderComposer(onSend, false, () => {
+      throw new Error('boom');
+    });
+
+    await screen.findByText('Ship it on Thursday');
+    const card = screen.getByText('Ship it on Thursday').closest('[role="status"]') as HTMLElement;
+    fireEvent.click(within(card).getByRole('button', { name: en.voice.send }));
+
+    await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
+    expect(onSend).toHaveBeenCalledExactlyOnceWith('Ship it on Thursday', [], undefined, {
+      input: 'voice',
+    });
+    expect('held_revision' in (onSend.mock.calls[0][3] as Record<string, unknown>)).toBe(false);
+  });
 });

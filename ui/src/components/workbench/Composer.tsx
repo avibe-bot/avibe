@@ -1874,8 +1874,12 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     holdOpen && !pendingRef.current && (pointerType === 'mouse' || !editorFocused())
   );
   const readHoldSendMetadata = (): Record<string, unknown> | undefined => {
-    const held = readHeldRevision?.();
-    return held ? { held_revision: held } : undefined;
+    try {
+      const held = readHeldRevision?.();
+      return held ? { held_revision: held } : undefined;
+    } catch {
+      return undefined;
+    }
   };
   const hold = useHoldToTalk({
     sendMetadata: readHeldRevision ? readHoldSendMetadata : undefined,

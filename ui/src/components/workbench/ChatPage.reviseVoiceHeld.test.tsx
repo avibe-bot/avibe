@@ -16,9 +16,9 @@ import type { HoldToTalkOptions } from '../voice/useHoldToTalk';
 import { setLocalSnapshotPrincipal } from '../../lib/localSnapshots';
 import { forgetSessionUnacknowledgedSends } from '../../lib/unacknowledgedSends';
 
-// Mounts ChatPage with the REAL Compose + REAL Composer (mocking only
-// useHoldToTalk) to verify the end-to-end wiring from ChatPage.readHeldRevision
-// -> Composer -> useHoldToTalk -> ChatPage.sendMessage POST body:
+// Wiring test: mounts ChatPage with the REAL Compose + REAL Composer (mocking
+// useHoldToTalk) to verify the wiring from ChatPage.readHeldRevision -> Composer
+// -> useHoldToTalk -> ChatPage.sendMessage POST body:
 // 1. Hold-to-talk captures v1 at press, v2 lands while talking, send posts v1.
 // 2. Hold-to-talk "Edit" lands words in draft; v3 lands; Send posts v3 (typed, no input:'voice').
 // 3. Switch off: hold-to-talk and typed sends post exact today bodies without held_revision.
