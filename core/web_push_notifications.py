@@ -1748,10 +1748,14 @@ def _deliver_inbox_push(payload, attempt):
                 bot_session_ids=current_bot_session_ids(conn),
             )
             payload.setdefault("category", notification_category)
+
+        # Preferences use the same pool. Return the selection connection before
+        # reading them, and do the same for each endpoint's fresh badge below.
+        owner_preferences = {key: get_notification_preferences(key) for key in authorized_keys}
+        with engine.connect() as conn:
             loud_authorized_keys: list[str] = []
             for user_key in authorized_keys:
-                preferences = get_notification_preferences(user_key)
-                if category_is_loud(preferences, notification_category):
+                if category_is_loud(owner_preferences[user_key], notification_category):
                     loud_authorized_keys.append(user_key)
                     continue
                 attempt["owners"][user_key] = {
@@ -1824,6 +1828,7 @@ def _deliver_inbox_push(payload, attempt):
             with ExitStack() as delivery:
                 if not workspace:
                     delivery.enter_context(_owner_delivery_lock(delivery_owner))
+                preferences = get_notification_preferences(delivery_owner)
                 with engine.connect() as conn:
                     if not _message_still_unread(conn, payload.get("message_id")):
                         suppressed_read_count += 1
@@ -1835,6 +1840,7 @@ def _deliver_inbox_push(payload, attempt):
                         conn,
                         user_key=delivery_owner,
                         contexts=contexts,
+                        preferences=preferences,
                     )
                     # Read the full stored body when a message_id is present so
                     # mentions near the 240-char cutoff resolve cleanly before
@@ -1866,11 +1872,11 @@ def _deliver_inbox_push(payload, attempt):
                         authorization_context=contexts.get(delivery_owner),
                     ).strip()[:240]
                 if workspace:
-                    # Only the final local checks share this lock with ordinary
-                    # pushes. Never hold it over issuer or provider I/O, or while
-                    # waiting for a DB connection. Do not sync a revision here.
+                    # Like ordinary and badge sends, take the lock before checkout:
+                    # waiters must leave a connection for the holder to finish.
+                    # Keep issuer and workspace provider I/O outside this lock.
                     try:
-                        with engine.connect() as conn, _owner_delivery_lock(delivery_owner):
+                        with _owner_delivery_lock(delivery_owner), engine.connect() as conn:
                             _check_workspace_grant(conn, payload.get("message_id"), route, principal, owner_metadata,
                                                    subscription, linked_devices.get(subscription["endpoint"]))
                             if not _message_still_unread(conn, payload.get("message_id")):
@@ -1934,9 +1940,7 @@ def _deliver_inbox_push(payload, attempt):
                     owner_failed_counts[delivery_owner] = (
                         owner_failed_counts.get(delivery_owner, 0) + 1
                     )
-        # The workspace push already carries its badge. Leave read-clear to
-        # its own worker: an extra relay send there would hold the owner's
-        # ordinary delivery lock over network I/O.
+        # The workspace push already carries its badge. Leave read-clear to its own worker.
         # Provider outcomes are per owner: in a merged delivery the owner whose
         # endpoint failed must not be told the attempt was sent, and an
         # authorized owner with no enabled endpoint is told so explicitly.

@@ -939,6 +939,70 @@ def test_stalled_workspace_issuer_never_holds_up_an_ordinary_push(workspace_push
     print(f"notices={burst} devices={devices} ordinary={elapsed:.4f}s max_hold={max(held, default=0):.4f}s total={sum(held):.4f}s")
 
 
+@pytest.mark.parametrize("slots", [3, 1])
+def test_workspace_waiters_leave_pool_free_for_ordinary_completion(workspace_push, monkeypatch, slots):
+    """HFR-515: a stalled ordinary send must still be able to record its success."""
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import nullcontext
+    from sqlalchemy.pool import QueuePool
+    from storage.db import get_cached_sqlite_engine
+
+    w = workspace_push
+    key = "remote:alice"
+    with w.engine.begin() as conn:
+        scope = _push_session_fixture(conn, scope_native_id="proj", session_id="ordinary", title="test",
+                                      now="2026-07-11T00:00:00Z")
+        _append_user_prompt(conn, scope_id=scope, session_id="ordinary", user_keys=[key],
+                            records=[{**w.claims, "user_key": key, "sub": "alice"}])
+        ordinary = _append_result(conn, scope_id=scope, session_id="ordinary")
+    notices = [w.notice(), w.notice()]
+    engine = get_cached_sqlite_engine()
+    pool = QueuePool(engine.pool._creator, pool_size=slots, max_overflow=0, timeout=0.5)
+    monkeypatch.setattr(engine, "pool", pool)
+    started, release = threading.Event(), threading.Event()
+    waiting = threading.Barrier(3, timeout=5)
+    lock = web_push_notifications._owner_delivery_lock
+
+    def observe(owner):
+        if started.is_set():
+            waiting.wait()  # Both workspace workers have reached the real lock.
+        return lock(owner)
+
+    def send(*, payload, subscription):
+        w.sent.append(payload["message_id"])
+        if payload["session_id"] == "ordinary":
+            started.set()
+            assert release.wait(10)
+
+    monkeypatch.setattr(web_push_notifications, "_owner_delivery_lock", observe)
+    monkeypatch.setattr("core.web_push.send_web_push", send)
+    try:
+        with ThreadPoolExecutor(max_workers=3) as workers:
+            first = workers.submit(w.send, {"session_id": "ordinary", "message_id": ordinary["id"]})
+            try:
+                if not started.wait(5):
+                    first.result(timeout=1)  # Surface an early checkout failure.
+                    pytest.fail("ordinary push never reached the provider")
+                pending = [workers.submit(w.send, notice) for notice in notices]
+                waiting.wait()
+                # Two waiters plus an unrelated reader used to pin all three slots.
+                # With just one slot even a nested preferences read would time out.
+                with engine.connect() if slots == 3 else nullcontext():
+                    release.set()
+                    first.result(timeout=4)
+            finally:
+                release.set()
+            for future in pending:
+                future.result(timeout=5)
+        assert w.sent[0] == ordinary["id"]
+        assert sorted(w.sent[1:]) == sorted(notice["message_id"] for notice in notices)
+        attempts = web_push_notifications.recent_delivery_dispositions()
+        assert {a["message_id"] for a in attempts if a["disposition"] == "sent"} >= set(w.sent)
+        assert pool.checkedout() == 0
+    finally:
+        pool.dispose()
+
+
 def test_workspace_local_grant_does_not_follow_pairing(workspace_push, monkeypatch):
     """Local cutover can independently allow host delivery; this route still requires UNBOUND."""
     from contextlib import contextmanager
