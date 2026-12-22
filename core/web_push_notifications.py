@@ -1186,6 +1186,7 @@ def _badge_count_for_user_key(
     *,
     user_key: str,
     contexts: dict[str, AuthorizationContext],
+    preferences: dict[str, Any] | None = None,
 ) -> int:
     """Return the loud unread count visible to one Push subscription owner."""
 
@@ -1226,7 +1227,9 @@ def _badge_count_for_user_key(
         per_session,
         bot_session_ids=current_bot_session_ids(conn),
     )
-    return badge_total(category_counts, get_notification_preferences(user_key))
+    if preferences is None:
+        preferences = get_notification_preferences(user_key)
+    return badge_total(category_counts, preferences)
 
 
 def _owner_delivery_lock(user_key: str):
@@ -1366,10 +1369,29 @@ def _badge_reconciliation_worker(user_key: str) -> None:
             return
 
 
+def _badge_grant_current(user_key: str, context: AuthorizationContext | None) -> bool:
+    from storage import remote_access_authorization_service as grants
+    from vibe import remote_access
+
+    config, _ = _load_notification_config()
+    instance_id = _paired_instance_id(config)
+    if context is None or not instance_id or context.instance_id != instance_id:
+        return False
+    account = grants.load_scoped(
+        instance_id=instance_id, subject=user_key.removeprefix("remote:"),
+        scope_kind="instance", scope_ref=instance_id,
+    )
+    # The evaluator checked binding readiness; the scoped row can still
+    # have been revoked or replaced independently of the subscription.
+    current = remote_access.accepted_link_account_context(config, account, binding_gate=True)
+    return current is not None and replace(current, claims_issued_at=context.claims_issued_at) == context
+
+
 def _reconcile_badge_for_owner(
     user_key: str,
     context: AuthorizationContext | None,
 ) -> float | None:
+    from core.notification_preferences import get_notification_preferences
     from core.web_push import is_native_relay_subscription, send_badge_update
     from storage.db import sqlite_engine_scope
 
@@ -1394,28 +1416,19 @@ def _reconcile_badge_for_owner(
     max_passes = 3
     with _owner_badge_lock(user_key):
         for pass_index in range(max_passes):
-            if pass_index > 0 and user_key != "local":
-                authorization = evaluate_delivery_authorization_for_context(user_key, context)
-                if not authorization.get("authorized"):
-                    _record_badge_disposition(
-                        user_key=user_key,
-                        badge=None,
-                        disposition=BADGE_DISPOSITION_FAILED,
-                        native_subscriptions=0,
-                        failed=1,
-                        reason=str(authorization.get("disposition") or "authorization_unavailable"),
-                    )
-                    return retry_after
             badge_drifted = False
             with sqlite_engine_scope() as engine:
                 # Hold the owner delivery lock only for the local snapshot read
                 # so an already-in-flight ordinary push finishes first, without
                 # blocking subsequent ordinary pushes on slow relay network I/O.
-                with _owner_delivery_lock(user_key), engine.connect() as conn:
+                with _owner_delivery_lock(user_key), ExitStack() as snapshot:
+                    preferences = get_notification_preferences(user_key)
+                    conn = snapshot.enter_context(engine.connect())
                     badge_count = _badge_count_for_user_key(
                         conn,
                         user_key=user_key,
                         contexts=contexts,
+                        preferences=preferences,
                     )
                     native_subscriptions = [
                         subscription
@@ -1425,15 +1438,11 @@ def _reconcile_badge_for_owner(
                         )
                         if is_native_relay_subscription(subscription)
                     ]
-                    deliveries = [
-                        subscription
-                        for subscription in native_subscriptions
-                        if web_push_service.get_last_successful_badge(
-                            conn,
-                            endpoint=subscription["endpoint"],
-                        )
-                        != badge_count
-                    ]
+                    deliveries = []
+                    for subscription in native_subscriptions:
+                        previous = web_push_service.get_last_successful_badge(conn, endpoint=subscription["endpoint"])
+                        if previous != badge_count:
+                            deliveries.append((subscription, previous))
                 if not native_subscriptions:
                     if pass_index == 0:
                         _record_badge_disposition(
@@ -1457,31 +1466,24 @@ def _reconcile_badge_for_owner(
 
                 sent_count = 0
                 failed_count = 0
-                for subscription in deliveries:
+                for subscription, previous in deliveries:
                     if not may_dispatch(engine, subscription):
                         continue
+                    # Locks and previous endpoints can delay even the first pass.
+                    if user_key != "local":
+                        authorization = evaluate_delivery_authorization_for_context(user_key, context)
+                        if not authorization.get("authorized") or not _badge_grant_current(user_key, context):
+                            _record_badge_disposition(
+                                user_key=user_key, badge=None, disposition=BADGE_DISPOSITION_FAILED,
+                                native_subscriptions=len(native_subscriptions), sent=sent_count, failed=1,
+                                reason=str(authorization.get("disposition") or "authorization_unavailable"),
+                            )
+                            return None
                     try:
                         send_badge_update(
                             subscription=subscription,
                             badge=badge_count,
                         )
-                        # Re-acquire briefly for the local DB update and drift check;
-                        # if a newer unread count arrived while the relay call was in
-                        # flight, re-reconcile so the late clear does not stick.
-                        with _owner_delivery_lock(user_key), engine.begin() as conn:
-                            web_push_service.mark_send_success(
-                                conn, subscription=subscription,
-                                endpoint=subscription["endpoint"],
-                                badge_count=badge_count,
-                            )
-                            live_badge = _badge_count_for_user_key(
-                                conn,
-                                user_key=user_key,
-                                contexts=contexts,
-                            )
-                            if live_badge != badge_count:
-                                badge_drifted = True
-                        sent_count += 1
                     except Exception as exc:
                         status_code = getattr(
                             getattr(exc, "response", None),
@@ -1502,6 +1504,43 @@ def _reconcile_badge_for_owner(
                             "web push badge: relay request failed status=%s",
                             status_code,
                         )
+                        continue
+                    sent_count += 1
+                    endpoint = subscription["endpoint"]
+                    with _owner_delivery_lock(user_key):
+                        with engine.begin() as conn:
+                            conn.exec_driver_sql("BEGIN IMMEDIATE")
+                            current = web_push_service.get_deliverable_by_endpoint(
+                                conn, endpoint=endpoint, user_key=user_key,
+                            )
+                            if not current or any(current[k] != subscription[k] for k in (
+                                "id", "auth", "p256dh", "_delivery_generation",
+                            )):
+                                continue
+                            latest = web_push_service.get_last_successful_badge(conn, endpoint=endpoint)
+                            if latest != badge_count and (
+                                latest != previous or current["last_success_at"] != subscription["last_success_at"]
+                            ):
+                                # Completion order is unknown. Neither result is a safe
+                                # suppression baseline, even if the live count repeats.
+                                web_push_service._clear_last_successful_badges(conn, [endpoint])
+                                badge_drifted = True
+                                continue
+                            web_push_service.mark_send_success(
+                                conn, subscription=subscription, endpoint=endpoint, badge_count=badge_count,
+                            )
+                        try:
+                            # Preferences use their own checkout. Finish the write and
+                            # release each connection before taking the next one.
+                            preferences = get_notification_preferences(user_key)
+                            with engine.connect() as conn:
+                                live_badge = _badge_count_for_user_key(
+                                    conn, user_key=user_key, contexts=contexts, preferences=preferences,
+                                )
+                            if live_badge != badge_count:
+                                badge_drifted = True
+                        except Exception:
+                            logger.exception("web push badge: local recount failed after delivery")
                 disposition = (
                     BADGE_DISPOSITION_FAILED
                     if failed_count
@@ -1560,7 +1599,9 @@ def _record_workspace_skip(attempt, reason):
 
 
 def _deliver_inbox_push(payload, attempt):
-    from core.web_push import send_web_push
+    from config.json_time import utc_now_iso_z
+    from core.web_push import is_native_relay_subscription, send_web_push
+    from storage.models import web_push_subscriptions
     from storage.db import sqlite_engine_scope
 
     with sqlite_engine_scope() as engine:
@@ -1852,6 +1893,15 @@ def _deliver_inbox_push(payload, attempt):
                             endpoint=subscription["endpoint"],
                             badge_count=badge_count,
                         )
+                        if is_native_relay_subscription(subscription):
+                            # A second push can repeat the same count within the
+                            # same second. Keep its completion distinguishable.
+                            conn.execute(web_push_subscriptions.update().where(
+                                web_push_subscriptions.c.id == subscription["id"],
+                                web_push_subscriptions.c.endpoint == subscription["endpoint"],
+                                web_push_subscriptions.c.enabled == 1,
+                                web_push_service._same_delivery_generation(subscription),
+                            ).values(last_success_at=utc_now_iso_z(timespec="microseconds")))
                     sent_count += 1
                     owner_sent_counts[delivery_owner] = (
                         owner_sent_counts.get(delivery_owner, 0) + 1
