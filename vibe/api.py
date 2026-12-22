@@ -12080,16 +12080,18 @@ AVAULT_RUN_CANCEL_MIN_VERSION = "0.1.18"
 # Standard-to-Protected signing-key & HD wallet conversion (`avault rebox-key`)
 # requires avault >= 0.1.19.
 AVAULT_KEY_UPGRADE_MIN_VERSION = "0.1.19"
-AVAULT_VERSION = "0.1.20"
+# One-shot `avault mail provision|attest|seal|open` requires avault >= 0.1.21.
+AVAULT_MAIL_MIN_VERSION = "0.1.21"
+AVAULT_VERSION = "0.1.21"
 # (sha256, size) of each AVAULT_VERSION archive by target: digests verified against
 # the published manifest.json, sizes checked against the downloaded release assets.
 _AVAULT_ARCHIVES = {
-    "linux-arm64": ("532cd0d041ff5f01f4d59670f78db94492fd02374e54043bc68161df8fdc738c", 3482395),
-    "linux-x64": ("4617f066b4c5a33a07d969e1cda65cde9fdbc3991b97d0747858ea3d12b24232", 3833213),
-    "macos-arm64": ("9e7f9f05ce9c890fbb8a6398e2da247a8b050c13d12034755029892f1171a078", 1713633),
-    "macos-x64": ("ee21318458b6c59d868e1581f0b33fbc6c1ee5a3b8348b373aa8d8d3f143d9ed", 1869504),
-    "windows-arm64": ("c4ed8f85f6306febe31d2c0b016ba67e4a492fc53bc0cbccc8f08e4fc5f4691f", 1478948),
-    "windows-x64": ("4864bdf15100a9d40cdd4f3177192ae1dd207b089974d551c1a854703d9a4424", 1581393),
+    "linux-arm64": ("1673c57a53c42873bf775a29aa5a92a9b1a6ec73a131986302039c703f719b6f", 3518838),
+    "linux-x64": ("1a1790175e6c412082b28c486877816d9794b85ef0ab3dde6bd038d57fd1ef8c", 3886116),
+    "macos-arm64": ("5c39cfcfe2f901f616fee9e1bfc33ea1b12b511cfbe5cc6d60165f0f7eddc1cd", 1763361),
+    "macos-x64": ("ca941f06d477fa8aa9ab301ae0c7e4b0b5c6ed6c8d6194a74f73a03810c8b9d5", 1941777),
+    "windows-arm64": ("73cc180f7bcbcfe19052b6842e3338a404719cf28a9dd2fc5dc94ff8ea115f43", 1529332),
+    "windows-x64": ("6ba857ee364cbdef7b324ac29731864c48ca010612c3164a923f6d3868058dc6", 1653470),
 }
 
 
