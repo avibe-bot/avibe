@@ -10,16 +10,12 @@ from typing import Iterable
 from sqlalchemy.engine import Connection
 
 from core.bots import bot_handle_for_session_id
-from storage import context_visibility, inbox_questions, project_access_service, session_digest
-from storage.agent_session_rows import reserve_write_lock, session_is_runtime_owned
+from storage import context_visibility, inbox_questions, session_digest
 from storage.db import try_read_index
 from storage.messages_service import TRANSCRIPT_TYPES
 from vibe.authorization import AuthorizationContext, InstanceAuthorizationError, require_instance_role, require_room_owner
 
 _LIMIT = 100
-_REPLY_CEILING = 1000
-_UNANSWERED = "expects='reply' AND answered_at IS NULL"
-_UNANSWERED_INDEX = 'ix_session_envelopes_unanswered'
 _OPEN = 'closed_at IS NULL'
 
 
@@ -112,42 +108,19 @@ def _indexed(conn, index, sql, args):
     return conn.exec_driver_sql(sql.format(hint=''), args)
 
 
-def unanswered_sessions(conn: Connection, limit: int) -> list[str]:
-    return _indexed(conn, _UNANSWERED_INDEX, f'''
-        SELECT DISTINCT session_id FROM session_envelopes {{hint}} WHERE {_OPEN} AND {_UNANSWERED}
-        ORDER BY created_at DESC,message_id DESC LIMIT ?
-    ''', (limit,)).scalars().all()
-
-
-def _candidates(conn, sid, category, limit):
+def _candidates(conn, sid):
     columns = 'message_id, session_id, subject, expects, when_, created_at, answered_at'
-    if sid is not None:
-        yield from conn.exec_driver_sql(f'''
-            SELECT {columns} FROM session_envelopes WHERE {_OPEN} AND session_id=?
-            ORDER BY created_at DESC, message_id DESC LIMIT 257
-        ''', (sid,))
-        return
-    # Only visible rows spend places. Continue down this category's index
-    # past hidden rows without a physical cut or an ever-growing OFFSET.
-    index = 'ix_session_envelopes_answered' if category == 'answered_at IS NOT NULL' else _UNANSWERED_INDEX
-    page_size = max(_LIMIT, limit) + 1
-    before, args = '', ()
-    while True:
-        page = _indexed(conn, index, f'''
-            SELECT {columns} FROM session_envelopes {{hint}} WHERE {_OPEN} AND {category} {before}
-            ORDER BY created_at DESC, message_id DESC LIMIT ?
-        ''', (*args, page_size)).all()
-        yield from page
-        if len(page) < page_size:
-            return
-        before, args = 'AND (created_at, message_id) < (?, ?)', (page[-1].created_at, page[-1].message_id)
+    yield from conn.exec_driver_sql(f'''
+        SELECT {columns} FROM session_envelopes WHERE {_OPEN} AND session_id=?
+        ORDER BY created_at DESC, message_id DESC LIMIT 257
+    ''', (sid,))
 
 
-def _rows(conn, mask, chat, limit, sid=None, *, context, category=None):
+def _rows(conn, mask, chat, limit, sid, *, context):
     from core.message_answers import revision
     rows = []
-    for index, q in enumerate(_candidates(conn, sid, category, limit)):
-        if category is None and index == 256:
+    for index, q in enumerate(_candidates(conn, sid)):
+        if index == 256:
             return rows, True
         sid, mid = q.session_id, q.message_id
         session = chat(sid)
@@ -180,27 +153,6 @@ def _rows(conn, mask, chat, limit, sid=None, *, context, category=None):
     return rows, False
 
 
-def _inbox_rows(conn, mask, chat, limit, context):
-    # Retention priority is not presentation order. Probe even a full page
-    # for a visible extra row, never mark it cut just for exceeding 100.
-    rows = []
-    for category, capacity in (
-        (_UNANSWERED, _REPLY_CEILING),
-        ("expects='read' AND answered_at IS NULL", limit),
-        ('answered_at IS NOT NULL', limit),
-    ):
-        page, truncated = _rows(conn, mask, chat, max(0, capacity - len(rows)), context=context, category=category)
-        rows.extend(page)
-        if truncated:
-            break
-    rows.sort(key=lambda row: (row['created_at'], row['message_id']), reverse=True)
-    return rows, truncated
-
-
-def open_rows(conn: Connection, context: AuthorizationContext, limit: int = _LIMIT) -> dict:
-    return open_for_sessions(conn, None, context=context, limit=limit)
-
-
 def _reply_totals(conn, mask, sid, *, context):
     """Only for overflow: stream open keys, not history, bodies or button labels."""
     count = 0
@@ -217,72 +169,23 @@ def _reply_totals(conn, mask, sid, *, context):
     return count, blocked
 
 
-def open_for_sessions(conn: Connection, session_ids: Iterable[str] | None, *, context: AuthorizationContext | None = None,
+def open_for_sessions(conn: Connection, session_ids: Iterable[str], *, context: AuthorizationContext | None = None,
                       limit: int = _LIMIT, overflow_totals: dict[str, tuple[int, bool]] | None = None) -> dict:
-    """Named Sessions get independent pages; None selects one global inbox page.
-
-    Keep both on the same visibility snapshot through lane projection. HTTP callers
-    must pass the reader; internal readers may use invocation authority.
-    """
     context = require_instance_role(context, 'member')
     limit = max(0, min(limit, _LIMIT))
     with context_visibility.scope(conn) as mask:
         if not session_digest.enabled(conn):
-            return {'enabled': False, 'rows': []} if session_ids is None else {}
+            return {}
         chat, _ = _resolvers(conn, context, mask)
-        if session_ids is None:
-            pages = {None: _inbox_rows(conn, mask, chat, limit, context)}
-        else:
-            ids = dict.fromkeys(sid for sid in session_ids if sid)
-            pages = {sid: _rows(conn, mask, chat, limit, sid, context=context) for sid in ids}
+        ids = dict.fromkeys(sid for sid in session_ids if sid)
+        pages = {sid: _rows(conn, mask, chat, limit, sid, context=context) for sid in ids}
         represented = {row['session_id'] for rows, _ in pages.values() for row in rows}
         lanes = lanes_for_sessions(conn, represented, context=context, _snapshot=nullcontext(mask))
         for rows, _ in pages.values():
             for row in rows:
                 row.update(lanes[row['session_id']])
-        if session_ids is None:
-            rows, truncated = pages[None]
-            return {'enabled': True, 'rows': rows, 'truncated': truncated}
         if overflow_totals is not None:
             for sid, (_, truncated) in pages.items():
                 if truncated and chat(sid):
                     overflow_totals[sid] = _reply_totals(conn, mask, sid, context=context)
         return {sid: rows for sid, (rows, _) in pages.items()}
-
-
-def change(conn: Connection, context: AuthorizationContext, mid: str, *, reopen: bool, check_target) -> tuple[str, str | None]:
-    """Recheck send permission under the writer lock. Return a Session to notify only for a real change."""
-    context = require_instance_role(context, 'member')
-    reserve_write_lock(conn)
-    with context_visibility.scope(conn) as mask:
-        if not session_digest.enabled(conn):
-            return 'not_found', None
-        row = conn.exec_driver_sql('''
-            SELECT e.session_id, e.closed_by, e.subject_key, m.author, m.type, m.context_seq
-            FROM session_envelopes e JOIN messages m ON m.id=e.message_id AND m.session_id=e.session_id
-            WHERE e.message_id=?
-        ''', (mid,)).first()
-        if not row:
-            return 'not_found', None
-        sid = row.session_id
-        chat = inbox_questions._chat(conn, context, sid)
-        if (not chat or session_is_runtime_owned(session_id=sid, visibility=chat.visibility)
-                or not visible_target(conn, mask, sid, mid, row.author, row.type, row.context_seq, context=context)
-                or not project_access_service.can_chat_session(conn, context, sid, bot_conversation=True)):
-            return 'not_found', None
-        check_target(conn, sid)
-        if reopen:
-            if row.closed_by != 'owner' or conn.exec_driver_sql(
-                f'SELECT 1 FROM session_envelopes WHERE session_id=? AND {_OPEN} AND subject_key=? LIMIT 1',
-                (sid, row.subject_key),
-            ).first():
-                return 'author_closed', None
-            updated = conn.exec_driver_sql('''
-                UPDATE session_envelopes SET closed_at=NULL, closed_by=NULL, closed_by_message_id=NULL WHERE message_id=?
-            ''', (mid,))
-        else:
-            now = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
-            updated = conn.exec_driver_sql(f'''
-                UPDATE session_envelopes SET closed_at=?, closed_by='owner' WHERE message_id=? AND {_OPEN}
-            ''', (now, mid))
-        return 'ok', sid if updated.rowcount else None

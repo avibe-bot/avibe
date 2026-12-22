@@ -81,8 +81,6 @@ class ReplyTool:
         try:
             receipt = await self._send(arguments, ctx, sent)
             if receipt["room"].startswith("avibe::channel::") or '_envelope' in receipt:
-                from core.inbox_events import bus
-
                 envelope = receipt.pop('_envelope', None)
                 failure = await asyncio.to_thread(
                     claim, self.engine, call, receipt, reply_to=arguments.get('reply_to'), room_envelope=envelope,
@@ -90,12 +88,6 @@ class ReplyTool:
                 )
                 if failure:
                     return receipt_result(failure)
-                if 'message_id' not in receipt or receipt['room'].startswith('avibe::channel::top_'):
-                    return receipt_result(receipt)  # Silent close or topic (claim published its own hint).
-                try:
-                    bus.publish("room.message", {"room": receipt["room"], "message_id": receipt["message_id"], "direction": "out"})
-                except Exception:
-                    pass  # Never overwrite a committed send if its refetch hint was lost.
                 return receipt_result(receipt)
         except Refused as exc:
             receipt = {"ok": False, "code": str(exc)}

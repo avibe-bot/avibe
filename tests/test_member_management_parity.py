@@ -205,11 +205,6 @@ _RETAINED_OWNER_ROUTES = {
     ("POST", "/api/topics/{topic_id}/messages"),
     ("PATCH", "/api/topics/{topic_id}"),
     ("POST", "/api/topics/{topic_id}/read"),
-    ("GET", "/api/rooms/capability"),
-    ("GET", "/api/rooms/summary"),
-    ("GET", "/api/rooms/{room_id}/messages"),
-    ("POST", "/api/rooms/{room_id}/messages"),
-    ("DELETE", "/api/rooms/{room_id}"),
     ("GET", "/api/bind-codes"),
     ("POST", "/api/bind-codes"),
     ("DELETE", "/api/bind-codes/{code}"),
@@ -413,25 +408,11 @@ def test_complete_registered_api_management_inventory():
     # + 5 Owner-only Vault Passkey change routes.
     # + 1 Owner-only live IM account status method.
     # + 1 read-attribution snapshot (Owner, with an additional direct-loopback CLI token guard).
-    # + 1 Member Inbox question read, matching pending Vault requests.
     # + 2 Owner-only Session whiteboard setting methods.
     # + 2 Owner-only desktop control setting methods.
-    # + 5 Owner-only card room methods.
-    # + the open envelope list and its two row mutations.
-    # + 2 Member live board reads, with per-Session visibility.
     # + 7 direct Owner topic methods.
     # + 2 Owner-only revise-latest setting methods.
-    assert len(endpoints) == 504
-    assert ("GET", "/api/board/sessions/{session_id}/dispatches") in endpoints
-    assert http_authorization_policy("GET", "/api/board/sessions/ses_test/dispatches").minimum_role == "member"
-    assert ("GET", "/api/board") in endpoints
-    assert http_authorization_policy("GET", "/api/board").minimum_role == "member"
-    for method, suffix in [('GET', ''), ('POST', '/{message_id}/dismiss'), ('POST', '/{message_id}/reopen')]:
-        path = '/api/inbox/envelopes' + suffix
-        assert (method, path) in endpoints
-        assert http_authorization_policy(method, path).minimum_role == 'member'
-    assert ("GET", "/api/inbox/questions") in endpoints
-    assert http_authorization_policy("GET", "/api/inbox/questions").minimum_role == "member"
+    assert len(endpoints) == 493
     assert ("GET", "/api/sessions/{session_id}/browser-handovers") in endpoints
     assert ("POST", "/api/sessions/{session_id}/browser-handovers/{hold_id}/take-back") in endpoints
     assert http_authorization_policy("GET", "/api/sessions/ses_test/browser-handovers").minimum_role == "member"

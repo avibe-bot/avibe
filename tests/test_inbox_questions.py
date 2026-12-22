@@ -7,9 +7,8 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from sqlalchemy import event
 
-from storage import context_return, inbox_questions, vault_service
-from storage.models import agent_runs, message_answer_operations, message_deliveries, messages, state_meta, vault_requests
-from tests.test_context_return import _save, _turn, engine, session, transcript  # noqa: F401
+from storage import inbox_questions, vault_service
+from storage.models import agent_runs, messages, state_meta, vault_requests
 from tests.test_inbox_perf import _seed_session
 from tests.test_vault_protected_bitcoin import capable_cohort  # noqa: F401
 from tests.test_vault_service import _create, vault  # noqa: F401
@@ -45,35 +44,7 @@ def _run(conn, sid, parent, run_id, parent_run_id=None, policy='create'):
     ))
 
 
-def test_inbox_member_read_is_visible_questions_only_and_im_taps_have_no_attribution(vault, monkeypatch):
-    from vibe import ui_server
-
-    monkeypatch.setattr(ui_server, '_projects_engine', lambda: vault)
-    with vault.begin() as conn:
-        for sid in ('open', 'stale', 'chosen', 'text', 'archived', 'hidden', 'ses_main'):
-            _chat(conn, sid, 'background' if sid == 'hidden' else 'foreground',
-                  'archived' if sid == 'archived' else 'active')
-            content = {'quick_replies': ['ok', 'x' * 100]}
-            if sid in ('chosen', 'text'):
-                content['quick_reply_chosen'] = 'ok' if sid == 'chosen' else ''
-            _message(conn, sid, sid, content=content, content_text='never expose')
-        _message(conn, 'open', 'h', 'harness', 2)
-        _message(conn, 'open', 'a', t=3, content={'other': 'body'})
-        # Could be an IM button redispatch, could be plain text. Acceptance,
-        # not the earlier submission timestamp or inferred intent, settles it.
-        _message(conn, 'stale', 'im', 'user', 0, delivered_at=_at(4), content_text='ok')
-        with pytest.raises(PermissionError):
-            inbox_questions.list_questions(conn, VIEWER)
-        assert inbox_questions.list_questions(conn, MEMBER)['questions'][0]['message_id'] == 'open'
-    response = ui_server.app.test_client().get('/api/inbox/questions')
-    assert response.status_code == 200
-    assert response.get_json() == {'ok': True, 'truncated': False, 'questions': [{
-        'session_id': 'open', 'session_title': 'Chat open', 'message_id': 'open', 'created_at': _at(1),
-        'labels': ['ok', 'x' * 80], 'certainty': {'im_tap': 'unlinked_text', 'intent': 'unknown'},
-    }]}
-
-
-def test_winners_and_human_queue_suppress_only_while_live_and_reads_are_keyed(vault):
+def test_vault_destination_reads_are_keyed(vault):
     plans = []
 
     def plan(conn, cursor, statement, parameters, *rest):
@@ -82,59 +53,15 @@ def test_winners_and_human_queue_suppress_only_while_live_and_reads_are_keyed(va
 
     with vault.begin() as conn:
         _chat(conn, 'chat')
-        _message(conn, 'chat', 'q')
-        _message(conn, 'chat', 'q2', t=2)
         _run(conn, 'child', 'chat', 'r')
         _chat(conn, 'child', 'background')
-        conn.execute(message_deliveries.insert().values(
-            id='d', session_id='chat', priority='p1', state='reserved', snapshot_json='{"author":"harness"}',
-            dispatch_sha256='d', snapshot_sha256='s', submitted_at=_at(0), updated_at=_at(0),
-        ))
-        for mid, delivery in [('q', 'd'), ('q2', None)]:
-            conn.execute(message_answer_operations.insert().values(
-                session_id='chat', request_id=mid, principal='p', operation_id=mid,
-                fingerprint='f', choice='yes', delivery_id=delivery,
-            ))
         event.listen(conn, 'before_cursor_execute', plan)
-        assert [q['message_id'] for q in inbox_questions.list_questions(conn, OWNER)['questions']] == ['q2']
-        conn.execute(message_deliveries.update().values(state='queued', snapshot_json='{"author":"user"}'))
-        assert inbox_questions.list_questions(conn, OWNER)['questions'] == []
-        conn.execute(message_deliveries.update().values(state='retired'))
-        assert len(inbox_questions.list_questions(conn, OWNER)['questions']) == 2
         _message(conn, 'chat', 'user', 'user', 0)
         resolve = inbox_questions.vault_destination(conn, OWNER, None)
         assert resolve('child', 'r') == resolve('child', None) == 'chat'
-    for index in ('ix_messages_author_created', 'ix_who_messages_legacy', 'ix_message_answer_operations_winner',
-                  'ix_message_deliveries_session_state', 'ix_agent_runs_session_parent_lookup'):
+    for index in ('ix_who_messages_legacy', 'ix_agent_runs_session_parent_lookup'):
         assert any('SEARCH' in step and index in step for step in plans), plans
     assert not any('SCAN ' in step or 'TEMP B-TREE' in step for step in plans), plans
-
-
-def test_hard_result_limit_and_physical_window_even_without_buttons(vault, monkeypatch):
-    with vault.begin() as conn:
-        _chat(conn, 'chat')
-        for i in range(101):
-            _message(conn, 'chat', str(i))
-        result = inbox_questions.list_questions(conn, OWNER)
-        assert result['truncated'] and len(result['questions']) == 100
-        monkeypatch.setattr(inbox_questions, '_WINDOW', 2)
-        for i in range(2):
-            _message(conn, 'chat', 'other' + str(i), t=2, content={})
-        assert inbox_questions.list_questions(conn, OWNER) == {'ok': True, 'truncated': True, 'questions': []}
-
-
-async def test_abandoned_branch_neither_answers_nor_asks(engine, session, transcript):
-    await _turn(engine, transcript, session, 'first')
-    with engine.begin() as conn:
-        _message(conn, session, 'kept', t=(datetime.now(timezone.utc) - NOW).total_seconds())
-    first = _save(engine, session)
-    await _turn(engine, transcript, session, 'abandoned')
-    with engine.begin() as conn:
-        _message(conn, session, 'gone', t=120)
-        assert [q['message_id'] for q in inbox_questions.list_questions(conn, OWNER)['questions']] == ['gone']
-    context_return.switch(engine, session, first, save_present=True)
-    with engine.connect() as conn:
-        assert [q['message_id'] for q in inbox_questions.list_questions(conn, OWNER)['questions']] == ['kept']
 
 
 def _whiteboard(conn, value):

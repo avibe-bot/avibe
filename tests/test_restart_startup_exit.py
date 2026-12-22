@@ -172,7 +172,6 @@ def test_optional_imports_are_cold_until_first_use(tmp_path, module):
             from core.audio_asr import aiohttp
             assert aiohttp is sys.modules['aiohttp']
         else:
-            assert 'vibe.board_cache' not in sys.modules
             from vibe.ui_server import ClientSession
             import aiohttp
             assert ClientSession is aiohttp.ClientSession

@@ -1,7 +1,9 @@
 """Durable open rows, not the recent unanswered-button window (MESSAGE-DELIVERY-340)."""
 from __future__ import annotations
 
+from contextlib import closing
 from datetime import datetime, timezone
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -11,16 +13,11 @@ from sqlalchemy import event
 from storage import context_return, envelopes, migrations, session_digest, session_envelopes
 from storage.db import get_cached_sqlite_engine
 from storage.migration_policy import classify_migration_source
-from storage.models import agent_sessions, session_envelopes as envelope_table
+from storage.models import session_envelopes as envelope_table
 from tests.test_context_return import _save, _turn, engine, session, transcript  # noqa: F401
 from tests.test_inbox_questions import MEMBER, NOW, OWNER, VIEWER, _at, _chat, _message, _run
-from tests.test_member_management_parity import management_http  # noqa: F401
 from tests.test_message_answers import revision
-from tests.test_ui_session_stream import _make_session, isolated_state  # noqa: F401
-from tests.ui_server_test_helpers import csrf_headers
-from vibe import ui_server
-
-ROOT = '/api/inbox/envelopes'
+from tests.test_ui_session_stream import isolated_state  # noqa: F401
 
 
 def _ask(conn, sid, mid, t=1, *, subject=None, expects='reply', **kwargs):
@@ -56,86 +53,20 @@ def test_open_reads_share_visibility_order_and_tap_evidence_without_history_scan
         event.listen(conn, 'before_cursor_execute', plan)
         assert envelopes.answer_target(conn, 'child', 'old') == ('old', True)
         assert any('SEARCH session_envelopes' in line and '(message_id=?)' in line for line in plans), plans
-        result = envelopes.open_rows(conn, OWNER)
-        read, old = result['rows']
+        read, old = envelopes.open_for_sessions(conn, ['child'], context=OWNER)['child']
         assert read['expects'] == 'read' and read['answered_at'] is None and read['revision'] == revision([])
         assert old == dict(message_id='old', session_id='child', session_title='Chat child', bot_handle=None,
                            lane_bot_handle='lane', dispatched_by_session_id='parent', dispatched_by_title='Chat parent',
                            subject='old', expects='reply', when='whenever', created_at=_at(-1000000), answered_at=stamp,
                            buttons=labels[:8], chosen=labels[1], revision=revision(labels))
-        assert envelopes.open_rows(conn, OWNER, 1) == {'enabled': True, 'rows': [read], 'truncated': True}
-        assert envelopes.open_for_sessions(conn, ['child']) == {'child': [read, old]}
         assert envelopes.lanes_for_sessions(conn, ['ses_lane'], context=OWNER)['ses_lane']['bot_handle'] == 'lane'
         with pytest.raises(PermissionError):
-            envelopes.open_rows(conn, VIEWER)
+            envelopes.open_for_sessions(conn, ['child'], context=VIEWER)
     assert not any('message_answer_operations' in line for line in plans)
-    for index in ('ix_session_envelopes_unanswered (', 'ix_session_envelopes_open_session', 'ix_agent_runs_session_parent_lookup'):
+    for index in ('ix_session_envelopes_open_session', 'ix_agent_runs_session_parent_lookup'):
         assert any('SEARCH' in line and index in line for line in plans), plans
     # Shared Bot access checks consult the small Agent catalog, never transcript history.
     assert not [line for line in plans if ('SCAN ' in line and line != 'SCAN agents') or 'TEMP B-TREE' in line]
-
-
-def test_newer_answered_rows_cannot_hide_an_old_ask_or_read(isolated_state):
-    with get_cached_sqlite_engine().begin() as conn:
-        session_digest.update_settings(conn, {'enabled': True})
-        _chat(conn, 'chat')
-        for i in range(101):
-            _ask(conn, 'chat', f'answered-{i}', t=i)
-        conn.exec_driver_sql('UPDATE session_envelopes SET answered_at=?', (_at(200),))
-        _ask(conn, 'chat', 'waiting', t=-3)
-        _ask(conn, 'chat', 'older', t=-2, expects='read')
-        _ask(conn, 'chat', 'newer', t=-1, expects='read')
-        scans = []
-
-        def check_index(conn, cursor, sql, params, *rest):
-            if 'FROM session_envelopes' in sql and 'ORDER BY' in sql:
-                scans.append([r[3] for r in cursor.execute('EXPLAIN QUERY PLAN ' + sql, params)])
-
-        event.listen(conn, 'before_cursor_execute', check_index)
-        result = envelopes.open_rows(conn, OWNER)
-        assert len(scans) == 3
-        for plan, name in zip(scans, ('unanswered', 'unanswered', 'answered')):
-            assert any('SEARCH' in step and f'ix_session_envelopes_{name} (' in step for step in plan), plan
-            assert not any('TEMP B-TREE' in step for step in plan), plan
-        assert result['truncated'] and len(result['rows']) == 100
-        assert {r['message_id'] for r in result['rows']} == {
-            'waiting', 'older', 'newer', *(f'answered-{i}' for i in range(4, 101)),
-        }
-        assert {r['message_id'] for r in envelopes.open_rows(conn, OWNER, 2)['rows']} == {'waiting', 'newer'}
-
-
-def test_hidden_replies_cannot_crowd_out_a_visible_ask_or_other_classes(isolated_state):
-    with get_cached_sqlite_engine().begin() as conn:
-        session_digest.update_settings(conn, {'enabled': True})
-        _chat(conn, 'visible')
-        _chat(conn, 'hidden', status='archived')
-        _ask(conn, 'visible', 'answered', t=0)
-        conn.exec_driver_sql('UPDATE session_envelopes SET answered_at=?', (_at(1),))
-        _ask(conn, 'visible', 'ask', t=1)
-        _ask(conn, 'visible', 'notice', t=2, expects='read')
-        conn.exec_driver_sql('''WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<2049)
-            INSERT INTO session_envelopes(message_id,session_id,subject,subject_key,created_at,expects,when_)
-            SELECT 'm'||i,'hidden','ask'||i,'ask'||i,?,'reply','today' FROM n''', (_at(3),))
-        result = envelopes.open_rows(conn, MEMBER)
-        assert [row['message_id'] for row in result['rows']] == ['notice', 'ask', 'answered']
-        assert not result['truncated']
-
-
-def test_unanswered_replies_can_exceed_the_display_limit_until_the_safety_ceiling(isolated_state):
-    with get_cached_sqlite_engine().begin() as conn:
-        session_digest.update_settings(conn, {'enabled': True})
-        _chat(conn, 'chat')
-        conn.exec_driver_sql('''WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1000)
-            INSERT INTO session_envelopes(message_id,session_id,subject,subject_key,created_at,expects,when_)
-            SELECT 'm'||i,'chat','ask'||i,'ask'||i,?,'reply','today' FROM n''', (_at(1),))
-        conn.exec_driver_sql('''INSERT INTO messages(id,session_id,platform,author,type,content_json,
-                                                     metadata_json,created_at,updated_at)
-            SELECT message_id,session_id,'avibe','agent','result','{}','{}',created_at,created_at FROM session_envelopes''')
-        full = envelopes.open_rows(conn, OWNER)
-        assert len(full['rows']) == 1000 and not full['truncated']
-        _ask(conn, 'chat', 'oldest', t=0)
-        cut = envelopes.open_rows(conn, OWNER)
-        assert cut['rows'] == full['rows'] and cut['truncated']
 
 
 def test_category_indexes_are_optional_and_round_trip_without_data_change(isolated_state, tmp_path):
@@ -154,7 +85,7 @@ def test_category_indexes_are_optional_and_round_trip_without_data_change(isolat
         _ask(conn, 'chat', 'notice', expects='read')
         _ask(conn, 'chat', 'answered')
         envelopes.record_answer(conn, 'chat', 'answered')
-        original = envelopes.open_rows(conn, OWNER)
+        original = envelopes.open_for_sessions(conn, ['chat'], context=OWNER)
     for indexed in (False, True):
         if indexed:
             command.upgrade(cfg, '20261221_0135')
@@ -164,8 +95,7 @@ def test_category_indexes_are_optional_and_round_trip_without_data_change(isolat
             names = {r[1] for r in conn.exec_driver_sql('PRAGMA index_list(session_envelopes)') if r[4]}
             for suffix in ('unanswered', 'answered', 'asks'):
                 assert (f'ix_session_envelopes_{suffix}' in names) is indexed
-            assert envelopes.open_rows(conn, OWNER) == original
-            assert envelopes.unanswered_sessions(conn, 10) == ['chat']
+            assert envelopes.open_for_sessions(conn, ['chat'], context=OWNER) == original
             totals = {}
             envelopes.open_for_sessions(conn, ['chat'], context=OWNER, limit=1, overflow_totals=totals)
             assert totals == {'chat': (1, False)}
@@ -192,29 +122,8 @@ def test_answer_time_advances_only_on_the_matching_open_row(isolated_state):
         assert stamp() == last
 
 
-def test_member_cannot_read_or_change_a_private_session_or_see_its_lane(management_http, tmp_path):
-    from storage.models import scopes
-
-    scope, sid = _make_session(tmp_path)
-    with get_cached_sqlite_engine().begin() as conn:
-        conn.execute(scopes.update().where(scopes.c.id == scope).values(scope_type='private_agent_run'))
-        session_digest.update_settings(conn, {'enabled': True})
-        _ask(conn, sid, 'private')
-        _chat(conn, 'child')
-        _ask(conn, 'child', 'shared')
-        _run(conn, 'child', sid, 'run')
-        assert conn.exec_driver_sql("SELECT 1 FROM messages WHERE id='private'").scalar() == 1
-    member = management_http('member')
-    row, = member('GET', ROOT).get_json()['rows']
-    assert row['subject'] == 'shared'
-    assert row['dispatched_by_title'] is row['dispatched_by_session_id'] is row['lane_bot_handle'] is None
-    for action in ('dismiss', 'reopen'):
-        assert member('POST', f'{ROOT}/private/{action}').status_code == 404
-    assert management_http('viewer')('GET', ROOT).status_code == 403
-
-
 @pytest.mark.parametrize('role,source', [('member', 'public_instance'), ('owner', 'organization_group')])
-@pytest.mark.parametrize('action', ['list', 'overflow', 'dismiss', 'reopen', 'answer'])
+@pytest.mark.parametrize('action', ['list', 'overflow', 'answer'])
 def test_shared_bot_does_not_share_room_envelopes(isolated_state, role, source, action):
     """Chat access to the Bot grants neither room reads nor authority over guessed receipt IDs."""
     from core import message_answers
@@ -237,8 +146,8 @@ def test_shared_bot_does_not_share_room_envelopes(isolated_state, role, source, 
         _ask(conn, sid, 'read', t=3, expects='read')
         if action == 'list':
             assert [r['message_id'] for r in envelopes.open_for_sessions(conn, [sid])[sid]] == ['read', 'chat', 'room']
-            assert [r['message_id'] for r in envelopes.open_rows(conn, direct)['rows']] == ['read', 'chat', 'room']
-            assert [r['message_id'] for r in envelopes.open_rows(conn, reader)['rows']] == ['read', 'chat']
+            assert [r['message_id'] for r in envelopes.open_for_sessions(conn, [sid], context=direct)[sid]] == ['read', 'chat', 'room']
+            assert [r['message_id'] for r in envelopes.open_for_sessions(conn, [sid], context=reader)[sid]] == ['read', 'chat']
         elif action == 'overflow':
             totals = {}
             envelopes.open_for_sessions(conn, [sid], context=reader, limit=1, overflow_totals=totals)
@@ -247,90 +156,9 @@ def test_shared_bot_does_not_share_room_envelopes(isolated_state, role, source, 
             answer = message_answers.parse(dict(in_reply_to='room', text='Yes', operation_id='guess', revision=revision([])))
             result = message_answers.prepare(conn, sid, 'reader', answer, context=reader)
             assert result and result['status'] == 404 and result['body']['answer']['outcome'] == 'not_found'
-        else:
-            if action == 'reopen':
-                assert envelopes.change(conn, direct, 'room', reopen=False, check_target=lambda *_: None) == ('ok', sid)
-            result = envelopes.change(conn, reader, 'room', reopen=action == 'reopen', check_target=lambda *_: None)
-            assert result == ('not_found', None)
-            assert envelopes.answer_target(conn, sid, 'room') == ('room', action == 'dismiss')
 
 
-def test_bootstrap_switch_never_advertises_a_forbidden_list(management_http):
-    for enabled in (False, True):
-        with get_cached_sqlite_engine().begin() as conn:
-            session_digest.update_settings(conn, {'enabled': enabled})
-        for role in ('owner', 'member', 'viewer'):
-            bootstrap = management_http(role)('GET', '/api/session').get_json()
-            assert bootstrap['session_whiteboard'] is (enabled and role != 'viewer')
-
-
-def test_removed_assistant_does_not_strand_dismiss_or_undo(isolated_state, tmp_path):
-    _, sid = _make_session(tmp_path)
-    with get_cached_sqlite_engine().begin() as conn:
-        session_digest.update_settings(conn, {'enabled': True})
-        conn.execute(agent_sessions.update().where(agent_sessions.c.id == sid).values(
-            agent_id=None, agent_name=None, agent_backend='assistant-1234567890abcdef'))
-        _ask(conn, sid, 'ask')
-    client = ui_server.app.test_client()
-    for action in ('dismiss', 'reopen'):
-        assert client.post(f'{ROOT}/ask/{action}', headers=csrf_headers(client)).status_code == 200
-
-
-@pytest.mark.parametrize('visibility,topic', [('foreground', 'inbox.session.updated'), ('background', 'session.activity')])
-def test_envelope_changes_notify_other_readers_only_after_commit(isolated_state, tmp_path, monkeypatch, visibility, topic):
-    # MESSAGE-DELIVERY-340: reading back over HTTP misses absent or premature fan-out.
-    from vibe.sse_broker import broker
-
-    _, sid = _make_session(tmp_path)
-    engine = get_cached_sqlite_engine()
-    with engine.begin() as conn:
-        session_digest.update_settings(conn, {'enabled': True})
-        conn.execute(agent_sessions.update().where(agent_sessions.c.id == sid).values(visibility=visibility))
-        _ask(conn, sid, 'ask')
-    observed = []
-
-    def record(event_type, data):
-        with engine.connect() as reader:
-            _, is_open = envelopes.answer_target(reader, sid, 'ask')
-            observed.append((event_type, data['session_id'], is_open))
-
-    monkeypatch.setattr(broker, 'publish', record)
-    client = ui_server.app.test_client()
-    for action, status in [('dismiss', 200), ('dismiss', 200), ('reopen', 200), ('reopen', 409)]:
-        assert client.post(f'{ROOT}/ask/{action}', headers=csrf_headers(client)).status_code == status
-    assert observed == [(topic, sid, False), (topic, sid, True)]
-
-
-def test_explicit_dismiss_is_idempotent_and_undo_cannot_revive_a_replaced_subject(isolated_state, tmp_path):
-    _, sid = _make_session(tmp_path)
-    client = ui_server.app.test_client()
-
-    def post(mid='r', action='dismiss'):
-        return client.post(f'{ROOT}/{mid}/{action}', headers=csrf_headers(client))
-
-    with get_cached_sqlite_engine().begin() as conn:
-        _ask(conn, sid, 'r', subject='Read this', expects='read')
-        assert envelopes.open_for_sessions(conn, [sid]) == {}
-    assert client.get(ROOT).get_json() == {'enabled': False, 'rows': []}
-    assert post().status_code == 404
-    with get_cached_sqlite_engine().begin() as conn:
-        session_digest.update_settings(conn, {'enabled': True})
-    assert post().status_code == post().status_code == 200
-    assert client.get(ROOT).get_json()['rows'] == []
-    assert post(action='reopen').status_code == 200
-    assert client.get(ROOT).get_json()['rows'][0]['subject'] == 'Read this'
-    assert post().status_code == 200
-    with get_cached_sqlite_engine().begin() as conn:
-        _ask(conn, sid, 'a', 2, subject='read THIS')
-        _ask(conn, sid, 'b', 3, subject='Read this')
-    for mid in ('a', 'r'):
-        assert post(mid).status_code == 200
-        response = post(mid, 'reopen')
-        assert response.status_code == 409 and response.get_json()['error']['code'] == 'author_closed'
-    assert [row['message_id'] for row in client.get(ROOT).get_json()['rows']] == ['b']
-
-
-async def test_abandoned_envelope_not_in_either_read(engine, session, transcript):
+async def test_abandoned_envelope_not_in_read(engine, session, transcript):
     await _turn(engine, transcript, session, 'first')
     with engine.begin() as conn:
         session_digest.update_settings(conn, {'enabled': True})
@@ -339,7 +167,7 @@ async def test_abandoned_envelope_not_in_either_read(engine, session, transcript
     await _turn(engine, transcript, session, 'abandoned')
     with engine.begin() as conn:
         _ask(conn, session, 'gone', 120)
-        assert len(envelopes.open_rows(conn, MEMBER)['rows']) == 2
+        assert len(envelopes.open_for_sessions(conn, [session], context=MEMBER)[session]) == 2
     context_return.switch(engine, session, first, save_present=True)
     with engine.begin() as conn:
         from core import message_answers
@@ -349,7 +177,6 @@ async def test_abandoned_envelope_not_in_either_read(engine, session, transcript
         answer = message_answers.parse(dict(in_reply_to='gone', text='Yes', operation_id='old', revision=revision(['yes', 'no'])))
         refusal = message_answers.prepare(conn, session, 'p', answer, context=OWNER)
         assert refusal['status'] == 404
-        assert [r['message_id'] for r in envelopes.open_rows(conn, OWNER)['rows']] == ['kept']
         assert [r['message_id'] for r in envelopes.open_for_sessions(conn, [session])[session]] == ['kept']
 
 
@@ -376,3 +203,21 @@ def test_answer_time_migration_preserves_old_envelopes_and_adds_no_message_index
         row = conn.exec_driver_sql("SELECT * FROM session_envelopes WHERE message_id='m'").mappings().one()
         assert row['subject'] == 'Old' and 'answered_at' not in row
     command.upgrade(cfg, 'head')
+
+
+@pytest.mark.no_sqlite_template
+def test_turn_end_index_round_trip_preserves_old_turns(tmp_path):
+    path = tmp_path / 'turns.sqlite'
+    parent, revision = '20261220_0130', '20261221_0131'
+    migrations.run_migrations(path, revision=parent)
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("INSERT INTO session_turns(id,session_id,initial_delivery_id,state,backend,created_at,updated_at,"
+                     "terminal_at,terminal_outcome) VALUES('t','s','d','terminal','vibey','a','b','b','not_written')")
+    migrations.run_migrations(path, revision=revision)
+    with closing(sqlite3.connect(path)) as conn:
+        assert [row[2] for row in conn.execute('PRAGMA index_info(ix_session_turns_terminal_session)')] == [
+            'terminal_at', 'session_id']
+    command.downgrade(migrations.alembic_config(path), parent)
+    with closing(sqlite3.connect(path)) as conn:
+        assert not conn.execute('PRAGMA index_info(ix_session_turns_terminal_session)').fetchall()
+        assert conn.execute('SELECT id,terminal_at FROM session_turns').fetchall() == [('t', 'b')]
