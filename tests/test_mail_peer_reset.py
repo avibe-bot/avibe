@@ -6,13 +6,12 @@ from config.v2_config import config_file_lock
 from core.bots import ensure_bot_directory, list_bots_in
 from core.mail import MailStore
 from core.mail_peer import PeerMailStore
-from core.mail_pins import check_pin
 from storage.db import get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state
-from storage.models import state_meta
+from storage.models import mail_outbox, state_meta
 from storage.workbench_sessions_service import ensure_bot_session
 from tests.test_binding_reset import paired_reset_base as paired_reset_base, pairing_host as pairing_host
-from tests.test_mail_peer import BINDING, BOB, HOME, PRIVATE, ROTATED, _receive
+from tests.test_mail_peer import BINDING, BOB, HOME, OTHER, PRIVATE, ROTATED, _owner, _receive
 from vibe import binding_admission as gate, binding_reset as reset
 
 
@@ -29,11 +28,13 @@ def test_reset_keeps_mail_but_forgets_peer_state(paired_reset_base):
     client = PeerMailStore(MailStore(engine, cfg), BINDING, HOME.label)
     assert client.reserve_open("first") is None
     stored = _receive(client, to_bot="main")
-    client.queue("ses_main", BOB, "bob", "", "pending")
+    queued = client.queue("ses_main", OTHER, "bob", "", "pending")
     assert _receive(client, ROTATED, to_bot="main").action == "held"
-    with client.store._connection(write=True) as conn:
-        change = check_pin(conn, BINDING, ROTATED)
-        assert change and check_pin(conn, BINDING, ROTATED, approved=change) is None
+    owner = _owner(client)
+    owner.approve(owner.questions()[0].id, ROTATED)
+    assert _receive(client, BOB, to_bot="main").action == "held"
+    owner.block(owner.questions()[0].id)
+    with engine.connect() as conn:
         for table in PRIVATE:
             assert conn.execute(select(table)).first(), table.name
     with gate.admitted("reset"), config_file_lock():
@@ -41,5 +42,12 @@ def test_reset_keeps_mail_but_forgets_peer_state(paired_reset_base):
     assert reset.resume() == {"state": "unpaired"}
     with engine.connect() as conn:
         for table in PRIVATE:
-            assert not conn.execute(select(table)).first(), table.name
+            if table is not mail_outbox:
+                assert not conn.execute(select(table)).first(), table.name
+        receipt = conn.execute(select(mail_outbox)).one()
+        assert receipt.backend_origin is receipt.local_instance_id is receipt.peer_json is receipt.target_id is None
+    assert not client.pending() and not owner.questions()
+    status = client.status(queued.letter_id, session_id="ses_main")
+    assert status.state == "failed" and status.reason == "pairing_reset"
+    assert client.store.list_for("main", sent=True)[0].outgoing == status
     assert client.store.read("main", [stored.row_id], "ses_main")[0].body == "hello"

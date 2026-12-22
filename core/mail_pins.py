@@ -1,14 +1,19 @@
-"""Directory continuity for the exchange service. Call under the mailbox writer reservation."""
+"""Directory continuity. All mutations require the mailbox writer reservation."""
 
 from __future__ import annotations
 
+import json
 from dataclasses import asdict, dataclass
+from uuid import uuid4
 
 from sqlalchemy import select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection
 
-from storage.models import mail_addresses as addresses, mail_pins as pins, mail_retired_keys as retired
+from core.mail import MailError
+from storage.models import (
+    mail_addresses as addresses, mail_changes as changes, mail_pins as pins, mail_retired_keys as retired,
+)
 
 
 @dataclass(frozen=True)
@@ -37,6 +42,36 @@ class PinChange:
     current: Peer
     previous: Peer | None
     previous_address_owner: Peer | None
+    former_local: bool = False
+    retired_key: bool = False
+
+    @property
+    def moved(self) -> bool:
+        return self.former_local or self.previous_address_owner is not None
+
+    def encode(self) -> str:
+        return json.dumps(asdict(self), sort_keys=True)
+
+    @classmethod
+    def decode(cls, raw: str) -> PinChange:
+        value = json.loads(raw)
+        old, owner = value["previous"], value["previous_address_owner"]
+        return cls(Binding(**value["binding"]), Peer(**value["current"]), old and Peer(**old), owner and Peer(**owner),
+                   value["former_local"], value["retired_key"])
+
+
+def validate_peer(peer: Peer, binding: Binding, local_label: str) -> None:
+    """Bad directory data is retryable, not an adverse decision about a letter."""
+    from core.mail import _LABEL
+    if (not isinstance(peer.label, str) or not _LABEL.fullmatch(peer.label) or peer.label in ("local", local_label)
+            or peer.instance_id == binding.local_instance_id):
+        raise MailError("directory_unusable")
+
+
+def blocked(conn: Connection, binding: Binding, peer: Peer) -> bool:
+    query = select(changes.c.id).filter_by(**asdict(binding), state="blocked")
+    return bool(conn.scalar(query.where(changes.c.instance_id == peer.instance_id)) or
+                conn.scalar(query.where(changes.c.moved_label == peer.label)))
 
 
 def _pin(conn: Connection, binding: Binding, instance_id: str) -> Peer | None:
@@ -44,41 +79,61 @@ def _pin(conn: Connection, binding: Binding, instance_id: str) -> Peer | None:
     return Peer(row.instance_id, row.label, row.seal_key, row.sign_key, row.key_id) if row else None
 
 
-def check_pin(conn: Connection, binding: Binding, peer: Peer, *, approved: PinChange | None = None) -> PinChange | None:
-    """Return the exact change to hold, or pin atomically. Never call on unadmitted input.
+def remember_local(conn: Connection, binding: Binding, label: str) -> None:
+    if label != "local":
+        conn.execute(insert(addresses).values(**asdict(binding), label=label, instance_id=binding.local_instance_id)
+                     .on_conflict_do_update(set_={"instance_id": binding.local_instance_id},
+                                            where=addresses.c.instance_id != binding.local_instance_id))
 
-    Only a trusted owner path can supply approval, after looking up the peer again.
-    Match the whole snapshot, not just the proposed key or the current label.
-    """
-    scope = asdict(binding)
-    old = _pin(conn, binding, peer.instance_id)
-    owner = conn.scalar(select(addresses.c.instance_id).filter_by(**scope, label=peer.label))
+
+def snapshot(conn: Connection, binding: Binding, peer: Peer) -> PinChange:
+    owner = conn.scalar(select(addresses.c.instance_id).filter_by(**asdict(binding), label=peer.label))
     moved = owner is not None and owner != peer.instance_id
-    changed = old is not None and old.keys() != peer.keys()
-    if changed or moved:
-        change = PinChange(binding, peer, old, _pin(conn, binding, owner) if moved else None)
-        if approved != change:
-            return change
-        if changed:
-            # Rotation replaces both halves. Never let a later directory answer
-            # splice a retired half into a different pair, even on confirmation.
-            for half in ("seal_key", "sign_key"):
-                value = getattr(peer, half)
-                if value == getattr(old, half) or conn.scalar(select(retired.c.public_key).filter_by(
-                    **scope, instance_id=peer.instance_id, half=half, public_key=value,
-                )):
-                    return change
-            for half in ("seal_key", "sign_key"):
-                conn.execute(retired.insert().values(
-                    **scope, instance_id=peer.instance_id, half=half, public_key=getattr(old, half),
-                ))
-    elif approved is not None:
-        # No outstanding change means the question is stale, including after
-        # reset or if another transaction already updated a pin.
-        raise ValueError("Stale mail pin approval")
+    old = _pin(conn, binding, peer.instance_id)
+    reused = False
+    if old and old.keys() != peer.keys():
+        # The owner must be able to distinguish a new pair from one that can
+        # never be approved. An old half is retired in either role.
+        pair = {peer.seal_key, peer.sign_key}
+        reused = bool(pair.intersection((old.seal_key, old.sign_key)) or conn.scalar(
+            select(retired.c.public_key).filter_by(**asdict(binding), instance_id=peer.instance_id)
+            .where(retired.c.public_key.in_(pair)).limit(1)))
+    return PinChange(binding, peer, old, _pin(conn, binding, owner) if moved else None,
+                     former_local=owner == binding.local_instance_id, retired_key=reused)
+
+
+def _install(conn: Connection, change: PinChange) -> None:
+    """Caller is either first/unchanged contact or the authenticated owner's decision transaction."""
+    scope = asdict(change.binding)
+    peer, old = change.current, change.previous
+    if old and old.keys() != peer.keys():
+        if change.retired_key:
+            raise MailError("retired_key")
+        for half in ("seal_key", "sign_key"):
+            conn.execute(retired.insert().values(
+                **scope, instance_id=peer.instance_id, half=half, public_key=getattr(old, half),
+            ))
     if old != peer:
         conn.execute(insert(pins).values(**scope, **asdict(peer)).on_conflict_do_update(set_=asdict(peer)))
-    if owner != peer.instance_id:
+    if old != peer or change.moved:
         conn.execute(insert(addresses).values(**scope, label=peer.label, instance_id=peer.instance_id)
                      .on_conflict_do_update(set_={"instance_id": peer.instance_id}))
+
+
+def check_pin(conn: Connection, binding: Binding, local_label: str, peer: Peer) -> PinChange | None:
+    """After validation only. A block never pins or raises another question."""
+    remember_local(conn, binding, local_label)
+    change = snapshot(conn, binding, peer)
+    if blocked(conn, binding, peer):
+        return change
+    if change.moved or (change.previous and change.previous.keys() != peer.keys()):
+        scope = asdict(binding)
+        raw = change.encode()
+        if not conn.scalar(select(changes.c.id).filter_by(**scope, state="pending", instance_id=peer.instance_id,
+                                                         change_json=raw)):
+            conn.execute(changes.insert().values(**scope, id=str(uuid4()), instance_id=peer.instance_id,
+                         label=peer.label, moved_label=peer.label if change.moved else None,
+                         state="pending", change_json=raw))
+        return change
+    _install(conn, change)
     return None

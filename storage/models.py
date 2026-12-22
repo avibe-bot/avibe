@@ -401,13 +401,32 @@ mail_peer_refs = Table(
     Index("ix_mail_peer_refs_wire", "backend_origin", "local_instance_id", "peer_instance_id", "wire_id"),
 )
 
+mail_changes = Table(
+    "mail_changes", metadata,
+    Column("id", String, primary_key=True),
+    Column("backend_origin", String, nullable=False),
+    Column("local_instance_id", String, nullable=False),
+    Column("instance_id", String, nullable=False),
+    Column("label", String, nullable=False),
+    Column("moved_label", String),
+    Column("state", String, nullable=False),
+    Column("change_json", Text, nullable=False),
+    Index("ix_mail_changes_instance", "backend_origin", "local_instance_id", "state", "instance_id"),
+    Index("ix_mail_changes_moved", "backend_origin", "local_instance_id", "state", "moved_label"),
+)
+
 mail_outbox = Table(
     "mail_outbox", metadata,
     Column("letter_id", String, primary_key=True),
     Column("row_id", String, nullable=False, unique=True),
-    Column("backend_origin", String, nullable=False),
-    Column("local_instance_id", String, nullable=False),
-    Column("peer_json", Text, nullable=False),
+    Column("queued_at", String, nullable=False),
+    Column("accepted_at", String),
+    # After reset only the local status receipt survives, never a sendable binding.
+    Column("backend_origin", String),
+    Column("local_instance_id", String),
+    Column("peer_json", Text),
+    Column("target_id", String),
+    Column("target_label", String),
     Column("wire_parent", String),
     Column("wire_thread", String),
     Column("state", String, nullable=False),
@@ -425,7 +444,11 @@ mail_held = Table(
     Column("letter_id", String, primary_key=True),
     Column("sealed", LargeBinary, nullable=False),
     Column("change_json", Text, nullable=False),
+    Column("label", String, nullable=False),
+    Column("state", String, nullable=False),
     Column("arrived_at", String, nullable=False),
+    Index("ix_mail_held_sender", "backend_origin", "local_instance_id", "sender_id"),
+    Index("ix_mail_held_expiry", "backend_origin", "local_instance_id", "state", "arrived_at"),
 )
 
 # A short-lived reservation per open attempt, or a retry deadline per relay row.
@@ -450,8 +473,10 @@ mail_decisions = Table(
     Column("action", String, nullable=False),
     Column("reason", String),
     Column("row_id", String),
-    Column("arrived_at", String, nullable=False),
-    Index("ix_mail_decisions_arrivals", "backend_origin", "local_instance_id", "sender_id", "arrived_at"),
+    Column("sender_key_id", String, nullable=False),
+    Column("charged_at", String),
+    Index("ix_mail_decisions_arrivals", "backend_origin", "local_instance_id", "sender_id", "sender_key_id", "charged_at"),
+    Index("ix_mail_decisions_drops", "backend_origin", "local_instance_id", "action", "sender_id"),
 )
 
 session_status = Table(

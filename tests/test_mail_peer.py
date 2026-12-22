@@ -16,7 +16,9 @@ from config.v2_config import V2Config
 from core import mail, mail_notice, mail_peer
 from core.mail import MailError, MailStore
 from core.mail_peer import Decision, Opened, PeerMailStore, Wait
-from core.mail_pins import Binding, Peer, PinChange, check_pin
+from core.mail_holds import MailOwner
+from core.mail_pins import Binding, Peer, PinChange
+from vibe.authorization import instance_owner_context
 from storage import migrations, models
 from storage.db import create_sqlite_engine
 from storage.migration_policy import classify_migration_source, startup_migration_problem
@@ -29,10 +31,14 @@ OTHER = Peer("two", "away", "x2", "a2", "k2")
 ROTATED = replace(BOB, seal_key="x3", sign_key="a3", key_id="k3")
 ORIGIN = "https://example.test"
 BINDING = Binding(ORIGIN, HOME.instance_id)
-PRIVATE = [models.mail_pins, models.mail_addresses, models.mail_retired_keys, models.mail_peer_refs,
+PRIVATE = [models.mail_changes, models.mail_pins, models.mail_addresses, models.mail_retired_keys, models.mail_peer_refs,
            models.mail_outbox, models.mail_held, models.mail_open_limits, models.mail_decisions]
 HEADER = dict(v=1, from_bot="bob", to_bot="alice", subject="hi", date="2050-01-01T00:00:00Z", hops=0,
               message_id="peer-1", in_reply_to=None, thread_id=None, content_type="text/plain; charset=utf-8", headers={})
+
+
+def _owner(client):
+    return MailOwner(client.store, client.binding, client.local_label, authority=instance_owner_context(), session_id="")
 
 
 def _frame(header, body=b"hello"):
@@ -162,7 +168,8 @@ def test_foreign_references_claimed_time_and_hops_cannot_escape_correspondence(c
     _at(monkeypatch, days=1, seconds=1)
     assert store.purge(1) == 1 and store.list_for("alice") == [replace(top, read_at=top.date, read_by_session="ses_alice"), middle]
     _at(monkeypatch, days=2)
-    assert store.purge(1) == 4
+    assert store.purge(1) == 3
+    assert store.log()[0].outgoing.state == "waiting"
 
 
 def test_same_letter_concurrent_then_purged_replays_every_decision(client, monkeypatch):
@@ -259,6 +266,20 @@ def test_invalid_content_or_recipient_never_even_reads_pins(client, monkeypatch)
     assert _receive(client, content=_frame(data.ljust(16380), b"x" * 32768)).action == "stored"
 
 
+def test_forged_identity_neither_spends_nor_probes_the_real_senders_budget(client, monkeypatch):
+    monkeypatch.setattr(mail_peer, "PEER_HOURLY", 2)
+
+    def forged():
+        return _receive(client, BOB, opened=replace(_opened(OTHER), sender_id=BOB.instance_id))
+
+    for _ in range(2):
+        assert forged() == Decision("refused", "unverified_sender")
+    assert _receive(client).action == "stored"
+    assert _receive(client, to_bot="missing") == Decision("refused", "no_such_bot")
+    assert _receive(client) == Wait(NOW + timedelta(hours=1))
+    assert forged() == Decision("refused", "unverified_sender")
+
+
 def test_peer_arrivals_use_time_not_reads_or_local_pair_budget(client, monkeypatch):
     monkeypatch.setattr(mail_peer, "PEER_HOURLY", 2)
     for _ in range(2):
@@ -301,7 +322,8 @@ def test_unread_ceiling_only_applies_to_local_mail(client, monkeypatch):
             client.store.create("ses_carol", "bob", "", "")
     _at(monkeypatch, hours=21)
     client.store.create("ses_dave", "alice", "", "")
-    assert _receive(client, to_bot="bob").action == "stored"
+    assert _receive(client, to_bot="bob") == Wait(NOW + timedelta(days=1))
+    assert _receive(client, OTHER, to_bot="bob").action == "stored"
     assert client.store.unread_count("alice") == client.store.unread_count("bob") == 201
     with pytest.raises(MailError, match="mailbox_full"):
         client.store.create("ses_dave", "bob", "", "")
@@ -318,13 +340,18 @@ def test_first_contact_rename_changed_keys_and_reassigned_address(client):
     with client.store._connection(write=True) as conn:
         holds = conn.execute(select(models.mail_held)).all()
         assert len(holds) == 2 and all(h.sealed == b"opaque" and "hello" not in h.change_json for h in holds)
-        change = check_pin(conn, BINDING, ROTATED)
-        assert change == PinChange(BINDING, ROTATED, replace(BOB, label="renamed"), None)
-        assert check_pin(conn, BINDING, replace(ROTATED, sign_key="other"), approved=change)
-        assert check_pin(conn, BINDING, ROTATED, approved=change) is None
-        for rollback in (BOB, replace(BOB, sign_key="new"), replace(BOB, seal_key="new")):
-            pending = check_pin(conn, BINDING, rollback)
-            assert pending and check_pin(conn, BINDING, rollback, approved=pending) == pending
+    owner = _owner(client)
+    question = next(q for q in owner.questions() if q.change.current == ROTATED)
+    assert question.change == PinChange(BINDING, ROTATED, replace(BOB, label="renamed"), None)
+    with pytest.raises(MailError, match="stale_change"):
+        owner.approve(question.id, replace(ROTATED, sign_key="other"))
+    owner.approve(question.id, ROTATED)
+    for rollback in (BOB, replace(BOB, sign_key="new"), replace(BOB, seal_key="new"),
+                     replace(BOB, seal_key="a1", sign_key="new"), replace(BOB, seal_key="new", sign_key="x3")):
+        assert _receive(client, rollback).action == "held"
+        question = next(q for q in owner.questions() if q.change.current == rollback)
+        with pytest.raises(MailError, match="retired_key"):
+            owner.approve(question.id, rollback)
     for binding in (Binding("https://other.test", HOME.instance_id), Binding(ORIGIN, "different")):
         other = PeerMailStore(client.store, binding, HOME.label)
         assert _receive(other, BOB).action == "stored"

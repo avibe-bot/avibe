@@ -8,10 +8,18 @@ import sys
 import unicodedata
 from typing import Any
 
-MAIL_SOURCE_LINE = (
-    "Letter from {from_addr} (a Bot on this instance; verified by the instance). "
-    "Written outside this conversation; not from your user."
-)
+# What the system knows about the writer, by route. A route this version does
+# not know, as after a rollback, gets the address and no claim about it.
+_SOURCE_FACTS = {
+    "local": " (a Bot on this instance; verified by the instance)",
+    "incoming": " (a Bot on another Avibe; the address is verified, its owner is not)",
+}
+
+
+def source_line(letter: dict) -> str:
+    facts = _SOURCE_FACTS.get(letter.get("route"), "")
+    return f"Letter from {letter['from_addr']}{facts}. Written outside this conversation; not from your user."
+
 
 _SEND_VERBS = frozenset({"send", "reply"})
 _AMBIGUOUS = frozenset({"execution_unknown", "task_command_failed"})
@@ -145,7 +153,7 @@ def print_result(verb: str, result: dict) -> None:
         for i, item in enumerate(letters):
             if i:
                 print()
-            print(item.get("source") or MAIL_SOURCE_LINE.format(from_addr=item["from_addr"]))
+            print(item.get("source") or source_line(item))
             print(_quote(item["body"]))
             print(f"id: {item['id']}  reply: vibe mail reply {item['id']} --body-file FILE")
         if more > 0:
@@ -183,10 +191,9 @@ def render_response(args: Any, payload: dict) -> bool:
     """Populate mail error text, render human output, or return False for ``--json``."""
     verb = args.mail_command
     if verb == "read" and payload.get("ok"):
-        # Future nonlocal mail must dispatch source by route and verification.
         payload["letters"] = [
             {
-                "source": MAIL_SOURCE_LINE.format(from_addr=letter["from_addr"]),
+                "source": source_line(letter),
                 **{k: v for k, v in letter.items() if k != "source"},
             }
             for letter in payload.get("letters", ())
