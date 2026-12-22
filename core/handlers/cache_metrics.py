@@ -22,7 +22,7 @@ def cached_prices(state_dir: Path) -> PriceTable:
 
     # The cached-only API exposes no fetch date. File mtime is not a price-table date.
     return load_price_table(
-        state_dir, catalog_loader=lambda: (cached_models_dev_catalog(), None, False),
+        state_dir, catalog_loader=lambda: (cached_models_dev_catalog(projected=True), None, False),
         vendor_map_loader=load_model_vendor_map,
     )
 
