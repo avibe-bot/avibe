@@ -113,7 +113,7 @@ def test_room_texts_match_product_literals_for_every_key():
         "inactive": "Not changed. This needs a running Turn of the Bot that sent {ref}, in its own chat with the user.",
         "disabled": "Not changed. Changing a sent message is turned off in this Avibe.",
         "im_not_editable": (
-            "Not changed. This Turn came, or may have come, from an IM room; such a Turn cannot change a message. "
+            "Not changed. This Turn has, or may have, input from an IM room; such a Turn cannot change a message. "
             "What you write next is a new message."
         ),
         "unsupported_content": (
@@ -428,7 +428,7 @@ def test_room_replay_uses_replayed_sentence_and_preserves_silent_marker(
         ),
         (
             {"ok": False, "changed": False, "code": "im_not_editable"},
-            "Not changed. This Turn came, or may have come, from an IM room; such a Turn cannot change a message. What you write next is a new message.",
+            "Not changed. This Turn has, or may have, input from an IM room; such a Turn cannot change a message. What you write next is a new message.",
         ),
         (
             {"ok": False, "changed": False, "code": "unsupported_content"},

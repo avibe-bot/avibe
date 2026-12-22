@@ -10,6 +10,7 @@ import unicodedata
 from core.caller_context import caller_context_from_env
 from core.message_output import DEFAULT_RESULT_MAX_CHARS
 from core.reply_enhancer import process_reply
+from core.room_texts import OFFER
 from core.vibe_agents import VibeAgentAccessError
 from storage import message_deliveries, message_revisions as revisions
 from storage.agent_session_rows import reserve_write_lock
@@ -24,6 +25,9 @@ def _refused(code, **fields):
 
 
 def _replacement(text, quick_replies):
+    # Copying the complete offer verbatim must not publish its example body.
+    if text.strip() == OFFER.splitlines()[2].strip():
+        return _refused('invalid_request')
     if len(text) > DEFAULT_RESULT_MAX_CHARS:
         return _refused('invalid_text', reason='too_long', count=len(text), limit=DEFAULT_RESULT_MAX_CHARS)
     try:

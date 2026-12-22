@@ -457,6 +457,21 @@ async def test_unsupported_source_never_graduates_by_command(live, bot):
     assert _row(engine, row['id'])['content_text'] == 'file'
 
 
+async def test_verbatim_offer_placeholder_is_not_a_replacement(live):
+    """Copying the offered heredoc without editing it must leave the reply intact."""
+    from core.room_texts import OFFER
+
+    engine, mid = live
+    _start(engine)
+    ref = f'{mid}@1'
+    lines = OFFER.format(ref=ref).splitlines()
+    placeholder = lines[lines.index('REWRITE_END') - 1]
+    for text in (placeholder, f' \t{placeholder}\r\n'):
+        assert _call(engine, ref, text) == dict(ok=False, changed=False, code='invalid_request')
+    assert _head(engine)['revision'] == 1 and _row(engine, mid)['content_text'] == 'original'
+    assert _call(engine, ref, f'Example: {placeholder}')['changed']
+
+
 async def test_command_rejects_unrepresentable_displays_before_touching_the_head(live):
     """Only the controller can prevent bypassing the client's file and text checks."""
     engine, mid = live

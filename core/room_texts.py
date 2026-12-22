@@ -49,7 +49,7 @@ REFUSED = {
     "stale": "Not changed. {ref} is an older revision; the user's chat shows {current_ref}.",
     "inactive": "Not changed. This needs a running Turn of the Bot that sent {ref}, in its own chat with the user.",
     "disabled": "Not changed. Changing a sent message is turned off in this Avibe.",
-    "im_not_editable": "Not changed. This Turn came, or may have come, from an IM room; such a Turn cannot change a message. What you write next is a new message.",
+    "im_not_editable": "Not changed. This Turn has, or may have, input from an IM room; such a Turn cannot change a message. What you write next is a new message.",
     "unsupported_content": "Not changed. A message with an attachment, an image, a card or a Vault marker cannot be rewritten or withdrawn, and a new text cannot contain one (`![`, `file://` and `$<` count as one). The old text is still shown.",
     "invalid_text.empty": "Not changed. The new text has no words to show.",
     "invalid_text.too_long": "Not changed. The new text has {count} characters; the limit is {limit}.",
