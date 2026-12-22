@@ -5176,7 +5176,11 @@
         "testSent": "Test notification sent",
         "testFailed": "Test notification failed",
         "testRegistering": "Still registering this device; try again in a moment",
-        "normalBlocked": "normal notifications are currently skipped for you ({{policy}} policy: {{disposition}})"
+        "normalBlocked": {
+          "signIn": "but normal ones won't reach you until you sign in again on this device.",
+          "later": "but normal ones may not reach you: Avibe can't confirm your access right now. Try again in a moment.",
+          "other": "but normal ones may not reach you. Signing in again on this device may help."
+        }
       },
       "navUnread": "Inbox, {{count}} unread",
       "navRequests_one": "Inbox, {{count}} pending request",

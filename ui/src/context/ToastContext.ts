@@ -7,6 +7,8 @@ export type ToastType = 'success' | 'error' | 'warning';
 export type ToastOptions = {
   /** Replace any active toast with the same key in place instead of stacking or counting repeats. */
   replaceKey?: string;
+  /** How long a plain toast (one without an action) stays, in ms; unset keeps the default 3 s. */
+  durationMs?: number;
 };
 
 interface ToastContextType {

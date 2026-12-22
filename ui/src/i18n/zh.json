@@ -5176,7 +5176,11 @@
         "testSent": "测试通知已发送",
         "testFailed": "测试通知发送失败",
         "testRegistering": "还在登记这台设备，稍等一下再试",
-        "normalBlocked": "但普通通知当前会跳过你（{{policy}} 策略：{{disposition}}）"
+        "normalBlocked": {
+          "signIn": "但普通通知现在收不到：这台设备需要重新登录。",
+          "later": "但普通通知现在可能收不到：Avibe 暂时无法确认你的访问权限，请稍后再试。",
+          "other": "但普通通知现在可能收不到，可以在这台设备上重新登录试试。"
+        }
       },
       "navUnread": "收件箱，{{count}} 条未读",
       "navRequests_one": "收件箱，{{count}} 个待处理请求",
