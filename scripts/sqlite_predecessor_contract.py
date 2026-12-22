@@ -90,6 +90,7 @@ OPENER_REQUIRES_REFUSAL = frozenset({
     '20261221_0134',  # Ordinary open and Session deletion require session_digest_runs.
     '20261221_0136',  # Head admission requires topics and topic_messages even with the switch off.
     '20261222_0137',  # Head admission requires the three message revision tables even with the switch off.
+    '20261223_0138',  # Task edits and resume write the cron clock in the definition transaction.
 })  # Required model schema needs a service update before opening.
 EXTRA = {"opaque": ["future", {"value": 7}]}
 TABLES = ("scope_settings", "agent_sessions", "runtime_records", "run_definitions", "messages", "agent_events", "state_meta")
