@@ -895,3 +895,66 @@ def test_controller_cycle_released_before_exit_without_losing_finalizers(tmp_pat
     if after >= before:
         after = min(after, tail("release"))
     assert after < before, (before, after)
+
+
+def test_current_registry_keeps_alembic_cold_but_rechecks_schema(tmp_path, sqlite_db_factory):
+    # Pytest already loaded Alembic to build this DB. A fresh process must
+    # prove the installed graph, not just accept a familiar-looking stamp.
+    db = sqlite_db_factory(tmp_path / 'current.sqlite')
+    _child(tmp_path, """
+        import sqlite3
+        from pathlib import Path
+        from storage import migrations
+        from storage.db import create_sqlite_engine
+        path = Path(sys.argv[2])
+        assert 'alembic' not in sys.modules
+        decision = migrations.run_migrations(path)
+        assert decision.compatibility_epoch == 4 and decision.backup_revisions is None
+        engine = create_sqlite_engine(path)
+        with engine.connect() as db:
+            assert db.exec_driver_sql('select version_num from alembic_version').scalar_one() in decision.stored_revisions
+        engine.dispose()
+        assert 'alembic' not in sys.modules
+        with sqlite3.connect(path) as db:
+            db.execute('DROP INDEX ix_messages_turn_id')
+        try:
+            migrations.run_migrations(path)
+        except migrations.IncompatibleDatabaseRevisionError as exc:
+            assert 'ix_messages_turn_id' in str(exc)
+        else:
+            raise AssertionError('admitted incomplete schema at head')
+        assert 'alembic' in sys.modules
+    """, str(db))
+
+
+def test_service_preloads_only_frameworks_while_device_staging(monkeypatch):
+    from vibe import device_cutover_handoff as handoff
+
+    staging = threading.Event()
+    preloaded = threading.Event()
+    events = []
+    original = builtins.__import__
+
+    def stage(**kwargs):
+        events.append('device')
+        staging.set()
+        assert preloaded.wait(5)
+        events.append('staged')
+        return SimpleNamespace(state='ready')
+
+    def load(name, *args, **kwargs):
+        if threading.current_thread() is threading.main_thread() and name == 'uvicorn':
+            assert staging.wait(5)
+            events.append('framework')
+            preloaded.set()
+        return original(name, *args, **kwargs)
+
+    monkeypatch.setattr(main, 'acquire_service_instance_lock', lambda: None)
+    monkeypatch.setattr(main, 'prepare_sqlite_state', lambda config: events.append('sqlite'))
+    monkeypatch.setattr(handoff, 'prepare_device_storage', stage)
+    monkeypatch.setattr(builtins, '__import__', load)
+    with main._shipping_preparation() as prepare:
+        prepare(object())
+        assert prepare.device_storage.state == 'ready'
+        assert events[:3] == ['sqlite', 'device', 'framework']
+        assert 'staged' in events
