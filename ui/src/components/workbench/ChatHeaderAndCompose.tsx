@@ -41,6 +41,7 @@ export interface ComposeProps {
   /** The live route picker for the composer's action row; null when read-only. */
   actions: React.ReactNode;
   readVoiceContext: ComposerProps['readVoiceContext'];
+  readHeldRevision?: ComposerProps['readHeldRevision'];
   onSend: (text: string, attachments?: ComposerAttachment[], references?: MentionReference[], metadata?: Record<string, unknown>) => void;
   onStop?: () => void;
   busy: boolean;
@@ -62,7 +63,7 @@ export interface ComposeProps {
   voiceTarget: VoiceTarget;
 }
 
-export const Compose = memo(function Compose({ composerRef, actions, readVoiceContext, onSend, onStop, busy, sessionId, initialDraft, onDraftChange, onSearchAgents, onSearchSessions, readOnlyReason, botName, sendsNow, voiceTarget }: ComposeProps) {
+export const Compose = memo(function Compose({ composerRef, actions, readVoiceContext, readHeldRevision, onSend, onStop, busy, sessionId, initialDraft, onDraftChange, onSearchAgents, onSearchSessions, readOnlyReason, botName, sendsNow, voiceTarget }: ComposeProps) {
   const { t } = useTranslation();
   const readOnly = readOnlyReason !== null;
   return (
@@ -85,6 +86,7 @@ export const Compose = memo(function Compose({ composerRef, actions, readVoiceCo
         onSearchAgents={onSearchAgents}
         onSearchSessions={onSearchSessions}
         readVoiceContext={readVoiceContext}
+        readHeldRevision={readHeldRevision}
         layout="stacked"
         actions={actions}
         // Read-only archived session: reuse the composer's own disabled +

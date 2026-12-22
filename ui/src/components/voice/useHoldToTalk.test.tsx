@@ -3923,3 +3923,309 @@ describe('macOS Desktop native AVAudioEngine hold-to-talk', () => {
     await flush();
   });
 });
+
+describe('sendMetadata captured at press (revise-latest held_revision)', () => {
+  const PHONE_BOX = new DOMRect(16, 768, 358, 60);
+  const pointOf = (target: 'cancel' | 'lock' | 'edit') => {
+    const g = hold.geo!;
+    const pt = g.t[target];
+    return { x: g.rootLeft + pt.x, y: g.rootBottom - pt.b };
+  };
+  const mountArc = async (options: Partial<HoldToTalkOptions> = {}) => {
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 844 });
+    return mount({
+      arcAnchor: () => PHONE_BOX,
+      bounds: () => PHONE_BOX,
+      ...options,
+    });
+  };
+  const v = (revision: number) => ({ held_revision: { message_id: 'm1', revision } });
+
+  it('captures at press (before holdMs) and sends press version on release even if v2 lands while talking', async () => {
+    let current: Record<string, unknown> | null = v(1);
+    const el = await mountArc({ sendMetadata: () => current });
+
+    down(el, 798, 'touch');
+    // Rewrite lands before the hold threshold even fires!
+    current = v(2);
+    await elapse(200);
+    await flush();
+    await elapse(0);
+    await flush();
+
+    // Another rewrite lands while speaking.
+    current = v(3);
+    await elapse(600);
+    up(el, 798);
+    await flush();
+    await act(async () => pipeline.takes[0].resolve('ship it'));
+    await flush();
+
+    expect(send).toHaveBeenCalledExactlyOnceWith('ship it', {
+      input: 'voice',
+      held_revision: { message_id: 'm1', revision: 1 },
+    });
+  });
+
+  it('carries the press version through slide-to-Lock and locked Send', async () => {
+    let current: Record<string, unknown> | null = v(1);
+    const el = await mountArc({ sendMetadata: () => current });
+
+    down(el, 798, 'touch');
+    await elapse(200);
+    await flush();
+    await elapse(0);
+    await flush();
+
+    current = v(2);
+    const lock = pointOf('lock');
+    move(el, lock.y, lock.x);
+    fireEvent.pointerUp(el, { pointerId: 1, clientX: lock.x, clientY: lock.y });
+    expect(hold.phase).toBe('locked');
+
+    current = v(3);
+    await elapse(600);
+    act(() => hold.sendLocked());
+    await flush();
+    await act(async () => pipeline.takes[0].resolve('locked reply'));
+    await flush();
+
+    expect(send).toHaveBeenCalledExactlyOnceWith('locked reply', {
+      input: 'voice',
+      held_revision: { message_id: 'm1', revision: 1 },
+    });
+  });
+
+  it('carries the press version through an interrupted card Send and through a retried transcription', async () => {
+    let current: Record<string, unknown> | null = v(1);
+    const el = await mountArc({
+      onSystemInterrupt: 'interrupt',
+      sendMetadata: () => current,
+    });
+
+    // 1) Interrupted by system -> tap Send on interrupted card keeps v1.
+    down(el, 798, 'touch');
+    await elapse(200);
+    await flush();
+    await elapse(0);
+    await flush();
+    speak('interrupted words');
+    current = v(2);
+    await elapse(600);
+    fireEvent.pointerCancel(el, { pointerId: 1 });
+    await flush();
+    await act(async () => pipeline.takes[0].resolve('interrupted words'));
+    await flush();
+    expect(hold.phase).toBe('interrupted');
+
+    current = v(3);
+    act(() => hold.sendInterrupted());
+    await flush();
+    expect(send).toHaveBeenCalledExactlyOnceWith('interrupted words', {
+      input: 'voice',
+      held_revision: { message_id: 'm1', revision: 1 },
+    });
+
+    // 2) Transcription fails -> interrupted -> retry() resolves -> sends v1 (press version of take 2 = v3).
+    send.mockClear();
+    current = v(3);
+    down(el, 798, 'touch');
+    await elapse(200);
+    await flush();
+    await elapse(0);
+    await flush();
+    current = v(4);
+    await elapse(600);
+    up(el, 798);
+    await flush();
+    await act(async () => pipeline.takes[1].reject(new VoiceTranscriptionError('network')));
+    await flush();
+    expect(hold.phase).toBe('interrupted');
+    expect(hold.canRetry).toBe(true);
+
+    current = v(5);
+    pipeline.takes[1].retry.mockResolvedValueOnce('retried words');
+    act(() => hold.retry());
+    await flush();
+    expect(send).toHaveBeenCalledExactlyOnceWith('retried words', {
+      input: 'voice',
+      held_revision: { message_id: 'm1', revision: 3 },
+    });
+  });
+
+  it('keeps the FIRST press version across a continued take (cancel locked -> undo -> resume with priorTakes)', async () => {
+    let current: Record<string, unknown> | null = v(1);
+    const el = await mountArc({ sendMetadata: () => current });
+
+    down(el, 798, 'touch');
+    await elapse(200);
+    await flush();
+    await elapse(0);
+    await flush();
+
+    // Slide to Lock without live preview so cancelling while locked creates priorTakes + priorPromise.
+    current = v(2);
+    const lock = pointOf('lock');
+    move(el, lock.y, lock.x);
+    fireEvent.pointerUp(el, { pointerId: 1, clientX: lock.x, clientY: lock.y });
+    expect(hold.phase).toBe('locked');
+
+    act(() => hold.cancelLocked());
+    expect(hold.canUndoCancel).toBe(true);
+
+    // Undo after another rewrite lands: resumed take continues the first press (v1).
+    current = v(3);
+    act(() => hold.undoCancel());
+    await flush();
+    await elapse(0);
+    await flush();
+    expect(hold.phase).toBe('locked');
+    expect(pipeline.takes).toHaveLength(2);
+
+    current = v(4);
+    act(() => hold.sendLocked());
+    await flush();
+    await act(async () => {
+      pipeline.takes[0].resolve('first half');
+      pipeline.takes[1].resolve('second half');
+    });
+    await flush();
+
+    expect(send).toHaveBeenCalledExactlyOnceWith('first half second half', {
+      input: 'voice',
+      held_revision: { message_id: 'm1', revision: 1 },
+    });
+  });
+
+  it('keeps the first press version when undo falls back to an interrupted card (detached priors, take.current === null)', async () => {
+    let current: Record<string, unknown> | null = v(1);
+    const el = await mountArc({ sendMetadata: () => current });
+
+    down(el, 798, 'touch');
+    await elapse(200);
+    await flush();
+    await elapse(0);
+    await flush();
+    speak('spoken before busy undo');
+
+    current = v(2);
+    const lock = pointOf('lock');
+    move(el, lock.y, lock.x);
+    fireEvent.pointerUp(el, { pointerId: 1, clientX: lock.x, clientY: lock.y });
+    act(() => hold.cancelLocked());
+
+    // Another capture holds the mic when Undo is tapped -> restores as interrupted without starting a new take.
+    pipeline.captureActive = true;
+    current = v(3);
+    act(() => hold.undoCancel());
+    expect(hold.phase).toBe('interrupted');
+
+    act(() => hold.sendInterrupted());
+    await flush();
+    expect(send).toHaveBeenCalledExactlyOnceWith('spoken before busy undo', {
+      input: 'voice',
+      held_revision: { message_id: 'm1', revision: 1 },
+    });
+  });
+
+  it('leaves nothing behind after a tap or a press given back on slop move: next press uses its own value', async () => {
+    let current: Record<string, unknown> | null = v(1);
+    const el = await mountArc({ sendMetadata: () => current });
+
+    // Press at v1 -> released before holdMs (tap).
+    down(el, 798, 'touch');
+    await elapse(50);
+    up(el, 798);
+    expect(onTap).toHaveBeenCalledTimes(1);
+
+    // Press at v2 -> moved past slopPx (given back to page).
+    current = v(2);
+    down(el, 798, 'touch');
+    move(el, 798 - 30);
+    expect(hold.phase).toBe('idle');
+
+    // Real press at v3 -> sends v3.
+    current = v(3);
+    down(el, 798, 'touch');
+    await elapse(200);
+    await flush();
+    await elapse(0);
+    await flush();
+    current = v(4);
+    await elapse(600);
+    up(el, 798);
+    await flush();
+    await act(async () => pipeline.takes[0].resolve('from press 3'));
+    await flush();
+    expect(send).toHaveBeenCalledExactlyOnceWith('from press 3', {
+      input: 'voice',
+      held_revision: { message_id: 'm1', revision: 3 },
+    });
+
+    // Tap at v4, then real press with nothing captured -> sends exact { input: 'voice' }.
+    send.mockClear();
+    current = v(4);
+    down(el, 798, 'touch');
+    up(el, 798);
+
+    current = null;
+    down(el, 798, 'touch');
+    await elapse(200);
+    await flush();
+    await elapse(0);
+    await flush();
+    current = v(5);
+    await elapse(600);
+    up(el, 798);
+    await flush();
+    await act(async () => pipeline.takes[1].resolve('no held'));
+    await flush();
+    expect(send).toHaveBeenCalledExactlyOnceWith('no held', { input: 'voice' });
+    expect('held_revision' in send.mock.calls[0][1]).toBe(false);
+  });
+
+  it('omits extra metadata when nothing was captured at press even if a version is present at send time', async () => {
+    let current: Record<string, unknown> | null = null;
+    const el = await mountArc({ sendMetadata: () => current });
+
+    down(el, 798, 'touch');
+    current = v(2);
+    await elapse(200);
+    await flush();
+    await elapse(0);
+    await flush();
+    await elapse(600);
+    up(el, 798);
+    await flush();
+    await act(async () => pipeline.takes[0].resolve('spoken without press revision'));
+    await flush();
+
+    expect(send).toHaveBeenCalledExactlyOnceWith('spoken without press revision', { input: 'voice' });
+    expect('held_revision' in send.mock.calls[0][1]).toBe(false);
+  });
+
+  it('hands off to onEdit without calling send or leaking captured metadata to the next press', async () => {
+    let current: Record<string, unknown> | null = v(1);
+    const onEdit = vi.fn();
+    const el = await mountArc({ onEdit, sendMetadata: () => current });
+
+    down(el, 798, 'touch');
+    await elapse(200);
+    await flush();
+    await elapse(0);
+    await flush();
+    current = v(2);
+    await elapse(600);
+    const edit = pointOf('edit');
+    move(el, edit.y, edit.x);
+    fireEvent.pointerUp(el, { pointerId: 1, clientX: edit.x, clientY: edit.y });
+    await flush();
+    await act(async () => pipeline.takes[0].resolve('draft words'));
+    await flush();
+
+    expect(onEdit).toHaveBeenCalledExactlyOnceWith('draft words');
+    expect(send).not.toHaveBeenCalled();
+    expect(hold.phase).toBe('idle');
+  });
+});

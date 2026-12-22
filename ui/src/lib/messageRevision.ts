@@ -16,8 +16,10 @@ export const MAX_SEEN_REVISIONS_PER_REQUEST = 20;
 export const SEEN_REVISIONS_COALESCE_MS = 1_000;
 
 /**
- * The revision this device HELD at the click (never "what the owner saw").
- * Sent in `metadata.held_revision` on typed composer sends and quick-reply taps.
+ * The revision this surface held when the user began to answer (never "what the
+ * owner saw"): at Send for typed replies, kept voice takes, and Pet submits; at
+ * the press for composer hold-to-talk; on the drawn row for quick-reply taps.
+ * Sent in `metadata.held_revision`.
  */
 export interface HeldRevision {
   message_id: string;
@@ -52,10 +54,12 @@ export function heldRevisionForMessage(
 }
 
 /**
- * Held-revision witness for a typed composer send: the newest Bot/agent message
- * in the loaded window (including a withdrawn one), taken at the click.
- * Omitted when the switch is off, when the loaded window is historical (tail not
- * loaded), or when that newest Bot message carries no revision.
+ * Held-revision witness for a surface that shows messages (chat composer typed
+ * sends, hold-to-talk press capture, kept voice take Send clicks, and Pet
+ * submits): the newest Bot/agent message in the loaded window (including a
+ * withdrawn one). Omitted when the switch is off, when the loaded window is
+ * historical (tail not loaded), or when that newest Bot message carries no
+ * revision.
  */
 export function latestHeldBotRevision(
   messages: readonly WorkbenchMessage[],

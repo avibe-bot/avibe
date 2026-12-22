@@ -31,6 +31,7 @@ import {
   saveVoiceTakeAudio,
   type VoiceTake,
 } from '../../lib/voiceTakeStore';
+import type { HeldRevision } from '../../lib/messageRevision';
 import { Composer } from './Composer';
 
 // The takes kept on the device for a conversation, near its composer (ui/design:
@@ -91,10 +92,19 @@ const installWebLocks = () => {
   return () => Reflect.deleteProperty(navigator, 'locks');
 };
 
-const renderComposer = (onSend = vi.fn(() => true), sendDisabled = false) => render(
+const renderComposer = (
+  onSend = vi.fn(() => true),
+  sendDisabled = false,
+  readHeldRevision?: () => HeldRevision | null,
+) => render(
   <I18nextProvider i18n={i18n}>
     <ToastProvider>
-      <Composer sessionId="pending-session" onSend={onSend} sendDisabled={sendDisabled} />
+      <Composer
+        sessionId="pending-session"
+        onSend={onSend}
+        sendDisabled={sendDisabled}
+        readHeldRevision={readHeldRevision}
+      />
     </ToastProvider>
   </I18nextProvider>,
 );
@@ -249,6 +259,85 @@ describe('Composer pending voice items', () => {
     } finally {
       uninstall();
       Reflect.deleteProperty(navigator, 'onLine');
+    }
+  });
+
+  it('reads held_revision synchronously in the kept-take Send click, before the async claim settles', async () => {
+    await saveVoiceTake(kept({}));
+    // Pause inside navigator.locks.request so we can mutate the held revision mid-claim.
+    let releaseClaim!: () => void;
+    const claimGate = new Promise<void>((resolve) => {
+      releaseClaim = resolve;
+    });
+    const locks = {
+      async request(_name: string, ...args: unknown[]) {
+        const callback = (args.length === 1 ? args[0] : args[1]) as (lock: unknown) => Promise<unknown>;
+        await claimGate;
+        return callback({ name: _name, mode: 'exclusive' });
+      },
+      async query() {
+        return { held: [], pending: [] };
+      },
+    };
+    Object.defineProperty(navigator, 'locks', { configurable: true, value: locks });
+    try {
+      let currentHeld: HeldRevision | null = { message_id: 'm_bot', revision: 1 };
+      const onSend = vi.fn(() => true);
+      renderComposer(onSend, false, () => currentHeld);
+
+      await screen.findByText('Ship it on Thursday');
+      const card = screen.getByText('Ship it on Thursday').closest('[role="status"]') as HTMLElement;
+      fireEvent.click(within(card).getByRole('button', { name: en.voice.send }));
+      // Rewrite lands while the take claim is still pending.
+      currentHeld = { message_id: 'm_bot', revision: 2 };
+      expect(onSend).not.toHaveBeenCalled();
+
+      releaseClaim();
+      await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
+      expect(onSend).toHaveBeenCalledExactlyOnceWith('Ship it on Thursday', [], undefined, {
+        held_revision: { message_id: 'm_bot', revision: 1 },
+        input: 'voice',
+      });
+    } finally {
+      Reflect.deleteProperty(navigator, 'locks');
+    }
+  });
+
+  it('omits held_revision on kept-take Send when nothing was held at the click (switch off / no revision), even if a revision arrives during claim', async () => {
+    await saveVoiceTake(kept({ id: 'kept-take-off' }));
+    let releaseClaim!: () => void;
+    const claimGate = new Promise<void>((resolve) => {
+      releaseClaim = resolve;
+    });
+    const locks = {
+      async request(_name: string, ...args: unknown[]) {
+        const callback = (args.length === 1 ? args[0] : args[1]) as (lock: unknown) => Promise<unknown>;
+        await claimGate;
+        return callback({ name: _name, mode: 'exclusive' });
+      },
+      async query() {
+        return { held: [], pending: [] };
+      },
+    };
+    Object.defineProperty(navigator, 'locks', { configurable: true, value: locks });
+    try {
+      let currentHeld: HeldRevision | null = null;
+      const onSend = vi.fn(() => true);
+      renderComposer(onSend, false, () => currentHeld);
+
+      await screen.findByText('Ship it on Thursday');
+      const card = screen.getByText('Ship it on Thursday').closest('[role="status"]') as HTMLElement;
+      fireEvent.click(within(card).getByRole('button', { name: en.voice.send }));
+      currentHeld = { message_id: 'm_bot', revision: 2 };
+      releaseClaim();
+
+      await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
+      expect(onSend).toHaveBeenCalledExactlyOnceWith('Ship it on Thursday', [], undefined, {
+        input: 'voice',
+      });
+      expect('held_revision' in (onSend.mock.calls[0][3] as Record<string, unknown>)).toBe(false);
+    } finally {
+      Reflect.deleteProperty(navigator, 'locks');
     }
   });
 });

@@ -29,7 +29,7 @@ import { hasDesktopNativeVoiceCapture } from '@/lib/desktopShell';
 import { ShowPageVoiceDictation } from '@/lib/showPageVoiceDictation';
 import { VoiceTranscriptionError } from '@/lib/voiceTranscription';
 import { VOICE_MESSAGE_METADATA } from '@/lib/voiceMessage';
-import { heldRevisionForMessage } from '@/lib/messageRevision';
+import { heldRevisionForMessage, latestHeldBotRevision } from '@/lib/messageRevision';
 import { useReviseLatestEnabled } from '@/lib/useReviseLatestEnabled';
 
 import { PetAvatar, type PetPose } from './PetAvatar';
@@ -628,7 +628,18 @@ const PetSurface: React.FC = () => {
   const submit = async () => {
     const submitted = draft;
     // Dictated and sent as it was heard: the Agent is told it may hold recognition errors.
-    const metadata = petComposer.isDictated(submitted) ? VOICE_MESSAGE_METADATA : undefined;
+    const dictated = petComposer.isDictated(submitted);
+    const held = latestHeldBotRevision(data.messages, {
+      reviseLatestEnabled,
+      historicalWindow: false,
+    });
+    const metadata =
+      dictated || held
+        ? {
+            ...(dictated ? VOICE_MESSAGE_METADATA : {}),
+            ...(held ? { held_revision: held } : {}),
+          }
+        : undefined;
     if (!(await send(submitted, metadata)) || !epoch.isCurrent()) return;
     if (petComposer.clearDraftIf(submitted)) setComposing(false);
   };

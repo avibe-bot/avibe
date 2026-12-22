@@ -356,4 +356,23 @@ describe('WorkbenchMobileTabBar', () => {
     fireEvent.click(center);
     expect(onNewSession).toHaveBeenCalledTimes(1);
   });
+
+  it('never attaches held_revision on the phone tab bar even when voice context loads revised messages (whole body as today)', async () => {
+    api.sendSessionMessage.mockResolvedValue({ id: 'msg-tab-voice' });
+    api.listSessionMessages.mockResolvedValue({
+      messages: [
+        { id: 'm_rev', author: 'agent', type: 'result', text: 'Rewritten main reply', revision: 2, content: {} },
+      ],
+      next_after_id: null,
+    });
+    renderBar(bots({}), {}, vi.fn());
+
+    expect(hold.options?.sendMetadata).toBeUndefined();
+    await hold.options?.context?.();
+    await expect(hold.options!.send('Quick note', { input: 'voice' })).resolves.toBe(true);
+    expect(api.sendSessionMessage).toHaveBeenCalledExactlyOnceWith('ses_main', {
+      text: 'Quick note',
+      metadata: { input: 'voice' },
+    });
+  });
 });
