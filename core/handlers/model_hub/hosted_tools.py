@@ -81,6 +81,7 @@ UNKNOWN_ENGINE_RELEASE = "unknown-engine"
 NATIVE_REPLAY_PROTOCOLS: frozenset[str] = frozenset({"anthropic", "openai_responses", "google"})
 
 IMAGE_TOOL: Final = "image_generate"
+IMAGE_CALL: Final = EvidenceFeature.hosted(IMAGE_TOOL, "call")
 
 # S2b-2 activates the read and chain together; release with S6 disclosure. Not a user toggle.
 SEARCH_SERVICES_ACTIVE: Final = True
@@ -505,15 +506,47 @@ class ImageChoices:
     saved_default_available: bool = False
 
 
-def image_models_of(source: ModelHubSourceConfig) -> tuple[ImageModelSpec, ...]:
+def retained_image_model_ids(source: ModelHubSourceConfig, evidence: CapabilityEvidenceStore) -> tuple[str, ...]:
+    """Restore previously implicit catalog images that succeeded on this exact key binding."""
+
+    if (
+        source.kind != "api_key"
+        or not source.credential_ref
+        or not credential_eligible(source)
+        or not image_key_route(source.vendor, source.protocol)
+    ):
+        return ()
+    catalog = provider_image_models(source.vendor)
+    if not catalog:
+        return ()
+    listed = {model.id for model in source.models}  # A retired row is also an explicit inventory decision.
+    identity = identity_digest(source)
+    retained = []
+    for spec in catalog:
+        if spec.id in listed or source.kind not in spec.kinds:
+            continue
+        success = evidence.get(source.id, spec.id, IMAGE_CALL, "verified")
+        if success is None or success.source_identity != identity or success.mode != "direct":
+            continue
+        # A refusal on this identity outweighs history for a model the source still does not list.
+        # A release change alone supplies no new inventory evidence for it.
+        refusal = evidence.get(source.id, spec.id, IMAGE_CALL, "unsupported")
+        if refusal is None or refusal.source_identity != identity:
+            retained.append(spec.id)
+    return tuple(retained)
+
+
+def image_models_of(
+    source: ModelHubSourceConfig, *, retained_ids: tuple[str, ...] = (),
+) -> tuple[ImageModelSpec, ...]:
     """Discover image capabilities once per inventory on the resolution worker."""
 
     if not credential_eligible(source) or source.protocol not in IMAGE_PROTOCOLS:
         return ()
     # OAuth inventory comes directly from CPA; a manual name cannot add a native route.
-    listed = (model.id for model in source.models if not model.retired
-              and (source.kind == "api_key" or model.provenance == "discovered"))
-    specs = source_image_models(source.vendor, source.protocol, listed)
+    listed = tuple(model.id for model in source.models if not model.retired
+                   and (source.kind == "api_key" or model.provenance == "discovered"))
+    specs = source_image_models(source.vendor, source.protocol, (*listed, *retained_ids))
     if source.kind == "subscription" and source.vendor == "gemini":
         # Only Antigravity, not an OpenAI-compatible Gemini key, has this native edit route.
         specs = tuple(replace(spec, params=("images", "n", "size")) for spec in specs)
@@ -523,7 +556,6 @@ def image_models_of(source: ModelHubSourceConfig) -> tuple[ImageModelSpec, ...]:
 def _image_aliases(config: ModelHubConfig, evidence: HostedEvidence) -> tuple[tuple[str, str, frozenset[str]], ...]:
     """Freeze API-key inventory without adding chat or unclassified IDs to any prompt."""
 
-    feature = EvidenceFeature.hosted(IMAGE_TOOL, "call")
     aliases = []
     for source in _vibey_order(config):
         if source.kind != "api_key" or not credential_eligible(source) or not image_key_route(source.vendor, source.protocol):
@@ -532,7 +564,8 @@ def _image_aliases(config: ModelHubConfig, evidence: HostedEvidence) -> tuple[tu
         # would scan large Source inventories once per model.
         ids = frozenset(
             m.id for m in source.models if not m.retired and not (
-                evidence.store.get(source.id, m.id, feature, "unsupported") and evidence.unsupported(source, m.id, feature)
+                evidence.store.get(source.id, m.id, IMAGE_CALL, "unsupported")
+                and evidence.unsupported(source, m.id, IMAGE_CALL)
             )
         )
         aliases.append((source.id, identity_digest(source), ids))
@@ -575,13 +608,12 @@ def image_choices(config: ModelHubConfig, *, evidence: HostedEvidence) -> ImageC
     another Source, else the first available model in catalog order.
     """
 
-    saved = hosted_tool_setting(config, "image_generate").default_image
+    saved = hosted_tool_setting(config, IMAGE_TOOL).default_image
     available: list[ImageChoice] = []
     for source in _vibey_order(config):
-        for spec in image_models_of(source):
-            if evidence.unsupported(
-                source, spec.id, EvidenceFeature.hosted("image_generate", "call")
-            ):
+        retained_ids = retained_image_model_ids(source, evidence.store) if config.enabled else ()
+        for spec in image_models_of(source, retained_ids=retained_ids):
+            if evidence.unsupported(source, spec.id, IMAGE_CALL):
                 continue
             available.append(ImageChoice(
                 source.id, spec.id, spec.description, spec.params, spec.size_forms, spec, identity_digest(source),
@@ -618,13 +650,15 @@ def admitted_image(config: ModelHubConfig, choice: ImageChoice, *, evidence: Hos
         or identity_digest(source) != choice.identity
         or not credential_eligible(source)
         or source.kind not in choice.spec.kinds
-        or not any(m.id == choice.model_id and not m.retired and (
-            source.kind == "api_key" or m.provenance == "discovered"
-        ) for m in source.models)
-        or evidence.unsupported(source, choice.model_id, EvidenceFeature.hosted("image_generate", "call"))
+        or evidence.unsupported(source, choice.model_id, IMAGE_CALL)
     ):
         return None
-    return source
+    listed = any(m.id == choice.model_id and not m.retired and (
+        source.kind == "api_key" or m.provenance == "discovered"
+    ) for m in source.models)
+    if listed or (config.enabled and choice.model_id in retained_image_model_ids(source, evidence.store)):
+        return source
+    return None
 
 
 def _model_uses_own_source_google_search(model_id: str | None) -> bool:

@@ -141,13 +141,14 @@ The evidence store, its record and its owner are the capability model's §3. v2 
 
 - **No probes.** `basis: probe` no longer exists. Every record is `basis: observed`, written by the gateway's
   classifier (`evidence_rules.py`) from a real request, and only for the exact (Source, model, feature) it names.
-- **Positive (`verified`, display only).** A served response that carries the provider's own completed item for a
+- **Positive (`verified`).** A served response that carries the provider's own completed item for a
   tool the request declared natively: Responses `web_search_call` with `status: completed`, or a `custom_tool_call`
   named `x_keyword_search`, `x_semantic_search`, `x_user_search` or `x_thread_fetch`; Anthropic a
   `web_search_tool_result` whose `content` is a result list, not the error object
   (`web_search_tool_result_error`), which arrives under the same block type. The block type is web search's own,
   so the `server_tool_use` that precedes it is not read. A proxy executor call is itself a native call on the executor Source, so it writes the
   same record for the executor's (Source, model). A successful `generate_image` call writes it for (Source, image model).
+  Other than keeping a previously implicit image route on upgrade (§7.2), positive evidence is display history.
   - **Where the gateway sees it.** The served-stream observer (`ProtocolSSEState` / `ProtocolFactProjector`) keeps
     only bounded scalar projections today, and no item types. It gains projection paths: Responses
     `response.output_item.done` → `item.type`, `item.name`, `item.status`, and the buffered `output[*].type` and
@@ -746,9 +747,16 @@ every Agent backend and to Vibey through its shell, and it runs as one standalon
   Settings › Models › Tools; the card there names the `vibe models image` command. When it is off, the RPC answers
   409 `tool_not_enabled`.
 - **The inventory is live.** Each call reads the current choices: Settings → Models → Tools, `vibe models list --type
-  image` and the call use the same list. A Source must actually list the non-retired ID. Refresh its inventory if an
-  expected model is absent. Match GPT Image, Gemini Image, Imagen and Grok Imagine Image families, or an exact cached
-  models.dev match declaring image **output**. Known models keep their metadata. Siblings inherit wire parameters but
+  image` and the call use the same list. Here is the upgrade contract for #6040. Before #5761, a bundled vendor's key
+  could generate a catalog image even when `/v1/models` omitted its ID. Keep an omitted catalog ID for an eligible
+  API-key Source only when the same Source ID and identity have a recorded direct success for that exact model.
+  An explicitly retired ID or a recorded upstream refusal on that identity disqualifies it. Ordinary refusal
+  stamps for listed models still follow §3.2. Removing a manual catalog image also clears that pair's success,
+  so the removal cannot look like an upstream omission. The engine receives retained IDs through the private image
+  registration, or the shared native model registration for Google. No retained ID becomes a Source inventory row.
+  The upgrade test loads a released evidence record, checks the list and the standalone RPC, and inspects the rendered
+  engine registration. For ordinary inventory, match GPT Image, Gemini Image, Imagen and Grok Imagine Image families,
+  or an exact cached models.dev match declaring image **output**. Known models keep their metadata. Siblings inherit wire parameters but
   not pricing. Current refusals remove a pair. The saved Source/model wins, otherwise the same model on another
   Source, then the first available model in Vibey's Source order (catalog entries first). The rest follow by ID.
   Omission, null or an empty model uses the default. An explicit ID never falls back to a different model. An exact

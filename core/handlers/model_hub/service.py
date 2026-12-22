@@ -73,6 +73,7 @@ from vibe.backend_model_catalog import (
     bundled_client_presets_once,
     bundled_provider_overlay,
     hosted_tool_spec,
+    provider_image_models,
 )
 from vibe.i18n import t as i18n_t
 from vibe.model_hub_runtime.client import RESPONSE_TOO_LARGE
@@ -184,6 +185,7 @@ from .source_filter import SOURCE_FILTER_TOOLS, SourceFilterHooks, filtered_call
 from .source_filter_rewrite import RewriteRunner
 from .search_chain import SearchChain
 from .hosted_tools import (
+    IMAGE_CALL,
     ExecutorCandidate,
     HostedEvidence,
     HostedToolSettingRefused,
@@ -196,8 +198,8 @@ from .hosted_tools import (
     freeze_turn_tools,
     hop_hosted_tools,
     hosted_tools_status,
-    image_models_of,
     refused_executors,
+    retained_image_model_ids,
 )
 from .identifiers import (
     OPENCODE_PROVIDER_BY_NATIVE_PROTOCOL,
@@ -1367,7 +1369,13 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     if source is not None and source_supports_passthrough(source) and not source_model_retired(source, hop.model_id):
                         route_targets.setdefault(source.id, set()).add(hop.model_id)
         return [
-            replace(_binding(source), route_model_ids=tuple(sorted(route_targets.get(source.id, ()))))
+            replace(
+                _binding(source),
+                route_model_ids=tuple(sorted(route_targets.get(source.id, ()))),
+                retained_image_model_ids=(
+                    retained_image_model_ids(source, self.capability_evidence) if config.enabled else ()
+                ),
+            )
             for source in config.sources
             if source.supply_channel == "hub"
             and (source_supports_passthrough(source) or any(not model.retired for model in source.models))
@@ -7513,6 +7521,14 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     else "source_last_supplier"
                 ),
             )
+            if model.provenance == "manual" and any(spec.id == model_id for spec in provider_image_models(source.vendor)):
+                # Manual rows leave no tombstone. Forget this pair's success before dropping the row so
+                # upgrade compatibility cannot treat an explicit removal as an upstream omission.
+                await self._clear_evidence(
+                    previous,
+                    lambda record: (record.source_id, record.model_id, record.feature) == (source.id, model_id, IMAGE_CALL),
+                    status="verified",
+                )
             await self._commit_synced(previous, config)
             return {
                 "source": self._source_payload(source),

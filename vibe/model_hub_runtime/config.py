@@ -222,7 +222,7 @@ def _append_source(
     # Its name match is looser than a routed ID (see _engine_model_name) and
     # takes the first entry that matches, so models it cannot tell apart are
     # declared text-only together or not at all.
-    routed = tuple(dict.fromkeys((*source.model_ids, *source.route_model_ids)))
+    routed = registered_model_ids(source)
     marked = set(source.text_only_model_ids) if source.protocol == "openai_chat" else set()
     unmarked_names = {_engine_model_name(model) for model in routed if model not in marked}
     text_only = {model for model in marked if _engine_model_name(model) not in unmarked_names}
@@ -350,7 +350,8 @@ def _append_images(payload: dict[str, Any], source: SourceRecord, generation: st
 
 def registered_model_ids(source: SourceRecord) -> tuple[str, ...]:
     """The model ids an API-key Source registers in the rendered YAML, each routed as ``prefix/model``."""
-    return tuple(dict.fromkeys((*source.model_ids, *source.route_model_ids)))
+    native_images = tuple(model for model in source.retained_image_model_ids if native_google_image(source.protocol, model))
+    return tuple(dict.fromkeys((*source.model_ids, *source.route_model_ids, *native_images)))
 
 
 def expected_model_names(
@@ -380,7 +381,8 @@ def image_model_ids(source: SourceRecord) -> tuple[str, ...]:
 
     if not image_key_route(source.vendor, source.protocol):
         return ()
-    return tuple(model for model in source.model_ids if not native_google_image(source.protocol, model))
+    candidates = tuple(dict.fromkeys((*source.model_ids, *source.retained_image_model_ids)))
+    return tuple(model for model in candidates if not native_google_image(source.protocol, model))
 
 
 def _engine_model_name(model: str) -> str:
