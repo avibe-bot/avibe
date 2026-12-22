@@ -105,7 +105,7 @@ def optional(conn: Connection, *, invalidate: str | None = None):
             try:
                 with conn.begin_nested():
                     conn.exec_driver_sql('''UPDATE message_revision_heads SET state='unsupported',
-                        revision=NULL, reason=NULL, attempt_fence=NULL, revising_until=NULL WHERE session_id=?''',
+                        revision=NULL, reason=NULL WHERE session_id=?''',
                         (invalidate,))
             except Exception as fault:
                 log.warning('Revision invalidation failed: %s', type(fault).__name__)
@@ -132,7 +132,7 @@ def clear_head(conn: Connection, sid: str, *, notice: bool = False) -> None:
             conn.exec_driver_sql('DELETE FROM message_revision_heads WHERE session_id=?', (sid,))
 
 
-def _web_only(conn: Connection, sid: str, turn: str) -> bool:
+def _web_only(conn: Connection, sid: str, turn: str, *, require_input: bool = False) -> bool:
     # A steer does not mutate the initial Turn context. Acceptance discards
     # each snapshot, so check the merged Message as well as unconfirmed steers.
     inputs = conn.exec_driver_sql('''
@@ -140,6 +140,8 @@ def _web_only(conn: Connection, sid: str, turn: str) -> bool:
         FROM message_deliveries d LEFT JOIN messages m ON m.id=d.message_id AND m.session_id=d.session_id
         WHERE d.turn_id=? OR d.current_target_turn_id=?
     ''', (turn, turn)).all()
+    if require_input and not inputs:
+        return False
     for session, platform, source, metadata, snapshot in inputs:
         try:
             if snapshot is not None:
@@ -164,8 +166,7 @@ def _replace(conn: Connection, sid: str, mid: str, author: str, generation: str,
         VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET
           message_id=excluded.message_id,author_agent_id=excluded.author_agent_id,generation=excluded.generation,
           root_event_id=excluded.root_event_id,state=excluded.state,reason=excluded.reason,revision=excluded.revision,
-          freeze_delivery_id=CASE WHEN message_id=excluded.message_id THEN freeze_delivery_id END,
-          attempt_fence=NULL,revising_until=NULL
+          freeze_delivery_id=CASE WHEN message_id=excluded.message_id THEN freeze_delivery_id END
     ''', (sid, mid, author, generation, root, state, reason, 1 if state == 'live' else None))
 
 
@@ -277,3 +278,65 @@ def _receipt(conn: Connection, row: dict, *, final: bool, committed: bool, files
         WHERE id=? AND session_id=?
     ''', (mid, sid))
     _replace(conn, sid, mid, author, generation, root, 'live')
+
+
+def offer(conn: Connection, sid: str, turn_id: str | None) -> str | None:
+    """Execution-only hint; never cache a positive read or authorize from it."""
+    if not turn_id or not is_bot_session_id(sid) or conn.engine in _disabled:
+        return None
+    try:
+        from storage import revision_replies
+
+        data = _settings(conn)
+        generation = _generation(data) if data.get('enabled') else None
+        if not generation or not (author := revision_author(conn, sid)):
+            return None
+        cut = latest(conn, [(sid, None)])
+        row = conn.exec_driver_sql('''SELECT h.message_id,h.revision FROM message_revision_heads h
+            JOIN session_turns t ON t.id=? AND t.session_id=h.session_id AND t.state IN ('starting','active')
+            WHERE h.session_id=? AND h.author_agent_id=? AND h.generation=? AND h.root_event_id IS ?
+              AND h.state='live' AND h.freeze_delivery_id IS NULL''',
+            (turn_id, sid, author, generation, cut.event_id if cut else None)).first()
+        if (row and row.revision and revision_replies._visible(conn, sid, row.message_id, author, cut) == row.revision
+                and _web_only(conn, sid, turn_id, require_input=True)):
+            return f'{row.message_id}@{row.revision}'
+    except Exception as exc:
+        logging.getLogger(__name__).warning('Optional room reference unavailable: %s', type(exc).__name__)
+    return None
+
+
+def change_display(conn: Connection, sid: str, mid: str, source: dict, *, freeze: str | None = None,
+                   base: int | None = None, op_key: str | None = None) -> dict | None:
+    """One locked display replacement. Only the owning Delivery may restore a frozen row."""
+    from storage.message_deliveries import turn_now_iso
+    from storage.revision_replies import _one
+
+    row = conn.exec_driver_sql('''SELECT content_json,json_extract(metadata_json,'$.author_agent_id'),read_at
+        FROM messages WHERE id=? AND session_id=?''', (mid, sid)).first()
+    if not row or not source:
+        return None
+    previous = json.loads(row[0])
+    current = previous['revision']
+    if freeze is None and (not op_key or current != base):
+        raise ValueError('invalid revision base')
+    n, now = current + 1, turn_now_iso()
+    withdrawn = bool(source.get('withdrawn'))
+    display = {**source, 'revision': n, 'revised_at': now, 'withdrawn': withdrawn}
+    for key in ('model', 'seen_revision'):
+        display.pop(key, None)
+    receipt = dict(ok=True, changed=True, ref=f'{mid}@{n}', withdrawn=withdrawn)
+    _one(conn.exec_driver_sql('''INSERT INTO message_revisions
+        (message_id,revision,author_session_id,author_agent_id,at,display_json,op_key,receipt_json)
+        VALUES(?,?,?,?,?,?,?,?)''', (mid, n, sid, row[1], now, json.dumps(display), op_key,
+                                     json.dumps(receipt) if op_key else None)))
+    body = {**display, **{key: previous[key] for key in ('model', 'seen_revision') if key in previous}}
+    body.pop('frozen_from', None)
+    consumed = withdrawn and row[2] is None
+    _one(conn.exec_driver_sql('''UPDATE messages SET content_text=?,content_json=?,updated_at=?,
+            read_at=CASE WHEN ? THEN ? ELSE read_at END
+        WHERE id=? AND session_id=? AND json_extract(content_json,'$.revision')=?''',
+        (body.get('text') or '', json.dumps(body), now, consumed, now, mid, sid, current)))
+    _one(conn.exec_driver_sql('''UPDATE message_revision_heads SET revision=?,state=?
+        WHERE session_id=? AND message_id=? AND freeze_delivery_id IS ? AND revision=?''',
+        (n, 'withdrawn' if withdrawn else 'live', sid, mid, freeze, current)))
+    return receipt

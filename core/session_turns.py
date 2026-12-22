@@ -3908,7 +3908,14 @@ class SessionTurnManager:
         harness_sources = _batch_harness_sources(first, payloads[:1] if delivery_store.is_quota_row(deliveries[0]) else payloads)
         context.platform_specific["bot_im_origins"] = [spec["im_origin"] for spec in harness_sources if spec.get("im_origin")]
         harness_hints = []
+        context.room_ref = None
         with self._sqlite_engine().connect() as conn:
+            if (first.get('source') == 'harness' and first.get('platform') == 'avibe'
+                    and not context.platform_specific['bot_im_origins']):
+                leader = deliveries[0]
+                context.room_ref = message_revisions.offer(
+                    conn, leader['session_id'], leader.get('turn_id') or leader.get('current_target_turn_id'),
+                )
             specs = resolve_attachment_specs(
                 conn,
                 session_id=str(deliveries[0]["session_id"]),

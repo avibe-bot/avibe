@@ -13,6 +13,8 @@ positive or assume that an existing head is still live.
 
 ## Invariants
 
+- Only the owner's reply settles a message. In a Bot shared with another member, that member's answer can therefore end up under a version older than the one they read; no words are lost. Whose reply settles a message is to be decided for the split and the rewrite together before Bots are shared more widely.
+
 - A newly queryable Vibey result reserves a non-editable pending head before
   its Web receipt. Its matching delivery keeps a concurrent freeze. Real
   outward speech supersedes earlier speech, even if the new display cannot

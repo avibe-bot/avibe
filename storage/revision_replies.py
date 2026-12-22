@@ -147,15 +147,12 @@ class Admission:
         split = False
         if self.head and not self.head['freeze_delivery_id']:
             _one(conn.exec_driver_sql('''
-                UPDATE message_revision_heads SET freeze_delivery_id=?,attempt_fence=NULL,revising_until=NULL
+                UPDATE message_revision_heads SET freeze_delivery_id=?
                 WHERE session_id=? AND message_id=? AND freeze_delivery_id IS NULL AND generation=? AND revision IS ?
             ''', (did, self.sid, mid, self.generation, frozen)))
             if self.target == mid and r < k:
                 split = True
                 frozen = _restore(conn, self.sid, mid, self.held, did)
-            elif frozen:
-                conn.exec_driver_sql('''UPDATE messages SET content_json=json_remove(content_json,'$.revising','$.revising_until')
-                    WHERE id=? AND session_id=? AND json_type(content_json,'$.revising') IS NOT NULL''', (mid, self.sid))
         elif self.head and self.head['freeze_delivery_id'] != did and self.head['reason'] is None:
             # Another reply now relies on this display. Even if it retires,
             # the original Delivery can no longer undo or re-pin the split.
@@ -172,28 +169,11 @@ class Admission:
 
 
 def _restore(conn, sid, mid, source, did):
-    from storage.message_deliveries import turn_now_iso
-
-    row = conn.exec_driver_sql('''SELECT content_json,json_extract(metadata_json,'$.author_agent_id')
-        FROM messages WHERE id=? AND session_id=?''', (mid, sid)).first()
-    if not row or not source:
+    if not source:
         return None
-    previous = json.loads(row[0])
-    n, now = previous['revision'] + 1, turn_now_iso()
-    display = {**source, 'revision': n, 'revised_at': now, 'frozen_from': f'{mid}@{_origin(source)}'}
-    for key in ('revising', 'revising_until', 'seen_revision', 'model'):
-        display.pop(key, None)
-    _one(conn.exec_driver_sql('''INSERT INTO message_revisions
-        (message_id,revision,author_session_id,author_agent_id,at,display_json) VALUES(?,?,?,?,?,?)''',
-        (mid, n, sid, row[1], now, json.dumps(display))))
-    body = {**display, **{key: previous[key] for key in ('model', 'seen_revision') if key in previous}}
-    body.pop('frozen_from')  # Private provenance, not a public Message field.
-    _one(conn.exec_driver_sql('''UPDATE messages SET content_text=?,content_json=?,updated_at=? WHERE id=? AND session_id=?''',
-                              (body.get('text') or '', json.dumps(body), now, mid, sid)))
-    _one(conn.exec_driver_sql('''UPDATE message_revision_heads SET revision=?,state=?
-        WHERE session_id=? AND message_id=? AND freeze_delivery_id=?''',
-        (n, 'withdrawn' if display.get('withdrawn') else 'live', sid, mid, did)))
-    return n
+    display = {**source, 'frozen_from': f'{mid}@{_origin(source)}'}
+    result = message_revisions.change_display(conn, sid, mid, display, freeze=did)
+    return int(result['ref'].rsplit('@', 1)[1]) if result else None
 
 
 def _split(conn, sid, did):

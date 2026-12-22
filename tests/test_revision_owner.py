@@ -494,6 +494,27 @@ async def test_later_speech_freezes_current_but_attributes_verified_older_target
         assert json.loads(raw)['text'] == 'newer' and 'quick_reply_chosen' not in raw
 
 
+async def test_first_stale_send_splits_even_after_a_harness_input(question, queue):
+    """A first send shows the words the owner answered. A retry would move
+    the text by itself, long after the click, so only retries check later rows.
+    """
+    from storage import messages_service
+
+    engine, mid = question
+    with engine.begin() as conn:
+        messages_service.append(conn, session_id=SID, scope_id=None, platform='avibe', author='harness',
+                                source='harness', message_type='harness', text='wake')
+    assert (await asyncio.to_thread(_post, mid, held=2)).status_code == 202
+    with engine.begin() as conn:
+        assert conn.exec_driver_sql("SELECT content_text,json_extract(content_json,'$.revision') FROM messages "
+                                    'WHERE id=?', (mid,)).one() == ('held', 4)
+        _accept(conn, queue)
+        rows = conn.exec_driver_sql('SELECT id,content_text FROM messages WHERE session_id=? '
+                                    'ORDER BY coalesce(delivered_at,created_at),id', (SID,)).all()
+        assert [row[1] for row in rows] == ['go', 'held', 'wake', 'then', 'newer']
+        assert rows[1][0] == mid and rows[-2][0] == queue[0]
+
+
 async def test_withdrawal_and_later_device_do_not_duplicate_or_overwrite_model(bot, question, queue):
     engine, mid = question
     with engine.begin() as conn:
@@ -501,9 +522,9 @@ async def test_withdrawal_and_later_device_do_not_duplicate_or_overwrite_model(b
         conn.exec_driver_sql('UPDATE message_revisions SET display_json=? WHERE message_id=? AND revision=3', (tombstone, mid))
         conn.exec_driver_sql('''UPDATE messages SET content_json=json_set(?, '$.model','immutable', '$.seen_revision',2),
              content_text='',read_at='seen' WHERE id=?''', (tombstone, mid))
-        conn.exec_driver_sql("UPDATE message_revision_heads SET state='withdrawn', attempt_fence='late'")
+        conn.exec_driver_sql("UPDATE message_revision_heads SET state='withdrawn'")
     assert (await asyncio.to_thread(_post, mid)).status_code == 202
-    assert _head(engine)['attempt_fence'] is None
+    assert _head(engine)['freeze_delivery_id'] == queue[0]
     assert (await _input(engine, queue))[0].replies[0].case == 'withdrawn'
     assert (await asyncio.to_thread(_post, mid, held=4, key='device-2')).status_code == 202
     assert _head(engine)['freeze_delivery_id'] == queue[0]

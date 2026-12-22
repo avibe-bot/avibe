@@ -149,6 +149,15 @@ def _checked_value(dest: str, actions: list, value: Any) -> Any:
 
 
 def _command_arguments(operation: str, path: tuple[str, ...], arguments: dict[str, Any]) -> Namespace:
+    if path[0] == 'room':
+        # The caller already read the file. A controller never receives a path.
+        required = {'command', 'room_command', 'ref'}
+        if operation == 'room.rewrite':
+            required.add('text')
+        if (arguments.keys() != required or not all(isinstance(v, str) for v in arguments.values())
+                or (arguments['command'], arguments['room_command']) != path):
+            raise ValueError('invalid_request')
+        return Namespace(**arguments)
     words, actions, defaults = _command_schema(path)
     extras = {"message_file_input"} if "message_file" in actions else set()
     if operation == "task.add":
@@ -421,6 +430,8 @@ async def _command(controller, request: ControlRequest, path, run_sync) -> dict[
         try:
             args = _command_arguments(request.operation, path, request.arguments)
         except ValueError as exc:
+            if path[0] == 'room':
+                return result({'ok': False, 'changed': False, 'code': 'invalid_request'}, execution='not_executed'), None
             return failure("invalid_control_request", str(exc)), None
         from vibe import cli
         from vibe.authorization import invocation_authority
