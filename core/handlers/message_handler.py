@@ -1975,10 +1975,14 @@ class MessageHandler(BaseHandler):
                 result = await cancel(session_id, person_stop=True)
                 handled = bool(isinstance(result, dict) and result.get("ok"))
                 if not handled:
-                    await self._get_im_client(context).send_message(
-                        context,
-                        f"ℹ️ {self._t('command.stop.noActiveSession')}",
-                    )
+                    code = result.get("code") if isinstance(result, dict) else None
+                    if code == "not_in_flight":
+                        notice = f"ℹ️ {self._t('command.stop.noActiveSession')}"
+                    else:
+                        reason = result.get("reason") if isinstance(result, dict) else None
+                        detail = str(reason or code or "stop_failed").strip() or "stop_failed"
+                        notice = f"❌ {self._t('error.stopFailed', error=detail)}"
+                    await self._get_im_client(context).send_message(context, notice)
                 return handled
             request = AgentRequest(
                 context=context,
@@ -1999,6 +2003,13 @@ class MessageHandler(BaseHandler):
             return handled
         except Exception as e:
             logger.error(f"Error handling inline stop: {e}", exc_info=True)
+            try:
+                await self._get_im_client(context).send_message(
+                    context,
+                    f"❌ {self._t('error.stopFailed', error='stop_failed')}",
+                )
+            except Exception as send_error:
+                logger.error(f"Failed to send inline stop error message: {send_error}", exc_info=True)
             return False
 
     async def _configured_failure_reason(self, context, target, *, backend_missing=False):

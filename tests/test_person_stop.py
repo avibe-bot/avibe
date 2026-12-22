@@ -213,9 +213,10 @@ async def test_control_winner_and_accepted_native_successor(managers, case):
         handler._skip_bot_room.return_value = False
         context.platform = "telegram"
         handler._get_im_client.return_value.send_message = AsyncMock()
+        handler.handle_stop.return_value = False
         assert await CommandHandlers.handle_im_stop(handler, context) == (case != "refusal")
         assert handler._get_im_client.return_value.send_message.await_count == int(case == "refusal")
-        handler.handle_stop.assert_not_awaited()
+        assert handler.handle_stop.await_count == int(case == "refusal")
     else:
         result = await manager.cancel("ses_fsm", person_stop=case != "not_person")
         assert result["ok"] == (case != "refusal")

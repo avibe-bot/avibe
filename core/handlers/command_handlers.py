@@ -1102,8 +1102,10 @@ class CommandHandlers(BaseHandler):
         payload = context.platform_specific or {}
         sid = payload.get("agent_session_id")
         gate = getattr(self.controller, "session_turns", None)
-        try:
-            if not sid and gate is not None:
+        owned = False
+        wait_may_exist = False
+        if not sid and gate is not None:
+            try:
                 # A slash trigger is not a thread root. Look up only an existing
                 # binding; resolving a new target could create or rebind a Session.
                 room = context
@@ -1112,27 +1114,92 @@ class CommandHandlers(BaseHandler):
                 anchor = self.controller.session_handler.get_base_session_id(room)
                 existing = await asyncio.to_thread(self.sessions.find_session_for_anchor, self._get_session_key(room), anchor)
                 sid = existing and existing["id"]
-            owned = sid and gate is not None and (
-                await gate.has_quota_wait(sid) or await gate._has_active_durable_turn_async(sid)
-            )
-        except Exception:
-            logger.warning("Turn lookup failed during IM Stop")
-            owned = False
+            except Exception:
+                logger.warning("Turn lookup failed during IM Stop")
+                sid = None
+        if sid and gate is not None:
+            try:
+                has_wait = bool(await gate.has_quota_wait(sid))
+            except Exception:
+                logger.warning("Turn lookup failed during IM Stop")
+                wait_may_exist = True
+                owned = True
+            else:
+                if has_wait:
+                    wait_may_exist = True
+                    owned = True
+                else:
+                    try:
+                        owned = bool(await gate._has_active_durable_turn_async(sid))
+                    except Exception:
+                        logger.warning("Turn lookup failed during IM Stop")
+                        owned = False
         if owned:
+            result = None
+            cancel_error = False
             try:
                 result = await gate.cancel(sid, person_stop=True)
-            except Exception as e:
-                await self._get_im_client(context).send_message(context, f"❌ {self._t('error.stopFailed', error=str(e))}")
-                return False
-            if result.get("ok"):
+            except Exception:
+                logger.warning("Durable turn cancel failed during IM Stop", exc_info=True)
+                cancel_error = True
+            if not cancel_error:
+                if isinstance(result, dict) and result.get("ok"):
+                    return True
+                code = result.get("code") if isinstance(result, dict) else None
+                reason = result.get("reason") if isinstance(result, dict) else None
+                if code == "not_in_flight":
+                    return await self.handle_stop(context, args)
+                if (
+                    reason == "quota_wait_not_canceled"
+                    or (isinstance(result, dict) and result.get("interrupt_accepted"))
+                    or code not in {"stop_failed", "stop_unknown"}
+                ):
+                    detail = str(reason or code or "stop_failed").strip() or "stop_failed"
+                    await self._get_im_client(context).send_message(
+                        context,
+                        f"❌ {self._t('error.stopFailed', error=detail)}",
+                    )
+                    return False
+            # Fall back to the in-memory Stop path when durable cancel raised
+            # or returned stop_failed/stop_unknown without an accepted interrupt
+            # or an unretired quota wait. Suppress handle_stop's own notices so
+            # we never report noActiveSession or send two answers.
+            had_payload = context.platform_specific is not None
+            had_suppress = had_payload and "suppress_stop_no_active_notice" in context.platform_specific
+            prev_suppress = context.platform_specific.get("suppress_stop_no_active_notice") if had_suppress else None
+            if context.platform_specific is None:
+                context.platform_specific = {}
+            context.platform_specific["suppress_stop_no_active_notice"] = True
+            try:
+                stopped = bool(await self.handle_stop(context, args))
+            except Exception:
+                logger.warning("Fallback IM Stop failed", exc_info=True)
+                stopped = False
+            finally:
+                if context.platform_specific is not None:
+                    if had_suppress:
+                        context.platform_specific["suppress_stop_no_active_notice"] = prev_suppress
+                    else:
+                        context.platform_specific.pop("suppress_stop_no_active_notice", None)
+                        if not had_payload and not context.platform_specific:
+                            context.platform_specific = None
+            if stopped and not wait_may_exist:
                 return True
-            if result.get("code") != "not_in_flight":
-                # P0 interrupts with a captured context whose notice is suppressed.
-                # Keep the existing refusal response on the incoming room command.
-                await self._get_im_client(context).send_message(
-                    self._get_channel_context(context), f"ℹ️ {self._t('command.stop.noActiveSession')}",
-                )
-                return False
+            failure_reason = None if stopped else (context.platform_specific or {}).get("stop_failure_reason")
+            detail = (
+                str(
+                    failure_reason
+                    or (result.get("reason") if isinstance(result, dict) else None)
+                    or (result.get("code") if isinstance(result, dict) else None)
+                    or "stop_failed"
+                ).strip()
+                or "stop_failed"
+            )
+            await self._get_im_client(context).send_message(
+                context,
+                f"❌ {self._t('error.stopFailed', error=detail)}",
+            )
+            return False
         return await self.handle_stop(context, args)
 
     async def handle_stop(self, context: MessageContext, args: str = ""):
@@ -1190,9 +1257,10 @@ class CommandHandlers(BaseHandler):
 
         except Exception as e:
             logger.error(f"Error sending stop command: {e}", exc_info=True)
-            # For errors, still use original context to maintain thread consistency
-            await im_client.send_message(
-                context,  # Use original context
-                f"❌ {self._t('error.stopFailed', error=str(e))}",
-            )
+            if not (context.platform_specific or {}).get("suppress_stop_no_active_notice"):
+                # For errors, still use original context to maintain thread consistency
+                await self._get_im_client(context).send_message(
+                    context,  # Use original context
+                    f"❌ {self._t('error.stopFailed', error=str(e))}",
+                )
             return False

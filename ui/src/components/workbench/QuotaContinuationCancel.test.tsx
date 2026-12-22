@@ -302,6 +302,50 @@ describe('the quota notice row', () => {
     expect(document.activeElement).toBe(composer());
   });
 
+  it('follows focus to Retry when the person focused another action of the same notice', async () => {
+    const models = { failure_next_step: 'models' };
+    const openModels = () => screen.getByRole('button', { name: zh.chat.failureNextStep.openModels });
+    apiFetch.mockResolvedValueOnce(CANCELED());
+    let activeBeforeCommit: Element | null = null;
+    render(
+      <Chat
+        initial={pendingNotice(models)}
+        restored={restoredNotice(models)}
+        onSettled={vi.fn()}
+        beforeCommit={() => {
+          openModels().focus();
+          activeBeforeCommit = document.activeElement;
+        }}
+      />,
+    );
+    cancelButton().focus();
+    await act(async () => { fireEvent.click(cancelButton()); });
+    expect(activeBeforeCommit).toBe(openModels());
+    expect(retry()).toBeTruthy();
+    expect(document.activeElement).toBe(retry());
+  });
+
+  it('leaves focus on the page without throwing when the restored notice has nothing pressable', async () => {
+    const started = notice({ failure_retry: { delivery_id: 'dlv_1', state: 'accepted' } }, RESTORED_TEXT);
+    apiFetch.mockResolvedValueOnce(CANCELED());
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      render(<Chat initial={pendingNotice()} restored={started} onSettled={vi.fn()} />);
+      cancelButton().focus();
+      await act(async () => { fireEvent.click(cancelButton()); });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve)); });
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+    expect(unhandled).toEqual([]);
+    expect(screen.getByText(RESTORED_TEXT, { exact: false })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '不用继续' })).toBeNull();
+    expect((screen.getByRole('button', { name: zh.chat.retryRequested }) as HTMLButtonElement).disabled).toBe(true);
+    expect(document.activeElement).toBe(document.body);
+  });
+
   it('keeps the pending row after a failed re-read, without throwing', async () => {
     apiFetch.mockResolvedValueOnce(CANCELED());
     render(row(pendingNotice(), () => Promise.reject(new Error('offline'))));

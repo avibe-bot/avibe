@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from collections import Counter
 from datetime import datetime
 from typing import Any
@@ -49,15 +50,29 @@ def cancel_queued(
     if not observed or observed["state"] != "queued" or (delivery_id is not None and observed["id"] != delivery_id):
         return False
     from storage.background import run_update_event_transaction
+    from storage.db import SQLITE_WRITE_RETRY_DELAYS, _is_sqlite_busy
 
-    with run_update_event_transaction(engine) as conn:
-        reserve_write_lock(conn)
-        row = pending(conn, session_id)
-        if not row or row["state"] != "queued" or row["id"] != observed["id"]:
-            return False
-        retired = store.retire_not_written(
-            conn, session_id, row["id"], reason="quota_continuation_stopped", stopped_by=stopped_by,
-        )
+    # Session Stop only. Keep the observed identity across the retry and never
+    # retry commit or post-commit notifications, even on a BUSY exception.
+    for attempt in range(2):
+        writing = False
+        try:
+            with run_update_event_transaction(engine) as conn:
+                writing = True
+                reserve_write_lock(conn)
+                row = pending(conn, session_id)
+                if not row or row["state"] != "queued" or row["id"] != observed["id"]:
+                    writing = False
+                    return False
+                retired = store.retire_not_written(
+                    conn, session_id, row["id"], reason="quota_continuation_stopped", stopped_by=stopped_by,
+                )
+                writing = False
+            break
+        except Exception as exc:
+            if delivery_id is not None or attempt or not writing or not _is_sqlite_busy(exc):
+                raise
+            time.sleep(SQLITE_WRITE_RETRY_DELAYS[0])
     if retired:
         from storage import quota_notices
 

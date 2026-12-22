@@ -939,6 +939,70 @@ def test_stalled_workspace_issuer_never_holds_up_an_ordinary_push(workspace_push
     print(f"notices={burst} devices={devices} ordinary={elapsed:.4f}s max_hold={max(held, default=0):.4f}s total={sum(held):.4f}s")
 
 
+@pytest.mark.parametrize("slots", [3, 1])
+def test_workspace_waiters_leave_pool_free_for_ordinary_completion(workspace_push, monkeypatch, slots):
+    """HFR-515: a stalled ordinary send must still be able to record its success."""
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import nullcontext
+    from sqlalchemy.pool import QueuePool
+    from storage.db import get_cached_sqlite_engine
+
+    w = workspace_push
+    key = "remote:alice"
+    with w.engine.begin() as conn:
+        scope = _push_session_fixture(conn, scope_native_id="proj", session_id="ordinary", title="test",
+                                      now="2026-07-11T00:00:00Z")
+        _append_user_prompt(conn, scope_id=scope, session_id="ordinary", user_keys=[key],
+                            records=[{**w.claims, "user_key": key, "sub": "alice"}])
+        ordinary = _append_result(conn, scope_id=scope, session_id="ordinary")
+    notices = [w.notice(), w.notice()]
+    engine = get_cached_sqlite_engine()
+    pool = QueuePool(engine.pool._creator, pool_size=slots, max_overflow=0, timeout=0.5)
+    monkeypatch.setattr(engine, "pool", pool)
+    started, release = threading.Event(), threading.Event()
+    waiting = threading.Barrier(3, timeout=5)
+    lock = web_push_notifications._owner_delivery_lock
+
+    def observe(owner):
+        if started.is_set():
+            waiting.wait()  # Both workspace workers have reached the real lock.
+        return lock(owner)
+
+    def send(*, payload, subscription):
+        w.sent.append(payload["message_id"])
+        if payload["session_id"] == "ordinary":
+            started.set()
+            assert release.wait(10)
+
+    monkeypatch.setattr(web_push_notifications, "_owner_delivery_lock", observe)
+    monkeypatch.setattr("core.web_push.send_web_push", send)
+    try:
+        with ThreadPoolExecutor(max_workers=3) as workers:
+            first = workers.submit(w.send, {"session_id": "ordinary", "message_id": ordinary["id"]})
+            try:
+                if not started.wait(5):
+                    first.result(timeout=1)  # Surface an early checkout failure.
+                    pytest.fail("ordinary push never reached the provider")
+                pending = [workers.submit(w.send, notice) for notice in notices]
+                waiting.wait()
+                # Two waiters plus an unrelated reader used to pin all three slots.
+                # With just one slot even a nested preferences read would time out.
+                with engine.connect() if slots == 3 else nullcontext():
+                    release.set()
+                    first.result(timeout=4)
+            finally:
+                release.set()
+            for future in pending:
+                future.result(timeout=5)
+        assert w.sent[0] == ordinary["id"]
+        assert sorted(w.sent[1:]) == sorted(notice["message_id"] for notice in notices)
+        attempts = web_push_notifications.recent_delivery_dispositions()
+        assert {a["message_id"] for a in attempts if a["disposition"] == "sent"} >= set(w.sent)
+        assert pool.checkedout() == 0
+    finally:
+        pool.dispose()
+
+
 def test_workspace_local_grant_does_not_follow_pairing(workspace_push, monkeypatch):
     """Local cutover can independently allow host delivery; this route still requires UNBOUND."""
     from contextlib import contextmanager
@@ -4236,6 +4300,406 @@ def test_owner_delivery_lock_orders_ordinary_notification_before_read_clear(
             conn,
             endpoint=endpoint,
         ) == 0
+    engine.dispose()
+
+
+@pytest.fixture
+def local_badge(monkeypatch, tmp_path):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    V2Config.default().save()
+    ensure_sqlite_state()
+    engine = create_sqlite_engine()
+    endpoint = f"https://avibe.bot/api/push/apns/{'D' * 43}"
+    with engine.begin() as conn:
+        scope = _push_session_fixture(conn, scope_native_id="proj", session_id="ordinary", title="test",
+                                      now="2026-07-11T00:00:00Z")
+        sub = web_push_service.upsert_subscription(conn, user_key="local", payload={
+            "endpoint": endpoint, "keys": {"p256dh": "native-key", "auth": "native-auth"},
+        })
+        web_push_service.mark_send_success(conn, subscription=sub, endpoint=endpoint, badge_count=1)
+    yield engine, endpoint, scope
+    engine.dispose()
+
+
+def test_clear_record_waiting_for_ordinary_push_repairs_already_read_badge(local_badge, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import contextmanager
+
+    engine, endpoint, scope = local_badge
+    started, release, recording = threading.Event(), threading.Event(), threading.Event()
+    phone = []
+    lock = web_push_notifications._owner_delivery_lock
+
+    @contextmanager
+    def delivery(owner):
+        # The clear has returned and is about to wait for the ordinary sender.
+        if phone == [0]:
+            recording.set()
+        with lock(owner):
+            is_push = started.is_set() and not release.is_set()
+            yield
+            if is_push:
+                with engine.begin() as conn:
+                    assert web_push_service.get_last_successful_badge(conn, endpoint=endpoint) == 1
+                    assert messages_service.mark_session_read(conn, "ordinary") == 1
+
+    def clear(*, badge, **kwargs):
+        started.set()
+        assert release.wait(5)
+        phone.append(badge)
+
+    def ordinary(*, payload, **kwargs):
+        release.set()
+        assert recording.wait(5)
+        phone.append(payload["badge_count"])
+
+    monkeypatch.setattr(web_push_notifications, "WEB_PUSH_NOTIFICATION_DELAY_SECONDS", 0)
+    monkeypatch.setattr(web_push_notifications, "_remote_access_enabled", lambda: False)
+    monkeypatch.setattr(web_push_notifications, "_owner_delivery_lock", delivery)
+    monkeypatch.setattr("core.web_push.send_badge_update", clear)
+    monkeypatch.setattr("core.web_push.send_web_push", ordinary)
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        pending = workers.submit(web_push_notifications._reconcile_badge_for_owner, "local", None)
+        try:
+            assert started.wait(5)
+            with engine.begin() as conn:
+                msg = _append_result(conn, scope_id=scope, session_id="ordinary")
+            web_push_notifications._send_to_enabled_subscriptions({"message_id": msg["id"], "session_id": "ordinary"})
+        finally:
+            release.set()
+        pending.result(timeout=5)
+    assert phone == [0, 1, 0]
+    with engine.connect() as conn:
+        assert web_push_service.get_last_successful_badge(conn, endpoint=endpoint) == 0
+
+
+def test_badge_recount_error_preserves_committed_success(local_badge, monkeypatch):
+    engine, endpoint, _ = local_badge
+    sent, recorded = [], []
+    count = web_push_notifications._badge_count_for_user_key
+
+    def recount(conn, **kwargs):
+        if sent:
+            with engine.connect() as reader:
+                recorded.append(web_push_service.get_last_successful_badge(reader, endpoint=endpoint))
+            raise RuntimeError("local recount unavailable")
+        return count(conn, **kwargs)
+
+    monkeypatch.setattr(web_push_notifications, "_badge_count_for_user_key", recount)
+    monkeypatch.setattr("core.web_push.send_badge_update", lambda **kw: sent.append(kw["badge"]))
+    web_push_notifications._reconcile_badge_for_owner("local", None)
+    assert sent == [0]
+    assert recorded == [0]
+    with engine.connect() as conn:
+        assert web_push_service.get_last_successful_badge(conn, endpoint=endpoint) == 0
+        assert web_push_service.get_by_endpoint(conn, endpoint=endpoint)["failure_count"] == 0
+
+
+@pytest.mark.parametrize("workspace_push", ["personal", "organization", ""], indirect=True)
+@pytest.mark.parametrize("revoke", [False, True])
+def test_badge_followup_requires_current_instance_grant(workspace_push, monkeypatch, revoke):
+    from storage.models import remote_access_authorizations as grants, web_push_subscriptions
+
+    w = workspace_push
+    endpoint = f"https://avibe.bot/api/push/apns/{'E' * 43}"
+    context = context_from_session_payload({**w.claims, "sub": "alice", "email": "alice@example.test"})
+    with w.engine.begin() as conn:
+        conn.execute(web_push_subscriptions.update().where(web_push_subscriptions.c.id == w.sub["id"]).values(
+            endpoint=endpoint))
+        scope = _push_session_fixture(conn, scope_native_id="proj", session_id="ordinary", title="test",
+                                      now="2026-07-11T00:00:00Z")
+    sent = []
+
+    def relay(*, badge, **kwargs):
+        sent.append(badge)
+        if len(sent) == 1:
+            with w.engine.begin() as conn:
+                _append_result(conn, scope_id=scope, session_id="ordinary")
+                if revoke:
+                    conn.execute(grants.update().values(authorization_state="revoked"))
+
+    monkeypatch.setattr("core.web_push.send_badge_update", relay)
+    web_push_notifications._reconcile_badge_for_owner("remote:alice", context)
+    assert sent == ([0] if revoke else [0, 1])
+
+
+def test_slow_read_clear_badge_relay_does_not_block_ordinary_push_and_preserves_newer_badge(
+    monkeypatch,
+    tmp_path,
+):
+    from time import monotonic
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    V2Config.default().save()
+    ensure_sqlite_state()
+    engine = create_sqlite_engine()
+    now = "2026-12-22T00:00:00Z"
+    endpoint = f"https://avibe.bot/api/push/apns/{'D' * 43}"
+    with engine.begin() as conn:
+        scope_id = upsert_scope(
+            conn,
+            platform="avibe",
+            scope_type="project",
+            native_id="proj_badge_nonblock",
+            now=now,
+        )
+        for sid in ("ses_read_clear", "ses_new_unread"):
+            conn.execute(
+                agent_sessions.insert().values(
+                    id=sid,
+                    scope_id=scope_id,
+                    agent_backend="claude",
+                    agent_variant="default",
+                    session_anchor=sid,
+                    native_session_id="",
+                    title=sid,
+                    status="active",
+                    metadata_json="{}",
+                    created_at=now,
+                    updated_at=now,
+                    last_active_at=now,
+                )
+            )
+        messages_service.append(
+            conn,
+            scope_id=scope_id,
+            session_id="ses_read_clear",
+            platform="avibe",
+            author="agent",
+            source="agent",
+            message_type="result",
+            text="Old",
+        )
+        subscription = web_push_service.upsert_subscription(
+            conn,
+            user_key="local",
+            payload={
+                "endpoint": endpoint,
+                "keys": {"p256dh": "native-key", "auth": "native-auth"},
+            },
+        )
+        web_push_service.mark_send_success(
+            conn,
+            subscription=subscription,
+            endpoint=endpoint,
+            badge_count=1,
+        )
+        assert messages_service.mark_session_read(conn, "ses_read_clear") == 1
+
+    badge_in_flight = threading.Event()
+    release_badge = threading.Event()
+    badge_calls = []
+    ordinary_calls = []
+
+    def stalled_badge(*, subscription, badge, **_kwargs):
+        if not badge_in_flight.is_set():
+            badge_in_flight.set()
+            assert release_badge.wait(5)
+        badge_calls.append(badge)
+
+    def send_ordinary(*, subscription, payload):
+        ordinary_calls.append(payload["badge_count"])
+
+    monkeypatch.setattr(web_push_notifications.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(web_push_notifications, "_remote_access_enabled", lambda: False)
+    monkeypatch.setattr("core.web_push.send_badge_update", stalled_badge)
+    monkeypatch.setattr("core.web_push.send_web_push", send_ordinary)
+
+    badge_thread = threading.Thread(
+        target=web_push_notifications._reconcile_badge_for_owner,
+        args=("local", None),
+    )
+    badge_thread.start()
+    try:
+        assert badge_in_flight.wait(5)
+        with engine.begin() as conn:
+            new_msg = messages_service.append(
+                conn,
+                scope_id=scope_id,
+                session_id="ses_new_unread",
+                platform="avibe",
+                author="agent",
+                source="agent",
+                message_type="result",
+                text="New",
+            )
+        start = monotonic()
+        web_push_notifications._send_to_enabled_subscriptions(
+            {
+                "title": "New",
+                "body": "New",
+                "session_id": "ses_new_unread",
+                "message_id": new_msg["id"],
+            }
+        )
+        elapsed = monotonic() - start
+        # Ordinary push finished while the slow read-clear relay was still stalled.
+        assert not release_badge.is_set()
+        assert elapsed < 2.0
+        assert ordinary_calls == [1]
+    finally:
+        release_badge.set()
+    badge_thread.join(5)
+
+    assert not badge_thread.is_alive()
+    # The late clear (0) must trigger a follow-up reconciliation back to 1.
+    assert badge_calls == [0, 1]
+    with engine.connect() as conn:
+        assert web_push_service.get_last_successful_badge(conn, endpoint=endpoint) == 1
+
+
+def test_slow_read_clear_badge_relay_preserves_ordinary_push_ordering(
+    monkeypatch,
+    tmp_path,
+):
+    from storage.lock import MigrationFileLock, MigrationLockTimeout
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    V2Config.default().save()
+    ensure_sqlite_state()
+    engine = create_sqlite_engine()
+    now = "2026-12-22T00:00:00Z"
+    endpoint = f"https://avibe.bot/api/push/apns/{'D' * 43}"
+    with engine.begin() as conn:
+        scope_id = upsert_scope(
+            conn,
+            platform="avibe",
+            scope_type="project",
+            native_id="proj_badge_ord_serial",
+            now=now,
+        )
+        for sid in ("ses_rc", "ses_o1", "ses_o2"):
+            conn.execute(
+                agent_sessions.insert().values(
+                    id=sid,
+                    scope_id=scope_id,
+                    agent_backend="claude",
+                    agent_variant="default",
+                    session_anchor=sid,
+                    native_session_id="",
+                    title=sid,
+                    status="active",
+                    metadata_json="{}",
+                    created_at=now,
+                    updated_at=now,
+                    last_active_at=now,
+                )
+            )
+        messages_service.append(
+            conn,
+            scope_id=scope_id,
+            session_id="ses_rc",
+            platform="avibe",
+            author="agent",
+            source="agent",
+            message_type="result",
+            text="Old",
+        )
+        subscription = web_push_service.upsert_subscription(
+            conn,
+            user_key="local",
+            payload={
+                "endpoint": endpoint,
+                "keys": {"p256dh": "native-key", "auth": "native-auth"},
+            },
+        )
+        web_push_service.mark_send_success(
+            conn,
+            subscription=subscription,
+            endpoint=endpoint,
+            badge_count=1,
+        )
+        assert messages_service.mark_session_read(conn, "ses_rc") == 1
+        m1 = messages_service.append(
+            conn,
+            scope_id=scope_id,
+            session_id="ses_o1",
+            platform="avibe",
+            author="agent",
+            source="agent",
+            message_type="result",
+            text="First",
+        )
+        m2 = messages_service.append(
+            conn,
+            scope_id=scope_id,
+            session_id="ses_o2",
+            platform="avibe",
+            author="agent",
+            source="agent",
+            message_type="result",
+            text="Second",
+        )
+
+    badge_in_flight = threading.Event()
+    release_badge = threading.Event()
+    first_in_flight = threading.Event()
+    release_first = threading.Event()
+    events = []
+
+    def stalled_badge(*, subscription, badge, **_kwargs):
+        if not badge_in_flight.is_set():
+            badge_in_flight.set()
+            assert release_badge.wait(5)
+        events.append(("badge", badge))
+
+    def send_ordinary(*, subscription, payload):
+        events.append(("ordinary_start", payload["session_id"]))
+        if payload["session_id"] == "ses_o1":
+            first_in_flight.set()
+            assert release_first.wait(5)
+        events.append(("ordinary_done", payload["session_id"]))
+
+    monkeypatch.setattr(web_push_notifications.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(web_push_notifications, "_remote_access_enabled", lambda: False)
+    monkeypatch.setattr("core.web_push.send_badge_update", stalled_badge)
+    monkeypatch.setattr("core.web_push.send_web_push", send_ordinary)
+
+    badge_thread = threading.Thread(
+        target=web_push_notifications._reconcile_badge_for_owner,
+        args=("local", None),
+    )
+    badge_thread.start()
+    try:
+        assert badge_in_flight.wait(5)
+        t1 = threading.Thread(
+            target=web_push_notifications._send_to_enabled_subscriptions,
+            args=({"title": "1", "body": "1", "session_id": "ses_o1", "message_id": m1["id"]},),
+        )
+        t2 = threading.Thread(
+            target=web_push_notifications._send_to_enabled_subscriptions,
+            args=({"title": "2", "body": "2", "session_id": "ses_o2", "message_id": m2["id"]},),
+        )
+        t1.start()
+        assert first_in_flight.wait(5)
+        # While t1 is in flight (and badge relay is stalled), the owner lock
+        # still serializes t2 behind t1.
+        lock_path = web_push_notifications._owner_delivery_lock("local").lock_path
+        with pytest.raises(MigrationLockTimeout):
+            with MigrationFileLock(lock_path, timeout_seconds=0):
+                pass
+        t2.start()
+        release_first.set()
+        t1.join(5)
+        t2.join(5)
+        assert not t1.is_alive() and not t2.is_alive()
+    finally:
+        release_first.set()
+        release_badge.set()
+    badge_thread.join(5)
+
+    assert not badge_thread.is_alive()
+    assert events[:4] == [
+        ("ordinary_start", "ses_o1"),
+        ("ordinary_done", "ses_o1"),
+        ("ordinary_start", "ses_o2"),
+        ("ordinary_done", "ses_o2"),
+    ]
+    with engine.connect() as conn:
+        assert web_push_service.get_last_successful_badge(
+            conn,
+            endpoint=endpoint,
+        ) == 2
     engine.dispose()
 
 
