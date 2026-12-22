@@ -1,4 +1,10 @@
 import type { WorkbenchMessage } from '../context/ApiContext';
+import {
+  mergeReadRow,
+  patchReadProvenance,
+  preserveProvenanceOnReplacement,
+  revisionOf,
+} from './messageRevision';
 
 const TIME_SORTABLE_MESSAGE_ID_RE = /^msg_([0-9a-f]{15})/i;
 const ISO_FRACTION_RE = /\.(\d+)(?=Z$|[+-]\d{2}:?\d{2}$)/;
@@ -70,31 +76,6 @@ export const transcriptWindowsOverlap = (
   return right.some((message) => leftIds.has(message.id));
 };
 
-const RECONCILE_METADATA_KEYS = [
-  'source_kind',
-  'source_actor',
-  'vault_request_type',
-  'vault_request_status',
-] as const;
-
-function mergeReconcileMetadata(
-  existing: WorkbenchMessage,
-  incoming: WorkbenchMessage,
-): WorkbenchMessage {
-  const existingMetadata = existing.metadata ?? {};
-  const incomingMetadata = incoming.metadata ?? {};
-  const metadata = { ...existingMetadata };
-  let changed = false;
-  for (const key of RECONCILE_METADATA_KEYS) {
-    const value = incomingMetadata[key];
-    if (value !== undefined && value !== null && value !== existingMetadata[key]) {
-      metadata[key] = value;
-      changed = true;
-    }
-  }
-  return changed ? { ...existing, metadata } : existing;
-}
-
 export const isWorkbenchClaimedDelivery = (message: WorkbenchMessage): boolean =>
   message.projection === 'claimed_delivery';
 
@@ -142,32 +123,15 @@ export const mergeById = (
   // untouched, and unseen incoming ids are appended as before.
   const patched = existing.map((m) => {
     const inc = incomingById.get(m.id);
-    if (inc && isWorkbenchClaimedDelivery(m)) return inc;
-    if (
-      inc &&
-      ((m.source_session_id == null && inc.source_session_id != null) ||
-        (m.author_name == null && inc.author_name != null) ||
-        (m.author_id == null && inc.author_id != null) ||
-        RECONCILE_METADATA_KEYS.some((key) => {
-          const value = inc.metadata?.[key];
-          return value !== undefined && value !== null && value !== m.metadata?.[key];
-        }))
-    ) {
-      const patchedMessage = {
-        ...m,
-        ...(m.source_session_id == null && inc.source_session_id != null
-          ? {
-              source_session_id: inc.source_session_id,
-              source_session_title: inc.source_session_title,
-              source_session_agent_name: inc.source_session_agent_name,
-            }
-          : {}),
-        ...(m.author_name == null && inc.author_name != null ? { author_name: inc.author_name } : {}),
-        ...(m.author_id == null && inc.author_id != null ? { author_id: inc.author_id } : {}),
-      };
-      return mergeReconcileMetadata(patchedMessage, inc);
+    if (!inc) return m;
+    if (isWorkbenchClaimedDelivery(m)) return inc;
+    if (revisionOf(inc) !== null) {
+      return mergeReadRow(m, inc, {
+        patchProvenance: patchReadProvenance,
+        preserveOnReplace: preserveProvenanceOnReplacement,
+      });
     }
-    return m;
+    return patchReadProvenance(m, inc);
   });
   const seen = new Set(existing.map((m) => m.id));
   const merged = [...patched, ...incoming.filter((m) => !seen.has(m.id))];
@@ -188,7 +152,11 @@ export const insertMessageOrdered = (
 ): WorkbenchMessage[] => {
   const existingIndex = existing.findIndex((m) => m.id === msg.id);
   if (existingIndex >= 0) {
-    if (!isWorkbenchClaimedDelivery(existing[existingIndex])) return existing;
+    const held = existing[existingIndex];
+    const heldRev = revisionOf(held);
+    const nextRev = revisionOf(msg);
+    const hasNewerRevision = heldRev !== null && nextRev !== null && nextRev > heldRev;
+    if (!isWorkbenchClaimedDelivery(held) && !hasNewerRevision) return existing;
     const next = existing.slice();
     next[existingIndex] = msg;
     next.sort(byCreatedThenId);

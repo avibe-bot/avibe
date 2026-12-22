@@ -55,6 +55,16 @@ import { requestFailureRetry, retryAdmitted } from '../../lib/failureRetryReques
 import { useFileDrop } from '../../lib/useFileDrop';
 import { quoteText } from '../../lib/quoteText';
 import { isTranscriptWindowDisjoint, mergeById, insertMessageOrdered, reconcileWorkbenchClaimedDeliveries } from '../../lib/transcriptOrder';
+import {
+  applyMessageUpdateById,
+  createVisitRevisionTracker,
+  drainPendingUnheldRevisions,
+  fenceWindowAgainstHeld,
+  isElementPartlyInScrollViewport,
+  recordPendingUnheldRevision,
+  revisionOf,
+} from '../../lib/messageRevision';
+import { useReviseLatestEnabled } from '../../lib/useReviseLatestEnabled';
 import { useLatestRef } from '../../lib/useLatestRef';
 import type { MentionSearchResult } from './MentionEditor';
 import { archiveSessionShortcutLabel, isArchiveSessionChord, isArchiveSessionKeydown } from './chatShortcuts';
@@ -600,6 +610,50 @@ export const ChatPage: React.FC = () => {
   const [agents, setAgents] = useState<VibeAgentBrief[]>([]);
   const [defaultAgentName, setDefaultAgentName] = useState<string | null>(null);
   const [messages, setMessages] = useState<WorkbenchMessage[]>([]);
+  const reviseLatestEnabled = useReviseLatestEnabled();
+  const chatSurfaceVisible =
+    pagePresented &&
+    routeSurfaceActive &&
+    !showPageActive &&
+    !(isDesktop && foregroundAppWindowId !== null);
+  // Per-visit tracker for the since-line memo (`messageId@revision`) and shown
+  // revisions (reset when ChatPage unmounts or switches to another session).
+  const visitRevisions = useMemo(() => {
+    void sessionId;
+    return createVisitRevisionTracker();
+  }, [sessionId]);
+  // Newest unheld live rewrite (`revision > 1`) per id for this visit, applied
+  // through the fence once a row with that id enters `messages`.
+  const pendingUnheldRevisionsRef = useRef(new Map<string, WorkbenchMessage>());
+  useEffect(() => {
+    const pending = pendingUnheldRevisionsRef.current;
+    if (pending.size === 0 || !messages.some((row) => pending.has(row.id))) return undefined;
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled) return;
+      const snapshot = new Map<string, WorkbenchMessage>();
+      for (const row of messages) {
+        const buffered = pending.get(row.id);
+        if (buffered) {
+          snapshot.set(row.id, buffered);
+          pending.delete(row.id);
+        }
+      }
+      if (snapshot.size === 0) return;
+      setMessages((current) => drainPendingUnheldRevisions(current, snapshot));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [messages]);
+  // In-memory stub for PR 1 (no network call); PR 3 forwards `visitRevisions.getShownRevisions()` on mark-read.
+  const handleRevisionShown = useCallback(
+    (messageId: string, revision: number) => {
+      visitRevisions.markRevisionShown(messageId, revision);
+    },
+    [visitRevisions],
+  );
+  const transcriptScrollRef = useRef<HTMLDivElement | null>(null);
   // A Session row can arrive from lightweight SSE recovery before the combined
   // bootstrap installs this route's messages. Keep that row from exposing the
   // reset empty array as a real empty transcript. The marker survives same-route
@@ -1908,7 +1962,7 @@ export const ChatPage: React.FC = () => {
         );
         if (!restored || options?.isCancelled?.()) return false;
         if (!claimTranscriptSnapshot()) return false;
-        setMessages(restored.messages);
+        setMessages((prev) => fenceWindowAgainstHeld(prev, restored.messages));
         setOlderCursor(restored.nextBeforeId);
         setHistoricalWindow(restored.historicalWindow);
         deepLinkWindowHandledRef.current = restored.historicalWindow;
@@ -2534,6 +2588,7 @@ export const ChatPage: React.FC = () => {
     liveRowRouteRef.current = null;
     setSessionCanChat(false);
     liveMessageIdsRef.current = new Set();
+    pendingUnheldRevisionsRef.current.clear();
     setMessages([]);
     setHydratedTranscriptSessionId(null);
     setFailedBootstrapSessionId(null);
@@ -2623,6 +2678,9 @@ export const ChatPage: React.FC = () => {
     dispatchLive,
     probeShowPageAccess,
     installServerSession,
+    reviseLatestEnabled,
+    visitRevisions,
+    chatSurfaceVisible,
   });
 
   useEffect(() => {
@@ -2649,9 +2707,34 @@ export const ChatPage: React.FC = () => {
     const disconnect = api.connectWorkbenchEvents({
       onMessageUpdated: (msg) => {
         if (msg.session_id !== sessionIdRef.current) return;
+        const cb = workbenchEventsCallbacksRef.current;
+        const held = messagesRef.current.find((row) => row.id === msg.id);
+        if (!held) {
+          recordPendingUnheldRevision(pendingUnheldRevisionsRef.current, msg);
+        } else if (cb.reviseLatestEnabled) {
+          const nextRev = revisionOf(msg);
+          const heldRev = revisionOf(held);
+          if (
+            nextRev !== null &&
+            nextRev > 1 &&
+            msg.withdrawn !== true &&
+            (heldRev === null || nextRev > heldRev)
+          ) {
+            const scroller = transcriptScrollRef.current;
+            const bubble =
+              cb.chatSurfaceVisible && scroller
+                ? scroller.querySelector(
+                    `[data-message-id="${CSS.escape(msg.id)}"] [data-message-bubble]`,
+                  )
+                : null;
+            if (isElementPartlyInScrollViewport(bubble, scroller)) {
+              cb.visitRevisions.noteWatchedLand(msg.id, nextRev);
+            }
+          }
+        }
         // An action-state update is not another terminal event, unread message,
         // or reason to leave the reader's historical window.
-        setMessages((current) => current.map((row) => row.id === msg.id ? msg : row));
+        setMessages((current) => applyMessageUpdateById(current, msg));
       },
       // NB: match against sessionIdRef.current (the CURRENT route), NOT a
       // captured ``sessionId`` — this subscription stays alive across direct
@@ -3507,7 +3590,7 @@ export const ChatPage: React.FC = () => {
       if (sid !== sessionIdRef.current) return false;
       if (body?.retry_notice) {
         const notice = body.retry_notice as WorkbenchMessage;
-        setMessages((current) => current.map((row) => row.id === notice.id ? notice : row));
+        setMessages((current) => applyMessageUpdateById(current, notice));
       }
       if (isSessionArchivedConflict(response.status, body)) {
         api.convergeSessionArchived(sid);
@@ -3556,7 +3639,7 @@ export const ChatPage: React.FC = () => {
     if (sid !== sessionIdRef.current) return;
     const fresh = res.messages.find((row) => row.id === messageId);
     if (!fresh) return;
-    flushSync(() => setMessages((current) => current.map((row) => (row.id === fresh.id ? fresh : row))));
+    flushSync(() => setMessages((current) => applyMessageUpdateById(current, fresh)));
   }, [sessionId, api]);
 
   const stopMessage = useCallback(async () => {
@@ -3865,7 +3948,7 @@ export const ChatPage: React.FC = () => {
       deepLinkWindowShownRef.current = targetMsg;
       // While painted, they leave when its bootstrap lands.
       if (painted) for (const row of window) savedRowsRef.current.add(row);
-      setMessages(window);
+      setMessages((prev) => fenceWindowAgainstHeld(prev, window));
       deepLinkWindowHandledRef.current = !local.reachesTail;
       setOlderCursor(local.startReached ? null : window[0].id);
       setHistoricalWindow(!local.reachesTail);
@@ -3893,7 +3976,7 @@ export const ChatPage: React.FC = () => {
         // normal pinned/follow behavior. Rows a saved window showed keep their
         // id, so the target stays where the reader sees it.
         if (painted) for (const row of window) savedRowsRef.current.add(row);
-        setMessages(window);
+        setMessages((prev) => fenceWindowAgainstHeld(prev, window));
         const reachesHistoricalWindow = Boolean(res.next_after_id);
         deepLinkWindowHandledRef.current = reachesHistoricalWindow;
         setOlderCursor(res.next_before_id ?? null);
@@ -4034,7 +4117,7 @@ export const ChatPage: React.FC = () => {
         const windowRows = res.messages.filter(isTranscriptMessage);
         if (windowRows.length === 0) return;
         if (claimSnapshot()) {
-          setMessages(windowRows);
+          setMessages((prev) => fenceWindowAgainstHeld(prev, windowRows));
           const reachesHistoricalWindow = Boolean(res.next_after_id);
           setOlderCursor(res.next_before_id ?? null);
           setHistoricalWindow(reachesHistoricalWindow);
@@ -4296,7 +4379,6 @@ export const ChatPage: React.FC = () => {
   const details = botConversation
     ? conversationDetails(conversationBot?.hide_details ?? true, showAgentActivity)
     : { executionProcess: showAgentActivity, harnessMessages: true, backgroundTasks: true };
-  const transcriptScrollRef = useRef<HTMLDivElement | null>(null);
   const handleLoadFindAroundWindow = useCallback(
     (windowSlice: { messages: WorkbenchMessage[]; nextBeforeId: string | null; historicalWindow: boolean }) => {
       // Advance transcript snapshot ownership so any in-flight close-time reloadLatestMessages
@@ -4304,7 +4386,7 @@ export const ChatPage: React.FC = () => {
       if (sessionIdRef.current) {
         beginTranscriptSnapshotRead(sessionIdRef.current)();
       }
-      setMessages(windowSlice.messages);
+      setMessages((prev) => fenceWindowAgainstHeld(prev, windowSlice.messages));
       deepLinkWindowHandledRef.current = windowSlice.historicalWindow;
       setOlderCursor(windowSlice.nextBeforeId);
       setHistoricalWindow(windowSlice.historicalWindow);
@@ -4898,6 +4980,9 @@ export const ChatPage: React.FC = () => {
           showHarnessMessages={details.harnessMessages}
             activity={transcriptActivity}
             footer={transcriptFooter}
+            visitRevisions={visitRevisions}
+            onRevisionShown={handleRevisionShown}
+            surfaceVisible={!reviseLatestEnabled || chatSurfaceVisible}
           />
         </ToolRewriteProvider>
         <ActivityStrip
