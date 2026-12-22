@@ -290,10 +290,11 @@ def _advance(record, *, open_source=None):
             journal.retire_version(record.get('connection_file'))
     elif phase == 'artifacts':
         from vibe.browser_channel_identity import _key_path as browser_key_path
+        from vibe.mail_identity import mail_key_path
 
         with config_file_lock():
             for path in (remote._pending_pairing_path(), personal_claims._marker(), personal_claims._marker(True),
-                         binding_health._path(), local._identity_path(), browser_key_path()):
+                         binding_health._path(), local._identity_path(), browser_key_path(), mail_key_path()):
                 path.unlink(missing_ok=True)
     elif phase == 'address':
         instance_address._state_path().unlink(missing_ok=True)

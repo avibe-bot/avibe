@@ -358,6 +358,11 @@ WINDOWS_STARTUP_PRELOAD_PATHS = frozenset({
     'vibe/system_secrets.py',
     'tests/test_restart_startup_exit.py',
 })
+# Mail slots and pipe handling need native Windows proof, not the browser portfolio.
+WINDOWS_MAIL_CUSTODY_PATHS = frozenset({
+    'vibe/mail_custody.py', 'vibe/mail_identity.py',
+    'tests/test_mail_custody.py', 'tests/test_mail_identity.py', 'tests/fixtures/avault/mail_v1.json',
+})
 
 
 def matches_windows_service_start(path: str) -> bool:
@@ -574,6 +579,9 @@ def selected(scope: Scope) -> tuple[set[str], set[str]]:
         extra_jobs = extra_jobs | {'windows-agent'}
     if any(p in WINDOWS_STARTUP_PRELOAD_PATHS for p in paths):
         groups = groups | {'windows-startup-preload'}
+        extra_jobs = extra_jobs | {'windows-control-ipc'}
+    if not WINDOWS_MAIL_CUSTODY_PATHS.isdisjoint(paths):
+        groups = groups | {'windows-mail-custody'}
         extra_jobs = extra_jobs | {'windows-control-ipc'}
     linux_jobs = linux_jobs_for_scope(scope, paths, extra_jobs)
     return groups, linux_jobs | extra_jobs
