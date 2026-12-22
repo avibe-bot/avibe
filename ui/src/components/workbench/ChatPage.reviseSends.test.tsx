@@ -871,6 +871,65 @@ describe('ChatPage revise-latest sends (held_revision + seen_revisions)', () => 
     expect(new Set(allSentIds().filter((id) => id.startsWith('m_'))).size).toBe(25);
   });
 
+  it('B4c drains remaining >20 shown revisions for the old session after an ordinary mark-read settles post-switch', async () => {
+    vi.useFakeTimers();
+    const observed = installObserverHarness();
+    const rows = Array.from({ length: 25 }, (_, i) => revRow(`m_${i}`));
+    mocks.api.getSessionBootstrap.mockImplementation(async (sid: string) => ({
+      ...makeBootstrap(sid === BOT_SESSION ? rows : []),
+      session: makeSession(sid),
+    }));
+    let resolveOrdinary!: (v: boolean) => void;
+    mocks.inbox.markRead.mockImplementation(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveOrdinary = resolve;
+        }),
+    );
+
+    let goTo!: (path: string) => void;
+    function Switcher() {
+      goTo = useNavigate();
+      return <ChatPage />;
+    }
+    const view = render(
+      <MemoryRouter initialEntries={[`/chat/${BOT_SESSION}`]}>
+        <Routes>
+          <Route path="/chat/:sessionId" element={<Switcher />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+    await flushMicrotasks();
+    seeAll(observed);
+
+    // Ordinary mark-read fires and claims the first 20 (cancelling the standalone timer).
+    mocks.inbox.unreadBySession = { [BOT_SESSION]: 1 };
+    view.rerender(
+      <MemoryRouter initialEntries={[`/chat/${BOT_SESSION}`]}>
+        <Routes>
+          <Route path="/chat/:sessionId" element={<Switcher />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+    await flushMicrotasks();
+    expect(mocks.inbox.markRead).toHaveBeenCalledTimes(1);
+
+    // User switches away before ordinary mark-read finishes.
+    act(() => {
+      goTo('/chat/ses_other');
+    });
+    await flushMicrotasks();
+
+    // Ordinary mark-read now succeeds -> remaining 5 drain to BOT_SESSION via standalone mark_read:false.
+    await act(async () => {
+      resolveOrdinary(true);
+    });
+    await flushMicrotasks();
+    expect(mocks.api.markSessionRead).toHaveBeenCalledTimes(1);
+    expect(mocks.api.markSessionRead.mock.calls[0][0]).toBe(BOT_SESSION);
+    expect(new Set(allSentIds().filter((id) => id.startsWith('m_'))).size).toBe(25);
+  });
+
   it('B5 retries a failed standalone seen_revisions call silently on the next return to the window without looping', async () => {
     vi.useFakeTimers();
     const observed = installObserverHarness();

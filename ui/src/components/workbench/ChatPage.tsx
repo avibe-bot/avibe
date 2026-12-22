@@ -4072,8 +4072,9 @@ export const ChatPage: React.FC = () => {
     }
     const refused = refusedReadRef.current;
     if (refused?.sessionId === sessionId && refused.count === count) return;
+    const seenRows = messagesRef.current;
     const seenBatch = reviseLatestEnabled
-      ? visitRevisions.takeUnsentSeenRevisions(messagesRef.current)
+      ? visitRevisions.takeUnsentSeenRevisions(seenRows)
       : null;
     if (seenBatch && seenBatch.entries.length > 0) {
       cancelSeenRevisionsTimer();
@@ -4084,8 +4085,9 @@ export const ChatPage: React.FC = () => {
         : markInboxRead(sessionId);
     void markPromise.then((applied) => {
       seenBatch?.finish(applied);
-      if (applied && seenBatch && seenBatch.entries.length > 0 && sessionId === sessionIdRef.current) {
-        scheduleSeenRevisionsFlushRef.current();
+      if (applied && seenBatch && seenBatch.entries.length > 0) {
+        const nextRows = sessionId === sessionIdRef.current ? messagesRef.current : seenRows;
+        flushSeenRevisions(sessionId, visitRevisions, nextRows);
       }
       if (!applied) refusedReadRef.current = { sessionId, count };
       else {
@@ -4112,6 +4114,7 @@ export const ChatPage: React.FC = () => {
     reviseLatestEnabled,
     visitRevisions,
     cancelSeenRevisionsTimer,
+    flushSeenRevisions,
   ]);
 
   const handleJumpToUnread = useCallback(() => {
