@@ -139,7 +139,7 @@ def main():
     parser.add_argument("binary", type=Path)
     binary = parser.parse_args().binary.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="mail-interop-") as directory:
-        root = Path(directory)
+        root = Path(directory).resolve()
         store = root / "vault"
         store.mkdir(mode=0o700)
         master = store / "machine.key"

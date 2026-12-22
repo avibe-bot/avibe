@@ -4,6 +4,10 @@ call via asyncio.to_thread from the controller loop.
 The machine-sealed slot belongs to an origin and instance, not a credential
 rotation. Epoch and device binding fence its *use*. Callers own the additional
 owner, switch, hold, lease and directory checks around network operations.
+
+Writers always acquire _registration_lock() BEFORE config_file_lock(). Never
+hold config_file_lock() when calling create_candidate, install_candidate,
+drop_candidate, clear_current or retire_foreign_slot.
 """
 
 from __future__ import annotations
@@ -35,6 +39,10 @@ _MAX_STATE_BYTES = 16_384
 
 class MailIdentityUnavailableError(RuntimeError):
     """No reliable, live mail identity. Never infer an empty slot from an error."""
+
+
+class MailForeignSlotError(MailIdentityUnavailableError):
+    """Valid nonempty state belongs to another pairing. Retiring it requires explicit consent."""
 
 
 class MailStateConflictError(MailIdentityUnavailableError):
@@ -151,30 +159,42 @@ def _read_file() -> bytes | None:
     return raw
 
 
+def _slots(raw: bytes | None) -> tuple[custody.MailSlot | None, custody.MailSlot | None]:
+    """Validate against the file's own binding before deciding whether it is foreign."""
+    if raw is None:
+        return None, None
+    saved = custody.parse_document(raw)
+    if (not isinstance(saved, dict)
+            or saved.keys() != {"schema", "backend_origin", "instance_id", "current", "candidate"}
+            or type(saved["schema"]) is not int or saved["schema"] != 1):
+        raise MailIdentityUnavailableError()
+    origin = custody.validate_backend_origin(saved["backend_origin"])
+    instance = custody.validate_instance_id(saved["instance_id"])
+    current = custody.MailSlot.from_wire(saved["current"]) if saved["current"] is not None else None
+    candidate = custody.MailSlot.from_wire(saved["candidate"]) if saved["candidate"] is not None else None
+    for slot in (current, candidate):
+        if slot and (slot.backend_origin, slot.instance_id) != (origin, instance):
+            raise MailIdentityUnavailableError()
+    if current and candidate and current.key_id == candidate.key_id:
+        raise MailIdentityUnavailableError()
+    return current, candidate
+
+
+def _foreign(scope: MailScope, slot: custody.MailSlot | None) -> bool:
+    return slot is not None and (slot.backend_origin, slot.instance_id) != (scope.backend_origin, scope.instance_id)
+
+
 def _snapshot(scope: MailScope, raw: bytes | None) -> MailKeySnapshot:
-    current = candidate = None
-    if raw is not None:
-        saved = custody.parse_document(raw)
-        if (not isinstance(saved, dict)
-                or saved.keys() != {"schema", "backend_origin", "instance_id", "current", "candidate"}
-                or type(saved["schema"]) is not int or saved["schema"] != 1
-                or (saved["backend_origin"], saved["instance_id"]) != (scope.backend_origin, scope.instance_id)):
-            raise MailIdentityUnavailableError()
-        if saved["current"] is not None:
-            current = custody.MailSlot.from_wire(saved["current"])
-        if saved["candidate"] is not None:
-            candidate = custody.MailSlot.from_wire(saved["candidate"])
-        for slot in (current, candidate):
-            if slot and (slot.backend_origin, slot.instance_id) != (scope.backend_origin, scope.instance_id):
-                raise MailIdentityUnavailableError()
-        if current and candidate and current.key_id == candidate.key_id:
-            raise MailIdentityUnavailableError()
+    current, candidate = _slots(raw)
+    # An empty file has no key to lose. Its original bytes still participate in CAS.
+    if _foreign(scope, current or candidate):
+        raise MailForeignSlotError()
     binding = [scope.backend_origin, scope.instance_id, scope.pairing_epoch, scope.device_binding]
     revision = hashlib.sha256(json.dumps(binding, separators=(",", ":")).encode("ascii") + b"\0" + (raw or b"")).hexdigest()
     return MailKeySnapshot(scope, current, candidate, revision)
 
 
-def _live(config: V2Config | None, *, db=None) -> tuple[MailKeySnapshot, str]:
+def _live(config: V2Config | None, *, db=None) -> tuple[MailScope, str]:
     # A supplied config is an additional guard, never authority to use an old pairing.
     if reset_in_progress():
         raise MailIdentityUnavailableError()
@@ -184,61 +204,77 @@ def _live(config: V2Config | None, *, db=None) -> tuple[MailKeySnapshot, str]:
         raise MailStateConflictError()
     if _pairing_retired(binding=scope.device_binding, epoch=scope.pairing_epoch, db=db):
         raise MailIdentityUnavailableError()
-    snapshot = _snapshot(scope, _read_file())
-    if reset_in_progress():
-        raise MailIdentityUnavailableError()
-    return snapshot, str(live.agents.avault.cli_path or "avault")
+    return scope, str(live.agents.avault.cli_path or "avault")
+
+
+@contextmanager
+def _locked_state(config: V2Config | None, *, db=None):
+    """Serialize with pairing publication/reset; never hold this lock over avault I/O."""
+    try:
+        with config_file_lock():
+            scope, helper = _live(config, db=db)
+            raw = _read_file()
+            if reset_in_progress():
+                raise MailIdentityUnavailableError()
+            yield scope, helper, raw
+    except MailIdentityUnavailableError:
+        raise
+    except (OSError, RuntimeError, ValueError, TypeError, AttributeError, SQLAlchemyError, SQLiteError):
+        raise MailIdentityUnavailableError() from None
 
 
 @contextmanager
 def _checked(config: V2Config | None, expected: MailKeySnapshot | None = None, *, active_only=False, db=None):
-    """Serialize with pairing publication/reset; never hold this lock over avault I/O."""
     try:
-        with config_file_lock():
-            actual, helper = _live(config, db=db)
+        with _locked_state(config, db=db) as (scope, helper, raw):
+            actual = _snapshot(scope, raw)
             if active_only:
                 if (expected is None or actual.current is None
                         or actual.scope != expected.scope or actual.current != expected.current):
                     raise MailStateConflictError()
             elif expected is not None and actual != expected:
                 raise MailStateConflictError()
-            yield actual, helper
+            yield actual, helper, raw
     except MailStateConflictError:
         raise
-    except (OSError, RuntimeError, ValueError, TypeError, AttributeError, SQLAlchemyError, SQLiteError):
+    except MailIdentityUnavailableError:
         if expected is not None:
             raise MailStateConflictError() from None
-        raise MailIdentityUnavailableError() from None
+        raise
 
 
 def _publish(
-    expected: MailKeySnapshot, current: custody.MailSlot | None, candidate: custody.MailSlot | None,
+    scope: MailScope, previous: bytes | None, current: custody.MailSlot | None, candidate: custody.MailSlot | None,
 ) -> MailKeySnapshot:
     """Both writer locks are held. Check the unpublished state and the last disk snapshot."""
     path = mail_key_path()
     raw = json.dumps({
-        "schema": 1, "backend_origin": expected.scope.backend_origin, "instance_id": expected.scope.instance_id,
+        "schema": 1, "backend_origin": scope.backend_origin, "instance_id": scope.instance_id,
         "current": current.to_wire() if current else None, "candidate": candidate.to_wire() if candidate else None,
     }, separators=(",", ":")).encode("ascii")
     if len(raw) > _MAX_STATE_BYTES:
         raise MailIdentityUnavailableError()
-    updated = _snapshot(expected.scope, raw)
+    updated = _snapshot(scope, raw)
 
     def before_replace():
-        if reset_in_progress() or _snapshot(expected.scope, _read_file()) != expected:
+        if reset_in_progress() or _read_file() != previous:
             raise MailStateConflictError()
 
     if os.name == "nt":
         # A generic mkstemp would inherit the shared state directory's ACL.
         fd, temporary = private_fs.windows_security().create_private_temporary_file(path)
+        descriptor: int | None = fd
         try:
             with os.fdopen(fd, "wb") as stream:
+                descriptor = None
                 stream.write(raw)
                 stream.flush()
                 os.fsync(stream.fileno())
             before_replace()
             replace_snapshot(temporary, path)
         finally:
+            if descriptor is not None:
+                os.close(descriptor)
             temporary.unlink(missing_ok=True)
     else:
         write_atomic(path, raw, before_replace=before_replace)
@@ -246,20 +282,29 @@ def _publish(
 
 
 def read_snapshot(*, config: V2Config | None = None, db=None) -> MailKeySnapshot:
-    """Read the live pairing and private slots; only an absent file means uninitialized."""
-    with _checked(config, db=db) as (snapshot, _):
+    """Read the live pairing and private slots. An absent or valid empty file has no identity."""
+    with _checked(config, db=db) as (snapshot, _, _):
         return snapshot
 
 
+def retire_foreign_slot(*, config: V2Config | None = None) -> MailKeySnapshot:
+    """Only after consent to lose held letters for another binding. Call outside config_file_lock()."""
+    with _registration_lock(), _locked_state(config) as (scope, _, raw):
+        current, candidate = _slots(raw)
+        if not _foreign(scope, current or candidate):
+            raise MailStateConflictError()
+        return _publish(scope, raw, None, None)
+
+
 def create_candidate(*, config: V2Config | None = None) -> MailKeySnapshot:
-    """Save one candidate beside the current key before any registration attempt."""
+    """Save one candidate before registration. Call outside config_file_lock()."""
     with _registration_lock():
-        with _checked(config) as (snapshot, helper):
+        with _checked(config) as (snapshot, helper, _):
             if snapshot.candidate:
                 raise MailCandidateExistsError()
         candidate = custody.provision(helper, backend_origin=snapshot.scope.backend_origin, instance_id=snapshot.scope.instance_id)
-        with _checked(config, snapshot):
-            return _publish(snapshot, snapshot.current, candidate)
+        with _checked(config, snapshot) as (_, _, raw):
+            return _publish(snapshot.scope, raw, snapshot.current, candidate)
 
 
 def attest_snapshot(
@@ -268,7 +313,7 @@ def attest_snapshot(
     """Call immediately before each registration attempt, including retries. Never cache the proof."""
     if snapshot is None or target not in ("current", "candidate"):
         raise MailStateConflictError()
-    with _checked(config, snapshot) as (saved, helper):
+    with _checked(config, snapshot) as (saved, helper, _):
         slot = saved.current if target == "current" else saved.candidate
         if slot is None:
             raise MailStateConflictError()
@@ -278,34 +323,34 @@ def attest_snapshot(
 
 
 def install_candidate(expected: MailKeySnapshot, *, config: V2Config | None = None) -> MailKeySnapshot:
-    """Promote only the exact candidate confirmed by the directory."""
+    """Promote only the exact directory-confirmed candidate. Call outside config_file_lock()."""
     if expected.candidate is None:
         raise MailStateConflictError()
-    with _registration_lock(), _checked(config, expected):
-        return _publish(expected, expected.candidate, None)
+    with _registration_lock(), _checked(config, expected) as (_, _, raw):
+        return _publish(expected.scope, raw, expected.candidate, None)
 
 
 def drop_candidate(expected: MailKeySnapshot, *, config: V2Config | None = None) -> MailKeySnapshot:
-    """Discard a definitively refused candidate, not an uncertain registration."""
+    """Discard only after a definitive refusal. Call outside config_file_lock()."""
     if expected.candidate is None:
         raise MailStateConflictError()
-    with _registration_lock(), _checked(config, expected):
-        return _publish(expected, expected.current, None)
+    with _registration_lock(), _checked(config, expected) as (_, _, raw):
+        return _publish(expected.scope, raw, expected.current, None)
 
 
 def clear_current(expected: MailKeySnapshot, *, config: V2Config | None = None) -> MailKeySnapshot:
-    """Explicit local retirement only. Ordinary mail switch-off retains the receive key."""
+    """Explicit retirement, not ordinary switch-off. Call outside config_file_lock()."""
     if expected.current is None or expected.candidate is not None:
         raise MailStateConflictError()
-    with _registration_lock(), _checked(config, expected):
-        return _publish(expected, None, None)
+    with _registration_lock(), _checked(config, expected) as (_, _, raw):
+        return _publish(expected.scope, raw, None, None)
 
 
 def seal_letter(
     expected: MailKeySnapshot, *, recipient: custody.MailRecipient, letter_id: str, content: bytes,
     config: V2Config | None = None,
 ) -> str:
-    with _checked(config, expected, active_only=True) as (saved, helper):
+    with _checked(config, expected, active_only=True) as (saved, helper, _):
         slot = saved.current
     sealed = custody.seal(helper, slot=slot, recipient=recipient, letter_id=letter_id, content=content)
     with _checked(config, expected, active_only=True):
@@ -313,11 +358,12 @@ def seal_letter(
 
 
 def open_letter(
-    expected: MailKeySnapshot, *, addressed_key_id: object, letter: object = None,
+    expected: MailKeySnapshot, *, addressed_key_id: object, letter: object = custody._UNSET,
     raw_letter_json: str | bytes | None = None, config: V2Config | None = None,
 ) -> custody.MailOpenResult:
     """Only the active key of a matched pull. Recheck the lease before disposition or release."""
-    with _checked(config, expected, active_only=True) as (saved, helper):
+    custody._validate_letter_args(letter, raw_letter_json)
+    with _checked(config, expected, active_only=True) as (saved, helper, _):
         slot = saved.current
     if type(addressed_key_id) is not str or addressed_key_id != slot.key_id:
         raise custody.MailAddressingMismatchError()

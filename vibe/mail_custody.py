@@ -33,6 +33,9 @@ _ENCODED = re.compile(r"[A-Za-z0-9_-]+")
 _LETTER_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 _ORIGIN = re.compile(r"https://(\[[0-9a-f:.]+\]|[a-z0-9.-]+)(?::([1-9][0-9]{0,4}))?/?", re.ASCII | re.I)
 _DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_INSTANCE_CONTENT_MAX = 49_152
+_GATEWAY_CONTENT_MAX = 1_048_576
+_UNSET = object()
 _GATEWAY = "smtp.avibe.email"
 
 
@@ -309,8 +312,7 @@ def attest(configured_path: str, slot: MailSlot) -> str:
 def seal(
     configured_path: str, *, slot: MailSlot, recipient: MailRecipient, letter_id: str, content: bytes,
 ) -> str:
-    # Rust also enforces the narrower A2 kind-1 content limit inside the frame.
-    if type(content) is not bytes or not 1 <= len(content) <= 65_536 or slot.instance_id == recipient.instance_id:
+    if type(content) is not bytes or not 1 <= len(content) <= _INSTANCE_CONTENT_MAX or slot.instance_id == recipient.instance_id:
         raise MailCustodyError()
     result = _call(configured_path, "seal", {
         "slot": slot.to_wire(), "recipient": recipient.to_wire(),
@@ -355,15 +357,26 @@ def _open_result(result: dict, slot: MailSlot) -> MailOpenResult:
         raise MailCustodyError()
     decode_field(result["sender_sign_key"], 32)
     decode_field(result["sender_key_id"], 32)
-    content = _decode(result["content"], 65_536 if kind == 1 else 1_048_576)
+    content = _decode(result["content"], _INSTANCE_CONTENT_MAX if kind == 1 else _GATEWAY_CONTENT_MAX)
+    if not content:
+        raise MailCustodyError()
     return MailOpenOpened(kind, sender, seal_key, result["sender_sign_key"], result["sender_key_id"], content)
+
+
+def _validate_letter_args(letter: object, raw_letter_json: str | bytes | None) -> None:
+    # Caller mistakes are never evidence against a letter. Explicit letter=None is A3.2 null.
+    if (letter is _UNSET) == (raw_letter_json is None):
+        raise TypeError("Supply exactly one of letter and raw_letter_json")
+    if raw_letter_json is not None and type(raw_letter_json) not in (str, bytes):
+        raise TypeError("raw_letter_json must be str or bytes")
 
 
 def open_letter(
     configured_path: str, *, slot: MailSlot, addressed_key_id: object,
-    letter: object = None, raw_letter_json: str | bytes | None = None,
+    letter: object = _UNSET, raw_letter_json: str | bytes | None = None,
 ) -> MailOpenResult:
     """Only for a complete, attributable pull. Never try another key on failure."""
+    _validate_letter_args(letter, raw_letter_json)
     if type(addressed_key_id) is not str or addressed_key_id != slot.key_id:
         raise MailAddressingMismatchError()
     filtered = filter_untrusted_letter(raw_letter_json if raw_letter_json is not None else letter)

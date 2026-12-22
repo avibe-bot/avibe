@@ -2073,6 +2073,9 @@ jobs:
       - name: Verify owner-private Model Hub state
         run: python -m pytest tests/test_private_fs.py tests/test_model_hub_state_private.py -q -ra
 
+      - name: Verify mail custody pipes and owner-private mail identity on Windows
+        run: python -m pytest tests/test_mail_custody.py tests/test_mail_identity.py -q -ra
+
       - uses: ./.github/actions/device-test-seed
       - name: Verify shared publication leases on native Windows
         shell: pwsh
