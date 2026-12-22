@@ -240,6 +240,8 @@ def _advance(record, *, open_source=None):
     from core import device_channel_release
     from storage import device_registry
     from storage.models import (instance_address_clearings, instance_address_clearing_receipts,
+                                mail_addresses, mail_changes, mail_decisions, mail_held, mail_open_limits, mail_outbox,
+                                mail_peer_refs, mail_pins, mail_retired_keys,
                                 remote_access_authorizations, remote_device_sessions)
     from sqlalchemy import select
     from storage.db import get_cached_sqlite_engine
@@ -265,6 +267,18 @@ def _advance(record, *, open_source=None):
         with get_cached_sqlite_engine().begin() as conn:
             generations = set(conn.scalars(select(remote_device_sessions.c.binding).distinct()))
             conn.execute(remote_access_authorizations.delete())
+            # A new pairing must not inherit correspondents, wire references,
+            # delivery work or replay decisions. Already admitted mail stays.
+            # Keep a detached receipt with the local history, never an address,
+            # key, binding or retry payload. A replay of reset is idempotent.
+            conn.execute(mail_outbox.update().where(mail_outbox.c.state.in_(("waiting", "held")))
+                         .values(state="failed", reason="pairing_reset"))
+            conn.execute(mail_outbox.update().where(mail_outbox.c.backend_origin.is_not(None)).values(
+                backend_origin=None, local_instance_id=None, peer_json=None, target_id=None,
+                wire_parent=None, wire_thread=None))
+            for table in (mail_addresses, mail_changes, mail_decisions, mail_held, mail_open_limits,
+                          mail_peer_refs, mail_pins, mail_retired_keys):
+                conn.execute(table.delete())
         for generation in generations | {record['registry']}:
             epoch = pairing_epoch(cfg) if generation == record['registry'] else None
             device_registry.retire_binding(generation, epoch=epoch, now=int(time.time()))
