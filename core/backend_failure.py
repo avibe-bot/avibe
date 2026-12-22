@@ -131,7 +131,7 @@ def _dispatcher_owns_failed_start(context: Any, request: Any) -> bool:
         and spec.get("source_kind") == "agent"
         and sender and sender == spec.get("callback_session_id")
         and target and target != sender
-        and not is_bot_session_id(sender) and not is_bot_session_id(target)
+        and not is_bot_session_id(target)
         and backend_dispatch_attempted(source) is False
     )
 
