@@ -316,6 +316,40 @@ def test_unconfirmed_bot_queue_dismissal_is_scoped_durable_and_never_redispatche
         assert saved["version"] == item["version"] + 1
 
 
+@pytest.mark.parametrize("path", ["session", "bots", "authority"])
+def test_wait_view_failure_preserves_bot_access_checks(installed_state, monkeypatch, caplog, path):
+    from core.session_turns import SessionTurnManager
+    from storage import message_deliveries, quota_waits
+    from tests.test_quota_waits import _enable
+
+    sid = "ses_visible"
+    dispatch = AsyncMock(return_value={"status_code": 202, "body": {}})
+    monkeypatch.setattr(internal_client, "dispatch_async", dispatch)
+    client = signed_client(installed_state, "member")
+    assert call(client, "POST", f"/api/sessions/{sid}/messages", json={"text": "hello"}).status_code == 202
+    with create_sqlite_engine().begin() as conn:
+        _enable(conn)
+        row = message_deliveries.get_delivery(conn, dispatch.await_args.args[0]["user_message_id"])
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("private view failure")
+
+    monkeypatch.setattr(quota_waits, "pending_heads", fail)
+    if path == "authority":
+        with create_sqlite_engine().connect() as conn:
+            assert SessionTurnManager._remote_delivery_execution_denial(conn, row) is None
+            monkeypatch.setattr(remote_access, "_browser_session_is_revoked", lambda *_args, **_kwargs: True)
+            assert SessionTurnManager._remote_delivery_execution_denial(conn, row) == "remote_chat_access_forbidden"
+    else:
+        response = call(client, "GET", "/api/bots" if path == "bots" else f"/api/sessions/{sid}")
+        assert response.status_code == 200
+        payload = response.get_json()
+        if path == "bots":
+            payload = next(item for item in payload["bots"] if item["session_id"] == sid)
+        assert "waiting_for_quota" not in payload
+    assert caplog.text.count("Quota wait view unavailable") == 1 and "private view failure" not in caplog.text
+
+
 def test_quota_owner_keeps_only_the_original_shared_bot_access(installed_state, monkeypatch):
     from core.session_turns import SessionTurnManager
     from storage import message_deliveries as store, quota_continuations as quota

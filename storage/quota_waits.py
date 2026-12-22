@@ -1,6 +1,7 @@
 """A read-only view of the current quota wait, never of a Run's last error."""
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timezone
 from typing import Any, Iterable
 
@@ -23,6 +24,16 @@ def candidates(conn: Connection, limit: int) -> list[str]:
     return list(conn.scalars(select(c.session_id).where(
         c.dedupe_key >= "quota:", c.dedupe_key < "quota;", literal_column("+message_deliveries.state").in_(("queued", "claimed")),
     ).limit(limit)))
+
+
+def visible_heads(conn: Connection, session_ids: Iterable[str], *, now: datetime | None = None,
+                  context=None) -> dict[str, dict[str, Any]]:
+    """Display only. Expiry must use pending_heads directly: an unknown wait is not an absent wait."""
+    try:
+        return pending_heads(conn, session_ids, now=now, context=context)
+    except Exception:
+        logging.getLogger(__name__).warning("Quota wait view unavailable for Sessions")
+        return {}
 
 
 def pending_heads(conn: Connection, session_ids: Iterable[str], *, now: datetime | None = None,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -315,7 +316,7 @@ class Roster:
 
     def _live_peer_ids(self, sids: list[str]) -> set[str]:
         """Rank old peers by membership only; hydrate state for the winners."""
-        live = set(quota_waits.pending_heads(self.conn, sids, now=self.now))
+        live = set(quota_waits.visible_heads(self.conn, sids, now=self.now))
         for chunk in _chunks(sids, _IN_BATCH_SIZE):
             keys = _placeholders(len(chunk))
             for predicate in ("state in ('starting', 'active')", "state = 'waiting'"):
@@ -399,7 +400,7 @@ class Roster:
         # Only Who projects waits. The board uses live_state directly for digest freshness.
         # pending_heads excludes starting/active Turns; a wait outranks a generic Run.
         wanted = [sid for sid in sids if sid and sid not in batch.live_states]
-        for sid, wait in quota_waits.pending_heads(self.conn, wanted, now=self.now).items():
+        for sid, wait in quota_waits.visible_heads(self.conn, wanted, now=self.now).items():
             batch.quota_waits[sid] = wait
             batch.live_states[sid] = ("waiting_for_quota", wait["since"])
         self._prefetch_live_states(sids, batch)
@@ -1225,17 +1226,22 @@ class Roster:
             return self.query(sql, sender)
         # Old activity timestamps do not rule out a Turn still in progress. Probe
         # the same Session-keyed live indexes as live_state, without hydrating rows.
-        quota_peer = ""
-        if quota_auto_continue_enabled(self.conn):
-            quota_peer = " OR EXISTS (SELECT 1 FROM message_deliveries WHERE dedupe_key='quota:' || s.id)"
-        return self.query(
+        filtered = (
             sql + " AND (coalesce(s.last_active_at,s.created_at)>=? OR EXISTS (SELECT 1 FROM session_turns "
             "WHERE session_id=s.id AND state in ('starting', 'active')) OR EXISTS (SELECT 1 FROM session_turns "
             "WHERE session_id=s.id AND state='waiting') OR EXISTS (SELECT 1 FROM agent_runs WHERE session_id=s.id "
-            f"AND status in ('queued','pending','running','processing') AND {_TURN_RUN}){quota_peer})",
-            sender,
-            active_since,
+            f"AND status in ('queued','pending','running','processing') AND {_TURN_RUN})"
         )
+        if quota_auto_continue_enabled(self.conn):
+            try:
+                # Consume the cursor here: even a later row can fail the optional subquery.
+                return list(self.query(
+                    filtered + " OR EXISTS (SELECT 1 FROM message_deliveries WHERE dedupe_key='quota:' || s.id))",
+                    sender, active_since,
+                ))
+            except Exception:
+                logging.getLogger(__name__).warning("Quota wait view unavailable for peers")
+        return self.query(filtered + ")", sender, active_since)
 
     def bot(self, bot, *, detail, all_rows, _batch: _DetailBatch | None = None):
         sid = bot.session_id
@@ -1294,7 +1300,11 @@ class Roster:
         }
         recent = set(activity)
 
-        live = set(quota_waits.candidates(self.conn, ALL_LIMIT + len(self.bots) + 1))
+        try:
+            live = set(quota_waits.candidates(self.conn, ALL_LIMIT + len(self.bots) + 1))
+        except Exception:
+            logging.getLogger(__name__).warning("Quota wait view unavailable for roster candidates")
+            live = set()
         # Match the live-only partial indexes; terminal history is never visited.
         for predicate in ("state in ('starting', 'active')", "state = 'waiting'"):
             live.update(

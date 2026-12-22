@@ -7552,10 +7552,14 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
 
             if quota_auto_continue_enabled(conn):
                 c = message_deliveries.c
-                held = set(conn.execute(select(c.session_id, c.id).where(
-                    c.id.in_({leader for _, leader in waits}), c.state.in_(("queued", "claimed")),
-                    c.dedupe_key == "quota:" + c.session_id,
-                )))
+                try:
+                    held = set(conn.execute(select(c.session_id, c.id).where(
+                        c.id.in_({leader for _, leader in waits}), c.state.in_(("queued", "claimed")),
+                        c.dedupe_key == "quota:" + c.session_id,
+                    )))
+                except Exception:
+                    logger.warning("Quota wait view unavailable for Runs")
+                    held = set()
                 for run, leader in waits:
                     if (run["session_id"], leader) in held:
                         run["wait_state"] = "waiting_for_quota"

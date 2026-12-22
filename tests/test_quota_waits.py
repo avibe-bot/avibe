@@ -87,7 +87,60 @@ def test_old_peer_with_only_a_wait_survives_both_who_filters(db):
     assert not list(roster.dispatch_peers("caller", active_since=cutoff))
 
 
-def test_wait_resets_idle_until_stop(managers):
+@pytest.mark.parametrize("path", ["detail", "live", "window", "peers"])
+def test_who_wait_view_failure_does_not_hide_base_rows(db, path, monkeypatch, caplog):
+    _enable(db)
+    session(db, "caller")
+    session(db, SID)
+    db.exec_driver_sql("INSERT INTO session_delegations VALUES ('caller',?,'m','r','answered',NULL,'now')", (SID,))
+    now = datetime.now(timezone.utc)
+    _turn(db, SID, outcome=None, at=now)
+    roster = Roster(db, "caller", now)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("private view failure")
+
+    if path == "window":
+        monkeypatch.setattr(quota_waits, "candidates", fail)
+        assert SID in roster._activity_sets(AT)[2]
+    elif path == "peers":
+        query = roster.query
+        monkeypatch.setattr(roster, "query", lambda sql, *args: fail() if "dedupe_key" in sql else query(sql, *args))
+        assert [row["id"] for row in roster.dispatch_peers("caller", active_since=AT)] == [SID]
+    else:
+        monkeypatch.setattr(quota_waits, "pending_heads", fail)
+        if path == "live":
+            assert roster._live_peer_ids([SID]) == {SID}
+        else:
+            assert roster.detail(SID)["state"] == "running"
+    assert caplog.text.count("Quota wait view unavailable") == 1 and "private view failure" not in caplog.text
+
+
+def test_failed_owner_lookup_cannot_reserve_a_second_wait(managers, monkeypatch, caplog):
+    gate, _, engine, _, _ = managers
+    with engine.begin() as conn:
+        _enable(conn)
+    first, _ = asyncio.run(_activate(gate))
+    _cut(gate, first)
+    with engine.connect() as conn:
+        before = quota.pending(conn, SID)
+    assert before
+    second, _ = asyncio.run(_activate(gate, text="new message"))
+    with monkeypatch.context() as fault:
+        def unavailable(*args, **kwargs):
+            raise RuntimeError("unknown wait")
+
+        fault.setattr(quota, "pending", unavailable)
+        fault.setattr(quota, "reserve_input", lambda *a, **k: pytest.fail("reserved without confirming absence"))
+        _cut(gate, second)
+    with engine.connect() as conn:
+        assert quota.pending(conn, SID) == before
+        assert deliveries.get_turn(conn, second)["terminal_outcome"] == "failed"
+    assert f"Quota continuation reservation failed for Turn={second}" in caplog.text
+    assert "unknown wait" not in caplog.text
+
+
+def test_wait_resets_idle_until_stop(managers, monkeypatch):
     gate, _, engine, other, _ = managers
     with engine.begin() as conn:
         _enable(conn)
@@ -108,6 +161,13 @@ def test_wait_resets_idle_until_stop(managers):
         assert all("SEARCH message_deliveries" in p and "dedupe_key" in p for p in plans), plans
         assert "SEARCH session_turns" in plans[1] and "session_id=?" in plans[1], plans
     idle = {"follower": (turn, now - timedelta(hours=1))}
+    with monkeypatch.context() as fault:
+        def unavailable(*args, **kwargs):
+            raise RuntimeError("unknown wait")
+
+        fault.setattr(quota_waits, "pending_heads", unavailable)
+        with pytest.raises(RuntimeError, match="unknown wait"):
+            harness_delivery.expire_idle_task(other, run, now, idle)
     assert not harness_delivery.expire_idle_task(other, run, now, idle)
     assert not idle
     assert not harness_delivery.expire_idle_task(other, run, now + timedelta(minutes=8), idle)
