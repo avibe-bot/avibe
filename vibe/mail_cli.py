@@ -16,8 +16,13 @@ _SOURCE_FACTS = {
 }
 
 
+def _escape_char(ch: str) -> str:
+    escaped = json.dumps(ch)[1:-1]
+    return f"\\u{ord(ch):04x}" if escaped == ch else escaped
+
+
 def _safe_addr(addr: Any) -> str:
-    return "".join(json.dumps(ch)[1:-1] if unicodedata.category(ch) in _ESCAPED_CATEGORIES else ch for ch in str(addr))
+    return "".join(_escape_char(ch) if unicodedata.category(ch) in _ESCAPED_CATEGORIES else ch for ch in str(addr))
 
 
 def source_line(letter: dict) -> str:
@@ -154,7 +159,7 @@ def _quote(body: str) -> str:
     from core.agent_input import im_dispatch_text
 
     safe = "".join(
-        json.dumps(ch)[1:-1] if unicodedata.category(ch) == "Cc" and ch not in _BODY_KEEP_CC else ch
+        _escape_char(ch) if unicodedata.category(ch) == "Cc" and ch not in _BODY_KEEP_CC else ch
         for ch in body
     )
     return im_dispatch_text({}, safe)
@@ -162,7 +167,7 @@ def _quote(body: str) -> str:
 
 def _quote_subject(subject: str) -> str:
     raw = json.dumps(subject, ensure_ascii=False)
-    return "".join(json.dumps(ch)[1:-1] if unicodedata.category(ch) in _ESCAPED_CATEGORIES else ch for ch in raw)
+    return "".join(_escape_char(ch) if unicodedata.category(ch) in _ESCAPED_CATEGORIES else ch for ch in raw)
 
 
 def outcome_sentence(outcome: str, to_addr: str) -> str:
