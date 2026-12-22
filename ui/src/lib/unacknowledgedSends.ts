@@ -34,14 +34,6 @@ import type { SessionDraftAttachment } from './sessionDraftAttachmentsCache';
 
 export const UNACKNOWLEDGED_SEND_PREFIX = 'avibe.unacknowledged-send.v1.';
 
-export type UnacknowledgedBoundReply = {
-  sessionId: string;
-  messageId: string;
-  subject: string;
-  revision: string;
-  operationId: string;
-};
-
 export type UnacknowledgedSend = {
   version: 1;
   sessionId: string;
@@ -50,8 +42,6 @@ export type UnacknowledgedSend = {
   text: string;
   attachments: SessionDraftAttachment[];
   sentAt: number;
-  /** Present only when the in-flight send was a bound 找你 reply. */
-  boundReply?: UnacknowledgedBoundReply;
 };
 
 type SendStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem' | 'key' | 'length'>;
@@ -80,23 +70,6 @@ function keys(target: SendStorage, prefix: string): string[] {
   return found;
 }
 
-function isBoundReply(value: unknown): value is UnacknowledgedBoundReply {
-  if (!value || typeof value !== 'object') return false;
-  const candidate = value as Partial<UnacknowledgedBoundReply>;
-  return (
-    typeof candidate.sessionId === 'string'
-    && candidate.sessionId.length > 0
-    && typeof candidate.messageId === 'string'
-    && candidate.messageId.length > 0
-    && typeof candidate.subject === 'string'
-    && candidate.subject.trim().length > 0
-    && typeof candidate.revision === 'string'
-    && candidate.revision.trim().length > 0
-    && typeof candidate.operationId === 'string'
-    && candidate.operationId.length > 0
-  );
-}
-
 function parse(raw: string | null): UnacknowledgedSend | null {
   if (!raw) return null;
   try {
@@ -110,9 +83,18 @@ function parse(raw: string | null): UnacknowledgedSend | null {
       || typeof value.text !== 'string'
       || !Array.isArray(value.attachments)
       || typeof value.sentAt !== 'number'
-      || (value.boundReply !== undefined && !isBoundReply(value.boundReply))
     ) return null;
-    return value as UnacknowledgedSend;
+    // Ignore retired extra fields (e.g. legacy `boundReply`) so older stored
+    // records still restore their words and attachments as an ordinary draft.
+    return {
+      version: 1,
+      sessionId: value.sessionId,
+      clientId: value.clientId,
+      principal: value.principal,
+      text: value.text,
+      attachments: value.attachments,
+      sentAt: value.sentAt,
+    };
   } catch {
     return null;
   }
@@ -129,8 +111,11 @@ export function rememberSend(send: Omit<UnacknowledgedSend, 'version' | 'princip
   try {
     getSafeLocalStorage()?.setItem(keyOf(send.sessionId, send.clientId), JSON.stringify({
       version: 1,
-      ...send,
+      sessionId: send.sessionId,
+      clientId: send.clientId,
       principal,
+      text: send.text,
+      attachments: send.attachments,
       sentAt: Date.now(),
     } satisfies UnacknowledgedSend));
   } catch {

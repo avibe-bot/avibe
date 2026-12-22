@@ -76,7 +76,6 @@ HARNESS_MARKER = "[Harness:"
 RETRY_HARNESS_SOURCE = "retry"
 #: The line a dictated input carries, after its time and sender lines (``AgentInputMetadata.render``).
 VOICE_INPUT_LINE = "[Input: voice dictation; may contain speech-recognition errors]"
-ANSWER_INPUT_LINE = '[Answers: your message of {time}{separator} "{quote}"]'
 #: Body of a ``[Harness: Mail]`` notice (unread count at delivery).
 MAIL_NOTICE_TEXT = "Mailbox: {count} unread {noun}. `vibe mail read` prints them."
 
@@ -87,35 +86,48 @@ def mail_notice_text(count: int) -> str:
     return MAIL_NOTICE_TEXT.format(count=count, noun=noun)
 
 
-def answer_reference(created_at: str, text: str, *, subject: str | None = None) -> dict[str, str]:
-    """Freeze exactly one reference at admission, before later edits or closure."""
-    sent = datetime.fromisoformat(created_at.replace('Z', '+00:00'))
-    stamp = format_harness_time(sent.astimezone(), compact=True)
-    key = 'subject' if subject is not None else 'first_line'
-    candidates = (subject,) if subject is not None else text.splitlines()
-    quote = ''
-    for line in candidates:
-        cleaned = ''.join(c for c in line if unicodedata.category(c) not in ('Cc', 'Cf', 'Zl', 'Zp')).strip()
-        if cleaned:
-            quote = cleaned if len(cleaned) <= 80 else cleaned[:79].rstrip() + '…'
-            break
-    return {'time': stamp, key: quote.translate(str.maketrans({'"': "'", '[': '(', ']': ')', '\\': '/'}))}
+@dataclass(frozen=True)
+class OwnerReply:
+    """Verified snapshot references, never inferred from current Session history."""
+    case: str
+    slots: dict[str, Any]
 
+    @classmethod
+    def batch(cls, facts: Any) -> tuple[OwnerReply, ...]:
+        if not isinstance(facts, list):
+            return ()
+        replies = []
+        for fact in facts:
+            if not isinstance(fact, dict) or not isinstance(fact.get('sent'), str):
+                continue
+            if not isinstance(fact.get('id'), str) or not re.fullmatch(r'[\w.-]{1,256}', fact['id']):
+                continue
+            if not fact.get('r'):
+                case = 'unknown'
+            elif not fact.get('k'):
+                case = 'current'
+            elif fact.get('withdrawn') and fact.get('frozen_on_held'):
+                case = 'withdrawn'
+            elif fact.get('tap'):
+                case = 'tap'
+            else:
+                case = 'split' if fact.get('split') else 'stale_older'
+            try:
+                sent = datetime.fromisoformat(fact['sent'].replace('Z', '+00:00'))
+                slots = dict(fact, T=format_harness_time(sent.astimezone()))
+            except (ValueError, OSError, OverflowError):
+                continue
+            replies.append(cls(case, slots))
+        return tuple(replies)
 
-def input_answer(metadata: Any) -> Mapping[str, str] | None:
-    if not isinstance(metadata, Mapping) or not metadata.get('answers_message'):
-        return None
-    ref = metadata.get('_answer_reference')
-    if not isinstance(ref, Mapping) or ('subject' in ref) == ('first_line' in ref):
-        return None
-    quote = ref.get('subject', ref.get('first_line'))
-    # Queued deliveries admitted before the date was added carry only HH:MM.
-    if (isinstance(ref.get('time'), str)
-            and re.fullmatch(r'(?:\d{2}-\d{2} )?\d{2}:\d{2}', ref['time'])
-            and isinstance(quote, str) and len(quote) <= 80
-            and not any(unicodedata.category(c) in ('Cc', 'Cf', 'Zl', 'Zp') or c in '[]"' for c in quote)):
-        return ref
-    return None
+    def line(self, include_time_info: bool) -> str | None:
+        from core import revision_reply_lines
+
+        try:
+            return revision_reply_lines.render(self.case, self.slots, set=revision_reply_lines.DEFAULT_SET,
+                                               include_time_info=include_time_info)
+        except (ValueError, TypeError, KeyError):
+            return None
 
 
 #: A Bot's permanent Session id, ``ses_<handle>`` (``core.bots.BOT_HANDLE_PATTERN``).
@@ -378,7 +390,7 @@ class AgentInputMetadata:
     source: str | None = None
     workbench_owner: bool = False
     im_origin: Mapping[str, Any] | None = None
-    answer: Mapping[str, str] | None = None
+    replies: tuple[OwnerReply, ...] = ()
     stop_fact: str | None = None
 
     def render(self, text: str, config: Any, *, now: datetime | None = None) -> str:
@@ -395,6 +407,9 @@ class AgentInputMetadata:
             lines.extend(f"[{hint}]" for hint in self.harness_hints)
         elif self.im_origin:
             lines.append(f"[{_im_label(self.im_origin, show_sender=show_sender)}]")
+        for reply in self.replies:
+            if line := reply.line(getattr(config, 'include_time_info', True)):
+                lines.append(line)
         # A retry already carries both event times, frozen at the press.
         if self.harness_source != RETRY_HARNESS_SOURCE and getattr(config, "include_time_info", True):
             current = now or datetime.now().astimezone()
@@ -404,9 +419,6 @@ class AgentInputMetadata:
             name = sanitize_identity(self.user_name) if self.user_name and self.user_name.strip() else ""
             lines.append(f"[{name if name != user_id else ''}<{user_id}>]")
         # How to read the words, so no display switch hides it.
-        if self.answer:
-            key, separator = ('subject', ',') if 'subject' in self.answer else ('first_line', ':')
-            lines.append(ANSWER_INPUT_LINE.format(time=self.answer['time'], separator=separator, quote=self.answer[key]))
         if self.voice:
             lines.append(VOICE_INPUT_LINE)
         if self.source is not None and not self.im_origin:

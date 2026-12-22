@@ -660,7 +660,7 @@ const designFrames: FrameSpec[] = frames([
   },
   {
     name: 'desktop-session-picker',
-    title: '桌面 · 上下文改写 · 选择会话（含运行中禁用与已改写标签）',
+    title: '桌面 · 上下文改写 · 选择会话（含运行中禁用与已编辑标签）',
     width: 1440,
     height: 900,
     status: 'shipped',
@@ -673,7 +673,7 @@ const designFrames: FrameSpec[] = frames([
   },
   {
     name: 'desktop-conversation-edited',
-    title: '桌面 · 已改写会话（侧边栏与头部「已改写」标记 + 气泡「已改写」标签）',
+    title: '桌面 · 已编辑会话（侧边栏与头部「已编辑」标记 + 气泡「已编辑」标签）',
     width: 1440,
     height: 900,
     status: 'shipped',
@@ -693,7 +693,7 @@ const designFrames: FrameSpec[] = frames([
   // ----- Phone frames (390×844) -----
   {
     name: 'phone-session-picker',
-    title: '手机 · 上下文改写 · 选择会话（含运行中禁用与已改写标签）',
+    title: '手机 · 上下文改写 · 选择会话（含运行中禁用与已编辑标签）',
     ...phone(IPHONE_17_PRO.height),
     status: 'shipped',
     route: '/settings/experimental/source-filter/context',
@@ -883,7 +883,7 @@ const designFrames: FrameSpec[] = frames([
   },
   {
     name: 'phone-conversation-edited',
-    title: '手机 · 会话页 · 上下文已改写（所见即所得）',
+    title: '手机 · 会话页 · 上下文已编辑（所见即所得）',
     ...phone(IPHONE_17_PRO.height),
     status: 'shipped',
     route: `/chat/${SESSION_ID}`,
@@ -898,7 +898,7 @@ const designFrames: FrameSpec[] = frames([
   },
   {
     name: 'phone-sidebar-badge',
-    title: '手机 · 会话列表 · 已改写标记',
+    title: '手机 · 会话列表 · 已编辑标记',
     ...phone(IPHONE_17_PRO.height),
     status: 'shipped',
     route: '/projects',

@@ -49,6 +49,7 @@ import { useFileViewer } from '../ui/file-viewer-context';
 import { ActivityCard, ActivityChip } from './AgentActivityGroup';
 import { shouldShowRunningCard, type ActivityGroup, type ActivityRow } from '../../lib/agentActivity';
 import { messageAuthorAgent } from './sessionAgentName';
+import { revisionOf, type VisitRevisionTracker } from '../../lib/messageRevision';
 import { useModelHubRecovery } from '../../lib/modelHubRecovery';
 import { BotConversationEmpty } from './ChatHeaderAndCompose';
 import { ForkSourceBanner, HarnessGroupItem, MessageRow, ThinkingBubble } from './ChatMessageRow';
@@ -212,7 +213,11 @@ interface TranscriptProps {
   onJumpHandled: () => void;
   highlightedId: string | null;
   messageFontSize: number;
-  onQuickReply: (messageId: string, choice: string) => boolean | void | Promise<boolean | void>;
+  onQuickReply: (
+    messageId: string,
+    choice: string,
+    drawnRevision?: number | null,
+  ) => boolean | void | Promise<boolean | void>;
   onFailureRetry?: (messageId: string, options?: FailureRetryOptions) => Promise<boolean>;
   onQuotaContinuationSettled?: (messageId: string) => Promise<void>;
   onResetConversation?: () => void;
@@ -296,6 +301,12 @@ interface TranscriptProps {
   onUnreadJumpHandled?: () => void;
   /** True once the authoritative bootstrap for this session has hydrated messages. */
   unreadHydrated?: boolean;
+  /** Per-visit revision tracker (since-line memo + shown-revision hook). */
+  visitRevisions?: VisitRevisionTracker;
+  /** Stub/callback invoked once a rewritten bubble's last line has been on screen. */
+  onRevisionShown?: (messageId: string, revision: number) => void;
+  /** True while this chat surface is actively presented and unobstructed to the reader. */
+  surfaceVisible?: boolean;
 }
 
 // Exported for tests (like ChatHeaderBar / MessageRow / ThinkingBubble below):
@@ -350,6 +361,9 @@ export const Transcript = memo(function Transcript({
   unreadJumpTarget = null,
   onUnreadJumpHandled,
   unreadHydrated = false,
+  visitRevisions,
+  onRevisionShown,
+  surfaceVisible = true,
 }: TranscriptProps) {
   const { t, i18n } = useTranslation();
   const { instanceKind } = useInstanceAuthorization();
@@ -961,6 +975,11 @@ export const Transcript = memo(function Transcript({
           enterClassName={rowHandover}
           onDepart={motion.depart}
           offloadedHeight={rowOffloadedHeight}
+          visitRevisions={visitRevisions}
+          onRevisionShown={onRevisionShown}
+          transcriptScrollRef={scrollRef}
+          transcriptHydrated={unreadHydrated}
+          surfaceVisible={(revisionOf(message) ?? 0) > 1 ? surfaceVisible : true}
         />
         {after?.map((group) => renderActivityChip(group))}
       </>

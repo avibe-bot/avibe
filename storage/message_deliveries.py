@@ -35,6 +35,7 @@ from core.read_attribution import track_read_op
 from core.agent_input import HARNESS_SOURCE_FIELDS, RETRY_HARNESS_SOURCE, is_voice_input
 from core.input_source import source_label
 from core.delivery_target import normalize_message_kind
+from storage import revision_replies
 from storage.state_switches import quota_auto_continue_enabled
 from storage.delivery_states import (
     CLAIMABLE_QUEUE_STATES,
@@ -368,16 +369,21 @@ def existing_composer_delivery(conn: Connection, key: str) -> dict[str, Any] | N
     return None
 
 
+def retryable_composer_rejection(event: dict[str, Any]) -> bool:
+    reason = event.get('reason') or ''
+    return event.get('kind') == 'retire' and (
+        reason == 'internal_dispatch_unavailable' or reason.startswith('internal_dispatch_rejected_')
+    )
+
+
+def last_history_event(row: dict[str, Any]) -> dict[str, Any]:
+    events = _history(row['delivery_history_json'])['events']
+    return events[-1] if events and isinstance(events[-1], dict) else {}
+
+
 def reserve_rejected_composer_delivery(conn: Connection, row: dict[str, Any]) -> dict[str, Any] | None:
     """Retry only our definitive pre-acceptance rejection, not a cancellation or an unknown write."""
-    if row["state"] != "retired":
-        return None
-    events = _history(row["delivery_history_json"])["events"]
-    last = events[-1] if events else {}
-    reason = last.get("reason", "")
-    if last.get("kind") != "retire" or not (
-        reason == "internal_dispatch_unavailable" or reason.startswith("internal_dispatch_rejected_")
-    ):
+    if row['state'] != 'retired' or not retryable_composer_rejection(last_history_event(row)):
         return None
     return cas_delivery(
         conn, row["id"], expected_version=row["version"], expected_states=("retired",),
@@ -914,7 +920,9 @@ def public_message_metadata(
         if isinstance(value, dict):
             return {
                 key: without_private_fields(item) for key, item in value.items()
-                if key not in {"resource_user_context", "delegated_memory_owner", "_answer_reference", _ACCEPTED_MESSAGE_KIND_KEY}
+                if key not in {'resource_user_context', 'delegated_memory_owner', '_answer_reference',
+                               '_successors', 'held_revision', 'frozen_from', 'attempt_fence', 'revising_until',
+                               revision_replies.FACTS, _ACCEPTED_MESSAGE_KIND_KEY}
                 and not str(key).startswith(("_web_push_", "_memory_"))
                 and (include_local_error_detail or key != "local_error_detail")
             }
@@ -1347,6 +1355,9 @@ def cas_delivery(
         .where(message_deliveries.c.state.in_(tuple(expected_states)))
         .values(**next_values)
     )
+    if (result.rowcount == 1 and values.get('state') in ('retired', 'reserved')
+            and revision_replies.FACTS in (current.get('delivery_history_json') or '')):
+        revision_replies.transition(conn, current, values['state'], history_event or {})
     if (result.rowcount == 1 and current["state"] == "queued" and values.get("state") == "retired"
             and current.get("dedupe_key") == f"quota:{current['session_id']}"):
         from storage.quota_callers import stop
@@ -1858,8 +1869,9 @@ def _insert_message(
     *,
     message_id: str,
     snapshot: dict[str, Any],
+    members: list[dict[str, Any]],
     accepted_at: str,
-) -> None:
+) -> tuple[str, ...] | None:
     from storage.context_boundary import stamp_message
     from storage.messages_service import canonical_message_timestamp
 
@@ -1874,8 +1886,13 @@ def _insert_message(
     # its host-classified kind so a later Turn decision can distinguish a typed steer
     # from a forward, quick reply, or edit, without guessing from its body.
     metadata_json = snapshot["metadata_json"]
+    facts = []
     if snapshot.get("author") == "user" and "message_kind" in snapshot:
         metadata = _json_object(metadata_json)
+        metadata.pop(revision_replies.FACTS, None)
+        facts = revision_replies.member_keys(members)
+        if facts:
+            metadata[revision_replies.FACTS] = facts
         metadata[_ACCEPTED_MESSAGE_KIND_KEY] = normalize_message_kind(snapshot["message_kind"])
         metadata_json = _canonical_json(metadata)
     values = {
@@ -1904,6 +1921,8 @@ def _insert_message(
         from storage.session_delegations import record_accepted_exchange
 
         record_accepted_exchange(conn, message_id=message_id, snapshot=snapshot, at=normalized_accepted_at)
+        if facts:
+            return revision_replies.materialize(conn, snapshot['session_id'], facts, message_id, normalized_accepted_at)
         return
     # Older materialized Messages did not store the kind. Do not rewrite them
     # or treat a retried materialization as an identity collision for that alone.
@@ -1999,6 +2018,7 @@ def _merged_initial_snapshot(deliveries: list[dict[str, Any]]) -> dict[str, Any]
         ]
         if native_ids:
             metadata["merged_native_message_ids"] = native_ids
+    metadata.pop(revision_replies.FACTS, None)
     first["content_text"] = visible_text or None
     first["content_json"] = _canonical_json(merged_content)
     first["metadata_json"] = _canonical_json(metadata)
@@ -2054,10 +2074,11 @@ def materialize_start_acceptance(
     message_id = str(turn["initial_delivery_id"])
     accepted_at = turn_now_iso()
     snapshot = _merged_initial_snapshot(rows)
-    _insert_message(
+    successors = _insert_message(
         conn,
         message_id=message_id,
         snapshot=snapshot,
+        members=rows,
         accepted_at=accepted_at,
     )
     accepted: list[dict[str, Any]] = []
@@ -2100,6 +2121,8 @@ def materialize_start_acceptance(
             .where(show_session_events.c.message_id.is_(None))
             .values(message_id=message_id)
         )
+    if successors:
+        accepted[0]['_successors'] = successors
     return accepted
 
 
@@ -2175,7 +2198,7 @@ def materialize_acceptance(
     if accepted is None:
         return None
 
-    _insert_message(conn, message_id=delivery_id, snapshot=snapshot, accepted_at=now)
+    _insert_message(conn, message_id=delivery_id, snapshot=snapshot, members=[delivery], accepted_at=now)
     conn.execute(
         update(show_session_events)
         .where(show_session_events.c.delivery_id == delivery_id)
@@ -2229,7 +2252,7 @@ def materialize_steer_acceptance(
             )
         ).scalar_one()
     ) + 1
-    _insert_message(conn, message_id=message_id, snapshot=snapshot, accepted_at=now)
+    successors = _insert_message(conn, message_id=message_id, snapshot=snapshot, members=rows, accepted_at=now)
     accepted: list[dict[str, Any]] = []
     for offset, row in enumerate(rows):
         saved = cas_delivery(
@@ -2275,6 +2298,8 @@ def materialize_steer_acceptance(
         )
     if target_turn.get("state") == "terminal":
         carry_accepted_inputs(conn, target_turn, accepted, late=True)
+    if successors:
+        accepted[0]['_successors'] = successors
     return accepted
 
 

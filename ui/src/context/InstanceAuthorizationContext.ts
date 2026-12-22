@@ -19,8 +19,8 @@ export interface InstanceAuthorizationValue {
   // either direction, so nothing may treat a denial as final: redirect away
   // only once this is false.
   provisional?: boolean;
-  /** True when `/api/session` reports `session_whiteboard: true` (default false when absent). */
-  sessionWhiteboard?: boolean;
+  /** True when `/api/session` reports `revise_latest: true` (default false when absent). */
+  reviseLatest?: boolean;
 }
 
 export const InstanceAuthorizationContext = createContext<InstanceAuthorizationValue>({
@@ -28,7 +28,7 @@ export const InstanceAuthorizationContext = createContext<InstanceAuthorizationV
   instanceKind: null,
   instanceRole: null,
   capabilities: DENIED_INSTANCE_CAPABILITIES,
-  sessionWhiteboard: false,
+  reviseLatest: false,
 });
 
 export const useInstanceAuthorization = () => useContext(InstanceAuthorizationContext);

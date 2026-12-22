@@ -29,15 +29,75 @@ positive or assume that an existing head is still live.
   to the startup guard. Test downgrades drop the experimental tables only;
   ordinary same-epoch rollback uses the previous binary, not a downgrade.
 
+## The reservation and acceptance gap
+
+A fresh owner Web send takes the SQLite writer before checking permission,
+replay, setting generation and the local head. The first Delivery id freezes
+that head, even before its outward receipt. If that freeze, restoration or
+split reservation fails, roll back admission and return a retryable error.
+A missing or invalid held version is not an error. Never guess which version
+was held from a button hash or a current Session read.
+
+A verified older display of the same message is restored as a new revision.
+Its origin and the intervening latest revision stay in the private tables.
+The accepted user row stores ordered Delivery keys, not quotes or revision
+history. Start and steer use these keys to resolve the same facts after a
+restart, including a non-leading reply in a merged batch. The linked newer
+display is an already-read output ordered after the real user row, not an
+input, model message, Run or notification. Never rebuild a deleted source.
+
+A queue or ambiguous receipt keeps the split. A final retirement releases the
+newer display without inventing a user. A retryable composer rejection instead
+restores the newer display on the original row; reclaiming the same key
+re-pins the held version. Both rewrites require this Delivery's frozen head,
+no later transcript row from any author or route, no second owner reservation
+and no acknowledged or pending answer winner.
+A second reservation marks the head shared even if the input later retires.
+Replaying or reclaiming the original Delivery does not. If overtaken, suspension
+publishes once instead; reclaim keeps only the witness. A restored display
+and its immediate predecessor retain both original versions even after later
+speech. Bound answers to unrevised questions still require freshness checks.
+A plain tap on a discarded or non-transcript message sends only the words;
+a bound answer still gets a 404. Receipt, pending, clear, retirement and
+acceptance bookkeeping use savepoints. A statement failure is isolated, but
+a whole-transaction rollback must reach the caller. Failed publication stays
+pending. The maintenance worker revisits at most 32 keys per pass, even after disable,
+without resending anything or scanning historical messages. A successful
+terminal lookup proving that the source, branch or user link is gone closes
+the pending entry. A lookup failure leaves it retryable.
+
+## Read contract
+
+`/api/session` advertises `revise_latest` to members when enabled. Only then
+are display `revision`, `revised_at`, `withdrawn` and `seen_revision` lifted
+onto eligible messages. Edits are atomic; no operation in progress is exposed.
+Server snapshots and attempt details are not display data. A revision never
+orders the conversation. Clients discard strictly older revisions and accept
+equal-revision updates such as a button choice.
+
+The first served revision and `mark_read: false` ship together. Only literal
+false on the existing mark-read POST observes without clearing unread messages.
+It ignores the cursor, returns `updated: 0` and current unread maps, including
+when disabled. A real owner can supply at most 20 `{message_id, revision}` pairs
+as `seen_revisions`. Advance only this Bot's rewritten messages, never past the
+current version. Ignore future claims. Observations alone send no events.
+
+A withdrawn slot has no words or actions. The Inbox keeps the activity clock
+and tries the next 20 preview candidates; after 21 consecutive withdrawals it
+shows a blank preview with no preview time. Search, Find and `transcript`/`turns`
+read current display words. Raw Message, Delivery and Run JSON can retain the
+original model record. A delivered alert cannot be recalled.
+
+Publish from committed rows. Web sends use the local broker; controller writes
+use the existing event stream. An accepted split emits its new, already-read
+output immediately after the owner input. No second result, push or badge.
+Reload after a dropped event; publishing is not a condition of committing.
+
 ## Dependent work
 
-1. Freeze on fresh owner Delivery reservation, not materialization. A stale
-   witness never rejects an answer. A split restores the held display as a
-   higher revision and reserves at most one successor per Delivery.
-2. Project current display fields, expire operation markers, publish after
-   commit, and verify search, unread counts and no repeat push.
-3. Expose changes only through authorized, attempt-bound operations with
-   receipt replay. Check route, generation, root, author and freeze again.
+Expose changes only through authorized, attempt-bound operations with receipt
+replay. Check route, generation, root, author and freeze again. Consume unread
+once on withdrawal and pass that fact to the post-commit publisher.
 
 Before enabling editing, exercise a queued stale button answer across lost
 acknowledgement and restart. Require one input, one successor and no second

@@ -377,8 +377,11 @@ def resolve_config_secrets(config: V2Config) -> Resolution:
     return SystemSecretStore().resolve(config)
 
 
-def _resolved_runtime(config: V2Config, fields) -> tuple[V2Config, dict[str, str]]:
-    selected = [item for item in fields if getattr(item.owner(config), item.field + "_ref", None)]
+def _referenced_fields(config: V2Config, fields) -> tuple[CredentialField, ...]:
+    return tuple(item for item in fields if getattr(item.owner(config), item.field + "_ref", None))
+
+
+def _resolved_runtime(config: V2Config, selected) -> tuple[V2Config, dict[str, str]]:
     if not selected:
         return config, {}
     resolved = SystemSecretStore().resolve(config, fields=selected)
@@ -404,14 +407,12 @@ def _resolved_runtime(config: V2Config, fields) -> tuple[V2Config, dict[str, str
 
 
 def runtime_config(config: V2Config, *, fields=ACTIVE_FIELDS) -> V2Config:
-    return _resolved_runtime(config, fields)[0]
+    return _resolved_runtime(config, _referenced_fields(config, fields))[0]
 
 
-def controller_config(config: V2Config):
-    """Build the runtime transport roster; never edit the configured roster on disk."""
-    from config.credential_fields import PlatformCredentialHealth
+def controller_secret_fields(config: V2Config) -> tuple[CredentialField, ...]:
+    """Select runtime references without reading envelopes or opening credentials."""
     from config.platform_registry import get_platform_descriptor
-    from config.v2_compat import to_app_config
 
     # Don't decrypt (or pause on) stored settings with no active transport
     # consumer. Telegram's adapter currently long-polls; it does not use a
@@ -421,7 +422,15 @@ def controller_config(config: V2Config):
         item.section in enabled
         and item.field in get_platform_descriptor(item.section).runtime_reconcile_field_names()
     ))
-    runtime, errors = _resolved_runtime(config, fields)
+    return _referenced_fields(config, fields)
+
+
+def controller_config(config: V2Config):
+    """Build the runtime transport roster; never edit the configured roster on disk."""
+    from config.credential_fields import PlatformCredentialHealth
+    from config.v2_compat import to_app_config
+
+    runtime, errors = _resolved_runtime(config, controller_secret_fields(config))
     if not errors:
         return to_app_config(runtime)
     approval, reentry = set(), set()

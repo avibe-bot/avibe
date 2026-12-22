@@ -1,6 +1,7 @@
 """Prospective Bot reply heads. Mutations run inside the caller's SQLite writer."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
 import logging
@@ -20,7 +21,10 @@ _disabled: WeakSet[Engine] = WeakSet()
 
 
 def _settings(conn: Connection) -> dict:
-    raw = conn.exec_driver_sql('SELECT value_json FROM state_meta WHERE key=?', (_KEY,)).scalar()
+    return _decode(conn.exec_driver_sql('SELECT value_json FROM state_meta WHERE key=?', (_KEY,)).scalar())
+
+
+def _decode(raw: str | None) -> dict:
     try:
         data = json.loads(raw) if raw is not None else {}
         if isinstance(data, dict) and type(data.get('enabled', False)) is bool:
@@ -52,6 +56,24 @@ def update_settings(conn: Connection, patch: dict) -> dict:
     return patch
 
 
+def setting_column():
+    """Piggyback the switch on the Web owner's locked Bot Session read."""
+    from sqlalchemy import select
+    from storage.models import state_meta
+
+    return select(state_meta.c.value_json).where(state_meta.c.key == _KEY).scalar_subquery().label('_revision_setting')
+
+
+def web_generation(raw: str | None) -> str | None:
+    data = _decode(raw)
+    return _generation(data) if data.get('enabled') else None
+
+
+def _generation(data: dict) -> str | None:
+    generation = data.get('generation', 'initial')
+    return generation if isinstance(generation, str) and generation else None
+
+
 def writer_generation(conn: Connection) -> str | None:
     if conn.engine in _disabled:
         return None
@@ -59,8 +81,7 @@ def writer_generation(conn: Connection) -> str | None:
     if not data.get('enabled'):
         _disabled.add(conn.engine)
         return None
-    generation = data.get('generation', 'initial')
-    return generation if isinstance(generation, str) and generation else None
+    return _generation(data)
 
 
 def revision_author(conn: Connection, sid: str) -> str | None:
@@ -70,10 +91,53 @@ def revision_author(conn: Connection, sid: str) -> str | None:
     return visible_bot_session_agent_id(conn, sid)
 
 
+@contextmanager
+def optional(conn: Connection, *, invalidate: str | None = None):
+    """A nonessential index must not undo the authoritative message write."""
+    driver = conn.connection.driver_connection
+    had_transaction = driver.in_transaction
+    try:
+        with conn.begin_nested():
+            yield
+    except Exception as exc:
+        # SQLite can roll back the entire transaction, not just this savepoint.
+        # SQLAlchemy's outer transaction object can still look active then.
+        if had_transaction and not driver.in_transaction:
+            raise
+        # SQLite exceptions can contain the message text and model payload.
+        log = logging.getLogger(__name__)
+        log.warning('Optional revision bookkeeping failed: %s', type(exc).__name__)
+        if invalidate:
+            try:
+                with conn.begin_nested():
+                    conn.exec_driver_sql('''UPDATE message_revision_heads SET state='unsupported',
+                        revision=NULL, reason=NULL, attempt_fence=NULL, revising_until=NULL WHERE session_id=?''',
+                        (invalidate,))
+            except Exception as fault:
+                if had_transaction and not driver.in_transaction:
+                    raise
+                log.warning('Revision invalidation failed: %s', type(fault).__name__)
+
+
+def guard_replay(conn: Connection, sid: str) -> bool:
+    """Optional switch/author lookup never licenses a cross-Session promotion.
+
+    On a lookup fault keep the conservative duplicate check, not edit authority.
+    """
+    if not is_bot_session_id(sid) or conn.engine in _disabled:
+        return False
+    with optional(conn):
+        return bool(writer_generation(conn) and revision_author(conn, sid))
+    return True
+
+
 def clear_head(conn: Connection, sid: str, *, notice: bool = False) -> None:
     """Forget edit authority, not history. Lifecycle cuts survive a disabled switch."""
-    if is_bot_session_id(sid) and (not notice or writer_generation(conn)):
-        conn.exec_driver_sql('DELETE FROM message_revision_heads WHERE session_id=?', (sid,))
+    if not is_bot_session_id(sid) or (notice and conn.engine in _disabled):
+        return
+    with optional(conn, invalidate=sid):
+        if not notice or writer_generation(conn):
+            conn.exec_driver_sql('DELETE FROM message_revision_heads WHERE session_id=?', (sid,))
 
 
 def _web_only(conn: Connection, sid: str, turn: str) -> bool:
@@ -119,10 +183,19 @@ def pending(conn: Connection, row: dict) -> None:
     if (row['platform'] != 'avibe' or row['scope_id'] is not None or row['author'] != 'agent'
             or row['source'] != 'agent' or row['type'] not in ('result', 'error') or not is_bot_session_id(sid)):
         return
-    generation = writer_generation(conn)
-    if generation and (author := revision_author(conn, sid)):
-        cut = latest(conn, [(sid, None)])
-        _replace(conn, sid, row['id'], author, generation, cut.event_id if cut else None, 'pending')
+    if conn.engine not in _disabled:
+        with optional(conn, invalidate=sid):
+            generation = writer_generation(conn)
+            if generation and (author := revision_author(conn, sid)):
+                cut = latest(conn, [(sid, None)])
+                _replace(conn, sid, row['id'], author, generation, cut.event_id if cut else None, 'pending')
+
+
+def _has_envelope(conn: Connection, row: dict) -> bool:
+    # Keep the previous release's private index as a rollback fence until its removal.
+    return 'envelope' in row['content'] or conn.exec_driver_sql(
+        'SELECT 1 FROM session_envelopes WHERE message_id=?', (row['id'],),
+    ).first() is not None
 
 
 def _unsupported(conn: Connection, row: dict, *, files: bool, secrets: bool) -> str | None:
@@ -136,15 +209,21 @@ def _unsupported(conn: Connection, row: dict, *, files: bool, secrets: bool) -> 
         return 'card'
     if secrets or '$<' in text or metadata.get('vault_request_type') or content.get('secret_requests'):
         return 'vault_marker'
-    if 'envelope' in content or conn.exec_driver_sql(
-        'SELECT 1 FROM session_envelopes WHERE message_id=?', (row['id'],),
-    ).first():
+    if _has_envelope(conn, row):
         return 'envelope'
     return None
 
 
-def receipt(conn: Connection, row: dict, *, final: bool, committed: bool, files: bool, secrets: bool,
-            author_id: str | None, turn_token: str | None = None) -> None:
+def receipt(conn: Connection, row: dict, **facts) -> dict | None:
+    sid = row['session_id']
+    if is_bot_session_id(sid) and conn.engine not in _disabled:
+        with optional(conn, invalidate=sid):
+            return _receipt(conn, row, **facts)
+    return None
+
+
+def _receipt(conn: Connection, row: dict, *, final: bool, committed: bool, files: bool, secrets: bool,
+            author_id: str | None, turn_token: str | None = None) -> dict | None:
     """Only a new outward Web receipt, never a retry or a model-only insert."""
     sid, mid = row['session_id'], row['id']
     if not is_bot_session_id(sid):
@@ -207,3 +286,4 @@ def receipt(conn: Connection, row: dict, *, final: bool, committed: bool, files:
         WHERE id=? AND session_id=?
     ''', (mid, sid))
     _replace(conn, sid, mid, author, generation, root, 'live')
+    return display

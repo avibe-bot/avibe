@@ -3327,6 +3327,31 @@ async def test_a_refused_model_route_fails_before_the_input_is_written(
 # --- settlement and run shape -----------------------------------------------------------
 
 
+async def test_turn_exit_releases_rows_even_with_a_retained_traceback(engine, session, tmp_path) -> None:
+    import weakref
+    from core.agent_core.agent.loop import Agent
+    from modules.agents.vibey.agent import _Run
+
+    class Payload:
+        pass
+
+    harness = _Harness(engine, tmp_path, "avibe", [])
+    run = _Run(harness.request("hello"), SESSION, "turn", "test")
+    async with harness.agent._held(SESSION, run=run):
+        agent = run.agent = Agent(session_id=SESSION, models=None, tools=(), hooks=(),
+                                  store=harness.agent.store, jobs=harness.jobs, cwd=str(tmp_path))
+        agent._rows.append(Payload())
+        row = weakref.ref(agent._rows[0])
+        try:
+            raise RuntimeError("refusal")
+        except RuntimeError as error:
+            run.refusal_cause = error  # traceback -> this frame -> run and agent
+        assert row() is not None
+    # Both the agent and run are still reachable. No cyclic collection required.
+    assert row() is None
+    assert run.agent is None and run.refusal_cause is None
+
+
 async def test_a_failed_compaction_is_logged_with_why_and_never_shown(engine, session, tmp_path, published, caplog) -> None:
     """C-9 keeps compaction silent to the user; the service log keeps why a checkpoint failed, the category a
     provider's refusal named included, so a run that later runs out of room can be traced to it."""

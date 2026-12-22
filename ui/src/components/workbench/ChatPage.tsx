@@ -55,6 +55,22 @@ import { requestFailureRetry, retryAdmitted } from '../../lib/failureRetryReques
 import { useFileDrop } from '../../lib/useFileDrop';
 import { quoteText } from '../../lib/quoteText';
 import { isTranscriptWindowDisjoint, mergeById, insertMessageOrdered, reconcileWorkbenchClaimedDeliveries } from '../../lib/transcriptOrder';
+import {
+  applyMessageUpdateById,
+  createVisitRevisionTracker,
+  drainPendingUnheldRevisions,
+  fenceWindowAgainstHeld,
+  heldRevisionForMessage,
+  isElementPartlyInScrollViewport,
+  latestHeldBotRevision,
+  parseHeldRevision,
+  recordPendingUnheldRevision,
+  revisionOf,
+  SEEN_REVISIONS_COALESCE_MS,
+  type HeldRevision,
+  type VisitRevisionTracker,
+} from '../../lib/messageRevision';
+import { useReviseLatestEnabled } from '../../lib/useReviseLatestEnabled';
 import { useLatestRef } from '../../lib/useLatestRef';
 import type { MentionSearchResult } from './MentionEditor';
 import { archiveSessionShortcutLabel, isArchiveSessionChord, isArchiveSessionKeydown } from './chatShortcuts';
@@ -90,12 +106,6 @@ import type { ComposerAttachment, ComposerHandle } from './Composer';
 import type { MentionReference } from '../../lib/mentions';
 import { activityGroupsForForeground, activityRowFromMessage, hasUnconfirmedHostedInterruption, groupFromWire, initialLiveActivity, isActivityMessageType, liveActivityReducer, type ActivityForeground, type ActivityGroup, type ActivityRow, type LiveActivityEvent, type LiveActivityState, type TurnActivityGroupWire } from '../../lib/agentActivity';
 import { errorMessage } from '@/lib/errorMessage';
-import {
-  buildBoundReplyPayload,
-  classifyBoundReplyResponse,
-  useArmedReply,
-  useWhiteboardEnabled,
-} from '@/lib/board';
 import { pendingInitialMessageHandoff } from '@/lib/chatInitialMessage';
 import { sessionAgentBackend, sessionAgentDisplayName } from './sessionAgentName';
 import { ActivityStrip, PendingSendLine, QueueRow, QueueStrip } from './ChatQueueAndActivity';
@@ -207,6 +217,40 @@ const RESTORE_RETRY_MAX_MS = 60_000;
 // module load — the platform can't change mid-session — and shown as the archive
 // row's hint so the shortcut is discoverable instead of folklore.
 const ARCHIVE_SHORTCUT_LABEL = archiveSessionShortcutLabel();
+
+// Drain unsent seen_revisions in <=20-item batches via standalone `mark_read: false` calls.
+// Kept at module scope so the recursive continuation never triggers a React Compiler bailout.
+function drainSeenRevisionsBatches(
+  api: ReturnType<typeof useApi>,
+  sid: string,
+  tracker: VisitRevisionTracker,
+  rows: readonly WorkbenchMessage[],
+  getActiveRows: (targetSessionId: string) => readonly WorkbenchMessage[] | null,
+): void {
+  const batch = tracker.takeUnsentSeenRevisions(rows);
+  if (batch.entries.length === 0) return;
+  void api
+    .markSessionRead(sid, undefined, {
+      handleError: false,
+      seenRevisions: batch.entries,
+      markRead: false,
+    })
+    .then(
+      (result) =>
+        typeof result?.updated === 'number' ||
+        Boolean(result?.unread_by_session) ||
+        Boolean((result as { ok?: boolean } | null)?.ok),
+      () => false,
+    )
+    .then((ok) => {
+      batch.finish(ok);
+      // After a success, drain any remaining >20 batch for the same Session
+      // (including after switching away); after a failure, do not loop.
+      if (ok) {
+        drainSeenRevisionsBatches(api, sid, tracker, getActiveRows(sid) ?? rows, getActiveRows);
+      }
+    });
+}
 
 const INLINE_MEDIA_IMAGE_RE = /!\[[^\]]*\]\((\/api\/media\/[^)\s]+)\)/g;
 const EMPTY_IMAGE_URLS: readonly string[] = [];
@@ -348,24 +392,6 @@ export const ChatPage: React.FC = () => {
   const readOnly = isSessionReadOnly(session);
   const writable = canChat && !readOnly;
   const metadataWritable = sessionCanChat && !readOnly;
-  const whiteboardEnabled = useWhiteboardEnabled();
-  const {
-    armedReply,
-    armedReplyRef,
-    replyNotice,
-    clearClosedNotice,
-    dismissReply,
-    beginBoundSend,
-    confirmBoundSend,
-    discardBoundSend,
-    restoreBoundSend,
-    recoverBoundReply,
-    markMessageAnswered,
-  } = useArmedReply({
-    sessionId,
-    enabled: whiteboardEnabled,
-    writable,
-  });
   // The shared Messaging settings use this same capability boundary: Editors
   // can persist display preferences, while Viewers can only observe them.
   const canEditAgentActivityVisibility = capabilities.can_chat || capabilities.can_use_system;
@@ -600,6 +626,52 @@ export const ChatPage: React.FC = () => {
   const [agents, setAgents] = useState<VibeAgentBrief[]>([]);
   const [defaultAgentName, setDefaultAgentName] = useState<string | null>(null);
   const [messages, setMessages] = useState<WorkbenchMessage[]>([]);
+  const reviseLatestEnabled = useReviseLatestEnabled();
+  const chatSurfaceVisible =
+    pagePresented &&
+    routeSurfaceActive &&
+    !showPageActive &&
+    !(isDesktop && foregroundAppWindowId !== null);
+  // Per-visit tracker for the since-line memo (`messageId@revision`) and shown
+  // revisions (reset when ChatPage unmounts or switches to another session).
+  const visitRevisions = useMemo(() => {
+    void sessionId;
+    return createVisitRevisionTracker();
+  }, [sessionId]);
+  // Newest unheld live rewrite (`revision > 1`) per id for this visit, applied
+  // through the fence once a row with that id enters `messages`.
+  const pendingUnheldRevisionsRef = useRef(new Map<string, WorkbenchMessage>());
+  useEffect(() => {
+    const pending = pendingUnheldRevisionsRef.current;
+    if (pending.size === 0 || !messages.some((row) => pending.has(row.id))) return undefined;
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled) return;
+      const snapshot = new Map<string, WorkbenchMessage>();
+      for (const row of messages) {
+        const buffered = pending.get(row.id);
+        if (buffered) {
+          snapshot.set(row.id, buffered);
+          pending.delete(row.id);
+        }
+      }
+      if (snapshot.size === 0) return;
+      setMessages((current) => drainPendingUnheldRevisions(current, snapshot));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [messages]);
+  // Coalesced standalone `seen_revisions` flush scheduler (wired next to the ordinary mark-read effect).
+  const scheduleSeenRevisionsFlushRef = useRef<() => void>(() => undefined);
+  const handleRevisionShown = useCallback(
+    (messageId: string, revision: number) => {
+      visitRevisions.markRevisionShown(messageId, revision);
+      scheduleSeenRevisionsFlushRef.current();
+    },
+    [visitRevisions],
+  );
+  const transcriptScrollRef = useRef<HTMLDivElement | null>(null);
   // A Session row can arrive from lightweight SSE recovery before the combined
   // bootstrap installs this route's messages. Keep that row from exposing the
   // reset empty array as a real empty transcript. The marker survives same-route
@@ -1908,7 +1980,7 @@ export const ChatPage: React.FC = () => {
         );
         if (!restored || options?.isCancelled?.()) return false;
         if (!claimTranscriptSnapshot()) return false;
-        setMessages(restored.messages);
+        setMessages((prev) => fenceWindowAgainstHeld(prev, restored.messages));
         setOlderCursor(restored.nextBeforeId);
         setHistoricalWindow(restored.historicalWindow);
         deepLinkWindowHandledRef.current = restored.historicalWindow;
@@ -2039,9 +2111,7 @@ export const ChatPage: React.FC = () => {
         }
         pass.sends.delete(clientId);
         pass.streamed.delete(clientId);
-        if (composerRef.current.withdrawUnsent(send) && send.boundReply) {
-          markMessageAnswered(send.boundReply.messageId);
-        }
+        composerRef.current.withdrawUnsent(send);
       }
       if (!pass.retry || pass.running) return;
     }
@@ -2140,13 +2210,6 @@ export const ChatPage: React.FC = () => {
             tryAgain();
             return false;
           }
-          if (stored.boundReply) {
-            recoverBoundReply(
-              stored.boundReply,
-              stored.text,
-              stored.attachments.map((a) => a.token),
-            );
-          }
           current.sends.set(stored.clientId, stored);
           return true;
         });
@@ -2158,7 +2221,7 @@ export const ChatPage: React.FC = () => {
         current.running = false;
       }
     })();
-  }, [sessionId, hydratedTranscriptSessionId, writable, messages, queue, readerPrincipal, readerProvisional, restoreRetry, api, recoverBoundReply, markMessageAnswered]);
+  }, [sessionId, hydratedTranscriptSessionId, writable, messages, queue, readerPrincipal, readerProvisional, restoreRetry, api]);
 
   // The fire-and-forget turn survives browser disconnects, so a freshly loaded /
   // reconnected page asks the controller whether a turn is still in flight and
@@ -2534,6 +2597,7 @@ export const ChatPage: React.FC = () => {
     liveRowRouteRef.current = null;
     setSessionCanChat(false);
     liveMessageIdsRef.current = new Set();
+    pendingUnheldRevisionsRef.current.clear();
     setMessages([]);
     setHydratedTranscriptSessionId(null);
     setFailedBootstrapSessionId(null);
@@ -2623,6 +2687,9 @@ export const ChatPage: React.FC = () => {
     dispatchLive,
     probeShowPageAccess,
     installServerSession,
+    reviseLatestEnabled,
+    visitRevisions,
+    chatSurfaceVisible,
   });
 
   useEffect(() => {
@@ -2649,9 +2716,36 @@ export const ChatPage: React.FC = () => {
     const disconnect = api.connectWorkbenchEvents({
       onMessageUpdated: (msg) => {
         if (msg.session_id !== sessionIdRef.current) return;
+        const cb = workbenchEventsCallbacksRef.current;
+        const held = messagesRef.current.find((row) => row.id === msg.id);
+        if (!held) {
+          recordPendingUnheldRevision(pendingUnheldRevisionsRef.current, msg);
+        } else if (cb.reviseLatestEnabled) {
+          const nextRev = revisionOf(msg);
+          const heldRev = revisionOf(held);
+          if (
+            nextRev !== null &&
+            nextRev > 1 &&
+            msg.withdrawn !== true &&
+            (heldRev === null || nextRev > heldRev)
+          ) {
+            const scroller = transcriptScrollRef.current;
+            const bubble =
+              cb.chatSurfaceVisible && scroller
+                ? scroller.querySelector(
+                    `[data-message-id="${CSS.escape(msg.id)}"] [data-message-bubble]`,
+                  )
+                : null;
+            if (isElementPartlyInScrollViewport(bubble, scroller)) {
+              if (cb.visitRevisions.noteWatchedLand(msg.id, nextRev)) {
+                scheduleSeenRevisionsFlushRef.current();
+              }
+            }
+          }
+        }
         // An action-state update is not another terminal event, unread message,
         // or reason to leave the reader's historical window.
-        setMessages((current) => current.map((row) => row.id === msg.id ? msg : row));
+        setMessages((current) => applyMessageUpdateById(current, msg));
       },
       // NB: match against sessionIdRef.current (the CURRENT route), NOT a
       // captured ``sessionId`` — this subscription stays alive across direct
@@ -2900,24 +2994,10 @@ export const ChatPage: React.FC = () => {
       // feature; the backend enqueues it (202) instead of refusing.
       const ready = (attachments ?? []).filter((a) => a.status === 'ready');
       if (!sessionId || (!text.trim() && ready.length === 0)) return;
-      const wantsBoundReply =
-        fromComposer
-        && whiteboardEnabled
-        && !metadata?.quick_reply_for
-        && Boolean(armedReplyRef.current)
-        && armedReplyRef.current?.sessionId === sessionId;
-      // Bound replies require either non-empty text or at least one ready file.
-      if (wantsBoundReply && !text.trim() && ready.length === 0) {
-        return false;
-      }
       // Retire any pending Find or unread navigation at the shared send
       // boundary (covering composer submit, quick-reply clicks, and voice sends).
       cancelFindForSendRef.current?.();
       cancelPendingUnreadJump();
-      if (fromComposer) clearClosedNotice();
-      const boundTicket = wantsBoundReply
-        ? beginBoundSend(text, ready.map((a) => a.token))
-        : null;
       const refs = references ?? [];
       const content =
         ready.length > 0 || refs.length > 0
@@ -2950,15 +3030,30 @@ export const ChatPage: React.FC = () => {
       // brings it (usePendingSends). Quick-reply clicks tag the row with the
       // agent message they answer, so the choice can be derived on reload.
       const clientId = newClientMessageId();
-      const sentMetadata = boundTicket
-        ? {
-            ...Object.fromEntries(
-              Object.entries(metadata ?? {}).filter(([key]) => key !== 'quick_reply_for'),
-            ),
-            input_surface: 'board',
-            ...clientMessageMetadata(clientId),
-          }
-        : { ...metadata, ...clientMessageMetadata(clientId) };
+      // Held-revision witness: set in two places only — quick-reply taps
+      // (`metadata.held_revision`) and typed composer sends (newest Bot message
+      // revision held at this click; omitted for voice, historical windows,
+      // switch off, or when that row has no revision).
+      let heldRevision: HeldRevision | null = null;
+      if (reviseLatestEnabled) {
+        const explicitHeld = parseHeldRevision(metadata?.held_revision);
+        if (explicitHeld) {
+          heldRevision = explicitHeld;
+        } else if (fromComposer && !metadata?.quick_reply_for && metadata?.input !== 'voice') {
+          heldRevision = latestHeldBotRevision(messagesRef.current, {
+            reviseLatestEnabled: true,
+            historicalWindow: historicalWindowRef.current,
+          });
+        }
+      }
+      const baseMetadata = metadata
+        ? Object.fromEntries(Object.entries(metadata).filter(([key]) => key !== 'held_revision'))
+        : undefined;
+      const sentMetadata = {
+        ...baseMetadata,
+        ...(heldRevision ? { held_revision: heldRevision } : {}),
+        ...clientMessageMetadata(clientId),
+      };
       const sentAt = new Date().toISOString();
       // The composer emptied in this same task: until the answer settles this send,
       // its words stay on the device, so a page torn down meanwhile can give them
@@ -2980,17 +3075,6 @@ export const ChatPage: React.FC = () => {
             ...(a.width !== undefined ? { width: a.width } : {}),
             ...(a.height !== undefined ? { height: a.height } : {}),
           })),
-          ...(boundTicket
-            ? {
-                boundReply: {
-                  sessionId: boundTicket.reply.sessionId,
-                  messageId: boundTicket.reply.messageId,
-                  subject: boundTicket.reply.subject,
-                  revision: boundTicket.reply.revision,
-                  operationId: boundTicket.operationId,
-                },
-              }
-            : {}),
         });
       }
       // The row is drawn once, where the send goes (owner, 2026-11-12): it must
@@ -3053,21 +3137,13 @@ export const ChatPage: React.FC = () => {
         // stream — we don't hold the response open. ``apiFetch`` attaches the
         // CSRF token that ``protect_mutating_ui_requests`` requires under
         // remote-access mode (raw ``fetch`` would 403).
-        const requestBody = boundTicket
-          ? buildBoundReplyPayload({
-              text,
-              reply: boundTicket.reply,
-              operationId: boundTicket.operationId,
-              ...(content ? { content } : {}),
-              metadata: sentMetadata,
-            })
-          : {
-              text,
-              ...(content ? { content } : {}),
-              metadata: sentMetadata,
-              // Not the composer's submit: what the person is typing there stays saved.
-              ...(keepDraft ? { keep_draft: true } : {}),
-            };
+        const requestBody = {
+          text,
+          ...(content ? { content } : {}),
+          metadata: sentMetadata,
+          // Not the composer's submit: what the person is typing there stays saved.
+          ...(keepDraft ? { keep_draft: true } : {}),
+        };
         // This POST does not wait for the header's route writes, so a prompt sent
         // in the same breath as a model pick can be admitted on the route the row
         // still holds. The client cannot close that window: routing a turn and
@@ -3085,7 +3161,6 @@ export const ChatPage: React.FC = () => {
           // Archive is terminal. Clear the original session's draft even when
           // this response settles after navigation, and do not return false:
           // false tells Composer to restore a retryable submission.
-          if (boundTicket) discardBoundSend();
           cancelPendingDraftSave(sessionId);
           api.convergeSessionArchived(sessionId);
           if (sessionId === sessionIdRef.current) {
@@ -3094,57 +3169,7 @@ export const ChatPage: React.FC = () => {
           }
           return;
         }
-        const boundOutcome = boundTicket ? classifyBoundReplyResponse(response.status, body) : null;
-        if (boundTicket && boundOutcome === 'stale') {
-          discardBoundSend();
-          if (body?.draft_advanced !== false) {
-            void api.recoverSessionDraftAfterRejectedSend(sessionId);
-          }
-          if (sessionId === sessionIdRef.current) {
-            void syncTurnStateRef.current?.();
-            setWorking(false);
-            setError(t('live.reply.stale'));
-          }
-          return false;
-        }
-        if (boundTicket && boundOutcome === 'operation_conflict') {
-          restoreBoundSend(boundTicket, { resetOperationId: true });
-          if (body?.draft_advanced !== false) {
-            void api.recoverSessionDraftAfterRejectedSend(sessionId);
-          }
-          if (sessionId === sessionIdRef.current) {
-            void syncTurnStateRef.current?.();
-            setWorking(false);
-            setError(t('live.reply.conflict'));
-          }
-          return false;
-        }
-        if (boundTicket && boundOutcome === 'duplicate_failed') {
-          // A retired duplicate delivery will never run: reset operation_id so the next retry
-          // dispatches fresh.
-          restoreBoundSend(boundTicket, { resetOperationId: true });
-          if (body?.draft_advanced !== false) {
-            void api.recoverSessionDraftAfterRejectedSend(sessionId);
-          }
-          if (sessionId === sessionIdRef.current) {
-            void syncTurnStateRef.current?.();
-            setWorking(false);
-            setError(t('live.reply.conflict'));
-          }
-          return false;
-        }
-        if (boundTicket && boundOutcome === 'duplicate_pending') {
-          // Server already holds this delivery: keep text and chip cleared consistently,
-          // show no error, and keep the idempotent operation_id until a terminal outcome arrives.
-          onAccepted?.();
-          if (sessionId === sessionIdRef.current) {
-            void reloadLatestMessages();
-            void refreshQueue();
-          }
-          return;
-        }
         if (!response.ok) {
-          if (boundTicket) restoreBoundSend(boundTicket);
           // The server committed this message but could not confirm its dispatch: it holds it, and
           // recovery delivers it. Not accepted for the composer (the error shows), but taken for a resend.
           if (body?.dispatch_error === 'dispatch_pending') onAccepted?.();
@@ -3202,17 +3227,8 @@ export const ChatPage: React.FC = () => {
         // error on the chat they moved to (Codex P2). The turn still ran for the
         // original session; its rows live there.
         // The instance holds this message now, whatever page the reader is on.
-        if (boundTicket) confirmBoundSend();
-        if (typeof metadata?.quick_reply_for === 'string' && metadata.quick_reply_for) {
-          markMessageAnswered(metadata.quick_reply_for);
-        }
         onAccepted?.();
         if (sessionId !== sessionIdRef.current) return;
-        if (boundTicket && boundOutcome === 'duplicate_accepted' && !body?.id && !body?.queued) {
-          void reloadLatestMessages();
-          void refreshQueue();
-          return;
-        }
         if (body?.already_answered) {
           // A duplicate quick-reply the backend already had (stale tab / missed
           // event): no turn started HERE. Reconcile authoritatively rather than
@@ -3263,7 +3279,6 @@ export const ChatPage: React.FC = () => {
           if (place !== 'transcript') setSentRowFollow((n) => n + 1);
         }
       } catch (err) {
-        if (boundTicket) restoreBoundSend(boundTicket);
         if (!metadata?.quick_reply_for) {
           void api.recoverSessionDraftAfterRejectedSend(sessionId);
         }
@@ -3303,14 +3318,7 @@ export const ChatPage: React.FC = () => {
       reloadLatestMessages,
       t,
       writable,
-      whiteboardEnabled,
-      armedReplyRef,
-      clearClosedNotice,
-      beginBoundSend,
-      confirmBoundSend,
-      discardBoundSend,
-      restoreBoundSend,
-      markMessageAnswered,
+      reviseLatestEnabled,
     ],
   );
 
@@ -3485,11 +3493,27 @@ export const ChatPage: React.FC = () => {
   // reload (the answered state is derived from this metadata).
   const handleQuickReply = useCallback(
     // Send the chosen label as a normal user turn, tagged with the agent message
-    // it answers. The backend records the choice on THAT agent message (the
-    // message text is the label), so the lock derives from one authoritative
-    // field. Returns sendMessage's result so the group can unlock on a failed send.
-    (messageId: string, choice: string) => sendMessage(choice, undefined, { quick_reply_for: messageId }),
-    [sendMessage],
+    // it answers and the revision of that row as drawn. The backend records the
+    // choice on THAT agent message (the message text is the label), so the lock
+    // derives from one authoritative field. Returns sendMessage's result so the
+    // group can unlock on a failed send.
+    (messageId: string, choice: string, drawnRevision?: number | null) => {
+      const held = !reviseLatestEnabled
+        ? null
+        : drawnRevision !== undefined
+          ? (typeof drawnRevision === 'number' && Number.isSafeInteger(drawnRevision) && drawnRevision > 0
+            ? { message_id: messageId, revision: drawnRevision }
+            : null)
+          : heldRevisionForMessage(
+              messagesRef.current.find((row) => row.id === messageId),
+              true,
+            );
+      return sendMessage(choice, undefined, {
+        quick_reply_for: messageId,
+        ...(held ? { held_revision: held } : {}),
+      });
+    },
+    [reviseLatestEnabled, sendMessage],
   );
 
   const handleFailureRetry = useCallback(async (messageId: string, options?: FailureRetryOptions): Promise<boolean> => {
@@ -3507,7 +3531,7 @@ export const ChatPage: React.FC = () => {
       if (sid !== sessionIdRef.current) return false;
       if (body?.retry_notice) {
         const notice = body.retry_notice as WorkbenchMessage;
-        setMessages((current) => current.map((row) => row.id === notice.id ? notice : row));
+        setMessages((current) => applyMessageUpdateById(current, notice));
       }
       if (isSessionArchivedConflict(response.status, body)) {
         api.convergeSessionArchived(sid);
@@ -3556,7 +3580,7 @@ export const ChatPage: React.FC = () => {
     if (sid !== sessionIdRef.current) return;
     const fresh = res.messages.find((row) => row.id === messageId);
     if (!fresh) return;
-    flushSync(() => setMessages((current) => current.map((row) => (row.id === fresh.id ? fresh : row))));
+    flushSync(() => setMessages((current) => applyMessageUpdateById(current, fresh)));
   }, [sessionId, api]);
 
   const stopMessage = useCallback(async () => {
@@ -3865,7 +3889,7 @@ export const ChatPage: React.FC = () => {
       deepLinkWindowShownRef.current = targetMsg;
       // While painted, they leave when its bootstrap lands.
       if (painted) for (const row of window) savedRowsRef.current.add(row);
-      setMessages(window);
+      setMessages((prev) => fenceWindowAgainstHeld(prev, window));
       deepLinkWindowHandledRef.current = !local.reachesTail;
       setOlderCursor(local.startReached ? null : window[0].id);
       setHistoricalWindow(!local.reachesTail);
@@ -3893,7 +3917,7 @@ export const ChatPage: React.FC = () => {
         // normal pinned/follow behavior. Rows a saved window showed keep their
         // id, so the target stays where the reader sees it.
         if (painted) for (const row of window) savedRowsRef.current.add(row);
-        setMessages(window);
+        setMessages((prev) => fenceWindowAgainstHeld(prev, window));
         const reachesHistoricalWindow = Boolean(res.next_after_id);
         deepLinkWindowHandledRef.current = reachesHistoricalWindow;
         setOlderCursor(res.next_before_id ?? null);
@@ -3966,6 +3990,65 @@ export const ChatPage: React.FC = () => {
   // the Inbox has put the count back, so its own clear is never seen after it.
   const refusedReadRef = useRef<{ sessionId: string; count: number } | null>(null);
   const currentSessionInboxUnread = sessionId ? inbox.unreadBySession[sessionId] ?? 0 : 0;
+  const seenRevisionsTimerRef = useRef<number | null>(null);
+  const pendingSeenFlushRef = useRef<{
+    sessionId: string;
+    tracker: typeof visitRevisions;
+    rows: readonly WorkbenchMessage[];
+  } | null>(null);
+  const cancelSeenRevisionsTimer = useCallback(() => {
+    if (seenRevisionsTimerRef.current !== null) {
+      window.clearTimeout(seenRevisionsTimerRef.current);
+      seenRevisionsTimerRef.current = null;
+    }
+    pendingSeenFlushRef.current = null;
+  }, []);
+  const seenRevisionsContextRef = useLatestRef({
+    sessionId,
+    reviseLatestEnabled,
+    canChat,
+    visitRevisions,
+  });
+  const flushSeenRevisions = useCallback(
+    (sid: string, tracker: VisitRevisionTracker, rows: readonly WorkbenchMessage[]) => {
+      drainSeenRevisionsBatches(api, sid, tracker, rows, (targetSessionId) =>
+        targetSessionId === sessionIdRef.current ? messagesRef.current : null,
+      );
+    },
+    [api],
+  );
+  const scheduleSeenRevisionsFlush = useCallback(() => {
+    const ctx = seenRevisionsContextRef.current;
+    if (!ctx.reviseLatestEnabled || !ctx.canChat || !ctx.sessionId) return;
+    const rows = messagesRef.current;
+    if (!ctx.visitRevisions.hasUnsentSeenRevisions(rows)) return;
+    pendingSeenFlushRef.current = {
+      sessionId: ctx.sessionId,
+      tracker: ctx.visitRevisions,
+      rows,
+    };
+    if (seenRevisionsTimerRef.current !== null) return;
+    seenRevisionsTimerRef.current = window.setTimeout(() => {
+      seenRevisionsTimerRef.current = null;
+      const pending = pendingSeenFlushRef.current;
+      pendingSeenFlushRef.current = null;
+      if (pending) {
+        const currentRows =
+          pending.sessionId === sessionIdRef.current ? messagesRef.current : pending.rows;
+        flushSeenRevisions(pending.sessionId, pending.tracker, currentRows);
+      }
+    }, SEEN_REVISIONS_COALESCE_MS);
+  }, [flushSeenRevisions, seenRevisionsContextRef]);
+  useEffect(() => {
+    scheduleSeenRevisionsFlushRef.current = scheduleSeenRevisionsFlush;
+    return () => {
+      const pending = pendingSeenFlushRef.current;
+      cancelSeenRevisionsTimer();
+      if (pending) {
+        flushSeenRevisions(pending.sessionId, pending.tracker, pending.rows);
+      }
+    };
+  }, [scheduleSeenRevisionsFlush, cancelSeenRevisionsTimer, flushSeenRevisions, sessionId, visitRevisions]);
   useEffect(() => {
     // Org members without chat capability are viewers; viewing must not
     // consume the owner's unread state.
@@ -3989,7 +4072,23 @@ export const ChatPage: React.FC = () => {
     }
     const refused = refusedReadRef.current;
     if (refused?.sessionId === sessionId && refused.count === count) return;
-    void markInboxRead(sessionId).then((applied) => {
+    const seenRows = messagesRef.current;
+    const seenBatch = reviseLatestEnabled
+      ? visitRevisions.takeUnsentSeenRevisions(seenRows)
+      : null;
+    if (seenBatch && seenBatch.entries.length > 0) {
+      cancelSeenRevisionsTimer();
+    }
+    const markPromise =
+      seenBatch && seenBatch.entries.length > 0
+        ? markInboxRead(sessionId, undefined, seenBatch.entries)
+        : markInboxRead(sessionId);
+    void markPromise.then((applied) => {
+      seenBatch?.finish(applied);
+      if (applied && seenBatch && seenBatch.entries.length > 0) {
+        const nextRows = sessionId === sessionIdRef.current ? messagesRef.current : seenRows;
+        flushSeenRevisions(sessionId, visitRevisions, nextRows);
+      }
       if (!applied) refusedReadRef.current = { sessionId, count };
       else {
         if (refusedReadRef.current?.sessionId === sessionId) refusedReadRef.current = null;
@@ -4012,6 +4111,10 @@ export const ChatPage: React.FC = () => {
     isDesktop,
     foregroundAppWindowId,
     canChat,
+    reviseLatestEnabled,
+    visitRevisions,
+    cancelSeenRevisionsTimer,
+    flushSeenRevisions,
   ]);
 
   const handleJumpToUnread = useCallback(() => {
@@ -4034,7 +4137,7 @@ export const ChatPage: React.FC = () => {
         const windowRows = res.messages.filter(isTranscriptMessage);
         if (windowRows.length === 0) return;
         if (claimSnapshot()) {
-          setMessages(windowRows);
+          setMessages((prev) => fenceWindowAgainstHeld(prev, windowRows));
           const reachesHistoricalWindow = Boolean(res.next_after_id);
           setOlderCursor(res.next_before_id ?? null);
           setHistoricalWindow(reachesHistoricalWindow);
@@ -4296,7 +4399,6 @@ export const ChatPage: React.FC = () => {
   const details = botConversation
     ? conversationDetails(conversationBot?.hide_details ?? true, showAgentActivity)
     : { executionProcess: showAgentActivity, harnessMessages: true, backgroundTasks: true };
-  const transcriptScrollRef = useRef<HTMLDivElement | null>(null);
   const handleLoadFindAroundWindow = useCallback(
     (windowSlice: { messages: WorkbenchMessage[]; nextBeforeId: string | null; historicalWindow: boolean }) => {
       // Advance transcript snapshot ownership so any in-flight close-time reloadLatestMessages
@@ -4304,7 +4406,7 @@ export const ChatPage: React.FC = () => {
       if (sessionIdRef.current) {
         beginTranscriptSnapshotRead(sessionIdRef.current)();
       }
-      setMessages(windowSlice.messages);
+      setMessages((prev) => fenceWindowAgainstHeld(prev, windowSlice.messages));
       deepLinkWindowHandledRef.current = windowSlice.historicalWindow;
       setOlderCursor(windowSlice.nextBeforeId);
       setHistoricalWindow(windowSlice.historicalWindow);
@@ -4403,16 +4505,6 @@ export const ChatPage: React.FC = () => {
     [sendMessage],
   );
   const focusComposerInput = useCallback(() => composerRef.current?.focusInput(), []);
-  const handleDismissReply = useCallback(() => {
-    dismissReply();
-    focusComposerInput();
-  }, [dismissReply, focusComposerInput]);
-  const replyAnnouncement = useMemo(() => {
-    if (!replyNotice) return null;
-    return replyNotice.kind === 'armed'
-      ? t('live.reply.armed', { subject: replyNotice.subject })
-      : t('live.reply.closed');
-  }, [replyNotice, t]);
 
   const transcriptFind = useMemo(
     () =>
@@ -4898,6 +4990,9 @@ export const ChatPage: React.FC = () => {
           showHarnessMessages={details.harnessMessages}
             activity={transcriptActivity}
             footer={transcriptFooter}
+            visitRevisions={visitRevisions}
+            onRevisionShown={handleRevisionShown}
+            surfaceVisible={!reviseLatestEnabled || chatSurfaceVisible}
           />
         </ToolRewriteProvider>
         <ActivityStrip
@@ -4950,10 +5045,6 @@ export const ChatPage: React.FC = () => {
           botName={conversationBotName}
           sendsNow={steerSetting}
           voiceTarget={composeVoiceTarget}
-          replyTarget={armedReply}
-          replyClosed={replyNotice?.kind === 'closed'}
-          onDismissReply={handleDismissReply}
-          replyAnnouncement={replyAnnouncement}
           // Hidden with the rest of the chat surface in Show Page mode, which is
           // also where the header used to withdraw the picker. A Bot's route is
           // owner-only (PATCH /api/sessions/<bot_id> returns 403 otherwise).

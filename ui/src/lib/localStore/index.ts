@@ -24,6 +24,7 @@
 //    behaves as it did without this store; nothing here throws to a caller.
 
 import type { WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
+import { revisionOf, shouldAcceptIncomingRevision } from '../messageRevision';
 import { MAIN_BOT_SESSION_ID } from '../bots';
 import { isTranscriptMessage } from '../chatMessageTypes';
 import { createIndexedDbOpener } from '../idbOpen';
@@ -504,7 +505,17 @@ function applyPutRow(
   existing: StoredMessage | undefined,
   tombstone: Tombstone | undefined,
 ): PutRowOutcome {
-  if ((existing && existing.observedAt > observedAt) || (tombstone && tombstone.observedAt > observedAt)) {
+  if (existing && !shouldAcceptIncomingRevision(existing.row, row)) {
+    return { written: false };
+  }
+  const existingRev = revisionOf(existing?.row);
+  const incomingRev = revisionOf(row);
+  const strictlyNewerRevision =
+    existingRev !== null && incomingRev !== null && incomingRev > existingRev;
+  if (
+    (!strictlyNewerRevision && existing && existing.observedAt > observedAt) ||
+    (tombstone && tombstone.observedAt > observedAt)
+  ) {
     return { written: false };
   }
   // A newer page of this session that proved this stretch without the row keeps
@@ -512,7 +523,10 @@ function applyPutRow(
   // finds the row already gone (removed, or stored under another session it moved
   // to) removes nothing here, so it leaves nothing newer of its own.
   const key = orderKeyOf(row);
-  if (watermarks.some((mark) => mark.observedAt > observedAt && withinReach(key, mark.low, mark.high))) {
+  if (
+    !strictlyNewerRevision &&
+    watermarks.some((mark) => mark.observedAt > observedAt && withinReach(key, mark.low, mark.high))
+  ) {
     return { written: false };
   }
   const stored: StoredMessage = {
@@ -917,7 +931,10 @@ export function recordLocalStoreStreamRow(row: WorkbenchMessage | null | undefin
     streamEnqueueSeq += 1;
     const existing = pendingStreamRows.get(row.id);
     if (existing) {
-      if (ticket.observedAt >= existing.ticket.observedAt) {
+      if (
+        shouldAcceptIncomingRevision(existing.row, row) &&
+        ticket.observedAt >= existing.ticket.observedAt
+      ) {
         existing.row = row;
         existing.sessionId = sessionId;
         existing.ticket = ticket;
@@ -1466,6 +1483,9 @@ function patchHotWithRows(
     const newKey = orderKeyOf(row);
     const existingIndex = nextMessages.findIndex((item) => item.id === row.id);
     if (existingIndex !== -1) {
+      if (!shouldAcceptIncomingRevision(nextMessages[existingIndex]!, row)) {
+        continue;
+      }
       const oldKey = orderKeyOf(nextMessages[existingIndex]!);
       if (compareKeys(oldKey, newKey) === 0) {
         nextMessages[existingIndex] = row;

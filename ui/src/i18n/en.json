@@ -6985,6 +6985,11 @@
     "contextEditedBadge": "Context edited",
     "contextEditedShortBadge": "Edited",
     "messageEditedTag": "Edited",
+    "rewrittenStamp": "Rewritten {{time}}",
+    "rewrittenStampNoTime": "Rewritten",
+    "withdrawnStamp": "Withdrawn {{time}}",
+    "withdrawnStampNoTime": "Withdrawn",
+    "rewrittenSinceLastLooked": "Rewritten since you last looked",
     "contextRewrite": {
       "menuAction": "Rewrite session context"
     },
@@ -10342,72 +10347,6 @@
       "group-emptied": "There are no tabs left with the Agent.",
       "instance-ended": "The instance ended this handover.",
       "connection-lost": "The connection ended this handover."
-    }
-  },
-  "live": {
-    "title": "Board",
-    "count": "{{bots}} Bots · {{sessions}} Sessions",
-    "expand": "Open",
-    "collapse": "Close",
-    "more": "{{n}} more",
-    "empty": "Nothing here right now",
-    "card": {
-      "from": "from {{who}}",
-      "stuckOn": "Stuck on {{what}}",
-      "waitFor": "Waiting for {{what}}",
-      "finds": "for you"
-    },
-    "phase": {
-      "stuck": "Stuck",
-      "go": "Working",
-      "wait": "Waiting",
-      "waitBlocked": "Waiting {{wait}}, {{blocked}} of them stopped for you",
-      "done": "Done today"
-    },
-    "asks": "{{n}} for you",
-    "asks.title": "For you",
-    "asks.of": "From {{name}}",
-    "asks.others": "Other Sessions",
-    "asks.more": "{{n}} more",
-    "asks.looks": "{{n}} worth a look",
-    "asks.replied": "{{n}} you replied to",
-    "asks.youReplied": "You replied {{at}}",
-    "asks.youRepliedWith": "You replied {{at}}: {{text}}",
-    "asks.clear": "Clear",
-    "asks.cleared": "Cleared “{{subject}}”",
-    "asks.undo": "Undo",
-    "asks.truncated": "Earlier ones are not listed",
-    "asks.failed.answer": "Not sent. Try again.",
-    "asks.failed.dismiss": "Not cleared. Try again.",
-    "asks.failed.undo": "Not undone. Try again.",
-    "clear": "Nothing for you",
-    "when": {
-      "blocked": "Stopped",
-      "today": "Today",
-      "whenever": "No rush"
-    },
-    "tier": {
-      "read": "Worth a look",
-      "answered": "You replied"
-    },
-    "reply": {
-      "to": "Reply to",
-      "group": "Reply to {{subject}}",
-      "armed": "Replying to {{subject}}",
-      "closed": "This is closed. Your message will send normally.",
-      "remove": "Send as an ordinary message",
-      "stale": "This has changed. Send again as an ordinary message.",
-      "conflict": "Not sent. Try again."
-    },
-    "panel": {
-      "wrote": "it wrote this {{age}}",
-      "doing": "Doing",
-      "stuckAt": "Stuck on",
-      "finds": "For you",
-      "dispatched": "What it started",
-      "showLess": "Show less",
-      "toChat": "Open its chat",
-      "close": "Close"
     }
   }
 }

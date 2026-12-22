@@ -98,6 +98,13 @@ def _create_controller_loop_server(config: Any) -> Any:
     import uvicorn
 
     class _ControllerLoopServer(uvicorn.Server):
+        listening: asyncio.Event | None = None
+
+        async def startup(self, sockets=None) -> None:
+            await super().startup(sockets=sockets)
+            if self.started and self.listening is not None:
+                self.listening.set()
+
         # Uvicorn >= 0.29 wraps serve() in capture_signals(); older supported
         # versions call install_signal_handlers() instead. The controller owns
         # this process and its event loop, so both hooks must remain inert.
@@ -1756,7 +1763,8 @@ def create_app(
                     and loaded_delivery["state"] == "reserved"
                 ):
                     return _extract_payload(conn, loaded_delivery, is_archived)
-            with engine.begin() as conn:
+            from storage.background import run_update_event_transaction
+            with run_update_event_transaction(engine) as conn:
                 reserve_write_lock(conn)
                 loaded_delivery = message_deliveries.get_delivery(conn, delivery_id)
                 is_archived = workbench_sessions_service.is_session_archived(conn, session_id)
@@ -2583,6 +2591,7 @@ async def serve(
             lifespan="off",
         )
         server = _create_controller_loop_server(config)
+        server.listening = getattr(controller, "_internal_server_listening", None)
         bound = host.bind()
         watchdog = getattr(controller, "_loop_watchdog", None)
         try:
@@ -2596,10 +2605,15 @@ async def serve(
                 watchdog.arm_warm_freeze()
             await server.serve(sockets=[bound.listener])
         finally:
-            if watchdog is not None:
-                watchdog.rollback_warm_freeze()  # listener gone: never stay frozen unreachable
+            # Losing the rollback command in a live service must thaw the heap.
+            # At process shutdown it would only repopulate the last GC sweeps.
+            if watchdog is not None and not getattr(controller, "_shutdown_requested", False):
+                watchdog.rollback_warm_freeze()
             host.cleanup(bound)
     finally:
+        listening = getattr(controller, "_internal_server_listening", None)
+        if listening is not None:
+            listening.set()  # Also release readiness on bind/startup failure.
         await skill_recorder.close()
 
 
@@ -2674,6 +2688,10 @@ def start(
     )
 
     def _on_done(t: asyncio.Task) -> None:
+        # Includes cancellation before serve() ran and app construction errors.
+        listening = getattr(controller, "_internal_server_listening", None)
+        if listening is not None:
+            listening.set()
         if t.cancelled():
             _write_internal_server_status("stopped")
             return

@@ -67,6 +67,47 @@ def test_gc_observation_is_thresholded_bounded_and_removed_on_stop(caplog, monke
     assert callbacks == [unrelated_callback]
 
 
+def test_initial_index_drains_before_warm_freeze_but_yields_after_slow_module(monkeypatch):
+    clock = 0.0
+    watchdog = EventLoopWatchdog(SimpleNamespace(), monotonic=lambda: clock)
+    watchdog._own_queue = [f"core.synthetic_{i}" for i in range(400)]
+    watchdog._index_own_step()
+    assert len(watchdog._own_queue) == 395
+    for _ in range(1, 100):
+        if not watchdog._own_queue:
+            break
+        watchdog._index_own_step()
+    assert not watchdog._own_queue
+
+    def slow_index(name):
+        nonlocal clock
+        clock += 0.011
+
+    monkeypatch.setattr(watchdog, "_index_own_module", slow_index)
+    watchdog._own_queue = ["core.a", "core.b"]
+    watchdog._index_own_step()
+    assert watchdog._own_queue == ["core.a"]
+
+
+def test_restart_reindexes_even_when_no_modules_loaded():
+    loop = asyncio.new_event_loop()
+    watchdog = EventLoopWatchdog(loop, poll_seconds=60)
+    try:
+        watchdog.start()
+        watchdog._index_own_step()
+        assert "core.loop_watchdog" in watchdog._own_queue
+        count = watchdog._own_seen_count
+        watchdog.stop()
+        assert not watchdog._own_queue
+        watchdog.start()
+        assert len(sys.modules) == count
+        watchdog._index_own_step()
+        assert "core.loop_watchdog" in watchdog._own_queue
+    finally:
+        watchdog.stop()
+        loop.close()
+
+
 def test_turn_end_and_job_start_stack_labels_resolve_real_code():
     from core.agent_core.tools.jobs import LocalJobHost
     from core.session_turns import SessionTurnManager
@@ -77,6 +118,9 @@ def test_turn_end_and_job_start_stack_labels_resolve_real_code():
         watchdog._refresh_code_labels()
         for fn in (LocalJobHost.start, LocalJobHost._spawn, SessionTurnManager._resume_linked_control_successor):
             assert watchdog._code_labels[id(fn.__code__)][1][1] == fn.__qualname__
+        watchdog.stop()
+        assert not watchdog._code_labels
+        assert not watchdog._unresolved_targets
     finally:
         loop.close()
 
@@ -531,6 +575,7 @@ def test_own_code_is_labelled_by_identity_against_the_shipped_build_and_impostor
             watchdog._index_own_step()
             if not watchdog._own_queue and watchdog._own_seen_count == len(sys.modules):
                 break
+        assert events.shipped_vocabulary.cache_info().currsize == 0  # before offline parsing
         watchdog._report_stall(2.5, 0.0)
         line, event = _formatted_event(caplog)
         assert [(f["file"], f["function"]) for f in event["frames"]] == [

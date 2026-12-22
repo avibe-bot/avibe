@@ -154,19 +154,24 @@ def test_bound_text_replay_includes_ordered_uploads_but_taps_never_take_files(an
     assert r['post'](text='').status_code == 400
     assert r['post'](text=text, content=content).status_code == 400
     assert r['post'](free=True, content={'attachments': [*files, {'token': 'missing'}]}).status_code == 400
-    assert r['post'](text=text, free=True, content=content).get_json()['answer']['outcome'] == 'accepted'
+    assert r['post'](text=text, free=True, content=content).status_code == 400
+    assert not r['dispatches']
+    # A receipt written by the retired extension remains replayable. The
+    # ordered upload tokens are still part of its exact identity.
+    from storage.models import message_answer_operations as operations
+    mid = r['question']['id']
+    digest = hashlib.sha256(json.dumps([item['token'] for item in files]).encode()).hexdigest()
+    fingerprint = json.dumps([mid, revision(['继续 ✅', 'Stop']), False, text, digest], ensure_ascii=False)
+    receipt = {'operation_id': 'op-one', 'request_id': mid, 'delivery_id': 'old', 'choice': None,
+               'answer_kind': 'text', 'outcome': 'accepted'}
+    with r['engine'].begin() as conn:
+        conn.execute(operations.insert().values(session_id=r['session'], principal='local', operation_id='op-one',
+                     request_id=mid, fingerprint=fingerprint, choice=text, receipt_json=json.dumps(receipt)))
     assert r['post'](text=text, free=True, content=content).get_json()['answer']['outcome'] == 'duplicate'
     for changed in (files[:1], files[::-1], *([[]] if text else [])):
         conflict = r['post'](text=text, free=True, content={'attachments': changed})
         assert conflict.status_code == 409 and conflict.get_json()['error']['code'] == 'operation_conflict'
-    dispatch, = r['dispatches']
-    assert [Path(file['path']).read_bytes() for file in dispatch['files']] == [b'one', b'two']
-    with r['engine'].connect() as conn:
-        from storage.models import messages
-
-        saved = conn.execute(select(messages.c.content_json).where(
-            messages.c.session_id == r['session'], messages.c.author == 'user')).scalar_one()
-        assert json.loads(saved)['attachments'] == files
+    assert not r['dispatches']
 
 
 def test_operation_replay_is_durable_and_bound_to_input(answer_route):
@@ -232,11 +237,11 @@ def test_stale_and_missing_answers_do_not_dispatch(answer_route, cause):
 
 
 @pytest.mark.parametrize('case', ['buttons', 'no_buttons', 'quick', 'bad_revision', 'pending', 'closed', 'off', 'wrong_chat'])
-def test_only_explicit_text_on_an_open_row_may_cross_newer_messages(answer_route, case):
-    """MESSAGE-DELIVERY-340: no change to ordering, identity, revision, or single-winner rules."""
-    from storage import envelopes, message_deliveries as deliveries, messages_service, session_digest, session_envelopes
+def test_retired_envelopes_cannot_bypass_ordinary_answer_freshness(answer_route, case):
+    """MESSAGE-DELIVERY-340: preserve ordering, identity and revision checks."""
+    from storage import message_deliveries as deliveries, messages_service, session_digest, session_envelopes
     from storage.models import messages
-    from tests.test_inbox_questions import OWNER, _chat, _message
+    from tests.test_inbox_questions import _chat, _message
 
     r = answer_route
     sid, mid = r['session'], r['question']['id']
@@ -261,23 +266,14 @@ def test_only_explicit_text_on_an_open_row_may_cross_newer_messages(answer_route
     if case in ('bad_revision', 'no_buttons'):
         args['revision'] = revision([])
     response = r['post'](free=case != 'quick', **args)
-    if case not in ('buttons', 'no_buttons'):
-        assert response.status_code == (404 if case == 'wrong_chat' else 409)
-        assert response.get_json()['answer']['outcome'] == ('not_found' if case == 'wrong_chat' else 'stale')
-        assert not r['dispatches']
-        return
-    assert response.get_json()['answer']['outcome'] == 'accepted'
-    assert r['post'](free=True, **args).get_json()['answer']['outcome'] == 'duplicate'
-    assert r['post']('again', free=True, **args).get_json()['answer']['outcome'] == 'already_handled'
-    assert len(r['dispatches']) == 1
-    with r['engine'].connect() as conn:
-        row, = envelopes.open_rows(conn, OWNER)['rows']
-        assert row['answered_at'] and row['chosen'] is None
+    assert response.status_code == (404 if case == 'wrong_chat' else 409)
+    assert response.get_json()['answer']['outcome'] == ('not_found' if case == 'wrong_chat' else 'stale')
+    assert not r['dispatches']
 
 
 @pytest.mark.parametrize('target', ['open', 'closed', 'absent'])
-def test_web_tap_records_admission_only_on_an_open_envelope(answer_route, target):
-    """A linked tap is a display fact; operation replay cannot move its timestamp."""
+def test_tap_and_replay_leave_legacy_envelope_state_untouched(answer_route, target):
+    """A tap still owns the choice but no longer writes an envelope timestamp."""
     from storage import session_digest, session_envelopes
 
     r = answer_route
@@ -294,19 +290,9 @@ def test_web_tap_records_admission_only_on_an_open_envelope(answer_route, target
         with r['engine'].connect() as conn:
             return conn.exec_driver_sql('SELECT answered_at, closed_by FROM session_envelopes WHERE message_id=?',
                                         (mid,)).first()
-    from vibe.ui_server import app
-    client = app.test_client()
-    if target == 'open':
-        assert client.get('/api/board').get_json()['sessions'][0]['asks_open'] == 1
-        assert client.get('/api/inbox/envelopes').get_json()['rows'][0]['answered_at'] is None
-    assert r['post']().get_json()['answer']['outcome'] == 'accepted'
     row = evidence()
-    if target == 'open':
-        assert row.answered_at and row.closed_by is None
-        assert client.get('/api/inbox/envelopes').get_json()['rows'][0]['answered_at'] == row.answered_at
-        assert client.get('/api/board').get_json()['sessions'][0]['asks_open'] == 0
-    else:
-        assert row == ((None, 'author') if target == 'closed' else None)
+    assert r['post']().get_json()['answer']['outcome'] == 'accepted'
+    assert evidence() == row
     assert r['post']().get_json()['answer']['outcome'] == 'duplicate'
     assert evidence() == row
 
@@ -587,9 +573,8 @@ def test_legacy_unmatched_quick_reply_keeps_original_dispatch_response(answer_ro
 
 
 @pytest.mark.parametrize('kind', ['text', 'tap', 'legacy', 'ordinary', 'off', 'envelope_text', 'envelope_tap'])
-def test_only_admitted_answers_have_one_frozen_execution_reference(answer_route, kind):
-    """A forged prefix, replay lookup or mixed queue batch must not misattribute the answer."""
-    from datetime import datetime
+def test_spoofed_and_retired_answer_references_never_become_execution_facts(answer_route, kind):
+    """Neither a forged prefix nor a queued legacy reference may render on new input."""
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
@@ -619,12 +604,8 @@ def test_only_admitted_answers_have_one_frozen_execution_reference(answer_route,
         conn.execute(messages.update().where(messages.c.id == mid).values(content_text='later edit'))
         stored = json.loads(conn.execute(select(messages.c.metadata_json).where(
             messages.c.session_id == r['session'], messages.c.author == 'user')).scalar_one())
-    # Only an admitted answer keeps the bounded Board hint; terminal resolution alone used to erase it.
-    assert stored.get('input_surface') == ('board' if kind.startswith('envelope_') else None)
-    if kind in ('ordinary', 'off'):
-        assert 'answers_message' not in stored and '_answer_reference' not in stored
-        return
-    assert stored['answers_message'] == mid
+    assert not {'input_surface', 'answers_message', '_answer_reference'} & stored.keys()
+    stored.update(metadata)  # A pre-upgrade queued snapshot still drains safely.
     assert '_answer_reference' not in deliveries.public_message_metadata(stored)
     assert deliveries.message_merge_identity({'metadata': stored}) != deliveries.message_merge_identity(
         {'metadata': {**stored, 'answers_message': 'different'}})
@@ -632,15 +613,7 @@ def test_only_admitted_answers_have_one_frozen_execution_reference(answer_route,
     handler = SimpleNamespace(_input_user_name=AsyncMock(return_value='Alex'))
     prepared = asyncio.run(MessageHandler.prepare_input_metadata(handler, context, human=True))
     lines = prepared.render('yes', SimpleNamespace()).splitlines()
-    local = datetime.fromisoformat(r['question']['created_at'].replace('Z', '+00:00')).astimezone()
-    stamp = f'{local:%m-%d %H:%M}'
-    if kind.startswith('envelope_'):
-        subject = "'Q'" + '长' * 76 + '…'
-        assert stored['_answer_reference'] == {'time': stamp, 'subject': subject}
-        expected = f'[Answers: your message of {stamp}, "{subject}"]'
-    else:
-        expected = f'''[Answers: your message of {stamp}: "'继续吗？'"]'''
-    assert [line for line in lines if line.startswith('[Answers:')] == [expected]
+    assert not any(line.startswith('[Answers:') for line in lines)
     assert lines[-1] == 'yes'
 
 
@@ -663,18 +636,8 @@ def test_bound_reply_tool_answer_does_not_publish_hidden_room_text(answer_route,
     updates = []
     monkeypatch.setattr(broker, 'publish', lambda event, data, *args, **kwargs: updates.append((event, data)))
     response = r['post'](free=True, revision=revision([]))
-    assert response.status_code in (201, 202)
-    with r['engine'].connect() as conn:
-        assert conn.exec_driver_sql('SELECT answered_at FROM session_envelopes WHERE message_id=?', (mid,)).scalar_one()
+    assert response.status_code == 404 and not r['dispatches']
     assert not any(event == 'message.updated' and data.get('id') == mid for event, data in updates)
-
-
-def test_queued_answer_keeps_its_time_only_reference():
-    """A delivery frozen before dates were added must not lose its answer line on upgrade."""
-    from core.agent_input import input_answer
-
-    frozen = {'time': '21:14', 'first_line': 'Continue?'}
-    assert input_answer({'answers_message': 'm1', '_answer_reference': frozen}) == frozen
 
 
 def test_ordinary_composer_send_advances_draft(answer_route):
@@ -776,7 +739,7 @@ def test_dispatch_failure_releases_only_proven_unaccepted_answers(answer_route, 
     replay = r["post"](free=free).get_json()["answer"]
     assert replay["outcome"] == "duplicate"
     assert replay["original_outcome"] == ("accepted" if failure == "lost_ack" else None)
-    assert bool(answered_at()) is (failure == 'lost_ack')
+    assert answered_at() is None
     contender = r["post"]("second")
     if failure == "unavailable":
         assert contender.get_json()["answer"]["outcome"] == "accepted"

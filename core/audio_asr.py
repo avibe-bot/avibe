@@ -8,14 +8,24 @@ import mimetypes
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable
+from typing import TYPE_CHECKING, Any, Iterable
 from urllib.parse import urljoin
-
-import aiohttp
 
 from config.v2_config import AudioAsrConfig, V2Config
 from core.live_database_files import require_non_database_file
 from modules.im.base import FileAttachment
+
+if TYPE_CHECKING:
+    import aiohttp
+
+
+def __getattr__(name: str) -> Any:
+    if name == "aiohttp":
+        import aiohttp
+
+        return aiohttp
+    raise AttributeError(name)
+
 
 logger = logging.getLogger(__name__)
 
@@ -244,6 +254,8 @@ class AudioAsrService:
                 else asr_config.timeout_seconds or 60.0
             ),
         )
+        import aiohttp
+
         deadline = time.monotonic() + request_timeout_seconds
         timeout = aiohttp.ClientTimeout(total=request_timeout_seconds)
         async with aiohttp.ClientSession(timeout=timeout) as session:
@@ -290,6 +302,8 @@ class AudioAsrService:
         runtime = self._runtime_config()
         if not self._get_audio_asr_config().enabled or not runtime:
             raise AudioAsrUnavailableError("audio ASR upstream unavailable")
+
+        import aiohttp
 
         form = aiohttp.FormData()
         form.add_field("model", self._get_audio_asr_config().model)
@@ -432,6 +446,8 @@ class AudioAsrService:
         if detected_audio and not Path(filename).suffix:
             filename = f"{filename}{detected_audio[1]}"
         start = time.monotonic()
+        import aiohttp
+
         form = aiohttp.FormData()
         form.add_field("model", asr_config.model)
         form.add_field("response_format", "json")

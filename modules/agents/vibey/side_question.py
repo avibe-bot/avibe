@@ -4,10 +4,12 @@ from __future__ import annotations
 import asyncio
 from collections import OrderedDict
 from contextlib import aclosing
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import hashlib
 import json
+from time import monotonic
 from typing import Callable, Literal
+import weakref
 
 import httpx
 
@@ -29,8 +31,10 @@ class Prefix:
     projection: str
     model: str
     input_tokens: int | None = None
+    captured_at: float = field(default_factory=lambda: monotonic(), compare=False)
 
 
+_IDLE_TTL_SECONDS = 900.0
 _MAX_SESSIONS = 256
 _MAX_REQUEST_BYTES = 32 * 1024**2
 _MAX_TOTAL_BYTES = 128 * 1024**2
@@ -54,6 +58,21 @@ class SentRequests:
         self.misses: OrderedDict[str, CaptureMiss] = OrderedDict()
         self.size = 0
 
+    def prune_expired(self, now: float | None = None) -> int:
+        # Re-uploads move to the tail; reads and late usage never renew a wire.
+        cutoff = (monotonic() if now is None else now) - _IDLE_TTL_SECONDS
+        before = len(self.latest)
+        while self.latest:
+            sid, prefix = next(iter(self.latest.items()))
+            if prefix.captured_at > cutoff:
+                break
+            self._discard(sid, 'evicted')
+        return before - len(self.latest)
+
+    def get(self, sid: str) -> Prefix | None:
+        self.prune_expired()
+        return self.latest.get(sid)
+
     def forget(self, sid: str) -> None:
         self.misses.pop(sid, None)
         if old := self.latest.pop(sid, None):
@@ -66,8 +85,9 @@ class SentRequests:
             self.misses.popitem(last=False)
 
     def capture(self, sid: str, model: str, request: ModelRequest, seq: int, projection: str) -> tuple[Callable, Callable]:
+        self.prune_expired()
         ep = request.endpoint
-        captured = None
+        captured: weakref.ReferenceType[Prefix] | None = None
 
         async def uploaded(body: bytes, source: str | None) -> None:
             nonlocal captured
@@ -78,22 +98,23 @@ class SentRequests:
                 self._discard(sid, TooLarge(len(body), _MAX_REQUEST_BYTES))
                 return
             address = (await asyncio.to_thread(hashlib.sha256, body)).digest()
-            if (old := self.latest.get(sid)) and old.address == address:
+            if (old := self.get(sid)) and old.address == address:
                 body = old.wire
             self.forget(sid)
             endpoint = replace(ep, request_headers={}, token='unbound', base_url='http://side.invalid',
                                native_responses_grant=None, native_responses_refusal=None)
             tail = replace(request, endpoint=endpoint, system='', tools=(), messages=(), cache='none',
                            thread_observation=None, successful_wires=None, on_upload=None)
-            self.latest[sid] = captured = Prefix(tail, body, address, seq, projection, model)
+            self.latest[sid] = prefix = Prefix(tail, body, address, seq, projection, model)
+            captured = weakref.ref(prefix)  # A lingering usage callback must not pin evicted wire.
             self.size += len(body)
             while len(self.latest) > _MAX_SESSIONS or self.size > _MAX_TOTAL_BYTES:
                 self._discard(next(iter(self.latest)), 'evicted')
 
         def measured(input_tokens: int) -> None:
             # Parent usage arrives after the upload, possibly after eviction or reset.
-            if captured is not None and self.latest.get(sid) is captured:
-                self.latest[sid] = replace(captured, input_tokens=input_tokens)
+            if captured is not None and (prefix := captured()) is not None and self.get(sid) is prefix:
+                self.latest[sid] = replace(prefix, input_tokens=input_tokens)
 
         return uploaded, measured
 

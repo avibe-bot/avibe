@@ -48,8 +48,7 @@ from core.loop_watchdog_events import (
     PACKAGE_ROOT,
     REDACTED_LABEL,
     _CODE_TARGETS,
-    own_code_label,
-    shipped_vocabulary,
+    _load_shipped_vocabulary,
 )
 
 logger = logging.getLogger(__name__)
@@ -69,6 +68,8 @@ WARM_FREEZE_AFTER_SECONDS = 120
 ON_DEMAND_CENSUS_COOLDOWN_SECONDS = 30.0
 _MAX_GC_REPORTS = 64
 _MAX_OWN_CODES = 200_000
+_OWN_MODULES_PER_POLL = 5
+_OWN_INDEX_BUDGET_SECONDS = 0.010
 # Written only at Vibey stream boundaries on the controller loop; sampled without a lock by GC.
 _active_requests = 0
 
@@ -257,6 +258,8 @@ class EventLoopWatchdog:
             return
         self._stopped.clear()
         self._answered_at = self._monotonic()
+        if not self._unresolved_targets and not self._code_labels:
+            self._unresolved_targets = [(module, attr) for module, attrs in _CODE_TARGETS for attr in attrs]
         self._refresh_code_labels()
         gc.callbacks.append(self._gc_callback)
         self._thread = threading.Thread(target=self._run, name="event-loop-watchdog", daemon=True)
@@ -267,9 +270,18 @@ class EventLoopWatchdog:
             gc.callbacks.remove(self._gc_callback)
         self._gc_started_at = None
         self._stopped.set()
-        thread, self._thread = self._thread, None
-        if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout=self._poll_seconds * 2)
+        thread = self._thread
+        if thread is not None:
+            if thread is not threading.current_thread():
+                thread.join(timeout=self._poll_seconds * 2)
+            if thread.is_alive():
+                return  # A slow census may still be using these indexes.
+        self._thread = None
+        self._code_labels.clear()
+        self._indexed_modules.clear()
+        self._own_queue.clear()
+        self._own_seen_count = 0
+        self._unresolved_targets.clear()
 
     def _answer(self) -> None:
         # No stack work on the loop, just scalar heartbeat state.
@@ -313,7 +325,7 @@ class EventLoopWatchdog:
                     census()
                     del census
                 if not self._stall_reported and now - answered_at < 2 * self._poll_seconds:
-                    self._index_own_step()  # healthy loop only; one module per poll
+                    self._index_own_step()  # healthy loop only
             except Exception:
                 # Diagnostics must not end the watchdog or echo exception text,
                 # which can contain private filenames or values.
@@ -347,16 +359,7 @@ class EventLoopWatchdog:
         self._unresolved_targets = unresolved
 
     def _index_own_step(self) -> None:
-        """Index at most one newly loaded Avibe module per healthy watchdog poll.
-
-        Labels come by identity: code reached from the module's namespace (its
-        functions, methods of classes it defines, code nested in those), only when
-        the module's file is the shipped file for its name and the code was compiled
-        from that file. Names are the namespace path, not a frame's strings; each is
-        kept only if the installed build's shipped source defines that name on the
-code's first line (hash-checked RECORD file, parsed here, never at a stall). Paced to one module
-        per poll and skipped while the loop is late, so it never delays a stall sample.
-        """
+        """Aim to finish the initial index before warm freeze, yielding between modules."""
         if not self._own_queue:
             count = len(sys.modules)
             if count != self._own_seen_count:
@@ -366,7 +369,18 @@ code's first line (hash-checked RECORD file, parsed here, never at a stall). Pac
                     if type(name) is str and name not in self._indexed_modules and name.partition(".")[0] in OWN_PACKAGES
                 ]
             return
-        name = self._own_queue.pop()
+        deadline = self._monotonic() + _OWN_INDEX_BUDGET_SECONDS
+        for _ in range(_OWN_MODULES_PER_POLL):
+            self._index_own_module(self._own_queue.pop())
+            if not self._own_queue or self._monotonic() >= deadline:
+                break  # A single file can exceed the budget; never start another then.
+
+    def _index_own_module(self, name: str) -> None:
+        """Only label code reached by identity from its shipped module's namespace.
+
+        Names come from that namespace, not frame strings, and must match the
+        first line in hash-checked RECORD source (parsed here, never at a stall).
+        """
         module = sys.modules.get(name)
         if type(module) is not ModuleType:
             return
@@ -402,7 +416,8 @@ code's first line (hash-checked RECORD file, parsed here, never at a stall). Pac
                 attrs = type.__dict__["__dict__"].__get__(owner)
                 if attrs.get("__module__") == name:
                     owners.extend((value, f"{qualname}.{key}") for key, value in list(attrs.items()) if type(key) is str)
-        if not shipped_vocabulary(path):
+        vocabulary = _load_shipped_vocabulary(path)
+        if not vocabulary:
             return  # not a file of the installed build, or modified since
         while codes and len(self._code_labels) < _MAX_OWN_CODES:
             code, qualname = codes.pop()
@@ -411,7 +426,7 @@ code's first line (hash-checked RECORD file, parsed here, never at a stall). Pac
             # attribution: a label always names real shipped source, but in-process
             # code that deliberately recompiles a method at the same file, name and
             # line would be attributed to that method.
-            if id(code) not in self._code_labels and own_code_label(path, qualname, code.co_firstlineno):
+            if id(code) not in self._code_labels and code.co_firstlineno in vocabulary.get(qualname, ()):
                 self._code_labels[id(code)] = (code, (path, qualname))
             codes.extend(
                 (const, f"{qualname}.<locals>.{const.co_name}")

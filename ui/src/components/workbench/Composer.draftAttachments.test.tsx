@@ -170,7 +170,19 @@ describe('Composer draft attachments', () => {
       <Composer sessionId="session-b" onSend={onSend} />,
     ));
     await waitFor(() => expect(screen.queryByText('image.png')).toBeNull());
+    expect(document.querySelector('[data-composer-root] .flex.flex-wrap.gap-2')).toBeNull();
     expect((screen.getByLabelText(en.chat.compose.send) as HTMLButtonElement).disabled).toBe(true);
+
+    view.rerender(providers(
+      <Composer sessionId="session-a" onSend={onSend} />,
+    ));
+    await waitFor(() => expect(screen.getByText('image.png')).toBeTruthy());
+    fireEvent.click(screen.getByLabelText(en.chat.compose.send));
+    await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
+    const [text, sent] = onSend.mock.calls[0] as [string, ComposerAttachment[]];
+    expect(text).toBe('');
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ token: 'media-token', status: 'ready' });
   });
 
   it('persists removing a ready chip before the composer unmounts', async () => {
