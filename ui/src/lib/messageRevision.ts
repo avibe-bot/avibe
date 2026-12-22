@@ -4,12 +4,6 @@ import { chatRowKind } from './chatRowKind';
 import { formatLocalDayOrClockTime } from './relativeTime';
 
 /**
- * Maximum time a `revising` operation key may legitimately stay set before the
- * UI drops the in-flight indicator locally (matches wire-agreed.md #2).
- */
-export const REVISING_CEILING_MS = 30_000;
-
-/**
  * Continuous intersection duration required before a rewritten bubble's last
  * line counts as shown to the owner (avoids counting passing scrolls).
  */
@@ -106,8 +100,8 @@ export function revisionOf(
 /**
  * Monotonic revision fence:
  * - An incoming row whose `revision` is strictly LOWER than the held row's is ignored (`false`).
- * - EQUAL is applied (`true`): `message.updated` also carries quick-reply writes, delivery
- *   changes, and `revising` set/clear at the same revision.
+ * - EQUAL is applied (`true`): `message.updated` also carries quick-reply writes and delivery
+ *   changes at the same revision.
  * - A row without `revision` (either held or incoming) has no fence (`true`).
  */
 export function shouldAcceptIncomingRevision(
@@ -251,8 +245,7 @@ export function preserveProvenanceOnReplacement(
  *   patch if provided, and may only monotonically:
  *   1. add `quick_reply_chosen` when `held` has none (`""` counts as a typed answer),
  *   2. fill a null/empty `read_at`,
- *   3. raise `seen_revision`,
- *   4. clear `revising` (never set it).
+ *   3. raise `seen_revision`.
  * - If either row lacks a numeric `revision`, there is no revision fence.
  */
 export function mergeReadRow(
@@ -293,12 +286,8 @@ export function mergeReadRow(
       ? incoming.seen_revision
       : null;
   const raiseSeenRevision = incSeen !== null && (heldSeen === null || incSeen > heldSeen);
-  const clearRevising =
-    typeof base.revising === 'string' &&
-    base.revising.length > 0 &&
-    (incoming.revising == null || incoming.revising === '');
 
-  if (!addQuickReplyChosen && !fillReadAt && !raiseSeenRevision && !clearRevising) {
+  if (!addQuickReplyChosen && !fillReadAt && !raiseSeenRevision) {
     return base;
   }
 
@@ -309,7 +298,6 @@ export function mergeReadRow(
       : {}),
     ...(fillReadAt ? { read_at: incoming.read_at } : {}),
     ...(raiseSeenRevision ? { seen_revision: incSeen } : {}),
-    ...(clearRevising ? { revising: null } : {}),
   };
 }
 
@@ -597,16 +585,15 @@ export function createVisitRevisionTracker(): VisitRevisionTracker {
 
 /** Format the head stamp text for an agent message under `revise_latest`, or `null` for plain revision 1. */
 export function formatRevisionHeadStamp(
-  message: Pick<WorkbenchMessage, 'revision' | 'revised_at' | 'withdrawn' | 'revising'>,
+  message: Pick<WorkbenchMessage, 'revision' | 'revised_at' | 'withdrawn'>,
   options: {
     enabled: boolean;
-    isRevising: boolean;
     isWithdrawn: boolean;
     t: TFunction;
     now?: Date;
   },
 ): string | null {
-  const { enabled, isRevising, isWithdrawn, t, now } = options;
+  const { enabled, isWithdrawn, t, now } = options;
   if (!enabled) return null;
 
   if (isWithdrawn) {
@@ -614,10 +601,6 @@ export function formatRevisionHeadStamp(
     return stampTime && stampTime !== '—'
       ? t('chat.withdrawnStamp', { time: stampTime })
       : t('chat.withdrawnStampNoTime');
-  }
-
-  if (isRevising) {
-    return t('chat.rewritingStamp');
   }
 
   const rev = revisionOf(message);

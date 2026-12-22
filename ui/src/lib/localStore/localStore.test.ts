@@ -695,7 +695,6 @@ describe('revision fence in local store', () => {
       text: 'v2',
       revision: 2,
       revised_at: '2026-12-22T07:42:00Z',
-      revising: 'op_1',
     });
     await recordLocalStoreStreamRow(rev2);
     expect((await readLocalStoreWindow('ses_a'))?.messages.find((m) => m.id === rev1.id)?.text).toBe('v2');
@@ -712,7 +711,7 @@ describe('revision fence in local store', () => {
 
     // Coalesced pending stream burst: revision 3 followed immediately by stale revision 2 keeps revision 3.
     const pHigh = recordLocalStoreStreamRow(
-      row(3, { text: 'v3', revision: 3, revised_at: '2026-12-22T07:45:00Z', revising: 'op_2' }),
+      row(3, { text: 'v3', revision: 3, revised_at: '2026-12-22T07:45:00Z' }),
     );
     const pLow = recordLocalStoreStreamRow(
       row(3, { text: 'stale v2', revision: 2, revised_at: '2026-12-22T07:42:00Z' }),
@@ -722,12 +721,17 @@ describe('revision fence in local store', () => {
     expect(afterBurst?.revision).toBe(3);
     expect(afterBurst?.text).toBe('v3');
 
-    // Equal revision applies (e.g. clearing `revising` at revision 3).
+    // Equal revision applies (e.g. writing `quick_reply_chosen` at revision 3).
     await recordLocalStoreStreamRow(
-      row(3, { text: 'v3', revision: 3, revised_at: '2026-12-22T07:45:00Z', revising: null }),
+      row(3, {
+        text: 'v3',
+        revision: 3,
+        revised_at: '2026-12-22T07:45:00Z',
+        content: { quick_reply_chosen: 'Light' },
+      }),
     );
     const afterEqual = (await readLocalStoreWindow('ses_a'))?.messages.find((m) => m.id === rev1.id);
     expect(afterEqual?.revision).toBe(3);
-    expect(afterEqual?.revising).toBeNull();
+    expect((afterEqual?.content as { quick_reply_chosen?: string })?.quick_reply_chosen).toBe('Light');
   });
 });

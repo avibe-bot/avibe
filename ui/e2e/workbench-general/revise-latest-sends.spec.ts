@@ -31,7 +31,6 @@ type FixtureMessage = {
   revision?: number;
   revised_at?: string | null;
   withdrawn?: boolean;
-  revising?: string | null;
   seen_revision?: number | null;
 };
 

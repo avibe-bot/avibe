@@ -53,7 +53,6 @@ import {
   type VisitRevisionTracker,
 } from '../../lib/messageRevision';
 import { useReviseLatestEnabled } from '../../lib/useReviseLatestEnabled';
-import { useRevisingActive } from '../../lib/useRevisingActive';
 import { isConfiguredAssistantId } from '@/lib/agentBackends';
 
 /**
@@ -401,8 +400,6 @@ const MessageRowInner = memo(function MessageRowInner({
   const isBoundary = row.kind === 'boundary';
   const isAgentRevisionEligible = reviseLatestEnabled && row.kind === 'agent';
   const isWithdrawn = isAgentRevisionEligible && message.withdrawn === true;
-  const isRevising = useRevisingActive(message.revising, isWithdrawn, isAgentRevisionEligible);
-  const effectiveReadOnly = Boolean(readOnly || isRevising);
   const canEvaluateSinceLine = isAgentRevisionEligible && !isWithdrawn && transcriptHydrated;
   const showSinceLine = canEvaluateSinceLine && revisionTracker.peekSinceLine(message, true);
   useLayoutEffect(() => {
@@ -412,12 +409,11 @@ const MessageRowInner = memo(function MessageRowInner({
   }, [canEvaluateSinceLine, revisionTracker, message]);
   const headStamp = formatRevisionHeadStamp(message, {
     enabled: isAgentRevisionEligible,
-    isRevising,
     isWithdrawn,
     t,
   });
   const headStampTitle =
-    isAgentRevisionEligible && !isRevising && message.revised_at
+    isAgentRevisionEligible && message.revised_at
       ? formatLocalDateTime(message.revised_at)
       : undefined;
   // ...and, separately, who wrote it. Only the agent's own words may carry the
@@ -493,9 +489,9 @@ const MessageRowInner = memo(function MessageRowInner({
       <QuickReplies
         options={quickReplyOptions}
         chosen={quickReplyChosen}
-        // Archived or in-flight rewrite: keep the record (which options were offered,
-        // which was chosen) but lock the group so no click can start a send.
-        readOnly={effectiveReadOnly}
+        // Archived: keep the record (which options were offered, which was
+        // chosen) but lock the group so no click can start a rejected send.
+        readOnly={readOnly}
         onChoose={(choice) =>
           isAgentRevisionEligible
             ? onQuickReply(message.id, choice, revisionOf(message))
@@ -506,7 +502,7 @@ const MessageRowInner = memo(function MessageRowInner({
   // Unlike a `$<NAME>` marker in the reply text, attached requests are live
   // pending state, not authored transcript content. Archive expires that state,
   // so a stale tab must withdraw the card instead of preserving a false action.
-  const vaultRequestsNode = !effectiveReadOnly && !isWithdrawn && vaultRequests?.length && onVaultRequestResolved ? (
+  const vaultRequestsNode = !readOnly && !isWithdrawn && vaultRequests?.length && onVaultRequestResolved ? (
     <div className="flex w-full flex-col gap-2 pt-1">
       {vaultRequests.map((request) => (
         <VaultRequestCard key={request.id} request={request} onResolved={onVaultRequestResolved} />
@@ -541,9 +537,11 @@ const MessageRowInner = memo(function MessageRowInner({
       // domain the backend wrote.
       citations={citationBinding}
       localFileWorkdir={agentAuthored ? sessionWorkdir : undefined}
-      onOpenLocalFile={agentAuthored && !isRevising ? onOpenLocalFile : undefined}
-      // …and on an archived transcript or in-flight rewrite the card is locked.
-      readOnly={effectiveReadOnly}
+      onOpenLocalFile={agentAuthored ? onOpenLocalFile : undefined}
+      // …and on an archived transcript the card is locked: archiving EXPIRED the
+      // session's provision requests, so an enabled Provide button would tell the
+      // reader an agent is waiting for this secret when none is.
+      readOnly={readOnly}
       findQuery={findQuery}
       findActiveOccurrence={findActiveOccurrence}
       className="vr-markdown--inherit-size"
@@ -930,17 +928,6 @@ const MessageRowInner = memo(function MessageRowInner({
           data-message-bubble=""
           className={isAgent ? AGENT_BUBBLE : SYSTEM_BUBBLE}
           style={messageFontStyle}
-          onClickCapture={
-            isRevising
-              ? (event) => {
-                  const target = event.target;
-                  if (target instanceof Element && target.closest('a, button')) {
-                    event.preventDefault();
-                    event.stopPropagation();
-                  }
-                }
-              : undefined
-          }
         >
           {bodyNode}
           {attachmentsNode}
