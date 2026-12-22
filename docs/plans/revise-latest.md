@@ -63,12 +63,38 @@ without resending anything or scanning historical messages. A successful
 terminal lookup proving that the source, branch or user link is gone closes
 the pending entry. A lookup failure leaves it retryable.
 
+## Read contract
+
+`/api/session` advertises `revise_latest` to members when enabled. Only then
+are display `revision`, `revised_at`, `withdrawn` and `seen_revision` lifted
+onto eligible messages. Edits are atomic; no operation in progress is exposed.
+Server snapshots and attempt details are not display data. A revision never
+orders the conversation. Clients discard strictly older revisions and accept
+equal-revision updates such as a button choice.
+
+The first served revision and `mark_read: false` ship together. Only literal
+false on the existing mark-read POST observes without clearing unread messages.
+It ignores the cursor, returns `updated: 0` and current unread maps, including
+when disabled. A real owner can supply at most 20 `{message_id, revision}` pairs
+as `seen_revisions`. Advance only this Bot's rewritten messages, never past the
+current version. Ignore future claims. Observations alone send no events.
+
+A withdrawn slot has no words or actions. The Inbox keeps the activity clock
+and tries the next 20 preview candidates; after 21 consecutive withdrawals it
+shows a blank preview with no preview time. Search, Find and `transcript`/`turns`
+read current display words. Raw Message, Delivery and Run JSON can retain the
+original model record. A delivered alert cannot be recalled.
+
+Publish from committed rows. Web sends use the local broker; controller writes
+use the existing event stream. An accepted split emits its new, already-read
+output immediately after the owner input. No second result, push or badge.
+Reload after a dropped event; publishing is not a condition of committing.
+
 ## Dependent work
 
-1. Project current display fields, expire operation markers, publish after
-   commit, and verify search, unread counts and no repeat push.
-2. Expose changes only through authorized, attempt-bound operations with
-   receipt replay. Check route, generation, root, author and freeze again.
+Expose changes only through authorized, attempt-bound operations with receipt
+replay. Check route, generation, root, author and freeze again. Consume unread
+once on withdrawal and pass that fact to the post-commit publisher.
 
 Before enabling editing, exercise a queued stale button answer across lost
 acknowledgement and restart. Require one input, one successor and no second

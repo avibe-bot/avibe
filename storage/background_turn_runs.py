@@ -172,8 +172,11 @@ def run_update_event_transaction(engine: Any):
     bg = _background()
 
     pending_rows: list[dict[str, Any]] = []
+    from core import revision_events
+
     pending_queue_session_ids: list[str] = []
     with engine.begin() as conn:
+        changes = conn.info[revision_events.PENDING] = {}
         try:
             yield conn
             pending_rows = bg.pop_deferred_run_event_rows_from_connection(conn)
@@ -185,7 +188,10 @@ def run_update_event_transaction(engine: Any):
             conn.info.pop(_DEFERRED_QUEUE_UPDATED_SESSION_IDS_KEY, None)
             raise
         finally:
+            conn.info.pop(revision_events.PENDING, None)
             quota_stops = conn.info.pop(_DEFERRED_QUOTA_STOPS, ())
+    for (sid, mid), flags in changes.items():
+        revision_events.publish(engine, sid, mid, **flags)
     bg._publish_run_rows_updated(pending_rows)
     if quota_stops:
         from storage import quota_notices

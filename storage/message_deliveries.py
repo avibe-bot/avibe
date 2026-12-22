@@ -921,6 +921,7 @@ def public_message_metadata(
             return {
                 key: without_private_fields(item) for key, item in value.items()
                 if key not in {'resource_user_context', 'delegated_memory_owner', '_answer_reference',
+                               '_successors', 'held_revision', 'frozen_from', 'attempt_fence', 'revising_until',
                                revision_replies.FACTS, _ACCEPTED_MESSAGE_KIND_KEY}
                 and not str(key).startswith(("_web_push_", "_memory_"))
                 and (include_local_error_detail or key != "local_error_detail")
@@ -1870,7 +1871,7 @@ def _insert_message(
     snapshot: dict[str, Any],
     members: list[dict[str, Any]],
     accepted_at: str,
-) -> None:
+) -> tuple[str, ...] | None:
     from storage.context_boundary import stamp_message
     from storage.messages_service import canonical_message_timestamp
 
@@ -1921,7 +1922,7 @@ def _insert_message(
 
         record_accepted_exchange(conn, message_id=message_id, snapshot=snapshot, at=normalized_accepted_at)
         if facts:
-            revision_replies.materialize(conn, snapshot['session_id'], facts, message_id, normalized_accepted_at)
+            return revision_replies.materialize(conn, snapshot['session_id'], facts, message_id, normalized_accepted_at)
         return
     # Older materialized Messages did not store the kind. Do not rewrite them
     # or treat a retried materialization as an identity collision for that alone.
@@ -2073,7 +2074,7 @@ def materialize_start_acceptance(
     message_id = str(turn["initial_delivery_id"])
     accepted_at = turn_now_iso()
     snapshot = _merged_initial_snapshot(rows)
-    _insert_message(
+    successors = _insert_message(
         conn,
         message_id=message_id,
         snapshot=snapshot,
@@ -2120,6 +2121,8 @@ def materialize_start_acceptance(
             .where(show_session_events.c.message_id.is_(None))
             .values(message_id=message_id)
         )
+    if successors:
+        accepted[0]['_successors'] = successors
     return accepted
 
 
@@ -2249,7 +2252,7 @@ def materialize_steer_acceptance(
             )
         ).scalar_one()
     ) + 1
-    _insert_message(conn, message_id=message_id, snapshot=snapshot, members=rows, accepted_at=now)
+    successors = _insert_message(conn, message_id=message_id, snapshot=snapshot, members=rows, accepted_at=now)
     accepted: list[dict[str, Any]] = []
     for offset, row in enumerate(rows):
         saved = cas_delivery(
@@ -2295,6 +2298,8 @@ def materialize_steer_acceptance(
         )
     if target_turn.get("state") == "terminal":
         carry_accepted_inputs(conn, target_turn, accepted, late=True)
+    if successors:
+        accepted[0]['_successors'] = successors
     return accepted
 
 
