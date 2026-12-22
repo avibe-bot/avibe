@@ -814,6 +814,7 @@ class _ControlClaim:
     target_id: str | None
     interrupt: bool
     joined: bool
+    attempt_id: str | None
 
 
 @dataclass(frozen=True)
@@ -6248,6 +6249,7 @@ class SessionTurnManager:
         delivery_id: str | None = None
         successor_id: str | None = None
         interrupt_target_id: str | None = None
+        attempt_id: str | None = None
         should_interrupt = False
         joined = False
         with run_update_event_transaction(engine, defer_publish=defer_publish) as conn:
@@ -6554,7 +6556,24 @@ class SessionTurnManager:
                     if claimed_control is None:
                         raise RuntimeError("P0 control-slot claim lost")
                     should_interrupt = current["state"] == "active"
-        return _ControlClaim(delivery_id, successor_id, interrupt_target_id, should_interrupt, joined)
+        return _ControlClaim(delivery_id, successor_id, interrupt_target_id, should_interrupt, joined, attempt_id)
+
+    @staticmethod
+    def _confirm_prewrite_stop(engine: Engine, turn_id: str, attempt_id: str) -> None:
+        """Keep a replacement Run's cancellation from clearing a Stop already sent."""
+        with engine.begin() as conn:
+            reserve_write_lock(conn)
+            turn = delivery_store.get_turn(conn, turn_id)
+            if (
+                turn is None or turn["state"] != "starting"
+                or turn["control_state"] != "pending" or turn["control_attempt_id"] != attempt_id
+            ):
+                return  # The runner may already have terminalized this Turn.
+            if delivery_store.cas_turn(
+                conn, turn_id, expected_version=int(turn["version"]), expected_states=("starting",),
+                values={"control_state": "interrupting"},
+            ) is None:
+                raise RuntimeError("pre-write P0 control claim lost")
 
     async def _admit_p0(
         self,
@@ -6564,13 +6583,19 @@ class SessionTurnManager:
     ) -> DeliveryResult:
         sid = request.session_id
         await self._join_session_delivery_admission(sid)
+        compensated: bool | None = None
+        canceled_owner: Turn | None = None
         async with self._control_admission(sid) as admission:
             # hold_if_current is a synchronous generation lock, not an async lease.
             # Resolve on the loop, recheck the binding in _claim_start_batch, then
             # compensate an idle start if the generation or lifecycle changed.
             owner, registry = await self._resolve_off_loop_start_owner(sid, backend)
-            if self._admission_fence_state(sid, backend, admission, registry, owner.identity)[0]:
+            pre_fenced, pre_retired = self._admission_fence_state(sid, backend, admission, registry, owner.identity)
+            if pre_fenced:
                 owner = replace(owner, admitted=False)
+            elif not owner.admitted and owner.identity is not None:
+                # Resolution itself can already observe the retired generation.
+                pre_fenced = pre_retired = True
             claim = await self._control_transaction(partial(self._claim_p0, request, backend, owner))
             if isinstance(claim, DeliveryResult):
                 return claim
@@ -6585,6 +6610,24 @@ class SessionTurnManager:
                     if not compensated or retired:
                         self._schedule_delivery_recovery_recheck()
                     successor_id = None
+            elif interrupt_target_id and not claim.interrupt and not claim.joined:
+                # Dispatch may have crossed its write fence during the claim. Check
+                # and cancel without yielding, then keep admission closed until the
+                # durable Stop can no longer be withdrawn by a replacement Run.
+                projected = self.in_flight.get(sid)
+                if (
+                    projected is not None and projected.logical_turn_id == interrupt_target_id
+                    and not projected.task.done() and backend_dispatch_attempted(projected.context) is False
+                ):
+                    assert claim.attempt_id
+                    self._close_turn_computer_use_admission(projected)
+                    projected.cancel_settled_by = SETTLED_BY_STOPPED
+                    mark_prewrite_user_stop(projected.context)
+                    projected.task.cancel()
+                    canceled_owner = projected
+                    await self._land_control_write(partial(
+                        self._confirm_prewrite_stop, self._sqlite_engine(), interrupt_target_id, claim.attempt_id,
+                    ))
             if backend in self._draining_backends:
                 self._deferred_restart_sessions.setdefault(backend, set()).add(sid)
 
@@ -6595,7 +6638,16 @@ class SessionTurnManager:
                 attempted_turn_id=successor_id,
             )
         if interrupt_target_id is None and delivery_id:
-            return self._committed_delivery_result(delivery_id)
+            result = self._committed_delivery_result(delivery_id)
+            if compensated is False:
+                # The durable claim survived compensation, but we never launched it.
+                return replace(result, admission="")
+            if result.state == "queued" and (compensated or pre_fenced):
+                if pre_retired:
+                    self._schedule_delivery_recovery_recheck()
+                self._publish_queue_update(sid)
+                return replace(result, queue_update_published=True)
+            return result
         if claim.joined:
             return DeliveryResult(
                 delivery_id,
@@ -6604,19 +6656,8 @@ class SessionTurnManager:
                 interrupt_target_id,
                 "joined_existing_interrupt",
             )
-        # A starting owner stays pending until native acceptance. Decide prewrite
-        # *after* the worker, with no yield before cancel: dispatch may have crossed
-        # its write fence while SQLite was busy. In that case native-start owns Stop.
-        projected = self.in_flight.get(sid)
-        if (
-            not claim.interrupt and projected is not None
-            and projected.logical_turn_id == interrupt_target_id and not projected.task.done()
-            and backend_dispatch_attempted(projected.context) is False
-        ):
-            canceled = await self._cancel_prewrite_durable_turn(
-                request.session_id,
-                interrupt_target_id,
-            )
+        if canceled_owner is not None and interrupt_target_id:
+            canceled = await self._cancel_prewrite_durable_turn(interrupt_target_id, canceled_owner)
             if delivery_id is not None:
                 return self._committed_delivery_result(
                     delivery_id,
@@ -6652,27 +6693,10 @@ class SessionTurnManager:
         )
 
     async def _cancel_prewrite_durable_turn(
-        self,
-        session_id: str,
-        logical_turn_id: str | None,
+        self, logical_turn_id: str, canceled_owner: Turn,
     ) -> dict[str, Any]:
-        """Cancel a live Turn that has definitive evidence of no native write."""
-
-        projected = self.in_flight.get(session_id)
-        if (
-            projected is None
-            or not logical_turn_id
-            or projected.logical_turn_id != logical_turn_id
-            or projected.task.done()
-            or backend_dispatch_attempted(projected.context) is not False
-        ):
-            return {"state": "reconciling", "reason": "prewrite_owner_changed"}
-
-        self._close_turn_computer_use_admission(projected)
-        projected.cancel_settled_by = SETTLED_BY_STOPPED
-        mark_prewrite_user_stop(projected.context)
-        projected.task.cancel()
-        await asyncio.gather(projected.task, return_exceptions=True)
+        """Join the exact canceled owner outside admission, even if it already finished."""
+        await asyncio.gather(canceled_owner.task, return_exceptions=True)
 
         await self._join_pending_native_start(logical_turn_id)
         await self._join_terminal_cleanup(logical_turn_id)
@@ -6740,6 +6764,17 @@ class SessionTurnManager:
     async def _dispatch_interrupt(
         self, session_id: str, logical_turn_id: str | None, *, conversation_reset: bool, person_stop: bool,
     ) -> dict[str, Any]:
+        # A canceled writer waiter still owns a committed interrupt. Let recovery
+        # retry it before touching the runtime's Stop or Computer Use state.
+        task = asyncio.current_task()
+        if task is not None and (not hasattr(task, "cancelling") or task.cancelling()):
+            # Python 3.10 has no cancelling(); on newer versions the count can
+            # include requests already handled. Deliver a rearmed cancel here.
+            try:
+                await asyncio.sleep(0)
+            except asyncio.CancelledError:
+                self._schedule_delivery_recovery_recheck()
+                raise
         engine = self._sqlite_engine()
         turn = self.in_flight.get(session_id)
         runtime_turn = turn

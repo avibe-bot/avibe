@@ -1143,7 +1143,7 @@ def test_backend_drain_fences_and_compensates_admit_p1_and_promote_fifo(
     assert head is not None and head["state"] == "queued"
 
 
-@pytest.mark.parametrize("mode", ["p1", "p3", "promote_fifo"])
+@pytest.mark.parametrize("mode", ["p0", "p1", "p3", "promote_fifo"])
 def test_post_compensation_publishes_queue_update(
     isolated_admit_census,
     monkeypatch,
@@ -1190,10 +1190,8 @@ def test_post_compensation_publishes_queue_update(
     monkeypatch.setattr(manager, "_claim_start_batch", _paused_claim)
 
     async def _exercise() -> None:
-        if mode == "p1":
-            req = DeliveryRequest(session_id=session_id, priority="p1", content="wake p1")
-        elif mode == "p3":
-            req = DeliveryRequest(session_id=session_id, priority="p3", content="wake p3")
+        if mode != "promote_fifo":
+            req = DeliveryRequest(session_id=session_id, priority=mode, content=f"wake {mode}")
         else:
             req = DeliveryRequest(
                 session_id=session_id,
@@ -1202,14 +1200,66 @@ def test_post_compensation_publishes_queue_update(
                 expected_delivery_id=queued_id,
             )
         admit_task = asyncio.create_task(manager.deliver(req, context=_context(session_id, backend="codex")))
-        await asyncio.to_thread(entered.wait, 2.0)
+        assert await asyncio.to_thread(entered.wait, 2.0)
         assert registry.retire_if_current(identity, lambda: True) is True
         release.set()
-        await asyncio.wait_for(admit_task, timeout=2.0)
+        result = await asyncio.wait_for(admit_task, timeout=2.0)
+        if mode == "p0":
+            assert result.queue_update_published
 
     asyncio.run(_exercise())
 
     assert ("queue.updated", {"session_id": session_id}) in published
+
+
+@pytest.mark.parametrize("phase", ["before_resolution", "before_claim", "failed_compensation"])
+def test_p0_fenced_start_reports_only_committed_queue_and_schedules_recovery(
+    isolated_admit_census, monkeypatch, phase,
+):
+    """An idle generation retiring on either side of claim must not strand or falsely start P0."""
+    tmp_path, engine = isolated_admit_census
+    sid = "ses_p0_retire"
+    _seed_session(engine, sid, backend="codex", workdir=str(tmp_path))
+    manager, registry, identity = _make_manager(_minimal_controller(), with_activation=True)
+    assert registry is not None and identity is not None
+    published, rechecks = [], []
+    monkeypatch.setattr(manager, "_publish_queue_update", published.append)
+    monkeypatch.setattr(manager, "_schedule_delivery_recovery_recheck", lambda: rechecks.append(True))
+    monkeypatch.setattr(manager, "_start_persisted_turn", AsyncMock())
+    if phase == "before_resolution":
+        assert registry.retire_if_current(identity, lambda: True)
+    elif phase == "before_claim":
+        resolve = manager._resolve_off_loop_start_owner
+
+        async def retire_before(*args):
+            result = await resolve(*args)
+            assert registry.retire_if_current(identity, lambda: True)
+            return result
+
+        monkeypatch.setattr(manager, "_resolve_off_loop_start_owner", retire_before)
+    else:
+        transaction = manager._control_transaction
+
+        async def retire_after(*args):
+            result = await transaction(*args)
+            assert registry.retire_if_current(identity, lambda: True)
+            return result
+
+        monkeypatch.setattr(manager, "_control_transaction", retire_after)
+        monkeypatch.setattr(manager, "_compensate_retired_start_claim", lambda _: False)
+
+    loop_writers._totals.clear()
+    result = asyncio.run(manager.deliver(DeliveryRequest(sid, "p0", "urgent"), context=_context(sid, backend="codex")))
+    assert not loop_writers._totals
+    manager._start_persisted_turn.assert_not_awaited()
+    assert result.admission == ""
+    assert rechecks == [True]
+    if phase != "failed_compensation":
+        assert result.state == "queued" and result.queue_update_published
+        assert published == [sid]
+    else:
+        assert result.state == "claimed" and result.turn_id
+        assert not result.queue_update_published and not published
 
 
 def test_restore_points_fenced_rejects_committed_starting_turn_before_in_flight_registration(

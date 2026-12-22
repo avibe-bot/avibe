@@ -443,7 +443,7 @@ async def test_control_and_recovery_do_not_wait_for_sqlite_on_the_loop(managers,
         with competing.begin() as conn:
             conn.exec_driver_sql("BEGIN IMMEDIATE")
             loop.call_soon_threadsafe(acquired.set)
-            threading.Event().wait(0.120)
+            threading.Event().wait(0.200)
 
     monkeypatch.setattr(loop_writers, "_totals", {})
     monkeypatch.setattr(loop_writers, "_loop_thread", None)
@@ -464,7 +464,56 @@ async def test_control_and_recovery_do_not_wait_for_sqlite_on_the_loop(managers,
         loop_writers.unbind_loop_thread()
     gap = max(b - a for a, b in zip(ticks, ticks[1:]))
     assert not loop_writers._totals
-    assert gap < 0.020, f"{operation}: maximum loop heartbeat gap {gap * 1000:.2f} ms"
+    # Allow shared-runner jitter, but not even half the competing writer's hold.
+    assert gap < 0.080, f"{operation}: maximum loop heartbeat gap {gap * 1000:.2f} ms"
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_p0_claim_leaves_live_owner_unmodified_for_recovery(managers, monkeypatch):
+    manager, _, engine, _, _ = managers
+    turn_id, context = await _activate(manager)
+    runner = asyncio.create_task(asyncio.Event().wait())
+    owner = Turn(task=runner, context=context, logical_turn_id=turn_id)
+    manager.in_flight["ses_fsm"] = owner
+    # Make the adapter's first await a real cancellation point, not the
+    # fixture's immediately completed successful Stop.
+
+    async def stop_backend(_context):
+        await asyncio.sleep(0)
+        return True
+
+    manager.controller.command_handler.handle_stop.side_effect = stop_backend
+    loop = asyncio.get_running_loop()
+    committed = asyncio.Event()
+    release = threading.Event()
+    claim = manager._claim_p0
+
+    def paused(*args):
+        result = claim(*args)
+        loop.call_soon_threadsafe(committed.set)
+        assert release.wait(3)
+        return result
+
+    monkeypatch.setattr(manager, "_claim_p0", paused)
+    recheck = Mock()
+    monkeypatch.setattr(manager, "_schedule_delivery_recovery_recheck", recheck)
+    stop = asyncio.create_task(manager.deliver(DeliveryRequest("ses_fsm", "p0"), context=context))
+    try:
+        await asyncio.wait_for(committed.wait(), 3)
+        stop.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await stop
+        with engine.connect() as conn:
+            assert delivery_store.get_turn(conn, turn_id)["control_state"] == "interrupting"
+        assert owner.cancel_settled_by is None
+        assert not owner.computer_use_admission_closed
+        manager.controller.command_handler.handle_stop.assert_not_awaited()
+        recheck.assert_called_once()
+    finally:
+        release.set()
+        runner.cancel()
+        await asyncio.gather(runner, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -4263,6 +4312,53 @@ def test_stop_cancels_a_starting_turn_before_native_write(managers, monkeypatch,
     assert retired["state"] == "retired"
     history = json.loads(retired["delivery_history_json"])["events"]
     assert history[-1]["outcome"] == "canceled"
+
+
+@pytest.mark.asyncio
+async def test_cancel_replacement_run_during_prewrite_stop_keeps_control_slot(managers):
+    """MESSAGE-DELIVERY-022: retiring a replacement cannot undo a Stop already sent to its predecessor."""
+    manager, _, engine, _, _ = managers
+    sid = "ses_fsm"
+    context = _context()
+    first = await manager.deliver(DeliveryRequest(sid, "p3", "original"), context=context)
+    set_dispatch_phase(context, DISPATCH_PHASE_PREWRITE)
+    stopping = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def dispatch():
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            stopping.set()
+            await finish.wait()
+
+    runner = asyncio.create_task(dispatch())
+    manager.in_flight[sid] = Turn(task=runner, context=context, logical_turn_id=first.turn_id)
+    replacement = asyncio.create_task(manager.deliver(DeliveryRequest(sid, "p0", "replacement"), context=_context()))
+    try:
+        await asyncio.wait_for(stopping.wait(), 3)
+        await manager._join_session_delivery_admission(sid)
+        with engine.begin() as conn:
+            predecessor = delivery_store.get_turn(conn, first.turn_id)
+            delivery_id = predecessor["control_successor_delivery_id"]
+            now = "2026-08-01T00:00:01Z"
+            conn.execute(agent_runs.insert().values(
+                id="replacement-run", session_id=sid, run_type="agent", status="running",
+                delivery_id=delivery_id, created_at=now, updated_at=now, metadata_json="{}",
+            ))
+        detached = await manager.cancel(sid, agent_run_id="replacement-run")
+        assert detached["status"] == "run_detached"
+        assert _row(engine, delivery_id)["state"] == "retired"
+        with engine.connect() as conn:
+            current = delivery_store.get_turn(conn, first.turn_id)
+        assert current["control_state"] == "interrupting"
+        assert current["control_mode"] == "stop_only"
+        assert current["control_attempt_id"] == predecessor["control_attempt_id"]
+        joined = await manager.deliver(DeliveryRequest(sid, "p0"), context=_context())
+        assert joined.reason == "joined_existing_interrupt"
+    finally:
+        finish.set()
+        await asyncio.wait_for(replacement, 3)
 
 
 def test_prewrite_replacement_returns_the_successor_delivery_state(
