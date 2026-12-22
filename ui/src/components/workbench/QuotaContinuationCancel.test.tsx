@@ -328,9 +328,18 @@ describe('the quota notice row', () => {
   it('leaves focus on the page without throwing when the restored notice has nothing pressable', async () => {
     const started = notice({ failure_retry: { delivery_id: 'dlv_1', state: 'accepted' } }, RESTORED_TEXT);
     apiFetch.mockResolvedValueOnce(CANCELED());
-    render(<Chat initial={pendingNotice()} restored={started} onSettled={vi.fn()} />);
-    cancelButton().focus();
-    await act(async () => { fireEvent.click(cancelButton()); });
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      render(<Chat initial={pendingNotice()} restored={started} onSettled={vi.fn()} />);
+      cancelButton().focus();
+      await act(async () => { fireEvent.click(cancelButton()); });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve)); });
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+    expect(unhandled).toEqual([]);
     expect(screen.getByText(RESTORED_TEXT, { exact: false })).toBeTruthy();
     expect(screen.queryByRole('button', { name: '不用继续' })).toBeNull();
     expect((screen.getByRole('button', { name: zh.chat.retryRequested }) as HTMLButtonElement).disabled).toBe(true);
