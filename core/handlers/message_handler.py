@@ -1980,7 +1980,20 @@ class MessageHandler(BaseHandler):
                 else:
                     result = await cancel(session_id)
                 handled = bool(isinstance(result, dict) and result.get("ok"))
-                if not handled:
+                if handled:
+                    if (
+                        result.get("status") == "canceled"
+                        and not result.get("interrupt_accepted")
+                        and not (context.platform_specific or {}).get("suppress_stop_no_active_notice")
+                    ):
+                        try:
+                            await self._get_im_client(context).send_message(
+                                context,
+                                self._t("command.stop.waitCanceled"),
+                            )
+                        except Exception:
+                            logger.warning("Failed to send inline wait-stop confirmation", exc_info=True)
+                else:
                     code = result.get("code") if isinstance(result, dict) else None
                     if code == "not_in_flight":
                         notice = f"ℹ️ {self._t('command.stop.noActiveSession')}"

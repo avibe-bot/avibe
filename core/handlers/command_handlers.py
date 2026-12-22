@@ -1106,9 +1106,14 @@ class CommandHandlers(BaseHandler):
         gate = getattr(self.controller, "session_turns", None)
         owned = False
         wait_may_exist = False
+        lookup_failed = False
         try:
             enabled = gate is not None and await asyncio.to_thread(quota_auto_continue_enabled, gate._sqlite_engine())
-            if not sid and enabled:
+        except Exception:
+            logger.warning("Turn lookup failed during IM Stop")
+            enabled = False
+        if not sid and enabled:
+            try:
                 # A slash trigger is not a thread root. Look up only an existing
                 # binding; resolving a new target could create or rebind a Session.
                 room = context
@@ -1117,9 +1122,10 @@ class CommandHandlers(BaseHandler):
                 anchor = self.controller.session_handler.get_base_session_id(room)
                 existing = await asyncio.to_thread(self.sessions.find_session_for_anchor, self._get_session_key(room), anchor)
                 sid = existing and existing["id"]
-        except Exception:
-            logger.warning("Turn lookup failed during IM Stop")
-            enabled = False
+            except Exception:
+                logger.warning("Turn lookup failed during IM Stop")
+                wait_may_exist = True
+                lookup_failed = True
         if sid and enabled:
             try:
                 has_wait = bool(await gate.has_quota_wait(sid))
@@ -1137,14 +1143,15 @@ class CommandHandlers(BaseHandler):
                     except Exception:
                         logger.warning("Turn lookup failed during IM Stop")
                         owned = False
-        if owned:
+        if owned or lookup_failed:
             result = None
-            cancel_error = False
-            try:
-                result = await gate.cancel(sid, person_stop=True)
-            except Exception:
-                logger.warning("Durable turn cancel failed during IM Stop", exc_info=True)
-                cancel_error = True
+            cancel_error = lookup_failed
+            if not lookup_failed:
+                try:
+                    result = await gate.cancel(sid, person_stop=True)
+                except Exception:
+                    logger.warning("Durable turn cancel failed during IM Stop", exc_info=True)
+                    cancel_error = True
             if not cancel_error:
                 if isinstance(result, dict) and result.get("ok"):
                     if (
@@ -1176,10 +1183,11 @@ class CommandHandlers(BaseHandler):
                         f"❌ {self._t('error.stopFailed', error=detail)}",
                     )
                     return False
-            # Fall back to the in-memory Stop path when durable cancel raised
-            # or returned stop_failed/stop_unknown without an accepted interrupt
-            # or an unretired quota wait. Suppress handle_stop's own notices so
-            # we never report noActiveSession or send two answers.
+            # Fall back to the in-memory Stop path when room lookup failed, or
+            # durable cancel raised or returned stop_failed/stop_unknown without
+            # an accepted interrupt or an unretired quota wait. Suppress
+            # handle_stop's own notices so we never report noActiveSession or
+            # send two answers.
             had_payload = context.platform_specific is not None
             had_suppress = had_payload and "suppress_stop_no_active_notice" in context.platform_specific
             prev_suppress = context.platform_specific.get("suppress_stop_no_active_notice") if had_suppress else None

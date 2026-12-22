@@ -601,7 +601,9 @@ async def test_inline_stop_real_sqlite_failed_wait_retirement_reports_error_and_
             assert store.get_turn(conn, turn_id)["control_receipt_outcome"] == "accepted"
 
     assert await handler._handle_inline_stop(ctx) is True
-    assert send.await_count == 1
+    assert send.await_count == (1 if active else 2)
+    if not active:
+        assert send.await_args.args[1] == "Stopped. It will not continue when the quota returns."
     with engine.connect() as conn:
         assert quota.pending(conn, SID) is None
         assert store.get_delivery(conn, wait_id)["state"] == "retired"
@@ -802,3 +804,405 @@ async def test_slash_stop_real_sqlite_failed_wait_retirement_never_sends_wait_li
     assert "Stopped. It will not continue when the quota returns." not in sent
     with engine.connect() as conn:
         assert quota.pending(conn, SID) is not None
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    ["wait_only", "wait_and_active_turn", "active_turn_only", "nothing_running"],
+)
+async def test_slash_stop_real_sqlite_room_lookup_exception_falls_back_and_reports_stop_failed(
+    managers, scenario
+):
+    """When room lookup raises on real SQLite, fallback runs once via real handle_stop
+    and always answers with ONE error.stopFailed (never noActiveSession, never 0, never 2)."""
+    import sqlite3
+    from contextlib import closing
+    from pathlib import Path
+    from sqlalchemy import event
+    from storage import message_deliveries as store, quota_continuations as quota
+    from storage.models import agent_sessions, state_meta
+    from storage.sessions_service import SQLiteSessionsService
+    from storage.settings_service import upsert_scope
+    from tests.backend_failure_retry_helpers import seed_failed_notice
+    from tests.test_quota_continuation import SID, _evidence
+    from tests.test_session_delivery_fsm import _activate
+
+    has_wait = scenario in {"wait_only", "wait_and_active_turn"}
+    has_turn = scenario in {"wait_and_active_turn", "active_turn_only"}
+
+    gate, _, engine, _, _ = managers
+    with engine.begin() as conn:
+        conn.execute(
+            state_meta.insert().values(
+                key="experimental.quota_auto_continue",
+                value_json='{"enabled":true}',
+                updated_at=store.turn_now_iso(),
+            )
+        )
+        scope_id = upsert_scope(
+            conn,
+            "telegram",
+            "channel",
+            "C1",
+            now=store.turn_now_iso(),
+        )
+        conn.execute(
+            agent_sessions.update()
+            .where(agent_sessions.c.id == SID)
+            .values(scope_id=scope_id, session_anchor="telegram_C1")
+        )
+        wait_id = None
+        if has_wait:
+            seed_failed_notice(conn, session_id=SID, evidence=_evidence())
+            wait_id = quota.pending(conn, SID)["id"]
+
+    turn_id = None
+    if has_turn:
+        turn_id, _ = await _activate(gate)
+
+    interrupted_requests = []
+
+    async def fake_agent_stop(agent_name, request):
+        interrupted_requests.append((agent_name, request))
+        return has_turn
+
+    gate.controller.session_turns = gate
+    gate.controller.config = SimpleNamespace(language="en")
+    gate.controller.session_handler = SimpleNamespace(
+        get_base_session_id=lambda _ctx: "telegram_C1",
+        get_session_info=lambda _ctx: ("telegram_C1", "/tmp", "telegram_C1:/tmp"),
+    )
+    gate.controller.agent_service.handle_stop = fake_agent_stop
+
+    db_path = Path(engine.url.database)
+    with closing(SQLiteSessionsService(db_path)) as sessions_service:
+        handler = CommandHandlers.__new__(CommandHandlers)
+        handler.controller = gate.controller
+        handler.config = gate.controller.config
+        handler._skip_bot_room = AsyncMock(return_value=False)
+        handler._get_session_key = Mock(return_value="telegram::C1")
+        handler.sessions = SimpleNamespace(
+            find_session_for_anchor=lambda scope_key, anchor: sessions_service.find_session_for_anchor(
+                scope_key=scope_key,
+                session_anchor=anchor,
+            )
+        )
+        send = AsyncMock()
+        handler._get_im_client = lambda _ctx: SimpleNamespace(send_message=send)
+
+        def fail_room_lookup(conn, cursor, sql, params, *rest):
+            if sql.startswith("SELECT") and "scopes" in sql:
+                raise sqlite3.OperationalError("private room lookup fault")
+
+        event.listen(sessions_service.engine, "before_cursor_execute", fail_room_lookup)
+        try:
+            ctx = _slash_context(session_id=None)
+            ok = await handler.handle_im_stop(ctx)
+        finally:
+            event.remove(sessions_service.engine, "before_cursor_execute", fail_room_lookup)
+
+    assert ok is False
+    assert len(interrupted_requests) == 1
+    assert "suppress_stop_no_active_notice" not in ctx.platform_specific
+    assert send.await_count == 1
+    sent = send.await_args.args[1]
+    assert "Error sending stop command:" in sent
+    assert _T("command.stop.noActiveSession") not in sent
+    assert "Stopped. It will not continue when the quota returns." not in sent
+    assert "private room lookup fault" not in sent
+    assert "{error}" not in sent
+
+    with engine.connect() as conn:
+        if has_wait:
+            assert quota.pending(conn, SID)["id"] == wait_id
+            assert store.get_delivery(conn, wait_id)["state"] == "queued"
+        else:
+            assert quota.pending(conn, SID) is None
+        if has_turn:
+            assert store.active_turn(conn, SID)["id"] == turn_id
+        else:
+            assert store.active_turn(conn, SID) is None
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["unknown_room_idle", "unknown_room_active", "archived_session", "switch_off", "switch_read_fails"],
+)
+async def test_slash_stop_real_sqlite_empty_lookup_and_switch_off_unchanged(
+    managers, monkeypatch, case
+):
+    from contextlib import closing
+    from pathlib import Path
+    import storage.state_switches as switches
+    from storage import message_deliveries as store
+    from storage.models import agent_sessions, state_meta
+    from storage.sessions_service import SQLiteSessionsService
+    from storage.settings_service import upsert_scope
+    from tests.test_quota_continuation import SID
+
+    gate, _, engine, _, _ = managers
+    with engine.begin() as conn:
+        if case != "switch_off":
+            conn.execute(
+                state_meta.insert().values(
+                    key="experimental.quota_auto_continue",
+                    value_json='{"enabled":true}',
+                    updated_at=store.turn_now_iso(),
+                )
+            )
+        scope_id = upsert_scope(
+            conn,
+            "telegram",
+            "channel",
+            "C1",
+            now=store.turn_now_iso(),
+        )
+        if case == "archived_session":
+            conn.execute(
+                agent_sessions.update()
+                .where(agent_sessions.c.id == SID)
+                .values(scope_id=scope_id, session_anchor="telegram_C1", status="archived")
+            )
+
+    if case == "switch_read_fails":
+        monkeypatch.setattr(
+            switches,
+            "quota_auto_continue_enabled",
+            Mock(side_effect=RuntimeError("switch read fault")),
+        )
+
+    active = case == "unknown_room_active"
+    agent_stop = AsyncMock(return_value=active)
+    gate.controller.session_turns = gate
+    gate.controller.config = SimpleNamespace(language="en")
+    gate.controller.session_handler = SimpleNamespace(
+        get_base_session_id=lambda _ctx: "telegram_unknown" if case.startswith("unknown_room") else "telegram_C1",
+        get_session_info=lambda _ctx: ("telegram_C1", "/tmp", "telegram_C1:/tmp"),
+    )
+    gate.controller.agent_service.handle_stop = agent_stop
+
+    db_path = Path(engine.url.database)
+    with closing(SQLiteSessionsService(db_path)) as sessions_service:
+        find_spy = Mock(
+            side_effect=lambda scope_key, anchor: sessions_service.find_session_for_anchor(
+                scope_key=scope_key,
+                session_anchor=anchor,
+            )
+        )
+        handler = CommandHandlers.__new__(CommandHandlers)
+        handler.controller = gate.controller
+        handler.config = gate.controller.config
+        handler._skip_bot_room = AsyncMock(return_value=False)
+        handler._get_session_key = Mock(return_value="telegram::C1")
+        handler.sessions = SimpleNamespace(find_session_for_anchor=find_spy)
+        send = AsyncMock()
+        handler._get_im_client = lambda _ctx: SimpleNamespace(send_message=send)
+
+        ctx = _slash_context(session_id=None)
+        ok = await handler.handle_im_stop(ctx)
+
+    agent_stop.assert_awaited_once()
+    if case in {"switch_off", "switch_read_fails"}:
+        find_spy.assert_not_called()
+    else:
+        find_spy.assert_called_once()
+    assert ok is active
+    if active:
+        assert send.await_count == 0
+    else:
+        assert send.await_count == 1
+        assert _T("command.stop.noActiveSession") in send.await_args.args[1]
+        assert "Error sending stop command:" not in send.await_args.args[1]
+
+
+@pytest.mark.parametrize("fallback_mode", ["succeeds", "returns_false", "raises_adapter"])
+async def test_slash_stop_base_session_id_exception_reuses_fallback_with_one_error(
+    enable_quota, fallback_mode
+):
+    if fallback_mode == "succeeds":
+        agent_stop = AsyncMock(return_value=True)
+    elif fallback_mode == "returns_false":
+        agent_stop = AsyncMock(return_value=False)
+    else:
+        agent_stop = AsyncMock(side_effect=RuntimeError("private adapter fault"))
+
+    handler, gate, send = _slash_handler(agent_stop=agent_stop)
+    handler.controller.session_handler = SimpleNamespace(
+        get_base_session_id=Mock(side_effect=RuntimeError("private anchor fault")),
+        get_session_info=lambda _ctx: ("telegram_C1", "/tmp", "telegram_C1:/tmp"),
+    )
+    ctx = _slash_context(session_id=None)
+
+    ok = await handler.handle_im_stop(ctx)
+
+    assert ok is False
+    gate.cancel.assert_not_awaited()
+    agent_stop.assert_awaited_once()
+    assert "suppress_stop_no_active_notice" not in ctx.platform_specific
+    assert send.await_count == 1
+    sent = send.await_args.args[1]
+    assert "Error sending stop command:" in sent
+    assert _T("command.stop.noActiveSession") not in sent
+    assert "private anchor fault" not in sent
+    assert "private adapter fault" not in sent
+
+
+@pytest.mark.parametrize("where", ["find_session", "fallback"])
+async def test_slash_stop_room_lookup_cancelled_error_propagates(enable_quota, where):
+    if where == "find_session":
+        fallback = AsyncMock(return_value=True)
+        handler, gate, send = _slash_handler(handle_stop_mock=fallback)
+        handler.sessions = SimpleNamespace(
+            find_session_for_anchor=Mock(side_effect=asyncio.CancelledError())
+        )
+    else:
+        fallback = AsyncMock(side_effect=asyncio.CancelledError())
+        handler, gate, send = _slash_handler(handle_stop_mock=fallback)
+        handler.sessions = SimpleNamespace(
+            find_session_for_anchor=Mock(side_effect=RuntimeError("lookup fault"))
+        )
+    ctx = _slash_context(session_id=None)
+
+    with pytest.raises(asyncio.CancelledError):
+        await handler.handle_im_stop(ctx)
+
+    gate.cancel.assert_not_awaited()
+    assert send.await_count == 0
+    assert "suppress_stop_no_active_notice" not in ctx.platform_specific
+    if where == "find_session":
+        fallback.assert_not_awaited()
+    else:
+        fallback.assert_awaited_once_with(ctx, "")
+
+
+@pytest.mark.parametrize(
+    ("lang", "expected"),
+    [
+        ("en", "Stopped. It will not continue when the quota returns."),
+        ("zh", "已停止，额度恢复后不会自动继续。"),
+    ],
+)
+async def test_inline_stop_wait_only_sends_localized_confirmation_once(enable_quota, lang, expected):
+    handler, cancel, send = _inline_handler(
+        cancel_result={"ok": True, "session_id": "ses_1", "status": "canceled"},
+    )
+    translator = get_translator(lang)
+    handler._t = lambda key, **kwargs: translator(key, **kwargs)
+    ctx = _inline_context()
+
+    ok = await handler._handle_inline_stop(ctx)
+
+    assert ok is True
+    cancel.assert_awaited_once_with("ses_1", person_stop=True)
+    send.assert_awaited_once_with(ctx, expected)
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        {"ok": True, "session_id": "ses_1", "status": "cancel_requested"},
+        {"ok": True, "session_id": "ses_1", "status": "cancel_requested", "interrupt_accepted": True},
+        {"ok": True, "session_id": "ses_1", "status": "canceled", "interrupt_accepted": True},
+        {"ok": True, "session_id": "ses_1", "status": "stale_released"},
+    ],
+    ids=["cancel_requested", "interrupt_accepted", "canceled_with_interrupt_accepted", "stale_released"],
+)
+async def test_inline_stop_active_turn_or_accepted_interrupt_sends_no_wait_line(enable_quota, result):
+    handler, cancel, send = _inline_handler(cancel_result=result)
+    ctx = _inline_context()
+
+    ok = await handler._handle_inline_stop(ctx)
+
+    assert ok is True
+    cancel.assert_awaited_once_with("ses_1", person_stop=True)
+    assert send.await_count == 0
+
+
+async def test_inline_stop_wait_only_send_failure_still_returns_true_without_stop_failed(enable_quota):
+    handler, cancel, send = _inline_handler(
+        cancel_result={"ok": True, "session_id": "ses_1", "status": "canceled"},
+    )
+    send.side_effect = RuntimeError("slack send error")
+    ctx = _inline_context()
+
+    ok = await handler._handle_inline_stop(ctx)
+
+    assert ok is True
+    cancel.assert_awaited_once_with("ses_1", person_stop=True)
+    assert send.await_count == 1
+
+
+@pytest.mark.parametrize(
+    ("lang", "expected_wait", "expected_idle"),
+    [
+        (
+            "en",
+            "Stopped. It will not continue when the quota returns.",
+            "No active session to stop for this channel.",
+        ),
+        (
+            "zh",
+            "已停止，额度恢复后不会自动继续。",
+            "此频道没有要停止的活动会话。",
+        ),
+    ],
+)
+async def test_inline_stop_real_sqlite_wait_only_then_repeat_and_active_turn(
+    managers, lang, expected_wait, expected_idle
+):
+    from storage import message_deliveries as store
+    from storage.models import state_meta
+    from tests.backend_failure_retry_helpers import seed_failed_notice
+    from tests.test_quota_continuation import SID, _evidence
+    from tests.test_session_delivery_fsm import _activate
+
+    gate, _, engine, _, _ = managers
+    with engine.begin() as conn:
+        conn.execute(
+            state_meta.insert().values(
+                key="experimental.quota_auto_continue",
+                value_json='{"enabled":true}',
+                updated_at=store.turn_now_iso(),
+            )
+        )
+        seed_failed_notice(conn, session_id=SID, evidence=_evidence())
+
+    gate.controller.session_turns = gate
+    gate.controller.config = SimpleNamespace(language=lang)
+    gate.controller.resolve_agent_for_context = lambda _ctx: "codex"
+    handler = MessageHandler.__new__(MessageHandler)
+    handler.controller = gate.controller
+    handler.config = gate.controller.config
+    handler.session_handler = SimpleNamespace(
+        get_session_info=lambda _ctx: ("slack_T1", "/tmp", "slack_T1:/tmp"),
+    )
+    handler.sessions = SimpleNamespace(get_agent_session_row_id=Mock(return_value=None))
+    handler._get_session_key = Mock(return_value="slack::C1")
+    send = AsyncMock()
+    handler._get_im_client = lambda _ctx: SimpleNamespace(send_message=send)
+    ctx = MessageContext(
+        user_id="U1",
+        channel_id="C1",
+        thread_id="T1",
+        message_id="m1",
+        platform="slack",
+        platform_specific={"agent_session_id": SID},
+    )
+
+    # 1. Wait-only inline 'stop' retires the wait and sends the localized confirmation once.
+    assert await handler._handle_inline_stop(ctx) is True
+    assert send.await_count == 1
+    assert send.await_args.args == (ctx, expected_wait)
+
+    # 2. Repeated inline 'stop' sends ordinary noActiveSession, not the wait line.
+    assert await handler._handle_inline_stop(ctx) is False
+    assert send.await_count == 2
+    assert expected_idle in send.await_args.args[1]
+    assert expected_wait not in send.await_args.args[1]
+
+    # 3. Active Turn + wait: no extra wait-canceled line.
+    with engine.begin() as conn:
+        seed_failed_notice(conn, session_id=SID, evidence=_evidence())
+    await _activate(gate)
+    assert await handler._handle_inline_stop(ctx) is True
+    assert send.await_count == 2
