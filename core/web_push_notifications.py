@@ -1521,6 +1521,9 @@ def _deliver_inbox_push(payload, attempt):
         if workspace:
             route = owner_metadata
             principal = _workspace_principal(route)
+            # One issuer answer per notice, not a grant that can be reused
+            # indefinitely as earlier endpoints stall. Local has no issuer.
+            issuer_deadline = time.monotonic() + 15.0 if principal[1] != "local" else None
         with engine.connect() as conn:
             if workspace:
                 owner_metadata = _workspace_owner_metadata(conn, principal)
@@ -1777,6 +1780,9 @@ def _deliver_inbox_push(payload, attempt):
                     if workspace:
                         _record_workspace_skip(attempt, "workspace_grant_retired")
                     continue
+                if workspace and issuer_deadline is not None and time.monotonic() >= issuer_deadline:
+                    _record_workspace_skip(attempt, "workspace_issuer_expired")
+                    continue
                 try:
                     send_web_push(
                         subscription=subscription,
@@ -1814,15 +1820,9 @@ def _deliver_inbox_push(payload, attempt):
                     owner_failed_counts[delivery_owner] = (
                         owner_failed_counts.get(delivery_owner, 0) + 1
                     )
-        if workspace and sent_count:
-            # A native read-clear can overtake the provider request. Reconcile
-            # after the last response; the existing badge worker coalesces and
-            # skips unchanged counts. Never hold the ordinary lock over I/O.
-            from core.web_push import is_native_relay_subscription
-
-            if any(is_native_relay_subscription(sub) for sub, _ in deliveries):
-                for owner in owner_sent_counts:
-                    schedule_badge_reconciliation(owner, contexts.get(owner))
+        # The workspace push already carries its badge. Leave read-clear to
+        # its own worker: an extra relay send there would hold the owner's
+        # ordinary delivery lock over network I/O.
         # Provider outcomes are per owner: in a merged delivery the owner whose
         # endpoint failed must not be told the attempt was sent, and an
         # authorized owner with no enabled endpoint is told so explicitly.

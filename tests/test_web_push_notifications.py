@@ -799,7 +799,7 @@ def test_workspace_push_requires_current_owner(workspace_push, case, monkeypatch
 
 
 @pytest.mark.parametrize("workspace_push", ["organization"], indirect=True)
-@pytest.mark.parametrize("change", ["binding", "claims", "revision", "subscription", "device", "pause"])
+@pytest.mark.parametrize("change", ["binding", "claims", "revision", "subscription", "device", "pause", "read"])
 def test_workspace_push_rechecks_under_delivery_lock(workspace_push, monkeypatch, change):
     from contextlib import contextmanager
     from storage.models import remote_device_push_links as links
@@ -821,7 +821,9 @@ def test_workspace_push_rechecks_under_delivery_lock(workspace_push, monkeypatch
                 remote_access._replace_authorization_revision(w.config, 42)
             else:
                 with w.engine.begin() as conn:
-                    if change == "pause":
+                    if change == "read":
+                        conn.execute(messages.update().where(messages.c.id == payload["message_id"]).values(read_at="now"))
+                    elif change == "pause":
                         from storage.device_functions import preference
                         preference(conn, remote_access.device_binding(w.config), "alice", "phone", notifications_on=0)
                     elif change == "device":
@@ -831,10 +833,14 @@ def test_workspace_push_rechecks_under_delivery_lock(workspace_push, monkeypatch
             yield
 
     monkeypatch.setattr(web_push_notifications, "_owner_delivery_lock", changed)
-    w.send(w.notice())
+    payload = w.notice()
+    w.send(payload)
     assert locked == ["remote:alice"]
     assert not w.sent
     attempt = web_push_notifications.recent_delivery_dispositions()[0]
+    if change == "read":
+        assert attempt["disposition"] == "suppressed_read"
+        return
     assert attempt["disposition"] == "authorization_refresh_required"
     if change == "revision":
         assert attempt["reason"] == "workspace_authorization_changed"
@@ -931,6 +937,102 @@ def test_stalled_workspace_issuer_never_holds_up_an_ordinary_push(workspace_push
     assert len(w.sent) == devices * (1 if offline else 1 + burst)
     assert sum(held) < 3
     print(f"notices={burst} devices={devices} ordinary={elapsed:.4f}s max_hold={max(held, default=0):.4f}s total={sum(held):.4f}s")
+
+
+def test_workspace_local_grant_does_not_follow_pairing(workspace_push, monkeypatch):
+    """Local cutover can independently allow host delivery; this route still requires UNBOUND."""
+    from contextlib import contextmanager
+    from core.services.settings import default_config
+
+    w = workspace_push
+    default_config().save()
+    lock = web_push_notifications._owner_delivery_lock
+
+    @contextmanager
+    def pair(key):
+        with lock(key):
+            w.config.save()
+            yield
+
+    monkeypatch.setattr(web_push_notifications, "_owner_delivery_lock", pair)
+    monkeypatch.setattr(web_push_notifications, "may_dispatch", lambda *_: True)
+    w.send(w.notice())
+    assert not w.sent
+    assert web_push_notifications.recent_delivery_dispositions()[0]["reason"] == "workspace_binding_changed"
+
+
+def test_workspace_expired_issuer_answer_skips_late_device(workspace_push, monkeypatch):
+    """A slow earlier endpoint must not extend a single issuer answer indefinitely."""
+    from types import SimpleNamespace
+    from storage import device_push_registry
+
+    w = workspace_push
+    with w.engine.begin() as conn:
+        other = web_push_service.upsert_subscription(conn, user_key="remote:alice", payload={
+            "endpoint": "https://push.example.test/other", "keys": {"auth": "test", "p256dh": "key"},
+        })
+        device_push_registry.attest(conn, other, "s", remote_access.device_binding(w.config), "alice", "other",
+                                    "alice@example.test", "owner")
+    monkeypatch.setattr(web_push_notifications, "time", SimpleNamespace(monotonic=lambda: 16.0 * len(w.sent)))
+    w.send(w.notice())
+    assert len(w.sent) == 1
+    assert web_push_notifications.recent_delivery_dispositions()[0]["reason"] == "workspace_issuer_expired"
+
+
+def test_workspace_native_delivery_does_not_schedule_a_blocking_badge(workspace_push, monkeypatch):
+    """The issuer-stall case misses a second relay trip after a native badge changes."""
+    from concurrent.futures import ThreadPoolExecutor
+    from time import monotonic
+    from storage.models import web_push_subscriptions
+
+    w = workspace_push
+    endpoint = f"https://avibe.bot/api/push/apns/{'D' * 43}"
+    with w.engine.begin() as conn:
+        conn.execute(web_push_subscriptions.update().where(web_push_subscriptions.c.id == w.sub["id"]).values(
+            endpoint=endpoint))
+        scope = _push_session_fixture(conn, scope_native_id="proj", session_id="ordinary", title="test",
+                                      now="2026-07-11T00:00:00Z")
+        _append_user_prompt(conn, scope_id=scope, session_id="ordinary", user_keys=["remote:alice"],
+                            records=[{**w.claims, "user_key": "remote:alice", "sub": "alice"}])
+    workspace = w.notice()
+    ready, release, badge_started = threading.Event(), threading.Event(), threading.Event()
+    ordinary = {}
+
+    def notify(*, subscription, payload):
+        assert subscription["endpoint"] == endpoint
+        w.sent.append(payload)
+        if payload["session_id"] == w.sid:
+            # Change the badge while the native push is in flight, so a
+            # follow-up reconciliation would actually hit the relay.
+            with w.engine.begin() as conn:
+                reply = _append_result(conn, scope_id=scope, session_id="ordinary")
+                ordinary.update(session_id="ordinary", message_id=reply["id"])
+
+    def stalled_badge(**kwargs):
+        badge_started.set()
+        ready.set()
+        release.wait(9)
+
+    # Run any scheduled reconciliation immediately; its real sender takes the
+    # same lock as the ordinary push. No timing race with a debounce timer.
+    monkeypatch.setattr(web_push_notifications, "schedule_badge_reconciliation",
+                        web_push_notifications._reconcile_badge_for_owner)
+    monkeypatch.setattr("core.web_push.send_badge_update", stalled_badge)
+    monkeypatch.setattr("core.web_push.send_web_push", notify)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        first = workers.submit(w.send, workspace)
+        first.add_done_callback(lambda _: ready.set())
+        try:
+            assert ready.wait(5) and ordinary
+            start = monotonic()
+            workers.submit(w.send, ordinary).result(timeout=3)
+            elapsed = monotonic() - start
+        finally:
+            release.set()
+        first.result(timeout=5)
+    assert len(w.sent) == 2 and w.sent[1]["badge_count"] != w.sent[0]["badge_count"]
+    assert elapsed < 3 and not badge_started.is_set()
+    print(f"native ordinary={elapsed:.4f}s")
 
 
 def test_workspace_push_local_only_when_unbound(workspace_push):
@@ -4108,6 +4210,14 @@ def test_owner_delivery_lock_orders_ordinary_notification_before_read_clear(
     )
     ordinary_thread.start()
     assert ordinary_started.wait(5)
+    # Probe the real gate from another thread while provider I/O is in
+    # flight. Scheduling the badge thread second alone does not prove order.
+    from storage.lock import MigrationFileLock, MigrationLockTimeout
+
+    path = web_push_notifications._owner_delivery_lock("local").lock_path
+    with pytest.raises(MigrationLockTimeout):
+        with MigrationFileLock(path, timeout_seconds=0):
+            pass
 
     with engine.begin() as conn:
         assert messages_service.mark_session_read(conn, "ses_badge_order") == 1
