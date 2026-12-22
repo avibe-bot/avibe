@@ -1,5 +1,7 @@
 """The sealed reset retires exchange state while retaining the local mailbox."""
 
+from dataclasses import replace
+
 import pytest
 from sqlalchemy import select
 
@@ -32,11 +34,41 @@ def test_reset_retires_mail_key_and_decisions_together_but_keeps_local_history(p
     assert client.reserve_open("first") is None
     stored = _receive(client, to_bot="main")
     queued = client.queue("ses_main", OTHER, "bob", "", "pending")
+
+    def attempted(peer=OTHER):
+        key = client.queue("ses_main", peer, "bob", "", "maybe").letter_id
+        assert client.prepare(key, peer)
+        client.attempting(key)
+        return key
+
+    # The same uncertain dispatch ended by each local authority. The control
+    # above never left the machine, so only that one can say pairing_reset.
+    reset_key = attempted()
+    by_block = attempted(BOB)
+    held = attempted(BOB)
+    assert client.prepare(held, ROTATED) is None and client.status(held).state == "held"
+    by_change = attempted()
+    assert client.prepare(by_change, BOB) is None
+    by_expiry = attempted()
+    client.finish(by_expiry, reason="given_up")
+    by_note = attempted()
+    client.finish(by_note, reason="no_mailbox")
+    client.finish(by_note, reason="expired")
+    client.finish(by_note, reason="unreadable")
+    assert client.status(by_note).reason == "expired"
+    # A previous binding is retired on activation, independently of reset.
+    previous = PeerMailStore(client.store, replace(BINDING, local_instance_id="previous"), HOME.label)
+    old = previous.queue("ses_main", OTHER, "bob", "", "old").letter_id
+    previous.attempting(old)
+    client.remember_address()
+    assert client.status(old).reason == "not_confirmed"
     assert _receive(client, ROTATED, to_bot="main").action == "held"
     owner = _owner(client)
     owner.approve(BOB.instance_id, ROTATED.key_id, ROTATED.label, ROTATED)
     assert _receive(client, BOB, to_bot="main").action == "held"
     owner.block(BOB.instance_id)
+    for key in (by_block, held, by_change, by_expiry):
+        assert client.status(key).reason == "not_confirmed"
     with engine.connect() as conn:
         for table in PRIVATE:
             assert conn.execute(select(table)).first(), table.name
@@ -70,11 +102,12 @@ def test_reset_retires_mail_key_and_decisions_together_but_keeps_local_history(p
         for table in PRIVATE:
             if table is not mail_outbox:
                 assert not conn.execute(select(table)).first(), table.name
-        receipt = conn.execute(select(mail_outbox)).one()
-        assert receipt.backend_origin is receipt.local_instance_id is receipt.peer_json is receipt.target_id is None
+        for receipt in conn.execute(select(mail_outbox)):
+            assert receipt.backend_origin is receipt.local_instance_id is receipt.peer_json is receipt.target_id is None
+    assert MailExchange(engine).status("ses_main", reset_key).outcome == Outcome.NOT_CONFIRMED
     assert not client.pending() and not owner.questions()
     status = client.status(queued.letter_id, session_id="ses_main")
     assert status.state == "failed" and status.reason == "pairing_reset"
     assert MailExchange(engine).status("ses_main", queued.letter_id).outcome == Outcome.PAIRING_RESET
-    assert client.store.list_for("main", sent=True)[0].outgoing == status
+    assert status in [letter.outgoing for letter in client.store.list_for("main", sent=True)]
     assert client.store.read("main", [stored.row_id], "ses_main")[0].body == "hello"

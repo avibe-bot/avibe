@@ -151,7 +151,7 @@ class MailOwner:
             conn.execute(held.update().filter_by(**scope, sender_id=instance_id).values(
                 state="aging", expires_at=(now + RETENTION).isoformat()))
             conn.execute(outbox.update().filter_by(**scope, target_id=instance_id).where(
-                outbox.c.state.in_(("held", "waiting"))).values(state="failed", reason=BLOCKED))
+                outbox.c.state.in_(("held", "waiting"))).values(mail.outbox_end(BLOCKED)))
 
     def approve(self, instance_id: str, shown_key_id: str, shown_label: str, directory: Peer) -> list[Hold]:
         return self._accept(instance_id, shown_key_id, shown_label, directory, "pending")

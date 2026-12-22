@@ -237,7 +237,7 @@ def _repair_reason(config):
 
 
 def _advance(record, *, open_source=None):
-    from core import device_channel_release
+    from core import device_channel_release, mail
     from storage import device_registry
     from storage.models import (instance_address_clearings, instance_address_clearing_receipts,
                                 mail_addresses, mail_changes, mail_decisions, mail_held, mail_open_limits, mail_outbox,
@@ -273,7 +273,7 @@ def _advance(record, *, open_source=None):
             # Keep a detached receipt with the local history, never an address,
             # key, binding or retry payload. A replay of reset is idempotent.
             conn.execute(mail_outbox.update().where(mail_outbox.c.state.in_(("waiting", "held")))
-                         .values(state="failed", reason="pairing_reset"))
+                         .values(mail.outbox_end("pairing_reset")))
             conn.execute(mail_outbox.update().where(mail_outbox.c.backend_origin.is_not(None)).values(
                 backend_origin=None, local_instance_id=None, peer_json=None, target_id=None,
                 wire_parent=None, wire_thread=None))
