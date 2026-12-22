@@ -8,6 +8,8 @@
 //   since-long    the same on a message taller than the screen: the chat opens at its end, where the line is
 //   since-long-top  the alternative that was not chosen: the line as the bubble's first line is out of sight
 //   withdrawn     a withdrawn message: its head is the whole row
+//   edited        a message the person edited in the context editor (the shipped tag, with the word it is
+//                 to carry from now on, 「已编辑」), alone and together with a rewrite stamp
 //   scrolled-up   a rewrite lands while he reads the record above: nothing moves and nothing marks it (the
 //                 frame opens on an earlier message through the chat's own link to a message)
 //   landed        a rewrite lands while the message is the last row and he is at the end
@@ -127,6 +129,7 @@ const fixturesOf = (messages: WorkbenchMessage[], draft = '') => {
   return {
     ...teamFixtures,
     bots,
+    copy: editedTag,
     api: { ...agentsApi, ...api, [bootstrap]: { ...(api[bootstrap] as object), draft: { text: draft, updated_at: null } } },
   };
 };
@@ -142,6 +145,9 @@ const onPhone = (patches: Patch[]) => () => (
     <PhoneConversation />
   </PatchedScreen>
 );
+
+/** The context editor's tag gives 改写 to the Bot's rewrite and reads 「已编辑」 (its English stays "Edited"). */
+const editedTag = { 'chat.messageEditedTag': { zh: '已编辑', en: 'Edited' } };
 
 type Scene = { name: string; title: string; messages: WorkbenchMessage[]; patches: Patch[]; draft?: string; route?: string; desktopHeight?: number };
 
@@ -183,6 +189,15 @@ const scenes: Scene[] = [
     title: '撤回的消息 · 只剩头部这一行',
     messages: [asked, plain, says('m4', 'agent', '复验约好了：周二上午十点，首席安全官来做。', 'The re-check is booked: Tuesday at ten, with the security lead.', 6)],
     patches: [after('gone', plain.id, <RewrittenMessage {...speaker(20)} stamp={copy.withdrawn('15:48')} />)],
+    desktopHeight: 620,
+  },
+  {
+    name: 'edited',
+    title: '改写的消息 · 他在上下文里编辑过的消息：单独的标签，和改写的时间在一起',
+    messages: [asked, { ...plain, edited: true }, answered],
+    patches: [
+      after('decided', plain.id, <RewrittenMessage {...decided} stamp={copy.rewritten('10-31 17:40')} edited paragraphs={decision} block={{ ...decisionBlock, chosen: decisionBlock.options[0] }} />),
+    ],
     desktopHeight: 620,
   },
   {

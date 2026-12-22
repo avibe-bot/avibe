@@ -10,6 +10,7 @@
 // When the row ships, the frames switch to ChatMessageRow and this file goes.
 import type { ReactNode } from 'react';
 import clsx from 'clsx';
+import { useTranslation } from 'react-i18next';
 
 import { BotAvatar } from '@/components/ui/bot-avatar';
 import { AGENT_BUBBLE } from '@/components/workbench/chatBubble';
@@ -67,6 +68,7 @@ export function RewrittenMessage({
   sincePlace = 'foot',
   block,
   time,
+  edited = false,
 }: {
   name: string;
   avatar: BotAvatarSpec | null;
@@ -80,7 +82,11 @@ export function RewrittenMessage({
   /** When the message was first sent: the row's foot, shown as every row shows it (on hover; always on touch).
    *  A withdrawn message keeps the foot's place and shows nothing in it: its stamp is its time. */
   time?: string;
+  /** The person edited this message in the context editor: the row's shipped tag, after the stamp, so the
+   *  name and the stamp still read as one phrase. */
+  edited?: boolean;
 }) {
+  const { t } = useTranslation();
   const withdrawn = paragraphs.length === 0;
   return (
     <div data-rewritten-message="" className="flex w-full justify-start">
@@ -90,6 +96,11 @@ export function RewrittenMessage({
           <BotAvatar avatar={avatar} name={name} size={24} />
           <span className="min-w-0 truncate text-[11px] font-medium text-muted">{name}</span>
           {stamp ? <HeadStamp>{stamp}</HeadStamp> : null}
+          {edited && (
+            <span data-message-edited="" className="shrink-0 rounded border border-gold/35 bg-gold/10 px-1.5 py-px text-[10px] leading-tight text-gold-ink">
+              {t('chat.messageEditedTag')}
+            </span>
+          )}
         </div>
         {paragraphs.length > 0 && (
           <div className={AGENT_BUBBLE} style={{ fontSize: DEFAULT_CHAT_MESSAGE_FONT_SIZE }}>
