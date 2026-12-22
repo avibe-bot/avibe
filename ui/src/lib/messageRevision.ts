@@ -8,6 +8,12 @@ import { formatLocalDayOrClockTime } from './relativeTime';
  */
 export const REVISING_CEILING_MS = 30_000;
 
+/**
+ * Continuous intersection duration required before a rewritten bubble's last
+ * line counts as shown to the owner (avoids counting passing scrolls).
+ */
+export const REVISION_SHOWN_DWELL_MS = 500;
+
 const ISO_FRACTION_RE = /\.(\d+)(?=Z$|[+-]\d{2}:?\d{2}$)/;
 
 function parseIsoTimeMs(timestamp: string): number {
@@ -65,9 +71,83 @@ export function applyMessageUpdateById(
 }
 
 /**
- * Fence a replacement transcript window against rows already held in memory so a
- * slower list/reload/around read can never regress a row whose newer revision was
- * already applied from a live event.
+ * Merge rule for rows arriving from a READ (bootstrap, reconcile, paging, reload,
+ * around-window) against an already-held row with the same id:
+ * - Strictly higher `revision`: replaces with `incoming` (preserving any already-resolved
+ *   provenance via `preserveOnReplace`).
+ * - Strictly lower `revision`: ignored (returns `held`).
+ * - Equal `revision`: keeps `held` (returning the exact same object reference when
+ *   nothing changes so row memo and height caches hold), applying master's provenance
+ *   patch if provided, and may only monotonically:
+ *   1. add `quick_reply_chosen` when `held` has none,
+ *   2. fill a null/empty `read_at`,
+ *   3. raise `seen_revision`,
+ *   4. clear `revising` (never set it).
+ * - If either row lacks a numeric `revision`, there is no revision fence (`null`
+ *   sentinel when `held` also lacks one, letting callers keep legacy behavior).
+ */
+export function mergeReadRow(
+  held: WorkbenchMessage,
+  incoming: WorkbenchMessage,
+  options: {
+    patchProvenance?: (existing: WorkbenchMessage, inc: WorkbenchMessage) => WorkbenchMessage;
+    preserveOnReplace?: (existing: WorkbenchMessage, replacement: WorkbenchMessage) => WorkbenchMessage;
+  } = {},
+): WorkbenchMessage {
+  const heldRev = revisionOf(held);
+  const incRev = revisionOf(incoming);
+  if (heldRev === null || incRev === null) {
+    return options.preserveOnReplace ? options.preserveOnReplace(held, incoming) : incoming;
+  }
+  if (incRev < heldRev) return held;
+  if (incRev > heldRev) {
+    return options.preserveOnReplace ? options.preserveOnReplace(held, incoming) : incoming;
+  }
+
+  const base = options.patchProvenance ? options.patchProvenance(held, incoming) : held;
+  const heldContent = (base.content ?? {}) as Record<string, unknown>;
+  const incContent = (incoming.content ?? {}) as Record<string, unknown>;
+  const addQuickReplyChosen =
+    (typeof heldContent.quick_reply_chosen !== 'string' || !heldContent.quick_reply_chosen) &&
+    typeof incContent.quick_reply_chosen === 'string' &&
+    incContent.quick_reply_chosen.length > 0;
+  const fillReadAt =
+    (base.read_at == null || base.read_at === '') &&
+    typeof incoming.read_at === 'string' &&
+    incoming.read_at.length > 0;
+  const heldSeen =
+    typeof base.seen_revision === 'number' && Number.isFinite(base.seen_revision)
+      ? base.seen_revision
+      : null;
+  const incSeen =
+    typeof incoming.seen_revision === 'number' && Number.isFinite(incoming.seen_revision)
+      ? incoming.seen_revision
+      : null;
+  const raiseSeenRevision = incSeen !== null && (heldSeen === null || incSeen > heldSeen);
+  const clearRevising =
+    typeof base.revising === 'string' &&
+    base.revising.length > 0 &&
+    (incoming.revising == null || incoming.revising === '');
+
+  if (!addQuickReplyChosen && !fillReadAt && !raiseSeenRevision && !clearRevising) {
+    return base;
+  }
+
+  return {
+    ...base,
+    ...(addQuickReplyChosen
+      ? { content: { ...heldContent, quick_reply_chosen: incContent.quick_reply_chosen } }
+      : {}),
+    ...(fillReadAt ? { read_at: incoming.read_at } : {}),
+    ...(raiseSeenRevision ? { seen_revision: incSeen } : {}),
+    ...(clearRevising ? { revising: null } : {}),
+  };
+}
+
+/**
+ * Fence a replacement transcript window against rows already held in memory using
+ * the read-path revision rule (`mergeReadRow`), so a slower list/reload/around read
+ * can never regress a newer revision or overwrite newer live state at an equal revision.
  */
 export function fenceWindowAgainstHeld(
   held: readonly WorkbenchMessage[],
@@ -86,13 +166,49 @@ export function fenceWindowAgainstHeld(
   let changed = false;
   const fenced = incoming.map((row) => {
     const heldRow = heldWithRevision!.get(row.id);
-    if (heldRow && !shouldAcceptIncomingRevision(heldRow, row)) {
-      changed = true;
-      return heldRow;
-    }
-    return row;
+    if (!heldRow) return row;
+    const merged = mergeReadRow(heldRow, row);
+    if (merged !== row) changed = true;
+    return merged;
   });
   return changed ? fenced : incoming;
+}
+
+/**
+ * Buffer the newest live rewrite (`revision > 1`) for a row not yet present in
+ * the loaded transcript window, so a slower read landing after it adopts the rewrite.
+ */
+export function recordPendingUnheldRevision(
+  pending: Map<string, WorkbenchMessage>,
+  incoming: WorkbenchMessage,
+): void {
+  const rev = revisionOf(incoming);
+  if (rev === null || rev <= 1) return;
+  const existing = pending.get(incoming.id);
+  if (existing && !shouldAcceptIncomingRevision(existing, incoming)) return;
+  pending.set(incoming.id, incoming);
+}
+
+/**
+ * Apply any buffered unheld live rewrites whose ids are now present in `current`
+ * through the live revision fence, removing drained ids from `pending`.
+ */
+export function drainPendingUnheldRevisions(
+  current: WorkbenchMessage[],
+  pending: Map<string, WorkbenchMessage>,
+): WorkbenchMessage[] {
+  if (pending.size === 0 || current.length === 0) return current;
+  let next: WorkbenchMessage[] | null = null;
+  for (let i = 0; i < current.length; i += 1) {
+    const buffered = pending.get(current[i].id);
+    if (!buffered) continue;
+    pending.delete(current[i].id);
+    if (shouldAcceptIncomingRevision(current[i], buffered)) {
+      next ??= current.slice();
+      next[i] = buffered;
+    }
+  }
+  return next ?? current;
 }
 
 /**

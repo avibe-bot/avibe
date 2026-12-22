@@ -301,6 +301,8 @@ interface TranscriptProps {
   visitRevisions?: VisitRevisionTracker;
   /** Stub/callback invoked once a rewritten bubble's last line has been on screen. */
   onRevisionShown?: (messageId: string, revision: number) => void;
+  /** True while this chat surface is actively presented and unobstructed to the reader. */
+  surfaceVisible?: boolean;
 }
 
 // Exported for tests (like ChatHeaderBar / MessageRow / ThinkingBubble below):
@@ -357,6 +359,7 @@ export const Transcript = memo(function Transcript({
   unreadHydrated = false,
   visitRevisions,
   onRevisionShown,
+  surfaceVisible = true,
 }: TranscriptProps) {
   const { t, i18n } = useTranslation();
   const { instanceKind } = useInstanceAuthorization();
@@ -971,6 +974,8 @@ export const Transcript = memo(function Transcript({
           visitRevisions={visitRevisions}
           onRevisionShown={onRevisionShown}
           transcriptScrollRef={scrollRef}
+          transcriptHydrated={unreadHydrated}
+          surfaceVisible={surfaceVisible}
         />
         {after?.map((group) => renderActivityChip(group))}
       </>

@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { describe, expect, it } from 'vitest';
 import 'fake-indexeddb/auto';
 
@@ -5,11 +6,21 @@ import type { WorkbenchMessage } from '../context/ApiContext';
 import {
   applyMessageUpdateById,
   createVisitRevisionTracker,
+  drainPendingUnheldRevisions,
   fenceWindowAgainstHeld,
   isSinceLineDue,
+  mergeReadRow,
+  recordPendingUnheldRevision,
   revisionOf,
   shouldAcceptIncomingRevision,
 } from './messageRevision';
+import { chatChromeFromBootstrap, knownChatSnapshot, readChatSnapshot } from './chatSnapshots';
+import { setLocalSnapshotPrincipal } from './localSnapshots';
+import {
+  beginLocalStoreRead,
+  recordLocalStorePage,
+  wipeLocalStore,
+} from './localStore';
 import { formatLocalDayOrClockTime } from './relativeTime';
 import { normalizeSessionInfo } from './sessionInfo';
 import { insertMessageOrdered, mergeById } from './transcriptOrder';
@@ -118,15 +129,29 @@ describe('revision fence', () => {
     expect(applyMessageUpdateById(list, msg({ id: 'other', revision: 9 }))).toBe(list);
   });
 
-  it('fenceWindowAgainstHeld prevents a slower list/reload read from overwriting a newer live revision', () => {
+  it('fenceWindowAgainstHeld prevents a slower list/reload read from overwriting a newer live revision or equal-revision live state', () => {
     const held = [
       msg({ id: 'm1', revision: 3, text: 'live v3' }),
       msg({ id: 'm2', revision: 1, text: 'live m2 v1' }),
+      msg({
+        id: 'm4',
+        revision: 1,
+        text: 'answered',
+        revising: null,
+        content: { quick_replies: ['A', 'B'], quick_reply_chosen: 'A' },
+      }),
     ];
     const staleList = [
       msg({ id: 'm1', revision: 2, text: 'stale v2' }),
       msg({ id: 'm2', revision: 2, text: 'fresh m2 v2' }),
       msg({ id: 'm3', text: 'unrevised row' }),
+      msg({
+        id: 'm4',
+        revision: 1,
+        text: 'answered',
+        revising: 'stale_op',
+        content: { quick_replies: ['A', 'B'] },
+      }),
     ];
 
     const fenced = fenceWindowAgainstHeld(held, staleList);
@@ -134,10 +159,88 @@ describe('revision fence', () => {
       ['m1', 3, 'live v3'],
       ['m2', 2, 'fresh m2 v2'],
       ['m3', undefined, 'unrevised row'],
+      ['m4', 1, 'answered'],
     ]);
+    // Equal-revision stale read must not unlock quick replies or re-set revising, and keeps held identity.
+    expect(fenced[3]).toBe(held[2]);
   });
 
-  it('mergeById ignores a stale list-read after a newer live event and adopts equal/higher revisions', () => {
+  it('mergeReadRow enforces monotonic equal-revision read merges and preserves held identity when unchanged', () => {
+    const held = msg({
+      id: 'm1',
+      revision: 1,
+      read_at: null,
+      seen_revision: null,
+      revising: 'op_1',
+      content: { quick_replies: ['A', 'B'] },
+    });
+
+    // Unchanged read returns the exact same held object reference.
+    expect(mergeReadRow(held, { ...held })).toBe(held);
+
+    // Equal-revision read may monotonically add quick_reply_chosen, fill null read_at, raise seen_revision, and clear revising.
+    const upgraded = mergeReadRow(
+      held,
+      msg({
+        id: 'm1',
+        revision: 1,
+        read_at: '2026-12-22T07:05:00Z',
+        seen_revision: 1,
+        revising: null,
+        text: 'stale body must not overwrite held',
+        content: { quick_replies: ['A', 'B'], quick_reply_chosen: 'A' },
+      }),
+    );
+    expect(upgraded.text).toBe(held.text);
+    expect((upgraded.content as { quick_reply_chosen?: string }).quick_reply_chosen).toBe('A');
+    expect(upgraded.read_at).toBe('2026-12-22T07:05:00Z');
+    expect(upgraded.seen_revision).toBe(1);
+    expect(upgraded.revising).toBeNull();
+
+    // A stale equal-revision read cannot unset quick_reply_chosen, clear read_at, lower seen_revision, or re-set revising.
+    const afterStale = mergeReadRow(
+      upgraded,
+      msg({
+        id: 'm1',
+        revision: 1,
+        read_at: null,
+        seen_revision: null,
+        revising: 'op_old',
+        content: { quick_replies: ['A', 'B'] },
+      }),
+    );
+    expect(afterStale).toBe(upgraded);
+  });
+
+  it('buffers newest unheld live rewrite (revision > 1) and drains it once the row arrives', () => {
+    const pending = new Map<string, WorkbenchMessage>();
+    // Revision 1 is not buffered.
+    recordPendingUnheldRevision(pending, msg({ id: 'm1', revision: 1, text: 'v1' }));
+    expect(pending.size).toBe(0);
+
+    // Revision 2 buffered; lower revision ignored; revision 3 replaces revision 2.
+    const rev2 = msg({ id: 'm1', revision: 2, text: 'v2' });
+    const rev3 = msg({ id: 'm1', revision: 3, text: 'v3' });
+    recordPendingUnheldRevision(pending, rev2);
+    recordPendingUnheldRevision(pending, msg({ id: 'm1', revision: 1, text: 'stale v1' }));
+    expect(pending.get('m1')).toBe(rev2);
+    recordPendingUnheldRevision(pending, rev3);
+    expect(pending.get('m1')).toBe(rev3);
+
+    // Once a slower read brings m1 at revision 1, draining applies rev 3 and clears the entry.
+    const drained = drainPendingUnheldRevisions([msg({ id: 'm1', revision: 1, text: 'old read v1' })], pending);
+    expect(drained[0]).toBe(rev3);
+    expect(pending.size).toBe(0);
+
+    // If the arriving read already has a higher revision (rev 4), draining does not regress it.
+    recordPendingUnheldRevision(pending, rev2);
+    const rev4 = msg({ id: 'm1', revision: 4, text: 'fresh read v4' });
+    const kept = drainPendingUnheldRevisions([rev4], pending);
+    expect(kept[0]).toBe(rev4);
+    expect(pending.size).toBe(0);
+  });
+
+  it('mergeById ignores stale equal/lower list-reads, preserves held identity when unchanged, and adopts higher revisions', () => {
     const liveRev2 = msg({
       id: 'm1',
       revision: 2,
@@ -147,10 +250,16 @@ describe('revision fence', () => {
     const staleListRev1 = msg({ id: 'm1', revision: 1, text: 'stale v1' });
 
     const afterStale = mergeById([liveRev2], [staleListRev1]);
-    expect(afterStale[0].revision).toBe(2);
-    expect(afterStale[0].text).toBe('live v2');
+    expect(afterStale[0]).toBe(liveRev2);
 
-    // Equal revision on a gap refetch drops stale `revising` while keeping resolved provenance.
+    // Equal revision unchanged keeps exact object identity (P1c).
+    const plain = msg({ id: 'm1', revision: 1, revising: null });
+    expect(mergeById([plain], [msg({ id: 'm1', revision: 1, revising: null })])[0]).toBe(plain);
+
+    // Equal revision stale read does not bring revising back (P1b).
+    expect(mergeById([plain], [msg({ id: 'm1', revision: 1, revising: 'op_stale' })])[0]).toBe(plain);
+
+    // Equal revision on a gap refetch drops stale `revising` and raises `seen_revision` while keeping resolved provenance.
     const liveInFlight = msg({
       id: 'm1',
       revision: 2,
@@ -302,5 +411,74 @@ describe('formatLocalDayOrClockTime', () => {
     expect(formatLocalDayOrClockTime(sameDay, now)).toBe('15:42');
     expect(formatLocalDayOrClockTime(otherDay, now)).toBe('10-31 17:40');
     expect(formatLocalDayOrClockTime(null, now)).toBe('—');
+  });
+});
+
+describe('chatSnapshots clears stored revising', () => {
+  it('clears persisted revising operation keys when reading a chat snapshot', async () => {
+    await wipeLocalStore();
+    setLocalSnapshotPrincipal('local');
+    const sessionRow = {
+      id: 'ses_snap_rev',
+      scope_id: 'scope_1',
+      project_id: null,
+      title: 'PM',
+      agent_id: null,
+      agent_name: 'codex',
+      agent_backend: 'codex',
+      agent_variant: null,
+      model: null,
+      reasoning_effort: null,
+      status: 'active',
+      pinned: false,
+      agent_status: 'idle' as const,
+      workdir: null,
+      native_session_id: null,
+      created_at: '2026-12-22T07:00:00Z',
+      updated_at: '2026-12-22T07:00:00Z',
+      last_active_at: '2026-12-22T07:00:00Z',
+      metadata: {},
+    };
+    const storedRow = msg({
+      id: 'm_revising',
+      session_id: 'ses_snap_rev',
+      revision: 1,
+      revising: 'op_from_days_ago',
+    });
+    const chrome = chatChromeFromBootstrap({
+      session: sessionRow,
+      capabilities: { can_chat: true },
+      agents: [],
+      default_agent_name: 'codex',
+      config: null,
+      messages: [storedRow],
+      next_after_id: null,
+      next_before_id: null,
+      queued: [],
+      draft: { text: '', updated_at: null },
+      turn_state: {
+        in_flight: false,
+        foreground: 'idle',
+        native_turn_started: false,
+        pending_input_count: 0,
+        background_activities: [],
+        pending_activity_output_count: 0,
+        connection: 'connected',
+      },
+    });
+    await recordLocalStorePage(
+      beginLocalStoreRead('ses_snap_rev'),
+      { kind: 'tail' },
+      { messages: [storedRow], next_before_id: null },
+      sessionRow,
+      chrome,
+    );
+
+    const snapshot = await readChatSnapshot('ses_snap_rev');
+    expect(snapshot?.messages[0].revising).toBeNull();
+    const known = knownChatSnapshot('ses_snap_rev');
+    if (known) expect(known.messages[0].revising).toBeNull();
+    setLocalSnapshotPrincipal(null);
+    await wipeLocalStore();
   });
 });

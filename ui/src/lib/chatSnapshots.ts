@@ -46,11 +46,25 @@ export type ChatSnapshot = {
 const isAgent = (value: unknown): value is VibeAgentBrief =>
   typeof value === 'object' && value !== null && typeof (value as { name?: unknown }).name === 'string';
 
+// A cached snapshot can come from a chat closed mid-rewrite; never reopen days
+// later stuck in "Rewriting…" with locked buttons while waiting for bootstrap.
+function clearStoredRevising(messages: WorkbenchMessage[]): WorkbenchMessage[] {
+  let changed = false;
+  const cleaned = messages.map((row) => {
+    if (typeof row.revising === 'string' && row.revising.length > 0) {
+      changed = true;
+      return { ...row, revising: null };
+    }
+    return row;
+  });
+  return changed ? cleaned : messages;
+}
+
 function snapshotOf(chat: LocalStoreChat | null): ChatSnapshot | null {
   if (!chat) return null;
   return {
     session: chat.session,
-    messages: chat.messages,
+    messages: clearStoredRevising(chat.messages),
     next_before_id: chat.next_before_id,
     agents: chat.chrome.agents.filter(isAgent),
     default_agent_name: chat.chrome.default_agent_name,

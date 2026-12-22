@@ -255,6 +255,10 @@ export type MessageRowProps = {
   onRevisionShown?: (messageId: string, revision: number) => void;
   /** Transcript scroll container ref used as IntersectionObserver root for shown-revision tracking. */
   transcriptScrollRef?: RefObject<HTMLDivElement | null>;
+  /** True once the authoritative bootstrap for this session has hydrated (gates since-line latch). */
+  transcriptHydrated?: boolean;
+  /** True while this chat surface is actively presented and unobstructed to the reader. */
+  surfaceVisible?: boolean;
 };
 
 // Memoized row wrapper that keeps the outer `[data-message-id]` DOM node
@@ -357,6 +361,8 @@ const MessageRowInner = memo(function MessageRowInner({
   visitRevisions,
   onRevisionShown,
   transcriptScrollRef,
+  transcriptHydrated = true,
+  surfaceVisible = true,
   omitOuterWrapper,
 }: MessageRowProps & { omitOuterWrapper: boolean }) {
   const { t } = useTranslation();
@@ -392,13 +398,13 @@ const MessageRowInner = memo(function MessageRowInner({
   const isWithdrawn = isAgentRevisionEligible && message.withdrawn === true;
   const isRevising = useRevisingActive(message.revising, isWithdrawn, isAgentRevisionEligible);
   const effectiveReadOnly = Boolean(readOnly || isRevising);
-  const showSinceLine =
-    isAgentRevisionEligible && !isWithdrawn && revisionTracker.peekSinceLine(message, true);
+  const canEvaluateSinceLine = isAgentRevisionEligible && !isWithdrawn && transcriptHydrated;
+  const showSinceLine = canEvaluateSinceLine && revisionTracker.peekSinceLine(message, true);
   useLayoutEffect(() => {
-    if (isAgentRevisionEligible && !isWithdrawn) {
+    if (canEvaluateSinceLine) {
       revisionTracker.latchSinceLine(message, true);
     }
-  }, [isAgentRevisionEligible, isWithdrawn, revisionTracker, message]);
+  }, [canEvaluateSinceLine, revisionTracker, message]);
   const headStamp = formatRevisionHeadStamp(message, {
     enabled: isAgentRevisionEligible,
     isRevising,
@@ -878,18 +884,33 @@ const MessageRowInner = memo(function MessageRowInner({
       className="group/message flex max-w-[min(92%,860px)] flex-col items-start gap-1"
     >
       {/* The working bubble draws the same head: a reply that takes its place keeps it still. */}
-      <div {...{ [HEAD_ATTRIBUTE]: '' }} className="flex max-w-full items-center gap-2 px-0.5">
+      <div
+        {...{ [HEAD_ATTRIBUTE]: '' }}
+        className={clsx('flex items-center gap-2 px-0.5', isAgentRevisionEligible && 'max-w-full')}
+      >
         {agentIdentity && replyBotName ? (
           <BotAvatar avatar={replyBotAvatar} name={replyBotName} size={24} />
         ) : (
           <RoleAvatar tone={isAgent ? 'mint' : 'muted'}>{agentIdentity ? <BackendAvatar backend={agentBackend ?? sessionAgentBackend ?? ''} /> : <Info />}</RoleAvatar>
         )}
-        {name && <span className="min-w-0 truncate text-[11px] font-medium text-muted">{name}</span>}
+        {name && (
+          <span
+            className={clsx(
+              'text-[11px] font-medium text-muted',
+              isAgentRevisionEligible && 'min-w-0 truncate',
+            )}
+          >
+            {name}
+          </span>
+        )}
         {headStamp ? <HeadStamp title={headStampTitle}>{headStamp}</HeadStamp> : null}
         {message.edited === true && (
           <span
             data-message-edited=""
-            className="shrink-0 rounded border border-gold/35 bg-gold/10 px-1.5 py-px text-[10px] leading-tight text-gold-ink"
+            className={clsx(
+              'rounded border border-gold/35 bg-gold/10 px-1.5 py-px text-[10px] leading-tight text-gold-ink',
+              isAgentRevisionEligible && 'shrink-0',
+            )}
           >
             {t('chat.messageEditedTag')}
           </span>
@@ -919,6 +940,8 @@ const MessageRowInner = memo(function MessageRowInner({
               messageId={message.id}
               revision={message.revision}
               showSinceLine={showSinceLine}
+              surfaceVisible={surfaceVisible}
+              transcriptHydrated={transcriptHydrated}
               transcriptScrollRef={transcriptScrollRef}
               onRevisionShown={onRevisionShown}
             />

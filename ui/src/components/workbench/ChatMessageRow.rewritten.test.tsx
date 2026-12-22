@@ -11,11 +11,14 @@ import type { WorkbenchMessage } from '../../context/ApiContext';
 import { InstanceAuthorizationProvider } from '../../context/InstanceAuthorizationProvider';
 import { ToastProvider } from '../../context/ToastProvider';
 import {
+  applyMessageUpdateById,
   createVisitRevisionTracker,
   REVISING_CEILING_MS,
+  REVISION_SHOWN_DWELL_MS,
   type VisitRevisionTracker,
 } from '../../lib/messageRevision';
 import { normalizeSessionInfo } from '../../lib/sessionInfo';
+import { mergeById } from '../../lib/transcriptOrder';
 import { MessageRow } from './ChatMessageRow';
 
 function makeI18n(lng: 'zh' | 'en') {
@@ -62,23 +65,34 @@ function renderRow(
     lng?: 'zh' | 'en';
     reviseLatest?: boolean;
     replyBotName?: string;
-    onQuickReply?: (messageId: string, choice: string) => void;
+    onQuickReply?: (messageId: string, choice: string) => boolean | void;
     visitRevisions?: VisitRevisionTracker;
     onRevisionShown?: (messageId: string, revision: number) => void;
+    transcriptHydrated?: boolean;
+    surfaceVisible?: boolean;
   } = {},
 ) {
   const {
     lng = 'zh',
     reviseLatest = true,
     replyBotName = '产品经理',
-    onQuickReply = vi.fn(),
+    onQuickReply = vi.fn(() => true),
     visitRevisions,
     onRevisionShown,
+    transcriptHydrated = true,
+    surfaceVisible = true,
   } = options;
   const i18n = makeI18n(lng);
   const session = normalizeSessionInfo({ remote: false, revise_latest: reviseLatest });
 
-  const ui = (nextMessage: WorkbenchMessage, nextVisitRevisions = visitRevisions) => (
+  const ui = (
+    nextMessage: WorkbenchMessage,
+    overrides: {
+      visitRevisions?: VisitRevisionTracker;
+      transcriptHydrated?: boolean;
+      surfaceVisible?: boolean;
+    } = {},
+  ) => (
     <I18nextProvider i18n={i18n}>
       <ToastProvider>
         <MemoryRouter>
@@ -88,8 +102,10 @@ function renderRow(
               replyBotName={replyBotName}
               messageFontSize={13}
               onQuickReply={onQuickReply}
-              visitRevisions={nextVisitRevisions}
+              visitRevisions={overrides.visitRevisions ?? visitRevisions}
               onRevisionShown={onRevisionShown}
+              transcriptHydrated={overrides.transcriptHydrated ?? transcriptHydrated}
+              surfaceVisible={overrides.surfaceVisible ?? surfaceVisible}
             />
           </InstanceAuthorizationProvider>
         </MemoryRouter>
@@ -101,8 +117,14 @@ function renderRow(
   return {
     ...result,
     onQuickReply,
-    rerenderMessage: (nextMessage: WorkbenchMessage, nextVisitRevisions = visitRevisions) =>
-      result.rerender(ui(nextMessage, nextVisitRevisions)),
+    rerenderMessage: (
+      nextMessage: WorkbenchMessage,
+      overrides: {
+        visitRevisions?: VisitRevisionTracker;
+        transcriptHydrated?: boolean;
+        surfaceVisible?: boolean;
+      } = {},
+    ) => result.rerender(ui(nextMessage, overrides)),
   };
 }
 
@@ -118,13 +140,14 @@ describe('ChatMessageRow rewritten / revising / withdrawn states', () => {
     vi.unstubAllGlobals();
   });
 
-  it('ignores all revision fields when the revise_latest switch is off', () => {
+  it('ignores all revision fields and leaves head classes identical to today when the revise_latest switch is off', () => {
     const sameDayRevised = new Date(2026, 11, 22, 15, 42, 0).toISOString();
     const message = makeBotMessage({
       revision: 2,
       revised_at: sameDayRevised,
       revising: 'op_1',
       withdrawn: true,
+      edited: true,
       seen_revision: null,
       content: { quick_replies: ['Option A', 'Option B'] },
     });
@@ -135,6 +158,14 @@ describe('ChatMessageRow rewritten / revising / withdrawn states', () => {
       onQuickReply,
     });
 
+    const head = container.querySelector('[data-transcript-head]')!;
+    expect(head.className).not.toContain('max-w-full');
+    const nameEl = head.children[1];
+    expect(nameEl.className).not.toContain('min-w-0');
+    expect(nameEl.className).not.toContain('truncate');
+    const editedTag = container.querySelector('[data-message-edited]')!;
+    expect(editedTag.className).not.toContain('shrink-0');
+
     expect(container.querySelector('[data-head-stamp]')).toBeNull();
     expect(container.querySelector('[data-since-line]')).toBeNull();
     expect(container.querySelector('[data-message-bubble]')).not.toBeNull();
@@ -144,10 +175,15 @@ describe('ChatMessageRow rewritten / revising / withdrawn states', () => {
     expect(onQuickReply).toHaveBeenCalledWith('msg_bot_1', 'Option A');
   });
 
-  it('shows no head stamp for plain revision 1 or absent revision', () => {
-    const { container } = renderRow(makeBotMessage({ revision: 1, revised_at: null }), {
+  it('shows no head stamp for plain revision 1, while keeping head truncation classes steady before a stamp appears', () => {
+    const { container } = renderRow(makeBotMessage({ revision: 1, revised_at: null, edited: true }), {
       lng: 'zh',
     });
+    const head = container.querySelector('[data-transcript-head]')!;
+    expect(head.className).toContain('max-w-full');
+    expect(head.children[1].className).toContain('min-w-0');
+    expect(head.children[1].className).toContain('truncate');
+    expect(container.querySelector('[data-message-edited]')?.className).toContain('shrink-0');
     expect(container.querySelector('[data-head-stamp]')).toBeNull();
     expect(container.querySelector('[data-since-line]')).toBeNull();
   });
@@ -303,14 +339,14 @@ describe('ChatMessageRow rewritten / revising / withdrawn states', () => {
     expect(sinceLine.textContent).toBe('你上次看过之后改写过');
 
     // Same visit: seen_revision catches up from a later fetch -> line STAYS.
-    zhView.rerenderMessage({ ...rewritten, seen_revision: 2 }, visit1);
+    zhView.rerenderMessage({ ...rewritten, seen_revision: 2 }, { visitRevisions: visit1 });
     expect(zhView.container.querySelector('[data-since-line]')?.textContent).toBe(
       '你上次看过之后改写过',
     );
 
     // Next visit (new tracker): line is GONE.
     const visit2 = createVisitRevisionTracker();
-    zhView.rerenderMessage({ ...rewritten, seen_revision: 2 }, visit2);
+    zhView.rerenderMessage({ ...rewritten, seen_revision: 2 }, { visitRevisions: visit2 });
     expect(zhView.container.querySelector('[data-since-line]')).toBeNull();
     zhView.unmount();
 
@@ -321,7 +357,74 @@ describe('ChatMessageRow rewritten / revising / withdrawn states', () => {
     );
   });
 
-  it('reports (messageId, revision) via IntersectionObserver on SinceLine when due and on the end sentinel otherwise', () => {
+  it('keeps the answered quick-reply lock when a stale equal-revision list read lands after a tap', async () => {
+    const visit = createVisitRevisionTracker();
+    const initial = makeBotMessage({
+      revision: 1,
+      revised_at: null,
+      revising: null,
+      content: { quick_replies: ['A', 'B'] },
+    });
+    const staleList = [{ ...initial }];
+    let held = [initial];
+
+    const view = renderRow(held[0], { lng: 'en', visitRevisions: visit });
+    const btnA = screen.getByRole('button', { name: 'A' }) as HTMLButtonElement;
+    const btnB = screen.getByRole('button', { name: 'B' }) as HTMLButtonElement;
+    await act(async () => {
+      fireEvent.click(btnA);
+    });
+    held = applyMessageUpdateById(
+      held,
+      makeBotMessage({
+        revision: 1,
+        revised_at: null,
+        revising: null,
+        content: { quick_replies: ['A', 'B'], quick_reply_chosen: 'A' },
+      }),
+    );
+    view.rerenderMessage(held[0], { visitRevisions: visit });
+    expect(btnB.disabled).toBe(true);
+
+    // Older in-flight list read lands at the same revision without quick_reply_chosen -> buttons remain locked.
+    held = mergeById(held, staleList);
+    view.rerenderMessage(held[0], { visitRevisions: visit });
+    expect(btnB.disabled).toBe(true);
+  });
+
+  it('does not show or latch the since-line while painted from a stale local store before bootstrap hydrates', () => {
+    const visit2 = createVisitRevisionTracker();
+    const stored = makeBotMessage({
+      revision: 2,
+      revised_at: new Date(2026, 11, 22, 15, 42, 0).toISOString(),
+      read_at: new Date(2026, 11, 22, 14, 5, 0).toISOString(),
+      seen_revision: null,
+    });
+
+    // Painted from local store before bootstrap finishes (`transcriptHydrated: false`): no line, nothing latched.
+    const view = renderRow(stored, {
+      lng: 'en',
+      visitRevisions: visit2,
+      transcriptHydrated: false,
+    });
+    expect(view.container.querySelector('[data-since-line]')).toBeNull();
+
+    // Bootstrap lands saying revision 2 was already seen (`seen_revision: 2`, `transcriptHydrated: true`): line stays gone.
+    const hydrated = mergeById([stored], [{ ...stored, seen_revision: 2 }])[0];
+    view.rerenderMessage(hydrated, { visitRevisions: visit2, transcriptHydrated: true });
+    expect(view.container.querySelector('[data-since-line]')).toBeNull();
+
+    // Conversely, if bootstrap confirms revision 2 was NOT seen yet, hydrating reveals and latches the line.
+    const visit3 = createVisitRevisionTracker();
+    view.rerenderMessage(stored, { visitRevisions: visit3, transcriptHydrated: false });
+    expect(view.container.querySelector('[data-since-line]')).toBeNull();
+    view.rerenderMessage(stored, { visitRevisions: visit3, transcriptHydrated: true });
+    expect(view.container.querySelector('[data-since-line]')?.textContent).toBe(
+      'Rewritten since you last looked',
+    );
+  });
+
+  it('reports (messageId, revision) after 500 ms continuous intersection while visible, cancels a 100 ms pass, and waits until surfaceVisible returns', () => {
     const observed: Array<{
       target: Element;
       callback: IntersectionObserverCallback;
@@ -356,7 +459,7 @@ describe('ChatMessageRow rewritten / revising / withdrawn states', () => {
     const revisedAt = new Date(2026, 11, 22, 15, 42, 0).toISOString();
     const onRevisionShown = vi.fn();
 
-    // Case 1: since-line due -> observes [data-since-line] directly.
+    // Case 1: surfaceVisible === false (unfocused / occluded) -> does not observe or report; reports on return after 500 ms.
     const dueMsg = makeBotMessage({
       id: 'msg_due',
       revision: 2,
@@ -364,21 +467,50 @@ describe('ChatMessageRow rewritten / revising / withdrawn states', () => {
       read_at: new Date(2026, 11, 22, 14, 5, 0).toISOString(),
       seen_revision: null,
     });
-    const view1 = renderRow(dueMsg, { lng: 'en', onRevisionShown });
+    const view1 = renderRow(dueMsg, { lng: 'en', onRevisionShown, surfaceVisible: false });
+    expect(observed).toHaveLength(0);
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    expect(onRevisionShown).not.toHaveBeenCalled();
+
+    // User returns -> observer attaches to [data-since-line].
+    view1.rerenderMessage(dueMsg, { surfaceVisible: true });
     expect(observed).toHaveLength(1);
     expect(observed[0].target.hasAttribute('data-since-line')).toBe(true);
 
+    // A 100 ms passing scroll is cancelled on leave and NOT reported.
     act(() => {
       observed[0].callback(
         [{ isIntersecting: true, target: observed[0].target } as IntersectionObserverEntry],
         {} as IntersectionObserver,
       );
+      vi.advanceTimersByTime(100);
+      observed[0].callback(
+        [{ isIntersecting: false, target: observed[0].target } as IntersectionObserverEntry],
+        {} as IntersectionObserver,
+      );
+      vi.advanceTimersByTime(1000);
+    });
+    expect(onRevisionShown).not.toHaveBeenCalled();
+
+    // Continuous 500 ms intersection reports once and disconnects.
+    act(() => {
+      observed[0].callback(
+        [{ isIntersecting: true, target: observed[0].target } as IntersectionObserverEntry],
+        {} as IntersectionObserver,
+      );
+      vi.advanceTimersByTime(REVISION_SHOWN_DWELL_MS - 1);
+    });
+    expect(onRevisionShown).not.toHaveBeenCalled();
+    act(() => {
+      vi.advanceTimersByTime(1);
     });
     expect(onRevisionShown).toHaveBeenCalledExactlyOnceWith('msg_due', 2);
     expect(observed[0].disconnected).toBe(true);
     view1.unmount();
 
-    // Case 2: since-line NOT due (watched land) -> observes [data-revision-end-sentinel].
+    // Case 2: since-line NOT due (watched land) -> observes [data-revision-end-sentinel] and reports after 500 ms dwell.
     observed.length = 0;
     onRevisionShown.mockReset();
     const visit = createVisitRevisionTracker();
@@ -404,6 +536,7 @@ describe('ChatMessageRow rewritten / revising / withdrawn states', () => {
         [{ isIntersecting: true, target: observed[0].target } as IntersectionObserverEntry],
         {} as IntersectionObserver,
       );
+      vi.advanceTimersByTime(REVISION_SHOWN_DWELL_MS);
     });
     expect(onRevisionShown).toHaveBeenCalledExactlyOnceWith('msg_watched', 3);
     expect(observed[0].disconnected).toBe(true);

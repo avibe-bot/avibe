@@ -58,8 +58,10 @@ import { isTranscriptWindowDisjoint, mergeById, insertMessageOrdered, reconcileW
 import {
   applyMessageUpdateById,
   createVisitRevisionTracker,
+  drainPendingUnheldRevisions,
   fenceWindowAgainstHeld,
   isElementPartlyInScrollViewport,
+  recordPendingUnheldRevision,
   revisionOf,
 } from '../../lib/messageRevision';
 import { useReviseLatestEnabled } from '../../lib/useReviseLatestEnabled';
@@ -609,12 +611,33 @@ export const ChatPage: React.FC = () => {
   const [defaultAgentName, setDefaultAgentName] = useState<string | null>(null);
   const [messages, setMessages] = useState<WorkbenchMessage[]>([]);
   const reviseLatestEnabled = useReviseLatestEnabled();
+  const chatSurfaceVisible =
+    pagePresented &&
+    routeSurfaceActive &&
+    !showPageActive &&
+    !(isDesktop && foregroundAppWindowId !== null);
   // Per-visit tracker for the since-line memo (`messageId@revision`) and shown
   // revisions (reset when ChatPage unmounts or switches to another session).
   const visitRevisions = useMemo(() => {
     void sessionId;
     return createVisitRevisionTracker();
   }, [sessionId]);
+  // Newest unheld live rewrite (`revision > 1`) per id for this visit, applied
+  // through the fence once a row with that id enters `messages`.
+  const pendingUnheldRevisionsRef = useRef(new Map<string, WorkbenchMessage>());
+  useEffect(() => {
+    const pending = pendingUnheldRevisionsRef.current;
+    if (pending.size === 0 || !messages.some((row) => pending.has(row.id))) return undefined;
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (!cancelled) {
+        setMessages((current) => drainPendingUnheldRevisions(current, pending));
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [messages]);
   // In-memory stub for PR 1 (no network call); PR 3 forwards `visitRevisions.getShownRevisions()` on mark-read.
   const handleRevisionShown = useCallback(
     (messageId: string, revision: number) => {
@@ -2557,6 +2580,7 @@ export const ChatPage: React.FC = () => {
     liveRowRouteRef.current = null;
     setSessionCanChat(false);
     liveMessageIdsRef.current = new Set();
+    pendingUnheldRevisionsRef.current.clear();
     setMessages([]);
     setHydratedTranscriptSessionId(null);
     setFailedBootstrapSessionId(null);
@@ -2648,11 +2672,7 @@ export const ChatPage: React.FC = () => {
     installServerSession,
     reviseLatestEnabled,
     visitRevisions,
-    pagePresented,
-    routeSurfaceActive,
-    showPageActive,
-    isDesktop,
-    foregroundAppWindowId,
+    chatSurfaceVisible,
   });
 
   useEffect(() => {
@@ -2680,25 +2700,21 @@ export const ChatPage: React.FC = () => {
       onMessageUpdated: (msg) => {
         if (msg.session_id !== sessionIdRef.current) return;
         const cb = workbenchEventsCallbacksRef.current;
-        if (cb.reviseLatestEnabled) {
-          const held = messagesRef.current.find((row) => row.id === msg.id);
+        const held = messagesRef.current.find((row) => row.id === msg.id);
+        if (!held) {
+          recordPendingUnheldRevision(pendingUnheldRevisionsRef.current, msg);
+        } else if (cb.reviseLatestEnabled) {
           const nextRev = revisionOf(msg);
           const heldRev = revisionOf(held);
           if (
-            held &&
             nextRev !== null &&
             nextRev > 1 &&
             msg.withdrawn !== true &&
             (heldRev === null || nextRev > heldRev)
           ) {
-            const surfaceVisible =
-              cb.pagePresented &&
-              cb.routeSurfaceActive &&
-              !cb.showPageActive &&
-              !(cb.isDesktop && cb.foregroundAppWindowId !== null);
             const scroller = transcriptScrollRef.current;
             const bubble =
-              surfaceVisible && scroller
+              cb.chatSurfaceVisible && scroller
                 ? scroller.querySelector(
                     `[data-message-id="${CSS.escape(msg.id)}"] [data-message-bubble]`,
                   )
@@ -4958,6 +4974,7 @@ export const ChatPage: React.FC = () => {
             footer={transcriptFooter}
             visitRevisions={visitRevisions}
             onRevisionShown={handleRevisionShown}
+            surfaceVisible={chatSurfaceVisible}
           />
         </ToolRewriteProvider>
         <ActivityStrip

@@ -467,6 +467,28 @@ for (const viewportCase of [
         await expect(latestRow.locator('[data-since-line]')).toHaveText(
           tText(lang, '你上次看过之后改写过', 'Rewritten since you last looked'),
         );
+
+        // Return focus: a subsequent live rewrite (rev 3) while focused IS watched (no since-line).
+        await page.evaluate(() => {
+          document.hasFocus = () => true;
+          window.dispatchEvent(new Event('focus'));
+        });
+        await page.waitForTimeout(50);
+        await emitMessageUpdated({
+          ...latest,
+          text: tText(
+            lang,
+            '回到窗口后当面改写的第三版。',
+            'Third revision rewritten while back in focus.',
+          ),
+          revision: 3,
+          revised_at: new Date(Date.now() + 120_000).toISOString(),
+          seen_revision: null,
+        });
+        await expect(latestRow).toContainText(
+          tText(lang, '回到窗口后当面改写的第三版', 'Third revision rewritten while back in focus'),
+        );
+        await expect(latestRow.locator('[data-since-line]')).toHaveCount(0);
         expect(denied).toEqual([]);
       });
 
@@ -604,7 +626,9 @@ for (const viewportCase of [
         expect(denied).toEqual([]);
       });
 
-      test('(iv) the anchor row itself is rewritten: its top position is held', async ({ page }) => {
+      test('(iv) the anchor row itself is rewritten taller: height grows, top stays steady, and scroll stays unpinned', async ({
+        page,
+      }) => {
         const { messages, anchorId, latestId } = buildLongConversation(lang);
         const anchor = messages.find((m) => m.id === anchorId)!;
         const { denied, emitMessageUpdated } = await serveReviseChat(page, { lang, messages });
@@ -628,14 +652,21 @@ for (const viewportCase of [
         }, anchorId);
         await page.waitForTimeout(200);
 
-        const beforeAnchorTop = await anchorRow.evaluate((el) => el.getBoundingClientRect().top);
+        const before = await anchorRow.evaluate((el) => {
+          const rect = el.getBoundingClientRect();
+          return { top: rect.top, height: rect.height };
+        });
+        const beforeBottomGap = await transcript.evaluate(
+          (el) => el.scrollHeight - el.scrollTop - el.clientHeight,
+        );
+        expect(beforeBottomGap).toBeGreaterThan(100);
 
         await emitMessageUpdated({
           ...anchor,
           text: tText(
             lang,
-            '锚点消息改写后更长了：第一段补充复验时间。\n\n第二段补充帮助文档和官网首页的同步安排。\n\n第三段补充上线当天的值班与回滚确认。',
-            'Anchor message rewritten longer: paragraph 1 adds re-check timing.\n\nParagraph 2 adds help pages and website home sync.\n\nParagraph 3 adds launch-day on-call and rollback confirmation.',
+            '锚点消息改写后更长了：第一段补充复验时间。\n\n第二段补充帮助文档和官网首页的同步安排。\n\n第三段补充上线当天的值班与回滚确认。\n\n第四段补充客服话术和监控告警的最后核对清单。',
+            'Anchor message rewritten longer: paragraph 1 adds re-check timing.\n\nParagraph 2 adds help pages and website home sync.\n\nParagraph 3 adds launch-day on-call and rollback confirmation.\n\nParagraph 4 adds final checks for support replies and monitoring alerts.',
           ),
           revision: 2,
           revised_at: new Date(Date.now() + 60_000).toISOString(),
@@ -647,8 +678,76 @@ for (const viewportCase of [
         );
         await page.waitForTimeout(100);
 
-        const afterAnchorTop = await anchorRow.evaluate((el) => el.getBoundingClientRect().top);
-        expect(Math.abs(afterAnchorTop - beforeAnchorTop)).toBeLessThanOrEqual(2);
+        const after = await anchorRow.evaluate((el) => {
+          const rect = el.getBoundingClientRect();
+          return { top: rect.top, height: rect.height };
+        });
+        const afterBottomGap = await transcript.evaluate(
+          (el) => el.scrollHeight - el.scrollTop - el.clientHeight,
+        );
+        expect(after.height).toBeGreaterThan(before.height + 60);
+        expect(Math.abs(after.top - before.top)).toBeLessThanOrEqual(2);
+        expect(afterBottomGap).toBeGreaterThan(100);
+        expect(denied).toEqual([]);
+      });
+
+      test('(vi) an unheld live rewrite arriving before bootstrap is applied once bootstrap lands', async ({
+        page,
+      }) => {
+        const { messages, latestId } = buildLongConversation(lang);
+        const latest = messages.find((m) => m.id === latestId)!;
+        // Snapshot the stale rev-1 payload that the in-flight bootstrap will return later.
+        const staleBootstrapMessages = messages.map((m) => ({ ...m }));
+        const { denied } = await serveReviseChat(page, { lang, messages: staleBootstrapMessages });
+
+        // Hold the bootstrap response so a live revision 2 event arrives BEFORE `messages` contains `latestId`.
+        let releaseBootstrap!: () => void;
+        const bootstrapArrived = new Promise<void>((resolve) => {
+          releaseBootstrap = resolve;
+        });
+        let bootstrapReached!: () => void;
+        const waitBootstrapRequest = new Promise<void>((resolve) => {
+          bootstrapReached = resolve;
+        });
+        await page.route(`**/api/sessions/${BOT_SESSION_ID}/bootstrap`, async (route) => {
+          bootstrapReached();
+          await bootstrapArrived;
+          // Fulfill with the stale rev-1 messages captured before the live rewrite arrived.
+          await route.fallback();
+        });
+
+        await page.setViewportSize(viewportCase.size);
+        const nav = open(page, `/chat/${BOT_SESSION_ID}`, { lang, theme: 'light' });
+        await waitBootstrapRequest;
+
+        // Emit revision 2 directly over SSE WITHOUT mutating the held bootstrap's rev-1 messages.
+        const rev2Payload = {
+          ...latest,
+          text: tText(
+            lang,
+            '未加载前到达的改写版本（rev 2）。',
+            'Rewrite that arrived before bootstrap loaded (rev 2).',
+          ),
+          revision: 2,
+          revised_at: new Date(Date.now() + 60_000).toISOString(),
+          seen_revision: 2,
+        };
+        await page.evaluate((payload) => {
+          (
+            window as unknown as {
+              __emitSse: (type: string, data: object) => void;
+            }
+          ).__emitSse('message.updated', payload);
+        }, rev2Payload);
+
+        // Now let the older bootstrap response (still carrying rev 1) finish.
+        releaseBootstrap();
+        await nav;
+
+        const latestRow = page.getByTestId('chat-transcript').locator(`[data-message-id="${latestId}"]`);
+        await expect(latestRow).toContainText(
+          tText(lang, '未加载前到达的改写版本（rev 2）', 'Rewrite that arrived before bootstrap loaded (rev 2)'),
+        );
         expect(denied).toEqual([]);
       });
 

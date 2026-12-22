@@ -1,5 +1,5 @@
 import type { WorkbenchMessage } from '../context/ApiContext';
-import { revisionOf, shouldAcceptIncomingRevision } from './messageRevision';
+import { mergeReadRow, revisionOf } from './messageRevision';
 
 const TIME_SORTABLE_MESSAGE_ID_RE = /^msg_([0-9a-f]{15})/i;
 const ISO_FRACTION_RE = /\.(\d+)(?=Z$|[+-]\d{2}:?\d{2}$)/;
@@ -173,6 +173,40 @@ export const mergeAnchorWindow = (
 // over the stream before the REST load returned. The single-row live path uses
 // ``insertMessageOrdered`` instead — a full re-sort on every streamed
 // ``message.new`` was O(n log n) per chunk over a monotonically growing array.
+function patchReadProvenance(
+  existing: WorkbenchMessage,
+  incoming: WorkbenchMessage,
+): WorkbenchMessage {
+  if (
+    (existing.source_session_id == null && incoming.source_session_id != null) ||
+    (existing.author_name == null && incoming.author_name != null) ||
+    (existing.author_id == null && incoming.author_id != null) ||
+    RECONCILE_METADATA_KEYS.some((key) => {
+      const value = incoming.metadata?.[key];
+      return value !== undefined && value !== null && value !== existing.metadata?.[key];
+    })
+  ) {
+    const patchedMessage = {
+      ...existing,
+      ...(existing.source_session_id == null && incoming.source_session_id != null
+        ? {
+            source_session_id: incoming.source_session_id,
+            source_session_title: incoming.source_session_title,
+            source_session_agent_name: incoming.source_session_agent_name,
+          }
+        : {}),
+      ...(existing.author_name == null && incoming.author_name != null
+        ? { author_name: incoming.author_name }
+        : {}),
+      ...(existing.author_id == null && incoming.author_id != null
+        ? { author_id: incoming.author_id }
+        : {}),
+    };
+    return mergeReconcileMetadata(patchedMessage, incoming);
+  }
+  return existing;
+}
+
 export const mergeById = (
   existing: WorkbenchMessage[],
   incoming: WorkbenchMessage[],
@@ -189,33 +223,12 @@ export const mergeById = (
     if (!inc) return m;
     if (isWorkbenchClaimedDelivery(m)) return inc;
     if (revisionOf(inc) !== null) {
-      if (!shouldAcceptIncomingRevision(m, inc)) return m;
-      return preserveProvenanceOnReplacement(m, inc);
+      return mergeReadRow(m, inc, {
+        patchProvenance: patchReadProvenance,
+        preserveOnReplace: preserveProvenanceOnReplacement,
+      });
     }
-    if (
-      (m.source_session_id == null && inc.source_session_id != null) ||
-      (m.author_name == null && inc.author_name != null) ||
-      (m.author_id == null && inc.author_id != null) ||
-      RECONCILE_METADATA_KEYS.some((key) => {
-        const value = inc.metadata?.[key];
-        return value !== undefined && value !== null && value !== m.metadata?.[key];
-      })
-    ) {
-      const patchedMessage = {
-        ...m,
-        ...(m.source_session_id == null && inc.source_session_id != null
-          ? {
-              source_session_id: inc.source_session_id,
-              source_session_title: inc.source_session_title,
-              source_session_agent_name: inc.source_session_agent_name,
-            }
-          : {}),
-        ...(m.author_name == null && inc.author_name != null ? { author_name: inc.author_name } : {}),
-        ...(m.author_id == null && inc.author_id != null ? { author_id: inc.author_id } : {}),
-      };
-      return mergeReconcileMetadata(patchedMessage, inc);
-    }
-    return m;
+    return patchReadProvenance(m, inc);
   });
   const seen = new Set(existing.map((m) => m.id));
   const merged = [...patched, ...incoming.filter((m) => !seen.has(m.id))];

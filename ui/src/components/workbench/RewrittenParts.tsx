@@ -1,6 +1,8 @@
 import { forwardRef, useEffect, useRef, type ReactNode, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 
+import { REVISION_SHOWN_DWELL_MS } from '../../lib/messageRevision';
+
 /** The stamp after the Bot's name: quieter than the name, and never cut (a long name gives way first). */
 export function HeadStamp({
   children,
@@ -46,12 +48,16 @@ export function BubbleRevisionFooter({
   messageId,
   revision,
   showSinceLine,
+  surfaceVisible = true,
+  transcriptHydrated = true,
   transcriptScrollRef,
   onRevisionShown,
 }: {
   messageId: string;
   revision: number | undefined;
   showSinceLine: boolean;
+  surfaceVisible?: boolean;
+  transcriptHydrated?: boolean;
   transcriptScrollRef?: RefObject<HTMLDivElement | null>;
   onRevisionShown?: (messageId: string, revision: number) => void;
 }) {
@@ -61,21 +67,37 @@ export function BubbleRevisionFooter({
   const shouldObserve = rev !== null && rev > 1 && Boolean(onRevisionShown);
 
   useEffect(() => {
-    if (!shouldObserve || rev === null || !onRevisionShown) return undefined;
+    if (!shouldObserve || !surfaceVisible || !transcriptHydrated || rev === null || !onRevisionShown) {
+      return undefined;
+    }
     const node = targetRef.current;
     if (!node || typeof IntersectionObserver === 'undefined') return undefined;
 
     let reported = false;
+    let dwellTimer: number | null = null;
+    const clearDwell = () => {
+      if (dwellTimer !== null) {
+        window.clearTimeout(dwellTimer);
+        dwellTimer = null;
+      }
+    };
     const observer = new IntersectionObserver(
       (entries) => {
         if (reported) return;
-        for (const entry of entries) {
-          if (entry.isIntersecting) {
-            reported = true;
-            onRevisionShown(messageId, rev);
-            observer.disconnect();
-            break;
+        const latest = entries[entries.length - 1];
+        if (!latest) return;
+        if (latest.isIntersecting) {
+          if (dwellTimer === null) {
+            dwellTimer = window.setTimeout(() => {
+              dwellTimer = null;
+              if (reported) return;
+              reported = true;
+              onRevisionShown(messageId, rev);
+              observer.disconnect();
+            }, REVISION_SHOWN_DWELL_MS);
           }
+        } else {
+          clearDwell();
         }
       },
       {
@@ -85,9 +107,19 @@ export function BubbleRevisionFooter({
     );
     observer.observe(node);
     return () => {
+      clearDwell();
       observer.disconnect();
     };
-  }, [shouldObserve, messageId, rev, transcriptScrollRef, onRevisionShown, showSinceLine]);
+  }, [
+    shouldObserve,
+    surfaceVisible,
+    transcriptHydrated,
+    messageId,
+    rev,
+    transcriptScrollRef,
+    onRevisionShown,
+    showSinceLine,
+  ]);
 
   if (showSinceLine) {
     return (
