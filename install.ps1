@@ -17,6 +17,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$script:IsScriptFile = [bool]$MyInvocation.MyCommand.Path
 
 # Configuration
 $REPO = "avibe-bot/avibe"
@@ -1527,12 +1528,12 @@ function Install-VibeFromSources {
         }
         $completed = $true
         return "Failed to install or activate the selected Avibe release (exit code $($result.ExitCode)). The previous installation was retained."
+    } catch {
+        # Ordinary exceptions enter catch; Ctrl+C (PipelineStoppedException)
+        # bypasses catch and jumps straight to finally with $completed = $false.
+        $completed = $true
+        throw
     } finally {
-        # If unwinding via Ctrl+C (PipelineStoppedException) rather than returning
-        # normally, set a non-zero exit code so -File callers do not see exit 0.
-        if (-not $completed) {
-            try { [System.Environment]::ExitCode = 130 } catch {}
-        }
         # Pure .NET delete so Ctrl+C (PipelineStoppedException) always removes scratch.
         try {
             $tempRoot = [System.IO.Path]::GetTempPath()
@@ -1550,6 +1551,15 @@ function Install-VibeFromSources {
                 break
             } catch {
                 [System.Threading.Thread]::Sleep(150)
+            }
+        }
+        # ConsoleHost.Main returns 0 on PipelineStoppedException, overwriting
+        # Environment.ExitCode. Exit 130 after all cleanup when run via -File;
+        # interactive script-block / iex callers keep their session open.
+        if (-not $completed) {
+            $global:LASTEXITCODE = 130
+            if ($script:IsScriptFile) {
+                [System.Environment]::Exit(130)
             }
         }
     }
