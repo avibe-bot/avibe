@@ -386,7 +386,59 @@ async def test_healthy_settlements_skip_only_when_no_outage_waits(tmp_path, sqli
         with engine.begin() as conn:
             episode = deliveries.mark_outage_route_waiting(conn, route)
             deliveries.close_outage_episode(conn, route, episode)
+        begin.reset_mock()
+        await settle(service._reserve_settlement_generation(source.id, model_id=target))
+        acquire.assert_awaited_once()
+        begin.assert_called_once()
+        with engine.connect() as conn:
+            assert deliveries.outage_route_state(conn, route)["verified"] is True
         await healthy_burst()
+
+
+async def test_closed_summary_still_accepts_recovery_for_blocked_sibling(tmp_path, sqlite_db_factory, monkeypatch):
+    """HFR-504: summary closure can precede recovery of a sibling behind an explicit retry."""
+    from core.session_turns import SessionTurnManager
+    from storage import message_deliveries as deliveries
+    from storage.db import sqlite_engine_scope
+    from tests.test_session_delivery_fsm import _seed_session
+
+    service, clock, models = configured_service(tmp_path)
+    source = service.store.load().sources[0]
+    route = ("codex", models["codex"])
+    monkeypatch.setattr(deliveries, "turn_now_iso", lambda: clock.now().isoformat())
+    with sqlite_engine_scope(sqlite_db_factory(tmp_path / "sibling.db")) as engine:
+        manager = SessionTurnManager()
+        manager._engine = engine
+        service.on_verified_route_inference = manager.record_verified_outage_recovery
+        _seed_session(engine, "sibling")
+        with engine.begin() as conn:
+            head = deliveries.enqueue_queued(
+                conn, scope_id=None, session_id="sibling", text="retry", now=(clock.now() - timedelta(seconds=1)).isoformat(),
+            )
+            assert deliveries.cas_delivery(
+                conn, head["id"], expected_version=head["version"], expected_states=("queued",), values={},
+                history_event={"kind": "start", "outcome": "not_written", "receipt": {"requires_explicit_retry": True}},
+            )
+            sibling = deliveries.enqueue_queued(conn, scope_id=None, session_id="sibling", text="held", now=clock.now().isoformat())
+            deliveries.park_outage_action_delivery(conn, sibling["id"], route, state="queued")
+            episode = deliveries.outage_route_state(conn, route)["episode"]
+            assert deliveries.outage_episode_busy(conn, episode, route)
+            assert not deliveries.outage_episode_busy(conn, episode, route, for_summary=True)
+            deliveries.close_outage_episode(conn, route, episode)
+            assert deliveries.retire_queued(conn, "sibling", head["id"])
+            held, = deliveries.outage_holds(conn, route)
+            assert deliveries.is_session_outage_head(conn, held)
+            assert not deliveries.has_verified_outage_recovery(conn, held, route)
+
+        clock.advance(1)
+        generation = service._reserve_settlement_generation(source.id, model_id="shared-model")
+        await service._record_recovery_success(
+            source.id, generation, backend=route[0], model_id=route[1], target_model_id="shared-model",
+        )
+        with engine.connect() as conn:
+            state = deliveries.outage_route_state(conn, route)
+            assert state["closed"] and state.get("verified") is True
+            assert deliveries.has_verified_outage_recovery(conn, held, route)
 
 
 async def test_cancelled_outage_waiter_does_not_orphan_probe_failure(monkeypatch):

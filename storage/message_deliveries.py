@@ -2949,7 +2949,8 @@ def _pending_outage_success(
     if pending is None:
         return None
     info = _json_object(pending.value_json)
-    if info.get("verified") or info.get("closed"):
+    # Closing the action summary does not release siblings behind an explicit retry.
+    if info.get("verified"):
         return None
     if observed_at is not None and _utc_instant(pending.updated_at) > _utc_instant(observed_at):
         return None
