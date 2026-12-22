@@ -111,7 +111,10 @@ def _unanswered(conn, mask, q):
 
 
 def list_questions(conn: Connection, context: AuthorizationContext) -> dict:
+    from storage.revision_display import FIELDS, Projection
+
     context = require_instance_role(context, 'member')
+    revisions = Projection(conn, context)
     cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
     items = []
     truncated = False
@@ -124,7 +127,9 @@ def list_questions(conn: Connection, context: AuthorizationContext) -> dict:
                 CASE WHEN json_valid(content_json) THEN CASE WHEN json_type(content_json,'$.quick_replies')='array'
                     THEN json_extract(content_json,'$.quick_replies') END END AS labels,
                 CASE WHEN json_valid(content_json) THEN coalesce(json_extract(content_json,'$.quick_reply_chosen'),
-                    json_extract(content_json,'$.quick_reply_answer_kind')) END AS handled
+                    json_extract(content_json,'$.quick_reply_answer_kind')) END AS handled,
+                CASE WHEN json_valid(content_json) THEN CASE WHEN json_type(content_json,'$.quick_replies')='array'
+                    THEN json_extract(content_json, '$.revision', '$.revised_at', '$.withdrawn', '$.seen_revision') END END AS coordinates
             FROM messages INDEXED BY ix_messages_author_created WHERE author='agent' AND created_at>=?
             ORDER BY created_at DESC, rowid DESC LIMIT ?
         ''', (cutoff, _WINDOW + 1)).all()
@@ -150,7 +155,9 @@ def list_questions(conn: Connection, context: AuthorizationContext) -> dict:
             if len(items) == _LIMIT:
                 truncated = True
                 break
+            body = dict(zip(FIELDS, json.loads(q.coordinates)))
             items.append({
+                **revisions.take(body, q.session_id, q.type),
                 'message_id': q.id, 'session_id': q.session_id, 'session_title': chat.title,
                 'created_at': q.created_at, 'labels': [label[:80] for label in labels[:8]],
                 'certainty': {'im_tap': 'unlinked_text', 'intent': 'unknown'},

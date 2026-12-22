@@ -206,15 +206,16 @@ def _unsupported(conn: Connection, row: dict, *, files: bool, secrets: bool) -> 
     return None
 
 
-def receipt(conn: Connection, row: dict, **facts) -> None:
+def receipt(conn: Connection, row: dict, **facts) -> dict | None:
     sid = row['session_id']
     if is_bot_session_id(sid) and conn.engine not in _disabled:
         with optional(conn, invalidate=sid):
-            _receipt(conn, row, **facts)
+            return _receipt(conn, row, **facts)
+    return None
 
 
 def _receipt(conn: Connection, row: dict, *, final: bool, committed: bool, files: bool, secrets: bool,
-            author_id: str | None, turn_token: str | None = None) -> None:
+            author_id: str | None, turn_token: str | None = None) -> dict | None:
     """Only a new outward Web receipt, never a retry or a model-only insert."""
     sid, mid = row['session_id'], row['id']
     if not is_bot_session_id(sid):
@@ -277,3 +278,4 @@ def _receipt(conn: Connection, row: dict, *, final: bool, committed: bool, files
         WHERE id=? AND session_id=?
     ''', (mid, sid))
     _replace(conn, sid, mid, author, generation, root, 'live')
+    return display
