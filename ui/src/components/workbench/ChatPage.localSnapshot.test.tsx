@@ -72,6 +72,7 @@ const mocks = vi.hoisted(() => ({
   },
   composer: null as ComposerProps | null,
   stageLine: vi.fn((_text: string) => true),
+  focusInput: vi.fn(),
   inbox: { unreadBySession: {} as Record<string, number>, markRead: vi.fn(), inboxSessions: [] as InboxSession[] },
 }));
 
@@ -193,7 +194,13 @@ vi.mock('./Composer', async () => {
   const { useImperativeHandle, useState } = await import('react');
   return {
     Composer: (props: ComposerProps & { ref?: Ref<unknown> }) => {
-      useImperativeHandle(props.ref, () => ({ stageLine: (text: string) => mocks.stageLine(text) }));
+      useImperativeHandle(props.ref, () => ({
+        stageLine: (text: string) => mocks.stageLine(text),
+        focusInput: () => {
+          mocks.focusInput();
+          document.querySelector<HTMLTextAreaElement>('[data-testid="composer-input"]')?.focus();
+        },
+      }));
       mocks.composer = props;
       mocks.busyHistory.push(Boolean(props.busy));
       const [instance] = useState(() => {
@@ -208,6 +215,7 @@ vi.mock('./Composer', async () => {
           data-draft={props.initialDraft ?? ''}
           data-busy={String(Boolean(props.busy))}
         >
+          <textarea data-testid="composer-input" aria-label="composer input" />
           {props.actions}
         </div>
       );
@@ -1563,8 +1571,19 @@ describe('Show Page entry stages the build request', () => {
 
   beforeEach(() => {
     mocks.stageLine.mockReset().mockReturnValue(true);
+    mocks.focusInput.mockReset();
     mocks.api.ensureShowPage.mockReset();
   });
+
+  const granted = {
+    status: 'granted',
+    access: {
+      ok: true, mode: 'personal', ownership_status: 'unchanged', instance_id: 'inst_1', organization_id: null,
+      policy_organization_id: null, access_level: 'private', group_ids: [], policy_revision: null,
+      last_applied_control_plane_revision: null, can_use: true, can_manage: true, can_publish_public: true,
+    },
+  };
+  const input = () => screen.getByTestId('composer-input');
 
   it('creates the page, stages the sentence once, stays in Chat, and the next tap opens the page', async () => {
     mocks.api.ensureShowPage.mockResolvedValueOnce({ ok: true, existed: false, visibility: 'private' });
@@ -1625,5 +1644,77 @@ describe('Show Page entry stages the build request', () => {
     expect(mocks.stageLine).not.toHaveBeenCalled();
     expect(frame()).toBeNull();
     expect(posts()).toHaveLength(0);
+  });
+
+  it('focuses the composer inside the tap, before ensure answers, when the open may stage', async () => {
+    const ensure = deferred<unknown>();
+    mocks.api.ensureShowPage.mockReturnValueOnce(ensure.promise);
+    mocks.api.probeShowPageAccess.mockResolvedValue({ status: 'denied', access: null });
+    await open();
+    fireEvent.click(await screen.findByTestId('show-page-launch'));
+    // Synchronously, in the click: iOS raises the keyboard only for that focus.
+    expect(mocks.focusInput).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(input());
+    await act(async () => ensure.resolve({ ok: true, existed: false, visibility: 'private' }));
+    expect(mocks.stageLine).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(input());
+  });
+
+  it('gives the early focus back when the page turns out to exist and opens instead', async () => {
+    const ensure = deferred<unknown>();
+    mocks.api.ensureShowPage.mockReturnValueOnce(ensure.promise);
+    mocks.api.probeShowPageAccess.mockResolvedValue({ status: 'denied', access: null });
+    await open();
+    fireEvent.click(await screen.findByTestId('show-page-launch'));
+    expect(document.activeElement).toBe(input());
+    await act(async () => ensure.resolve({ ok: true, existed: true, visibility: 'private' }));
+    await waitFor(() => expect(frame()).not.toBeNull());
+    expect(document.activeElement).not.toBe(input());
+    expect(mocks.stageLine).not.toHaveBeenCalled();
+  });
+
+  it('does not focus the composer when the page is known to exist', async () => {
+    mocks.api.ensureShowPage.mockResolvedValueOnce({ ok: true, existed: true, visibility: 'private' });
+    mocks.api.probeShowPageAccess.mockResolvedValue(granted);
+    await open();
+    await waitFor(() => expect(mocks.api.probeShowPageAccess).toHaveBeenCalled());
+    await act(async () => {});
+    fireEvent.click(await screen.findByTestId('show-page-launch'));
+    expect(mocks.focusInput).not.toHaveBeenCalled();
+    await waitFor(() => expect(frame()).not.toBeNull());
+    expect(mocks.stageLine).not.toHaveBeenCalled();
+  });
+
+  it('never stages on a passive restore of the remembered view, and offers it on his next open', async () => {
+    writeChatViewMode(SESSION, 'show-page');
+    mocks.api.probeShowPageAccess.mockResolvedValue(granted);
+    mocks.api.ensureShowPage.mockResolvedValue({ ok: true, existed: false, visibility: 'private' });
+    await open();
+    await waitFor(() => expect(frame()?.getAttribute('src')).toBe(`/show/${SESSION}/?vibe-embed=1`));
+    expect(mocks.stageLine).not.toHaveBeenCalled();
+    expect(mocks.focusInput).not.toHaveBeenCalled();
+    expect(posts()).toHaveLength(0);
+
+    fireEvent.click(screen.getByTestId('show-page-launch'));
+    await waitFor(() => expect(frame()).toBeNull());
+    mocks.api.ensureShowPage.mockResolvedValue({ ok: true, existed: true, visibility: 'private' });
+    fireEvent.click(screen.getByTestId('show-page-launch'));
+    await waitFor(() => expect(mocks.stageLine).toHaveBeenCalledTimes(1));
+    expect(frame()).toBeNull();
+    expect(posts()).toHaveLength(0);
+  });
+
+  it('neither ensures nor stages on an archived conversation', async () => {
+    writeChatViewMode(SESSION, 'show-page');
+    mocks.api.probeShowPageAccess.mockResolvedValue(granted);
+    mocks.api.getSessionBootstrap.mockResolvedValue(bootstrap([message('m1', 'hello')], { session: { status: 'archived' } }));
+    mount();
+    await screen.findByText('hello');
+    await act(async () => {});
+    expect(screen.queryByTestId('show-page-launch')).toBeNull();
+    expect(frame()).toBeNull();
+    expect(mocks.api.ensureShowPage).not.toHaveBeenCalled();
+    expect(mocks.stageLine).not.toHaveBeenCalled();
+    expect(mocks.focusInput).not.toHaveBeenCalled();
   });
 });

@@ -3358,11 +3358,12 @@ export const ChatPage: React.FC = () => {
   );
 
   // One action path serves inline view changes and external launches. Every
-  // target first ensures the page and offers the same first-build sentence in
-  // the composer; only the inline target changes this chat's remembered surface.
+  // target first ensures the page; an open he made himself also offers the
+  // first-build sentence in the composer. Only the inline target changes this
+  // chat's remembered surface.
   const performShowPageAction = useCallback(
-    async (sid: string, target: 'inline' | 'prepare'): Promise<boolean> => {
-      if (!canOpenShowPage || readOnly) return false;
+    async (sid: string, target: 'inline' | 'prepare', fromUser: boolean): Promise<'opened' | 'staged' | 'failed'> => {
+      if (!canOpenShowPage || readOnly) return 'failed';
       // Read-only readers (Viewers, or callers without session-level edit
       // access) cannot call `/ensure`, which requires both instance and
       // project edit authority. When `/access` confirmed an existing page they
@@ -3373,7 +3374,7 @@ export const ChatPage: React.FC = () => {
           setShowPageMode(true);
           writeChatViewMode(sid, 'show-page');
         }
-        return true;
+        return 'opened';
       }
       const request = ++showPageRequestRef.current;
       setShowPageBusy(true);
@@ -3381,17 +3382,19 @@ export const ChatPage: React.FC = () => {
         const res = await api.ensureShowPage(sid);
         // Bail if the user switched chats or explicitly selected Chat while ensure
         // was in flight. The request id closes the same-session ?view=chat race.
-        if (sessionIdRef.current !== sid || showPageRequestRef.current !== request) return false;
+        if (sessionIdRef.current !== sid || showPageRequestRef.current !== request) return 'failed';
         if (res?.ok) {
           // First open puts the build request into the composer, focused, and he
           // sends it himself: one tap sent it before, twice by mistake (2026-12).
           // Nothing is sent here. A staged inline open stays in Chat so the
           // sentence is in view (the composer is hidden under the page); when it
-          // could not be staged the page opens as before and the next open
-          // offers it again. Never on a read-only (archived) session: the header
-          // withdraws the toggle there, so this backstops a raced invocation.
+          // could not be staged, or the open was a passive restore of the
+          // remembered view, the page opens as before and his next open offers
+          // it. Never on a read-only (archived) session: the header withdraws
+          // the toggle there, so this backstops a raced invocation.
           const offerPrompt = !readOnly && (res.existed === false || showPagePromptPendingRef.current.has(sid));
-          const staged = offerPrompt && (composerRef.current?.stageLine(t('chat.showPage.prompt')) ?? false);
+          const staged = offerPrompt && fromUser
+            && (composerRef.current?.stageLine(t('chat.showPage.prompt')) ?? false);
           if (staged) showPagePromptPendingRef.current.delete(sid);
           else if (offerPrompt) showPagePromptPendingRef.current.add(sid);
           if (target === 'inline' && !staged) {
@@ -3406,12 +3409,12 @@ export const ChatPage: React.FC = () => {
             setShowPageMode(true);
             writeChatViewMode(sid, 'show-page');
           }
-          return true;
+          return staged ? 'staged' : 'opened';
         }
-        return false;
+        return 'failed';
       } catch {
         // apiFetch already surfaced a toast; stay in chat view.
-        return false;
+        return 'failed';
       } finally {
         if (sessionIdRef.current === sid && showPageRequestRef.current === request) {
           setShowPageBusy(false);
@@ -3421,13 +3424,8 @@ export const ChatPage: React.FC = () => {
     [canCreateShowPage, canOpenShowPage, readOnly, api, t],
   );
 
-  const openShowPage = useCallback(
-    (sid: string) => performShowPageAction(sid, 'inline'),
-    [performShowPageAction],
-  );
-
   const prepareShowPageLaunch = useCallback(
-    (sid: string) => performShowPageAction(sid, 'prepare'),
+    async (sid: string) => (await performShowPageAction(sid, 'prepare', true)) !== 'failed',
     [performShowPageAction],
   );
 
@@ -3438,8 +3436,21 @@ export const ChatPage: React.FC = () => {
       selectChatView(sid, true);
       return;
     }
-    await openShowPage(sid);
-  }, [openShowPage, selectChatView, sessionId, showPageMode]);
+    // iOS raises the soft keyboard only for a focus made inside the tap, and the
+    // sentence lands after `/ensure` answers. So when this open may stage it (no
+    // page known yet, or one still owed) the composer takes focus now; if the
+    // page opens instead, or ensure fails, that focus is given back.
+    const mayStage = canCreateShowPage && !readOnly
+      && (showPageAccess === null || showPagePromptPendingRef.current.has(sid));
+    if (mayStage) composerRef.current?.focusInput();
+    const outcome = await performShowPageAction(sid, 'inline', true);
+    const focused = document.activeElement;
+    if (
+      mayStage && outcome !== 'staged' && focused instanceof HTMLElement
+      && chatSurfaceRef.current?.contains(focused)
+      && (focused.isContentEditable || focused instanceof HTMLTextAreaElement)
+    ) focused.blur();
+  }, [canCreateShowPage, performShowPageAction, readOnly, selectChatView, sessionId, showPageAccess, showPageMode]);
 
   // Restore a session's last selected surface after its authoritative row loads.
   // Explicit chat/message deep links win, and archived sessions permanently fall
@@ -3465,12 +3476,13 @@ export const ChatPage: React.FC = () => {
       setShowPageViewResolved(true);
       return;
     }
-    void openShowPage(sid).finally(() => {
+    // A passive restore never stages the sentence: only his own open does.
+    void performShowPageAction(sid, 'inline', false).finally(() => {
       if (sessionIdRef.current === sid && showPageRestoreAttemptRef.current === sid) {
         setShowPageViewResolved(true);
       }
     });
-  }, [deepLinkMessageId, openShowPage, openedFromNotification, readOnly, session?.id, sessionId, showChatSignal, showPageRestoreAccess]);
+  }, [deepLinkMessageId, performShowPageAction, openedFromNotification, readOnly, session?.id, sessionId, showChatSignal, showPageRestoreAccess]);
 
   // Keep the author preview on the authenticated route. The guest-facing /p
   // route has separate admission rules and intentionally rejects Limited pages

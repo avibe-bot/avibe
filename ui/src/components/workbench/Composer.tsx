@@ -581,8 +581,8 @@ export interface ComposerHandle {
    *  never sends. False while voice capture owns the draft. */
   appendLine: (text: string, surface?: 'ask_vibey') => boolean;
   /** `appendLine` for a sentence the page offers him to send (the Show Page
-   *  entry): when the draft already ends with that line it is not added again,
-   *  only focused with the caret at the end. It never sends. False, changing
+   *  entry): when any line of the draft already is that sentence it is not added
+   *  again, only focused with the caret at the end. It never sends. False, changing
    *  nothing, while the box is disabled, sending, or voice capture owns it. */
   stageLine: (text: string) => boolean;
   /** Replace the whole draft from outside and focus the input with the caret at
@@ -2231,8 +2231,8 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     stageLine: (text: string) => {
       if (disabledRef.current || pendingRef.current || voiceDraftLocked()) return false;
       if (useMentions && !mentionRef.current) return false;
-      const lastLine = valueRef.current.trimEnd().split('\n').at(-1)?.trim();
-      if (lastLine !== text.trim()) {
+      const wanted = text.trim();
+      if (!valueRef.current.split('\n').some((line) => line.trim() === wanted)) {
         appendDraftLine(text);
         return true;
       }

@@ -248,9 +248,10 @@ owning `isSessionReadOnly`, `isSessionArchivedConflict`, `markSessionArchived` a
      the toggle and the Share control stay (the Show Page store already refuses archived
      mutations), the annotate control does not.~~ **Superseded by follow-up 3 — the toggle and
      Share go too.**
-   - the Show Page open path's prompt **retry** (`showPagePromptRetryRef`) — the store refuses
-     to *create* a page for an archived session, but a session archived after a failed prompt
-     stays in the retry set and would re-prompt into a 409.
+   - the Show Page open path's prompt **retry** (now `showPagePromptPendingRef`: the open
+     stages the sentence in the composer and never sends it) — the store refuses to *create*
+     a page for an archived session, but a session archived with the sentence still owed
+     stays in the set and would offer it in a disabled composer.
 
 3. **The Show Page controls go too — item 7's "keep the Show Page toggle" was wrong.**
    The round-2 rationale ("the store already refuses archived mutations") is the
@@ -301,7 +302,7 @@ renders — classified as **safe** (pure read / local UI state / machine-scoped 
 | Vault approve/deny (cards + float) | `VaultChatRequests`/`Float` | gated (r2) | not rendered |
 | Title click-to-edit | `TitleField` | gated (r2) | static `<span>` |
 | `AgentRoutePicker` | `ChatHeaderBar` | gated (r2) | static text + Archived badge |
-| Show Page prompt retry (`showPagePromptRetryRef`) | `toggleShowPage` | gated (r2) | `!readOnly` backstop; toggle no longer rendered |
+| Show Page prompt offer (`showPagePromptPendingRef`) | `toggleShowPage` | gated (r2) | `!readOnly` backstop; toggle no longer rendered |
 | Back button, `ForkSourceBanner` link, harness trigger links, activity-row navigation, "Manage in Harness" | header / transcript / `ActivityStrip` | safe | navigation only |
 | Scroll: load-older, jump-to-latest, deep-link jump, anchor restore | `Transcript` | safe | reads `GET /messages` |
 | Activity chip expand / retry-detail / activity-card jump | `AgentActivityGroup` | safe | reads `GET /activity`; retry is a re-read |

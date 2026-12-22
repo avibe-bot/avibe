@@ -185,6 +185,38 @@ describe.each([
     if (!mentions) expect((box as HTMLTextAreaElement).selectionStart).toBe(`my notes\n${PROMPT}`.length);
   });
 
+  it('does not add the sentence again when any line of the draft already is it', async () => {
+    const onDraftChange = vi.fn();
+    const handle = createRef<ComposerHandle>();
+    const draft = `${PROMPT}\nand list the risks`;
+    render(composer({ initialDraft: draft, mentions, handle }, onDraftChange));
+    const box = await screen.findByRole('textbox');
+    await waitFor(() => expect(textOf(box)).toContain('and list the risks'));
+    let accepted = false;
+    act(() => { accepted = handle.current!.stageLine(PROMPT); });
+    expect(accepted).toBe(true);
+    await waitFor(() => expect(focused(box)).toBe(true));
+    expect(onDraftChange.mock.calls.every(([text]) => text === draft)).toBe(true);
+    if (!mentions) expect((box as HTMLTextAreaElement).selectionStart).toBe(draft.length);
+  });
+
+  it('refuses to stage while a send is in flight', async () => {
+    const handle = createRef<ComposerHandle>();
+    const onSend = vi.fn(() => new Promise<boolean>(() => {}));
+    render(
+      <I18nextProvider i18n={i18n}><ToastProvider>
+        <Composer ref={handle} sessionId="ses_a" onSend={onSend} initialDraft="hello"
+          onSearchAgents={mentions ? async () => [] : undefined}
+          onSearchSessions={mentions ? async () => [] : undefined} />
+      </ToastProvider></I18nextProvider>,
+    );
+    const box = await screen.findByRole('textbox');
+    await waitFor(() => expect(textOf(box)).toBe('hello'));
+    fireEvent.click(screen.getByRole('button', { name: en.chat.compose.send }));
+    await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
+    expect(handle.current!.stageLine(PROMPT)).toBe(false);
+  });
+
   it('refuses to stage while the box is disabled', async () => {
     const onDraftChange = vi.fn();
     const handle = createRef<ComposerHandle>();
