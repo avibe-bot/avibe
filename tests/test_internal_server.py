@@ -9613,3 +9613,11 @@ def test_default_warm_freeze_is_armed_only_while_the_control_listener_serves(mon
     with pytest.raises(RuntimeError):
         asyncio.run(internal_server.serve(controller))
     assert states == ["published", "armed", "serving", "retired"]
+
+    # The same listener unwind during an intentional stop must not repopulate
+    # generation 2 just before interpreter finalization.
+    states.clear()
+    controller._shutdown_requested = True
+    with pytest.raises(RuntimeError, match="listener failed"):
+        asyncio.run(internal_server.serve(controller))
+    assert states == ["published", "armed", "serving"]

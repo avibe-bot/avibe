@@ -33,7 +33,6 @@ from typing import TYPE_CHECKING, Any, Callable, Mapping
 from urllib.parse import parse_qsl, quote, unquote, urlencode, urlparse, urlsplit, urlunsplit
 
 import psutil
-from aiohttp import ClientConnectionError, ClientSession, WSMsgType
 from fastapi import Request as FastAPIRequest, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, Response as FastAPIResponse
 from fastapi.exception_handlers import http_exception_handler
@@ -93,7 +92,7 @@ from modules.agents.catalog import (
     NATIVE_CLI_BACKENDS,
     display_name_for_backend,
 )
-from vibe import board_cache, direct_path_use
+from vibe import direct_path_use
 from vibe.direct_ingress import DIRECT_INGRESS_SCOPE_KEY
 from vibe import declared_proxy, ui_network_access
 from vibe.network_position import BindingState, binding_state, position_snapshot
@@ -5703,6 +5702,14 @@ def _websocket_normalized_host(websocket: Any) -> str:
     return _normalized_host(_websocket_effective_request_host(websocket))
 
 
+def __getattr__(name: str) -> Any:
+    if name in {"ClientSession", "ClientConnectionError", "WSMsgType"}:
+        import aiohttp
+
+        return getattr(aiohttp, name)
+    raise AttributeError(name)
+
+
 async def _proxy_show_runtime_websocket(
     websocket: WebSocket,
     session_id: str,
@@ -5737,7 +5744,11 @@ async def _proxy_show_runtime_websocket(
         runtime_path,
         envelope=ShowRuntimeProtocolEnvelope(context),
     )
-    async with ClientSession() as session:
+    # Keep the module's replaceable session factory, but only load aiohttp
+    # for an HMR connection, not for every server startup.
+    from aiohttp import ClientConnectionError, WSMsgType
+
+    async with sys.modules[__name__].ClientSession() as session:
         try:
             upstream = await asyncio.wait_for(
                 session.ws_connect(
@@ -14656,7 +14667,7 @@ async def sessions_messages_create(session_id: str):
     from modules.im.message_facts import workbench_message_kind
     from storage import messages_service, resource_access_service
     from storage.agent_session_rows import session_is_runtime_owned
-    from vibe import internal_client
+    from vibe import board_cache, internal_client
 
     from core import message_answers
 
@@ -16326,6 +16337,8 @@ async def board_dispatches_get(starlette_request: FastAPIRequest, session_id: st
 
 
 async def _board_read(starlette_request, session_id):
+    from vibe import board_cache
+
     async def handler():
         context = getattr(g, "authorization_context", None)
         if context is None or not context.has_role("member"):
@@ -16358,6 +16371,8 @@ async def inbox_questions_get(starlette_request: FastAPIRequest):
 
 @app.get('/api/inbox/envelopes', include_in_schema=False)
 async def inbox_envelopes_get(starlette_request: FastAPIRequest):
+    from vibe import board_cache
+
     async def handler():
         context = getattr(g, 'authorization_context', None)
         if context is None or not context.has_role('member'):
@@ -16377,6 +16392,7 @@ async def _change_envelope(starlette_request, message_id, *, reopen):
         from core.vibe_agents import ensure_agent_selection_access, ensure_session_agent_access
         from storage.configured_assistants import configured_id
         from storage.envelopes import change
+        from vibe import board_cache
 
         context = getattr(g, 'authorization_context', None)
         if context is None or not context.has_role('member'):

@@ -264,6 +264,29 @@ def configure_service_gc() -> bool:
     return True
 
 
+def _load_controller(config: Any, logger: logging.Logger):
+    """Overlap one fresh runtime config read with the main-thread import."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from config import platform_registry, v2_compat  # noqa: F401 - preload worker dependencies
+    from vibe.system_secrets import controller_config
+
+    def resolve():
+        started = time.monotonic()
+        runtime = controller_config(config)
+        logger.info("Startup phase=controller_config duration_ms=%d", round((time.monotonic() - started) * 1000))
+        return runtime
+
+    # Join even on import failure, before the service lock or logging can go away.
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="controller-config") as worker:
+        pending = worker.submit(resolve)
+        started = time.monotonic()
+        from core.controller import Controller
+
+        logger.info("Startup phase=import_controller duration_ms=%d", round((time.monotonic() - started) * 1000))
+        return Controller, pending.result()
+
+
 def main():
     """Main entry point"""
     process_started_at = time.monotonic()
@@ -336,13 +359,10 @@ def main():
             round((time.monotonic() - process_started_at) * 1000),
         )
 
-        # Create and run controller
-        from core.controller import Controller
-        from vibe.system_secrets import controller_config
-
+        # Neither importing the controller nor resolving credentials precedes
+        # storage preparation. Construction consumes the joined result once.
         controller_started_at = time.monotonic()
-        app_config = controller_config(config)
-        logger.info("Startup phase=controller_config duration_ms=%d", round((time.monotonic() - controller_started_at) * 1000))
+        Controller, app_config = _load_controller(config, logger)
         controller = Controller(app_config)
         controller.device_storage = getattr(prepare, 'device_storage', None)
         controller.device_staged_generation = getattr(prepare, 'device_staged_generation', None)
@@ -357,7 +377,7 @@ def main():
 
         def _handle_shutdown(signum, frame):
             nonlocal shutdown_initiated, shutdown_intent
-            if shutdown_initiated:
+            if shutdown_initiated or controller is None:
                 return
             shutdown_initiated = True
             shutdown_diagnostics.start()
@@ -416,6 +436,13 @@ def main():
                             release_service_instance_lock(verify_owner=True)
                         else:
                             release_service_instance_lock()
+                        # The installed signal handlers also retain this cell.
+                        # Never dismantle a controller whose cleanup was tainted.
+                        if controller is not None:
+                            shutdown_initiated = True
+                            if hasattr(controller, "release_shutdown_references"):
+                                controller.release_shutdown_references()
+                            controller = None
                 finally:
                     # This is main's exit boundary, not process-exit evidence:
                     # Python may still be joining workers. Keep diagnostics armed.

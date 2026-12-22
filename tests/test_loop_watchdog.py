@@ -77,6 +77,9 @@ def test_turn_end_and_job_start_stack_labels_resolve_real_code():
         watchdog._refresh_code_labels()
         for fn in (LocalJobHost.start, LocalJobHost._spawn, SessionTurnManager._resume_linked_control_successor):
             assert watchdog._code_labels[id(fn.__code__)][1][1] == fn.__qualname__
+        watchdog.stop()
+        assert not watchdog._code_labels
+        assert not watchdog._unresolved_targets
     finally:
         loop.close()
 
