@@ -230,6 +230,33 @@ def test_search_excludes_im_platform_rows(isolated_state):
     assert all("slack" not in (sn["prefix"] + sn["suffix"]) for sn in texts)
 
 
+def test_search_advances_past_foreign_pages_and_orders_delivery_ties(isolated_state):
+    """A filtered-out page is not EOF; creation order must not break delivery ties."""
+    engine = create_sqlite_engine()
+    with engine.begin() as conn:
+        scope = _seed_scope(conn)
+        _seed_session(conn, scope, "mixed")
+        # More than one raw key page belongs entirely to another platform.
+        for i in range(70):
+            _insert_msg(conn, scope, "mixed", "legacy", "部署", "2026-12-02", msg_type="output",
+                        platform="slack", msg_id=f"foreign-{i}")
+        for mid, created, delivered, kind in (
+            ("a", "2026-10-01", "2026-12-01", "output"),
+            ("z", "2026-09-01", "2026-12-01", "output"),
+            ("b", "2026-12-01", None, "interim"),
+            ("c", "2026-12-03", "", "user"),
+            ("d", "2026-12-04", None, "assistant"),
+        ):
+            _insert_msg(conn, scope, "mixed", "legacy", "部署", created, msg_type=kind,
+                        delivered_at=delivered, msg_id=mid)
+        for opts, ids in (
+            ({}, ["z", "b", "a", "c"]),
+            ({"types": ["assistant", "interim", "output"], "limit": 3}, ["d", "z", "b"]),
+        ):
+            result = messages_service.search_messages(conn, query="部署", **opts)
+            assert [m["id"] for m in result["sessions"][0]["matches"]] == ids
+
+
 def test_search_excludes_assistant_and_null_content(isolated_state):
     """Intermediate ``assistant`` process rows and NULL ``content_text`` rows are
     excluded — only user/result rows with text are searchable."""

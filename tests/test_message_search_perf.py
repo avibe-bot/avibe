@@ -4,8 +4,8 @@ Protects:
 - 100% mathematical, ordering, tie-breaking, snippet, and access-control parity
   between ``search_messages`` (hybrid FTS5 selectivity probe + exact K-way
   newest-first merge) and the authoritative single-SQL ledger scan.
-- Index usage and cursor range-seek plans on ``ix_messages_inbox_activity`` and
-  ``ix_messages_unread_session`` (no temp B-tree on per-session page scans).
+- Covering prefix and range seeks on ``ix_who_messages_legacy``, keyed
+  hydration, and session/type seeks for exhaustive LIKE.
 - Hybrid routing between selective FTS5, high-frequency FTS5 -> K-way, and
   budget-exhaustion fallbacks.
 - ``context_visibility`` masking parity for both indexed and ``interim`` rows.
@@ -378,8 +378,7 @@ def test_hybrid_fts_routing_selective_high_frequency_and_budget_fallback(engine,
         _seed_session(conn, scope, "ses_main", "Main")
         _seed_session(conn, scope, "ses_old", "Old")
 
-        # 80 frequent matches ("commonterm") + 3 selective matches ("rareneedle") +
-        # 120 recent assistant rows covering a deep match ("deephidden") for budget fallback.
+        # The searchable rows alone should exhaust a reduced budget for buriedterm.
         for i in range(80):
             _insert_msg(
                 conn,
@@ -400,10 +399,8 @@ def test_hybrid_fts_routing_selective_high_frequency_and_budget_fallback(engine,
                 f"2026-10-01T00:00:0{i}.000000Z",
                 msg_id=f"r_{i:04d}",
             )
-        # Bury a high-frequency term behind non-matching assistant rows in a newer session.
-        # Seed 25 searchable matches in an archived session so FTS sees > 20 hits
-        # (non-searchable assistant rows are no longer FTS-indexed), routing the query
-        # to K-way where the 70 newer assistant rows exhaust the 32-row scan budget.
+        # Excluded archived hits make the probe broad. Assistant rows must
+        # not consume any of the budget before the actual user match.
         _seed_session(conn, scope, "ses_buried", "Buried")
         _seed_session(conn, scope, "ses_buried_archived", "Buried Archived", status="archived")
         for i in range(25):
@@ -436,7 +433,7 @@ def test_hybrid_fts_routing_selective_high_frequency_and_budget_fallback(engine,
             "2026-10-01T00:00:00.000000Z",
             msg_id="b_real",
         )
-        # Seed a few interim rows to test extra_types overflow fallback.
+        # Interim rows participate in the same ordered stream as other types.
         for i in range(4):
             _insert_msg(
                 conn,
@@ -466,14 +463,14 @@ def test_hybrid_fts_routing_selective_high_frequency_and_budget_fallback(engine,
             res_sel = messages_service.search_messages(conn, query="rareneedle", limit=10)
             assert res_sel == _authoritative_oracle(conn, query="rareneedle", limit=10)
             assert any("CROSS JOIN messages" in sql for sql in executed)
-            assert not any("AS is_match" in sql for sql in executed)
+            assert not any("AS matching_id" in sql for sql in executed)
 
             # 2. High-frequency 3+ char query (80 > 20): probes FTS5, routes to K-way, skips FTS CROSS JOIN.
             executed.clear()
             res_hi = messages_service.search_messages(conn, query="commonterm", limit=10)
             assert res_hi == _authoritative_oracle(conn, query="commonterm", limit=10)
             assert any("message_search_fts MATCH ?" in sql for sql in executed)
-            assert any("AS is_match" in sql for sql in executed)
+            assert any("AS matching_id" in sql for sql in executed)
             assert not any("CROSS JOIN messages" in sql for sql in executed)
 
             # 3. High-frequency FTS query where K-way hits scan budget -> falls back to FTS CROSS JOIN.
@@ -482,7 +479,7 @@ def test_hybrid_fts_routing_selective_high_frequency_and_budget_fallback(engine,
             res_budget = messages_service.search_messages(conn, query="buriedterm", limit=10)
             assert res_budget == _authoritative_oracle(conn, query="buriedterm", limit=10)
             assert res_budget["total"] == 1
-            assert any("AS is_match" in sql for sql in executed)
+            assert any("AS matching_id" in sql for sql in executed)
             assert any("CROSS JOIN messages" in sql for sql in executed)
 
             # 4. Short (< 3 char) query hitting K-way scan budget -> falls back to authoritative SQL.
@@ -490,27 +487,31 @@ def test_hybrid_fts_routing_selective_high_frequency_and_budget_fallback(engine,
             res_short_fallback = messages_service.search_messages(conn, query="bu", limit=10)
             assert res_short_fallback == _authoritative_oracle(conn, query="bu", limit=10)
             assert res_short_fallback["total"] == 1
-            assert any("AS is_match" in sql for sql in executed)
-            assert not any("CROSS JOIN messages" in sql for sql in executed)
+            assert any("AS matching_id" in sql for sql in executed)
+            assert any("ix_messages_session_type_created_id" in sql for sql in executed)
+            assert not any("message_search_fts MATCH" in sql for sql in executed)
 
-            # 5. Extra-type overflow (> _SEARCH_EXTRA_TYPES_MAX_ROWS) -> clean fallback, exact parity.
-            monkeypatch.setattr(messages_service, "_SEARCH_KWAY_MAX_SCAN_ROWS", 25_000)
-            monkeypatch.setattr(messages_service, "_SEARCH_EXTRA_TYPES_MAX_ROWS", 2)
+            # 5. The only eligible searchable row fits, even with more unrelated
+            # activity than the scan budget.
             executed.clear()
-            res_extra_overflow = messages_service.search_messages(conn, query="commonterm", limit=10)
-            assert res_extra_overflow == _authoritative_oracle(conn, query="commonterm", limit=10)
-            assert any("CROSS JOIN messages" in sql for sql in executed)
+            opts = {"query": "bu", "types": ["user", "interim"], "hidden_session_ids": ["ses_main", "ses_old"]}
+            result = messages_service.search_messages(conn, **opts)
+            assert result == _authoritative_oracle(conn, **opts)
+            assert result["total"] == 1
+            assert sum("AS matching_id" in sql for sql in executed) == 1
+            assert not any("CROSS JOIN messages" in sql for sql in executed)
     finally:
         event.remove(engine, "before_cursor_execute", track)
 
 
-def test_kway_query_plans_use_inbox_activity_index_and_range_seek(engine):
-    """Pin SQLite EXPLAIN QUERY PLAN for seed, first page, cursor page, extra-type check, and hydration."""
+@pytest.mark.parametrize("analyze", [False, True])
+def test_typed_pages_and_exhaustive_like_use_keyed_reads(engine, monkeypatch, analyze):
+    """Neither an unrelated activity stream nor planner statistics may widen heap reads."""
     with engine.begin() as conn:
         scope = _seed_scope(conn)
         _seed_session(conn, scope, "ses_plan", "Plan Session")
-        # > 64 rows so both first_page_stmt and next_page_stmt execute.
-        for i in range(90):
+        # Enough raw keys to require a continuation on both timestamp arms.
+        for i in range(140):
             _insert_msg(
                 conn,
                 scope,
@@ -519,7 +520,17 @@ def test_kway_query_plans_use_inbox_activity_index_and_range_seek(engine):
                 "重启 match" if i == 0 else f"plain noise {i}",
                 f"2026-11-01T10:{i // 60:02d}:{i % 60:02d}.000000Z",
                 msg_id=f"p_{i:04d}",
+                delivered_at="2026-11-02" if i % 2 else None,
             )
+        for i in range(20):
+            sid = f"unrelated_{i}"
+            _seed_session(conn, scope, sid, visibility="background" if i % 2 else "foreground")
+            conn.execute(messages.insert(), [
+                dict(id=f"{sid}_{j}", scope_id=scope, session_id=sid, author="agent", platform="avibe",
+                     type="assistant", content_text="重启", content_json="{}", metadata_json="{}",
+                     created_at="2026-12-01", updated_at="2026-12-01")
+                for j in range(75)
+            ])
         _insert_msg(
             conn,
             scope,
@@ -530,6 +541,11 @@ def test_kway_query_plans_use_inbox_activity_index_and_range_seek(engine):
             msg_type="interim",
             msg_id="p_interim",
         )
+
+        if analyze:
+            conn.exec_driver_sql("ANALYZE")
+        expected = _authoritative_oracle(conn, query="重启", limit=10)
+        assert expected["total"] == 2
 
     captured: list[tuple[str, list[str]]] = []
 
@@ -542,46 +558,66 @@ def test_kway_query_plans_use_inbox_activity_index_and_range_seek(engine):
     event.listen(engine, "before_cursor_execute", explain)
     try:
         with engine.connect() as conn:
-            result = messages_service.search_messages(conn, query="重启", limit=10)
-            assert result["total"] == 2
+            assert messages_service.search_messages(conn, query="重启", limit=10) == expected
+            assert sum("AS matching_id" in sql for sql, _ in captured) == 3
+            monkeypatch.setattr(messages_service, "_SEARCH_KWAY_MAX_SCAN_ROWS", 0)
+            assert messages_service.search_messages(conn, query="重启", limit=10) == expected
     finally:
         event.remove(engine, "before_cursor_execute", explain)
 
-    seed_plans = [p for sql, p in captured if "AS max_ts" in sql]
-    first_page_plans = [p for sql, p in captured if "AS is_match" in sql and "<=" not in sql]
-    next_page_plans = [p for sql, p in captured if "AS is_match" in sql and "<=" in sql]
-    overflow_plans = [
-        p
-        for sql, p in captured
-        if "OFFSET ?" in sql and "AS is_match" not in sql and "AS max_ts" not in sql
-    ]
-    hydrate_plans = [p for sql, p in captured if "scopes.native_id AS project_id" in sql]
+    plans = [line for _, plan in captured for line in plan]
+    assert not any("SCAN messages" in line for line in plans), plans
+    assert any("COVERING INDEX ix_who_messages_legacy (author>?)" in line for line in plans)
+    assert any("(created_at,id)<" in line or "created_at<" in line for line in plans), plans
+    assert any("delivered_at<" in line for line in plans), plans
+    assert any("ix_messages_session_type_created_id (session_id=? AND type=?)" in line for line in plans), plans
+    for sql, plan in captured:
+        if "AS matching_id" in sql or "WHERE id IN" in sql:
+            assert any("sqlite_autoindex_messages_1 (id=?)" in line for line in plan), plan
+        if "ix_who_messages_legacy" in sql:
+            # The non-null arm may sort the final id term within an equal-delivery group only.
+            assert not any("TEMP B-TREE FOR ORDER BY" in line for line in plan), plan
+            assert all("COVERING INDEX ix_who_messages_legacy" in line for line in plan if "SEARCH messages" in line)
 
-    assert seed_plans and any(
-        "USING INDEX ix_messages_inbox_activity (platform=? AND session_id=?)" in line
-        for line in seed_plans[0]
-    ), seed_plans
-    assert first_page_plans and any(
-        "SEARCH messages USING INDEX ix_messages_inbox_activity (platform=? AND session_id=?)" in line
-        for line in first_page_plans[0]
-    ), first_page_plans
-    assert not any("TEMP B-TREE" in line for line in first_page_plans[0]), first_page_plans
-    assert next_page_plans and any(
-        "SEARCH messages USING INDEX ix_messages_inbox_activity (platform=? AND session_id=? AND <expr><" in line
-        for line in next_page_plans[0]
-    ), next_page_plans
-    assert not any("TEMP B-TREE" in line for line in next_page_plans[0]), next_page_plans
-    assert overflow_plans and any(
-        any(
-            f"COVERING INDEX {idx} (platform=? AND type=?)" in line
-            for idx in ("ix_messages_unread_session", "ix_messages_unread_scope")
-        )
-        for line in overflow_plans[0]
-    ), overflow_plans
-    assert hydrate_plans and any(
-        "SEARCH messages USING INDEX sqlite_autoindex_messages_1 (id=?)" in line
-        for line in hydrate_plans[0]
-    ), hydrate_plans
+
+def test_broad_fts_includes_dirty_and_oversized_on_pages_and_fallback(engine, monkeypatch):
+    with engine.begin() as conn:
+        scope = _seed_scope(conn)
+        _seed_session(conn, scope, "s")
+        conn.execute(messages.insert(), [
+            dict(id=f"m{i:04d}", session_id="s", platform="avibe", author="user", type="user",
+                 content_text="frequent", content_json="{}", metadata_json="{}", created_at="1", updated_at="1")
+            for i in range(1500)
+        ])
+        _insert_msg(conn, scope, "s", "agent", "x" * 65537 + " frequent", "2", msg_id="oversized")
+    _drain_fts(engine)
+    with engine.begin() as conn:
+        _insert_msg(conn, scope, "s", "user", "Frequent dirty", "3", msg_id="dirty")
+        expected = _authoritative_oracle(conn, query="frequent")
+        assert [m["id"] for m in expected["sessions"][0]["matches"][:2]] == ["dirty", "oversized"]
+        seen = []
+        event.listen(conn, "before_cursor_execute", lambda c, cur, sql, *args: seen.append(sql))
+        assert messages_service.search_messages(conn, query="frequent") == expected
+        assert any("AS matching_id" in sql for sql in seen)
+        assert not any("CROSS JOIN messages" in sql for sql in seen)
+        seen.clear()
+        monkeypatch.setattr(messages_service, "_SEARCH_KWAY_MAX_SCAN_ROWS", 0)
+        assert messages_service.search_messages(conn, query="frequent") == expected
+        assert any("message_search_dirty" in sql and "CROSS JOIN messages" in sql for sql in seen)
+
+
+def test_missing_typed_indexes_keep_authoritative_search(engine):
+    with engine.begin() as conn:
+        scope = _seed_scope(conn)
+        _seed_session(conn, scope, "s")
+        _seed_session(conn, scope, "archived", status="archived")
+        for sid in ("s", "archived"):
+            _insert_msg(conn, scope, sid, "agent", "PR", "2", msg_id=sid, msg_type="interim")
+        expected = _authoritative_oracle(conn, query="pr")
+        assert expected["total"] == 1
+        for index in ("ix_who_messages_legacy", "ix_messages_session_type_created_id"):
+            conn.exec_driver_sql(f"DROP INDEX {index}")
+            assert messages_service.search_messages(conn, query="pr") == expected
 
 
 async def test_kway_respects_context_visibility_mask_for_indexed_and_interim_rows(engine, monkeypatch):
@@ -642,10 +678,12 @@ async def test_kway_respects_context_visibility_mask_for_indexed_and_interim_row
     monkeypatch.setattr(messages_service, "_SEARCH_FTS_SELECTIVE_LIMIT", 0)
 
     with engine.connect() as conn:
-        for query in ("重启", "secret_masked_term", "visible"):
-            expected = _authoritative_oracle(conn, query=query, limit=20)
-            actual = messages_service.search_messages(conn, query=query, limit=20)
-            assert actual == expected, query
+        for budget in (25_000, 0):
+            monkeypatch.setattr(messages_service, "_SEARCH_KWAY_MAX_SCAN_ROWS", budget)
+            for query in ("重启", "secret_masked_term", "visible"):
+                expected = _authoritative_oracle(conn, query=query, limit=20)
+                actual = messages_service.search_messages(conn, query=query, limit=20)
+                assert actual == expected, query
         assert messages_service.search_messages(conn, query="secret_masked_term")["total"] == 0
         res_cn = messages_service.search_messages(conn, query="重启")
         assert [m["id"] for s in res_cn["sessions"] for m in s["matches"]] == [vis_id]
@@ -684,7 +722,7 @@ def test_fts_probe_database_error_falls_back_cleanly_and_ledger_errors_propagate
 
     # Non-FTS DatabaseError on the authoritative ledger must NOT be swallowed.
     def fail_ledger_page(conn, cursor, statement, parameters, context, executemany):
-        if "AS is_match" in statement:
+        if "AS matching_id" in statement:
             raise DatabaseError(statement, parameters, sqlite3.DatabaseError("simulated ledger I/O failure"))
 
     event.listen(engine, "before_cursor_execute", fail_ledger_page)
@@ -735,7 +773,7 @@ def test_kway_early_termination_bounds_pages_scanned_on_deep_history(engine):
 
     def count_pages(conn, cursor, statement, parameters, context, executemany):
         nonlocal page_queries
-        if "AS is_match" in statement:
+        if "AS matching_id" in statement:
             page_queries += 1
 
     event.listen(engine, "before_cursor_execute", count_pages)
