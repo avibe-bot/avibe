@@ -1769,7 +1769,92 @@ def test_run_task_stays_queued_until_target_transport_is_ready(tmp_path: Path) -
     assert updated.enabled is True
 
 
-@pytest.mark.parametrize("release", ["succeeded", "failed", "cancelled", "stale", "two_restarts", "token_retry"])
+def test_hfr_161_two_registered_cron_jobs_outlast_a_six_second_writer(tmp_path, monkeypatch):
+    """Both callbacks must pass misfire grace and wait off-loop, before REQUESTS partitions exist."""
+    from apscheduler.events import EVENT_JOB_ERROR, EVENT_JOB_EXECUTED, EVENT_JOB_MISSED
+    from sqlalchemy import event
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    db = _binding_env(tmp_path, monkeypatch)
+    supervisor = RuntimeWorkSupervisor()
+    service = ScheduledTaskService(SimpleNamespace(runtime_work_supervisor=supervisor))
+    tasks = [service.store.add_task(
+        session_key="slack::channel::C123" if policy == "existing" else "", session_policy=policy,
+        prompt="digest", schedule_type="cron", cron="0 0 1 1 *", timezone_name="UTC",
+    ) for policy in ("existing", "create_per_run")]
+    service.reconcile_jobs()
+    scheduler = service.scheduler
+    engine = service.request_store.sqlite_backend.engine
+    assert service.request_store.sqlite_backend.db_path.resolve() == db.resolve()
+    attempts = []
+    outcomes = {}
+
+    async def fire():
+        loop = asyncio.get_running_loop()
+        waiting = asyncio.Event()
+        timed_out = asyncio.Event()
+        busy = set()
+        finished = asyncio.Event()
+
+        def contention(error):
+            if error.statement == "BEGIN IMMEDIATE" and str(error.original_exception) == "database is locked":
+                loop.call_soon_threadsafe(record_timeout, error.connection)
+
+        def record_timeout(conn):
+            busy.add(conn)
+            if len(busy) == 2:
+                timed_out.set()
+
+        def observe(conn, cursor, sql, *args):
+            if sql == "BEGIN IMMEDIATE":
+                name = threading.current_thread().name
+                timeout = cursor.connection.execute("PRAGMA busy_timeout").fetchone()[0]
+                loop.call_soon_threadsafe(record, conn, name, timeout)
+
+        def record(conn, name, timeout):
+            attempts.append((conn, name, timeout))
+            if len({c for c, _, _ in attempts}) == 2:
+                waiting.set()
+
+        def complete(result):
+            outcomes[result.job_id] = result.code
+            if len(outcomes) == 2:
+                finished.set()
+
+        scheduler.add_listener(complete, EVENT_JOB_EXECUTED | EVENT_JOB_ERROR | EVENT_JOB_MISSED)
+        scheduler.start(paused=True)
+        event.listen(engine, "before_cursor_execute", observe)
+        event.listen(engine, "handle_error", contention)
+        try:
+            with closing(sqlite3.connect(db)) as blocker:
+                blocker.execute("BEGIN IMMEDIATE")
+                due = datetime.now(timezone.utc)
+                for task in tasks:
+                    scheduler.modify_job(task.id, next_run_time=due)
+                scheduler.resume()
+                await asyncio.wait_for(waiting.wait(), 4)
+                # SQLite counts busy-handler sleep, not elapsed wall time. On a
+                # slow host, six seconds alone may not force either timeout.
+                await asyncio.wait_for(asyncio.gather(asyncio.sleep(6), timed_out.wait()), 20)
+                assert blocker.in_transaction
+                blocker.rollback()
+            await asyncio.wait_for(finished.wait(), 10)
+        finally:
+            event.remove(engine, "handle_error", contention)
+            event.remove(engine, "before_cursor_execute", observe)
+            scheduler.shutdown()
+            await supervisor.stop()
+
+    asyncio.run(fire())
+    pending = service.request_store.list_pending()
+    assert sorted(r.task_id for r in pending) == sorted(task.id for task in tasks)
+    assert outcomes == {task.id: EVENT_JOB_EXECUTED for task in tasks}
+    assert all(name.startswith("runtime-work") and timeout == 5000 for _, name, timeout in attempts)
+    writers = [conn for conn, _, _ in attempts]
+    assert len(set(writers)) == 2 and all(2 <= writers.count(conn) <= 3 for conn in set(writers))
+
+
+@pytest.mark.parametrize("release", ["succeeded", "failed", "cancelled", "stale", "two_restarts", "token_retry", "writer_busy"])
 def test_hfr_513_restart_holds_cron_once_and_warns_even_for_a_short_delay(tmp_path, monkeypatch, release):
     """HFR-513: a shutdown-only fence misses the supervisor's delay, before the service stops."""
     from storage.harness_delivery import late_task_hints
@@ -1807,7 +1892,26 @@ def test_hfr_513_restart_holds_cron_once_and_warns_even_for_a_short_delay(tmp_pa
         ]
         assert service.request_store.claim(manual.id)
         service.request_store.complete(manual, ok=True)
-    asyncio.run(_fire_and_finish_scheduled_task(service, task.id))
+    if release == "writer_busy":
+        reserve = background.reserve_write_lock
+        attempts = []
+
+        def busy_once(conn):
+            attempts.append(conn)
+            if len(attempts) == 1:
+                raise sqlite3.OperationalError("database is locked")
+            reserve(conn)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(background, "reserve_write_lock", busy_once)
+            asyncio.run(service._run_task(task.id))
+        assert len(attempts) == 2 and attempts[0] is attempts[1]
+        queued, = service.request_store.list_pending()
+        assert queued.metadata["held_for_restart"]
+        asyncio.run(_drain_requests_settled(service))
+        release = "succeeded"
+    else:
+        asyncio.run(_fire_and_finish_scheduled_task(service, task.id))
     assert not sent
     held, = service.request_store.list_pending()
     assert held.task_id == task.id
