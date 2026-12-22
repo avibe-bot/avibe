@@ -104,16 +104,20 @@ per-process or per-attempt fence. A remaining process in that Session can use
 a matching reference during another eligible Turn.
 
 Decode the complete input before taking the SQLite writer. Under it require
-owner, chat and Agent access, visible Bot, enabled switch and same author in
-that Session. An exact Session, message, base, verb and body replay returns
-only its original receipt, even after a freeze or Turn end. Otherwise check
-the active Turn, IM provenance, freeze, generation, branch, head and revision.
+owner, chat and Agent access, visible Bot and same author in that Session.
+An exact Session, message, base, verb and body replay returns only its original
+receipt, even after disabling, a freeze or Turn end. Otherwise check the
+enabled switch, active Turn, IM provenance, freeze, generation, branch, head
+and revision. The controller's current reply-enhancements setting determines
+whether trailing buttons are parsed.
 One conditional replacement writes snapshot, receipt, display and head. An
 unread withdrawal consumes unread once. Defer publication until commit; a
 lost response is recoverable by repeating the same operation.
 
-The execution copy of a Harness batch can receive one current reference at
-start or steer. It grants nothing. Receipt, offer and command check the same
+The execution copy of a scheduled Harness batch can receive one current
+reference at start or steer, never beside an unscheduled Show action or
+in a Turn that has accepted a person's input. It grants nothing. Receipt,
+offer and command check the same
 stored route, including accepted and in-flight steers. A quota continuation
 inherits all its cuts, not just its Harness label. A Retry or carried input
 keeps the route of its source. Follow at most eight predecessor Turns in the

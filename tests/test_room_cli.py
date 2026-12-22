@@ -51,8 +51,10 @@ def test_room_texts_match_product_literals_for_every_key():
     """Guard every Product-owned string in core/room_texts.py against drift."""
     assert room_texts.OFFER == (
         "[The user has not replied to your last message ({ref}). A message you send now is added below it "
-        "and can notify them. Rewriting replaces your last message in place and does not notify them: "
-        "vibe room rewrite {ref} --text-file - (the whole new text on stdin, buttons included). "
+        "and can notify them. Rewriting replaces your last message in place and does not notify them:\n"
+        "vibe room rewrite {ref} --text-file - <<'REWRITE_END'\n"
+        "(the whole new text, buttons included)\n"
+        "REWRITE_END\n"
         "vibe room withdraw {ref} takes its text off the chat.]"
     )
     assert room_texts.HELP == {
@@ -70,9 +72,9 @@ def test_room_texts_match_product_literals_for_every_key():
             'or from standard input when PATH is "-". The user gets no notification. Refused once the user '
             "has replied.\n"
             "Example:\n"
-            "vibe room rewrite msg_000648a1f3c2e0b19d4e7a2@3 --text-file - <<'MSG_END'\n"
+            "vibe room rewrite msg_000648a1f3c2e0b19d4e7a2@3 --text-file - <<'REWRITE_END'\n"
             "The new text.\n"
-            "MSG_END\n"
+            "REWRITE_END\n"
         ),
         "withdraw": (
             "usage: vibe room withdraw REF\n"
@@ -106,26 +108,27 @@ def test_room_texts_match_product_literals_for_every_key():
             "Not changed. The user has replied, so that message can no longer be changed. "
             "What you write next is a new message."
         ),
-        "superseded": (
-            "Not changed. {ref} is no longer open for changes: only your latest message in this chat is, "
-            "until the user replies or you withdraw it."
-        ),
+        "superseded": "Not changed. {ref} can no longer be changed. What you write next is a new message.",
         "stale": "Not changed. {ref} is an older revision; the user's chat shows {current_ref}.",
         "inactive": "Not changed. This needs a running Turn of the Bot that sent {ref}, in its own chat with the user.",
         "disabled": "Not changed. Changing a sent message is turned off in this Avibe.",
         "im_not_editable": (
-            "Not changed. This Turn has a message from an IM room in it, and your last message can only be "
-            "changed in a Turn without one."
+            "Not changed. This Turn came, or may have come, from an IM room; such a Turn cannot change a message. "
+            "What you write next is a new message."
         ),
         "unsupported_content": (
-            "Not changed. A rewrite cannot replace or carry an attachment, a card or a Vault marker. "
+            "Not changed. A message with an attachment, an image, a card or a Vault marker cannot be rewritten "
+            "or withdrawn, and a new text cannot contain one (`![`, `file://` and `$<` count as one). "
             "The old text is still shown."
         ),
         "invalid_text.empty": "Not changed. The new text has no words to show.",
         "invalid_text.too_long": "Not changed. The new text has {count} characters; the limit is {limit}.",
         "invalid_text.not_utf8": "Not changed. The new text is not valid UTF-8.",
         "invalid_request": "Not changed. Expected: vibe room rewrite REF --text-file PATH, or vibe room withdraw REF.",
-        "service_unavailable": "This call changed nothing: Avibe was not available. The same command can be run again.",
+        "service_unavailable": (
+            "This call changed nothing: a fault inside Avibe. The same command may work on a second try; "
+            "if it fails again, what you write next is a new message."
+        ),
         "execution_unknown": (
             "It is not known whether the change was made. Running the same command again, with the same text, "
             "is safe: the change is made at most once, and the answer names the revision it made."
@@ -171,8 +174,8 @@ def test_top_level_help_hides_room_while_room_help_stays_exact(monkeypatch, caps
     assert room_out == room_texts.HELP["room"]
 
 
-def test_room_rewrite_help_example_parses():
-    """The example taught in HELP['rewrite'] must parse with the live CLI parser."""
+def test_room_rewrite_help_example_and_offer_commands_parse():
+    """The quoted-heredoc example in HELP['rewrite'] and the commands in OFFER parse with the live CLI parser."""
     parser = cli.build_parser()
     examples = [
         line.strip()
@@ -180,12 +183,25 @@ def test_room_rewrite_help_example_parses():
         if line.strip().startswith("vibe ")
     ]
     assert len(examples) == 1
-    cmd = re.sub(r"\s*<<'MSG_END'$", "", examples[0])
+    assert examples[0].endswith("<<'REWRITE_END'")
+    cmd = re.sub(r"\s*<<'REWRITE_END'$", "", examples[0])
     parsed = parser.parse_args(shlex.split(cmd)[1:])
     assert parsed.command == "room"
     assert parsed.room_command == "rewrite"
     assert parsed.ref == REAL_REF
     assert parsed.text_file == "-"
+
+    offer = room_texts.OFFER.format(ref=REAL_REF)
+    offer_lines = offer.splitlines()
+    assert offer_lines[1] == f"vibe room rewrite {REAL_REF} --text-file - <<'REWRITE_END'"
+    offer_rewrite = parser.parse_args(shlex.split(re.sub(r"\s*<<'REWRITE_END'$", "", offer_lines[1]))[1:])
+    assert (offer_rewrite.command, offer_rewrite.room_command, offer_rewrite.ref, offer_rewrite.text_file) == (
+        "room", "rewrite", REAL_REF, "-",
+    )
+    withdraw_match = re.match(r"^(vibe room withdraw \S+)\b", offer_lines[-1])
+    assert withdraw_match is not None
+    offer_withdraw = parser.parse_args(shlex.split(withdraw_match.group(1))[1:])
+    assert (offer_withdraw.command, offer_withdraw.room_command, offer_withdraw.ref) == ("room", "withdraw", REAL_REF)
 
 
 @pytest.mark.parametrize(
@@ -396,7 +412,7 @@ def test_room_replay_uses_replayed_sentence_and_preserves_silent_marker(
         ),
         (
             {"ok": False, "changed": False, "code": "superseded", "ref": REAL_REF},
-            f"Not changed. {REAL_REF} is no longer open for changes: only your latest message in this chat is, until the user replies or you withdraw it.",
+            f"Not changed. {REAL_REF} can no longer be changed. What you write next is a new message.",
         ),
         (
             {"ok": False, "changed": False, "code": "stale", "ref": REAL_REF, "current_ref": NEXT_REF},
@@ -412,11 +428,11 @@ def test_room_replay_uses_replayed_sentence_and_preserves_silent_marker(
         ),
         (
             {"ok": False, "changed": False, "code": "im_not_editable"},
-            "Not changed. This Turn has a message from an IM room in it, and your last message can only be changed in a Turn without one.",
+            "Not changed. This Turn came, or may have come, from an IM room; such a Turn cannot change a message. What you write next is a new message.",
         ),
         (
             {"ok": False, "changed": False, "code": "unsupported_content"},
-            "Not changed. A rewrite cannot replace or carry an attachment, a card or a Vault marker. The old text is still shown.",
+            "Not changed. A message with an attachment, an image, a card or a Vault marker cannot be rewritten or withdrawn, and a new text cannot contain one (`![`, `file://` and `$<` count as one). The old text is still shown.",
         ),
         (
             {"ok": False, "changed": False, "code": "invalid_text", "reason": "empty"},
@@ -436,7 +452,7 @@ def test_room_replay_uses_replayed_sentence_and_preserves_silent_marker(
         ),
         (
             {"ok": False, "changed": False, "code": "service_unavailable"},
-            "This call changed nothing: Avibe was not available. The same command can be run again.",
+            "This call changed nothing: a fault inside Avibe. The same command may work on a second try; if it fails again, what you write next is a new message.",
         ),
         (
             {"ok": False, "changed": None, "code": "execution_unknown"},
@@ -653,7 +669,10 @@ def test_room_missing_service_and_prestart_deadline_expired_return_service_unava
         "kind": "error",
         "changed": False,
         "code": "service_unavailable",
-        "message": "This call changed nothing: Avibe was not available. The same command can be run again.",
+        "message": (
+            "This call changed nothing: a fault inside Avibe. The same command may work on a second try; "
+            "if it fails again, what you write next is a new message."
+        ),
     }
 
     monkeypatch.setattr(
@@ -670,7 +689,10 @@ def test_room_missing_service_and_prestart_deadline_expired_return_service_unava
         "kind": "error",
         "changed": False,
         "code": "service_unavailable",
-        "message": "This call changed nothing: Avibe was not available. The same command can be run again.",
+        "message": (
+            "This call changed nothing: a fault inside Avibe. The same command may work on a second try; "
+            "if it fails again, what you write next is a new message."
+        ),
     }
 
 
@@ -776,7 +798,7 @@ def test_room_offer_line_position_beside_other_lines_and_execution_copy_only(inc
 
 
 def test_room_offer_line_appears_once_in_merged_harness_input():
-    """A merged Harness batch emits one OFFER line after all merged hint lines and before [Now: ...]."""
+    """A merged Harness batch emits one multiline bracketed OFFER block after all merged hints and before [Now: ...]."""
     now = datetime(2026, 12, 23, 2, 0, 0, tzinfo=timezone.utc)
     spec = {
         "harness_sources": ['Watch w1 "CI"', "agent run run-2 from #<sescaller01>"],
@@ -790,17 +812,87 @@ def test_room_offer_line_appears_once_in_merged_harness_input():
     )
     rendered = metadata.render("body one\nbody two", SimpleNamespace(include_time_info=True), now=now)
     offer = room_texts.OFFER.format(ref=REAL_REF)
+    offer_lines = offer.splitlines()
+    assert len(offer_lines) == 5
+    assert offer_lines[0].startswith("[The user has not replied to your last message (")
+    assert offer_lines[1] == f"vibe room rewrite {REAL_REF} --text-file - <<'REWRITE_END'"
+    assert offer_lines[2] == "(the whole new text, buttons included)"
+    assert offer_lines[3] == "REWRITE_END"
+    assert offer_lines[4] == f"vibe room withdraw {REAL_REF} takes its text off the chat.]"
     assert rendered.splitlines() == [
         '[Harness: Watch w1 "CI"; agent run run-2 from #<sescaller01>]',
         "[Hint one.]",
         "[Hint two.]",
         "[Sent 1m ago.]",
-        offer,
+        *offer_lines,
         "[Now: 2026-12-23 02:00:00 UTC+00:00]",
         "body one",
         "body two",
     ]
     assert rendered.count(offer) == 1
+
+
+def test_multiline_room_offer_survives_downstream_backend_rendering_intact():
+    """Multiline OFFER with quoted heredoc survives Claude, OpenCode, Vibey, Codex, and ACP/Antigravity rendering."""
+    from modules.agents.acp.agent import ConfiguredAcpAgent
+    from modules.agents.antigravity.agent import AntigravityAgent
+    from modules.agents.claude_agent import ClaudeAgent
+    from modules.agents.codex.agent import CodexAgent
+    from modules.agents.opencode.agent import OpenCodeAgent
+    from modules.agents.vibey.agent import VibeyAgent
+    from storage.carry_members import RenderedInput
+
+    config = SimpleNamespace(include_time_info=False, include_user_info=True)
+    metadata = AgentInputMetadata(
+        harness_source='Task task-1 "Daily digest"',
+        harness_hints=("No reply needed.",),
+        room_ref=REAL_REF,
+    )
+    body = "Check the status."
+    offer = room_texts.OFFER.format(ref=REAL_REF)
+    expected = "\n".join(
+        [
+            '[Harness: Task task-1 "Daily digest"]',
+            "[No reply needed.]",
+            offer,
+            body,
+        ]
+    )
+
+    # 1) Claude and OpenCode render via BaseAgent.render_input
+    for cls in (ClaudeAgent, OpenCodeAgent):
+        agent = object.__new__(cls)
+        agent.config = config
+        agent.controller = SimpleNamespace()
+        assert agent.render_input(body, metadata) == expected
+
+    # 2) VibeyAgent._render_input (wraps rendered text + header in RenderedInput without splitting/trimming)
+    vibey = object.__new__(VibeyAgent)
+    vibey.config = config
+    vibey.controller = SimpleNamespace()
+    vibey_rendered = asyncio.run(vibey._render_input("ses_main", body, None, metadata))
+    assert isinstance(vibey_rendered, RenderedInput)
+    assert len(vibey_rendered.content) == 1
+    assert vibey_rendered.content[0].text == expected
+    assert vibey_rendered.header == expected.removesuffix(body)
+    assert f"\n{offer}\n" in vibey_rendered.header
+    assert "<<'REWRITE_END'\n(the whole new text, buttons included)\nREWRITE_END\n" in vibey_rendered.content[0].text
+
+    # 3) CodexAgent._build_native_input (start and steer)
+    codex = object.__new__(CodexAgent)
+    codex.config = config
+    codex.controller = SimpleNamespace()
+    assert codex._build_native_input(body, None, metadata) == [{"type": "text", "text": expected}]
+
+    # 4) ACP and Antigravity render via AcpRuntimeBase._build_prompt_blocks_sync (start and steer)
+    request = SimpleNamespace(message=body, files=None)
+    for cls in (ConfiguredAcpAgent, AntigravityAgent):
+        acp = object.__new__(cls)
+        acp.config = config
+        acp.controller = SimpleNamespace()
+        assert acp._build_prompt_blocks_sync(request, metadata, supports_images=False) == [
+            {"type": "text", "text": expected}
+        ]
 
 
 @pytest.mark.parametrize(

@@ -176,9 +176,9 @@ def web_only(conn: Connection, sid: str, turn: str, *, require_input: bool = Fal
                 # The quota key is cleared on acceptance. Its immutable history
                 # outlives both that key and the individual dispatch snapshots.
                 parents = _input_parents(did, history, spec, facts)
-                if not parents.isdisjoint(visited):
-                    return False
-                pending.update(parents)
+                # Several cuts may share a predecessor. Every reachable Turn
+                # is checked once, regardless of traversal order.
+                pending.update(parents - visited)
         return True
     except Exception as exc:
         logging.getLogger(__name__).warning('Cannot establish revision route: %s', type(exc).__name__)
@@ -376,8 +376,10 @@ def offer(conn: Connection, sid: str, turn_id: str | None) -> str | None:
             WHERE h.session_id=? AND h.author_agent_id=? AND h.generation=? AND h.root_event_id IS ?
               AND h.state='live' AND h.freeze_delivery_id IS NULL''',
             (turn_id, sid, author, generation, cut.event_id if cut else None)).first()
+        from storage.session_delegations import turn_took_person_input
+
         if (row and row.revision and visible_revision(display_target(conn, sid, row.message_id), author, cut) == row.revision
-                and web_only(conn, sid, turn_id, require_input=True)):
+                and web_only(conn, sid, turn_id, require_input=True) and not turn_took_person_input(conn, turn_id)):
             return f'{row.message_id}@{row.revision}'
     except Exception as exc:
         logging.getLogger(__name__).warning('Optional room reference unavailable: %s', type(exc).__name__)

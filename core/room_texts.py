@@ -5,7 +5,12 @@ Product owns every string; code only picks a key and fills the named slots. ``{r
 did, not what the chat shows now.
 """
 
-OFFER = "[The user has not replied to your last message ({ref}). A message you send now is added below it and can notify them. Rewriting replaces your last message in place and does not notify them: vibe room rewrite {ref} --text-file - (the whole new text on stdin, buttons included). vibe room withdraw {ref} takes its text off the chat.]"
+OFFER = """\
+[The user has not replied to your last message ({ref}). A message you send now is added below it and can notify them. Rewriting replaces your last message in place and does not notify them:
+vibe room rewrite {ref} --text-file - <<'REWRITE_END'
+(the whole new text, buttons included)
+REWRITE_END
+vibe room withdraw {ref} takes its text off the chat.]"""
 
 HELP = {
     "room": """\
@@ -19,9 +24,9 @@ REF names one message and its revision (msg_...@3). Avibe gives it to you with a
 usage: vibe room rewrite REF --text-file PATH
 Replace your last message in place. The whole new text, buttons included, is read from PATH, or from standard input when PATH is "-". The user gets no notification. Refused once the user has replied.
 Example:
-vibe room rewrite msg_000648a1f3c2e0b19d4e7a2@3 --text-file - <<'MSG_END'
+vibe room rewrite msg_000648a1f3c2e0b19d4e7a2@3 --text-file - <<'REWRITE_END'
 The new text.
-MSG_END
+REWRITE_END
 """,
     "withdraw": """\
 usage: vibe room withdraw REF
@@ -40,16 +45,16 @@ REPLAYED = {
 
 REFUSED = {
     "frozen": "Not changed. The user has replied, so that message can no longer be changed. What you write next is a new message.",
-    "superseded": "Not changed. {ref} is no longer open for changes: only your latest message in this chat is, until the user replies or you withdraw it.",
+    "superseded": "Not changed. {ref} can no longer be changed. What you write next is a new message.",
     "stale": "Not changed. {ref} is an older revision; the user's chat shows {current_ref}.",
     "inactive": "Not changed. This needs a running Turn of the Bot that sent {ref}, in its own chat with the user.",
     "disabled": "Not changed. Changing a sent message is turned off in this Avibe.",
-    "im_not_editable": "Not changed. This Turn has a message from an IM room in it, and your last message can only be changed in a Turn without one.",
-    "unsupported_content": "Not changed. A rewrite cannot replace or carry an attachment, a card or a Vault marker. The old text is still shown.",
+    "im_not_editable": "Not changed. This Turn came, or may have come, from an IM room; such a Turn cannot change a message. What you write next is a new message.",
+    "unsupported_content": "Not changed. A message with an attachment, an image, a card or a Vault marker cannot be rewritten or withdrawn, and a new text cannot contain one (`![`, `file://` and `$<` count as one). The old text is still shown.",
     "invalid_text.empty": "Not changed. The new text has no words to show.",
     "invalid_text.too_long": "Not changed. The new text has {count} characters; the limit is {limit}.",
     "invalid_text.not_utf8": "Not changed. The new text is not valid UTF-8.",
     "invalid_request": "Not changed. Expected: vibe room rewrite REF --text-file PATH, or vibe room withdraw REF.",
-    "service_unavailable": "This call changed nothing: Avibe was not available. The same command can be run again.",
+    "service_unavailable": "This call changed nothing: a fault inside Avibe. The same command may work on a second try; if it fails again, what you write next is a new message.",
     "execution_unknown": "It is not known whether the change was made. Running the same command again, with the same text, is safe: the change is made at most once, and the answer names the revision it made.",
 }

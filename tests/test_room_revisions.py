@@ -22,7 +22,8 @@ def _call(engine, ref, text=None, *, session=SID):
         data['text'] = text
     args = _command_arguments(f'room.{verb}', ('room', verb), data)
     env = {'AVIBE_SESSION_ID': session} if session else {}
-    return room_operation(args, SimpleNamespace(caller_env=env, stores=SimpleNamespace(session_engine=engine)))
+    stores = SimpleNamespace(session_engine=engine, reply_enhancements=True)
+    return room_operation(args, SimpleNamespace(caller_env=env, stores=stores))
 
 
 def _start(engine, *, platform='avibe', metadata=None):
@@ -156,7 +157,7 @@ async def test_only_current_stored_harness_delivery_can_offer_and_probes_are_bou
         for key in ('state_meta', 'message_revision_heads', 'session_turns', 'messages', '(turn_id=?)',
                     '(current_target_turn_id=?)'):
             assert any(key in p and 'SEARCH' in p for p in plans), plans
-        assert len(trace) == 6
+        assert len(trace) == 7
     with monkeypatch.context() as patch:
         def lost(*args):
             raise RuntimeError('optional read')
@@ -166,6 +167,46 @@ async def test_only_current_stored_harness_delivery_can_offer_and_probes_are_bou
     assert (await manager._steer_input_metadata(claimed)).room_ref is None
     _put(engine, False)
     assert (await manager._steer_input_metadata(claimed)).room_ref is None
+
+
+@pytest.mark.parametrize('kind', ['comment', 'button', 'queued'])
+async def test_person_input_suppresses_the_offer_even_when_the_head_is_live(live, bot, queue, kind):
+    """An unaccepted Show steer or a callback in a human Turn is not an unanswered Task."""
+    from core.show_session_events import ShowSessionEventStore
+
+    engine, mid = live
+    if kind == 'queued':
+        assert (await asyncio.to_thread(_post, mid, held=1)).status_code == 202
+        new = await persist_agent_message_async(bot, 'result', 'later', final_reply=True)
+        mid = new['id']
+        with engine.begin() as conn:
+            turn = _accept(conn, queue)
+            snapshot = deliveries.message_snapshot(scope_id=None, session_id=SID, platform='avibe', author='harness',
+                source='harness', message_type='harness', text='callback', metadata={
+                    'scheduled_provenance': {'platform_specific': {'task_trigger_kind': 'callback'}}})
+            row = deliveries.insert_delivery(conn, delivery_id='callback', session_id=SID, priority='p1',
+                                             state='queued', snapshot=snapshot, dispatch_text='callback')
+    else:
+        turn = _start(engine, metadata={'scheduled_provenance': {'platform_specific': {'task_trigger_kind': 'task'}}})
+        assert (await _start_facts(engine, turn)).room_ref == f'{mid}@1'
+        store = ShowSessionEventStore()
+        try:
+            request = ({'type': 'human.annotation.created', 'annotation': {
+                'intent': 'question', 'comment': 'question', 'dispatch': True,
+                'anchor': {'kind': 'text-range', 'selector': '#part', 'textQuote': 'part'}}}
+                if kind == 'comment' else {'type': 'human.intent.submitted', 'payload': {
+                    'component': 'decision', 'intent': 'choose', 'value': 'B', 'dispatch': True}})
+            event = store.append(SID, request, reserve_dispatch=True)
+        finally:
+            store.close()
+        with engine.connect() as conn:
+            row = deliveries.get_delivery(conn, event['delivery']['id'])
+        assert deliveries.scheduled_delivery_provenance(deliveries.delivery_payload(row)) is None
+    with engine.begin() as conn:
+        claimed = deliveries.open_steer_attempt_batch(conn, deliveries=[row], turn_id=turn, attempt_id='attempt',
+                                                       expected_native_turn_id='native')
+    assert _head(engine)['message_id'] == mid and not _head(engine)['freeze_delivery_id']
+    assert (await _manager()._steer_input_metadata(claimed)).room_ref is None
 
 
 def _manager():
@@ -239,7 +280,7 @@ async def test_quota_cut_inherits_the_input_route_for_offer_command_and_receipt(
     assert _head(engine)['state'] == ('live' if eligible else 'unsupported')
 
 
-@pytest.mark.parametrize('damage', ['missing', 'malformed', 'cycle'])
+@pytest.mark.parametrize('damage', ['missing', 'malformed'])
 async def test_unverifiable_quota_path_is_never_web_authority(live, damage):
     """A missing or unreadable edge cannot leave a continuation holding Web authority."""
     from storage.models import state_meta
@@ -253,11 +294,35 @@ async def test_unverifiable_quota_path_is_never_web_authority(live, damage):
         accepted = _activate(conn, trial)
         history = json.loads(accepted['delivery_history_json'])
         cut, = [e for e in history['events'] if e.get('kind') == 'quota_continuation']
-        cut['cut_turn_id'] = {'missing': 'absent', 'malformed': [], 'cycle': trial}[damage]
+        cut['cut_turn_id'] = {'missing': 'absent', 'malformed': []}[damage]
         conn.exec_driver_sql('UPDATE message_deliveries SET delivery_history_json=? WHERE id=?',
                              (json.dumps(history), accepted['id']))
     assert (await _start_facts(engine, trial)).room_ref is None
     assert _call(engine, f'{mid}@1', 'edit')['code'] == 'im_not_editable'
+
+
+@pytest.mark.parametrize('path', ['cycle', 'direct_first', 'direct_last'])
+async def test_check_each_reachable_web_turn_once(live, path):
+    """A joined wait can name both an earlier cut and a re-cut of it, in either order."""
+    from storage.models import state_meta
+
+    engine, mid = live
+    root = _start(engine)
+    with engine.begin() as conn:
+        conn.execute(state_meta.insert().values(key='experimental.quota_auto_continue', value_json='{"enabled":true}',
+                                                updated_at=deliveries.turn_now_iso()))
+        via = _continue(conn, root)
+        _activate(conn, via)
+        trial = _continue(conn, via)
+        accepted = _activate(conn, trial)
+        history = json.loads(accepted['delivery_history_json'])
+        cut, = [e for e in history['events'] if e.get('kind') == 'quota_continuation']
+        other = {**cut, 'cut_turn_id': trial if path == 'cycle' else root}
+        history['events'].insert(0 if path == 'direct_first' else len(history['events']), other)
+        conn.exec_driver_sql('UPDATE message_deliveries SET delivery_history_json=? WHERE id=?',
+                             (json.dumps(history), accepted['id']))
+    assert (await _start_facts(engine, trial)).room_ref == f'{mid}@1'
+    assert _call(engine, f'{mid}@1', 'edit')['changed']
 
 
 @pytest.mark.parametrize('path', ['stopped', 'outage', 'restart', 'refused', 'retry_wake', 'retry_fact'])
@@ -340,6 +405,34 @@ async def test_named_operations_have_closed_inputs_and_replay_after_turn_end(liv
     assert (await send('rewrite', text='different'))['code'] == 'inactive'
     assert (await send('rewrite', text='next', session='ses_other'))['code'] == 'inactive'
     assert _row(engine, mid)['content']['withdrawn']
+
+
+async def test_reply_setting_at_command_time_controls_button_parsing(live):
+    """The CLI has no authority to override the controller's live quick-reply setting."""
+    from core.control_requests import new_request
+    from core.handlers.cli_requests import handle_control_request
+
+    engine, mid = live
+    _start(engine)
+    controller = SimpleNamespace(config=SimpleNamespace(reply_enhancements=False))
+    text = 'question\n\n---\n[yes]'
+    for base, enabled in [(1, False), (2, True)]:
+        controller.config.reply_enhancements = enabled
+        args = dict(command='room', room_command='rewrite', ref=f'{mid}@{base}', text=text)
+        payload = new_request('room.rewrite', args).to_payload()
+        payload['caller_env'] = {'AVIBE_SESSION_ID': SID}
+        assert (await handle_control_request(controller, payload))['payload']['changed']
+        content = _row(engine, mid)['content']
+        assert content['text'] == ('question' if enabled else text)
+        assert content.get('quick_replies') == (['yes'] if enabled else None)
+
+
+@pytest.mark.parametrize('text', ['\t\x00\x01\x7f\u200b\u200e\u2066 ', '<silent>hidden</silent>\n---\n[yes]'])
+async def test_no_display_content_after_removing_controls_or_silent_blocks(live, text):
+    engine, mid = live
+    _start(engine)
+    assert _call(engine, f'{mid}@1', text) == dict(ok=False, changed=False, code='invalid_text', reason='empty')
+    assert _row(engine, mid)['content_text'] == 'original'
 
 
 async def test_scope_is_rechecked_even_for_a_committed_receipt(live):
@@ -431,5 +524,8 @@ async def test_aborted_writes_and_lost_commit_ack_are_distinct(live, monkeypatch
             raise OSError('lost after commit')
         scoped.setattr(revision_events, 'publish', lost)
         assert _call(engine, f'{mid}@1', 'edit') == dict(ok=False, changed=None, code='execution_unknown')
-        assert _call(engine, f'{mid}@1', 'edit')['replayed']
+        _put(engine, False)
+        assert _call(engine, f'{mid}@1', 'edit') == dict(ok=True, changed=False, replayed=True,
+                                                       ref=f'{mid}@2', withdrawn=False)
+        assert _call(engine, f'{mid}@1', 'other')['code'] == 'disabled'
         assert _row(engine, mid)['content']['revision'] == 2

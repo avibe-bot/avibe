@@ -333,6 +333,10 @@ class WarmCliStores:
         return get_cached_sqlite_engine(read_only=True)
 
     @property
+    def reply_enhancements(self) -> bool:
+        return getattr(getattr(self._controller, 'config', None), 'reply_enhancements', True)
+
+    @property
     def session_turns(self):
         return getattr(self._controller, "session_turns", None)
 

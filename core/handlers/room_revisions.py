@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import re
+import unicodedata
 
 from core.caller_context import caller_context_from_env
 from core.message_output import DEFAULT_RESULT_MAX_CHARS
@@ -22,22 +23,24 @@ def _refused(code, **fields):
     return dict(ok=False, changed=None if code == 'execution_unknown' else False, code=code, **fields)
 
 
-def _replacement(text):
+def _replacement(text, quick_replies):
     if len(text) > DEFAULT_RESULT_MAX_CHARS:
         return _refused('invalid_text', reason='too_long', count=len(text), limit=DEFAULT_RESULT_MAX_CHARS)
     try:
         text.encode('utf-8')
     except UnicodeEncodeError:
         return _refused('invalid_text', reason='not_utf8')
-    # The ordinary parser needs a preceding line to recognize a button
-    # separator. At the very start a button block has no display body.
-    parsed = process_reply('\n' + text if text.startswith('---') else text)
-    if text.startswith('---') and not parsed.buttons:
-        parsed = process_reply(text)
+    parsed = process_reply(text, include_quick_replies=quick_replies)
+    # Removing a silent block can leave the separator at the very start,
+    # where the ordinary button grammar lacks its required preceding LF.
+    if quick_replies and parsed.text.startswith('---') and not parsed.buttons:
+        block = process_reply('\n' + parsed.text)
+        if block.buttons and not block.text.strip():
+            return _refused('invalid_text', reason='empty')
     if (parsed.files or parsed.secret_requests or parsed.envelope is not None
             or any(marker in text for marker in ('file://', '/api/media/', '![', '$<'))):
         return _refused('unsupported_content')
-    if not parsed.text.strip():
+    if not any(not char.isspace() and unicodedata.category(char) not in ('Cc', 'Cf') for char in parsed.text):
         return _refused('invalid_text', reason='empty')
     display = {'kind': 'result', 'text': parsed.text}
     if parsed.buttons:
@@ -61,9 +64,6 @@ def _locked(conn, sid, mid, base, ref, display, key):
     author = _scope(conn, sid)
     if not author:
         return _refused('inactive', ref=ref)
-    generation = revisions.writer_generation(conn)
-    if not generation:
-        return _refused('disabled')
     target = revisions.display_target(conn, sid, mid)
     if not target or target.author_id != author or target.type != 'result':
         return _refused('inactive', ref=ref)
@@ -72,6 +72,9 @@ def _locked(conn, sid, mid, base, ref, display, key):
         (key, sid, author, mid)).scalar()
     if saved:
         return {**json.loads(saved), 'changed': False, 'replayed': True}
+    generation = revisions.writer_generation(conn)
+    if not generation:
+        return _refused('disabled')
     turn = message_deliveries.active_turn(conn, sid)
     if not turn or turn['state'] != 'active':
         return _refused('inactive', ref=ref)
@@ -109,7 +112,10 @@ def room_operation(args, invocation) -> dict:
         return _refused('inactive', ref=args.ref)
     sid, mid, base = caller.session_id, match[1], int(match[2])
     body = getattr(args, 'text', None)
-    display = _replacement(body) if args.room_command == 'rewrite' else {'kind': 'result', 'text': '', 'withdrawn': True}
+    if args.room_command == 'rewrite':
+        display = _replacement(body, invocation.stores.reply_enhancements)
+    else:
+        display = {'kind': 'result', 'text': '', 'withdrawn': True}
     key = hashlib.sha256(json.dumps([sid, mid, base, args.room_command, body], separators=(',', ':')).encode()).hexdigest()
     # A failure while committing cannot be represented as a certain rollback.
     committing = False
