@@ -1012,13 +1012,18 @@ def _persist_agent_message_attempt(
                         appended_row["content"]["envelope"]["closes_matched"] = matched
                 if (appended_row is not None and context.platform == 'avibe' and not suppress_delivery
                         and spec_for(message_type)['transcript']):
-                    message_revisions.receipt(
+                    display = message_revisions.receipt(
                         conn, appended_row, committed=existing_row_id is not None,
                         final=(final_reply and not context.platform_specific.get('has_im_origin')
                                and (not native_message_id or native_message_id == appended_row['native_message_id'])),
                         files=has_files, secrets=has_secrets, author_id=identity.get('author_agent_id'),
                         turn_token=context.platform_specific.get('turn_token'),
                     )
+                    # The row was built before the receipt savepoint. Only a
+                    # successful receipt can fence the very first live event.
+                    if display:
+                        from storage.revision_display import Projection
+                        appended_row.update(Projection(conn).take(display, row_session_id, message_type))
                 # Recompute the session's inbox row so the realtime event can patch
                 # the browser without a refetch. avibe-only: the workbench inbox is
                 # scoped to avibe sessions (IM rows persist but aren't shown there).

@@ -1756,7 +1756,8 @@ def create_app(
                     and loaded_delivery["state"] == "reserved"
                 ):
                     return _extract_payload(conn, loaded_delivery, is_archived)
-            with engine.begin() as conn:
+            from storage.background import run_update_event_transaction
+            with run_update_event_transaction(engine) as conn:
                 reserve_write_lock(conn)
                 loaded_delivery = message_deliveries.get_delivery(conn, delivery_id)
                 is_archived = workbench_sessions_service.is_session_archived(conn, session_id)
