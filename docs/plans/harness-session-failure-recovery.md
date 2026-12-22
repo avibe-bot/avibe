@@ -2,12 +2,16 @@
 
 ## Dispatcher-owned terminal failures
 
-A distinct Agent or Bot sender that reserved the return route owns a failed
-Agent dispatch, not just a failed start. Verify the initiating Delivery and
-exclude any accepted person input before suppressing a foreground error or a
-personal fallback. Keep the Run diagnostic and return channel. Do not consume
-a Watch, Task, failed callback/report, Bot target, or changed binding as if it
-were that dispatch. Uncertain origin keeps the ordinary ladder.
+A distinct, active Agent or Bot sender can own a failed Agent dispatch, not
+just a failed start. Verify the initiating Delivery and start receipt and
+exclude accepted person input before suppressing the foreground error. Keep
+the Run diagnostic. At drain, wait for an active sync waiter or a pending
+callback; skip only on a recorded inline read or a succeeded callback child,
+even in a hidden sender Session. A reserved route alone is not delivery.
+A vanished sender, unarmed or skipped callback, canceled child or unknown
+start keeps the ordinary ladder. An independently failed callback still
+needs the Owner. Keep the existing proven pre-write rule (#5988), Watch,
+Task, report, Bot target and binding-change routes separate.
 
 Test live error and returned error paths, restart and bare Run drain, and the
 negative boundaries. The start-only cases cannot detect a duplicate after

@@ -486,7 +486,10 @@ def decide(
     if dispatcher_owned and not independent_owner_notice and not is_binding_change(notice):
         if callback_status == "pending":
             return NoticeDecision(ACTION_DEFER, "callback_pending")
-        return NoticeDecision(ACTION_SKIP, "dispatcher_owned")
+        if callback_status in {"sent", "inline"}:
+            return NoticeDecision(ACTION_SKIP, "dispatcher_owned")
+        # A reserved address is not a return. A dead or never-armed route
+        # still owes the normal fallback below.
 
     if (notice or {}).get("dispatcher_owned_start_failure") is True and not independent_owner_notice and not (
         is_binding_change(notice) or is_interruption(notice)

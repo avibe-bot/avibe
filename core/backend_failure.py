@@ -106,7 +106,9 @@ async def dispatcher_owns_failure(context: Any, request: Any = None) -> bool:
     if not (spec.get("task_trigger_kind") == "agent_run" and run_id and target and turn_id):
         return False
     try:
-        return await asyncio.to_thread(dispatch_failure_origin, turn_id, target) == run_id
+        return await asyncio.to_thread(
+            dispatch_failure_origin, turn_id, target, prewrite=backend_dispatch_attempted(source) is False,
+        ) == run_id
     except Exception:
         logger.warning("Cannot prove failure ownership for Turn=%s", turn_id, exc_info=True)
         return False

@@ -286,6 +286,7 @@ def acknowledge_sync_return(engine, run_id: str) -> None:
         reserve_write_lock(conn)
         run = conn.execute(select(
             agent_runs.c.source_actor, agent_runs.c.session_id, agent_runs.c.metadata_json, message_deliveries.c.state,
+            agent_runs.c.status, agent_runs.c.callback_session_id, agent_runs.c.callback_status,
         ).select_from(agent_runs.join(message_deliveries, agent_runs.c.delivery_id == message_deliveries.c.id)).where(
             agent_runs.c.id == run_id, agent_runs.c.source_kind == "agent",
             agent_runs.c.status.in_(("succeeded", "failed", "canceled")),
@@ -295,6 +296,13 @@ def acknowledge_sync_return(engine, run_id: str) -> None:
             if metadata.get("quota_wait") and (run["state"] == "accepted" or metadata.get("quota_stopped")):
                 conn.execute(update(agent_runs).where(agent_runs.c.id == run_id).values(
                     metadata_json=json.dumps({**metadata, "quota_sync_read": True}), callback_status="skipped",
+                ))
+            elif (run["state"] == "accepted" and run["status"] == "failed" and run["source_actor"]
+                  and run["source_actor"] == run["callback_session_id"] and not run["callback_status"]):
+                # An answered pair cannot prove which failed Run the inline
+                # waiter read. Leave the callback free to arm on disconnect.
+                conn.execute(update(agent_runs).where(agent_runs.c.id == run_id).values(
+                    metadata_json=json.dumps({**metadata, "dispatcher_sync_read": True}),
                 ))
             if run["state"] != "accepted":
                 # Stop retired its own pair. Never answer a newer dispatch.
@@ -306,21 +314,26 @@ def acknowledge_sync_return(engine, run_id: str) -> None:
             ).values(state="answered", updated_at=datetime.now(timezone.utc).isoformat()))
 
 
-def dispatch_origin_query(turn_id: str, session_id: str):
+def dispatch_origin_query(turn_id: str, session_id: str, *, prewrite: bool = False):
     from storage.agent_session_rows import WORKSPACE_NOTICE_SESSION_ID
 
+    known_start = session_turns.c.start_receipt_outcome.in_(("accepted", "not_written"))
+    if prewrite:
+        # A live pre-write failure can precede its durable not_written receipt.
+        known_start = or_(known_start, session_turns.c.start_receipt_outcome.is_(None))
     return select(agent_runs.c.id).select_from(
         session_turns.join(agent_runs, agent_runs.c.delivery_id == session_turns.c.initial_delivery_id)
         .join(agent_sessions, agent_sessions.c.id == agent_runs.c.source_actor)
     ).where(
         session_turns.c.id == turn_id, session_turns.c.session_id == session_id,
+        known_start, agent_sessions.c.status == "active",
         agent_runs.c.session_id == session_id, agent_runs.c.run_type == "agent_run",
         agent_runs.c.source_kind == "agent", agent_runs.c.source_actor == agent_runs.c.callback_session_id,
         agent_runs.c.source_actor.not_in(("", session_id, WORKSPACE_NOTICE_SESSION_ID)),
     )
 
 
-def dispatch_failure_origin(turn_id: str, session_id: str) -> str | None:
+def dispatch_failure_origin(turn_id: str, session_id: str, *, prewrite: bool = False) -> str | None:
     """Identify a reserved Agent dispatch, never an Agent merely steering a person.
 
     The initial Delivery remains the Turn's identity after an unwritten start
@@ -333,10 +346,43 @@ def dispatch_failure_origin(turn_id: str, session_id: str) -> str | None:
     if not turn_id or not session_id or is_bot_session_id(session_id) or session_id == WORKSPACE_NOTICE_SESSION_ID:
         return None
     with get_cached_sqlite_engine().connect() as conn:
-        origin = conn.scalar(dispatch_origin_query(turn_id, session_id))
+        origin = conn.scalar(dispatch_origin_query(turn_id, session_id, prewrite=prewrite))
         if not origin or turn_took_person_input(conn, turn_id):
             return None
         return origin
+
+
+def dispatch_return_query(run_id: str):
+    child = agent_runs.alias("dispatch_callback")
+    return select(
+        agent_runs.c.callback_status, agent_runs.c.metadata_json, child.c.id, child.c.status,
+    ).select_from(agent_runs.outerjoin(child, (
+        (child.c.id == agent_runs.c.callback_run_id) & (child.c.parent_run_id == agent_runs.c.id)
+        & (child.c.source_kind == "callback") & (child.c.session_id == agent_runs.c.callback_session_id)
+    ))).where(agent_runs.c.id == run_id)
+
+
+def dispatch_return_state(engine, run_id: str, *, waiting: bool) -> tuple[str | None, str | None]:
+    """Read this Run's return and child together, not a stale notice-list snapshot.
+
+    A succeeded callback reaches the dispatcher even when a person cannot
+    see its receipt. Enqueue alone does not: a missing/canceled child cannot
+    discharge the notice. Keep the child id for independent failure routing.
+    """
+    with engine.connect() as conn:
+        row = conn.execute(dispatch_return_query(run_id)).first()
+    if row is None:
+        return None, None
+    status, metadata, child_id, child_status = row
+    if not status:
+        if _object(metadata).get("dispatcher_sync_read") is True:
+            return "inline", None
+        return ("pending" if waiting else None), None
+    if status != "sent":
+        return ("pending" if status == "pending" else "failed"), child_id
+    if child_status in _LIVE_RUN_STATUSES:
+        return "pending", child_id
+    return ("sent" if child_status == "succeeded" else "failed"), child_id
 
 
 def dispatched_turn_query(run_id: str):

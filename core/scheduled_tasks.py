@@ -3481,8 +3481,9 @@ class ScheduledTaskService:
         # retried later, which errs toward one message rather than two.
         turn_id = failure_notices.notice_turn_id(notice)
         dispatch = None
+        callback_id = run.get("callback_run_id")
         if not origin_id and not failure_notices.is_binding_change(notice):
-            from storage.session_delegations import dispatch_failure_origin
+            from storage.session_delegations import dispatch_failure_origin, dispatch_return_state
 
             # A bare Run error can carry Turn provenance without a shared
             # notification. Do not turn that provenance into a new fallback id.
@@ -3492,7 +3493,9 @@ class ScheduledTaskService:
         if dispatch == run_id:
             # The sender's own callback may fail independently. Wait for that
             # outcome, not another participant's successful callback.
-            callback_status = await self._run_runtime_sync(store.run_callback_state, run_id)
+            callback_status, callback_id = await self._run_runtime_sync(
+                dispatch_return_state, store.engine, run_id, waiting=run_id in self.sync_waiting_run_ids,
+            )
         elif origin_id:
             # A steered participant's callback answers its sender, not the owner
             # of the automation that started the failed Turn.
@@ -3518,7 +3521,6 @@ class ScheduledTaskService:
         ):
             # Missing or hidden delivery receipts can make a successful callback
             # ineffective too. Only a failed callback Run is a failed Session.
-            callback_id = run.get("callback_run_id")
             callback = await self._run_runtime_sync(store.get_run, callback_id) if callback_id else None
             if callback and callback.get("status") == "failed":
                 independent_source = callback.get("session_id") or run.get("callback_session_id")

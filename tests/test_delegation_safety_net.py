@@ -22,8 +22,8 @@ from core.scheduled_tasks import ScheduledTaskService, ScheduledTaskStore, TaskE
 from storage import message_deliveries as deliveries
 from storage.models import agent_runs, agent_sessions, messages, run_definitions, session_delegations
 from storage.session_delegations import (
-    _person_input_query, candidate_query, dispatch_origin_query, dispatched_turn_query, has_dispatch_pair, pending_return_queries,
-    pending_wake_queries,
+    _person_input_query, candidate_query, dispatch_origin_query, dispatch_return_query, dispatched_turn_query,
+    has_dispatch_pair, pending_return_queries, pending_wake_queries,
 )
 
 NOW = "2026-11-08T00:00:00+00:00"
@@ -240,13 +240,15 @@ async def test_dispatcher_alone_gets_the_outcome(harness, mode, outcome):
     assert ("sample diagnostic" if outcome != "success" else "finished work") in local["content_text"]
 
 
-@pytest.mark.parametrize("case", ["live", "error_result", "bot_sender", "prewrite_bot", "person_start", "person_steer",
-                                  "mismatch", "unknown", "interrupt", "bare", "callback_failed", "watch"])
-async def test_dispatch_failure_routes(harness, case, _no_background_web_push):
+@pytest.mark.parametrize("case", ["live", "error_result", "suppressed_result", "bot_sender", "prewrite_bot",
+                                  "person_start", "person_steer", "mismatch", "unknown", "interrupt", "bare", "watch",
+                                  "archived", "bot_unresolvable", "never_armed", "skipped", "canceled_child",
+                                  "callback_failed", "pending", "pending_child", "waiting", "binding"])
+async def test_dispatch_failure_routes(harness, case, _no_background_web_push, monkeypatch):
     """HFR-516: use real initial and steered Deliveries and drain through the normal sender."""
     from core.backend_failure import emit_backend_failure
     from core.message_output import terminal_turn_output
-    from core.native_dispatch_phase import mark_backend_dispatch_attempted
+    from core.native_dispatch_phase import DISPATCH_PHASE_PREWRITE, mark_backend_dispatch_attempted, set_dispatch_phase
     from modules.im import MessageContext
     from storage.agent_session_rows import WORKSPACE_NOTICE_SESSION_ID
     from tests.test_harness_failure_visibility import _live_turn_dispatcher, _persisted_messages, _watch
@@ -254,9 +256,11 @@ async def test_dispatch_failure_routes(harness, case, _no_background_web_push):
     h = harness
     controller, dispatcher, _ = _live_turn_dispatcher()
     h.service.controller.emit_agent_message = controller.emit_agent_message
-    sender = "ses_main" if case in {"bot_sender", "prewrite_bot"} else "sesA"
+    sender = "ses_main" if case in {"bot_sender", "prewrite_bot", "bot_unresolvable"} else "sesA"
     reserved = "sesC" if case == "mismatch" else sender
-    run = _send(h, sender=sender, callback_session_id=reserved, callback_active=case == "callback_failed",
+    armed = case in {"archived", "bot_unresolvable", "skipped", "canceled_child", "callback_failed", "pending",
+                     "binding", "unknown", "prewrite_bot", "pending_child"}
+    run = _send(h, sender=sender, callback_session_id=reserved, callback_active=armed,
                 metadata={"callback_mode": "failure"})
     assert h.requests.claim(run.id)
     if case == "person_start":
@@ -267,6 +271,13 @@ async def test_dispatch_failure_routes(harness, case, _no_background_web_push):
         turn = _accept(h, run, finish=False, start_only=case in {"unknown", "prewrite_bot"})
     spec = dict(agent_session_id="sesB", turn_token=turn, task_trigger_kind="agent_run", task_execution_id=run.id,
                 source_kind="agent", source_actor=sender, callback_session_id=reserved)
+    if case == "unknown":
+        with h.engine.begin() as conn:
+            conn.execute(update(agent_sessions).where(agent_sessions.c.id == sender).values(visibility="background"))
+            assert deliveries.mark_start_unknown(conn, turn, expected_version=deliveries.get_turn(conn, turn)["version"],
+                                                 receipt={"kind": "restart_unknown_start"})
+    if case == "suppressed_result":
+        spec["suppress_delivery"] = True
     if case == "person_steer":
         with h.engine.begin() as conn:
             _steer_turn(conn, turn, [_person_input(conn, platform="avibe")])
@@ -279,14 +290,16 @@ async def test_dispatch_failure_routes(harness, case, _no_background_web_push):
                 provenance={watch.id: {"platform_specific": {"task_trigger_kind": "watch", "task_execution_id": watch.id}}})
         spec["accepted_agent_run_ids"] = [run.id, watch.id]
     context = MessageContext(user_id="test", channel_id="sesB", platform="avibe", platform_specific=spec)
-    if case not in {"unknown", "prewrite_bot"}:
+    if case == "prewrite_bot":
+        set_dispatch_phase(context, DISPATCH_PHASE_PREWRITE)
+    elif case != "unknown":
         mark_backend_dispatch_attempted(context)
     if case in {"bare", "interrupt"}:
         metadata = {"turn_id": turn}
         if case == "interrupt":
             metadata["interrupt_reason"] = "restarted"
         h.requests.settle_without_result(run.id, terminal_status="failed", error="sample diagnostic", metadata=metadata)
-    elif case == "error_result":
+    elif case in {"error_result", "suppressed_result"}:
         await dispatcher.emit_agent_message(context, "result", "sample diagnostic", is_error=True,
                                             output=terminal_turn_output())
     else:
@@ -314,30 +327,124 @@ async def test_dispatch_failure_routes(harness, case, _no_background_web_push):
             "task_definition_id": "signal", "task_execution_id": watch.id,
         })
         await emit_backend_failure(controller, followup, "vibey", "watch failed")
-    if case == "callback_failed":
+    store = h.requests.sqlite_backend
+    if case == "suppressed_result":
+        [local] = [row for row in _persisted_messages() if row["author"] == "agent"]
+        assert local["session_id"] == "sesB" and "sample diagnostic" in local["content_text"]
+        assert not controller.im_client.sent
+        return
+    if case == "archived":
         with h.engine.begin() as conn:
-            deliveries.terminalize_turn(conn, turn, outcome="failed", settled_by="terminal_result",
-                                        evidence_kind="terminal_result")
+            conn.execute(update(agent_sessions).where(agent_sessions.c.id == sender).values(status="archived"))
+    if case == "bot_unresolvable":
+        from core import scheduled_tasks_models
+        resolve = scheduled_tasks_models.resolve_session_id_target
+
+        def missing_agent(session_id, **kwargs):
+            if session_id == sender:
+                raise ValueError("Bot Agent unavailable")
+            return resolve(session_id, **kwargs)
+
+        monkeypatch.setattr(scheduled_tasks_models, "resolve_session_id_target", missing_agent)
+    if case == "waiting":
+        h.service.sync_waiting_run_ids = frozenset({run.id})
+    if case == "binding":
+        # A binding change has no dispatcher, even if the attached Run does.
+        monkeypatch.setattr("storage.session_delegations.dispatch_failure_origin",
+                            lambda *_: pytest.fail("binding change consulted the dispatch route"))
+        store.update_owed_failure_notice(run.id, kind="binding_change")
+    if case == "skipped":
+        h.requests.update_callback_status(run.id, status="skipped")
+    elif armed and case not in {"pending", "binding"}:
+        with h.engine.begin() as conn:
+            if case == "prewrite_bot":
+                deliveries.terminalize_turn(conn, turn, outcome="not_written", settled_by="pre_write_failure",
+                                            evidence_kind="definitive_prewrite_failure")
+            else:
+                evidence = "restart_unknown_start" if case == "unknown" else "terminal_result"
+                deliveries.terminalize_turn(conn, turn, outcome="failed", settled_by=evidence, evidence_kind=evidence)
         await h.service._drain_callbacks()
-        [report] = h.requests.list_pending()
-        assert report.session_id == sender
-        h.requests.complete(h.requests.claim(report.id), ok=False, error="report itself failed")
+        if case in {"archived", "bot_unresolvable"}:
+            parent = h.requests.get_run(run.id)
+            assert parent["callback_status"] == "failed" and not parent.get("callback_run_id")
+        else:
+            [report] = h.requests.list_pending()
+            assert report.session_id == sender
+            if case == "canceled_child":
+                assert h.requests.cancel_run(report.id)
+                assert h.requests.get_run(report.id)["status"] == "canceled"
+            elif case != "pending_child":
+                h.requests.complete(h.requests.claim(report.id), ok=case != "callback_failed",
+                                    error="report itself failed" if case == "callback_failed" else None)
+    elif case not in {"never_armed", "waiting"}:
+        h.requests.record_sync_return(run.id)
+    if case in {"archived", "bot_unresolvable", "never_armed", "skipped", "canceled_child", "binding"}:
+        assert not controller.im_client.sent  # the live error was silenced; the drain is the last messenger
     for _ in range(2):
         await h.service._drain_failure_notices()
     sent = [channel for channel, _, _ in controller.im_client.sent]
-    if case in {"person_steer", "mismatch"}:
+    if case in {"pending", "pending_child", "waiting"}:
+        owed = store.owed_failure_notice(run.id)
+        assert not sent and owed["state"] == "pending" and owed["defer_reason"] == "callback_pending"
+    elif case in {"person_steer", "mismatch", "unknown", "archived", "bot_unresolvable", "never_armed", "skipped",
+                  "canceled_child", "binding"}:
         assert sent == ["sesB"]
+        if case not in {"person_steer", "mismatch", "unknown"}:
+            assert store.owed_failure_notice(run.id)["state"] == "sent"
     elif case in {"watch", "callback_failed"}:
         if case == "watch":
             assert h.requests.get_run(watch.id)["status"] == "failed"
             owed = h.requests.sqlite_backend.owed_failure_notice(watch.id)
             assert owed and owed["state"] == "sent", (owed, h.requests.list_pending())
         assert sent == [WORKSPACE_NOTICE_SESSION_ID]
+        [row] = [m for m in _persisted_messages() if m["session_id"] == WORKSPACE_NOTICE_SESSION_ID]
+        shape = row["author"], row["type"], json.loads(row["metadata_json"]).get("event")
+        assert shape == ("agent", "notify", "backend_failure"), f"unexpected workspace writer: {case}: {shape}"
     else:
         assert h.requests.get_run(run.id)["error"] == "sample diagnostic"
         assert h.requests.sqlite_backend.owed_failure_notice(run.id)["state"] == "skipped"
         assert not sent and not _no_background_web_push
         assert not [row for row in _persisted_messages() if row["author"] == "agent"]
+
+
+@pytest.mark.parametrize("case", ["dispatch", "steer", "missing", "archived", "bot_target", "self", "run_type",
+                                  "trigger", "unconfirmed", "lookup_error"])
+async def test_live_failure_requires_positive_dispatch_evidence(harness, monkeypatch, case):
+    """HFR-516: a callback alone cannot prove origin, and drain recovery can mask a lost live error."""
+    from core.backend_failure import dispatcher_owns_failure
+    from storage import session_delegations as pairs
+
+    h = harness
+    target = "ses_main" if case == "bot_target" else "sesB"
+    sender = {"self": target, "missing": "sesMissing"}.get(case, "sesA")
+    run = _send(h, sender=sender, recipient=target, callback_session_id=sender)
+    # A different initiating Delivery with no person input: the person fence
+    # alone would otherwise make an incorrect initial-Delivery join pass.
+    first = _accept(h, _send(h, sender="sesC"), finish=False) if case == "steer" else None
+    turn = _accept(h, run, finish=False, into_turn=first, start_only=case == "unconfirmed")
+    with h.engine.begin() as conn:
+        if case == "archived":
+            conn.execute(update(agent_sessions).where(agent_sessions.c.id == sender).values(status="archived"))
+        if case == "run_type":
+            conn.execute(update(agent_runs).where(agent_runs.c.id == run.id).values(run_type="watch"))
+    if case == "lookup_error":
+        def unavailable(*args, **kwargs):
+            raise OSError("lookup failed")
+        monkeypatch.setattr(pairs, "dispatch_failure_origin", unavailable)
+    context = SimpleNamespace(platform_specific=dict(agent_session_id=target, turn_token=turn,
+                              task_trigger_kind="watch" if case == "trigger" else "agent_run", task_execution_id=run.id))
+    assert await dispatcher_owns_failure(context) is (case == "dispatch")
+
+
+@pytest.mark.parametrize("kind,status,expected", [("binding_change", "sent", "deliver"), ("failure", "pending", "defer")])
+def test_dispatch_decision_preserves_separate_obligations(kind, status, expected):
+    """HFR-516: a binding change is separate; even with a Turn receipt a pending callback may itself fail."""
+    from core import failure_notices
+
+    notice = {"kind": kind, "turn_notification_delivered": status == "pending"}
+    decision = failure_notices.decide(run_id="r", definition_id=None, notice=notice, streak_facts=None,
+                                      earlier_unsettled=None, callback_status=status, dispatcher_owned=True)
+    assert decision.action == expected
 
 
 @pytest.mark.parametrize("case", ["person", "bot", "task", "watch", "gone", "unknown", "attempted"])
@@ -1753,7 +1860,8 @@ def test_hot_queries_are_index_keyed_without_history_sort(harness):
     h = harness
     queries = [candidate_query(limit=32, cursor="old"), *pending_wake_queries("sesB"),
                *pending_return_queries("sesA", "sesB"),
-               dispatch_origin_query("turn_x", "sesB"), dispatched_turn_query("run_x"), _person_input_query("turn_x")]
+               dispatch_origin_query("turn_x", "sesB"), dispatch_return_query("run_x"),
+               dispatched_turn_query("run_x"), _person_input_query("turn_x")]
     with h.engine.connect() as conn:
         for query in queries:
             sql = str(query.compile(dialect=conn.dialect, compile_kwargs={"literal_binds": True}))
@@ -1798,7 +1906,8 @@ def test_owner_sized_history_does_not_expand_runtime_probe_work(harness):
     h = harness
     queries = [candidate_query(limit=32, cursor="0"),
                *(select(exists(query)) for query in (*pending_wake_queries("sesB"), *pending_return_queries("sesA", "sesB"))),
-               dispatch_origin_query("turn_x", "sesB"), dispatched_turn_query("run_x"), _person_input_query("turn_x")]
+               dispatch_origin_query("turn_x", "sesB"), dispatch_return_query("run_x"),
+               dispatched_turn_query("run_x"), _person_input_query("turn_x")]
     with h.engine.begin() as conn:
         def probe_work():
             steps = 0
