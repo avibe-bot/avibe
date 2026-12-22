@@ -190,6 +190,13 @@ class WeChatConfig(BaseIMConfig):
 # ---------------------------------------------------------------------------
 
 
+def _session_options(session: Optional["aiohttp.ClientSession"]) -> dict[str, Any]:
+    # Preserve the standalone API signature when no transport pool is available.
+    if session is None or getattr(session, "closed", False):
+        return {}
+    return {"session": session}
+
+
 class _WeChatAPI:
     """Thin async wrapper delegating to the ``wechat_api`` module.
 
@@ -216,7 +223,7 @@ class _WeChatAPI:
             token,
             sync_buf,
             timeout_ms=timeout_ms,
-            session=session,
+            **_session_options(session),
         )
 
     async def send_message(
@@ -236,7 +243,7 @@ class _WeChatAPI:
             to_user_id,
             context_token,
             item_list,
-            session=session,
+            **_session_options(session),
         )
 
     async def send_typing(
@@ -257,7 +264,7 @@ class _WeChatAPI:
                 to_user_id,
                 typing_ticket,
                 status=status,
-                session=session,
+                **_session_options(session),
             )
             _raise_if_wechat_api_error(resp, "send_typing")
             return True
@@ -280,7 +287,7 @@ class _WeChatAPI:
             token,
             ilink_user_id,
             context_token=context_token,
-            session=session,
+            **_session_options(session),
         )
 
 
@@ -655,8 +662,8 @@ class WeChatBot(BaseIMClient):
                 user_id,
                 context_token,
                 item_list,
-                session=self._local_session(),
                 proxy=self._proxy_url,
+                **self._session_kwargs(),
             )
             code = _get_wechat_error_code(resp)
             if _is_session_expired_code(code):
@@ -761,8 +768,8 @@ class WeChatBot(BaseIMClient):
             self.config.bot_token,
             user_id,
             context_token=context_token or None,
-            session=self._local_session(),
             proxy=self._proxy_url,
+            **self._session_kwargs(),
         )
         _raise_if_wechat_api_error(resp, "get_config")
 
@@ -795,8 +802,8 @@ class WeChatBot(BaseIMClient):
             user_id,
             typing_ticket,
             status=_wechat_api_mod.TYPING_START,
-            session=self._local_session(),
             proxy=self._proxy_url,
+            **self._session_kwargs(),
         )
         if not ok:
             self._typing_tickets.pop((user_id, context_token), None)
@@ -823,8 +830,8 @@ class WeChatBot(BaseIMClient):
             user_id,
             typing_ticket,
             status=_wechat_api_mod.TYPING_CANCEL,
-            session=self._local_session(),
             proxy=self._proxy_url,
+            **self._session_kwargs(),
         )
         if not ok:
             self._typing_tickets.pop((user_id, context_token), None)
@@ -888,8 +895,8 @@ class WeChatBot(BaseIMClient):
                 user_id,
                 context_token,
                 item_list,
-                session=self._local_session(),
                 proxy=self._proxy_url,
+                **self._session_kwargs(),
             )
             if _is_session_expired_code(_get_wechat_error_code(resp)):
                 self._mark_session_expired(_get_wechat_error_code(resp))
@@ -946,8 +953,8 @@ class WeChatBot(BaseIMClient):
                 user_id,
                 context_token,
                 item_list,
-                session=self._local_session(),
                 proxy=self._proxy_url,
+                **self._session_kwargs(),
             )
             if _is_session_expired_code(_get_wechat_error_code(resp)):
                 self._mark_session_expired(_get_wechat_error_code(resp))
@@ -1004,8 +1011,8 @@ class WeChatBot(BaseIMClient):
                 user_id,
                 context_token,
                 item_list,
-                session=self._local_session(),
                 proxy=self._proxy_url,
+                **self._session_kwargs(),
             )
             if _is_session_expired_code(_get_wechat_error_code(resp)):
                 self._mark_session_expired(_get_wechat_error_code(resp))
@@ -1109,9 +1116,11 @@ class WeChatBot(BaseIMClient):
     # Run / shutdown
     # ------------------------------------------------------------------
 
-    def _local_session(self) -> Optional["aiohttp.ClientSession"]:
+    def _session_kwargs(self, *, poll: bool = False) -> dict[str, Any]:
         # Controller-loop sends must never borrow the transport loop's pool.
-        return self._session if asyncio.get_running_loop() is self._loop else None
+        if asyncio.get_running_loop() is not self._loop:
+            return {}
+        return _session_options(self._poll_session if poll else self._session)
 
     async def _notify_connection_state(self, action: str) -> None:
         """Best-effort online-state notification for the iLink gateway."""
@@ -1129,8 +1138,7 @@ class WeChatBot(BaseIMClient):
                 notify = _wechat_api_mod.notify_stop
             else:
                 raise ValueError(f"unknown WeChat notify action: {action}")
-            session = self._local_session()
-            resp = await notify(self.config.base_url, self.config.bot_token, **({"session": session} if session else {}))
+            resp = await notify(self.config.base_url, self.config.bot_token, **self._session_kwargs())
             _raise_if_wechat_api_error(resp, f"notify_{action}")
             self._connection_notified = action == "start"
         except Exception as exc:
@@ -1196,12 +1204,14 @@ class WeChatBot(BaseIMClient):
                     logger.info("WeChat bot started, entering poll loop")
                     await self._stop_event.wait()
                 finally:
-                    drain_started = time.monotonic()
-                    await self._stop_poll()
-                    notify_started = time.monotonic()
-                    await self._notify_connection_state("stop")
+                    try:
+                        drain_started = time.monotonic()
+                        await self._stop_poll()
+                        notify_started = time.monotonic()
+                        await self._notify_connection_state("stop")
+                    finally:
+                        self._session = self._poll_session = None
         finally:
-            self._session = self._poll_session = None
             stopped.set_result(None)
         logger.info(
             "Shutdown phase=wechat_stop drain_ms=%d notify_stop_ms=%d",
@@ -1278,8 +1288,8 @@ class WeChatBot(BaseIMClient):
                     self.config.bot_token,
                     self._sync_buf,
                     timeout_ms=self._poll_timeout_ms,
-                    session=self._poll_session,
                     proxy=self._proxy_url,
+                    **self._session_kwargs(poll=True),
                 )
 
                 errcode = _get_updates_error_code(resp)

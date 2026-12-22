@@ -2146,8 +2146,8 @@ def _service_recorded_failure(pid: int, code: str, **fields) -> None:
     )
 
 
-@pytest.mark.parametrize("recorded", [False, True])
-def test_cmd_start_fails_only_when_slow_service_exits(monkeypatch, recorded, capsys):
+@pytest.mark.parametrize("recorded,argv", [(True, None), (False, ["start", "--no-open-browser"]), (False, [])])
+def test_cmd_start_fails_only_when_slow_service_exits(monkeypatch, recorded, argv, capsys):
     config = SimpleNamespace(
         has_configured_platform_credentials=lambda: True,
         ui=SimpleNamespace(setup_host="127.0.0.1", setup_port=5123, open_browser=False),
@@ -2176,7 +2176,7 @@ def test_cmd_start_fails_only_when_slow_service_exits(monkeypatch, recorded, cap
     else:
         rolled_back = []
         monkeypatch.setattr(vibe.runtime, "roll_back_start", lambda *args: rolled_back.append(args))
-        monkeypatch.setattr(sys, "argv", ["vibe", "start", "--no-open-browser"])
+        monkeypatch.setattr(sys, "argv", ["vibe", *argv])
         with pytest.raises(SystemExit) as exited:
             cli.main()
         assert exited.value.code == 1 and len(rolled_back) == 1

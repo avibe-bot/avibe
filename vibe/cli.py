@@ -13667,9 +13667,18 @@ def cmd_desktop_notifications(limit: int) -> int:
     return 0
 
 
+def _start_from_cli(**kwargs) -> int:
+    try:
+        return cmd_start(**kwargs)
+    except _ServiceExitedDuringStart as exc:
+        # cmd_start has already rolled back both children it owned.
+        print(exc, file=sys.stderr)
+        return 1
+
+
 def cmd_vibe():
     """Compatibility default: bare `vibe` starts services and opens the Web UI."""
-    return cmd_start()
+    return _start_from_cli()
 
 
 def _stop_opencode_server(runtime_ids: frozenset[str] = frozenset()):
@@ -18740,7 +18749,7 @@ def _dispatch_login_start(argv: list[str]) -> int:
         # Like bare `vibe`, a start launchd asked for is never refused, only
         # told which newer install it is behind.
         _generation_downgrade_blocks(None)
-        return cmd_start(open_browser=False)
+        return _start_from_cli(open_browser=False)
 
     return login_autostart.run_login_entry(start=start)
 
@@ -19475,12 +19484,7 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
                 start_kwargs["desktop_receipt_version"] = args.desktop_receipt_version
             if args.desktop_ready_timeout is not None:
                 start_kwargs["desktop_ready_timeout"] = args.desktop_ready_timeout
-        try:
-            sys.exit(cmd_start(**start_kwargs))
-        except _ServiceExitedDuringStart as exc:
-            # cmd_start has already rolled back both children it owned.
-            print(exc, file=sys.stderr)
-            sys.exit(1)
+        sys.exit(_start_from_cli(**start_kwargs))
     if args.command == "desktop" and args.desktop_command == "endpoint":
         sys.exit(cmd_desktop_endpoint())
     if args.command == "desktop" and args.desktop_command == "remove-backends":
