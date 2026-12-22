@@ -34,7 +34,6 @@ type FixtureMessage = {
   revision?: number;
   revised_at?: string | null;
   withdrawn?: boolean;
-  revising?: string | null;
   seen_revision?: number | null;
 };
 
@@ -403,7 +402,6 @@ for (const viewportCase of [
           text: newText,
           revision: 2,
           revised_at: revisedAt,
-          revising: null,
           seen_revision: null,
           content: {
             quick_replies: [
@@ -815,7 +813,7 @@ test.describe('phone built-UI visual states (390x844, zh/en, light/dark)', () =>
 
   for (const lang of ['zh', 'en'] as const) {
     for (const theme of ['light', 'dark'] as const) {
-      test(`heads (plain + rewritten + in-flight) ${lang} ${theme}`, async ({ page }) => {
+      test(`heads (plain + rewritten) ${lang} ${theme}`, async ({ page }) => {
         const messages: FixtureMessage[] = [
           makeMessage(
             'm1',
@@ -872,9 +870,9 @@ test.describe('phone built-UI visual states (390x844, zh/en, light/dark)', () =>
             ),
             localIso(y, mo, d, 15, 20),
             {
-              revision: 1,
-              revised_at: null,
-              revising: 'op_in_flight',
+              revision: 2,
+              revised_at: localIso(y, mo, d, 15, 42),
+              seen_revision: 2,
               content: {
                 quick_replies: [
                   tText(lang, '按建议，用浅色', 'Light, as suggested'),
@@ -895,11 +893,11 @@ test.describe('phone built-UI visual states (390x844, zh/en, light/dark)', () =>
           tText(lang, '10-31 17:40 改写', 'Rewritten 10-31 17:40'),
         );
         await expect(page.locator('[data-message-id="m5"] [data-head-stamp]')).toHaveText(
-          tText(lang, '正在改写…', 'Rewriting…'),
+          tText(lang, '15:42 改写', 'Rewritten 15:42'),
         );
         await expect(
           page.locator('[data-message-id="m5"] button').first(),
-        ).toBeDisabled();
+        ).toBeEnabled();
 
         if (SHOTS_DIR) {
           mkdirSync(SHOTS_DIR, { recursive: true });
