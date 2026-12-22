@@ -432,6 +432,25 @@ def test_peer_send_reply_case_folding_foreign_domains_and_own_address(store, run
     hop_err = run("ses_alice", "send", "--to", "bob@other.avibe.email", "--subject", "s", "--body", "b", error="hop_limit")
     assert "7" in hop_err["error"] and hop_err["error"].endswith("Nothing was sent.")
 
+    # Without a running exchange, remote send returns no_exchange without starting a second one.
+    in_process_cli_control.mail_exchange = None
+    no_ex = run("ses_alice", "send", "--to", "bob@other.avibe.email", "--subject", "s", "--body", "b", error="no_exchange")
+    assert no_ex["outcome"] == "no_exchange"
+    assert no_ex["error"] == "Not sent: this Avibe cannot exchange letters with other Avibes at the moment."
+
+    # Reply to a letter whose route is neither local nor incoming fails as not_found.
+    unknown_id = "01JUNKNOWN0000000000000000"
+    with store.engine.begin() as conn:
+        conn.execute(mail_letters.insert().values(
+            id=unknown_id, message_id=f"{unknown_id}@here.avibe.email", in_reply_to=None,
+            thread_id=f"{unknown_id}@here.avibe.email", from_addr="sender@example.org",
+            to_addr="alice@here.avibe.email", from_bot="sender", to_bot="alice",
+            subject="external", date=NOW.isoformat(), created_at=NOW.isoformat(), hops=0,
+            size_bytes=2, content_type="text/plain; charset=utf-8", body="hi", headers_json="{}",
+            route="smtp", verified="none", read_at=None, read_by_session=None,
+        ))
+    run("ses_alice", "reply", unknown_id, "--body", "no", error="not_found")
+
 
 def test_sent_list_and_read_handle_peer_and_local_letters(store, run):
     _pair_as("here")

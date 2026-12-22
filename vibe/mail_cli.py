@@ -59,7 +59,6 @@ OUTCOME_SENTENCES: dict[str, str] = {
 _ERRORS = {
     "mailbox_disabled": "Mailbox is disabled on this instance.",
     "not_a_bot": "Only a Bot's Session has a mailbox.",
-    "not_this_instance": "That address does not belong to this instance.",
     "invalid_address": "That is not a Bot's address; those look like <bot>@<instance>.avibe.email.",
     "unknown_bot": "No enabled Bot with that handle exists on this instance.",
     "self_address": "A Bot's mailbox does not accept letters addressed to itself.",

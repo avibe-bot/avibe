@@ -45,8 +45,11 @@ def _resolve_send_target(to: str, current_label: str) -> tuple[str, Address | No
         return normalized, Address(bot, label)
     if to.endswith(_SUFFIX):
         label = to.removesuffix(_SUFFIX)
-        if label not in (current_label, "local") and _LABEL.fullmatch(label):
+        if label in (current_label, "local"):
+            return to, None
+        if _LABEL.fullmatch(label):
             return to, Address(MAIN_BOT_HANDLE, label)
+        raise MailError("invalid_address")
     return to, None
 
 
@@ -74,7 +77,6 @@ def _error_response(exc: Exception) -> dict:
 
 
 def _deliver_remote(
-    engine: Engine,
     exchange: Any,
     session_id: str,
     target: Address,
@@ -83,17 +85,22 @@ def _deliver_remote(
     reply_to: str | None,
     verb: str,
 ) -> dict:
+    to_addr = str(target)
+    if exchange is None:
+        return {
+            "schema_version": 1,
+            "ok": False,
+            "kind": "error",
+            "code": "no_exchange",
+            "outcome": "no_exchange",
+            "to_addr": to_addr,
+        }
     try:
-        if exchange is None:
-            from core.mail_exchange import MailExchange
-
-            exchange = MailExchange(engine)
         outcome_result = exchange.send(session_id, target, subject, body, reply_to=reply_to)
     except (MailError, LookupError) as exc:
         return _error_response(exc)
     code = outcome_result.outcome.value
     letter_id = outcome_result.row_id or outcome_result.letter_id
-    to_addr = str(target)
     if code in NON_ERROR_OUTCOMES:
         payload = {"schema_version": 1, "ok": True, "kind": f"mail.{verb}", "outcome": code, "to_addr": to_addr}
         if letter_id:
@@ -150,7 +157,7 @@ def _execute(store: MailStore, session_id: str, args: Namespace, *, exchange: An
             remote = _parse_incoming_sender(parent.from_addr)
             to, reply_to = str(remote), parent.id
         else:
-            raise MailError("not_this_instance")
+            raise MailError("not_found")
     else:
         config = store.config or V2Config.load(recover=False)
         store = MailStore(store.engine, config)
@@ -160,11 +167,11 @@ def _execute(store: MailStore, session_id: str, args: Namespace, *, exchange: An
         if defer_remote:
             async def _finish() -> dict:
                 return await asyncio.to_thread(
-                    _deliver_remote, store.engine, exchange, session_id, remote, subject, args.body, reply_to, verb,
+                    _deliver_remote, exchange, session_id, remote, subject, args.body, reply_to, verb,
                 )
 
             return _finish
-        return _deliver_remote(store.engine, exchange, session_id, remote, subject, args.body, reply_to, verb)
+        return _deliver_remote(exchange, session_id, remote, subject, args.body, reply_to, verb)
     sent = store.create(session_id, to, subject, args.body, reply_to=reply_to)
     mail_notice.notify_arrival(store.engine, sent.to_bot)
     return {"id": sent.id, "message_id": sent.message_id, "hops": sent.hops}
