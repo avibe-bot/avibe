@@ -10,17 +10,21 @@ from sqlalchemy import func, select, text, update
 from sqlalchemy.engine import Connection, Engine
 
 from config.json_time import json_dumps, json_loads, utc_now_iso
-from storage.db import retry_sqlite_write
+from storage.db import _is_sqlite_busy
 from storage.models import agent_runs, task_clock
 
 logger = logging.getLogger(__name__)
 CLOCK_KEY = "cron_fire"
 SKIP_KEY = "cron_command_skip"
 
-_RESET = """INSERT OR REPLACE INTO task_clock(definition_id, generation, cron, timezone, through_utc)
-SELECT d.id, hex(randomblob(16)), d.cron, d.timezone, :now FROM run_definitions d
+_ARMED = """FROM run_definitions d
 WHERE d.definition_type='scheduled' AND d.enabled=1 AND d.deleted_at IS NULL AND d.retired_at IS NULL
 AND d.schedule_type='cron' AND d.cron IS NOT NULL AND d.timezone IS NOT NULL"""
+_RESET = """INSERT OR REPLACE INTO task_clock(definition_id, generation, cron, timezone, through_utc)
+SELECT d.id, hex(randomblob(16)), d.cron, d.timezone, :now """ + _ARMED
+_MISSING = """ AND NOT EXISTS (
+                SELECT 1 FROM task_clock c WHERE c.definition_id=d.id AND c.cron=d.cron AND c.timezone=d.timezone
+            )"""
 
 
 def reset_cron_clock(conn: Connection, definition_id: str) -> None:
@@ -29,13 +33,26 @@ def reset_cron_clock(conn: Connection, definition_id: str) -> None:
 
 def seed_cron_clocks(engine: Engine) -> None:
     """Seed only missing or replaced schedules, before scheduler registration."""
-    def seed():
-        with engine.begin() as conn:
-            conn.execute(text(_RESET + """ AND NOT EXISTS (
-                SELECT 1 FROM task_clock c WHERE c.definition_id=d.id AND c.cron=d.cron AND c.timezone=d.timezone
-            )"""), {"now": utc_now_iso()})
-
-    retry_sqlite_write(seed)
+    # The common restart must not join the writer queue. Even on the first
+    # start give up immediately on contention, not after SQLite's busy timeout.
+    with engine.begin() as conn:
+        if not conn.execute(text("SELECT 1 " + _ARMED + _MISSING + " LIMIT 1")).first():
+            return
+        previous = int(conn.exec_driver_sql("PRAGMA busy_timeout").scalar_one())
+        try:
+            conn.exec_driver_sql("PRAGMA busy_timeout=0")
+            conn.execute(text(_RESET + _MISSING), {"now": utc_now_iso()})
+        except Exception as exc:
+            if conn.invalidated or not _is_sqlite_busy(exc):
+                raise
+            logger.warning("Cron clock seed deferred until next start: writer busy")
+        finally:
+            if not conn.invalidated:
+                try:
+                    conn.exec_driver_sql(f"PRAGMA busy_timeout={previous}")
+                except Exception:
+                    conn.invalidate()
+                    raise
 
 
 @contextmanager
@@ -74,8 +91,9 @@ def record_fire(conn: Connection, definition, definition_id: str, due: str, meta
     generation = None
     with _optional_write(conn, definition_id):
         generation = conn.execute(statement).scalar_one_or_none()
-        if generation is None:
+        if generation is None and (blocked or conn.scalar(select(c.generation).where(c.definition_id == definition_id))):
             return False  # Already covered, before the reset, or a different owner.
+        # A missing clock after a busy seed leaves the live due unversioned.
     if blocked and not generation:
         # The optional UPDATE failed. Do not attach a new generation's skip
         # to an incompatible Run. The read is needed only on this fault path.

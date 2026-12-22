@@ -11,9 +11,9 @@ from sqlalchemy.exc import DBAPIError
 
 from core.scheduled_tasks import ScheduledTaskService, ScheduledTaskStore, TaskExecutionStore
 from storage import migrations, task_clock as clock
+from storage.background import SQLiteBackgroundTaskStore
 from storage.models import agent_runs, run_definitions, task_clock
 from storage.session_reclaim import reclaim_bound_definitions
-from tests.test_sqlite_admission_reads import store  # noqa: F401
 
 
 BASE = "2026-11-01T04:59:15+00:00"
@@ -36,10 +36,14 @@ def _fire(store, minute):
 
 
 @pytest.fixture
-def armed(store, monkeypatch):
+def armed(tmp_path, sqlite_db_factory, monkeypatch):
+    store = SQLiteBackgroundTaskStore(sqlite_db_factory(tmp_path / "clock.sqlite"), track_changes=False)
     monkeypatch.setattr(clock, "utc_now_iso", lambda: BASE)
     store.upsert_scheduled_task(dict(id="job", created_at=BASE, schedule_type="cron", cron="* * * * *"))
-    return store
+    try:
+        yield store
+    finally:
+        store.close()
 
 
 @pytest.mark.no_sqlite_template
@@ -62,14 +66,11 @@ def test_empty_additive_clock_survives_predecessor_writes_and_downgrade(tmp_path
 
 @pytest.mark.asyncio
 async def test_service_seeds_once_then_stamps_real_callback_without_history_lookup(tmp_path, monkeypatch):
-    from tests.test_scheduled_tasks import _binding_env, _StubScheduler
-
-    _binding_env(tmp_path, monkeypatch)
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     tasks = ScheduledTaskStore()
     task = tasks.add_task(session_key="", prompt="digest", schedule_type="cron", cron="* * * * *", timezone_name="UTC")
     service = ScheduledTaskService(controller=SimpleNamespace(platform_settings_managers={}),
                                    store=tasks, request_store=TaskExecutionStore())
-    service.scheduler = _StubScheduler()
     service.reconcile_jobs()
     backend = tasks.sqlite_backend
     with backend.engine.begin() as conn:
@@ -94,6 +95,7 @@ async def test_service_seeds_once_then_stamps_real_callback_without_history_look
     assert _clock(backend, task.id).through_utc == at(4)
     row, = backend.list_runs()
     assert row["metadata"]["cron_fire"] == dict(generation=seeded.generation, live_due=at(4), through_utc=at(4))
+    assert sum(sql.startswith("INSERT OR REPLACE INTO task_clock") for sql, _ in statements) == 1
     assert not any("ORDER BY agent_runs" in sql for sql, _ in statements)
     with backend.engine.connect() as conn:
         for prefix, expected in (("INSERT OR REPLACE INTO task_clock", "SEARCH d USING INDEX"),
@@ -101,6 +103,35 @@ async def test_service_seeds_once_then_stamps_real_callback_without_history_look
             sql, params = next(pair for pair in statements if pair[0].startswith(prefix))
             plan = "\n".join(r[3] for r in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params))
             assert expected in plan, plan
+
+
+def test_busy_seed_yields_the_writer_and_the_live_run_keeps_its_due(armed):
+    with armed.engine.begin() as conn:
+        conn.execute(task_clock.delete())
+    attempts = []
+
+    def on_insert(conn, cursor, statement, params, *args):
+        if statement.startswith("INSERT OR REPLACE INTO task_clock"):
+            attempts.append(cursor.connection.execute("PRAGMA busy_timeout").fetchone()[0])
+            # Do not let a regression actually hold up the test for 15 seconds.
+            cursor.connection.execute("PRAGMA busy_timeout=0")
+
+    with armed.engine.connect() as reader, armed.engine.connect() as writer:
+        before = reader.exec_driver_sql("PRAGMA busy_timeout").scalar_one()
+        reader.close()
+        writer.exec_driver_sql("BEGIN IMMEDIATE")
+        event.listen(armed.engine, "before_cursor_execute", on_insert)
+        try:
+            clock.seed_cron_clocks(armed.engine)
+        finally:
+            event.remove(armed.engine, "before_cursor_execute", on_insert)
+        assert attempts == [0]
+        with armed.engine.connect() as check:
+            assert check.exec_driver_sql("PRAGMA busy_timeout").scalar_one() == before
+    assert _clock(armed) is None and _fire(armed, 1)
+    assert armed.get_run("job-1")["metadata"]["cron_fire"] == dict(live_due=at(1), through_utc=at(1))
+    clock.seed_cron_clocks(armed.engine)
+    assert _clock(armed).through_utc == BASE
 
 
 def test_result_does_not_rearm_but_resume_and_schedule_edit_do(tmp_path, monkeypatch):
@@ -158,14 +189,8 @@ def _fault(store, operation="UPDATE", action="ABORT"):
         conn.exec_driver_sql(f"CREATE TRIGGER fault BEFORE {operation} ON task_clock BEGIN SELECT raise({action},'fault'); END")
 
 
-@pytest.mark.parametrize("quota", [True, False])
 @pytest.mark.parametrize("fault", [True, False])
-def test_same_generation_skip_extends_only_the_blocker(armed, quota, fault):
-    if quota:
-        from tests.test_quota_waits import _enable
-
-        with armed.engine.begin() as conn:
-            _enable(conn)
+def test_same_generation_skip_extends_only_the_blocker(armed, fault):
     assert _fire(armed, 0)
     if fault:
         _fault(armed)
@@ -174,8 +199,7 @@ def test_same_generation_skip_extends_only_the_blocker(armed, quota, fault):
     assert row.through_utc == at(0 if fault else 2)
     metadata = armed.get_run("job-0")["metadata"]
     assert metadata["cron_fire"] == dict(generation=row.generation, live_due=at(0), through_utc=at(2))
-    if quota:
-        assert metadata["quota_skipped_ticks"]["count"] == 1
+    assert metadata["quota_skipped_ticks"]["count"] == 1
 
 
 def test_old_generation_cannot_cover_a_tick_but_a_command_escalation_is_a_skip(armed):
