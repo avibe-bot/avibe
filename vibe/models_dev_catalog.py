@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import json
 import logging
 import os
@@ -13,7 +12,9 @@ import time
 import urllib.error
 import urllib.request
 from bisect import bisect_left
+from collections.abc import Iterator, Mapping
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Callable, Iterable
 
 from config import paths
@@ -118,8 +119,69 @@ def _models_dev_url() -> str:
     ).strip()
 
 
-# A single immutable publication. Never return its mutable JSON tree.
-_snapshot: tuple[tuple, int, dict[str, Any]] | None = None
+# Keep the identities cheap to scan and decode nested metadata only for a
+# selected model or provider. In particular, don't retain one tree of dicts
+# and lists per deployment, or filter out relays needed by exact lookups.
+_MODEL_FIELDS = (
+    "id", "name", "limit", "modalities", "tool_call", "reasoning", "reasoning_options",
+    "release_date", "cost", "experimental",
+)
+
+
+def _compact_model(model: Any) -> tuple[str | None, str | None, str] | None:
+    if not isinstance(model, dict):
+        return None
+    fields = {key: model[key] for key in _MODEL_FIELDS if key in model}
+    return (
+        model.get("id") if isinstance(model.get("id"), str) else None,
+        model.get("name") if isinstance(model.get("name"), str) else None,
+        json.dumps(fields, separators=(",", ":")),
+    )
+
+
+class _CatalogView(Mapping[str, Any]):
+    """Read-only publication. Keyed readers own just the providers they request."""
+
+    def __init__(self, catalog: Mapping[str, Any]) -> None:
+        providers = {}
+        for key, provider in catalog.items():
+            if not isinstance(provider, dict):
+                providers[key] = None
+                continue
+            pid = provider.get("id") if isinstance(provider.get("id"), str) else key
+            name = provider.get("name") if isinstance(provider.get("name"), str) else pid
+            models = provider.get("models")
+            rows = tuple((k, _compact_model(m)) for k, m in models.items()) if isinstance(models, dict) else None
+            providers[key] = pid, name, rows
+        self._providers = MappingProxyType(providers)
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._providers)
+
+    def __len__(self) -> int:
+        return len(self._providers)
+
+    def __getitem__(self, key: str) -> Any:
+        provider = self._providers[key]
+        if provider is None:
+            return None
+        pid, name, rows = provider
+        models = {k: json.loads(m[2]) if m else None for k, m in rows} if rows is not None else None
+        return {"id": pid, "name": name, "models": models}
+
+    def deployments(self):
+        for provider in self._providers.values():
+            if provider is None:
+                continue
+            pid, name, rows = provider
+            for key, model in rows or ():
+                if model is not None:
+                    mid, display, fields = model
+                    mid = key if mid is None else mid
+                    yield pid, name, mid, mid if display is None else display, fields
+
+
+_snapshot: tuple[tuple, int, Mapping[str, Any]] | None = None
 
 
 def _identity(path: Path, info: os.stat_result) -> tuple | None:
@@ -131,16 +193,16 @@ def _identity(path: Path, info: os.stat_result) -> tuple | None:
 
 
 @track_read_op("model_catalog_read")
-def _read_cache() -> dict[str, Any]:
+def _read_cache(*, projected: bool = False) -> dict[str, Any]:
     global _snapshot
     try:
         path = _cache_path().resolve()
         info = path.stat()
         key = _identity(path, info)
         cached = _snapshot
-        if key and cached and cached[:2] == (key, info.st_ctime_ns):
+        if projected and key and cached and cached[:2] == (key, info.st_ctime_ns):
             count_logical("model_catalog_read", cache_hits=1)
-            return copy.deepcopy(cached[2])
+            return dict(cached[2])
         count_logical("model_catalog_read", cache_misses=1)
         for _ in range(2):
             with path.open("rb") as handle:
@@ -154,9 +216,19 @@ def _read_cache() -> dict[str, Any]:
             payload = json.loads(raw.decode("utf-8"))
             if not isinstance(payload, dict):
                 return {}
+            if not projected:
+                # Full public reads and conditional refresh (including a 304 rewrite)
+                # must preserve every field and must never mutate a shared copy.
+                return payload
+            catalog = payload.get("catalog")
+            view = {
+                "url": payload.get("url") if isinstance(payload.get("url"), str) else None,
+                "fetched_at": payload.get("fetched_at") if isinstance(payload.get("fetched_at"), (int, float)) else None,
+                "catalog": _CatalogView(catalog) if isinstance(catalog, dict) else None,
+            }
             if key and key == _identity(path, current) and info.st_ctime_ns == current.st_ctime_ns:
-                _snapshot = (key, current.st_ctime_ns, copy.deepcopy(payload))
-            return payload
+                _snapshot = (key, current.st_ctime_ns, MappingProxyType(view))
+            return dict(view)
     except (OSError, UnicodeError, json.JSONDecodeError, RuntimeError):
         return {}
     return {}
@@ -329,7 +401,7 @@ def _refresh_in_background(*, retry_after_seconds: float = 0.0) -> bool:
     return expected
 
 
-def load_models_dev_catalog_with_date() -> tuple[dict[str, Any], float | None, bool]:
+def load_models_dev_catalog_with_date(*, projected: bool = False) -> tuple[Mapping[str, Any], float | None, bool]:
     """The catalog, when it was fetched, and whether a first copy is on its way.
 
     A stale cached price table is still the best one there is and the reader shows
@@ -341,11 +413,11 @@ def load_models_dev_catalog_with_date() -> tuple[dict[str, Any], float | None, b
 
     # Atomic replacement gives readers a complete snapshot. The foreground
     # loader can hold _CACHE_LOCK across a network fetch; never join that wait.
-    cached = _read_cache()
-    catalog = _catalog_from_cache(cached) if cached.get("url") == _models_dev_url() else None
+    cached = _read_cache(projected=projected)
+    catalog = cached.get("catalog") if cached.get("url") == _models_dev_url() else None
     fetched_at = cached.get("fetched_at")
     fetched = float(fetched_at) if isinstance(fetched_at, (int, float)) and not isinstance(fetched_at, bool) else None
-    if catalog is not None:
+    if isinstance(catalog, Mapping):
         age = time.time() - fetched if fetched is not None else None
         if age is None or not 0 <= age < MODELS_DEV_CACHE_TTL_SECONDS:
             _refresh_in_background()
@@ -364,7 +436,7 @@ def cached_models_dev_stamp() -> tuple[str, int, int] | None:
     return str(path), stat.st_mtime_ns, stat.st_size
 
 
-def cached_models_dev_catalog() -> dict[str, Any]:
+def cached_models_dev_catalog(*, projected: bool = False) -> Mapping[str, Any]:
     """The cached copy as it stands, stale or not, and never a fetch.
 
     For readers that must not start or wait on network I/O, such as an engine
@@ -373,9 +445,9 @@ def cached_models_dev_catalog() -> dict[str, Any]:
     keep the copy fresh.
     """
 
-    cached = _read_cache()
-    catalog = _catalog_from_cache(cached) if cached.get("url") == _models_dev_url() else None
-    return catalog or {}
+    cached = _read_cache(projected=projected)
+    catalog = cached.get("catalog") if cached.get("url") == _models_dev_url() else None
+    return catalog if isinstance(catalog, Mapping) else {}
 
 
 def _search_tokens(query: str) -> tuple[str, ...]:
@@ -460,18 +532,10 @@ def _modalities(model: dict[str, Any], direction: str) -> list[str]:
     )
 
 
-def _catalog_rows(
-    catalog: dict[str, Any],
-    vendor_map: dict[str, Any],
-    admit: Any,
-) -> dict[str, list[tuple[Any, str, dict[str, Any]]]]:
-    """Every admissible catalog copy, grouped by admitted model id.
-
-    ``admit(provider_id, model_id, display_name)`` returns a sort key for a copy
-    worth keeping, or ``None`` to skip it before any normalization work.
-    """
-
-    candidates: dict[str, list[tuple[Any, str, dict[str, Any]]]] = {}
+def _deployments(catalog: Mapping[str, Any]):
+    if isinstance(catalog, _CatalogView):
+        yield from catalog.deployments()
+        return
     for provider_key, provider in catalog.items():
         if not isinstance(provider_key, str) or not isinstance(provider, dict):
             continue
@@ -501,91 +565,111 @@ def _catalog_rows(
                 if isinstance(model.get("name"), str)
                 else model_id
             )
-            display_name = normalize_storable_backend_model_text(
-                display_name,
-                field_name="display_name",
-            )
-            reasoning_efforts = _reasoning_efforts(model)
-            if display_name is None or reasoning_efforts is None:
-                continue
-            score = admit(provider_id, model_id, display_name)
-            if score is None:
-                continue
-            limit = model.get("limit")
-            limit = limit if isinstance(limit, dict) else {}
-            row = {
-                "provider_id": provider_id,
-                "provider_name": provider_name,
-                "model_id": model_id,
-                "models_dev_id": f"{provider_id}/{model_id}",
-                "display_name": display_name,
-                "context_window": (
-                    limit.get("context")
-                    if isinstance(limit.get("context"), int)
-                    and not isinstance(limit.get("context"), bool)
-                    and limit["context"] > 0
-                    else None
-                ),
-                "max_output_tokens": (
-                    limit.get("output")
-                    if isinstance(limit.get("output"), int)
-                    and not isinstance(limit.get("output"), bool)
-                    and limit["output"] > 0
-                    else None
-                ),
-                "input_modalities": _modalities(model, "input"),
-                "output_modalities": _modalities(model, "output"),
-                "supports_tools": (
-                    model.get("tool_call")
-                    if isinstance(model.get("tool_call"), bool)
-                    else None
-                ),
-                "supports_reasoning": (
-                    model.get("reasoning")
-                    if isinstance(model.get("reasoning"), bool)
-                    else None
-                ),
-                "reasoning_efforts": reasoning_efforts,
-                "native_protocol": native_protocol_for_model_id(
-                    model_id,
-                    vendor_map=vendor_map,
-                ),
+            yield provider_id, provider_name, model_id, display_name, model
+
+
+def _catalog_rows(
+    catalog: Mapping[str, Any],
+    vendor_map: dict[str, Any],
+    admit: Any,
+) -> dict[str, list[tuple[Any, str, dict[str, Any]]]]:
+    """Every admissible catalog copy, grouped by admitted model id.
+
+    ``admit(provider_id, model_id, display_name)`` returns a sort key for a copy
+    worth keeping, or ``None`` to skip it before any normalization work.
+    """
+
+    candidates: dict[str, list[tuple[Any, str, dict[str, Any]]]] = {}
+    for provider_id, provider_name, model_id, display_name, model in _deployments(catalog):
+        display_name = normalize_storable_backend_model_text(
+            display_name,
+            field_name="display_name",
+        )
+        if display_name is None:
+            continue
+        score = admit(provider_id, model_id, display_name)
+        if score is None:
+            continue
+        if isinstance(model, str):
+            model = json.loads(model)
+        reasoning_efforts = _reasoning_efforts(model)
+        if reasoning_efforts is None:
+            continue
+        limit = model.get("limit")
+        limit = limit if isinstance(limit, dict) else {}
+        row = {
+            "provider_id": provider_id,
+            "provider_name": provider_name,
+            "model_id": model_id,
+            "models_dev_id": f"{provider_id}/{model_id}",
+            "display_name": display_name,
+            "context_window": (
+                limit.get("context")
+                if isinstance(limit.get("context"), int)
+                and not isinstance(limit.get("context"), bool)
+                and limit["context"] > 0
+                else None
+            ),
+            "max_output_tokens": (
+                limit.get("output")
+                if isinstance(limit.get("output"), int)
+                and not isinstance(limit.get("output"), bool)
+                and limit["output"] > 0
+                else None
+            ),
+            "input_modalities": _modalities(model, "input"),
+            "output_modalities": _modalities(model, "output"),
+            "supports_tools": (
+                model.get("tool_call")
+                if isinstance(model.get("tool_call"), bool)
+                else None
+            ),
+            "supports_reasoning": (
+                model.get("reasoning")
+                if isinstance(model.get("reasoning"), bool)
+                else None
+            ),
+            "reasoning_efforts": reasoning_efforts,
+            "native_protocol": native_protocol_for_model_id(
+                model_id,
+                vendor_map=vendor_map,
+            ),
+        }
+        admitted = admissible_backend_model(
+            None,
+            row["model_id"],
+            {
+                "origin": "models_dev",
+                "models_dev_id": row["models_dev_id"],
+                "display_name": row["display_name"],
+                "context_window": row["context_window"],
+                "max_output_tokens": row["max_output_tokens"],
+                "input_modalities": row["input_modalities"],
+                "output_modalities": row["output_modalities"],
+                "supports_tools": row["supports_tools"],
+                "supports_reasoning": row["supports_reasoning"],
+                "reasoning_efforts": row["reasoning_efforts"],
+                "native_protocol": row["native_protocol"],
+            },
+        )
+        if admitted is None:
+            continue
+        row.update(
+            {
+                "model_id": admitted.id,
+                "models_dev_id": admitted.models_dev_id,
+                "display_name": admitted.display_name,
+                "context_window": admitted.context_window,
+                "max_output_tokens": admitted.max_output_tokens,
+                "input_modalities": admitted.input_modalities,
+                "output_modalities": admitted.output_modalities,
+                "supports_tools": admitted.supports_tools,
+                "supports_reasoning": admitted.supports_reasoning,
+                "reasoning_efforts": admitted.reasoning_efforts,
+                "native_protocol": admitted.native_protocol,
             }
-            admitted = admissible_backend_model(
-                None,
-                row["model_id"],
-                {
-                    "origin": "models_dev",
-                    "models_dev_id": row["models_dev_id"],
-                    "display_name": row["display_name"],
-                    "context_window": row["context_window"],
-                    "max_output_tokens": row["max_output_tokens"],
-                    "input_modalities": row["input_modalities"],
-                    "output_modalities": row["output_modalities"],
-                    "supports_tools": row["supports_tools"],
-                    "supports_reasoning": row["supports_reasoning"],
-                    "reasoning_efforts": row["reasoning_efforts"],
-                    "native_protocol": row["native_protocol"],
-                },
-            )
-            if admitted is None:
-                continue
-            row.update(
-                {
-                    "model_id": admitted.id,
-                    "models_dev_id": admitted.models_dev_id,
-                    "display_name": admitted.display_name,
-                    "context_window": admitted.context_window,
-                    "max_output_tokens": admitted.max_output_tokens,
-                    "input_modalities": admitted.input_modalities,
-                    "output_modalities": admitted.output_modalities,
-                    "supports_tools": admitted.supports_tools,
-                    "supports_reasoning": admitted.supports_reasoning,
-                    "reasoning_efforts": admitted.reasoning_efforts,
-                    "native_protocol": admitted.native_protocol,
-                }
-            )
-            candidates.setdefault(admitted.id, []).append((score, provider_id, row))
+        )
+        candidates.setdefault(admitted.id, []).append((score, provider_id, row))
     return candidates
 
 
@@ -606,13 +690,13 @@ def _preferred_copy(
     return {**row, "first_party": row["provider_id"] == first_party_vendor}
 
 
-def _catalog_for_search(*, refresh_if_stale: bool) -> dict[str, Any]:
+def _catalog_for_search(*, refresh_if_stale: bool) -> Mapping[str, Any]:
     """Return search data without blocking on a conditional refresh when requested."""
 
     url = _models_dev_url()
     with _CACHE_LOCK:
-        cached = _read_cache()
-        catalog = _catalog_from_cache(cached) if cached.get("url") == url else None
+        cached = _read_cache(projected=True)
+        catalog = cached.get("catalog") if cached.get("url") == url else None
         fetched_at = cached.get("fetched_at")
         cache_age = (
             time.time() - float(fetched_at)
@@ -629,6 +713,8 @@ def _catalog_for_search(*, refresh_if_stale: bool) -> dict[str, Any]:
         )
     if refresh_if_stale:
         return catalog or {}
+    if catalog is not None and cache_age is not None and 0 <= cache_age < MODELS_DEV_CACHE_TTL_SECONDS:
+        return catalog
     return load_models_dev_catalog()
 
 
@@ -644,7 +730,7 @@ def search_models_dev(
 
 def exact_models_dev_matches(
     model_ids: Iterable[str],
-    catalog: dict[str, Any],
+    catalog: Mapping[str, Any],
 ) -> dict[str, dict[str, Any]]:
     """The preferred models.dev copy for each id that names one exactly.
 
@@ -719,7 +805,7 @@ def _identity_ranker(ids: tuple[str, ...], vendor_map: dict[str, Any], variants:
 
 def _lookup(
     model_ids: Iterable[str],
-    catalog: dict[str, Any],
+    catalog: Mapping[str, Any],
     *,
     variants: bool = True,
     suggestions: tuple[str, ...] = (),
@@ -781,7 +867,7 @@ def _lookup(
     return matches, rows[:MODELS_DEV_MAX_MATCHES]
 
 
-def models_dev_metadata_matches(model_ids: Iterable[str], catalog: dict[str, Any]) -> dict[str, dict[str, Any]]:
+def models_dev_metadata_matches(model_ids: Iterable[str], catalog: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     """A registered exact match or a guarded base, keyed by the unchanged requested ID."""
     return _lookup(model_ids, catalog)[0]
 
@@ -789,7 +875,7 @@ def models_dev_metadata_matches(model_ids: Iterable[str], catalog: dict[str, Any
 def text_only_model_ids(
     provider_id: str,
     model_ids: Iterable[str],
-    catalog: dict[str, Any],
+    catalog: Mapping[str, Any],
 ) -> set[str]:
     """The ids one models.dev provider's own entries declare text-only.
 

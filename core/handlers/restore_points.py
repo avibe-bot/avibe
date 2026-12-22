@@ -40,7 +40,7 @@ def _estimate(conn, sid: str, tokens: int, *, context_tokens: int | None = None)
         return None
     # Read local rates only. The default loader can schedule a network refresh.
     prices = load_price_table(paths.get_state_dir(), catalog_loader=lambda: (
-        models_dev_catalog.cached_models_dev_catalog(), None, False,
+        models_dev_catalog.cached_models_dev_catalog(projected=True), None, False,
     ))
     price = prices.price(model)
     if price is None:

@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
+import sys
+import weakref
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -57,6 +60,62 @@ class HeldTerminalHandle(LiveInvokeHandle):
             yield chunk
         self.at_end.set()
         await self.release.wait()
+
+
+async def test_gateway_releases_ingress_after_resolution_while_upstream_is_open(tmp_path, monkeypatch):
+    from core.handlers.model_hub import turn_gateway
+
+    class Tracked(dict):
+        pass
+
+    class Messages(list):
+        pass
+
+    raw = []
+    parsed = []
+    source = _source("src_retention01", "Retention")
+    handle = HeldTerminalHandle(source.id)
+    service = _service(tmp_path, sources=[source], live_handles=[handle])
+    model = _canonicalize_fixed_test_routes(service)["codex"]
+    gateway = ModelHubTurnGateway(service)
+    read = aiohttp.web.Request.read
+
+    async def observe_read(request):
+        body = await read(request)
+        raw.append(body)
+        return body
+
+    def loads(data):
+        value = json.loads(data)
+        if isinstance(value, dict) and value.get("input") == [{"role": "user", "content": "synthetic"}]:
+            value = Tracked(value)
+            value["input"] = Messages(value["input"])
+            parsed.extend((weakref.ref(value), weakref.ref(value["input"])))
+        return value
+
+    monkeypatch.setattr(aiohttp.web.Request, "read", observe_read)
+    monkeypatch.setattr(turn_gateway, "json", SimpleNamespace(loads=loads, dumps=json.dumps, JSONDecodeError=json.JSONDecodeError))
+    try:
+        base, token = await gateway.endpoint(
+            "codex", process_scope="/repo", turn_id="retention", requested_model_id=model,
+            resolved_model_id="shared-model", source_id=source.id,
+        )
+        async with aiohttp.ClientSession(trust_env=False) as client:
+            async with client.post(
+                f"{base}/v1/responses", headers={"Authorization": f"Bearer {token}"},
+                json={"model": "shared-model", "input": [{"role": "user", "content": "synthetic"}], "stream": True},
+            ) as response:
+                await asyncio.wait_for(handle.at_end.wait(), 5)
+                # ProbeAdapter records every request for assertions. Do not count the test's own copy.
+                service.adapter.requests.clear()
+                assert len(parsed) == 2 and all(ref() is None for ref in parsed)
+                # Only our list and getrefcount's argument, not the frame or aiohttp's read cache.
+                assert len(raw) == 1 and sys.getrefcount(raw[0]) == 2
+                handle.release.set()
+                assert b"response.completed" in await response.read()
+    finally:
+        handle.release.set()
+        await gateway.close()
 
 
 @pytest.mark.parametrize("early", [True, False], ids=["terminal-frame", "gateway-finished"])
