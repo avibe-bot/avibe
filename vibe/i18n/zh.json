@@ -226,6 +226,14 @@
     "systemEntry": {
       "defaultTitle": "Show Page"
     },
+    "stockPage": {
+      "title": "这里还没有内容",
+      "body": "在对话里让 Agent 做出这个 Show Page，做好后会自动显示在这里。",
+      "label": "在对话里发送：",
+      "request": "把这个会话做成 Show Page。",
+      "copy": "复制",
+      "copied": "已复制"
+    },
     "event": {
       "acceptanceUnknown": "Show 事件可能仍在处理中，未在本地重复提交。",
       "dispatchFailed": "Show 事件已记录，但未能投递对应的 Agent turn。",

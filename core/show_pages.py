@@ -3059,27 +3059,20 @@ export default function App() {
 """
 
 
-# The stock first page's copy. The request is the Workbench composer's sentence in
-# the same language (ui/src/i18n/{en,zh}.json ``chat.showPage.prompt``), so what he
-# is told to send is what the Visualize tap put in his composer.
-_DEFAULT_PAGE_HOME_COPY: dict[str, dict[str, str]] = {
-    "en": {
-        "title": "Nothing here yet",
-        "body": "Ask your agent in the chat to build this Show Page. It appears here automatically once it is ready.",
-        "label": "Send this in the chat:",
-        "request": "Please visualize this session as a Show Page.",
-        "copy": "Copy",
-        "copied": "Copied",
-    },
-    "zh": {
-        "title": "这里还没有内容",
-        "body": "在对话里让 Agent 做出这个 Show Page，做好后会自动显示在这里。",
-        "label": "在对话里发送：",
-        "request": "把这个会话做成 Show Page。",
-        "copy": "复制",
-        "copied": "已复制",
-    },
-}
+# The stock first page's copy lives in the backend catalogs (``show.stockPage``). Its
+# request is the Workbench composer's sentence in the same language
+# (ui/src/i18n/{en,zh}.json ``chat.showPage.prompt``), so what he is told to send is
+# what the Visualize tap put in his composer.
+def _default_page_home_copy(language: str) -> dict[str, str]:
+    lang = show_page_template_language(language)
+    return {
+        "title": t("show.stockPage.title", lang),
+        "body": t("show.stockPage.body", lang),
+        "label": t("show.stockPage.label", lang),
+        "request": t("show.stockPage.request", lang),
+        "copy": t("show.stockPage.copy", lang),
+        "copied": t("show.stockPage.copied", lang),
+    }
 
 
 def show_page_template_language(language: Any) -> str:
@@ -3094,10 +3087,7 @@ def _default_page_home_tsx(language: str = "en") -> str:
     # and no timer: a title, one sentence, and the request with Copy from the
     # start. It also hints the built-in UI (Card + Button, Badge as a commented
     # import). The agent replaces this file with the real content.
-    copy = {
-        key: json.dumps(value, ensure_ascii=False)
-        for key, value in _DEFAULT_PAGE_HOME_COPY[show_page_template_language(language)].items()
-    }
+    copy = {key: json.dumps(value, ensure_ascii=False) for key, value in _default_page_home_copy(language).items()}
     return f"""import {{ useRef, useState }} from "react"
 import {{ Button }} from "@/components/ui/button"
 import {{ Card, CardContent }} from "@/components/ui/card"

@@ -226,6 +226,14 @@
     "systemEntry": {
       "defaultTitle": "Show Page"
     },
+    "stockPage": {
+      "title": "Nothing here yet",
+      "body": "Ask your agent in the chat to build this Show Page. It appears here automatically once it is ready.",
+      "label": "Send this in the chat:",
+      "request": "Please visualize this session as a Show Page.",
+      "copy": "Copy",
+      "copied": "Copied"
+    },
     "event": {
       "acceptanceUnknown": "The Show event may still be processing. It was not replayed locally.",
       "dispatchFailed": "The Show event was recorded, but its agent turn could not be delivered.",
