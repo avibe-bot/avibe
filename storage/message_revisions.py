@@ -91,18 +91,23 @@ def revision_author(conn: Connection, sid: str) -> str | None:
     return visible_bot_session_agent_id(conn, sid)
 
 
+def rollback_guard(conn: Connection):
+    # SQLite can lose the outer write while SQLAlchemy still reports it
+    # active. Check the same driver before another statement can start one.
+    driver = conn.connection.driver_connection
+    had_transaction = driver.in_transaction
+    return lambda: had_transaction and not driver.in_transaction
+
+
 @contextmanager
 def optional(conn: Connection, *, invalidate: str | None = None):
     """A nonessential index must not undo the authoritative message write."""
-    driver = conn.connection.driver_connection
-    had_transaction = driver.in_transaction
+    lost_write = rollback_guard(conn)
     try:
         with conn.begin_nested():
             yield
     except Exception as exc:
-        # SQLite can roll back the entire transaction, not just this savepoint.
-        # SQLAlchemy's outer transaction object can still look active then.
-        if had_transaction and not driver.in_transaction:
+        if lost_write():
             raise
         # SQLite exceptions can contain the message text and model payload.
         log = logging.getLogger(__name__)
@@ -114,7 +119,7 @@ def optional(conn: Connection, *, invalidate: str | None = None):
                         revision=NULL, reason=NULL WHERE session_id=?''',
                         (invalidate,))
             except Exception as fault:
-                if had_transaction and not driver.in_transaction:
+                if lost_write():
                     raise
                 log.warning('Revision invalidation failed: %s', type(fault).__name__)
 
@@ -138,6 +143,48 @@ def clear_head(conn: Connection, sid: str, *, notice: bool = False) -> None:
     with optional(conn, invalidate=sid):
         if not notice or writer_generation(conn):
             conn.exec_driver_sql('DELETE FROM message_revision_heads WHERE session_id=?', (sid,))
+
+
+def _input_route(facts):
+    spec = (facts.get('scheduled_provenance') or {}).get('platform_specific') or {}
+    # Owner Topics use the same im_origin as rooms. A merged input may
+    # carry it only on a non-leading source, after snapshots are dropped.
+    return spec, bool(spec.get('im_origin') or any(
+        item.get('im_origin') for item in facts.get('merged_harness_sources') or []))
+
+
+def _person_row(author, name, metadata):
+    from core.show_session_events import SHOW_TRIGGER_KIND
+
+    return author == 'user' or (author == 'harness' and (
+        name in SHOW_TRIGGER_KIND.values() or _input_route(json.loads(metadata))[1]))
+
+
+# A tuple comparison on this expression index can start at the beginning
+# of the Session or timestamp. Seek the two disjoint ranges instead. One
+# LIMIT covers both, before even the branch and transcript filters.
+_LATER = '''SELECT m.type, m.author, m.author_name, m.metadata_json, m.context_seq, e.event_id
+    FROM messages m INDEXED BY ix_messages_session_transcript_id
+    LEFT JOIN context_message_epochs e ON e.message_id=m.id
+    WHERE m.session_id=? AND coalesce(m.delivered_at,m.created_at)'''
+_WALK = f'''SELECT * FROM ({_LATER}=? AND m.id>? ORDER BY m.id)
+    UNION ALL SELECT * FROM ({_LATER}>? ORDER BY coalesce(m.delivered_at,m.created_at),m.id)
+    LIMIT 501'''
+
+
+def unanswered(conn: Connection, sid: str, target, cut) -> bool:
+    """Inspect at most 500 raw rows. Row 501 only signals overflow."""
+    from storage.messages_service import TRANSCRIPT_TYPES
+
+    with conn.exec_driver_sql(_WALK, (sid, target.displayed_at, target.id, sid, target.displayed_at)) as rows:
+        for n, (kind, author, name, metadata, seq, epoch) in enumerate(rows):
+            if n == 500:
+                return False
+            if cut and (seq or 0) <= cut.seq and epoch != cut.event_id:
+                continue
+            if kind in TRANSCRIPT_TYPES and _person_row(author, name, metadata):
+                return False
+    return True
 
 
 def web_only(conn: Connection, sid: str, turn: str, *, require_input: bool = False) -> bool:
@@ -170,8 +217,8 @@ def web_only(conn: Connection, sid: str, turn: str, *, require_input: bool = Fal
                 if session != sid or platform != 'avibe':
                     return False
                 facts = json.loads(metadata)
-                spec = (facts.get('scheduled_provenance') or {}).get('platform_specific') or {}
-                if spec.get('im_origin') or any(item.get('im_origin') for item in facts.get('merged_harness_sources') or []):
+                spec, im = _input_route(facts)
+                if im:
                     return False
                 # The quota key is cleared on acceptance. Its immutable history
                 # outlives both that key and the individual dispatch snapshots.
@@ -180,7 +227,7 @@ def web_only(conn: Connection, sid: str, turn: str, *, require_input: bool = Fal
                 # is checked once, regardless of traversal order.
                 pending.update(parents - visited)
         return True
-    except Exception as exc:
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
         logging.getLogger(__name__).warning('Cannot establish revision route: %s', type(exc).__name__)
         return False
 
@@ -341,7 +388,8 @@ def _receipt(conn: Connection, row: dict, *, final: bool, committed: bool, files
 def display_target(conn: Connection, sid: str, mid: str):
     """The same author, branch and visible-row facts for admission, commands and offers."""
     return conn.exec_driver_sql('''
-        SELECT m.context_seq, e.event_id, json_extract(m.content_json,'$.revision') AS revision,
+        SELECT m.id, coalesce(m.delivered_at,m.created_at) AS displayed_at,
+               m.context_seq, e.event_id, json_extract(m.content_json,'$.revision') AS revision,
                json_extract(m.metadata_json,'$.author_agent_id') AS author_id, m.type
         FROM messages m LEFT JOIN context_message_epochs e ON e.message_id=m.id
         WHERE m.id=? AND m.session_id=? AND m.author='agent' AND m.source='agent'
@@ -378,8 +426,13 @@ def offer(conn: Connection, sid: str, turn_id: str | None) -> str | None:
             (turn_id, sid, author, generation, cut.event_id if cut else None)).first()
         from storage.session_delegations import turn_took_person_input
 
-        if (row and row.revision and visible_revision(display_target(conn, sid, row.message_id), author, cut) == row.revision
-                and web_only(conn, sid, turn_id, require_input=True) and not turn_took_person_input(conn, turn_id)):
+        if not row or not row.revision:
+            return None
+        target = display_target(conn, sid, row.message_id)
+        # A callback can share a Turn with a person's input above the result.
+        if (visible_revision(target, author, cut) == row.revision
+                and web_only(conn, sid, turn_id, require_input=True) and not turn_took_person_input(conn, turn_id)
+                and unanswered(conn, sid, target, cut)):
             return f'{row.message_id}@{row.revision}'
     except Exception as exc:
         logging.getLogger(__name__).warning('Optional room reference unavailable: %s', type(exc).__name__)

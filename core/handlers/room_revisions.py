@@ -101,6 +101,8 @@ def _locked(conn, sid, mid, base, ref, display, key):
         return _refused('stale', ref=ref, current_ref=f'{mid}@{number}')
     if 'code' in display:
         return display
+    if not revisions.unanswered(conn, sid, target, cut):
+        return _refused('superseded', ref=ref)
     changed = revisions.change_display(conn, sid, mid, display, base=base, op_key=key)
     if changed is None:
         raise RuntimeError('Missing display under writer')

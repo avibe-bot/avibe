@@ -169,6 +169,40 @@ async def test_optional_bookkeeping_fault_never_aborts_ordinary_writes(bot, path
     assert 'revision bookkeeping' in caplog.text
 
 
+@pytest.mark.parametrize('whole_rollback', [False, True])
+async def test_receipt_route_read_fault_never_reports_a_lost_write_as_saved(bot, whole_rollback):
+    """A read can roll back the outer write before the optional head update starts a new one."""
+    import sqlite3
+    from sqlalchemy import event
+
+    engine = get_cached_sqlite_engine()
+    _put(engine, True)
+    faults, errors = [], []
+
+    def fail_route(conn, cursor, sql, params, *_):
+        if not faults and 'FROM message_deliveries d LEFT JOIN messages m' in sql:
+            faults.append(sql)
+            if whole_rollback:
+                conn.connection.driver_connection.rollback()
+            raise sqlite3.OperationalError('disk I/O error')
+
+    event.listen(engine, 'before_cursor_execute', fail_route)
+    try:
+        row = await persist_agent_message_async(bot, 'result', 'ordinary', final_reply=True,
+                                                metadata={'turn_id': 'turn-x'}, error_sink=errors)
+    finally:
+        event.remove(engine, 'before_cursor_execute', fail_route)
+    assert faults
+    with engine.connect() as conn:
+        stored = conn.exec_driver_sql('SELECT id FROM messages WHERE session_id=? AND content_text=?',
+                                      (SID, 'ordinary')).scalar_one_or_none()
+        assert not conn.exec_driver_sql("SELECT 1 FROM message_revision_heads WHERE state='live'").first()
+    if whole_rollback:
+        assert row is None and stored is None and errors
+    else:
+        assert row and stored == row['id'] and not errors
+
+
 @pytest.mark.parametrize('guard', [False, True])
 async def test_optional_read_failure_without_an_outer_write_is_isolated(question, monkeypatch, guard):
     """A failed read must not look like loss of a transaction that never existed."""
@@ -557,7 +591,8 @@ async def test_later_speech_freezes_current_but_attributes_verified_older_target
         assert json.loads(raw)['text'] == 'newer' and 'quick_reply_chosen' not in raw
 
 
-async def test_first_stale_send_splits_even_after_a_harness_input(question, queue):
+@pytest.mark.parametrize('author', ['harness', 'user'])
+async def test_first_stale_send_splits_even_after_a_harness_or_member_input(question, queue, author):
     """A first send shows the words the owner answered. A retry would move
     the text by itself, long after the click, so only retries check later rows.
     """
@@ -565,8 +600,8 @@ async def test_first_stale_send_splits_even_after_a_harness_input(question, queu
 
     engine, mid = question
     with engine.begin() as conn:
-        messages_service.append(conn, session_id=SID, scope_id=None, platform='avibe', author='harness',
-                                source='harness', message_type='harness', text='wake')
+        messages_service.append(conn, session_id=SID, scope_id=None, platform='avibe', author=author, author_id='other',
+                                source=author, message_type=author, text='wake')
     assert (await asyncio.to_thread(_post, mid, held=2)).status_code == 202
     with engine.begin() as conn:
         assert conn.exec_driver_sql("SELECT content_text,json_extract(content_json,'$.revision') FROM messages "

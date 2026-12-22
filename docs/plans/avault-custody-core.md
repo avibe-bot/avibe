@@ -11,7 +11,15 @@ Avibe side** — how the Python daemon integrates avault — and stays in sync w
 
 [Runtime credential custody](2026-12-07-config-credentials-in-avault.md) specifies the `avault:system-secret:aad:v1` domain introduced by avault#59. Only these operations return the local service's own `sys.*` credentials. User Vault delivery, grants, and signing never accept these envelopes or return reusable secrets. The system store publishes one immutable envelope per field and generation under `state/vault/system`, not in SQLite. Config projections read references and masked hints without opening the envelopes.
 
-Live writes and post-readiness background migration require `avault >= 0.1.15` (now pinned in `vibe/api.py`) and are enabled on Linux, Windows, and healthy Aqua GUI macOS sessions (`macos_login_session_state() == "healthy"`). Remote Access (`remote.vibe_cloud`) cutover remains excluded from automatic migration per Phase 0 results so remote reachability never depends on macOS Keychain availability; a Remote Access reference remains evidence of configuration, not authority to admit a request or change Web Push grants.
+Live writes and post-readiness background migration require `avault >= 0.1.15` (the runtime credential floor in `vibe/api.py`) and are enabled on Linux, Windows, and healthy Aqua GUI macOS sessions (`macos_login_session_state() == "healthy"`). Remote Access (`remote.vibe_cloud`) cutover remains excluded from automatic migration per Phase 0 results so remote reachability never depends on macOS Keychain availability; a Remote Access reference remains evidence of configuration, not authority to admit a request or change Web Push grants.
+
+## Mail identity (separate consuming principal)
+
+A letter is not a Vault secret. The local Avibe mail service is the sole consuming principal for `avault mail provision|attest|seal|open`, first released in `avault 0.1.21`. These mail-only verbs use private pipes for one-shot requests and responses, never the resident `avault agent` socket. `open` returns plaintext only to that service, and only for a correctly signed letter addressed to the authenticated slot. Agents and User Vault callers cannot request the opener through Avibe or receive its result.
+
+Neither `sys.*` operations nor User Vault delivery, grants or signing accept mail slots or letters. Avibe stores the sealed slot and public metadata in `state/mail-key.json`; private keys stay in `avault`. There is no Python crypto fallback. The machine-rooted OS-account boundary and its same-UID limits apply. See `avault/docs/DESIGN.md` §10.3 and Appendix C for the `avault:mail:*:v1` slot domains and wire contract.
+
+---
 
 > Standard-tier HD wallets use the additive avault#49 import/sign contract:
 > `keypair import --type hd-seed --format raw-seed --blind-box`, a typed seed
@@ -37,9 +45,9 @@ Live writes and post-readiness background migration require `avault >= 0.1.15` (
 
 ## 0. TL;DR
 
-Build **`avault`** — a small, hardened **Rust** key-custody core under the `avibe-bot` org — and make it the only component in Avibe that ever holds key material or performs cryptography. We write it fresh (we do **not** fork `vt`), but we borrow `vt`'s proven ideas: a pure crypto core (`derive_dek` / AEAD-with-AAD / `Zeroizing`) and the "agent-as-DEK-broker" release protocol.
+Build **`avault`** — a small, hardened **Rust** key-custody core under the `avibe-bot` org — and make it the only component in Avibe that holds custody keys or performs Vault cryptography. We write it fresh (we do **not** fork `vt`), but we borrow `vt`'s proven ideas: a pure crypto core (`derive_dek` / AEAD-with-AAD / `Zeroizing`) and the "agent-as-DEK-broker" release protocol.
 
-Avibe (Python) keeps only **metadata and orchestration**. It never holds the master key, never decrypts, and never holds reusable secret state. The wire between Python and `avault` carries only **ciphertext** or **blobs sealed to `avault`** ("blind boxes") — never plaintext, never key material.
+For **User Vault**, Avibe (Python) handles metadata and orchestration. It relays ciphertext and sealed blobs ("blind boxes"); `avault` never returns User Vault plaintext or custody keys. Two separate local consumers receive only their own data: `system unseal` returns `sys.*` runtime credentials to the Avibe service, and `avault mail open` returns verified letter bytes to the Avibe mail service. Neither accepts User Vault records.
 
 `avault` integrates the same way `askill` does: a dependency that `vibe runtime prepare` ensures, resolved on `PATH`, surfaced in Settings · Dependencies.
 
@@ -78,7 +86,7 @@ The danger of weak hygiene scales with **how long a secret lives × how often it
 - A **long-lived master key** held in Python is catastrophic — one key, alive for the whole daemon lifetime, unlocking every secret, un-zeroizable, GC-copied, swappable.
 - A **transient single value** crossing one request handler is a different magnitude — bounded, single-secret, single-request.
 
-The fix is therefore **not** "make sure no byte ever touches Python" (an absolutist claim that is impossible to fully honor and not the real issue). The fix is: **Python is never the component that holds keys, performs decryption, or keeps reusable secret state.** That is fully achievable, and it is what `avault` guarantees.
+The fix is therefore **not** "make sure no byte ever touches Python" (an absolutist claim that is impossible to fully honor and not the real issue). The fix for User Vault is: **Python never holds custody keys, performs decryption, or keeps reusable secret state.** That is fully achievable, and it is what `avault` guarantees.
 
 ### 1.4 Why a fresh project, not a fork of `vt`
 
@@ -97,8 +105,8 @@ Forking it means inheriting the macOS shell we would rip out, while still rebuil
 
 **Goals**
 
-- One hardened Rust component is the sole holder of key material and sole crypto engine.
-- Python never holds keys, never decrypts, never holds reusable secret state.
+- One hardened Rust component is the sole holder of custody keys and sole Vault crypto engine.
+- For User Vault, Python never holds custody keys, decrypts values or keeps reusable secret state.
 - Cross-platform (macOS / Linux / headless), local-first.
 - Two explicit trust roots selectable per secret.
 - Integrate as a `vibe runtime prepare` dependency, mirroring `askill`.
@@ -151,7 +159,7 @@ If a secret must be usable by an unattended agent, the machine must be able to d
 | Headless use | ✅ yes | ❌ no |
 | Survives stolen disk | ✅ | ✅ |
 | Survives compromised machine | ❌ | ✅ |
-| Plaintext ever in Python | transient on create (acceptable) — or 0 with blind box | **never** |
+| User Vault plaintext in Python | **never** (blind-box create) | **never** |
 | Typical secret | API keys | signing keys, crown jewels |
 
 ---
@@ -160,9 +168,9 @@ If a secret must be usable by an unattended agent, the machine must be able to d
 
 `avault` holds a keypair; its **public key** is known to the browser. The rule:
 
-> `avault` holds an **X25519** keypair; its public key is published to the browser via the daemon. Any sensitive datum that must cross the machine boundary is **sealed to that public key with HPKE** (RFC 9180 — DHKEM-X25519-HKDF-SHA256 / AES-256-GCM), producing an opaque envelope `{enc, ct‖tag}`. Python only ever relays a **blob it cannot open**. `avault` is the sole opener — and **plaintext only goes _into_ `avault`; it never comes back _out_ to Python.** `avault` returns only ciphertext, delivery side-effects, exit codes, or signatures. (Protected-tier callers must **pin / attest** `avault`'s public key — see §11.4.)
+> `avault` holds an **X25519** keypair; its public key is published to the browser via the daemon. Sensitive User Vault input crossing the machine boundary is **sealed to that public key with HPKE** (RFC 9180 — DHKEM-X25519-HKDF-SHA256 / AES-256-GCM), producing an opaque envelope `{enc, ct‖tag}`. Only `avault` can open the box. **User Vault verbs return ciphertext, delivery results, exit codes or signatures, never plaintext or custody keys.** (Protected-tier callers must **pin / attest** `avault`'s public key — see §11.4.)
 
-This makes "does a byte touch Python?" the wrong question. Python carries only blind boxes and ciphertext; the **keys** (machine key, VMK, DEKs, `avault`'s private key) are never in Python; and `avault`'s API is shaped so cleartext can never flow back to its caller.
+On these User Vault paths Python relays only blind boxes and ciphertext. Neither `system unseal` nor `mail open` can open a User Vault blind box.
 
 ### 5.1 What Python holds on each path
 
@@ -179,6 +187,8 @@ accepts a plaintext POST in Avibe; browser blind-box create is the product bound
 ---
 
 ## 6. Components & responsibilities
+
+The diagram and table cover **User Vault** only. The separate `sys.*` and mail consumers are described above.
 
 ```
 ┌────────────┐   blind box / signature   ┌──────────────────────┐
@@ -721,7 +731,7 @@ These are starting recommendations, not frozen choices — items #2 (envelope) a
 
 ### Minimal interface
 
-`avault` exposes a deliberately narrow verb set. The defining property: **there is no `decrypt → plaintext` verb.** Plaintext only goes _in_ (sealed); it can only be *delivered* or *signed*, never returned to the caller.
+For **User Vault** there is no `decrypt → plaintext` verb. A value may be delivered or used to sign, but `avault` never returns it or its custody keys to the caller. The runtime credential and mail interfaces are separate from the verbs below.
 
 | Verb | Input | Output | Purpose |
 |---|---|---|---|
@@ -757,14 +767,14 @@ Browser blind boxes use HPKE Base mode with DHKEM-X25519-HKDF-SHA256, HKDF-SHA25
 
 ### Transport
 
-Two modes, the same integration touchpoints as `askill`. **Both channels carry only names, blind boxes, ciphertext, and results — never plaintext or keys.**
+**Neither transport returns User Vault plaintext or custody keys.** The local Avibe service can receive its own `sys.*` credentials via CLI `system unseal` or resident `system.unseal`. Only the local Avibe mail service receives opened letter bytes, via one-shot `avault mail open` on private pipes.
 
 - **P1 — CLI subprocess (askill-shaped).** Avibe spawns the `avault` binary. Control args via argv/JSON; **bulk blobs (blind boxes, ciphertext) via stdin** (kept out of argv so they don't show in `ps`); results via **stdout JSON**. The `run` child inherits stdio. One-shot: use the key, zeroize, exit.
 - **P2 — resident agent (unix socket).** `avault agent` listens on `~/.avibe/run/avault.sock` (0600) and exchanges **length-prefixed JSON frames**. Authorization is **`SO_PEERCRED` (Linux) / `LOCAL_PEERCRED` (macOS)**: `avault` reads the connecting peer's uid/pid to confirm it is the same-user Avibe daemon — **no shared token**, so no decrypt-authorizing secret is re-introduced into Python. The agent is resident so it can hold the grant DEK-cache and act as the signing oracle (keys held across calls).
 
 ### Where avault's own keys live (esp. Linux without a Keychain)
 
-- **The X25519 receiver keypair is ephemeral and in-memory.** It is only used to open blind boxes, so it is generated at agent start (or per CLI invocation) and **never written to disk**. The public key is published on demand; the protected tier pins/attests the *current* public key (re-pin on agent restart). This leaves **only the master key** needing durable secure storage.
+- **The blind-box X25519 receiver keypair is ephemeral and in-memory.** It is only used to open blind boxes, so it is generated at agent start (or per CLI invocation) and **never written to disk**. The public key is published on demand; the protected tier pins/attests the *current* public key (re-pin on agent restart). This leaves **only the master key** needing durable secure storage.
 - **Master-key store on Linux (strongest available wins):**
   - **TPM 2.0** (present on most Linux hosts) — seal the master key to the TPM; the wrapping key never leaves the chip, optionally bound to PCRs/policy. This is the Linux analog of Keychain/Secure Enclave.
   - **systemd-creds / kernel keyring** — unseal at service start (via TPM or a host key) into non-swappable kernel memory; good for headless services.
@@ -776,7 +786,7 @@ Two modes, the same integration touchpoints as `askill`. **Both channels carry o
 - **Other users / remote: refused.** The socket is `0600`, owned by the service user; `avault` checks the kernel-supplied peer **uid** (`SO_PEERCRED`/`LOCAL_PEERCRED`, unforgeable) and accepts only its own uid. There is no network listener. The P1 CLI is `fork`/`exec`-ed directly by the daemon, so there is no "someone else connects" surface at all.
 - **Another program running as the *same* user: can call avault — by design.** The standard tier's boundary *is* the OS account: an attacker already running as your uid can read the `file+mlock` master key, `ptrace` the daemon, etc. — so refusing same-uid callers would be security theater.
 - **Why same-uid is still acceptable — three backstops + one root answer:**
-  1. **Narrow interface** — even a same-uid caller can only `deliver`/`sign` (results); there is no `decrypt → plaintext`.
+  1. **Narrow User Vault interface** — even for same-uid callers, neither `system unseal` nor `mail open` accepts User Vault ciphertext.
   2. **Full audit** — every call is recorded.
   3. **Hardware non-extractability** — with TPM/SE the key can't be exfiltrated; an attacker can at most *coerce a use* (which is audited), not steal the key.
   4. **Root answer = the protected tier** — `avault` has no VMK and cannot decrypt without a browser-released DEK, so for high-value secrets "who can call avault" stops mattering; the cryptography enforces it.

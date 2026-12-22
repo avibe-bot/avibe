@@ -55,6 +55,8 @@ def _patch_single_binary_table(
 def test_shipped_digest_table_covers_all_releases_and_pinned_avault_version():
     table = av._load_digest_table()
     assert api.AVAULT_VERSION in table.versions
+    assert api.AVAULT_MAIL_MIN_VERSION == "0.1.21"
+    assert api._version_at_least(api.AVAULT_VERSION, api.AVAULT_MAIL_MIN_VERSION)
     assert "0.1.15" in table.versions
     assert "0.1.8" in table.versions
     for target in api._AVAULT_ARCHIVES:
