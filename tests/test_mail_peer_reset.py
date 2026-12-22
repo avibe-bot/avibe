@@ -1,21 +1,24 @@
 """The sealed reset retires exchange state while retaining the local mailbox."""
 
+import pytest
 from sqlalchemy import select
 
 from config.v2_config import config_file_lock
 from core.bots import ensure_bot_directory, list_bots_in
 from core.mail import MailStore
+from core.mail_exchange import MailExchange, Outcome
 from core.mail_peer import PeerMailStore
 from storage.db import get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state
-from storage.models import mail_outbox, state_meta
+from storage.models import mail_decisions, mail_outbox, state_meta
 from storage.workbench_sessions_service import ensure_bot_session
 from tests.test_binding_reset import paired_reset_base as paired_reset_base, pairing_host as pairing_host
 from tests.test_mail_peer import BINDING, BOB, HOME, OTHER, PRIVATE, ROTATED, _owner, _receive
 from vibe import binding_admission as gate, binding_reset as reset
+from vibe.mail_identity import mail_key_path
 
 
-def test_reset_keeps_mail_but_forgets_peer_state(paired_reset_base):
+def test_reset_retires_mail_key_and_decisions_together_but_keeps_local_history(paired_reset_base, monkeypatch):
     cfg, _, _ = paired_reset_base
     ensure_sqlite_state()
     engine = get_cached_sqlite_engine()
@@ -37,10 +40,33 @@ def test_reset_keeps_mail_but_forgets_peer_state(paired_reset_base):
     with engine.connect() as conn:
         for table in PRIVATE:
             assert conn.execute(select(table)).first(), table.name
+    slot = mail_key_path()
+    slot.write_bytes(b"synthetic")
+    with engine.begin() as conn:
+        conn.execute(state_meta.insert().values(key="mail.exchange", value_json='{"withdraw":true}', updated_at="t"))
     with gate.admitted("reset"), config_file_lock():
         reset._seal(cfg)
-    assert reset.resume() == {"state": "unpaired"}
+    # A failed unlink must not erase replay protection. A restart resumes
+    # the same sealed step, without reopening exchange or pairing admission.
+    unlink = type(slot).unlink
+
+    def interrupted(path, **kwargs):
+        if path == slot:
+            raise OSError("slot busy")
+        return unlink(path, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(type(slot), "unlink", interrupted)
+        with pytest.raises(OSError, match="slot busy"):
+            reset.resume()
+    assert gate.reset_in_progress() and slot.exists()
     with engine.connect() as conn:
+        assert conn.execute(select(mail_decisions)).first()
+    assert reset.resume() == {"state": "unpaired"}
+    assert not slot.exists()
+    with engine.connect() as conn:
+        assert not conn.execute(select(state_meta).filter_by(key="mail.exchange")).first()
+        assert not conn.execute(select(mail_decisions)).first()
         for table in PRIVATE:
             if table is not mail_outbox:
                 assert not conn.execute(select(table)).first(), table.name
@@ -49,5 +75,6 @@ def test_reset_keeps_mail_but_forgets_peer_state(paired_reset_base):
     assert not client.pending() and not owner.questions()
     status = client.status(queued.letter_id, session_id="ses_main")
     assert status.state == "failed" and status.reason == "pairing_reset"
+    assert MailExchange(engine).status("ses_main", queued.letter_id).outcome == Outcome.PAIRING_RESET
     assert client.store.list_for("main", sent=True)[0].outgoing == status
     assert client.store.read("main", [stored.row_id], "ses_main")[0].body == "hello"

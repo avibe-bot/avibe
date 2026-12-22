@@ -136,8 +136,6 @@ class PeerMailStore:
         """No proven sender: kind zero is a separate, relay-row-only namespace."""
         with self.store._connection(write=True) as conn:
             now = mail._now()
-            conn.execute(decisions.delete().filter_by(**asdict(self.binding), kind=0).where(
-                decisions.c.rejected_at <= (now - timedelta(days=21)).isoformat()))
             conn.execute(insert(decisions).values(**asdict(self.binding), recipient_key_id=recipient_key_id,
                 sender_id="", sender_key_id="", kind=0, letter_id=relay_row_id, action="refused", reason="unreadable",
                 rejected_at=now.isoformat(),
@@ -171,7 +169,8 @@ class PeerMailStore:
                 charged_at = now.isoformat()
             conn.execute(decisions.insert().values(**identity, sender_key_id=opened.sender_key_id,
                          action=result.action, reason=result.reason,
-                         row_id=result.row_id, local_instance_id=self.binding.local_instance_id, charged_at=charged_at))
+                         row_id=result.row_id, local_instance_id=self.binding.local_instance_id, charged_at=charged_at,
+                rejected_at=now.isoformat() if result.action == "refused" else None))
             return result
 
     def _admit(self, conn: Connection, opened: Opened, peer: Peer, content: bytes, sealed: bytes, now: datetime) -> Decision:
@@ -208,8 +207,14 @@ class PeerMailStore:
         return Decision("stored", row_id=uid, arrival=replace(envelope, from_bot=value.from_bot))
 
     def expire_holds(self) -> int:
+        """Periodic upkeep. Only refusals expire; all admissions protect against replay for the key's life."""
         with self.store._connection(write=True) as conn:
-            return mail_holds.expire(conn, self.binding, mail._now())
+            now = mail._now()
+            # The relay stops offering after 14 days. Only refused rows have a
+            # rejection timestamp, including unauthenticated relay rows (kind 0).
+            conn.execute(decisions.delete().filter_by(**asdict(self.binding)).where(
+                decisions.c.kind.in_((0, 1, 2)), decisions.c.rejected_at <= (now - timedelta(days=21)).isoformat()))
+            return mail_holds.expire(conn, self.binding, now)
 
     def has_held(self, recipient_key_id: str) -> bool:
         """Call under the slot replacement fence before replacing a receive key."""

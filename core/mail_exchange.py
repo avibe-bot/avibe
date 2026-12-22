@@ -62,6 +62,7 @@ class Outcome(str, Enum):
     BLOCKED = "blocked"
     WAITING = "waiting"
     GIVEN_UP = "given_up"
+    PAIRING_RESET = "pairing_reset"
     NOT_CONFIRMED = "not_confirmed"
     FAILED = "failed"
     UNAVAILABLE = "no_exchange"
@@ -649,7 +650,7 @@ class _Round:
     def expire(self) -> None:
         for letter_id, _ in self.store.pending(limit=20):
             self.work("expire", self.expire_one, letter_id, item=letter_id)
-        if not _future(self.exchange.cleanup_at) and self.exchange.active:
+        if not _future(self.exchange.cleanup_at):
             self.commit(self.store.expire_holds)
             self.exchange.cleanup_at = _now() + 3600
 
@@ -744,7 +745,7 @@ class MailExchange:
         if self._scope != scope:
             self._scope = scope
             self.active = self.label = None
-            self.next_pull = self.retry_at = self.address_until = self.notes_at = 0
+            self.next_pull = self.retry_at = self.address_until = self.notes_at = self.cleanup_at = 0
             self.failures = 0
             self.delays.clear()
             self.limits.clear()

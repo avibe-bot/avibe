@@ -7,7 +7,7 @@ from random import Random
 import pytest
 from sqlalchemy import create_engine, func, select
 
-from core import mail, mail_notice, mail_peer
+from core import mail, mail_holds, mail_notice, mail_peer
 from core.mail import MailError
 from core.mail_holds import MailOwner
 from core.mail_peer import Decision, PeerMailStore, Wait
@@ -260,14 +260,44 @@ def test_newest_acceptance_excludes_failed_letters_and_other_bindings(client, mo
     assert client.last_accepted() is None
 
 
-def test_unreadable_row_retention_does_not_remove_authenticated_decisions(client, monkeypatch):
-    signed = _opened()
-    _receive(client, opened=signed, content=b"?")
-    for day in (0, 21):
+def test_only_refusals_expire_and_never_admit_a_replay_twice(client, monkeypatch):
+    rejected, unknown = _opened(), _opened()
+    assert _receive(client, opened=rejected, content=b"?").action == "refused"
+    assert client.receive(unknown, b"?", relay_row_id="unknown", sealed=b"?", directory=None).reason == "unverified_sender"
+    client.reject_unreadable(recipient_key_id=HOME.key_id, relay_row_id="unauthenticated")
+    stored, discarded, held, dropped = _opened(), _opened(ROTATED), _opened(NEXT), _opened(NEXT)
+    saved = _receive(client, opened=stored)
+    assert saved.action == "stored"
+    assert _receive(client, ROTATED, opened=discarded).action == "held"
+    hold, = _owner(client).approve(ROTATED.instance_id, ROTATED.key_id, ROTATED.label, ROTATED)
+    client.reject_hold(hold)
+    assert _receive(client, NEXT, opened=held).action == "held"
+    monkeypatch.setattr(mail_holds, "MAX_HELD", 1)
+    assert _receive(client, NEXT, opened=dropped).action == "dropped"
+
+    def refusals():
+        table = models.mail_decisions
+        with client.store.engine.connect() as conn:
+            return set(conn.scalars(select(table.c.letter_id).filter_by(action="refused")))
+
+    _at(monkeypatch, days=20)
+    client.expire_holds()
+    assert refusals() == {"unauthenticated", rejected.letter_id, unknown.letter_id}
+    assert not _receive(client, opened=rejected).arrival
+    for day in (22, 365):
         _at(monkeypatch, days=day)
-        client.reject_unreadable(recipient_key_id=HOME.key_id, relay_row_id=str(day))
-    with client.store.engine.connect() as conn:
-        assert set(conn.scalars(select(models.mail_decisions.c.letter_id))) == {signed.letter_id, "21"}
+        client.expire_holds()
+        assert not refusals()
+        assert _receive(client, opened=stored) == Decision("stored", row_id=saved.row_id)
+        assert _receive(client, ROTATED, opened=discarded) == Decision("discarded")
+        assert _receive(client, NEXT, opened=held) == Decision("held")
+        assert _receive(client, NEXT, opened=dropped) == Decision("dropped")
+        # A refusal had no arrival. After the refusal expires a now-valid
+        # retry can be admitted once, and that admission outlives all trims.
+        admitted = _receive(client, ROTATED, opened=replace(rejected, sender_seal_key=ROTATED.seal_key,
+            sender_sign_key=ROTATED.sign_key, sender_key_id=ROTATED.key_id))
+        assert admitted.action == "stored" and bool(admitted.arrival) == (day == 22)
+    assert len(client.store.log(full=True)) == 2
 
 
 def _other_work(client, excluded):
