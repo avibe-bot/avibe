@@ -240,7 +240,9 @@ def _advance(record, *, open_source=None):
     from core import device_channel_release
     from storage import device_registry
     from storage.models import (instance_address_clearings, instance_address_clearing_receipts,
-                                remote_access_authorizations, remote_device_sessions)
+                                mail_addresses, mail_changes, mail_decisions, mail_held, mail_open_limits, mail_outbox,
+                                mail_peer_refs, mail_pins, mail_retired_keys,
+                                remote_access_authorizations, remote_device_sessions, state_meta)
     from sqlalchemy import select
     from storage.db import get_cached_sqlite_engine
     from storage.importer import ensure_sqlite_state
@@ -265,6 +267,19 @@ def _advance(record, *, open_source=None):
         with get_cached_sqlite_engine().begin() as conn:
             generations = set(conn.scalars(select(remote_device_sessions.c.binding).distinct()))
             conn.execute(remote_access_authorizations.delete())
+            conn.execute(state_meta.delete().filter_by(key="mail.exchange"))
+            # A new pairing must not inherit correspondents, wire references
+            # or delivery work. Replay decisions follow the key in artifacts.
+            # Keep a detached receipt with the local history, never an address,
+            # key, binding or retry payload. A replay of reset is idempotent.
+            conn.execute(mail_outbox.update().where(mail_outbox.c.state.in_(("waiting", "held")))
+                         .values(state="failed", reason="pairing_reset"))
+            conn.execute(mail_outbox.update().where(mail_outbox.c.backend_origin.is_not(None)).values(
+                backend_origin=None, local_instance_id=None, peer_json=None, target_id=None,
+                wire_parent=None, wire_thread=None))
+            for table in (mail_addresses, mail_changes, mail_held, mail_open_limits,
+                          mail_peer_refs, mail_pins, mail_retired_keys):
+                conn.execute(table.delete())
         for generation in generations | {record['registry']}:
             epoch = pairing_epoch(cfg) if generation == record['registry'] else None
             device_registry.retire_binding(generation, epoch=epoch, now=int(time.time()))
@@ -296,6 +311,11 @@ def _advance(record, *, open_source=None):
             for path in (remote._pending_pairing_path(), personal_claims._marker(), personal_claims._marker(True),
                          binding_health._path(), local._identity_path(), browser_key_path(), mail_key_path()):
                 path.unlink(missing_ok=True)
+            # Never forget admissions while their receive key still exists.
+            # Both steps replay under the same sealed reset: even a crash after
+            # unlink cannot admit a new pairing before this commit succeeds.
+            with get_cached_sqlite_engine().begin() as conn:
+                conn.execute(mail_decisions.delete())
     elif phase == 'address':
         instance_address._state_path().unlink(missing_ok=True)
         with get_cached_sqlite_engine().begin() as conn:
