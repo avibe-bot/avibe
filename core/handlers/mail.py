@@ -53,16 +53,6 @@ def _resolve_send_target(to: str, current_label: str) -> tuple[str, Address | No
     return to, None
 
 
-def _parse_incoming_sender(from_addr: str) -> Address:
-    bot, at, domain = from_addr.partition("@")
-    if not at or not domain.endswith(_SUFFIX):
-        raise MailError("invalid_address")
-    label = domain.removesuffix(_SUFFIX)
-    if not _LABEL.fullmatch(label) or not is_valid_handle(bot):
-        raise MailError("invalid_address")
-    return Address(bot, label)
-
-
 def _error_response(exc: Exception) -> dict:
     if isinstance(exc, MailError):
         details = {}
@@ -79,13 +69,13 @@ def _error_response(exc: Exception) -> dict:
 def _deliver_remote(
     exchange: Any,
     session_id: str,
-    target: Address,
+    target: Address | None,
+    fallback_to_addr: str,
     subject: str,
     body: str,
     reply_to: str | None,
     verb: str,
 ) -> dict:
-    to_addr = str(target)
     if exchange is None:
         return {
             "schema_version": 1,
@@ -93,7 +83,7 @@ def _deliver_remote(
             "kind": "error",
             "code": "no_exchange",
             "outcome": "no_exchange",
-            "to_addr": to_addr,
+            "to_addr": fallback_to_addr,
         }
     try:
         outcome_result = exchange.send(session_id, target, subject, body, reply_to=reply_to)
@@ -101,6 +91,7 @@ def _deliver_remote(
         return _error_response(exc)
     code = outcome_result.outcome.value
     letter_id = outcome_result.row_id or outcome_result.letter_id
+    to_addr = getattr(outcome_result, "to_addr", None) or fallback_to_addr
     if code in NON_ERROR_OUTCOMES:
         payload = {"schema_version": 1, "ok": True, "kind": f"mail.{verb}", "outcome": code, "to_addr": to_addr}
         if letter_id:
@@ -143,7 +134,9 @@ def _execute(store: MailStore, session_id: str, args: Namespace, *, exchange: An
     # consume stdin here, even for a hand-written control request.
     if args.body is None or args.body_file is not None or args.body_stdin:
         raise MailError("invalid_body")
+    is_remote = False
     remote: Address | None = None
+    fallback_to_addr = ""
     if verb == "reply":
         parents = store.list_for(bot, letter_id=args.id)
         if not parents:
@@ -154,24 +147,29 @@ def _execute(store: MailStore, session_id: str, args: Namespace, *, exchange: An
         if parent.route == "local":
             to, reply_to = parent.from_bot, parent.id
         elif parent.route == "incoming":
-            remote = _parse_incoming_sender(parent.from_addr)
-            to, reply_to = str(remote), parent.id
+            is_remote = True
+            fallback_to_addr = parent.from_addr
+            to, reply_to = parent.from_addr, parent.id
         else:
             raise MailError("not_found")
     else:
         config = store.config or V2Config.load(recover=False)
         store = MailStore(store.engine, config)
         to, remote = _resolve_send_target(args.to, instance_label(config))
+        if remote is not None:
+            is_remote = True
+            fallback_to_addr = str(remote)
         subject, reply_to = args.subject, args.reply_to
-    if remote is not None:
+    if is_remote:
         if defer_remote:
             async def _finish() -> dict:
                 return await asyncio.to_thread(
-                    _deliver_remote, exchange, session_id, remote, subject, args.body, reply_to, verb,
+                    _deliver_remote,
+                    exchange, session_id, remote, fallback_to_addr, subject, args.body, reply_to, verb,
                 )
 
             return _finish
-        return _deliver_remote(exchange, session_id, remote, subject, args.body, reply_to, verb)
+        return _deliver_remote(exchange, session_id, remote, fallback_to_addr, subject, args.body, reply_to, verb)
     sent = store.create(session_id, to, subject, args.body, reply_to=reply_to)
     mail_notice.notify_arrival(store.engine, sent.to_bot)
     return {"id": sent.id, "message_id": sent.message_id, "hops": sent.hops}

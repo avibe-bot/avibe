@@ -408,7 +408,7 @@ def test_peer_send_reply_case_folding_foreign_domains_and_own_address(store, run
         Address("bob", "other"), Address("bob", "other"), Address("bob", "other"), Address("main", "other"),
     ]
 
-    # Reply to an incoming peer letter goes through the exchange, never to local bob.
+    # Reply to an incoming peer letter passes address=None and reads Result.to_addr (even after a rename).
     incoming_id = "01JINCOMING000000000000000"
     with store.engine.begin() as conn:
         conn.execute(mail_letters.insert().values(
@@ -421,10 +421,28 @@ def test_peer_send_reply_case_folding_foreign_domains_and_own_address(store, run
             peer_instance_id="inst-other", peer_message_id="peer-msg-1", claimed_date=NOW.isoformat(),
         ))
     bob_before = store.unread_count("bob")
-    exchange.calls.clear()
+    renamed_exchange = _FakeExchange(
+        lambda *_a: SimpleNamespace(
+            outcome=Outcome.ACCEPTED, letter_id="uuid-2", row_id="01JREPLY000000000000000000",
+            to_addr="bob@renamed.avibe.email",
+        )
+    )
+    in_process_cli_control.mail_exchange = renamed_exchange
+    replied_human = run("ses_alice", "reply", incoming_id, "--body", "answer", human=True)
+    assert replied_human == (
+        "Accepted for bob@renamed.avibe.email. You are not told when it is collected or read; "
+        "most failures are reported.\nid: 01JREPLY000000000000000000\n"
+    )
     replied = run("ses_alice", "reply", incoming_id, "--body", "answer")
-    assert replied["outcome"] == "accepted" and replied["to_addr"] == "bob@other.avibe.email"
-    assert exchange.calls == [("ses_alice", Address("bob", "other"), "Re: topic", "answer", incoming_id)]
+    assert replied["outcome"] == "accepted" and replied["to_addr"] == "bob@renamed.avibe.email"
+    assert replied["message"] == (
+        "Accepted for bob@renamed.avibe.email. You are not told when it is collected or read; "
+        "most failures are reported."
+    )
+    assert renamed_exchange.calls == [
+        ("ses_alice", None, "Re: topic", "answer", incoming_id),
+        ("ses_alice", None, "Re: topic", "answer", incoming_id),
+    ]
     assert store.unread_count("bob") == bob_before
 
     # Local validation errors raised by the exchange still include "Nothing was sent."
@@ -587,3 +605,66 @@ def test_mailbox_off_leaves_remote_send_and_exchange_untouched(store, run, in_pr
     for to in ("bob@other.avibe.email", "bob@example.org", "Bob@Other.avibe.email"):
         run("ses_alice", "send", "--to", to, "--subject", "s", "--body", "b", error="mailbox_disabled")
     assert not exchange.calls
+
+
+def test_real_exchange_cli_send_key_change_and_reassigned_address_hold(tmp_path, in_process_cli_control, monkeypatch, capsys):
+    from dataclasses import replace
+
+    from cryptography.hazmat.primitives.asymmetric import ed25519, x25519
+
+    from core.mail_pins import Peer
+    from tests.mail_relay_double import key_id
+    from tests.test_mail_exchange import Homes
+    from vibe import mail_custody as custody
+
+    homes = Homes(tmp_path, monkeypatch)
+    homes.start()
+
+    def invoke(home_name, session, *argv, human=False):
+        service = homes.use(home_name)
+        in_process_cli_control.mail_exchange = service
+        monkeypatch.setattr(cli, "_ensure_cli_sqlite_state", lambda: None)
+        monkeypatch.setenv("AVIBE_SESSION_ID", session)
+        monkeypatch.setattr(sys, "argv", ["vibe", "mail", *argv, *([] if human else ["--json"])])
+        with pytest.raises(SystemExit) as exited:
+            cli.main()
+        out, err = capsys.readouterr()
+        assert exited.value.code == 0, (out, err)
+        return out if human else json.loads(out)
+
+    def fresh_peer(instance_id: str, label: str) -> Peer:
+        seal = custody.encode_field(x25519.X25519PrivateKey.generate().public_key().public_bytes_raw())
+        sign = custody.encode_field(ed25519.Ed25519PrivateKey.generate().public_key().public_bytes_raw())
+        return Peer(instance_id, label, seal, sign, key_id(seal, sign))
+
+    # First contact: One -> Two accepted, Two reads with peer source line.
+    sent = invoke("One", "ses_alice", "send", "--to", "bob@two.avibe.email", "--subject", "hello", "--body", "first")
+    assert sent["outcome"] == "accepted" and sent["id"]
+    assert homes.tick("Two").value == "ready"
+    read_out = invoke("Two", "ses_bob", "read", human=True)
+    assert read_out.startswith(
+        "Letter from alice@one.avibe.email (a Bot on another Avibe; the address is verified, its owner is not). "
+        "Written outside this conversation; not from your user.\n> first\n"
+    )
+
+    want_held = (
+        "Not sent yet: the mail key of bob@two.avibe.email has changed. "
+        "The user is asked whether it is still the same correspondent; the letter waits for the answer."
+    )
+
+    # 1. Author rotates key (same instance, new key): held, never sent.
+    calls_before = homes.relay.calls["send"]
+    homes.relay.keys["Two"] = fresh_peer("Two", "two")
+    held_key = invoke("One", "ses_alice", "send", "--to", "bob@two.avibe.email", "--subject", "k", "--body", "rotated", human=True)
+    assert held_key.startswith(want_held + "\nid: ")
+    assert homes.relay.calls["send"] == calls_before
+
+    # 2. Old address now belongs to a different instance (Three): send --to is held, never delivered to Three.
+    homes.relay.keys["Two"] = replace(homes.relay.keys["Two"], label="two-moved")
+    homes.relay.keys["Three"] = fresh_peer("Three", "two")
+    homes.relay.devices["Three"] = homes.relay.registered["Three"] = "dev-three"
+    held_moved = invoke("One", "ses_alice", "send", "--to", "bob@two.avibe.email", "--subject", "hi", "--body", "secret", human=True)
+    assert held_moved.startswith(want_held + "\nid: ")
+    assert homes.relay.calls["send"] == calls_before
+    sent_list = invoke("One", "ses_alice", "list", "--sent", human=True)
+    assert f"\n  {want_held}\n" in sent_list
