@@ -134,6 +134,8 @@ class Outgoing:
     reason: str | None
     queued_at: str
     row_id: str
+    waiting_since: str
+    attempted_at: str | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -152,13 +154,14 @@ def _history(conn: Connection, query, *, full: bool = False) -> list[Envelope]:
     status = {}
     c = mail_outbox.c
     for start in range(0, len(ids), 500):
-        receipts = conn.execute(select(c.state, c.reason, c.queued_at, c.row_id).where(c.row_id.in_(ids[start:start + 500])))
+        receipts = conn.execute(select(c.state, c.reason, c.queued_at, c.row_id, c.waiting_since, c.attempted_at)
+                                .where(c.row_id.in_(ids[start:start + 500])))
         status.update((r.row_id, Outgoing(*r)) for r in receipts)
     result = []
     for row in rows:
         if row.route == "outgoing":
             cls = OutgoingLetter if full else OutgoingEnvelope
-            receipt = status.get(row.id, Outgoing("failed", "missing_receipt", row.date, row.id))
+            receipt = status.get(row.id, Outgoing("failed", "missing_receipt", row.date, row.id, row.date))
             result.append(cls(**_project(row), outgoing=receipt))
         else:
             result.append((Letter if full else Envelope)(**_project(row)))

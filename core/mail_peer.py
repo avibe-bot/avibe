@@ -184,6 +184,7 @@ class PeerMailStore:
         if change := check_pin(conn, self.binding, self.local_label, peer):
             kept = mail_holds.keep(conn, change, opened.recipient_key_id, opened.letter_id, sealed, now)
             return Decision("held" if kept else "dropped")
+        mail_holds.mark_ready(conn, self.binding, peer, now)
         return self._store(conn, peer, value, now)
 
     def _store(self, conn: Connection, peer: Peer, value: Content, now: datetime) -> Decision:
@@ -308,14 +309,16 @@ class PeerMailStore:
             # Freeze wire references so purging the parent cannot change a retry.
             change = check_pin(conn, self.binding, self.local_label, peer)
             state = "held" if change else "waiting"
-            view = mail.OutgoingEnvelope(**asdict(envelope), outgoing=Outgoing(state, None, envelope.date, uid))
+            status = Outgoing(state, None, envelope.date, uid, waiting_since=envelope.date)
+            view = mail.OutgoingEnvelope(**asdict(envelope), outgoing=status)
             queued = Queued(str(uuid4()), view, state)
             conn.execute(letters.insert().values(asdict(envelope) | dict(
                 body=body, to_bot=qualified, peer_instance_id=peer.instance_id,
             )))
             conn.execute(outbox.insert().values(
                 **asdict(self.binding), letter_id=queued.letter_id, row_id=uid, state=queued.state,
-                target_id=peer.instance_id, queued_at=envelope.date, peer_json=json.dumps(asdict(peer)),
+                target_id=peer.instance_id, queued_at=envelope.date, waiting_since=envelope.date,
+                peer_json=json.dumps(asdict(peer)),
                 wire_parent=wire_parent, wire_thread=wire_thread,
             ))
             return queued
@@ -324,7 +327,7 @@ class PeerMailStore:
         """No Session means the trusted exchange service, not an anonymous Bot."""
         with self.store._connection() as conn:
             c = outbox.c
-            query = select(c.state, c.reason, c.queued_at, c.row_id).where(
+            query = select(c.state, c.reason, c.queued_at, c.row_id, c.waiting_since, c.attempted_at).where(
                 c.letter_id == letter_id,
                 (c.backend_origin.is_(None) | ((c.backend_origin == self.binding.backend_origin) &
                  (c.local_instance_id == self.binding.local_instance_id))),
@@ -383,6 +386,12 @@ class PeerMailStore:
                 letter.from_bot, letter.to_bot.partition("@")[0], letter.subject, letter.date, letter.hops,
                 letter.message_id, row.wire_parent, row.wire_thread, letter.body,
             ))
+
+    def attempting(self, letter_id: str) -> None:
+        """Commit the first attempt just before the relay call, not on prepare or seal."""
+        with self.store._connection(write=True) as conn:
+            conn.execute(outbox.update().filter_by(**asdict(self.binding), letter_id=letter_id, state="waiting",
+                         attempted_at=None).values(attempted_at=mail._now().isoformat()))
 
     def finish(self, letter_id: str, *, reason: str | None = None) -> None:
         """Relay acceptance, or a terminal failure (including a later failure note)."""

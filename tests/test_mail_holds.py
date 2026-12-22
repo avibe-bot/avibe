@@ -43,10 +43,10 @@ def test_block_fails_queued_work_survives_rotation_and_undo_releases_only_matchi
     assert client.has_held(HOME.key_id) and not client.has_held("different")
     _at(monkeypatch, days=3)
     with pytest.raises(MailError, match="stale_change"):
-        owner.unblock(question.instance_id, question.key_id, NEXT)
+        owner.unblock(question.instance_id, question.key_id, question.change.current.label, NEXT)
     current, = owner.questions()
     assert current.key_id == NEXT.key_id and not current.blocked
-    only, = owner.approve(current.instance_id, current.key_id, NEXT)
+    only, = owner.approve(current.instance_id, current.key_id, current.change.current.label, NEXT)
     assert only.sender == NEXT and only.sealed == b"opaque" and only.letter_id == opened.letter_id
     assert client.ready_holds(BOB.instance_id) == [only] and not client.pending()
     assert client.release(opened, _frame(HEADER), sealed=b"different") is None
@@ -79,9 +79,9 @@ def test_instance_block_leaves_the_former_owner_and_a_third_claimant_independent
     assert _receive(client, third).action == "held"
     assert {q.instance_id: q.blocked for q in owner.questions()} == {OTHER.instance_id: True, "third": False}
     with pytest.raises(MailError, match="stale_change"):
-        owner.unblock(question.instance_id, question.key_id, renamed)
-    assert [h.sender for h in owner.unblock(question.instance_id, question.key_id, OTHER)] == [OTHER, OTHER]
-    assert len(owner.approve(third.instance_id, third.key_id, third)) == 1
+        owner.unblock(question.instance_id, question.key_id, question.change.current.label, renamed)
+    assert [h.sender for h in owner.unblock(question.instance_id, question.key_id, question.change.current.label, OTHER)] == [OTHER, OTHER]
+    assert len(owner.approve(third.instance_id, third.key_id, third.label, third)) == 1
 
 
 def test_former_local_label_is_not_first_contact(client):
@@ -93,7 +93,7 @@ def test_former_local_label_is_not_first_contact(client):
     owner = _owner(after)
     question, = owner.questions()
     assert question.change.former_local
-    assert len(owner.approve(question.instance_id, question.key_id, stranger)) == 1
+    assert len(owner.approve(question.instance_id, question.key_id, question.change.current.label, stranger)) == 1
     assert after.pending() and _receive(after, stranger).action == "stored"
 
 
@@ -104,12 +104,51 @@ def test_stale_no_is_safe_and_unblock_without_a_directory_record_never_pins(clie
     _receive(client, first)
     _receive(client, second)
     owner = _owner(client)
-    owner.approve(first.instance_id, first.key_id, first)
+    owner.approve(first.instance_id, first.key_id, first.label, first)
     owner.block(second.instance_id)  # Previous owner is no longer the one in the question.
-    assert owner.unblock(second.instance_id, second.key_id, None) == []
+    assert owner.unblock(second.instance_id, second.key_id, second.label, None) == []
     assert not owner.questions() and not client.ready_holds(second.instance_id)
     assert _receive(client, second).action == "held"
     assert owner.questions()[0].change.previous_address_owner == first
+
+
+@pytest.mark.parametrize("undo", [False, True])
+def test_answer_never_approves_an_unseen_reassigned_label(client, undo):
+    _receive(client, OTHER)
+    _receive(client, BOB)
+    _receive(client, ROTATED)
+    owner = _owner(client)
+    shown, = owner.questions()
+    if undo:
+        owner.block(shown.instance_id)
+    moved = replace(ROTATED, label=OTHER.label)
+    answer = owner.unblock if undo else owner.approve
+    with pytest.raises(MailError, match="stale_change"):
+        answer(shown.instance_id, shown.key_id, shown.change.current.label, moved)
+    assert not client.ready_holds()
+    current, = owner.questions()
+    assert not current.blocked and current.change.previous_address_owner == OTHER
+    hold, = owner.approve(current.instance_id, current.key_id, current.change.current.label, moved)
+    assert hold.sender == moved
+
+
+def test_ordinary_delivery_after_offline_undo_recovers_only_matching_unexpired_holds(client, monkeypatch):
+    _receive(client, BOB)
+    old = replace(OTHER, label=BOB.label)
+    _receive(client, old)
+    owner = _owner(client)
+    owner.block(old.instance_id)
+    _at(monkeypatch, days=1)
+    matching = _opened(old)
+    _receive(client, old, opened=matching)
+    _receive(client, replace(NEXT, instance_id=old.instance_id))
+    owner.unblock(old.instance_id, old.key_id, old.label, None)
+    assert not client.ready_holds()
+    _at(monkeypatch, days=14)
+    assert _receive(client, OTHER).action == "stored"
+    hold, = client.ready_holds()
+    assert hold.letter_id == matching.letter_id and hold.sender == OTHER
+    assert client.release(matching, _frame(HEADER), sealed=hold.sealed).action == "stored"
 
 
 def test_no_starts_fourteen_days_for_old_holds_and_new_arrivals_get_their_own_clock(client, monkeypatch):
@@ -134,9 +173,9 @@ def test_recover_approved_holds_after_newer_pin_or_bot_disappears(client):
     first, second = _opened(ROTATED), _opened(ROTATED)
     _receive(client, ROTATED, opened=first)
     _receive(client, ROTATED, opened=second, to_bot="bob")
-    owner.approve(BOB.instance_id, ROTATED.key_id, ROTATED)
+    owner.approve(BOB.instance_id, ROTATED.key_id, ROTATED.label, ROTATED)
     pending = client.queue("ses_alice", NEXT, "bob", "", "")
-    owner.approve(BOB.instance_id, NEXT.key_id, replace(NEXT, label="present"))
+    owner.approve(BOB.instance_id, NEXT.key_id, NEXT.label, replace(NEXT, label="present"))
     assert client.status(pending.letter_id).state == "waiting"
     restarted = PeerMailStore(client.store, BINDING, HOME.label)
     ready = {h.letter_id: h for h in restarted.ready_holds()}
@@ -172,7 +211,7 @@ def test_rejected_reopen_only_ends_the_exact_approved_hold(client):
     first, second = _opened(ROTATED), _opened(ROTATED)
     for opened in (first, second):
         _receive(client, ROTATED, opened=opened)
-    hold, other = _owner(client).approve(BOB.instance_id, ROTATED.key_id, ROTATED)
+    hold, other = _owner(client).approve(BOB.instance_id, ROTATED.key_id, ROTATED.label, ROTATED)
     for stale in (replace(hold, sealed=b"other"), replace(hold, binding=replace(BINDING, local_instance_id="else")),
                   replace(hold, sender=NEXT), replace(hold, letter_id=second.letter_id)):
         client.reject_hold(stale)
@@ -183,6 +222,26 @@ def test_rejected_reopen_only_ends_the_exact_approved_hold(client):
     assert client.release(first, _frame(HEADER), sealed=hold.sealed).action == "stored"
     client.reject_hold(hold)
     assert _receive(client, ROTATED, opened=first).action == "stored"
+
+
+def test_owner_release_restarts_wait_but_never_erases_a_prior_relay_attempt(client, monkeypatch):
+    queued = client.queue("ses_alice", BOB, "bob", "", "")
+    key = queued.letter_id
+    assert client.prepare(key, BOB)
+    assert client.status(key) == queued.envelope.outgoing
+    assert client.status(key).waiting_since == NOW.isoformat() and client.status(key).attempted_at is None
+    _at(monkeypatch, minutes=1)
+    client.attempting(key)
+    assert client.prepare(key, ROTATED) is None
+    _at(monkeypatch, days=2)
+    _owner(client).approve(BOB.instance_id, ROTATED.key_id, ROTATED.label, ROTATED)
+    assert client.prepare(key, ROTATED)
+    client.attempting(key)
+    status = client.status(key, session_id="ses_alice")
+    assert status.state == "waiting" and status.queued_at == NOW.isoformat()
+    assert status.waiting_since == (NOW + timedelta(days=2)).isoformat()
+    assert status.attempted_at == (NOW + timedelta(minutes=1)).isoformat()
+    assert client.store.log(full=True)[0].outgoing == status
 
 
 def test_newest_acceptance_excludes_failed_letters_and_other_bindings(client, monkeypatch):
@@ -257,9 +316,9 @@ def _check_transitions(client, directory, opened, scratch):
         owner = _owner(yes)
         if peer.key_id != q.key_id:
             with pytest.raises(MailError, match="stale_change"):
-                owner.approve(instance_id, q.key_id, peer)
+                owner.approve(instance_id, q.key_id, q.change.current.label, peer)
             q = next(x for x in owner.questions() if x.instance_id == instance_id)
-        owner.approve(instance_id, q.key_id, peer)
+        owner.approve(instance_id, q.key_id, q.change.current.label, peer)
         assert not any(x.instance_id == instance_id for x in owner.questions())
         with scratch.connect() as conn:
             assert not conn.execute(select(models.mail_outbox).filter_by(target_id=instance_id, state="held")).first()
@@ -270,13 +329,24 @@ def _check_transitions(client, directory, opened, scratch):
 @pytest.mark.parametrize("seed", [6093, 138])
 def test_generated_correspondence_remains_answerable_after_each_restart(client, monkeypatch, seed):
     rng = Random(seed)
-    directory = {p.instance_id: p for p in (BOB, OTHER, replace(NEXT, instance_id="third", label="third"))}
+    directory = {p.instance_id: p for p in (BOB, OTHER)}
     for peer in directory.values():
         _receive(client, peer)
     opened = {}
     scratch = create_engine("sqlite://")
     actions = ["rename", "take", "return", "rotate", "in", "out", "yes", "no", "undo"]
     try:
+        # First contact at a taken label, then a free rename before the owner
+        # answers. Rotate silently so the next yes has to refresh the question.
+        third = replace(NEXT, instance_id="third", label=BOB.label)
+        for peer in (third, replace(third, label="third")):
+            directory[peer.instance_id] = peer
+            facts = _opened(peer)
+            opened[facts.letter_id] = facts
+            assert _receive(client, peer, opened=facts).action == "held"
+            _check_transitions(client, directory, opened, scratch)
+        directory["third"] = replace(directory["third"], seal_key="seal", sign_key="sign", key_id="changed")
+        _check_transitions(client, directory, opened, scratch)
         for step in range(5 * len(actions)):
             if step % len(actions) == 0:
                 rng.shuffle(actions)
@@ -294,9 +364,9 @@ def test_generated_correspondence_remains_answerable_after_each_restart(client, 
                     record = peer if action == "yes" or rng.randrange(2) else None
                     if record and q.key_id != record.key_id:
                         with pytest.raises(MailError, match="stale_change"):
-                            answer(q.instance_id, q.key_id, record)
+                            answer(q.instance_id, q.key_id, q.change.current.label, record)
                     else:
-                        answer(q.instance_id, q.key_id, record)
+                        answer(q.instance_id, q.key_id, q.change.current.label, record)
             else:
                 peer = rng.choice(list(directory.values()))
                 if action == "rotate":
@@ -307,7 +377,9 @@ def test_generated_correspondence_remains_answerable_after_each_restart(client, 
                     target = rng.choice([OTHER.instance_id, "third"]) if action == "take" else BOB.instance_id
                     peer = replace(directory[target], label=BOB.label)
                 directory[peer.instance_id] = peer
-                if action == "out":
+                if action == "rotate" and rng.randrange(2):
+                    pass  # Only the directory changed; the card still shows the old key.
+                elif action == "out":
                     if any(q.blocked and q.instance_id == peer.instance_id for q in owner.questions()):
                         with pytest.raises(MailError, match="blocked"):
                             client.queue("ses_alice", peer, "bob", "", "")
@@ -337,7 +409,8 @@ def test_decisions_require_an_explicit_owner_outside_sessions(client):
             caller.block(question.instance_id)
     for authority in (None, AuthorizationContext(instance_role="member")):
         with pytest.raises(PermissionError):
-            MailOwner(client.store, BINDING, HOME.label, authority=authority, session_id="").approve(question.instance_id, question.key_id, ROTATED)
+            caller = MailOwner(client.store, BINDING, HOME.label, authority=authority, session_id="")
+            caller.approve(question.instance_id, question.key_id, question.change.current.label, ROTATED)
     with pytest.raises(MailError, match="owner_only"):
         foreign = AuthorizationContext(instance_role="owner", instance_access_source="owner", subject="owner",
                                        is_remote=True, instance_id="foreign")
@@ -365,7 +438,7 @@ def test_hold_caps_are_private_per_peer_and_replay_never_double_counts(client, m
     assert not client.expire_holds()  # Unanswered, so no clock yet.
     question = next(q for q in owner.questions() if q.change.current == ROTATED)
     assert question.held_count == count + 1
-    assert len(owner.approve(question.instance_id, question.key_id, ROTATED)) == count
+    assert len(owner.approve(question.instance_id, question.key_id, question.change.current.label, ROTATED)) == count
     client.store.purge(1)
     assert _receive(client, ROTATED, opened=opened) == Decision("dropped")
     assert owner.dropped(BOB.instance_id) == 1
@@ -376,7 +449,7 @@ def test_prepare_observes_an_approved_rotation_and_joins_replies_before_send_res
     _receive(client, ROTATED)
     owner = _owner(client)
     question, = owner.questions()
-    owner.approve(question.instance_id, question.key_id, ROTATED)
+    owner.approve(question.instance_id, question.key_id, question.change.current.label, ROTATED)
     assert client.prepare(waiting.letter_id, ROTATED)
     assert not owner.questions()
     reply = _receive(client, ROTATED, in_reply_to=waiting.envelope.message_id)

@@ -68,6 +68,16 @@ def keep(conn: Connection, change: PinChange, recipient_key_id: str, letter_id: 
     return True
 
 
+def mark_ready(conn: Connection, binding: Binding, peer: Peer, now: datetime) -> None:
+    """The same keys can regain trust by ordinary delivery after a block was lifted offline."""
+    # At most 100. Never revive expired work, or revoke an earlier approval.
+    rows = select(held.c.sequence, held.c.change_json).filter_by(**asdict(binding), sender_id=peer.instance_id).where(
+        (held.c.state == "pending") | (held.c.expires_at > now.isoformat()))
+    matching = [r.sequence for r in conn.execute(rows) if PinChange.decode(r.change_json).current.keys() == peer.keys()]
+    if matching:
+        conn.execute(held.update().where(held.c.sequence.in_(matching)).values(state="ready", expires_at=None))
+
+
 def ready(conn: Connection, binding: Binding, sender_id: str | None = None, *, sequence: int | None = None) -> list[Hold]:
     # Ready certifies the *original* signed pair, even after another rotation.
     # Only the displayed label tracks the current pin. SQLite assigns sequence
@@ -143,19 +153,19 @@ class MailOwner:
             conn.execute(outbox.update().filter_by(**scope, target_id=instance_id).where(
                 outbox.c.state.in_(("held", "waiting"))).values(state="failed", reason=BLOCKED))
 
-    def approve(self, instance_id: str, shown_key_id: str, directory: Peer) -> list[Hold]:
-        return self._accept(instance_id, shown_key_id, directory, "pending")
+    def approve(self, instance_id: str, shown_key_id: str, shown_label: str, directory: Peer) -> list[Hold]:
+        return self._accept(instance_id, shown_key_id, shown_label, directory, "pending")
 
-    def unblock(self, instance_id: str, shown_key_id: str, directory: Peer | None) -> list[Hold]:
+    def unblock(self, instance_id: str, shown_key_id: str, shown_label: str, directory: Peer | None) -> list[Hold]:
         """With no directory record remove only the block, granting no new trust."""
         if directory is not None:
-            return self._accept(instance_id, shown_key_id, directory, BLOCKED)
+            return self._accept(instance_id, shown_key_id, shown_label, directory, BLOCKED)
         self._authorize()
         with self.store._connection(write=True) as conn:
             conn.execute(changes.delete().filter_by(**asdict(self.binding), instance_id=instance_id, state=BLOCKED))
         return []
 
-    def _accept(self, instance_id: str, shown_key_id: str, directory: Peer, state: str) -> list[Hold]:
+    def _accept(self, instance_id: str, shown_key_id: str, shown_label: str, directory: Peer, state: str) -> list[Hold]:
         self._authorize()
         with self.store._connection(write=True) as conn:
             validate_peer(directory, self.binding, self.local_label)
@@ -164,7 +174,10 @@ class MailOwner:
             if not key_id or directory.instance_id != instance_id:
                 raise MailError("stale_change")
             change = snapshot(conn, self.binding, directory)
-            if shown_key_id == key_id == directory.key_id:
+            # Only a free or already owned label is a harmless rename. A fresh
+            # claim on somebody else's address needs its own visible question.
+            unseen_move = change.moved and directory.label != shown_label
+            if shown_key_id == key_id == directory.key_id and not unseen_move:
                 _install(conn, change)  # Also checks both halves against retired keys.
                 conn.execute(changes.delete().filter_by(**scope))
                 return self._release(conn, directory)
@@ -178,15 +191,10 @@ class MailOwner:
         sender = directory.instance_id
         now = mail._now()
         expire(conn, self.binding, now, sender)
-        # At most 100. Do not revoke earlier approvals on a later rotation.
-        rows = conn.execute(select(held.c.sequence, held.c.change_json, held.c.expires_at)
-                            .filter_by(**scope, sender_id=sender).where(held.c.state != "ready")).all()
-        for row in rows:
-            signed = PinChange.decode(row.change_json).current
-            release = signed.keys() == directory.keys()
-            until = row.expires_at or (now + RETENTION).isoformat()
-            conn.execute(held.update().filter_by(sequence=row.sequence).values(
-                state="ready" if release else "aging", expires_at=None if release else until))
+        mark_ready(conn, self.binding, directory, now)
+        # Superseded keys get a deadline; already aging letters keep theirs.
+        conn.execute(held.update().filter_by(**scope, sender_id=sender, state="pending").values(
+            state="aging", expires_at=(now + RETENTION).isoformat()))
         conn.execute(outbox.update().filter_by(**scope, target_id=sender, state="held").values(
-            state="waiting", peer_json=json.dumps(asdict(directory))))
+            state="waiting", waiting_since=now.isoformat(), peer_json=json.dumps(asdict(directory))))
         return ready(conn, self.binding, sender)

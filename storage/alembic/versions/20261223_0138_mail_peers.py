@@ -72,6 +72,8 @@ def upgrade() -> None:
         sa.Column("letter_id", sa.String(), primary_key=True),
         sa.Column("row_id", sa.String(), nullable=False, unique=True),
         sa.Column("queued_at", sa.String(), nullable=False),
+        sa.Column("waiting_since", sa.String(), nullable=False),
+        sa.Column("attempted_at", sa.String()),
         sa.Column("accepted_at", sa.String()),
         sa.Column("backend_origin", sa.String()),
         sa.Column("local_instance_id", sa.String()),
