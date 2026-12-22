@@ -814,12 +814,20 @@ async def _end_opencode(controller: "Controller", base_session_id: Optional[str]
     return {"ok": True, "action": "ended", "backend": "opencode", "process_killed": outcome == "stopped"}
 
 
+def _quota_stop_enabled(manager: Any) -> bool:
+    from storage.state_switches import quota_auto_continue_enabled
+
+    get_engine = getattr(manager, "_sqlite_engine", None)
+    return callable(get_engine) and quota_auto_continue_enabled(get_engine())
+
+
 async def _settle_workbench_turn(
     controller: "Controller",
     session_id: Optional[str],
     *,
     backend: Optional[str] = None,
     base_session_id: Optional[str] = None,
+    quota_enabled: bool | None = None,
 ) -> Optional[dict[str, Any]]:
     """If a Workbench/chat turn still owns this End/Stop row, stop it through
     ``SessionTurnManager.cancel`` so the turn FSM settles: it interrupts the
@@ -844,10 +852,9 @@ async def _settle_workbench_turn(
             manager, session_id, backend=backend, base_session_id=base_session_id
         ):
             return None
-        from storage.state_switches import quota_auto_continue_enabled
-
-        get_engine = getattr(manager, "_sqlite_engine", None)
-        if callable(get_engine) and quota_auto_continue_enabled(get_engine()):
+        if quota_enabled is None:
+            quota_enabled = _quota_stop_enabled(manager)
+        if quota_enabled:
             result = await manager.cancel(session_id, person_stop=True)
         else:
             result = await manager.cancel(session_id)
@@ -1072,12 +1079,14 @@ async def _stop_active_agent(
     session_id: Optional[str],
     composite_key: Optional[str],
     base_session_id: Optional[str],
+    quota_enabled: bool | None = None,
 ) -> dict[str, Any]:
     settled = await _settle_workbench_turn(
         controller,
         session_id,
         backend=backend,
         base_session_id=base_session_id,
+        quota_enabled=quota_enabled,
     )
     if settled is not None:
         if settled.get("backend") is None and backend:
@@ -1378,40 +1387,50 @@ async def end_running_agent(
         claude_pid = (
             _claude_pid_for(controller, composite_key, base_session_id) if backend == "claude" else None
         )
+        manager = getattr(controller, "session_turns", None)
+        quota_enabled = None
+        # Share the Workbench switch decision with teardown. Do not issue a
+        # second switch query or probe waits when the experiment is disabled.
+        if backend in ("codex", "antigravity") and session_id and manager is not None:
+            try:
+                quota_enabled = _quota_stop_enabled(manager)
+            except Exception:
+                logger.warning("end: could not determine quota Stop policy")
         stop_result = await _stop_active_agent(
             controller,
             backend=backend,
             session_id=session_id,
             composite_key=composite_key,
             base_session_id=base_session_id,
+            quota_enabled=quota_enabled,
         )
         stop_ok = bool(stop_result.get("ok"))
         # The canonical stop interrupts the turn (and releases its runtime gate via
         # the turn's own context — verified in Incus) but does NOT free the rest of
         # the runtime. Finish the teardown so the row clears instead of forcing a
         # second Disconnect.
-        if backend == "codex":
-            # Tear down even when the stop FAILED: a stale-active row whose turn can
-            # no longer be interrupted (app-server died) must still be clearable via
-            # End, otherwise it sticks in the tab forever.
-            teardown = await _end_codex(controller, base_session_id)
-            if isinstance(teardown, dict) and teardown.get("ok"):
-                result = dict(stop_result) if stop_ok else {"ok": True, "action": "ended", "backend": "codex"}
-                if teardown.get("process_killed"):
-                    result["process_killed"] = True
-                return result
-            # The turn may be stopped, but the Session still holds its thread
-            # and its row, so End did not finish: report the teardown failure.
-            return teardown if isinstance(teardown, dict) else stop_result
-
-        if backend == "antigravity":
-            teardown = await _end_antigravity(controller, base_session_id)
-            if isinstance(teardown, dict) and teardown.get("ok"):
-                result = dict(stop_result) if stop_ok else {"ok": True, "action": "ended", "backend": "antigravity"}
-                if teardown.get("process_killed"):
-                    result["process_killed"] = True
-                return result
-            return teardown if isinstance(teardown, dict) else stop_result
+        if backend in ("codex", "antigravity"):
+            # A stale active row must still be clearable when its runtime died.
+            # Freeing that runtime does not retire a durable continuation.
+            end = _end_codex if backend == "codex" else _end_antigravity
+            teardown = await end(controller, base_session_id)
+            if not isinstance(teardown, dict) or not teardown.get("ok"):
+                return teardown if isinstance(teardown, dict) else stop_result
+            result = dict(stop_result)
+            if not stop_ok:
+                can_end = not session_id or manager is None or quota_enabled is False
+                if not can_end:
+                    try:
+                        can_end = await manager.has_quota_wait(session_id) is False
+                    except Exception:
+                        logger.warning("end: quota wait could not be verified after Stop")
+                if can_end:
+                    result = {"ok": True, "action": "ended", "backend": backend}
+                else:
+                    result["error"] = "stop_failed"
+            if teardown.get("process_killed"):
+                result["process_killed"] = True
+            return result
 
         if not stop_ok:
             return stop_result
