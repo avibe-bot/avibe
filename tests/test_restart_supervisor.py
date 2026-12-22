@@ -59,7 +59,7 @@ def test_schedule_restart_spawns_supervisor_and_records_status(monkeypatch, tmp_
         def __exit__(self, *_args):
             events.append("lock-exit")
 
-    monkeypatch.setattr(restart_supervisor, "get_restart_invocation_command", lambda vibe_path=None: ["/bin/vibe", "restart"])
+    monkeypatch.setattr(restart_supervisor, "get_running_vibe_path", lambda vibe_path=None: "/bin/vibe")
     monkeypatch.setattr(restart_supervisor, "get_restart_environment", lambda vibe_path=None: {"PATH": "/bin"})
     monkeypatch.setattr(restart_supervisor, "get_safe_cwd", lambda: str(tmp_path))
     monkeypatch.setattr(restart_supervisor, "_prune_restart_logs", lambda: None)
@@ -134,7 +134,7 @@ def test_schedule_restart_can_use_candidate_python_without_launcher_lock(monkeyp
     assert calls["command"][:4] == [
         str(python),
         "-c",
-        "from vibe.cli import main; main()",
+        "from vibe._fast_cli import main; main()",
         "__restart-supervisor",
     ]
 
@@ -174,7 +174,7 @@ def test_schedule_restart_can_prepare_show_runtime_after_restart(monkeypatch, tm
     paths.ensure_data_dirs()
     calls = {}
 
-    monkeypatch.setattr(restart_supervisor, "get_restart_invocation_command", lambda vibe_path=None: ["/bin/vibe", "restart"])
+    monkeypatch.setattr(restart_supervisor, "get_running_vibe_path", lambda vibe_path=None: "/bin/vibe")
     monkeypatch.setattr(restart_supervisor, "get_restart_environment", lambda vibe_path=None: None)
     monkeypatch.setattr(restart_supervisor, "get_safe_cwd", lambda: str(tmp_path))
     monkeypatch.setattr(restart_supervisor, "_prune_restart_logs", lambda: None)
@@ -201,7 +201,7 @@ def test_the_argv_the_job_builds_is_the_argv_the_entry_point_accepts(monkeypatch
     paths.ensure_data_dirs()
     spawned = {}
 
-    monkeypatch.setattr(restart_supervisor, "get_restart_invocation_command", lambda vibe_path=None: ["/bin/vibe", "restart"])
+    monkeypatch.setattr(restart_supervisor, "get_running_vibe_path", lambda vibe_path=None: "/bin/vibe")
     monkeypatch.setattr(restart_supervisor, "get_restart_environment", lambda vibe_path=None: None)
     monkeypatch.setattr(restart_supervisor, "get_safe_cwd", lambda: str(tmp_path))
     monkeypatch.setattr(restart_supervisor, "_prune_restart_logs", lambda: None)
@@ -286,7 +286,7 @@ def test_schedule_restart_marks_status_failed_when_spawn_fails(monkeypatch, tmp_
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     paths.ensure_data_dirs()
 
-    monkeypatch.setattr(restart_supervisor, "get_restart_invocation_command", lambda vibe_path=None: ["/bin/vibe", "restart"])
+    monkeypatch.setattr(restart_supervisor, "get_running_vibe_path", lambda vibe_path=None: "/bin/vibe")
     monkeypatch.setattr(restart_supervisor, "get_restart_environment", lambda vibe_path=None: None)
     monkeypatch.setattr(restart_supervisor, "get_safe_cwd", lambda: str(tmp_path))
     monkeypatch.setattr(restart_supervisor, "_prune_restart_logs", lambda: None)
@@ -1119,7 +1119,7 @@ def test_schedule_restart_service_scope_adds_flag(monkeypatch, tmp_path):
     paths.ensure_data_dirs()
 
     commands: list[list[str]] = []
-    monkeypatch.setattr(restart_supervisor, "get_restart_invocation_command", lambda vibe_path=None: ["/bin/vibe", "restart"])
+    monkeypatch.setattr(restart_supervisor, "get_running_vibe_path", lambda vibe_path=None: "/bin/vibe")
     monkeypatch.setattr(restart_supervisor, "get_restart_environment", lambda vibe_path=None: {"PATH": "/bin"})
     monkeypatch.setattr(restart_supervisor, "get_safe_cwd", lambda: str(tmp_path))
     monkeypatch.setattr(restart_supervisor, "_prune_restart_logs", lambda: None)
@@ -1223,7 +1223,7 @@ def test_terminal_restart_failure_does_not_block_a_subsequent_attempt(monkeypatc
     )
     spawned = []
 
-    monkeypatch.setattr(restart_supervisor, "get_restart_invocation_command", lambda vibe_path=None: ["/bin/vibe", "restart"])
+    monkeypatch.setattr(restart_supervisor, "get_running_vibe_path", lambda vibe_path=None: "/bin/vibe")
     monkeypatch.setattr(restart_supervisor, "get_restart_environment", lambda vibe_path=None: {"PATH": "/bin"})
     monkeypatch.setattr(restart_supervisor, "get_safe_cwd", lambda: str(tmp_path))
     monkeypatch.setattr(restart_supervisor, "_prune_restart_logs", lambda: None)
@@ -1494,7 +1494,7 @@ def test_schedule_restart_wires_offline_action_arg(monkeypatch, tmp_path):
         def __exit__(self, *_args):
             return None
 
-    monkeypatch.setattr(restart_supervisor, "get_restart_invocation_command", lambda vibe_path=None: ["/bin/vibe", "restart"])
+    monkeypatch.setattr(restart_supervisor, "get_running_vibe_path", lambda vibe_path=None: "/bin/vibe")
     monkeypatch.setattr(restart_supervisor, "get_restart_environment", lambda vibe_path=None: {"PATH": "/bin"})
     monkeypatch.setattr(restart_supervisor, "get_safe_cwd", lambda: str(tmp_path))
     monkeypatch.setattr(restart_supervisor, "_prune_restart_logs", lambda: None)
@@ -1774,7 +1774,7 @@ def test_hand_over_to_service_never_spawns_duplicate_supervisor_for_offline_acti
     monkeypatch.setattr(restart_supervisor, "atomic_upgrade_lock", Lock)
     monkeypatch.setattr(restart_supervisor, "outside_desktop_session", lambda: True)
     monkeypatch.setattr(restart_supervisor, "_job_generation", lambda *args: "generation-2")
-    monkeypatch.setattr(restart_supervisor, "get_restart_invocation_command", lambda vibe_path=None: ["/bin/vibe", "restart"])
+    monkeypatch.setattr(restart_supervisor, "get_running_vibe_path", lambda vibe_path=None: "/bin/vibe")
     monkeypatch.setattr(restart_supervisor, "get_restart_environment", lambda vibe_path=None: {"PATH": "/bin"})
     monkeypatch.setattr(restart_supervisor, "get_safe_cwd", lambda: str(tmp_path))
     monkeypatch.setattr(restart_supervisor, "_prune_restart_logs", lambda: None)

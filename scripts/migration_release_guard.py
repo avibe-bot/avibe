@@ -56,7 +56,9 @@ clean, full-history candidate checkout with only published release refs and test
     (set -eu
      git fetch --tags origin
      PY=$(python -c 'import sys; print(sys.executable)')
-     SHA=$(git rev-parse HEAD); scratch=$(mktemp -d)
+     SHA=$(git rev-parse HEAD)
+     scratch=$(mktemp -d "${TMPDIR:-/tmp}/avibe-candidate.XXXXXX")
+     trap 'status=$?; cd / && rm -rf -- "$scratch" || true; exit "$status"' EXIT
      git clone --quiet --shared . "$scratch/candidate"
      cd "$scratch/candidate"
      git checkout --quiet --detach "$SHA"

@@ -59,6 +59,7 @@ DEFAULT_LONG_POLL_TIMEOUT_MS = 35_000
 DEFAULT_LONG_POLL_TIMEOUT_GRACE_MS = 5_000
 DEFAULT_API_TIMEOUT_MS = 15_000
 DEFAULT_CONFIG_TIMEOUT_MS = 10_000
+NOTIFY_STOP_TIMEOUT_MS = 1_500
 DEFAULT_QR_FETCH_TIMEOUT_MS = 30_000
 
 # WeChat's iLink gateway validates the client metadata against the OpenClaw
@@ -381,7 +382,7 @@ async def notify_stop(
         "ilink/bot/msg/notifystop",
         {},
         token=token,
-        timeout_ms=DEFAULT_CONFIG_TIMEOUT_MS,
+        timeout_ms=NOTIFY_STOP_TIMEOUT_MS,
     )
 
 

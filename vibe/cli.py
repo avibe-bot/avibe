@@ -13148,6 +13148,10 @@ _CLI_MAINTENANCE_LOCK_HELD_MESSAGE = (
 )
 
 
+class _ServiceExitedDuringStart(RuntimeError):
+    """The service exited during the readiness wait, after launch."""
+
+
 def cmd_start(
     *,
     open_browser: bool | None = None,
@@ -13352,11 +13356,7 @@ def cmd_start(
         else:
             detail = runtime.service_exited_detail(service_pid)
             runtime.write_status("error", detail, service_pid, ui_pid)
-            failure = runtime.service_start_failure(service_pid)
-            raise RuntimeError(
-                failure["detail"] if failure
-                else f"Vibe service process pid={service_pid} exited before acquiring the service lock"
-            )
+            raise _ServiceExitedDuringStart(detail)
 
         ui_url = _local_ui_url(config)
 
@@ -13667,9 +13667,18 @@ def cmd_desktop_notifications(limit: int) -> int:
     return 0
 
 
+def _start_from_cli(**kwargs) -> int:
+    try:
+        return cmd_start(**kwargs)
+    except _ServiceExitedDuringStart as exc:
+        # cmd_start has already rolled back both children it owned.
+        print(exc, file=sys.stderr)
+        return 1
+
+
 def cmd_vibe():
     """Compatibility default: bare `vibe` starts services and opens the Web UI."""
-    return cmd_start()
+    return _start_from_cli()
 
 
 def _stop_opencode_server(runtime_ids: frozenset[str] = frozenset()):
@@ -18740,7 +18749,7 @@ def _dispatch_login_start(argv: list[str]) -> int:
         # Like bare `vibe`, a start launchd asked for is never refused, only
         # told which newer install it is behind.
         _generation_downgrade_blocks(None)
-        return cmd_start(open_browser=False)
+        return _start_from_cli(open_browser=False)
 
     return login_autostart.run_login_entry(start=start)
 
@@ -19299,11 +19308,18 @@ def _topic_operation(args, invocation: _ServiceInvocation):
     return topic_operation(args, invocation)
 
 
-def _mail_operation(args, invocation: _ServiceInvocation) -> dict:
+def _mail_operation(args, invocation: _ServiceInvocation):
     from core.handlers.mail import execute_mail
 
     caller = caller_context_from_env(invocation.caller_env)
-    return execute_mail(invocation.stores.session_engine, _default_session_id_from_caller(caller) or "", args)
+    return execute_mail(
+        invocation.stores.session_engine,
+        _default_session_id_from_caller(caller) or "",
+        args,
+        exchange=invocation.stores.mail_exchange,
+        defer_remote=True,
+        send_executor=invocation.stores.acquire_mail_send_executor,
+    )
 
 
 def _room_operation(args, invocation: _ServiceInvocation):
@@ -19475,7 +19491,7 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
                 start_kwargs["desktop_receipt_version"] = args.desktop_receipt_version
             if args.desktop_ready_timeout is not None:
                 start_kwargs["desktop_ready_timeout"] = args.desktop_ready_timeout
-        sys.exit(cmd_start(**start_kwargs))
+        sys.exit(_start_from_cli(**start_kwargs))
     if args.command == "desktop" and args.desktop_command == "endpoint":
         sys.exit(cmd_desktop_endpoint())
     if args.command == "desktop" and args.desktop_command == "remove-backends":

@@ -297,7 +297,12 @@ def test_installed_head_proof_rejects_ambiguous_history(tmp_path: Path) -> None:
         return installed_head(versions, migrations._versions_fingerprint(versions))
 
     head = ScriptDirectory.from_config(migrations.alembic_config()).get_current_head()
-    assert prove() == head
+    assert prove() == head, (
+        "storage/installed_head.py pins the historical migration prefix through 20261221_0136 "
+        "with _PREFIX_DIGEST and AST-verifies linear successors. Restore any edited historical "
+        "file (do not just refresh the digest); check that each new revision and down_revision "
+        "is a string literal and down_revision points to the previous single head, not a branch or merge."
+    )
     extra = versions / '20990101_9999_example.py'
     successor = (f'revision = "20990101_9999"\ndown_revision = "{head}"\n'
                  'branch_labels = None\ndepends_on = None\n')

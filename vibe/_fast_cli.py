@@ -318,7 +318,16 @@ def _try_fast_dispatch(argv: list[str]) -> int | None:
 
 
 def main():
-    exit_code = _try_fast_dispatch(sys.argv[1:])
+    argv = sys.argv[1:]
+    # Only a supervisor spawned without caller provenance is local here.
+    # Even empty or malformed markers must go through full activation admission.
+    if (argv[:1] == ["__restart-supervisor"] and not _fast_path_disabled()
+            and _CALLER_CONTEXT_ENV_NAMES.isdisjoint(os.environ)):
+        from vibe.restart_supervisor import main as restart_supervisor_main
+
+        sys.exit(restart_supervisor_main(argv[1:]))
+
+    exit_code = _try_fast_dispatch(argv)
     if exit_code is not None:
         sys.exit(exit_code)
     from vibe.cli import main as full_main
