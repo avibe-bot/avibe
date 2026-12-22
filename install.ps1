@@ -426,7 +426,7 @@ function Activate-LegacyInstallCandidate {
         [string]$GenerationRoot
     )
 
-    $probe = Invoke-NativeCommand -FilePath $Candidate -Arguments @("--help")
+    $probe = Invoke-MonitoredNativeCommand -FilePath $Candidate -Arguments @("--help") -StallNoticeSeconds 0 -CaptureOutput
     if (-not $probe.Success) {
         return @{
             Success = $false
@@ -436,6 +436,7 @@ function Activate-LegacyInstallCandidate {
     }
 
     $replacement = Join-Path $StableBin ("vibe.exe.avibe-" + [Guid]::NewGuid().ToString("N") + ".new")
+    $moved = $false
     try {
         try {
             New-Item -ItemType SymbolicLink -Path $replacement -Target $Candidate -ErrorAction Stop | Out-Null
@@ -449,9 +450,17 @@ function Activate-LegacyInstallCandidate {
         # This fallback is fresh-install only. File.Move atomically refuses to
         # overwrite a launcher that appeared while the candidate was staging.
         [System.IO.File]::Move($replacement, $StableLauncher)
+        $moved = $true
     } catch {
-        Remove-Item -LiteralPath $replacement -Force -ErrorAction SilentlyContinue
         return @{ Success = $false; ExitCode = 1; Output = (($_ | Out-String).Trim()) }
+    } finally {
+        if (-not $moved) {
+            try {
+                if ([System.IO.File]::Exists($replacement)) {
+                    [System.IO.File]::Delete($replacement)
+                }
+            } catch {}
+        }
     }
 
     $markerReplacement = $null
@@ -498,8 +507,359 @@ function Test-WindowsOnArm {
     }
 }
 
+function Format-NativeArgument {
+    param([string]$Value)
+
+    if ($null -eq $Value -or $Value.Length -eq 0) {
+        return '""'
+    }
+    if ($Value -notmatch '[\s"&|<>^()]') {
+        return $Value
+    }
+    $sb = New-Object System.Text.StringBuilder
+    $null = $sb.Append('"')
+    $backslashes = 0
+    for ($i = 0; $i -lt $Value.Length; $i++) {
+        $ch = $Value[$i]
+        if ($ch -eq '\') {
+            $backslashes++
+        } elseif ($ch -eq '"') {
+            $null = $sb.Append('\', $backslashes * 2 + 1)
+            $null = $sb.Append('"')
+            $backslashes = 0
+        } else {
+            if ($backslashes -gt 0) {
+                $null = $sb.Append('\', $backslashes)
+                $backslashes = 0
+            }
+            $null = $sb.Append($ch)
+        }
+    }
+    if ($backslashes -gt 0) {
+        $null = $sb.Append('\', $backslashes * 2)
+    }
+    $null = $sb.Append('"')
+    return $sb.ToString()
+}
+
+function Format-NativeArgumentList {
+    param([string[]]$Arguments)
+
+    $formatted = @()
+    foreach ($arg in $Arguments) {
+        $formatted += (Format-NativeArgument -Value $arg)
+    }
+    return ($formatted -join ' ')
+}
+
+function Get-UvProgressWatchPaths {
+    $paths = @()
+    $cacheDir = if ($env:UV_CACHE_DIR) {
+        $env:UV_CACHE_DIR
+    } elseif ($env:LOCALAPPDATA) {
+        Join-Path $env:LOCALAPPDATA "uv\cache"
+    } else {
+        $null
+    }
+    $pythonDir = if ($env:UV_PYTHON_INSTALL_DIR) {
+        $env:UV_PYTHON_INSTALL_DIR
+    } elseif ($env:APPDATA) {
+        Join-Path $env:APPDATA "uv\python"
+    } else {
+        $null
+    }
+    foreach ($dir in @($cacheDir, $pythonDir)) {
+        if ($dir -and -not ($paths -contains $dir)) {
+            $paths += $dir
+        }
+    }
+    return $paths
+}
+
+function Measure-DirectoryBytes {
+    param([string[]]$Paths)
+
+    [int64]$total = 0
+    foreach ($root in $Paths) {
+        if (-not $root -or -not [System.IO.Directory]::Exists($root)) {
+            continue
+        }
+        $stack = New-Object System.Collections.Generic.Stack[System.IO.DirectoryInfo]
+        try {
+            $stack.Push((New-Object System.IO.DirectoryInfo($root)))
+        } catch {
+            continue
+        }
+        while ($stack.Count -gt 0) {
+            $dir = $stack.Pop()
+            try {
+                foreach ($file in $dir.GetFiles()) {
+                    try {
+                        $total += $file.Length
+                    } catch {}
+                }
+            } catch {}
+            try {
+                foreach ($sub in $dir.GetDirectories()) {
+                    try {
+                        if (($sub.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0) {
+                            $stack.Push($sub)
+                        }
+                    } catch {}
+                }
+            } catch {}
+        }
+    }
+    return $total
+}
+
+function Format-ProgressBytes {
+    param([int64]$Bytes)
+
+    if ($Bytes -ge 1048576) {
+        return [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, "{0:F1} MB", ($Bytes / 1048576.0))
+    }
+    $kb = [int64][Math]::Max(1, [Math]::Ceiling($Bytes / 1024.0))
+    return "$kb KB"
+}
+
+# Run a download/install or activation subprocess directly via .NET Process so:
+# 1. Raw uv stdout/stderr are drained to Stream.Null without reaching the screen
+#    or disk (uv diagnostics may contain proxy or index credentials).
+# 2. Progress is derived from bytes written into staged/cache/Python directories
+#    and emitted incrementally; the same signal drives the 3-minute stall notice.
+# 3. Ctrl+C (PipelineStoppedException) kills the entire child process tree in a
+#    pure-.NET finally block that still runs when the PowerShell pipeline stops.
+function Invoke-MonitoredNativeCommand {
+    param(
+        [string]$FilePath,
+        [string[]]$Arguments,
+        [string]$WorkingDirectory = "",
+        [string]$StageLabel = "",
+        [string[]]$OwnedWatchPaths = @(),
+        [string[]]$CacheWatchPaths = @(),
+        [int]$StallNoticeSeconds = 180,
+        [ref]$StallNotified = ([ref]$false),
+        [switch]$CaptureOutput
+    )
+
+    $resolvedPath = $FilePath
+    try {
+        if (-not [System.IO.Path]::IsPathRooted($FilePath) -or -not [System.IO.File]::Exists($FilePath)) {
+            $cmdInfo = Get-Command -Name $FilePath -CommandType Application -ErrorAction Stop | Select-Object -First 1
+            if ($cmdInfo -and $cmdInfo.Source) {
+                $resolvedPath = $cmdInfo.Source
+            }
+        }
+    } catch {
+        return @{
+            Success = $false
+            ExitCode = 1
+            Stdout = ""
+            Stderr = ($_ | Out-String).Trim()
+            Output = ($_ | Out-String).Trim()
+        }
+    }
+
+    $workDir = if ($WorkingDirectory) { $WorkingDirectory } else { (Get-Location).ProviderPath }
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $ext = [System.IO.Path]::GetExtension($resolvedPath).ToLowerInvariant()
+    if ($ext -eq ".cmd" -or $ext -eq ".bat") {
+        $psi.FileName = if ($env:ComSpec) { $env:ComSpec } else { "cmd.exe" }
+        $cmdLine = (Format-NativeArgument -Value $resolvedPath)
+        if ($Arguments -and $Arguments.Count -gt 0) {
+            $cmdLine += " " + (Format-NativeArgumentList -Arguments $Arguments)
+        }
+        $psi.Arguments = "/d /s /c `"$cmdLine`""
+    } else {
+        $psi.FileName = $resolvedPath
+        if ($psi.PSObject.Properties["ArgumentList"]) {
+            foreach ($arg in $Arguments) {
+                $null = $psi.ArgumentList.Add($arg)
+            }
+        } else {
+            $psi.Arguments = Format-NativeArgumentList -Arguments $Arguments
+        }
+    }
+    $psi.WorkingDirectory = $workDir
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+
+    $watchEnabled = ($StageLabel.Length -gt 0) -or ($StallNoticeSeconds -gt 0)
+    $pollIntervalSec = if ($StallNoticeSeconds -gt 0 -and $StallNoticeSeconds -lt 10) { 0.5 } else { 2.0 }
+    $printIntervalSec = if ($StallNoticeSeconds -gt 0 -and $StallNoticeSeconds -lt 30) { 1.0 } else { 5.0 }
+    [int64]$prevOwnedBytes = if ($watchEnabled) { Measure-DirectoryBytes -Paths $OwnedWatchPaths } else { 0 }
+    [int64]$prevCacheBytes = if ($watchEnabled) { Measure-DirectoryBytes -Paths $CacheWatchPaths } else { 0 }
+    [int64]$progressBytes = 0
+    [int64]$lastSeenProgressBytes = 0
+    [int64]$lastPrintedBytes = 0
+    $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+    $lastProgressSec = 0.0
+    $lastPollSec = 0.0
+    $lastPrintSec = 0.0
+
+    $proc = $null
+    $procId = 0
+    $stdoutTask = $null
+    $stderrTask = $null
+    try {
+        $proc = New-Object System.Diagnostics.Process
+        $proc.StartInfo = $psi
+        if (-not $proc.Start()) {
+            return @{
+                Success = $false
+                ExitCode = 1
+                Stdout = ""
+                Stderr = "Failed to start $FilePath"
+                Output = "Failed to start $FilePath"
+            }
+        }
+        $procId = $proc.Id
+        if ($CaptureOutput) {
+            $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+            $stderrTask = $proc.StandardError.ReadToEndAsync()
+        } else {
+            $stdoutTask = $proc.StandardOutput.BaseStream.CopyToAsync([System.IO.Stream]::Null)
+            $stderrTask = $proc.StandardError.BaseStream.CopyToAsync([System.IO.Stream]::Null)
+        }
+
+        while (-not $proc.HasExited) {
+            Start-Sleep -Milliseconds 200
+            if ($proc.HasExited) {
+                break
+            }
+            if (-not $watchEnabled) {
+                continue
+            }
+            $elapsedSec = $stopwatch.Elapsed.TotalSeconds
+            if (($elapsedSec - $lastPollSec) -ge $pollIntervalSec) {
+                $lastPollSec = $elapsedSec
+                [int64]$curOwnedBytes = Measure-DirectoryBytes -Paths $OwnedWatchPaths
+                [int64]$curCacheBytes = Measure-DirectoryBytes -Paths $CacheWatchPaths
+                if ($curOwnedBytes -gt $prevOwnedBytes) {
+                    $progressBytes += ($curOwnedBytes - $prevOwnedBytes)
+                }
+                if ($curCacheBytes -gt $prevCacheBytes) {
+                    $progressBytes += ($curCacheBytes - $prevCacheBytes)
+                }
+                $prevOwnedBytes = $curOwnedBytes
+                $prevCacheBytes = $curCacheBytes
+
+                if ($progressBytes -gt $lastSeenProgressBytes) {
+                    $lastSeenProgressBytes = $progressBytes
+                    $lastProgressSec = $elapsedSec
+                }
+
+                if ($StageLabel -and $progressBytes -gt $lastPrintedBytes -and
+                    ($lastPrintedBytes -eq 0 -or ($elapsedSec - $lastPrintSec) -ge $printIntervalSec)) {
+                    Write-Info "${StageLabel}... $(Format-ProgressBytes -Bytes $progressBytes)"
+                    try { [Console]::Out.Flush() } catch {}
+                    $lastPrintedBytes = $progressBytes
+                    $lastPrintSec = $elapsedSec
+                }
+
+                if ($StallNoticeSeconds -gt 0 -and -not $StallNotified.Value -and
+                    ($elapsedSec - $lastProgressSec) -ge $StallNoticeSeconds) {
+                    $StallNotified.Value = $true
+                    Write-Warning "No progress for 3 minutes. The network may be slow or blocked. You can keep waiting, or press Ctrl+C and run the installer again."
+                    Write-InstallNetworkAdvice
+                    try { [Console]::Out.Flush() } catch {}
+                }
+            }
+        }
+
+        $proc.WaitForExit()
+        $exitCode = $proc.ExitCode
+        $stdout = ""
+        $stderr = ""
+        if ($CaptureOutput) {
+            try { $stdout = $stdoutTask.GetAwaiter().GetResult() } catch {}
+            try { $stderr = $stderrTask.GetAwaiter().GetResult() } catch {}
+        } else {
+            try { $null = $stdoutTask.Wait(2000) } catch {}
+            try { $null = $stderrTask.Wait(2000) } catch {}
+        }
+
+        if ($exitCode -eq 0 -and $watchEnabled -and $StageLabel) {
+            [int64]$finalOwnedBytes = Measure-DirectoryBytes -Paths $OwnedWatchPaths
+            [int64]$finalCacheBytes = Measure-DirectoryBytes -Paths $CacheWatchPaths
+            if ($finalOwnedBytes -gt $prevOwnedBytes) {
+                $progressBytes += ($finalOwnedBytes - $prevOwnedBytes)
+            }
+            if ($finalCacheBytes -gt $prevCacheBytes) {
+                $progressBytes += ($finalCacheBytes - $prevCacheBytes)
+            }
+            if ($progressBytes -gt $lastPrintedBytes) {
+                Write-Info "${StageLabel}... $(Format-ProgressBytes -Bytes $progressBytes)"
+                try { [Console]::Out.Flush() } catch {}
+            }
+        }
+
+        $capturedOutput = @()
+        foreach ($streamOutput in @($stdout, $stderr)) {
+            if ($streamOutput) {
+                $trimmed = $streamOutput.Trim()
+                if ($trimmed) { $capturedOutput += $trimmed }
+            }
+        }
+        return @{
+            Success = ($exitCode -eq 0)
+            ExitCode = $exitCode
+            Stdout = if ($stdout) { $stdout.Trim() } else { "" }
+            Stderr = if ($stderr) { $stderr.Trim() } else { "" }
+            Output = ($capturedOutput -join [System.Environment]::NewLine).Trim()
+        }
+    } finally {
+        # Pure .NET only: cmdlets abort when PipelineStoppedException (Ctrl+C) runs finally.
+        if ($null -ne $proc) {
+            try {
+                if (-not $proc.HasExited) {
+                    $treeKilled = $false
+                    try {
+                        $killMethod = $proc.GetType().GetMethod("Kill", [type[]]@([bool]))
+                        if ($null -ne $killMethod) {
+                            $null = $killMethod.Invoke($proc, @($true))
+                            $treeKilled = $true
+                        }
+                    } catch {}
+                    if (-not $treeKilled -and $procId -gt 0) {
+                        try {
+                            $tk = [System.Diagnostics.ProcessStartInfo]::new()
+                            $tk.FileName = "taskkill.exe"
+                            $tk.Arguments = "/T /F /PID $procId"
+                            $tk.UseShellExecute = $false
+                            $tk.CreateNoWindow = $true
+                            $tk.RedirectStandardOutput = $true
+                            $tk.RedirectStandardError = $true
+                            $tkProc = [System.Diagnostics.Process]::Start($tk)
+                            if ($null -ne $tkProc) {
+                                $null = $tkProc.WaitForExit(5000)
+                                $tkProc.Dispose()
+                            }
+                        } catch {}
+                    }
+                    try {
+                        if (-not $proc.HasExited) {
+                            $proc.Kill()
+                        }
+                    } catch {}
+                    try { $null = $proc.WaitForExit(5000) } catch {}
+                }
+            } catch {}
+            try { $proc.Dispose() } catch {}
+        }
+    }
+}
+
 function Invoke-UvToolInstallAttempt {
-    param([string[]]$Arguments, [string]$PythonInstallMirror)
+    param(
+        [string[]]$Arguments,
+        [string]$PythonInstallMirror,
+        [int]$StallNoticeSeconds = 180,
+        [ref]$StallNotified = ([ref]$false)
+    )
 
     $runtimeHome = Get-RuntimeHome
     $generationRoot = Join-Path (Join-Path $runtimeHome "runtime\install-generations") ([Guid]::NewGuid().ToString("N"))
@@ -510,6 +870,7 @@ function Invoke-UvToolInstallAttempt {
     $generationBin = Join-Path $generationRoot "bin"
     $stableBin = Get-StableBinDirectory
     $stableLauncher = Join-Path $stableBin "vibe.exe"
+    $candidate = Join-Path $generationBin "vibe.exe"
     New-Item -ItemType Directory -Force -Path $generationTools, $generationBin, $stableBin | Out-Null
     # Protect the source snapshot throughout staging outside the Python lock.
     # The collector ignores this marker only for its own candidate.
@@ -517,6 +878,11 @@ function Invoke-UvToolInstallAttempt {
     $installerMarkerTemporary = "$installerMarker.new"
     $previousToolDir = $env:UV_TOOL_DIR
     $previousToolBinDir = $env:UV_TOOL_BIN_DIR
+    $previousDotNetDir = [System.Environment]::CurrentDirectory
+    $activated = $false
+    $activationStarted = $false
+    $preLauncherExists = $false
+    $preLauncherHash = $null
     try {
         try {
             Set-Content -LiteralPath $installerMarkerTemporary -Value $PID -Encoding UTF8
@@ -546,19 +912,25 @@ function Invoke-UvToolInstallAttempt {
             $pythonArguments = @("--python", "cpython-3.12-windows-x86_64-none")
         }
         try {
-            $result = Invoke-NativeCommand -FilePath "uv" -Arguments (@("tool", "install") + $pythonArguments + $Arguments)
+            $result = Invoke-MonitoredNativeCommand `
+                -FilePath "uv" `
+                -Arguments (@("tool", "install") + $pythonArguments + $Arguments) `
+                -StageLabel "Installing Avibe" `
+                -OwnedWatchPaths @($generationRoot) `
+                -CacheWatchPaths (Get-UvProgressWatchPaths) `
+                -StallNoticeSeconds $StallNoticeSeconds `
+                -StallNotified $StallNotified
         } finally {
-            # Only an unset variable is ever given the mirror, so unset restores it.
-            if ($PythonInstallMirror) { Remove-Item Env:UV_PYTHON_INSTALL_MIRROR -ErrorAction SilentlyContinue }
+            # Pure .NET restore so Ctrl+C cleanup never aborts mid-finally.
+            if ($PythonInstallMirror) {
+                [System.Environment]::SetEnvironmentVariable("UV_PYTHON_INSTALL_MIRROR", $null, [System.EnvironmentVariableTarget]::Process)
+            }
         }
         if (-not $result.Success) {
-            Remove-Item -LiteralPath $generationRoot -Recurse -Force -ErrorAction SilentlyContinue
             return $result
         }
 
-        $candidate = Join-Path $generationBin "vibe.exe"
         if (-not (Test-Path $candidate)) {
-            Remove-Item -LiteralPath $generationRoot -Recurse -Force -ErrorAction SilentlyContinue
             return @{
                 Success = $false
                 ExitCode = 1
@@ -611,6 +983,17 @@ function Invoke-UvToolInstallAttempt {
                     $activationOwner = $null
                 }
             }
+            $preLauncherExists = [System.IO.File]::Exists($stableLauncher)
+            if ($preLauncherExists) {
+                try {
+                    $sha = [System.Security.Cryptography.SHA256]::Create()
+                    try {
+                        $preLauncherHash = [System.BitConverter]::ToString($sha.ComputeHash([System.IO.File]::ReadAllBytes($stableLauncher)))
+                    } finally {
+                        $sha.Dispose()
+                    }
+                } catch {}
+            }
             if ($activationOwner) {
                 $activationArguments = @(
                     "__activate-install",
@@ -620,7 +1003,13 @@ function Invoke-UvToolInstallAttempt {
                 if ($previousSourcePath) {
                     $activationArguments += @("--source-generation", $previousSourcePath)
                 }
-                $activation = Invoke-NativeCommand -FilePath $activationOwner -Arguments $activationArguments
+                $activationStarted = $true
+                $activation = Invoke-MonitoredNativeCommand `
+                    -FilePath $activationOwner `
+                    -Arguments $activationArguments `
+                    -WorkingDirectory $runtimeHome `
+                    -StallNoticeSeconds 0 `
+                    -CaptureOutput
             } elseif ($wasDesktopTrampoline -and $activation -and -not $activation.Success) {
                 # Preserve the refusal recorded by the commit-time trampoline recheck above.
             } elseif ($launcherState.Exists) {
@@ -632,6 +1021,7 @@ function Invoke-UvToolInstallAttempt {
             } else {
                 # A legacy wheel may bootstrap a fresh machine. Existing
                 # installs must route through a protocol-aware current owner.
+                $activationStarted = $true
                 $activation = Activate-LegacyInstallCandidate `
                     -Candidate $candidate `
                     -StableLauncher $stableLauncher `
@@ -639,19 +1029,21 @@ function Invoke-UvToolInstallAttempt {
                     -GenerationRoot $generationRoot
             }
         } finally {
-            Pop-Location
-            if ($null -eq $previousPythonPath) { Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue } else { $env:PYTHONPATH = $previousPythonPath }
-            if ($null -eq $previousPythonHome) { Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue } else { $env:PYTHONHOME = $previousPythonHome }
-            if ($null -eq $previousAvibeHome) { Remove-Item Env:AVIBE_HOME -ErrorAction SilentlyContinue } else { $env:AVIBE_HOME = $previousAvibeHome }
+            # Restore env vars via pure .NET first so Ctrl+C cannot skip them.
+            [System.Environment]::SetEnvironmentVariable("PYTHONPATH", $previousPythonPath, [System.EnvironmentVariableTarget]::Process)
+            [System.Environment]::SetEnvironmentVariable("PYTHONHOME", $previousPythonHome, [System.EnvironmentVariableTarget]::Process)
+            [System.Environment]::SetEnvironmentVariable("AVIBE_HOME", $previousAvibeHome, [System.EnvironmentVariableTarget]::Process)
+            try { [System.Environment]::CurrentDirectory = $previousDotNetDir } catch {}
+            try { Pop-Location } catch {}
         }
         if (-not $activation.Success) {
-            Remove-Item -LiteralPath $generationRoot -Recurse -Force -ErrorAction SilentlyContinue
             return @{
                 Success = $false
                 ExitCode = $activation.ExitCode
                 Output = if ($activation.Output) { $activation.Output } else { "candidate Avibe environment could not be activated" }
             }
         }
+        $activated = $true
         if ($wasDesktopTrampoline) {
             $postCommitHash = Get-DesktopTrampolineHash $desktopTrampoline
             if ($postCommitHash -ceq $trampolineHashAtDiscovery) {
@@ -669,9 +1061,81 @@ function Invoke-UvToolInstallAttempt {
         }
         return $result
     } finally {
-        Remove-Item -LiteralPath $installerMarker -Force -ErrorAction SilentlyContinue
-        if ($null -eq $previousToolDir) { Remove-Item Env:UV_TOOL_DIR -ErrorAction SilentlyContinue } else { $env:UV_TOOL_DIR = $previousToolDir }
-        if ($null -eq $previousToolBinDir) { Remove-Item Env:UV_TOOL_BIN_DIR -ErrorAction SilentlyContinue } else { $env:UV_TOOL_BIN_DIR = $previousToolBinDir }
+        # Pure .NET cleanup: runs reliably even when Ctrl+C (PipelineStoppedException)
+        # aborts PowerShell cmdlets during finally unwinding.
+        [System.Environment]::SetEnvironmentVariable("UV_TOOL_DIR", $previousToolDir, [System.EnvironmentVariableTarget]::Process)
+        [System.Environment]::SetEnvironmentVariable("UV_TOOL_BIN_DIR", $previousToolBinDir, [System.EnvironmentVariableTarget]::Process)
+        try { [System.Environment]::CurrentDirectory = $previousDotNetDir } catch {}
+        if ($activated) {
+            try {
+                if ([System.IO.File]::Exists($installerMarker)) {
+                    [System.IO.File]::Delete($installerMarker)
+                }
+            } catch {}
+        } elseif ([System.IO.Directory]::Exists($generationRoot)) {
+            $committedByLauncher = $false
+            if ($activationStarted -and [System.IO.File]::Exists($stableLauncher) -and [System.IO.File]::Exists($candidate)) {
+                try {
+                    $fi = [System.IO.FileInfo]::new($stableLauncher)
+                    if ($fi.PSObject.Properties["LinkTarget"] -and $fi.LinkTarget) {
+                        $resolvedLink = if ([System.IO.Path]::IsPathRooted($fi.LinkTarget)) {
+                            [System.IO.Path]::GetFullPath($fi.LinkTarget)
+                        } else {
+                            [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($fi.DirectoryName, $fi.LinkTarget))
+                        }
+                        if ($resolvedLink.Equals([System.IO.Path]::GetFullPath($candidate), [System.StringComparison]::OrdinalIgnoreCase)) {
+                            $committedByLauncher = $true
+                        }
+                    }
+                } catch {}
+                if (-not $committedByLauncher) {
+                    try {
+                        $sha = [System.Security.Cryptography.SHA256]::Create()
+                        try {
+                            $curHash = [System.BitConverter]::ToString($sha.ComputeHash([System.IO.File]::ReadAllBytes($stableLauncher)))
+                            $candHash = [System.BitConverter]::ToString($sha.ComputeHash([System.IO.File]::ReadAllBytes($candidate)))
+                            if ($curHash -ceq $candHash -and (-not $preLauncherExists -or $curHash -cne $preLauncherHash)) {
+                                $committedByLauncher = $true
+                            }
+                        } finally {
+                            $sha.Dispose()
+                        }
+                    } catch {}
+                }
+            }
+            if (-not $committedByLauncher) {
+                for ($attempt = 0; $attempt -lt 20; $attempt++) {
+                    if (-not [System.IO.Directory]::Exists($generationRoot)) {
+                        break
+                    }
+                    try {
+                        [System.IO.Directory]::Delete($generationRoot, $true)
+                        break
+                    } catch {
+                        try {
+                            $stack = [System.Collections.Generic.Stack[System.IO.DirectoryInfo]]::new()
+                            $stack.Push([System.IO.DirectoryInfo]::new($generationRoot))
+                            while ($stack.Count -gt 0) {
+                                $d = $stack.Pop()
+                                try {
+                                    foreach ($f in $d.GetFiles()) {
+                                        try { $f.Attributes = [System.IO.FileAttributes]::Normal } catch {}
+                                    }
+                                    foreach ($sd in $d.GetDirectories()) {
+                                        try {
+                                            if (($sd.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0) {
+                                                $stack.Push($sd)
+                                            }
+                                        } catch {}
+                                    }
+                                } catch {}
+                            }
+                        } catch {}
+                        [System.Threading.Thread]::Sleep(150)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -685,7 +1149,13 @@ function Write-InstallNetworkAdvice {
 }
 
 function Prepare-ReleaseCandidate {
-    param([string]$PackageSpec, [string]$Destination, [string]$PythonInstallMirror)
+    param(
+        [string]$PackageSpec,
+        [string]$Destination,
+        [string]$PythonInstallMirror,
+        [int]$StallNoticeSeconds = 180,
+        [ref]$StallNotified = ([ref]$false)
+    )
 
     # Generated from the same stdlib-only resolver used by install.sh and upgrade.
     $helper = @'
@@ -701,6 +1171,7 @@ import argparse
 import hashlib
 import json
 import re
+import threading
 import urllib.parse
 import urllib.request
 import zipfile
@@ -711,19 +1182,43 @@ PYPI_METADATA = "https://pypi.org/pypi/avibe-os/{version}json"
 RELEASE_INDEX = "https://dl.avibe.bot/index/releases.json"
 MAX_WHEEL_BYTES = 256 * 1024 * 1024
 MAX_METADATA_BYTES = 8 * 1024 * 1024
+_DOWNLOAD_CHUNK_BYTES = 64 * 1024
+_PROGRESS_STATE = threading.local()
 
 
 def _get(url: str, limit: int) -> bytes:
     if urllib.parse.urlsplit(url).scheme != "https":
         raise ValueError("Release downloads require HTTPS")
     request = urllib.request.Request(url, headers={"User-Agent": "Avibe-release-installer"})
-    with urllib.request.urlopen(request, timeout=120) as response:
-        if urllib.parse.urlsplit(response.url).scheme != "https":
-            raise ValueError("Release download redirected away from HTTPS")
-        data = response.read(limit + 1)
-    if len(data) > limit:
-        raise ValueError("Release download exceeds size limit")
-    return data
+    progress_dir = getattr(_PROGRESS_STATE, "directory", None)
+    part = (progress_dir / ".release-download.part") if progress_dir is not None else None
+    buf = bytearray()
+    try:
+        with urllib.request.urlopen(request, timeout=120) as response:
+            if urllib.parse.urlsplit(response.url).scheme != "https":
+                raise ValueError("Release download redirected away from HTTPS")
+            part_file = part.open("wb") if part is not None else None
+            try:
+                while True:
+                    chunk = response.read(_DOWNLOAD_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    if len(buf) > limit:
+                        raise ValueError("Release download exceeds size limit")
+                    if part_file is not None:
+                        part_file.write(chunk)
+                        part_file.flush()
+            finally:
+                if part_file is not None:
+                    part_file.close()
+    finally:
+        if part is not None:
+            try:
+                part.unlink()
+            except OSError:
+                pass
+    return bytes(buf)
 
 
 # Keep the bootstrap's stdlib-only grammar aligned with
@@ -802,6 +1297,15 @@ def prepare_release(spec: str, destination: Path) -> tuple[str, Path | None]:
     installs are developer-owned and retain their existing package-manager path.
     """
     destination.mkdir(parents=True, exist_ok=True)
+    previous_progress_dir = getattr(_PROGRESS_STATE, "directory", None)
+    _PROGRESS_STATE.directory = destination
+    try:
+        return _prepare_release_in_dir(spec, destination)
+    finally:
+        _PROGRESS_STATE.directory = previous_progress_dir
+
+
+def _prepare_release_in_dir(spec: str, destination: Path) -> tuple[str, Path | None]:
     direct = re.fullmatch(r"avibe[-_]os\s*@\s*(https://\S+)", spec)
     if direct:
         spec = direct[1]
@@ -910,20 +1414,35 @@ if __name__ == "__main__":
     }
     # Keep user-level mirror settings, but stop uv's project config search here.
     [System.IO.File]::WriteAllText((Join-Path $Destination "uv.toml"), "")
+    $previousDotNetDir = [System.Environment]::CurrentDirectory
     Push-Location -LiteralPath $Destination -ErrorAction Stop
     try {
         if ($PythonInstallMirror) { $env:UV_PYTHON_INSTALL_MIRROR = $PythonInstallMirror }
-        return Invoke-NativeCommand -FilePath "uv" -Arguments @(
-            "run", "--no-project", "--isolated", "--python", $python,
-            "python", "-I", $helperPath, $PackageSpec, $Destination
-        )
+        return Invoke-MonitoredNativeCommand `
+            -FilePath "uv" `
+            -Arguments @(
+                "run", "--no-project", "--isolated", "--python", $python,
+                "python", "-I", $helperPath, $PackageSpec, $Destination
+            ) `
+            -WorkingDirectory $Destination `
+            -StageLabel "Preparing release" `
+            -OwnedWatchPaths @($Destination) `
+            -CacheWatchPaths (Get-UvProgressWatchPaths) `
+            -StallNoticeSeconds $StallNoticeSeconds `
+            -StallNotified $StallNotified
     } finally {
-        Pop-Location
-        if ($PythonInstallMirror) { Remove-Item Env:UV_PYTHON_INSTALL_MIRROR -ErrorAction SilentlyContinue }
+        # Pure .NET restore first so Ctrl+C never leaves CWD or mirror env pinned.
+        if ($PythonInstallMirror) {
+            [System.Environment]::SetEnvironmentVariable("UV_PYTHON_INSTALL_MIRROR", $null, [System.EnvironmentVariableTarget]::Process)
+        }
+        try { [System.Environment]::CurrentDirectory = $previousDotNetDir } catch {}
+        try { Pop-Location } catch {}
     }
 }
 
 function Install-Vibe {
+    param([int]$StallNoticeSeconds = 180)
+
     Write-Info "Installing avibe-os (Python will be downloaded automatically if needed)..."
 
     $pythonInstallMirror = Get-UvPythonInstallMirror
@@ -931,14 +1450,16 @@ function Install-Vibe {
         Write-Info "This uv downloads Python from GitHub; using Astral's CDN for any Python download instead"
     }
 
-    $failure = Install-VibeFromSources -PythonInstallMirror $pythonInstallMirror
+    Write-Info "Downloading and installing Avibe. This can take a few minutes."
+
+    $failure = Install-VibeFromSources -PythonInstallMirror $pythonInstallMirror -StallNoticeSeconds $StallNoticeSeconds
     if (-not $failure) {
         return
     }
     # Preserve the older uv Python-CDN retry without changing the package source.
     if ($pythonInstallMirror) {
         Write-Info "Retrying without Astral's CDN for the Python download..."
-        $failure = Install-VibeFromSources
+        $failure = Install-VibeFromSources -StallNoticeSeconds $StallNoticeSeconds
         if (-not $failure) {
             return
         }
@@ -951,7 +1472,10 @@ function Install-Vibe {
 # Prepare one explicitly selected source before touching the active generation.
 # Returns $null on success, otherwise a credential-free failure message.
 function Install-VibeFromSources {
-    param([string]$PythonInstallMirror)
+    param(
+        [string]$PythonInstallMirror,
+        [int]$StallNoticeSeconds = 180
+    )
 
     $customPackageSpec = $env:AVIBE_INSTALL_PACKAGE_SPEC
     if (-not $customPackageSpec) {
@@ -961,9 +1485,15 @@ function Install-VibeFromSources {
     $packageSpec = if ($customPackageSpec) { $customPackageSpec } else { $PACKAGE_NAME }
     $scratch = Join-Path ([System.IO.Path]::GetTempPath()) ("avibe-release-" + [Guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Path $scratch | Out-Null
+    $stallNotified = $false
     try {
         Write-Info "Preparing the selected Avibe release and its dependency constraints..."
-        $prepared = Prepare-ReleaseCandidate -PackageSpec $packageSpec -Destination $scratch -PythonInstallMirror $PythonInstallMirror
+        $prepared = Prepare-ReleaseCandidate `
+            -PackageSpec $packageSpec `
+            -Destination $scratch `
+            -PythonInstallMirror $PythonInstallMirror `
+            -StallNoticeSeconds $StallNoticeSeconds `
+            -StallNotified ([ref]$stallNotified)
         if (-not $prepared.Success) {
             # Download diagnostics may contain a user's proxy/index credentials.
             # Do not echo captured native output or the configured package spec.
@@ -978,7 +1508,11 @@ function Install-VibeFromSources {
         if ($constraints) {
             $arguments += @("--constraints", $constraints)
         }
-        $result = Invoke-UvToolInstallAttempt -Arguments $arguments -PythonInstallMirror $PythonInstallMirror
+        $result = Invoke-UvToolInstallAttempt `
+            -Arguments $arguments `
+            -PythonInstallMirror $PythonInstallMirror `
+            -StallNoticeSeconds $StallNoticeSeconds `
+            -StallNotified ([ref]$stallNotified)
         if ($result.Success) {
             if ($customPackageSpec) {
                 Write-Success "avibe-os installed successfully (from custom package spec)"
@@ -989,7 +1523,25 @@ function Install-VibeFromSources {
         }
         return "Failed to install or activate the selected Avibe release (exit code $($result.ExitCode)). The previous installation was retained."
     } finally {
-        Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue
+        # Pure .NET delete so Ctrl+C (PipelineStoppedException) always removes scratch.
+        try {
+            $tempRoot = [System.IO.Path]::GetTempPath()
+            $curDir = [System.Environment]::CurrentDirectory
+            if ($curDir.StartsWith($scratch, [System.StringComparison]::OrdinalIgnoreCase)) {
+                [System.Environment]::CurrentDirectory = $tempRoot
+            }
+        } catch {}
+        for ($attempt = 0; $attempt -lt 20; $attempt++) {
+            if (-not [System.IO.Directory]::Exists($scratch)) {
+                break
+            }
+            try {
+                [System.IO.Directory]::Delete($scratch, $true)
+                break
+            } catch {
+                [System.Threading.Thread]::Sleep(150)
+            }
+        }
     }
 }
 

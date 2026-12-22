@@ -489,8 +489,8 @@ def test_install_script_keeps_vibe_available_on_current_path(tmp_path):
     assert uv_log.read_text(encoding="utf-8")
 
 
-def test_install_script_preserves_package_manager_failure_diagnostics(tmp_path):
-    """Quiet progress must not erase why a custom wheel failed to install."""
+def test_install_script_withholds_raw_package_manager_failure_output(tmp_path):
+    """Raw uv stderr can contain proxy/index credentials and must not be echoed on failure."""
     home_dir = tmp_path / "home"
     home_dir.mkdir()
     path_dir = tmp_path / "path-bin"
@@ -503,7 +503,7 @@ def test_install_script_preserves_package_manager_failure_diagnostics(tmp_path):
             echo "uv 0.13.5"
             exit 0
         fi
-        echo "error: Failed to build native-dependency: C compiler not found" >&2
+        echo "error: Failed to fetch https://secret-user:secret-password@trusted.invalid/simple" >&2
         exit 1
         """,
     )
@@ -512,13 +512,20 @@ def test_install_script_preserves_package_manager_failure_diagnostics(tmp_path):
         "HOME": str(home_dir),
         "PATH": os.pathsep.join([str(path_dir), "/usr/bin", "/bin"]),
         "AVIBE_INSTALL_PACKAGE_SPEC": str(tmp_path / "avibe_os-9.9.9-py3-none-any.whl"),
+        "HTTPS_PROXY": "http://proxy-user:proxy-secret@127.0.0.1:7890",
+        "UV_DEFAULT_INDEX": "https://secret-user:secret-password@trusted.invalid/simple",
     }
 
     result = _install(env)
+    combined = result.stdout + result.stderr
 
     assert result.returncode != 0
     assert "Failed to install avibe-os from custom package spec" in result.stdout
-    assert "Failed to build native-dependency: C compiler not found" in result.stderr
+    assert "export HTTPS_PROXY=http://127.0.0.1:7890" in combined
+    assert "export UV_DEFAULT_INDEX=https://your-trusted-index.example/simple" in combined
+    assert "secret-user" not in combined
+    assert "secret-password" not in combined
+    assert "proxy-secret" not in combined
     assert not (home_dir / ".local/bin/vibe").exists()
     assert not list((home_dir / ".avibe/runtime/install-generations").glob("*"))
 

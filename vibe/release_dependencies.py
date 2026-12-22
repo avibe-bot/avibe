@@ -9,6 +9,7 @@ import argparse
 import hashlib
 import json
 import re
+import threading
 import urllib.parse
 import urllib.request
 import zipfile
@@ -19,19 +20,43 @@ PYPI_METADATA = "https://pypi.org/pypi/avibe-os/{version}json"
 RELEASE_INDEX = "https://dl.avibe.bot/index/releases.json"
 MAX_WHEEL_BYTES = 256 * 1024 * 1024
 MAX_METADATA_BYTES = 8 * 1024 * 1024
+_DOWNLOAD_CHUNK_BYTES = 64 * 1024
+_PROGRESS_STATE = threading.local()
 
 
 def _get(url: str, limit: int) -> bytes:
     if urllib.parse.urlsplit(url).scheme != "https":
         raise ValueError("Release downloads require HTTPS")
     request = urllib.request.Request(url, headers={"User-Agent": "Avibe-release-installer"})
-    with urllib.request.urlopen(request, timeout=120) as response:
-        if urllib.parse.urlsplit(response.url).scheme != "https":
-            raise ValueError("Release download redirected away from HTTPS")
-        data = response.read(limit + 1)
-    if len(data) > limit:
-        raise ValueError("Release download exceeds size limit")
-    return data
+    progress_dir = getattr(_PROGRESS_STATE, "directory", None)
+    part = (progress_dir / ".release-download.part") if progress_dir is not None else None
+    buf = bytearray()
+    try:
+        with urllib.request.urlopen(request, timeout=120) as response:
+            if urllib.parse.urlsplit(response.url).scheme != "https":
+                raise ValueError("Release download redirected away from HTTPS")
+            part_file = part.open("wb") if part is not None else None
+            try:
+                while True:
+                    chunk = response.read(_DOWNLOAD_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    if len(buf) > limit:
+                        raise ValueError("Release download exceeds size limit")
+                    if part_file is not None:
+                        part_file.write(chunk)
+                        part_file.flush()
+            finally:
+                if part_file is not None:
+                    part_file.close()
+    finally:
+        if part is not None:
+            try:
+                part.unlink()
+            except OSError:
+                pass
+    return bytes(buf)
 
 
 # Keep the bootstrap's stdlib-only grammar aligned with
@@ -110,6 +135,15 @@ def prepare_release(spec: str, destination: Path) -> tuple[str, Path | None]:
     installs are developer-owned and retain their existing package-manager path.
     """
     destination.mkdir(parents=True, exist_ok=True)
+    previous_progress_dir = getattr(_PROGRESS_STATE, "directory", None)
+    _PROGRESS_STATE.directory = destination
+    try:
+        return _prepare_release_in_dir(spec, destination)
+    finally:
+        _PROGRESS_STATE.directory = previous_progress_dir
+
+
+def _prepare_release_in_dir(spec: str, destination: Path) -> tuple[str, Path | None]:
     direct = re.fullmatch(r"avibe[-_]os\s*@\s*(https://\S+)", spec)
     if direct:
         spec = direct[1]

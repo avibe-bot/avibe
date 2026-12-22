@@ -1308,6 +1308,14 @@ jobs:
           AVIBE_HOME="$RUNNER_TEMP/avibe-installer" TMPDIR="$RUNNER_TEMP/tmp-installer" \
             "$RUNNER_TEMP/venv-installer/bin/python" -m pytest -q tests/test_python315_install_regression.py
 
+      - name: Verify install.sh progress, stall notice, credential safety and Ctrl+C cleanup on macOS
+        if: matrix.target == 'macos-15' && fromJSON(needs.changes.outputs.macos_native_checks)['installer'] == 'run'
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/avibe-installer" "$RUNNER_TEMP/tmp-installer"
+          AVIBE_HOME="$RUNNER_TEMP/avibe-installer" TMPDIR="$RUNNER_TEMP/tmp-installer" \
+            "$RUNNER_TEMP/venv-installer/bin/python" -m pytest -q -ra tests/test_installer_progress_and_interrupt.py
+
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         if: matrix.target == 'macos-15' && fromJSON(needs.changes.outputs.macos_native_checks)['installer'] == 'run'
         id: python315
@@ -1584,6 +1592,7 @@ jobs:
             tests/test_upgrade_flow.py \
             tests/test_install_generation_retirement.py \
             tests/test_install_script.py \
+            tests/test_installer_progress_and_interrupt.py \
             tests/e2e/test_install_command.py \
             -v
 
@@ -1741,6 +1750,13 @@ jobs:
           if ($platform -ne $expected) {
             throw "The engine would install $platform, expected $expected"
           }
+
+      - name: Verify install.ps1 progress, stall notice, credential safety and Ctrl+C cleanup on Windows
+        shell: pwsh
+        run: |
+          $python = @(Get-ChildItem "$env:USERPROFILE\.avibe\runtime\install-generations\*\uv\tools\avibe-os\Scripts\python.exe")[0].FullName
+          & $python -m unittest -v tests/test_installer_progress_and_interrupt.py
+          if ($LASTEXITCODE -ne 0) { throw "Windows installer progress/interrupt tests failed" }
 
       # Windows PowerShell 5.1 is what `irm ... | iex` runs for most users, so
       # the uninstall owner runs there, in both its file and script-block forms.
@@ -2322,7 +2338,7 @@ jobs:
       - name: Verify locked Windows installer failures and upgrade recovery guidance
         run: >-
           python -m pytest -q -ra
-          tests/test_windows_install_release.py tests/test_install_network_guidance.py tests/test_install_status.py
+          tests/test_windows_install_release.py tests/test_installer_progress_and_interrupt.py tests/test_install_network_guidance.py tests/test_install_status.py
 
       # Its job object is the one the watch worker uses; no other job runs
       # this file on Windows.

@@ -1420,7 +1420,7 @@ def _activate_upgrade_candidate_locked(activation: AtomicActivation) -> Activati
         _prepare_launcher_replacement(replacement, activation.candidate_launcher)
         os.replace(replacement, launcher)
         activation.committed = True
-    except Exception:
+    except BaseException:
         with contextlib.suppress(OSError):
             replacement.unlink()
         raise

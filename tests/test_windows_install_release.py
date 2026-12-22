@@ -93,6 +93,20 @@ function Invoke-NativeCommand {
     }
     throw "Unexpected command reached after failure"
 }
+function Invoke-MonitoredNativeCommand {
+    param(
+        [string]$FilePath,
+        [string[]]$Arguments,
+        [string]$WorkingDirectory = "",
+        [string]$StageLabel = "",
+        [string[]]$OwnedWatchPaths = @(),
+        [string[]]$CacheWatchPaths = @(),
+        [int]$StallNoticeSeconds = 180,
+        [ref]$StallNotified = ([ref]$false),
+        [switch]$CaptureOutput
+    )
+    return Invoke-NativeCommand -FilePath $FilePath -Arguments $Arguments
+}
 Install-Vibe
 '''
     script = tmp_path / "installer-test.ps1"
