@@ -1361,11 +1361,11 @@ def test_turn_state_composes_foreground_inbox_activity_and_connection_axes():
             agent_service=SimpleNamespace(activities=registry),
         )
     )
-    manager._engine = SimpleNamespace(begin=lambda: nullcontext(object()))
+    manager._engine = SimpleNamespace(connect=lambda: nullcontext(object()))
 
     with mock.patch(
-        "core.session_turns.delivery_store.list_queued",
-        return_value=[{"id": "queued-1"}],
+        "core.session_turns.delivery_store.count_queued",
+        return_value=1,
     ):
         state = manager.turn_state("ses-1")
 
@@ -1395,14 +1395,14 @@ def test_turn_state_reports_authoritative_live_owner_diagnostics():
         backend_alive=lambda candidate: False if candidate is context else None,
     )
     manager = SessionTurnManager(controller=controller)
-    manager._engine = SimpleNamespace(begin=lambda: nullcontext(object()))
+    manager._engine = SimpleNamespace(connect=lambda: nullcontext(object()))
     manager.in_flight["ses-1"] = Turn(
         task=SimpleNamespace(done=lambda: False),
         context=context,
         started_at="2026-07-18T04:31:26+00:00",
     )
 
-    with mock.patch("core.session_turns.delivery_store.list_queued", return_value=[{"id": "queued-1"}]):
+    with mock.patch("core.session_turns.delivery_store.count_queued", return_value=1):
         state = manager.turn_state("ses-1")
 
     assert state["in_flight"] is True

@@ -11,7 +11,7 @@ banner stays correct across a restart.
 from __future__ import annotations
 
 import json
-from contextlib import nullcontext
+from unittest.mock import patch
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -899,6 +899,63 @@ def test_delegated_watches_are_read_through_live_definitions_only(tmp_path: Path
     assert "SCAN" not in plan.replace("USE TEMP B-TREE", ""), plan
 
 
+def test_analyzed_harness_reads_seek_live_work_not_retired_history(tmp_path: Path):
+    from sqlalchemy import event
+
+    from storage.models import message_deliveries
+
+    engine, _ = _make_engine(tmp_path)
+    _insert_queued_delivery(engine, delivery_id="live", session_id="target", now=_NOW)
+    _insert_run(engine, id="child", session_id="target", callback_session_id="caller", delivery_id="live")
+    _insert_definition(engine, id="w", definition_type="watch", session_id="caller")
+    _insert_definition(engine, id="s", definition_type="scheduled", session_id="caller")
+    _insert_definition(
+        engine, id="other", definition_type="watch", session_id="target",
+        metadata_json=json.dumps({"created_by": {"caller": {"run_id": "child"}}}),
+    )
+    with engine.begin() as conn:
+        # Disabled but not deleted: even the partial live index contains history.
+        ids = range(5000)
+        conn.execute(insert(run_definitions), [
+            dict(id=f"w{i}", definition_type="watch" if i % 2 else "scheduled", enabled=0,
+                 session_id="caller", retired_at=_NOW, created_at=_NOW, updated_at=_NOW, metadata_json="{}")
+            for i in ids
+        ])
+        conn.execute(insert(message_deliveries), [
+            dict(id=f"d{i}", session_id="target", state="retired", priority="p3", snapshot_sha256="s",
+                 dispatch_sha256="d", submitted_at=_NOW, updated_at=_NOW, retired_at=_NOW)
+            for i in ids
+        ])
+        conn.execute(insert(agent_runs), [
+            dict(id=f"r{i}", run_type="agent_run" if i % 3 else "watch", status="succeeded",
+                 delivery_id=f"d{i}", callback_status="delivered" if i % 3 else None,
+                 completed_at=_NOW, created_at=_NOW, updated_at=_NOW, metadata_json="{}")
+            for i in ids
+        ])
+        conn.exec_driver_sql("ANALYZE")
+        captured = []
+
+        def capture(conn, cursor, statement, parameters, context, executemany):
+            captured.append((statement, parameters))
+
+        event.listen(conn, "before_cursor_execute", capture)
+        items = derive_session_harness_activities(conn, "caller")
+        event.remove(conn, "before_cursor_execute", capture)
+        assert [item["id"] for item in items] == ["task:s", "watch:w", "watch:other", "agent_run:child"]
+        definitions, watches, runs = [
+            "\n".join(row[-1] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params))
+            for sql, params in captured
+        ]
+    for plan in (definitions, watches):
+        assert "SEARCH run_definitions USING INDEX ix_run_definitions_live" in plan, plan
+        assert "enabled=?" in plan, plan
+    assert "SEARCH agent_runs" in watches and "(id=?)" in watches, watches
+    assert "SEARCH agent_runs" in runs and ("callback_status=?" in runs or "status=?" in runs), runs
+    assert "SEARCH message_deliveries" in runs and "(id=?)" in runs, runs
+    for plan in (definitions, watches, runs):
+        assert "SCAN run_definitions" not in plan and "SCAN agent_runs" not in plan, plan
+
+
 def test_items_derive_from_db_so_banner_survives_restart(tmp_path: Path):
     # The registry is process-local and empty after a restart; harness items must
     # come from the durable store. Simulate a restart by disposing the engine and
@@ -972,18 +1029,10 @@ def test_turn_state_survives_harness_derivation_failure(tmp_path: Path):
     manager = SessionTurnManager(
         controller=SimpleNamespace(agent_service=SimpleNamespace(activities=registry))
     )
-    # A bare object() as the connection makes derive_session_harness_activities
-    # raise inside turn_state's guarded block.
-    manager._engine = SimpleNamespace(begin=lambda: nullcontext(object()))
-
-    import core.session_turns as session_turns
-
-    original = session_turns.delivery_store.list_queued
-    session_turns.delivery_store.list_queued = lambda conn, sid: []
-    try:
+    manager._engine, _ = _make_engine(tmp_path)
+    with patch("core.session_turns.derive_session_harness_activities", side_effect=RuntimeError) as derive:
         state = manager.turn_state("ses-1")
-    finally:
-        session_turns.delivery_store.list_queued = original
+    derive.assert_called_once()
 
     assert [item["id"] for item in state["background_activities"]] == ["bg-1"]
     assert state["background_activities"][0]["item_kind"] == "backend_activity"

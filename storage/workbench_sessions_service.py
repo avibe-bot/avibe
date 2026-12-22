@@ -2180,6 +2180,9 @@ def derive_session_harness_activities(conn: Connection, session_id: str) -> list
                 run_definitions.c.created_at,
                 run_definitions.c.updated_at,
             )
+            # Expose both keys of ix_run_definitions_live outside the ownership
+            # OR. Otherwise ANALYZE can favor scanning disabled Task history.
+            .where(run_definitions.c.definition_type.in_(("watch", "scheduled")))
             .where(
                 or_(
                     and_(
