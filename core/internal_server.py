@@ -1794,7 +1794,7 @@ def create_app(
         if delivery.get("dedupe_key") == f"quota:{session_id}" and delivery["state"] == "queued":
             from storage.quota_continuations import try_wake
 
-            try_wake(controller, get_cached_sqlite_engine())
+            try_wake(controller)
         if failure_retry and failure_retry.get("carry_wake") and (
             delivery["state"] == "queued" or len(failure_retry["delivery_ids"]) > 1
         ):
@@ -2448,20 +2448,17 @@ def create_app(
     @app.post("/internal/quota-continuations/cancel")
     async def _cancel_quota_continuation(request: Request) -> Any:
         from storage import quota_continuations as quota
-        from storage.state_switches import quota_auto_continue_enabled
 
         data = await _safe_json(request)
         session_id, delivery_id = data.get("session_id"), data.get("id")
         engine = manager._sqlite_engine()
-        if not quota_auto_continue_enabled(engine):
-            return {"ok": False, "code": "quota_auto_continue_disabled"}
         if not all(isinstance(key, str) and key for key in (session_id, delivery_id)):
             return {"ok": False, "code": "stale_quota_continuation"}
         # Only the Workbench's Cancel on the wait calls this, the same control as its Stop.
         from storage.quota_callers import PERSON
 
         if await asyncio.to_thread(quota.cancel_queued, engine, session_id, delivery_id, stopped_by=PERSON):
-            quota.try_wake(controller, engine)
+            quota.try_wake(controller)
         elif not await asyncio.to_thread(quota.canceled, engine, session_id, delivery_id):
             return {"ok": False, "code": "stale_quota_continuation"}
         return {"ok": True, "status": "canceled"}

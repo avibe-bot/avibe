@@ -11,7 +11,7 @@ from sqlalchemy import select, update
 
 from core.session_turns import SessionTurnManager
 from storage import message_deliveries as store, quota_continuations as quota
-from storage.models import agent_runs, messages, state_meta
+from storage.models import agent_runs, messages
 from tests.test_delegation_safety_net import _accept, _notices, _pair, _send, _turn_reply, harness  # noqa: F401
 from tests.test_quota_continuation import _claim, _evidence
 from tests.test_session_delivery_fsm import _Controller, _context
@@ -20,9 +20,6 @@ from tests.test_session_delivery_fsm import _Controller, _context
 @pytest.fixture
 def callers(harness):
     h = harness
-    with h.engine.begin() as conn:
-        conn.execute(state_meta.insert().values(key="experimental.quota_auto_continue", value_json='{"enabled":true}',
-                                                updated_at=store.turn_now_iso()))
     h.gate = SessionTurnManager(_Controller(), build_context=_context)
     h.gate._engine = h.engine
     h.gate.controller.scheduled_task_service = h.service

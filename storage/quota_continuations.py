@@ -14,15 +14,12 @@ from core.agent_input import format_harness_time
 from core.input_admission import HarnessFact, InputEnvelope, InputProvenance, InputSender, decide_admission, reserve_input
 from storage import message_deliveries as store
 from storage.models import agent_events, session_turns
-from storage.state_switches import quota_auto_continue_enabled
 
 KIND = "quota_continuation"
 Row = dict[str, Any]
 
 
 def pending(conn: Connection, session_id: str) -> Row | None:
-    if not quota_auto_continue_enabled(conn):
-        return None
     row = store.get_delivery_by_dedupe(conn, f"quota:{session_id}")
     return row if row and row["session_id"] == session_id and row["state"] in ("queued", "claimed") else None
 
@@ -71,7 +68,7 @@ def cancel_queued(
 def canceled(engine: Engine, session_id: str, delivery_id: str) -> bool:
     """An exact repeat is harmless, but not a cancellation of a successor."""
     with engine.connect() as conn:
-        if not quota_auto_continue_enabled(conn) or pending(conn, session_id):
+        if pending(conn, session_id):
             return False
         row = store.get_delivery(conn, delivery_id)
         if not row or row["session_id"] != session_id or row["state"] != "retired" or not cuts(row):
@@ -80,20 +77,18 @@ def canceled(engine: Engine, session_id: str, delivery_id: str) -> bool:
         return last.get("kind") == "retire" and last.get("reason") == "quota_continuation_stopped"
 
 
-def wake(controller: Any, engine: Engine) -> None:
+def wake(controller: Any) -> None:
     from core.runtime_work import RuntimeWorkLane
 
-    if not quota_auto_continue_enabled(engine):
-        return
     supervisor = getattr(controller, "runtime_work_supervisor", None)
     if supervisor is not None:
         supervisor.notify(RuntimeWorkLane.SESSION_DELIVERIES, reset_cursor=True)
 
 
-def try_wake(controller: Any, engine: Engine, *, turn_id: str | None = None) -> None:
+def try_wake(controller: Any, *, turn_id: str | None = None) -> None:
     """A missed hint is covered by the regular delivery scan."""
     try:
-        wake(controller, engine)
+        wake(controller)
     except Exception:
         logging.getLogger(__name__).warning("Quota wake failed for Turn=%s", turn_id or "-")
 

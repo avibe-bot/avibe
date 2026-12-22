@@ -8550,7 +8550,7 @@ class SessionTurnManager:
                 quota_notices.publish(self._sqlite_engine(), result["retired_quota_owner"])
             if result.get("quota_owner"):
                 quota_notices.publish(self._sqlite_engine(), result["quota_owner"], joined=True)
-                quota.try_wake(self.controller, self._sqlite_engine(), turn_id=turn_id)
+                quota.try_wake(self.controller, turn_id=turn_id)
             if prompt := result.get("browser_wait_prompt"):
                 from core.inbox_events import bus
 
@@ -11713,7 +11713,7 @@ class SessionTurnManager:
                 replacement = await quota.selected_route(self.controller, observation.session_id)
             await self._run_off_loop(partial(self._unpark_switched_outage_holds, observation.session_id, route, replacement))
             if replacement and replacement != route:
-                quota.try_wake(self.controller, self._sqlite_engine())
+                quota.try_wake(self.controller)
             return False
         hub = self.controller.model_hub_service
         if not await hub.route_eligible_for_held_trial(*route):
@@ -14703,7 +14703,7 @@ class SessionTurnManager:
             if terminal.get("changed"):
                 return {"ok": True, "session_id": session_id, "status": "run_detached", "reason": "prewrite_canceled"}
         if canceled_wait and owner is None:
-            quota.try_wake(self.controller, self._sqlite_engine())
+            quota.try_wake(self.controller)
             return {"ok": True, "session_id": session_id, "status": "canceled"}
         if reset_turn_id is not None and (owner is None or owner["id"] != reset_turn_id):
             return {"ok": False, "code": "not_in_flight", "session_id": session_id}
@@ -14716,10 +14716,7 @@ class SessionTurnManager:
                     session_id
                 ),
             }
-        from storage.state_switches import quota_auto_continue_enabled
-
-        person_stop = (person_stop and reset_turn_id is None and agent_run_id is None
-                       and quota_auto_continue_enabled(self._sqlite_engine()))
+        person_stop = person_stop and reset_turn_id is None and agent_run_id is None
         memory_dead = turn is None or turn.task.done()
         if owner is not None and memory_dead and not agent_run_id:
             owner_id = str(owner["id"])

@@ -11,21 +11,12 @@ from sqlalchemy import event
 from core.agent_input import AgentInputMetadata, harness_label
 from storage import message_deliveries as store
 from storage import quota_continuations as quota
-from storage.models import session_turns, state_meta
-from storage.state_switches import quota_auto_continue_enabled
+from storage.models import session_turns
 from tests.backend_failure_retry_helpers import reserve_failure_retry, seed_failed_notice
 from tests.test_session_delivery_fsm import _activate, _fsm_schema_template, _seed_session, managers  # noqa: F401
 
 SID = "ses_fsm"
 ROUTE = ("codex", "fixture-model")
-
-
-@pytest.fixture(autouse=True)
-def enabled_for_test(managers):
-    _, _, engine, _, _ = managers
-    with engine.begin() as conn:
-        conn.execute(state_meta.insert().values(key="experimental.quota_auto_continue", value_json='{"enabled":true}',
-                                                updated_at=store.turn_now_iso()))
 
 
 def _evidence(**facts):
@@ -40,38 +31,6 @@ def _cut(manager, turn_id, **facts):
     return manager._terminalize_durable_turn(
         turn_id, "failed", settled_by="result", evidence_kind="terminal_result", evidence=_evidence(**facts),
     )
-
-
-def test_switch_is_live_and_a_parked_row_cannot_start_while_disabled(managers, monkeypatch):
-    gate, _, engine, _, starts = managers
-    with engine.begin() as conn:
-        notice, _, _ = seed_failed_notice(conn, session_id=SID, evidence=_evidence())
-        assert quota_auto_continue_enabled(conn)
-    seen = _observe(gate)
-    with engine.begin() as conn:
-        conn.execute(state_meta.update().where(state_meta.c.key == "experimental.quota_auto_continue").values(
-            value_json='{"enabled":false}',
-        ))
-    assert not quota_auto_continue_enabled(engine)
-    with monkeypatch.context() as disabled:
-        disabled.setattr(quota, "render", lambda *_: pytest.fail("disabled marker rendered"))
-        assert not asyncio.run(gate.has_quota_wait(SID))
-        assert not asyncio.run(gate.cancel(SID))["ok"]
-        assert not _claim(gate, seen)
-        with engine.begin() as conn:
-            from core.backend_failure_retry import existing_retry
-
-            assert existing_retry(conn, SID, notice["id"]) is None
-            store.release_parked_inputs(conn, SID, turn_id="unrelated")
-            assert not store.outage_holds(conn, ROUTE)
-            assert not store.claimable_fifo_head(conn, SID)
-            assert store.get_delivery(conn, seen.delivery_id)["version"] == seen.delivery_version
-        assert not starts
-    with engine.begin() as conn:
-        conn.execute(state_meta.update().where(state_meta.c.key == "experimental.quota_auto_continue").values(
-            value_json='{"enabled":true}',
-        ))
-    assert quota_auto_continue_enabled(engine) and _claim(gate, _observe(gate))
 
 
 def test_only_winning_cut_reserves_one_inert_delivery(managers):
@@ -158,23 +117,6 @@ def test_observed_tool_results_and_open_caller_are_facts_not_replayed_commands(m
         assert "private arguments" not in value.model_text
 
 
-def test_disabled_between_lookup_and_settlement_rechecks_reserve_and_wake(managers, monkeypatch):
-    gate, _, engine, _, _ = managers
-    turn, _ = asyncio.run(_activate(gate))
-    facts = _evidence()
-    with engine.begin() as conn:
-        conn.execute(state_meta.delete().where(state_meta.c.key == "experimental.quota_auto_continue"))
-    monkeypatch.setattr(quota, "reserve", lambda *_: pytest.fail("reserved after disable"))
-    supervisor = Mock()
-    gate.controller.runtime_work_supervisor = supervisor
-    gate._terminalize_durable_turn(turn, "failed", settled_by="result", evidence_kind="terminal_result", evidence=facts)
-    quota.wake(gate.controller, engine)
-    supervisor.notify.assert_not_called()
-    with engine.connect() as conn:
-        assert "ending" not in json.loads(store.get_turn(conn, turn)["terminal_evidence_json"])
-        assert not store.get_delivery_by_dedupe(conn, f"quota:{SID}")
-
-
 def test_failed_wake_preserves_all_terminal_effects_and_stop(managers, monkeypatch, caplog):
     from core.inbox_events import bus
 
@@ -250,11 +192,6 @@ def test_selection_hint_and_internal_dispatch_are_optional(managers, monkeypatch
     monkeypatch.setattr(quota, "wake", wake)
     assert asyncio.run(_dispatch_round_trip(payload)).status_code == 202
     wake.assert_called_once()
-    with engine.begin() as conn:
-        conn.execute(state_meta.delete().where(state_meta.c.key == "experimental.quota_auto_continue"))
-    monkeypatch.setattr(quota, "pending", lambda *_: pytest.fail("disabled lookup"))
-    asyncio.run(ui_server._wake_quota_after_selection(SID))
-    assert dispatch.await_count == 1
 
 
 def test_im_stop_reaches_the_same_idle_owner(managers, monkeypatch):
@@ -284,7 +221,7 @@ def test_im_stop_reaches_the_same_idle_owner(managers, monkeypatch):
         assert not quota.pending(conn, SID)
 
 
-@pytest.mark.parametrize("case", ["room", "thread", "missing", "off"])
+@pytest.mark.parametrize("case", ["room", "thread", "missing"])
 def test_fresh_slash_stop_uses_only_the_existing_room_anchor(managers, case):
     from core.handlers.command_handlers import CommandHandlers
     from core.handlers.session_handler import SessionHandler
@@ -293,8 +230,6 @@ def test_fresh_slash_stop_uses_only_the_existing_room_anchor(managers, case):
     gate, _, engine, _, _ = managers
     with engine.begin() as conn:
         seed_failed_notice(conn, session_id=SID, evidence=_evidence())
-        if case == "off":
-            conn.execute(state_meta.delete().where(state_meta.c.key == "experimental.quota_auto_continue"))
     context = MessageContext(user_id="U1", channel_id="C1", platform="slack", message_id="trigger",
                              thread_id="T1" if case == "thread" else None,
                              platform_specific={"command": "/stop", "trigger_id": "trigger", "is_dm": False})
@@ -310,10 +245,7 @@ def test_fresh_slash_stop_uses_only_the_existing_room_anchor(managers, case):
     handler.handle_stop = AsyncMock(return_value=False)
     canceled = case in {"room", "thread"}
     assert asyncio.run(handler.handle_im_stop(context)) is canceled
-    if case == "off":
-        handler.sessions.find_session_for_anchor.assert_not_called()
-    else:
-        handler.sessions.find_session_for_anchor.assert_called_once_with("slack::C1", "slack_T1" if case == "thread" else "slack_C1")
+    handler.sessions.find_session_for_anchor.assert_called_once_with("slack::C1", "slack_T1" if case == "thread" else "slack_C1")
     assert context.message_id == "trigger" and "agent_session_id" not in context.platform_specific
     assert handler.handle_stop.await_count == int(not canceled)
     with engine.connect() as conn:
@@ -447,7 +379,7 @@ def test_late_steer_uses_the_cut_turn_owner_even_after_consumption(managers, con
 
 @pytest.mark.parametrize("case", [
     "same", "claimed", "consumed", "other", "consumed_other", "role", "no_authority", "wrong_session", "wrong_turn",
-    "stopped", "superseded", "run_owned", "late_run", "batch_run", "claimed_run", "consumed_run", "disabled",
+    "stopped", "superseded", "run_owned", "late_run", "batch_run", "claimed_run", "consumed_run",
 ])
 def test_late_steer_only_skips_carry_for_a_live_same_authority_owner(managers, case):
     from tests.test_turn_input_handoff import _complete, _run, _run_delivery
@@ -499,8 +431,6 @@ def test_late_steer_only_skips_carry_for_a_live_same_authority_owner(managers, c
                 _complete(conn, "trial")
         if case == "superseded":
             assert store.retire_not_written(conn, SID, owner["id"], reason="quota_ending_superseded")
-        if case == "disabled":
-            conn.execute(state_meta.delete().where(state_meta.c.key == "experimental.quota_auto_continue"))
     if case == "stopped":
         assert quota.cancel_queued(engine, SID)
     with engine.begin() as conn:

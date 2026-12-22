@@ -1513,7 +1513,6 @@ async def test_retry_tracks_the_still_waiting_sibling(isolated_state, tmp_path, 
 
 def test_web_retry_of_quota_wait_is_a_wake_not_an_empty_submission(isolated_state, tmp_path, monkeypatch):
     from storage import quota_continuations as quota
-    from storage.models import state_meta
     from tests.test_internal_server import _dispatch_round_trip
     from tests.test_quota_continuation import _evidence
     from vibe import ui_server
@@ -1521,8 +1520,6 @@ def test_web_retry_of_quota_wait_is_a_wake_not_an_empty_submission(isolated_stat
     scope, sid = _make_session(tmp_path, agent_backend="codex")
     engine = create_sqlite_engine()
     with engine.begin() as conn:
-        conn.execute(state_meta.insert().values(key="experimental.quota_auto_continue", value_json='{"enabled":true}',
-                                                updated_at=message_deliveries.turn_now_iso()))
         notice, _, _ = seed_failed_notice(conn, scope_id=scope, session_id=sid, evidence=_evidence())
         owner = quota.pending(conn, sid)
     wakes = []
@@ -1567,11 +1564,8 @@ def test_retry_fact_keeps_web_bot_identity_without_becoming_new_carried_work(iso
         evidence = {"output_provenance": {"error_kind": "network"}}
         if quota_cut:
             from storage import quota_continuations as quota
-            from storage.models import state_meta
             from tests.test_quota_continuation import _evidence
 
-            conn.execute(state_meta.insert().values(key="experimental.quota_auto_continue", value_json='{"enabled":true}',
-                                                    updated_at=store.turn_now_iso()))
             evidence = _evidence(backend="vibey")
             # The same accepted Harness Message, without its server Retry binding,
             # must not convert a copied member identity into Bot authority.

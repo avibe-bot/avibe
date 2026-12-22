@@ -1382,7 +1382,8 @@ def test_end_active_workbench_turn_settles_via_manager(monkeypatch):
         def __init__(self):
             self.called = False
 
-        async def __call__(self, _session_id):
+        async def __call__(self, _session_id, *, person_stop):
+            assert person_stop is True
             self.called = True
             sessions.pop("slack_x:/w", None)
             return {"ok": True, "status": "cancel_requested", "backend": "claude"}

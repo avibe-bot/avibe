@@ -88,7 +88,6 @@ from storage.background import (
     normalize_run_status,
 )
 from storage.session_delegations import turn_took_person_input
-from storage.state_switches import quota_auto_continue_enabled
 from vibe.i18n import t as i18n_t
 from vibe.message_types import TRANSCRIPT_COPY_KEY
 
@@ -3254,8 +3253,7 @@ class ConsolidatedMessageDispatcher:
                 # A quota cut can follow output. Keep Hub facts private to the
                 # terminal writer, independent of unprocessed-input recovery.
                 try:
-                    engine = getattr(getattr(self.controller, "session_turns", None), "_sqlite_engine", None)
-                    if registry is not None and callable(engine) and quota_auto_continue_enabled(engine()):
+                    if registry is not None:
                         cut = registry.quota_cut_facts(turn_id, backend=backend)
                         if cut is not None and cut.cause == "quota_exhausted":
                             from core.backend_failure import _controller_language

@@ -420,12 +420,9 @@ def test_workbench_dispatch_propagates_attachment_and_resolved_identity(
 def test_wait_view_failure_does_not_block_workbench_send(isolated_state, tmp_path, caplog, lookup):
     from sqlalchemy import event
     from sqlalchemy.engine import Engine
-    from tests.test_quota_waits import _enable
     from vibe.ui_server import app
 
     _, sid = _make_session(tmp_path)
-    with create_sqlite_engine().begin() as conn:
-        _enable(conn)
     reads = 0
 
     def fail(conn, cursor, sql, args, *rest):
@@ -2135,7 +2132,7 @@ def test_cancel_route_proxies_to_internal_socket(isolated_state, tmp_path):
     body = response.json()
     assert body["ok"] is True
     assert body["status"] == "cancel_requested"
-    cancel_mock.assert_awaited_once_with(session_id)
+    cancel_mock.assert_awaited_once_with(session_id, person_stop=True)
 
 
 def test_cancel_route_returns_503_when_socket_unavailable(isolated_state, tmp_path):
@@ -2144,7 +2141,7 @@ def test_cancel_route_returns_503_when_socket_unavailable(isolated_state, tmp_pa
 
     _, session_id = _make_session(tmp_path)
 
-    async def fail(session_id_inner):
+    async def fail(session_id_inner, *, person_stop):
         raise internal_client.InternalServerUnavailable("socket missing")
 
     with patch("vibe.internal_client.cancel_dispatch", fail):

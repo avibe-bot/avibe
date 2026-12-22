@@ -579,7 +579,7 @@ class MessageHandlerTypingTests(unittest.IsolatedAsyncioTestCase):
 
         await handler.handle_user_message(context, "stop")
 
-        cancel.assert_awaited_once_with("ses-durable")
+        cancel.assert_awaited_once_with("ses-durable", person_stop=True)
         self.assertEqual(controller.agent_service.stop_requests, [])
         self.assertEqual(controller.agent_service.requests, [])
 
@@ -614,7 +614,7 @@ class MessageHandlerTypingTests(unittest.IsolatedAsyncioTestCase):
         await handler.handle_user_message(context, "stop")
         await handler.handle_user_message(context, "stop")
 
-        cancel.assert_awaited_once_with("ses-durable")
+        cancel.assert_awaited_once_with("ses-durable", person_stop=True)
         self.assertEqual(controller.agent_service.stop_requests, [])
         self.assertEqual(controller.agent_service.requests, [])
 
