@@ -140,31 +140,79 @@ def clear_head(conn: Connection, sid: str, *, notice: bool = False) -> None:
             conn.exec_driver_sql('DELETE FROM message_revision_heads WHERE session_id=?', (sid,))
 
 
-def _web_only(conn: Connection, sid: str, turn: str, *, require_input: bool = False) -> bool:
-    # A steer does not mutate the initial Turn context. Acceptance discards
-    # each snapshot, so check the merged Message as well as unconfirmed steers.
-    inputs = conn.exec_driver_sql('''
-        SELECT d.session_id, m.platform, m.source, m.metadata_json, d.snapshot_json
-        FROM message_deliveries d LEFT JOIN messages m ON m.id=d.message_id AND m.session_id=d.session_id
-        WHERE d.turn_id=? OR d.current_target_turn_id=?
-    ''', (turn, turn)).all()
-    if require_input and not inputs:
-        return False
-    for session, platform, source, metadata, snapshot in inputs:
-        try:
-            if snapshot is not None:
-                candidate = json.loads(snapshot)
-                platform, source, metadata = candidate['platform'], candidate.get('source'), candidate['metadata_json']
-            if session != sid or platform != 'avibe':
+def web_only(conn: Connection, sid: str, turn: str, *, require_input: bool = False) -> bool:
+    """A continuation speaks for its inputs, not for the Harness fact that woke it.
+
+    Follow all cuts (even if multiple waits joined one owner) and the sources
+    of Retry and carried work. Bound total work, not just depth. An ordinary
+    Turn needs only its existing indexed Delivery read. The legacy mirror can
+    have a runtime token rather than a durable Turn; commands never can.
+    """
+    try:
+        pending = {turn}
+        visited = set()
+        while pending:
+            current = pending.pop()
+            if len(visited) >= 9 or not isinstance(current, str) or not current:
                 return False
-            if source == 'harness':
+            visited.add(current)
+            inputs = conn.exec_driver_sql('''
+                SELECT d.id, d.session_id, m.platform, m.metadata_json, d.snapshot_json, d.delivery_history_json
+                FROM message_deliveries d LEFT JOIN messages m ON m.id=d.message_id AND m.session_id=d.session_id
+                WHERE d.turn_id=? OR d.current_target_turn_id=?
+            ''', (current, current)).all()
+            if not inputs and (require_input or current != turn):
+                return False
+            for did, session, platform, metadata, snapshot, history in inputs:
+                if snapshot is not None:
+                    candidate = json.loads(snapshot)
+                    platform, metadata = candidate['platform'], candidate['metadata_json']
+                if session != sid or platform != 'avibe':
+                    return False
                 facts = json.loads(metadata)
                 spec = (facts.get('scheduled_provenance') or {}).get('platform_specific') or {}
                 if spec.get('im_origin') or any(item.get('im_origin') for item in facts.get('merged_harness_sources') or []):
                     return False
-        except (AttributeError, KeyError, TypeError, ValueError):
-            return False  # Missing provenance must not lose the outward message.
-    return True
+                # The quota key is cleared on acceptance. Its immutable history
+                # outlives both that key and the individual dispatch snapshots.
+                parents = _input_parents(did, history, spec, facts)
+                if not parents.isdisjoint(visited):
+                    return False
+                pending.update(parents)
+        return True
+    except Exception as exc:
+        logging.getLogger(__name__).warning('Cannot establish revision route: %s', type(exc).__name__)
+        return False
+
+
+def _input_parents(did, history, spec, facts):
+    from storage import message_deliveries as store
+
+    quota = 'quota_continuation'
+    expected = spec.get('task_trigger_kind') == quota or did.startswith('~quota_')
+    parents = set()
+    if expected or quota in history or store.FAILURE_RETRY_HISTORY_KIND in history or store.TURN_CARRY_HISTORY_KIND in history:
+        events = json.loads(history)['events']
+        for event in events:
+            kind = event.get('kind')
+            if kind == quota:
+                parents.add(event['cut_turn_id'])
+                expected = False
+            elif kind == store.TURN_CARRY_HISTORY_KIND:
+                # Parking before the first start has no source. Empty quota
+                # group members point to their leader's cut, not a new input.
+                if event.get('quota_leader'):
+                    parents.add(event['source_turn_id'])
+                    expected = False
+                elif event.get('source_turn_id'):
+                    parents.add(event['source_turn_id'])
+            elif kind == store.FAILURE_RETRY_HISTORY_KIND:
+                parents.add(event['source_turn_id'])
+    if expected:
+        raise ValueError('missing quota cut')
+    if facts.get(store.VIBEY_RESUME_METADATA_KEY) or facts.get('retry_notice_id'):
+        parents.add(facts[store.VIBEY_SOURCE_TURN_METADATA_KEY])
+    return parents
 
 
 def _replace(conn: Connection, sid: str, mid: str, author: str, generation: str, root: str | None,
@@ -271,7 +319,7 @@ def _receipt(conn: Connection, row: dict, *, final: bool, committed: bool, files
     reason = _unsupported(conn, row, files=files, secrets=secrets) if final else None
     turn = row['metadata'].get('turn_id') or turn_token
     if (not final or row['type'] != 'result' or identity != author or author_id != author or reason
-            or (turn and (not isinstance(turn, str) or not _web_only(conn, sid, turn)))):
+            or (turn and (not isinstance(turn, str) or not web_only(conn, sid, turn)))):
         _replace(conn, sid, mid, author, generation, root, 'unsupported', reason)
         return
     display = {**row['content'], 'revision': 1, 'revised_at': None, 'withdrawn': False}
@@ -290,13 +338,34 @@ def _receipt(conn: Connection, row: dict, *, final: bool, committed: bool, files
     return display
 
 
+def display_target(conn: Connection, sid: str, mid: str):
+    """The same author, branch and visible-row facts for admission, commands and offers."""
+    return conn.exec_driver_sql('''
+        SELECT m.context_seq, e.event_id, json_extract(m.content_json,'$.revision') AS revision,
+               json_extract(m.metadata_json,'$.author_agent_id') AS author_id, m.type
+        FROM messages m LEFT JOIN context_message_epochs e ON e.message_id=m.id
+        WHERE m.id=? AND m.session_id=? AND m.author='agent' AND m.source='agent'
+          AND m.platform='avibe' AND m.scope_id IS NULL AND m.type IN ('result','error')
+          AND json_extract(m.metadata_json,'$.delivery_suppressed') IS NOT 1
+    ''', (mid, sid)).first()
+
+
+def visible_revision(row, author, cut, *, pending=False):
+    if not row or (cut and (row.context_seq or 0) <= cut.seq and row.event_id != cut.event_id):
+        return None
+    # A list-visible transcript result does not yet have an outward author stamp.
+    if pending:
+        return 0
+    if row.author_id == author and row.type == 'result' and type(row.revision) is int:
+        return row.revision
+    return None
+
+
 def offer(conn: Connection, sid: str, turn_id: str | None) -> str | None:
     """Execution-only hint; never cache a positive read or authorize from it."""
     if not turn_id or not is_bot_session_id(sid) or conn.engine in _disabled:
         return None
     try:
-        from storage import revision_replies
-
         data = _settings(conn)
         generation = _generation(data) if data.get('enabled') else None
         if not generation or not (author := revision_author(conn, sid)):
@@ -307,8 +376,8 @@ def offer(conn: Connection, sid: str, turn_id: str | None) -> str | None:
             WHERE h.session_id=? AND h.author_agent_id=? AND h.generation=? AND h.root_event_id IS ?
               AND h.state='live' AND h.freeze_delivery_id IS NULL''',
             (turn_id, sid, author, generation, cut.event_id if cut else None)).first()
-        if (row and row.revision and revision_replies._visible(conn, sid, row.message_id, author, cut) == row.revision
-                and _web_only(conn, sid, turn_id, require_input=True)):
+        if (row and row.revision and visible_revision(display_target(conn, sid, row.message_id), author, cut) == row.revision
+                and web_only(conn, sid, turn_id, require_input=True)):
             return f'{row.message_id}@{row.revision}'
     except Exception as exc:
         logging.getLogger(__name__).warning('Optional room reference unavailable: %s', type(exc).__name__)
@@ -324,7 +393,10 @@ def change_display(conn: Connection, sid: str, mid: str, source: dict, *, freeze
     """One locked display replacement. Only the owning Delivery may restore a frozen row."""
     from core import revision_events
     from storage.message_deliveries import turn_now_iso
-    from storage.revision_replies import _one
+
+    def checked(result):
+        if result.rowcount != 1:
+            raise RuntimeError('Lost display change')
 
     row = conn.exec_driver_sql('''SELECT content_json,json_extract(metadata_json,'$.author_agent_id'),read_at
         FROM messages WHERE id=? AND session_id=?''', (mid, sid)).first()
@@ -340,18 +412,18 @@ def change_display(conn: Connection, sid: str, mid: str, source: dict, *, freeze
     for key in ('model', 'seen_revision'):
         display.pop(key, None)
     receipt = change_receipt(mid, n, withdrawn) if op_key else None
-    _one(conn.exec_driver_sql('''INSERT INTO message_revisions
+    checked(conn.exec_driver_sql('''INSERT INTO message_revisions
         (message_id,revision,author_session_id,author_agent_id,at,display_json,op_key,receipt_json)
         VALUES(?,?,?,?,?,?,?,?)''', (mid, n, sid, row[1], now, json.dumps(display), op_key,
                                      json.dumps(receipt) if op_key else None)))
     body = {**display, **{key: previous[key] for key in ('model', 'seen_revision') if key in previous}}
     body.pop('frozen_from', None)
     consumed = withdrawn and row[2] is None
-    _one(conn.exec_driver_sql('''UPDATE messages SET content_text=?,content_json=?,updated_at=?,
+    checked(conn.exec_driver_sql('''UPDATE messages SET content_text=?,content_json=?,updated_at=?,
             read_at=CASE WHEN ? THEN ? ELSE read_at END
         WHERE id=? AND session_id=? AND json_extract(content_json,'$.revision')=?''',
         (body.get('text') or '', json.dumps(body), now, consumed, now, mid, sid, current)))
-    _one(conn.exec_driver_sql('''UPDATE message_revision_heads SET revision=?,state=?
+    checked(conn.exec_driver_sql('''UPDATE message_revision_heads SET revision=?,state=?
         WHERE session_id=? AND message_id=? AND freeze_delivery_id IS ? AND revision=?''',
         (n, 'withdrawn' if withdrawn else 'live', sid, mid, freeze, current)))
     revision_events.defer(conn, sid, mid, revision=n, consumed_unread=consumed)

@@ -55,22 +55,8 @@ def _origin(display):
 
 
 def _visible(conn, sid, mid, author, cut, *, pending=False):
-    row = conn.exec_driver_sql('''
-        SELECT m.context_seq, e.event_id, json_extract(m.content_json,'$.revision') AS revision,
-               json_extract(m.metadata_json,'$.author_agent_id') AS author_id, m.type
-        FROM messages m LEFT JOIN context_message_epochs e ON e.message_id=m.id
-        WHERE m.id=? AND m.session_id=? AND m.author='agent' AND m.source='agent'
-          AND m.platform='avibe' AND m.scope_id IS NULL AND m.type IN ('result','error')
-          AND json_extract(m.metadata_json,'$.delivery_suppressed') IS NOT 1
-    ''', (mid, sid)).first()
-    if not row or (cut and (row.context_seq or 0) <= cut.seq and row.event_id != cut.event_id):
-        return None
-    # A list-visible transcript result does not yet have an outward author stamp.
-    if pending:
-        return 0
-    if row.author_id == author and row.type == 'result' and type(row.revision) is int:
-        return row.revision
-    return None
+    row = message_revisions.display_target(conn, sid, mid)
+    return message_revisions.visible_revision(row, author, cut, pending=pending)
 
 
 @dataclass

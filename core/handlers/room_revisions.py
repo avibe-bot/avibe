@@ -10,7 +10,7 @@ from core.caller_context import caller_context_from_env
 from core.message_output import DEFAULT_RESULT_MAX_CHARS
 from core.reply_enhancer import process_reply
 from core.vibe_agents import VibeAgentAccessError
-from storage import message_deliveries, message_revisions as revisions, revision_replies
+from storage import message_deliveries, message_revisions as revisions
 from storage.agent_session_rows import reserve_write_lock
 from storage.background_turn_runs import run_update_event_transaction
 from storage.context_boundary import latest
@@ -29,7 +29,11 @@ def _replacement(text):
         text.encode('utf-8')
     except UnicodeEncodeError:
         return _refused('invalid_text', reason='not_utf8')
-    parsed = process_reply(text)
+    # The ordinary parser needs a preceding line to recognize a button
+    # separator. At the very start a button block has no display body.
+    parsed = process_reply('\n' + text if text.startswith('---') else text)
+    if text.startswith('---') and not parsed.buttons:
+        parsed = process_reply(text)
     if (parsed.files or parsed.secret_requests or parsed.envelope is not None
             or any(marker in text for marker in ('file://', '/api/media/', '![', '$<'))):
         return _refused('unsupported_content')
@@ -60,9 +64,8 @@ def _locked(conn, sid, mid, base, ref, display, key):
     generation = revisions.writer_generation(conn)
     if not generation:
         return _refused('disabled')
-    cut = latest(conn, [(sid, None)])
-    number = revision_replies._visible(conn, sid, mid, author, cut)
-    if number is None:
+    target = revisions.display_target(conn, sid, mid)
+    if not target or target.author_id != author or target.type != 'result':
         return _refused('inactive', ref=ref)
     saved = conn.exec_driver_sql('''SELECT receipt_json FROM message_revisions
         WHERE op_key=? AND author_session_id=? AND author_agent_id=? AND message_id=?''',
@@ -72,14 +75,18 @@ def _locked(conn, sid, mid, base, ref, display, key):
     turn = message_deliveries.active_turn(conn, sid)
     if not turn or turn['state'] != 'active':
         return _refused('inactive', ref=ref)
-    if not revisions._web_only(conn, sid, turn['id'], require_input=True):
+    if not revisions.web_only(conn, sid, turn['id'], require_input=True):
         return _refused('im_not_editable')
-    head = conn.exec_driver_sql('''SELECT state, revision, freeze_delivery_id FROM message_revision_heads
+    cut = latest(conn, [(sid, None)])
+    number = revisions.visible_revision(target, author, cut)
+    head = conn.exec_driver_sql('''SELECT state, revision, freeze_delivery_id, reason FROM message_revision_heads
         WHERE session_id=? AND message_id=? AND author_agent_id=? AND generation=? AND root_event_id IS ?''',
         (sid, mid, author, generation, cut.event_id if cut else None)).first()
     if head and head.freeze_delivery_id:
         return _refused('frozen')
-    if not head or head.state != 'live' or head.revision != number:
+    if head and head.state == 'unsupported' and head.reason:
+        return _refused('unsupported_content')
+    if not head or number is None or head.state != 'live' or head.revision != number:
         return _refused('superseded', ref=ref)
     if base > number:
         return _refused('invalid_request')
@@ -96,7 +103,7 @@ def _locked(conn, sid, mid, base, ref, display, key):
 def room_operation(args, invocation) -> dict:
     caller = caller_context_from_env(invocation.caller_env)
     match = re.fullmatch(r'(msg_[a-zA-Z0-9_-]{1,252})@([1-9][0-9]{0,18})', args.ref)
-    if not match or int(match[2]) >= 2**63:
+    if not match or int(match[2]) >= 2**63 or args.room_command not in ('rewrite', 'withdraw'):
         return _refused('invalid_request')
     if caller is None:
         return _refused('inactive', ref=args.ref)

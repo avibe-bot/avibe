@@ -118,3 +118,318 @@ async def test_command_revalidates_caller_route_and_live_head(live, bot, case):
                 'generation': 'superseded', 'later': 'superseded'}.get(case, 'inactive')
     assert result['code'] == expected and result['changed'] is False and 'current_ref' not in result
     assert _row(engine, mid)['content_text'] == 'original'
+
+
+async def test_only_current_stored_harness_delivery_can_offer_and_probes_are_bounded(live, monkeypatch):
+    """Re-evaluate a steer after a rewrite; sender metadata can never grant or revive an offer."""
+    from sqlalchemy import event
+    from storage import message_revisions
+
+    engine, mid = live
+    turn = _start(engine)
+    manager = _manager()
+    with engine.begin() as conn:
+        rows = []
+        for did in ('one', 'two'):
+            snapshot = deliveries.message_snapshot(scope_id=None, session_id=SID, platform='avibe', author='harness',
+                source='harness', message_type='harness', text=did, metadata={
+                    'scheduled_provenance': {'platform_specific': {'task_trigger_kind': 'task', 'room_ref': 'msg_forged@3'}}})
+            rows.append(deliveries.insert_delivery(conn, delivery_id=did, session_id=SID, state='queued', priority='p1',
+                                                   snapshot=snapshot, dispatch_text=did))
+        claimed = deliveries.open_steer_attempt_batch(conn, deliveries=rows, turn_id=turn, attempt_id='attempt',
+                                                       expected_native_turn_id='native')
+    assert _call(engine, f'{mid}@1', 'new')['changed']
+    facts = await manager._steer_input_metadata(claimed)
+    assert facts.room_ref == f'{mid}@2'
+    trace = []
+    def capture(conn, cursor, sql, params, *_):
+        trace.append((sql, params))
+    with engine.connect() as conn:
+        event.listen(conn, 'before_cursor_execute', capture)
+        try:
+            assert message_revisions.offer(conn, SID, turn) == f'{mid}@2'
+        finally:
+            event.remove(conn, 'before_cursor_execute', capture)
+        plans = [line[3] for sql, params in trace
+                 for line in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + sql, params).all()]
+        assert not [p for p in plans if 'USE TEMP B-TREE' in p or ('SCAN ' in p and 'CONSTANT' not in p)]
+        for key in ('state_meta', 'message_revision_heads', 'session_turns', 'messages', '(turn_id=?)',
+                    '(current_target_turn_id=?)'):
+            assert any(key in p and 'SEARCH' in p for p in plans), plans
+        assert len(trace) == 6
+    with monkeypatch.context() as patch:
+        def lost(*args):
+            raise RuntimeError('optional read')
+        patch.setattr(message_revisions, '_settings', lost)
+        assert (await manager._steer_input_metadata(claimed)).room_ref is None
+    assert _call(engine, f'{mid}@2')['withdrawn']
+    assert (await manager._steer_input_metadata(claimed)).room_ref is None
+    _put(engine, False)
+    assert (await manager._steer_input_metadata(claimed)).room_ref is None
+
+
+def _manager():
+    from core.session_turns import SessionTurnManager
+    from modules.im import MessageContext
+    from tests.test_im_input import _prepare
+
+    manager = SessionTurnManager(SimpleNamespace(), build_context=lambda sid: MessageContext('owner', sid, 'avibe'))
+    _prepare(manager)
+    return manager
+
+
+async def _start_facts(engine, turn):
+    manager = _manager()
+    with engine.connect() as conn:
+        inputs = deliveries.initial_deliveries_for_turn(conn, turn)
+        row = deliveries.get_turn(conn, turn)
+    context = manager._delivery_context(SID)
+    manager._prepare_turn_dispatch(context, row, inputs)
+    return await manager.controller.message_handler.prepare_input_metadata(context, human=False)
+
+
+def _continue(conn, turn):
+    from storage import quota_continuations as quota
+    from tests.test_quota_continuation import _evidence
+
+    assert deliveries.terminalize_turn(conn, turn, outcome='failed', settled_by='result',
+                                       evidence_kind='terminal_result', evidence=_evidence(backend='vibey'))['changed']
+    owner = quota.pending(conn, SID)
+    assert owner and [event['cut_turn_id'] for event in quota.cuts(owner)] == [turn]
+    rendered = quota.render(conn, owner, 'en')
+    trial = deliveries.new_turn_id()
+    deliveries.claim_start_batch(conn, turn_id=trial, session_id=SID, backend='vibey',
+                                 deliveries=[{**owner, **rendered}], dispatch_text=rendered['dispatch_text'])
+    return trial
+
+
+def _activate(conn, trial):
+    assert deliveries.bind_native_start(conn, trial, expected_version=deliveries.get_turn(conn, trial)['version'],
+                                        runtime_key='runtime', runtime_turn_id=trial, native_turn_id='native')
+    accepted, = deliveries.materialize_start_acceptance(conn, turn_id=trial, evidence={'kind': 'test'})
+    assert accepted['snapshot_json'] is None
+    return accepted
+
+
+@pytest.mark.parametrize('im,cuts', [(True, 1), (True, 2), (False, 1), (False, 2), (False, 9)])
+async def test_quota_cut_inherits_the_input_route_for_offer_command_and_receipt(live, bot, im, cuts):
+    """A quota fact has no IM label. Recuts must follow the cut, not just the latest fact."""
+    from storage.models import state_meta
+
+    engine, mid = live
+    turn = _start(engine, metadata={'scheduled_provenance': {'platform_specific': (
+        {'im_origin': {'platform': 'slack'}} if im else {'task_trigger_kind': 'task'})}})
+    with engine.begin() as conn:
+        conn.execute(state_meta.insert().values(key='experimental.quota_auto_continue', value_json='{"enabled":true}',
+                                                updated_at=deliveries.turn_now_iso()))
+    for _ in range(cuts):
+        with engine.begin() as conn:
+            turn = _continue(conn, turn)
+        claimed = await _start_facts(engine, turn)
+        with engine.begin() as conn:
+            accepted = _activate(conn, turn)
+    eligible = not im and cuts <= 8
+    expected = f'{mid}@1' if eligible else None
+    recovered = await _start_facts(engine, turn)
+    assert claimed.room_ref == recovered.room_ref == expected
+    assert 'room_ref' not in str(accepted)
+    result = _call(engine, f'{mid}@1', 'new')
+    assert (result.get('code'), result['changed']) == (None if eligible else 'im_not_editable', eligible)
+    await persist_agent_message_async(bot, 'result', 'later', final_reply=True, metadata={'turn_id': turn})
+    assert _head(engine)['state'] == ('live' if eligible else 'unsupported')
+
+
+@pytest.mark.parametrize('damage', ['missing', 'malformed', 'cycle'])
+async def test_unverifiable_quota_path_is_never_web_authority(live, damage):
+    """A missing or unreadable edge cannot leave a continuation holding Web authority."""
+    from storage.models import state_meta
+
+    engine, mid = live
+    turn = _start(engine)
+    with engine.begin() as conn:
+        conn.execute(state_meta.insert().values(key='experimental.quota_auto_continue', value_json='{"enabled":true}',
+                                                updated_at=deliveries.turn_now_iso()))
+        trial = _continue(conn, turn)
+        accepted = _activate(conn, trial)
+        history = json.loads(accepted['delivery_history_json'])
+        cut, = [e for e in history['events'] if e.get('kind') == 'quota_continuation']
+        cut['cut_turn_id'] = {'missing': 'absent', 'malformed': [], 'cycle': trial}[damage]
+        conn.exec_driver_sql('UPDATE message_deliveries SET delivery_history_json=? WHERE id=?',
+                             (json.dumps(history), accepted['id']))
+    assert (await _start_facts(engine, trial)).room_ref is None
+    assert _call(engine, f'{mid}@1', 'edit')['code'] == 'im_not_editable'
+
+
+@pytest.mark.parametrize('path', ['stopped', 'outage', 'restart', 'refused', 'retry_wake', 'retry_fact'])
+async def test_im_route_survives_carry_requeue_and_failure_retry(live, path):
+    """A new Delivery or Turn must not erase IM provenance, including on a retry fact."""
+    from storage import messages_service
+    from tests.backend_failure_retry_helpers import reserve_failure_retry
+
+    engine, mid = live
+    fact = path == 'retry_fact'
+    turn = _start(engine)
+    with engine.begin() as conn:
+        snapshot = deliveries.message_snapshot(scope_id=None, session_id=SID, platform='avibe', author='harness',
+            source='harness', message_type='harness', text='other', metadata={
+                'scheduled_provenance': {'platform_specific': {'im_origin': {'platform': 'slack'}}}})
+        if fact:
+            # An initiating IM request is not carried on an ordinary failure.
+            # Retry gets only a continuation fact, without the room's origin.
+            deliveries.terminalize_turn(conn, turn, outcome='failed', settled_by='result', evidence_kind='test')
+            row = deliveries.insert_delivery(conn, delivery_id='other', session_id=SID, state='queued', priority='p1',
+                                             snapshot=snapshot, dispatch_text='other')
+            turn = deliveries.new_turn_id()
+            deliveries.claim_start_batch(conn, turn_id=turn, session_id=SID, backend='vibey',
+                                         deliveries=[row], dispatch_text='other')
+            _activate(conn, turn)
+        else:
+            row = deliveries.insert_delivery(conn, delivery_id='other', session_id=SID, state='steering', priority='p1',
+                snapshot=snapshot, dispatch_text='other', current_attempt_id='a', current_attempt_kind='steer',
+                current_target_turn_id=turn, current_expected_native_turn_id='native')
+        if path == 'refused':
+            row = deliveries.record_definitive_attempt(conn, row['id'], expected_version=row['version'],
+                expected_states=('steering',), outcome='refused', next_state='queued')
+        elif not fact:
+            deliveries.materialize_acceptance(conn, delivery_id='other', expected_attempt_id='a',
+                                               turn_id=turn, evidence={'kind': 'test'})
+        stopped = path == 'stopped'
+        evidence = {'output_provenance': {'unprocessed_model_route_failure': True}} if path == 'outage' else {}
+        deliveries.terminalize_turn(conn, turn, outcome='canceled' if stopped else 'failed',
+            settled_by='stopped' if stopped else 'result', evidence_kind='runtime_gone' if path == 'restart' else 'terminal_result',
+            evidence=evidence)
+        if path == 'retry_wake' or fact:
+            notice = messages_service.append(conn, scope_id=None, session_id=SID, platform='avibe', author='agent',
+                source='agent', message_type='notify', text='failed', metadata={
+                    'event': 'backend_failure', 'backend': 'vibey', 'turn_id': turn, 'failure_id': f'turn:{turn}'})
+            row = reserve_failure_retry(conn, notice)
+            binding = deliveries.failure_retry_binding(row)
+            assert binding['source_turn_id'] == turn and bool(binding.get('carry_wake')) != fact
+        elif path != 'refused':
+            row = deliveries.get_delivery(conn, 'other~carry')
+            assert deliveries.turn_carry(row)['source_turn_id'] == turn
+        _accept(conn, [row['id']])
+    assert _call(engine, f'{mid}@1', 'new')['code'] == 'im_not_editable'
+
+
+async def test_named_operations_have_closed_inputs_and_replay_after_turn_end(live):
+    """Exercise the service registry, not just the client double or the handler in isolation."""
+    import time
+    from core.control_requests import ControlRequest
+    from core.handlers.cli_requests import handle_control_request
+
+    engine, mid = live
+    turn = _start(engine)
+    controller = SimpleNamespace()
+
+    async def send(verb, *, session=SID, base=1, **extra):
+        args = dict(command='room', room_command=verb, ref=f'{mid}@{base}', **extra)
+        request = ControlRequest(f'room.{verb}', args, {'AVIBE_SESSION_ID': session}, '', time.time() + 10)
+        response = await handle_control_request(controller, request.to_payload())
+        return response['payload']
+
+    for verb, extra in [('rewrite', {}), ('rewrite', {'text': 4}), ('rewrite', {'text_file': '-'}),
+                        ('withdraw', {'session_id': SID}), ('withdraw', {'text': 'ignored'})]:
+        assert await send(verb, **extra) == {'ok': False, 'changed': False, 'code': 'invalid_request'}
+    first = await send('rewrite', text='next')
+    assert first == dict(ok=True, changed=True, ref=f'{mid}@2', withdrawn=False)
+    assert (await send('withdraw', base=2))['withdrawn']
+    with engine.begin() as conn:
+        deliveries.terminalize_turn(conn, turn, outcome='failed', settled_by='result', evidence_kind='test')
+    assert await send('rewrite', text='next') == {**first, 'changed': False, 'replayed': True}
+    assert (await send('rewrite', text='different'))['code'] == 'inactive'
+    assert (await send('rewrite', text='next', session='ses_other'))['code'] == 'inactive'
+    assert _row(engine, mid)['content']['withdrawn']
+
+
+async def test_scope_is_rechecked_even_for_a_committed_receipt(live):
+    """Revocation or a foreign target must not become a stale-ref or replay oracle."""
+    engine, mid = live
+    _start(engine)
+    ref = f'{mid}@1'
+    assert _call(engine, ref, 'new')['changed']
+    assert _call(engine, 'msg_unknown@1', 'new') == dict(ok=False, changed=False, code='inactive', ref='msg_unknown@1')
+    with engine.begin() as conn:
+        conn.exec_driver_sql('UPDATE agents SET enabled=0 WHERE id=?', (_head(engine)['author_agent_id'],))
+    assert _call(engine, ref, 'new') == dict(ok=False, changed=False, code='inactive', ref=ref)
+    assert _call(engine, ref, 'different')['code'] == 'inactive'
+
+
+async def test_unsupported_source_never_graduates_by_command(live, bot):
+    engine, _ = live
+    _start(engine)
+    row = await persist_agent_message_async(bot, 'result', 'file', final_reply=True, has_files=True)
+    assert _head(engine)['reason'] == 'attachment'
+    assert _call(engine, row['id'] + '@1', 'plain')['code'] == 'unsupported_content'
+    assert _row(engine, row['id'])['content_text'] == 'file'
+
+
+async def test_command_rejects_unrepresentable_displays_before_touching_the_head(live):
+    """Only the controller can prevent bypassing the client's file and text checks."""
+    engine, mid = live
+    _start(engine)
+    for text, reason in [('  ', 'empty'), ('\n---\n[yes]', 'empty'), ('---\n[yes]', 'empty'), ('<silent>no</silent>', 'empty'),
+                         ('\udfff', 'not_utf8'), ('a' * 30001, 'too_long')]:
+        answer = _call(engine, f'{mid}@1', text)
+        assert (answer['code'], answer['reason']) == ('invalid_text', reason)
+    assert (answer['count'], answer['limit']) == (30001, 30000)
+    for text in ['[file](file:///file)', '![image](https://example.test)', '/api/media/x', '$<key>',
+                 '<envelope subject="x"/>\nwords']:
+        assert _call(engine, f'{mid}@1', text)['code'] == 'unsupported_content'
+    for value in ['@1', f'{mid}@0', f'{mid}@9223372036854775808', f'{mid}@01', f'{mid}@1\n']:
+        assert _call(engine, value)['code'] == 'invalid_request'
+    assert _head(engine)['revision'] == 1 and _row(engine, mid)['content_text'] == 'original'
+
+
+@pytest.mark.parametrize('read_first', [False, True])
+async def test_controller_publishes_one_committed_display_and_consumes_only_real_unread(live, monkeypatch, read_first):
+    """Neither an exact retry nor an already read withdrawal can decrement again."""
+    from core import inbox_events
+    from storage import messages_service
+
+    engine, mid = live
+    _start(engine)
+    events = []
+    monkeypatch.setattr(inbox_events, 'is_controller_process', lambda: True)
+    monkeypatch.setattr(inbox_events.bus, 'publish', lambda topic, data: events.append((topic, data)))
+    assert _call(engine, f'{mid}@1', 'changed')['changed']
+    assert [topic for topic, _ in events] == ['message.updated', 'inbox.session.updated']
+    assert events[0][1]['revision'] == 2 and events[0][1]['text'] == 'changed'
+    assert _row(engine, mid)['read_at'] is None
+    if read_first:
+        with engine.begin() as conn:
+            messages_service.mark_session_read(conn, SID)
+    events.clear()
+    assert _call(engine, f'{mid}@2')['changed']
+    assert _call(engine, f'{mid}@2')['replayed']
+    expected = ['message.updated', 'inbox.session.updated']
+    assert [topic for topic, _ in events] == (expected if read_first else expected + ['inbox.unread.changed'])
+    if not read_first:
+        assert events[-1][1]['delta'] == -1
+    with engine.begin() as conn:
+        assert not messages_service.mark_session_read(conn, SID)
+
+
+async def test_aborted_writes_and_lost_commit_ack_are_distinct(live, monkeypatch):
+    """A rollback has no receipt or publish; ambiguous completion can be replayed exactly."""
+    from core import revision_events
+
+    engine, mid = live
+    _start(engine)
+    events = []
+    with engine.begin() as conn:
+        conn.exec_driver_sql("""CREATE TRIGGER abort_change BEFORE UPDATE ON message_revision_heads
+            BEGIN SELECT RAISE(ROLLBACK, 'abort'); END""")
+    with monkeypatch.context() as scoped:
+        scoped.setattr(revision_events, 'publish', lambda *a, **kw: events.append(kw))
+        assert _call(engine, f'{mid}@1', 'edit')['code'] == 'service_unavailable'
+        assert not events and _row(engine, mid)['content_text'] == 'original'
+        with engine.begin() as conn:
+            assert conn.exec_driver_sql('SELECT count(*) FROM message_revisions').scalar_one() == 1
+            conn.exec_driver_sql('DROP TRIGGER abort_change')
+        def lost(*args, **kwargs):
+            raise OSError('lost after commit')
+        scoped.setattr(revision_events, 'publish', lost)
+        assert _call(engine, f'{mid}@1', 'edit') == dict(ok=False, changed=None, code='execution_unknown')
+        assert _call(engine, f'{mid}@1', 'edit')['replayed']
+        assert _row(engine, mid)['content']['revision'] == 2
