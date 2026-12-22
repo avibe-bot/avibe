@@ -900,8 +900,19 @@ def test_delegated_watches_are_read_through_live_definitions_only(tmp_path: Path
     assert "SCAN" not in plan.replace("USE TEMP B-TREE", ""), plan
 
 
-@pytest.mark.parametrize("live_watch, live_task", [(False, False), (True, False), (False, True), (True, True)])
-def test_analyzed_harness_reads_seek_live_work_not_retired_history(tmp_path: Path, live_watch, live_task):
+@pytest.mark.parametrize(
+    "live_watch, live_task, watch_history_only",
+    [
+        (False, False, False),
+        (True, False, False),
+        (False, True, False),
+        (True, True, False),
+        pytest.param(False, False, True, id="only-disabled-watches"),
+    ],
+)
+def test_analyzed_harness_reads_seek_live_work_not_retired_history(
+    tmp_path: Path, live_watch, live_task, watch_history_only,
+):
     from sqlalchemy import event
 
     from storage.models import message_deliveries
@@ -925,7 +936,7 @@ def test_analyzed_harness_reads_seek_live_work_not_retired_history(tmp_path: Pat
         # Fewer distinct (type, enabled) pairs inflate ANALYZE's estimate per seek.
         ids = range(5000)
         conn.execute(insert(run_definitions), [
-            dict(id=f"w{i}", definition_type="watch" if i % 2 else "scheduled", enabled=0,
+            dict(id=f"w{i}", definition_type="watch" if watch_history_only or i % 2 else "scheduled", enabled=0,
                  session_id="caller", retired_at=_NOW, created_at=_NOW, updated_at=_NOW, metadata_json="{}")
             for i in ids
         ])
@@ -958,7 +969,8 @@ def test_analyzed_harness_reads_seek_live_work_not_retired_history(tmp_path: Pat
     for plan, seeks in ((definitions, 2), (watches, 1)):
         assert "ix_run_definitions_live" in plan, plan
         assert sum(
-            "SEARCH run_definitions" in line and "enabled=?" in line for line in plan.splitlines()
+            "SEARCH run_definitions" in line and ("enabled=?" in line or "enabled>?" in line)
+            for line in plan.splitlines()
         ) == seeks, plan
     assert "SEARCH agent_runs" in watches and "(id=?)" in watches, watches
     assert "SEARCH agent_runs" in runs and ("callback_status=?" in runs or "status=?" in runs), runs
