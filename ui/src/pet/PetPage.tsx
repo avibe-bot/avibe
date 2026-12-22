@@ -40,7 +40,7 @@ import { onPetHover, petBridge, sessionLink, vaultRequestLink, type PetLayout } 
 import { petPanel, usePetPanel } from './petPanel';
 import { petComposer, usePetComposer } from './petComposer';
 import { petShell, useOnSummon, usePetBinding, usePetDismissed } from './petShell';
-import { derivePetPose, derivePetState, latestExchange, latestFailureNotice, openQuickReplies } from './petState';
+import { derivePetPose, derivePetState, isAgentResult, latestExchange, latestFailureNotice, openQuickReplies } from './petState';
 import { useConversationAgentSnapshot } from './useConversationAgentWorking';
 import { usePetSession, type PetSurfaceEpoch } from './usePetSession';
 import { usePetSetup } from './usePetSetup';
@@ -912,8 +912,8 @@ const PetSurface: React.FC = () => {
   else if (watched.running !== data.serverRunning) {
     watched = { ...watched, running: data.serverRunning, endedFor: data.serverRunning ? watched.endedFor : inputId };
   }
-  const isTurnReply = (row: WorkbenchMessage) => row.author === 'agent' && row.type === 'result'
-    && !isDetachedCompletionMessage(row) && Boolean(row.text?.trim());
+  const isTurnReply = (row: WorkbenchMessage) => isAgentResult(row)
+    && !isDetachedCompletionMessage(row) && row.withdrawn !== true && Boolean(row.text?.trim());
   const inputAt = exchange.user ? data.messages.findIndex((row) => row.id === exchange.user!.id) : -1;
   const turnReply = watched.endedFor === inputId
     ? data.messages.slice(inputAt + 1).reverse().find(isTurnReply)
@@ -1014,7 +1014,7 @@ const PetSurface: React.FC = () => {
     setDetailOpen(false);
     void setPanel(false);
     const lastUnread = exchange.results.at(-1);
-    if (binding && lastUnread?.read_at === null && exchange.unreadComplete) {
+    if (binding && lastUnread && isAgentResult(lastUnread) && lastUnread.read_at === null && exchange.unreadComplete) {
       void inbox.markRead(binding, lastUnread.id);
     }
     if (!binding) {
@@ -2005,7 +2005,7 @@ const MainDetail: React.FC<MainDetailProps> = (props) => {
 function usePetMarkRead(epoch: PetSurfaceEpoch, binding: string, exchange: ReturnType<typeof latestExchange>, markRead: (sessionId: string, untilMessageId?: string) => Promise<boolean>, onRead: () => void, visible: boolean) {
   const active = usePageActive();
   const last = exchange.results.at(-1);
-  const unreadId = last && last.read_at === null ? last.id : null;
+  const unreadId = last && isAgentResult(last) && last.read_at === null ? last.id : null;
   const marker = useRef<string | null>(null);
   useEffect(() => { marker.current = null; }, [epoch]);
   useEffect(() => {

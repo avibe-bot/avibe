@@ -2243,6 +2243,156 @@ describe('desktop mini v2 interaction contract', () => {
     });
   });
 
+  it.each([true, false])(
+    'shows revision_successor words and live buttons in Pet (revise_latest=%s), taps without held_revision, omits held_revision on typed submit below successor, and never marks a successor read',
+    async (reviseOn) => {
+      reviseLatest = reviseOn;
+      const restored = message('m_old', 'S', {
+        text: 'Older restored words',
+        revision: 3,
+        content: { quick_replies: ['Old A', 'Old B'], quick_reply_chosen: 'Old B' },
+      });
+      const userLate = message('u_late', 'S', { author: 'user', type: 'user', text: 'Old B' });
+      const successor = message('m_succ', 'S', {
+        type: 'output',
+        revision: undefined,
+        revision_successor: true,
+        read_at: null,
+        text: 'Newer successor words',
+        content: { quick_replies: ['Monday 10am', 'Wednesday'] },
+      });
+      tails.S = [restored, userLate, successor];
+      mainSession('S');
+      const view = render(<PetPage />);
+      await showDetail();
+
+      await waitFor(() =>
+        expect(document.querySelector('.pet-mini-detail-result')?.textContent).toContain(
+          'Newer successor words',
+        ),
+      );
+      expect(screen.queryByText('Older restored words')).toBeNull();
+      // Viewing a successor with read_at: null never calls markRead.
+      expect(markRead).not.toHaveBeenCalled();
+
+      // Tapping a successor's button sends plain quick_reply_for without held_revision.
+      await userEvent.click(screen.getByRole('button', { name: 'Monday 10am' }));
+      expect(api.sendSessionMessage).toHaveBeenCalledExactlyOnceWith('S', {
+        text: 'Monday 10am',
+        metadata: { quick_reply_for: 'm_succ', input_surface: 'mini' },
+      });
+
+      // Typed reply below a successor also omits held_revision.
+      api.sendSessionMessage.mockClear();
+      tapHotkey();
+      await userEvent.type(await screen.findByRole('textbox'), 'Typed below successor{Enter}');
+      await waitFor(() => expect(api.sendSessionMessage).toHaveBeenCalledTimes(1));
+      expect(api.sendSessionMessage).toHaveBeenCalledExactlyOnceWith('S', {
+        text: 'Typed below successor',
+        metadata: { input_surface: 'mini' },
+      });
+      view.unmount();
+    },
+  );
+
+  it('shows no empty bubble and no old buttons when the latest Bot message is a withdrawn result or withdrawn successor', async () => {
+    reviseLatest = true;
+    const olderWithButtons = message('m_prev', 'S', {
+      text: 'Older words',
+      content: { quick_replies: ['Old button'] },
+    });
+
+    // 1. Plain withdrawn `result`.
+    tails.S = [
+      olderWithButtons,
+      message('m_withdrawn', 'S', {
+        text: '',
+        revision: 2,
+        withdrawn: true,
+        revised_at: '2026-12-23T04:13:00Z',
+      }),
+    ];
+    mainSession('S');
+    const v1 = render(<PetPage />);
+    await waitFor(() => expect(api.listSessionMessages).toHaveBeenCalled());
+    await userEvent.click(screen.getByLabelText('pet.recentTurns'));
+    expect(document.querySelector('.pet-mini-detail-result')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Old button' })).toBeNull();
+    v1.unmount();
+
+    // 2. Withdrawn successor (switch on).
+    tails.S = [
+      olderWithButtons,
+      message('u_late', 'S', { author: 'user', type: 'user', text: 'Late' }),
+      message('m_succ_w', 'S', {
+        type: 'output',
+        revision_successor: true,
+        withdrawn: true,
+        revised_at: '2026-12-23T04:13:36Z',
+        text: '',
+        content: {},
+      }),
+    ];
+    mainSession('S');
+    const v2 = render(<PetPage />);
+    await waitFor(() => expect(api.listSessionMessages).toHaveBeenCalled());
+    await userEvent.click(screen.getByLabelText('pet.recentTurns'));
+    expect(document.querySelector('.pet-mini-detail-result')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Old button' })).toBeNull();
+    v2.unmount();
+
+    // 3. Withdrawn successor (switch off: empty output with revision_successor: true, no withdrawn field).
+    reviseLatest = false;
+    tails.S = [
+      olderWithButtons,
+      message('u_late', 'S', { author: 'user', type: 'user', text: 'Late' }),
+      message('m_succ_w_off', 'S', {
+        type: 'output',
+        revision_successor: true,
+        text: '',
+        content: {},
+      }),
+    ];
+    mainSession('S');
+    const v3 = render(<PetPage />);
+    await waitFor(() => expect(api.listSessionMessages).toHaveBeenCalled());
+    await userEvent.click(screen.getByLabelText('pet.recentTurns'));
+    expect(document.querySelector('.pet-mini-detail-result')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Old button' })).toBeNull();
+    v3.unmount();
+  });
+
+  it('does not linger on a revision_successor when a turn ends without its own result', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'], shouldAdvanceTime: true });
+    reviseLatest = true;
+    tails.S = [
+      message('r0', 'S', { text: 'Earlier reply' }),
+      message('u_late', 'S', { author: 'user', type: 'user', text: 'Late reply' }),
+    ];
+    let running = true;
+    api.getTurnState.mockImplementation(async () =>
+      running ? { ...idleTurn, in_flight: true, foreground: 'running' as const } : idleTurn,
+    );
+    mainSession('S');
+    render(<PetPage />);
+    await waitFor(() => expect(document.querySelector('.pet-mini-slot.is-open')).not.toBeNull());
+
+    const succ = message('m_succ', 'S', {
+      type: 'output',
+      revision_successor: true,
+      text: 'Newer successor words',
+      read_at: null,
+    });
+    tails.S = [...tails.S, succ];
+    running = false;
+    await emit((h) => {
+      h.onMessageNew?.(succ);
+      h.onTurnEnd?.({ session_id: 'S' });
+    });
+    // Successor is not a Turn's own reply (`type !== 'result'`), so the bubble does NOT linger.
+    await waitFor(() => expect(document.querySelector('.pet-mini-slot.is-open')).toBeNull());
+  });
+
   it('keeps quick replies behind the same uncertain-send lock as typed input', async () => {
     tails.S = [message('u', 'S', { author: 'user', type: 'user' }), message('q1', 'S', { content: { quick_replies: ['Yes', 'No'] } })];
     api.sendSessionMessage.mockRejectedValueOnce(new Error('connection lost'));

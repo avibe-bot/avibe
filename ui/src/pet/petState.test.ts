@@ -266,4 +266,127 @@ describe('latestFailureNotice', () => {
   it('ignores notices that are not backend failures', () => {
     expect(latestFailureNotice([user(), row({ type: 'notify', metadata: {} })])).toBeNull();
   });
+
+  it('is NOT cleared by a revision_successor output (successors do not settle turns)', () => {
+    const notice = failure();
+    const successor = row({
+      type: 'output',
+      revision_successor: true,
+      text: 'Newer words after split',
+    });
+    expect(latestFailureNotice([user(), notice, successor])).toBe(notice);
+  });
+});
+
+describe('revision_successor and withdrawn messages in Pet state', () => {
+  const successor = (over: Partial<WorkbenchMessage> = {}) =>
+    row({
+      id: 'succ',
+      type: 'output',
+      revision_successor: true,
+      text: 'Newer words',
+      read_at: null,
+      ...over,
+    });
+  const plainOutput = (over: Partial<WorkbenchMessage> = {}) =>
+    row({
+      id: 'out',
+      type: 'output',
+      text: 'Side remark',
+      read_at: null,
+      ...over,
+    });
+
+  it('shows a revision_successor as the latest exchange message and offers its quick replies, while ignoring ordinary output', () => {
+    const restored = result({
+      id: 'm1',
+      text: 'Older restored words',
+      content: { quick_replies: ['Old A', 'Old B'], quick_reply_chosen: 'Old B' },
+    });
+    const succ = successor({ content: { quick_replies: ['Monday 10am', 'Wednesday'] } });
+
+    const ex = latestExchange([restored, user('Old B'), succ], false, 0);
+    expect(ex.results).toEqual([succ]);
+    expect(openQuickReplies([restored, user('Old B'), succ])).toEqual({
+      message: succ,
+      options: ['Monday 10am', 'Wednesday'],
+    });
+
+    // Ordinary `output` without `revision_successor` stays ignored.
+    const out = plainOutput({ content: { quick_replies: ['Ignored'] } });
+    expect(latestExchange([restored, user('Old B'), out], false, 0).results).toEqual([restored]);
+    expect(openQuickReplies([restored, user('Old B'), out])).toBeNull();
+  });
+
+  it('does not let a successor satisfy unread counts, and surfaces the successor ahead of an unread earlier result', () => {
+    const unreadEarlier = result({ id: 'm1', text: 'Older unread', read_at: null });
+    const succ = successor({ text: 'Newer split words', read_at: null });
+
+    // Unread completeness still sees only 1 unread `result` against unreadCount=2.
+    const ex = latestExchange([unreadEarlier, user('late'), succ], true, 2);
+    expect(ex.unreadComplete).toBe(false);
+    expect(ex.results.at(-1)).toBe(succ);
+  });
+
+  it('supersedes a successor once the Bot answers with a new result', () => {
+    const succ = successor({ content: { quick_replies: ['Monday 10am', 'Wednesday'] } });
+    const answer = result({ id: 'm_ans', text: 'Bot answered', read_at: null });
+    const rows = [result({ id: 'm1' }), user('late'), succ, answer];
+    expect(latestExchange(rows, false, 1).results).toEqual([answer]);
+    expect(openQuickReplies(rows)).toBeNull();
+  });
+
+  it('shows nothing (no empty bubble, no old buttons) when the latest message is a withdrawn result or withdrawn successor (switch on & off)', () => {
+    const olderWithButtons = result({
+      id: 'm_old',
+      text: 'Older reply',
+      content: { quick_replies: ['Old button'] },
+    });
+
+    // 1. Plain withdrawn `result` (switch on).
+    const withdrawnResult = result({
+      id: 'm_w_res',
+      text: '',
+      revision: 2,
+      withdrawn: true,
+      revised_at: '2026-12-23T04:13:00Z',
+    });
+    expect(latestExchange([olderWithButtons, withdrawnResult], false, 0).results).toEqual([]);
+    expect(openQuickReplies([olderWithButtons, withdrawnResult])).toBeNull();
+
+    // 2. Withdrawn successor (switch on: `withdrawn: true`).
+    const withdrawnSuccOn = successor({
+      id: 'm_w_succ_on',
+      text: '',
+      withdrawn: true,
+      revised_at: '2026-12-23T04:13:36Z',
+    });
+    expect(latestExchange([olderWithButtons, user('late'), withdrawnSuccOn], false, 0).results).toEqual([]);
+    expect(openQuickReplies([olderWithButtons, user('late'), withdrawnSuccOn])).toBeNull();
+
+    // 3. Withdrawn successor (switch off: no `withdrawn`/`revised_at`, empty text/buttons/attachments).
+    const withdrawnSuccOff = successor({
+      id: 'm_w_succ_off',
+      text: '',
+      content: {},
+    });
+    expect(latestExchange([olderWithButtons, user('late'), withdrawnSuccOff], false, 0).results).toEqual([]);
+    expect(openQuickReplies([olderWithButtons, user('late'), withdrawnSuccOff])).toBeNull();
+
+    // 4. Successor with only buttons or only an attachment is NOT withdrawn.
+    const buttonsOnly = successor({
+      id: 'm_succ_btns',
+      text: '',
+      content: { quick_replies: ['Only button'] },
+    });
+    expect(latestExchange([olderWithButtons, user('late'), buttonsOnly], false, 0).results).toEqual([buttonsOnly]);
+    expect(openQuickReplies([olderWithButtons, user('late'), buttonsOnly])?.options).toEqual(['Only button']);
+
+    const attachmentOnly = successor({
+      id: 'm_succ_att',
+      text: '',
+      content: { attachments: [{ url: '/api/media/a1', name: 'doc.pdf', kind: 'file' }] },
+    });
+    expect(latestExchange([olderWithButtons, user('late'), attachmentOnly], false, 0).results).toEqual([attachmentOnly]);
+  });
 });
