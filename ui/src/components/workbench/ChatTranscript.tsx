@@ -49,7 +49,7 @@ import { useFileViewer } from '../ui/file-viewer-context';
 import { ActivityCard, ActivityChip } from './AgentActivityGroup';
 import { shouldShowRunningCard, type ActivityGroup, type ActivityRow } from '../../lib/agentActivity';
 import { messageAuthorAgent } from './sessionAgentName';
-import type { VisitRevisionTracker } from '../../lib/messageRevision';
+import { revisionOf, type VisitRevisionTracker } from '../../lib/messageRevision';
 import { useModelHubRecovery } from '../../lib/modelHubRecovery';
 import { BotConversationEmpty } from './ChatHeaderAndCompose';
 import { ForkSourceBanner, HarnessGroupItem, MessageRow, ThinkingBubble } from './ChatMessageRow';
@@ -975,7 +975,7 @@ export const Transcript = memo(function Transcript({
           onRevisionShown={onRevisionShown}
           transcriptScrollRef={scrollRef}
           transcriptHydrated={unreadHydrated}
-          surfaceVisible={surfaceVisible}
+          surfaceVisible={(revisionOf(message) ?? 0) > 1 ? surfaceVisible : true}
         />
         {after?.map((group) => renderActivityChip(group))}
       </>

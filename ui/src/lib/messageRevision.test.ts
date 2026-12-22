@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { createElement, StrictMode, useEffect, useRef, useState } from 'react';
+import { act, cleanup, render } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import 'fake-indexeddb/auto';
 
@@ -163,9 +165,16 @@ describe('revision fence', () => {
     ]);
     // Equal-revision stale read must not unlock quick replies or re-set revising, and keeps held identity.
     expect(fenced[3]).toBe(held[2]);
+
+    // Equal-revision replaced window still adopts late read-side provenance.
+    const [withProvenance] = fenceWindowAgainstHeld(
+      [msg({ id: 'm5', revision: 1, author_name: null })],
+      [msg({ id: 'm5', revision: 1, author_name: 'pm' })],
+    );
+    expect(withProvenance.author_name).toBe('pm');
   });
 
-  it('mergeReadRow enforces monotonic equal-revision read merges and preserves held identity when unchanged', () => {
+  it('mergeReadRow enforces monotonic equal-revision read merges, supports typed "" answers, and preserves held identity when unchanged', () => {
     const held = msg({
       id: 'm1',
       revision: 1,
@@ -177,6 +186,27 @@ describe('revision fence', () => {
 
     // Unchanged read returns the exact same held object reference.
     expect(mergeReadRow(held, { ...held })).toBe(held);
+
+    // A typed answer recorded as `quick_reply_chosen: ""` counts as answered (no length check).
+    const typedAnswered = mergeReadRow(
+      held,
+      msg({
+        id: 'm1',
+        revision: 1,
+        content: { quick_replies: ['A', 'B'], quick_reply_chosen: '' },
+      }),
+    );
+    expect((typedAnswered.content as { quick_reply_chosen?: string }).quick_reply_chosen).toBe('');
+    // A subsequent read with another value does not overwrite an already-recorded `""` answer.
+    const keptTyped = mergeReadRow(
+      typedAnswered,
+      msg({
+        id: 'm1',
+        revision: 1,
+        content: { quick_replies: ['A', 'B'], quick_reply_chosen: 'A' },
+      }),
+    );
+    expect((keptTyped.content as { quick_reply_chosen?: string }).quick_reply_chosen).toBe('');
 
     // Equal-revision read may monotonically add quick_reply_chosen, fill null read_at, raise seen_revision, and clear revising.
     const upgraded = mergeReadRow(
@@ -212,7 +242,7 @@ describe('revision fence', () => {
     expect(afterStale).toBe(upgraded);
   });
 
-  it('buffers newest unheld live rewrite (revision > 1) and drains it once the row arrives', () => {
+  it('buffers newest unheld live rewrite (revision > 1) and drains purely without losing equal-revision read upgrades or StrictMode double-invokes', async () => {
     const pending = new Map<string, WorkbenchMessage>();
     // Revision 1 is not buffered.
     recordPendingUnheldRevision(pending, msg({ id: 'm1', revision: 1, text: 'v1' }));
@@ -227,17 +257,103 @@ describe('revision fence', () => {
     recordPendingUnheldRevision(pending, rev3);
     expect(pending.get('m1')).toBe(rev3);
 
-    // Once a slower read brings m1 at revision 1, draining applies rev 3 and clears the entry.
+    // Pure drain applies rev 3 over an older rev-1 read without mutating the snapshot map.
     const drained = drainPendingUnheldRevisions([msg({ id: 'm1', revision: 1, text: 'old read v1' })], pending);
     expect(drained[0]).toBe(rev3);
-    expect(pending.size).toBe(0);
+    expect(pending.has('m1')).toBe(true);
 
-    // If the arriving read already has a higher revision (rev 4), draining does not regress it.
-    recordPendingUnheldRevision(pending, rev2);
+    // At an equal revision, draining merges what the newer read brought onto the buffered row.
+    const bufferedInFlight = msg({
+      id: 'm1',
+      revision: 2,
+      text: 'v2',
+      revising: 'op',
+      content: { quick_replies: ['A'] },
+    });
+    const newerRead = msg({
+      id: 'm1',
+      revision: 2,
+      text: 'v2',
+      revising: null,
+      seen_revision: 2,
+      content: { quick_replies: ['A'], quick_reply_chosen: 'A' },
+    });
+    const [mergedEqual] = drainPendingUnheldRevisions(
+      [newerRead],
+      new Map([['m1', bufferedInFlight]]),
+    );
+    expect([
+      mergedEqual.revising,
+      mergedEqual.seen_revision,
+      (mergedEqual.content as { quick_reply_chosen?: string }).quick_reply_chosen,
+    ]).toEqual([null, 2, 'A']);
+
+    // If the arriving read already has a higher revision (rev 4), draining keeps rev 4.
     const rev4 = msg({ id: 'm1', revision: 4, text: 'fresh read v4' });
-    const kept = drainPendingUnheldRevisions([rev4], pending);
+    const kept = drainPendingUnheldRevisions([rev4], new Map([['m1', rev2]]));
     expect(kept[0]).toBe(rev4);
-    expect(pending.size).toBe(0);
+
+    // StrictMode + concurrent queued updater: copying/deleting in microtask + pure drain never loses the rewrite.
+    function DrainHost({
+      initialPending,
+      load,
+      busy,
+    }: {
+      initialPending: Map<string, WorkbenchMessage>;
+      load: { go?: () => void };
+      busy: boolean;
+    }) {
+      const [messages, setMessages] = useState<WorkbenchMessage[]>([]);
+      const messagesRef = useRef(messages);
+      useEffect(() => {
+        messagesRef.current = messages;
+      }, [messages]);
+      const pendingRef = useRef(initialPending);
+      useEffect(() => {
+        load.go = () => setMessages([msg({ id: 'm1', revision: 1, text: 'v1' })]);
+      }, [load]);
+      useEffect(() => {
+        const p = pendingRef.current;
+        if (p.size === 0 || !messages.some((r) => p.has(r.id))) return undefined;
+        let cancelled = false;
+        queueMicrotask(() => {
+          if (cancelled) return;
+          const snapshot = new Map<string, WorkbenchMessage>();
+          for (const row of messagesRef.current) {
+            const buffered = p.get(row.id);
+            if (buffered) {
+              snapshot.set(row.id, buffered);
+              p.delete(row.id);
+            }
+          }
+          if (snapshot.size === 0) return;
+          if (busy) setMessages((c) => c.slice());
+          setMessages((c) => drainPendingUnheldRevisions(c, snapshot));
+        });
+        return () => {
+          cancelled = true;
+        };
+      }, [messages, busy]);
+      return createElement('div', { 'data-testid': 'drain-host' }, messages.map((r) => r.text).join());
+    }
+
+    for (const strict of [false, true]) {
+      for (const busy of [false, true]) {
+        const hostPending = new Map([['m1', msg({ id: 'm1', revision: 2, text: 'v2' })]]);
+        const load: { go?: () => void } = {};
+        const el = createElement(DrainHost, { initialPending: hostPending, load, busy });
+        const view = render(strict ? createElement(StrictMode, null, el) : el);
+        await act(async () => {
+          load.go!();
+        });
+        await act(async () => {
+          await Promise.resolve();
+        });
+        expect(view.getByTestId('drain-host').textContent).toBe('v2');
+        expect(hostPending.size).toBe(0);
+        cleanup();
+      }
+    }
   });
 
   it('mergeById ignores stale equal/lower list-reads, preserves held identity when unchanged, and adopts higher revisions', () => {

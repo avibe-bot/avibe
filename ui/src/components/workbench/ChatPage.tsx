@@ -630,9 +630,17 @@ export const ChatPage: React.FC = () => {
     if (pending.size === 0 || !messages.some((row) => pending.has(row.id))) return undefined;
     let cancelled = false;
     queueMicrotask(() => {
-      if (!cancelled) {
-        setMessages((current) => drainPendingUnheldRevisions(current, pending));
+      if (cancelled) return;
+      const snapshot = new Map<string, WorkbenchMessage>();
+      for (const row of messages) {
+        const buffered = pending.get(row.id);
+        if (buffered) {
+          snapshot.set(row.id, buffered);
+          pending.delete(row.id);
+        }
       }
+      if (snapshot.size === 0) return;
+      setMessages((current) => drainPendingUnheldRevisions(current, snapshot));
     });
     return () => {
       cancelled = true;
@@ -4974,7 +4982,7 @@ export const ChatPage: React.FC = () => {
             footer={transcriptFooter}
             visitRevisions={visitRevisions}
             onRevisionShown={handleRevisionShown}
-            surfaceVisible={chatSurfaceVisible}
+            surfaceVisible={!reviseLatestEnabled || chatSurfaceVisible}
           />
         </ToolRewriteProvider>
         <ActivityStrip

@@ -70,6 +70,110 @@ export function applyMessageUpdateById(
   return next;
 }
 
+const RECONCILE_METADATA_KEYS = [
+  'source_kind',
+  'source_actor',
+  'vault_request_type',
+  'vault_request_status',
+] as const;
+
+function mergeReconcileMetadata(
+  existing: WorkbenchMessage,
+  incoming: WorkbenchMessage,
+): WorkbenchMessage {
+  const existingMetadata = existing.metadata ?? {};
+  const incomingMetadata = incoming.metadata ?? {};
+  const metadata = { ...existingMetadata };
+  let changed = false;
+  for (const key of RECONCILE_METADATA_KEYS) {
+    const value = incomingMetadata[key];
+    if (value !== undefined && value !== null && value !== existingMetadata[key]) {
+      metadata[key] = value;
+      changed = true;
+    }
+  }
+  return changed ? { ...existing, metadata } : existing;
+}
+
+/** Fill late-arriving read-side provenance fields onto an existing row without altering other fields. */
+export function patchReadProvenance(
+  existing: WorkbenchMessage,
+  incoming: WorkbenchMessage,
+): WorkbenchMessage {
+  if (
+    (existing.source_session_id == null && incoming.source_session_id != null) ||
+    (existing.author_name == null && incoming.author_name != null) ||
+    (existing.author_id == null && incoming.author_id != null) ||
+    RECONCILE_METADATA_KEYS.some((key) => {
+      const value = incoming.metadata?.[key];
+      return value !== undefined && value !== null && value !== existing.metadata?.[key];
+    })
+  ) {
+    const patchedMessage = {
+      ...existing,
+      ...(existing.source_session_id == null && incoming.source_session_id != null
+        ? {
+            source_session_id: incoming.source_session_id,
+            source_session_title: incoming.source_session_title,
+            source_session_agent_name: incoming.source_session_agent_name,
+          }
+        : {}),
+      ...(existing.author_name == null && incoming.author_name != null
+        ? { author_name: incoming.author_name }
+        : {}),
+      ...(existing.author_id == null && incoming.author_id != null
+        ? { author_id: incoming.author_id }
+        : {}),
+    };
+    return mergeReconcileMetadata(patchedMessage, incoming);
+  }
+  return existing;
+}
+
+/** Preserve already-resolved read-side provenance when a newer revision row replaces an existing row. */
+export function preserveProvenanceOnReplacement(
+  existing: WorkbenchMessage,
+  replacement: WorkbenchMessage,
+): WorkbenchMessage {
+  const existingMetadata = existing.metadata ?? {};
+  const replacementMetadata = replacement.metadata ?? {};
+  let metadata = replacementMetadata;
+  let metadataChanged = false;
+  for (const key of RECONCILE_METADATA_KEYS) {
+    if (
+      (replacementMetadata[key] === undefined || replacementMetadata[key] === null) &&
+      existingMetadata[key] !== undefined &&
+      existingMetadata[key] !== null
+    ) {
+      if (!metadataChanged) {
+        metadata = { ...replacementMetadata };
+        metadataChanged = true;
+      }
+      metadata[key] = existingMetadata[key];
+    }
+  }
+  const keepSourceSession =
+    replacement.source_session_id == null && existing.source_session_id != null;
+  const keepAuthorName = replacement.author_name == null && existing.author_name != null;
+  const keepAuthorId = replacement.author_id == null && existing.author_id != null;
+  if (!keepSourceSession && !keepAuthorName && !keepAuthorId && !metadataChanged) {
+    return replacement;
+  }
+  return {
+    ...replacement,
+    ...(keepSourceSession
+      ? {
+          source_session_id: existing.source_session_id,
+          source_session_title: existing.source_session_title,
+          source_session_agent_name: existing.source_session_agent_name,
+        }
+      : {}),
+    ...(keepAuthorName ? { author_name: existing.author_name } : {}),
+    ...(keepAuthorId ? { author_id: existing.author_id } : {}),
+    ...(metadataChanged ? { metadata } : {}),
+  };
+}
+
 /**
  * Merge rule for rows arriving from a READ (bootstrap, reconcile, paging, reload,
  * around-window) against an already-held row with the same id:
@@ -79,12 +183,11 @@ export function applyMessageUpdateById(
  * - Equal `revision`: keeps `held` (returning the exact same object reference when
  *   nothing changes so row memo and height caches hold), applying master's provenance
  *   patch if provided, and may only monotonically:
- *   1. add `quick_reply_chosen` when `held` has none,
+ *   1. add `quick_reply_chosen` when `held` has none (`""` counts as a typed answer),
  *   2. fill a null/empty `read_at`,
  *   3. raise `seen_revision`,
  *   4. clear `revising` (never set it).
- * - If either row lacks a numeric `revision`, there is no revision fence (`null`
- *   sentinel when `held` also lacks one, letting callers keep legacy behavior).
+ * - If either row lacks a numeric `revision`, there is no revision fence.
  */
 export function mergeReadRow(
   held: WorkbenchMessage,
@@ -107,10 +210,10 @@ export function mergeReadRow(
   const base = options.patchProvenance ? options.patchProvenance(held, incoming) : held;
   const heldContent = (base.content ?? {}) as Record<string, unknown>;
   const incContent = (incoming.content ?? {}) as Record<string, unknown>;
+  // Any string (including `""` for a typed answer per core/message_answers.py) counts as answered.
   const addQuickReplyChosen =
-    (typeof heldContent.quick_reply_chosen !== 'string' || !heldContent.quick_reply_chosen) &&
-    typeof incContent.quick_reply_chosen === 'string' &&
-    incContent.quick_reply_chosen.length > 0;
+    typeof heldContent.quick_reply_chosen !== 'string' &&
+    typeof incContent.quick_reply_chosen === 'string';
   const fillReadAt =
     (base.read_at == null || base.read_at === '') &&
     typeof incoming.read_at === 'string' &&
@@ -146,8 +249,7 @@ export function mergeReadRow(
 
 /**
  * Fence a replacement transcript window against rows already held in memory using
- * the read-path revision rule (`mergeReadRow`), so a slower list/reload/around read
- * can never regress a newer revision or overwrite newer live state at an equal revision.
+ * the read-path revision rule (`mergeReadRow`), including late provenance patching.
  */
 export function fenceWindowAgainstHeld(
   held: readonly WorkbenchMessage[],
@@ -167,7 +269,10 @@ export function fenceWindowAgainstHeld(
   const fenced = incoming.map((row) => {
     const heldRow = heldWithRevision!.get(row.id);
     if (!heldRow) return row;
-    const merged = mergeReadRow(heldRow, row);
+    const merged = mergeReadRow(heldRow, row, {
+      patchProvenance: patchReadProvenance,
+      preserveOnReplace: preserveProvenanceOnReplacement,
+    });
     if (merged !== row) changed = true;
     return merged;
   });
@@ -190,22 +295,27 @@ export function recordPendingUnheldRevision(
 }
 
 /**
- * Apply any buffered unheld live rewrites whose ids are now present in `current`
- * through the live revision fence, removing drained ids from `pending`.
+ * Purely apply any buffered unheld live rewrites whose ids are present in `current`.
+ * Never mutates `pending` so React StrictMode double-invocations of state updaters
+ * stay idempotent; at an equal revision, merges what the read brought onto the buffered
+ * row via `mergeReadRow(buffered, current[i])`.
  */
 export function drainPendingUnheldRevisions(
   current: WorkbenchMessage[],
-  pending: Map<string, WorkbenchMessage>,
+  pending: ReadonlyMap<string, WorkbenchMessage>,
 ): WorkbenchMessage[] {
   if (pending.size === 0 || current.length === 0) return current;
   let next: WorkbenchMessage[] | null = null;
   for (let i = 0; i < current.length; i += 1) {
     const buffered = pending.get(current[i].id);
     if (!buffered) continue;
-    pending.delete(current[i].id);
-    if (shouldAcceptIncomingRevision(current[i], buffered)) {
+    const merged = mergeReadRow(buffered, current[i], {
+      patchProvenance: patchReadProvenance,
+      preserveOnReplace: preserveProvenanceOnReplacement,
+    });
+    if (merged !== current[i]) {
       next ??= current.slice();
-      next[i] = buffered;
+      next[i] = merged;
     }
   }
   return next ?? current;

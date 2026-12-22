@@ -1,5 +1,10 @@
 import type { WorkbenchMessage } from '../context/ApiContext';
-import { mergeReadRow, revisionOf } from './messageRevision';
+import {
+  mergeReadRow,
+  patchReadProvenance,
+  preserveProvenanceOnReplacement,
+  revisionOf,
+} from './messageRevision';
 
 const TIME_SORTABLE_MESSAGE_ID_RE = /^msg_([0-9a-f]{15})/i;
 const ISO_FRACTION_RE = /\.(\d+)(?=Z$|[+-]\d{2}:?\d{2}$)/;
@@ -71,74 +76,6 @@ export const transcriptWindowsOverlap = (
   return right.some((message) => leftIds.has(message.id));
 };
 
-const RECONCILE_METADATA_KEYS = [
-  'source_kind',
-  'source_actor',
-  'vault_request_type',
-  'vault_request_status',
-] as const;
-
-function mergeReconcileMetadata(
-  existing: WorkbenchMessage,
-  incoming: WorkbenchMessage,
-): WorkbenchMessage {
-  const existingMetadata = existing.metadata ?? {};
-  const incomingMetadata = incoming.metadata ?? {};
-  const metadata = { ...existingMetadata };
-  let changed = false;
-  for (const key of RECONCILE_METADATA_KEYS) {
-    const value = incomingMetadata[key];
-    if (value !== undefined && value !== null && value !== existingMetadata[key]) {
-      metadata[key] = value;
-      changed = true;
-    }
-  }
-  return changed ? { ...existing, metadata } : existing;
-}
-
-function preserveProvenanceOnReplacement(
-  existing: WorkbenchMessage,
-  replacement: WorkbenchMessage,
-): WorkbenchMessage {
-  const existingMetadata = existing.metadata ?? {};
-  const replacementMetadata = replacement.metadata ?? {};
-  let metadata = replacementMetadata;
-  let metadataChanged = false;
-  for (const key of RECONCILE_METADATA_KEYS) {
-    if (
-      (replacementMetadata[key] === undefined || replacementMetadata[key] === null) &&
-      existingMetadata[key] !== undefined &&
-      existingMetadata[key] !== null
-    ) {
-      if (!metadataChanged) {
-        metadata = { ...replacementMetadata };
-        metadataChanged = true;
-      }
-      metadata[key] = existingMetadata[key];
-    }
-  }
-  const keepSourceSession =
-    replacement.source_session_id == null && existing.source_session_id != null;
-  const keepAuthorName = replacement.author_name == null && existing.author_name != null;
-  const keepAuthorId = replacement.author_id == null && existing.author_id != null;
-  if (!keepSourceSession && !keepAuthorName && !keepAuthorId && !metadataChanged) {
-    return replacement;
-  }
-  return {
-    ...replacement,
-    ...(keepSourceSession
-      ? {
-          source_session_id: existing.source_session_id,
-          source_session_title: existing.source_session_title,
-          source_session_agent_name: existing.source_session_agent_name,
-        }
-      : {}),
-    ...(keepAuthorName ? { author_name: existing.author_name } : {}),
-    ...(keepAuthorId ? { author_id: existing.author_id } : {}),
-    ...(metadataChanged ? { metadata } : {}),
-  };
-}
-
 export const isWorkbenchClaimedDelivery = (message: WorkbenchMessage): boolean =>
   message.projection === 'claimed_delivery';
 
@@ -173,40 +110,6 @@ export const mergeAnchorWindow = (
 // over the stream before the REST load returned. The single-row live path uses
 // ``insertMessageOrdered`` instead — a full re-sort on every streamed
 // ``message.new`` was O(n log n) per chunk over a monotonically growing array.
-function patchReadProvenance(
-  existing: WorkbenchMessage,
-  incoming: WorkbenchMessage,
-): WorkbenchMessage {
-  if (
-    (existing.source_session_id == null && incoming.source_session_id != null) ||
-    (existing.author_name == null && incoming.author_name != null) ||
-    (existing.author_id == null && incoming.author_id != null) ||
-    RECONCILE_METADATA_KEYS.some((key) => {
-      const value = incoming.metadata?.[key];
-      return value !== undefined && value !== null && value !== existing.metadata?.[key];
-    })
-  ) {
-    const patchedMessage = {
-      ...existing,
-      ...(existing.source_session_id == null && incoming.source_session_id != null
-        ? {
-            source_session_id: incoming.source_session_id,
-            source_session_title: incoming.source_session_title,
-            source_session_agent_name: incoming.source_session_agent_name,
-          }
-        : {}),
-      ...(existing.author_name == null && incoming.author_name != null
-        ? { author_name: incoming.author_name }
-        : {}),
-      ...(existing.author_id == null && incoming.author_id != null
-        ? { author_id: incoming.author_id }
-        : {}),
-    };
-    return mergeReconcileMetadata(patchedMessage, incoming);
-  }
-  return existing;
-}
-
 export const mergeById = (
   existing: WorkbenchMessage[],
   incoming: WorkbenchMessage[],
