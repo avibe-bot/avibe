@@ -33,6 +33,7 @@ DEFAULT_QUERY_STEP_LIMIT = 250_000
 # Mail is read through recipient-scoped reads or the owner's explicit log.
 # Topics are owner-only, including titles and previews.
 _DENIED_TABLES = frozenset({"topics", "topic_messages", "mail_letters", "auth_codes", "configured_assistants",
+                            "message_revision_heads", "message_revisions", "message_revision_splits",
                             "vault_secrets", "vault_standard_upgrade_staged",
                             "vault_audit_access_snapshots", "remote_account_refs",
                             "remote_account_revocations", "remote_account_pairings", "device_health_owner_checks",

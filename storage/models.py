@@ -1142,6 +1142,50 @@ messages = Table(
 
 
 
+message_revision_heads = Table(
+    "message_revision_heads", metadata,
+    Column("session_id", String, primary_key=True),
+    Column("message_id", String, nullable=False),
+    Column("author_agent_id", String, nullable=False),
+    Column("generation", String, nullable=False),
+    Column("root_event_id", String),
+    Column("state", String, nullable=False),
+    Column("reason", String),
+    Column("revision", Integer),
+    Column("freeze_delivery_id", String),
+    Column("attempt_fence", String),
+    Column("revising_until", String),
+    Index("ix_message_revision_heads_expiry", "revising_until", "session_id"),
+)
+
+message_revisions = Table(
+    "message_revisions", metadata,
+    Column("message_id", String, primary_key=True),
+    Column("revision", Integer, primary_key=True),
+    Column("author_session_id", String, nullable=False),
+    Column("author_agent_id", String, nullable=False),
+    Column("at", String, nullable=False),
+    Column("display_json", Text, nullable=False),
+    Column("op_key", String, unique=True),
+    Column("receipt_json", Text),
+)
+
+message_revision_splits = Table(
+    "message_revision_splits", metadata,
+    Column("delivery_id", String, primary_key=True),
+    Column("session_id", String, nullable=False),
+    Column("message_id", String, nullable=False),
+    Column("answered_message_id", String),
+    Column("answered_revision", Integer),
+    Column("newer_revision", Integer),
+    Column("frozen_revision", Integer),
+    Column("choice", Text),
+    Column("answer_kind", String),
+    Column("successor_id", String, unique=True),
+    Column("state", String, nullable=False),
+    Index("ix_message_revision_splits_pending", "state", "delivery_id"),
+)
+
 session_envelopes = Table(
     "session_envelopes",
     metadata,
