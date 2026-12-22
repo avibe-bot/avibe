@@ -500,15 +500,87 @@ async def test_failed_start_notice_boundaries(harness, case, _no_background_web_
     sent = [channel for channel, _, _ in controller.im_client.sent]
     if case == "gone":
         assert h.requests.get_run(run.id)["error"] == "sample diagnostic"
-        assert not sent and not rows and not _no_background_web_push
+        assert sent == [target] and len(rows) == 1
+        assert store.owed_failure_notice(run.id)["state"] == "sent"
         with h.engine.connect() as conn:
-            assert get_inbox_session(conn, target) is None
+            assert get_inbox_session(conn, target) is not None
         return
     assert any(row["session_id"] == target and "sample diagnostic" in row["content_text"] for row in rows)
     if case in {"person", "unknown", "attempted"}:
         assert sent == [target]
     else:
         assert sent == ([target] if case == "bot" else []) + [WORKSPACE_NOTICE_SESSION_ID]
+
+
+@pytest.mark.parametrize("case", ["archived", "never_armed", "skipped", "canceled_child", "sync_gone", "missing_turn",
+                                  "pending", "inline", "inline_no_delivery", "visible_callback", "hidden_callback"])
+async def test_prewrite_return_or_one_notice(harness, case, _no_background_web_push):
+    """HFR-517: a reserved return can disappear before the first write, even without a Turn."""
+    from core.backend_failure import emit_backend_failure
+    from core.native_dispatch_phase import DISPATCH_PHASE_PREWRITE, set_dispatch_phase
+    from modules.im import MessageContext
+    from tests.test_harness_failure_visibility import _live_turn_dispatcher, _persisted_messages
+    from vibe import cli
+
+    h = harness
+    controller, _, _ = _live_turn_dispatcher()
+    h.service.controller.emit_agent_message = controller.emit_agent_message
+    armed = case in {"archived", "skipped", "canceled_child", "pending", "visible_callback", "hidden_callback"}
+    run = _send(h, callback_session_id="sesA", callback_active=armed, metadata={"callback_mode": "failure"})
+    assert h.requests.claim(run.id)
+    spec = dict(agent_session_id="sesB", task_trigger_kind="agent_run", task_execution_id=run.id,
+                source_kind="agent", source_actor="sesA", callback_session_id="sesA")
+    if case not in {"missing_turn", "inline_no_delivery"}:
+        spec["turn_token"] = _accept(h, run, finish=False, start_only=True)
+    if case in {"archived", "hidden_callback"}:
+        with h.engine.begin() as conn:
+            change = {"status": "archived"} if case == "archived" else {"visibility": "background"}
+            conn.execute(update(agent_sessions).where(agent_sessions.c.id == "sesA").values(**change))
+    context = MessageContext(user_id="test", channel_id="sesB", platform="avibe", platform_specific=spec)
+    set_dispatch_phase(context, DISPATCH_PHASE_PREWRITE)
+    await emit_backend_failure(controller, context, "vibey", "backend unavailable")
+    store = h.requests.sqlite_backend
+    assert store.owed_failure_notice(run.id)["dispatcher_owned_start_failure"] is True
+    assert not controller.im_client.sent
+    if turn := spec.get("turn_token"):
+        with h.engine.begin() as conn:
+            deliveries.terminalize_turn(conn, turn, outcome="not_written", settled_by="pre_write_failure",
+                                        evidence_kind="definitive_prewrite_failure")
+    if case in {"inline", "inline_no_delivery", "sync_gone"}:
+        h.service.sync_waiting_run_ids = frozenset({run.id})
+        await h.service._drain_failure_notices()
+        assert store.owed_failure_notice(run.id)["state"] == "pending" and not controller.im_client.sent
+        if case != "sync_gone":
+            result = await cli._wait_for_run_result(h.requests, run.id, wait_timeout=0)
+            assert result["error"] == "backend unavailable"
+        h.service.sync_waiting_run_ids = frozenset()
+        store.update_owed_failure_notice(run.id, next_attempt_at=None)
+    elif case == "skipped":
+        h.requests.update_callback_status(run.id, status="skipped")
+    elif case in {"canceled_child", "visible_callback", "hidden_callback"}:
+        await h.service._drain_callbacks()
+        [report] = h.requests.list_pending()
+        assert report.session_id == "sesA" and "backend unavailable" in report.prompt
+        if case == "canceled_child":
+            assert h.requests.cancel_run(report.id)
+        else:
+            claimed = h.requests.claim(report.id)
+            reply = _accept(h, report, finish=False)
+            with h.engine.begin() as conn:
+                deliveries.terminalize_turn(conn, reply, outcome="completed", settled_by="terminal_result",
+                                            evidence_kind="terminal_result")
+            h.requests.complete(claimed, ok=True)
+    for _ in range(2):
+        await h.service._drain_failure_notices()
+    owed = store.owed_failure_notice(run.id)
+    if case in {"pending", "inline", "inline_no_delivery", "visible_callback", "hidden_callback"}:
+        assert owed["state"] == ("pending" if case == "pending" else "skipped")
+        assert not controller.im_client.sent and not _no_background_web_push
+    else:
+        assert [channel for channel, _, _ in controller.im_client.sent] == ["sesB"]
+        assert owed["state"] == "sent"
+        [row] = [m for m in _persisted_messages() if m["author"] == "agent"]
+        assert row["session_id"] == "sesB" and "backend unavailable" in row["content_text"]
 
 
 @pytest.mark.parametrize("recipient", ["sesB", "ses_main"])
@@ -1861,6 +1933,7 @@ def test_hot_queries_are_index_keyed_without_history_sort(harness):
     queries = [candidate_query(limit=32, cursor="old"), *pending_wake_queries("sesB"),
                *pending_return_queries("sesA", "sesB"),
                dispatch_origin_query("turn_x", "sesB"), dispatch_return_query("run_x"),
+               dispatch_return_query("run_x", prewrite=True),
                dispatched_turn_query("run_x"), _person_input_query("turn_x")]
     with h.engine.connect() as conn:
         for query in queries:
@@ -1907,6 +1980,7 @@ def test_owner_sized_history_does_not_expand_runtime_probe_work(harness):
     queries = [candidate_query(limit=32, cursor="0"),
                *(select(exists(query)) for query in (*pending_wake_queries("sesB"), *pending_return_queries("sesA", "sesB"))),
                dispatch_origin_query("turn_x", "sesB"), dispatch_return_query("run_x"),
+               dispatch_return_query("run_x", prewrite=True),
                dispatched_turn_query("run_x"), _person_input_query("turn_x")]
     with h.engine.begin() as conn:
         def probe_work():

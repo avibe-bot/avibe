@@ -3482,19 +3482,24 @@ class ScheduledTaskService:
         turn_id = failure_notices.notice_turn_id(notice)
         dispatch = None
         callback_id = run.get("callback_run_id")
+        prewrite = notice.get("dispatcher_owned_start_failure") is True and not failure_notices.is_interruption(notice)
         if not origin_id and not failure_notices.is_binding_change(notice):
             from storage.session_delegations import dispatch_failure_origin, dispatch_return_state
 
             # A bare Run error can carry Turn provenance without a shared
             # notification. Do not turn that provenance into a new fallback id.
             provenance = turn_id or (run.get("metadata") or {}).get("turn_id")
-            if provenance:
+            if prewrite:
+                # The live failure froze proof before any Turn or Delivery was
+                # required. The return lookup itself checks the active sender.
+                dispatch = run_id
+            elif provenance:
                 dispatch = await self._run_runtime_sync(dispatch_failure_origin, provenance, run.get("session_id"))
         if dispatch == run_id:
             # The sender's own callback may fail independently. Wait for that
             # outcome, not another participant's successful callback.
             callback_status, callback_id = await self._run_runtime_sync(
-                dispatch_return_state, store.engine, run_id, waiting=run_id in self.sync_waiting_run_ids,
+                dispatch_return_state, store.engine, run_id, waiting=run_id in self.sync_waiting_run_ids, prewrite=prewrite,
             )
         elif origin_id:
             # A steered participant's callback answers its sender, not the owner
