@@ -83,7 +83,7 @@ def _web_only(conn: Connection, sid: str, turn: str) -> bool:
         SELECT d.session_id, m.platform, m.source, m.metadata_json, d.snapshot_json
         FROM message_deliveries d LEFT JOIN messages m ON m.id=d.message_id AND m.session_id=d.session_id
         WHERE d.turn_id=? OR d.current_target_turn_id=?
-    ''', (turn, turn))
+    ''', (turn, turn)).all()
     for session, platform, source, metadata, snapshot in inputs:
         try:
             if snapshot is not None:
