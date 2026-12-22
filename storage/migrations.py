@@ -1412,19 +1412,29 @@ def ensure_background_indexes(db_path: Path | None = None) -> None:
             conn.commit()
 
 
-def guard_source_checkout_default_state_migration(db_path: Path | None = None) -> None:
+def guard_source_checkout_default_state_migration(
+    db_path: Path | None = None, *, state_dir: Path | None = None
+) -> None:
     if _env_flag_enabled(ALLOW_DEV_STATE_MIGRATION_ENV):
         return
     if not _running_from_source_checkout():
         return
-    if db_path is None:
-        db_path = paths.get_sqlite_state_path()
-    if not _is_default_user_state_db(db_path):
+    target_db = (db_path or paths.get_sqlite_state_path()).expanduser().resolve()
+    default_dirs = _default_user_state_dir_candidates()
+    # Resolve the DB and JSON/backup roots independently: vibe.sqlite itself may be a symlink.
+    if any(target_db == (root / "vibe.sqlite").resolve() for root in default_dirs):
+        target = f"DB at {target_db}"
+    elif state_dir is not None:
+        source = state_dir.expanduser().resolve()
+        if not any(source.is_relative_to(root.resolve()) for root in default_dirs):
+            return
+        target = f"directory at {source}"
+    else:
         return
 
     raise UnsafeDefaultStateMigrationError(
         "Refusing to run SQLite migrations from an Avibe source checkout "
-        f"against the default user state DB at {db_path.expanduser().resolve()}. "
+        f"against the default user state {target}. "
         f"Source root: {_SOURCE_ROOT}. "
         "Set AVIBE_HOME to an isolated development directory before running "
         "worktree/source CLI commands. If you intentionally need to migrate the "
@@ -1440,17 +1450,9 @@ def _running_from_source_checkout() -> bool:
     return (_SOURCE_ROOT / "pyproject.toml").exists() and (_SOURCE_ROOT / "storage" / "migrations.py").exists()
 
 
-def _is_default_user_state_db(db_path: Path) -> bool:
-    target = db_path.expanduser().resolve()
-    return target in _default_user_state_db_candidates()
-
-
-def _default_user_state_db_candidates() -> set[Path]:
+def _default_user_state_dir_candidates() -> tuple[Path, Path]:
     home = Path.home().expanduser().resolve()
-    return {
-        (home / paths.AVIBE_HOME_DIRNAME / "state" / "vibe.sqlite").resolve(),
-        (home / paths.LEGACY_HOME_DIRNAME / "state" / "vibe.sqlite").resolve(),
-    }
+    return home / paths.AVIBE_HOME_DIRNAME / "state", home / paths.LEGACY_HOME_DIRNAME / "state"
 
 
 def _env_flag_enabled(name: str) -> bool:
