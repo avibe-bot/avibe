@@ -59,6 +59,46 @@ async def test_receipt_is_versioned_on_first_live_publication_not_just_after_ref
     assert not row['withdrawn'] and FIELDS.isdisjoint(row['content'])
 
 
+@pytest.mark.parametrize('projection', ['receipt', 'inbox'])
+@pytest.mark.parametrize('whole_rollback', [False, True])
+async def test_projection_read_fault_cannot_publish_a_rolled_back_reply(bot, monkeypatch, projection, whole_rollback):
+    """The two setting reads after receipt are optional only while the reply survives."""
+    import sqlite3
+    from core.inbox_events import bus
+    from storage import message_revisions
+
+    engine = get_cached_sqlite_engine()
+    _put(engine, True)
+    reads, errors, events, pushes = [], [], {}, []
+    enabled = message_revisions.enabled
+
+    def read(conn):
+        reads.append('receipt' if not reads else 'inbox')
+        if reads[-1] == projection:
+            if whole_rollback:
+                conn.connection.driver_connection.rollback()
+            raise sqlite3.OperationalError('disk I/O error')
+        return enabled(conn)
+
+    monkeypatch.setattr(message_revisions, 'enabled', read)
+    monkeypatch.setattr(bus, 'publish', lambda key, data: events.update({key: data}))
+    monkeypatch.setattr('core.web_push_notifications.maybe_notify_inbox_message', lambda *args: pushes.append(args))
+    row = await persist_agent_message_async(bot, 'result', 'ordinary', final_reply=True, error_sink=errors)
+    assert projection in reads
+    with engine.connect() as conn:
+        stored = conn.exec_driver_sql('SELECT id FROM messages WHERE session_id=? AND content_text=?',
+                                      (SID, 'ordinary')).scalar_one_or_none()
+    if whole_rollback:
+        assert row is None and stored is None and errors
+        assert not events and not pushes
+    else:
+        assert not errors and stored == row['id'] == events['message.new']['id'] and len(pushes) == 1
+        missing, present = (row, events['inbox.session.updated'])
+        if projection == 'inbox':
+            missing, present = present, missing
+        assert FIELDS.isdisjoint(missing) and present['revision'] == 1
+
+
 async def test_windows_find_inbox_and_disabled_stream_share_public_fields(display):
     from vibe.ui_server import app, _workbench_payload_for_delivery
     from vibe.authorization import instance_owner_context

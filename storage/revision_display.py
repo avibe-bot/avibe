@@ -20,9 +20,14 @@ class Projection:
 
     @cached_property
     def enabled(self):
+        if self.conn is None:
+            return False
+        lost_write = message_revisions.rollback_guard(self.conn)
         try:
             return (self.context is None or self.context.has_role('member')) and message_revisions.enabled(self.conn)
         except Exception:
+            if lost_write():
+                raise
             logging.getLogger(__name__).warning('Revision display setting unavailable')
             return False
 

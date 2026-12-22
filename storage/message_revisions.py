@@ -91,18 +91,23 @@ def revision_author(conn: Connection, sid: str) -> str | None:
     return visible_bot_session_agent_id(conn, sid)
 
 
+def rollback_guard(conn: Connection):
+    # SQLite can lose the outer write while SQLAlchemy still reports it
+    # active. Check the same driver before another statement can start one.
+    driver = conn.connection.driver_connection
+    had_transaction = driver.in_transaction
+    return lambda: had_transaction and not driver.in_transaction
+
+
 @contextmanager
 def optional(conn: Connection, *, invalidate: str | None = None):
     """A nonessential index must not undo the authoritative message write."""
-    driver = conn.connection.driver_connection
-    had_transaction = driver.in_transaction
+    lost_write = rollback_guard(conn)
     try:
         with conn.begin_nested():
             yield
     except Exception as exc:
-        # SQLite can roll back the entire transaction, not just this savepoint.
-        # SQLAlchemy's outer transaction object can still look active then.
-        if had_transaction and not driver.in_transaction:
+        if lost_write():
             raise
         # SQLite exceptions can contain the message text and model payload.
         log = logging.getLogger(__name__)
@@ -114,7 +119,7 @@ def optional(conn: Connection, *, invalidate: str | None = None):
                         revision=NULL, reason=NULL WHERE session_id=?''',
                         (invalidate,))
             except Exception as fault:
-                if had_transaction and not driver.in_transaction:
+                if lost_write():
                     raise
                 log.warning('Revision invalidation failed: %s', type(fault).__name__)
 
