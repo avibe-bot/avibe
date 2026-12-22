@@ -388,15 +388,20 @@ async def test_inline_stop_ok_sends_nothing(enable_quota, result):
     assert send.await_count == 0
 
 
-async def test_inline_stop_exception_path_stays_silent_false(enable_quota):
-    handler, cancel, send = _inline_handler(cancel_side_effect=RuntimeError("boom"))
+async def test_inline_stop_exception_reports_stop_failed_and_returns_false(enable_quota):
+    handler, cancel, send = _inline_handler(cancel_side_effect=RuntimeError("private boom"))
     ctx = _inline_context()
 
     ok = await handler._handle_inline_stop(ctx)
 
     assert ok is False
     cancel.assert_awaited_once_with("ses_1", person_stop=True)
-    assert send.await_count == 0
+    assert send.await_count == 1
+    sent = send.await_args.args[1]
+    assert "Error sending stop command:" in sent
+    assert _T("command.stop.noActiveSession") not in sent
+    assert "private boom" not in sent
+    assert "{error}" not in sent
 
 
 @pytest.mark.parametrize("sid_source", ["payload", "anchor"])

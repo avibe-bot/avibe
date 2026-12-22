@@ -2009,6 +2009,13 @@ class MessageHandler(BaseHandler):
             return handled
         except Exception as e:
             logger.error(f"Error handling inline stop: {e}", exc_info=True)
+            try:
+                await self._get_im_client(context).send_message(
+                    context,
+                    f"❌ {self._t('error.stopFailed', error='stop_failed')}",
+                )
+            except Exception as send_error:
+                logger.error(f"Failed to send inline stop error message: {send_error}", exc_info=True)
             return False
 
     async def _configured_failure_reason(self, context, target, *, backend_missing=False):

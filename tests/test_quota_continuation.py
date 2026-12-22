@@ -503,6 +503,77 @@ def test_stop_retries_only_a_rolled_back_session_retirement(managers, phase):
         assert store.get_delivery(conn, wait)["state"] == ("queued" if phase == "exact" else "retired")
 
 
+@pytest.mark.parametrize("fault", ["commit_busy", "non_busy"])
+async def test_wait_stop_does_not_retry_commit_or_non_busy_errors(managers, monkeypatch, fault):
+    import sqlite3
+    from storage import quota_notices
+
+    gate, _, engine, _, _ = managers
+    with engine.begin() as conn:
+        seed_failed_notice(conn, session_id=SID, evidence=_evidence())
+        wait = quota.pending(conn, SID)["id"]
+    retire = Mock(wraps=store.retire_not_written)
+    publish = Mock(wraps=quota_notices.publish)
+    monkeypatch.setattr(store, "retire_not_written", retire)
+    monkeypatch.setattr(quota_notices, "publish", publish)
+
+    # Fail once so an unintended retry would actually retire the wait.
+    @event.listens_for(engine, "commit")
+    def fail_commit(conn):
+        if fault == "commit_busy" and retire.call_count == 1:
+            raise sqlite3.OperationalError("database is locked")
+
+    @event.listens_for(engine, "after_cursor_execute")
+    def fail_statement(conn, cursor, sql, params, *rest):
+        if fault == "non_busy" and retire.call_count == 1 and sql.startswith("UPDATE message_deliveries"):
+            raise sqlite3.OperationalError("disk I/O error")
+
+    result = await gate.cancel(SID, person_stop=True)
+    assert not result["ok"] and result["code"] == "stop_failed"
+    retire.assert_called_once()
+    publish.assert_not_called()
+    with engine.connect() as conn:
+        assert quota.pending(conn, SID)["id"] == wait
+        assert store.get_delivery(conn, wait)["state"] == "queued"
+
+
+async def test_web_stop_preserves_failed_wait_when_active_owner_writer_also_fails(managers, monkeypatch):
+    from types import SimpleNamespace
+    import httpx
+    from core import internal_server
+    from tests.test_session_delivery_fsm import _context
+    from vibe import internal_client, ui_server
+
+    gate, _, engine, _, _ = managers
+    with engine.begin() as conn:
+        seed_failed_notice(conn, session_id=SID, evidence=_evidence())
+        wait = quota.pending(conn, SID)["id"]
+    turn, _ = await _activate(gate)
+    gate.controller.session_turns = gate
+    app = internal_server.create_app(gate.controller)
+    gate.bind_context(_context)
+    endpoint = SimpleNamespace(base_url="http://testserver", headers={}, descriptor=None)
+    monkeypatch.setattr(internal_client, "_resolve_endpoint_async", AsyncMock(return_value=endpoint))
+    monkeypatch.setattr(internal_client, "_async_transport", lambda _: httpx.ASGITransport(app=app, raise_app_exceptions=False))
+    monkeypatch.setattr(ui_server, "_projects_engine", lambda: engine)
+    attempts = []
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def fail_writers(conn, cursor, sql, params, *rest):
+        if sql == "BEGIN IMMEDIATE":
+            attempts.append(sql)
+            raise RuntimeError("writer fault")
+
+    response, status = await ui_server.sessions_cancel(SID)
+    assert len(attempts) == 2  # wait retirement, then the live Turn's Stop control
+    assert status == 409
+    body = json.loads(response.body)
+    assert not body["ok"] and body["code"] == "stop_failed" and body["reason"] == "quota_wait_not_canceled"
+    with engine.connect() as conn:
+        assert quota.pending(conn, SID)["id"] == wait
+        assert store.get_turn(conn, turn)["state"] == "active"
+
+
 @pytest.mark.parametrize("case", ["room", "thread", "missing", "off"])
 def test_fresh_slash_stop_uses_only_the_existing_room_anchor(managers, case):
     from core.handlers.command_handlers import CommandHandlers
