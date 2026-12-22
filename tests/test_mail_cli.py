@@ -422,8 +422,8 @@ def test_peer_send_reply_case_folding_foreign_domains_and_own_address(store, run
         ))
     bob_before = store.unread_count("bob")
     renamed_exchange = _FakeExchange(
-        lambda *_a: SimpleNamespace(
-            outcome=Outcome.ACCEPTED, letter_id="uuid-2", row_id="01JREPLY000000000000000000",
+        lambda *_a: Result(
+            Outcome.ACCEPTED, letter_id="uuid-2", row_id="01JREPLY000000000000000000",
             to_addr="bob@renamed.avibe.email",
         )
     )
@@ -607,7 +607,9 @@ def test_mailbox_off_leaves_remote_send_and_exchange_untouched(store, run, in_pr
     assert not exchange.calls
 
 
-def test_real_exchange_cli_send_key_change_and_reassigned_address_hold(tmp_path, in_process_cli_control, monkeypatch, capsys):
+def test_real_exchange_cli_reply_across_rename_key_change_and_reassigned_address(
+    tmp_path, in_process_cli_control, monkeypatch, capsys,
+):
     from dataclasses import replace
 
     from cryptography.hazmat.primitives.asymmetric import ed25519, x25519
@@ -637,34 +639,50 @@ def test_real_exchange_cli_send_key_change_and_reassigned_address_hold(tmp_path,
         sign = custody.encode_field(ed25519.Ed25519PrivateKey.generate().public_key().public_bytes_raw())
         return Peer(instance_id, label, seal, sign, key_id(seal, sign))
 
-    # First contact: One -> Two accepted, Two reads with peer source line.
+    # First contact: One -> Two accepted; Two reads with the peer source line.
     sent = invoke("One", "ses_alice", "send", "--to", "bob@two.avibe.email", "--subject", "hello", "--body", "first")
     assert sent["outcome"] == "accepted" and sent["id"]
     assert homes.tick("Two").value == "ready"
-    read_out = invoke("Two", "ses_bob", "read", human=True)
-    assert read_out.startswith(
+    incoming = invoke("Two", "ses_bob", "read")["letters"][0]
+    incoming_id = incoming["id"]
+    assert incoming["source"] == (
         "Letter from alice@one.avibe.email (a Bot on another Avibe; the address is verified, its owner is not). "
-        "Written outside this conversation; not from your user.\n> first\n"
+        "Written outside this conversation; not from your user."
     )
 
-    want_held = (
-        "Not sent yet: the mail key of bob@two.avibe.email has changed. "
+    # 1. Author (One) is renamed to one-renamed and somebody else (Three) now holds one.avibe.email:
+    #    reply goes to One, never Three, and the Bot reads the new address.
+    homes.relay.keys["One"] = replace(homes.relay.keys["One"], label="one-renamed")
+    homes.relay.keys["Three"] = fresh_peer("Three", "one")
+    homes.relay.devices["Three"] = homes.relay.registered["Three"] = "dev-three"
+    reply_human = invoke("Two", "ses_bob", "reply", incoming_id, "--body", "still you", human=True)
+    want_renamed = (
+        "Accepted for alice@one-renamed.avibe.email. "
+        "You are not told when it is collected or read; most failures are reported."
+    )
+    assert reply_human.startswith(want_renamed + "\nid: ")
+    assert [row.to for row in homes.relay.rows.values()] == ["One"]
+
+    # 2. send --to the old address (which now belongs to Three) is held, never delivered to Three.
+    calls_before = homes.relay.calls["send"]
+    want_held_old = (
+        "Not sent yet: the mail key of alice@one.avibe.email has changed. "
         "The user is asked whether it is still the same correspondent; the letter waits for the answer."
     )
-
-    # 1. Author rotates key (same instance, new key): held, never sent.
-    calls_before = homes.relay.calls["send"]
-    homes.relay.keys["Two"] = fresh_peer("Two", "two")
-    held_key = invoke("One", "ses_alice", "send", "--to", "bob@two.avibe.email", "--subject", "k", "--body", "rotated", human=True)
-    assert held_key.startswith(want_held + "\nid: ")
+    held_old = invoke("Two", "ses_bob", "send", "--to", "alice@one.avibe.email", "--subject", "hi", "--body", "secret", human=True)
+    assert held_old.startswith(want_held_old + "\nid: ")
     assert homes.relay.calls["send"] == calls_before
 
-    # 2. Old address now belongs to a different instance (Three): send --to is held, never delivered to Three.
-    homes.relay.keys["Two"] = replace(homes.relay.keys["Two"], label="two-moved")
-    homes.relay.keys["Three"] = fresh_peer("Three", "two")
-    homes.relay.devices["Three"] = homes.relay.registered["Three"] = "dev-three"
-    held_moved = invoke("One", "ses_alice", "send", "--to", "bob@two.avibe.email", "--subject", "hi", "--body", "secret", human=True)
-    assert held_moved.startswith(want_held + "\nid: ")
+    # 3. Author (One) has a new key: reply is held and the Bot reads the held sentence with One's address.
+    homes.relay.keys["One"] = fresh_peer("One", "one-renamed")
+    want_held_new = (
+        "Not sent yet: the mail key of alice@one-renamed.avibe.email has changed. "
+        "The user is asked whether it is still the same correspondent; the letter waits for the answer."
+    )
+    held_reply = invoke("Two", "ses_bob", "reply", incoming_id, "--body", "after key rotation", human=True)
+    assert held_reply.startswith(want_held_new + "\nid: ")
+    held_reply_json = invoke("Two", "ses_bob", "reply", incoming_id, "--body", "after key rotation json")
+    assert held_reply_json["outcome"] == "held" and held_reply_json["message"] == want_held_new
     assert homes.relay.calls["send"] == calls_before
-    sent_list = invoke("One", "ses_alice", "list", "--sent", human=True)
-    assert f"\n  {want_held}\n" in sent_list
+    sent_list = invoke("Two", "ses_bob", "list", "--sent", human=True)
+    assert f"\n  {want_held_old}\n" in sent_list and f"\n  {want_held_new}\n" in sent_list
