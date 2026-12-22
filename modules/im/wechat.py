@@ -108,6 +108,7 @@ _SHORT_RETRY_SECONDS = 2
 _LONG_RETRY_SECONDS = 30
 _MAX_CONSECUTIVE_FAILURES = 3
 _RECEIVE_DRAIN_SECONDS = 1.5  # Inside MultiIMClient's two-second thread join.
+_SHUTDOWN_WAIT_SECONDS = _RECEIVE_DRAIN_SECONDS + _wechat_api_mod.NOTIFY_STOP_TIMEOUT_MS / 1000 + 0.5
 _MAX_RECEIVE_ATTEMPTS = 5  # 2 + 4 + 8 + 16 seconds for transient failures before skipping one item.
 _DEDUP_SET_MAX = 1000
 
@@ -429,6 +430,7 @@ class WeChatBot(BaseIMClient):
 
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._stop_event: Optional[asyncio.Event] = None
+        self._stopped: Optional[Future[None]] = None
         self._poll_task: Optional[asyncio.Task] = None
         self._draining_poll = False
         self._message_callback_tasks: Set[asyncio.Task[Any]] = set()
@@ -1129,7 +1131,13 @@ class WeChatBot(BaseIMClient):
         """Async startup + poll loop until ``stop()`` is signalled."""
         self._loop = asyncio.get_running_loop()
         self._stop_event = asyncio.Event()
+        stopped = self._stopped = Future()
+        try:
+            await self._run_transport()
+        finally:
+            stopped.set_result(None)
 
+    async def _run_transport(self) -> None:
         # Notify on_ready callback (starts UI server even without token)
         if self._on_ready:
             try:
@@ -1163,9 +1171,8 @@ class WeChatBot(BaseIMClient):
         finally:
             drain_started = time.monotonic()
             await self._stop_poll()
-
-        notify_started = time.monotonic()
-        await self._notify_connection_state("stop")
+            notify_started = time.monotonic()
+            await self._notify_connection_state("stop")
         logger.info(
             "Shutdown phase=wechat_stop drain_ms=%d notify_stop_ms=%d",
             round((notify_started - drain_started) * 1000), round((time.monotonic() - notify_started) * 1000),
@@ -1174,12 +1181,14 @@ class WeChatBot(BaseIMClient):
 
     def stop(self) -> None:
         """Signal the bot to stop."""
-        if self._stop_event is None:
+        loop, event = self._loop, self._stop_event
+        if event is None or loop is None or not loop.is_running():
             return
-        if self._loop and self._loop.is_running():
-            self._loop.call_soon_threadsafe(self._stop_event.set)
-        else:
-            self._stop_event.set()
+        try:
+            loop.call_soon_threadsafe(event.set)
+        except RuntimeError:
+            if not loop.is_closed():  # The loop may have closed after is_running().
+                raise
 
     async def _stop_poll(self) -> None:
         task = self._poll_task
@@ -1192,13 +1201,14 @@ class WeChatBot(BaseIMClient):
     async def shutdown(self) -> None:
         """Best-effort async shutdown for platform resources."""
         self.stop()
-        if self._poll_task and not self._poll_task.done():
-            loop = self._poll_task.get_loop()
-            if loop is asyncio.get_running_loop():
-                await self._stop_poll()
-            elif loop.is_running():
-                await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(self._stop_poll(), loop))
-        await self._notify_connection_state("stop")
+        stopped, loop = self._stopped, self._loop
+        if stopped is not None and not stopped.done() and loop is not None and loop.is_running():
+            # Only the transport drains polling and notifies iLink. A caller
+            # giving up must not cancel the transport's completion signal.
+            try:
+                await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(stopped)), _SHUTDOWN_WAIT_SECONDS)
+            except asyncio.TimeoutError:
+                logger.warning("WeChat transport did not stop within %.1f seconds", _SHUTDOWN_WAIT_SECONDS)
         # Persist sync buffer so we don't re-process old messages on restart
         self._save_sync_buf()
 

@@ -45,7 +45,6 @@ from vibe.upgrade import (
     atomic_uv_install_root,
     get_restart_command,
     get_restart_environment,
-    get_restart_invocation_command,
     get_safe_cwd,
     install_restart_result,
     upgrade_result,
@@ -1129,20 +1128,16 @@ def _schedule_restart_locked(
     """
     validated_offline_action = _validate_offline_action(offline_action, scope=scope)
     job_id = uuid.uuid4().hex[:12]
-    invocation = (
-        [python_executable, "-c", "from vibe.cli import main; main()", "restart"]
-        if python_executable
-        else get_restart_invocation_command(vibe_path=vibe_path)
-    )
+    entry = "from vibe._fast_cli import main; main()"
     if source_checkout is not None:
         # The caller's source is not necessarily installed in this Python.
-        invocation = [python_executable, '-I', '-c',
-                      'import sys; sys.path.insert(0, sys.argv.pop(1)); from vibe.cli import main; main()',
-                      str(source_checkout), 'restart']
-    command = [*invocation[:-1], "__restart-supervisor"] if invocation and invocation[-1] == "restart" else [
-        *(invocation or ["vibe"]),
-        "__restart-supervisor",
-    ]
+        command = [python_executable, '-I', '-c',
+                   f'import sys; sys.path.insert(0, sys.argv.pop(1)); {entry}', str(source_checkout)]
+    elif not python_executable and (launcher := get_running_vibe_path(vibe_path=vibe_path)):
+        command = [launcher]
+    else:
+        command = [python_executable or sys.executable, "-c", entry]
+    command.append("__restart-supervisor")
     command.extend(["--job-id", job_id, "--delay-seconds", str(delay_seconds), "--trigger", trigger])
     if scope != "all":
         command.extend(["--scope", scope])

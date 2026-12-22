@@ -2146,8 +2146,8 @@ def _service_recorded_failure(pid: int, code: str, **fields) -> None:
     )
 
 
-@pytest.mark.parametrize("recorded", [False, True])
-def test_cmd_start_fails_only_when_slow_service_exits(monkeypatch, recorded):
+@pytest.mark.parametrize("recorded,argv", [(True, None), (False, ["start", "--no-open-browser"]), (False, [])])
+def test_cmd_start_fails_only_when_slow_service_exits(monkeypatch, recorded, argv, capsys):
     config = SimpleNamespace(
         has_configured_platform_credentials=lambda: True,
         ui=SimpleNamespace(setup_host="127.0.0.1", setup_port=5123, open_browser=False),
@@ -2168,14 +2168,20 @@ def test_cmd_start_fails_only_when_slow_service_exits(monkeypatch, recorded):
 
     if recorded:
         _service_recorded_failure(1234, "database_disk_full", rollback_confirmed=True)
-    with pytest.raises(RuntimeError) as raised:
-        cli.cmd_start()
-
     expected = vibe.runtime.DATABASE_DISK_FULL_DETAIL if recorded else "service process exited before startup completed"
-    assert ("error", expected, 1234, 5678) in statuses
     if recorded:
-        # The sentence is also what the command itself fails with, not "exited".
+        with pytest.raises(RuntimeError, match=".") as raised:
+            cli.cmd_start()
         assert str(raised.value) == expected
+    else:
+        rolled_back = []
+        monkeypatch.setattr(vibe.runtime, "roll_back_start", lambda *args: rolled_back.append(args))
+        monkeypatch.setattr(sys, "argv", ["vibe", *argv])
+        with pytest.raises(SystemExit) as exited:
+            cli.main()
+        assert exited.value.code == 1 and len(rolled_back) == 1
+        assert capsys.readouterr().err.strip() == expected
+    assert ("error", expected, 1234, 5678) in statuses
 
 
 def _ui_refuses_to_start(

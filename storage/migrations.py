@@ -176,6 +176,7 @@ class MigrationPreflight:
     committed_cut_hop: tuple[str, str] | None = None
     direct_backup_edge: DirectBackupEdge | None = None
     background_ready: bool = False
+    schema_check: str = "alembic"
 
 
 PRE_CUT_HEAD_TABLES = INITIAL_TABLES | {
@@ -1025,7 +1026,8 @@ def _current_head_preflight(binding: RegistryBinding, *, background: bool = Fals
                 return None
             require_supported_compatibility_epoch(HEAD_EPOCH)
             decision = MigrationPreflight(effective_revision='head', stored_revisions=frozenset((head,)),
-                                          compatibility_epoch=HEAD_EPOCH, background_ready=background)
+                                          compatibility_epoch=HEAD_EPOCH, background_ready=background,
+                                          schema_check='installed_head')
             if background:
                 key = (os.getpid(), binding.original, binding.path, binding.identity, head, HEAD_EPOCH,
                        conn.execute('PRAGMA schema_version').fetchone(),

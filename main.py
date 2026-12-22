@@ -382,10 +382,11 @@ def main():
                 raise
             _relocate_home_stores(config)
         logger.info(
-            "SQLite state ready: imported=%s db_path=%s backup_path=%s",
+            "SQLite state ready: imported=%s db_path=%s backup_path=%s schema_check=%s",
             report.imported,
             report.db_path,
             report.backup_path,
+            getattr(report, "schema_check", "unknown"),
         )
         logger.info(
             "Startup phase=sqlite_state duration_ms=%d elapsed_ms=%d",
