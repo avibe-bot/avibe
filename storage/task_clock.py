@@ -101,19 +101,26 @@ def _latest_coverage(engine: Engine, clock, floor: datetime) -> datetime:
 
     Limit BEFORE filtering: an arbitrary number of manual Runs may follow the
     scheduler Run. Release the snapshot between keyset pages, never hold a writer.
+    A blocked tick extends an existing Run's coverage, not its creation time.
+    Seek through the latest scheduler owner even when it predates the clock.
     """
     r = agent_runs.c
     evidence = case(((r.source_kind == "scheduler") & r.run_type.in_(("scheduled", "task_escalation")), r.metadata_json))
     page = select(r.created_at, r.id, r.run_type, evidence.label("metadata_json")).where(
-        r.definition_id == clock.definition_id, r.created_at >= clock.through_utc,
+        r.definition_id == clock.definition_id,
     ).order_by(r.created_at.desc(), r.id.desc()).limit(64)
     stmt = page
     while True:
         with engine.connect() as conn:
             rows = conn.execute(stmt).all()
         for row in rows:
-            if row.metadata_json and (due := _evidence(row, clock)) is not None:
+            if row.metadata_json is None:
+                continue
+            if (due := _evidence(row, clock)) is not None:
                 return max(floor, due)
+            if row.run_type == "scheduled" and _instant(row.created_at) < floor:
+                # The preceding generation cannot have owned a later tick.
+                return floor
         if len(rows) < 64:
             return floor
         stmt = page.where(tuple_(r.created_at, r.id) < (rows[-1].created_at, rows[-1].id))

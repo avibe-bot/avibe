@@ -203,23 +203,29 @@ def test_cursor_failure_cannot_lose_live_run_or_count_it_again(armed):
 
 
 @pytest.mark.parametrize("quota", [True, False])
-def test_failed_clock_update_repairs_from_blocker_even_when_skip_has_no_new_run(armed, quota):
+@pytest.mark.parametrize("restart", [True, False])
+def test_failed_clock_update_repairs_from_blocker_even_when_skip_has_no_new_run(armed, quota, restart, monkeypatch):
     if quota:
         from tests.test_quota_waits import _enable
 
         with armed.engine.begin() as conn:
             _enable(conn)
     assert _fire(armed, 0)
+    assert not _fire(armed, 1)  # The blocker was created BEFORE the current cursor.
     with armed.engine.begin() as conn:
         conn.exec_driver_sql("CREATE TRIGGER fault BEFORE UPDATE ON task_clock BEGIN SELECT raise(abort,'fault'); END")
-    assert not _fire(armed, 1)
-    assert _clock(armed).through_utc == at(0)
-    assert armed.get_run("job-0")["metadata"]["cron_fire"]["through_utc"] == at(1)
+    assert not _fire(armed, 2)
+    assert _clock(armed).through_utc == at(1)
+    assert armed.get_run("job-0")["metadata"]["cron_fire"]["through_utc"] == at(2)
     with armed.engine.begin() as conn:
         conn.exec_driver_sql("DROP TRIGGER fault")
         conn.execute(agent_runs.update().values(status="succeeded"))
-    assert _fire(armed, 2)
-    assert "missed_count" not in armed.get_run("job-2")["metadata"]["cron_fire"]
+    if restart:
+        monkeypatch.setattr(clock, "utc_now_iso", lambda: at(3))
+        clock.seed_cron_clocks(armed.engine)
+        assert _clock(armed).through_utc == at(2)  # No in-process hint is visible to startup.
+    assert _fire(armed, 3)
+    assert "missed_count" not in armed.get_run("job-3")["metadata"]["cron_fire"]
 
 
 def test_predecessor_schedule_change_cannot_spend_stale_cursor_before_seed(armed):
