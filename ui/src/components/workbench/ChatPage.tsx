@@ -66,7 +66,6 @@ import {
   parseHeldRevision,
   recordPendingUnheldRevision,
   revisionOf,
-  safeSeenRevisionsUntilMessageId,
   SEEN_REVISIONS_COALESCE_MS,
   type HeldRevision,
 } from '../../lib/messageRevision';
@@ -652,21 +651,12 @@ export const ChatPage: React.FC = () => {
       cancelled = true;
     };
   }, [messages]);
-  // Tracks the first-click held_revision of an unacknowledged send restored into
-  // the composer after a reload, so resending carries the original click's
-  // revision (or none) and never a newer revision loaded after reload.
-  const restoredHeldRef = useRef<{
-    sessionId: string;
-    heldRevision: HeldRevision | null;
-    count: number;
-  } | null>(null);
   // Coalesced standalone `seen_revisions` flush scheduler (wired next to the ordinary mark-read effect).
   const scheduleSeenRevisionsFlushRef = useRef<() => void>(() => undefined);
   const handleRevisionShown = useCallback(
     (messageId: string, revision: number) => {
-      if (visitRevisions.markRevisionShown(messageId, revision)) {
-        scheduleSeenRevisionsFlushRef.current();
-      }
+      visitRevisions.markRevisionShown(messageId, revision);
+      scheduleSeenRevisionsFlushRef.current();
     },
     [visitRevisions],
   );
@@ -2011,10 +2001,6 @@ export const ChatPage: React.FC = () => {
   const onDraftChange = useCallback(
     (text: string) => {
       if (!sessionId) return;
-      // Clearing a restored draft ends its association with the earlier unacknowledged click.
-      if (!text.trim() && restoredHeldRef.current?.sessionId === sessionId) {
-        restoredHeldRef.current = null;
-      }
       api.cacheSessionDraft(sessionId, text);
       // Tag the pending save with THIS session so the timer (and the
       // session-change flush) save to the right session even if the user has
@@ -2114,12 +2100,8 @@ export const ChatPage: React.FC = () => {
         }
         pass.sends.delete(clientId);
         pass.streamed.delete(clientId);
-        if (composerRef.current.withdrawUnsent(send)) {
-          if (restoredHeldRef.current?.sessionId === sessionId) {
-            if (restoredHeldRef.current.count <= 1) restoredHeldRef.current = null;
-            else restoredHeldRef.current = { ...restoredHeldRef.current, count: restoredHeldRef.current.count - 1 };
-          }
-          if (send.boundReply) markMessageAnswered(send.boundReply.messageId);
+        if (composerRef.current.withdrawUnsent(send) && send.boundReply) {
+          markMessageAnswered(send.boundReply.messageId);
         }
       }
       if (!pass.retry || pass.running) return;
@@ -2219,11 +2201,6 @@ export const ChatPage: React.FC = () => {
             tryAgain();
             return false;
           }
-          const prevRestored = restoredHeldRef.current;
-          restoredHeldRef.current =
-            prevRestored?.sessionId === sessionId
-              ? { sessionId, heldRevision: null, count: prevRestored.count + 1 }
-              : { sessionId, heldRevision: parseHeldRevision(stored.heldRevision), count: 1 };
           if (stored.boundReply) {
             recoverBoundReply(
               stored.boundReply,
@@ -2619,7 +2596,6 @@ export const ChatPage: React.FC = () => {
     setSessionCanChat(false);
     liveMessageIdsRef.current = new Set();
     pendingUnheldRevisionsRef.current.clear();
-    restoredHeldRef.current = null;
     setMessages([]);
     setHydratedTranscriptSessionId(null);
     setFailedBootstrapSessionId(null);
@@ -3067,26 +3043,19 @@ export const ChatPage: React.FC = () => {
       // agent message they answer, so the choice can be derived on reload.
       const clientId = newClientMessageId();
       // Held-revision witness for non-bound sends (never touched on the bound-reply branch):
-      // - Quick-reply taps and unconfirmed resends pass `metadata.held_revision` explicitly.
-      // - Typed composer sends capture the newest Bot message revision held at the click
-      //   (omitted for voice, historical windows, switch off, or when that message has no revision).
-      // - Resending a restored unacknowledged send carries the revision held at the first click,
-      //   or none — never a newer revision loaded after reload.
+      // set in two places only — quick-reply taps (`metadata.held_revision`) and
+      // typed composer sends (newest Bot message revision held at this click;
+      // omitted for voice, historical windows, switch off, or when that row has no revision).
       let heldRevision: HeldRevision | null = null;
       if (!boundTicket && reviseLatestEnabled) {
         const explicitHeld = parseHeldRevision(metadata?.held_revision);
         if (explicitHeld) {
           heldRevision = explicitHeld;
         } else if (fromComposer && !metadata?.quick_reply_for && metadata?.input !== 'voice') {
-          if (restoredHeldRef.current?.sessionId === sessionId) {
-            heldRevision = restoredHeldRef.current.heldRevision;
-            restoredHeldRef.current = null;
-          } else {
-            heldRevision = latestHeldBotRevision(messagesRef.current, {
-              reviseLatestEnabled: true,
-              historicalWindow: historicalWindowRef.current,
-            });
-          }
+          heldRevision = latestHeldBotRevision(messagesRef.current, {
+            reviseLatestEnabled: true,
+            historicalWindow: historicalWindowRef.current,
+          });
         }
       }
       const baseMetadata = metadata
@@ -3126,7 +3095,6 @@ export const ChatPage: React.FC = () => {
             ...(a.width !== undefined ? { width: a.width } : {}),
             ...(a.height !== undefined ? { height: a.height } : {}),
           })),
-          ...(heldRevision ? { heldRevision } : {}),
           ...(boundTicket
             ? {
                 boundReply: {
@@ -3786,19 +3754,10 @@ export const ChatPage: React.FC = () => {
       let accepted = false;
       let dismissed = false;
       try {
-        const originalHeld = reviseLatestEnabled
-          ? parseHeldRevision(item.metadata?.held_revision)
-          : null;
-        await sendMessage(
-          text,
-          attachments,
-          originalHeld ? { held_revision: originalHeld } : undefined,
-          references,
-          {
-            keepDraft: true,
-            onAccepted: () => { accepted = true; },
-          },
-        );
+        await sendMessage(text, attachments, undefined, references, {
+          keepDraft: true,
+          onAccepted: () => { accepted = true; },
+        });
         if (!accepted) return;
         // The new message is in. Dismiss the old row, trying a few times: if every try fails the row
         // stays hidden here (a reload shows it again), never offered for a second send in this page.
@@ -3817,7 +3776,7 @@ export const ChatPage: React.FC = () => {
         if (!accepted) setResending(item.id, false);
       }
     },
-    [api, sessionId, reviseLatestEnabled, sendMessage, setResending],
+    [api, sessionId, sendMessage, setResending],
   );
 
   // Pull a queued message back into the composer (to edit / resend) and drop it
@@ -4140,104 +4099,87 @@ export const ChatPage: React.FC = () => {
   const refusedReadRef = useRef<{ sessionId: string; count: number } | null>(null);
   const currentSessionInboxUnread = sessionId ? inbox.unreadBySession[sessionId] ?? 0 : 0;
   const seenRevisionsTimerRef = useRef<number | null>(null);
+  const pendingSeenFlushRef = useRef<{
+    sessionId: string;
+    tracker: typeof visitRevisions;
+    rows: readonly WorkbenchMessage[];
+  } | null>(null);
   const cancelSeenRevisionsTimer = useCallback(() => {
     if (seenRevisionsTimerRef.current !== null) {
       window.clearTimeout(seenRevisionsTimerRef.current);
       seenRevisionsTimerRef.current = null;
     }
+    pendingSeenFlushRef.current = null;
   }, []);
   const seenRevisionsContextRef = useLatestRef({
-    api,
     sessionId,
     reviseLatestEnabled,
     canChat,
-    loading,
-    sessionRowId: session?.id ?? null,
-    hydratedTranscriptSessionId,
-    showPageViewResolved,
-    historicalWindow,
-    pagePresented,
-    routeSurfaceActive,
-    showPageActive,
-    isDesktop,
-    foregroundAppWindowId,
-    currentSessionInboxUnread,
-    bootstrapUnreadPendingClear,
-    olderCursor,
-    pendingRowIds,
     visitRevisions,
   });
-  const flushSeenRevisions = useCallback(() => {
-    const ctx = seenRevisionsContextRef.current;
-    const sid = ctx.sessionId;
-    if (
-      !ctx.reviseLatestEnabled ||
-      !ctx.canChat ||
-      !sid ||
-      sid !== sessionIdRef.current ||
-      ctx.loading ||
-      ctx.sessionRowId !== sid ||
-      ctx.hydratedTranscriptSessionId !== sid
-    ) {
-      return;
-    }
-    // If an ordinary mark-read is owed right now, let it carry `seen_revisions` in one call.
-    const ordinaryCanRun = canMarkConversationRead({
-      pageActive: ctx.pagePresented,
-      routeSurfaceActive: ctx.routeSurfaceActive,
-      sessionReady: true,
-      viewResolved: ctx.showPageViewResolved,
-      historicalWindow: ctx.historicalWindow,
-      showPageActive: ctx.showPageActive,
-      foregroundAppWindow: ctx.isDesktop && ctx.foregroundAppWindowId !== null,
-    });
-    const ordinaryUnread = Math.max(ctx.currentSessionInboxUnread, ctx.bootstrapUnreadPendingClear);
-    if (ordinaryCanRun && ordinaryUnread > 0) return;
-
-    // Standalone seen_revisions call MUST pass a safe persisted `until_message_id`
-    // bound so the server never marks any unseen unread reply read.
-    const untilMessageId = safeSeenRevisionsUntilMessageId(messagesRef.current, {
-      pendingIds: ctx.pendingRowIds,
-      hasOlder: Boolean(ctx.olderCursor),
-    });
-    if (!untilMessageId) return;
-
-    const batch = ctx.visitRevisions.takeUnsentSeenRevisions(messagesRef.current);
-    if (batch.entries.length === 0) return;
-    // Call `api.markSessionRead` directly (not `markInboxRead`) so unread counts
-    // are untouched and failures stay silent without retrying on a tight loop.
-    void ctx.api
-      .markSessionRead(sid, untilMessageId, {
-        handleError: false,
-        seenRevisions: batch.entries,
-      })
-      .then((result) => {
-        const ok =
-          typeof result?.updated === 'number' ||
-          Boolean(result?.unread_by_session) ||
-          Boolean((result as { ok?: boolean } | null)?.ok);
-        batch.finish(ok);
-      })
-      .catch(() => {
-        batch.finish(false);
-      });
-  }, [seenRevisionsContextRef]);
+  const flushSeenRevisions = useCallback(
+    (sid: string, tracker: typeof visitRevisions, rows: readonly WorkbenchMessage[]) => {
+      const batch = tracker.takeUnsentSeenRevisions(rows);
+      if (batch.entries.length === 0) return;
+      // Standalone seen_revisions call sends `{ seen_revisions, mark_read: false }`
+      // directly via `api.markSessionRead` (never `markInboxRead`), so nothing is
+      // marked read, unread counts stay untouched, and failures stay silent.
+      void api
+        .markSessionRead(sid, undefined, {
+          handleError: false,
+          seenRevisions: batch.entries,
+          markRead: false,
+        })
+        .then(
+          (result) =>
+            typeof result?.updated === 'number' ||
+            Boolean(result?.unread_by_session) ||
+            Boolean((result as { ok?: boolean } | null)?.ok),
+          () => false,
+        )
+        .then((ok) => {
+          batch.finish(ok);
+          // After a success, drain any remaining >20 batch; after a failure,
+          // do not loop — the next return to the window retries naturally.
+          if (ok && sid === sessionIdRef.current) {
+            scheduleSeenRevisionsFlushRef.current();
+          }
+        });
+    },
+    [api],
+  );
   const scheduleSeenRevisionsFlush = useCallback(() => {
     const ctx = seenRevisionsContextRef.current;
-    if (!ctx.reviseLatestEnabled || !ctx.canChat) return;
-    if (!ctx.visitRevisions.hasUnsentSeenRevisions(messagesRef.current)) return;
+    if (!ctx.reviseLatestEnabled || !ctx.canChat || !ctx.sessionId) return;
+    const rows = messagesRef.current;
+    if (!ctx.visitRevisions.hasUnsentSeenRevisions(rows)) return;
+    pendingSeenFlushRef.current = {
+      sessionId: ctx.sessionId,
+      tracker: ctx.visitRevisions,
+      rows,
+    };
     if (seenRevisionsTimerRef.current !== null) return;
     seenRevisionsTimerRef.current = window.setTimeout(() => {
       seenRevisionsTimerRef.current = null;
-      flushSeenRevisions();
+      const pending = pendingSeenFlushRef.current;
+      pendingSeenFlushRef.current = null;
+      if (pending) {
+        const currentRows =
+          pending.sessionId === sessionIdRef.current ? messagesRef.current : pending.rows;
+        flushSeenRevisions(pending.sessionId, pending.tracker, currentRows);
+      }
     }, SEEN_REVISIONS_COALESCE_MS);
   }, [flushSeenRevisions, seenRevisionsContextRef]);
   useEffect(() => {
     scheduleSeenRevisionsFlushRef.current = scheduleSeenRevisionsFlush;
     return () => {
+      const pending = pendingSeenFlushRef.current;
       cancelSeenRevisionsTimer();
+      if (pending) {
+        flushSeenRevisions(pending.sessionId, pending.tracker, pending.rows);
+      }
     };
-  }, [scheduleSeenRevisionsFlush, cancelSeenRevisionsTimer, sessionId]);
+  }, [scheduleSeenRevisionsFlush, cancelSeenRevisionsTimer, flushSeenRevisions, sessionId, visitRevisions]);
   useEffect(() => {
     // Org members without chat capability are viewers; viewing must not
     // consume the owner's unread state.
@@ -4273,6 +4215,9 @@ export const ChatPage: React.FC = () => {
         : markInboxRead(sessionId);
     void markPromise.then((applied) => {
       seenBatch?.finish(applied);
+      if (applied && seenBatch && seenBatch.entries.length > 0 && sessionId === sessionIdRef.current) {
+        scheduleSeenRevisionsFlushRef.current();
+      }
       if (!applied) refusedReadRef.current = { sessionId, count };
       else {
         if (refusedReadRef.current?.sessionId === sessionId) refusedReadRef.current = null;

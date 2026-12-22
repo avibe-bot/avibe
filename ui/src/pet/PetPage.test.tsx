@@ -2116,6 +2116,9 @@ describe('desktop mini v2 interaction contract', () => {
         input_surface: 'mini',
       },
     });
+    const sentPayload = api.sendSessionMessage.mock.calls[0][1] as Record<string, unknown>;
+    expect('operation_id' in sentPayload).toBe(false);
+    expect('revision' in sentPayload).toBe(false);
     view.unmount();
 
     // Switch off -> sends exact today's metadata without held_revision.

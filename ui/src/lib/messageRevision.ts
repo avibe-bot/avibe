@@ -80,46 +80,6 @@ export function latestHeldBotRevision(
   return null;
 }
 
-/**
- * Choose a persisted `until_message_id` bound for a standalone `seen_revisions`
- * POST `/api/sessions/<id>/mark-read` that cannot mark any unread agent message
- * in `messages` (or any unseen tail message beyond it) as read.
- *
- * Server contract (`storage/messages_service.py::_mark_session_read_filters`):
- * - Omitting `until_message_id` or passing an unknown id (`anchor is None`)
- *   falls back to marking the ENTIRE session read.
- * - Passing a real persisted message id `B` restricts `mark_session_read` to
- *   `author = 'agent' AND read_at IS NULL AND (order, id) <= (order(B), B)`.
- *
- * Picks the earliest persisted already-read agent message before the first
- * unread agent row (proving the server prefix `<= B` is already read), or a
- * leading persisted non-agent message when `!hasOlder` (start of history).
- * Returns `null` when no safe bound exists, telling the caller to wait for an
- * ordinary mark-read instead of sending an unsafe standalone request.
- */
-export function safeSeenRevisionsUntilMessageId(
-  messages: readonly WorkbenchMessage[],
-  options: {
-    pendingIds?: ReadonlySet<string>;
-    hasOlder?: boolean;
-  } = {},
-): string | null {
-  const { pendingIds, hasOlder = false } = options;
-  let firstNonAgentId: string | null = null;
-  for (const row of messages) {
-    if (pendingIds?.has(row.id) || row.projection === 'claimed_delivery') continue;
-    if (!row.id) continue;
-    if (row.author === 'agent') {
-      if (row.read_at == null || row.read_at === '') {
-        return !hasOlder ? firstNonAgentId : null;
-      }
-      return row.id;
-    }
-    firstNonAgentId ??= row.id;
-  }
-  return !hasOlder ? firstNonAgentId : null;
-}
-
 const ISO_FRACTION_RE = /\.(\d+)(?=Z$|[+-]\d{2}:?\d{2}$)/;
 
 function parseIsoTimeMs(timestamp: string): number {
@@ -581,6 +541,7 @@ export function createVisitRevisionTracker(): VisitRevisionTracker {
     }
     const entries: ShownRevisionEntry[] = [];
     for (const [message_id, revision] of shownRevisions) {
+      if (!Number.isSafeInteger(revision) || revision <= 1) continue;
       if ((acknowledgedRevisions.get(message_id) ?? 0) >= revision) continue;
       if ((inFlightRevisions.get(message_id) ?? 0) >= revision) continue;
       if ((seenById.get(message_id) ?? 0) >= revision) continue;

@@ -2,9 +2,9 @@
 import 'fake-indexeddb/auto';
 import './ChatPage.duplicateKeyGuard';
 
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom';
 
 import type {
   SessionRuntimeState,
@@ -194,19 +194,13 @@ const idleTurnState: SessionRuntimeState = {
   connection: 'connected',
 };
 
-const runningTurnState: SessionRuntimeState = {
-  ...idleTurnState,
-  in_flight: true,
-  foreground: 'running',
-};
-
 const defaultAgents: VibeAgentBrief[] = [
   { name: 'codex', backend: 'codex', enabled: true } as VibeAgentBrief,
 ];
 
-function makeSession(): WorkbenchSession {
+function makeSession(id = BOT_SESSION): WorkbenchSession {
   return {
-    id: BOT_SESSION,
+    id,
     scope_id: 'scope_bot_pm',
     project_id: null,
     title: 'PM',
@@ -397,6 +391,7 @@ describe('ChatPage revise-latest sends (held_revision + seen_revisions)', () => 
       });
     });
     vi.stubGlobal('CSS', { escape: (value: string) => value });
+    Element.prototype.scrollIntoView = vi.fn();
     vi.stubGlobal(
       'ResizeObserver',
       class {
@@ -523,58 +518,7 @@ describe('ChatPage revise-latest sends (held_revision + seen_revisions)', () => 
     view3.unmount();
   });
 
-  it('captures the revision held at click time for queued sends even if a newer revision arrives while queued', async () => {
-    const rev1 = makeMsg('m1', { text: 'v1 text', revision: 1, revised_at: null });
-    mocks.api.getSessionBootstrap.mockResolvedValue(
-      makeBootstrap([rev1], { turn_state: runningTurnState }),
-    );
-    let resolvePost!: (res: Response) => void;
-    mocks.apiFetch.mockImplementation(async (url: string, init?: { method?: string }) => {
-      if (init?.method === 'POST' && String(url).includes('/messages')) {
-        return new Promise<Response>((resolve) => {
-          resolvePost = resolve;
-        });
-      }
-      return new Response(JSON.stringify({ ok: true }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      });
-    });
-
-    mountChat();
-    await screen.findByText('v1 text');
-
-    let sendPromise!: Promise<unknown>;
-    act(() => {
-      sendPromise = Promise.resolve(mocks.composer!.onSend('Queued reply', [], [], undefined));
-    });
-    // Rewrite arrives while the queued POST is in flight.
-    act(() => {
-      mocks.events?.onMessageUpdated?.(
-        makeMsg('m1', {
-          text: 'v2 text',
-          revision: 2,
-          revised_at: '2026-12-22T07:45:00Z',
-        }),
-      );
-    });
-    await act(async () => {
-      resolvePost(
-        new Response(JSON.stringify({ id: 'q_1', queued: true, state: 'queued' }), {
-          status: 202,
-          headers: { 'Content-Type': 'application/json' },
-        }),
-      );
-      await sendPromise;
-    });
-
-    expect((postedMessagesBody(0).metadata as Record<string, unknown>).held_revision).toEqual({
-      message_id: 'm1',
-      revision: 1,
-    });
-  });
-
-  it('sends the tapped row id and drawn revision on quick-reply click, even when a newer message exists or an older row is tapped', async () => {
+  it('sends the tapped row id and drawn revision on quick-reply click (no bound fields) and exact today body when switch is off', async () => {
     const olderQuestion = makeMsg('m_old_q', {
       text: 'Older question',
       created_at: '2026-12-22T07:00:00Z',
@@ -593,100 +537,46 @@ describe('ChatPage revise-latest sends (held_revision + seen_revisions)', () => 
     });
     mocks.api.getSessionBootstrap.mockResolvedValue(makeBootstrap([olderQuestion, newerReply]));
 
-    mountChat();
+    const view1 = mountChat();
     const btn = await screen.findByRole('button', { name: 'Pick old' });
     await act(async () => {
       fireEvent.click(btn);
     });
 
     const body = postedMessagesBody(0);
-    expect(body.text).toBe('Pick old');
-    expect((body.metadata as Record<string, unknown>).quick_reply_for).toBe('m_old_q');
-    expect((body.metadata as Record<string, unknown>).held_revision).toEqual({
-      message_id: 'm_old_q',
-      revision: 1,
+    expect(body).toEqual({
+      text: 'Pick old',
+      metadata: {
+        quick_reply_for: 'm_old_q',
+        held_revision: { message_id: 'm_old_q', revision: 1 },
+        client_message_id: expect.any(String),
+      },
     });
+    // Tap payload must NOT carry top-level `operation_id` or `revision` (the bound-reply form).
+    expect('operation_id' in body).toBe(false);
+    expect('revision' in body).toBe(false);
+    view1.unmount();
+
+    // Switch OFF: whole tap body is byte-for-byte today's body (no held_revision).
+    mocks.reviseLatest = false;
+    mocks.apiFetch.mockClear();
+    mocks.api.getSessionBootstrap.mockResolvedValue(makeBootstrap([olderQuestion, newerReply]));
+    const view2 = mountChat();
+    const btnOff = await screen.findByRole('button', { name: 'Pick old' });
+    await act(async () => {
+      fireEvent.click(btnOff);
+    });
+    expect(postedMessagesBody(0)).toEqual({
+      text: 'Pick old',
+      metadata: {
+        quick_reply_for: 'm_old_q',
+        client_message_id: expect.any(String),
+      },
+    });
+    view2.unmount();
   });
 
-  it('resends an unacknowledged send kept across reload with the revision held at the first click (or none), never a newer revision', async () => {
-    // Seed an unacknowledged send from an earlier click that held m1@1.
-    localStorage.setItem(
-      `avibe.unacknowledged-send.v1.${BOT_SESSION}:cli_before_reload`,
-      JSON.stringify({
-        version: 1,
-        sessionId: BOT_SESSION,
-        clientId: 'cli_before_reload',
-        principal: 'local',
-        text: 'Restored text',
-        attachments: [],
-        sentAt: Date.now() - 10_000,
-        heldRevision: { message_id: 'm1', revision: 1 },
-      }),
-    );
-
-    // After reload, m1 is now at revision 3.
-    const rev3 = makeMsg('m1', {
-      text: 'Rewritten v3 after reload',
-      revision: 3,
-      revised_at: '2026-12-22T07:50:00Z',
-      seen_revision: 3,
-    });
-    mocks.api.getSessionBootstrap.mockResolvedValue(makeBootstrap([rev3]));
-    mocks.api.listSessionMessages.mockResolvedValue({
-      messages: [rev3],
-      next_before_id: null,
-      next_after_id: null,
-    });
-
-    mountChat();
-    await waitFor(() => expect(mocks.restoreUnsent).toHaveBeenCalledTimes(1));
-
-    // User clicks Send on the restored draft -> carries m1@1, NOT m1@3!
-    await act(async () => {
-      await mocks.composer!.onSend('Restored text', [], [], undefined);
-    });
-    expect((postedMessagesBody(0).metadata as Record<string, unknown>).held_revision).toEqual({
-      message_id: 'm1',
-      revision: 1,
-    });
-
-    // Next fresh typed send in the same visit carries current m1@3.
-    mocks.apiFetch.mockClear();
-    await act(async () => {
-      await mocks.composer!.onSend('Fresh follow-up', [], [], undefined);
-    });
-    expect((postedMessagesBody(0).metadata as Record<string, unknown>).held_revision).toEqual({
-      message_id: 'm1',
-      revision: 3,
-    });
-    cleanup();
-
-    // Case B: restored unacknowledged send whose first click held NO revision omits held_revision (never uses rev 3).
-    mocks.restoreUnsent.mockClear();
-    mocks.apiFetch.mockClear();
-    localStorage.setItem(
-      `avibe.unacknowledged-send.v1.${BOT_SESSION}:cli_no_rev`,
-      JSON.stringify({
-        version: 1,
-        sessionId: BOT_SESSION,
-        clientId: 'cli_no_rev',
-        principal: 'local',
-        text: 'Restored without held',
-        attachments: [],
-        sentAt: Date.now() - 10_000,
-      }),
-    );
-    mountChat();
-    await waitFor(() => expect(mocks.restoreUnsent).toHaveBeenCalledTimes(1));
-    await act(async () => {
-      await mocks.composer!.onSend('Restored without held', [], [], undefined);
-    });
-    expect('held_revision' in (postedMessagesBody(0).metadata as Record<string, unknown>)).toBe(
-      false,
-    );
-  });
-
-  it('coalesces a burst of shown revisions into one safe-bounded mark-read, leaves unseen tail unread, sends nothing while unfocused, and keeps the since-line', async () => {
+  it('coalesces a burst of shown revisions into one mark_read:false call leaving an unseen unread tail unread, sends nothing while unfocused, and keeps the since-line', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: false });
     const observed = installObserverHarness();
 
@@ -715,14 +605,22 @@ describe('ChatPage revise-latest sends (held_revision + seen_revisions)', () => 
       read_at: null,
     });
 
-    // 1. Start unfocused -> zero observers attached, zero mark-read calls sent.
+    // Historical window with a real unread reply at the unseen tail (`unreadBySession: 1`, `next_after_id` non-null).
+    mocks.inbox.unreadBySession = { [BOT_SESSION]: 1 };
     mocks.pagePresented = false;
     mocks.api.getSessionBootstrap.mockResolvedValue(
-      makeBootstrap([readRevA, readRevB, unreadTail]),
+      makeBootstrap([unreadTail], { unread_count: 1, first_unread_message_id: 'm_tail_unread' }),
     );
-    const view = mountChat();
+    mocks.api.listSessionMessages.mockResolvedValue({
+      messages: [readRevA, readRevB],
+      next_before_id: null,
+      next_after_id: 'm_tail_unread',
+    });
+
+    // 1. Start unfocused -> zero observers attached, zero mark-read calls sent.
+    const view = mountChat(`/chat/${BOT_SESSION}?msg=m_a`);
     await act(async () => {
-      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+      for (let i = 0; i < 8; i += 1) await Promise.resolve();
     });
     expect(screen.getByText('Rewritten A')).toBeTruthy();
     expect(observed).toHaveLength(0);
@@ -731,7 +629,7 @@ describe('ChatPage revise-latest sends (held_revision + seen_revisions)', () => 
     });
     expect(mocks.api.markSessionRead).not.toHaveBeenCalled();
 
-    // 2. Focus returns -> both since-lines are observed; both intersect for 500 ms within the same burst.
+    // 2. Focus returns in the historical window (ordinary mark-read must NOT run; unseen tail stays unread).
     mocks.pagePresented = true;
     view.rerender(
       <MemoryRouter initialEntries={[`/chat/${BOT_SESSION}`]}>
@@ -760,16 +658,17 @@ describe('ChatPage revise-latest sends (held_revision + seen_revisions)', () => 
       await Promise.resolve();
     });
 
-    // Exactly ONE request for the burst, with safe `until_message_id: 'm_a'` (strictly before `m_tail_unread`!)
-    // and NOT calling `inbox.markRead` (unread count untouched).
+    // Exactly ONE standalone request with `markRead: false` and NO `until_message_id`
+    // (unseen tail stays unread; `inbox.markRead` is never called).
     expect(mocks.inbox.markRead).not.toHaveBeenCalled();
     expect(mocks.api.markSessionRead).toHaveBeenCalledTimes(1);
-    expect(mocks.api.markSessionRead).toHaveBeenCalledWith(BOT_SESSION, 'm_a', {
+    expect(mocks.api.markSessionRead).toHaveBeenCalledWith(BOT_SESSION, undefined, {
       handleError: false,
       seenRevisions: [
         { message_id: 'm_a', revision: 2 },
         { message_id: 'm_b', revision: 3 },
       ],
+      markRead: false,
     });
 
     // Both since-lines STAY visible for the rest of this visit after sending.
@@ -780,6 +679,205 @@ describe('ChatPage revise-latest sends (held_revision + seen_revisions)', () => 
       vi.advanceTimersByTime(5_000);
     });
     expect(mocks.api.markSessionRead).toHaveBeenCalledTimes(1);
+  });
+
+  const flushMicrotasks = () =>
+    act(async () => {
+      for (let i = 0; i < 8; i += 1) await Promise.resolve();
+    });
+  const revRow = (id: string) =>
+    makeMsg(id, {
+      text: `T ${id}`,
+      revision: 2,
+      revised_at: '2026-12-22T07:10:00Z',
+      seen_revision: null,
+    });
+  const seeAll = (observed: ReturnType<typeof installObserverHarness>) => {
+    act(() => {
+      for (const o of observed) {
+        if (!o.disconnected) {
+          o.callback(
+            [{ isIntersecting: true, target: o.target } as IntersectionObserverEntry],
+            {} as IntersectionObserver,
+          );
+        }
+      }
+      vi.advanceTimersByTime(REVISION_SHOWN_DWELL_MS);
+    });
+  };
+  const allSentIds = () => [
+    ...mocks.api.markSessionRead.mock.calls.flatMap((c) =>
+      ((c[2] as { seenRevisions?: ShownRevisionEntry[] })?.seenRevisions ?? []).map(
+        (e) => e.message_id,
+      ),
+    ),
+    ...mocks.inbox.markRead.mock.calls.flatMap((c) =>
+      ((c[2] as ShownRevisionEntry[] | undefined) ?? []).map((e) => e.message_id),
+    ),
+  ];
+
+  it('B1 reports seen_revisions even while the open ordinary mark-read is still in flight', async () => {
+    vi.useFakeTimers();
+    const observed = installObserverHarness();
+    let done!: (v: boolean) => void;
+    mocks.inbox.markRead.mockImplementation(
+      () =>
+        new Promise<boolean>((r) => {
+          done = r;
+        }),
+    );
+    mocks.api.getSessionBootstrap.mockResolvedValue(
+      makeBootstrap([revRow('m1')], { unread_count: 1, first_unread_message_id: 'm1' }),
+    );
+    mountChat();
+    await flushMicrotasks();
+    expect(mocks.inbox.markRead).toHaveBeenCalledTimes(1);
+    seeAll(observed);
+    act(() => {
+      vi.advanceTimersByTime(2_000);
+    });
+    await act(async () => {
+      done(true);
+    });
+    await flushMicrotasks();
+    expect(allSentIds()).toEqual(['m1']);
+  });
+
+  it('B2 reports seen_revisions even when the ordinary mark-read was refused', async () => {
+    vi.useFakeTimers();
+    const observed = installObserverHarness();
+    mocks.inbox.markRead.mockResolvedValue(false);
+    mocks.inbox.unreadBySession = { [BOT_SESSION]: 1 };
+    mocks.api.getSessionBootstrap.mockResolvedValue(
+      makeBootstrap([revRow('m1')], { unread_count: 1, first_unread_message_id: 'm1' }),
+    );
+    mountChat();
+    await flushMicrotasks();
+    seeAll(observed);
+    act(() => {
+      vi.advanceTimersByTime(SEEN_REVISIONS_COALESCE_MS);
+    });
+    await flushMicrotasks();
+    expect(allSentIds()).toEqual(['m1']);
+  });
+
+  it('B3 flushes pending seen_revisions immediately on unmount and on session switch with the old session id', async () => {
+    vi.useFakeTimers();
+    const observed = installObserverHarness();
+    mocks.api.getSessionBootstrap.mockImplementation(async (sid: string) => ({
+      ...makeBootstrap(sid === BOT_SESSION ? [revRow('m1')] : []),
+      session: makeSession(sid),
+    }));
+
+    // 1. Unmount within the 1 s coalesce window -> flushes immediately.
+    const view1 = mountChat();
+    await flushMicrotasks();
+    seeAll(observed);
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
+    expect(mocks.api.markSessionRead).not.toHaveBeenCalled();
+    view1.unmount();
+    expect(mocks.api.markSessionRead).toHaveBeenCalledTimes(1);
+    expect(mocks.api.markSessionRead).toHaveBeenCalledWith(BOT_SESSION, undefined, {
+      handleError: false,
+      seenRevisions: [{ message_id: 'm1', revision: 2 }],
+      markRead: false,
+    });
+
+    // 2. Session switch within the 1 s coalesce window -> flushes with OLD session id.
+    observed.length = 0;
+    mocks.api.markSessionRead.mockClear();
+    let goTo!: (path: string) => void;
+    function Switcher() {
+      const navigate = useNavigate();
+      goTo = navigate;
+      return <ChatPage />;
+    }
+    render(
+      <MemoryRouter initialEntries={[`/chat/${BOT_SESSION}`]}>
+        <Routes>
+          <Route path="/chat/:sessionId" element={<Switcher />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+    await flushMicrotasks();
+    seeAll(observed);
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
+    expect(mocks.api.markSessionRead).not.toHaveBeenCalled();
+    act(() => {
+      goTo('/chat/ses_other');
+    });
+    expect(mocks.api.markSessionRead).toHaveBeenCalledTimes(1);
+    expect(mocks.api.markSessionRead).toHaveBeenCalledWith(BOT_SESSION, undefined, {
+      handleError: false,
+      seenRevisions: [{ message_id: 'm1', revision: 2 }],
+      markRead: false,
+    });
+  });
+
+  it('B4 drains more than 20 shown revisions across consecutive batches after success', async () => {
+    vi.useFakeTimers();
+    const observed = installObserverHarness();
+    const rows = Array.from({ length: 25 }, (_, i) => revRow(`m_${i}`));
+    mocks.api.getSessionBootstrap.mockResolvedValue(makeBootstrap(rows));
+    mountChat();
+    await flushMicrotasks();
+    expect(observed).toHaveLength(25);
+    seeAll(observed);
+    act(() => {
+      vi.advanceTimersByTime(SEEN_REVISIONS_COALESCE_MS);
+    });
+    await flushMicrotasks();
+    act(() => {
+      vi.advanceTimersByTime(SEEN_REVISIONS_COALESCE_MS);
+    });
+    await flushMicrotasks();
+    expect(mocks.api.markSessionRead).toHaveBeenCalledTimes(2);
+    expect(new Set(allSentIds()).size).toBe(25);
+  });
+
+  it('B5 retries a failed standalone seen_revisions call silently on the next return to the window without looping', async () => {
+    vi.useFakeTimers();
+    const observed = installObserverHarness();
+    mocks.api.markSessionRead.mockRejectedValueOnce(new Error('down'));
+    mocks.api.getSessionBootstrap.mockResolvedValue(makeBootstrap([revRow('m1')]));
+    const view = mountChat();
+    await flushMicrotasks();
+    seeAll(observed);
+    act(() => {
+      vi.advanceTimersByTime(SEEN_REVISIONS_COALESCE_MS);
+    });
+    await flushMicrotasks();
+    expect(mocks.api.markSessionRead).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('alert')).toBeNull();
+    // No tight retry loop while staying on the window.
+    act(() => {
+      vi.advanceTimersByTime(10_000);
+    });
+    expect(mocks.api.markSessionRead).toHaveBeenCalledTimes(1);
+
+    // Return to the window -> re-observes and retries once.
+    const rerenderChat = () =>
+      view.rerender(
+        <MemoryRouter initialEntries={[`/chat/${BOT_SESSION}`]}>
+          <Routes>
+            <Route path="/chat/:sessionId" element={<ChatPage />} />
+          </Routes>
+        </MemoryRouter>,
+      );
+    mocks.pagePresented = false;
+    rerenderChat();
+    mocks.pagePresented = true;
+    rerenderChat();
+    seeAll(observed);
+    act(() => {
+      vi.advanceTimersByTime(SEEN_REVISIONS_COALESCE_MS);
+    });
+    await flushMicrotasks();
+    expect(mocks.api.markSessionRead).toHaveBeenCalledTimes(2);
   });
 
   it('handles standalone seen_revisions failure silently without retry loops, and attaches pending seen_revisions to the next ordinary mark-read', async () => {
@@ -842,7 +940,7 @@ describe('ChatPage revise-latest sends (held_revision + seen_revisions)', () => 
     ]);
   });
 
-  it('keeps markSessionRead body byte-for-byte identical when switch is off / no seen_revisions', async () => {
+  it('emits exact whole bodies for ordinary mark-read (never carrying mark_read) and standalone seen_revisions (exact seen_revisions + mark_read: false, no until_message_id)', async () => {
     const postJson = vi.fn(async () => ({ updated: 1, unread_counts: {}, unread_by_session: {} }));
     const { api: sessionsApi } = createSessionsApi({
       transport: {
@@ -858,7 +956,7 @@ describe('ChatPage revise-latest sends (held_revision + seen_revisions)', () => 
       emitLocalSessionActivity: vi.fn(),
     });
 
-    // Plain markSessionRead (switch off): body is `{}` and opts `{ handleError: false }`.
+    // 1. Ordinary mark-read (switch off / no seen_revisions): whole body is `{}` (no `mark_read`).
     await sessionsApi.markSessionRead('ses_1', undefined, { handleError: false });
     expect(postJson).toHaveBeenLastCalledWith(
       '/api/sessions/ses_1/mark-read',
@@ -866,21 +964,34 @@ describe('ChatPage revise-latest sends (held_revision + seen_revisions)', () => 
       { handleError: false },
     );
 
-    // With seen_revisions (switch on): attaches `until_message_id` and `seen_revisions` (capped at 20).
+    // 2. Ordinary mark-read carrying seen_revisions (capped at 20): carries `seen_revisions` and NEVER `mark_read`.
     const twentyFive: ShownRevisionEntry[] = Array.from({ length: 25 }, (_, i) => ({
       message_id: `m_${i + 1}`,
       revision: 2,
     }));
-    await sessionsApi.markSessionRead('ses_1', 'm_1', {
+    await sessionsApi.markSessionRead('ses_1', undefined, {
       handleError: false,
       seenRevisions: twentyFive,
     });
-    const lastCall = postJson.mock.calls[postJson.mock.calls.length - 1];
-    expect(lastCall[0]).toBe('/api/sessions/ses_1/mark-read');
-    expect(lastCall[1]).toEqual({
-      until_message_id: 'm_1',
-      seen_revisions: twentyFive.slice(0, 20),
+    expect(postJson).toHaveBeenLastCalledWith(
+      '/api/sessions/ses_1/mark-read',
+      { seen_revisions: twentyFive.slice(0, 20) },
+      { handleError: false },
+    );
+
+    // 3. Standalone seen_revisions-only call: exact `{ seen_revisions, mark_read: false }` with NO `until_message_id`.
+    await sessionsApi.markSessionRead('ses_1', 'ignored_id', {
+      handleError: false,
+      seenRevisions: [{ message_id: 'm_2', revision: 3 }],
+      markRead: false,
     });
-    expect(lastCall[2]).toEqual({ handleError: false });
+    expect(postJson).toHaveBeenLastCalledWith(
+      '/api/sessions/ses_1/mark-read',
+      {
+        seen_revisions: [{ message_id: 'm_2', revision: 3 }],
+        mark_read: false,
+      },
+      { handleError: false },
+    );
   });
 });

@@ -18,15 +18,8 @@ import {
   parseHeldRevision,
   recordPendingUnheldRevision,
   revisionOf,
-  safeSeenRevisionsUntilMessageId,
   shouldAcceptIncomingRevision,
 } from './messageRevision';
-import {
-  forgetSessionUnacknowledgedSends,
-  rememberSend,
-  settleSend,
-  unacknowledgedSends,
-} from './unacknowledgedSends';
 import { chatChromeFromBootstrap, knownChatSnapshot, readChatSnapshot } from './chatSnapshots';
 import { setLocalSnapshotPrincipal } from './localSnapshots';
 import {
@@ -610,7 +603,7 @@ describe('chatSnapshots clears stored revising', () => {
   });
 });
 
-describe('held_revision helpers & unacknowledgedSends persistence', () => {
+describe('held_revision helpers', () => {
   it('validates held_revision and extracts from a drawn message only when switch is on', () => {
     expect(parseHeldRevision({ message_id: 'm1', revision: 2 })).toEqual({
       message_id: 'm1',
@@ -682,77 +675,9 @@ describe('held_revision helpers & unacknowledgedSends persistence', () => {
       }),
     ).toBeNull();
   });
-
-  it('persists heldRevision in unacknowledgedSends and keeps legacy records without it readable', async () => {
-    setLocalSnapshotPrincipal('local');
-    forgetSessionUnacknowledgedSends('ses_held_unack');
-
-    rememberSend({
-      sessionId: 'ses_held_unack',
-      clientId: 'cli_1',
-      text: 'Original reply',
-      attachments: [],
-      heldRevision: { message_id: 'm1', revision: 1 },
-    });
-    // Simulate reload by clearing in-flight lock via direct storage inspection (unacknowledgedSends skips in-flight).
-    const raw = localStorage.getItem('avibe.unacknowledged-send.v1.ses_held_unack:cli_1');
-    expect(raw).not.toBeNull();
-    settleSend('ses_held_unack', 'cli_1');
-    // Put the stored payload back without an active in-flight lock to simulate a post-reload page.
-    localStorage.setItem('avibe.unacknowledged-send.v1.ses_held_unack:cli_1', raw!);
-    // Also place a legacy record with no heldRevision.
-    localStorage.setItem(
-      'avibe.unacknowledged-send.v1.ses_held_unack:cli_legacy',
-      JSON.stringify({
-        version: 1,
-        sessionId: 'ses_held_unack',
-        clientId: 'cli_legacy',
-        principal: 'local',
-        text: 'Legacy reply',
-        attachments: [],
-        sentAt: Date.now() + 1,
-      }),
-    );
-
-    const restored = await unacknowledgedSends('ses_held_unack');
-    expect(restored).toHaveLength(2);
-    expect(restored[0].heldRevision).toEqual({ message_id: 'm1', revision: 1 });
-    expect(restored[1].heldRevision).toBeUndefined();
-
-    forgetSessionUnacknowledgedSends('ses_held_unack');
-    setLocalSnapshotPrincipal(null);
-  });
 });
 
-describe('safeSeenRevisionsUntilMessageId & tracker send lifecycle', () => {
-  it('picks a safe persisted bound before any unread agent row so unseen tail replies stay unread', () => {
-    const userStart = msg({ id: 'u0', author: 'user', type: 'user', read_at: null });
-    const readAgent = msg({ id: 'a1', author: 'agent', type: 'result', read_at: '2026-12-22T07:05:00Z', revision: 2 });
-    const unreadTail = msg({ id: 'a2', author: 'agent', type: 'result', read_at: null });
-    const pendingRow = msg({ id: 'p0', author: 'user', type: 'user', read_at: null });
-
-    // Already-read agent row exists before unread tail -> returns that read agent row (0 unread rows <= a1).
-    expect(
-      safeSeenRevisionsUntilMessageId([userStart, readAgent, unreadTail], { hasOlder: true }),
-    ).toBe('a1');
-
-    // Start of history (`hasOlder: false`) with leading persisted user row before unread agent row -> returns user row.
-    expect(
-      safeSeenRevisionsUntilMessageId([pendingRow, userStart, unreadTail], {
-        pendingIds: new Set(['p0']),
-        hasOlder: false,
-      }),
-    ).toBe('u0');
-
-    // Historical window (`hasOlder: true`) with NO already-read agent row before unread agent row -> returns null (never unsafe).
-    expect(
-      safeSeenRevisionsUntilMessageId([userStart, unreadTail], { hasOlder: true }),
-    ).toBeNull();
-
-    // First row is itself an unread agent row -> returns null.
-    expect(safeSeenRevisionsUntilMessageId([unreadTail], { hasOlder: false })).toBeNull();
-  });
-
+describe('tracker seen_revisions send lifecycle', () => {
   it('caps seen_revisions at 20, skips already-seen/acknowledged/in-flight revisions, retries only after failure, and preserves since-line memo', () => {
     const visit = createVisitRevisionTracker();
     const rows: WorkbenchMessage[] = [];

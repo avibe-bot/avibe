@@ -281,11 +281,11 @@ test('phone: seeing the since-line sends one mark-read with seen_revisions, keep
   const row = page.getByTestId('chat-transcript').locator('[data-message-id="m2"]');
   await expect(row.locator('[data-since-line]')).toHaveText('Rewritten since you last looked');
 
-  // After 500 ms continuous visibility + 1 s coalesce, ONE mark-read fires with `seen_revisions` + safe `until_message_id`.
+  // After 500 ms continuous visibility + 1 s coalesce, ONE standalone mark-read fires with `{ seen_revisions, mark_read: false }` (no `until_message_id`).
   await expect.poll(() => serverState.markReadBodies.length, { timeout: 5_000 }).toBe(1);
   expect(serverState.markReadBodies[0]).toEqual({
-    until_message_id: 'm2',
     seen_revisions: [{ message_id: 'm2', revision: 2 }],
+    mark_read: false,
   });
 
   // The since-line STAYS visible for this visit after the mark-read succeeded.
@@ -294,7 +294,7 @@ test('phone: seeing the since-line sends one mark-read with seen_revisions, keep
   await page.waitForTimeout(1_300);
   expect(serverState.markReadBodies).toHaveLength(1);
 
-  // Quick-reply tap sends `held_revision` for the drawn row (`m2@2`).
+  // Quick-reply tap sends `held_revision` for the drawn row (`m2@2`) and neither `operation_id` nor top-level `revision`.
   await row.getByRole('button', { name: 'Light is enough' }).click();
   await expect.poll(() => serverState.sentMessageBodies.length).toBe(1);
   expect(
@@ -303,6 +303,8 @@ test('phone: seeing the since-line sends one mark-read with seen_revisions, keep
   expect(
     (serverState.sentMessageBodies[0].metadata as Record<string, unknown>).quick_reply_for,
   ).toBe('m2');
+  expect('operation_id' in serverState.sentMessageBodies[0]).toBe(false);
+  expect('revision' in serverState.sentMessageBodies[0]).toBe(false);
 
   // Reopen the chat: server now returns `seen_revision: 2`, so the since-line is GONE and no second mark-read fires.
   await page.reload();

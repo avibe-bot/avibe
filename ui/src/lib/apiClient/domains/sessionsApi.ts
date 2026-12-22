@@ -331,16 +331,27 @@ export function createSessionsApi(deps: SessionsApiDeps) {
     markSessionRead: (
       sessionId: string,
       untilMessageId?: string,
-      opts?: { handleError?: boolean; seenRevisions?: readonly ShownRevisionEntry[] },
+      opts?: {
+        handleError?: boolean;
+        seenRevisions?: readonly ShownRevisionEntry[];
+        markRead?: false;
+      },
     ): Promise<{
       updated: number;
       unread_counts: Record<string, number>;
       unread_by_session?: Record<string, number>;
     }> => {
       const seenRevisions = opts?.seenRevisions?.slice(0, MAX_SEEN_REVISIONS_PER_REQUEST);
-      const body: Record<string, unknown> = {};
-      if (untilMessageId) body.until_message_id = untilMessageId;
-      if (seenRevisions && seenRevisions.length > 0) body.seen_revisions = seenRevisions;
+      const body: Record<string, unknown> =
+        opts?.markRead === false
+          ? {
+              ...(seenRevisions && seenRevisions.length > 0 ? { seen_revisions: seenRevisions } : {}),
+              mark_read: false,
+            }
+          : {
+              ...(untilMessageId ? { until_message_id: untilMessageId } : {}),
+              ...(seenRevisions && seenRevisions.length > 0 ? { seen_revisions: seenRevisions } : {}),
+            };
       return postJson(
         `/api/sessions/${encodeURIComponent(sessionId)}/mark-read`,
         body,
