@@ -20,7 +20,7 @@ from core.bots import BOT_BACKEND, bot_handle_for_session_id, is_valid_handle, l
 from core.ulid import ulid
 from core.vibe_agents import MAIN_BOT_HANDLE
 from storage.agent_session_rows import SYSTEM_BOT_HANDLES, reserve_write_lock, visible_bot_session_agent_id
-from storage.models import mail_letters as letters, mail_outbox, mail_peer_refs, runtime_records
+from storage.models import mail_letters as letters, mail_open_limits, mail_outbox, mail_peer_refs, runtime_records
 from storage.state_switches import enabled_switches
 
 MAX_BODY_BYTES = 32 * 1024
@@ -131,7 +131,7 @@ class Letter(Envelope):
 RELAY_NOTES = frozenset({"no_such_bot", "unverified_sender", "unreadable", "expired", "key_replaced"})
 
 
-def outbox_end(reason: str | None, *, first_rejection: bool = False) -> dict:
+def outbox_end(reason: str | None) -> dict:
     """End one or many rows without claiming a possibly accepted send never happened.
 
     Only an acceptance, a failure note or a definitive rejection of the first
@@ -139,7 +139,7 @@ def outbox_end(reason: str | None, *, first_rejection: bool = False) -> dict:
     """
     if reason is None:
         return dict(state="accepted", reason=None)
-    if reason not in RELAY_NOTES and not (first_rejection and reason in ("mailbox_full", "no_mailbox")):
+    if reason not in RELAY_NOTES:
         reason = case((mail_outbox.c.attempted_at.is_not(None), "not_confirmed"), else_=reason)
     return dict(state="failed", reason=reason)
 
@@ -435,8 +435,16 @@ class MailStore:
             if conn.scalar(peers.limit(1)):
                 c = mail_outbox.c
                 # Keep the receipt for 14 relay days plus seven for a failure note.
-                recent = (c.state == "accepted") & (c.accepted_at > (_now() - timedelta(days=21)).isoformat())
-                pending = select(c.row_id).where(c.row_id == letters.c.id, c.state.in_(("waiting", "held")) | recent).exists()
+                now = _now()
+                recent = (c.state == "accepted") & (c.accepted_at > (now - timedelta(days=21)).isoformat())
+                # A lost response can leave an equally live failure-note window.
+                deadlines = mail_open_limits.c
+                uncertain = select(deadlines.entry_id).where(
+                    deadlines.backend_origin == c.backend_origin, deadlines.local_instance_id == c.local_instance_id,
+                    deadlines.kind == "note", deadlines.entry_id == c.letter_id, deadlines.expires_at > now.isoformat(),
+                ).exists()
+                pending = select(c.row_id).where(c.row_id == letters.c.id,
+                                                 c.state.in_(("waiting", "held")) | recent | uncertain).exists()
                 expired &= ~pending
                 deletable = peers.where(~pending)
                 conn.execute(mail_peer_refs.delete().where(mail_peer_refs.c.row_id.in_(deletable)))

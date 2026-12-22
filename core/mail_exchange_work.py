@@ -76,5 +76,6 @@ class ExchangeWork:
 
     def stop(self) -> None:
         self.stopped = True
-        if self.service:
-            self.service.stop.set()
+        service = self.service
+        if service:
+            service.stop.set()

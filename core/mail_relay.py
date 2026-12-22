@@ -9,7 +9,7 @@ import re
 import socket
 import threading
 import time
-from concurrent.futures import CancelledError, Future, InvalidStateError
+from concurrent.futures import CancelledError, Future, InvalidStateError, TimeoutError as FutureTimeoutError
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Callable, Literal
@@ -45,6 +45,12 @@ class Failure(str, Enum):
     UNAVAILABLE = "unavailable"
     NETWORK = "unreachable"
     PROTOCOL = "malformed"
+
+    @property
+    def uncertain_after_write(self) -> bool:
+        # Before the write hook no transport failure can have sent a letter.
+        # After it, only a definitive negative reply rules out acceptance.
+        return self in (Failure.NETWORK, Failure.UNAVAILABLE, Failure.PROTOCOL)
 
 
 @dataclass(frozen=True)
@@ -273,7 +279,7 @@ def _connection(origin: str, deadline: float, stop: RelayStop):
         return handoff.result(timeout=max(0, deadline - time.monotonic()))
     except CancelledError:
         raise RelayError(Failure.NETWORK) from None
-    except TimeoutError:
+    except FutureTimeoutError:
         if not handoff.cancel():
             handoff.result()[0].close()
         raise RelayError(Failure.NETWORK) from None
@@ -299,17 +305,18 @@ class Relay:
         self.secret = secret
         self.check = check
         self.stop = stop if stop is not None else RelayStop()
+        self.deadline: float | None = None
         self.limits: dict[str, float] = {} if limits is None else limits
 
     def available(self, bucket: str) -> bool:
         return not 0 < self.limits.get(bucket, 0) - mail._now().timestamp() <= 3600
 
-    def _call(self, action: str, payload=None):
+    def _call(self, action: str, payload=None, *, before_write=None):
         bucket = "key" if action in ("get", "put", "delete") else action
         if not self.available(bucket):
             raise RelayError(Failure.LIMIT)
         try:
-            return self._request(action, payload)
+            return self._request(action, payload, before_write)
         except RelayError as exc:
             if exc.code == Failure.LIMIT:
                 self.limits[bucket] = mail._now().timestamp() + (exc.retry_after or 30)
@@ -317,13 +324,15 @@ class Relay:
         finally:
             self.stop.on_stop(None)
 
-    def _request(self, action: str, payload=None):
+    def _request(self, action: str, payload, before_write):
         method = action.upper() if action in ("get", "put", "delete") else "POST"
         path = self.prefix + ("key" if method != "POST" else action)
         data = None if payload is None else json.dumps(payload, separators=(",", ":")).encode("ascii")
         cap = {"send": 98_304, "notes": 16_384, "ack": 16_384, "refuse": 16_384}.get(action, 2048)
         _require(not data or len(data) <= cap)
         deadline = time.monotonic() + (_PULL_DEADLINE if action == "pull" else _DEADLINE)
+        if self.deadline is not None:
+            deadline = min(deadline, self.deadline)
         self.check()
         conn, host = _connection(self.origin, deadline, self.stop)
         try:
@@ -339,6 +348,12 @@ class Relay:
             watchdog = threading.Timer(remaining, _interrupt, args=(conn.sock,))
             watchdog.daemon = True
             watchdog.start()
+            try:
+                if before_write:
+                    before_write(deadline)
+            except BaseException:
+                watchdog.cancel()
+                raise  # Preserve local fence failures, even if they subclass RuntimeError.
             try:
                 conn.request(method, path, data, headers)
                 with conn.getresponse() as response:
@@ -401,9 +416,9 @@ class Relay:
         _require(len(rows) == len({row.id for row in rows}) == len({row.lease_token for row in rows}))
         return Pull(rows, delay)
 
-    def send(self, key_id: str, peer: Peer, letter_id: str, sealed: str) -> None:
+    def send(self, key_id: str, peer: Peer, letter_id: str, sealed: str, *, before_write=None) -> None:
         _, obj = self._call("send", dict(key_id=key_id, recipient_id=peer.instance_id, recipient_key_id=peer.key_id,
-                                         letter_id=letter_id, sealed=sealed))
+                                         letter_id=letter_id, sealed=sealed), before_write=before_write)
         _exact(obj, "accepted")
         _require(obj["accepted"] is True)
 

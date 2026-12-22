@@ -8,7 +8,6 @@ from sqlalchemy import select
 from config.v2_config import config_file_lock
 from core.bots import ensure_bot_directory, list_bots_in
 from core.mail import MailStore
-from core.mail_exchange import MailExchange, Outcome
 from core.mail_peer import PeerMailStore
 from storage.db import get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state
@@ -104,10 +103,9 @@ def test_reset_retires_mail_key_and_decisions_together_but_keeps_local_history(p
                 assert not conn.execute(select(table)).first(), table.name
         for receipt in conn.execute(select(mail_outbox)):
             assert receipt.backend_origin is receipt.local_instance_id is receipt.peer_json is receipt.target_id is None
-    assert MailExchange(engine).status("ses_main", reset_key).outcome == Outcome.NOT_CONFIRMED
+    assert client.status(reset_key, session_id="ses_main").reason == "not_confirmed"
     assert not client.pending() and not owner.questions()
     status = client.status(queued.letter_id, session_id="ses_main")
     assert status.state == "failed" and status.reason == "pairing_reset"
-    assert MailExchange(engine).status("ses_main", queued.letter_id).outcome == Outcome.PAIRING_RESET
     assert status in [letter.outgoing for letter in client.store.list_for("main", sent=True)]
     assert client.store.read("main", [stored.row_id], "ses_main")[0].body == "hello"
