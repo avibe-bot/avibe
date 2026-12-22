@@ -56,8 +56,10 @@ export function createShowPagesApi(transport: ApiTransport) {
       ),
     getShowPage: (sessionId: string): Promise<ShowPagePayload> =>
       readShowPageJson<ShowPagePayload>(`/api/show-pages/${encodeURIComponent(sessionId)}`),
-    ensureShowPage: (sessionId: string) =>
-      postJson(`/api/show-pages/${encodeURIComponent(sessionId)}/ensure`, {}),
+    // ``language`` picks the stock page a page starts with; it is read only
+    // when this call creates the page.
+    ensureShowPage: (sessionId: string, language?: 'zh' | 'en') =>
+      postJson(`/api/show-pages/${encodeURIComponent(sessionId)}/ensure`, language ? { language } : {}),
     uploadShowPageIcon: async (sessionId: string, file: File) => {
       // Multipart POST: the server names the on-disk file, so we send only the bytes
       // and a filename hint. `requestJson` adds CSRF + surfaces errors like everything

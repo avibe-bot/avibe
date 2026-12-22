@@ -73,11 +73,12 @@ const mocks = vi.hoisted(() => ({
   composer: null as ComposerProps | null,
   stageLine: vi.fn((_text: string) => true),
   focusInput: vi.fn(),
+  language: 'en',
   inbox: { unreadBySession: {} as Record<string, number>, markRead: vi.fn(), inboxSessions: [] as InboxSession[] },
 }));
 
 vi.mock('react-i18next', () => ({
-  useTranslation: () => ({ t: (key: string) => key }),
+  useTranslation: () => ({ t: (key: string) => key, i18n: { language: mocks.language } }),
 }));
 
 vi.mock('../../lib/apiFetch', () => ({
@@ -1570,6 +1571,7 @@ describe('Show Page entry stages the build request', () => {
   };
 
   beforeEach(() => {
+    mocks.language = 'en';
     mocks.stageLine.mockReset().mockReturnValue(true);
     mocks.focusInput.mockReset();
     mocks.api.ensureShowPage.mockReset();
@@ -1591,7 +1593,7 @@ describe('Show Page entry stages the build request', () => {
     fireEvent.click(await screen.findByTestId('show-page-launch'));
     await waitFor(() => expect(mocks.stageLine).toHaveBeenCalledTimes(1));
     expect(mocks.stageLine).toHaveBeenCalledWith('chat.showPage.prompt');
-    expect(mocks.api.ensureShowPage).toHaveBeenCalledWith(SESSION);
+    expect(mocks.api.ensureShowPage).toHaveBeenCalledWith(SESSION, 'en');
     expect(frame()).toBeNull();
     expect(screen.getByTestId('composer')).toBeTruthy();
     expect(posts()).toHaveLength(0);
@@ -1646,31 +1648,28 @@ describe('Show Page entry stages the build request', () => {
     expect(posts()).toHaveLength(0);
   });
 
-  it('focuses the composer inside the tap, before ensure answers, when the open may stage', async () => {
-    const ensure = deferred<unknown>();
-    mocks.api.ensureShowPage.mockReturnValueOnce(ensure.promise);
-    mocks.api.probeShowPageAccess.mockResolvedValue({ status: 'denied', access: null });
+  it('never focuses the composer for a tap on an existing page, even before /access answered', async () => {
+    mocks.api.ensureShowPage.mockResolvedValueOnce({ ok: true, existed: true, visibility: 'private' });
     await open();
     fireEvent.click(await screen.findByTestId('show-page-launch'));
-    // Synchronously, in the click: iOS raises the keyboard only for that focus.
-    expect(mocks.focusInput).toHaveBeenCalledTimes(1);
-    expect(document.activeElement).toBe(input());
-    await act(async () => ensure.resolve({ ok: true, existed: false, visibility: 'private' }));
-    expect(mocks.stageLine).toHaveBeenCalledTimes(1);
-    expect(document.activeElement).toBe(input());
+    await waitFor(() => expect(frame()).not.toBeNull());
+    expect(mocks.focusInput).not.toHaveBeenCalled();
+    expect(mocks.stageLine).not.toHaveBeenCalled();
+    expect(document.activeElement).not.toBe(input());
   });
 
-  it('gives the early focus back when the page turns out to exist and opens instead', async () => {
-    const ensure = deferred<unknown>();
-    mocks.api.ensureShowPage.mockReturnValueOnce(ensure.promise);
-    mocks.api.probeShowPageAccess.mockResolvedValue({ status: 'denied', access: null });
+  it('names the UI language when it ensures the page', async () => {
+    mocks.language = 'zh-CN';
+    mocks.api.ensureShowPage.mockResolvedValueOnce({ ok: true, existed: false, visibility: 'private' });
     await open();
     fireEvent.click(await screen.findByTestId('show-page-launch'));
-    expect(document.activeElement).toBe(input());
-    await act(async () => ensure.resolve({ ok: true, existed: true, visibility: 'private' }));
-    await waitFor(() => expect(frame()).not.toBeNull());
-    expect(document.activeElement).not.toBe(input());
-    expect(mocks.stageLine).not.toHaveBeenCalled();
+    await waitFor(() => expect(mocks.api.ensureShowPage).toHaveBeenCalledWith(SESSION, 'zh'));
+    cleanup();
+    mocks.language = 'en';
+    mocks.api.ensureShowPage.mockResolvedValueOnce({ ok: true, existed: false, visibility: 'private' });
+    await open();
+    fireEvent.click(await screen.findByTestId('show-page-launch'));
+    await waitFor(() => expect(mocks.api.ensureShowPage).toHaveBeenLastCalledWith(SESSION, 'en'));
   });
 
   it('does not focus the composer when the page is known to exist', async () => {

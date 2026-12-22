@@ -254,7 +254,7 @@ const isQueueDeliveryFenced = (item: WorkbenchMessage) =>
 // is a plain fire-and-forget POST; the reply arrives over the same stream.
 export const ChatPage: React.FC = () => {
   const { sessionId } = useParams<{ sessionId: string }>();
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const navigate = useNavigate();
   const { showToast } = useToast();
   const location = useLocation();
@@ -3379,7 +3379,8 @@ export const ChatPage: React.FC = () => {
       const request = ++showPageRequestRef.current;
       setShowPageBusy(true);
       try {
-        const res = await api.ensureShowPage(sid);
+        // The UI language picks the stock page a NEW page starts with.
+        const res = await api.ensureShowPage(sid, i18n.language.toLowerCase().startsWith('zh') ? 'zh' : 'en');
         // Bail if the user switched chats or explicitly selected Chat while ensure
         // was in flight. The request id closes the same-session ?view=chat race.
         if (sessionIdRef.current !== sid || showPageRequestRef.current !== request) return 'failed';
@@ -3421,7 +3422,7 @@ export const ChatPage: React.FC = () => {
         }
       }
     },
-    [canCreateShowPage, canOpenShowPage, readOnly, api, t],
+    [canCreateShowPage, canOpenShowPage, readOnly, api, t, i18n],
   );
 
   const prepareShowPageLaunch = useCallback(
@@ -3436,21 +3437,8 @@ export const ChatPage: React.FC = () => {
       selectChatView(sid, true);
       return;
     }
-    // iOS raises the soft keyboard only for a focus made inside the tap, and the
-    // sentence lands after `/ensure` answers. So when this open may stage it (no
-    // page known yet, or one still owed) the composer takes focus now; if the
-    // page opens instead, or ensure fails, that focus is given back.
-    const mayStage = canCreateShowPage && !readOnly
-      && (showPageAccess === null || showPagePromptPendingRef.current.has(sid));
-    if (mayStage) composerRef.current?.focusInput();
-    const outcome = await performShowPageAction(sid, 'inline', true);
-    const focused = document.activeElement;
-    if (
-      mayStage && outcome !== 'staged' && focused instanceof HTMLElement
-      && chatSurfaceRef.current?.contains(focused)
-      && (focused.isContentEditable || focused instanceof HTMLTextAreaElement)
-    ) focused.blur();
-  }, [canCreateShowPage, performShowPageAction, readOnly, selectChatView, sessionId, showPageAccess, showPageMode]);
+    await performShowPageAction(sid, 'inline', true);
+  }, [performShowPageAction, selectChatView, sessionId, showPageMode]);
 
   // Restore a session's last selected surface after its authoritative row loads.
   // Explicit chat/message deep links win, and archived sessions permanently fall

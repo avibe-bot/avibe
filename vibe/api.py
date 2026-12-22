@@ -2045,14 +2045,21 @@ def set_show_page_availability(
         store.close()
 
 
-def ensure_show_page(session_id: str, *, user_context: Any = None) -> dict:
+def ensure_show_page(session_id: str, *, user_context: Any = None, language: Any = None) -> dict:
     """Create the session's Show Page if it doesn't exist yet; report which.
 
     ``existed`` tells the caller whether the page was already initialized, so the
     workbench can ALSO offer the "visualize this session" prompt only on first
     creation. Mirrors the CLI ``vibe show path`` (ensure + return).
+    ``language`` (``zh``; anything else is English) picks the stock first page of
+    a page THIS call creates; an existing page keeps the files it has.
     """
-    from core.show_pages import ShowPageStore, show_page_payload
+    from core.show_pages import (
+        ShowPageStore,
+        ensure_show_page_dir,
+        show_page_payload,
+        show_page_template_language,
+    )
 
     config = V2Config.load()
     store = ShowPageStore()
@@ -2065,6 +2072,13 @@ def ensure_show_page(session_id: str, *, user_context: Any = None) -> dict:
         payload = show_page_payload(page, config=config)
     finally:
         store.close()
+    if created:
+        # Write the new workspace now, in his language. Otherwise the first serve
+        # writes it, in English; a failure here leaves that path as it was.
+        try:
+            ensure_show_page_dir(page.session_id, language=show_page_template_language(language))
+        except OSError:
+            logger.warning("Could not seed the Show Page workspace for %s", page.session_id, exc_info=True)
     return {"ok": True, "existed": not created, **_apply_session_meta([payload])[0]}
 
 

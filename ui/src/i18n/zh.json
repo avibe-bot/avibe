@@ -6887,7 +6887,7 @@
         "unavailable": "标注暂不可用"
       },
       "title": "Show Page",
-      "prompt": "Please visualize this session as a Show Page.",
+      "prompt": "把这个会话做成 Show Page。",
       "share": "分享",
       "shareTitle": "分享这个 Show Page",
       "copyLink": "复制链接",

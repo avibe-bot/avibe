@@ -8084,11 +8084,13 @@ def show_page_ensure_post(session_id):
 
     try:
         context = _request_authorization_context()
+        body = request.json
         return jsonify(
             _show_page_payload_for_request(
                 api.ensure_show_page(
                     session_id,
                     user_context=context,
+                    language=body.get("language") if isinstance(body, dict) else None,
                 ),
                 context,
             )

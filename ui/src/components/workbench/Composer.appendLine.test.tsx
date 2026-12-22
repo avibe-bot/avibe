@@ -200,6 +200,19 @@ describe.each([
     if (!mentions) expect((box as HTMLTextAreaElement).selectionStart).toBe(draft.length);
   });
 
+  it('guards the Chinese sentence the same way', async () => {
+    const onDraftChange = vi.fn();
+    const handle = createRef<ComposerHandle>();
+    const zh = '把这个会话做成 Show Page。';
+    render(composer({ initialDraft: null, mentions, handle }, onDraftChange));
+    await screen.findByRole('textbox');
+    act(() => { handle.current!.stageLine(zh); });
+    await waitFor(() => expect(onDraftChange).toHaveBeenLastCalledWith(zh));
+    act(() => { handle.current!.stageLine(zh); });
+    await act(async () => {});
+    expect(onDraftChange.mock.calls.every(([text]) => text === zh)).toBe(true);
+  });
+
   it('refuses to stage while a send is in flight', async () => {
     const handle = createRef<ComposerHandle>();
     const onSend = vi.fn(() => new Promise<boolean>(() => {}));
