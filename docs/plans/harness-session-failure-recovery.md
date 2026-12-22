@@ -10,8 +10,13 @@ callback; skip only on a recorded inline read or a succeeded callback child,
 even in a hidden sender Session. A reserved route alone is not delivery.
 A vanished sender, unarmed or skipped callback, canceled child or unknown
 start keeps the ordinary ladder. An independently failed callback still
-needs the Owner. Keep the existing proven pre-write rule (#5988), Watch,
-Task, report, Bot target and binding-change routes separate.
+needs the Owner. Keep Watch, Task, report, Bot target and binding-change
+routes separate.
+
+HFR-517: a proven pre-write failure can lack both a Turn and a Delivery.
+Its durable marker identifies the dispatch, not a successful return. Check
+the active sender and the same per-Run return evidence before suppressing
+the fallback. Record a sync read without closing an unaccepted pair.
 
 Test live error and returned error paths, restart and bare Run drain, and the
 negative boundaries. The start-only cases cannot detect a duplicate after

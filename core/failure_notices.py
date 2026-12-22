@@ -488,15 +488,8 @@ def decide(
             return NoticeDecision(ACTION_DEFER, "callback_pending")
         if callback_status in {"sent", "inline"}:
             return NoticeDecision(ACTION_SKIP, "dispatcher_owned")
-        # A reserved address is not a return. A dead or never-armed route
-        # still owes the normal fallback below.
-
-    if (notice or {}).get("dispatcher_owned_start_failure") is True and not independent_owner_notice and not (
-        is_binding_change(notice) or is_interruption(notice)
-    ):
-        # The inline return or callback belongs to the sender. A missing sender
-        # or a callback without a visible receipt does not transfer ownership.
-        return NoticeDecision(ACTION_SKIP, "dispatcher_owned_start_failure")
+        # The same evidence is required for a proven pre-write failure:
+        # knowing who started it does not mean they received the result.
 
     if independent_owner_notice:
         # Delivery to the failed Session (or acceptance of its report Turn) is

@@ -274,30 +274,35 @@ def eligible_pair(
 
 
 def acknowledge_sync_return(engine, run_id: str) -> None:
-    """A waiting CLI read an accepted Run's terminal result: a return, not a request.
+    """Record this Run's inline return without answering an unrelated pair.
 
     A failure before acceptance says nothing about another open delegation. Once
     accepted, any return closes the pair, without matching replies to its latest Run.
     """
     from storage.agent_session_rows import reserve_write_lock
-    from storage.background import run_update_event_transaction
+    from storage.background import OWED_FAILURE_NOTICE_KEY, run_update_event_transaction
 
     with run_update_event_transaction(engine) as conn:
         reserve_write_lock(conn)
         run = conn.execute(select(
             agent_runs.c.source_actor, agent_runs.c.session_id, agent_runs.c.metadata_json, message_deliveries.c.state,
             agent_runs.c.status, agent_runs.c.callback_session_id, agent_runs.c.callback_status,
-        ).select_from(agent_runs.join(message_deliveries, agent_runs.c.delivery_id == message_deliveries.c.id)).where(
+        ).select_from(agent_runs.outerjoin(message_deliveries, agent_runs.c.delivery_id == message_deliveries.c.id)).where(
             agent_runs.c.id == run_id, agent_runs.c.source_kind == "agent",
             agent_runs.c.status.in_(("succeeded", "failed", "canceled")),
         )).mappings().first()
         if run is not None:
             metadata = _object(run["metadata_json"])
+            # A proven failed start can precede even the Delivery row. Only
+            # record its inline read; never answer a pair before acceptance.
+            prewrite = _object(metadata.get(OWED_FAILURE_NOTICE_KEY)).get("dispatcher_owned_start_failure") is True
+            if run["state"] is None and not prewrite:
+                return
             if metadata.get("quota_wait") and (run["state"] == "accepted" or metadata.get("quota_stopped")):
                 conn.execute(update(agent_runs).where(agent_runs.c.id == run_id).values(
                     metadata_json=json.dumps({**metadata, "quota_sync_read": True}), callback_status="skipped",
                 ))
-            elif (run["state"] == "accepted" and run["status"] == "failed" and run["source_actor"]
+            elif ((run["state"] == "accepted" or prewrite) and run["status"] == "failed" and run["source_actor"]
                   and run["source_actor"] == run["callback_session_id"] and not run["callback_status"]):
                 # An answered pair cannot prove which failed Run the inline
                 # waiter read. Leave the callback free to arm on disconnect.
@@ -352,17 +357,26 @@ def dispatch_failure_origin(turn_id: str, session_id: str, *, prewrite: bool = F
         return origin
 
 
-def dispatch_return_query(run_id: str):
+def dispatch_return_query(run_id: str, *, prewrite: bool = False):
     child = agent_runs.alias("dispatch_callback")
-    return select(
+    query = select(
         agent_runs.c.callback_status, agent_runs.c.metadata_json, child.c.id, child.c.status,
     ).select_from(agent_runs.outerjoin(child, (
         (child.c.id == agent_runs.c.callback_run_id) & (child.c.parent_run_id == agent_runs.c.id)
         & (child.c.source_kind == "callback") & (child.c.session_id == agent_runs.c.callback_session_id)
     ))).where(agent_runs.c.id == run_id)
+    if prewrite:
+        # No initial Delivery is required for a positively stamped failed
+        # start. Recheck its actual sender in the same read as the return.
+        query = query.join(agent_sessions, agent_sessions.c.id == agent_runs.c.source_actor).where(
+            agent_sessions.c.status == "active", agent_runs.c.run_type == "agent_run",
+            agent_runs.c.source_kind == "agent", agent_runs.c.source_actor == agent_runs.c.callback_session_id,
+            agent_runs.c.source_actor != agent_runs.c.session_id,
+        )
+    return query
 
 
-def dispatch_return_state(engine, run_id: str, *, waiting: bool) -> tuple[str | None, str | None]:
+def dispatch_return_state(engine, run_id: str, *, waiting: bool, prewrite: bool = False) -> tuple[str | None, str | None]:
     """Read this Run's return and child together, not a stale notice-list snapshot.
 
     A succeeded callback reaches the dispatcher even when a person cannot
@@ -370,7 +384,7 @@ def dispatch_return_state(engine, run_id: str, *, waiting: bool) -> tuple[str | 
     discharge the notice. Keep the child id for independent failure routing.
     """
     with engine.connect() as conn:
-        row = conn.execute(dispatch_return_query(run_id)).first()
+        row = conn.execute(dispatch_return_query(run_id, prewrite=prewrite)).first()
     if row is None:
         return None, None
     status, metadata, child_id, child_status = row
