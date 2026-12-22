@@ -275,6 +275,42 @@ def test_cancel_any_member_stops_the_whole_wait_and_suppresses_stale_notices(cal
         assert not store.claimable_fifo_head(conn, "sesB")
 
 
+@pytest.mark.parametrize("claimed", [False, True])
+def test_wait_stop_rolls_back_the_group_before_a_second_stop(callers, claimed):
+    h = callers
+    first, second = dispatch(h), dispatch(h, "sesC")
+    cut(h, _accept(h, first, second, finish=False))
+    trial = claim(h) if claimed else None
+    with h.engine.begin() as conn:
+        owner = quota.pending(conn, "sesB")
+        # Fail after both Delivery retirements and at least one caller outcome.
+        conn.exec_driver_sql("CREATE TRIGGER fail_stop AFTER UPDATE ON agent_runs "
+                             "WHEN NEW.status='canceled' AND NEW.id='" + second.id + "' "
+                             "BEGIN SELECT RAISE(ABORT, 'caller fault'); END")
+    if claimed:
+        from sqlalchemy.exc import IntegrityError
+        with pytest.raises(IntegrityError, match="caller fault"):
+            asyncio.run(h.gate.cancel("sesB", person_stop=True))
+    else:
+        failure = asyncio.run(h.gate.cancel("sesB", person_stop=True))
+        assert not failure["ok"] and failure["code"] == "stop_failed"
+    with h.engine.begin() as conn:
+        assert quota.pending(conn, "sesB")["id"] == owner["id"]
+        if claimed:
+            assert store.get_turn(conn, trial)["state"] == "starting"
+        for rid in (first.id, second.id):
+            row = h.requests.get_run(rid)
+            assert row["status"] != "canceled"
+            assert store.get_delivery(conn, row["delivery_id"])["state"] == ("claimed" if claimed else "queued")
+        conn.exec_driver_sql("DROP TRIGGER fail_stop")
+    assert not events(h, "stopped")
+    assert asyncio.run(h.gate.cancel("sesB", person_stop=True))["ok"]
+    assert not asyncio.run(h.gate.cancel("sesB", person_stop=True))["ok"]
+    assert sorted(row.session_id for row in events(h, "stopped")) == ["sesA", "sesC"]
+    with h.engine.connect() as conn:
+        assert not quota.pending(conn, "sesB")
+
+
 def test_only_the_session_that_stopped_it_reads_you(callers):
     h = callers
     first, second = dispatch(h), dispatch(h, "sesC")
