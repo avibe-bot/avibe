@@ -47,7 +47,7 @@ function jsonResponse(body: unknown, status = 200): Response {
 }
 
 function makeWrapper(
-  sessionWhiteboard = true,
+  _enabled = true,
   routeActive = true,
   readerPrincipal = 'owner',
 ) {
@@ -60,7 +60,6 @@ function makeWrapper(
             instanceKind: null,
             instanceRole: 'owner',
             capabilities: OWNER_INSTANCE_CAPABILITIES,
-            sessionWhiteboard,
             readerPrincipal,
           }}
         >

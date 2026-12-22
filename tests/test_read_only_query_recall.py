@@ -118,6 +118,22 @@ def test_history_views_answer_in_the_shape_agents_ask_for(state_db: Path) -> Non
     }
 
 
+def test_recall_follows_current_display_not_private_snapshots(state_db: Path) -> None:
+    """Withdrawn last result must not make the turns view substitute a previous reply."""
+    from storage.read_only_query import ReadOnlyQueryError
+
+    _seed_history(state_db)
+    for text in ('replacement', ''):
+        with sqlite3.connect(state_db) as conn:
+            conn.execute("UPDATE messages SET content_text=?,content_json=? WHERE id='m5'",
+                         (text, json.dumps(dict(text=text, withdrawn=not text, model={'original': 'old'}))))
+        assert _rows("SELECT text FROM transcript WHERE message_id='m5'", state_db) == ([{'text': text}] if text else [])
+        assert _rows(f"SELECT reply FROM turns WHERE turn_id='{TURN}'", state_db) == [{'reply': text}]
+    for name in ('message_revision_heads', 'message_revisions', 'message_revision_splits'):
+        with pytest.raises(ReadOnlyQueryError, match='authorized|prohibited'):
+            _rows(f'SELECT * FROM main.{name}', state_db)
+
+
 def test_digests_say_what_each_session_is_about(state_db: Path) -> None:
     """A Vibey Session's checkpoint memory, else the first input and latest reply; one row per Session that
     has either, so one ``text like`` finds a Session before its transcript is read."""

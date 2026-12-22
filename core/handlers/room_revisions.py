@@ -87,7 +87,10 @@ def _locked(conn, sid, mid, base, ref, display, key):
         return _refused('stale', ref=ref, current_ref=f'{mid}@{number}')
     if 'code' in display:
         return display
-    return revisions.change_display(conn, sid, mid, display, base=base, op_key=key)
+    changed = revisions.change_display(conn, sid, mid, display, base=base, op_key=key)
+    if changed is None:
+        raise RuntimeError('Missing display under writer')
+    return revisions.change_receipt(mid, changed, bool(display.get('withdrawn')))
 
 
 def room_operation(args, invocation) -> dict:

@@ -813,6 +813,7 @@ class _TerminalizeTxResult:
     contended: bool = False
     start_acceptance_unproven: bool = False
     materialized_id: str | None = None
+    successors: tuple[str, ...] = ()
     terminal_run_ids: list[str] = field(default_factory=list)
     terminal_turn_snapshot: dict[str, Any] | None = None
     projected_status: str | None = None
@@ -2701,7 +2702,7 @@ class SessionTurnManager:
                             return None, frozenset(), False
                         tx_turn_id: str | None = None
                         tx_claimed_ids: frozenset[str] = frozenset()
-                        with self._sqlite_engine().begin() as conn:
+                        with run_update_event_transaction(self._sqlite_engine()) as conn:
                             reserve_write_lock(conn)
                             locked_head = delivery_store.claimable_fifo_head(conn, session_id)
                             if locked_head is None or delivery_store.requires_explicit_start_retry(locked_head):
@@ -4427,7 +4428,7 @@ class SessionTurnManager:
                     use_caller_context = False
                     tx_retry_denial: str | None = None
                     tx_comp = _NO_START_COMPENSATION
-                    with self._sqlite_engine().begin() as conn:
+                    with run_update_event_transaction(self._sqlite_engine()) as conn:
                         reserve_write_lock(conn)
                         status = conn.execute(
                             select(agent_sessions.c.status).where(agent_sessions.c.id == request.session_id)
@@ -4896,7 +4897,7 @@ class SessionTurnManager:
                     tx_steer_backend = backend
                     claimed_new_turn = False
                     tx_comp = _NO_START_COMPENSATION
-                    with self._sqlite_engine().begin() as conn:
+                    with run_update_event_transaction(self._sqlite_engine()) as conn:
                         reserve_write_lock(conn)
                         status = conn.execute(
                             select(agent_sessions.c.status).where(agent_sessions.c.id == request.session_id)
@@ -5340,7 +5341,7 @@ class SessionTurnManager:
                     tx_steer_backend = backend
                     tx_claimed_rows: list[dict[str, Any]] = []
                     claimed_new_turn = False
-                    with self._sqlite_engine().begin() as conn:
+                    with run_update_event_transaction(self._sqlite_engine()) as conn:
                         reserve_write_lock(conn)
                         status = conn.execute(
                             select(agent_sessions.c.status).where(agent_sessions.c.id == session_id)
@@ -5818,7 +5819,7 @@ class SessionTurnManager:
             tx_terminal_target: dict[str, Any] | None = None
             tx_target_turn_id = ""
             tx_session_id = ""
-            with self._sqlite_engine().begin() as conn:
+            with run_update_event_transaction(self._sqlite_engine()) as conn:
                 reserve_write_lock(conn)
                 delivery = delivery_store.get_delivery(conn, delivery_id)
                 if delivery is None:
@@ -6120,7 +6121,7 @@ class SessionTurnManager:
                         successors = delivery_store.terminal_successors(conn, accepted_run_ids, target_turn_id)
                     for successor, ids in successors:
                         self._settle_agent_run_ids_from_terminal_turn(ids, successor)
-            self._publish_materialized_delivery(delivery_id)
+            self._publish_materialized_delivery(delivery_id, *(saved or {}).get('_successors', ()))
             if (
                 (carried_late or terminal_target is not None)
                 and getattr(self.controller, "shutdown_requested", False) is not True
@@ -7607,7 +7608,7 @@ class SessionTurnManager:
         from core.scheduled_restart import check_restart_owner, restart_may_be_pending
 
         checked_restart = await self._run_off_loop(check_restart_owner) if restart_may_be_pending() else None
-        with self._sqlite_engine().begin() as conn:
+        with run_update_event_transaction(self._sqlite_engine()) as conn:
             reserve_write_lock(conn)
             turn_id = self._claim_fifo_batch_in_transaction(
                 conn,
@@ -8577,12 +8578,13 @@ class SessionTurnManager:
         owner_session_id: str,
         result: dict[str, Any],
         materialized_id: str | None,
+        successors: tuple[str, ...] = (),
         requeued_input: bool,
         status_changed: bool,
         projected_status: str | None,
     ) -> None:
         if materialized_id:
-            self._publish_materialized_delivery(materialized_id)
+            self._publish_materialized_delivery(materialized_id, *successors)
         if result.get("changed"):
             if result.get("retired_quota_owner"):
                 quota_notices.publish(self._sqlite_engine(), result["retired_quota_owner"])
@@ -8668,6 +8670,7 @@ class SessionTurnManager:
     ) -> _TerminalizeTxResult:
         result: dict[str, Any]
         materialized_id: str | None = None
+        successors: tuple[str, ...] = ()
         terminal_run_ids: list[str] = []
         terminal_turn_snapshot: dict[str, Any] | None = None
         projected_status: str | None = None
@@ -8965,6 +8968,7 @@ class SessionTurnManager:
                                 "terminal evidence could not materialize initial Delivery batch"
                             )
                         materialized_id = str(accepted[0].get("message_id") or accepted[0]["id"])
+                        successors = accepted[0].get('_successors', ())
                 settled = self._write_terminal_snapshot(
                     conn,
                     turn_id,
@@ -9240,7 +9244,7 @@ class SessionTurnManager:
                     status_changed = bool(projected.rowcount)
         return _TerminalizeTxResult(
             result=result,
-            materialized_id=materialized_id,
+            materialized_id=materialized_id, successors=successors,
             terminal_run_ids=terminal_run_ids,
             terminal_turn_snapshot=terminal_turn_snapshot,
             projected_status=projected_status,
@@ -9408,7 +9412,7 @@ class SessionTurnManager:
                 turn_id=turn_id,
                 owner_session_id=owner_session_id,
                 result=result,
-                materialized_id=tx.materialized_id,
+                materialized_id=tx.materialized_id, successors=tx.successors,
                 requeued_input=tx.requeued_input,
                 status_changed=tx.status_changed,
                 projected_status=tx.projected_status,
@@ -9845,7 +9849,7 @@ class SessionTurnManager:
                         turn_id=turn_id,
                         owner_session_id=owner_session_id,
                         result=result,
-                        materialized_id=tx.materialized_id,
+                        materialized_id=tx.materialized_id, successors=tx.successors,
                         requeued_input=tx.requeued_input,
                         status_changed=tx.status_changed,
                         projected_status=tx.projected_status,
@@ -10592,7 +10596,7 @@ class SessionTurnManager:
                 admission=result.admission,
             )
 
-    def _publish_materialized_delivery(self, delivery_id: str) -> None:
+    def _publish_materialized_delivery(self, delivery_id: str, *successors: str) -> None:
         """Publish one accepted immutable Message after its transaction commits."""
 
         if delivery_id.startswith("~quota_"):
@@ -10614,6 +10618,10 @@ class SessionTurnManager:
             from core.inbox_events import bus
 
             bus.publish("message.new", row)
+            if successors:
+                from core import revision_events
+                for mid in successors:
+                    revision_events.publish(self._sqlite_engine(), row['session_id'], mid, new=True, preview=False)
             bus.publish(
                 "queue.updated",
                 {"session_id": row.get("session_id")},
@@ -10816,7 +10824,7 @@ class SessionTurnManager:
             materialized, has_pending_interrupt, has_pending_steer = result
             if materialized:
                 self._publish_materialized_delivery(
-                    str(materialized[0].get("message_id") or materialized[0]["id"])
+                    str(materialized[0].get("message_id") or materialized[0]["id"]), *materialized[0].get('_successors', ())
                 )
             if logical_turn_id in self._pending_terminals:
                 return
@@ -10895,7 +10903,7 @@ class SessionTurnManager:
         materialized, has_pending_interrupt, has_pending_steer = committed
         if materialized:
             self._publish_materialized_delivery(
-                str(materialized[0].get("message_id") or materialized[0]["id"])
+                str(materialized[0].get("message_id") or materialized[0]["id"]), *materialized[0].get('_successors', ())
             )
         if has_pending_interrupt:
             return asyncio.create_task(
@@ -12617,7 +12625,7 @@ class SessionTurnManager:
         unresolved_starts: list[tuple[str, str, str]] = []
         lost_active_turns: list[tuple[str, str, str, str, bool]] = []
         recovered: list[str] = []
-        materialized_ids: set[str] = set()
+        materialized_ids: dict[str, tuple[str, ...]] = {}
         for turn in turns:
             turn_id = str(turn["id"])
             target_session = str(turn["session_id"])
@@ -12707,12 +12715,8 @@ class SessionTurnManager:
                                 evidence={"kind": "restored_native_identity", "native_turn_id": identity[1]},
                             )
                             if materialized:
-                                materialized_ids.add(
-                                    str(
-                                        materialized[0].get("message_id")
-                                        or materialized[0]["id"]
-                                    )
-                                )
+                                mid = str(materialized[0].get('message_id') or materialized[0]['id'])
+                                materialized_ids[mid] = materialized[0].get('_successors', ())
                         recovered.append(target_session)
                         if delivery_store.pending_control_for_turn(conn, turn_id):
                             pending_interrupts.append((target_session, turn_id))
@@ -12866,7 +12870,7 @@ class SessionTurnManager:
             reservations = delivery_store.recoverable_reservations(conn, session_id)
         for reservation in reservations:
             target_session = str(reservation["session_id"])
-            with self._sqlite_engine().begin() as conn:
+            with run_update_event_transaction(self._sqlite_engine()) as conn:
                 reserve_write_lock(conn)
                 latest = delivery_store.get_delivery(conn, str(reservation["id"]))
                 if latest is None or latest["state"] != "reserved":
@@ -12993,7 +12997,7 @@ class SessionTurnManager:
         for target_session in sorted(queued_without_owner):
             await self._resume_post_terminal(target_session)
         for delivery_id in sorted(materialized_ids):
-            self._publish_materialized_delivery(delivery_id)
+            self._publish_materialized_delivery(delivery_id, *materialized_ids[delivery_id])
         self.project_durable_agent_status()
         return sorted(set(recovered))
 
@@ -15530,7 +15534,7 @@ class SessionTurnManager:
         materialized_delivery_id: str | None = None
         if session_exists:
             backend = self._context_backend(context)
-            with self._runtime_start_owner(session_id, backend) as start_owner, engine.begin() as conn:
+            with self._runtime_start_owner(session_id, backend) as start_owner, run_update_event_transaction(engine) as conn:
                 reserve_write_lock(conn)
                 durable = delivery_store.get_turn(conn, turn_token)
                 if durable is None:
@@ -15623,7 +15627,7 @@ class SessionTurnManager:
                 return False
             if materialized_delivery_id:
                 context.message_id = materialized_delivery_id
-                self._publish_materialized_delivery(materialized_delivery_id)
+                self._publish_materialized_delivery(materialized_delivery_id, *materialized[0].get('_successors', ()))
         done = asyncio.Event()
         self.register_turn_sink(
             session_key,

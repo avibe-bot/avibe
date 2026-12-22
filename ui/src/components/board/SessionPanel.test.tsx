@@ -120,7 +120,6 @@ function renderLiveBoard(options: { phone?: boolean; initialOpen?: boolean } = {
           instanceKind: null,
           instanceRole: 'owner',
           capabilities: OWNER_INSTANCE_CAPABILITIES,
-          sessionWhiteboard: true,
           readerPrincipal: principal,
         }}
       >
@@ -856,11 +855,11 @@ describe('SessionPanel desktop & phone interactions', () => {
             instanceKind: null,
             instanceRole: 'owner',
             capabilities: OWNER_INSTANCE_CAPABILITIES,
-            sessionWhiteboard: true,
           }}
         >
           <SessionPanelContainer
             form="sheet"
+            enabled
             session={session}
             lane={lane}
             now={NOW}
@@ -889,11 +888,11 @@ describe('SessionPanel desktop & phone interactions', () => {
             instanceKind: null,
             instanceRole: 'owner',
             capabilities: OWNER_INSTANCE_CAPABILITIES,
-            sessionWhiteboard: true,
           }}
         >
           <SessionPanelContainer
             form="sheet"
+            enabled
             session={null}
             lane={null}
             now={NOW}
@@ -971,11 +970,11 @@ describe('SessionPanel desktop & phone interactions', () => {
           instanceKind: null,
           instanceRole: 'owner',
           capabilities: OWNER_INSTANCE_CAPABILITIES,
-          sessionWhiteboard: true,
         }}
       >
         <SessionPanelContainer
           form="side"
+          enabled
           session={{
             id: 'ses_offboard',
             title: '旧标题',
@@ -1313,11 +1312,11 @@ describe('SessionPanel desktop & phone interactions', () => {
           instanceKind: null,
           instanceRole: 'owner',
           capabilities: OWNER_INSTANCE_CAPABILITIES,
-          sessionWhiteboard: true,
         }}
       >
         <SessionPanelContainer
           form="side"
+          enabled
           session={{
             id: 'ses_cleared_line',
             title: '已清空描述的会话',

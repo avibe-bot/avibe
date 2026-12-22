@@ -486,6 +486,86 @@ describe('ChatPage optimistic send', () => {
     expect(kept()).toEqual([]);
   });
 
+  it('restores a legacy unacknowledged send carrying boundReply as an ordinary draft and sends it without bound fields', async () => {
+    window.localStorage.setItem(`avibe.unacknowledged-send.v1.${SESSION}:c-legacy`, JSON.stringify({
+      version: 1,
+      sessionId: SESSION,
+      clientId: 'c-legacy',
+      principal: 'local',
+      text: 'legacy bound words',
+      attachments: [{
+        token: 'tok_legacy',
+        name: 'draft.md',
+        mime: 'text/markdown',
+        size: 120,
+        kind: 'file',
+        url: '/api/media/tok_legacy',
+      }],
+      sentAt: Date.now() - 5_000,
+      boundReply: {
+        sessionId: SESSION,
+        messageId: 'm2',
+        subject: 'old subject',
+        revision: 'c'.repeat(64),
+        operationId: 'op-legacy-1',
+      },
+    }));
+    mocks.readerPrincipal = 'local';
+    const latest = message('m1', 'earlier answer', { created_at: new Date().toISOString() });
+    mocks.api.listSessionMessages.mockResolvedValue({ messages: [latest], next_after_id: null, next_before_id: null });
+    mount();
+    await act(async () => live.resolve(bootstrap([latest])));
+
+    await waitFor(() => expect(mocks.restoreUnsent).toHaveBeenCalledTimes(1));
+    const restored = mocks.restoreUnsent.mock.calls[0]![0] as Record<string, unknown>;
+    expect(restored.text).toBe('legacy bound words');
+    expect(restored.attachments).toEqual([expect.objectContaining({ token: 'tok_legacy', name: 'draft.md' })]);
+    expect('boundReply' in restored).toBe(false);
+
+    // Resending goes out as an ordinary message with no bound-reply fields or board surface tag.
+    const { post, result } = send('legacy bound words');
+    expect(post.body.text).toBe('legacy bound words');
+    expect('in_reply_to' in post.body).toBe(false);
+    expect('operation_id' in post.body).toBe(false);
+    expect('revision' in post.body).toBe(false);
+    expect(post.body.metadata).not.toHaveProperty('input_surface');
+    await act(async () => {
+      post.reply.resolve(new Response(JSON.stringify(serverRow(post, 'd-legacy')), { status: 201 }));
+      await result;
+    });
+  });
+
+  it('posts an attachment-only message with empty text and content.attachments', async () => {
+    await openChat();
+    const file = {
+      localId: 'loc-file-1',
+      token: 'tok-file-only',
+      name: 'release-notes.pdf',
+      mime: 'application/pdf',
+      size: 2048,
+      kind: 'file' as const,
+      url: '/api/media/tok-file-only',
+      status: 'ready' as const,
+    };
+
+    let sendPromise!: Promise<boolean | void>;
+    act(() => {
+      sendPromise = Promise.resolve(mocks.composer!.onSend('', [file]));
+    });
+
+    expect(posts).toHaveLength(1);
+    expect(posts[0].body.text).toBe('');
+    expect(posts[0].body.content).toEqual({
+      text: '',
+      attachments: [expect.objectContaining({ token: 'tok-file-only', name: 'release-notes.pdf' })],
+    });
+
+    await act(async () => {
+      posts[0].reply.resolve(new Response(JSON.stringify(serverRow(posts[0], 'd-file-only')), { status: 201 }));
+      await sendPromise;
+    });
+  });
+
   it('shows the sent message at once, as sending, before the server answers', async () => {
     await openChat();
 

@@ -172,8 +172,7 @@ def _restore(conn, sid, mid, source, did):
     if not source:
         return None
     display = {**source, 'frozen_from': f'{mid}@{_origin(source)}'}
-    result = message_revisions.change_display(conn, sid, mid, display, freeze=did)
-    return int(result['ref'].rsplit('@', 1)[1]) if result else None
+    return message_revisions.change_display(conn, sid, mid, display, freeze=did)
 
 
 def _split(conn, sid, did):
@@ -270,6 +269,8 @@ def _successor(conn, split, at, user_id=None, ordinal=0):
     body = {key: value for key, value in display.items()
             if key not in ('revision', 'revised_at', 'frozen_from', 'model', 'revising', 'revising_until', 'seen_revision')}
     body['kind'] = 'output'
+    if body.get('withdrawn') and display.get('revised_at'):
+        body['revised_at'] = display['revised_at']
     # Binary ID tiebreaker, even on recovery long after the original acceptance.
     successor_id = f'{user_id}~r{ordinal:08d}' if user_id else f'{did}~retired'
     _one(conn.exec_driver_sql('''
@@ -279,6 +280,7 @@ def _successor(conn, split, at, user_id=None, ordinal=0):
     stamp_message(conn, sid, successor_id)
     _one(conn.exec_driver_sql("UPDATE message_revision_splits SET state=?,successor_id=? WHERE delivery_id=? AND state='pending'",
                               ('materialized' if user_id else 'retired', successor_id, did)))
+    return successor_id
 
 
 def _owns_unanswered_head(conn, split):
@@ -319,7 +321,10 @@ def _retire(conn, row, split, event):
         if _restore(conn, sid, mid, _snapshot(conn, sid, mid, split['newer_revision']), did):
             _one(conn.exec_driver_sql("UPDATE message_revision_splits SET state='suspended' WHERE delivery_id=?", (did,)))
     else:
-        _successor(conn, split, row.get('retired_at') or turn_now_iso())
+        from core import revision_events
+        mid = _successor(conn, split, row.get('retired_at') or turn_now_iso())
+        if mid:
+            revision_events.defer(conn, split['session_id'], mid, new=True)
 
 
 def transition(conn, row, state, event):
@@ -341,15 +346,19 @@ def transition(conn, row, state, event):
 
 
 def materialize(conn, sid, members, user_id, at):
+    # Only the actual insert returns an effect, never replay of its Delivery.
     if not isinstance(members, list):
-        return
+        return ()
+    created = []
     for ordinal, did in enumerate(members):
         if not isinstance(did, str):
             continue
         with message_revisions.optional(conn):
             split = _split(conn, sid, did)
             if split and split['state'] == 'pending' and split['user_id'] in (None, user_id):
-                _successor(conn, split, at, user_id, ordinal)
+                if mid := _successor(conn, split, at, user_id, ordinal):
+                    created.append(mid)
+    return tuple(created)
 
 
 _PENDING = '''SELECT delivery_id,session_id FROM message_revision_splits
@@ -363,11 +372,13 @@ def maintain(engine: Engine, cursor: str = '') -> str:
     starving later receipts; no writer lock for an empty page or a waiting send.
     """
     from storage import message_deliveries as deliveries
+    from storage.background import run_update_event_transaction
+    from core import revision_events
 
     with engine.connect() as conn:
         page = conn.exec_driver_sql(_PENDING, (cursor,)).all()
     for did, sid in page:
-        with engine.begin() as conn:
+        with run_update_event_transaction(engine) as conn:
             row = deliveries.get_delivery(conn, did)
             if not row or row['state'] not in ('accepted', 'retired'):
                 continue
@@ -388,7 +399,9 @@ def maintain(engine: Engine, cursor: str = '') -> str:
                     if user:
                         members = json.loads(user.metadata_json).get(FACTS, [])
                         if did in members:
-                            _successor(conn, split, user.delivered_at, row['message_id'], members.index(did))
+                            mid = _successor(conn, split, user.delivered_at, row['message_id'], members.index(did))
+                            if mid:
+                                revision_events.defer(conn, sid, mid, new=True)
                             continue
                 # Only a successful terminal lookup can prove the source,
                 # branch or accepted user is gone. Errors leave the key pending.

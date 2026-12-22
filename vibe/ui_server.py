@@ -14801,6 +14801,8 @@ async def sessions_messages_create(session_id: str):
 
     reserved_answer = answer
 
+    from storage.background import run_update_event_transaction
+
     def _publish_answered_message() -> None:
         if reserved_answer is None:
             return
@@ -14866,7 +14868,7 @@ async def sessions_messages_create(session_id: str):
 
             # The durable display shares the failure notice's owner language.
             retry_language = settings_service.load_config_or_default().language
-        with engine.begin() as conn:
+        with run_update_event_transaction(engine) as conn:
             reserve_write_lock(conn)
             if workbench_sessions_service.is_session_archived(conn, session_id):
                 return None
@@ -15101,7 +15103,8 @@ async def sessions_messages_create(session_id: str):
         from storage import message_deliveries
 
         await _session_db(
-            engine.begin, message_deliveries.retire_reserved, session_id, str(message["id"]), reason="empty_submission",
+            lambda: run_update_event_transaction(engine), message_deliveries.retire_reserved, session_id, str(message['id']),
+            reason='empty_submission',
         )
         return jsonify({"error": "empty submission"}), 400
     # Session/page-scoped model (the web Chat): fire-and-forget the turn; the
@@ -15168,7 +15171,7 @@ async def sessions_messages_create(session_id: str):
         from storage import message_deliveries
         from storage.agent_session_rows import reserve_write_lock
 
-        with engine.begin() as conn:
+        with run_update_event_transaction(engine) as conn:
             reserve_write_lock(conn)
             message_deliveries.retire_reserved(
                 conn,
@@ -15419,12 +15422,13 @@ def sessions_mark_read(session_id: str):
     )
     from core.services import sessions as workbench_sessions_service
     from core import web_push_notifications
-    from storage import messages_service
+    from storage import messages_service, revision_display
     from vibe.sse_broker import broker
 
     payload = request.json or {}
     until_message_id = payload.get("until_message_id")
     authorization_context = getattr(g, "authorization_context", None)
+    seen = revision_display.seen_candidates(authorization_context, session_id, payload.get('seen_revisions'))
     user_key = _web_push_user_key()
 
     engine = _projects_engine()
@@ -15441,11 +15445,13 @@ def sessions_mark_read(session_id: str):
                 authorization_context=authorization_context,
                 bot_conversation=True,
             )
-            has_unread = messages_service.has_unread_for_mark_read(
+            has_unread = payload.get('mark_read') is not False and messages_service.has_unread_for_mark_read(
                 conn, session_id, until_message_id=until_message_id
             )
             accessible_scope_ids = _request_accessible_project_scope_ids(conn)
             hidden_session_ids = _hidden_bot_session_ids(conn, authorization_context)
+            if seen and not revision_display.Projection(conn, authorization_context).enabled:
+                seen = []
             if not has_unread:
                 unread_counts, unread_by_session = messages_service.unread_summary(
                     conn,
@@ -15476,6 +15482,8 @@ def sessions_mark_read(session_id: str):
             updated = messages_service.mark_session_read(
                 conn, session_id, until_message_id=until_message_id
             )
+            if seen:
+                revision_display.mark_seen(conn, session_id, seen)
 
         # Commit mark_session_read above before reading aggregate unread counts so
         # SQLite's write lock is released immediately instead of being held across
@@ -15492,6 +15500,14 @@ def sessions_mark_read(session_id: str):
                 hidden_session_ids=hidden_session_ids,
             )
             bots = current_bot_session_ids(conn)
+    elif seen:
+        # A second device may have consumed the badge before this one saw the edit.
+        try:
+            with engine.begin() as conn:
+                conn.exec_driver_sql('BEGIN IMMEDIATE')
+                revision_display.mark_seen(conn, session_id, seen)
+        except Exception:
+            logger.warning('Could not record displayed revisions')
     preferences = get_notification_preferences(user_key)
     unread_by_category = split_unread_counts(unread_by_session, bot_session_ids=bots)
     current_badge_total = notification_badge_total(
@@ -15948,6 +15964,20 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str)
             return None
         data = dict(envelope["data"])
         changed = False
+        if 'revision' in data or 'withdrawn' in data:
+            from storage import revision_display
+            with _projects_engine().connect() as conn:
+                if not revision_display.Projection(conn, context).enabled:
+                    # Without a revision the client cannot fence an old frame.
+                    # Drop superseded words rather than stripping their fence.
+                    if 'revision' in data:
+                        current = conn.exec_driver_sql('''SELECT json_extract(content_json,'$.revision')
+                            FROM messages WHERE id=? AND session_id=?''', (data.get('id'), data.get('session_id'))).scalar()
+                        if current != data['revision']:
+                            return None
+                    for key in revision_display.FIELDS:
+                        data.pop(key, None)
+            changed = True
         if "metadata" in data:
             data["metadata"] = public_message_metadata(
                 data.get("metadata"),
@@ -15997,6 +16027,17 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str)
         except (TypeError, json.JSONDecodeError):
             return payload
         data = envelope.get("data") if isinstance(envelope, dict) else None
+        if isinstance(data, dict) and 'revision' in data:
+            from storage import revision_display, messages_service
+            with _projects_engine().connect() as conn:
+                data = messages_service.get_inbox_session(conn, data['session_id'])
+                if not data:
+                    return None
+                if context is not None and not context.has_role('member'):
+                    for key in (*revision_display.FIELDS, 'message_id'):
+                        data.pop(key, None)
+            envelope['data'] = data
+            payload = json.dumps(envelope, ensure_ascii=False, separators=(',', ':'))
         preview = data.get("preview_text") if isinstance(data, dict) else None
         if not isinstance(preview, str) or not any(
             extract_mention_candidates(

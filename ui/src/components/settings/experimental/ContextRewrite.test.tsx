@@ -741,7 +741,7 @@ describe('ContextRewritePage & SessionPicker UI', () => {
     );
 
     await screen.findByText('竞品调研');
-    await screen.findByText('上下文已改写');
+    await screen.findByText('上下文已编辑');
     const idleBtn = document.querySelector('[data-context-session-row="ses_idle"]') as HTMLButtonElement;
     const busyBtn = document.querySelector('[data-context-session-row="ses_busy"]') as HTMLButtonElement;
     expect(idleBtn.disabled).toBe(false);

@@ -207,15 +207,16 @@ def _unsupported(conn: Connection, row: dict, *, files: bool, secrets: bool) -> 
     return None
 
 
-def receipt(conn: Connection, row: dict, **facts) -> None:
+def receipt(conn: Connection, row: dict, **facts) -> dict | None:
     sid = row['session_id']
     if is_bot_session_id(sid) and conn.engine not in _disabled:
         with optional(conn, invalidate=sid):
-            _receipt(conn, row, **facts)
+            return _receipt(conn, row, **facts)
+    return None
 
 
 def _receipt(conn: Connection, row: dict, *, final: bool, committed: bool, files: bool, secrets: bool,
-            author_id: str | None, turn_token: str | None = None) -> None:
+            author_id: str | None, turn_token: str | None = None) -> dict | None:
     """Only a new outward Web receipt, never a retry or a model-only insert."""
     sid, mid = row['session_id'], row['id']
     if not is_bot_session_id(sid):
@@ -278,6 +279,7 @@ def _receipt(conn: Connection, row: dict, *, final: bool, committed: bool, files
         WHERE id=? AND session_id=?
     ''', (mid, sid))
     _replace(conn, sid, mid, author, generation, root, 'live')
+    return display
 
 
 def offer(conn: Connection, sid: str, turn_id: str | None) -> str | None:
@@ -305,9 +307,14 @@ def offer(conn: Connection, sid: str, turn_id: str | None) -> str | None:
     return None
 
 
+def change_receipt(mid: str, revision: int, withdrawn: bool) -> dict:
+    return dict(ok=True, changed=True, ref=f'{mid}@{revision}', withdrawn=withdrawn)
+
+
 def change_display(conn: Connection, sid: str, mid: str, source: dict, *, freeze: str | None = None,
-                   base: int | None = None, op_key: str | None = None) -> dict | None:
+                   base: int | None = None, op_key: str | None = None) -> int | None:
     """One locked display replacement. Only the owning Delivery may restore a frozen row."""
+    from core import revision_events
     from storage.message_deliveries import turn_now_iso
     from storage.revision_replies import _one
 
@@ -324,7 +331,7 @@ def change_display(conn: Connection, sid: str, mid: str, source: dict, *, freeze
     display = {**source, 'revision': n, 'revised_at': now, 'withdrawn': withdrawn}
     for key in ('model', 'seen_revision'):
         display.pop(key, None)
-    receipt = dict(ok=True, changed=True, ref=f'{mid}@{n}', withdrawn=withdrawn)
+    receipt = change_receipt(mid, n, withdrawn) if op_key else None
     _one(conn.exec_driver_sql('''INSERT INTO message_revisions
         (message_id,revision,author_session_id,author_agent_id,at,display_json,op_key,receipt_json)
         VALUES(?,?,?,?,?,?,?,?)''', (mid, n, sid, row[1], now, json.dumps(display), op_key,
@@ -339,4 +346,5 @@ def change_display(conn: Connection, sid: str, mid: str, source: dict, *, freeze
     _one(conn.exec_driver_sql('''UPDATE message_revision_heads SET revision=?,state=?
         WHERE session_id=? AND message_id=? AND freeze_delivery_id IS ? AND revision=?''',
         (n, 'withdrawn' if withdrawn else 'live', sid, mid, freeze, current)))
-    return receipt
+    revision_events.defer(conn, sid, mid, revision=n, consumed_unread=consumed)
+    return n
