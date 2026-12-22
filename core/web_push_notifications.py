@@ -1381,9 +1381,19 @@ def _badge_grant_current(user_key: str, context: AuthorizationContext | None) ->
         instance_id=instance_id, subject=user_key.removeprefix("remote:"),
         scope_kind="instance", scope_ref=instance_id,
     )
-    # The evaluator checked binding readiness; the scoped row can still
-    # have been revoked or replaced independently of the subscription.
-    current = remote_access.accepted_link_account_context(config, account, binding_gate=True)
+    if not config.remote_access.vibe_cloud.instance_kind:
+        # Legacy pairings have no kind to project through the link-account
+        # helper. Validate the scoped claims without a kind-specific bypass.
+        if not account or account["authorization_state"] != "current" or account["claims"].get("vibe_instance_kind"):
+            return False
+        claims = remote_access._validated_authorization_claims(
+            config, account, binding_gate=remote_access.binding_is_ready(config),
+        )
+        if claims is None:
+            return False
+        current = context_from_session_payload({**claims, "sub": account["subject"], "email": account["email"]})
+    else:
+        current = remote_access.accepted_link_account_context(config, account, binding_gate=True)
     return current is not None and replace(current, claims_issued_at=context.claims_issued_at) == context
 
 

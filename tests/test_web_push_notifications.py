@@ -4333,6 +4333,7 @@ def test_badge_recount_error_preserves_committed_success(local_badge, monkeypatc
         assert web_push_service.get_by_endpoint(conn, endpoint=endpoint)["failure_count"] == 0
 
 
+@pytest.mark.parametrize("workspace_push", ["personal", "organization", ""], indirect=True)
 @pytest.mark.parametrize("revoke", [False, True])
 def test_badge_followup_requires_current_instance_grant(workspace_push, monkeypatch, revoke):
     from storage.models import remote_access_authorizations as grants, web_push_subscriptions
