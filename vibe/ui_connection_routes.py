@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import sys
 
 from fastapi import Request
 from starlette.background import BackgroundTask
@@ -62,7 +63,7 @@ def register_connection_routes(app):
     @app.get(BASE)
     async def connection_state(request: Request):
         def view(binding):
-            from vibe import connection_runtime as runtime
+            runtime = sys.modules[__name__].runtime
 
             return _reply(runtime.view(binding))
 
@@ -71,7 +72,7 @@ def register_connection_routes(app):
     @app.patch(BASE)
     async def connection_change(request: Request):
         def change(binding):
-            from vibe import connection_runtime as runtime
+            runtime = sys.modules[__name__].runtime
 
             key, new = cs.validated_change(current_request.json)
             op = runtime.prepare(binding, key, new)

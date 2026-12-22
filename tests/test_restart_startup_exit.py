@@ -897,6 +897,52 @@ def test_controller_cycle_released_before_exit_without_losing_finalizers(tmp_pat
     assert after < before, (before, after)
 
 
+def test_cold_migration_honors_direct_alembic_patch(tmp_path):
+    _child(tmp_path, """
+        from functools import wraps
+        from pathlib import Path
+        from alembic import command
+        from storage import migrations
+
+        @wraps(command.upgrade)
+        def intercepted(cfg, revision):
+            raise RuntimeError('intercepted cold upgrade')
+
+        command.upgrade = intercepted
+        try:
+            migrations.run_migrations(Path('fresh.sqlite'))
+        except RuntimeError as exc:
+            assert str(exc) == 'intercepted cold upgrade', exc
+        else:
+            raise AssertionError('bypassed patched command.upgrade')
+    """)
+
+
+def test_locked_head_does_not_retry_or_load_alembic(tmp_path, sqlite_db_factory):
+    db = sqlite_db_factory(tmp_path / 'locked.sqlite')
+    _child(tmp_path, """
+        import sqlite3
+        from pathlib import Path
+        from unittest.mock import patch
+        from storage import migrations
+
+        path = Path(sys.argv[2])
+        connect = sqlite3.connect
+        with connect(path) as owner:
+            assert owner.execute('PRAGMA journal_mode=DELETE').fetchone() == ('delete',)
+            owner.execute('BEGIN EXCLUSIVE')
+            with patch.object(sqlite3, 'connect', side_effect=lambda *a, **kw: connect(*a, timeout=0.01, **kw)) as calls:
+                try:
+                    migrations.run_migrations(path)
+                except sqlite3.OperationalError as exc:
+                    assert str(exc) == 'database is locked', exc
+                else:
+                    raise AssertionError('admitted exclusively locked database')
+                assert calls.call_count == 1, calls.call_count
+                assert 'alembic' not in sys.modules
+    """, str(db))
+
+
 def test_current_registry_keeps_alembic_cold_but_rechecks_schema(tmp_path, sqlite_db_factory):
     # Pytest already loaded Alembic to build this DB. A fresh process must
     # prove the installed graph, not just accept a familiar-looking stamp.
@@ -910,6 +956,8 @@ def test_current_registry_keeps_alembic_cold_but_rechecks_schema(tmp_path, sqlit
         assert 'alembic' not in sys.modules
         decision = migrations.run_migrations(path)
         assert decision.compatibility_epoch == 4 and decision.backup_revisions is None
+        inspection = migrations.preflight_database(path, read_only=True, application_open=False, _background_open=True)
+        assert not inspection.background_ready
         engine = create_sqlite_engine(path)
         with engine.connect() as db:
             assert db.exec_driver_sql('select version_num from alembic_version').scalar_one() in decision.stored_revisions

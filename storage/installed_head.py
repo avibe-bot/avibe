@@ -19,13 +19,17 @@ HEAD_EPOCH = 4
 def _simple_successor(source: bytes, parent: str, revision: str) -> bool:
     """Only straight-line declarations, with no executable defaults or decorators."""
     fields = {}
-    tree = ast.parse(source)
-    compile(tree, '<migration>', 'exec', dont_inherit=True)
+    try:
+        # Match the epoch reader, not Python's permissive source encoding detection.
+        tree = ast.parse(source.decode('utf-8'))
+        compile(tree, '<migration>', 'exec', dont_inherit=True)
+    except (UnicodeDecodeError, SyntaxError):
+        return False
     # The strict epoch reader rejects even a nested rebinding. Do not
     # silently inherit the prefix epoch when it would reject a declaration.
     if any((isinstance(n, ast.Name) and n.id == 'COMPATIBILITY_EPOCH')
            or getattr(n, 'name', None) == 'COMPATIBILITY_EPOCH'
-           or isinstance(n, ast.alias) and n.asname == 'COMPATIBILITY_EPOCH'
+           or isinstance(n, ast.alias) and (n.asname or n.name.split('.')[0]) == 'COMPATIBILITY_EPOCH'
            or isinstance(n, ast.MatchMapping) and n.rest == 'COMPATIBILITY_EPOCH'
            for n in ast.walk(tree)):
         return False

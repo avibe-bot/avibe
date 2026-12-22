@@ -35,7 +35,7 @@ from storage.compatibility import (
     read_compatibility_epoch, require_supported_compatibility_epoch,
 )
 from storage.registry_binding import IncompatibleDatabaseRevisionError
-from storage.db import RegistryBinding, create_sqlite_engine, resolve_sqlite_path, sqlite_url
+from storage.db import RegistryBinding, _is_sqlite_busy, create_sqlite_engine, resolve_sqlite_path, sqlite_url
 from storage.installed_head import HEAD_EPOCH, installed_head
 from storage.lock import MigrationFileLock, migration_lock_path_for
 
@@ -544,6 +544,12 @@ def _has_exact_stamp(db: sqlite3.Connection, head: str) -> bool:
                 and [row[0] for row in db.execute('SELECT version_num FROM alembic_version LIMIT 2')] == [head])
 
 
+def _original_alembic_command(fn, name: str) -> bool:
+    # A direct patch may predate our lazy snapshot, even with functools.wraps.
+    return (fn is getattr(_alembic(), name) and getattr(fn, '__module__', None) == 'alembic.command'
+            and getattr(fn, '__qualname__', None) == name and not hasattr(fn, '__wrapped__'))
+
+
 def _run_alembic_upgrade(cfg: Config, revision: str) -> None:
     """Run Alembic upgrade reusing ``_script_directory(cfg)`` when unpatched.
 
@@ -553,7 +559,7 @@ def _run_alembic_upgrade(cfg: Config, revision: str) -> None:
     ``command.upgrade`` (or ``storage.migrations.command``).
     """
     command = sys.modules[__name__].command
-    if command.upgrade is not _alembic().upgrade:
+    if not _original_alembic_command(command.upgrade, 'upgrade'):
         command.upgrade(cfg, revision)
         return
 
@@ -584,7 +590,7 @@ def _run_alembic_stamp(cfg: Config, revision: str) -> None:
     whenever a test or caller monkeypatches ``command.stamp``.
     """
     command = sys.modules[__name__].command
-    if command.stamp is not _alembic().stamp:
+    if not _original_alembic_command(command.stamp, 'stamp'):
         command.stamp(cfg, revision)
         return
 
@@ -1034,7 +1040,9 @@ def _current_head_preflight(binding: RegistryBinding, *, background: bool = Fals
                 binding.check()
                 _last_background_admission = key
             return decision
-    except (sqlite3.Error, CompatibilityEpochError):
+    except (sqlite3.Error, CompatibilityEpochError) as exc:
+        if _is_sqlite_busy(exc):
+            raise  # Retrying full preflight would spend a second busy timeout.
         return None
 
 
@@ -1056,7 +1064,7 @@ def preflight_database(
     background_key = None
     if cfg is None and read_only and revision == 'head' and _startup_head() is not None:
         binding = RegistryBinding(db_path)
-        decision = _current_head_preflight(binding, background=_background_open)
+        decision = _current_head_preflight(binding, background=_background_open and application_open)
         if decision is not None:
             return decision
         cfg = alembic_config(db_path, binding=binding)

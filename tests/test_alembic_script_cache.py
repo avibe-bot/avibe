@@ -306,15 +306,26 @@ def test_installed_head_proof_rejects_ambiguous_history(tmp_path: Path) -> None:
     for invalid in (
         successor.replace(repr(None), 'get_labels()'),
         successor.replace(f'"{head}"', 'None'),
+        successor.replace(f'"{head}"', '"20261221_0136"'),
+        successor + 'def upgrade():\n    import COMPATIBILITY_EPOCH.child\n',
         successor + 'revision = "something_else"\n',
         successor + 'COMPATIBILITY_EPOCH = 5\n',
         successor + 'globals().update(revision="other")\n',
     ):
         extra.write_text(invalid)
         assert prove() is None
+    for encoded in (successor.encode('utf-8-sig'), b'# coding: latin-1\n# \xff\n' + successor.encode()):
+        extra.write_bytes(encoded)
+        assert prove() is None
     extra.unlink()
     assert prove() == head
-    next(versions.glob('20261201_0107_*.py')).unlink()
+    historical = next(versions.glob('20261201_0107_*.py'))
+    original = historical.read_bytes()
+    historical.write_bytes(original + b'\n')
+    assert prove() is None
+    historical.write_bytes(original)
+    assert prove() == head
+    historical.unlink()
     assert prove() is None
 
 
