@@ -535,6 +535,37 @@ describe('ChatPage optimistic send', () => {
     });
   });
 
+  it('posts an attachment-only message with empty text and content.attachments', async () => {
+    await openChat();
+    const file = {
+      localId: 'loc-file-1',
+      token: 'tok-file-only',
+      name: 'release-notes.pdf',
+      mime: 'application/pdf',
+      size: 2048,
+      kind: 'file' as const,
+      url: '/api/media/tok-file-only',
+      status: 'ready' as const,
+    };
+
+    let sendPromise!: Promise<boolean | void>;
+    act(() => {
+      sendPromise = Promise.resolve(mocks.composer!.onSend('', [file]));
+    });
+
+    expect(posts).toHaveLength(1);
+    expect(posts[0].body.text).toBe('');
+    expect(posts[0].body.content).toEqual({
+      text: '',
+      attachments: [expect.objectContaining({ token: 'tok-file-only', name: 'release-notes.pdf' })],
+    });
+
+    await act(async () => {
+      posts[0].reply.resolve(new Response(JSON.stringify(serverRow(posts[0], 'd-file-only')), { status: 201 }));
+      await sendPromise;
+    });
+  });
+
   it('shows the sent message at once, as sending, before the server answers', async () => {
     await openChat();
 

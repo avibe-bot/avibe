@@ -170,6 +170,7 @@ describe('Composer draft attachments', () => {
       <Composer sessionId="session-b" onSend={onSend} />,
     ));
     await waitFor(() => expect(screen.queryByText('image.png')).toBeNull());
+    expect(document.querySelector('[data-composer-root] .flex.flex-wrap.gap-2')).toBeNull();
     expect((screen.getByLabelText(en.chat.compose.send) as HTMLButtonElement).disabled).toBe(true);
 
     view.rerender(providers(

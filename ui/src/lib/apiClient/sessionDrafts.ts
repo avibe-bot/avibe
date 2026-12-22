@@ -1,6 +1,7 @@
 import { apiFetch } from '../apiFetch';
 import { subscribeLocalSnapshotForget, subscribeLocalSnapshotPrincipal } from '../localSnapshots';
 import { onPageReactivated } from '../pageActivity';
+import { getSafeLocalStorage } from '../safeStorage';
 import { sessionDraftAttachmentsCache } from '../sessionDraftAttachmentsCache';
 import {
   SessionDraftPersistence,
@@ -16,6 +17,23 @@ import type { ApiTransport } from './transport';
 const SESSION_DRAFT_WRITE_TIMEOUT_MS = 12_000;
 const SESSION_DRAFT_RECONCILE_TIMEOUT_MS = 5_000;
 const RESEAL_RECHECK_MIN_MS = 1000;
+// Retired 现场 bound-reply draft storage prefix; safe to remove after a stable release.
+const LEGACY_SESSION_DRAFT_REPLY_PREFIX = 'avibe.session-draft-reply.v1.';
+
+function clearLegacySessionDraftReplyKeys(): void {
+  try {
+    const storage = getSafeLocalStorage();
+    if (!storage) return;
+    const toRemove: string[] = [];
+    for (let i = 0; i < storage.length; i += 1) {
+      const key = storage.key(i);
+      if (key?.startsWith(LEGACY_SESSION_DRAFT_REPLY_PREFIX)) toRemove.push(key);
+    }
+    for (const key of toRemove) storage.removeItem(key);
+  } catch {
+    // Safe storage: never fail startup if storage access throws.
+  }
+}
 
 export function sessionDraftServerState(payload: unknown): SessionDraftServerState {
   const row = payload && typeof payload === 'object' ? (payload as Record<string, unknown>) : null;
@@ -26,6 +44,7 @@ export function sessionDraftServerState(payload: unknown): SessionDraftServerSta
 }
 
 export function createSessionDraftsController(transport: ApiTransport) {
+  clearLegacySessionDraftReplyKeys();
   const sessionDraftPersistence = new SessionDraftPersistence();
   let recheckSealedReader = () => {};
 
