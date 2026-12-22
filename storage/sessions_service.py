@@ -30,7 +30,7 @@ from modules.agents.catalog import AGENT_BACKENDS, display_name_for_backend
 from config.v2_config import V2Config
 from config.v2_sessions import ActivePollInfo, SessionState
 from config.v2_settings import _split_scoped_key
-from storage import assistant_history, loop_writers
+from storage import assistant_history, loop_writers, message_revisions
 from storage import message_deliveries as delivery_store
 from storage.agent_session_rows import (
     SUPERSEDED_ANCHOR_INFIX,
@@ -3015,6 +3015,9 @@ def _delete_agent_session_rows(
             has_retained_history = bool(conn.exec_driver_sql(
                 "SELECT 1 FROM context_roots WHERE source_id=? AND session_id!=? LIMIT 1", (session_id, session_id),
             ).first())
+        # Message or Delivery history forces archival, so a hard-deleted
+        # Session cannot own snapshots or splits. Remove only the pointer.
+        message_revisions.clear_head(conn, session_id)
         if has_retained_history:
             row = conn.execute(
                 select(agent_sessions.c.session_anchor).where(

@@ -4145,6 +4145,10 @@ class ConsolidatedMessageDispatcher:
                             ]
                             or None,
                             envelope=avibe_enhanced.envelope,
+                            final_reply=(output_semantics.completes_turn and not output_semantics.detached
+                                         and not output_semantics.requires_delivery_for_run_settlement),
+                            has_files=bool(avibe_enhanced.files),
+                            has_secrets=bool(avibe_enhanced.secret_requests),
                             result_footer=folded_footer,
                             metadata=output_metadata,
                             native_message_id=native_output_id,

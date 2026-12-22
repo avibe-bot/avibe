@@ -72,7 +72,7 @@ from core.services.agent_steering import (
     result as steer_result,
     steer_active_turn,
 )
-from storage import messages_service
+from storage import message_revisions, messages_service
 from storage import message_deliveries as delivery_store
 from storage import quota_continuations as quota
 from storage import quota_notices
@@ -8514,6 +8514,7 @@ class SessionTurnManager:
                 text=i18n_t(key, language, inputs=formatted_inputs),
                 metadata={"event": "turn_carry_exhausted", "turn_id": turn_id, "input_ids": exhausted},
             )
+            message_revisions.clear_head(conn, session_id, notice=True)
 
     @staticmethod
     def _apply_accepted_steer_receipts(
@@ -8964,6 +8965,7 @@ class SessionTurnManager:
                         text=i18n_t("turn.interrupted.browserWait", self._controller_language()),
                         metadata={"turn_id": turn_id},
                     )
+                    message_revisions.clear_head(conn, session_id, notice=True)
                 if not settled.get("changed"):
                     result = {
                         "changed": False,

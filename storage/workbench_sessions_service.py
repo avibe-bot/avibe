@@ -28,7 +28,7 @@ from sqlalchemy.engine import Connection
 from config import paths
 from config.json_time import utc_now_iso_z
 from config.workdirs import ensure_workdir
-from storage import assistant_history, project_access_service
+from storage import assistant_history, message_revisions, project_access_service
 from vibe.authorization import (
     AuthorizationContext,
     require_instance_role,
@@ -2533,6 +2533,7 @@ def archive_session(
     )
 
     retire_session_delivery_owners(conn, session_id)
+    message_revisions.clear_head(conn, session_id)
     delivery_store.set_draft(conn, session_id, None)
     revoked_vault_grant_rows = [
         dict(row)

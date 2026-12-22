@@ -111,6 +111,8 @@ _RETAINED_OWNER_ROUTES = {
     ("POST", "/api/mcp/{name}/approve"),
     ("POST", "/api/mcp/{name}/configure"),
     ("DELETE", "/api/mcp/{name}"),
+    ("GET", "/api/settings/experimental/revise-latest"),
+    ("PUT", "/api/settings/experimental/revise-latest"),
     ("GET", "/api/settings/experimental/session-whiteboard"),
     ("PUT", "/api/settings/experimental/session-whiteboard"),
     ("GET", "/api/settings/experimental/context-rewrite"),
@@ -418,7 +420,8 @@ def test_complete_registered_api_management_inventory():
     # + the open envelope list and its two row mutations.
     # + 2 Member live board reads, with per-Session visibility.
     # + 7 direct Owner topic methods.
-    assert len(endpoints) == 502
+    # + 2 Owner-only revise-latest setting methods.
+    assert len(endpoints) == 504
     assert ("GET", "/api/board/sessions/{session_id}/dispatches") in endpoints
     assert http_authorization_policy("GET", "/api/board/sessions/ses_test/dispatches").minimum_role == "member"
     assert ("GET", "/api/board") in endpoints

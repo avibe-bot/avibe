@@ -244,6 +244,7 @@ HEAD_TABLES = (
         "session_status",
         "session_digest_runs",
         "session_envelopes",
+        "message_revision_heads", "message_revisions", "message_revision_splits",
     }
 )
 PRE_SHOW_SESSION_EVENTS_HEAD_TABLES = INITIAL_TABLES | {
