@@ -28,9 +28,10 @@ def source_line(letter: dict) -> str:
 _SEND_VERBS = frozenset({"send", "reply"})
 _AMBIGUOUS = frozenset({"execution_unknown", "task_command_failed"})
 _ESCAPED_CATEGORIES = frozenset({"Cf", "Cc", "Zl", "Zp"})
+_BODY_KEEP_CC = frozenset({"\n", "\r", "\t"})
 NON_ERROR_OUTCOMES = frozenset({"accepted", "waiting", "held"})
 OUTCOME_SENTENCES: dict[str, str] = {
-    "accepted": "Accepted for {to_addr}. You are not told when it is collected or read; most failures are reported.",
+    "accepted": "Accepted for {to_addr}. You are not told when it is collected or read; `vibe mail list --sent` shows a failure once it is known.",
     "no_such_bot": "Not delivered: there is no Bot with the address {to_addr}.",
     "unreadable": "Not delivered: the Avibe of {to_addr} could not open the letter.",
     "unverified_sender": (
@@ -47,8 +48,8 @@ OUTCOME_SENTENCES: dict[str, str] = {
         "The user is asked whether it is still the same correspondent; the letter waits for the answer."
     ),
     "blocked": "Not sent: the user has blocked {to_addr} since its mail key changed.",
-    "waiting": "Not sent yet: avibe.bot cannot be reached or asks to wait. Avibe tries again by itself for 24 hours.",
-    "given_up": "Not sent: avibe.bot could not be reached for 24 hours.",
+    "waiting": "Not sent yet. Avibe keeps trying by itself for 24 hours.",
+    "given_up": "Not sent: it could not go out within 24 hours.",
     "no_exchange": "Not sent: this Avibe cannot exchange letters with other Avibes at the moment.",
     "pairing_reset": "Not sent: this Avibe was unpaired before the letter went out.",
     "not_confirmed": "Not confirmed: the letter to {to_addr} may have been sent; avibe.bot's answer never arrived.",
@@ -151,7 +152,12 @@ def error_message(code: str, verb: str, details: dict) -> str:
 
 def _quote(body: str) -> str:
     from core.agent_input import im_dispatch_text
-    return im_dispatch_text({}, body)
+
+    safe = "".join(
+        json.dumps(ch)[1:-1] if unicodedata.category(ch) == "Cc" and ch not in _BODY_KEEP_CC else ch
+        for ch in body
+    )
+    return im_dispatch_text({}, safe)
 
 
 def _quote_subject(subject: str) -> str:

@@ -19309,6 +19309,7 @@ def _mail_operation(args, invocation: _ServiceInvocation):
         args,
         exchange=invocation.stores.mail_exchange,
         defer_remote=True,
+        send_executor=invocation.stores.acquire_mail_send_executor,
     )
 
 

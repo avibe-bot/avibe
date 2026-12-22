@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import re
 from argparse import Namespace
 from dataclasses import asdict
@@ -66,6 +67,17 @@ def _error_response(exc: Exception) -> dict:
     raise exc
 
 
+def _no_exchange(to_addr: str) -> dict:
+    return {
+        "schema_version": 1,
+        "ok": False,
+        "kind": "error",
+        "code": "no_exchange",
+        "outcome": "no_exchange",
+        "to_addr": to_addr,
+    }
+
+
 def _deliver_remote(
     exchange: Any,
     session_id: str,
@@ -77,14 +89,7 @@ def _deliver_remote(
     verb: str,
 ) -> dict:
     if exchange is None:
-        return {
-            "schema_version": 1,
-            "ok": False,
-            "kind": "error",
-            "code": "no_exchange",
-            "outcome": "no_exchange",
-            "to_addr": fallback_to_addr,
-        }
+        return _no_exchange(fallback_to_addr)
     try:
         outcome_result = exchange.send(session_id, target, subject, body, reply_to=reply_to)
     except (MailError, LookupError) as exc:
@@ -103,7 +108,15 @@ def _deliver_remote(
     return payload
 
 
-def _execute(store: MailStore, session_id: str, args: Namespace, *, exchange: Any = None, defer_remote: bool = False):
+def _execute(
+    store: MailStore,
+    session_id: str,
+    args: Namespace,
+    *,
+    exchange: Any = None,
+    defer_remote: bool = False,
+    send_executor: Any = None,
+):
     verb = args.mail_command
     bot = store.caller(session_id, owner=verb in {"log", "purge"})
     if verb == "purge":
@@ -161,12 +174,24 @@ def _execute(store: MailStore, session_id: str, args: Namespace, *, exchange: An
             fallback_to_addr = str(remote)
         subject, reply_to = args.subject, args.reply_to
     if is_remote:
+        if exchange is None:
+            return _no_exchange(fallback_to_addr)
         if defer_remote:
             async def _finish() -> dict:
-                return await asyncio.to_thread(
-                    _deliver_remote,
-                    exchange, session_id, remote, fallback_to_addr, subject, args.body, reply_to, verb,
-                )
+                executor = send_executor() if callable(send_executor) else send_executor
+                if executor is None:
+                    return _no_exchange(fallback_to_addr)
+                loop = asyncio.get_running_loop()
+                ctx = contextvars.copy_context()
+                try:
+                    return await loop.run_in_executor(
+                        executor,
+                        ctx.run,
+                        _deliver_remote,
+                        exchange, session_id, remote, fallback_to_addr, subject, args.body, reply_to, verb,
+                    )
+                except RuntimeError:
+                    return _no_exchange(fallback_to_addr)
 
             return _finish
         return _deliver_remote(exchange, session_id, remote, fallback_to_addr, subject, args.body, reply_to, verb)
@@ -182,9 +207,17 @@ def execute_mail(
     *,
     exchange: Any = None,
     defer_remote: bool = False,
+    send_executor: Any = None,
 ):
     try:
-        result = _execute(MailStore(engine), session_id, args, exchange=exchange, defer_remote=defer_remote)
+        result = _execute(
+            MailStore(engine),
+            session_id,
+            args,
+            exchange=exchange,
+            defer_remote=defer_remote,
+            send_executor=send_executor,
+        )
     except (MailError, LookupError) as exc:
         return _error_response(exc)
     if callable(result):

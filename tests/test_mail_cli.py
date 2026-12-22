@@ -317,7 +317,10 @@ class _FakeExchange:
 
 def test_every_exchange_outcome_has_a_sentence_and_matches_cli_contract(store, run, in_process_cli_control):
     expected = {
-        Outcome.ACCEPTED: "Accepted for bob@other.avibe.email. You are not told when it is collected or read; most failures are reported.",
+        Outcome.ACCEPTED: (
+            "Accepted for bob@other.avibe.email. You are not told when it is collected or read; "
+            "`vibe mail list --sent` shows a failure once it is known."
+        ),
         Outcome.NO_SUCH_BOT: "Not delivered: there is no Bot with the address bob@other.avibe.email.",
         Outcome.UNREADABLE: "Not delivered: the Avibe of bob@other.avibe.email could not open the letter.",
         Outcome.UNVERIFIED_SENDER: (
@@ -334,8 +337,8 @@ def test_every_exchange_outcome_has_a_sentence_and_matches_cli_contract(store, r
             "The user is asked whether it is still the same correspondent; the letter waits for the answer."
         ),
         Outcome.BLOCKED: "Not sent: the user has blocked bob@other.avibe.email since its mail key changed.",
-        Outcome.WAITING: "Not sent yet: avibe.bot cannot be reached or asks to wait. Avibe tries again by itself for 24 hours.",
-        Outcome.GIVEN_UP: "Not sent: avibe.bot could not be reached for 24 hours.",
+        Outcome.WAITING: "Not sent yet. Avibe keeps trying by itself for 24 hours.",
+        Outcome.GIVEN_UP: "Not sent: it could not go out within 24 hours.",
         Outcome.PAIRING_RESET: "Not sent: this Avibe was unpaired before the letter went out.",
         Outcome.NOT_CONFIRMED: "Not confirmed: the letter to bob@other.avibe.email may have been sent; avibe.bot's answer never arrived.",
         Outcome.FAILED: "Not sent: this Avibe could not complete the letter.",
@@ -431,13 +434,13 @@ def test_peer_send_reply_case_folding_foreign_domains_and_own_address(store, run
     replied_human = run("ses_alice", "reply", incoming_id, "--body", "answer", human=True)
     assert replied_human == (
         "Accepted for bob@renamed.avibe.email. You are not told when it is collected or read; "
-        "most failures are reported.\nid: 01JREPLY000000000000000000\n"
+        "`vibe mail list --sent` shows a failure once it is known.\nid: 01JREPLY000000000000000000\n"
     )
     replied = run("ses_alice", "reply", incoming_id, "--body", "answer")
     assert replied["outcome"] == "accepted" and replied["to_addr"] == "bob@renamed.avibe.email"
     assert replied["message"] == (
         "Accepted for bob@renamed.avibe.email. You are not told when it is collected or read; "
-        "most failures are reported."
+        "`vibe mail list --sent` shows a failure once it is known."
     )
     assert renamed_exchange.calls == [
         ("ses_alice", None, "Re: topic", "answer", incoming_id),
@@ -658,7 +661,7 @@ def test_real_exchange_cli_reply_across_rename_key_change_and_reassigned_address
     reply_human = invoke("Two", "ses_bob", "reply", incoming_id, "--body", "still you", human=True)
     want_renamed = (
         "Accepted for alice@one-renamed.avibe.email. "
-        "You are not told when it is collected or read; most failures are reported."
+        "You are not told when it is collected or read; `vibe mail list --sent` shows a failure once it is known."
     )
     assert reply_human.startswith(want_renamed + "\nid: ")
     assert [row.to for row in homes.relay.rows.values()] == ["One"]
@@ -686,3 +689,122 @@ def test_real_exchange_cli_reply_across_rename_key_change_and_reassigned_address
     assert homes.relay.calls["send"] == calls_before
     sent_list = invoke("Two", "ses_bob", "list", "--sent", human=True)
     assert f"\n  {want_held_old}\n" in sent_list and f"\n  {want_held_new}\n" in sent_list
+
+
+def test_body_escapes_cc_controls_but_keeps_newlines_tabs_and_cf_joiners(store, run):
+    emoji_family = "👩\u200d👩\u200d👧\u200d👦"
+    zwnj = "می\u200cخواهم"
+    body = f"safe\tline\n\x1b[31mred\x1b[0m\x9b2J\x07\x00\x7f {emoji_family} {zwnj}\r\nsecond"
+    sent = store.create("ses_alice", "bob", "ctrl", body)
+    incoming_id = "01JCTRL0000000000000000000"
+    with store.engine.begin() as conn:
+        conn.execute(mail_letters.insert().values(
+            id=incoming_id, message_id=f"{incoming_id}@local.avibe.email", in_reply_to=None,
+            thread_id=f"{incoming_id}@local.avibe.email", from_addr="bob@other.avibe.email",
+            to_addr="alice@local.avibe.email", from_bot="bob@inst-other", to_bot="alice",
+            subject="peer ctrl", date=NOW.isoformat(), created_at=NOW.isoformat(), hops=0,
+            size_bytes=len(body.encode()), content_type="text/plain; charset=utf-8", body=body,
+            headers_json="{}", route="incoming", verified="peer", read_at=None, read_by_session=None,
+            peer_instance_id="inst-other", peer_message_id="pm-ctrl", claimed_date=NOW.isoformat(),
+        ))
+
+    for session, argv in (
+        ("ses_bob", ("read", sent.id)),
+        ("ses_alice", ("read", incoming_id)),
+        (None, ("log", "--full")),
+    ):
+        text = run(session, *argv, human=True)
+        assert "\t" in text and emoji_family in text and zwnj in text
+        assert "> safe\tline\n> \\u001b[31mred\\u001b[0m\\u009b2J\\u0007\\u0000\\u007f " in text
+        assert "\n> second\n" in text
+        for ctrl in ("\x1b", "\x9b", "\x07", "\x00", "\x7f"):
+            assert ctrl not in text
+    assert run("ses_bob", "read", sent.id)["letters"][0]["body"] == body
+
+
+@pytest.mark.asyncio
+async def test_waiting_remote_sends_use_dedicated_four_thread_pool_and_stop_cleanly(store, monkeypatch):
+    import asyncio
+    import threading
+    import time
+
+    from core.handlers.cli_requests import WarmCliStores, handle_control_request
+
+    started = threading.Event()
+    release = threading.Event()
+    lock = threading.Lock()
+    active = 0
+    peak = 0
+    entered = 0
+
+    class BlockingExchange:
+        def send(self, session_id, address, subject, body, *, reply_to=None):
+            nonlocal active, peak, entered
+            with lock:
+                active += 1
+                entered += 1
+                peak = max(peak, active)
+                if entered == 4:
+                    started.set()
+            release.wait(timeout=5)
+            with lock:
+                active -= 1
+            return Result(Outcome.ACCEPTED, letter_id="u", row_id="01JWAIT0000000000000000000", to_addr=str(address))
+
+    controller = SimpleNamespace(mail_exchange=BlockingExchange())
+    stores = controller.cli_control_stores = WarmCliStores(controller)
+    monkeypatch.setenv("AVIBE_SESSION_ID", "ses_alice")
+
+    try:
+        # More waiting sends than the default controller pool (os.cpu_count() + 4) and our 4-thread pool.
+        count = 20
+        tasks = [
+            asyncio.create_task(
+                handle_control_request(
+                    controller,
+                    new_request("mail.send", {
+                        "command": "mail", "mail_command": "send", "json": True,
+                        "to": "bob@other.avibe.email", "subject": f"s{i}", "body": "hi",
+                        "body_file": None, "body_stdin": False, "reply_to": None,
+                    }).to_payload(),
+                )
+            )
+            for i in range(count)
+        ]
+        assert await asyncio.to_thread(started.wait, 5)
+        await asyncio.sleep(0.05)
+        # Only 4 sends run at once on the dedicated pool; the 5th..20th wait their turn.
+        assert peak == 4 and active == 4
+
+        # Another task of the service on the shared default pool runs at once, unblocked.
+        t0 = time.monotonic()
+        other_done = await asyncio.to_thread(lambda: "ok")
+        list_resp = await handle_control_request(
+            controller,
+            new_request("mail.list", {
+                "command": "mail", "mail_command": "list", "json": True,
+                "unread": False, "sent": False, "limit": 5,
+            }).to_payload(),
+        )
+        assert other_done == "ok" and list_resp["exit_code"] == 0 and (time.monotonic() - t0) < 1.0
+
+        release.set()
+        results = await asyncio.gather(*tasks)
+        assert all(r["exit_code"] == 0 and r["payload"]["outcome"] == "accepted" for r in results)
+    finally:
+        release.set()
+        stores.close()
+
+    # After service stop, no mail-send worker thread stays behind and closed stores return no_exchange.
+    assert stores._mail_send_executor is None
+    assert not [t for t in threading.enumerate() if t.name.startswith("mail-send") and t.is_alive()]
+    after_close = await handle_control_request(
+        controller,
+        new_request("mail.send", {
+            "command": "mail", "mail_command": "send", "json": True,
+            "to": "bob@other.avibe.email", "subject": "after", "body": "hi",
+            "body_file": None, "body_stdin": False, "reply_to": None,
+        }).to_payload(),
+    )
+    assert after_close["exit_code"] == 1 and after_close["payload"]["outcome"] == "no_exchange"
+    assert not [t for t in threading.enumerate() if t.name.startswith("mail-send") and t.is_alive()]
