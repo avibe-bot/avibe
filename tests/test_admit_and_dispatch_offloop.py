@@ -538,7 +538,7 @@ def test_concurrent_same_session_admit_p1_serializes_and_records_zero_loop_write
     assert started_turns == [r1.turn_id]
 
 
-@pytest.mark.parametrize("mode", ["p1", "p3", "promote_fifo"])
+@pytest.mark.parametrize("mode", ["p0", "p1", "p3", "promote_fifo"])
 def test_concurrent_reset_during_offloop_admit_joins_compensates_and_resumes(
     isolated_admit_census,
     monkeypatch,
@@ -608,10 +608,8 @@ def test_concurrent_reset_during_offloop_admit_joins_compensates_and_resumes(
     loop_writers._totals.clear()
 
     async def _exercise() -> tuple:
-        if mode == "p1":
-            req = DeliveryRequest(session_id=session_id, priority="p1", content="reset race p1")
-        elif mode == "p3":
-            req = DeliveryRequest(session_id=session_id, priority="p3", content="reset race p3")
+        if mode != "promote_fifo":
+            req = DeliveryRequest(session_id=session_id, priority=mode, content=f"reset race {mode}")
         else:
             req = DeliveryRequest(
                 session_id=session_id,
@@ -662,7 +660,7 @@ def test_concurrent_reset_during_offloop_admit_joins_compensates_and_resumes(
     assert head is not None and head["state"] == "queued"
 
 
-@pytest.mark.parametrize("mode", ["p1", "p3", "promote_fifo"])
+@pytest.mark.parametrize("mode", ["p0", "p1", "p3", "promote_fifo"])
 def test_concurrent_shutdown_during_offloop_admit_fences_and_compensates(
     isolated_admit_census,
     monkeypatch,
@@ -712,10 +710,8 @@ def test_concurrent_shutdown_during_offloop_admit_fences_and_compensates(
     loop_writers._totals.clear()
 
     async def _exercise() -> tuple:
-        if mode == "p1":
-            req = DeliveryRequest(session_id=session_id, priority="p1", content="shutdown race p1")
-        elif mode == "p3":
-            req = DeliveryRequest(session_id=session_id, priority="p3", content="shutdown race p3")
+        if mode != "promote_fifo":
+            req = DeliveryRequest(session_id=session_id, priority=mode, content=f"shutdown race {mode}")
         else:
             req = DeliveryRequest(
                 session_id=session_id,
@@ -757,15 +753,15 @@ def test_concurrent_shutdown_during_offloop_admit_fences_and_compensates(
     assert head is not None and head["state"] == "queued"
 
 
-@pytest.mark.parametrize("mode", ["p1", "p3", "promote_fifo"])
+@pytest.mark.parametrize("mode", ["p0", "p1", "p3", "promote_fifo"])
 def test_concurrent_generation_retirement_during_offloop_admit_compensates_without_blocking(
     isolated_admit_census,
     monkeypatch,
     caplog,
     mode: str,
 ) -> None:
-    """When RuntimeActivationRegistry.retire_if_current runs on the loop while _admit_p1, _admit_p3,
-    or _promote_fifo_head is writing off-loop, retirement completes immediately and the losing claim
+    """When RuntimeActivationRegistry.retire_if_current runs on the loop while an admission
+    is writing off-loop, retirement completes immediately and the losing claim
     compensates back to queued without starting a Turn."""
     tmp_path, engine = isolated_admit_census
     session_id = f"ses_retire_{mode}"
@@ -811,10 +807,8 @@ def test_concurrent_generation_retirement_during_offloop_admit_compensates_witho
         loop_writers._totals.clear()
 
         async def _exercise():
-            if mode == "p1":
-                req = DeliveryRequest(session_id=session_id, priority="p1", content="retire race p1")
-            elif mode == "p3":
-                req = DeliveryRequest(session_id=session_id, priority="p3", content="retire race p3")
+            if mode != "promote_fifo":
+                req = DeliveryRequest(session_id=session_id, priority=mode, content=f"retire race {mode}")
             else:
                 req = DeliveryRequest(
                     session_id=session_id,
