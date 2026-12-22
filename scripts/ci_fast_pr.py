@@ -218,6 +218,7 @@ MIGRATION_GUARD_FILES = frozenset({
     'tests/network_guard.py',
     'tests/process_reaper.py',
     'tests/release_vault_measurement.py',
+    'tests/session_home.py',
     'tests/test_instance_address.py',
     'tests/test_instance_device_registry.py',
     'tests/test_internal_server.py',

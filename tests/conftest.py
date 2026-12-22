@@ -70,7 +70,7 @@ from pathlib import Path
 import psutil
 import pytest
 
-from tests import credential_guard, network_guard, process_reaper
+from tests import credential_guard, network_guard, process_reaper, session_home
 from tests.fake_pid_helpers import PID_LIMIT
 from tests.fixtures.post_cut_graph import successor  # noqa: F401 -- pytest fixture
 from tests.fixtures.process_cleanup_api import cleanup as _cleanup_psutil
@@ -168,7 +168,8 @@ def _home_env(home: Path) -> dict[str, str]:
 # delayed Web Push thread that once migrated a developer's real database --
 # resolves this home. Keep the Darwin root short enough for Unix sockets.
 # Removed at `pytest_unconfigure`.
-_SESSION_HOME = Path(tempfile.mkdtemp(prefix="avt-", dir="/tmp" if sys.platform == "darwin" else None)).resolve()
+_IS_CI_STARTUP = session_home.is_ci()
+_SESSION_HOME, _SESSION_HOME_PID = session_home.create()
 _credential_guard = credential_guard.Guard(_SESSION_HOME, REAL_USER_HOME)
 for _name in _CALLER_ENV:
     os.environ.pop(_name, None)
@@ -191,6 +192,8 @@ def pytest_configure(config):
         raise pytest.UsageError(
             f"{sys.executable} is a desktop Runtime's private interpreter; run the tests with another Python"
         )
+    if not _IS_CI_STARTUP and not os.environ.get("PYTEST_XDIST_WORKER") and not hasattr(config, "workerinput"):
+        session_home.sweep(current_home=_SESSION_HOME)
     # In CI every pytest run reports what it ran, one file per run, so that
     # scripts/ci_scenario_evidence.py can tell which cited cases ran.
     junit_dir = os.environ.get("AVIBE_CI_JUNIT_DIR")
@@ -1724,7 +1727,7 @@ def pytest_unconfigure(config: pytest.Config) -> None:
     # shutdown, after pytest has returned its status, is refused without failing.
     if _process_warden is not None:
         _process_warden.close()
-    shutil.rmtree(_SESSION_HOME, ignore_errors=True)
+    session_home.remove(_SESSION_HOME, _SESSION_HOME_PID)
     for message in _real_home_writes[config.stash.get(_REPORTED_WRITES, 0) :]:
         sys.stderr.write(f"refused a write under the real Avibe home: {message}\n")
     for message in network_guard.refused_outside_tests[config.stash.get(_REPORTED_NETWORK_REFUSALS, 0) :]:
