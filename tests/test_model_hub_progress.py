@@ -115,6 +115,13 @@ def test_only_the_exact_live_session_gets_read_invalidation():
     )
 
 
+def _empty_turn_state_engine():
+    conn = Mock()
+    conn.dialect.has_table.return_value = False
+    conn.execute.return_value.mappings.return_value.all.return_value = []
+    return SimpleNamespace(connect=lambda: nullcontext(conn))
+
+
 def test_turn_state_reads_recovery_only_for_its_current_live_owner():
     rows = [snapshot()]
     controller = controller_for(rows)
@@ -123,12 +130,13 @@ def test_turn_state_reads_recovery_only_for_its_current_live_owner():
         "agent_session_target": {"agent_backend": "codex"},
     })
     manager = SessionTurnManager(controller=controller)
-    manager._engine = SimpleNamespace(begin=lambda: nullcontext(object()))
+    manager._engine = _empty_turn_state_engine()
     manager.in_flight["ses-live"] = Turn(
         task=SimpleNamespace(done=lambda: False), context=context,
     )
-    with patch("core.session_turns.delivery_store.list_queued", return_value=[]):
+    with patch("core.session_turns.delivery_store.count_queued", return_value=0) as count:
         state = manager.turn_state("ses-live")
+    count.assert_called_once()
     assert state["in_flight"] is True
     assert state["model_recovery"] == rows
     reader = controller.model_hub_turn_gateway.correlation.recovery_snapshot
@@ -136,8 +144,9 @@ def test_turn_state_reads_recovery_only_for_its_current_live_owner():
 
     manager.in_flight.clear()
     reader.reset_mock()
-    with patch("core.session_turns.delivery_store.list_queued", return_value=[]):
+    with patch("core.session_turns.delivery_store.count_queued", return_value=0) as count:
         state = manager.turn_state("ses-live")
+    count.assert_called_once()
     assert "model_recovery" not in state
     reader.assert_not_called()
 
@@ -162,7 +171,7 @@ async def test_http_recovery_reaches_live_turn_state_and_clears_without_chat(tmp
     controller = SimpleNamespace(model_hub_turn_gateway=gateway, emit_agent_message=AsyncMock())
     manager = SessionTurnManager(controller=controller)
     controller.session_turns = manager
-    manager._engine = SimpleNamespace(begin=lambda: nullcontext(object()))
+    manager._engine = _empty_turn_state_engine()
     context = SimpleNamespace(platform_specific={
         "turn_token": "turn-progress", "agent_session_target": {"agent_backend": "codex"},
     })
@@ -175,7 +184,7 @@ async def test_http_recovery_reaches_live_turn_state_and_clears_without_chat(tmp
     try:
         with (
             patch("core.inbox_events.bus.publish") as publish,
-            patch("core.session_turns.delivery_store.list_queued", return_value=[]),
+            patch("core.session_turns.delivery_store.count_queued", return_value=0) as count,
         ):
             async with aiohttp.ClientSession(trust_env=False, timeout=aiohttp.ClientTimeout(total=5)) as client:
                 async def post():
@@ -190,6 +199,7 @@ async def test_http_recovery_reaches_live_turn_state_and_clears_without_chat(tmp
                 manager.in_flight["ses-live"] = Turn(task=request_task, context=context)
                 await asyncio.wait_for(waiting.wait(), 2)
                 row, = manager.turn_state("ses-live")["model_recovery"]
+                count.assert_called_once()
                 assert row["phase"] == "waiting" and row["attempt_count"] == 1
                 assert row["request_id"] and row["source_id"] == "src_recovery01"
                 assert recovery_status_text(controller, "turn-progress", "en", now=clock.now()) == (

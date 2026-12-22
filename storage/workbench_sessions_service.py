@@ -2168,40 +2168,30 @@ def derive_session_harness_activities(conn: Connection, session_id: str) -> list
         scheduled_definition_owned_by_session_expression,
     )
 
-    definition_rows = (
-        conn.execute(
-            select(
-                run_definitions.c.id,
-                run_definitions.c.definition_type,
-                run_definitions.c.name,
-                run_definitions.c.prompt,
-                run_definitions.c.message,
-                run_definitions.c.schedule_type,
-                run_definitions.c.created_at,
-                run_definitions.c.updated_at,
-            )
-            # Expose both keys of ix_run_definitions_live outside the ownership
-            # OR. Otherwise ANALYZE can favor scanning disabled Task history.
-            .where(run_definitions.c.definition_type.in_(("watch", "scheduled")))
-            .where(
-                or_(
-                    and_(
-                        run_definitions.c.definition_type == "watch",
-                        definition_bound_to_session_expression(session_id),
-                    ),
-                    and_(
-                        run_definitions.c.definition_type == "scheduled",
-                        scheduled_definition_owned_by_session_expression(session_id),
-                    ),
-                )
-            )
-            .where(run_definitions.c.deleted_at.is_(None))
-            .where(run_definitions.c.enabled == 1)
-            .order_by(run_definitions.c.created_at, run_definitions.c.id)
-        )
-        .mappings()
-        .all()
-    )
+    # With few distinct (type, enabled) pairs, ANALYZE can price a two-type
+    # IN as a full history scan. Give each disjoint type its own equality seek
+    # on ix_run_definitions_live, then merge in the original global order.
+    live_definitions = select(
+        run_definitions.c.id,
+        run_definitions.c.definition_type,
+        run_definitions.c.name,
+        run_definitions.c.prompt,
+        run_definitions.c.message,
+        run_definitions.c.schedule_type,
+        run_definitions.c.created_at,
+        run_definitions.c.updated_at,
+    ).where(run_definitions.c.deleted_at.is_(None), run_definitions.c.enabled == 1)
+    definitions = union_all(
+        live_definitions.where(
+            run_definitions.c.definition_type == "watch",
+            definition_bound_to_session_expression(session_id),
+        ),
+        live_definitions.where(
+            run_definitions.c.definition_type == "scheduled",
+            scheduled_definition_owned_by_session_expression(session_id),
+        ),
+    ).order_by(run_definitions.c.created_at, run_definitions.c.id)
+    definition_rows = conn.execute(definitions).mappings().all()
     for row in definition_rows:
         definition_type = str(row["definition_type"] or "")
         if definition_type == "watch":

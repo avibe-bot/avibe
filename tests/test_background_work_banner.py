@@ -11,10 +11,11 @@ banner stays correct across a restart.
 from __future__ import annotations
 
 import json
-from unittest.mock import patch
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
+import pytest
 from sqlalchemy import insert, select
 
 from core.session_activities import SessionActivityRegistry
@@ -899,7 +900,8 @@ def test_delegated_watches_are_read_through_live_definitions_only(tmp_path: Path
     assert "SCAN" not in plan.replace("USE TEMP B-TREE", ""), plan
 
 
-def test_analyzed_harness_reads_seek_live_work_not_retired_history(tmp_path: Path):
+@pytest.mark.parametrize("live_watch, live_task", [(False, False), (True, False), (False, True), (True, True)])
+def test_analyzed_harness_reads_seek_live_work_not_retired_history(tmp_path: Path, live_watch, live_task):
     from sqlalchemy import event
 
     from storage.models import message_deliveries
@@ -907,14 +909,20 @@ def test_analyzed_harness_reads_seek_live_work_not_retired_history(tmp_path: Pat
     engine, _ = _make_engine(tmp_path)
     _insert_queued_delivery(engine, delivery_id="live", session_id="target", now=_NOW)
     _insert_run(engine, id="child", session_id="target", callback_session_id="caller", delivery_id="live")
-    _insert_definition(engine, id="w", definition_type="watch", session_id="caller")
-    _insert_definition(engine, id="s", definition_type="scheduled", session_id="caller")
-    _insert_definition(
-        engine, id="other", definition_type="watch", session_id="target",
-        metadata_json=json.dumps({"created_by": {"caller": {"run_id": "child"}}}),
-    )
+    expected = []
+    if live_task:
+        _insert_definition(engine, id="s", definition_type="scheduled", session_id="caller")
+        expected.append("task:s")
+    if live_watch:
+        _insert_definition(engine, id="w", definition_type="watch", session_id="caller")
+        _insert_definition(
+            engine, id="other", definition_type="watch", session_id="target",
+            metadata_json=json.dumps({"created_by": {"caller": {"run_id": "child"}}}),
+        )
+        expected.extend(["watch:w", "watch:other"])
     with engine.begin() as conn:
         # Disabled but not deleted: even the partial live index contains history.
+        # Fewer distinct (type, enabled) pairs inflate ANALYZE's estimate per seek.
         ids = range(5000)
         conn.execute(insert(run_definitions), [
             dict(id=f"w{i}", definition_type="watch" if i % 2 else "scheduled", enabled=0,
@@ -941,14 +949,17 @@ def test_analyzed_harness_reads_seek_live_work_not_retired_history(tmp_path: Pat
         event.listen(conn, "before_cursor_execute", capture)
         items = derive_session_harness_activities(conn, "caller")
         event.remove(conn, "before_cursor_execute", capture)
-        assert [item["id"] for item in items] == ["task:s", "watch:w", "watch:other", "agent_run:child"]
+        assert [item["id"] for item in items] == [*expected, "agent_run:child"]
         definitions, watches, runs = [
             "\n".join(row[-1] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params))
             for sql, params in captured
         ]
-    for plan in (definitions, watches):
-        assert "SEARCH run_definitions USING INDEX ix_run_definitions_live" in plan, plan
-        assert "enabled=?" in plan, plan
+    # A Watch can also use the (session_id, enabled, deleted_at) index.
+    for plan, seeks in ((definitions, 2), (watches, 1)):
+        assert "ix_run_definitions_live" in plan, plan
+        assert sum(
+            "SEARCH run_definitions" in line and "enabled=?" in line for line in plan.splitlines()
+        ) == seeks, plan
     assert "SEARCH agent_runs" in watches and "(id=?)" in watches, watches
     assert "SEARCH agent_runs" in runs and ("callback_status=?" in runs or "status=?" in runs), runs
     assert "SEARCH message_deliveries" in runs and "(id=?)" in runs, runs
