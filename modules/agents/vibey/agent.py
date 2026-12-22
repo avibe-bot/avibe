@@ -1851,7 +1851,11 @@ class VibeyAgent(BaseAgent):
             await self.store.consume_input(session_id, item.message_id, item.message)
         from storage.person_stop import finish_vibey
 
-        await asyncio.to_thread(finish_vibey, self._engine, session_id, starting=runtime.run is not None)
+        try:
+            await asyncio.to_thread(finish_vibey, self._engine, session_id, starting=runtime.run is not None)
+        except Exception:
+            # The Stop already settled. Its optional context must not cost the next input.
+            logger.warning("Could not finish Stop context for Session=%s", session_id)
         return True
 
     async def _deferred_continuation_open(self, session_id: str) -> bool:

@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select
 
 from core.agent_core.messages import UserMessage, text
 from storage import message_deliveries as store, messages_service
@@ -214,7 +214,7 @@ async def test_optional_projection_cannot_prevent_stop_or_the_next_real_request(
         assert not conn.scalar(select(state_meta.c.key).where(state_meta.c.key == f"pending_stop:{session}"))
 
 
-@pytest.mark.parametrize("case", ["im", "web", "refusal", "not_person", "completed", "disabled", "disable_at_end", "refresh"])
+@pytest.mark.parametrize("case", ["im", "web", "cleanup", "refusal", "not_person", "completed", "disabled", "disable_at_end", "refresh"])
 async def test_control_winner_and_accepted_native_successor(managers, case):
     manager, restarted, db, _, starts = managers
     if case != "disabled":
@@ -255,7 +255,7 @@ async def test_control_winner_and_accepted_native_successor(managers, case):
             evidence_kind="terminal_result",
         )["turn"]
     assert len(starts) == 1
-    if case not in {"im", "web"}:
+    if case not in {"im", "web", "cleanup"}:
         assert "ending" not in json.loads(turn["terminal_evidence_json"])
         return
     assert json.loads(turn["terminal_evidence_json"])["ending"]["cause"] == "person_stop"
@@ -263,7 +263,7 @@ async def test_control_winner_and_accepted_native_successor(managers, case):
     handler = SimpleNamespace(controller=restarted.controller, sessions=None)
     config = SimpleNamespace(include_time_info=False, include_user_info=False)
     adapter = SimpleNamespace(controller=restarted.controller, config=config)
-    for step in ("no_write", "accept", "after") if case == "web" else ("unknown", "after"):
+    for step in ("no_write", "accept", "after") if case != "im" else ("unknown", "after"):
         ctx = _context()
         admission = await restarted.deliver(DeliveryRequest("ses_fsm", "p3", "Next"), context=ctx)
         tid = admission.turn_id
@@ -275,9 +275,15 @@ async def test_control_winner_and_accepted_native_successor(managers, case):
         assert rendered == ("" if step == "after" else _fact(turn) + "\n") + "[Source: web]\nNext"
         with db.begin() as conn:
             if step == "accept":
+                if case == "cleanup":
+                    conn.exec_driver_sql("CREATE TRIGGER fail_cleanup AFTER DELETE ON state_meta "
+                                         "WHEN OLD.key='pending_stop:ses_fsm' BEGIN SELECT RAISE(FAIL, 'cleanup'); END")
                 owner = store.get_turn(conn, tid)
                 assert store.bind_native_start(conn, tid, expected_version=owner["version"], runtime_key="rt",
                                                runtime_turn_id=tid, native_turn_id=tid)
+                if case == "cleanup":
+                    conn.exec_driver_sql("DROP TRIGGER fail_cleanup")
+                    assert conn.scalar(select(state_meta.c.key).where(state_meta.c.key == "pending_stop:ses_fsm"))
                 assert store.materialize_start_acceptance(conn, turn_id=tid, evidence={})
             if step == "unknown":
                 assert store.mark_start_unknown(conn, tid, expected_version=store.get_turn(conn, tid)["version"], receipt={})
@@ -406,3 +412,59 @@ async def test_context_marker_is_neither_activity_nor_new_work(engine, enabled, 
         after = messages_service.get_inbox_session(conn, session)
         assert after["last_message_author"] == before["last_message_author"]
         assert after["last_activity_at"] == before["last_activity_at"]
+
+
+def _fail_pending_read(engine, session_id, *, at=1, error=RuntimeError):
+    reads = 0
+
+    def fail(conn, cursor, sql, args, *rest):
+        nonlocal reads
+        if sql.startswith("SELECT") and f"pending_stop:{session_id}" in args:
+            reads += 1
+            if reads == at:
+                raise error("private pointer contents")
+
+    event.listen(engine, "before_cursor_execute", fail)
+
+
+@pytest.mark.parametrize("case", ["ordinary", "stopped", "read", "recheck"])
+async def test_stop_read_cannot_cost_vibey_an_answer(engine, enabled, session, tmp_path, caplog, case):
+    harness = _Harness(engine, tmp_path, "avibe", _tool_turn())
+    if case != "ordinary":
+        first = harness.request("Old work")
+        harness.controller._native_start(first.context)
+        with engine.begin() as conn:
+            stopped = _stop(conn, _turn(first.context))
+            assert stopped["terminal_outcome"] == "canceled"
+            assert json.loads(stopped["terminal_evidence_json"])["ending"]["cause"] == "person_stop"
+    if case != "stopped":
+        _fail_pending_read(engine, session, at=2 if case == "recheck" else 1)
+    await harness.agent.handle_message(harness.request("Next"))
+    assert len(harness.provider.requests) == 2 and not harness.controller.terminals[-1]["is_error"]
+    history = harness.provider.requests[0].messages
+    assert history[-1].content[-1].text == "Next"
+    if case != "ordinary":
+        assert (_fact(stopped) in str(history)) == (case == "stopped")
+        assert "Old work" in str(history)
+    assert caplog.text.count("Could not finish Stop context") == int(case != "stopped")
+    assert "private pointer contents" not in caplog.text
+
+
+async def test_stop_read_cannot_undo_native_acceptance(managers, caplog):
+    gate, _, db, _, _ = managers
+    _enable(db)
+    _fail_pending_read(db, "ses_fsm")
+    tid, _ = await _activate(gate)
+    with db.connect() as conn:
+        turn = store.get_turn(conn, tid)
+        assert (turn["state"], turn["start_receipt_outcome"]) == ("active", "accepted")
+    assert caplog.text.count("Could not clear Stop context") == 1
+    assert "private pointer contents" not in caplog.text
+
+
+async def test_stop_read_does_not_swallow_cancellation(managers):
+    gate, _, db, _, _ = managers
+    _enable(db)
+    _fail_pending_read(db, "ses_fsm", error=asyncio.CancelledError)
+    with pytest.raises(asyncio.CancelledError):
+        await _activate(gate)

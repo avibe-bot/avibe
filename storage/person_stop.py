@@ -144,6 +144,11 @@ def native_context(engine: Engine, session_id: str, turn_id: str, backend: str) 
 
 
 def accepted(conn: Connection, turn: Row) -> None:
-    pending = _pending(conn, turn["session_id"])
-    if pending.get("successor") == turn["id"] and pending.get("attempt") == turn["start_attempt_id"]:
-        clear(conn, turn["session_id"])
+    try:
+        pending = _pending(conn, turn["session_id"])
+        if pending.get("successor") == turn["id"] and pending.get("attempt") == turn["start_attempt_id"]:
+            # Isolate the optional delete, not the authoritative native receipt.
+            with conn.begin_nested():
+                clear(conn, turn["session_id"])
+    except Exception:
+        logging.getLogger(__name__).warning("Could not clear Stop context for Turn=%s", turn["id"])
