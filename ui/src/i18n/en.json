@@ -6987,7 +6987,6 @@
     "messageEditedTag": "Edited",
     "rewrittenStamp": "Rewritten {{time}}",
     "rewrittenStampNoTime": "Rewritten",
-    "rewritingStamp": "Rewriting…",
     "withdrawnStamp": "Withdrawn {{time}}",
     "withdrawnStampNoTime": "Withdrawn",
     "rewrittenSinceLastLooked": "Rewritten since you last looked",

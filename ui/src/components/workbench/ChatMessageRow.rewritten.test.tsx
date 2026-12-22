@@ -13,7 +13,6 @@ import { ToastProvider } from '../../context/ToastProvider';
 import {
   applyMessageUpdateById,
   createVisitRevisionTracker,
-  REVISING_CEILING_MS,
   REVISION_SHOWN_DWELL_MS,
   type VisitRevisionTracker,
 } from '../../lib/messageRevision';
@@ -128,7 +127,7 @@ function renderRow(
   };
 }
 
-describe('ChatMessageRow rewritten / revising / withdrawn states', () => {
+describe('ChatMessageRow rewritten and withdrawn states', () => {
   beforeEach(() => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date(2026, 11, 22, 16, 0, 0)); // local 2026-12-22 16:00
@@ -145,7 +144,6 @@ describe('ChatMessageRow rewritten / revising / withdrawn states', () => {
     const message = makeBotMessage({
       revision: 2,
       revised_at: sameDayRevised,
-      revising: 'op_1',
       withdrawn: true,
       edited: true,
       seen_revision: null,
@@ -226,36 +224,24 @@ describe('ChatMessageRow rewritten / revising / withdrawn states', () => {
     );
   });
 
-  it('renders the rewriting stamp in flight, locks quick replies readOnly, and drops after 30 s', () => {
+  it('ignores any extra legacy in-flight field from a server and keeps buttons interactive', () => {
     const onQuickReply = vi.fn();
-    const inFlight = makeBotMessage({
-      revision: 1,
-      revised_at: null,
-      revising: 'op_live_1',
-      text: 'Original words remain readable.',
-      content: { quick_replies: ['按建议，用浅色', '用深色'] },
-    });
+    const rowWithLegacyField = {
+      ...makeBotMessage({
+        revision: 1,
+        revised_at: null,
+        text: 'Original words remain readable.',
+        content: { quick_replies: ['按建议，用浅色', '用深色'] },
+      }),
+      revising: 'op_legacy',
+    } as WorkbenchMessage;
 
-    const { container, unmount } = renderRow(inFlight, { lng: 'zh', onQuickReply });
-    expect(container.querySelector('[data-head-stamp]')?.textContent).toBe('正在改写…');
-    expect(screen.getByText('Original words remain readable.')).toBeTruthy();
-
-    const btn = screen.getByRole('button', { name: '按建议，用浅色' }) as HTMLButtonElement;
-    expect(btn.disabled).toBe(true);
-    fireEvent.click(btn);
-    expect(onQuickReply).not.toHaveBeenCalled();
-
-    // After the 30 s ceiling, the UI drops the stale in-flight indicator locally.
-    act(() => {
-      vi.advanceTimersByTime(REVISING_CEILING_MS);
-    });
+    const { container } = renderRow(rowWithLegacyField, { lng: 'zh', onQuickReply });
     expect(container.querySelector('[data-head-stamp]')).toBeNull();
+    const btn = screen.getByRole('button', { name: '按建议，用浅色' }) as HTMLButtonElement;
     expect(btn.disabled).toBe(false);
-    unmount();
-
-    // English copy check
-    const enView = renderRow(inFlight, { lng: 'en', replyBotName: 'Product lead' });
-    expect(enView.container.querySelector('[data-head-stamp]')?.textContent).toBe('Rewriting…');
+    fireEvent.click(btn);
+    expect(onQuickReply).toHaveBeenCalledWith('msg_bot_1', '按建议，用浅色', 1);
   });
 
   it('renders withdrawn rows with head only, no bubble, no buttons, and an invisible rhythm foot', () => {
@@ -362,7 +348,6 @@ describe('ChatMessageRow rewritten / revising / withdrawn states', () => {
     const initial = makeBotMessage({
       revision: 1,
       revised_at: null,
-      revising: null,
       content: { quick_replies: ['A', 'B'] },
     });
     const staleList = [{ ...initial }];
@@ -379,7 +364,6 @@ describe('ChatMessageRow rewritten / revising / withdrawn states', () => {
       makeBotMessage({
         revision: 1,
         revised_at: null,
-        revising: null,
         content: { quick_replies: ['A', 'B'], quick_reply_chosen: 'A' },
       }),
     );

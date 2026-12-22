@@ -1,6 +1,7 @@
 import { createContext, use, useContext, useEffect, useLayoutEffect, useState, useSyncExternalStore } from 'react';
 
 import type { InboxSession } from './ApiContext';
+import type { ShownRevisionEntry } from '../lib/messageRevision';
 import type { UnreadByCategory } from '../lib/notificationPreferences';
 
 // The Inbox state contract and the context handle every consumer reads.
@@ -48,7 +49,11 @@ export interface InboxState {
   loadMore: (goal?: InboxLoadMoreGoal) => Promise<void>;
   /** Resolves true when the server applied the read, false when it did not
    *  (errors are not raised: clearing unread is best-effort). */
-  markRead: (sessionId: string, untilMessageId?: string) => Promise<boolean>;
+  markRead: (
+    sessionId: string,
+    untilMessageId?: string,
+    seenRevisions?: readonly ShownRevisionEntry[],
+  ) => Promise<boolean>;
   /** Refcounted activation for the FEED (see ``useConsumerActivation``). The
    *  unread map is unconditional — it badges the favicon and the app icon on
    *  every route — but ``inboxSessions`` is only rendered by the sidebar and the
@@ -68,7 +73,11 @@ export type InboxLoadMoreGoal = 'any' | 'unread';
 export interface WorkbenchInboxActions {
   refresh: () => Promise<void>;
   loadMore: (goal?: InboxLoadMoreGoal) => Promise<void>;
-  markRead: (sessionId: string, untilMessageId?: string) => Promise<boolean>;
+  markRead: (
+    sessionId: string,
+    untilMessageId?: string,
+    seenRevisions?: readonly ShownRevisionEntry[],
+  ) => Promise<boolean>;
   activateFeed: () => () => void;
 }
 

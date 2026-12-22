@@ -213,7 +213,11 @@ interface TranscriptProps {
   onJumpHandled: () => void;
   highlightedId: string | null;
   messageFontSize: number;
-  onQuickReply: (messageId: string, choice: string) => boolean | void | Promise<boolean | void>;
+  onQuickReply: (
+    messageId: string,
+    choice: string,
+    drawnRevision?: number | null,
+  ) => boolean | void | Promise<boolean | void>;
   onFailureRetry?: (messageId: string, options?: FailureRetryOptions) => Promise<boolean>;
   onQuotaContinuationSettled?: (messageId: string) => Promise<void>;
   onResetConversation?: () => void;
