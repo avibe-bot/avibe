@@ -128,6 +128,43 @@ class Letter(Envelope):
     body: str
 
 
+@dataclass(frozen=True)
+class Outgoing:
+    state: str
+    reason: str | None
+    queued_at: str
+    row_id: str
+
+
+@dataclass(frozen=True, kw_only=True)
+class OutgoingEnvelope(Envelope):
+    outgoing: Outgoing
+
+
+@dataclass(frozen=True, kw_only=True)
+class OutgoingLetter(Letter):
+    outgoing: Outgoing
+
+
+def _history(conn: Connection, query, *, full: bool = False) -> list[Envelope]:
+    rows = conn.execute(query).mappings().all()
+    ids = [r.id for r in rows if r.route == "outgoing"]
+    status = {}
+    c = mail_outbox.c
+    for start in range(0, len(ids), 500):
+        receipts = conn.execute(select(c.state, c.reason, c.queued_at, c.row_id).where(c.row_id.in_(ids[start:start + 500])))
+        status.update((r.row_id, Outgoing(*r)) for r in receipts)
+    result = []
+    for row in rows:
+        if row.route == "outgoing":
+            cls = OutgoingLetter if full else OutgoingEnvelope
+            receipt = status.get(row.id, Outgoing("failed", "missing_receipt", row.date, row.id))
+            result.append(cls(**_project(row), outgoing=receipt))
+        else:
+            result.append((Letter if full else Envelope)(**_project(row)))
+    return result
+
+
 def _envelopes(*, full: bool = False):
     # Peer evidence is private to the exchange; preserve the local API shape.
     return select(*(letters.c[field.name] for field in fields(Letter if full else Envelope)))
@@ -356,7 +393,7 @@ class MailStore:
             if unread:
                 query = query.where(letters.c.read_at.is_(None))
             query = query.order_by(letters.c.date.desc(), letters.c.id.desc()).limit(max(0, limit))
-            return [Envelope(**_project(row)) for row in conn.execute(query).mappings()]
+            return _history(conn, query)
 
     def log(self, *, bot: str | None = None, limit: int = 50, full: bool = False) -> list[Envelope]:
         with self._connection() as conn:
@@ -365,8 +402,7 @@ class MailStore:
                 # Only local ends participate. This also keeps the two index walks disjoint.
                 query = union_all(query.where(_inbox(bot)), query.where(_sent(bot)))
             query = query.order_by(letters.c.date.desc(), letters.c.id.desc()).limit(max(0, limit))
-            record = Letter if full else Envelope
-            return [record(**_project(row)) for row in conn.execute(query).mappings()]
+            return _history(conn, query, full=full)
 
     def purge(self, older_than_days: int) -> int:
         with self._connection(write=True) as conn:
@@ -375,8 +411,15 @@ class MailStore:
             cutoff = (_now() - timedelta(days=older_than_days)).isoformat()
             # Drop retry material and wire references with their letters. The
             # replay ledger and sealed holds are not mailbox history.
-            expired = select(letters.c.id).where(letters.c.date < cutoff, letters.c.route != "local")
-            if conn.scalar(expired.limit(1)):
-                for table in (mail_peer_refs, mail_outbox):
-                    conn.execute(table.delete().where(table.c.row_id.in_(expired)))
-            return conn.execute(letters.delete().where(letters.c.date < cutoff)).rowcount
+            expired = letters.c.date < cutoff
+            peers = select(letters.c.id).where(expired, letters.c.route != "local")
+            if conn.scalar(peers.limit(1)):
+                c = mail_outbox.c
+                # Keep the receipt for 14 relay days plus seven for a failure note.
+                recent = (c.state == "accepted") & (c.accepted_at > (_now() - timedelta(days=21)).isoformat())
+                pending = select(c.row_id).where(c.row_id == letters.c.id, c.state.in_(("waiting", "held")) | recent).exists()
+                expired &= ~pending
+                deletable = peers.where(~pending)
+                conn.execute(mail_peer_refs.delete().where(mail_peer_refs.c.row_id.in_(deletable)))
+                conn.execute(mail_outbox.delete().where(mail_outbox.c.row_id.in_(deletable)))
+            return conn.execute(letters.delete().where(expired)).rowcount
