@@ -1649,8 +1649,8 @@ def test_suspend_cookie_guard_reads_config_while_another_process_holds_writer_lo
         remote_access._report_runtime_status_async = lambda *args, **kwargs: None
         original_load = ui_server._load_remote_access_config
         cookie_guard_loads = []
-        def observed_load():
-            config = original_load()
+        def observed_load(**kwargs):
+            config = original_load(**kwargs)
             if sys._getframe(1).f_code is ui_server.enforce_remote_access_cookie.__code__:
                 # A swallowed lock timeout returning None must not pass merely
                 # because a loopback request can still become a local Owner.

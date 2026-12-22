@@ -322,6 +322,35 @@ def _ensure_builtin_default_agents(config: Optional[V2Config] = None) -> None:
         store.close()
 
 
+_DEFAULT_CONFIG_LOAD = V2Config.load
+
+
+def _ensure_catalog_defaults(store: VibeAgentStore) -> None:
+    """Skip repair only for the same config and an unchanged physical SQLite connection."""
+    if V2Config.load != _DEFAULT_CONFIG_LOAD or load_config is not _DEFAULT_API_CONFIG_LOAD:
+        store.ensure_builtin_default_agents(_enabled_agent_backends_from_config())
+        return
+    try:
+        revision, backends = V2Config.read_builtin_agent_inputs()
+    except FileNotFoundError:
+        revision = None
+        backends = tuple(d.id for d in agent_backend_descriptors() if d.default_enabled)
+
+    # Pool info belongs to one DBAPI connection (cleared on replacement).
+    # data_version sees other connections; total_changes sees this one's own
+    # writes. Never hold a pool slot across repair, which needs its own loans.
+    with store.engine.connect() as conn:
+        receipt = conn.info.setdefault("avibe_builtin_defaults", {})
+        version = conn.exec_driver_sql("PRAGMA main.data_version").scalar_one()
+        key = (store.db_path, revision, backends, version, conn.connection.driver_connection.total_changes)
+        if receipt.get("checked") == key:
+            return
+    store.ensure_builtin_default_agents(backends)
+    # Remember only the PRE-repair key. Even a commit racing the last read
+    # (or our own repair) forces another check before this can hit.
+    receipt["checked"] = key
+
+
 def resolve_cli_path(binary: str, *, include_npm_global: bool = True) -> str | None:
     return _resolve_cli_path(
         binary,
@@ -837,6 +866,9 @@ def browse_favorites() -> dict:
 
 def load_config() -> V2Config:
     return V2Config.load()
+
+
+_DEFAULT_API_CONFIG_LOAD = load_config
 
 
 def config_recovery_notice(config: V2Config) -> Optional[str]:
@@ -2366,10 +2398,10 @@ def get_vibe_agents(
     include_archived: bool = False,
     user_context: Any = None,
 ) -> dict:
-    _ensure_builtin_default_agents()
-    user_context = resolve_resource_access_context(user_context)
     store = VibeAgentStore(track_changes=False)
     try:
+        _ensure_catalog_defaults(store)
+        user_context = resolve_resource_access_context(user_context)
         normalized_backend = validate_agent_backend(backend) if backend else None
         agents = store.list_agents(
             include_disabled=include_disabled,

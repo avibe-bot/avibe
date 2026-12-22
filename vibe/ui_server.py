@@ -680,7 +680,7 @@ def _current_origin() -> str:
     scheme = parsed.scheme
     netloc = parsed.netloc
 
-    config = _load_remote_access_config()
+    config = _load_remote_access_config(network_only=True)
     trusted_forwarded_origin = _trusted_forwarded_origin(default_scheme=scheme)
     if trusted_forwarded_origin and _trusted_public_origin_local_request(config):
         return trusted_forwarded_origin
@@ -997,8 +997,13 @@ def _ensure_csrf_cookie(response: Response) -> Response:
     return response
 
 
-def _load_remote_access_config(*, recover: bool = True) -> V2Config | None:
+_DEFAULT_CONFIG_LOAD = V2Config.load
+
+
+def _load_remote_access_config(*, recover: bool = True, network_only: bool = False):
     try:
+        if network_only and V2Config.load == _DEFAULT_CONFIG_LOAD:
+            return V2Config.read_network(recover=recover)
         if not recover:
             config_path = paths.get_config_path()
             if not config_path.exists():
@@ -2778,28 +2783,28 @@ def _auth_rate_limit_response():
 
 
 @app.before_request
-def start_api_request_timer():
+async def start_api_request_timer():
     if request.path.startswith("/api/"):
         g.api_request_started_at = time.perf_counter()
     return None
 
 
 @app.before_request
-def reject_disabled_model_hub_api():
+async def reject_disabled_model_hub_api():
     """Keep the unreleased Model Hub REST surface dormant by default."""
 
     from config.v2_config import is_model_hub_enabled
-    from core.handlers.model_hub.service import CONTRACT_VERSION
 
     if request.path.startswith("/api/models/") and not is_model_hub_enabled():
-        return jsonify(
-            {
-                "ok": False,
-                "contract_version": CONTRACT_VERSION,
-                "error": "feature_disabled",
-            }
-        ), 404
+        # The lazy service import can be cold on the first disabled request.
+        return await asyncio.to_thread(_disabled_model_hub_response)
     return None
+
+
+def _disabled_model_hub_response():
+    from core.handlers.model_hub.service import CONTRACT_VERSION
+
+    return jsonify({"ok": False, "contract_version": CONTRACT_VERSION, "error": "feature_disabled"}), 404
 
 
 def _migration_refusal():
@@ -2831,12 +2836,13 @@ def enforce_remote_access_cookie():
 
         g.authorization_context = instance_owner_context()
         return None
+    from vibe import remote_access
+
+    # Authorization refresh may update instance_kind. Keep its detached config;
+    # host checks without a session need only immutable network inputs.
+    cookie = request.cookies.get(remote_access.SESSION_COOKIE_NAME)
     non_recovering_status_read = request.method == "GET" and request.path == "/api/vault/agent/status"
-    config = (
-        _load_remote_access_config(recover=False)
-        if non_recovering_status_read
-        else _load_remote_access_config()
-    )
+    config = _load_remote_access_config(recover=not non_recovering_status_read, network_only=not cookie)
     if request.path == "/remote/claim/callback":
         # Never route a credential-bearing callback through ordinary login's `next` URL.
         from vibe.personal_claim_client import local_origin
@@ -2914,13 +2920,11 @@ def enforce_remote_access_cookie():
         return None
     if _remote_auth_exempt_path():
         return None
-    from vibe import remote_access
 
     if not config.remote_access.vibe_cloud.enabled:
         return jsonify({"ok": False, "error": "remote_access_disabled"}), 503
     if not config.remote_access.vibe_cloud.session_secret:
         return jsonify({"ok": False, "error": "remote_access_session_secret_missing"}), 503
-    cookie = request.cookies.get(remote_access.SESSION_COOKIE_NAME)
     if not storage_route and cookie and runtime.database_migration_in_progress():
         # The public SPA requires no principal. Do not grant access to private
         # readiness/progress on the strength of an unverified cookie.
@@ -3163,7 +3167,7 @@ def _require_runtime_record(context: Any, record: Any, *, not_found: tuple[dict[
 
 
 @app.before_request
-def enforce_instance_role_capabilities():
+async def enforce_instance_role_capabilities():
     if getattr(g, "mobile_device_route", False):
         return None
     if _remote_auth_exempt_path():
@@ -3579,7 +3583,7 @@ def protect_mutating_ui_requests():
 
 
 @app.after_request
-def prevent_desktop_enrollment_caching(response: Response) -> Response:
+async def prevent_desktop_enrollment_caching(response: Response) -> Response:
     if request.path == "/remote/claim/callback" or request.path.startswith(("/api/remote-access/claims", "/api/remote-access/rebind")):
         response.headers["Cache-Control"] = "no-store"
         response.headers["Referrer-Policy"] = "no-referrer"
@@ -3597,7 +3601,7 @@ def compress_materialized_api_response(response: Response) -> Response:
 
 
 @app.after_request
-def add_public_show_representation_vary(response: Response) -> Response:
+async def add_public_show_representation_vary(response: Response) -> Response:
     if not getattr(request._request.state, "public_show_representation_varies", False):
         return response
     for header in _PUBLIC_SHOW_REPRESENTATION_HEADERS:
@@ -3647,7 +3651,7 @@ def _answer_is_never_stored(response: Response) -> bool:
 
 
 @app.after_request
-def add_request_via_header(response: Response) -> Response:
+async def add_request_via_header(response: Response) -> Response:
     via = getattr(g, "remote_request_via", None)
     if via is not None and _answer_is_never_stored(response):
         response.headers[REQUEST_VIA_HEADER] = via
@@ -3655,7 +3659,7 @@ def add_request_via_header(response: Response) -> Response:
 
 
 @app.after_request
-def apply_api_cache_default(response: Response) -> Response:
+async def apply_api_cache_default(response: Response) -> Response:
     # Hooks run in reverse registration order: let the arrival-word hook see
     # the policy that will actually go to the client.
     if request.path.startswith("/api/"):
@@ -3664,7 +3668,7 @@ def apply_api_cache_default(response: Response) -> Response:
 
 
 @app.after_request
-def add_api_timing_headers(response: Response) -> Response:
+async def add_api_timing_headers(response: Response) -> Response:
     started_at = getattr(g, "api_request_started_at", None)
     if started_at is None:
         return response
@@ -3686,7 +3690,8 @@ def add_api_timing_headers(response: Response) -> Response:
         history_spans = getattr(g, "graph_history_spans", None)
         if history_spans is not None:
             stages_text += " history_statements=" + json.dumps(history_spans.log_fields(), separators=(",", ":"))
-        logger.warning(
+        await asyncio.to_thread(
+            logger.warning,
             "slow api request path=%s method=%s status=%s duration_ms=%.1f size=%s%s",
             request.path,
             request.method,
@@ -3699,7 +3704,7 @@ def add_api_timing_headers(response: Response) -> Response:
 
 
 @app.after_request
-def add_csrf_cookie(response: Response) -> Response:
+async def add_csrf_cookie(response: Response) -> Response:
     if getattr(g, "mobile_device_route", False):
         return response
     return _ensure_csrf_cookie(response)
@@ -4380,7 +4385,7 @@ def renew_remote_access_cookie(response: Response) -> Response:
     # authenticated action.
     if response.status_code >= 400:
         return response
-    config = _load_remote_access_config()
+    config = _load_remote_access_config(network_only=True)
     if config is None or not config.remote_access.vibe_cloud.session_secret:
         return response
     from vibe import remote_access
@@ -15306,7 +15311,7 @@ async def sessions_cancel_quota_continuation(session_id: str, delivery_id: str):
     from storage.state_switches import quota_auto_continue_enabled
     from vibe import internal_client
 
-    if not quota_auto_continue_enabled(_projects_engine()):
+    if not await asyncio.to_thread(lambda: quota_auto_continue_enabled(_projects_engine())):
         return jsonify({"ok": False, "code": "quota_auto_continue_disabled"}), 404
     try:
         result = await internal_client.cancel_quota_continuation(session_id, delivery_id)
@@ -15615,11 +15620,14 @@ async def sessions_queue_send_now(session_id: str, message_id: str):
 
     context = getattr(g, "authorization_context", None)
     if context is not None and not context.is_instance_owner:
-        with _projects_engine().connect() as conn:
-            if is_bot_session(conn, session_id):
-                row = message_deliveries.get_delivery(conn, message_id)
-                if not _queue_item_for_context(conn, session_id, row, context):
-                    return jsonify({"ok": False, "code": "not_found"}), 404
+        def allowed(conn):
+            if not is_bot_session(conn, session_id):
+                return True
+            row = message_deliveries.get_delivery(conn, message_id)
+            return _queue_item_for_context(conn, session_id, row, context)
+
+        if not await _session_db(lambda: _projects_engine().connect(), allowed):
+            return jsonify({"ok": False, "code": "not_found"}), 404
     try:
         result = await internal_client.send_now(
             session_id,
