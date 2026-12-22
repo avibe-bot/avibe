@@ -1498,6 +1498,12 @@ class ScheduledTaskService:
             self._begin_stop()
             raise
         self._running = True
+        if self.store.sqlite_backend is not None:
+            from storage.task_clock import seed_cron_clocks
+
+            seed = asyncio.create_task(self._run_runtime_sync(seed_cron_clocks, self.store.sqlite_backend.engine))
+            self._scheduler_event_tasks.add(seed)
+            seed.add_done_callback(self._scheduler_event_finished)
         if not self._supports_runtime_work_lanes():
             self._spawn_watch_store()
         else:

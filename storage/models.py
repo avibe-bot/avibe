@@ -551,6 +551,15 @@ run_definitions = Table(
     Index("ix_run_definitions_updated", "updated_at"),
 )
 
+task_clock = Table(
+    "task_clock", metadata,
+    Column("definition_id", String, primary_key=True),
+    Column("generation", String, nullable=False),
+    Column("cron", Text, nullable=False),
+    Column("timezone", String, nullable=False),
+    Column("through_utc", String, nullable=False),
+)
+
 # Runtime-owned: a full-row definition edit must not overwrite an active incident.
 command_failure_incidents = Table(
     "command_failure_incidents", metadata,
