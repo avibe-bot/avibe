@@ -403,16 +403,13 @@ mail_peer_refs = Table(
 
 mail_changes = Table(
     "mail_changes", metadata,
-    Column("id", String, primary_key=True),
-    Column("backend_origin", String, nullable=False),
-    Column("local_instance_id", String, nullable=False),
-    Column("instance_id", String, nullable=False),
-    Column("label", String, nullable=False),
-    Column("moved_label", String),
+    Column("backend_origin", String, primary_key=True),
+    Column("local_instance_id", String, primary_key=True),
+    Column("instance_id", String, primary_key=True),
+    Column("key_id", String, nullable=False),
+    Column("overflow", Integer, nullable=False),
     Column("state", String, nullable=False),
     Column("change_json", Text, nullable=False),
-    Index("ix_mail_changes_instance", "backend_origin", "local_instance_id", "state", "instance_id"),
-    Index("ix_mail_changes_moved", "backend_origin", "local_instance_id", "state", "moved_label"),
 )
 
 mail_outbox = Table(
@@ -426,29 +423,32 @@ mail_outbox = Table(
     Column("local_instance_id", String),
     Column("peer_json", Text),
     Column("target_id", String),
-    Column("target_label", String),
     Column("wire_parent", String),
     Column("wire_thread", String),
     Column("state", String, nullable=False),
     Column("reason", String),
-    Column("change_json", Text),
-    Index("ix_mail_outbox_state", "backend_origin", "local_instance_id", "state", "row_id"),
+    Index("ix_mail_outbox_state", "state", "backend_origin", "local_instance_id", "row_id"),
+    Index("ix_mail_outbox_target", "backend_origin", "local_instance_id", "target_id", "state"),
+    Index("ix_mail_outbox_accepted", "backend_origin", "local_instance_id", "state", "accepted_at"),
 )
 
 mail_held = Table(
     "mail_held", metadata,
-    Column("backend_origin", String, primary_key=True),
-    Column("local_instance_id", String, primary_key=True),
-    Column("recipient_key_id", String, primary_key=True),
-    Column("sender_id", String, primary_key=True),
-    Column("letter_id", String, primary_key=True),
+    Column("sequence", Integer, primary_key=True),
+    Column("backend_origin", String, nullable=False),
+    Column("local_instance_id", String, nullable=False),
+    Column("recipient_key_id", String, nullable=False),
+    Column("sender_id", String, nullable=False),
+    Column("letter_id", String, nullable=False),
     Column("sealed", LargeBinary, nullable=False),
     Column("change_json", Text, nullable=False),
-    Column("label", String, nullable=False),
     Column("state", String, nullable=False),
     Column("arrived_at", String, nullable=False),
+    Column("expires_at", String),
+    Index("ix_mail_held_recipient", "backend_origin", "local_instance_id", "recipient_key_id", "sender_id", "letter_id"),
     Index("ix_mail_held_sender", "backend_origin", "local_instance_id", "sender_id"),
-    Index("ix_mail_held_expiry", "backend_origin", "local_instance_id", "state", "arrived_at"),
+    Index("ix_mail_held_expiry", "backend_origin", "local_instance_id", "state", "expires_at"),
+    Index("ix_mail_held_ready", "backend_origin", "local_instance_id", "state", "sequence"),
 )
 
 # A short-lived reservation per open attempt, or a retry deadline per relay row.
@@ -475,6 +475,8 @@ mail_decisions = Table(
     Column("row_id", String),
     Column("sender_key_id", String, nullable=False),
     Column("charged_at", String),
+    Column("rejected_at", String),
+    Index("ix_mail_decisions_rejected", "backend_origin", "local_instance_id", "kind", "rejected_at"),
     Index("ix_mail_decisions_arrivals", "backend_origin", "local_instance_id", "sender_id", "sender_key_id", "charged_at"),
     Index("ix_mail_decisions_drops", "backend_origin", "local_instance_id", "action", "sender_id"),
 )

@@ -274,8 +274,8 @@ def _advance(record, *, open_source=None):
             conn.execute(mail_outbox.update().where(mail_outbox.c.state.in_(("waiting", "held")))
                          .values(state="failed", reason="pairing_reset"))
             conn.execute(mail_outbox.update().where(mail_outbox.c.backend_origin.is_not(None)).values(
-                backend_origin=None, local_instance_id=None, peer_json=None, target_id=None, target_label=None,
-                wire_parent=None, wire_thread=None, change_json=None))
+                backend_origin=None, local_instance_id=None, peer_json=None, target_id=None,
+                wire_parent=None, wire_thread=None))
             for table in (mail_addresses, mail_changes, mail_decisions, mail_held, mail_open_limits,
                           mail_peer_refs, mail_pins, mail_retired_keys):
                 conn.execute(table.delete())

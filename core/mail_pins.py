@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict, dataclass
-from uuid import uuid4
 
 from sqlalchemy import select
 from sqlalchemy.dialects.sqlite import insert
@@ -68,10 +67,8 @@ def validate_peer(peer: Peer, binding: Binding, local_label: str) -> None:
         raise MailError("directory_unusable")
 
 
-def blocked(conn: Connection, binding: Binding, peer: Peer) -> bool:
-    query = select(changes.c.id).filter_by(**asdict(binding), state="blocked")
-    return bool(conn.scalar(query.where(changes.c.instance_id == peer.instance_id)) or
-                conn.scalar(query.where(changes.c.moved_label == peer.label)))
+def blocked(conn: Connection, binding: Binding, instance_id: str) -> bool:
+    return conn.scalar(select(changes.c.state).filter_by(**asdict(binding), instance_id=instance_id)) == "blocked"
 
 
 def _pin(conn: Connection, binding: Binding, instance_id: str) -> Peer | None:
@@ -124,16 +121,22 @@ def check_pin(conn: Connection, binding: Binding, local_label: str, peer: Peer) 
     """After validation only. A block never pins or raises another question."""
     remember_local(conn, binding, local_label)
     change = snapshot(conn, binding, peer)
-    if blocked(conn, binding, peer):
+    state = conn.scalar(select(changes.c.state).filter_by(**asdict(binding), instance_id=peer.instance_id))
+    if state == "blocked":
         return change
-    if change.moved or (change.previous and change.previous.keys() != peer.keys()):
-        scope = asdict(binding)
-        raw = change.encode()
-        if not conn.scalar(select(changes.c.id).filter_by(**scope, state="pending", instance_id=peer.instance_id,
-                                                         change_json=raw)):
-            conn.execute(changes.insert().values(**scope, id=str(uuid4()), instance_id=peer.instance_id,
-                         label=peer.label, moved_label=peer.label if change.moved else None,
-                         state="pending", change_json=raw))
+    # A first contact under a reassigned address must not bypass the open
+    # question by renaming itself to a previously unseen address.
+    changed = change.previous.keys() != peer.keys() if change.previous else state == "pending"
+    if change.moved or changed:
+        ask(conn, change)
         return change
     _install(conn, change)
     return None
+
+
+def ask(conn: Connection, change: PinChange) -> None:
+    """Replace the display evidence, never the identity or its accumulated count."""
+    peer = change.current
+    facts = dict(key_id=peer.key_id, state="pending", change_json=change.encode())
+    conn.execute(insert(changes).values(**asdict(change.binding), instance_id=peer.instance_id,
+                 overflow=0, **facts).on_conflict_do_update(set_=facts))
