@@ -14889,6 +14889,12 @@ async def sessions_messages_create(session_id: str):
                 if refused is not None and refused.get("legacy_passthrough"):
                     # Released clients dispatch unmatched targets/options as ordinary input.
                     reserved_answer = None
+                    if refused.get('private_target'):
+                        # Dispatch the words only, without forwarding a hidden message reference.
+                        incoming_metadata.pop('quick_reply_for', None)
+                        message_kind = workbench_message_kind(payload, None)
+                        if reply is not None:
+                            reply.hint = None
                 elif refused is not None:
                     return {"_response": refused}
             # The notice action has its own durable identity. Ordinary sends take

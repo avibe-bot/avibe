@@ -52,15 +52,18 @@ A queue or ambiguous receipt keeps the split. A final retirement releases the
 newer display without inventing a user. A retryable composer rejection instead
 restores the newer display on the original row; reclaiming the same key
 re-pins the held version. Both rewrites require this Delivery's frozen head,
-no second owner reservation and no acknowledged or pending answer winner.
+no later transcript row from any author or route, no second owner reservation
+and no acknowledged or pending answer winner.
 A second reservation marks the head shared even if the input later retires.
 Replaying or reclaiming the original Delivery does not. If overtaken, suspension
 publishes once instead; reclaim keeps only the witness. A restored display
 and its immediate predecessor retain both original versions even after later
-speech. Unrevised questions still require ordinary freshness checks.
-Receipt, pending, clear, retirement and acceptance bookkeeping use savepoints;
-errors do not undo ordinary writes. Failed publication stays pending. The
-maintenance worker revisits at most 32 keys per pass, even after disable,
+speech. Bound answers to unrevised questions still require freshness checks.
+A plain tap on a discarded or non-transcript message sends only the words;
+a bound answer still gets a 404. Receipt, pending, clear, retirement and
+acceptance bookkeeping use savepoints. A statement failure is isolated, but
+a whole-transaction rollback must reach the caller. Failed publication stays
+pending. The maintenance worker revisits at most 32 keys per pass, even after disable,
 without resending anything or scanning historical messages. A successful
 terminal lookup proving that the source, branch or user link is gone closes
 the pending entry. A lookup failure leaves it retryable.
