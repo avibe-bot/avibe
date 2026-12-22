@@ -54,32 +54,45 @@ def _installed():
     return identity.install_candidate(identity.create_candidate())
 
 
-@pytest.mark.parametrize("state", ["current", "candidate", "cleared"])
+@pytest.mark.parametrize("state", ["current", "candidate", "both", "cleared"])
 def test_real_pair_to_different_instance_requires_consent_only_for_nonempty_slots(pairing_host, synthetic_slots, state):
     from vibe import remote_access
 
     assert remote_access.pair("key_A", "https://backend.test")["ok"]
+    stale_config = V2Config.load()
     old = identity.create_candidate() if state == "candidate" else _installed()
+    if state == "both":
+        old = identity.create_candidate()
     assert old.scope.instance_id == "inst_A"
     if state == "cleared":
         identity.clear_current(old)
     path = identity.mail_key_path()
     before = path.read_bytes()
     assert remote_access.pair("key_B", "https://backend.test")["ok"]
+    live_config = V2Config.load()
     if state == "cleared":
         live = identity.read_snapshot()
         with pytest.raises(identity.MailStateConflictError):
             identity.retire_foreign_slot()
         assert path.read_bytes() == before
     else:
+        expected_slot = old.current or old.candidate
+        assert expected_slot is not None
         for action in (identity.read_snapshot, identity.create_candidate):
             with pytest.raises(identity.MailForeignSlotError) as exc:
                 action()
-            assert synthetic_slots[0].sealed_slot not in repr(exc.value)
+            err = exc.value
+            assert (err.backend_origin, err.instance_id, err.key_id) == (
+                "https://backend.test", "inst_A", expected_slot.key_id,
+            )
+            for secret_or_meta in (err.backend_origin, err.instance_id, err.key_id, expected_slot.sealed_slot):
+                assert secret_or_meta not in str(err) and secret_or_meta not in repr(err)
         with pytest.raises(identity.MailStateConflictError):
             identity.clear_current(old)
-        assert path.read_bytes() == before and len(synthetic_slots) == 1
-        live = identity.retire_foreign_slot()
+        with pytest.raises(identity.MailStateConflictError):
+            identity.retire_foreign_slot(config=stale_config)
+        assert path.read_bytes() == before and len(synthetic_slots) == (2 if state == "both" else 1)
+        live = identity.retire_foreign_slot(config=live_config)
         assert live == identity.read_snapshot()
         assert json.loads(path.read_bytes())["instance_id"] == "inst_B"
     assert live.scope.instance_id == "inst_B" and live.current is live.candidate is None

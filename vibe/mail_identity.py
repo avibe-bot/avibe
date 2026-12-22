@@ -44,6 +44,15 @@ class MailIdentityUnavailableError(RuntimeError):
 class MailForeignSlotError(MailIdentityUnavailableError):
     """Valid nonempty state belongs to another pairing. Retiring it requires explicit consent."""
 
+    def __init__(self, *, backend_origin: str, instance_id: str, key_id: str):
+        super().__init__()
+        self.backend_origin = backend_origin
+        self.instance_id = instance_id
+        self.key_id = key_id
+
+    def __repr__(self) -> str:
+        return "MailForeignSlotError()"
+
 
 class MailStateConflictError(MailIdentityUnavailableError):
     """The caller must reconcile against a fresh snapshot before proceeding."""
@@ -187,8 +196,14 @@ def _foreign(scope: MailScope, slot: custody.MailSlot | None) -> bool:
 def _snapshot(scope: MailScope, raw: bytes | None) -> MailKeySnapshot:
     current, candidate = _slots(raw)
     # An empty file has no key to lose. Its original bytes still participate in CAS.
-    if _foreign(scope, current or candidate):
-        raise MailForeignSlotError()
+    foreign = current or candidate
+    if _foreign(scope, foreign):
+        assert foreign is not None
+        raise MailForeignSlotError(
+            backend_origin=foreign.backend_origin,
+            instance_id=foreign.instance_id,
+            key_id=foreign.key_id,
+        )
     binding = [scope.backend_origin, scope.instance_id, scope.pairing_epoch, scope.device_binding]
     revision = hashlib.sha256(json.dumps(binding, separators=(",", ":")).encode("ascii") + b"\0" + (raw or b"")).hexdigest()
     return MailKeySnapshot(scope, current, candidate, revision)
@@ -288,7 +303,10 @@ def read_snapshot(*, config: V2Config | None = None, db=None) -> MailKeySnapshot
 
 
 def retire_foreign_slot(*, config: V2Config | None = None) -> MailKeySnapshot:
-    """Only after consent to lose held letters for another binding. Call outside config_file_lock()."""
+    """Only after consent to lose held letters for another binding.
+
+    Pass ``config`` to tie consent to one live pairing. Call outside config_file_lock().
+    """
     with _registration_lock(), _locked_state(config) as (scope, _, raw):
         current, candidate = _slots(raw)
         if not _foreign(scope, current or candidate):
