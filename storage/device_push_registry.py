@@ -39,6 +39,20 @@ def _proven(binding):
     )
 
 
+def linked_push_device(conn, subscription, binding: str) -> str | None:
+    """A currently deliverable endpoint with its exact signed-in device attestation."""
+    from storage.device_functions import delivery_allowed
+
+    # Browser subscriptions may lack a client push ID. The signed logical
+    # device is mandatory; _proven also compares the nullable push IDs.
+    return conn.scalar(select(links.c.device_id).select_from(push.join(links, _proven(binding))).where(
+        push.c.id == subscription["id"], push.c.user_key == subscription["user_key"],
+        push.c.device_id == subscription["device_id"], push.c.endpoint == subscription["endpoint"],
+        push.c.auth == subscription["auth"], push.c.p256dh == subscription["p256dh"],
+        push.c.enabled == 1, delivery_allowed(),
+    ))
+
+
 def exact_native_target(conn, binding, subject, logical_id):
     """Never infer push identity from a label, login email, or another owner's endpoint."""
     from core.web_push import is_native_relay_subscription

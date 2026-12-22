@@ -15,6 +15,7 @@ from typing import Any, Mapping
 
 from sqlalchemy import literal_column, or_, select
 
+from storage.device_push_registry import linked_push_device
 from storage.web_push_cutover import may_dispatch
 from storage import messages_service, web_push_service
 from storage.agent_session_rows import WORKSPACE_NOTICE_SESSION_ID, WORKSPACE_NOTICE_UNREAD_METADATA_KEY
@@ -940,6 +941,62 @@ def _metadata_authorization_contexts(metadata: dict[str, Any]) -> dict[str, Auth
     }
 
 
+def _workspace_owner_metadata(conn: Any) -> dict[str, Any]:
+    """Resolve one authority, not every browser that can read this installation.
+
+    Ephemeral only: compare the entire grant again under the delivery lock.
+    Neither the creator marker nor a subscription's login role is a principal.
+    """
+    from core.handlers.mobile_health import live_owner
+    from storage import device_registry, remote_access_authorization_service as grants
+    from vibe import remote_access
+    from vibe.network_position import BindingState, binding_state
+
+    try:
+        config, _ = _load_notification_config()
+        state = binding_state(config)
+        if state is BindingState.UNBOUND:
+            return {WEB_PUSH_USER_KEY_METADATA: "local"}
+        if state is not BindingState.BOUND:
+            return {}
+        cloud = config.remote_access.vibe_cloud
+        if not cloud.enabled or not cloud.session_secret:
+            return {}
+        subject = live_owner(config)["owner_subject"]
+        if not subject:
+            return {}
+        # The issuer read may block across a reset or credential rotation.
+        latest, _ = _load_notification_config()
+        if binding_state(latest) is not BindingState.BOUND or latest.remote_access.vibe_cloud != cloud:
+            return {}
+        binding = remote_access.device_binding(config)
+        generation = grants.instance_binding_generation(
+            instance_id=cloud.instance_id, instance_kind=cloud.instance_kind, conn=conn,
+        )
+        if generation is None or device_registry.binding_retired(conn, binding):
+            return {}
+        account = grants.load_scoped_in_transaction(
+            conn, instance_id=cloud.instance_id, subject=subject, scope_kind="instance", scope_ref=cloud.instance_id,
+        )
+        context = remote_access.accepted_link_account_context(config, account, binding_gate=True)
+        if not (context and context.is_remote and context.is_instance_owner
+                and context.instance_access_source == "owner" and context.subject == subject):
+            return {}
+        key = f"remote:{subject}"
+        record = web_push_authorization_context_record(key, context)
+        if not record:
+            return {}
+        return {
+            WEB_PUSH_USER_KEY_METADATA: key,
+            WEB_PUSH_AUTHORIZATION_CONTEXTS_METADATA: [record],
+            "binding": binding,
+            "generation": generation,
+        }
+    except Exception:
+        logger.warning("web push: workspace owner authority unavailable")
+        return {}
+
+
 def _web_push_owner_metadata_for_message(
     conn: Any,
     message_id: str | None,
@@ -978,6 +1035,14 @@ def _web_push_owner_metadata_for_message(
     ):
         return None, {}
     session_id, result_insertion_order = agent_row[0], agent_row[1]
+    if session_id == WORKSPACE_NOTICE_SESSION_ID:
+        # The last-resort routes supply a creator field even when its value is
+        # empty. The general failure ladder also ends here but has no marker.
+        metadata = _parse_metadata(agent_row[3])
+        if (agent_row[2] == "notify" and metadata.get("event") == "backend_failure"
+                and metadata.get("replayed") is True and isinstance(metadata.get("workspace_creator_session_id"), str)):
+            return session_id, _workspace_owner_metadata(conn)
+        return session_id, {}
 
     user_rows = conn.execute(
         select(messages.c.metadata_json)
@@ -1011,6 +1076,21 @@ def _web_push_owner_metadata_for_message(
     except (TypeError, ValueError):
         return str(session_id), {}
     return str(session_id), metadata if isinstance(metadata, dict) else {}
+
+
+def _workspace_grant_current(conn, message_id, metadata, subscription, expected_device) -> bool:
+    """Revalidate the selected recipient; never reroute an in-flight payload."""
+    session_id, current = _web_push_owner_metadata_for_message(conn, message_id)
+    if session_id != WORKSPACE_NOTICE_SESSION_ID or not current or current != metadata:
+        return False
+    key = subscription["user_key"]
+    if key == "local":
+        # may_dispatch checks the current endpoint and its keys just before I/O.
+        return current.get(WEB_PUSH_USER_KEY_METADATA) == key
+    decision = _resolve_owner_authorization_decisions(current, allow_sync_retry=False).get(key)
+    if not decision or not decision.authorized or not expected_device:
+        return False
+    return linked_push_device(conn, subscription, current["binding"]) == expected_device
 
 
 def _web_push_user_keys_for_message(conn: Any, message_id: str | None) -> list[str]:
@@ -1480,7 +1560,8 @@ def _send_to_enabled_subscriptions(payload: dict[str, Any]) -> None:
                         user_key,
                     )
             authorized_keys = project_authorized_keys
-            if not authorized_keys and not _remote_access_enabled():
+            workspace = session_id == WORKSPACE_NOTICE_SESSION_ID
+            if not workspace and not authorized_keys and not _remote_access_enabled():
                 authorized_keys = ["local"] if web_push_service.has_enabled_user_key(conn, user_key="local") else []
             if authorized_keys == ["local"] and "local" not in attempt["owners"]:
                 attempt["owners"]["local"] = {
@@ -1552,12 +1633,18 @@ def _send_to_enabled_subscriptions(payload: dict[str, Any]) -> None:
                 )
                 return
             deliveries = []
+            linked_devices = {}
             seen_endpoints: set[str] = set()
             for user_key in authorized_keys:
                 for subscription in web_push_service.list_enabled(conn, user_key=user_key):
                     endpoint = subscription.get("endpoint")
                     if not isinstance(endpoint, str) or endpoint in seen_endpoints:
                         continue
+                    if workspace and user_key != "local":
+                        device = linked_push_device(conn, subscription, owner_metadata["binding"])
+                        if not device:
+                            continue
+                        linked_devices[endpoint] = device
                     seen_endpoints.add(endpoint)
                     deliveries.append((subscription, user_key))
         if not deliveries:
@@ -1577,6 +1664,12 @@ def _send_to_enabled_subscriptions(payload: dict[str, Any]) -> None:
         for subscription, delivery_owner in deliveries:
             with _owner_delivery_lock(delivery_owner):
                 with engine.connect() as conn:
+                    if workspace and not _workspace_grant_current(
+                        conn, payload.get("message_id"), owner_metadata, subscription,
+                        linked_devices.get(subscription["endpoint"]),
+                    ):
+                        logger.info("web push: workspace owner grant changed; skipping notification")
+                        continue
                     if not _message_still_unread(conn, payload.get("message_id")):
                         suppressed_read_count += 1
                         owner_suppressed_read_counts[delivery_owner] = (
