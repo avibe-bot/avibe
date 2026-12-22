@@ -7,8 +7,9 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from sqlalchemy import event
 
-from storage import inbox_questions, vault_service
+from storage import context_return, inbox_questions, vault_service
 from storage.models import agent_runs, messages, state_meta, vault_requests
+from tests.test_context_return import _save, _turn, engine, session, transcript  # noqa: F401
 from tests.test_inbox_perf import _seed_session
 from tests.test_vault_protected_bitcoin import capable_cohort  # noqa: F401
 from tests.test_vault_service import _create, vault  # noqa: F401
@@ -82,6 +83,24 @@ def test_vault_ancestor_requires_explicit_whiteboard_opt_in(vault, setting):
         origin, = vault_service.list_requests(conn, session='child')
         assert origin['id'] == request['id'] and 'raised_by_session_id' not in origin
         assert vault_service.list_requests(conn, session='parent') == []
+
+
+async def test_abandoned_human_input_no_longer_routes_a_child_vault_request_to_its_parent(engine, session, transcript):
+    empty = _save(engine, session)
+    await _turn(engine, transcript, session, 'abandoned')
+    with engine.begin() as conn:
+        _whiteboard(conn, '{"enabled":true}')
+        _chat(conn, 'child', 'background')
+        _run(conn, 'child', session, 'run')
+        request = vault_service.create_provision_request(conn, 'TEST_KEY', requester={'session_id': 'child'})
+        raised, = vault_service.list_requests(conn, session=session, user_context=MEMBER)
+        assert raised['id'] == request['id'] and raised['raised_by_session_id'] == 'child'
+
+    context_return.switch(engine, session, empty, save_present=True)
+    with engine.begin() as conn:
+        assert vault_service.list_requests(conn, session=session, user_context=MEMBER) == []
+        origin, = vault_service.list_requests(conn, session='child', user_context=MEMBER)
+        assert origin['id'] == request['id']
 
 
 def test_risen_bitcoin_summary_keeps_proof_private_and_explicit_viewer_cannot_inherit_owner(capable_cohort):

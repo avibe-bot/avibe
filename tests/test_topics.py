@@ -28,7 +28,7 @@ from storage.models import agents, message_deliveries, scope_settings, state_met
 from storage.session_delegations import turn_took_person_input
 from storage.read_only_query import ReadOnlyQueryError, run_read_only_query
 from tests.agent_core.fakes import assistant
-from tests.test_avibe_rooms import NOW, SID, reply, wake
+from tests.test_avibe_rooms import NOW, OWNER, SID, reply, wake
 from tests.test_im_bot_delivery import accept_start, app, store  # noqa: F401
 from tests.test_vibey_bot_reply import _Harness, _as_agent, bot, engine, published, session  # noqa: F401
 
@@ -66,6 +66,29 @@ def test_non_topic_labels_unchanged(platform):
         origin["channel_name"] = "Launch"
     rest = 'message=m' if card_room else 'channel="Launch" message=m in_reply=true'
     assert harness_source({"im_origin": origin}) == f'IM {platform} room={room} {rest} sender="Pat"<p> role=admin'
+
+
+def test_topic_binding_is_isolated_from_im_discovery_and_settings(store):
+    from core import chat_discovery
+    from core.bots import BotService
+    from storage.settings_service import StaleScopeAgentBindingError
+    from vibe import api
+
+    with BotService() as bots:
+        bots.ensure_main_bot()
+    db = store._service.engine
+    switch(db)
+    topic = TopicStore(db).create_topic("main", "private")["topic"]
+    tid = topic["id"]
+    assert not chat_discovery.list_chats("avibe")
+    assert not chat_discovery.delete_scope("avibe", tid, user_context=OWNER)["removed"]
+    assert not api.get_settings("avibe")["channels"]
+    api.save_settings({"platform": "telegram", "channels": {}}, user_context=OWNER)
+    with pytest.raises(StaleScopeAgentBindingError):
+        api.save_settings({"platform": "avibe", "channels": {tid: {}}}, user_context=OWNER)
+    with pytest.raises(StaleScopeAgentBindingError):
+        api.save_users({"platform": "avibe", "users": {tid: {"enabled": True}}}, user_context=OWNER)
+    assert destination(db, SID, parse_room(topic["room"]), None).channel_id == tid
 
 
 async def test_owner_line_and_real_tool_receipt_share_one_history(rooms, app, published):
