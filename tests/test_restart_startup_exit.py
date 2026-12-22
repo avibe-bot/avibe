@@ -94,6 +94,70 @@ def _child(tmp_path, script, *args):
     return result.stdout.splitlines(), exited
 
 
+@pytest.mark.parametrize("mode", ["vault", "desktop", "disabled"])
+def test_real_controller_config_never_starts_cold_imports_on_worker(tmp_path, mode):
+    # Running in pytest's interpreter would warm both overlapping module trees.
+    _child(tmp_path, """
+        import importlib.machinery, json, logging, os, threading
+        from pathlib import Path
+        from types import SimpleNamespace
+        os.environ['AVIBE_HOME'] = str(Path.cwd())
+        mode = sys.argv[2]
+        os.environ['AVIBE_DESKTOP_MANAGED_RUNTIME'] = '1' if mode == 'desktop' else '0'
+        import main
+        from config.v2_config import AgentsConfig, RuntimeConfig, SlackConfig, V2Config
+        from vibe.system_secrets import SystemSecretStore
+
+        config = V2Config(mode='self_host', version='v2', slack=SlackConfig(bot_token='', app_token=''),
+                          runtime=RuntimeConfig(default_cwd='.'), agents=AgentsConfig())
+        if mode != 'desktop':
+            key = config.slack.bot_token_ref = 'sys.im.slack.default.bot_token'
+            generation = config.slack.bot_token_generation = 'a' * 32
+            path = SystemSecretStore().path(key, generation)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(dict(schema_version=1, key=key, generation=generation,
+                                            envelope=dict(domain='system', key=key))))
+            if mode == 'disabled':
+                config.platforms.enabled = ['avibe']
+
+        cold, opened = [], []
+        def unseal(key, envelope):
+            opened.append((key, threading.current_thread() is threading.main_thread()))
+            return b'fixture'
+
+        class ObserveImports:
+            def find_spec(self, fullname, path, target=None):
+                if threading.current_thread() is not threading.main_thread():
+                    cold.append(fullname)
+                if fullname != 'vibe.api':
+                    return None
+                # Keep the real import graph cold. Replace only the avault
+                # transport once the actual API has finished loading.
+                spec = importlib.machinery.PathFinder.find_spec(fullname, path)
+                execute = spec.loader.exec_module
+                def install(api):
+                    execute(api)
+                    api.avault_supports_system_secrets = lambda: True
+                    api._avault_agent_manager = lambda: SimpleNamespace(
+                        ensure_running=lambda: None, serves_current_binary=lambda: False)
+                    api.avault_system_unseal = unseal
+                spec.loader.exec_module = install
+                return spec
+
+        assert 'vibe.api' not in sys.modules and 'core.controller' not in sys.modules
+        sys.meta_path.insert(0, ObserveImports())
+        controller, runtime = main._load_controller(config, logging.getLogger('startup'))
+        assert not cold, cold
+        assert controller is sys.modules['core.controller'].Controller
+        assert ('vibe.api' in sys.modules) == (mode == 'vault')
+        if mode == 'vault':
+            assert opened == [(key, False)] and runtime.slack.bot_token == 'fixture'
+            assert not config.slack.bot_token
+        else:
+            assert not opened
+    """, mode)
+
+
 @pytest.mark.parametrize("module", ["core.controller", "vibe.ui_server"])
 def test_optional_imports_are_cold_until_first_use(tmp_path, module):
     _child(tmp_path, """

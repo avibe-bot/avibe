@@ -279,6 +279,7 @@ class EventLoopWatchdog:
         self._code_labels.clear()
         self._indexed_modules.clear()
         self._own_queue.clear()
+        self._own_seen_count = 0
         self._unresolved_targets.clear()
 
     def _answer(self) -> None:

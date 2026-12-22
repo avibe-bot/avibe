@@ -268,8 +268,27 @@ def _load_controller(config: Any, logger: logging.Logger):
     """Overlap one fresh runtime config read with the main-thread import."""
     from concurrent.futures import ThreadPoolExecutor
 
-    from config import platform_registry, v2_compat  # noqa: F401 - preload worker dependencies
-    from vibe.system_secrets import controller_config
+    # Import on one thread: the API and controller enter native_sessions in
+    # opposite module-lock order. Even a plain desktop config resolves CLIs.
+    from config import credential_fields, platform_registry, v2_compat  # noqa: F401
+    from vibe import cli_paths, desktop_runtime, upgrade  # noqa: F401
+    from vibe.system_secrets import controller_config, controller_secret_fields
+
+    if controller_secret_fields(config):
+        # Preload code, not state: verification, rotation checks and unseal
+        # still run once against fresh inputs. Both agent and CLI paths can
+        # reload V2Config, including its optional Model Hub sections.
+        import ctypes  # noqa: F401
+        import psutil  # noqa: F401
+        from packaging import version  # noqa: F401
+        from core import avault_verification  # noqa: F401
+        from core.handlers.model_hub import capability_evidence, identifiers  # noqa: F401
+        from storage import lock, migrations  # noqa: F401
+        from vibe import api, avault_agent, backend_model_catalog  # noqa: F401
+        from vibe.model_hub_runtime import api_key_vendors, fetch_catalog  # noqa: F401
+        if os.name == "nt":
+            from ctypes import wintypes  # noqa: F401
+            from core.agent_core.tools import windows_files  # noqa: F401
 
     def resolve():
         started = time.monotonic()
