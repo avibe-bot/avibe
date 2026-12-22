@@ -117,6 +117,17 @@ def test_observed_tool_results_and_open_caller_are_facts_not_replayed_commands(m
         assert "private arguments" not in value.model_text
 
 
+def test_quota_cut_hints_at_a_fresh_delivery_scan(managers):
+    from core.runtime_work import RuntimeWorkLane
+
+    gate, _, _, _, _ = managers
+    turn, _ = asyncio.run(_activate(gate))
+    supervisor = gate.controller.runtime_work_supervisor = Mock()
+    _cut(gate, turn)
+    # The regular delivery scan still finds the wait if this hint is missed.
+    supervisor.notify.assert_called_once_with(RuntimeWorkLane.SESSION_DELIVERIES, reset_cursor=True)
+
+
 def test_failed_wake_preserves_all_terminal_effects_and_stop(managers, monkeypatch, caplog):
     from core.inbox_events import bus
 
