@@ -131,6 +131,89 @@ def test_two_way(homes):
     assert homes.pipes.calls["seal"] == 3  # One trial before first pin. Receipt already pinned the reply target.
 
 
+def test_reply_follows_author_not_reallocated_name(homes, monkeypatch):
+    homes.start()
+    original = homes.send()
+    homes.tick("Two")
+    parent, = homes.received()
+    service = homes.use("Two")
+    server = homes.relay
+    author = server.keys["One"]
+    server.keys["One"] = replace(author, label="new-name")
+    server.keys["Stranger"] = replace(server.keys["Two"], instance_id="Stranger", label="one")
+    server.registered["Stranger"] = server.devices["Stranger"] = uid()
+    selectors = []
+    dispatch = server.dispatch
+
+    def observe(caller, action, body):
+        if action == "lookup":
+            selectors.append(body)
+        return dispatch(caller, action, body)
+
+    monkeypatch.setattr(server, "dispatch", observe)
+    with pytest.raises(mail.MailError, match="not_found"):
+        service.send("ses_carol", None, "Re", "not mine", reply_to=parent.id)
+    assert not selectors
+    reply = service.send("ses_bob", None, "Re", "private answer", reply_to=parent.id)
+    assert reply.outcome == Outcome.ACCEPTED and reply.to_addr == "alice@new-name.avibe.email"
+    assert selectors == [{"instance_id": "One"}, {"instance_id": "One"}]
+    assert service.status("ses_bob", reply.letter_id) == reply
+    assert [r.to for r in server.rows.values()] == ["One"]
+    with pytest.raises(mail.MailError, match="not_found"):
+        service.send("ses_bob", Address("alice", "one"), "Re", "wrong address", reply_to=parent.id)
+    homes.use("One")
+    config = V2Config.load()
+    config.remote_access.vibe_cloud.public_url = "https://new-name-app.example.test"
+    config.save()
+    assert homes.tick("One") == State.READY
+    store = MailStore(homes.use("One").engine)
+    sent, = store.list_for("alice", sent=True)
+    assert sent.id == original.row_id
+    received, = store.read_unread("alice", 1, "ses_alice")
+    assert received.body == "private answer" and received.in_reply_to == sent.message_id
+    assert not server.rows
+
+
+def test_reply_missing_author_then_changed_key(homes):
+    homes.start()
+    homes.send()
+    homes.tick("Two")
+    parent, = homes.received()
+    service = homes.use("Two")
+    server = homes.relay
+    del server.registered["One"]
+    missing = service.send("ses_bob", None, "Re", "text", reply_to=parent.id)
+    assert missing.outcome == Outcome.NO_MAILBOX and missing.to_addr == parent.from_addr
+    homes.use("One")
+    identity.install_candidate(identity.create_candidate())
+    del server.keys["One"]
+    assert homes.tick("One", restart=True) == State.READY
+    homes.use("Two")
+    held = service.send("ses_bob", None, "Re", "text", reply_to=parent.id)
+    assert held.outcome == Outcome.HELD and held.to_addr == parent.from_addr and not server.rows
+    store = PeerMailStore(MailStore(service.engine), Binding("https://backend.test", "Two"), "two")
+    question, = _owner(store).questions()
+    assert question.instance_id == "One" and question.key_id == server.keys["One"].key_id
+
+
+def test_reply_from_pin_uses_instance_even_when_label_was_reassigned(homes, monkeypatch):
+    homes.start()
+    homes.send()
+    homes.tick("Two")
+    parent, = homes.received()
+    service = homes.use("Two")
+    server = homes.relay
+    server.keys["One"] = replace(server.keys["One"], label="elsewhere")
+    sent = service.send("ses_bob", Address("alice", "elsewhere"), "new", "new address")
+    assert sent.outcome == Outcome.ACCEPTED
+    monkeypatch.setattr(mail_exchange, "_SUBMIT_WAIT", 0)
+    reply = service.send("ses_bob", None, "Re", "text", reply_to=parent.id)
+    assert reply.outcome == Outcome.WAITING and reply.to_addr == "alice@elsewhere.avibe.email"
+    homes.tick("Two")
+    assert service.status("ses_bob", reply.letter_id).outcome == Outcome.ACCEPTED
+    assert [row.to for row in server.rows.values()] == ["One", "One"]
+
+
 def test_verified_interop(tmp_path, monkeypatch):
     path = os.environ.get("AVIBE_TEST_MAIL_AVAULT")
     if not path:
