@@ -6,10 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { WorkbenchEventHandlers } from '@/context/ApiContext';
 import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationContext';
 import { RouteSurfaceActiveContext } from '@/lib/routeSurfaceActivity';
-import {
-  normalizeSessionInfo,
-  OWNER_INSTANCE_CAPABILITIES,
-} from '@/lib/sessionInfo';
+import { OWNER_INSTANCE_CAPABILITIES } from '@/lib/sessionInfo';
 
 import { boardFeedApi, BoardFeedApiError } from './boardFeed';
 import { notifyLocalEnvelopeMutation } from './envelopesApi';
@@ -46,7 +43,7 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
-function makeWrapper(sessionWhiteboard: boolean, routeActive = true) {
+function makeWrapper(routeActive = true) {
   return function Wrapper({ children }: { children: ReactNode }) {
     return (
       <RouteSurfaceActiveContext.Provider value={routeActive}>
@@ -56,7 +53,6 @@ function makeWrapper(sessionWhiteboard: boolean, routeActive = true) {
             instanceKind: null,
             instanceRole: 'owner',
             capabilities: OWNER_INSTANCE_CAPABILITIES,
-            sessionWhiteboard,
           }}
         >
           {children}
@@ -76,32 +72,6 @@ async function flushMicrotasks() {
   await Promise.resolve();
   await Promise.resolve();
 }
-
-describe('session_whiteboard normalization', () => {
-  it('defaults to false/absent and preserves explicit true on local and authorized remote sessions', () => {
-    const localOff = normalizeSessionInfo({ remote: false });
-    expect(localOff.remote === false && localOff.session_whiteboard).toBeUndefined();
-
-    const localOn = normalizeSessionInfo({ remote: false, session_whiteboard: true });
-    expect(localOn.remote === false && localOn.session_whiteboard).toBe(true);
-
-    const remoteOn = normalizeSessionInfo({
-      remote: true,
-      authenticated: true,
-      email: 'owner@example.com',
-      authorization_state: 'current',
-      instance_role: 'owner',
-      capabilities: OWNER_INSTANCE_CAPABILITIES,
-      session_whiteboard: true,
-    });
-    expect(
-      remoteOn.remote &&
-        remoteOn.authenticated &&
-        remoteOn.authorization_state === 'current' &&
-        remoteOn.session_whiteboard,
-    ).toBe(true);
-  });
-});
 
 describe('boardFeedApi', () => {
   beforeEach(() => {
@@ -388,7 +358,7 @@ describe('useBoard', () => {
   });
 
   it('stays completely inert with zero requests and zero SSE subscriptions when session-whiteboard is off', () => {
-    const { result } = renderHook(() => useBoard(), { wrapper: makeWrapper(false) });
+    const { result } = renderHook(() => useBoard({ enabled: false }), { wrapper: makeWrapper() });
     expect(result.current.enabled).toBe(false);
     expect(result.current.bots).toEqual([]);
     expect(result.current.sessions).toEqual([]);
@@ -403,7 +373,7 @@ describe('useBoard', () => {
   ])('treats %s from GET /api/board as off and disconnects SSE', async (_label, response) => {
     mockApiFetch.mockResolvedValueOnce(response);
 
-    const { result } = renderHook(() => useBoard(), { wrapper: makeWrapper(true) });
+    const { result } = renderHook(() => useBoard({ enabled: true }), { wrapper: makeWrapper() });
     await waitFor(() => expect(mockDisconnect).toHaveBeenCalledTimes(1));
     expect(mockApiFetch).toHaveBeenCalledWith('/api/board', expect.anything());
     expect(result.current.enabled).toBe(false);
@@ -411,7 +381,7 @@ describe('useBoard', () => {
     expect(mockApiFetch).toHaveBeenCalledTimes(1);
   });
 
-  it('loads data when sessionWhiteboard is true and refreshes when a session starts running or changes state (within the 5 s ceiling)', async () => {
+  it('loads data when enabled is true and refreshes when a session starts running or changes state (within the 5 s ceiling)', async () => {
     vi.useFakeTimers();
     mockApiFetch
       .mockResolvedValueOnce(
@@ -462,7 +432,7 @@ describe('useBoard', () => {
         }),
       );
 
-    const { result } = renderHook(() => useBoard(), { wrapper: makeWrapper(true) });
+    const { result } = renderHook(() => useBoard({ enabled: true }), { wrapper: makeWrapper() });
     await act(flushMicrotasks);
     expect(result.current.enabled).toBe(true);
     expect(result.current.bots[0]!.sentence).toBe('在带 2.5');
@@ -502,7 +472,7 @@ describe('useBoard', () => {
       ),
     );
 
-    renderHook(() => useBoard(), { wrapper: makeWrapper(true) });
+    renderHook(() => useBoard({ enabled: true }), { wrapper: makeWrapper() });
     await act(flushMicrotasks);
     expect(mockApiFetch).toHaveBeenCalledTimes(1);
 
@@ -574,7 +544,7 @@ describe('useBoard', () => {
     );
 
     let routeActive = true;
-    const { rerender } = renderHook(() => useBoard(), {
+    const { rerender } = renderHook(() => useBoard({ enabled: true }), {
       wrapper: ({ children }: { children: ReactNode }) => (
         <RouteSurfaceActiveContext.Provider value={routeActive}>
           <InstanceAuthorizationContext.Provider
@@ -583,7 +553,6 @@ describe('useBoard', () => {
               instanceKind: null,
               instanceRole: 'owner',
               capabilities: OWNER_INSTANCE_CAPABILITIES,
-              sessionWhiteboard: true,
             }}
           >
             {children}
@@ -648,8 +617,8 @@ describe('useBoard', () => {
     );
 
     const { result } = renderHook(
-      () => ({ first: useBoard(), second: useBoard() }),
-      { wrapper: makeWrapper(true) },
+      () => ({ first: useBoard({ enabled: true }), second: useBoard({ enabled: true }) }),
+      { wrapper: makeWrapper() },
     );
 
     await waitFor(() => expect(result.current.first.enabled).toBe(true));
@@ -670,7 +639,7 @@ describe('useBoard', () => {
         }),
       );
 
-    const { result } = renderHook(() => useBoard(), { wrapper: makeWrapper(true) });
+    const { result } = renderHook(() => useBoard({ enabled: true }), { wrapper: makeWrapper() });
     await waitFor(() => expect(mockApiFetch).toHaveBeenCalledTimes(1));
     expect(result.current.enabled).toBe(false);
 
@@ -695,7 +664,7 @@ describe('useBoard', () => {
       }),
     );
 
-    const { result } = renderHook(() => useBoard(), { wrapper: makeWrapper(true) });
+    const { result } = renderHook(() => useBoard({ enabled: true }), { wrapper: makeWrapper() });
     await waitFor(() => expect(result.current.enabled).toBe(true));
     expect(result.current.total).toBe(331);
     expect(result.current.omitted).toBe(5);

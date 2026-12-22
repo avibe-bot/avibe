@@ -30,7 +30,6 @@ export type SessionInfo =
       instance_role?: 'owner';
       capabilities?: InstanceCapabilities;
       author_id?: string | null;
-      session_whiteboard?: boolean;
       revise_latest?: boolean;
     }
   | { remote: true; authenticated: false; authorization_refresh_required?: boolean }
@@ -58,8 +57,6 @@ export type SessionInfo =
       /** A digest of what this reader may read (``lib/accessDigest``), for
        *  servers that report it. */
       access_digest?: string;
-      /** True when the instance owner enabled the experimental session-whiteboard switch. */
-      session_whiteboard?: boolean;
       /** True when the instance owner enabled the experimental revise-latest switch. */
       revise_latest?: boolean;
     };
@@ -115,7 +112,6 @@ export const normalizeSessionInfo = (value: unknown): SessionInfo => {
       instance_role: 'owner',
       capabilities: OWNER_INSTANCE_CAPABILITIES,
       ...authorIdField(value.author_id),
-      ...(value.session_whiteboard === true ? { session_whiteboard: true } : {}),
       ...(value.revise_latest === true ? { revise_latest: true } : {}),
     };
   }
@@ -172,7 +168,6 @@ export const normalizeSessionInfo = (value: unknown): SessionInfo => {
       ? { session_expires_at: value.session_expires_at }
       : {}),
     ...(typeof value.access_digest === 'string' && value.access_digest ? { access_digest: value.access_digest } : {}),
-    ...(value.session_whiteboard === true ? { session_whiteboard: true } : {}),
     ...(value.revise_latest === true ? { revise_latest: true } : {}),
   };
 };

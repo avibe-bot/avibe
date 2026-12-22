@@ -359,7 +359,6 @@ describe('useArmedReply', () => {
                 instanceKind: null,
                 instanceRole: 'owner',
                 capabilities: OWNER_INSTANCE_CAPABILITIES,
-                sessionWhiteboard: true,
               }}
             >
               {children}

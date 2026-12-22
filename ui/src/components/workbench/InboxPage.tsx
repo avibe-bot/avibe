@@ -15,7 +15,6 @@ import type { InboxSession } from '../../context/ApiContext';
 import type { Bot } from '../../lib/bots';
 import { useLatestRef } from '../../lib/useLatestRef';
 import { InboxCard } from './InboxCard';
-import { LiveBoardMount } from '../board/LivePage';
 import { usePendingVaultRequestsList } from '../../context/PendingVaultRequestsContext';
 import { livePendingDeviceRequests, usePendingDeviceRequestsList } from '../../context/PendingDeviceRequestsContext';
 import { liveVaultRequests } from '../../lib/vaultPendingRequests';
@@ -247,12 +246,7 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
   const { enabled: hasBots, botForSession, displayName: botName } = useBots();
   const { preferences } = useNotificationPreferences();
   const { roster } = useBotRoster();
-  const {
-    capabilities,
-    sessionWhiteboard,
-  } = useInstanceAuthorization();
-  const [boardOpen, setBoardOpen] = useState(false);
-  const activeBoardOpen = Boolean(sessionWhiteboard && boardOpen);
+  const { capabilities } = useInstanceAuthorization();
   const {
     inboxSessions,
     unreadBySession,
@@ -648,24 +642,11 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
   return (
     <div
       ref={listRef}
-      data-live-inbox={sessionWhiteboard ? '' : undefined}
-      className={clsx(
-        'mx-auto flex w-full flex-col gap-4 sm:gap-6',
-        !sessionWhiteboard && 'max-w-4xl pb-2 md:pt-2',
-        sessionWhiteboard && (activeBoardOpen ? 'h-full' : 'pb-2 md:pt-2'),
-      )}
+      className="mx-auto flex w-full max-w-4xl flex-col gap-4 pb-2 sm:gap-6 md:pt-2"
     >
       {/* Header. A phone's tab page has none: the brand header and the tab bar say
           where you are, and Refresh rides at the end of the toolbar below. */}
-      <div
-        data-live-inbox-header={sessionWhiteboard ? '' : undefined}
-        data-live-inbox-chrome={sessionWhiteboard ? '' : undefined}
-        className={clsx(
-          'hidden flex-wrap items-center gap-4',
-          sessionWhiteboard && 'mx-auto w-full max-w-4xl',
-          !activeBoardOpen && 'md:flex',
-        )}
-      >
+      <div className="hidden flex-wrap items-center gap-4 md:flex">
         <div className="flex size-12 shrink-0 items-center justify-center rounded-2xl border border-mint/30 bg-mint/[0.08] text-mint-ink shadow-decor-md-mint">
           <Inbox className="size-5" />
         </div>
@@ -703,26 +684,7 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
         </div>
       </div>
 
-      {/* 现场 summary and expandable four-column board (behind session-whiteboard, default off):
-          closed summary sits first under the desktop header and above mobile search; opened,
-          takes over the desktop page (sidebar stays) or covers the full phone screen. */}
-      <LiveBoardMount open={activeBoardOpen} onOpenChange={setBoardOpen} />
-
-      {sessionWhiteboard ? (
-        <div
-          data-live-inbox-chrome=""
-          aria-hidden={activeBoardOpen || undefined}
-          inert={activeBoardOpen || undefined}
-          className={clsx(
-            'mx-auto flex w-full max-w-4xl flex-col gap-4 sm:gap-6',
-            activeBoardOpen && 'md:hidden',
-          )}
-        >
-          {inboxBody}
-        </div>
-      ) : (
-        inboxBody
-      )}
+      {inboxBody}
     </div>
   );
 };

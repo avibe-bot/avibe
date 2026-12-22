@@ -325,4 +325,37 @@ describe('local drafts and a sign-out', () => {
     expect(api!.getCachedSessionDraft('session-a')).toBeNull();
     expect(draftKeys()).toEqual([]);
   });
+
+  it('removes retired avibe.session-draft-reply.v1.* localStorage keys once when the drafts controller starts', async () => {
+    window.localStorage.setItem(
+      'avibe.session-draft-reply.v1.session-a',
+      JSON.stringify({ version: 1, generation: 1, reply: { subject: 'legacy question' } }),
+    );
+    window.localStorage.setItem(
+      'avibe.session-draft-reply.v1.session-b',
+      JSON.stringify({ version: 1, generation: 1, reply: { subject: 'another question' } }),
+    );
+    window.localStorage.setItem('avibe.unrelated.key', 'keep-me');
+
+    serve(() => accepted('', '2026-12-23T00:00:00Z'));
+    await mount();
+
+    expect(window.localStorage.getItem('avibe.session-draft-reply.v1.session-a')).toBeNull();
+    expect(window.localStorage.getItem('avibe.session-draft-reply.v1.session-b')).toBeNull();
+    expect(window.localStorage.getItem('avibe.unrelated.key')).toBe('keep-me');
+  });
+
+  it('does not throw at startup if removing a retired avibe.session-draft-reply.v1.* key fails', async () => {
+    window.localStorage.setItem('avibe.session-draft-reply.v1.session-a', '{"version":1}');
+    const removeSpy = vi.spyOn(Storage.prototype, 'removeItem').mockImplementation(() => {
+      throw new DOMException('Blocked', 'SecurityError');
+    });
+    try {
+      serve(() => accepted('', '2026-12-23T00:00:00Z'));
+      await mount();
+      expect(api).not.toBeNull();
+    } finally {
+      removeSpy.mockRestore();
+    }
+  });
 });
