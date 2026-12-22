@@ -80,7 +80,8 @@ def _wait_for_inflight_drain(timeout: float = 2.0) -> None:
             assert not thread.is_alive(), f"background refresh thread did not exit: {thread.name}"
 
 
-def test_version_poll_does_not_join_cold_or_stale_feeds_but_check_waits(monkeypatch):
+@pytest.mark.parametrize("startup", [False, True])
+def test_version_poll_waits_for_real_feeds_and_reuses_startup_reads(monkeypatch, startup):
     index_url = "https://example.test/releases.json"
     metadata_url = "https://example.test/pypi.json"
     monkeypatch.setenv("AVIBE_RELEASE_INDEX_URL", index_url)
@@ -106,41 +107,88 @@ def test_version_poll_does_not_join_cold_or_stale_feeds_but_check_waits(monkeypa
     def poll():
         return client.get("/api/version", base_url="http://127.0.0.1").get_json()
 
+    async def start():
+        await ui_server._start_startup_dependency_reconcile()
+        await ui_server._startup_dependency_reconcile_task
+
+    monkeypatch.setattr(ui_server, "_startup_dependency_reconcile_task", None)
+    monkeypatch.setattr(ui_server, "_UI_RUNTIME_ACTIVE", startup)
+    monkeypatch.setattr(ui_server, "_wait_for_ui_host_ready", lambda: asyncio.sleep(0))
+    monkeypatch.setattr(api, "reconcile_startup_dependencies", lambda: {"ok": True})
+    joined = threading.Event()
     with ThreadPoolExecutor(max_workers=1) as pool:
         try:
-            first = pool.submit(poll)
-            assert all(event.wait(12) for event in started.values()), calls
-            cold = first.result(timeout=2)
-            assert cold["latest"] is None and not cold["has_update"] and cold["error"] is None
-            assert pool.submit(poll).result(timeout=2)["latest"] is None
-        finally:
-            release.set()
-        _wait_for_inflight_drain()
-        assert poll()["latest"] == "3.2.6"
-        assert Counter(calls) == {index_url: 1, metadata_url: 1}
+            # Neither constructing the app client nor ASGI startup alone should
+            # check for updates. A serving Runtime schedules both feeds and exits.
+            pool.submit(asyncio.run, start()).result(timeout=3)
+            if startup:
+                assert all(event.wait(3) for event in started.values()), calls
+                flight = vibe_upgrade._remote_feed_inflight[("release_index", index_url)]
+                wait = flight.event.wait
 
-        # Age both entries to just under a day past their fresh expiry.
-        for cache in (vibe_upgrade._release_index_reads, vibe_upgrade._update_metadata_reads):
-            for url, (_, payload) in cache.items():
-                cache[url] = (time.monotonic() - 86390, payload)
-        release.clear()
-        for event in started.values():
-            event.clear()
-        try:
-            assert pool.submit(poll).result(timeout=2)["latest"] == "3.2.6"
-            assert all(event.wait(2) for event in started.values())
-            for event in started.values():
-                event.clear()
-            check = pool.submit(api.get_version_info, explicit=True)
-            assert started[metadata_url].wait(2)
-            assert not check.done()
+                def observe_wait(*args, **kwargs):
+                    joined.set()
+                    return wait(*args, **kwargs)
+
+                monkeypatch.setattr(flight.event, "wait", observe_wait)
+            else:
+                assert not calls
+            first = pool.submit(poll)
+            if startup:
+                assert joined.wait(10), "poll did not join the in-flight release index"
+            assert all(event.wait(10) for event in started.values()), calls
+            assert not first.done()
         finally:
             release.set()
-        assert check.result(timeout=2)["latest"] == "3.2.6"
-        assert Counter(calls) == {index_url: 2, metadata_url: 3}
+        cold = first.result(timeout=3)
+    _wait_for_inflight_drain()
+    for result in (cold, poll()):
+        assert result["latest"] == "3.2.6" and result["has_update"] and result["error"] is None
+    assert Counter(calls) == {index_url: 1, metadata_url: 1}
+
+
+@pytest.mark.parametrize("failure", ["network", "thread"])
+def test_failed_startup_warmup_is_quiet_and_immediately_retryable(monkeypatch, caplog, failure):
+    monkeypatch.delenv("VIBE_BUILD_METADATA_PATH", raising=False)
+    monkeypatch.delenv("AVIBE_DESKTOP_MANAGED_RUNTIME", raising=False)
+    attempts = []
+
+    def offline(req, timeout):
+        attempts.append(req.full_url)
+        raise urllib.error.URLError("offline")
+
+    def cannot_start(thread):
+        attempts.append(thread.name)
+        raise RuntimeError("no thread")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(vibe_upgrade.urllib.request, "urlopen", offline)
+        if failure == "thread":
+            patch.setattr(threading.Thread, "start", cannot_start)
+        vibe_upgrade.warm_version_feeds()
+        _wait_for_inflight_drain()
+    assert len(attempts) == 2
+    assert not vibe_upgrade._remote_feed_inflight
+    assert not [record for record in caplog.records if record.name == vibe_upgrade.logger.name and record.levelno > 10]
+
+    def recovered(req, timeout):
+        feed = _release_index if req.full_url == vibe_upgrade.get_release_index_url() else _pypi_metadata
+        return _FakeResponse(feed(("3.2.6",)))
+
+    monkeypatch.setattr(vibe_upgrade.urllib.request, "urlopen", recovered)
+    result = vibe_upgrade.get_latest_version_info("3.2.5", announced_only=True, listed_only=True)
+    assert result["latest"] == "3.2.6" and result["error"] is None
+
+
+@pytest.mark.parametrize("variable", ["VIBE_BUILD_METADATA_PATH", "AVIBE_DESKTOP_MANAGED_RUNTIME"])
+def test_startup_warmup_skips_source_and_desktop(monkeypatch, variable):
+    monkeypatch.setenv(variable, "1")
+    monkeypatch.setattr(threading.Thread, "start", lambda _: pytest.fail("unexpected feed thread"))
+    vibe_upgrade.warm_version_feeds()
 
 
 def test_unprompted_version_read_caches_pypi_metadata_within_ttl_and_expires(monkeypatch):
+    assert vibe_upgrade._REMOTE_FEED_STALE_WINDOW_SECONDS == 3600.0
     index_url = "https://example.test/releases.json"
     pypi_url = "https://example.test/pypi.json"
     monkeypatch.setenv("AVIBE_RELEASE_INDEX_URL", index_url)
