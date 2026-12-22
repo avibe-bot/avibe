@@ -169,6 +169,30 @@ async def test_optional_bookkeeping_fault_never_aborts_ordinary_writes(bot, path
     assert 'revision bookkeeping' in caplog.text
 
 
+@pytest.mark.parametrize('guard', [False, True])
+async def test_optional_read_failure_without_an_outer_write_is_isolated(question, monkeypatch, guard):
+    """A failed read must not look like loss of a transaction that never existed."""
+    from storage import message_revisions
+
+    def unavailable(conn):
+        # A plain missing-table failure leaves SQLite's SAVEPOINT open on
+        # ROLLBACK TO. Model a read fault that ends that savepoint instead.
+        conn.connection.driver_connection.rollback()
+        return conn.exec_driver_sql('SELECT * FROM missing_revision_setting').scalar()
+
+    engine, _ = question
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql('SELECT 1').scalar_one() == 1
+        assert not conn.connection.driver_connection.in_transaction
+        if guard:
+            monkeypatch.setattr(message_revisions, 'writer_generation', unavailable)
+            assert message_revisions.guard_replay(conn, SID) is True
+        else:
+            with message_revisions.optional(conn):
+                unavailable(conn)
+        assert conn.exec_driver_sql('SELECT 1').scalar_one() == 1
+
+
 @pytest.mark.parametrize('invalidate', [False, True])
 async def test_optional_bookkeeping_propagates_whole_transaction_rollback(question, invalidate):
     """Unlike a statement ABORT, a ROLLBACK has already undone the ordinary write."""
