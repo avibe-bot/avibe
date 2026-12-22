@@ -632,3 +632,51 @@ describe('locked voice surface GPU glow', () => {
     });
   });
 });
+
+describe('readHeldRevision wiring into hold-to-talk', () => {
+  it('forwards readHeldRevision through useHoldToTalk.sendMetadata and omits it when readHeldRevision is unset', async () => {
+    const onSend = vi.fn(() => true);
+    const { rerender } = renderComposer({ onSend });
+    await asrAvailable();
+    expect(hookMock.options!.sendMetadata).toBeUndefined();
+
+    let held: { message_id: string; revision: number } | null = { message_id: 'm1', revision: 1 };
+    rerender(view({ onSend, readHeldRevision: () => held }));
+    expect(hookMock.options!.sendMetadata?.()).toEqual({
+      held_revision: { message_id: 'm1', revision: 1 },
+    });
+
+    held = null;
+    expect(hookMock.options!.sendMetadata?.()).toBeUndefined();
+
+    // Metadata passed by useHoldToTalk rides untouched onto onSend.
+    await expect(
+      hookMock.options!.send('spoken', {
+        input: 'voice',
+        held_revision: { message_id: 'm1', revision: 1 },
+      }),
+    ).resolves.toBe(true);
+    expect(onSend).toHaveBeenCalledExactlyOnceWith('spoken', [], undefined, {
+      input: 'voice',
+      held_revision: { message_id: 'm1', revision: 1 },
+    });
+  });
+
+  it('swallows a throwing readHeldRevision so a hold press still sends its words without held_revision', async () => {
+    const onSend = vi.fn(() => true);
+    renderComposer({
+      onSend,
+      readHeldRevision: () => {
+        throw new Error('boom');
+      },
+    });
+    await asrAvailable();
+
+    expect(hookMock.options!.sendMetadata?.()).toBeUndefined();
+    await expect(hookMock.options!.send('spoken safely', VOICE_MESSAGE_METADATA)).resolves.toBe(true);
+    expect(onSend).toHaveBeenCalledExactlyOnceWith('spoken safely', [], undefined, {
+      input: 'voice',
+    });
+    expect('held_revision' in (onSend.mock.calls[0][3] as Record<string, unknown>)).toBe(false);
+  });
+});

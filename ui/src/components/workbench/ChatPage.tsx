@@ -798,6 +798,18 @@ export const ChatPage: React.FC = () => {
     if (!historicalWindowRef.current) return voiceContextFromMessages(messagesRef.current);
     return sessionId ? loadVoiceContext(api.listSessionMessages, sessionId) : undefined;
   }, [api, sessionId]);
+  // Held-revision witness for this chat's composer (hold-to-talk press and
+  // kept voice take Send click): the newest Bot message revision held right
+  // now, or null when the switch is off, the window is historical, or the
+  // newest Bot message carries no revision.
+  const readHeldRevision = useCallback(
+    (): HeldRevision | null =>
+      latestHeldBotRevision(messagesRef.current, {
+        reviseLatestEnabled,
+        historicalWindow: historicalWindowRef.current,
+      }),
+    [reviseLatestEnabled],
+  );
   const oldestLoadedIdRef = useRef<string | null>(null);
   const newestLoadedIdRef = useRef<string | null>(null);
   // Owned here but driven by the Transcript scroller (which reads/writes it in
@@ -3030,10 +3042,13 @@ export const ChatPage: React.FC = () => {
       // brings it (usePendingSends). Quick-reply clicks tag the row with the
       // agent message they answer, so the choice can be derived on reload.
       const clientId = newClientMessageId();
-      // Held-revision witness: set in two places only — quick-reply taps
-      // (`metadata.held_revision`) and typed composer sends (newest Bot message
-      // revision held at this click; omitted for voice, historical windows,
-      // switch off, or when that row has no revision).
+      // Held-revision witness: quick-reply taps, hold-to-talk presses, and kept
+      // voice sends carry explicit `metadata.held_revision` captured when the
+      // user began to answer (voice sends without one — e.g. nothing captured
+      // at press — omit it and never fall back to newest at send time); typed
+      // composer sends read the newest Bot message held at this click. Omitted
+      // when `revise_latest` is off, in a historical window, or when that row
+      // carries no revision.
       let heldRevision: HeldRevision | null = null;
       if (reviseLatestEnabled) {
         const explicitHeld = parseHeldRevision(metadata?.held_revision);
@@ -5033,6 +5048,7 @@ export const ChatPage: React.FC = () => {
           key={sessionId}
           composerRef={composerRef}
           readVoiceContext={readVoiceContext}
+          readHeldRevision={readHeldRevision}
           onSend={handleComposerSend}
           onStop={isBotTarget && !canManageBots ? undefined : stopMessage}
           busy={working}

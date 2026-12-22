@@ -430,14 +430,29 @@ describe('ChatPage revise-latest sends (held_revision + seen_revisions)', () => 
       revision: 2,
     });
 
-    // 2. Voice send -> omits held_revision.
+    // 2. Voice send without captured held_revision (nothing captured at press) -> omits held_revision (never falls back to newest).
     mocks.apiFetch.mockClear();
     await act(async () => {
-      await mocks.composer!.onSend('Spoken reply', [], [], { input: 'voice' });
+      await mocks.composer!.onSend('Spoken reply without press held', [], [], { input: 'voice' });
     });
     const voiceBody = postedMessagesBody(0);
     expect((voiceBody.metadata as Record<string, unknown>).input).toBe('voice');
     expect('held_revision' in (voiceBody.metadata as Record<string, unknown>)).toBe(false);
+
+    // 2b. Voice send carrying press-captured held_revision -> keeps that version even when a newer revision is loaded.
+    mocks.apiFetch.mockClear();
+    await act(async () => {
+      await mocks.composer!.onSend('Spoken reply with press held', [], [], {
+        input: 'voice',
+        held_revision: { message_id: 'm1', revision: 1 },
+      });
+    });
+    const voiceHeldBody = postedMessagesBody(0);
+    expect((voiceHeldBody.metadata as Record<string, unknown>).input).toBe('voice');
+    expect((voiceHeldBody.metadata as Record<string, unknown>).held_revision).toEqual({
+      message_id: 'm1',
+      revision: 1,
+    });
 
     // 3. Newest Bot message withdrawn -> still sends its revision like any other.
     mocks.apiFetch.mockClear();
