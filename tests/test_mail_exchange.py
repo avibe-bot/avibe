@@ -1,11 +1,14 @@
 """Two real stores and identities, deterministic lost answers at the HTTP boundary."""
 
 import asyncio
+import http.client
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from datetime import timedelta
@@ -24,7 +27,7 @@ from core.mail_relay import Failure, Receipt, Relay, RelayError
 from core.runtime_work import RuntimeWorkLane, RuntimeWorkSupervisor
 from storage import models
 from storage.db import get_cached_sqlite_engine
-from tests.mail_relay_double import Pipes, RelayDouble, key_id, uid
+from tests.mail_relay_double import Connection, Pipes, RelayDouble, key_id, uid
 from tests.test_mail import _seed
 from tests.test_mail_peer import _owner
 from vibe import mail_custody as custody, mail_identity as identity
@@ -538,6 +541,77 @@ async def test_runtime_lane_poll_and_stop(homes):
         work.stop()
         await supervisor.stop()
     assert work.service.stop.is_set()
+
+
+def test_stop_interrupts_a_one_byte_per_second_pull_and_replays(homes, monkeypatch):
+    homes.start()
+    homes.send()
+    service = homes.use("Two")
+    work = ExchangeWork(service.engine, None)
+    work.service = service
+    homes.relay.advance(33)  # Beyond even the longest jittered poll.
+    started, done = threading.Event(), threading.Event()
+    reader, writer = socket.socketpair()
+    original = Connection.request
+
+    with reader, writer, ThreadPoolExecutor(max_workers=2) as pool:
+        def drip(data):
+            headers, body = data.split(b"\r\n\r\n", 1)
+            writer.sendall(headers + b"\r\n\r\n")
+            for byte in body:
+                writer.sendall(bytes([byte]))
+                started.set()
+                if done.wait(1):
+                    return
+
+        def request(conn, method, path, data, headers):
+            original(conn, method, path, data, headers)
+            assert path.endswith("/pull")
+            pool.submit(drip, conn.data)
+
+        def response(conn):
+            result = http.client.HTTPResponse(reader)
+            result.begin()
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Connection, "connect", lambda conn: setattr(conn, "sock", reader))
+            patch.setattr(Connection, "request", request)
+            patch.setattr(Connection, "getresponse", response)
+            worker = pool.submit(work._tick)
+            try:
+                assert started.wait(3) and not worker.done()
+                work.stop()
+                worker.result(timeout=1)
+            finally:
+                done.set()
+                writer.close()
+    assert not homes.received() and not homes.relay.calls["ack"]
+    homes.relay.advance(121)
+    homes.tick("Two", restart=True)
+    homes.tick("Two")
+    assert len(homes.received()) == 1 and not homes.relay.rows
+
+
+def test_stop_interrupts_connect_before_sending(homes, monkeypatch):
+    service = homes.use("One")
+    work = ExchangeWork(service.engine, None)
+    work.service = service
+    started, ended = threading.Event(), threading.Event()
+
+    def connect(conn):
+        started.set()
+        if conn.interrupted.wait(3):
+            ended.set()
+        raise TimeoutError
+
+    monkeypatch.setattr(Connection, "connect", connect)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        worker = pool.submit(work._tick)
+        assert started.wait(3)
+        work.stop()
+        worker.result(timeout=1)
+        assert ended.wait(1) and not homes.relay.calls
 
 
 def test_release_rejection_ends_locally(homes):

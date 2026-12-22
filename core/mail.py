@@ -11,7 +11,7 @@ from ipaddress import ip_address
 from typing import Iterator, Sequence
 from urllib.parse import urlsplit
 
-from sqlalchemy import and_, func, select, union_all
+from sqlalchemy import and_, case, func, select, union_all
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection, Engine
 
@@ -126,6 +126,22 @@ class Envelope:
 @dataclass(frozen=True, kw_only=True)
 class Letter(Envelope):
     body: str
+
+
+RELAY_NOTES = frozenset({"no_such_bot", "unverified_sender", "unreadable", "expired", "key_replaced"})
+
+
+def outbox_end(reason: str | None, *, first_rejection: bool = False) -> dict:
+    """End one or many rows without claiming a possibly accepted send never happened.
+
+    Only an acceptance, a failure note or a definitive rejection of the first
+    dispatch answers for the letter. Evaluate local ends per row under the writer.
+    """
+    if reason is None:
+        return dict(state="accepted", reason=None)
+    if reason not in RELAY_NOTES and not (first_rejection and reason in ("mailbox_full", "no_mailbox")):
+        reason = case((mail_outbox.c.attempted_at.is_not(None), "not_confirmed"), else_=reason)
+    return dict(state="failed", reason=reason)
 
 
 @dataclass(frozen=True)

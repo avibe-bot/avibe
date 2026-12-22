@@ -9,7 +9,7 @@ import re
 import socket
 import threading
 import time
-from concurrent.futures import Future, InvalidStateError
+from concurrent.futures import CancelledError, Future, InvalidStateError
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Callable, Literal
@@ -196,12 +196,35 @@ def _read(response: http.client.HTTPResponse, cap: int, deadline: float) -> _Obj
     return obj
 
 
+class RelayStop(threading.Event):
+    """One service generation; the serialized lane owns at most one live call."""
+
+    def __init__(self):
+        super().__init__()
+        self._guard = threading.Lock()
+        self._abort = None
+
+    def on_stop(self, abort) -> None:
+        with self._guard:
+            if not self.is_set() or abort is None:
+                self._abort = abort
+                return
+        abort()  # Stop raced registration of the next wait.
+
+    def set(self) -> None:
+        with self._guard:
+            super().set()
+            abort, self._abort = self._abort, None
+        if abort:
+            abort()
+
+
 def _connect(origin: str, deadline: float, handoff: Future) -> None:
     # getaddrinfo and a proxy's CONNECT header loop have no total timeout.
     # Bound even a stuck resolver to one worker. It never receives the device
     # secret, a request, or a callback that could dispatch after cancellation.
     try:
-        conn, host = _dial(origin, deadline)
+        conn, host = _dial(origin, deadline, handoff)
     except Exception:
         conn = None
     finally:
@@ -216,16 +239,17 @@ def _connect(origin: str, deadline: float, handoff: Future) -> None:
             conn.close()
 
 
-def _dial(origin: str, deadline: float):
+def _dial(origin: str, deadline: float, handoff: Future):
     target, _ = remote_access._normalize_pairing_backend_url(origin)
     proxy = remote_access._validated_backend_proxy_url(origin)
     if not target or target.base_url != origin or (target.requires_proxy and not proxy):
         raise RelayError(Failure.NETWORK)
     for conn in remote_access._validated_backend_connections(target, 5.0, proxy):
-        if time.monotonic() >= deadline:
+        if handoff.cancelled() or time.monotonic() >= deadline:
             conn.close()
             break
         conn.set_debuglevel(0)
+        handoff.add_done_callback(lambda future, c=conn: _interrupt(c.sock) if future.cancelled() and c.sock else None)
         try:
             conn.connect()
         except (OSError, http.client.HTTPException):
@@ -235,10 +259,11 @@ def _dial(origin: str, deadline: float):
     raise RelayError(Failure.NETWORK)
 
 
-def _connection(origin: str, deadline: float):
+def _connection(origin: str, deadline: float, stop: RelayStop):
     if not _CONNECTING.acquire(blocking=False):
         raise RelayError(Failure.NETWORK)
     handoff = Future()
+    stop.on_stop(handoff.cancel)
     try:
         threading.Thread(target=_connect, args=(origin, deadline, handoff), daemon=True).start()
     except RuntimeError:
@@ -246,6 +271,8 @@ def _connection(origin: str, deadline: float):
         raise RelayError(Failure.NETWORK) from None
     try:
         return handoff.result(timeout=max(0, deadline - time.monotonic()))
+    except CancelledError:
+        raise RelayError(Failure.NETWORK) from None
     except TimeoutError:
         if not handoff.cancel():
             handoff.result()[0].close()
@@ -264,13 +291,14 @@ def _interrupt(sock) -> None:
 class Relay:
     """One admitted service step. Fence again after DNS/TLS and before sending any credential."""
 
-    def __init__(self, credentials: tuple[str, str, str], check: Callable[[], None], *, limits=None):
+    def __init__(self, credentials: tuple[str, str, str], check: Callable[[], None], *, limits=None, stop=None):
         origin, instance, secret = credentials
         self.origin = custody.validate_backend_origin(origin)
         self.prefix = f"/api/v1/instances/{custody.validate_instance_id(instance)}/mail/"
         _require(re.fullmatch(r"[\x21-\x2b\x2d-\x7e]{1,512}", secret))
         self.secret = secret
         self.check = check
+        self.stop = stop if stop is not None else RelayStop()
         self.limits: dict[str, float] = {} if limits is None else limits
 
     def available(self, bucket: str) -> bool:
@@ -286,6 +314,8 @@ class Relay:
             if exc.code == Failure.LIMIT:
                 self.limits[bucket] = mail._now().timestamp() + (exc.retry_after or 30)
             raise
+        finally:
+            self.stop.on_stop(None)
 
     def _request(self, action: str, payload=None):
         method = action.upper() if action in ("get", "put", "delete") else "POST"
@@ -295,8 +325,10 @@ class Relay:
         _require(not data or len(data) <= cap)
         deadline = time.monotonic() + (_PULL_DEADLINE if action == "pull" else _DEADLINE)
         self.check()
-        conn, host = _connection(self.origin, deadline)
+        conn, host = _connection(self.origin, deadline, self.stop)
         try:
+            # Keep the socket even after getresponse() detaches it from conn.
+            self.stop.on_stop(lambda sock=conn.sock: _interrupt(sock))
             self.check()  # Not a network failure: preserve identity and admission errors.
             remaining = deadline - time.monotonic()
             if remaining <= 0:

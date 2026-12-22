@@ -25,7 +25,7 @@ from core.mail import Address, MailError, MailStore
 from core.mail_exchange_work import read_marker
 from core.mail_peer import Opened, PeerMailStore, Wait
 from core.mail_pins import Binding, Peer
-from core.mail_relay import BATCH, PULL_BYTES, Failure, Receipt, Relay, RelayError, Row
+from core.mail_relay import BATCH, PULL_BYTES, Failure, Receipt, Relay, RelayError, RelayStop, Row
 from storage.device_registry import pairing_retired
 from storage.lock import MigrationFileLock, MigrationLockTimeout
 from storage.models import state_meta
@@ -200,7 +200,7 @@ class _Round:
         self.binding = Binding(origin, instance)
         self.store = PeerMailStore(MailStore(self.engine, self.config), self.binding, self.label)
         self.marker = _Marker.read(self.engine, self.binding)
-        self.relay = Relay(credentials, self.check, limits=exchange.limits)
+        self.relay = Relay(credentials, self.check, limits=exchange.limits, stop=exchange.stop)
         self.state = State.READY
         self.attested = False
         self.submission: Result | None = None
@@ -243,6 +243,8 @@ class _Round:
 
     def work(self, kind: str, operation: Callable, *args, item="") -> bool:
         """Isolate work, not admission. Only live scope/identity failures stop the round."""
+        if self.exchange.stop.is_set():
+            raise _Pause(State.OFF)
         delays = self.exchange.delays
         key = kind, item
         until, count = delays.get(key, (0, 0))
@@ -601,8 +603,7 @@ class _Round:
                     # A prior dispatch could have succeeded despite a lost reply.
                     if status.attempted_at and exc.code == Failure.FULL:
                         raise
-                    reason = Outcome.NOT_CONFIRMED.value if status.attempted_at else exc.code.value
-                    self.commit(self.store.finish, letter_id, reason=reason)
+                    self.commit(self.store.finish, letter_id, reason=exc.code.value, first_rejection=not status.attempted_at)
                     return
                 if attempt:
                     raise
@@ -644,8 +645,7 @@ class _Round:
     def expire_one(self, letter_id: str) -> None:
         status = self.store.status(letter_id)
         if status and status.state == "waiting" and mail._now() >= datetime.fromisoformat(status.waiting_since) + _TTL:
-            reason = Outcome.NOT_CONFIRMED if status.attempted_at else Outcome.GIVEN_UP
-            self.commit(self.store.finish, letter_id, reason=reason.value)
+            self.commit(self.store.finish, letter_id, reason=Outcome.GIVEN_UP.value)
 
     def expire(self) -> None:
         for letter_id, _ in self.store.pending(limit=20):
@@ -716,7 +716,7 @@ class MailExchange:
 
     def __init__(self, engine: Engine):
         self.engine = engine
-        self.stop = threading.Event()
+        self.stop = RelayStop()
         self.submitting = threading.Event()
         self.resume = False
         self.requires_lease = runtime.service_instance_lock_attached_to_process()
@@ -823,11 +823,18 @@ class MailExchange:
             MailStore(self.engine).caller(session_id)
             self.submitting.set()
             try:
-                with MigrationFileLock(get_state_dir() / "mail-exchange.lock", timeout_seconds=_SUBMIT_WAIT):
-                    result = self._cycle((session_id, address, subject, body, reply_to))
-                    return result or Result(Outcome.UNAVAILABLE)
-            except MigrationLockTimeout:
-                return _Round(self).from_pin(session_id, address, subject, body, reply_to)
+                deadline = time.monotonic() + _SUBMIT_WAIT
+                while not self.stop.is_set():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return _Round(self).from_pin(session_id, address, subject, body, reply_to)
+                    try:
+                        with MigrationFileLock(get_state_dir() / "mail-exchange.lock", timeout_seconds=min(.1, remaining)):
+                            result = self._cycle((session_id, address, subject, body, reply_to))
+                            return result or Result(Outcome.UNAVAILABLE)
+                    except MigrationLockTimeout:
+                        continue
+                return Result(Outcome.UNAVAILABLE)
             finally:
                 self.submitting.clear()
         except MailError as exc:

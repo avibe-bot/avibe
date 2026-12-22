@@ -108,9 +108,21 @@ class PeerMailStore:
             c = outbox.c
             other = (c.backend_origin != self.binding.backend_origin) | (c.local_instance_id != self.binding.local_instance_id)
             conn.execute(outbox.update().where(c.state.in_(("held", "waiting")), other).values(
-                state="failed", reason="pairing_reset", backend_origin=None, local_instance_id=None,
+                **mail.outbox_end("pairing_reset"), backend_origin=None, local_instance_id=None,
                 peer_json=None, target_id=None, wire_parent=None, wire_thread=None))
             remember_local(conn, self.binding, self.local_label)
+
+    def _open_budget(self, conn: Connection, now: datetime) -> Wait | None:
+        expiry = limits.c.expires_at
+        blocked = conn.scalar(select(expiry).filter_by(**asdict(self.binding), kind="open").where(
+            expiry > now.isoformat(), expiry <= (now + timedelta(minutes=1)).isoformat(),
+        ).order_by(expiry.desc()).limit(1).offset(OPENS_PER_MINUTE - 1))
+        return Wait(datetime.fromisoformat(blocked)) if blocked else None
+
+    def open_budget(self) -> Wait | None:
+        """Before taking another relay lease. Only reserve_open spends the budget."""
+        with self.store._connection() as conn:
+            return self._open_budget(conn, mail._now())
 
     def reserve_open(self, relay_row_id: str) -> Wait | None:
         """Before every helper call, even for malformed rows. No refund on failure."""
@@ -123,11 +135,10 @@ class PeerMailStore:
                 conn.execute(rows.where(expiry <= now.isoformat()))
                 conn.execute(rows.where(expiry > (now + window).isoformat()))
             blocked = conn.scalar(select(expiry).filter_by(**scope, kind="wait", entry_id=relay_row_id))
-            if not blocked:
-                blocked = conn.scalar(select(expiry).filter_by(**scope, kind="open")
-                                      .order_by(expiry.desc()).limit(1).offset(OPENS_PER_MINUTE - 1))
             if blocked:
                 return Wait(datetime.fromisoformat(blocked))
+            if wait := self._open_budget(conn, now):
+                return wait
             conn.execute(limits.insert().values(**scope, kind="open", entry_id=str(uuid4()),
                                                 expires_at=(now + timedelta(minutes=1)).isoformat()))
             return None
@@ -170,7 +181,7 @@ class PeerMailStore:
             conn.execute(decisions.insert().values(**identity, sender_key_id=opened.sender_key_id,
                          action=result.action, reason=result.reason,
                          row_id=result.row_id, local_instance_id=self.binding.local_instance_id, charged_at=charged_at,
-                rejected_at=now.isoformat() if result.action == "refused" else None))
+                         rejected_at=now.isoformat() if result.action == "refused" else None))
             return result
 
     def _admit(self, conn: Connection, opened: Opened, peer: Peer, content: bytes, sealed: bytes, now: datetime) -> Decision:
@@ -266,51 +277,71 @@ class PeerMailStore:
             self._end_hold(conn, hold, result)
             return result
 
+    def preflight(self, session_id: str, address: Address, subject: str, body: str,
+                  *, reply_to: str | None = None) -> None:
+        """Reject locally invalid submissions before lookup. Does not reserve a send."""
+        with self.store._connection() as conn:
+            self._draft(conn, session_id, address, subject, body, reply_to, None)
+
+    def _draft(self, conn: Connection, session_id: str, target: Address, subject: str, body: str,
+               reply_to: str | None, peer: Peer | None) -> tuple[Envelope, str, str | None, str | None]:
+        sender = mail._sender(conn, session_id)
+        to_bot = target.bot
+        if peer is None and target.label in ("local", self.local_label):
+            raise MailError("not_this_instance")
+        # Before lookup only sender-wide and already known reply facts
+        # are authoritative. Never infer a current instance from its label.
+        scope = asdict(self.binding)
+        if peer is not None:
+            if blocked(conn, self.binding, peer.instance_id):
+                raise MailError(mail_holds.BLOCKED)
+            scope = _ref_scope(self.binding, peer.instance_id)
+        exchanged = select(refs.c.row_id).filter_by(**scope).where(refs.c.row_id == letters.c.id).exists()
+        now = mail._now()
+        hops = mail._inherited_hops(conn, session_id, now, peer_match=exchanged if peer is not None else None)
+        uid = ulid(now)
+        message_id = f"{uid}@{self.local_label}.avibe.email"
+        parent_id = wire_parent = None
+        thread_id = wire_thread = message_id
+        if reply_to is not None:
+            parent = conn.execute(select(
+                letters.c.hops, letters.c.message_id, letters.c.peer_message_id, letters.c.thread_id,
+            ).where(
+                exchanged, letters.c.id == reply_to, letters.c.route == "incoming", letters.c.to_bot == sender,
+            )).first()
+            if parent is None:
+                raise LookupError(reply_to)
+            hops = max(hops, parent.hops + 1)
+            parent_id, wire_parent = parent.message_id, parent.peer_message_id
+            thread_id = parent.thread_id
+            root = select(letters.c.id).where(letters.c.message_id == thread_id).scalar_subquery()
+            wire_thread = conn.scalar(select(refs.c.wire_id).filter_by(**scope).where(refs.c.row_id == root))
+        if hops > mail.MAX_HOPS:
+            raise MailError("hop_limit", hops=hops)
+        qualified = f"{to_bot}@{peer.instance_id}" if peer is not None else ""
+        queued_here = select(outbox.c.row_id).filter_by(**asdict(self.binding)).where(outbox.c.row_id == letters.c.id)
+        mail._check_rates(conn, sender, qualified, now, peer_match=queued_here.exists())
+        try:
+            Content(sender, to_bot, subject, now.isoformat(), hops, message_id, wire_parent, wire_thread, body)
+        except ValueError:
+            raise MailError("too_large") from None
+        envelope = Envelope(
+            id=uid, message_id=message_id, in_reply_to=parent_id, thread_id=thread_id, hops=hops,
+            route="outgoing", from_addr=str(Address(sender, self.local_label)), to_addr=str(target),
+            from_bot=sender, to_bot=to_bot, subject=subject, date=now.isoformat(), created_at=now.isoformat(),
+            size_bytes=len(body.encode()),
+        )
+        return envelope, qualified, wire_parent, wire_thread
+
     def queue(self, session_id: str, peer: Peer, to_bot: str, subject: str, body: str,
               *, reply_to: str | None = None) -> Queued:
         """Queue against a fresh, validated directory result. This is not the CLI send path."""
         with self.store._connection(write=True) as conn:
-            sender = mail._sender(conn, session_id)
             validate_peer(peer, self.binding, self.local_label)
-            if blocked(conn, self.binding, peer.instance_id):
-                raise MailError(mail_holds.BLOCKED)
-            target = Address(to_bot, peer.label)
-            scope = _ref_scope(self.binding, peer.instance_id)
-            exchanged = select(refs.c.row_id).filter_by(**scope).where(refs.c.row_id == letters.c.id).exists()
-            now = mail._now()
-            hops = mail._inherited_hops(conn, session_id, now, peer_match=exchanged)
-            uid = ulid(now)
-            message_id = f"{uid}@{self.local_label}.avibe.email"
-            parent_id = wire_parent = None
-            thread_id = wire_thread = message_id
-            if reply_to is not None:
-                parent = conn.execute(select(
-                    letters.c.hops, letters.c.message_id, letters.c.peer_message_id, letters.c.thread_id,
-                ).where(
-                    exchanged, letters.c.id == reply_to, letters.c.route == "incoming", letters.c.to_bot == sender,
-                )).first()
-                if parent is None:
-                    raise LookupError(reply_to)
-                hops = max(hops, parent.hops + 1)
-                parent_id, wire_parent = parent.message_id, parent.peer_message_id
-                thread_id = parent.thread_id
-                root = select(letters.c.id).where(letters.c.message_id == thread_id).scalar_subquery()
-                wire_thread = conn.scalar(select(refs.c.wire_id).filter_by(**scope).where(refs.c.row_id == root))
-            if hops > mail.MAX_HOPS:
-                raise MailError("hop_limit", hops=hops)
-            qualified = f"{to_bot}@{peer.instance_id}"
-            queued_here = select(outbox.c.row_id).filter_by(**asdict(self.binding)).where(outbox.c.row_id == letters.c.id)
-            mail._check_rates(conn, sender, qualified, now, peer_match=queued_here.exists())
-            try:
-                Content(sender, to_bot, subject, now.isoformat(), hops, message_id, wire_parent, wire_thread, body)
-            except ValueError:
-                raise MailError("too_large") from None
-            envelope = Envelope(
-                id=uid, message_id=message_id, in_reply_to=parent_id, thread_id=thread_id, hops=hops,
-                route="outgoing", from_addr=str(Address(sender, self.local_label)), to_addr=str(target),
-                from_bot=sender, to_bot=to_bot, subject=subject, date=now.isoformat(), created_at=now.isoformat(),
-                size_bytes=len(body.encode()),
+            envelope, qualified, wire_parent, wire_thread = self._draft(
+                conn, session_id, Address(to_bot, peer.label), subject, body, reply_to, peer,
             )
+            uid = envelope.id
             # Freeze wire references so purging the parent cannot change a retry.
             change = check_pin(conn, self.binding, self.local_label, peer)
             state = "held" if change else "waiting"
@@ -368,17 +399,17 @@ class PeerMailStore:
             update = outbox.update().where(outbox.c.letter_id == letter_id)
             if row.target_id != directory.instance_id:
                 # Retry lookup is by immutable instance ID, never by label.
-                conn.execute(update.values(state="failed", reason="address_changed"))
+                conn.execute(update.values(mail.outbox_end("address_changed")))
                 return None
             letter = conn.execute(select(letters).where(letters.c.id == row.row_id)).first()
             if not letter:
-                conn.execute(update.values(state="failed", reason="missing_letter"))
+                conn.execute(update.values(mail.outbox_end("missing_letter")))
                 return None
             if directory.instance_id != letter.peer_instance_id:
-                conn.execute(update.values(state="failed", reason="address_changed"))
+                conn.execute(update.values(mail.outbox_end("address_changed")))
                 return None
             if blocked(conn, self.binding, directory.instance_id):
-                conn.execute(update.values(state="failed", reason=mail_holds.BLOCKED))
+                conn.execute(update.values(mail.outbox_end(mail_holds.BLOCKED)))
                 return None
             if check_pin(conn, self.binding, self.local_label, directory):
                 conn.execute(update.values(state="held"))
@@ -398,7 +429,7 @@ class PeerMailStore:
             conn.execute(outbox.update().filter_by(**asdict(self.binding), letter_id=letter_id, state="waiting",
                          attempted_at=None).values(attempted_at=mail._now().isoformat()))
 
-    def finish(self, letter_id: str, *, reason: str | None = None) -> None:
+    def finish(self, letter_id: str, *, reason: str | None = None, first_rejection: bool = False) -> None:
         """Relay acceptance, or a terminal failure (including a later failure note)."""
         with self.store._connection(write=True) as conn:
             row = conn.execute(select(outbox).filter_by(**asdict(self.binding), letter_id=letter_id)).first()
@@ -406,13 +437,15 @@ class PeerMailStore:
                 return
             allowed = ("waiting", "held", "accepted") if reason else ("waiting",)
             if row.state not in allowed:
-                # A block cannot recall an in-flight send. Only an actual
-                # attempt (wire reference installed) can race its acceptance.
-                if (reason or row.reason != mail_holds.BLOCKED or not conn.scalar(
-                        select(refs.c.row_id).filter_by(row_id=row.row_id))):
+                # A definitive note can still arrive after local abandonment.
+                # A block cannot recall a send already in flight.
+                note = row.reason == "not_confirmed" and reason in mail.RELAY_NOTES
+                acceptance = (not reason and row.reason in (mail_holds.BLOCKED, "not_confirmed") and conn.scalar(
+                    select(refs.c.row_id).filter_by(row_id=row.row_id)))
+                if not (note or acceptance):
                     return
             if not conn.scalar(select(letters.c.id).where(letters.c.id == row.row_id)):
                 reason = "missing_letter"
             conn.execute(outbox.update().where(outbox.c.letter_id == letter_id).values(
-                state="failed" if reason else "accepted", reason=reason,
+                **mail.outbox_end(reason, first_rejection=first_rejection),
                 accepted_at=row.accepted_at if reason else mail._now().isoformat()))
