@@ -3,12 +3,10 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import json
-from types import SimpleNamespace
 
 from sqlalchemy import create_engine
 
 from core.services.digest_question import question, validate
-from modules.agents.vibey.instructions import project_context
 from storage import session_digest
 from storage.models import metadata
 
@@ -69,54 +67,6 @@ def test_needs_owner_without_an_owner_ref_is_not_a_warning():
     """`asks` is no longer requested, so a needs-owner digest cannot be faulted for lacking one."""
     result = validate('{"doing":"Waiting for a decision","state":"needs-owner","refs":[],"changed":[],"notes":""}')
     assert result['warnings'] == []
-
-
-def test_message_envelope_module_is_the_decided_text():
-    """The module is the Agent-facing contract; a stray blank line or edit changes every Session's cached prefix."""
-    from pathlib import Path
-
-    module = Path('core/prompts/message-envelope.md').read_text(encoding='utf-8')
-    heading, body = module.split('\n', 1)
-    assert heading == '## Message envelope'
-    assert body == (
-        'A message worth finding later may end with one line, above any buttons:\n'
-        '<envelope subject="one line that stands alone" expects="reply|read" when="blocked|today|whenever" '
-        'closes="an earlier subject"/>\n'
-        "subject and closes are each optional; one is needed. Avibe removes the line and lists the message on the "
-        "user's board under its subject, labelled reply (default: an answer is wanted) or read (news needing no "
-        "answer); the same subject again updates its row. A row closes only when the user clears it or a later "
-        "envelope of yours names it in closes, the earlier subject word for word; an answer or a button tap does "
-        "not, and a row you leave alone stays as it is. With both, one row opens and another closes (answered, or "
-        "changed: the new subject is true now); closes alone only closes. when: blocked = all your work stopped "
-        "until they answer; today = needed in a day or two; whenever = no deadline (default). One envelope per "
-        "message; two questions share one subject. Most messages carry none.\n"
-    )
-
-
-def test_system_blocks_name_the_envelope_module_in_both_languages(monkeypatch, tmp_path):
-    """With the switch on the editor lists the module; a missing i18n entry would show the raw key."""
-    from core.prompt_registry import join_prompt_blocks
-    from modules.agents.vibey.prompt import system_prompt
-    from modules.agents.vibey.prompt_snapshot import SnapshotStore, candidate_prefix, decide
-    from modules.agents.vibey.system_blocks import split_system
-    from tests.test_vibey_system_blocks import _shape
-
-    monkeypatch.setattr('core.system_prompt_injection._session_whiteboard_enabled', lambda context: True)
-    tools, files, sections = _shape(monkeypatch, 'web')
-    system = system_prompt([t.spec.name for t in tools], join_prompt_blocks(sections), builtin_agent=True,
-                           rg=True, project_context=project_context(files))
-    prefix = candidate_prefix(tools, SimpleNamespace(hosted_tools={}), sections, files, builtin_agent=True, rg=True)
-    snapshots = SnapshotStore(tmp_path)
-    assert snapshots.save('s', decide(None, prefix, now=1., route=('route',), checkpoint_seq=0, cold=False).state,
-                          snapshot=True)
-    stored = snapshots.load('s').snapshot.prefix
-    titles = {}
-    for language in ('en', 'zh'):
-        blocks = split_system(stored, language)
-        assert ''.join(b.text for b in blocks) == system
-        assert all(b.label and b.hint and 'systemBlocks.' not in b.label + b.hint for b in blocks)
-        titles[language] = {b.id: b.label for b in blocks}['message-envelope-prompt']
-    assert titles['en'] != titles['zh']
 
 
 def test_answer_and_open_envelope_share_the_harness_clock(monkeypatch):

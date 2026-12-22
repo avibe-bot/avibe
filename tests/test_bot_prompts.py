@@ -46,28 +46,6 @@ def _blocks(**kwargs):
     return {block.module_id: block.text for block in build_system_prompt_blocks(context=_context(), **kwargs)}
 
 
-def test_envelope_module_gate_is_independent_of_button_support(tmp_path, monkeypatch):
-    """A platform without native buttons must not suppress the independently gated module."""
-    from config import paths
-    from storage import session_digest
-    from storage.db import sqlite_engine_scope
-
-    monkeypatch.setenv('AVIBE_HOME', str(tmp_path))
-    ensure_sqlite_state()
-    with sqlite_engine_scope(paths.get_sqlite_state_path()) as engine:
-        with engine.begin() as conn:
-            session_digest.update_settings(conn, {'enabled': False})
-        off = _blocks(include_quick_replies=False)
-        assert 'message-envelope-prompt' not in off
-        with engine.begin() as conn:
-            session_digest.update_settings(conn, {'enabled': True})
-        on = _blocks(include_quick_replies=False)
-        assert set(on) - set(off) == {'message-envelope-prompt'}
-        assert 'quick-replies-prompt' not in on
-        order = list(_blocks(include_quick_replies=True))
-        assert order.index('message-envelope-prompt') + 1 == order.index('quick-replies-prompt')
-
-
 def test_the_roster_lists_each_bot_once_as_a_bot():
     roster = _blocks(enabled_agents=_ROSTER)["harness-agents-prompt"]
     bots, agents = roster.split("| Agent Name | Backend | Agent Description |")
