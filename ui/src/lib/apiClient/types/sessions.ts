@@ -302,6 +302,8 @@ export type WorkbenchMessage = {
   withdrawn?: boolean;
   /** Highest revision of this message shown to the owner on any device; null/absent if none recorded. */
   seen_revision?: number | null;
+  /** True only on `type: 'output'` successor rows written below the user's reply when a split restores an older revision (served with the switch on or off). */
+  revision_successor?: boolean;
 };
 
 // One highlighted message-content hit from GET /api/search/messages, split by

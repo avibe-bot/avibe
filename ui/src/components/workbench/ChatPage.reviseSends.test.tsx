@@ -1100,4 +1100,91 @@ describe('ChatPage revise-latest sends (held_revision + seen_revisions)', () => 
       { handleError: false },
     );
   });
+
+  it('counts a restore over a withdrawn row (no bubble) as watched via the row element, suppressing since-line and reporting seen_revisions', async () => {
+    vi.useFakeTimers();
+    const withdrawnRow = makeMsg('m_w', {
+      text: '',
+      revision: 4,
+      revised_at: '2026-12-23T04:13:00Z',
+      withdrawn: true,
+      read_at: '2026-12-23T04:12:00Z',
+      seen_revision: 1,
+    });
+    mocks.api.getSessionBootstrap.mockResolvedValue(makeBootstrap([withdrawnRow]));
+    const view = mountChat();
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Give the scroller and withdrawn row (which has NO [data-message-bubble]) visible rects.
+    const scroller = view.container.querySelector('[data-testid="chat-transcript"]') as HTMLElement;
+    const rowEl = view.container.querySelector('[data-message-id="m_w"]') as HTMLElement;
+    expect(rowEl).not.toBeNull();
+    expect(rowEl.querySelector('[data-message-bubble]')).toBeNull();
+    scroller.getBoundingClientRect = () => new DOMRect(0, 0, 390, 700);
+    rowEl.getBoundingClientRect = () => new DOMRect(0, 120, 350, 40);
+
+    // Live restore lands (rev 5, non-withdrawn, read_at < revised_at, seen_revision: 1).
+    act(() => {
+      mocks.events?.onMessageUpdated?.(
+        makeMsg('m_w', {
+          text: 'Restored v3 words',
+          revision: 5,
+          revised_at: '2026-12-23T04:13:36Z',
+          withdrawn: false,
+          read_at: '2026-12-23T04:12:00Z',
+          seen_revision: 1,
+        }),
+      );
+    });
+
+    // No since-line because the withdrawn row itself was in the viewport when the restore landed.
+    expect(view.container.querySelector('[data-message-id="m_w"] [data-since-line]')).toBeNull();
+    // And standalone seen_revisions still flushes rev 5 with mark_read: false after coalesce.
+    await act(async () => {
+      vi.advanceTimersByTime(1_050);
+      await Promise.resolve();
+    });
+    expect(mocks.api.markSessionRead).toHaveBeenCalledWith(BOT_SESSION, undefined, {
+      handleError: false,
+      seenRevisions: [{ message_id: 'm_w', revision: 5 }],
+      markRead: false,
+    });
+  });
+
+  it('omits held_revision on a typed reply below a revision_successor row (newest Bot row has no revision)', async () => {
+    const restoredBot = makeMsg('m1', {
+      text: 'Restored v3',
+      revision: 3,
+      revised_at: '2026-12-23T03:58:00Z',
+      seen_revision: 3,
+    });
+    const userReply = makeMsg('u1', {
+      author: 'user',
+      type: 'user',
+      source: 'user',
+      text: '先上一半',
+      revision: undefined,
+    });
+    const successor = makeMsg('m1_succ', {
+      type: 'output',
+      revision: undefined,
+      revision_successor: true,
+      text: '复验提前做完了，通过。',
+    });
+    mocks.api.getSessionBootstrap.mockResolvedValue(
+      makeBootstrap([restoredBot, userReply, successor]),
+    );
+    mountChat();
+    await screen.findByText('复验提前做完了，通过。');
+
+    mocks.apiFetch.mockClear();
+    await act(async () => {
+      await mocks.composer!.onSend('Typed below successor', [], [], undefined);
+    });
+    const body = postedMessagesBody(0);
+    expect('held_revision' in (body.metadata as Record<string, unknown>)).toBe(false);
+  });
 });
