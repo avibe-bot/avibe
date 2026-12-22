@@ -3,6 +3,7 @@ import type { ReactNode } from 'react';
 
 import { INBOX_READ_CACHE_TTL_MS, useApi } from './ApiContext';
 import type { InboxSession } from './ApiContext';
+import type { ShownRevisionEntry } from '../lib/messageRevision';
 import {
   WorkbenchInboxActionsContext,
   WorkbenchInboxContext,
@@ -654,7 +655,11 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
   }, [loadNextPage]);
 
   const markRead = useCallback(
-    async (sessionId: string, untilMessageId?: string) => {
+    async (
+      sessionId: string,
+      untilMessageId?: string,
+      seenRevisions?: readonly ShownRevisionEntry[],
+    ) => {
       // Clear the count before the write, so the Inbox, the sidebar and the
       // badges show the read in the same frame. The clear is a mutation that has
       // started: a read of this session's count already in flight must not paint
@@ -674,8 +679,12 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       // toast. Reading a permitted session and mutating its unread state are
       // independent capabilities.
       const asOf = Date.now();
+      const markOpts =
+        seenRevisions && seenRevisions.length > 0
+          ? { handleError: false, seenRevisions }
+          : { handleError: false };
       const result = await api
-        .markSessionRead(sessionId, untilMessageId, { handleError: false })
+        .markSessionRead(sessionId, untilMessageId, markOpts)
         .catch(() => null);
       // With handleError off, a 4xx/5xx resolves with the error body rather
       // than throwing; only the endpoint's success shape is an applied write.

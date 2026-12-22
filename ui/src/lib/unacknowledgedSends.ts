@@ -4,6 +4,7 @@ import {
   subscribeLocalSnapshotPrincipal,
 } from './localSnapshots';
 import { getSafeLocalStorage } from './safeStorage';
+import { parseHeldRevision, type HeldRevision } from './messageRevision';
 import type { SessionDraftAttachment } from './sessionDraftAttachmentsCache';
 
 // A message the reader sent from a chat's composer, kept on the device until the
@@ -52,6 +53,8 @@ export type UnacknowledgedSend = {
   sentAt: number;
   /** Present only when the in-flight send was a bound 找你 reply. */
   boundReply?: UnacknowledgedBoundReply;
+  /** The Bot message revision this device held at the first click, if any. */
+  heldRevision?: HeldRevision;
 };
 
 type SendStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem' | 'key' | 'length'>;
@@ -111,6 +114,7 @@ function parse(raw: string | null): UnacknowledgedSend | null {
       || !Array.isArray(value.attachments)
       || typeof value.sentAt !== 'number'
       || (value.boundReply !== undefined && !isBoundReply(value.boundReply))
+      || (value.heldRevision !== undefined && parseHeldRevision(value.heldRevision) === null)
     ) return null;
     return value as UnacknowledgedSend;
   } catch {

@@ -29,6 +29,8 @@ import { hasDesktopNativeVoiceCapture } from '@/lib/desktopShell';
 import { ShowPageVoiceDictation } from '@/lib/showPageVoiceDictation';
 import { VoiceTranscriptionError } from '@/lib/voiceTranscription';
 import { VOICE_MESSAGE_METADATA } from '@/lib/voiceMessage';
+import { heldRevisionForMessage } from '@/lib/messageRevision';
+import { useReviseLatestEnabled } from '@/lib/useReviseLatestEnabled';
 
 import { PetAvatar, type PetPose } from './PetAvatar';
 import { PetOpenButton } from './PetOpenButton';
@@ -622,6 +624,7 @@ const PetSurface: React.FC = () => {
       petComposer.setSending(false);
     }
   }, [api, binding, canChat, data, draftReferences, epoch, setComposing, setDetailOpen, setPanel, setUncertain]);
+  const reviseLatestEnabled = useReviseLatestEnabled();
   const submit = async () => {
     const submitted = draft;
     // Dictated and sent as it was heard: the Agent is told it may hold recognition errors.
@@ -629,7 +632,14 @@ const PetSurface: React.FC = () => {
     if (!(await send(submitted, metadata)) || !epoch.isCurrent()) return;
     if (petComposer.clearDraftIf(submitted)) setComposing(false);
   };
-  const choose = (message: WorkbenchMessage, choice: string) => send(choice, { quick_reply_for: message.id });
+  const choose = (message: WorkbenchMessage, choice: string) => {
+    // Carry the revision this device held for the tapped row as drawn.
+    const held = heldRevisionForMessage(message, reviseLatestEnabled);
+    return send(choice, {
+      quick_reply_for: message.id,
+      ...(held ? { held_revision: held } : {}),
+    });
+  };
   const referenceCard = useCallback((card: PetCard) => {
     if (!canChat || uncertain) return;
     const marker = referenceToMarker({ kind: 'session', session_id: card.sessionId });

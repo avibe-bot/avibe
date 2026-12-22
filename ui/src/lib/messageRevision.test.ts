@@ -10,12 +10,23 @@ import {
   createVisitRevisionTracker,
   drainPendingUnheldRevisions,
   fenceWindowAgainstHeld,
+  heldRevisionForMessage,
   isSinceLineDue,
+  latestHeldBotRevision,
+  MAX_SEEN_REVISIONS_PER_REQUEST,
   mergeReadRow,
+  parseHeldRevision,
   recordPendingUnheldRevision,
   revisionOf,
+  safeSeenRevisionsUntilMessageId,
   shouldAcceptIncomingRevision,
 } from './messageRevision';
+import {
+  forgetSessionUnacknowledgedSends,
+  rememberSend,
+  settleSend,
+  unacknowledgedSends,
+} from './unacknowledgedSends';
 import { chatChromeFromBootstrap, knownChatSnapshot, readChatSnapshot } from './chatSnapshots';
 import { setLocalSnapshotPrincipal } from './localSnapshots';
 import {
@@ -596,5 +607,193 @@ describe('chatSnapshots clears stored revising', () => {
     if (known) expect(known.messages[0].revising).toBeNull();
     setLocalSnapshotPrincipal(null);
     await wipeLocalStore();
+  });
+});
+
+describe('held_revision helpers & unacknowledgedSends persistence', () => {
+  it('validates held_revision and extracts from a drawn message only when switch is on', () => {
+    expect(parseHeldRevision({ message_id: 'm1', revision: 2 })).toEqual({
+      message_id: 'm1',
+      revision: 2,
+    });
+    expect(parseHeldRevision({ message_id: '', revision: 2 })).toBeNull();
+    expect(parseHeldRevision({ message_id: 'm1', revision: 0 })).toBeNull();
+    expect(parseHeldRevision({ message_id: 'm1', revision: 1.5 })).toBeNull();
+    expect(parseHeldRevision(null)).toBeNull();
+
+    expect(heldRevisionForMessage(msg({ id: 'm1', revision: 3 }), true)).toEqual({
+      message_id: 'm1',
+      revision: 3,
+    });
+    expect(heldRevisionForMessage(msg({ id: 'm1', revision: 3 }), false)).toBeNull();
+    expect(heldRevisionForMessage(msg({ id: 'm1', revision: undefined }), true)).toBeNull();
+  });
+
+  it('latestHeldBotRevision picks newest Bot row (including withdrawn) and omits on unrevised newest, historical window, or switch off', () => {
+    const revBot = msg({ id: 'm1', author: 'agent', type: 'result', revision: 2 });
+    const unrevisedBot = msg({ id: 'm2', author: 'agent', type: 'result', revision: undefined });
+    const withdrawnBot = msg({
+      id: 'm3',
+      author: 'agent',
+      type: 'result',
+      revision: 3,
+      withdrawn: true,
+      text: '',
+    });
+    const userRow = msg({ id: 'u1', author: 'user', type: 'user', revision: undefined });
+
+    // Newest Bot message has revision -> returned even when followed by a user message.
+    expect(
+      latestHeldBotRevision([revBot, userRow], {
+        reviseLatestEnabled: true,
+        historicalWindow: false,
+      }),
+    ).toEqual({ message_id: 'm1', revision: 2 });
+
+    // Withdrawn newest Bot message still sends its revision like any other.
+    expect(
+      latestHeldBotRevision([revBot, withdrawnBot], {
+        reviseLatestEnabled: true,
+        historicalWindow: false,
+      }),
+    ).toEqual({ message_id: 'm3', revision: 3 });
+
+    // Newer Bot message without revision -> omitted (must not fall back to an older revised Bot row).
+    expect(
+      latestHeldBotRevision([revBot, unrevisedBot], {
+        reviseLatestEnabled: true,
+        historicalWindow: false,
+      }),
+    ).toBeNull();
+
+    // Historical window -> omitted.
+    expect(
+      latestHeldBotRevision([revBot], {
+        reviseLatestEnabled: true,
+        historicalWindow: true,
+      }),
+    ).toBeNull();
+
+    // Switch off -> omitted.
+    expect(
+      latestHeldBotRevision([revBot], {
+        reviseLatestEnabled: false,
+        historicalWindow: false,
+      }),
+    ).toBeNull();
+  });
+
+  it('persists heldRevision in unacknowledgedSends and keeps legacy records without it readable', async () => {
+    setLocalSnapshotPrincipal('local');
+    forgetSessionUnacknowledgedSends('ses_held_unack');
+
+    rememberSend({
+      sessionId: 'ses_held_unack',
+      clientId: 'cli_1',
+      text: 'Original reply',
+      attachments: [],
+      heldRevision: { message_id: 'm1', revision: 1 },
+    });
+    // Simulate reload by clearing in-flight lock via direct storage inspection (unacknowledgedSends skips in-flight).
+    const raw = localStorage.getItem('avibe.unacknowledged-send.v1.ses_held_unack:cli_1');
+    expect(raw).not.toBeNull();
+    settleSend('ses_held_unack', 'cli_1');
+    // Put the stored payload back without an active in-flight lock to simulate a post-reload page.
+    localStorage.setItem('avibe.unacknowledged-send.v1.ses_held_unack:cli_1', raw!);
+    // Also place a legacy record with no heldRevision.
+    localStorage.setItem(
+      'avibe.unacknowledged-send.v1.ses_held_unack:cli_legacy',
+      JSON.stringify({
+        version: 1,
+        sessionId: 'ses_held_unack',
+        clientId: 'cli_legacy',
+        principal: 'local',
+        text: 'Legacy reply',
+        attachments: [],
+        sentAt: Date.now() + 1,
+      }),
+    );
+
+    const restored = await unacknowledgedSends('ses_held_unack');
+    expect(restored).toHaveLength(2);
+    expect(restored[0].heldRevision).toEqual({ message_id: 'm1', revision: 1 });
+    expect(restored[1].heldRevision).toBeUndefined();
+
+    forgetSessionUnacknowledgedSends('ses_held_unack');
+    setLocalSnapshotPrincipal(null);
+  });
+});
+
+describe('safeSeenRevisionsUntilMessageId & tracker send lifecycle', () => {
+  it('picks a safe persisted bound before any unread agent row so unseen tail replies stay unread', () => {
+    const userStart = msg({ id: 'u0', author: 'user', type: 'user', read_at: null });
+    const readAgent = msg({ id: 'a1', author: 'agent', type: 'result', read_at: '2026-12-22T07:05:00Z', revision: 2 });
+    const unreadTail = msg({ id: 'a2', author: 'agent', type: 'result', read_at: null });
+    const pendingRow = msg({ id: 'p0', author: 'user', type: 'user', read_at: null });
+
+    // Already-read agent row exists before unread tail -> returns that read agent row (0 unread rows <= a1).
+    expect(
+      safeSeenRevisionsUntilMessageId([userStart, readAgent, unreadTail], { hasOlder: true }),
+    ).toBe('a1');
+
+    // Start of history (`hasOlder: false`) with leading persisted user row before unread agent row -> returns user row.
+    expect(
+      safeSeenRevisionsUntilMessageId([pendingRow, userStart, unreadTail], {
+        pendingIds: new Set(['p0']),
+        hasOlder: false,
+      }),
+    ).toBe('u0');
+
+    // Historical window (`hasOlder: true`) with NO already-read agent row before unread agent row -> returns null (never unsafe).
+    expect(
+      safeSeenRevisionsUntilMessageId([userStart, unreadTail], { hasOlder: true }),
+    ).toBeNull();
+
+    // First row is itself an unread agent row -> returns null.
+    expect(safeSeenRevisionsUntilMessageId([unreadTail], { hasOlder: false })).toBeNull();
+  });
+
+  it('caps seen_revisions at 20, skips already-seen/acknowledged/in-flight revisions, retries only after failure, and preserves since-line memo', () => {
+    const visit = createVisitRevisionTracker();
+    const rows: WorkbenchMessage[] = [];
+    for (let i = 1; i <= 25; i += 1) {
+      const id = `m_${i}`;
+      rows.push(
+        msg({
+          id,
+          revision: 2,
+          revised_at: '2026-12-22T07:42:00Z',
+          read_at: '2026-12-22T07:05:00Z',
+          seen_revision: i === 1 ? 2 : null, // m_1 is already covered by row.seen_revision
+        }),
+      );
+      visit.latchSinceLine(rows[rows.length - 1], true);
+      visit.markRevisionShown(id, 2);
+    }
+
+    // Batch 1: skips m_1 (already seen_revision === 2), caps at 20 items (m_2..m_21).
+    const batch1 = visit.takeUnsentSeenRevisions(rows);
+    expect(batch1.entries).toHaveLength(MAX_SEEN_REVISIONS_PER_REQUEST);
+    expect(batch1.entries[0]).toEqual({ message_id: 'm_2', revision: 2 });
+    expect(batch1.entries[19]).toEqual({ message_id: 'm_21', revision: 2 });
+
+    // While batch1 is in flight, taking again returns only the remaining 4 (m_22..m_25), never duplicates.
+    const batch2 = visit.takeUnsentSeenRevisions(rows);
+    expect(batch2.entries.map((e) => e.message_id)).toEqual(['m_22', 'm_23', 'm_24', 'm_25']);
+
+    // Batch 1 fails -> m_2..m_21 become eligible again on the next natural call; batch 2 succeeds -> m_22..m_25 never sent again.
+    batch1.finish(false);
+    batch2.finish(true);
+    const retryBatch = visit.takeUnsentSeenRevisions(rows);
+    expect(retryBatch.entries).toHaveLength(MAX_SEEN_REVISIONS_PER_REQUEST);
+    expect(retryBatch.entries.some((e) => e.message_id === 'm_22')).toBe(false);
+    retryBatch.finish(true);
+
+    // Everything shown is now acknowledged -> nothing left to send.
+    expect(visit.hasUnsentSeenRevisions(rows)).toBe(false);
+    expect(visit.takeUnsentSeenRevisions(rows).entries).toEqual([]);
+
+    // The since-line memo is untouched by sending: m_2 still shows its line for this visit.
+    expect(visit.peekSinceLine({ ...rows[1], seen_revision: 2 }, true)).toBe(true);
   });
 });

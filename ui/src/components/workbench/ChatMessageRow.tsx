@@ -49,6 +49,7 @@ import { BubbleRevisionFooter, HeadStamp } from './RewrittenParts';
 import {
   createVisitRevisionTracker,
   formatRevisionHeadStamp,
+  revisionOf,
   type VisitRevisionTracker,
 } from '../../lib/messageRevision';
 import { useReviseLatestEnabled } from '../../lib/useReviseLatestEnabled';
@@ -212,7 +213,11 @@ export type MessageRowProps = {
   /** The backend the replies come from, resolved through an inherited default. */
   agentBackend?: string | null;
   messageFontSize?: number;
-  onQuickReply?: (messageId: string, choice: string) => boolean | void | Promise<boolean | void>;
+  onQuickReply?: (
+    messageId: string,
+    choice: string,
+    drawnRevision?: number | null,
+  ) => boolean | void | Promise<boolean | void>;
   onFailureRetry?: (messageId: string, options?: FailureRetryOptions) => Promise<boolean>;
   /** Reads a notice again once its quota continuation was canceled; resolves when the row shows it. */
   onQuotaContinuationSettled?: (messageId: string) => Promise<void>;
@@ -491,7 +496,11 @@ const MessageRowInner = memo(function MessageRowInner({
         // Archived or in-flight rewrite: keep the record (which options were offered,
         // which was chosen) but lock the group so no click can start a send.
         readOnly={effectiveReadOnly}
-        onChoose={(choice) => onQuickReply(message.id, choice)}
+        onChoose={(choice) =>
+          isAgentRevisionEligible
+            ? onQuickReply(message.id, choice, revisionOf(message))
+            : onQuickReply(message.id, choice)
+        }
       />
     ) : null;
   // Unlike a `$<NAME>` marker in the reply text, attached requests are live

@@ -152,8 +152,12 @@ vi.mock('@/context/ApiContext', async (importOriginal) => ({
 }));
 let canChat = true;
 let canUseAgents = false;
+let reviseLatest = false;
 vi.mock('@/context/InstanceAuthorizationContext', () => ({
-  useInstanceAuthorization: () => ({ capabilities: { can_chat: canChat, can_use_agents: canUseAgents } }),
+  useInstanceAuthorization: () => ({
+    capabilities: { can_chat: canChat, can_use_agents: canUseAgents },
+    reviseLatest,
+  }),
 }));
 vi.mock('@/context/WorkbenchInboxContext', async () => {
   const { useSyncExternalStore } = await import('react');
@@ -236,6 +240,7 @@ beforeEach(async () => {
   windowFocused = true;
   canChat = true;
   canUseAgents = false;
+  reviseLatest = false;
   runningAgents = { ok: true, agents: [], counts: { total: 0, active: 0, idle: 0, orphan: 0, by_backend: {} } };
   api.getRunningAgents.mockClear();
   sessionReads = {};
@@ -2086,6 +2091,49 @@ describe('desktop mini v2 interaction contract', () => {
     await update();
     expect(screen.getByRole('button', { name: 'Continue', exact: true }).hasAttribute('disabled')).toBe(false);
     expect(api.sendSessionMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it('sends metadata.held_revision for the tapped row as drawn in Pet quick replies when revise_latest is on, and omits when off', async () => {
+    reviseLatest = true;
+    const asking = message('q_rev', 'S', {
+      revision: 2,
+      revised_at: '2026-12-22T07:42:00Z',
+      content: { quick_replies: ['Ship Wednesday', 'Wait'] },
+    });
+    tails.S = [message('u', 'S', { author: 'user', type: 'user' }), asking];
+    api.sendSessionMessage.mockResolvedValueOnce(
+      message('sent_rev', 'S', { author: 'user', type: 'user', text: 'Ship Wednesday' }),
+    );
+    mainSession('S');
+    const view = render(<PetPage />);
+    await showDetail();
+    await userEvent.click(await screen.findByText('Ship Wednesday'));
+    expect(api.sendSessionMessage).toHaveBeenCalledExactlyOnceWith('S', {
+      text: 'Ship Wednesday',
+      metadata: {
+        quick_reply_for: 'q_rev',
+        held_revision: { message_id: 'q_rev', revision: 2 },
+        input_surface: 'mini',
+      },
+    });
+    view.unmount();
+
+    // Switch off -> sends exact today's metadata without held_revision.
+    reviseLatest = false;
+    api.sendSessionMessage.mockClear();
+    api.sendSessionMessage.mockResolvedValueOnce(
+      message('sent_off', 'S', { author: 'user', type: 'user', text: 'Wait' }),
+    );
+    render(<PetPage />);
+    await showDetail();
+    await userEvent.click(await screen.findByText('Wait'));
+    expect(api.sendSessionMessage).toHaveBeenCalledExactlyOnceWith('S', {
+      text: 'Wait',
+      metadata: {
+        quick_reply_for: 'q_rev',
+        input_surface: 'mini',
+      },
+    });
   });
 
   it('keeps quick replies behind the same uncertain-send lock as typed input', async () => {
