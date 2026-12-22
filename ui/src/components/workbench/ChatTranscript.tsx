@@ -49,6 +49,7 @@ import { useFileViewer } from '../ui/file-viewer-context';
 import { ActivityCard, ActivityChip } from './AgentActivityGroup';
 import { shouldShowRunningCard, type ActivityGroup, type ActivityRow } from '../../lib/agentActivity';
 import { messageAuthorAgent } from './sessionAgentName';
+import type { VisitRevisionTracker } from '../../lib/messageRevision';
 import { useModelHubRecovery } from '../../lib/modelHubRecovery';
 import { BotConversationEmpty } from './ChatHeaderAndCompose';
 import { ForkSourceBanner, HarnessGroupItem, MessageRow, ThinkingBubble } from './ChatMessageRow';
@@ -296,6 +297,10 @@ interface TranscriptProps {
   onUnreadJumpHandled?: () => void;
   /** True once the authoritative bootstrap for this session has hydrated messages. */
   unreadHydrated?: boolean;
+  /** Per-visit revision tracker (since-line memo + shown-revision hook). */
+  visitRevisions?: VisitRevisionTracker;
+  /** Stub/callback invoked once a rewritten bubble's last line has been on screen. */
+  onRevisionShown?: (messageId: string, revision: number) => void;
 }
 
 // Exported for tests (like ChatHeaderBar / MessageRow / ThinkingBubble below):
@@ -350,6 +355,8 @@ export const Transcript = memo(function Transcript({
   unreadJumpTarget = null,
   onUnreadJumpHandled,
   unreadHydrated = false,
+  visitRevisions,
+  onRevisionShown,
 }: TranscriptProps) {
   const { t, i18n } = useTranslation();
   const { instanceKind } = useInstanceAuthorization();
@@ -961,6 +968,9 @@ export const Transcript = memo(function Transcript({
           enterClassName={rowHandover}
           onDepart={motion.depart}
           offloadedHeight={rowOffloadedHeight}
+          visitRevisions={visitRevisions}
+          onRevisionShown={onRevisionShown}
+          transcriptScrollRef={scrollRef}
         />
         {after?.map((group) => renderActivityChip(group))}
       </>

@@ -9,6 +9,11 @@ import {
 } from '@/context/ApiContext';
 import { isSessionReadOnly } from '@/components/workbench/sessionArchived';
 import { isTranscriptMessage } from '@/lib/chatMessageTypes';
+import {
+  applyMessageUpdateById,
+  fenceWindowAgainstHeld,
+  shouldAcceptIncomingRevision,
+} from '@/lib/messageRevision';
 import { onPageReactivated } from '@/lib/pageActivity';
 import { useLatestRef } from '@/lib/useLatestRef';
 
@@ -66,6 +71,7 @@ const TAIL_CAP = PET_TAIL_LIMIT * 2;
 const mergeRow = (tail: Tail, row: WorkbenchMessage): Tail => {
   const index = tail.messages.findIndex((existing) => existing.id === row.id);
   if (index >= 0) {
+    if (!shouldAcceptIncomingRevision(tail.messages[index], row)) return tail;
     return { ...tail, messages: tail.messages.map((existing, at) => (at === index ? row : existing)) };
   }
   if (!isTranscriptMessage(row)) return tail;
@@ -136,7 +142,11 @@ export function usePetSession(sessionId: string | null): PetSessionData {
     tail: new FencedSource<string, { messages: WorkbenchMessage[]; next_before_id?: string | null }>({
       read: (key) => api.listSessionMessages(key, { tail: true, cache: false, limit: PET_TAIL_LIMIT }),
       apply: (_key, value) => {
-        setTail({ messages: value.messages, hasOlder: Boolean(value.next_before_id), loaded: true });
+        setTail((current) => ({
+          messages: fenceWindowAgainstHeld(current.messages, value.messages),
+          hasOlder: Boolean(value.next_before_id),
+          loaded: true,
+        }));
       },
     }),
     turn: new FencedSource<string, SessionRuntimeState>({
@@ -193,7 +203,7 @@ export function usePetSession(sessionId: string | null): PetSessionData {
         sources.tail.noteLiveMerge();
         setTail((current) => ({
           ...current,
-          messages: current.messages.map((existing) => (existing.id === row.id ? row : existing)),
+          messages: applyMessageUpdateById(current.messages, row),
         }));
         if (!tailLoadedRef.current) sources.tail.refresh();
       },

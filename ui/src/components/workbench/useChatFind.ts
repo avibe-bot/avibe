@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { useApi, type WorkbenchMessage } from '@/context/ApiContext';
 import { isTranscriptMessage } from '@/lib/chatMessageTypes';
+import { fenceWindowAgainstHeld } from '@/lib/messageRevision';
 import {
   buildLocalFindMatches,
   findFlatIndexForAnchor,
@@ -137,15 +138,16 @@ function reconcileLatestWithSavedWindow(
   if (firstOverlapIdx < 0) {
     return { kind: 'need_around' };
   }
+  const fencedTail = fenceWindowAgainstHeld(savedWindow.messages, tailMessages);
   if (firstOverlapIdx === 0) {
     return {
       kind: 'window',
-      messages: tailMessages,
+      messages: fencedTail,
       nextBeforeId: tailNextBeforeId,
       historicalWindow: false,
     };
   }
-  const merged = [...savedWindow.messages.slice(0, firstOverlapIdx), ...tailMessages];
+  const merged = [...savedWindow.messages.slice(0, firstOverlapIdx), ...fencedTail];
   if (merged.length <= maxRetained) {
     return {
       kind: 'window',

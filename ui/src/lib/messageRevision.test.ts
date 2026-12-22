@@ -1,0 +1,306 @@
+import { describe, expect, it } from 'vitest';
+import 'fake-indexeddb/auto';
+
+import type { WorkbenchMessage } from '../context/ApiContext';
+import {
+  applyMessageUpdateById,
+  createVisitRevisionTracker,
+  fenceWindowAgainstHeld,
+  isSinceLineDue,
+  revisionOf,
+  shouldAcceptIncomingRevision,
+} from './messageRevision';
+import { formatLocalDayOrClockTime } from './relativeTime';
+import { normalizeSessionInfo } from './sessionInfo';
+import { insertMessageOrdered, mergeById } from './transcriptOrder';
+
+function msg(over: Partial<WorkbenchMessage> = {}): WorkbenchMessage {
+  return {
+    id: 'msg_1',
+    scope_id: 'scope_1',
+    session_id: 'ses_1',
+    platform: 'avibe',
+    author: 'agent',
+    type: 'result',
+    source: 'agent',
+    author_id: null,
+    author_name: 'pm',
+    native_message_id: null,
+    parent_native_message_id: null,
+    text: 'Initial reply',
+    content: {},
+    metadata: {},
+    created_at: '2026-12-22T07:00:00Z',
+    updated_at: '2026-12-22T07:00:00Z',
+    delivered_at: null,
+    read_at: null,
+    ...over,
+  };
+}
+
+describe('revise_latest session normalization', () => {
+  it('defaults revise_latest off when absent and preserves true on local and authorized remote sessions', () => {
+    const localOff = normalizeSessionInfo({ remote: false });
+    expect(localOff.remote === false && localOff.revise_latest).toBeUndefined();
+
+    const localOn = normalizeSessionInfo({ remote: false, revise_latest: true });
+    expect(localOn.remote === false && localOn.revise_latest).toBe(true);
+
+    const remoteOn = normalizeSessionInfo({
+      remote: true,
+      authenticated: true,
+      email: 'owner@example.com',
+      authorization_state: 'current',
+      revise_latest: true,
+    });
+    expect(
+      remoteOn.remote === true &&
+        remoteOn.authenticated === true &&
+        remoteOn.authorization_state === 'current' &&
+        remoteOn.revise_latest,
+    ).toBe(true);
+
+    const remoteRevoked = normalizeSessionInfo({
+      remote: true,
+      authenticated: true,
+      email: 'owner@example.com',
+      authorization_state: 'revoked',
+      revise_latest: true,
+    });
+    expect('revise_latest' in remoteRevoked).toBe(false);
+  });
+});
+
+describe('revision fence', () => {
+  it('ignores an incoming row whose revision is strictly lower than held', () => {
+    expect(shouldAcceptIncomingRevision({ revision: 2 }, { revision: 1 })).toBe(false);
+    expect(shouldAcceptIncomingRevision({ revision: 5 }, { revision: 3 })).toBe(false);
+  });
+
+  it('applies an incoming row whose revision is equal or higher than held', () => {
+    expect(shouldAcceptIncomingRevision({ revision: 2 }, { revision: 2 })).toBe(true);
+    expect(shouldAcceptIncomingRevision({ revision: 2 }, { revision: 3 })).toBe(true);
+  });
+
+  it('has no fence when held or incoming omits revision', () => {
+    expect(shouldAcceptIncomingRevision({}, {})).toBe(true);
+    expect(shouldAcceptIncomingRevision(undefined, { revision: 1 })).toBe(true);
+    expect(shouldAcceptIncomingRevision({}, { revision: 1 })).toBe(true);
+    expect(shouldAcceptIncomingRevision({ revision: 2 }, {})).toBe(true);
+    expect(revisionOf({ revision: Number.NaN })).toBeNull();
+  });
+
+  it('applyMessageUpdateById keeps the same array ref when fenced out or missing, and replaces on equal/higher', () => {
+    const rev2 = msg({ id: 'm1', revision: 2, text: 'v2', revising: 'op_1' });
+    const list = [rev2];
+
+    // Strictly lower is ignored without allocating a new array.
+    const staleRev1 = msg({ id: 'm1', revision: 1, text: 'v1' });
+    expect(applyMessageUpdateById(list, staleRev1)).toBe(list);
+
+    // Equal revision applies (e.g. clearing `revising` or writing `quick_reply_chosen`).
+    const clearedSameRev = msg({
+      id: 'm1',
+      revision: 2,
+      text: 'v2',
+      revising: null,
+      content: { quick_reply_chosen: 'Light' },
+    });
+    const afterEqual = applyMessageUpdateById(list, clearedSameRev);
+    expect(afterEqual).not.toBe(list);
+    expect(afterEqual[0]).toBe(clearedSameRev);
+
+    // Higher revision applies.
+    const rev3 = msg({ id: 'm1', revision: 3, text: 'v3', revising: null });
+    expect(applyMessageUpdateById(afterEqual, rev3)[0]).toBe(rev3);
+
+    // Unknown id returns same reference.
+    expect(applyMessageUpdateById(list, msg({ id: 'other', revision: 9 }))).toBe(list);
+  });
+
+  it('fenceWindowAgainstHeld prevents a slower list/reload read from overwriting a newer live revision', () => {
+    const held = [
+      msg({ id: 'm1', revision: 3, text: 'live v3' }),
+      msg({ id: 'm2', revision: 1, text: 'live m2 v1' }),
+    ];
+    const staleList = [
+      msg({ id: 'm1', revision: 2, text: 'stale v2' }),
+      msg({ id: 'm2', revision: 2, text: 'fresh m2 v2' }),
+      msg({ id: 'm3', text: 'unrevised row' }),
+    ];
+
+    const fenced = fenceWindowAgainstHeld(held, staleList);
+    expect(fenced.map((r) => [r.id, r.revision, r.text])).toEqual([
+      ['m1', 3, 'live v3'],
+      ['m2', 2, 'fresh m2 v2'],
+      ['m3', undefined, 'unrevised row'],
+    ]);
+  });
+
+  it('mergeById ignores a stale list-read after a newer live event and adopts equal/higher revisions', () => {
+    const liveRev2 = msg({
+      id: 'm1',
+      revision: 2,
+      text: 'live v2',
+      source_session_id: 'ses_src',
+    });
+    const staleListRev1 = msg({ id: 'm1', revision: 1, text: 'stale v1' });
+
+    const afterStale = mergeById([liveRev2], [staleListRev1]);
+    expect(afterStale[0].revision).toBe(2);
+    expect(afterStale[0].text).toBe('live v2');
+
+    // Equal revision on a gap refetch drops stale `revising` while keeping resolved provenance.
+    const liveInFlight = msg({
+      id: 'm1',
+      revision: 2,
+      revising: 'op_stale',
+      text: 'live v2',
+      source_session_id: 'ses_src',
+    });
+    const gapRefetchCleared = msg({
+      id: 'm1',
+      revision: 2,
+      revising: null,
+      text: 'live v2',
+      seen_revision: 2,
+    });
+    const afterGap = mergeById([liveInFlight], [gapRefetchCleared]);
+    expect(afterGap[0].revising).toBeNull();
+    expect(afterGap[0].seen_revision).toBe(2);
+    expect(afterGap[0].source_session_id).toBe('ses_src');
+
+    // Higher revision from gap refetch replaces held row.
+    const gapRefetchRev3 = msg({ id: 'm1', revision: 3, text: 'v3 from refetch' });
+    const afterHigher = mergeById([liveInFlight], [gapRefetchRev3]);
+    expect(afterHigher[0].revision).toBe(3);
+    expect(afterHigher[0].text).toBe('v3 from refetch');
+  });
+
+  it('insertMessageOrdered adopts a strictly newer revision for an existing id and ignores lower/equal', () => {
+    const rev2 = msg({ id: 'm1', revision: 2, text: 'v2' });
+    const list = [rev2];
+
+    expect(insertMessageOrdered(list, msg({ id: 'm1', revision: 1, text: 'v1' }))).toBe(list);
+    expect(insertMessageOrdered(list, msg({ id: 'm1', revision: 2, text: 'v2 dup' }))).toBe(list);
+
+    const rev3 = msg({ id: 'm1', revision: 3, text: 'v3' });
+    expect(insertMessageOrdered(list, rev3)[0]).toBe(rev3);
+  });
+});
+
+describe('isSinceLineDue', () => {
+  const dueBase = () =>
+    msg({
+      id: 'm1',
+      revision: 2,
+      revised_at: '2026-12-22T07:42:00Z',
+      read_at: '2026-12-22T07:10:00Z',
+      withdrawn: false,
+      seen_revision: null,
+    });
+
+  it('is true when switch on, revision > 1, not withdrawn, read_at < revised_at, and seen_revision < revision', () => {
+    expect(isSinceLineDue(dueBase(), true)).toBe(true);
+    expect(isSinceLineDue({ ...dueBase(), seen_revision: 1 }, true)).toBe(true);
+  });
+
+  it('is false when switch is off', () => {
+    expect(isSinceLineDue(dueBase(), false)).toBe(false);
+  });
+
+  it('is false when never read (read_at is null)', () => {
+    expect(isSinceLineDue({ ...dueBase(), read_at: null }, true)).toBe(false);
+  });
+
+  it('is false when read after or at the exact moment of the rewrite', () => {
+    expect(isSinceLineDue({ ...dueBase(), read_at: '2026-12-22T07:45:00Z' }, true)).toBe(false);
+    expect(isSinceLineDue({ ...dueBase(), read_at: '2026-12-22T07:42:00Z' }, true)).toBe(false);
+  });
+
+  it('is false when seen_revision is current or ahead', () => {
+    expect(isSinceLineDue({ ...dueBase(), seen_revision: 2 }, true)).toBe(false);
+    expect(isSinceLineDue({ ...dueBase(), seen_revision: 3 }, true)).toBe(false);
+  });
+
+  it('is false when withdrawn', () => {
+    expect(isSinceLineDue({ ...dueBase(), withdrawn: true }, true)).toBe(false);
+  });
+
+  it('is false for revision 1 or missing revision', () => {
+    expect(isSinceLineDue({ ...dueBase(), revision: 1 }, true)).toBe(false);
+    expect(isSinceLineDue({ ...dueBase(), revision: undefined }, true)).toBe(false);
+  });
+
+  it('is false when revised_at is missing or unparseable', () => {
+    expect(isSinceLineDue({ ...dueBase(), revised_at: null }, true)).toBe(false);
+    expect(isSinceLineDue({ ...dueBase(), revised_at: 'not-a-date' }, true)).toBe(false);
+  });
+});
+
+describe('VisitRevisionTracker (per-visit memo & watched-land)', () => {
+  const rev2Due = msg({
+    id: 'm1',
+    revision: 2,
+    revised_at: '2026-12-22T07:42:00Z',
+    read_at: '2026-12-22T07:10:00Z',
+    seen_revision: null,
+  });
+
+  it('keeps the since-line for the rest of the visit even after seen_revision catches up, and clears on the next visit', () => {
+    const visit1 = createVisitRevisionTracker();
+    expect(visit1.peekSinceLine(rev2Due, true)).toBe(true);
+    expect(visit1.latchSinceLine(rev2Due, true)).toBe(true);
+
+    // Later fetch returns seen_revision === 2: same visit MUST still keep the line.
+    const caughtUp = { ...rev2Due, seen_revision: 2 };
+    expect(visit1.peekSinceLine(caughtUp, true)).toBe(true);
+
+    // Next visit (fresh tracker): line is gone.
+    const visit2 = createVisitRevisionTracker();
+    expect(visit2.peekSinceLine(caughtUp, true)).toBe(false);
+  });
+
+  it('suppresses the since-line on a watched-land rewrite and counts the revision as shown', () => {
+    const visit = createVisitRevisionTracker();
+    visit.noteWatchedLand('m1', 2);
+
+    expect(visit.peekSinceLine(rev2Due, true)).toBe(false);
+    expect(visit.latchSinceLine(rev2Due, true)).toBe(false);
+    expect(visit.getShownRevisions()).toEqual([{ message_id: 'm1', revision: 2 }]);
+  });
+
+  it('keys the memo by messageId@revision so a later watched-land revision has its own entry', () => {
+    const visit = createVisitRevisionTracker();
+    // Opened at revision 2 (unseen): line is due and latched true.
+    expect(visit.latchSinceLine(rev2Due, true)).toBe(true);
+
+    // Revision 3 lands while user watches: m1@3 is false, m1@2 remains independent.
+    visit.noteWatchedLand('m1', 3);
+    const rev3 = { ...rev2Due, revision: 3, revised_at: '2026-12-22T07:50:00Z' };
+    expect(visit.peekSinceLine(rev3, true)).toBe(false);
+    expect(visit.getShownRevisions()).toEqual([{ message_id: 'm1', revision: 3 }]);
+  });
+
+  it('tracks only strictly increasing revisions > 1 in markRevisionShown', () => {
+    const visit = createVisitRevisionTracker();
+    expect(visit.markRevisionShown('m1', 1)).toBe(false);
+    expect(visit.markRevisionShown('m1', 2)).toBe(true);
+    expect(visit.markRevisionShown('m1', 2)).toBe(false);
+    expect(visit.markRevisionShown('m1', 1)).toBe(false);
+    expect(visit.markRevisionShown('m1', 3)).toBe(true);
+    expect(visit.getShownRevisions()).toEqual([{ message_id: 'm1', revision: 3 }]);
+  });
+});
+
+describe('formatLocalDayOrClockTime', () => {
+  it('formats same local calendar day as HH:mm and another day as MM-DD HH:mm', () => {
+    const now = new Date(2026, 11, 22, 16, 0, 0); // local 2026-12-22 16:00
+    const sameDay = new Date(2026, 11, 22, 15, 42, 0).toISOString();
+    const otherDay = new Date(2026, 9, 31, 17, 40, 0).toISOString();
+
+    expect(formatLocalDayOrClockTime(sameDay, now)).toBe('15:42');
+    expect(formatLocalDayOrClockTime(otherDay, now)).toBe('10-31 17:40');
+    expect(formatLocalDayOrClockTime(null, now)).toBe('—');
+  });
+});

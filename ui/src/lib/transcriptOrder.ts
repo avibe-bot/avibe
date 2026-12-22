@@ -1,4 +1,5 @@
 import type { WorkbenchMessage } from '../context/ApiContext';
+import { revisionOf, shouldAcceptIncomingRevision } from './messageRevision';
 
 const TIME_SORTABLE_MESSAGE_ID_RE = /^msg_([0-9a-f]{15})/i;
 const ISO_FRACTION_RE = /\.(\d+)(?=Z$|[+-]\d{2}:?\d{2}$)/;
@@ -95,6 +96,49 @@ function mergeReconcileMetadata(
   return changed ? { ...existing, metadata } : existing;
 }
 
+function preserveProvenanceOnReplacement(
+  existing: WorkbenchMessage,
+  replacement: WorkbenchMessage,
+): WorkbenchMessage {
+  const existingMetadata = existing.metadata ?? {};
+  const replacementMetadata = replacement.metadata ?? {};
+  let metadata = replacementMetadata;
+  let metadataChanged = false;
+  for (const key of RECONCILE_METADATA_KEYS) {
+    if (
+      (replacementMetadata[key] === undefined || replacementMetadata[key] === null) &&
+      existingMetadata[key] !== undefined &&
+      existingMetadata[key] !== null
+    ) {
+      if (!metadataChanged) {
+        metadata = { ...replacementMetadata };
+        metadataChanged = true;
+      }
+      metadata[key] = existingMetadata[key];
+    }
+  }
+  const keepSourceSession =
+    replacement.source_session_id == null && existing.source_session_id != null;
+  const keepAuthorName = replacement.author_name == null && existing.author_name != null;
+  const keepAuthorId = replacement.author_id == null && existing.author_id != null;
+  if (!keepSourceSession && !keepAuthorName && !keepAuthorId && !metadataChanged) {
+    return replacement;
+  }
+  return {
+    ...replacement,
+    ...(keepSourceSession
+      ? {
+          source_session_id: existing.source_session_id,
+          source_session_title: existing.source_session_title,
+          source_session_agent_name: existing.source_session_agent_name,
+        }
+      : {}),
+    ...(keepAuthorName ? { author_name: existing.author_name } : {}),
+    ...(keepAuthorId ? { author_id: existing.author_id } : {}),
+    ...(metadataChanged ? { metadata } : {}),
+  };
+}
+
 export const isWorkbenchClaimedDelivery = (message: WorkbenchMessage): boolean =>
   message.projection === 'claimed_delivery';
 
@@ -142,16 +186,20 @@ export const mergeById = (
   // untouched, and unseen incoming ids are appended as before.
   const patched = existing.map((m) => {
     const inc = incomingById.get(m.id);
-    if (inc && isWorkbenchClaimedDelivery(m)) return inc;
+    if (!inc) return m;
+    if (isWorkbenchClaimedDelivery(m)) return inc;
+    if (revisionOf(inc) !== null) {
+      if (!shouldAcceptIncomingRevision(m, inc)) return m;
+      return preserveProvenanceOnReplacement(m, inc);
+    }
     if (
-      inc &&
-      ((m.source_session_id == null && inc.source_session_id != null) ||
-        (m.author_name == null && inc.author_name != null) ||
-        (m.author_id == null && inc.author_id != null) ||
-        RECONCILE_METADATA_KEYS.some((key) => {
-          const value = inc.metadata?.[key];
-          return value !== undefined && value !== null && value !== m.metadata?.[key];
-        }))
+      (m.source_session_id == null && inc.source_session_id != null) ||
+      (m.author_name == null && inc.author_name != null) ||
+      (m.author_id == null && inc.author_id != null) ||
+      RECONCILE_METADATA_KEYS.some((key) => {
+        const value = inc.metadata?.[key];
+        return value !== undefined && value !== null && value !== m.metadata?.[key];
+      })
     ) {
       const patchedMessage = {
         ...m,
@@ -188,7 +236,11 @@ export const insertMessageOrdered = (
 ): WorkbenchMessage[] => {
   const existingIndex = existing.findIndex((m) => m.id === msg.id);
   if (existingIndex >= 0) {
-    if (!isWorkbenchClaimedDelivery(existing[existingIndex])) return existing;
+    const held = existing[existingIndex];
+    const heldRev = revisionOf(held);
+    const nextRev = revisionOf(msg);
+    const hasNewerRevision = heldRev !== null && nextRev !== null && nextRev > heldRev;
+    if (!isWorkbenchClaimedDelivery(held) && !hasNewerRevision) return existing;
     const next = existing.slice();
     next[existingIndex] = msg;
     next.sort(byCreatedThenId);

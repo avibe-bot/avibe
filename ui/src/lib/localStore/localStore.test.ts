@@ -684,3 +684,50 @@ describe('attachment metadata', () => {
     expect(await readLocalStoreMediaMeta('ses_a', url)).toEqual(card);
   });
 });
+
+describe('revision fence in local store', () => {
+  it('ignores lower-revision stream updates and stale page reads, while applying equal and higher revisions', async () => {
+    const rev1 = row(3, { text: 'v1', revision: 1, revised_at: null });
+    await tail([row(1), row(2), rev1], null);
+
+    // Live rewrite to revision 2 lands on the stream.
+    const rev2 = row(3, {
+      text: 'v2',
+      revision: 2,
+      revised_at: '2026-12-22T07:42:00Z',
+      revising: 'op_1',
+    });
+    await recordLocalStoreStreamRow(rev2);
+    expect((await readLocalStoreWindow('ses_a'))?.messages.find((m) => m.id === rev1.id)?.text).toBe('v2');
+
+    // A stale stream row with strictly lower revision (even with a newer arrival timestamp) is ignored.
+    await recordLocalStoreStreamRow(row(3, { text: 'stale v1', revision: 1, revised_at: null }));
+    expect((await readLocalStoreWindow('ses_a'))?.messages.find((m) => m.id === rev1.id)?.text).toBe('v2');
+
+    // A stale page read carrying revision 1 must not win over revision 2.
+    await tail([row(1), row(2), row(3, { text: 'stale page v1', revision: 1, revised_at: null })], null);
+    const afterStalePage = (await readLocalStoreWindow('ses_a'))?.messages.find((m) => m.id === rev1.id);
+    expect(afterStalePage?.revision).toBe(2);
+    expect(afterStalePage?.text).toBe('v2');
+
+    // Coalesced pending stream burst: revision 3 followed immediately by stale revision 2 keeps revision 3.
+    const pHigh = recordLocalStoreStreamRow(
+      row(3, { text: 'v3', revision: 3, revised_at: '2026-12-22T07:45:00Z', revising: 'op_2' }),
+    );
+    const pLow = recordLocalStoreStreamRow(
+      row(3, { text: 'stale v2', revision: 2, revised_at: '2026-12-22T07:42:00Z' }),
+    );
+    await Promise.all([pHigh, pLow]);
+    const afterBurst = (await readLocalStoreWindow('ses_a'))?.messages.find((m) => m.id === rev1.id);
+    expect(afterBurst?.revision).toBe(3);
+    expect(afterBurst?.text).toBe('v3');
+
+    // Equal revision applies (e.g. clearing `revising` at revision 3).
+    await recordLocalStoreStreamRow(
+      row(3, { text: 'v3', revision: 3, revised_at: '2026-12-22T07:45:00Z', revising: null }),
+    );
+    const afterEqual = (await readLocalStoreWindow('ses_a'))?.messages.find((m) => m.id === rev1.id);
+    expect(afterEqual?.revision).toBe(3);
+    expect(afterEqual?.revising).toBeNull();
+  });
+});

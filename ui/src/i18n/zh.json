@@ -6984,7 +6984,13 @@
     "missingSessionId": "URL 缺少 session id。",
     "contextEditedBadge": "上下文已改写",
     "contextEditedShortBadge": "已改写",
-    "messageEditedTag": "已改写",
+    "messageEditedTag": "已编辑",
+    "rewrittenStamp": "{{time}} 改写",
+    "rewrittenStampNoTime": "改写",
+    "rewritingStamp": "正在改写…",
+    "withdrawnStamp": "{{time}} 撤回",
+    "withdrawnStampNoTime": "撤回",
+    "rewrittenSinceLastLooked": "你上次看过之后改写过",
     "contextRewrite": {
       "menuAction": "改写会话上下文"
     },
