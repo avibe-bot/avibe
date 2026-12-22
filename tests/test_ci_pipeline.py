@@ -4424,3 +4424,73 @@ def test_manifest_consistency_lanes_run_concurrently_and_fail_closed(tmp_path: P
         check=False,
     )
     assert missing_res.returncode == 2
+
+
+def _is_pr_or_merge_group_only(cond: str) -> bool:
+    prefix = "always() && (github.event_name == 'pull_request' || github.event_name == 'merge_group')"
+    cond = cond.strip()
+    if cond == prefix:
+        return True
+    if not cond.startswith(f"{prefix} && "):
+        return False
+    tail = cond[len(f"{prefix} && ") :].strip()
+    if not tail:
+        return False
+    depth = 0
+    in_quote = False
+    idx = 0
+    while idx < len(tail):
+        ch = tail[idx]
+        if in_quote:
+            if ch == "'":
+                if idx + 1 < len(tail) and tail[idx + 1] == "'":
+                    idx += 2
+                    continue
+                in_quote = False
+            idx += 1
+            continue
+        if ch == "'":
+            in_quote = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                return False
+        elif depth == 0 and tail[idx : idx + 2] == "||":
+            return False
+        idx += 1
+    return not in_quote and depth == 0
+
+
+def test_lint_master_jobs_declare_bounded_timeout_minutes() -> None:
+    jobs = _jobs()
+    raw_needs = jobs["master-full-backstop"].get("needs", [])
+    backstop_needs = {raw_needs} if isinstance(raw_needs, str) else set(raw_needs)
+    pr_only_jobs = {"fast-gate", "sensitive-proof"}
+
+    for name in sorted(pr_only_jobs):
+        assert name in jobs, f"Expected PR/merge_group-only job {name!r} in lint.yml"
+        assert name not in backstop_needs, f"{name!r} is in master-full-backstop.needs and must be bounded"
+        cond = str(jobs[name].get("if", ""))
+        assert _is_pr_or_merge_group_only(cond), (
+            f"{name!r} condition must remain restricted to pull_request/merge_group: {cond!r}"
+        )
+
+    unbounded: list[str] = []
+    for name, job in jobs.items():
+        if "uses" in job:
+            # GitHub Actions disallows timeout-minutes on reusable workflow callers.
+            assert "timeout-minutes" not in job, f"Reusable caller {name!r} must not set timeout-minutes"
+            continue
+        if name in pr_only_jobs:
+            continue
+        timeout = job.get("timeout-minutes")
+        max_minutes = 45 if name == "ui-browser-checks" else 30
+        if type(timeout) is not int or not (1 <= timeout <= max_minutes):
+            unbounded.append(f"{name}={timeout!r}")
+
+    assert not unbounded, (
+        "Every non-reusable lint.yml job that can run on master must declare an integer "
+        f"timeout-minutes (<= 45 for ui-browser-checks, <= 30 otherwise); got: {', '.join(unbounded)}"
+    )
