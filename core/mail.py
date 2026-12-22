@@ -11,7 +11,7 @@ from ipaddress import ip_address
 from typing import Iterator, Sequence
 from urllib.parse import urlsplit
 
-from sqlalchemy import func, select, union_all
+from sqlalchemy import and_, func, select, union_all
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection, Engine
 
@@ -20,7 +20,7 @@ from core.bots import BOT_BACKEND, bot_handle_for_session_id, is_valid_handle, l
 from core.ulid import ulid
 from core.vibe_agents import MAIN_BOT_HANDLE
 from storage.agent_session_rows import SYSTEM_BOT_HANDLES, reserve_write_lock, visible_bot_session_agent_id
-from storage.models import mail_letters as letters, runtime_records
+from storage.models import mail_letters as letters, mail_outbox, mail_peer_refs, runtime_records
 from storage.state_switches import enabled_switches
 
 MAX_BODY_BYTES = 32 * 1024
@@ -128,25 +128,57 @@ class Letter(Envelope):
     body: str
 
 
-def _envelopes():
-    return select(*(letters.c[field.name] for field in fields(Envelope)))
+def _envelopes(*, full: bool = False):
+    # Peer evidence is private to the exchange; preserve the local API shape.
+    return select(*(letters.c[field.name] for field in fields(Letter if full else Envelope)))
+
+
+def _project(row) -> dict:
+    # Remote handles on disk are qualified with the stable instance ID. Even a
+    # handle-only reader must never give a local namesake the other end's mail.
+    data = dict(row)
+    for side in ("from_bot", "to_bot"):
+        data[side] = data[side].partition("@")[0]
+    return data
+
+
+def _inbox(bot: str):
+    return and_(letters.c.to_bot == bot, letters.c.route.in_(("local", "incoming")))
+
+
+def _sent(bot: str):
+    return and_(letters.c.from_bot == bot, letters.c.route.in_(("local", "outgoing")))
+
+
+def _recipient_enabled(conn: Connection, bot: str) -> bool:
+    return bot not in SYSTEM_BOT_HANDLES and any(
+        b.handle == bot and b.agent.enabled and b.agent.backend == BOT_BACKEND for b in list_bots_in(conn)
+    )
 
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _inherited_hops(conn: Connection, session_id: str, now: datetime) -> int:
+def _inherited_hops(conn: Connection, session_id: str, now: datetime, *, peer_match=None) -> int:
+    source = letters.c.route == "local"
+    if peer_match is not None:
+        source |= (letters.c.route == "incoming") & peer_match
     highest = conn.scalar(select(func.max(letters.c.hops)).where(
-        letters.c.read_by_session == session_id, letters.c.read_at > (now - READ_WINDOW).isoformat(),
+        source, letters.c.read_by_session == session_id, letters.c.read_at > (now - READ_WINDOW).isoformat(),
     ))
     return 0 if highest is None else highest + 1
 
 
-def _unread_count(conn: Connection, bot: str) -> int:
-    return conn.scalar(select(func.count()).select_from(letters).where(
-        letters.c.to_bot == bot, letters.c.read_at.is_(None),
-    ))
+def _unread_count(conn: Connection, bot: str, *, local_only: bool = False) -> int:
+    query = select(func.count()).select_from(letters).where(_inbox(bot), letters.c.read_at.is_(None))
+    if local_only:
+        query = query.where(letters.c.route == "local")
+    return conn.scalar(query)
+
+
+def _has_unread(conn: Connection, bot: str) -> bool:
+    return bool(conn.scalar(select(letters.c.id).where(_inbox(bot), letters.c.read_at.is_(None)).limit(1)))
 
 
 NOTICE_WAITING = "mail_notice_waiting"
@@ -173,12 +205,13 @@ def _arm_notice(conn: Connection, bot: str, date: str, *, empty_before: bool) ->
     conn.execute(stmt)
 
 
-def _check_rates(conn: Connection, sender: str, recipient: str, now: datetime) -> None:
+def _check_rates(conn: Connection, sender: str, recipient: str, now: datetime, *, peer_match=None) -> None:
     # At capacity the Nth newest letter determines when that slot opens. Wait
     # for the last binding window, not merely the first failed check.
     hour, day = timedelta(hours=1), timedelta(days=1)
-    sent = select(letters.c.date).where(letters.c.from_bot == sender).order_by(letters.c.date.desc())
-    pair = sent.where(letters.c.to_bot == recipient)
+    sent = select(letters.c.date).where(_sent(sender)).order_by(letters.c.date.desc())
+    target = letters.c.route == "local" if peer_match is None else (letters.c.route == "outgoing") & peer_match
+    pair = sent.where(target, letters.c.to_bot == recipient)
     retry = 0
     for query, window, cap in ((sent, hour, SENDER_HOURLY), (sent, day, SENDER_DAILY), (pair, hour, PAIR_HOURLY)):
         date = conn.scalar(query.where(letters.c.date > (now - window).isoformat()).limit(1).offset(cap - 1))
@@ -232,9 +265,7 @@ class MailStore:
             target = Address.parse(to, label)
             if target.bot == sender:
                 raise MailError("self_address")
-            if target.bot in SYSTEM_BOT_HANDLES or not any(
-                b.handle == target.bot and b.agent.enabled and b.agent.backend == BOT_BACKEND for b in list_bots_in(conn)
-            ):
+            if not _recipient_enabled(conn, target.bot):
                 raise MailError("unknown_bot")
             if len(body) > MAX_BODY_BYTES or len(subject) > MAX_SUBJECT_CHARS:
                 raise MailError("too_large")
@@ -246,7 +277,7 @@ class MailStore:
             parent = None
             if reply_to is not None:
                 parent = conn.execute(select(letters.c.message_id, letters.c.thread_id, letters.c.hops).where(
-                    letters.c.id == reply_to, letters.c.to_bot == sender,
+                    letters.c.id == reply_to, letters.c.to_bot == sender, letters.c.route == "local",
                 )).first()
                 if parent is None:
                     raise LookupError(reply_to)
@@ -255,9 +286,10 @@ class MailStore:
             if hops > MAX_HOPS:
                 raise MailError("hop_limit", hops=hops)
             _check_rates(conn, sender, target.bot, now)
-            unread = _unread_count(conn, target.bot)
+            unread = _unread_count(conn, target.bot, local_only=True)
             if unread >= MAX_UNREAD:
                 raise MailError("mailbox_full")
+            empty_before = not unread and not _has_unread(conn, target.bot)
 
             uid = ulid(now)
             message_id = f"{uid}@{label}{_SUFFIX}"
@@ -268,7 +300,7 @@ class MailStore:
                 subject=subject, date=now.isoformat(), created_at=now.isoformat(), size_bytes=size,
             )
             conn.execute(letters.insert().values(**asdict(envelope), body=body))
-            _arm_notice(conn, target.bot, envelope.date, empty_before=not unread)
+            _arm_notice(conn, target.bot, envelope.date, empty_before=empty_before)
             return envelope
 
     def unread_count(self, bot: str) -> int:
@@ -284,18 +316,19 @@ class MailStore:
 
     def read_batch(self, bot: str, limit: int, session_id: str) -> tuple[list[Letter], int]:
         """Report the remaining count as of the same transaction that marked the batch."""
-        query = select(letters).where(letters.c.read_at.is_(None)).order_by(letters.c.date, letters.c.id)
+        query = _envelopes(full=True).where(letters.c.read_at.is_(None)).order_by(letters.c.date, letters.c.id)
         return self._read(bot, session_id, query.limit(max(0, min(limit, READ_BATCH))))
 
     def read(self, bot: str, ids: Sequence[str], session_id: str) -> list[Letter]:
         """Explicit rereads also count toward the Session's recent reads."""
-        return self._read(bot, session_id, select(letters).where(letters.c.id.in_(ids)), ids)[0]
+        query = _envelopes(full=True).where(letters.c.id.in_(ids))
+        return self._read(bot, session_id, query, ids)[0]
 
     def _read(self, bot, session_id, query, ids=None) -> tuple[list[Letter], int]:
         with self._connection(write=True) as conn:
             if _sender(conn, session_id) != bot:
                 raise MailError("not_a_bot")
-            rows = {r.id: dict(r) for r in conn.execute(query.where(letters.c.to_bot == bot)).mappings()}
+            rows = {r.id: _project(r) for r in conn.execute(query.where(_inbox(bot))).mappings()}
             if ids is not None and set(ids) != rows.keys():
                 raise LookupError("Letter not found")
             if not rows:
@@ -317,27 +350,33 @@ class MailStore:
         self, bot: str, *, unread: bool = False, sent: bool = False, limit: int = 50, letter_id: str | None = None,
     ) -> list[Envelope]:
         with self._connection() as conn:
-            query = _envelopes().where((letters.c.from_bot if sent else letters.c.to_bot) == bot)
+            query = _envelopes().where(_sent(bot) if sent else _inbox(bot))
             if letter_id is not None:
                 query = query.where(letters.c.id == letter_id)
             if unread:
                 query = query.where(letters.c.read_at.is_(None))
             query = query.order_by(letters.c.date.desc(), letters.c.id.desc()).limit(max(0, limit))
-            return [Envelope(**row) for row in conn.execute(query).mappings()]
+            return [Envelope(**_project(row)) for row in conn.execute(query).mappings()]
 
     def log(self, *, bot: str | None = None, limit: int = 50, full: bool = False) -> list[Envelope]:
         with self._connection() as conn:
-            query = select(letters) if full else _envelopes()
+            query = _envelopes(full=full)
             if bot is not None:
-                # Disjoint because self-mail is forbidden. Merge two ordered index walks.
-                query = union_all(query.where(letters.c.to_bot == bot), query.where(letters.c.from_bot == bot))
+                # Only local ends participate. This also keeps the two index walks disjoint.
+                query = union_all(query.where(_inbox(bot)), query.where(_sent(bot)))
             query = query.order_by(letters.c.date.desc(), letters.c.id.desc()).limit(max(0, limit))
             record = Letter if full else Envelope
-            return [record(**row) for row in conn.execute(query).mappings()]
+            return [record(**_project(row)) for row in conn.execute(query).mappings()]
 
     def purge(self, older_than_days: int) -> int:
         with self._connection(write=True) as conn:
             if type(older_than_days) is not int or older_than_days <= 0:
                 raise ValueError("Expected positive days")
             cutoff = (_now() - timedelta(days=older_than_days)).isoformat()
+            # Drop retry material and wire references with their letters. The
+            # replay ledger and sealed holds are not mailbox history.
+            expired = select(letters.c.id).where(letters.c.date < cutoff, letters.c.route != "local")
+            if conn.scalar(expired.limit(1)):
+                for table in (mail_peer_refs, mail_outbox):
+                    conn.execute(table.delete().where(table.c.row_id.in_(expired)))
             return conn.execute(letters.delete().where(letters.c.date < cutoff)).rowcount

@@ -351,12 +351,107 @@ mail_letters = Table(
     Column("read_at", String),
     Column("read_by_session", String),
     Column("created_at", String, nullable=False),
+    Column("peer_instance_id", String),
+    Column("peer_message_id", String),
+    Column("claimed_date", String),
     Index("ix_mail_letters_unread", "to_bot", "read_at", "date", "id"),
     Index("ix_mail_letters_inbox", "to_bot", "date", "id"),
     Index("ix_mail_letters_sent", "from_bot", "date", "id"),
     Index("ix_mail_letters_thread", "thread_id"),
     Index("ix_mail_letters_reads", "read_by_session", "read_at"),
     Index("ix_mail_letters_date", "date", "id"),
+)
+
+mail_pins = Table(
+    "mail_pins", metadata,
+    Column("backend_origin", String, primary_key=True),
+    Column("local_instance_id", String, primary_key=True),
+    Column("instance_id", String, primary_key=True),
+    Column("label", String, nullable=False),
+    Column("seal_key", String, nullable=False),
+    Column("sign_key", String, nullable=False),
+    Column("key_id", String, nullable=False),
+)
+
+mail_addresses = Table(
+    "mail_addresses", metadata,
+    Column("backend_origin", String, primary_key=True),
+    Column("local_instance_id", String, primary_key=True),
+    Column("label", String, primary_key=True),
+    Column("instance_id", String, nullable=False),
+)
+
+mail_retired_keys = Table(
+    "mail_retired_keys", metadata,
+    Column("backend_origin", String, primary_key=True),
+    Column("local_instance_id", String, primary_key=True),
+    Column("instance_id", String, primary_key=True),
+    Column("half", String, primary_key=True),
+    Column("public_key", String, primary_key=True),
+)
+
+# The wire ID of an exchanged letter, in the namespace in which it can be referenced.
+mail_peer_refs = Table(
+    "mail_peer_refs", metadata,
+    Column("row_id", String, primary_key=True),
+    Column("backend_origin", String, nullable=False),
+    Column("local_instance_id", String, nullable=False),
+    Column("peer_instance_id", String, nullable=False),
+    Column("wire_id", String, nullable=False),
+    Index("ix_mail_peer_refs_wire", "backend_origin", "local_instance_id", "peer_instance_id", "wire_id"),
+)
+
+mail_outbox = Table(
+    "mail_outbox", metadata,
+    Column("letter_id", String, primary_key=True),
+    Column("row_id", String, nullable=False, unique=True),
+    Column("backend_origin", String, nullable=False),
+    Column("local_instance_id", String, nullable=False),
+    Column("peer_json", Text, nullable=False),
+    Column("wire_parent", String),
+    Column("wire_thread", String),
+    Column("state", String, nullable=False),
+    Column("reason", String),
+    Column("change_json", Text),
+    Index("ix_mail_outbox_state", "backend_origin", "local_instance_id", "state", "row_id"),
+)
+
+mail_held = Table(
+    "mail_held", metadata,
+    Column("backend_origin", String, primary_key=True),
+    Column("local_instance_id", String, primary_key=True),
+    Column("recipient_key_id", String, primary_key=True),
+    Column("sender_id", String, primary_key=True),
+    Column("letter_id", String, primary_key=True),
+    Column("sealed", LargeBinary, nullable=False),
+    Column("change_json", Text, nullable=False),
+    Column("arrived_at", String, nullable=False),
+)
+
+# A short-lived reservation per open attempt, or a retry deadline per relay row.
+mail_open_limits = Table(
+    "mail_open_limits", metadata,
+    Column("backend_origin", String, primary_key=True),
+    Column("local_instance_id", String, primary_key=True),
+    Column("kind", String, primary_key=True),
+    Column("entry_id", String, primary_key=True),
+    Column("expires_at", String, nullable=False),
+    Index("ix_mail_open_limits_expiry", "backend_origin", "local_instance_id", "kind", "expires_at"),
+)
+
+mail_decisions = Table(
+    "mail_decisions", metadata,
+    Column("backend_origin", String, primary_key=True),
+    Column("recipient_key_id", String, primary_key=True),
+    Column("kind", Integer, primary_key=True),
+    Column("sender_id", String, primary_key=True),
+    Column("letter_id", String, primary_key=True),
+    Column("local_instance_id", String, nullable=False),
+    Column("action", String, nullable=False),
+    Column("reason", String),
+    Column("row_id", String),
+    Column("arrived_at", String, nullable=False),
+    Index("ix_mail_decisions_arrivals", "backend_origin", "local_instance_id", "sender_id", "arrived_at"),
 )
 
 session_status = Table(

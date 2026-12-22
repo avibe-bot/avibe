@@ -1,0 +1,9 @@
+# Peer mail: local storage contract
+
+The local store indexes both ends by Bot handle. Across instances only one end is local. Keep local output and the address parser unchanged: the service has no path to submit or fetch peer mail here.
+
+- Expand SQLite with nullable peer facts, independent private tables and indexes on those new tables only. Qualify the remote endpoint on disk so even a handle-only predecessor cannot mistake it for a local mailbox. Project the existing envelope shape. Audit both sides of reads, notices, rates, replies and logs, not just the list. A confirmed reset retires pairing state, not mailbox history.
+- Admit opened bytes in one writer transaction under the mail switch. The exchange service owns active binding/lease checks, key validation and fresh directory lookup. Compare those facts, enforce strict content and recipient checks before reading pins, and make holds indistinguishable from storage outside the receiver. Decisions survive purge. Use receiver time and identifiers; translate references only within one correspondence. Do not use read state for external backpressure.
+- Queue outbound mail under a stable retry ID with directory evidence. Serialize the same format the receiver checks. No relay, key custody, owner approval surface, network worker or feature activation here.
+
+Validation: the local suite has no remote endpoints, opened bytes, or binding-scoped persistence. Exercise same-name collisions in both directions (including notices and hop/rate floors), forged references and dates, malformed and duplicate fields, changed addresses and keys, replay after purge, private-table denial and reset. Run populated upgrade/replay/downgrade with a predecessor write, plus unchanged local tests. The exchange must separately enforce per-row retry deadlines and global open limits **before** opening, recheck live binding/lease before committing, and wake notices only after commit.
