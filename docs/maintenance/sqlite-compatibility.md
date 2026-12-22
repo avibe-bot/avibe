@@ -450,12 +450,14 @@ minutes before the service can answer a request.
 
 - `STARTUP_MIGRATION_HEAVY_TABLES` covers unbounded conversation, tool, event
   and run history with wide text, JSON or search payloads: `messages`,
-  `agent_events`, `message_deliveries`, `agent_runs`, the one-per-message
+  `agent_events`, `message_deliveries`, `agent_runs`, `message_revisions`, the one-per-message
   search mapping `message_search_documents`, compressed cold payloads in
   `payload_blobs`, the FTS5 table `message_search_fts` and its
   `message_search_fts_*` shadow tables.
   `messages_fts` and `messages_fts_*` are reserved under the same rule.
-  Add new tables of this class here.
+  Add new tables of this class here. A literal, independent, column-only
+  `create_table` can create an empty table or leave one unchanged; it does
+  not allow a later index build, even within the same migration.
   Never build indexes, rebuild tables or mutate history at startup. Move
   that work to resumable maintenance after readiness.
 - Use literal Alembic operations. The AST decoder rejects helpers, batch

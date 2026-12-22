@@ -152,7 +152,7 @@ def test_unknown_or_write_restricting_operations_are_breaking(body):
 
 
 @pytest.mark.parametrize("table", [
-    "messages", "agent_events", "message_deliveries", "agent_runs", "message_search_documents", "payload_blobs",
+    "message_revisions", "messages", "agent_events", "message_deliveries", "agent_runs", "message_search_documents", "payload_blobs",
     "messages_fts", "messages_fts_data",
     "message_search_fts", "message_search_fts_data", "message_search_fts_idx", "message_search_fts_content",
     "message_search_fts_docsize", "message_search_fts_config", 'main."MESSAGE_SEARCH_FTS_FUTURE"',
@@ -165,6 +165,23 @@ def test_heavy_history_index_is_never_a_new_additive_operation(table):
 
 
 @pytest.mark.parametrize("body", [
+    'op.create_table("message_revisions", sa.Column("body", sa.Text(), index=True))',
+    'op.create_table("message_revisions", sa.Column("mid", sa.Text(), sa.ForeignKey("messages.id")))',
+    'op.create_table("message_revisions", sa.Column("id", sa.Text(), server_default=sa.text("random()")))',
+    'op.create_table("message_revisions", sa.Column("id", sa.Integer()))\n'
+    'op.create_index("ix_late", "message_revisions", ["id"])',
+    'op.execute("INSERT INTO message_revisions SELECT id FROM messages")',
+    'op.execute("CREATE TRIGGER add_history AFTER INSERT ON messages BEGIN SELECT 1; END")',
+    'op.alter_column("message_revisions", "body", nullable=False)',
+])
+def test_new_history_table_does_not_admit_index_builds_or_data_work(body):
+    assert startup_migration_problem(migration(body)) is not None
+    assert classify_migration_source(migration(body)).permitted == "breaking"
+
+
+@pytest.mark.parametrize("body", [
+    'op.create_table("message_revisions", sa.Column("mid", sa.Text(), primary_key=True), '
+    'sa.Column("body", sa.Text()), if_not_exists=True)',
     'op.add_column("messages", sa.Column("note", sa.Text(), nullable=True))',
     'op.add_column("agent_runs", sa.Column("n", sa.Integer(), nullable=False, server_default=sa.text("0")))',
     'op.add_column("session_envelopes", sa.Column("answered_at", sa.String(), nullable=True))',
