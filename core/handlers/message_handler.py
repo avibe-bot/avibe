@@ -1705,7 +1705,8 @@ class MessageHandler(BaseHandler):
         if not human:
             # Every input no person typed names its sender, from its dispatch provenance.
             spec = context.platform_specific or {}
-            return AgentInputMetadata(harness_source=harness_label(spec), harness_hints=harness_hints(spec))
+            return AgentInputMetadata(harness_source=harness_label(spec), harness_hints=harness_hints(spec),
+                                      room_ref=getattr(context, 'room_ref', None))
         spec = context.platform_specific or {}
         metadata = spec.get("message_metadata")
         admission = spec.get("delivery_admission_context") or {}
