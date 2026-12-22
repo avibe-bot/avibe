@@ -31,7 +31,7 @@ def test_reset_keeps_mail_but_forgets_peer_state(paired_reset_base):
     queued = client.queue("ses_main", OTHER, "bob", "", "pending")
     assert _receive(client, ROTATED, to_bot="main").action == "held"
     owner = _owner(client)
-    owner.approve(BOB.instance_id, ROTATED.key_id, ROTATED)
+    owner.approve(BOB.instance_id, ROTATED.key_id, ROTATED.label, ROTATED)
     assert _receive(client, BOB, to_bot="main").action == "held"
     owner.block(BOB.instance_id)
     with engine.connect() as conn:

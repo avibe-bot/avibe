@@ -348,16 +348,16 @@ def test_first_contact_rename_changed_keys_and_reassigned_address(client):
     assert question.change == PinChange(BINDING, ROTATED, replace(BOB, label="renamed"), None)
     updated = replace(ROTATED, sign_key="other", key_id="latest")
     with pytest.raises(MailError, match="stale_change"):
-        owner.approve(question.instance_id, question.key_id, updated)
+        owner.approve(question.instance_id, question.key_id, question.change.current.label, updated)
     replacement = next(q for q in owner.questions() if q.change.current == updated)
     assert question not in owner.questions()
-    owner.approve(replacement.instance_id, replacement.key_id, updated)
+    owner.approve(replacement.instance_id, replacement.key_id, replacement.change.current.label, updated)
     for rollback in (BOB, replace(BOB, sign_key="new"), replace(BOB, seal_key="new"),
                      replace(BOB, seal_key="a1", sign_key="new"), replace(BOB, seal_key="new", sign_key="x3")):
         assert _receive(client, rollback).action == "held"
         question = next(q for q in owner.questions() if q.change.current == rollback)
         with pytest.raises(MailError, match="retired_key"):
-            owner.approve(question.instance_id, question.key_id, rollback)
+            owner.approve(question.instance_id, question.key_id, question.change.current.label, rollback)
     for binding in (Binding("https://other.test", HOME.instance_id), Binding(ORIGIN, "different")):
         other = PeerMailStore(client.store, binding, HOME.label)
         assert _receive(other, BOB).action == "stored"

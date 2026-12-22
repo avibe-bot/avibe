@@ -417,6 +417,8 @@ mail_outbox = Table(
     Column("letter_id", String, primary_key=True),
     Column("row_id", String, nullable=False, unique=True),
     Column("queued_at", String, nullable=False),
+    Column("waiting_since", String, nullable=False),
+    Column("attempted_at", String),
     Column("accepted_at", String),
     # After reset only the local status receipt survives, never a sendable binding.
     Column("backend_origin", String),
