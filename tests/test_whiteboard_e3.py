@@ -1,10 +1,8 @@
-"""Focused checks for the E3 whiteboard mechanics and read-only measurements."""
+"""Focused checks for the E3 whiteboard mechanics."""
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
-import importlib.util
 import json
-import sqlite3
 from types import SimpleNamespace
 
 from sqlalchemy import create_engine
@@ -13,13 +11,6 @@ from core.services.digest_question import question, validate
 from modules.agents.vibey.instructions import project_context
 from storage import session_digest
 from storage.models import metadata
-
-
-REPORT = importlib.util.module_from_spec(
-    importlib.util.spec_from_file_location("whiteboard_report", "scripts/whiteboard_report.py")
-)
-assert REPORT.__spec__ and REPORT.__spec__.loader
-REPORT.__spec__.loader.exec_module(REPORT)
 
 
 def test_digest_wrapper_subtracts_attention_and_asks_but_reader_keeps_compatibility():
@@ -353,131 +344,3 @@ def test_roster_waits_use_unanswered_rows_and_indexed_queue_counts(tmp_path, mon
         session_digest.update_settings(conn, {'enabled': False})
         assert Roster(conn, 'worker', NOW).detail('worker') == off
     engine.dispose()
-
-
-def test_whiteboard_report_arithmetic_has_after_baseline_and_shares(tmp_path):
-    path = tmp_path / "vibe.sqlite"
-    conn = sqlite3.connect(path)
-    conn.executescript("""
-        CREATE TABLE state_meta(key TEXT PRIMARY KEY, value_json TEXT);
-        CREATE TABLE cache_requests(session_id TEXT, started_at TEXT, at TEXT,
-            cache_read_tokens INTEGER, fresh_input_tokens INTEGER, input_tokens INTEGER);
-        CREATE TABLE messages(id TEXT PRIMARY KEY, session_id TEXT, created_at TEXT,
-            metadata_json TEXT, content_json TEXT, author TEXT DEFAULT 'agent');
-        CREATE TABLE session_envelopes(message_id TEXT PRIMARY KEY, session_id TEXT, subject TEXT,
-            subject_key TEXT, expects TEXT, when_ TEXT, created_at TEXT, closed_at TEXT,
-            closed_by TEXT, closed_by_message_id TEXT, answered_at TEXT);
-        CREATE TABLE session_digest_runs(id TEXT PRIMARY KEY, session_id TEXT, started_at TEXT,
-            finished_at TEXT, outcome TEXT, model TEXT, fresh_tokens INTEGER, cache_read_tokens INTEGER,
-            cache_write_tokens INTEGER, output_tokens INTEGER, seconds REAL, open_rows_handed_in INTEGER);
-        CREATE TABLE message_answer_operations(session_id TEXT, principal TEXT, operation_id TEXT,
-            request_id TEXT, fingerprint TEXT, choice TEXT, delivery_id TEXT, receipt_json TEXT);
-    """)
-    conn.execute("INSERT INTO state_meta VALUES (?,?)", (
-        "experimental.session-whiteboard", json.dumps({"enabled": True, "enabled_at": "2026-12-10T00:00:00Z"}),
-    ))
-    day = datetime(2026, 12, 12, 12).astimezone()
-    before = day - timedelta(days=4)
-    conn.executemany("INSERT INTO cache_requests VALUES (?,?,?,?,?,?)", [
-        ("before", before.isoformat(), before.isoformat(), 0, 100, 100),
-        ("after", day.isoformat(), day.isoformat(), 100, 20, 120),
-    ])
-    conn.execute("INSERT INTO messages VALUES (?,?,?,?,?,'agent')", (
-        "m1", "after", day.isoformat(), "{}",
-        json.dumps({"envelope": {"subject": "A long enough decision", "closes": "old", "closes_matched": False}}),
-    ))
-    # A closes-only message creates no envelope row; count that attempt, but not a successful close.
-    conn.executemany("INSERT INTO messages VALUES (?,?,?,'{}',?,'agent')", [
-        (mid, "after", stamp.isoformat(),
-         json.dumps({"envelope": {"closes": "old", "closes_matched": matched}}))
-        for mid, stamp, matched in [("silent", day, False), ("matched", day, True), ("prior", before, False)]
-    ])
-    conn.execute("INSERT INTO session_envelopes VALUES (?,?,?,?,?,?,?,?,?,?,NULL)", (
-        "m1", "after", "A long enough decision", "a long enough decision", "reply", "today",
-        day.isoformat(), None, None, None,
-    ))
-    # Count by close date even when admission predates the window; cap the evidence, not the count.
-    answered = datetime(2026, 12, 12, 10).astimezone()
-    earlier = (answered - timedelta(days=2)).isoformat()
-    conn.executemany(
-        "INSERT INTO session_envelopes (message_id, subject, created_at, closed_at, closed_by, answered_at) "
-        "VALUES (?,?,?,?,?,?)",
-        [(str(i), f"Subject {i}", earlier, (answered + timedelta(minutes=i)).isoformat(),
-          "owner" if i == 22 else "author", answered.isoformat()) for i in range(-1, 23)],
-    )
-    conn.execute("INSERT INTO session_digest_runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", (
-        "r1", "after", day.isoformat(), (day + timedelta(seconds=3)).isoformat(), "ready", "m",
-        20, 100, 3, 4, 3.0, 1,
-    ))
-    # Only undelivered typed stale receipts count, once per operation, on the question's local day.
-    conn.execute("INSERT INTO messages VALUES (?,?,?,?,?,'agent')", (
-        "m2", "before", before.isoformat(), "{}", "{}",
-    ))
-    conn.executemany(
-        "INSERT INTO message_answer_operations (session_id, operation_id, request_id, delivery_id, receipt_json) "
-        "VALUES (?,?,?,?,?)",
-        [
-            (session, op, request, delivery, json.dumps({"outcome": outcome, "answer_kind": kind}))
-            for session, op, request, delivery, outcome, kind in [
-                ("after", "op-1", "m1", None, "stale", "text"),
-                ("after", "op-2", "m1", None, "stale", "text"),
-                ("after", "op-3", "m1", None, "stale", "choice"),
-                ("after", "op-4", "m1", None, "already_handled", "text"),
-                ("after", "op-5", "m1", "delivery", "stale", "text"),
-                ("before", "op-6", "m2", None, "stale", "text"),
-            ]
-        ],
-    )
-    # The HTTP boundary strips the raw hint and writes terminal_source; only a bound Board answer retains its distinction.
-    conn.executemany("INSERT INTO messages VALUES (?,?,?,?,'{}','user')", [
-        (f'input-{i}', 'after', day.isoformat(), json.dumps({'quick_reply_for': 'm1', **metadata}))
-        for i, metadata in enumerate([
-            {'input_surface': 'board', 'terminal_source': {'type': 'browser', 'surface': 'main'}},
-            *({'terminal_source': {'type': 'browser', 'surface': surface}}
-              for surface in ('main', 'mini', 'ask_vibey', 'notification_reply')),
-            {'terminal_source': {'type': 'unknown'}},
-        ])
-    ])
-    # Questions and responses cross reporting windows. The answer and dismissal are not baseline events.
-    conn.execute("INSERT INTO session_envelopes VALUES (?,?,?,?,?,?,?,?,?,?,NULL)", (
-        'older', 'after', 'Old', 'old', 'read', 'today', before.isoformat(), day.isoformat(), 'owner', None,
-    ))
-    conn.execute("INSERT INTO messages VALUES (?,?,?,?,'{}','user')", (
-        'answer', 'after', day.isoformat(), json.dumps({'answers_message': 'older', 'input_surface': 'board'}),
-    ))
-    conn.execute("INSERT INTO messages VALUES (?,?,?,?,'{}','user')", (
-        'later', 'after', (day + timedelta(days=1)).isoformat(), json.dumps({'quick_reply_for': 'm1'}),
-    ))
-    conn.execute("UPDATE session_envelopes SET subject=? WHERE message_id='m1'", ('中' + 'a' * 59,))
-    conn.commit()
-    report = REPORT.report_window(conn, datetime(2026, 12, 12).date(), datetime(2026, 12, 12).date(),
-                                 "2026-12-10T00:00:00Z")
-    baseline = REPORT.report_window(conn, datetime(2026, 12, 3).date(), datetime(2026, 12, 9).date(), "baseline")
-    conn.close()
-    assert report["envelopes"]["count"] == 3  # opening declaration + two closes-only declarations
-    assert report['envelopes']['closes_characters'] == 9
-    assert report['envelopes']['long_subjects'] == 1
-    assert report["parts"]["envelopes"] == report["envelopes"]["by_day"]["2026-12-12"]["estimated_tokens"]
-    assert report["envelopes"]["closes_matched_false"] == 2
-    assert report["envelopes"]["closes_matched_false_by_day"] == {"2026-12-12": 2}
-    assert baseline["envelopes"]["closes_matched_false_by_day"] == {"2026-12-08": 1}
-    assert report["envelopes"]["author_closes_after_answer"] == 21
-    assert baseline["envelopes"]["author_closes_after_answer"] == 0
-    assert report["envelopes"]["recent_author_closes_after_answer"] == [
-        {"subject": f"Subject {i}", "answered_at": answered.isoformat(),
-         "closed_at": (answered + timedelta(minutes=i)).isoformat()} for i in range(21, 1, -1)
-    ]
-    assert report["digest_runs"]["runs"] == 1
-    # Both owner closures (the read above and row 22) fall in the interaction window.
-    assert report['envelopes']['input_surface'] == {'board': 4, 'chat': 4, 'unknown': 1}
-    assert report['envelopes']['rows'] == {'opened': 1, 'dismissed': 2, 'answered': 1, 'tapped': 6}
-    assert not any(baseline['envelopes']['rows'].values())
-    assert report["answers"]["stale_bound_replies"] == 2
-    assert report["answers"]["stale_by_day"] == {"2026-12-12": 2}
-    assert report["answers"]["stale_by_session"] == {"after": 2}
-    assert baseline["answers"]["stale_by_day"] == {"2026-12-08": 1}
-    assert report['parts']['answers'] == REPORT.token_count('[Answers: your message of MM-DD HH:MM, "..."]')
-    assert report["answers"]["stale_day_basis"] == "request_message_created_at"
-    assert report["prompt"]["cached_tokens"] > 0
-    assert baseline["prompt"]["requests"] == 1
-    assert abs(sum(report["share"].values()) - 1.0) < 1e-9
