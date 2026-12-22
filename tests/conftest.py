@@ -44,19 +44,15 @@ for path resolution but still use isolated homes and credentials.
 from __future__ import annotations
 
 import ast
-import atexit
 import errno
 import importlib
 import importlib.abc
 import inspect
-import json
-import math
 import os
 import re
 import shutil
 import signal
 import sqlite3
-import stat
 import subprocess
 import sys
 import tempfile
@@ -67,7 +63,6 @@ import unittest
 import urllib.parse
 import urllib.request
 import warnings
-from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing, contextmanager
 from functools import wraps
 from pathlib import Path
@@ -75,7 +70,7 @@ from pathlib import Path
 import psutil
 import pytest
 
-from tests import credential_guard, network_guard, process_reaper
+from tests import credential_guard, network_guard, process_reaper, session_home
 from tests.fake_pid_helpers import PID_LIMIT
 from tests.fixtures.post_cut_graph import successor  # noqa: F401 -- pytest fixture
 from tests.fixtures.process_cleanup_api import cleanup as _cleanup_psutil
@@ -166,419 +161,15 @@ def _home_env(home: Path) -> dict[str, str]:
     return env
 
 
-_SESSION_HOME_PREFIX = "avt-"
-_SESSION_HOME_MARKER = ".avibe-pytest-session.json"
-_SESSION_HOME_MARKER_KIND = "avibe-pytest-session-home"
-_SESSION_HOME_MARKER_SCHEMA = 1
-_SESSION_HOME_MARKER_MAX_BYTES = 4096
-_DARWIN_UNIX_SOCKET_MAX_BYTES = 103
-# Longest AF_UNIX socket path built under a home:
-# vibe/voicebox_settings.py state_dir() -> <home>/.avibe/state/voicebox, where
-# packaging/avibe-device/avibe_device/v2_server.py binds control.sock (35 bytes after <home>).
-_LONGEST_HOME_SOCKET_PARTS = (".avibe", "state", "voicebox", "control.sock")
-# CPython's tempfile._RandomNameSequence appends 8 ASCII characters after prefix.
-_MKDTEMP_RANDOM_LEN = 8
-_STALE_SESSION_HOME_MIN_AGE_SECONDS = 3600.0
-_STALE_SESSION_HOME_PID_REUSE_MARGIN_SECONDS = 300.0
-_STALE_SESSION_HOME_MAX_REMOVALS = 5
-
-
-def _is_ci_env(env: Mapping[str, str]) -> bool:
-    for key in ("CI", "GITHUB_ACTIONS"):
-        raw = env.get(key)
-        if raw is not None and raw.strip().lower() not in {"", "0", "false"}:
-            return True
-    return False
-
-
-def _darwin_home_fits_unix_socket(home: Path | str) -> bool:
-    socket_path = os.path.join(os.fspath(home), *_LONGEST_HOME_SOCKET_PARTS)
-    return len(os.fsencode(socket_path)) <= _DARWIN_UNIX_SOCKET_MAX_BYTES
-
-
-def _darwin_root_fits_unix_socket(resolved_root: str) -> bool:
-    sample_home = os.path.join(resolved_root, f"{_SESSION_HOME_PREFIX}{'x' * _MKDTEMP_RANDOM_LEN}")
-    return _darwin_home_fits_unix_socket(sample_home)
-
-
-def _select_session_home_dir(
-    *,
-    platform: str | None = None,
-    env: Mapping[str, str] | None = None,
-) -> str | None:
-    """Return the parent directory for ``_SESSION_HOME``, or ``None`` for stdlib default.
-
-    Linux, Windows, and CI stay unchanged (``None`` on non-Darwin, ``/tmp`` on
-    Darwin CI). On local macOS, follow ``TMPDIR`` only when its resolved path is
-    an existing writable directory short enough that the longest Unix socket
-    path under ``_SESSION_HOME`` stays within Darwin's 103-byte ``sun_path``
-    limit; otherwise fall back to ``/tmp``.
-    """
-    active_platform = sys.platform if platform is None else platform
-    active_env = os.environ if env is None else env
-    if active_platform != "darwin":
-        return None
-    if _is_ci_env(active_env):
-        return "/tmp"
-    raw_tmpdir = active_env.get("TMPDIR")
-    if not raw_tmpdir:
-        return "/tmp"
-    try:
-        resolved = os.path.realpath(raw_tmpdir)
-        st = os.stat(resolved)
-    except (OSError, ValueError):
-        return "/tmp"
-    if not stat.S_ISDIR(st.st_mode) or not os.access(resolved, os.W_OK | os.X_OK):
-        return "/tmp"
-    if not _darwin_root_fits_unix_socket(resolved):
-        return "/tmp"
-    return resolved
-
-
-def _write_session_home_marker(
-    home: Path,
-    *,
-    pid: int | None = None,
-    create_time: float | None = None,
-    now: float | None = None,
-) -> None:
-    try:
-        owner_pid = os.getpid() if pid is None else pid
-        owner_create_time = (
-            _cleanup_psutil.Process(owner_pid).create_time() if create_time is None else create_time
-        )
-        created_at = time.time() if now is None else now
-        if (
-            type(owner_pid) is not int
-            or owner_pid <= 0
-            or not isinstance(owner_create_time, (int, float))
-            or isinstance(owner_create_time, bool)
-            or not math.isfinite(owner_create_time)
-            or owner_create_time <= 0
-            or not isinstance(created_at, (int, float))
-            or isinstance(created_at, bool)
-            or not math.isfinite(created_at)
-            or created_at <= 0
-        ):
-            return
-        payload = json.dumps(
-            {
-                "schema": _SESSION_HOME_MARKER_SCHEMA,
-                "kind": _SESSION_HOME_MARKER_KIND,
-                "pid": owner_pid,
-                "create_time": float(owner_create_time),
-                "created_at": float(created_at),
-            },
-            separators=(",", ":"),
-        ).encode("utf-8")
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(home / _SESSION_HOME_MARKER, flags, 0o600)
-        try:
-            stream = os.fdopen(fd, "wb")
-        except Exception:
-            os.close(fd)
-            raise
-        with stream:
-            stream.write(payload)
-    except Exception:
-        # Never fail a test run if writing the cleanup marker fails.
-        pass
-
-
-def _create_session_home(
-    *,
-    platform: str | None = None,
-    env: Mapping[str, str] | None = None,
-    pid: int | None = None,
-    create_time: float | None = None,
-    now: float | None = None,
-) -> Path:
-    active_platform = sys.platform if platform is None else platform
-    chosen_dir = _select_session_home_dir(platform=active_platform, env=env)
-    if active_platform == "darwin" and chosen_dir not in (None, "/tmp"):
-        try:
-            created = Path(tempfile.mkdtemp(prefix=_SESSION_HOME_PREFIX, dir=chosen_dir)).resolve()
-        except OSError:
-            created = Path(tempfile.mkdtemp(prefix=_SESSION_HOME_PREFIX, dir="/tmp")).resolve()
-        else:
-            if not _darwin_home_fits_unix_socket(created):
-                shutil.rmtree(created, ignore_errors=True)
-                created = Path(tempfile.mkdtemp(prefix=_SESSION_HOME_PREFIX, dir="/tmp")).resolve()
-    else:
-        created = Path(tempfile.mkdtemp(prefix=_SESSION_HOME_PREFIX, dir=chosen_dir)).resolve()
-    _write_session_home_marker(created, pid=pid, create_time=create_time, now=now)
-    return created
-
-
-def _remove_session_home(path: Path | None = None) -> None:
-    target = _SESSION_HOME if path is None else path
-    try:
-        shutil.rmtree(target, ignore_errors=True)
-    except Exception:
-        pass
-
-
-def _is_xdist_worker(config: pytest.Config | None = None, env: Mapping[str, str] | None = None) -> bool:
-    active_env = os.environ if env is None else env
-    if active_env.get("PYTEST_XDIST_WORKER"):
-        return True
-    return config is not None and hasattr(config, "workerinput")
-
-
-def _probe_process_create_time(pid: int) -> tuple[str, float | None]:
-    """Classify ``pid`` as ``('gone', None)``, ``('live', create_time)``, or ``('unclear', None)``."""
-    try:
-        proc = _REAL_PSUTIL_PROCESS(pid)
-        if proc.status() == psutil.STATUS_ZOMBIE:
-            return ("unclear", None)
-        ct = proc.create_time()
-    except psutil.ZombieProcess:
-        return ("unclear", None)
-    except psutil.NoSuchProcess:
-        return ("gone", None)
-    except (psutil.AccessDenied, psutil.Error, OSError):
-        return ("unclear", None)
-    if not isinstance(ct, (int, float)) or isinstance(ct, bool) or not math.isfinite(ct) or ct <= 0:
-        return ("unclear", None)
-    return ("live", float(ct))
-
-
-def _owner_process_is_gone(
-    pid: int,
-    marker_create_time: float,
-    *,
-    current_pid: int,
-    process_probe: Callable[[int], tuple[str, float | None]],
-    reuse_margin_seconds: float = _STALE_SESSION_HOME_PID_REUSE_MARGIN_SECONDS,
-) -> bool:
-    if pid == current_pid:
-        return False
-    try:
-        state, live_create_time = process_probe(pid)
-    except Exception:
-        return False
-    if state == "gone":
-        return True
-    if state != "live":
-        return False
-    if (
-        not isinstance(live_create_time, (int, float))
-        or isinstance(live_create_time, bool)
-        or not math.isfinite(live_create_time)
-        or live_create_time <= 0
-    ):
-        return False
-    return (live_create_time - marker_create_time) >= reuse_margin_seconds
-
-
-def _read_session_home_candidate(
-    candidate: Path,
-    *,
-    current_uid: int,
-    own_identity: tuple[int, int] | None,
-) -> tuple[os.stat_result, os.stat_result, int, float, float] | None:
-    """Validate candidate directory and marker without following symlinks; return None if unclear."""
-    try:
-        entry_st = os.lstat(candidate)
-    except OSError:
-        return None
-    if stat.S_ISLNK(entry_st.st_mode) or not stat.S_ISDIR(entry_st.st_mode):
-        return None
-    if entry_st.st_uid != current_uid:
-        return None
-    if own_identity is not None and (entry_st.st_dev, entry_st.st_ino) == own_identity:
-        return None
-    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        dir_fd = os.open(candidate, dir_flags)
-    except OSError:
-        return None
-    try:
-        dir_st = os.fstat(dir_fd)
-        if not stat.S_ISDIR(dir_st.st_mode) or dir_st.st_uid != current_uid:
-            return None
-        if (dir_st.st_dev, dir_st.st_ino) != (entry_st.st_dev, entry_st.st_ino):
-            return None
-        marker_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-        try:
-            marker_fd = os.open(_SESSION_HOME_MARKER, marker_flags, dir_fd=dir_fd)
-        except OSError:
-            return None
-        try:
-            marker_st = os.fstat(marker_fd)
-            if not stat.S_ISREG(marker_st.st_mode) or marker_st.st_uid != current_uid:
-                return None
-            if marker_st.st_size <= 0 or marker_st.st_size > _SESSION_HOME_MARKER_MAX_BYTES:
-                return None
-            chunks: list[bytes] = []
-            total = 0
-            while total <= _SESSION_HOME_MARKER_MAX_BYTES:
-                chunk = os.read(marker_fd, _SESSION_HOME_MARKER_MAX_BYTES + 1 - total)
-                if not chunk:
-                    break
-                chunks.append(chunk)
-                total += len(chunk)
-            if total > _SESSION_HOME_MARKER_MAX_BYTES:
-                return None
-            raw = b"".join(chunks)
-        finally:
-            os.close(marker_fd)
-    except OSError:
-        return None
-    finally:
-        os.close(dir_fd)
-    try:
-        data = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return None
-    if not isinstance(data, dict):
-        return None
-    schema = data.get("schema")
-    kind = data.get("kind")
-    pid = data.get("pid")
-    marker_create_time = data.get("create_time")
-    created_at = data.get("created_at")
-    if (
-        type(schema) is not int
-        or schema != _SESSION_HOME_MARKER_SCHEMA
-        or kind != _SESSION_HOME_MARKER_KIND
-        or type(pid) is not int
-        or pid <= 0
-        or not isinstance(marker_create_time, (int, float))
-        or isinstance(marker_create_time, bool)
-        or not math.isfinite(marker_create_time)
-        or marker_create_time <= 0
-        or not isinstance(created_at, (int, float))
-        or isinstance(created_at, bool)
-        or not math.isfinite(created_at)
-        or created_at <= 0
-    ):
-        return None
-    return dir_st, marker_st, pid, float(marker_create_time), float(created_at)
-
-
-def _sweep_stale_session_homes(
-    roots: Sequence[Path],
-    *,
-    current_home: Path | None = None,
-    current_pid: int | None = None,
-    current_uid: int | None = None,
-    now: float | None = None,
-    min_age_seconds: float = _STALE_SESSION_HOME_MIN_AGE_SECONDS,
-    reuse_margin_seconds: float = _STALE_SESSION_HOME_PID_REUSE_MARGIN_SECONDS,
-    max_removals: int = _STALE_SESSION_HOME_MAX_REMOVALS,
-    process_probe: Callable[[int], tuple[str, float | None]] = _probe_process_create_time,
-) -> list[Path]:
-    """Remove up to ``max_removals`` stale, marked ``avt-*`` session homes owned by dead runs."""
-    if os.name == "nt" or not hasattr(os, "getuid") or max_removals <= 0:
-        return []
-    uid = os.getuid() if current_uid is None else current_uid
-    pid_self = _REAL_OS_GETPID() if current_pid is None else current_pid
-    now_ts = time.time() if now is None else now
-    own_identity: tuple[int, int] | None = None
-    if current_home is not None:
-        try:
-            own_st = os.lstat(current_home)
-            own_identity = (own_st.st_dev, own_st.st_ino)
-        except OSError:
-            own_identity = None
-
-    removed: list[Path] = []
-    attempted = 0
-    seen_roots: set[str] = set()
-    for root in roots:
-        if attempted >= max_removals:
-            break
-        try:
-            root_key = os.path.realpath(root)
-        except OSError:
-            continue
-        if root_key in seen_roots:
-            continue
-        seen_roots.add(root_key)
-        try:
-            with os.scandir(root) as entries:
-                for entry in entries:
-                    if attempted >= max_removals:
-                        break
-                    if not entry.name.startswith(_SESSION_HOME_PREFIX):
-                        continue
-                    candidate = Path(entry.path)
-                    if _under_real_state(candidate, follows=False) is not None:
-                        continue
-                    parsed = _read_session_home_candidate(
-                        candidate,
-                        current_uid=uid,
-                        own_identity=own_identity,
-                    )
-                    if parsed is None:
-                        continue
-                    dir_st, marker_st, owner_pid, marker_ct, created_at = parsed
-                    if (
-                        (now_ts - created_at) < min_age_seconds
-                        or (now_ts - dir_st.st_mtime) < min_age_seconds
-                        or (now_ts - marker_st.st_mtime) < min_age_seconds
-                    ):
-                        continue
-                    if not _owner_process_is_gone(
-                        owner_pid,
-                        marker_ct,
-                        current_pid=pid_self,
-                        process_probe=process_probe,
-                        reuse_margin_seconds=reuse_margin_seconds,
-                    ):
-                        continue
-                    try:
-                        recheck = os.lstat(candidate)
-                    except OSError:
-                        continue
-                    if (
-                        stat.S_ISLNK(recheck.st_mode)
-                        or not stat.S_ISDIR(recheck.st_mode)
-                        or recheck.st_uid != uid
-                        or (recheck.st_dev, recheck.st_ino) != (dir_st.st_dev, dir_st.st_ino)
-                    ):
-                        continue
-                    attempted += 1
-                    try:
-                        shutil.rmtree(candidate)
-                    except OSError:
-                        continue
-                    removed.append(candidate)
-        except OSError:
-            continue
-    return removed
-
-
-def _startup_session_home_sweep_roots(
-    session_home: Path | None = None,
-    *,
-    platform: str | None = None,
-) -> tuple[Path, ...]:
-    active_platform = sys.platform if platform is None else platform
-    active_home = _SESSION_HOME if session_home is None else session_home
-    roots = [active_home.parent]
-    if active_platform == "darwin":
-        try:
-            fallback = Path("/tmp").resolve()
-        except OSError:
-            fallback = None
-        if fallback is not None and fallback not in roots:
-            roots.append(fallback)
-    return tuple(roots)
-
-
 # Isolation by construction: from here on the run's own home is a throwaway one,
 # before any product module is imported, through collection, session fixtures
 # and the gaps between tests. Per-test isolation swaps a test's home in and back
 # to this one, never to the real one, so work that outlives its test -- the
 # delayed Web Push thread that once migrated a developer's real database --
-# resolves this home. On local macOS, follow TMPDIR when its resolved path keeps
-# Unix sockets within Darwin's 103-byte limit, otherwise fall back to /tmp.
-# Removed at `pytest_unconfigure` and `atexit`.
-_IS_CI_STARTUP = _is_ci_env(os.environ)
-_SESSION_HOME = _create_session_home()
-atexit.register(_remove_session_home)
+# resolves this home. Keep the Darwin root short enough for Unix sockets.
+# Removed at `pytest_unconfigure`.
+_IS_CI_STARTUP = session_home.is_ci()
+_SESSION_HOME, _SESSION_HOME_PID = session_home.create()
 _credential_guard = credential_guard.Guard(_SESSION_HOME, REAL_USER_HOME)
 for _name in _CALLER_ENV:
     os.environ.pop(_name, None)
@@ -601,14 +192,8 @@ def pytest_configure(config):
         raise pytest.UsageError(
             f"{sys.executable} is a desktop Runtime's private interpreter; run the tests with another Python"
         )
-    if not _IS_CI_STARTUP and not _is_xdist_worker(config):
-        try:
-            _sweep_stale_session_homes(
-                _startup_session_home_sweep_roots(),
-                current_home=_SESSION_HOME,
-            )
-        except Exception:
-            pass
+    if not _IS_CI_STARTUP and not os.environ.get("PYTEST_XDIST_WORKER") and not hasattr(config, "workerinput"):
+        session_home.sweep(current_home=_SESSION_HOME)
     # In CI every pytest run reports what it ran, one file per run, so that
     # scripts/ci_scenario_evidence.py can tell which cited cases ran.
     junit_dir = os.environ.get("AVIBE_CI_JUNIT_DIR")
@@ -2142,7 +1727,7 @@ def pytest_unconfigure(config: pytest.Config) -> None:
     # shutdown, after pytest has returned its status, is refused without failing.
     if _process_warden is not None:
         _process_warden.close()
-    _remove_session_home()
+    session_home.remove(_SESSION_HOME, _SESSION_HOME_PID)
     for message in _real_home_writes[config.stash.get(_REPORTED_WRITES, 0) :]:
         sys.stderr.write(f"refused a write under the real Avibe home: {message}\n")
     for message in network_guard.refused_outside_tests[config.stash.get(_REPORTED_NETWORK_REFUSALS, 0) :]:
