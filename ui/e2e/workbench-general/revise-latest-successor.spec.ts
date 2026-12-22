@@ -377,7 +377,7 @@ test('phone zh: r3 on page -> late reply -> restore -> successor clears since-li
   await expect(succRow.getByRole('button', { name: '可以，周一十点' })).toBeEnabled();
   await expect(succRow.getByRole('button', { name: '还是周三' })).toBeEnabled();
 
-  // Restored revision still reports via standalone seen_revisions with mark_read: false.
+  // Restored revision (rev 5, not the earlier rev 3) still reports via standalone seen_revisions with mark_read: false.
   await expect
     .poll(() =>
       state.markReadBodies.some(
@@ -386,7 +386,7 @@ test('phone zh: r3 on page -> late reply -> restore -> successor clears since-li
           Array.isArray(b.seen_revisions) &&
           b.seen_revisions.some(
             (e: { message_id?: string; revision?: number }) =>
-              e.message_id === 'm1' && (e.revision === 5 || e.revision === 3),
+              e.message_id === 'm1' && e.revision === 5,
           ),
       ),
     )

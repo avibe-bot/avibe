@@ -1187,4 +1187,174 @@ describe('ChatPage revise-latest sends (held_revision + seen_revisions)', () => 
     const body = postedMessagesBody(0);
     expect('held_revision' in (body.metadata as Record<string, unknown>)).toBe(false);
   });
+
+  it('keeps the since-line when a user row is ABOVE and an ordinary output is BELOW (red for any-user or any-later-row)', async () => {
+    const userAbove = makeMsg('u0', {
+      author: 'user',
+      type: 'user',
+      source: 'user',
+      text: 'Question above',
+      created_at: '2026-12-22T06:00:00Z',
+      delivered_at: '2026-12-22T06:00:00Z',
+    });
+    const revMsg = makeMsg('m1', {
+      text: 'Rewritten words',
+      revision: 3,
+      revised_at: '2026-12-22T07:10:00Z',
+      seen_revision: 1,
+      content: { quick_replies: ['A', 'B'] },
+    });
+    const outputBelow = makeMsg('o1', {
+      type: 'output',
+      text: 'Aside below',
+      created_at: '2026-12-22T07:30:00Z',
+      delivered_at: '2026-12-22T07:30:00Z',
+    });
+    mocks.api.getSessionBootstrap.mockResolvedValue(
+      makeBootstrap([userAbove, revMsg, outputBelow]),
+    );
+    const view = mountChat();
+    await screen.findByText('Aside below');
+    expect(view.container.querySelectorAll('[data-message-id="m1"] [data-since-line]')).toHaveLength(1);
+  });
+
+  it('hides the since-line while a send is pending and restores it when the send is refused', async () => {
+    const revMsg = makeMsg('m1', {
+      text: 'Rewritten words',
+      revision: 3,
+      revised_at: '2026-12-22T07:10:00Z',
+      seen_revision: 1,
+    });
+    mocks.api.getSessionBootstrap.mockResolvedValue(makeBootstrap([revMsg]));
+    const view = mountChat();
+    await screen.findByText('Rewritten words');
+    const lineCount = () =>
+      view.container.querySelectorAll('[data-message-id="m1"] [data-since-line]').length;
+    expect(lineCount()).toBe(1);
+
+    let refuse!: (r: Response) => void;
+    mocks.apiFetch.mockImplementation(() => new Promise<Response>((resolve) => { refuse = resolve; }));
+    let sent!: Promise<unknown>;
+    act(() => {
+      sent = Promise.resolve(mocks.composer!.onSend('My reply', [], [], undefined));
+    });
+    await act(async () => {
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    });
+    expect(lineCount()).toBe(0);
+
+    await act(async () => {
+      refuse(new Response(JSON.stringify({ error: 'temporary' }), { status: 503 }));
+      await sent;
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    });
+    expect(lineCount()).toBe(1);
+  });
+
+  it.each([true, false])(
+    'tap on a revision_successor (switch=%s) sends exact plain body without held_revision',
+    async (reviseOn) => {
+      mocks.reviseLatest = reviseOn;
+      const revMsg = makeMsg('m1', {
+        text: 'Restored v3',
+        revision: 3,
+        revised_at: '2026-12-22T07:10:00Z',
+        seen_revision: 1,
+      });
+      const userReply = makeMsg('u1', {
+        author: 'user',
+        type: 'user',
+        source: 'user',
+        text: 'First reply',
+        created_at: '2026-12-22T07:19:00Z',
+        delivered_at: '2026-12-22T07:19:00Z',
+      });
+      const successor = makeMsg('s1', {
+        type: 'output',
+        revision: undefined,
+        revision_successor: true,
+        text: 'Newer words',
+        content: { quick_replies: ['C', 'D'] },
+        created_at: '2026-12-22T07:20:00Z',
+        delivered_at: '2026-12-22T07:20:00Z',
+      });
+      mocks.api.getSessionBootstrap.mockResolvedValue(
+        makeBootstrap([revMsg, userReply, successor]),
+      );
+      mountChat();
+      const button = await screen.findByRole('button', { name: 'C' });
+      await act(async () => {
+        fireEvent.click(button);
+      });
+      expect(postedMessagesBody(0)).toEqual({
+        text: 'C',
+        metadata: {
+          quick_reply_for: 's1',
+          client_message_id: expect.any(String),
+        },
+      });
+    },
+  );
+
+  it('live revision_successor arriving in a running Turn keeps thinking dots and Stop, marks nothing read, and reflects later chosen lock', async () => {
+    const runningTurn: SessionRuntimeState = {
+      ...idleTurnState,
+      in_flight: true,
+      foreground: 'running',
+    };
+    mocks.api.getTurnState.mockResolvedValue(runningTurn);
+    const revMsg = makeMsg('m1', {
+      text: 'Restored v3',
+      revision: 3,
+      revised_at: '2026-12-22T07:10:00Z',
+      seen_revision: 1,
+    });
+    const userReply = makeMsg('u1', {
+      author: 'user',
+      type: 'user',
+      source: 'user',
+      text: 'First reply',
+      created_at: '2026-12-22T07:19:00Z',
+      delivered_at: '2026-12-22T07:19:00Z',
+    });
+    const successor = makeMsg('s1', {
+      type: 'output',
+      revision: undefined,
+      revision_successor: true,
+      text: 'Newer words',
+      content: { quick_replies: ['C', 'D'] },
+      created_at: '2026-12-22T07:20:00Z',
+      delivered_at: '2026-12-22T07:20:00Z',
+    });
+    mocks.api.getSessionBootstrap.mockResolvedValue(
+      makeBootstrap([revMsg, userReply], { turn_state: runningTurn }),
+    );
+    const view = mountChat();
+    await screen.findByText('Restored v3');
+    await act(async () => {
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    });
+    const dotsBefore = view.container.querySelectorAll('.vr-typing-dot').length;
+    expect(dotsBefore).toBeGreaterThan(0);
+
+    act(() => {
+      mocks.events?.onMessageNew?.(successor);
+    });
+    await screen.findByText('Newer words');
+    expect(view.container.querySelectorAll('.vr-typing-dot').length).toBe(dotsBefore);
+    expect(mocks.composer!.busy).toBe(true);
+    expect(mocks.inbox.markRead).not.toHaveBeenCalled();
+
+    // Chosen lock updated elsewhere keeps mint bubble and disables buttons.
+    act(() => {
+      mocks.events?.onMessageUpdated?.({
+        ...successor,
+        content: { quick_replies: ['C', 'D'], quick_reply_chosen: 'D' },
+      });
+    });
+    expect((screen.getByRole('button', { name: 'C' }) as HTMLButtonElement).disabled).toBe(true);
+    expect(
+      view.container.querySelector('[data-message-id="s1"] [data-message-bubble]')!.className,
+    ).toContain('bg-mint');
+  });
 });

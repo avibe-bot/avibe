@@ -653,6 +653,30 @@ describe('ChatMessageRow rewritten and withdrawn states', () => {
     expect(vTextOnly.container.querySelector('[data-message-bubble]')?.className).toContain('bg-mint');
     expect(vTextOnly.container.textContent).toContain('复验提前做完了，通过。');
     vTextOnly.unmount();
+
+    const attachmentOnlySucc = makeBotMessage({
+      id: 'msg_succ_att_only',
+      type: 'output',
+      revision: undefined,
+      revision_successor: true,
+      text: '',
+      content: {
+        attachments: [
+          {
+            token: 'att_1',
+            url: '/api/media/att_1',
+            name: 'release-checklist.pdf',
+            mime: 'application/pdf',
+            kind: 'file',
+          },
+        ],
+      },
+    });
+    const vAttOnly = renderRow(attachmentOnlySucc, { lng: 'zh', reviseLatest: false });
+    expect(vAttOnly.container.querySelector('[data-message-withdrawn]')).toBeNull();
+    expect(vAttOnly.container.querySelector('[data-message-bubble]')?.className).toContain('bg-mint');
+    expect(vAttOnly.container.textContent).toContain('release-checklist.pdf');
+    vAttOnly.unmount();
   });
 
   it('suppresses since-line when answeredByLaterUser is true (even if already latched) while still observing and reporting shown revision', () => {
