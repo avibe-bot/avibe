@@ -1018,11 +1018,12 @@ def _persist_agent_message_attempt(
                         final=(final_reply and not context.platform_specific.get('has_im_origin')
                                and (not native_message_id or native_message_id == appended_row['native_message_id'])),
                         files=has_files, secrets=has_secrets, author_id=identity.get('author_agent_id'),
+                        turn_token=context.platform_specific.get('turn_token'),
                     )
                 # Recompute the session's inbox row so the realtime event can patch
                 # the browser without a refetch. avibe-only: the workbench inbox is
                 # scoped to avibe sessions (IM rows persist but aren't shown there).
-                if context.platform == "avibe" and session_id and not suppress_delivery:
+                if appended_row is not None and context.platform == "avibe" and session_id and not suppress_delivery:
                     inbox_row = messages_service.get_inbox_session(conn, session_id)
             # Both branches rejoin here: a chat row and a tool-call trace event are
             # equally proof the agent is working, and the session list ranked on

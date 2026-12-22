@@ -88,9 +88,22 @@ async def test_off_costs_one_cold_lookup_then_no_revision_sql_in_either_writer(b
     _put(engine, True)
     item = await store.append_response('ses_main', _assistant('new'), final=True)
     assert _head(engine)['message_id'] == item.row_id
+    _put(engine, False)
+    await store.append_response('ses_main', _assistant('disabled'), final=True)
+    await persist_agent_message_async(bot, 'result', 'disabled again', final_reply=True)
+    assert _head(engine)['message_id'] == item.row_id
 
 
-async def test_visible_before_mirror_is_not_editable_and_freeze_survives_promotion(bot):
+async def test_settings_ipc_refuses_missing_or_malformed_authority():
+    from core.handlers.revise_latest import settings_request
+
+    for caller in (None, {}, {'kind': 'remote'}, {'kind': 'local', 'extra': 1}):
+        assert await settings_request({'authority': caller, 'settings': {'enabled': True}}) == {
+            'ok': False, 'code': 'not_owner',
+        }
+
+
+async def test_visible_before_mirror_is_not_editable_and_freeze_survives_promotion(bot, monkeypatch):
     engine = get_cached_sqlite_engine()
     with engine.begin() as conn:
         conn.exec_driver_sql('INSERT INTO state_meta VALUES(?,?,?)', ('experimental.revise-latest', '{"enabled":true}', 'now'))
@@ -115,7 +128,10 @@ async def test_visible_before_mirror_is_not_editable_and_freeze_survives_promoti
         snapshot = conn.exec_driver_sql('SELECT display_json FROM message_revisions').scalar_one()
         assert json.loads(snapshot) == body
     _put(engine, False)
+    published = []
+    monkeypatch.setattr('core.message_mirror._publish_event', lambda topic, *_: published.append(topic))
     assert await persist_agent_message_async(bot, 'result', 'replay', existing_row_id=item.row_id) is None
+    assert 'inbox.session.updated' not in published
     with engine.connect() as conn:
         visible = messages_service.get_message(conn, item.row_id)
         assert visible['text'] == 'display'
@@ -217,6 +233,91 @@ async def test_dispatcher_records_only_the_final_and_preserves_its_button_block(
         assert snapshot['quick_replies'] == ['Yes', 'No'] and snapshot['text'] == 'Ready?'
 
 
+@pytest.mark.parametrize('platform,metadata', [
+    ('slack', {}),
+    ('avibe', {'scheduled_provenance': {'platform_specific': {'im_origin': {'platform': 'slack'}}}}),
+    ('avibe', {'merged_harness_sources': [{}, {'im_origin': {'platform': 'slack'}}]}),
+])
+async def test_web_turn_steered_by_im_is_not_editable_after_its_delivery_snapshot_is_gone(bot, platform, metadata):
+    from storage import message_deliveries as deliveries
+    from tests.test_bot_user_delivery import _start_active_turn
+
+    engine = get_cached_sqlite_engine()
+    _put(engine, True)
+    turn = _start_active_turn(engine, 'ses_main', backend='vibey')
+    with engine.begin() as conn:
+        snapshot = deliveries.message_snapshot(scope_id=None, session_id='ses_main', platform=platform,
+                                               author='user', source='harness', text='steer', metadata=metadata)
+        deliveries.insert_delivery(conn, delivery_id='steer', session_id='ses_main', state='steering',
+                                   priority='p1', snapshot=snapshot, dispatch_text='steer', current_attempt_id='a',
+                                   current_attempt_kind='steer', current_target_turn_id=turn,
+                                   current_expected_native_turn_id='native-turn')
+        accepted = deliveries.materialize_acceptance(conn, delivery_id='steer', expected_attempt_id='a',
+                                                     turn_id=turn, evidence={'kind': 'test'})
+        assert accepted['snapshot_json'] is None
+    await persist_agent_message_async(bot, 'result', 'mixed', final_reply=True, metadata={'turn_id': turn})
+    assert _head(engine)['state'] == 'unsupported'
+
+
+async def test_promoted_silent_error_closes_only_earlier_replies(bot):
+    engine = get_cached_sqlite_engine()
+    _put(engine, True)
+    store = SQLiteTranscriptStore(engine)
+    await persist_agent_message_async(bot, 'result', 'first', final_reply=True)
+    silent = await store.append_response('ses_main', _assistant(''), final=True, replied=True)
+    assert _head(engine)['state'] == 'live'
+    await persist_agent_message_async(bot, 'error', 'failed', existing_row_id=silent.row_id)
+    assert _head(engine)['state'] == 'unsupported'
+    delayed = await store.append_response('ses_main', _assistant(''), final=True, replied=True)
+    newer = await persist_agent_message_async(bot, 'result', 'second', final_reply=True)
+    await persist_agent_message_async(bot, 'error', 'delayed', existing_row_id=delayed.row_id)
+    assert _head(engine)['message_id'] == newer['id']
+
+
+@pytest.mark.parametrize('cut', ['reset', 'return'])
+async def test_a_context_cut_removes_edit_authority_without_reopening_old_history(bot, cut):
+    from storage import context_return, restore_points
+    from tests.test_restore_points import _save
+
+    engine = get_cached_sqlite_engine()
+    _put(engine, True)
+    store = SQLiteTranscriptStore(engine)
+    item = await store.append_response('ses_main', _assistant('one'), final=True)
+    await persist_agent_message_async(bot, 'result', 'one', existing_row_id=item.row_id, final_reply=True)
+    assert _head(engine)['state'] == 'live'
+    if cut == 'reset':
+        assert (await store.reset_conversation('ses_main', notice='reset'))['changed']
+    else:
+        with engine.begin() as conn:
+            restore_points.set_enabled(conn, True)
+        point = _save(engine, 'ses_main')
+        await persist_agent_message_async(bot, 'result', 'two', final_reply=True)
+        context_return.switch(engine, 'ses_main', point, save_present=False)
+    assert _head(engine) is None
+    fresh = await persist_agent_message_async(bot, 'result', 'fresh', final_reply=True)
+    head = _head(engine)
+    assert head['message_id'] == fresh['id'] and head['state'] == 'live'
+    assert bool(head['root_event_id']) is (cut == 'return')
+
+
+def test_reclaiming_an_empty_former_bot_drops_its_dangling_pointer(isolated_state):
+    from sqlalchemy import select
+    from storage import sessions_service
+    from storage.models import agent_sessions, message_revision_heads
+    from tests.test_vibey_agent import _insert_session
+
+    with get_cached_sqlite_engine().begin() as conn:
+        sid = 'ses_removed'
+        _insert_session(conn, sid, None)
+        conn.execute(message_revision_heads.insert().values(session_id=sid, message_id='gone', author_agent_id='old',
+                                                           generation='old', state='pending'))
+        assert sessions_service._delete_agent_session_rows(
+            conn, select(agent_sessions.c.id).where(agent_sessions.c.id == sid),
+            reclaim_mode=sessions_service.RECLAIM_PAUSE, reclaim_reason=None,
+        ) == 1
+        assert not conn.execute(select(message_revision_heads).where(message_revision_heads.c.session_id == sid)).first()
+
+
 async def test_vibey_receipt_plans_and_recovery_ranges_never_walk_history(bot):
     engine = get_cached_sqlite_engine()
     _put(engine, True)
@@ -225,16 +326,20 @@ async def test_vibey_receipt_plans_and_recovery_ranges_never_walk_history(bot):
     def capture(conn, cursor, sql, params, *_):
         if (('message_revision_heads h JOIN' in sql or 'session_envelopes WHERE message_id' in sql
              or 'experimental.revise-latest' in params or 'main.agent_events INDEXED BY' in sql
-             or 'AS bot_agent_id' in sql or 'UPDATE messages SET content_json=json_set' in sql)):
+             or 'FROM message_deliveries d' in sql or 'AS bot_agent_id' in sql
+             or 'UPDATE messages SET content_json=json_set' in sql)):
             statements.append((sql, params))
 
     event.listen(engine, 'before_cursor_execute', capture)
     try:
         item = await SQLiteTranscriptStore(engine).append_response('ses_main', _assistant('one'), final=True)
-        await persist_agent_message_async(bot, 'result', 'one', existing_row_id=item.row_id, final_reply=True)
+        await persist_agent_message_async(bot, 'result', 'one', existing_row_id=item.row_id, final_reply=True,
+                                          metadata={'turn_id': 'turn'})
+        silent = await SQLiteTranscriptStore(engine).append_response('ses_main', _assistant(''), final=True, replied=True)
+        await persist_agent_message_async(bot, 'error', 'failed', existing_row_id=silent.row_id)
     finally:
         event.remove(engine, 'before_cursor_execute', capture)
-    assert _head(engine)['revision'] == 1
+    assert _head(engine)['state'] == 'unsupported'
     statements.extend([
         ('SELECT display_json FROM message_revisions WHERE message_id=? AND revision=?', (item.row_id, 1)),
         ('SELECT receipt_json FROM message_revisions WHERE op_key=?', ('op',)),
@@ -250,5 +355,7 @@ async def test_vibey_receipt_plans_and_recovery_ranges_never_walk_history(bot):
             plans.extend(plan)
     for key in ('state_meta', 'agent_sessions', 'agents', 'ix_agent_events_session_type_context_seq',
                 'session_envelopes', 'messages', 'message_revision_heads', 'message_revisions',
-                'ix_message_revision_splits_pending', 'ix_message_revision_heads_expiry'):
+                'ix_message_deliveries_current_target_turn', 'ix_message_revision_splits_pending', 'ix_message_revision_heads_expiry'):
         assert any('SEARCH ' in step and key in step for step in plans), plans
+    # Both the full and the partial UNIQUE index begin with turn_id.
+    assert any('SEARCH d ' in step and '(turn_id=?)' in step for step in plans), plans

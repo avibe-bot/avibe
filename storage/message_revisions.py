@@ -70,6 +70,37 @@ def revision_author(conn: Connection, sid: str) -> str | None:
     return visible_bot_session_agent_id(conn, sid)
 
 
+def clear_head(conn: Connection, sid: str, *, notice: bool = False) -> None:
+    """Forget edit authority, not history. Lifecycle cuts survive a disabled switch."""
+    if is_bot_session_id(sid) and (not notice or writer_generation(conn)):
+        conn.exec_driver_sql('DELETE FROM message_revision_heads WHERE session_id=?', (sid,))
+
+
+def _web_only(conn: Connection, sid: str, turn: str) -> bool:
+    # A steer does not mutate the initial Turn context. Acceptance discards
+    # each snapshot, so check the merged Message as well as unconfirmed steers.
+    inputs = conn.exec_driver_sql('''
+        SELECT d.session_id, m.platform, m.source, m.metadata_json, d.snapshot_json
+        FROM message_deliveries d LEFT JOIN messages m ON m.id=d.message_id AND m.session_id=d.session_id
+        WHERE d.turn_id=? OR d.current_target_turn_id=?
+    ''', (turn, turn))
+    for session, platform, source, metadata, snapshot in inputs:
+        try:
+            if snapshot is not None:
+                candidate = json.loads(snapshot)
+                platform, source, metadata = candidate['platform'], candidate.get('source'), candidate['metadata_json']
+            if session != sid or platform != 'avibe':
+                return False
+            if source == 'harness':
+                facts = json.loads(metadata)
+                spec = (facts.get('scheduled_provenance') or {}).get('platform_specific') or {}
+                if spec.get('im_origin') or any(item.get('im_origin') for item in facts.get('merged_harness_sources') or []):
+                    return False
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return False  # Missing provenance must not lose the outward message.
+    return True
+
+
 def _replace(conn: Connection, sid: str, mid: str, author: str, generation: str, root: str | None,
              state: str, reason: str | None = None) -> None:
     conn.exec_driver_sql('''
@@ -113,7 +144,7 @@ def _unsupported(conn: Connection, row: dict, *, files: bool, secrets: bool) -> 
 
 
 def receipt(conn: Connection, row: dict, *, final: bool, committed: bool, files: bool, secrets: bool,
-            author_id: str | None) -> None:
+            author_id: str | None, turn_token: str | None = None) -> None:
     """Only a new outward Web receipt, never a retry or a model-only insert."""
     sid, mid = row['session_id'], row['id']
     if not is_bot_session_id(sid):
@@ -136,14 +167,31 @@ def receipt(conn: Connection, row: dict, *, final: bool, committed: bool, files:
             WHERE h.session_id=? AND h.message_id=? AND h.state='pending' AND h.generation=?
               AND h.author_agent_id=? AND h.root_event_id IS ? AND m.session_id=h.session_id
         ''', (sid, mid, generation, author, root)).first()
-        if not pending_row or (cut and (pending_row[0] or 0) <= cut.seq):
+        if not pending_row:
+            # A silent assistant row has no pending slot. A post-commit
+            # failure can promote it to visible speech; it may close an
+            # earlier head but cannot grant authority or displace a newer one.
+            if (not final or row['type'] != 'result') and conn.exec_driver_sql('''
+                SELECT 1 FROM message_revision_heads h JOIN messages old ON old.id=h.message_id
+                JOIN messages m ON m.id=? AND m.session_id=h.session_id
+                WHERE h.session_id=? AND old.session_id=h.session_id AND h.generation=?
+                  AND h.author_agent_id=? AND h.root_event_id IS ? AND m.context_seq>?
+                  AND CASE WHEN old.context_seq IS NOT NULL THEN m.context_seq>old.context_seq
+                      ELSE (coalesce(m.delivered_at,m.created_at), m.id) >
+                           (coalesce(old.delivered_at,old.created_at), old.id) END
+            ''', (mid, sid, generation, author, root, cut.seq if cut else 0)).first():
+                _replace(conn, sid, mid, author, generation, root, 'unsupported')
+            return
+        if cut and (pending_row[0] or 0) <= cut.seq:
             return
     elif root and not conn.exec_driver_sql(
         'SELECT 1 FROM context_message_epochs WHERE message_id=? AND event_id=?', (mid, root),
     ).first():
         return
     reason = _unsupported(conn, row, files=files, secrets=secrets) if final else None
-    if not final or row['type'] != 'result' or identity != author or author_id != author or reason:
+    turn = row['metadata'].get('turn_id') or turn_token
+    if (not final or row['type'] != 'result' or identity != author or author_id != author or reason
+            or (turn and (not isinstance(turn, str) or not _web_only(conn, sid, turn)))):
         _replace(conn, sid, mid, author, generation, root, 'unsupported', reason)
         return
     display = {**row['content'], 'revision': 1, 'revised_at': None, 'withdrawn': False}
