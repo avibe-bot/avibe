@@ -214,6 +214,31 @@ def test_failed_decision_write_rolls_back_pin_letter_notice_and_hold(client):
             assert _receive(client).action == "stored"
 
 
+def test_receipt_belongs_to_sender_even_without_original_pairing(client):
+    queued = client.queue("ses_alice", BOB, "bob", "", "")
+    for binding in (Binding("", ""), replace(BINDING, local_instance_id="another")):
+        other = PeerMailStore(client.store, binding, "local")
+        assert other.status(queued.letter_id) is None
+        assert other.receipt(queued.letter_id, session_id="ses_alice") == (queued.envelope.outgoing, queued.envelope.to_addr)
+        assert other.receipt(queued.letter_id, session_id="ses_bob") == (None, None)
+
+
+def test_dispatch_checks_generation_and_undo_restores_the_previous_poll_window(client, monkeypatch):
+    key = client.queue("ses_alice", BOB, "bob", "", "").letter_id
+    assert client.attempting(key, waiting_since="old") is None
+    assert client.last_note_source() is None and client.status(key).attempted_at is None
+    client.attempting(key)
+    _at(monkeypatch, minutes=20)
+    retry = client.attempting(key)
+    assert client.last_note_source() == NOW + timedelta(minutes=20)
+    client.declined(key, retry)
+    assert client.status(key).attempted_at == NOW.isoformat() and client.last_note_source() == NOW
+    client.finish(key)
+    assert client.status(key).attempted_at is None
+    assert client.attempting(key) is None
+    assert client.last_note_source() == NOW + timedelta(minutes=20)
+
+
 def test_open_budget_outbox_and_arrival_queries_seek_their_private_indexes(client):
     statements = []
     event.listen(client.store.engine, "before_cursor_execute", lambda c, cur, sql, params, *a: statements.append((sql, params)))
@@ -222,7 +247,7 @@ def test_open_budget_outbox_and_arrival_queries_seek_their_private_indexes(clien
     client.queue("ses_alice", BOB, "bob", "", "")
     client.pending()
     client.ready_holds()
-    client.last_accepted()
+    client.last_note_source()
     plans = []
     with client.store.engine.connect() as conn:
         for sql, params in statements.copy():
