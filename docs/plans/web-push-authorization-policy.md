@@ -7,8 +7,9 @@ Issue: #1434 (related auth-policy issue: #1433).
 The reserved Notifications Session has no initiating person prompt. For replayed
 backend failures explicitly routed there by the independent or definition owner
 path, use only the issuer's live instance Owner and a matching current scoped
-Owner grant and linked device. Recheck under the delivery lock. A positively
-unbound installation may instead use its local grant. Missing authority or a
+Owner grant and linked device. Make one issuer request outside the delivery
+lock and recheck local authority under it for each endpoint. Unbound installs
+keep local delivery for every workspace failure, marked or not. Missing authority or a
 missing subscription leaves the durable card alone, never a broader audience.
 Ordinary Session routing and existing push preferences and timing stay intact.
 
