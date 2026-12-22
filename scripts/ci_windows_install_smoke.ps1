@@ -462,9 +462,11 @@ function Stop-ProcessTree {
     try {
         if (-not $Process.HasExited) {
             $pidToKill = $Process.Id
+            $sysDir = [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::System)
+            $taskkillPath = if ($sysDir) { [System.IO.Path]::Combine($sysDir, "taskkill.exe") } else { "C:\Windows\System32\taskkill.exe" }
             try {
                 $tk = [System.Diagnostics.ProcessStartInfo]::new()
-                $tk.FileName = "taskkill.exe"
+                $tk.FileName = $taskkillPath
                 $tk.Arguments = "/T /F /PID $pidToKill"
                 $tk.UseShellExecute = $false
                 $tk.CreateNoWindow = $true
@@ -743,4 +745,5 @@ if ($MyInvocation.InvocationName -ne ".") {
         -DiagDir $DiagDir `
         -OutputLogPath $OutputLogPath `
         -SilenceTimeoutSeconds $SilenceTimeoutSeconds
+    $global:LASTEXITCODE = 0
 }

@@ -61,6 +61,7 @@ class WindowsSmokeStallDiagnosticsRuntimeTests(unittest.TestCase):
             gen_dir.mkdir(parents=True)
             (gen_dir / "payload.bin").write_bytes(b"B" * 32768)
             (gen_dir / ".avibe-installing").write_text("99999\n", encoding="utf-8")
+            expected_gen_bytes = sum(p.stat().st_size for p in gen_dir.iterdir() if p.is_file())
             logs_dir = avibe_home / "logs"
             logs_dir.mkdir(parents=True)
             (logs_dir / "vibe_remote.log").write_text(
@@ -135,7 +136,7 @@ class WindowsSmokeStallDiagnosticsRuntimeTests(unittest.TestCase):
 
             self.assertIn("stalling_installer.ps1", proc_txt)
             self.assertIn("gen-test-001", gen_txt)
-            self.assertIn("bytes=32768", gen_txt)
+            self.assertIn(f"bytes={expected_gen_bytes}", gen_txt)
             self.assertIn(".avibe-installing=99999", gen_txt)
             self.assertIn("DEBUG uv 0.14.0 requesting", uv_txt)
             self.assertIn("WINDOWS INSTALL SMOKE STALL DIAGNOSTICS", summary_txt)
