@@ -2939,15 +2939,36 @@ def outage_hold_generation(conn: Connection, route: tuple[str, str]) -> str | No
     return str(generation) if generation else None
 
 
+_OUTAGE_SUCCESS_ROW = select(state_meta.c.value_json, state_meta.c.updated_at).where(state_meta.c.key == bindparam("route_key"))
+
+
+def _pending_outage_success(
+    conn: Connection, key: str, observed_at: str | None,
+) -> tuple[str, dict[str, Any]] | None:
+    pending = conn.execute(_OUTAGE_SUCCESS_ROW, {"route_key": key}).one_or_none()
+    if pending is None:
+        return None
+    info = _json_object(pending.value_json)
+    if info.get("verified") or info.get("closed"):
+        return None
+    if observed_at is not None and _utc_instant(pending.updated_at) > _utc_instant(observed_at):
+        return None
+    return pending.value_json, info
+
+
+def has_waiting_outage_route(conn: Connection, route: tuple[str, str], observed_at: str | None = None) -> bool:
+    return _pending_outage_success(conn, _outage_success_key(route), observed_at) is not None
+
+
 def record_outage_route_success(conn: Connection, route: tuple[str, str], observed_at: str) -> bool:
     """Only while there is held work: persist the Hub's exact observation across restart."""
     key = _outage_success_key(route)
-    pending = conn.execute(select(state_meta.c.value_json, state_meta.c.updated_at).where(state_meta.c.key == key)).one_or_none()
-    info = _json_object(pending.value_json) if pending else {}
-    if not pending or info.get("verified") or _utc_instant(pending.updated_at) > _utc_instant(observed_at):
+    pending = _pending_outage_success(conn, key, observed_at)
+    if pending is None:
         return False
+    value_json, info = pending
     written = conn.execute(update(state_meta).where(
-        state_meta.c.key == key, state_meta.c.value_json == pending.value_json,
+        state_meta.c.key == key, state_meta.c.value_json == value_json,
     ).values(value_json=_canonical_json({**info, "verified": True}), updated_at=observed_at))
     return bool(written.rowcount)
 
@@ -2987,9 +3008,7 @@ def close_outage_episode(conn: Connection, route: tuple[str, str], episode: str)
 
 
 def has_verified_outage_recovery(conn: Connection, delivery: dict[str, Any], route: tuple[str, str]) -> bool:
-    row = conn.execute(select(state_meta.c.value_json, state_meta.c.updated_at).where(
-        state_meta.c.key == _outage_success_key(route),
-    )).one_or_none()
+    row = conn.execute(_OUTAGE_SUCCESS_ROW, {"route_key": _outage_success_key(route)}).one_or_none()
     if not row or _json_object(row.value_json).get("verified") is not True:
         return False
     carry = turn_carry(delivery) or {}

@@ -898,6 +898,7 @@ class SessionTurnManager:
         self.controller = controller
         self._build_context = build_context
         self._engine: Engine | None = None
+        self._queued_outage_probes: dict[tuple[asyncio.AbstractEventLoop, str, str], asyncio.Task[bool]] = {}
         self.in_flight: dict[str, Turn] = {}
         self._pending_terminals: dict[str, _PendingDurableTerminal] = {}
         self._inflight_terminals: dict[str, _InFlightTerminalize] = {}
@@ -11559,10 +11560,37 @@ class SessionTurnManager:
             return None, None, None
         return delivery, turn, predecessor
 
+    async def has_waiting_outage_route(self, backend: str, model: str) -> bool:
+        """Share a single indexed read only among observations queued before it starts."""
+        key = asyncio.get_running_loop(), backend, model
+
+        def read() -> bool:
+            with self._sqlite_engine().connect() as conn:
+                return delivery_store.has_waiting_outage_route(conn, (backend, model))
+
+        async def probe() -> bool:
+            # Never share an in-flight or completed snapshot: another connection
+            # (or the same pooled connection) may already have committed a hold.
+            await asyncio.sleep(0)
+            del self._queued_outage_probes[key]
+            return await self._run_off_loop(read)
+
+        task = self._queued_outage_probes.get(key)
+        if task is None:
+            task = self._queued_outage_probes[key] = asyncio.create_task(probe())
+        return await asyncio.shield(task)
+
     async def record_verified_outage_recovery(self, backend: str, model: str, observed_at: datetime) -> None:
         def record() -> bool:
-            with self._sqlite_engine().begin() as conn:
-                return delivery_store.record_outage_route_success(conn, (backend, model), observed_at.isoformat())
+            engine = self._sqlite_engine()
+            route, timestamp = (backend, model), observed_at.isoformat()
+            with engine.connect() as conn:
+                if not delivery_store.has_waiting_outage_route(conn, route, timestamp):
+                    return False
+            # The probe never authorizes a write. Recheck the hold and its
+            # observation time inside the transaction before the original CAS.
+            with engine.begin() as conn:
+                return delivery_store.record_outage_route_success(conn, route, timestamp)
 
         if not await self._run_off_loop(record):
             return
