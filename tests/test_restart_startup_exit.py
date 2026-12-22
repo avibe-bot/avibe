@@ -100,6 +100,89 @@ def _child(tmp_path, script, *args):
     return result.stdout.splitlines(), exited
 
 
+@pytest.mark.skipif(os.name != "posix", reason="service prewarm uses inherited POSIX pipes")
+@pytest.mark.parametrize("mode", ["go", "eof", "timeout", "truncated", "bad_env"])
+def test_service_entry_imports_inertly_and_requires_complete_release(tmp_path, mode):
+    # Exercise the entry itself, not pytest's already-imported main. The first
+    # select is a deterministic observation point, even on slow import hosts.
+    isolated = tmp_path / 'parked'
+    isolated.mkdir()
+    lines, _ = _child(isolated, """
+        import atexit, errno, json, os, runpy, select, signal
+        from pathlib import Path
+        from vibe import service_prewarm
+
+        mode = sys.argv[2]
+        home = Path.cwd()
+        os.environ.clear()
+        os.environ.update(HOME=str(home), AVIBE_HOME=str(home), PATH='/initial', REMOVE='obsolete')
+        reader, go = os.pipe()
+        ack, writer = os.pipe()
+        for fd in (reader, writer):
+            os.set_inheritable(fd, True)
+        os.environ.update(AVIBE_PREWARM_GO_FD=str(reader), AVIBE_PREWARM_ACK_FD=str(writer))
+        expected = dict(HOME=str(home), AVIBE_HOME=str(home), PATH='/final', ADDED='你好')
+        atexit.register(lambda: print('unexpected teardown', flush=True))
+        defaults = [signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)]
+        events = []
+        def audit(event, args):
+            if event == 'import' and args[0] == 'config.v2_config':
+                if os.get_inheritable(reader) or os.get_inheritable(writer):
+                    events.append('inheritable barrier during import')
+                if {'AVIBE_PREWARM_GO_FD', 'AVIBE_PREWARM_ACK_FD'} & os.environ.keys():
+                    events.append('barrier in environment during import')
+            if event in ('sqlite3.connect', 'fcntl.flock', 'socket.connect', 'subprocess.Popen'):
+                events.append(event)
+            if event == 'open' and isinstance(args[0], str) and args[0].startswith(str(home) + os.sep):
+                events.append('opened home file')
+        sys.addaudithook(audit)
+
+        def admitted():
+            assert dict(os.environ) == expected
+            for fd in (reader, writer):
+                try:
+                    os.fstat(fd)
+                except OSError as exc:
+                    assert exc.errno == errno.EBADF
+                else:
+                    raise AssertionError('barrier descriptor survived')
+            assert os.read(ack, 2) == b'1' and os.read(ack, 1) == b''
+            print('admitted', flush=True)
+            os._exit(0)
+
+        original = select.select
+        def select_at_barrier(read, write, errors, timeout=None):
+            if read == [reader] and not getattr(select_at_barrier, 'observed', False):
+                select_at_barrier.observed = True
+                if events:
+                    print('unexpected events', events, flush=True)
+                assert not events and not list(home.iterdir())
+                assert [signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)] == defaults
+                assert not any(os.get_inheritable(fd) for fd in (reader, writer))
+                assert not {'AVIBE_PREWARM_GO_FD', 'AVIBE_PREWARM_ACK_FD'} & os.environ.keys()
+                assert {'storage.db', 'storage.importer', 'storage.migrations', 'fastapi', 'uvicorn',
+                        'core.controller'} <= sys.modules.keys()
+                assert not {'alembic', 'aiohttp', 'modules.agents.antigravity.auth',
+                            'core.avault_verification'} & sys.modules.keys()
+                assert sys.modules['vibe.login_path']._runtime_path.cache_info().currsize == 0
+                entry = sys.modules['__main__']
+                entry._shipping_preparation = entry.acquire_service_instance_lock = admitted
+                print('parked', flush=True)
+                if mode != 'timeout':
+                    payload = {'go': json.dumps(expected).encode(), 'truncated': b'{',
+                               'eof': b'', 'bad_env': b'{"wrong": 123}'}[mode]
+                    os.write(go, payload)
+                    os.close(go)
+            return original(read, write, errors, timeout)
+        select.select = select_at_barrier
+        if mode == 'timeout':
+            service_prewarm._PARK_SECONDS = 0.1
+        runpy.run_path(str(Path(sys.argv[1]) / 'main.py'), run_name='__main__')
+    """, mode)
+    assert lines == (["parked", "admitted"] if mode == "go" else ["parked"])
+    assert not list(isolated.iterdir())
+
+
 _AVAULT_TARGETS = (
     "macos-arm64",
     "macos-x64",
