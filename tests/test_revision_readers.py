@@ -19,7 +19,7 @@ from tests.ui_server_test_helpers import csrf_headers
 
 SID = 'ses_main'
 STAMP = '2026-12-22T14:20:00.000000Z'
-FIELDS = {'revision', 'revised_at', 'withdrawn', 'seen_revision'}
+FIELDS = {'revision', 'revised_at', 'withdrawn', 'seen_revision', 'revision_successor'}
 
 
 def _change(conn, mid, number=2, *, text='current words', **extra):
@@ -381,5 +381,38 @@ async def test_web_restore_then_one_committed_split_event(question, queue, monke
     rows = [data for key, data in controller if key == 'message.new']
     assert [row['type'] for row in rows] == (['output'] if path == 'retire' else ['user', 'output'])
     assert rows[-1]['text'] == 'newer' and rows[-1]['read_at'] and not pushes
+    assert rows[-1]['revision_successor'] is True and FIELDS.isdisjoint(rows[-1]['content'])
+    assert all('revision_successor' not in row for row in [update, *rows[:-1]])
     assert '_revision_replies' not in str(rows) and not any(key == 'inbox.unread.changed' for key, _ in controller)
     assert any(key == 'inbox.session.updated' and data['preview_text'] == 'newer' for key, data in controller)
+    if path != 'accept':
+        return
+
+    # This is a permanent row identity, not a switch-gated revision coordinate.
+    from vibe.authorization import AuthorizationContext
+    from vibe.ui_server import _workbench_payload_for_delivery
+
+    output = rows[-1]
+    held = json.dumps({'type': 'message.new', 'data': output})
+    with engine.begin() as conn:
+        ordinary = messages.append(conn, scope_id=None, session_id=SID, platform='avibe', author='agent',
+                                   source='agent', message_type='output', text='also newer')
+    for role, enabled in [('viewer', True), ('owner', False)]:
+        _put(engine, enabled)
+        context = AuthorizationContext(instance_role=role)
+        with engine.connect() as conn:
+            reads = []
+            event.listen(conn, 'before_cursor_execute', lambda c, cur, sql, args, *_: reads.append(sql))
+            single = messages.get_message(conn, output['id'])
+            successor_reads, reads = reads, []
+            messages.get_message(conn, ordinary['id'])
+            assert reads == successor_reads
+            page = messages.list_session_messages(conn, session_id=SID, authorization_context=context)['messages']
+            hits = messages.find_in_session(conn, session_id=SID, query='newer', authorization_context=context)['matches']
+        frame = json.loads(_workbench_payload_for_delivery(context, 'message.new', held))['data']
+        assert [hit for hit in hits if 'revision_successor' in hit] == [
+            {'message_id': output['id'], 'count': 1, 'revision_successor': True}]
+        assert [row['id'] for row in page if 'revision_successor' in row] == [output['id']]
+        assert any(row['id'] == ordinary['id'] for row in page)
+        for item in (single, frame, next(row for row in page if row['id'] == output['id'])):
+            assert item['revision_successor'] is True and FIELDS.isdisjoint(item['content'])
