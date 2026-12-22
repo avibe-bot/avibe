@@ -15,7 +15,7 @@ from core.agent_input import mail_notice_text
 from core.bots import bot_session_id
 from core.inbox_events import bus
 from core.input_admission import InputEnvelope, InputProvenance, InputSender, admit_input
-from core.mail import NOTICE_DELIVERED, NOTICE_WAITING, _notice_id, _unread_count, mailbox_enabled
+from core.mail import NOTICE_DELIVERED, NOTICE_WAITING, _has_unread, _inbox, _notice_id, _unread_count, mailbox_enabled
 from core.runtime_work import RuntimeWorkItem
 from storage import message_deliveries as deliveries
 from storage.agent_session_rows import visible_bot_session_agent_id
@@ -44,7 +44,7 @@ def _count_value(payload: dict, key: str) -> int | None:
 
 def _latest_unread_letter(conn: Connection, bot: str) -> dict | None:
     row = conn.execute(select(letters.c.date, letters.c.id).where(
-        letters.c.to_bot == bot, letters.c.read_at.is_(None),
+        _inbox(bot), letters.c.read_at.is_(None),
     ).order_by(letters.c.date.desc(), letters.c.id.desc()).limit(1)).first()
     return {"date": row.date, "id": row.id} if row else None
 
@@ -207,7 +207,7 @@ class MailNoticeHandler:
                 sid = bot_session_id(bot)
                 blocked = (not _owed(conn, bot) or not visible_bot_session_agent_id(conn, sid)
                            or deliveries.active_turn(conn, sid) is not None
-                           or deliveries.ordering_head(conn, sid) is not None or not _unread_count(conn, bot))
+                           or deliveries.ordering_head(conn, sid) is not None or not _has_unread(conn, bot))
                 items.append(RuntimeWorkItem(bot, bot, cursor_only=blocked, rearm_after_process=len(bots) > limit))
             return items, len(bots) > limit
 

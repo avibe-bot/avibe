@@ -238,7 +238,8 @@ HEAD_TABLES = (
         "browser_account_links",
         "browser_handover_grants",
         "browser_handover_successors",
-        "mail_letters",
+        "mail_letters", "mail_pins", "mail_addresses", "mail_retired_keys", "mail_peer_refs",
+        "mail_outbox", "mail_held", "mail_open_limits", "mail_decisions",
         "topics",
         "topic_messages",
         "session_status",
@@ -323,6 +324,7 @@ HEAD_REQUIRED_COLUMNS = PRE_SHOW_SESSION_EVENTS_REQUIRED_COLUMNS | {
     },
 }
 HEAD_ONLY_REQUIRED_COLUMNS = {
+    "mail_letters": {"peer_instance_id", "peer_message_id", "claimed_date"},
     "session_cache_state": {"session_id", "provider", "model", "record_json"},
     "session_delegations": {
         "sender_session_id", "recipient_session_id", "message_id", "run_id", "state", "notice_run_id", "updated_at",
