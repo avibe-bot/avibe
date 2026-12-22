@@ -18,6 +18,7 @@ import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from shutil import disk_usage
@@ -1957,8 +1958,23 @@ def select_latest_prerelease(
 # a single background refresh updates the cache. Explicit checks always read afresh.
 _RELEASE_INDEX_TTL_SECONDS = (300.0, 60.0)
 _UPDATE_METADATA_TTL_SECONDS = (300.0, 60.0)
-_REMOTE_FEED_STALE_WINDOW_SECONDS = 3600.0
+_REMOTE_FEED_STALE_WINDOW_SECONDS = 86400.0
 _REMOTE_FEED_CACHE_MAX_ENTRIES = 16
+_version_poll = ContextVar("version_poll", default=False)
+
+
+@contextlib.contextmanager
+def passive_version_poll():
+    """Only the page poll may defer cold cached reads; checks and installs wait."""
+    token = _version_poll.set(True)
+    try:
+        yield
+    finally:
+        _version_poll.reset(token)
+
+
+class _FeedPending(Exception):
+    """A cold feed is warming, not an upstream failure."""
 
 
 @dataclass(frozen=True)
@@ -2171,7 +2187,7 @@ def _fetch_remote_feed(
             own_flight = _InFlightFeedRead()
             inflight[flight_key] = own_flight
 
-    if stale_value is not None:
+    if stale_value is not None or (cached and _version_poll.get()):
         if own_flight is not None:
             try:
                 threading.Thread(
@@ -2198,6 +2214,8 @@ def _fetch_remote_feed(
                         inflight.pop(flight_key, None)
                     own_flight.event.set()
                 logger.debug("Failed to start background %s refresh for %s: %s", cache_name, url, exc)
+        if stale_value is None:
+            raise _FeedPending
         return stale_value
 
     if wait_for is not None:
@@ -2253,6 +2271,9 @@ def _fetch_update_metadata(*, cached: bool = False) -> Mapping[str, object]:
 def _should_overlap_version_feeds(*, listed_only: bool) -> bool:
     if not listed_only:
         return True
+    if _version_poll.get():
+        # Each missing feed starts its own single-flight refresh, without a join.
+        return False
     index_url = get_release_index_url()
     metadata_url = get_update_metadata_url()
     with _remote_feed_lock:
@@ -2298,6 +2319,8 @@ def get_latest_version_info(
     ``listed_only`` (with ``announced_only``) is an unprompted read: it offers
     only releases the index lists as announced, and nothing while the index
     cannot be read; it reuses recent release-index and package-metadata reads.
+    Cold reads still wait unless scoped to ``passive_version_poll``. That poll
+    starts both refreshes and reports no offer until the feeds are available.
     """
 
     result = {"current": current_version, "latest": None, "has_update": False, "error": None}
@@ -2325,12 +2348,16 @@ def get_latest_version_info(
         if need_index:
             try:
                 index, index_url = _fetch_release_index(cached=listed_only)
+            except _FeedPending:
+                pass  # Still start the metadata read; no index means no listed offer.
             except Exception as exc:
                 # Checks keep offering stable releases when the release index is unreachable;
                 # unprompted reads (polled by every open page) offer nothing and log quietly.
                 (logger.debug if listed_only else logger.warning)("Release index check failed: %s", exc)
         try:
             data = _fetch_update_metadata(cached=listed_only)
+        except _FeedPending:
+            return result
         except Exception as e:
             metadata_error = e
 

@@ -80,6 +80,66 @@ def _wait_for_inflight_drain(timeout: float = 2.0) -> None:
             assert not thread.is_alive(), f"background refresh thread did not exit: {thread.name}"
 
 
+def test_version_poll_does_not_join_cold_or_stale_feeds_but_check_waits(monkeypatch):
+    index_url = "https://example.test/releases.json"
+    metadata_url = "https://example.test/pypi.json"
+    monkeypatch.setenv("AVIBE_RELEASE_INDEX_URL", index_url)
+    monkeypatch.setenv("AVIBE_UPDATE_METADATA_URL", metadata_url)
+    monkeypatch.delenv("VIBE_BUILD_METADATA_PATH", raising=False)
+    monkeypatch.delenv("AVIBE_DESKTOP_MANAGED_RUNTIME", raising=False)
+    monkeypatch.setattr("vibe.__version__", "3.2.5")
+    monkeypatch.setattr(device_channel_release, "SHIPS_V1", False)
+    started = {url: threading.Event() for url in (index_url, metadata_url)}
+    release = threading.Event()
+    calls = []
+
+    def fetch(req, timeout):
+        url = req.full_url
+        calls.append(url)
+        started[url].set()
+        assert release.wait(20)
+        return _FakeResponse((_release_index if url == index_url else _pypi_metadata)(("3.2.6",)))
+
+    monkeypatch.setattr(vibe_upgrade.urllib.request, "urlopen", fetch)
+    client = ui_server.app.test_client()
+
+    def poll():
+        return client.get("/api/version", base_url="http://127.0.0.1").get_json()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            first = pool.submit(poll)
+            assert all(event.wait(12) for event in started.values()), calls
+            cold = first.result(timeout=2)
+            assert cold["latest"] is None and not cold["has_update"] and cold["error"] is None
+            assert pool.submit(poll).result(timeout=2)["latest"] is None
+        finally:
+            release.set()
+        _wait_for_inflight_drain()
+        assert poll()["latest"] == "3.2.6"
+        assert Counter(calls) == {index_url: 1, metadata_url: 1}
+
+        # Age both entries to just under a day past their fresh expiry.
+        for cache in (vibe_upgrade._release_index_reads, vibe_upgrade._update_metadata_reads):
+            for url, (_, payload) in cache.items():
+                cache[url] = (time.monotonic() - 86390, payload)
+        release.clear()
+        for event in started.values():
+            event.clear()
+        try:
+            assert pool.submit(poll).result(timeout=2)["latest"] == "3.2.6"
+            assert all(event.wait(2) for event in started.values())
+            for event in started.values():
+                event.clear()
+            check = pool.submit(api.get_version_info, explicit=True)
+            assert started[metadata_url].wait(2)
+            assert not check.done()
+        finally:
+            release.set()
+        assert check.result(timeout=2)["latest"] == "3.2.6"
+        assert Counter(calls) == {index_url: 2, metadata_url: 3}
+
+
 def test_unprompted_version_read_caches_pypi_metadata_within_ttl_and_expires(monkeypatch):
     index_url = "https://example.test/releases.json"
     pypi_url = "https://example.test/pypi.json"

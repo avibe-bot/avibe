@@ -47,6 +47,113 @@ def socket_path():
         yield _bind_socket_path(Path(directory) / "dispatch.sock")
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows uses TCP for control IPC")
+def test_unary_reads_share_only_the_same_live_socket(socket_path):
+    accepted = []
+    requests = []
+    payload = b'{"ok":true,"service":"vibe-remote-internal","version":1}'
+
+    async def respond(reader, writer):
+        accepted.append(writer)
+        try:
+            while True:
+                headers = await reader.readuntil(b"\r\n\r\n")
+                requests.append(headers)
+                if len(requests) == 5:
+                    return  # peer drops a reused connection before sending headers
+                writer.write(b"HTTP/1.1 200 OK\r\nSet-Cookie: hidden=1; Path=/\r\nContent-Length: "
+                             + str(len(payload)).encode() + b"\r\n\r\n" + payload)
+                await writer.drain()
+        except asyncio.IncompleteReadError:
+            pass
+        finally:
+            writer.close()
+
+    async def bind():
+        socket_path.unlink()
+        server = await asyncio.start_unix_server(respond, path=str(socket_path))
+        socket_path.chmod(0o600)
+        return server
+
+    async def exercise():
+        async with await bind():
+            assert await internal_client.health_identity(socket_path)
+            assert await internal_client.health_identity(socket_path)
+            assert (await internal_client.turn_state("ses_x", socket_path=socket_path))["status_code"] == 200
+            assert len(accepted) == 1
+            socket_path.chmod(0o666)
+            assert await internal_client.health_identity(socket_path) is None
+            assert len(requests) == 3
+            async with await bind():
+                assert await internal_client.health_identity(socket_path)
+                assert len(accepted) == 2
+                assert await internal_client.health_identity(socket_path)
+                assert len(accepted) == 3 and len(requests) == 6
+                assert all(b"\r\ncookie:" not in request.lower() for request in requests)
+
+    asyncio.run(exercise())
+
+
+def test_unary_windows_descriptor_rotation_and_shutdown(monkeypatch):
+    from core import control_ipc
+
+    opened = []
+    sent = []
+    port = [1234]
+    instance = ["a"]
+    token = ["one"]
+    reply = ["a"]
+
+    def resolve(**kwargs):
+        return control_ipc.ControlIpcClientEndpoint(
+            "tcp", descriptor=control_ipc.ControlIpcDescriptor(1, "tcp", "127.0.0.1", port[0], instance[0], token[0])
+        )
+
+    def transport(endpoint):
+        def respond(request):
+            sent.append(request.headers["authorization"])
+            return httpx.Response(200, headers={control_ipc.CONTROL_IPC_INSTANCE_HEADER: reply[0]}, json={})
+
+        mock = httpx.MockTransport(respond)
+        opened.append(mock)
+        return mock
+
+    closed = []
+
+    async def close(mock):
+        closed.append(mock)
+
+    monkeypatch.setattr(internal_client, "_platform_name", lambda: "nt")
+    monkeypatch.setattr(control_ipc, "resolve_client_endpoint", resolve)
+    monkeypatch.setattr(internal_client, "_async_transport", transport)
+    monkeypatch.setattr(httpx.MockTransport, "aclose", close)
+
+    async def exercise():
+        await internal_client.turn_state("x")
+        await internal_client.turn_state("x")
+        assert len(opened) == 1
+        instance[0] = reply[0] = "b"
+        await internal_client.turn_state("x")
+        assert closed == opened[:1] and len(opened) == 2
+        token[0] = "two"
+        await internal_client.turn_state("x")
+        assert len(opened) == 3
+        reply[0] = "a"
+        with pytest.raises(internal_client.InternalServerUnavailable, match="stale instance"):
+            await internal_client.turn_state("x")
+        assert closed == opened
+        reply[0] = "b"
+        await internal_client.turn_state("x")
+        assert len(opened) == 4
+        port[0] += 1
+        await internal_client.turn_state("x")
+        assert len(opened) == 5
+
+    asyncio.run(exercise())
+    assert closed == opened
+    assert sent == ["Bearer one"] * 3 + ["Bearer two"] * 4
+
+
 def test_default_socket_path_honors_env_override(monkeypatch, tmp_path):
     target = tmp_path / "dispatch.sock"
     monkeypatch.setenv("VIBE_INTERNAL_DISPATCH_SOCKET", str(target))

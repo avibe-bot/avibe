@@ -8669,12 +8669,16 @@ async def device_listener_ready():
 
 @app.route("/api/version")
 async def version():
-    from vibe import api
+    from vibe import api, upgrade
+
+    def poll():
+        with upgrade.passive_version_poll():
+            return api.get_version_info()
 
     if not device_channel_release.SHIPS_V1:
-        return jsonify(await asyncio.to_thread(api.get_version_info))
+        return jsonify(await asyncio.to_thread(poll))
     payload, proved = await asyncio.gather(
-        asyncio.to_thread(api.get_version_info),
+        asyncio.to_thread(poll),
         device_listener_ready(),
     )
     answer = {**payload, 'device_channel': int(proved)}
