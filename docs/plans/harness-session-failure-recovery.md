@@ -1,5 +1,19 @@
 # Harness Session Failure Recovery
 
+## Dispatcher-owned terminal failures
+
+A distinct Agent or Bot sender that reserved the return route owns a failed
+Agent dispatch, not just a failed start. Verify the initiating Delivery and
+exclude any accepted person input before suppressing a foreground error or a
+personal fallback. Keep the Run diagnostic and return channel. Do not consume
+a Watch, Task, failed callback/report, Bot target, or changed binding as if it
+were that dispatch. Uncertain origin keeps the ordinary ladder.
+
+Test live error and returned error paths, restart and bare Run drain, and the
+negative boundaries. The start-only cases cannot detect a duplicate after
+acceptance, an Inbox preview rebuilt from a suppressed foreground row, or a
+second obligation lost when the callback itself fails.
+
 ## Background
 
 Issue #915 reports a direct Agent Run queued on one long-lived Session while

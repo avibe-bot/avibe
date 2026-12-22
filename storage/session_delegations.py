@@ -306,6 +306,39 @@ def acknowledge_sync_return(engine, run_id: str) -> None:
             ).values(state="answered", updated_at=datetime.now(timezone.utc).isoformat()))
 
 
+def dispatch_origin_query(turn_id: str, session_id: str):
+    from storage.agent_session_rows import WORKSPACE_NOTICE_SESSION_ID
+
+    return select(agent_runs.c.id).select_from(
+        session_turns.join(agent_runs, agent_runs.c.delivery_id == session_turns.c.initial_delivery_id)
+        .join(agent_sessions, agent_sessions.c.id == agent_runs.c.source_actor)
+    ).where(
+        session_turns.c.id == turn_id, session_turns.c.session_id == session_id,
+        agent_runs.c.session_id == session_id, agent_runs.c.run_type == "agent_run",
+        agent_runs.c.source_kind == "agent", agent_runs.c.source_actor == agent_runs.c.callback_session_id,
+        agent_runs.c.source_actor.not_in(("", session_id, WORKSPACE_NOTICE_SESSION_ID)),
+    )
+
+
+def dispatch_failure_origin(turn_id: str, session_id: str) -> str | None:
+    """Identify a reserved Agent dispatch, never an Agent merely steering a person.
+
+    The initial Delivery remains the Turn's identity after an unwritten start
+    clears the Delivery's own turn_id. A carry rebinds the Run to a different
+    Delivery; never infer ownership from the previous attempt or a parent Run.
+    """
+    from storage.agent_session_rows import is_bot_session_id, WORKSPACE_NOTICE_SESSION_ID
+    from storage.db import get_cached_sqlite_engine
+
+    if not turn_id or not session_id or is_bot_session_id(session_id) or session_id == WORKSPACE_NOTICE_SESSION_ID:
+        return None
+    with get_cached_sqlite_engine().connect() as conn:
+        origin = conn.scalar(dispatch_origin_query(turn_id, session_id))
+        if not origin or turn_took_person_input(conn, turn_id):
+            return None
+        return origin
+
+
 def dispatched_turn_query(run_id: str):
     """The Turn that took a dispatched Run's input: three primary-key lookups."""
     return (

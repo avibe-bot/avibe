@@ -460,6 +460,7 @@ def decide(
     earlier_unsettled: Optional[dict[str, Any]],
     callback_status: Optional[str] = None,
     independent_owner_notice: bool = False,
+    dispatcher_owned: bool = False,
 ) -> NoticeDecision:
     """What to do with one pending owed notice.
 
@@ -482,7 +483,12 @@ def decide(
     included.
     """
 
-    if (notice or {}).get("dispatcher_owned_start_failure") is True and not (
+    if dispatcher_owned and not independent_owner_notice and not is_binding_change(notice):
+        if callback_status == "pending":
+            return NoticeDecision(ACTION_DEFER, "callback_pending")
+        return NoticeDecision(ACTION_SKIP, "dispatcher_owned")
+
+    if (notice or {}).get("dispatcher_owned_start_failure") is True and not independent_owner_notice and not (
         is_binding_change(notice) or is_interruption(notice)
     ):
         # The inline return or callback belongs to the sender. A missing sender

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import uuid
 from dataclasses import replace
 from inspect import Parameter, signature
@@ -20,6 +22,7 @@ from storage.agent_session_rows import is_bot_session_id
 from vibe.i18n import t as i18n_t
 from vibe.message_types import spec_for
 
+logger = logging.getLogger(__name__)
 BACKEND_FAILURE_EVENT = "backend_failure"
 #: ``failure_next_step`` of a notice whose Agent cannot run (disabled, deleted, or its
 #: backend unavailable): the Workbench offers to move the session to Vibey and run the
@@ -89,6 +92,24 @@ def harness_failure_origin_run_id(context: Any, request: Any = None) -> str | No
     ):
         return str(payload.get("task_execution_id") or "").strip() or None
     return None
+
+
+async def dispatcher_owns_failure(context: Any, request: Any = None) -> bool:
+    """Only silence a live dialog on positive evidence of its initiating dispatch."""
+    from storage.session_delegations import dispatch_failure_origin
+
+    source = getattr(request, "context", None) or context
+    spec = getattr(source, "platform_specific", None) or {}
+    run_id = spec.get("task_execution_id")
+    turn_id = spec.get("turn_token")
+    target = spec.get("agent_session_id")
+    if not (spec.get("task_trigger_kind") == "agent_run" and run_id and target and turn_id):
+        return False
+    try:
+        return await asyncio.to_thread(dispatch_failure_origin, turn_id, target) == run_id
+    except Exception:
+        logger.warning("Cannot prove failure ownership for Turn=%s", turn_id, exc_info=True)
+        return False
 
 
 def _dispatcher_owns_failed_start(context: Any, request: Any) -> bool:
@@ -474,12 +495,13 @@ async def emit_backend_failure(
             terminal, metadata={**terminal.metadata, "local_error_detail": hub_failure[1]},
         )
 
-    dispatcher_owned = not notify_conversation and _dispatcher_owns_failed_start(context, request)
+    dispatcher_start = not notify_conversation and _dispatcher_owns_failed_start(context, request)
+    dispatcher_owned = dispatcher_start or (not notify_conversation and await dispatcher_owns_failure(context, request))
 
     async def settle_terminal_failure(identity: str | None, evidence: DeliveryEvidence | None = None) -> None:
         terminal_output = terminal_backend_failure_output(
             context, request=request, output=terminal, failure_id=identity, delivery=evidence,
-            dispatcher_owned_start_failure=dispatcher_owned,
+            dispatcher_owned_start_failure=dispatcher_start,
         )
         await emit_output(
             controller,

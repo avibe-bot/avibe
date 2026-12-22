@@ -34,7 +34,7 @@ from core.delivery_target import routed_delivery_context
 from core.citations import CitationBundle, materialize_citations
 from core.mention_resolution import render_im_mentions
 from core import failure_notices
-from core.backend_failure import harness_failure_origin_run_id
+from core.backend_failure import dispatcher_owns_failure, harness_failure_origin_run_id
 from core.message_context import TERMINAL_COMMIT_KEY, resolve_turn_sink_key
 from core.message_mirror import (
     agent_message_exists,
@@ -3182,7 +3182,10 @@ class ConsolidatedMessageDispatcher:
         # refused final row) rather than a separate backend_failure notice. It
         # has the same owner: preserve the diagnosis and settle, but do not send
         # or acknowledge it on the Task/Watch's normal output destination.
-        if mutates_turn_lifecycle and is_error and level != "silent" and harness_failure_origin_run_id(context):
+        if mutates_turn_lifecycle and is_error and level != "silent" and (
+            harness_failure_origin_run_id(context)
+            or (not (context.platform_specific or {}).get("suppress_delivery") and await dispatcher_owns_failure(context))
+        ):
             terminal_error = terminal_error or text
             level, text, result_footer = "silent", "", None
 
