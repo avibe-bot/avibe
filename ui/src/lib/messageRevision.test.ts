@@ -10,19 +10,16 @@ import {
   createVisitRevisionTracker,
   drainPendingUnheldRevisions,
   fenceWindowAgainstHeld,
+  heldRevisionForMessage,
   isSinceLineDue,
+  latestHeldBotRevision,
+  MAX_SEEN_REVISIONS_PER_REQUEST,
   mergeReadRow,
+  parseHeldRevision,
   recordPendingUnheldRevision,
   revisionOf,
   shouldAcceptIncomingRevision,
 } from './messageRevision';
-import { chatChromeFromBootstrap, knownChatSnapshot, readChatSnapshot } from './chatSnapshots';
-import { setLocalSnapshotPrincipal } from './localSnapshots';
-import {
-  beginLocalStoreRead,
-  recordLocalStorePage,
-  wipeLocalStore,
-} from './localStore';
 import { formatLocalDayOrClockTime } from './relativeTime';
 import { normalizeSessionInfo } from './sessionInfo';
 import { insertMessageOrdered, mergeById } from './transcriptOrder';
@@ -104,27 +101,26 @@ describe('revision fence', () => {
   });
 
   it('applyMessageUpdateById keeps the same array ref when fenced out or missing, and replaces on equal/higher', () => {
-    const rev2 = msg({ id: 'm1', revision: 2, text: 'v2', revising: 'op_1' });
+    const rev2 = msg({ id: 'm1', revision: 2, text: 'v2' });
     const list = [rev2];
 
     // Strictly lower is ignored without allocating a new array.
     const staleRev1 = msg({ id: 'm1', revision: 1, text: 'v1' });
     expect(applyMessageUpdateById(list, staleRev1)).toBe(list);
 
-    // Equal revision applies (e.g. clearing `revising` or writing `quick_reply_chosen`).
-    const clearedSameRev = msg({
+    // Equal revision applies (e.g. writing `quick_reply_chosen`).
+    const answeredSameRev = msg({
       id: 'm1',
       revision: 2,
       text: 'v2',
-      revising: null,
       content: { quick_reply_chosen: 'Light' },
     });
-    const afterEqual = applyMessageUpdateById(list, clearedSameRev);
+    const afterEqual = applyMessageUpdateById(list, answeredSameRev);
     expect(afterEqual).not.toBe(list);
-    expect(afterEqual[0]).toBe(clearedSameRev);
+    expect(afterEqual[0]).toBe(answeredSameRev);
 
     // Higher revision applies.
-    const rev3 = msg({ id: 'm1', revision: 3, text: 'v3', revising: null });
+    const rev3 = msg({ id: 'm1', revision: 3, text: 'v3' });
     expect(applyMessageUpdateById(afterEqual, rev3)[0]).toBe(rev3);
 
     // Unknown id returns same reference.
@@ -139,7 +135,6 @@ describe('revision fence', () => {
         id: 'm4',
         revision: 1,
         text: 'answered',
-        revising: null,
         content: { quick_replies: ['A', 'B'], quick_reply_chosen: 'A' },
       }),
     ];
@@ -151,7 +146,6 @@ describe('revision fence', () => {
         id: 'm4',
         revision: 1,
         text: 'answered',
-        revising: 'stale_op',
         content: { quick_replies: ['A', 'B'] },
       }),
     ];
@@ -163,7 +157,7 @@ describe('revision fence', () => {
       ['m3', undefined, 'unrevised row'],
       ['m4', 1, 'answered'],
     ]);
-    // Equal-revision stale read must not unlock quick replies or re-set revising, and keeps held identity.
+    // Equal-revision stale read must not unlock quick replies, and keeps held identity.
     expect(fenced[3]).toBe(held[2]);
 
     // Equal-revision replaced window still adopts late read-side provenance.
@@ -180,7 +174,6 @@ describe('revision fence', () => {
       revision: 1,
       read_at: null,
       seen_revision: null,
-      revising: 'op_1',
       content: { quick_replies: ['A', 'B'] },
     });
 
@@ -208,7 +201,7 @@ describe('revision fence', () => {
     );
     expect((keptTyped.content as { quick_reply_chosen?: string }).quick_reply_chosen).toBe('');
 
-    // Equal-revision read may monotonically add quick_reply_chosen, fill null read_at, raise seen_revision, and clear revising.
+    // Equal-revision read may monotonically add quick_reply_chosen, fill null read_at, and raise seen_revision.
     const upgraded = mergeReadRow(
       held,
       msg({
@@ -216,7 +209,6 @@ describe('revision fence', () => {
         revision: 1,
         read_at: '2026-12-22T07:05:00Z',
         seen_revision: 1,
-        revising: null,
         text: 'stale body must not overwrite held',
         content: { quick_replies: ['A', 'B'], quick_reply_chosen: 'A' },
       }),
@@ -225,9 +217,8 @@ describe('revision fence', () => {
     expect((upgraded.content as { quick_reply_chosen?: string }).quick_reply_chosen).toBe('A');
     expect(upgraded.read_at).toBe('2026-12-22T07:05:00Z');
     expect(upgraded.seen_revision).toBe(1);
-    expect(upgraded.revising).toBeNull();
 
-    // A stale equal-revision read cannot unset quick_reply_chosen, clear read_at, lower seen_revision, or re-set revising.
+    // A stale equal-revision read cannot unset quick_reply_chosen, clear read_at, or lower seen_revision.
     const afterStale = mergeReadRow(
       upgraded,
       msg({
@@ -235,7 +226,6 @@ describe('revision fence', () => {
         revision: 1,
         read_at: null,
         seen_revision: null,
-        revising: 'op_old',
         content: { quick_replies: ['A', 'B'] },
       }),
     );
@@ -263,30 +253,28 @@ describe('revision fence', () => {
     expect(pending.has('m1')).toBe(true);
 
     // At an equal revision, draining merges what the newer read brought onto the buffered row.
-    const bufferedInFlight = msg({
+    const bufferedRev2 = msg({
       id: 'm1',
       revision: 2,
       text: 'v2',
-      revising: 'op',
+      seen_revision: null,
       content: { quick_replies: ['A'] },
     });
     const newerRead = msg({
       id: 'm1',
       revision: 2,
       text: 'v2',
-      revising: null,
       seen_revision: 2,
       content: { quick_replies: ['A'], quick_reply_chosen: 'A' },
     });
     const [mergedEqual] = drainPendingUnheldRevisions(
       [newerRead],
-      new Map([['m1', bufferedInFlight]]),
+      new Map([['m1', bufferedRev2]]),
     );
     expect([
-      mergedEqual.revising,
       mergedEqual.seen_revision,
       (mergedEqual.content as { quick_reply_chosen?: string }).quick_reply_chosen,
-    ]).toEqual([null, 2, 'A']);
+    ]).toEqual([2, 'A']);
 
     // If the arriving read already has a higher revision (rev 4), draining keeps rev 4.
     const rev4 = msg({ id: 'm1', revision: 4, text: 'fresh read v4' });
@@ -369,35 +357,29 @@ describe('revision fence', () => {
     expect(afterStale[0]).toBe(liveRev2);
 
     // Equal revision unchanged keeps exact object identity (P1c).
-    const plain = msg({ id: 'm1', revision: 1, revising: null });
-    expect(mergeById([plain], [msg({ id: 'm1', revision: 1, revising: null })])[0]).toBe(plain);
+    const plain = msg({ id: 'm1', revision: 1 });
+    expect(mergeById([plain], [msg({ id: 'm1', revision: 1 })])[0]).toBe(plain);
 
-    // Equal revision stale read does not bring revising back (P1b).
-    expect(mergeById([plain], [msg({ id: 'm1', revision: 1, revising: 'op_stale' })])[0]).toBe(plain);
-
-    // Equal revision on a gap refetch drops stale `revising` and raises `seen_revision` while keeping resolved provenance.
-    const liveInFlight = msg({
+    // Equal revision on a gap refetch raises `seen_revision` while keeping resolved provenance.
+    const liveWithProv = msg({
       id: 'm1',
       revision: 2,
-      revising: 'op_stale',
       text: 'live v2',
       source_session_id: 'ses_src',
     });
-    const gapRefetchCleared = msg({
+    const gapRefetchSeen = msg({
       id: 'm1',
       revision: 2,
-      revising: null,
       text: 'live v2',
       seen_revision: 2,
     });
-    const afterGap = mergeById([liveInFlight], [gapRefetchCleared]);
-    expect(afterGap[0].revising).toBeNull();
+    const afterGap = mergeById([liveWithProv], [gapRefetchSeen]);
     expect(afterGap[0].seen_revision).toBe(2);
     expect(afterGap[0].source_session_id).toBe('ses_src');
 
     // Higher revision from gap refetch replaces held row.
     const gapRefetchRev3 = msg({ id: 'm1', revision: 3, text: 'v3 from refetch' });
-    const afterHigher = mergeById([liveInFlight], [gapRefetchRev3]);
+    const afterHigher = mergeById([liveWithProv], [gapRefetchRev3]);
     expect(afterHigher[0].revision).toBe(3);
     expect(afterHigher[0].text).toBe('v3 from refetch');
   });
@@ -530,71 +512,139 @@ describe('formatLocalDayOrClockTime', () => {
   });
 });
 
-describe('chatSnapshots clears stored revising', () => {
-  it('clears persisted revising operation keys when reading a chat snapshot', async () => {
-    await wipeLocalStore();
-    setLocalSnapshotPrincipal('local');
-    const sessionRow = {
-      id: 'ses_snap_rev',
-      scope_id: 'scope_1',
-      project_id: null,
-      title: 'PM',
-      agent_id: null,
-      agent_name: 'codex',
-      agent_backend: 'codex',
-      agent_variant: null,
-      model: null,
-      reasoning_effort: null,
-      status: 'active',
-      pinned: false,
-      agent_status: 'idle' as const,
-      workdir: null,
-      native_session_id: null,
-      created_at: '2026-12-22T07:00:00Z',
-      updated_at: '2026-12-22T07:00:00Z',
-      last_active_at: '2026-12-22T07:00:00Z',
-      metadata: {},
-    };
-    const storedRow = msg({
-      id: 'm_revising',
-      session_id: 'ses_snap_rev',
-      revision: 1,
-      revising: 'op_from_days_ago',
+describe('held_revision helpers', () => {
+  it('validates held_revision and extracts from a drawn message only when switch is on', () => {
+    expect(parseHeldRevision({ message_id: 'm1', revision: 2 })).toEqual({
+      message_id: 'm1',
+      revision: 2,
     });
-    const chrome = chatChromeFromBootstrap({
-      session: sessionRow,
-      capabilities: { can_chat: true },
-      agents: [],
-      default_agent_name: 'codex',
-      config: null,
-      messages: [storedRow],
-      next_after_id: null,
-      next_before_id: null,
-      queued: [],
-      draft: { text: '', updated_at: null },
-      turn_state: {
-        in_flight: false,
-        foreground: 'idle',
-        native_turn_started: false,
-        pending_input_count: 0,
-        background_activities: [],
-        pending_activity_output_count: 0,
-        connection: 'connected',
-      },
-    });
-    await recordLocalStorePage(
-      beginLocalStoreRead('ses_snap_rev'),
-      { kind: 'tail' },
-      { messages: [storedRow], next_before_id: null },
-      sessionRow,
-      chrome,
-    );
+    expect(parseHeldRevision({ message_id: '', revision: 2 })).toBeNull();
+    expect(parseHeldRevision({ message_id: 'm1', revision: 0 })).toBeNull();
+    expect(parseHeldRevision({ message_id: 'm1', revision: 1.5 })).toBeNull();
+    expect(parseHeldRevision(null)).toBeNull();
 
-    const snapshot = await readChatSnapshot('ses_snap_rev');
-    expect(snapshot?.messages[0].revising).toBeNull();
-    const known = knownChatSnapshot('ses_snap_rev');
-    if (known) expect(known.messages[0].revising).toBeNull();
-    setLocalSnapshotPrincipal(null);
-    await wipeLocalStore();
+    expect(heldRevisionForMessage(msg({ id: 'm1', revision: 3 }), true)).toEqual({
+      message_id: 'm1',
+      revision: 3,
+    });
+    expect(heldRevisionForMessage(msg({ id: 'm1', revision: 3 }), false)).toBeNull();
+    expect(heldRevisionForMessage(msg({ id: 'm1', revision: undefined }), true)).toBeNull();
+  });
+
+  it('latestHeldBotRevision picks newest Bot row (including withdrawn) and omits on unrevised newest, historical window, or switch off', () => {
+    const revBot = msg({ id: 'm1', author: 'agent', type: 'result', revision: 2 });
+    const unrevisedBot = msg({ id: 'm2', author: 'agent', type: 'result', revision: undefined });
+    const withdrawnBot = msg({
+      id: 'm3',
+      author: 'agent',
+      type: 'result',
+      revision: 3,
+      withdrawn: true,
+      text: '',
+    });
+    const userRow = msg({ id: 'u1', author: 'user', type: 'user', revision: undefined });
+
+    // Newest Bot message has revision -> returned even when followed by a user message.
+    expect(
+      latestHeldBotRevision([revBot, userRow], {
+        reviseLatestEnabled: true,
+        historicalWindow: false,
+      }),
+    ).toEqual({ message_id: 'm1', revision: 2 });
+
+    // Withdrawn newest Bot message still sends its revision like any other.
+    expect(
+      latestHeldBotRevision([revBot, withdrawnBot], {
+        reviseLatestEnabled: true,
+        historicalWindow: false,
+      }),
+    ).toEqual({ message_id: 'm3', revision: 3 });
+
+    // Newer Bot message without revision -> omitted (must not fall back to an older revised Bot row).
+    expect(
+      latestHeldBotRevision([revBot, unrevisedBot], {
+        reviseLatestEnabled: true,
+        historicalWindow: false,
+      }),
+    ).toBeNull();
+
+    // Successor row (`type: 'output'`, `revision_successor: true`, no `revision`) sits below user's
+    // reply -> counts as the newest Bot row without `revision` and omits `held_revision`.
+    const successor = msg({
+      id: 'm_succ',
+      author: 'agent',
+      type: 'output',
+      revision: undefined,
+      revision_successor: true,
+      text: '复验提前做完了，通过。',
+    });
+    expect(
+      latestHeldBotRevision([revBot, userRow, successor], {
+        reviseLatestEnabled: true,
+        historicalWindow: false,
+      }),
+    ).toBeNull();
+
+    // Historical window -> omitted.
+    expect(
+      latestHeldBotRevision([revBot], {
+        reviseLatestEnabled: true,
+        historicalWindow: true,
+      }),
+    ).toBeNull();
+
+    // Switch off -> omitted.
+    expect(
+      latestHeldBotRevision([revBot], {
+        reviseLatestEnabled: false,
+        historicalWindow: false,
+      }),
+    ).toBeNull();
+  });
+});
+
+describe('tracker seen_revisions send lifecycle', () => {
+  it('caps seen_revisions at 20, skips already-seen/acknowledged/in-flight revisions, retries only after failure, and preserves since-line memo', () => {
+    const visit = createVisitRevisionTracker();
+    const rows: WorkbenchMessage[] = [];
+    for (let i = 1; i <= 25; i += 1) {
+      const id = `m_${i}`;
+      rows.push(
+        msg({
+          id,
+          revision: 2,
+          revised_at: '2026-12-22T07:42:00Z',
+          read_at: '2026-12-22T07:05:00Z',
+          seen_revision: i === 1 ? 2 : null, // m_1 is already covered by row.seen_revision
+        }),
+      );
+      visit.latchSinceLine(rows[rows.length - 1], true);
+      visit.markRevisionShown(id, 2);
+    }
+
+    // Batch 1: skips m_1 (already seen_revision === 2), caps at 20 items (m_2..m_21).
+    const batch1 = visit.takeUnsentSeenRevisions(rows);
+    expect(batch1.entries).toHaveLength(MAX_SEEN_REVISIONS_PER_REQUEST);
+    expect(batch1.entries[0]).toEqual({ message_id: 'm_2', revision: 2 });
+    expect(batch1.entries[19]).toEqual({ message_id: 'm_21', revision: 2 });
+
+    // While batch1 is in flight, taking again returns only the remaining 4 (m_22..m_25), never duplicates.
+    const batch2 = visit.takeUnsentSeenRevisions(rows);
+    expect(batch2.entries.map((e) => e.message_id)).toEqual(['m_22', 'm_23', 'm_24', 'm_25']);
+
+    // Batch 1 fails -> m_2..m_21 become eligible again on the next natural call; batch 2 succeeds -> m_22..m_25 never sent again.
+    batch1.finish(false);
+    batch2.finish(true);
+    const retryBatch = visit.takeUnsentSeenRevisions(rows);
+    expect(retryBatch.entries).toHaveLength(MAX_SEEN_REVISIONS_PER_REQUEST);
+    expect(retryBatch.entries.some((e) => e.message_id === 'm_22')).toBe(false);
+    retryBatch.finish(true);
+
+    // Everything shown is now acknowledged -> nothing left to send.
+    expect(visit.hasUnsentSeenRevisions(rows)).toBe(false);
+    expect(visit.takeUnsentSeenRevisions(rows).entries).toEqual([]);
+
+    // The since-line memo is untouched by sending: m_2 still shows its line for this visit.
+    expect(visit.peekSinceLine({ ...rows[1], seen_revision: 2 }, true)).toBe(true);
   });
 });

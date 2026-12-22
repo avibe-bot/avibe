@@ -21,30 +21,6 @@ def sql(engine, statement, user_context=None):
     return run_read_only_query(statement, db_path=Path(engine.url.database), page_request=None, user_context=user_context).rows
 
 
-async def test_board_does_not_title_a_quiet_session_from_an_abandoned_goal(engine, session, transcript):
-    from core.services.live_board import dispatches, read_snapshot
-    from storage import session_digest
-    from vibe.authorization import AuthorizationContext
-
-    owner = AuthorizationContext(instance_role='owner')
-
-    def panel():
-        with engine.connect() as conn:
-            return dispatches(conn, owner, read_snapshot(conn, owner, 'en'), session)['self']
-
-    with engine.begin() as conn:
-        session_digest.update_settings(conn, {'enabled': True})
-    await _turn(engine, transcript, session, 'first')
-    first = _save(engine, session)
-    await _turn(engine, transcript, session, 'abandoned')
-    assert panel()['title'] == 'abandoned'
-    context_return.switch(engine, session, first, save_present=True)
-    head = panel()
-    assert head['title'] is head['title_source'] is None
-    await _turn(engine, transcript, session, 'current')
-    assert panel()['title'] == 'current'
-
-
 async def test_condensed_bot_roundtrip(engine):
     from scripts.restore_point_guest import exercise
     from config import paths

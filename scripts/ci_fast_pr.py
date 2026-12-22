@@ -351,6 +351,13 @@ WINDOWS_SERVICE_START_PATHS = frozenset({
     'scripts/migration_release_guard.py',
     'scripts/sqlite_predecessor_contract.py',
 })
+# Startup worker preload boundaries (os.name == "nt" branch, Windows CLI unseal,
+# DACL staging, and V2Config reload) run on the lightweight windows-control-ipc job.
+WINDOWS_STARTUP_PRELOAD_PATHS = frozenset({
+    'main.py',
+    'vibe/system_secrets.py',
+    'tests/test_restart_startup_exit.py',
+})
 
 
 def matches_windows_service_start(path: str) -> bool:
@@ -565,6 +572,9 @@ def selected(scope: Scope) -> tuple[set[str], set[str]]:
     if any(p in WINDOWS_AGENT_PATHS for p in paths):
         groups = groups | {'windows-file-kinds'}
         extra_jobs = extra_jobs | {'windows-agent'}
+    if any(p in WINDOWS_STARTUP_PRELOAD_PATHS for p in paths):
+        groups = groups | {'windows-startup-preload'}
+        extra_jobs = extra_jobs | {'windows-control-ipc'}
     linux_jobs = linux_jobs_for_scope(scope, paths, extra_jobs)
     return groups, linux_jobs | extra_jobs
 

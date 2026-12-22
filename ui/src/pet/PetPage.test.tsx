@@ -152,8 +152,12 @@ vi.mock('@/context/ApiContext', async (importOriginal) => ({
 }));
 let canChat = true;
 let canUseAgents = false;
+let reviseLatest = false;
 vi.mock('@/context/InstanceAuthorizationContext', () => ({
-  useInstanceAuthorization: () => ({ capabilities: { can_chat: canChat, can_use_agents: canUseAgents } }),
+  useInstanceAuthorization: () => ({
+    capabilities: { can_chat: canChat, can_use_agents: canUseAgents },
+    reviseLatest,
+  }),
 }));
 vi.mock('@/context/WorkbenchInboxContext', async () => {
   const { useSyncExternalStore } = await import('react');
@@ -236,6 +240,7 @@ beforeEach(async () => {
   windowFocused = true;
   canChat = true;
   canUseAgents = false;
+  reviseLatest = false;
   runningAgents = { ok: true, agents: [], counts: { total: 0, active: 0, idle: 0, orphan: 0, by_backend: {} } };
   api.getRunningAgents.mockClear();
   sessionReads = {};
@@ -2086,6 +2091,156 @@ describe('desktop mini v2 interaction contract', () => {
     await update();
     expect(screen.getByRole('button', { name: 'Continue', exact: true }).hasAttribute('disabled')).toBe(false);
     expect(api.sendSessionMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it('sends metadata.held_revision for the tapped row as drawn in Pet quick replies when revise_latest is on, and omits when off', async () => {
+    reviseLatest = true;
+    const asking = message('q_rev', 'S', {
+      revision: 2,
+      revised_at: '2026-12-22T07:42:00Z',
+      content: { quick_replies: ['Ship Wednesday', 'Wait'] },
+    });
+    tails.S = [message('u', 'S', { author: 'user', type: 'user' }), asking];
+    api.sendSessionMessage.mockResolvedValueOnce(
+      message('sent_rev', 'S', { author: 'user', type: 'user', text: 'Ship Wednesday' }),
+    );
+    mainSession('S');
+    const view = render(<PetPage />);
+    await showDetail();
+    await userEvent.click(await screen.findByText('Ship Wednesday'));
+    expect(api.sendSessionMessage).toHaveBeenCalledExactlyOnceWith('S', {
+      text: 'Ship Wednesday',
+      metadata: {
+        quick_reply_for: 'q_rev',
+        held_revision: { message_id: 'q_rev', revision: 2 },
+        input_surface: 'mini',
+      },
+    });
+    const sentPayload = api.sendSessionMessage.mock.calls[0][1] as Record<string, unknown>;
+    expect('operation_id' in sentPayload).toBe(false);
+    expect('revision' in sentPayload).toBe(false);
+    view.unmount();
+
+    // Switch off -> sends exact today's metadata without held_revision.
+    reviseLatest = false;
+    api.sendSessionMessage.mockClear();
+    api.sendSessionMessage.mockResolvedValueOnce(
+      message('sent_off', 'S', { author: 'user', type: 'user', text: 'Wait' }),
+    );
+    render(<PetPage />);
+    await showDetail();
+    await userEvent.click(await screen.findByText('Wait'));
+    expect(api.sendSessionMessage).toHaveBeenCalledExactlyOnceWith('S', {
+      text: 'Wait',
+      metadata: {
+        quick_reply_for: 'q_rev',
+        input_surface: 'mini',
+      },
+    });
+  });
+
+  it('sends metadata.held_revision on Pet typed and dictated submits when revise_latest is on, and exact today bodies when off', async () => {
+    const rev1 = message('m_pet_bot', 'S', {
+      text: 'Version 1',
+      revision: 1,
+      revised_at: '2026-12-22T07:40:00Z',
+    });
+    const rev2 = message('m_pet_bot', 'S', {
+      text: 'Version 2',
+      revision: 2,
+      revised_at: '2026-12-22T07:45:00Z',
+    });
+    tails.S = [message('u', 'S', { author: 'user', type: 'user' }), rev1];
+
+    // 1) Switch ON: typed reply carries newest Bot message at Send (v2 after live rewrite).
+    reviseLatest = true;
+    mainSession('S');
+    const viewTyped = render(<PetPage />);
+    tapHotkey();
+    const typedInput = await screen.findByRole('textbox');
+    await userEvent.type(typedInput, 'typed Pet reply');
+    await emit((h) => h.onMessageUpdated?.(rev2));
+    await userEvent.type(typedInput, '{Enter}');
+    await waitFor(() => expect(api.sendSessionMessage).toHaveBeenCalledTimes(1));
+    expect(api.sendSessionMessage).toHaveBeenCalledExactlyOnceWith('S', {
+      text: 'typed Pet reply',
+      metadata: {
+        held_revision: { message_id: 'm_pet_bot', revision: 2 },
+        input_surface: 'mini',
+      },
+    });
+    viewTyped.unmount();
+
+    // 2) Switch ON: dictated reply (sent untouched) carries input:'voice' + held_revision at Send.
+    api.sendSessionMessage.mockClear();
+    tails.S = [message('u', 'S', { author: 'user', type: 'user' }), rev1];
+    const doneOn = deferred<string>();
+    class DictationOn {
+      done = doneOn.promise;
+      start = async () => {};
+      finish = () => {};
+      abort = () => {}; landed = () => {}; detach = () => {};
+    }
+    await withVoiceEnv(() => true, DictationOn, async () => {
+      mainSession('S');
+      const viewDict = render(<PetPage />);
+      tapHotkey();
+      await userEvent.click(await screen.findByLabelText('pet.voice.open'));
+      await userEvent.click(screen.getByLabelText('pet.voice.stop'));
+      await act(async () => doneOn.resolve('spoken Pet reply'));
+      const input = await screen.findByRole('textbox');
+      await emit((h) => h.onMessageUpdated?.(rev2));
+      await userEvent.type(input, '{Enter}');
+      await waitFor(() => expect(api.sendSessionMessage).toHaveBeenCalledTimes(1));
+      expect(api.sendSessionMessage).toHaveBeenCalledExactlyOnceWith('S', {
+        text: 'spoken Pet reply',
+        metadata: {
+          input: 'voice',
+          held_revision: { message_id: 'm_pet_bot', revision: 2 },
+          input_surface: 'mini',
+        },
+      });
+      viewDict.unmount();
+    });
+
+    // 3) Switch OFF: typed and dictated replies send exact today's whole bodies (no held_revision).
+    reviseLatest = false;
+    api.sendSessionMessage.mockClear();
+    tails.S = [message('u', 'S', { author: 'user', type: 'user' }), rev2];
+    mainSession('S');
+    const viewOffTyped = render(<PetPage />);
+    tapHotkey();
+    await userEvent.type(await screen.findByRole('textbox'), 'typed off{Enter}');
+    await waitFor(() => expect(api.sendSessionMessage).toHaveBeenCalledTimes(1));
+    expect(api.sendSessionMessage).toHaveBeenCalledExactlyOnceWith('S', {
+      text: 'typed off',
+      metadata: { input_surface: 'mini' },
+    });
+    viewOffTyped.unmount();
+
+    api.sendSessionMessage.mockClear();
+    const doneOff = deferred<string>();
+    class DictationOff {
+      done = doneOff.promise;
+      start = async () => {};
+      finish = () => {};
+      abort = () => {}; landed = () => {}; detach = () => {};
+    }
+    await withVoiceEnv(() => true, DictationOff, async () => {
+      mainSession('S');
+      const viewOffDict = render(<PetPage />);
+      tapHotkey();
+      await userEvent.click(await screen.findByLabelText('pet.voice.open'));
+      await userEvent.click(screen.getByLabelText('pet.voice.stop'));
+      await act(async () => doneOff.resolve('spoken off'));
+      await userEvent.type(await screen.findByRole('textbox'), '{Enter}');
+      await waitFor(() => expect(api.sendSessionMessage).toHaveBeenCalledTimes(1));
+      expect(api.sendSessionMessage).toHaveBeenCalledExactlyOnceWith('S', {
+        text: 'spoken off',
+        metadata: { input: 'voice', input_surface: 'mini' },
+      });
+      viewOffDict.unmount();
+    });
   });
 
   it('keeps quick replies behind the same uncertain-send lock as typed input', async () => {

@@ -2168,37 +2168,38 @@ def derive_session_harness_activities(conn: Connection, session_id: str) -> list
         scheduled_definition_owned_by_session_expression,
     )
 
-    definition_rows = (
-        conn.execute(
-            select(
-                run_definitions.c.id,
-                run_definitions.c.definition_type,
-                run_definitions.c.name,
-                run_definitions.c.prompt,
-                run_definitions.c.message,
-                run_definitions.c.schedule_type,
-                run_definitions.c.created_at,
-                run_definitions.c.updated_at,
-            )
-            .where(
-                or_(
-                    and_(
-                        run_definitions.c.definition_type == "watch",
-                        definition_bound_to_session_expression(session_id),
-                    ),
-                    and_(
-                        run_definitions.c.definition_type == "scheduled",
-                        scheduled_definition_owned_by_session_expression(session_id),
-                    ),
-                )
-            )
-            .where(run_definitions.c.deleted_at.is_(None))
-            .where(run_definitions.c.enabled == 1)
-            .order_by(run_definitions.c.created_at, run_definitions.c.id)
-        )
-        .mappings()
-        .all()
+    # With few distinct (type, enabled) pairs, ANALYZE can price a two-type
+    # IN as a full history scan. Give each disjoint type its own equality seek
+    # on ix_run_definitions_live, then merge in the original global order.
+    # Keep the exact flag check after the range so databases without statistics
+    # prefer the live equality seek. SQLite 3.45 can use the range instead when
+    # ANALYZE saw only one type of disabled definition.
+    live_filters = (
+        run_definitions.c.enabled > 0,
+        run_definitions.c.enabled == 1,
+        run_definitions.c.deleted_at.is_(None),
     )
+    live_definitions = select(
+        run_definitions.c.id,
+        run_definitions.c.definition_type,
+        run_definitions.c.name,
+        run_definitions.c.prompt,
+        run_definitions.c.message,
+        run_definitions.c.schedule_type,
+        run_definitions.c.created_at,
+        run_definitions.c.updated_at,
+    ).where(*live_filters)
+    definitions = union_all(
+        live_definitions.where(
+            run_definitions.c.definition_type == "watch",
+            definition_bound_to_session_expression(session_id),
+        ),
+        live_definitions.where(
+            run_definitions.c.definition_type == "scheduled",
+            scheduled_definition_owned_by_session_expression(session_id),
+        ),
+    ).order_by(run_definitions.c.created_at, run_definitions.c.id)
+    definition_rows = conn.execute(definitions).mappings().all()
     for row in definition_rows:
         definition_type = str(row["definition_type"] or "")
         if definition_type == "watch":
@@ -2254,8 +2255,7 @@ def derive_session_harness_activities(conn: Connection, session_id: str) -> list
             )
             .select_from(run_definitions.join(agent_runs, agent_runs.c.id == creator_run_id))
             .where(run_definitions.c.definition_type == "watch")
-            .where(run_definitions.c.enabled == 1)
-            .where(run_definitions.c.deleted_at.is_(None))
+            .where(*live_filters)
             .where(run_definitions.c.session_id != session_id)
             .where(agent_runs.c.run_type == "agent_run")
             .where(_dispatched_by_or_returning_to(session_id))

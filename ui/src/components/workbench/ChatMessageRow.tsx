@@ -49,10 +49,10 @@ import { BubbleRevisionFooter, HeadStamp } from './RewrittenParts';
 import {
   createVisitRevisionTracker,
   formatRevisionHeadStamp,
+  revisionOf,
   type VisitRevisionTracker,
 } from '../../lib/messageRevision';
 import { useReviseLatestEnabled } from '../../lib/useReviseLatestEnabled';
-import { useRevisingActive } from '../../lib/useRevisingActive';
 import { isConfiguredAssistantId } from '@/lib/agentBackends';
 
 /**
@@ -212,7 +212,11 @@ export type MessageRowProps = {
   /** The backend the replies come from, resolved through an inherited default. */
   agentBackend?: string | null;
   messageFontSize?: number;
-  onQuickReply?: (messageId: string, choice: string) => boolean | void | Promise<boolean | void>;
+  onQuickReply?: (
+    messageId: string,
+    choice: string,
+    drawnRevision?: number | null,
+  ) => boolean | void | Promise<boolean | void>;
   onFailureRetry?: (messageId: string, options?: FailureRetryOptions) => Promise<boolean>;
   /** Reads a notice again once its quota continuation was canceled; resolves when the row shows it. */
   onQuotaContinuationSettled?: (messageId: string) => Promise<void>;
@@ -259,6 +263,8 @@ export type MessageRowProps = {
   transcriptHydrated?: boolean;
   /** True while this chat surface is actively presented and unobstructed to the reader. */
   surfaceVisible?: boolean;
+  /** True when a user message (kind `'user'`) stands below this row in the loaded transcript; suppresses the since-line while still reporting shown revisions. */
+  answeredByLaterUser?: boolean;
 };
 
 // Memoized row wrapper that keeps the outer `[data-message-id]` DOM node
@@ -363,6 +369,7 @@ const MessageRowInner = memo(function MessageRowInner({
   transcriptScrollRef,
   transcriptHydrated = true,
   surfaceVisible = true,
+  answeredByLaterUser = false,
   omitOuterWrapper,
 }: MessageRowProps & { omitOuterWrapper: boolean }) {
   const { t } = useTranslation();
@@ -394,11 +401,36 @@ const MessageRowInner = memo(function MessageRowInner({
   // still withholds the Agent-only Markdown affordances from it.
   const isAgent = row.kind === 'agent' || row.kind === 'agentNotice';
   const isBoundary = row.kind === 'boundary';
+  // ...and, separately, who wrote it. Only the agent's own words may carry the
+  // agent-authored Markdown affordances, and its reverse annotation is still its
+  // own words even though a different card draws it.
+  const agentAuthored = isAgentAuthored(message);
+  const resultPresentation = useMemo(() => resultFooterParts(message), [message]);
+  const messageAttachments = readMessageAttachments(message.content);
+  const qr = agentAuthored
+    ? (message.content as { quick_replies?: unknown; quick_reply_chosen?: unknown } | null)
+    : null;
+  const quickReplyOptions = Array.isArray(qr?.quick_replies)
+    ? qr!.quick_replies.filter((x): x is string => typeof x === 'string' && x.length > 0)
+    : [];
+  const quickReplyChosen = typeof qr?.quick_reply_chosen === 'string' ? qr.quick_reply_chosen : null;
+
   const isAgentRevisionEligible = reviseLatestEnabled && row.kind === 'agent';
-  const isWithdrawn = isAgentRevisionEligible && message.withdrawn === true;
-  const isRevising = useRevisingActive(message.revising, isWithdrawn, isAgentRevisionEligible);
-  const effectiveReadOnly = Boolean(readOnly || isRevising);
-  const canEvaluateSinceLine = isAgentRevisionEligible && !isWithdrawn && transcriptHydrated;
+  const isSuccessor = row.kind === 'agent' && message.revision_successor === true;
+  // With the switch off the server omits `withdrawn` and `revised_at` on a withdrawn
+  // successor, leaving an empty successor (no text, no buttons, no attachments).
+  const isEmptySuccessor =
+    isSuccessor &&
+    !resultPresentation.body.trim() &&
+    !resultPresentation.footer &&
+    quickReplyOptions.length === 0 &&
+    messageAttachments.length === 0;
+  const isWithdrawn =
+    (isAgentRevisionEligible && message.withdrawn === true) ||
+    (isSuccessor && (message.withdrawn === true || isEmptySuccessor));
+  const hasRevisionHead = isAgentRevisionEligible || isWithdrawn;
+  const canEvaluateSinceLine =
+    isAgentRevisionEligible && !isWithdrawn && !answeredByLaterUser && transcriptHydrated;
   const showSinceLine = canEvaluateSinceLine && revisionTracker.peekSinceLine(message, true);
   useLayoutEffect(() => {
     if (canEvaluateSinceLine) {
@@ -406,19 +438,14 @@ const MessageRowInner = memo(function MessageRowInner({
     }
   }, [canEvaluateSinceLine, revisionTracker, message]);
   const headStamp = formatRevisionHeadStamp(message, {
-    enabled: isAgentRevisionEligible,
-    isRevising,
+    enabled: hasRevisionHead,
     isWithdrawn,
     t,
   });
   const headStampTitle =
-    isAgentRevisionEligible && !isRevising && message.revised_at
+    hasRevisionHead && message.revised_at
       ? formatLocalDateTime(message.revised_at)
       : undefined;
-  // ...and, separately, who wrote it. Only the agent's own words may carry the
-  // agent-authored Markdown affordances, and its reverse annotation is still its
-  // own words even though a different card draws it.
-  const agentAuthored = isAgentAuthored(message);
   const isHarness = row.kind === 'harness';
   const isUser = row.kind === 'user';
   const isVaultNotification = isNotify && isVaultCallback(message);
@@ -428,7 +455,6 @@ const MessageRowInner = memo(function MessageRowInner({
   const turnCarryKey = isHarness ? turnCarryLabelKey(message) : null;
   const vaultStatusKey = isVaultCallback(message) ? vaultCallbackStatusKey(message) : null;
   const messageFontStyle = { fontSize: `${normalizeChatMessageFontSize(messageFontSize)}px` };
-  const resultPresentation = useMemo(() => resultFooterParts(message), [message]);
 
   // A citation names the links the backend wrote, as ranges in the body it
   // stored — so it is verified against that stored body, `message.text`, and
@@ -449,7 +475,6 @@ const MessageRowInner = memo(function MessageRowInner({
   // was recognisable while queued is still the same file once delivered: an IM
   // inbound records a media token rather than a URL, and reading ``url`` directly
   // dropped those rows from the transcript entirely.
-  const messageAttachments = readMessageAttachments(message.content);
   const attachmentsNode = messageAttachments.length > 0 ? (
     <div className="mt-2 flex flex-col gap-2">
       {messageAttachments.map((att, i) => {
@@ -476,28 +501,25 @@ const MessageRowInner = memo(function MessageRowInner({
   // THIS message's ``content`` (parsed server-side; the chosen answer recorded on
   // the same message is the single source of truth for the lock — no correlating
   // a separate user reply). IM channels render native buttons from the same parse.
-  const qr = agentAuthored
-    ? (message.content as { quick_replies?: unknown; quick_reply_chosen?: unknown } | null)
-    : null;
-  const quickReplyOptions = Array.isArray(qr?.quick_replies)
-    ? qr!.quick_replies.filter((x): x is string => typeof x === 'string' && x.length > 0)
-    : [];
-  const quickReplyChosen = typeof qr?.quick_reply_chosen === 'string' ? qr.quick_reply_chosen : null;
   const quickRepliesNode =
     !isWithdrawn && quickReplyOptions.length > 0 && onQuickReply ? (
       <QuickReplies
         options={quickReplyOptions}
         chosen={quickReplyChosen}
-        // Archived or in-flight rewrite: keep the record (which options were offered,
-        // which was chosen) but lock the group so no click can start a send.
-        readOnly={effectiveReadOnly}
-        onChoose={(choice) => onQuickReply(message.id, choice)}
+        // Archived: keep the record (which options were offered, which was
+        // chosen) but lock the group so no click can start a rejected send.
+        readOnly={readOnly}
+        onChoose={(choice) =>
+          isAgentRevisionEligible
+            ? onQuickReply(message.id, choice, revisionOf(message))
+            : onQuickReply(message.id, choice)
+        }
       />
     ) : null;
   // Unlike a `$<NAME>` marker in the reply text, attached requests are live
   // pending state, not authored transcript content. Archive expires that state,
   // so a stale tab must withdraw the card instead of preserving a false action.
-  const vaultRequestsNode = !effectiveReadOnly && !isWithdrawn && vaultRequests?.length && onVaultRequestResolved ? (
+  const vaultRequestsNode = !readOnly && !isWithdrawn && vaultRequests?.length && onVaultRequestResolved ? (
     <div className="flex w-full flex-col gap-2 pt-1">
       {vaultRequests.map((request) => (
         <VaultRequestCard key={request.id} request={request} onResolved={onVaultRequestResolved} />
@@ -532,9 +554,11 @@ const MessageRowInner = memo(function MessageRowInner({
       // domain the backend wrote.
       citations={citationBinding}
       localFileWorkdir={agentAuthored ? sessionWorkdir : undefined}
-      onOpenLocalFile={agentAuthored && !isRevising ? onOpenLocalFile : undefined}
-      // …and on an archived transcript or in-flight rewrite the card is locked.
-      readOnly={effectiveReadOnly}
+      onOpenLocalFile={agentAuthored ? onOpenLocalFile : undefined}
+      // …and on an archived transcript the card is locked: archiving EXPIRED the
+      // session's provision requests, so an enabled Provide button would tell the
+      // reader an agent is waiting for this secret when none is.
+      readOnly={readOnly}
       findQuery={findQuery}
       findActiveOccurrence={findActiveOccurrence}
       className="vr-markdown--inherit-size"
@@ -886,7 +910,7 @@ const MessageRowInner = memo(function MessageRowInner({
       {/* The working bubble draws the same head: a reply that takes its place keeps it still. */}
       <div
         {...{ [HEAD_ATTRIBUTE]: '' }}
-        className={clsx('flex items-center gap-2 px-0.5', isAgentRevisionEligible && 'max-w-full')}
+        className={clsx('flex items-center gap-2 px-0.5', hasRevisionHead && 'max-w-full')}
       >
         {agentIdentity && replyBotName ? (
           <BotAvatar avatar={replyBotAvatar} name={replyBotName} size={24} />
@@ -897,7 +921,7 @@ const MessageRowInner = memo(function MessageRowInner({
           <span
             className={clsx(
               'text-[11px] font-medium text-muted',
-              isAgentRevisionEligible && 'min-w-0 truncate',
+              hasRevisionHead && 'min-w-0 truncate',
             )}
           >
             {name}
@@ -909,7 +933,7 @@ const MessageRowInner = memo(function MessageRowInner({
             data-message-edited=""
             className={clsx(
               'rounded border border-gold/35 bg-gold/10 px-1.5 py-px text-[10px] leading-tight text-gold-ink',
-              isAgentRevisionEligible && 'shrink-0',
+              hasRevisionHead && 'shrink-0',
             )}
           >
             {t('chat.messageEditedTag')}
@@ -921,17 +945,6 @@ const MessageRowInner = memo(function MessageRowInner({
           data-message-bubble=""
           className={isAgent ? AGENT_BUBBLE : SYSTEM_BUBBLE}
           style={messageFontStyle}
-          onClickCapture={
-            isRevising
-              ? (event) => {
-                  const target = event.target;
-                  if (target instanceof Element && target.closest('a, button')) {
-                    event.preventDefault();
-                    event.stopPropagation();
-                  }
-                }
-              : undefined
-          }
         >
           {bodyNode}
           {attachmentsNode}

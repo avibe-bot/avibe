@@ -679,6 +679,105 @@ final class DeviceRequestsTests: XCTestCase {
         XCTAssertEqual(channel.requests.count, 1, "Retry-After is honored")
     }
 
+    func testABare503UsesGrowingBackoffWhileRetryAfterAnd429KeepTheirFloors() async throws {
+        let loop = makeLoop(handler: .some(nil))
+        let claim = try connectClaim(loop)
+        let requestID = "dreq_0123456789abcdef0123456789abcdef"
+
+        // Consecutive bare 503s grow the floor: 1, 2, 4 s.
+        channel.respond = { _ in DeviceChannelResponse(status: 503, body: nil, retryAfter: nil) }
+        for (index, expected) in [1.0, 2.0, 4.0].enumerated() {
+            let before = channel.requests.count
+            _ = await loop.claimExact(requestID: requestID, instanceID: "instance-1")
+            XCTAssertEqual(channel.requests.count, before + 1)
+            XCTAssertEqual(loop.failureCount(of: "instance-1"), index + 1)
+            XCTAssertEqual(loop.reporter.retryFloor(for: claim), clock.addingTimeInterval(expected))
+            clock = clock.addingTimeInterval(expected - 0.5)
+            _ = await loop.claimExact(requestID: requestID, instanceID: "instance-1")
+            XCTAssertEqual(channel.requests.count, before + 1, "held before \(expected) s floor")
+            clock = clock.addingTimeInterval(0.5)
+        }
+
+        // A success clears the failure count and floor, so the next bare 503 starts at 1 s again.
+        channel.respond = { Self.ordinary($0) }
+        let beforeSuccess = channel.requests.count
+        _ = await loop.claimExact(requestID: requestID, instanceID: "instance-1")
+        XCTAssertEqual(channel.requests.count, beforeSuccess + 1)
+        XCTAssertEqual(loop.failureCount(of: "instance-1"), 0)
+        XCTAssertNil(loop.reporter.retryFloor(for: claim))
+
+        channel.respond = { _ in DeviceChannelResponse(status: 503, body: nil, retryAfter: nil) }
+        _ = await loop.claimExact(requestID: requestID, instanceID: "instance-1")
+        XCTAssertEqual(loop.failureCount(of: "instance-1"), 1)
+        XCTAssertEqual(loop.reporter.retryFloor(for: claim), clock.addingTimeInterval(1))
+        clock = clock.addingTimeInterval(1)
+
+        // A non-finite Retry-After on 503 is treated as absent and continues growing backoff.
+        channel.respond = { _ in DeviceChannelResponse(status: 503, body: nil, retryAfter: .infinity) }
+        _ = await loop.claimExact(requestID: requestID, instanceID: "instance-1")
+        XCTAssertEqual(loop.failureCount(of: "instance-1"), 2)
+        XCTAssertEqual(loop.reporter.retryFloor(for: claim), clock.addingTimeInterval(2))
+        clock = clock.addingTimeInterval(2)
+
+        // A 503 with Retry-After still waits for that header (30 s).
+        channel.respond = { _ in DeviceChannelResponse(status: 503, body: nil, retryAfter: 30) }
+        let beforeHeader503 = channel.requests.count
+        _ = await loop.claimExact(requestID: requestID, instanceID: "instance-1")
+        XCTAssertEqual(channel.requests.count, beforeHeader503 + 1)
+        XCTAssertEqual(loop.reporter.retryFloor(for: claim), clock.addingTimeInterval(30))
+        clock = clock.addingTimeInterval(29)
+        _ = await loop.claimExact(requestID: requestID, instanceID: "instance-1")
+        XCTAssertEqual(channel.requests.count, beforeHeader503 + 1, "503 Retry-After 30 is honored")
+        clock = clock.addingTimeInterval(1)
+
+        // A bare 429 keeps its 30 s default floor.
+        channel.respond = { _ in DeviceChannelResponse(status: 429, body: nil, retryAfter: nil) }
+        let beforeBare429 = channel.requests.count
+        _ = await loop.claimExact(requestID: requestID, instanceID: "instance-1")
+        XCTAssertEqual(channel.requests.count, beforeBare429 + 1)
+        XCTAssertEqual(loop.reporter.retryFloor(for: claim), clock.addingTimeInterval(30))
+        clock = clock.addingTimeInterval(29)
+        _ = await loop.claimExact(requestID: requestID, instanceID: "instance-1")
+        XCTAssertEqual(channel.requests.count, beforeBare429 + 1, "bare 429 waits 30 s")
+
+        // Consent bare 503 returns .notSentYet under a 1 s floor, and a later grant resets failures.
+        clock = clock.addingTimeInterval(1)
+        let grant = "0123456789abcdef0123456789abcdef"
+        channel.respond = { request in
+            request.path == .consent
+                ? DeviceChannelResponse(status: 200, body: ["grant_id": grant], retryAfter: nil)
+                : Self.ordinary(request)
+        }
+        let grantedFirst = await loop.reporter.consent(claim, metrics: ["steps"], approval: "a", notAfter: .distantFuture)
+        XCTAssertEqual(grantedFirst, .granted(grantID: grant))
+        XCTAssertEqual(loop.failureCount(of: "instance-1"), 0)
+
+        channel.respond = { request in
+            request.path == .consent
+                ? DeviceChannelResponse(status: 503, body: nil, retryAfter: nil)
+                : Self.ordinary(request)
+        }
+        let beforeConsent503 = channel.requests.count
+        let busyConsent = await loop.reporter.consent(claim, metrics: ["steps"], approval: "a", notAfter: .distantFuture)
+        XCTAssertEqual(busyConsent, .notSentYet)
+        XCTAssertEqual(channel.requests.count, beforeConsent503 + 1)
+        XCTAssertEqual(loop.failureCount(of: "instance-1"), 1)
+        XCTAssertEqual(loop.reporter.retryFloor(for: claim), clock.addingTimeInterval(1))
+        let heldConsent = await loop.reporter.consent(claim, metrics: ["steps"], approval: "a", notAfter: .distantFuture)
+        XCTAssertEqual(heldConsent, .notSentYet)
+        XCTAssertEqual(channel.requests.count, beforeConsent503 + 1, "consent does not tight-loop under 1 s floor")
+        clock = clock.addingTimeInterval(1)
+        channel.respond = { request in
+            request.path == .consent
+                ? DeviceChannelResponse(status: 200, body: ["grant_id": grant], retryAfter: nil)
+                : Self.ordinary(request)
+        }
+        let grantedAfter = await loop.reporter.consent(claim, metrics: ["steps"], approval: "a", notAfter: .distantFuture)
+        XCTAssertEqual(grantedAfter, .granted(grantID: grant))
+        XCTAssertEqual(loop.failureCount(of: "instance-1"), 0)
+        XCTAssertNil(loop.reporter.retryFloor(for: claim))
+    }
+
     // MARK: Receipts
 
     func testAReceiptIsKeptUntilItsInstanceHasIt() async throws {

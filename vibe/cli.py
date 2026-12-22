@@ -264,7 +264,13 @@ class VibeArgumentParser(argparse.ArgumentParser):
     def __init__(self, *args, **kwargs):
         self.error_help_command = kwargs.pop("error_help_command", None)
         self.error_hint = kwargs.pop("error_hint", None)
+        self.exact_help = kwargs.pop("exact_help", None)
         super().__init__(*args, **kwargs)
+
+    def format_help(self):
+        if self.exact_help is not None:
+            return self.exact_help
+        return super().format_help()
 
     def _get_formatter(self, *args, **kwargs):
         capture = _PARSER_CAPTURE.get()
@@ -1337,6 +1343,21 @@ class _ServiceInvocation(NamedTuple):
 def _control_arguments(operation: str, args) -> dict[str, Any]:
     """Parsed arguments plus the inputs only this process can read."""
 
+    if operation == "room.rewrite":
+        from vibe.room_cli import prepare_rewrite_text
+
+        return {
+            "command": "room",
+            "room_command": "rewrite",
+            "ref": args.ref,
+            "text": prepare_rewrite_text(args.text_file, ref=args.ref),
+        }
+    if operation == "room.withdraw":
+        return {
+            "command": "room",
+            "room_command": "withdraw",
+            "ref": args.ref,
+        }
     arguments = {
         key: (repr(value) if isinstance(value, float) and not math.isfinite(value) else value)
         for key, value in vars(args).items()
@@ -1378,7 +1399,20 @@ def _control_command(operation: str, args) -> int:
     )
     from vibe import internal_client
 
-    request = new_request(operation, _control_arguments(operation, args))
+    try:
+        arguments = _control_arguments(operation, args)
+    except TaskCliError as exc:
+        _print_task_error(exc, help_command=f"vibe {operation.replace('.', ' ')} --help")
+        return 1
+    except Exception as exc:
+        if operation == "room.rewrite":
+            from vibe.room_cli import RoomRefusalError
+
+            if isinstance(exc, RoomRefusalError):
+                print(_json_text(exc.payload, stream=sys.stderr), file=sys.stderr)
+                return 1
+        raise
+    request = new_request(operation, arguments)
     wait = OPERATION_WAIT_SECONDS.get(operation, 0.0)
     # No response read bound where only the service knows how long its answer
     # may take; connecting stays bounded either way.
@@ -1393,6 +1427,13 @@ def _control_command(operation: str, args) -> int:
             "execution_unknown", f"`{command}` may have been applied; its result could not be confirmed",
             execution="execution_unknown",
         )
+    if operation.startswith("room."):
+        from vibe.room_cli import format_response
+
+        payload, exit_code = format_response(args.room_command, response, ref=args.ref)
+        stream = sys.stdout if exit_code == 0 else sys.stderr
+        print(_json_text(payload, stream=stream), file=stream)
+        return exit_code
     if operation.startswith("topic."):
         from vibe.topic_cli import render_response
 
@@ -16152,11 +16193,13 @@ def build_parser():
     subparsers = parser.add_subparsers(dest="command")
     from vibe.cli_device_channel import add_device_parser
     from vibe.mail_cli import add_mail_parser
+    from vibe.room_cli import add_room_parser
     from vibe.topic_cli import add_topic_parser
 
     add_topic_parser(subparsers)
     add_device_parser(subparsers)
     add_mail_parser(subparsers)
+    add_room_parser(subparsers)
     # ``vibe mcp`` is dispatched from raw argv in ``main`` (server and tool names
     # are dynamic); this entry only lists it in ``vibe --help``.
     subparsers.add_parser("mcp", help="Discover and call generated MCP server tools (vibe mcp --help)", add_help=False)
@@ -19038,6 +19081,8 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("mail", "reply"): "owner",
     ("mail", "log"): "owner",
     ("mail", "purge"): "owner",
+    ("room", "rewrite"): "owner",
+    ("room", "withdraw"): "owner",
     ("bot", "list"): "owner",
     ("bot", "show"): "owner",
     ("bot", "create"): "owner",
@@ -19261,6 +19306,12 @@ def _mail_operation(args, invocation: _ServiceInvocation) -> dict:
     return execute_mail(invocation.stores.session_engine, _default_session_id_from_caller(caller) or "", args)
 
 
+def _room_operation(args, invocation: _ServiceInvocation):
+    from core.handlers.room_revisions import room_operation
+
+    return room_operation(args, invocation)
+
+
 #: Each named mutation's existing semantics, run by the warm service for one
 #: invocation. A result is the payload, or a coroutine function to await when the
 #: command must still wait on other work; failures raise the command's error.
@@ -19272,6 +19323,8 @@ _SERVICE_COMMANDS: dict[str, Callable[[Any, _ServiceInvocation], Any]] = {
     "mail.reply": _mail_operation,
     "mail.log": _mail_operation,
     "mail.purge": _mail_operation,
+    "room.rewrite": _room_operation,
+    "room.withdraw": _room_operation,
     "task.add": lambda args, invocation: _task_add(args, invocation),
     "task.update": lambda args, invocation: _task_update(args, invocation),
     "task.pause": lambda args, invocation: _task_set_enabled(args.task_id, False, invocation),
@@ -19447,6 +19500,8 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
         sys.exit(_control_command(f"topic.{args.topic_command}", args))
     if args.command == "mail":
         sys.exit(_control_command(f"mail.{args.mail_command}", args))
+    if args.command == "room":
+        sys.exit(_control_command(f"room.{args.room_command}", args))
     if args.command == "computer":
         try:
             sys.exit(cmd_computer(args))

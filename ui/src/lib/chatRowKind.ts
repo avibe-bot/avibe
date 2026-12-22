@@ -47,6 +47,7 @@ type ChatRowFields = {
   source?: string | null;
   content?: unknown;
   metadata?: Record<string, unknown> | null;
+  revision_successor?: boolean;
 };
 
 export function chatRowKind(message: ChatRowFields): ChatRowKind {
@@ -55,6 +56,16 @@ export function chatRowKind(message: ChatRowFields): ChatRowKind {
   // state, including while it is still queued and belongs only to the strip).
   if (message.type === 'annotation') {
     return { kind: 'annotation', annotation: readAnnotationView(message.content) ?? UNREADABLE_ANNOTATION };
+  }
+  // A revision successor (emitted as `type: 'output'` when the owner answers an
+  // older revision) draws as the Bot's answer (mint bubble, live buttons, or
+  // head-only withdrawn slot) without changing its `output` lifecycle.
+  if (
+    message.revision_successor === true &&
+    message.type === 'output' &&
+    message.author === 'agent'
+  ) {
+    return { kind: 'agent' };
   }
   // A phase boundary and an ``interim`` narration share the muted Agent bubble:
   // both are the agent's words that do not end the Turn.

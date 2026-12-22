@@ -732,11 +732,6 @@ _MEMBER_WORKBENCH_HTTP_RULES = tuple(
     for method, pattern in (
         # Whole-device erasure includes schedule operations. Health-only clear stays Viewer.
         ("POST", r"^/api/devices/storage/clear$"),
-        ("GET", r"^/api/board$"),
-        ("GET", r"^/api/board/sessions/[^/]+/dispatches$"),
-        ("GET", r"^/api/inbox/questions$"),
-        ("GET", r"^/api/inbox/envelopes$"),
-        ("POST", r"^/api/inbox/envelopes/[^/]+/(?:dismiss|reopen)$"),
         ("GET", r"^/api/agents$"),
         ("GET", r"^/api/agents/[^/]+$"),
         # MCP Hub reads match Skills; its management routes stay Owner-only.
@@ -827,7 +822,7 @@ def http_authorization_policy(
     if (normalized_method == 'POST' and device_channel_release.SHIPS_V1
             and path in {'/api/devices/self/link', '/api/devices/self/health-approval'}):
         return HttpAuthorizationPolicy('viewer')  # Signed SID/installation checked by the handler.
-    if _path_in_namespaces(path, ("/api/rooms", "/api/topics")):
+    if _path_in_namespaces(path, ("/api/topics",)):
         return HttpAuthorizationPolicy("owner")
     if path == "/api/platforms/connected-accounts":
         # Live IM identities are not part of the Viewer-readable platform catalog.

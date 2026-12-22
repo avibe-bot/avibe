@@ -1583,7 +1583,7 @@ def create_app(
     async def _turn_state(session_id: str) -> Any:
         """HTTP adapter: whether a turn is running, delegated to the turn owner
         (FSM, Phase 1b). A reconnected Chat page asks this to restore working/Stop."""
-        return manager.turn_state(session_id)
+        return await manager.turn_state_async(session_id)
 
     @app.post("/internal/debug/request/preview")
     async def _request_preview(request: Request) -> Any:
@@ -1763,7 +1763,8 @@ def create_app(
                     and loaded_delivery["state"] == "reserved"
                 ):
                     return _extract_payload(conn, loaded_delivery, is_archived)
-            with engine.begin() as conn:
+            from storage.background import run_update_event_transaction
+            with run_update_event_transaction(engine) as conn:
                 reserve_write_lock(conn)
                 loaded_delivery = message_deliveries.get_delivery(conn, delivery_id)
                 is_archived = workbench_sessions_service.is_session_archived(conn, session_id)

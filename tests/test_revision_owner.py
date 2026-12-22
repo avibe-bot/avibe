@@ -7,7 +7,7 @@ import pytest
 
 from core.message_answers import revision
 from core.message_mirror import persist_agent_message_async
-from storage import message_deliveries as deliveries
+from storage import message_deliveries as deliveries, messages_service
 from storage.db import get_cached_sqlite_engine
 from tests.test_revise_latest import _head, _put, bot, isolated_state  # noqa: F401
 from tests.ui_server_test_helpers import csrf_headers
@@ -64,7 +64,8 @@ def _post(mid, *, tap=False, held=2, key='device-1', text='then'):
     payload = {'text': text, 'metadata': metadata}
     if tap:
         metadata['quick_reply_for'] = mid
-        payload.update(operation_id=key, revision=revision([text]))
+        if tap != 'legacy':
+            payload.update(operation_id=key, revision=revision([text]))
     return client.post(f'/api/sessions/{SID}/messages', json=payload, headers=csrf_headers(client))
 
 
@@ -140,6 +141,28 @@ async def test_admission_freezes_before_queued_start_and_recovery_posts_one_succ
     assert fact.slots['T'] == prepared.replies[0].slots['T'] and 'revision 4' not in lines[0]
 
 
+async def test_web_reply_freezes_held_revision_while_quota_wait_is_pending(question, queue):
+    from storage import quota_continuations as quota
+    from tests.backend_failure_retry_helpers import seed_failed_notice
+    from tests.test_quota_continuation import _evidence
+
+    engine, mid = question
+    with engine.begin() as conn:
+        seed_failed_notice(conn, session_id=SID, backend='vibey', evidence=_evidence(backend='vibey'))
+        wait = quota.pending(conn, SID)
+        assert wait and wait['state'] == 'queued'
+
+    assert (await asyncio.to_thread(_post, mid, held=2)).status_code == 202
+    did, = queue
+    head = _head(engine)
+    assert (head['message_id'], head['freeze_delivery_id'], head['revision']) == (mid, did, 4)
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql('SELECT content_text FROM messages WHERE id=?', (mid,)).scalar_one() == 'held'
+        assert conn.exec_driver_sql('SELECT answered_revision,newer_revision,frozen_revision '
+                                    'FROM message_revision_splits WHERE delivery_id=?', (did,)).one() == (2, 3, 4)
+        assert did != wait['id'] and quota.pending(conn, SID) == wait
+
+
 async def test_quota_claim_after_reply_to_revised_bot_message(question, queue):
     from core.session_turns import SessionTurnManager
     from storage import quota_continuations as quota, revision_replies
@@ -199,6 +222,87 @@ async def test_optional_bookkeeping_fault_never_aborts_ordinary_writes(bot, path
                                     (SID, 'new output')).first()
         assert not conn.exec_driver_sql("SELECT 1 FROM message_revision_heads WHERE state='live'").first()
     assert 'revision bookkeeping' in caplog.text
+
+
+@pytest.mark.parametrize('whole_rollback', [False, True])
+async def test_receipt_route_read_fault_never_reports_a_lost_write_as_saved(bot, whole_rollback):
+    """A read can roll back the outer write before the optional head update starts a new one."""
+    import sqlite3
+    from sqlalchemy import event
+
+    engine = get_cached_sqlite_engine()
+    _put(engine, True)
+    faults, errors = [], []
+
+    def fail_route(conn, cursor, sql, params, *_):
+        if not faults and 'FROM message_deliveries d LEFT JOIN messages m' in sql:
+            faults.append(sql)
+            if whole_rollback:
+                conn.connection.driver_connection.rollback()
+            raise sqlite3.OperationalError('disk I/O error')
+
+    event.listen(engine, 'before_cursor_execute', fail_route)
+    try:
+        row = await persist_agent_message_async(bot, 'result', 'ordinary', final_reply=True,
+                                                metadata={'turn_id': 'turn-x'}, error_sink=errors)
+    finally:
+        event.remove(engine, 'before_cursor_execute', fail_route)
+    assert faults
+    with engine.connect() as conn:
+        stored = conn.exec_driver_sql('SELECT id FROM messages WHERE session_id=? AND content_text=?',
+                                      (SID, 'ordinary')).scalar_one_or_none()
+        assert not conn.exec_driver_sql("SELECT 1 FROM message_revision_heads WHERE state='live'").first()
+    if whole_rollback:
+        assert row is None and stored is None and errors
+    else:
+        assert row and stored == row['id'] and not errors
+
+
+@pytest.mark.parametrize('guard', [False, True])
+async def test_optional_read_failure_without_an_outer_write_is_isolated(question, monkeypatch, guard):
+    """A failed read must not look like loss of a transaction that never existed."""
+    from storage import message_revisions
+
+    def unavailable(conn):
+        # A plain missing-table failure leaves SQLite's SAVEPOINT open on
+        # ROLLBACK TO. Model a read fault that ends that savepoint instead.
+        conn.connection.driver_connection.rollback()
+        return conn.exec_driver_sql('SELECT * FROM missing_revision_setting').scalar()
+
+    engine, _ = question
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql('SELECT 1').scalar_one() == 1
+        assert not conn.connection.driver_connection.in_transaction
+        if guard:
+            monkeypatch.setattr(message_revisions, 'writer_generation', unavailable)
+            assert message_revisions.guard_replay(conn, SID) is True
+        else:
+            with message_revisions.optional(conn):
+                unavailable(conn)
+        assert conn.exec_driver_sql('SELECT 1').scalar_one() == 1
+
+
+@pytest.mark.parametrize('invalidate', [False, True])
+async def test_optional_bookkeeping_propagates_whole_transaction_rollback(question, invalidate):
+    """Unlike a statement ABORT, a ROLLBACK has already undone the ordinary write."""
+    from sqlalchemy.exc import DBAPIError
+    from storage import message_revisions
+
+    engine, mid = question
+    with engine.begin() as conn:
+        action = 'UPDATE' if invalidate else 'DELETE'
+        conn.exec_driver_sql(f'CREATE TRIGGER fail_book BEFORE {action} ON message_revision_heads '
+                             "BEGIN SELECT RAISE(ROLLBACK, 'lost transaction'); END")
+    with pytest.raises(DBAPIError):
+        with engine.begin() as conn:
+            conn.exec_driver_sql("UPDATE messages SET content_text='ordinary write' WHERE id=?", (mid,))
+            with message_revisions.optional(conn, invalidate=SID):
+                if invalidate:
+                    raise ValueError('try invalidation')
+                conn.exec_driver_sql('DELETE FROM message_revision_heads WHERE session_id=?', (SID,))
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql('SELECT content_text FROM messages WHERE id=?', (mid,)).scalar_one() == 'newer'
+    assert _head(engine)['state'] == 'live'
 
 
 @pytest.mark.parametrize('fault', ['insert', 'cas', 'snapshot'])
@@ -427,6 +531,7 @@ async def test_rejected_composer_reclaims_same_split_monotonically(question, que
 @pytest.mark.parametrize('intervene', [
     'tap_before_reject', 'tap_before_reclaim', 'winner_before_ack', 'speech_before_reclaim',
     'plain_before_reject', 'plain_before_reclaim', 'retired_plain_before_reclaim',
+    'harness_before_reject', 'harness_before_reclaim', 'im_before_reclaim', 'member_before_reclaim',
 ])
 async def test_rejection_never_overwrites_an_answer_or_a_superseded_message(bot, question, queue, monkeypatch, intervene):
     """The normal 502 test has no device racing the suspend or reclaim."""
@@ -436,8 +541,19 @@ async def test_rejection_never_overwrites_an_answer_or_a_superseded_message(bot,
     before = intervene.endswith('_before_reject')
     plain = 'plain' in intervene
 
+    later = intervene.split('_', 1)[0]
+    transcript = later in ('harness', 'im', 'member')
+
+    def accept_other_input():
+        author = 'harness' if later == 'harness' else 'user'
+        with engine.begin() as conn:
+            messages_service.append(conn, session_id=SID, scope_id=None, platform='slack' if later == 'im' else 'avibe',
+                                    author=author, source=author, message_type=author, text='intervening input')
+
     async def unavailable(payload):
-        if before:
+        if before and transcript:
+            accept_other_input()
+        elif before:
             # The first HTTP request has committed the freeze but has no dispatch receipt yet.
             patch.setattr(internal_client, 'dispatch_async', enqueue)
             second = await asyncio.to_thread(_post, mid, key='second', held=4, tap=not plain)
@@ -449,7 +565,9 @@ async def test_rejection_never_overwrites_an_answer_or_a_superseded_message(bot,
     did = _head(engine)['freeze_delivery_id']
     if plain and before:
         assert _head(engine)['revision'] == 4  # The 502 itself cannot suspend over device two.
-    if plain and not before:
+    if transcript and not before:
+        accept_other_input()
+    elif plain and not before:
         assert (await asyncio.to_thread(_post, mid, key='second', held=5, text='another reply')).status_code == 202
         if intervene == 'retired_plain_before_reclaim':
             with engine.begin() as conn:
@@ -474,18 +592,19 @@ async def test_rejection_never_overwrites_an_answer_or_a_superseded_message(bot,
     if intervene == 'winner_before_ack':
         replay = await asyncio.to_thread(_post, mid, key='tap', held=5, tap=True, text='now')
         assert replay.get_json()['answer']['original_outcome'] == 'accepted'
-    if plain:
+    if plain or transcript:
         with engine.connect() as conn:
             display = conn.exec_driver_sql("SELECT content_text,json_extract(content_json,'$.revision') "
                                            'FROM messages WHERE id=?', (mid,)).one()
             assert display == (('held', 4) if before else ('newer', 5))
-        assert (_head(engine)['freeze_delivery_id'], _head(engine)['reason']) == (did, 'shared')
+        assert _head(engine)['freeze_delivery_id'] == did
+        assert _head(engine)['reason'] == ('shared' if plain else None)
     fact, = (await _input(engine, [did]))[0].replies
     assert fact.case == 'stale_older' and not fact.slots['split']
     with engine.begin() as conn:
         _accept(conn, [did])
         body = json.loads(conn.exec_driver_sql('SELECT content_json FROM messages WHERE id=?', (mid,)).scalar_one())
-        if plain:
+        if plain or transcript:
             assert (body['text'], body['revision']) == display
         elif intervene != 'speech_before_reclaim':
             assert body['quick_reply_chosen'] == ('then' if before else 'now')
@@ -527,6 +646,28 @@ async def test_later_speech_freezes_current_but_attributes_verified_older_target
         assert json.loads(raw)['text'] == 'newer' and 'quick_reply_chosen' not in raw
 
 
+@pytest.mark.parametrize('author', ['harness', 'user'])
+async def test_first_stale_send_splits_even_after_a_harness_or_member_input(question, queue, author):
+    """A first send shows the words the owner answered. A retry would move
+    the text by itself, long after the click, so only retries check later rows.
+    """
+    from storage import messages_service
+
+    engine, mid = question
+    with engine.begin() as conn:
+        messages_service.append(conn, session_id=SID, scope_id=None, platform='avibe', author=author, author_id='other',
+                                source=author, message_type=author, text='wake')
+    assert (await asyncio.to_thread(_post, mid, held=2)).status_code == 202
+    with engine.begin() as conn:
+        assert conn.exec_driver_sql("SELECT content_text,json_extract(content_json,'$.revision') FROM messages "
+                                    'WHERE id=?', (mid,)).one() == ('held', 4)
+        _accept(conn, queue)
+        rows = conn.exec_driver_sql('SELECT id,content_text FROM messages WHERE session_id=? '
+                                    'ORDER BY coalesce(delivered_at,created_at),id', (SID,)).all()
+        assert [row[1] for row in rows] == ['go', 'held', 'wake', 'then', 'newer']
+        assert rows[1][0] == mid and rows[-2][0] == queue[0]
+
+
 async def test_withdrawal_and_later_device_do_not_duplicate_or_overwrite_model(bot, question, queue):
     engine, mid = question
     with engine.begin() as conn:
@@ -534,9 +675,9 @@ async def test_withdrawal_and_later_device_do_not_duplicate_or_overwrite_model(b
         conn.exec_driver_sql('UPDATE message_revisions SET display_json=? WHERE message_id=? AND revision=3', (tombstone, mid))
         conn.exec_driver_sql('''UPDATE messages SET content_json=json_set(?, '$.model','immutable', '$.seen_revision',2),
              content_text='',read_at='seen' WHERE id=?''', (tombstone, mid))
-        conn.exec_driver_sql("UPDATE message_revision_heads SET state='withdrawn', attempt_fence='late'")
+        conn.exec_driver_sql("UPDATE message_revision_heads SET state='withdrawn'")
     assert (await asyncio.to_thread(_post, mid)).status_code == 202
-    assert _head(engine)['attempt_fence'] is None
+    assert _head(engine)['freeze_delivery_id'] == queue[0]
     assert (await _input(engine, queue))[0].replies[0].case == 'withdrawn'
     assert (await asyncio.to_thread(_post, mid, held=4, key='device-2')).status_code == 202
     assert _head(engine)['freeze_delivery_id'] == queue[0]
@@ -586,6 +727,8 @@ async def test_send_probes_and_repair_are_bounded_and_off_adds_no_statement(ques
             plans = [line[3] for sql, params in trace if sql.lstrip().upper().startswith('SELECT')
                      for line in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + sql, params).all()]
         assert not [p for p in plans if 'USE TEMP B-TREE' in p or ('SCAN ' in p and 'CONSTANT' not in p)]
+        assert any('SEARCH later' in line and 'ix_messages_session_transcript_id' in line
+                   and 'session_id=? AND <expr>>?' in line for line in plans), plans
         for key in ('state_meta', 'message_revision_heads', 'message_revisions', 'messages',
                     'ix_message_revision_splits_pending', 'ix_message_answer_operations_winner'):
             assert any(key in line and 'SEARCH' in line for line in plans), plans
@@ -637,6 +780,49 @@ async def test_split_and_later_tap_match_supplied_f8_from_admission(question, qu
             sample = member['slots']
             line = expected[i].replace(sample['id'], mid).replace(sample['first_line'], 'held')
             assert lines[i] == line.replace(sample['T'], prepared.replies[i].slots['T'])
+
+
+@pytest.mark.parametrize('enabled', [False, True])
+@pytest.mark.parametrize('held', [None, 1])
+@pytest.mark.parametrize('target', ['discarded', 'assistant', 'newer', 'pending'])
+async def test_plain_tap_never_loses_words_or_binds_a_private_question(bot, queue, enabled, held, target):
+    """MESSAGE-DELIVERY-340: a legacy tap is not the bound operation tested below."""
+    from storage import context_return, restore_points
+    from tests.test_restore_points import _save
+
+    engine = get_cached_sqlite_engine()
+    _put(engine, enabled)
+    if target == 'discarded':
+        with engine.begin() as conn:
+            restore_points.set_enabled(conn, True)
+        point = _save(engine, SID)
+    if target == 'assistant':
+        with engine.begin() as conn:
+            row = messages_service.append(conn, session_id=SID, scope_id=None, platform='avibe', author='agent',
+                                          message_type='assistant', text='private', content={'quick_replies': ['then']})
+    else:
+        row = await persist_agent_message_async(bot, 'result', 'first', quick_replies=['then'], final_reply=True)
+    mid = row['id']
+    private = target in ('discarded', 'assistant')
+    if target == 'discarded':
+        context_return.switch(engine, SID, point, save_present=False)
+    elif target == 'newer':
+        await persist_agent_message_async(bot, 'result', 'other', final_reply=True)
+    elif target == 'pending':
+        assert (await asyncio.to_thread(_post, mid, held=held, key='pending')).status_code == 202
+    if private:
+        bound = await asyncio.to_thread(_post, mid, tap=True, held=held, key='bound')
+        assert bound.status_code == 404 and bound.get_json()['answer']['outcome'] == 'not_found'
+    response = await asyncio.to_thread(_post, mid, tap='legacy', held=held)
+    assert response.status_code == 202 and len(queue) == (2 if target == 'pending' else 1)
+    if private:
+        assert 'answer' not in response.get_json()
+        with engine.connect() as conn:
+            payload = deliveries.delivery_payload(deliveries.get_delivery(conn, queue[-1]))
+            assert payload['text'] == 'then' and 'quick_reply_for' not in payload['metadata']
+            assert not conn.exec_driver_sql('SELECT 1 FROM message_answer_operations WHERE delivery_id=?', (queue[-1],)).first()
+            assert not conn.exec_driver_sql('SELECT 1 FROM message_revision_splits WHERE answered_message_id=?', (mid,)).first()
+        assert not (await _input(engine, queue))[0].replies
 
 
 @pytest.mark.parametrize('later', [False, True])

@@ -440,9 +440,24 @@ def test_a_cut_vibey_turn_that_no_longer_qualifies_keeps_the_restart_notice(isol
         assert notice["metadata"]["turn_id"] == cut.turn_id
 
 
+def _hold_restart_recovery_retry(manager):
+    """Keep an armed restart-recovery retry waiting on its own wake, never a timer."""
+    manager.RESTART_RECOVERY_RETRY_DELAYS = (None,)
+    manager.RESTART_RECOVERY_RETRY_PERIOD = None
+
+
+def _wake_restart_recovery_retry(manager, session_id):
+    """Release the armed restart-recovery retry for ``session_id`` and return its Task."""
+    task = manager._restart_recovery_retries.get(session_id)
+    assert task is not None and not task.done()
+    _loop, wake = manager._restart_recovery_wakes[session_id]
+    wake.set()
+    return task
+
+
 @pytest.mark.parametrize("then", ["rerun", "stopped"])
 def test_a_turn_waiting_for_its_steer_keeps_its_running_command_for_the_rerun(
-    isolated_state, tmp_path, monkeypatch, then
+    isolated_state, tmp_path, then
 ):
     """MESSAGE-DELIVERY-330: while the Turn waits open for a steer receipt startup could not
     materialize, its running command stays with it: the retry only recovers again, and the rerun
@@ -450,14 +465,13 @@ def test_a_turn_waiting_for_its_steer_keeps_its_running_command_for_the_rerun(
     does not wait for the steer: it settles with the notice at once and its command ends
     (MESSAGE-DELIVERY-329)."""
     from core.agent_core.tools.base import JobStatus
-    from core.session_turns import SessionTurnManager
+    from tests import hang_guard
     from tests.agent_core.fakes import FakeJobHost
 
     jobs = FakeJobHost()
     jobs.states["job_1"] = JobStatus("running")
-    monkeypatch.setattr(SessionTurnManager, "RESTART_RECOVERY_RETRY_DELAYS", (0.05,))
-    monkeypatch.setattr(SessionTurnManager, "RESTART_RECOVERY_RETRY_PERIOD", 0.05)
     cut = _accepted_turn(tmp_path, backend="vibey", jobs=jobs)
+    _hold_restart_recovery_retry(cut.manager)
     _previous_process("running")(cut.engine, cut.session_id, cut.turn_id)
     with cut.engine.begin() as conn:
         # A steer the dead run accepted, its receipt recorded and the Delivery not materialized.
@@ -495,15 +509,14 @@ def test_a_turn_waiting_for_its_steer_keeps_its_running_command_for_the_rerun(
         await cut.manager.recover_durable_delivery_state(service_restart=True)
         assert cut.starts == [] and lost and jobs.watches == {}
         if then == "stopped":
+            assert cut.session_id not in cut.manager._restart_recovery_retries
             with cut.engine.connect() as conn:
                 turn = message_deliveries.get_turn(conn, cut.turn_id)
             assert (turn["state"], turn["terminal_evidence_kind"]) == ("terminal", "restart_runtime_missing")
             assert jobs.killed == ["job_1"] and len(_notices(cut.engine, cut.session_id)) == 1
             return
-        for _ in range(100):
-            if cut.starts:
-                break
-            await asyncio.sleep(0.02)
+        _wake_restart_recovery_retry(cut.manager, cut.session_id)
+        await hang_guard.until(lambda: cut.starts, "restart recovery retry to rerun the Turn")
 
     asyncio.run(startup())
     if then == "stopped":
@@ -669,15 +682,14 @@ def test_later_recovery_pass_skips_a_bound_live_rerun(isolated_state, tmp_path, 
     asyncio.run(recover())
 
 
-def test_a_rerun_whose_setup_fails_is_retried_not_settled(isolated_state, tmp_path, monkeypatch):
+def test_a_rerun_whose_setup_fails_is_retried_not_settled(isolated_state, tmp_path):
     """MESSAGE-DELIVERY-327: a transient failure setting the rerun up (its routing context, here)
     is not the Turn's: the Turn stays open, recovery retries and reruns it, and the restart counts
     once in its streak."""
-    from core.session_turns import SessionTurnManager
+    from tests import hang_guard
 
-    monkeypatch.setattr(SessionTurnManager, "RESTART_RECOVERY_RETRY_DELAYS", (0.05,))
-    monkeypatch.setattr(SessionTurnManager, "RESTART_RECOVERY_RETRY_PERIOD", 0.05)
     cut = _accepted_turn(tmp_path, backend="vibey")
+    _hold_restart_recovery_retry(cut.manager)
     _previous_process("tool")(cut.engine, cut.session_id, cut.turn_id)
     build, failed = cut.manager._delivery_context, []
 
@@ -693,10 +705,8 @@ def test_a_rerun_whose_setup_fails_is_retried_not_settled(isolated_state, tmp_pa
     async def startup():
         await cut.manager.recover_durable_delivery_state(service_restart=True)
         assert cut.starts == [] and failed and _notices(cut.engine, cut.session_id) == []
-        for _ in range(100):
-            if cut.starts:
-                break
-            await asyncio.sleep(0.02)
+        _wake_restart_recovery_retry(cut.manager, cut.session_id)
+        await hang_guard.until(lambda: cut.starts, "restart recovery retry to rerun the Turn")
 
     asyncio.run(startup())
 
@@ -843,12 +853,12 @@ def test_restart_notice_names_the_watch_running_the_command_and_offers_no_retry(
 
 
 @pytest.mark.parametrize("then", ["handed_over", "stopped"])
-def test_a_restart_notice_waits_until_its_running_command_is_handed_over(isolated_state, tmp_path, monkeypatch, then):
+def test_a_restart_notice_waits_until_its_running_command_is_handed_over(isolated_state, tmp_path, then):
     """MESSAGE-DELIVERY-322: with no Watch to take the command yet, the Turn stays open (T2 before
     T4): no notice without the Watch, nothing failed under a running command; the retry hands it
     over and the notice then names it. A Stop that settles the waiting Turn ends the command."""
     from core.agent_core.tools.base import JobStatus
-    from core.session_turns import SessionTurnManager
+    from tests import hang_guard
     from tests.agent_core.fakes import FakeJobHost
 
     jobs = FakeJobHost()
@@ -863,9 +873,8 @@ def test_a_restart_notice_waits_until_its_running_command_is_handed_over(isolate
         return await hand_over(job_id)
 
     jobs.hand_over = locked_once
-    monkeypatch.setattr(SessionTurnManager, "RESTART_RECOVERY_RETRY_DELAYS", (0.05,))
-    monkeypatch.setattr(SessionTurnManager, "RESTART_RECOVERY_RETRY_PERIOD", 0.05)
     cut = _accepted_turn(tmp_path, backend="vibey", jobs=jobs)
+    _hold_restart_recovery_retry(cut.manager)
     _then(_previous_process("running"), _switch_off_vibey)(cut.engine, cut.session_id, cut.turn_id)
     cut.manager._active_identity = lambda *_args: None
 
@@ -882,10 +891,8 @@ def test_a_restart_notice_waits_until_its_running_command_is_handed_over(isolate
                     conn, cut.turn_id, outcome="canceled", settled_by="adapter_not_active",
                     evidence_kind="stop_not_active",
                 )
-        for _ in range(100):
-            if _notices(cut.engine, cut.session_id) or jobs.killed:
-                break
-            await asyncio.sleep(0.02)
+        retry = _wake_restart_recovery_retry(cut.manager, cut.session_id)
+        await hang_guard.within(retry, "restart recovery retry to settle the Turn")
 
     asyncio.run(startup())
 

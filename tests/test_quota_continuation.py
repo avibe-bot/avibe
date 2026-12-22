@@ -566,19 +566,31 @@ async def test_web_stop_preserves_failed_wait_when_active_owner_writer_also_fail
 
 
 @pytest.mark.parametrize("case", ["room", "thread", "missing"])
-def test_fresh_slash_stop_uses_only_the_existing_room_anchor(managers, case):
+def test_fresh_slash_stop_uses_only_the_existing_room_anchor(managers, monkeypatch, case):
+    import core.services.agent_run_target as target_mod
     from core.handlers.command_handlers import CommandHandlers
     from core.handlers.session_handler import SessionHandler
     from modules.im import MessageContext
+    from storage.models import agent_sessions
+    from storage.settings_service import upsert_scope
 
     gate, _, engine, _, _ = managers
     with engine.begin() as conn:
         seed_failed_notice(conn, session_id=SID, evidence=_evidence())
+        scope_id = upsert_scope(conn, "slack", "channel", "C1", now=store.turn_now_iso())
+        if case != "missing":
+            conn.execute(
+                agent_sessions.update()
+                .where(agent_sessions.c.id == SID)
+                .values(scope_id=scope_id, session_anchor="slack_T1" if case == "thread" else "slack_C1")
+            )
     context = MessageContext(user_id="U1", channel_id="C1", platform="slack", message_id="trigger",
                              thread_id="T1" if case == "thread" else None,
                              platform_specific={"command": "/stop", "trigger_id": "trigger", "is_dm": False})
     from types import SimpleNamespace
 
+    find_spy = Mock(wraps=target_mod.find_existing_session_for_context)
+    monkeypatch.setattr(target_mod, "find_existing_session_for_context", find_spy)
     handler = CommandHandlers.__new__(CommandHandlers)
     handler.controller = gate.controller
     handler.config = gate.controller.config
@@ -589,15 +601,15 @@ def test_fresh_slash_stop_uses_only_the_existing_room_anchor(managers, case):
     handler._get_session_key = Mock(return_value="slack::C1")
     send = AsyncMock()
     handler._get_im_client = lambda _ctx: SimpleNamespace(send_message=send)
-    handler.sessions = Mock(spec_set=["find_session_for_anchor"])
-    handler.sessions.find_session_for_anchor.return_value = None if case == "missing" else {"id": SID}
     handler.handle_stop = AsyncMock(return_value=False)
     canceled = case in {"room", "thread"}
     assert asyncio.run(handler.handle_im_stop(context)) is canceled
     assert send.await_count == int(canceled)
     if canceled:
         assert send.await_args.args[1] == "Stopped. It will not continue when the quota returns."
-    handler.sessions.find_session_for_anchor.assert_called_once_with("slack::C1", "slack_T1" if case == "thread" else "slack_C1")
+    find_spy.assert_called_once()
+    assert find_spy.call_args.args[0].message_id is None
+    assert find_spy.call_args.kwargs["base_session_id"] == ("slack_T1" if case == "thread" else "slack_C1")
     assert context.message_id == "trigger" and "agent_session_id" not in context.platform_specific
     assert handler.handle_stop.await_count == int(not canceled)
     with engine.connect() as conn:

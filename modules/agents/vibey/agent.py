@@ -252,6 +252,23 @@ class _Run:
     # When each tool call started (monotonic, ISO-8601), for hosted duration and fallback display facts.
     tool_started: dict[str, tuple[float, str]] = field(default_factory=dict)
 
+    def release_references(self) -> None:
+        """Detach finished Turn data even when a traceback retains the run or Agent."""
+        # A cancelled event consumer can leave the pump finishing asynchronously.
+        # Never change its active rows or mutate a list borrowed by an off-loop reader.
+        if self.agent is not None and not self.agent._running:
+            self.agent._rows = []
+        self.agent = None
+        self.router = None
+        self.cause = self.refusal_cause = None
+        self.errors.clear()
+        self.responses.clear()
+        self.replied.clear()
+        self.tool_calls.clear()
+        self.tool_responses.clear()
+        self.tool_started.clear()
+        # Keep admission evidence for steers already in flight.
+
     @property
     def native_turn_id(self) -> str:
         """``vibey:<adapter instance>:<turn>``: the instance that runs the Turn, for steer reconcile."""
@@ -2868,8 +2885,10 @@ class VibeyAgent(BaseAgent):
             async with runtime.lock:
                 yield runtime
         finally:
-            if run is not None and runtime.run is run:
-                runtime.run = None
+            if run is not None:
+                if runtime.run is run:
+                    runtime.run = None
+                run.release_references()
             runtime.holders -= 1
             if runtime.holders == 0 and runtime.run is None and self._runtimes.get(session_id) is runtime:
                 del self._runtimes[session_id]

@@ -300,10 +300,10 @@ export type WorkbenchMessage = {
   revised_at?: string | null;
   /** True when the Bot withdrew this message; the row remains in the list with cleared content. */
   withdrawn?: boolean;
-  /** Non-null operation key while a rewrite is in flight (at most 30 s). */
-  revising?: string | null;
   /** Highest revision of this message shown to the owner on any device; null/absent if none recorded. */
   seen_revision?: number | null;
+  /** True only on `type: 'output'` successor rows written below the user's reply when a split restores an older revision (served with the switch on or off). */
+  revision_successor?: boolean;
 };
 
 // One highlighted message-content hit from GET /api/search/messages, split by

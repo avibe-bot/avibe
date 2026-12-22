@@ -680,7 +680,7 @@ def _current_origin() -> str:
     scheme = parsed.scheme
     netloc = parsed.netloc
 
-    config = _load_remote_access_config()
+    config = _load_remote_access_config(network_only=True)
     trusted_forwarded_origin = _trusted_forwarded_origin(default_scheme=scheme)
     if trusted_forwarded_origin and _trusted_public_origin_local_request(config):
         return trusted_forwarded_origin
@@ -997,8 +997,13 @@ def _ensure_csrf_cookie(response: Response) -> Response:
     return response
 
 
-def _load_remote_access_config(*, recover: bool = True) -> V2Config | None:
+_DEFAULT_CONFIG_LOAD = V2Config.load
+
+
+def _load_remote_access_config(*, recover: bool = True, network_only: bool = False):
     try:
+        if network_only and V2Config.load == _DEFAULT_CONFIG_LOAD:
+            return V2Config.read_network(recover=recover)
         if not recover:
             config_path = paths.get_config_path()
             if not config_path.exists():
@@ -2778,28 +2783,28 @@ def _auth_rate_limit_response():
 
 
 @app.before_request
-def start_api_request_timer():
+async def start_api_request_timer():
     if request.path.startswith("/api/"):
         g.api_request_started_at = time.perf_counter()
     return None
 
 
 @app.before_request
-def reject_disabled_model_hub_api():
+async def reject_disabled_model_hub_api():
     """Keep the unreleased Model Hub REST surface dormant by default."""
 
     from config.v2_config import is_model_hub_enabled
-    from core.handlers.model_hub.service import CONTRACT_VERSION
 
     if request.path.startswith("/api/models/") and not is_model_hub_enabled():
-        return jsonify(
-            {
-                "ok": False,
-                "contract_version": CONTRACT_VERSION,
-                "error": "feature_disabled",
-            }
-        ), 404
+        # The lazy service import can be cold on the first disabled request.
+        return await asyncio.to_thread(_disabled_model_hub_response)
     return None
+
+
+def _disabled_model_hub_response():
+    from core.handlers.model_hub.service import CONTRACT_VERSION
+
+    return jsonify({"ok": False, "contract_version": CONTRACT_VERSION, "error": "feature_disabled"}), 404
 
 
 def _migration_refusal():
@@ -2831,12 +2836,13 @@ def enforce_remote_access_cookie():
 
         g.authorization_context = instance_owner_context()
         return None
+    from vibe import remote_access
+
+    # Authorization refresh may update instance_kind. Keep its detached config;
+    # host checks without a session need only immutable network inputs.
+    cookie = request.cookies.get(remote_access.SESSION_COOKIE_NAME)
     non_recovering_status_read = request.method == "GET" and request.path == "/api/vault/agent/status"
-    config = (
-        _load_remote_access_config(recover=False)
-        if non_recovering_status_read
-        else _load_remote_access_config()
-    )
+    config = _load_remote_access_config(recover=not non_recovering_status_read, network_only=not cookie)
     if request.path == "/remote/claim/callback":
         # Never route a credential-bearing callback through ordinary login's `next` URL.
         from vibe.personal_claim_client import local_origin
@@ -2914,13 +2920,11 @@ def enforce_remote_access_cookie():
         return None
     if _remote_auth_exempt_path():
         return None
-    from vibe import remote_access
 
     if not config.remote_access.vibe_cloud.enabled:
         return jsonify({"ok": False, "error": "remote_access_disabled"}), 503
     if not config.remote_access.vibe_cloud.session_secret:
         return jsonify({"ok": False, "error": "remote_access_session_secret_missing"}), 503
-    cookie = request.cookies.get(remote_access.SESSION_COOKIE_NAME)
     if not storage_route and cookie and runtime.database_migration_in_progress():
         # The public SPA requires no principal. Do not grant access to private
         # readiness/progress on the strength of an unverified cookie.
@@ -3163,7 +3167,7 @@ def _require_runtime_record(context: Any, record: Any, *, not_found: tuple[dict[
 
 
 @app.before_request
-def enforce_instance_role_capabilities():
+async def enforce_instance_role_capabilities():
     if getattr(g, "mobile_device_route", False):
         return None
     if _remote_auth_exempt_path():
@@ -3579,7 +3583,7 @@ def protect_mutating_ui_requests():
 
 
 @app.after_request
-def prevent_desktop_enrollment_caching(response: Response) -> Response:
+async def prevent_desktop_enrollment_caching(response: Response) -> Response:
     if request.path == "/remote/claim/callback" or request.path.startswith(("/api/remote-access/claims", "/api/remote-access/rebind")):
         response.headers["Cache-Control"] = "no-store"
         response.headers["Referrer-Policy"] = "no-referrer"
@@ -3597,7 +3601,7 @@ def compress_materialized_api_response(response: Response) -> Response:
 
 
 @app.after_request
-def add_public_show_representation_vary(response: Response) -> Response:
+async def add_public_show_representation_vary(response: Response) -> Response:
     if not getattr(request._request.state, "public_show_representation_varies", False):
         return response
     for header in _PUBLIC_SHOW_REPRESENTATION_HEADERS:
@@ -3647,7 +3651,7 @@ def _answer_is_never_stored(response: Response) -> bool:
 
 
 @app.after_request
-def add_request_via_header(response: Response) -> Response:
+async def add_request_via_header(response: Response) -> Response:
     via = getattr(g, "remote_request_via", None)
     if via is not None and _answer_is_never_stored(response):
         response.headers[REQUEST_VIA_HEADER] = via
@@ -3655,7 +3659,7 @@ def add_request_via_header(response: Response) -> Response:
 
 
 @app.after_request
-def apply_api_cache_default(response: Response) -> Response:
+async def apply_api_cache_default(response: Response) -> Response:
     # Hooks run in reverse registration order: let the arrival-word hook see
     # the policy that will actually go to the client.
     if request.path.startswith("/api/"):
@@ -3664,7 +3668,7 @@ def apply_api_cache_default(response: Response) -> Response:
 
 
 @app.after_request
-def add_api_timing_headers(response: Response) -> Response:
+async def add_api_timing_headers(response: Response) -> Response:
     started_at = getattr(g, "api_request_started_at", None)
     if started_at is None:
         return response
@@ -3686,7 +3690,8 @@ def add_api_timing_headers(response: Response) -> Response:
         history_spans = getattr(g, "graph_history_spans", None)
         if history_spans is not None:
             stages_text += " history_statements=" + json.dumps(history_spans.log_fields(), separators=(",", ":"))
-        logger.warning(
+        await asyncio.to_thread(
+            logger.warning,
             "slow api request path=%s method=%s status=%s duration_ms=%.1f size=%s%s",
             request.path,
             request.method,
@@ -3699,7 +3704,7 @@ def add_api_timing_headers(response: Response) -> Response:
 
 
 @app.after_request
-def add_csrf_cookie(response: Response) -> Response:
+async def add_csrf_cookie(response: Response) -> Response:
     if getattr(g, "mobile_device_route", False):
         return response
     return _ensure_csrf_cookie(response)
@@ -4380,7 +4385,7 @@ def renew_remote_access_cookie(response: Response) -> Response:
     # authenticated action.
     if response.status_code >= 400:
         return response
-    config = _load_remote_access_config()
+    config = _load_remote_access_config(network_only=True)
     if config is None or not config.remote_access.vibe_cloud.session_secret:
         return response
     from vibe import remote_access
@@ -6559,63 +6564,6 @@ async def topic_update(starlette_request: FastAPIRequest, topic_id: str):
 @app.post("/api/topics/{topic_id}/read", include_in_schema=False)
 async def topic_read(starlette_request: FastAPIRequest, topic_id: str):
     return await _topic_endpoint(starlette_request, "read", topic_id)
-
-
-async def _room_endpoint(starlette_request: FastAPIRequest, action: str, room_id: str = ""):
-    async def handler():
-        from core.handlers.avibe_rooms import Refused, room_request
-        from vibe import internal_client
-        from vibe.authorization import InstanceAuthorizationError
-        from vibe.sse_broker import broker
-
-        principal = getattr(g, "remote_session_payload", None) or {}
-        try:
-            data = await asyncio.to_thread(
-                room_request, _projects_engine(), _request_authorization_context(), action,
-                room_id=room_id, params=dict(request.args), body=request.json if action == "post" else None,
-                display_name=principal.get("display_name") or principal.get("name"),
-            )
-        except InstanceAuthorizationError:
-            return jsonify({"error": "instance_access_forbidden"}), 403
-        except Refused as exc:
-            code = str(exc)
-            status = 409 if code in {"bot_mismatch", "not_bound", "bot_unavailable", "rooms_disabled", "room_limit"} else 400
-            return jsonify({"code": code}), status
-        if dispatch := data.pop("dispatch", None):
-            # Once admitted, recovery owns delivery even if the controller is restarting.
-            broker.publish("room.message", {**data, "direction": "in"})
-            try:
-                result = await internal_client.dispatch_async(dispatch)
-                if result["body"].get("delivery_state") == "retired" or result["status_code"] == 409:
-                    return jsonify({"code": "bot_unavailable"}), 409
-            except (internal_client.InternalServerUnavailable, internal_client.InternalServerTimeout):
-                logger.debug("Room delivery pending controller recovery")
-        response = jsonify(data)
-        response.headers["Cache-Control"] = "private, no-store"
-        return response
-
-    return await _dispatch_native_ui_request(starlette_request, handler)
-
-
-@app.get("/api/rooms/capability", include_in_schema=False)
-async def room_capability(starlette_request: FastAPIRequest):
-    return await _room_endpoint(starlette_request, "capability")
-
-
-@app.get("/api/rooms/summary", include_in_schema=False)
-async def rooms_summary(starlette_request: FastAPIRequest):
-    return await _room_endpoint(starlette_request, "summary")
-
-
-@app.get("/api/rooms/{room_id}/messages", include_in_schema=False)
-@app.post("/api/rooms/{room_id}/messages", include_in_schema=False)
-async def room_messages(starlette_request: FastAPIRequest, room_id: str):
-    return await _room_endpoint(starlette_request, "post" if starlette_request.method == "POST" else "messages", room_id)
-
-
-@app.delete("/api/rooms/{room_id}", include_in_schema=False)
-async def room_close(starlette_request: FastAPIRequest, room_id: str):
-    return await _room_endpoint(starlette_request, "close", room_id)
 
 
 @app.get("/api/platforms/connected-accounts", include_in_schema=False)
@@ -11182,14 +11130,13 @@ def instance_address_change():
 
 
 def _session_experiments(context) -> dict[str, bool]:
-    from storage import message_revisions, session_digest
+    from storage import message_revisions
 
-    flags = {'session_whiteboard': False, 'revise_latest': False}
+    flags = {'revise_latest': False}
     if not context.has_role('member'):
         return flags
     try:
         with _projects_engine().connect() as conn:
-            flags['session_whiteboard'] = session_digest.enabled(conn)
             flags['revise_latest'] = message_revisions.enabled(conn)
     except Exception:
         # Bootstrap also runs before the instance database is available.
@@ -14527,7 +14474,7 @@ def _publish_visible_input_message(
     return row
 
 
-def _publish_inbox_session_update(session_id: str, *, activity_fallback: bool = False) -> None:
+def _publish_inbox_session_update(session_id: str) -> None:
     from storage import messages_service
     from vibe.sse_broker import broker
 
@@ -14536,9 +14483,6 @@ def _publish_inbox_session_update(session_id: str, *, activity_fallback: bool = 
             inbox_row = messages_service.get_inbox_session(conn, session_id, platform="avibe")
         if inbox_row is not None:
             broker.publish("inbox.session.updated", inbox_row)
-        elif activity_fallback:
-            # Background Sessions can have open asks but no Inbox card.
-            broker.publish("session.activity", {"session_id": session_id, "scope_id": None, "event": "updated"})
     except Exception:
         logger.debug("inbox.session.updated publish failed", exc_info=True)
 
@@ -14664,7 +14608,7 @@ async def sessions_messages_create(session_id: str):
     from modules.im.message_facts import workbench_message_kind
     from storage import messages_service, resource_access_service
     from storage.agent_session_rows import session_is_runtime_owned
-    from vibe import board_cache, internal_client
+    from vibe import internal_client
 
     from core import message_answers
 
@@ -14798,6 +14742,8 @@ async def sessions_messages_create(session_id: str):
 
     reserved_answer = answer
 
+    from storage.background import run_update_event_transaction
+
     def _publish_answered_message() -> None:
         if reserved_answer is None:
             return
@@ -14863,7 +14809,7 @@ async def sessions_messages_create(session_id: str):
 
             # The durable display shares the failure notice's owner language.
             retry_language = settings_service.load_config_or_default().language
-        with engine.begin() as conn:
+        with run_update_event_transaction(engine) as conn:
             reserve_write_lock(conn)
             if workbench_sessions_service.is_session_archived(conn, session_id):
                 return None
@@ -14884,6 +14830,12 @@ async def sessions_messages_create(session_id: str):
                 if refused is not None and refused.get("legacy_passthrough"):
                     # Released clients dispatch unmatched targets/options as ordinary input.
                     reserved_answer = None
+                    if refused.get('private_target'):
+                        # Dispatch the words only, without forwarding a hidden message reference.
+                        incoming_metadata.pop('quick_reply_for', None)
+                        message_kind = workbench_message_kind(payload, None)
+                        if reply is not None:
+                            reply.hint = None
                 elif refused is not None:
                     return {"_response": refused}
             # The notice action has its own durable identity. Ordinary sends take
@@ -15098,7 +15050,8 @@ async def sessions_messages_create(session_id: str):
         from storage import message_deliveries
 
         await _session_db(
-            engine.begin, message_deliveries.retire_reserved, session_id, str(message["id"]), reason="empty_submission",
+            lambda: run_update_event_transaction(engine), message_deliveries.retire_reserved, session_id, str(message['id']),
+            reason='empty_submission',
         )
         return jsonify({"error": "empty submission"}), 400
     # Session/page-scoped model (the web Chat): fire-and-forget the turn; the
@@ -15165,7 +15118,7 @@ async def sessions_messages_create(session_id: str):
         from storage import message_deliveries
         from storage.agent_session_rows import reserve_write_lock
 
-        with engine.begin() as conn:
+        with run_update_event_transaction(engine) as conn:
             reserve_write_lock(conn)
             message_deliveries.retire_reserved(
                 conn,
@@ -15406,12 +15359,13 @@ def sessions_mark_read(session_id: str):
     )
     from core.services import sessions as workbench_sessions_service
     from core import web_push_notifications
-    from storage import messages_service
+    from storage import messages_service, revision_display
     from vibe.sse_broker import broker
 
     payload = request.json or {}
     until_message_id = payload.get("until_message_id")
     authorization_context = getattr(g, "authorization_context", None)
+    seen = revision_display.seen_candidates(authorization_context, session_id, payload.get('seen_revisions'))
     user_key = _web_push_user_key()
 
     engine = _projects_engine()
@@ -15428,11 +15382,13 @@ def sessions_mark_read(session_id: str):
                 authorization_context=authorization_context,
                 bot_conversation=True,
             )
-            has_unread = messages_service.has_unread_for_mark_read(
+            has_unread = payload.get('mark_read') is not False and messages_service.has_unread_for_mark_read(
                 conn, session_id, until_message_id=until_message_id
             )
             accessible_scope_ids = _request_accessible_project_scope_ids(conn)
             hidden_session_ids = _hidden_bot_session_ids(conn, authorization_context)
+            if seen and not revision_display.Projection(conn, authorization_context).enabled:
+                seen = []
             if not has_unread:
                 unread_counts, unread_by_session = messages_service.unread_summary(
                     conn,
@@ -15463,6 +15419,8 @@ def sessions_mark_read(session_id: str):
             updated = messages_service.mark_session_read(
                 conn, session_id, until_message_id=until_message_id
             )
+            if seen:
+                revision_display.mark_seen(conn, session_id, seen)
 
         # Commit mark_session_read above before reading aggregate unread counts so
         # SQLite's write lock is released immediately instead of being held across
@@ -15479,6 +15437,14 @@ def sessions_mark_read(session_id: str):
                 hidden_session_ids=hidden_session_ids,
             )
             bots = current_bot_session_ids(conn)
+    elif seen:
+        # A second device may have consumed the badge before this one saw the edit.
+        try:
+            with engine.begin() as conn:
+                conn.exec_driver_sql('BEGIN IMMEDIATE')
+                revision_display.mark_seen(conn, session_id, seen)
+        except Exception:
+            logger.warning('Could not record displayed revisions')
     preferences = get_notification_preferences(user_key)
     unread_by_category = split_unread_counts(unread_by_session, bot_session_ids=bots)
     current_badge_total = notification_badge_total(
@@ -15641,11 +15607,14 @@ async def sessions_queue_send_now(session_id: str, message_id: str):
 
     context = getattr(g, "authorization_context", None)
     if context is not None and not context.is_instance_owner:
-        with _projects_engine().connect() as conn:
-            if is_bot_session(conn, session_id):
-                row = message_deliveries.get_delivery(conn, message_id)
-                if not _queue_item_for_context(conn, session_id, row, context):
-                    return jsonify({"ok": False, "code": "not_found"}), 404
+        def allowed(conn):
+            if not is_bot_session(conn, session_id):
+                return True
+            row = message_deliveries.get_delivery(conn, message_id)
+            return _queue_item_for_context(conn, session_id, row, context)
+
+        if not await _session_db(lambda: _projects_engine().connect(), allowed):
+            return jsonify({"ok": False, "code": "not_found"}), 404
     try:
         result = await internal_client.send_now(
             session_id,
@@ -15935,6 +15904,20 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str)
             return None
         data = dict(envelope["data"])
         changed = False
+        if 'revision' in data or 'withdrawn' in data:
+            from storage import revision_display
+            with _projects_engine().connect() as conn:
+                if not revision_display.Projection(conn, context).enabled:
+                    # Without a revision the client cannot fence an old frame.
+                    # Drop superseded words rather than stripping their fence.
+                    if 'revision' in data:
+                        current = conn.exec_driver_sql('''SELECT json_extract(content_json,'$.revision')
+                            FROM messages WHERE id=? AND session_id=?''', (data.get('id'), data.get('session_id'))).scalar()
+                        if current != data['revision']:
+                            return None
+                    for key in revision_display.FIELDS:
+                        data.pop(key, None)
+            changed = True
         if "metadata" in data:
             data["metadata"] = public_message_metadata(
                 data.get("metadata"),
@@ -15984,6 +15967,17 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str)
         except (TypeError, json.JSONDecodeError):
             return payload
         data = envelope.get("data") if isinstance(envelope, dict) else None
+        if isinstance(data, dict) and 'revision' in data:
+            from storage import revision_display, messages_service
+            with _projects_engine().connect() as conn:
+                data = messages_service.get_inbox_session(conn, data['session_id'])
+                if not data:
+                    return None
+                if context is not None and not context.has_role('member'):
+                    for key in (*revision_display.FIELDS, 'message_id'):
+                        data.pop(key, None)
+            envelope['data'] = data
+            payload = json.dumps(envelope, ensure_ascii=False, separators=(',', ':'))
         preview = data.get("preview_text") if isinstance(data, dict) else None
         if not isinstance(preview, str) or not any(
             extract_mention_candidates(
@@ -16330,120 +16324,6 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
         },
     )
     return response
-
-
-@app.get("/api/board", include_in_schema=False)
-async def board_get(starlette_request: FastAPIRequest):
-    return await _board_read(starlette_request, None)
-
-
-@app.get("/api/board/sessions/{session_id}/dispatches", include_in_schema=False)
-async def board_dispatches_get(starlette_request: FastAPIRequest, session_id: str):
-    return await _board_read(starlette_request, session_id)
-
-
-async def _board_read(starlette_request, session_id):
-    from vibe import board_cache
-
-    async def handler():
-        context = getattr(g, "authorization_context", None)
-        if context is None or not context.has_role("member"):
-            return jsonify({"ok": False, "error": "instance_access_forbidden"}), 403
-        result = await _session_db(
-            lambda: _projects_engine().connect(), board_cache.read, context, _request_ui_language(),
-            dispatches_for=session_id,
-        )
-        response = jsonify(result if result is not None else {"ok": False, "error": "session_not_found"})
-        response.headers["Cache-Control"] = "private, no-store"
-        return response if result is not None else (response, 404)
-
-    return await _dispatch_native_ui_request(starlette_request, handler)
-
-
-@app.get("/api/inbox/questions", include_in_schema=False)
-async def inbox_questions_get(starlette_request: FastAPIRequest):
-    async def handler():
-        from storage.inbox_questions import list_questions
-
-        context = getattr(g, "authorization_context", None)
-        if context is None or not context.has_role("member"):
-            return jsonify({"ok": False, "error": "instance_access_forbidden"}), 403
-        response = jsonify(await _session_db(lambda: _projects_engine().connect(), list_questions, context))
-        response.headers["Cache-Control"] = "private, no-store"
-        return response
-
-    return await _dispatch_native_ui_request(starlette_request, handler)
-
-
-@app.get('/api/inbox/envelopes', include_in_schema=False)
-async def inbox_envelopes_get(starlette_request: FastAPIRequest):
-    from vibe import board_cache
-
-    async def handler():
-        context = getattr(g, 'authorization_context', None)
-        if context is None or not context.has_role('member'):
-            return jsonify({'ok': False, 'error': 'instance_access_forbidden'}), 403
-        response = jsonify(await _session_db(
-            lambda: _projects_engine().connect(), board_cache.read, context, _request_ui_language(), inbox=True,
-        ))
-        response.headers['Cache-Control'] = 'private, no-store'
-        return response
-
-    return await _dispatch_native_ui_request(starlette_request, handler)
-
-
-async def _change_envelope(starlette_request, message_id, *, reopen):
-    async def handler():
-        from core.services import sessions as workbench_sessions_service
-        from core.vibe_agents import ensure_agent_selection_access, ensure_session_agent_access
-        from storage.configured_assistants import configured_id
-        from storage.envelopes import change
-        from vibe import board_cache
-
-        context = getattr(g, 'authorization_context', None)
-        if context is None or not context.has_role('member'):
-            return jsonify({'ok': False, 'error': 'instance_access_forbidden'}), 403
-
-        def apply():
-            _, _, user_context = _remote_resource_access_context()
-
-            def check_target(conn, sid):
-                session = workbench_sessions_service.get_session(
-                    conn, sid, authorization_context=context, bot_conversation=True,
-                )
-                # Dismiss and undo use the pinned resource, not a runnable backend
-                # or a default Agent that would only be selected for a new Turn.
-                if session.get('agent_id') or session.get('agent_name'):
-                    ensure_session_agent_access(conn, session, user_context=user_context, bot_conversation=True)
-                elif configured_id(session.get('agent_backend')):
-                    ensure_agent_selection_access(conn, agent_id=session['agent_backend'], user_context=user_context)
-
-            with _projects_engine().begin() as conn:
-                result, changed_sid = change(conn, context, message_id, reopen=reopen, check_target=check_target)
-            if changed_sid:
-                board_cache.invalidate()
-                _publish_inbox_session_update(changed_sid, activity_fallback=True)
-            return result
-
-        try:
-            result = await asyncio.to_thread(apply)
-        except (LookupError, PermissionError):
-            result = 'not_found'
-        if result == 'ok':
-            return jsonify({'ok': True})
-        return jsonify({'error': {'code': result}}), 409 if result == 'author_closed' else 404
-
-    return await _dispatch_native_ui_request(starlette_request, handler)
-
-
-@app.post('/api/inbox/envelopes/{message_id}/dismiss', include_in_schema=False)
-async def inbox_envelope_dismiss(starlette_request: FastAPIRequest, message_id: str):
-    return await _change_envelope(starlette_request, message_id, reopen=False)
-
-
-@app.post('/api/inbox/envelopes/{message_id}/reopen', include_in_schema=False)
-async def inbox_envelope_reopen(starlette_request: FastAPIRequest, message_id: str):
-    return await _change_envelope(starlette_request, message_id, reopen=True)
 
 
 @app.route("/api/inbox", methods=["GET"])
@@ -20727,12 +20607,16 @@ async def _stop_voicebox_listener_reconcile() -> None:
             logger.debug("voice hardware listener reconcile shutdown raised", exc_info=True)
 
 
-async def _reconcile_startup_dependencies_task() -> None:
+async def _reconcile_startup_dependencies_task(*, warm_feeds: bool = False) -> None:
     start = time.monotonic()
     try:
         await _wait_for_ui_host_ready()
         from vibe import api
 
+        if warm_feeds:
+            from vibe.upgrade import warm_version_feeds
+
+            warm_version_feeds()
         result = await asyncio.to_thread(api.reconcile_startup_dependencies)
         show_runtime = result.get("show_runtime") if isinstance(result.get("show_runtime"), dict) else {}
         policy = show_runtime.get("policy") if isinstance(show_runtime.get("policy"), dict) else {}
@@ -20820,7 +20704,9 @@ async def _start_startup_dependency_reconcile() -> None:
     global _startup_dependency_reconcile_task
     if _startup_dependency_reconcile_task is None or _startup_dependency_reconcile_task.done():
         _startup_dependency_reconcile_task = asyncio.create_task(
-            _reconcile_startup_dependencies_task(),
+            # Only the serving runtime should initiate remote update discovery,
+            # never a standalone ASGI client or dependency reconciliation.
+            _reconcile_startup_dependencies_task(warm_feeds=_UI_RUNTIME_ACTIVE),
             name="startup-dependency-reconcile",
         )
 

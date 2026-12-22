@@ -787,6 +787,15 @@ def is_quota_row(row: Mapping[str, Any]) -> bool:
     return isinstance(key, str) and (key == f"quota:{row.get('session_id')}" or key.startswith("quota-member:"))
 
 
+def count_queued(conn: Connection, session_id: str) -> int:
+    """Count the operational queue without sorting or loading Delivery snapshots."""
+    # delivery_payload always returns a dict, even for missing or invalid JSON.
+    # Only retired (unconfirmed) inputs can be omitted for lack of a payload.
+    c = message_deliveries.c
+    query = select(c.session_id, c.dedupe_key).where(c.session_id == session_id, c.state == "queued")
+    return sum(1 for row in conn.execute(query).mappings() if not is_quota_row(row))
+
+
 def list_queued(
     conn: Connection, session_id: str, *, include_steering: bool = False
 ) -> list[dict[str, Any]]:
@@ -920,6 +929,7 @@ def public_message_metadata(
             return {
                 key: without_private_fields(item) for key, item in value.items()
                 if key not in {'resource_user_context', 'delegated_memory_owner', '_answer_reference',
+                               '_successors', 'held_revision', 'frozen_from', 'attempt_fence', 'revising_until',
                                revision_replies.FACTS, _ACCEPTED_MESSAGE_KIND_KEY}
                 and not str(key).startswith(("_web_push_", "_memory_"))
                 and (include_local_error_detail or key != "local_error_detail")
@@ -1868,7 +1878,7 @@ def _insert_message(
     snapshot: dict[str, Any],
     members: list[dict[str, Any]],
     accepted_at: str,
-) -> None:
+) -> tuple[str, ...] | None:
     from storage.context_boundary import stamp_message
     from storage.messages_service import canonical_message_timestamp
 
@@ -1919,7 +1929,7 @@ def _insert_message(
 
         record_accepted_exchange(conn, message_id=message_id, snapshot=snapshot, at=normalized_accepted_at)
         if facts:
-            revision_replies.materialize(conn, snapshot['session_id'], facts, message_id, normalized_accepted_at)
+            return revision_replies.materialize(conn, snapshot['session_id'], facts, message_id, normalized_accepted_at)
         return
     # Older materialized Messages did not store the kind. Do not rewrite them
     # or treat a retried materialization as an identity collision for that alone.
@@ -2071,7 +2081,7 @@ def materialize_start_acceptance(
     message_id = str(turn["initial_delivery_id"])
     accepted_at = turn_now_iso()
     snapshot = _merged_initial_snapshot(rows)
-    _insert_message(
+    successors = _insert_message(
         conn,
         message_id=message_id,
         snapshot=snapshot,
@@ -2118,6 +2128,8 @@ def materialize_start_acceptance(
             .where(show_session_events.c.message_id.is_(None))
             .values(message_id=message_id)
         )
+    if successors:
+        accepted[0]['_successors'] = successors
     return accepted
 
 
@@ -2247,7 +2259,7 @@ def materialize_steer_acceptance(
             )
         ).scalar_one()
     ) + 1
-    _insert_message(conn, message_id=message_id, snapshot=snapshot, members=rows, accepted_at=now)
+    successors = _insert_message(conn, message_id=message_id, snapshot=snapshot, members=rows, accepted_at=now)
     accepted: list[dict[str, Any]] = []
     for offset, row in enumerate(rows):
         saved = cas_delivery(
@@ -2293,6 +2305,8 @@ def materialize_steer_acceptance(
         )
     if target_turn.get("state") == "terminal":
         carry_accepted_inputs(conn, target_turn, accepted, late=True)
+    if successors:
+        accepted[0]['_successors'] = successors
     return accepted
 
 
@@ -2918,15 +2932,37 @@ def outage_hold_generation(conn: Connection, route: tuple[str, str]) -> str | No
     return str(generation) if generation else None
 
 
+_OUTAGE_SUCCESS_ROW = select(state_meta.c.value_json, state_meta.c.updated_at).where(state_meta.c.key == bindparam("route_key"))
+
+
+def _pending_outage_success(
+    conn: Connection, key: str, observed_at: str | None,
+) -> tuple[str, dict[str, Any]] | None:
+    pending = conn.execute(_OUTAGE_SUCCESS_ROW, {"route_key": key}).one_or_none()
+    if pending is None:
+        return None
+    info = _json_object(pending.value_json)
+    # Closing the action summary does not release siblings behind an explicit retry.
+    if info.get("verified"):
+        return None
+    if observed_at is not None and _utc_instant(pending.updated_at) > _utc_instant(observed_at):
+        return None
+    return pending.value_json, info
+
+
+def has_waiting_outage_route(conn: Connection, route: tuple[str, str], observed_at: str | None = None) -> bool:
+    return _pending_outage_success(conn, _outage_success_key(route), observed_at) is not None
+
+
 def record_outage_route_success(conn: Connection, route: tuple[str, str], observed_at: str) -> bool:
     """Only while there is held work: persist the Hub's exact observation across restart."""
     key = _outage_success_key(route)
-    pending = conn.execute(select(state_meta.c.value_json, state_meta.c.updated_at).where(state_meta.c.key == key)).one_or_none()
-    info = _json_object(pending.value_json) if pending else {}
-    if not pending or info.get("verified") or _utc_instant(pending.updated_at) > _utc_instant(observed_at):
+    pending = _pending_outage_success(conn, key, observed_at)
+    if pending is None:
         return False
+    value_json, info = pending
     written = conn.execute(update(state_meta).where(
-        state_meta.c.key == key, state_meta.c.value_json == pending.value_json,
+        state_meta.c.key == key, state_meta.c.value_json == value_json,
     ).values(value_json=_canonical_json({**info, "verified": True}), updated_at=observed_at))
     return bool(written.rowcount)
 
@@ -2966,9 +3002,7 @@ def close_outage_episode(conn: Connection, route: tuple[str, str], episode: str)
 
 
 def has_verified_outage_recovery(conn: Connection, delivery: dict[str, Any], route: tuple[str, str]) -> bool:
-    row = conn.execute(select(state_meta.c.value_json, state_meta.c.updated_at).where(
-        state_meta.c.key == _outage_success_key(route),
-    )).one_or_none()
+    row = conn.execute(_OUTAGE_SUCCESS_ROW, {"route_key": _outage_success_key(route)}).one_or_none()
     if not row or _json_object(row.value_json).get("verified") is not True:
         return False
     carry = turn_carry(delivery) or {}

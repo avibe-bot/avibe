@@ -90,6 +90,7 @@ from core.agent_core.ai.provider import (
 )
 from core.agent_core.ai.registry import sent_effort
 from core.agent_core.cancel import CancelToken
+from core.agent_core.cloning import clone_endpoint, clone_messages, clone_tool_spec
 from core.agent_core.harness.cache_detail import BASELINE_FIELDS
 from core.agent_core.harness.cache_metrics import CacheTracker
 from core.agent_core.harness.context import (
@@ -119,6 +120,7 @@ from core.agent_core.harness.context import (
     StateRequest,
     add_usage,
     budget,
+    budget_with_tokens,
     cache_cold,
     checkpoint_block,
     checkpoint_max_tokens,
@@ -378,6 +380,7 @@ class _PreparedConversation:
     tools: dict[str, Tool]
     view: ContextView
     budget: Budget | None
+    measured_tokens: int | None
     image_sizes: Mapping[str, int] = field(default_factory=dict)
 
 
@@ -1066,10 +1069,10 @@ class Agent:
         capabilities = selected.capabilities
         tools = dict(self._run_tools if self._run_tools is not None else self._tools)
         request = ModelRequest(
-            endpoint=deepcopy(selected.endpoint),
+            endpoint=clone_endpoint(selected.endpoint),
             system=system,
             messages=messages,
-            tools=tuple(deepcopy(tool.spec) for tool in tools.values()),
+            tools=tuple(clone_tool_spec(tool.spec) for tool in tools.values()),
             max_tokens=output_tokens(capabilities, self.max_tokens) if max_tokens is None else max_tokens,
             reasoning_effort=(
                 self.reasoning_effort
@@ -1087,7 +1090,7 @@ class Agent:
         emit: Callable[..., Awaitable[None]],
         selected: Optional[ModelSelection] = None,
         *,
-        compose: Optional[Callable[[ModelSelection], Awaitable[tuple[ModelRequest, dict[str, Tool]]]]] = None,
+        compose: Optional[Callable[[ModelSelection], Awaitable[tuple[ModelRequest, dict[str, Tool], int | None]]]] = None,
         purpose: Literal["conversation", "side_turn"] = "conversation",
         after: Sequence[Message] = (),
         steerable: bool = False,
@@ -1107,7 +1110,7 @@ class Agent:
         ladder = _Ladder()
         if compose is None:
 
-            async def compose(selection: ModelSelection) -> tuple[ModelRequest, dict[str, Tool]]:
+            async def compose(selection: ModelSelection) -> tuple[ModelRequest, dict[str, Tool], int | None]:
                 return await self._compose(system, selection, emit, ladder, steerable=steerable)
 
         first = len(self._attempts)
@@ -1143,7 +1146,7 @@ class Agent:
                     yield retry_error, {}
                     return
                 route = selected
-                request, tools = await compose(self._refusals.render(selected, portable=portable))
+                request, tools, measured_tokens = await compose(self._refusals.render(selected, portable=portable))
                 selected, refused, portable = None, None, False
                 if retry_error is not None and time.monotonic() - started >= self.retry.max_elapsed_s:
                     yield retry_error, tools
@@ -1321,7 +1324,7 @@ class Agent:
                         if isinstance(terminal, Done) or (admitted is not None and admitted.content):
                             self._validate_response(admitted, after=after)
                             if purpose == "conversation" and self.context is not None:
-                                self._attempts[-1].request_facts = request_facts(request)
+                                self._attempts[-1].request_facts = request_facts(request, measured_tokens=measured_tokens)
                                 if self._carry_projection:
                                     self._attempts[-1].request_facts["carry_projection"] = self._carry_projection
                         yield terminal, tools
@@ -2058,18 +2061,18 @@ class Agent:
                 rendered = replace(first, content=(text(line), *first.content))
             history = (rendered, *history[1:])
         request, tools = await self._request(
-            system, selected, owned_messages=(*deepcopy(self._rehydrated()), *history),
+            system, selected, owned_messages=(*clone_messages(self._rehydrated()), *history),
         )
         image_sizes = await self._image_sizes(request) if self.context is not None else {}
-        plan = (
-            budget(
+        plan, measured_tokens = (
+            budget_with_tokens(
                 request,
                 selected.capabilities,
                 transcript=view.messages,
                 anchor=anchor,
                 image_sizes=image_sizes,
             )
-            if self.context is not None else None
+            if self.context is not None else (None, None)
         )
         saved = self._checkpoint_lengths
         if saved is not None and plan is not None:
@@ -2079,7 +2082,7 @@ class Agent:
                     or not now - CHECKPOINT_LENGTH_COOLDOWN_S < saved["at"] <= now
                     or saved.get("key") != self._length_key(request, selected, view, plan)):
                 self._checkpoint_lengths = None
-        return _PreparedConversation(request, tools, view, plan, image_sizes)
+        return _PreparedConversation(request, tools, view, plan, measured_tokens, image_sizes)
 
     def _normal_cut(
         self,
@@ -2138,7 +2141,7 @@ class Agent:
         ladder: _Ladder,
         *,
         steerable: bool = False,
-    ) -> tuple[ModelRequest, dict[str, Tool]]:
+    ) -> tuple[ModelRequest, dict[str, Tool], int | None]:
         """Prepare, apply any required context transition, and prepare again.
 
         ``steerable``: a steer queued since the last boundary, while the route was resolved, an attempt was retried,
@@ -2158,7 +2161,7 @@ class Agent:
                 ladder,
                 image_sizes=prepared.image_sizes,
             ):
-                return prepared.request, prepared.tools
+                return prepared.request, prepared.tools, prepared.measured_tokens
 
     async def _stage(
         self,
@@ -2890,7 +2893,7 @@ class Agent:
         can_grow = False
         length_stop = False
 
-        async def compose(selected: ModelSelection) -> tuple[ModelRequest, dict[str, Tool]]:
+        async def compose(selected: ModelSelection) -> tuple[ModelRequest, dict[str, Tool], int | None]:
             nonlocal follow_up_output, can_lower, can_grow
             request, tools, plan = self._side_request(system, selected, turn, view, so_far, anchor)
             follow_up_output = self._follow_up_output(turn, selected)
@@ -2901,8 +2904,8 @@ class Agent:
             if not (plan.can_fit if so_far else plan.can_start_checkpoint):
                 raise _SideTurnTooLarge()
             measured[:] = [plan]
-            messages = await self._scope.call(lambda: read_in_worker(deepcopy, request.messages))
-            return replace(request, messages=messages), tools
+            messages = await self._scope.call(lambda: read_in_worker(clone_messages, request.messages))
+            return replace(request, messages=messages), tools, None
 
         finished: dict[str, Any] = {"outcome": "failed", "error": None, "folded_event_id": None}
         aborted = False

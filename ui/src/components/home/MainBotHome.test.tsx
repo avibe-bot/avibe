@@ -6,6 +6,7 @@ import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { preloadableLazy, type PreloadableLazy } from '../../lib/preloadableLazy';
+import type { ComposerProps } from '../workbench/Composer';
 
 type GuideProps = {
   owner: boolean;
@@ -17,10 +18,16 @@ type GuideProps = {
 const mocks = vi.hoisted(() => ({
   loadHomeGuide: vi.fn<() => Promise<ComponentType<GuideProps>>>(),
   reportNativePageReloadReason: vi.fn(),
+  apiFetch: vi.fn(),
+  composerProps: null as ComposerProps | null,
   api: {
     getVersion: vi.fn(),
   },
   activeLazyHomeGuide: null as PreloadableLazy<GuideProps> | null,
+}));
+
+vi.mock('../../lib/apiFetch', () => ({
+  apiFetch: mocks.apiFetch,
 }));
 
 vi.mock('react-i18next', () => ({
@@ -82,7 +89,10 @@ vi.mock('../workbench/AgentRoutePicker', () => ({
 }));
 
 vi.mock('../workbench/Composer', () => ({
-  Composer: () => <div data-testid="home-composer" />,
+  Composer: (props: ComposerProps) => {
+    mocks.composerProps = props;
+    return <div data-testid="home-composer" />;
+  },
 }));
 
 vi.mock('./HomeAsks', () => ({
@@ -117,6 +127,8 @@ const ThrowingGuide = () => {
 beforeEach(() => {
   mocks.loadHomeGuide.mockReset();
   mocks.reportNativePageReloadReason.mockReset();
+  mocks.apiFetch.mockReset();
+  mocks.composerProps = null;
   mocks.activeLazyHomeGuide = preloadableLazy(() => mocks.loadHomeGuide());
 });
 
@@ -220,5 +232,40 @@ describe('MainBotHome LazyHomeGuide chunk-load recovery', () => {
     } finally {
       consoleError.mockRestore();
     }
+  });
+
+  it('passes no readHeldRevision to Composer and posts exact today bodies for typed and spoken sends (no held_revision)', async () => {
+    mocks.loadHomeGuide.mockResolvedValueOnce(() => null);
+    mocks.apiFetch.mockResolvedValue(new Response(JSON.stringify({ id: 'msg_home_1' }), { status: 200 }));
+
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <RouteSurfaceActiveContext.Provider value>
+          <MainBotHome />
+        </RouteSurfaceActiveContext.Provider>
+      </MemoryRouter>,
+    );
+
+    expect(mocks.composerProps).not.toBeNull();
+    expect(mocks.composerProps!.readHeldRevision).toBeUndefined();
+
+    // Typed send -> exact body { text } without held_revision.
+    await expect(mocks.composerProps!.onSend('Hello main', [], undefined, undefined)).resolves.toBe(true);
+    expect(mocks.apiFetch).toHaveBeenCalledTimes(1);
+    expect(JSON.parse((mocks.apiFetch.mock.calls[0][1] as { body: string }).body)).toEqual({
+      text: 'Hello main',
+    });
+
+    // Spoken send -> exact body { text, metadata: { input: 'voice' } } without held_revision.
+    mocks.apiFetch.mockClear();
+    mocks.apiFetch.mockResolvedValue(new Response(JSON.stringify({ id: 'msg_home_2' }), { status: 200 }));
+    await expect(
+      mocks.composerProps!.onSend('Spoken home', [], undefined, { input: 'voice' }),
+    ).resolves.toBe(true);
+    expect(mocks.apiFetch).toHaveBeenCalledTimes(1);
+    expect(JSON.parse((mocks.apiFetch.mock.calls[0][1] as { body: string }).body)).toEqual({
+      text: 'Spoken home',
+      metadata: { input: 'voice' },
+    });
   });
 });

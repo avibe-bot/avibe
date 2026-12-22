@@ -522,7 +522,7 @@ def test_owner_status_does_not_offer_resume_without_readable_config(pairing_host
     )
     journal = root / "state/pending-pairing.json"
     original_record = journal.read_bytes()
-    monkeypatch.setattr(ui_server, "_load_remote_access_config", lambda: None)
+    monkeypatch.setattr(ui_server, "_load_remote_access_config", lambda **_: None)
 
     response = ui_server.app.test_client().get("/api/remote-access/status")
     assert response.status_code == 200

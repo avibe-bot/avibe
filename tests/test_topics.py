@@ -15,11 +15,9 @@ from core.agent_core.ai.provider import Done
 from core.agent_core.messages import ToolCallBlock
 from core.agent_core.tools.base import CallInstance
 from core.agent_input import harness_source
-from core.handlers.avibe_rooms import room_request
 from core.im_reply import Refused, claim, destination, has_bound_room, parse_room, recorded_send
 from core.input_admission import InputEnvelope, InputProvenance, InputSender, admit_input
 from core.message_dispatcher import turn_owes_direct_reply
-from core.room_thread import thread
 from core.services.agent_steering import SteerOutcome, result as steer_result
 from core.session_turns import DeliveryRequest
 from core.topics import TopicStore, auto_title
@@ -30,7 +28,7 @@ from storage.models import agents, message_deliveries, scope_settings, state_met
 from storage.session_delegations import turn_took_person_input
 from storage.read_only_query import ReadOnlyQueryError, run_read_only_query
 from tests.agent_core.fakes import assistant
-from tests.test_avibe_rooms import NOW, OWNER, SID, ask, card, flag, reply, wake
+from tests.test_avibe_rooms import NOW, OWNER, SID, reply, wake
 from tests.test_im_bot_delivery import accept_start, app, store  # noqa: F401
 from tests.test_vibey_bot_reply import _Harness, _as_agent, bot, engine, published, session  # noqa: F401
 
@@ -68,6 +66,29 @@ def test_non_topic_labels_unchanged(platform):
         origin["channel_name"] = "Launch"
     rest = 'message=m' if card_room else 'channel="Launch" message=m in_reply=true'
     assert harness_source({"im_origin": origin}) == f'IM {platform} room={room} {rest} sender="Pat"<p> role=admin'
+
+
+def test_topic_binding_is_isolated_from_im_discovery_and_settings(store):
+    from core import chat_discovery
+    from core.bots import BotService
+    from storage.settings_service import StaleScopeAgentBindingError
+    from vibe import api
+
+    with BotService() as bots:
+        bots.ensure_main_bot()
+    db = store._service.engine
+    switch(db)
+    topic = TopicStore(db).create_topic("main", "private")["topic"]
+    tid = topic["id"]
+    assert not chat_discovery.list_chats("avibe")
+    assert not chat_discovery.delete_scope("avibe", tid, user_context=OWNER)["removed"]
+    assert not api.get_settings("avibe")["channels"]
+    api.save_settings({"platform": "telegram", "channels": {}}, user_context=OWNER)
+    with pytest.raises(StaleScopeAgentBindingError):
+        api.save_settings({"platform": "avibe", "channels": {tid: {}}}, user_context=OWNER)
+    with pytest.raises(StaleScopeAgentBindingError):
+        api.save_users({"platform": "avibe", "users": {tid: {"enabled": True}}}, user_context=OWNER)
+    assert destination(db, SID, parse_room(topic["room"]), None).channel_id == tid
 
 
 async def test_owner_line_and_real_tool_receipt_share_one_history(rooms, app, published):
@@ -253,7 +274,6 @@ async def test_disabled_never_accesses_topic_tables_even_with_a_live_scope(rooms
     turn, _, _ = accept_start(app.session_turns)
     topic = created["topic"]
     room, tid = topic["room"], topic["id"]
-    flag(db)
     seen = []
 
     def capture(conn, cursor, sql, params, context, many):
@@ -270,10 +290,6 @@ async def test_disabled_never_accesses_topic_tables_even_with_a_live_scope(rooms
                 with pytest.raises(Refused, match="topics_disabled"):
                     call()
             assert (await reply(db, room, turn=turn))["code"] == "topics_disabled"
-        card_room = ask(db, card(db))["room"]
-        assert (await reply(db, card_room, turn=turn))["ok"]
-        assert room_request(db, OWNER, "summary", params={})["rooms"].keys() == {card_room}
-        flag(db, "{}")
         # The app fixture also has a native Telegram binding. Remove just
         # that offer; the live topic scope alone must not carry the tool.
         with db.begin() as conn:
@@ -285,35 +301,30 @@ async def test_disabled_never_accesses_topic_tables_even_with_a_live_scope(rooms
     switch(db)
     assert rooms.read_messages(tid)["topic"] == topic
     with pytest.raises(Refused, match="rooms_disabled"):
-        destination(db, SID, parse_room(card_room), None)
+        destination(db, SID, parse_room("avibe::channel::ses_main.msg"), None)
 
 
 async def test_topics_alone_offer_the_same_cached_bot_prefix(engine, bot, tmp_path, published):
     research, store = bot
     sid = research.session_id
     ok = [Done(assistant("ok"))]
-    h = _Harness(engine, tmp_path, "avibe", [ok, ok, ok, ok], session_id=sid)
+    h = _Harness(engine, tmp_path, "avibe", [ok, ok], session_id=sid)
     h.controller.vibe_agent_store = store
     revisions = []
-    for topics_on, cards_on in [(False, False), (True, False), (True, True), (False, True)]:
+    for topics_on in (False, True):
         switch(engine, json.dumps({"enabled": topics_on}))
-        if cards_on:
-            flag(engine)
         request = _as_agent(h.request("hello"), research.agent)
         request.working_path = str(research.directory)
         await h.agent.handle_message(request)
         revisions.append(h.agent.prompt_snapshots.load(sid).snapshot.prefix.revision)
         req = h.provider.requests[-1]
-        assert ("reply" in {tool.name for tool in req.tools}) == (BOT_REPLY_RULE in req.system) == (topics_on or cards_on)
-    off, a, b, c = revisions
-    assert off != a == b == c
+        assert ("reply" in {tool.name for tool in req.tools}) == (BOT_REPLY_RULE in req.system) == topics_on
+    off, a = revisions
+    assert off != a
 
 
-def test_unlimited_topics_do_not_hide_cards_and_reads_seek_by_index(rooms):
+def test_unlimited_topics_reads_seek_by_index(rooms):
     db = rooms.engine
-    flag(db)
-    card_room = ask(db, card(db))["room"]
-    # Fill beyond both the card summary and a former proposed 500-topic limit.
     with db.begin() as conn:
         first = dict(id="top_" + "0" * 26, title="first", title_source="auto", bot_handles_json='["main"]',
                      state="open", created_at=NOW, updated_at=NOW, last_message_at="2001-01-01T00:00:00.000000Z", last_message_seq=1,
@@ -321,11 +332,6 @@ def test_unlimited_topics_do_not_hide_cards_and_reads_seek_by_index(rooms):
         conn.execute(topics.insert(), [dict(first, id=f"top_{n:026d}") for n in range(500)])
     for _ in range(21):
         topic = rooms.create_topic("main", "new")["topic"]
-    assert room_request(db, OWNER, "summary", params={})["rooms"].keys() == {card_room}
-    with pytest.raises(Refused, match="invalid_room"):
-        room_request(db, OWNER, "messages", room_id=topic["id"], params={})
-    with db.connect() as conn, pytest.raises(Refused, match="invalid_room"):
-        thread(conn, topic["room"], SID, {})
     statements = []
 
     def capture(conn, cursor, sql, params, context, many):

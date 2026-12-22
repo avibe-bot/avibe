@@ -3,7 +3,6 @@ const AUTHORIZATION_SENSITIVE_READ_PREFIXES = [
   '/api/workbench/projects-bootstrap',
   '/api/sessions',
   '/api/inbox',
-  '/api/board',
   '/api/search',
   '/api/show-pages',
   '/api/agents',

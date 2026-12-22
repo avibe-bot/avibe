@@ -47,6 +47,115 @@ def socket_path():
         yield _bind_socket_path(Path(directory) / "dispatch.sock")
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows uses TCP for control IPC")
+def test_unary_reads_share_only_the_same_live_socket(socket_path):
+    accepted = []
+    requests = []
+    payload = b'{"ok":true,"service":"vibe-remote-internal","version":1}'
+
+    async def respond(reader, writer):
+        accepted.append(writer)
+        try:
+            while True:
+                headers = await reader.readuntil(b"\r\n\r\n")
+                requests.append(headers)
+                if len(requests) == 5:
+                    return  # peer drops a reused connection before sending headers
+                writer.write(b"HTTP/1.1 200 OK\r\nSet-Cookie: hidden=1; Path=/\r\nContent-Length: "
+                             + str(len(payload)).encode() + b"\r\n\r\n" + payload)
+                await writer.drain()
+        except asyncio.IncompleteReadError:
+            pass
+        finally:
+            writer.close()
+
+    async def bind():
+        socket_path.unlink()
+        server = await asyncio.start_unix_server(respond, path=str(socket_path))
+        socket_path.chmod(0o600)
+        return server
+
+    async def exercise():
+        async with await bind():
+            assert await internal_client.health_identity(socket_path)
+            assert await internal_client.health_identity(socket_path)
+            assert (await internal_client.turn_state("ses_x", socket_path=socket_path))["status_code"] == 200
+            assert len(accepted) == 1
+            socket_path.chmod(0o666)
+            assert await internal_client.health_identity(socket_path) is None
+            assert len(requests) == 3
+            async with await bind():
+                assert await internal_client.health_identity(socket_path)
+                assert len(accepted) == 2
+                assert await internal_client.health_identity(socket_path)
+                assert len(accepted) == 3 and len(requests) == 6
+                assert all(b"\r\ncookie:" not in request.lower() for request in requests)
+
+    asyncio.run(exercise())
+
+
+def test_unary_windows_descriptor_rotation_and_shutdown(monkeypatch):
+    from core import control_ipc
+
+    opened = []
+    sent = []
+    port = [1234]
+    instance = ["a"]
+    token = ["one"]
+    reply = ["a"]
+
+    def resolve(**kwargs):
+        return control_ipc.ControlIpcClientEndpoint(
+            "tcp", descriptor=control_ipc.ControlIpcDescriptor(1, "tcp", "127.0.0.1", port[0], instance[0], token[0])
+        )
+
+    def transport(endpoint):
+        def respond(request):
+            sent.append(request.headers["authorization"])
+            return httpx.Response(200, headers={control_ipc.CONTROL_IPC_INSTANCE_HEADER: reply[0]}, json={})
+
+        mock = httpx.MockTransport(respond)
+        opened.append(mock)
+        return mock
+
+    closed = []
+
+    async def close(mock):
+        closed.append(mock)
+        # Cleanup must not abort a replacement request or mask a stale reply.
+        raise RuntimeError("close failed")
+
+    monkeypatch.setattr(internal_client, "_platform_name", lambda: "nt")
+    monkeypatch.setattr(control_ipc, "resolve_client_endpoint", resolve)
+    monkeypatch.setattr(internal_client, "_async_transport", transport)
+    monkeypatch.setattr(httpx.MockTransport, "aclose", close)
+
+    async def exercise():
+        await internal_client.turn_state("x")
+        await internal_client.turn_state("x")
+        assert len(opened) == 1
+        instance[0] = reply[0] = "b"
+        await internal_client.turn_state("x")
+        assert closed == opened[:1] and len(opened) == 2
+        token[0] = "two"
+        await internal_client.turn_state("x")
+        assert len(opened) == 3
+        reply[0] = "a"
+        with pytest.raises(internal_client.InternalServerUnavailable, match="stale instance"):
+            await internal_client.turn_state("x")
+        assert closed == opened
+        reply[0] = "b"
+        await internal_client.turn_state("x")
+        assert len(opened) == 4
+        port[0] += 1
+        await internal_client.turn_state("x")
+        assert len(opened) == 5
+
+    asyncio.run(exercise())
+    assert closed == opened
+    assert sent == ["Bearer one"] * 3 + ["Bearer two"] * 4
+
+
 def test_default_socket_path_honors_env_override(monkeypatch, tmp_path):
     target = tmp_path / "dispatch.sock"
     monkeypatch.setenv("VIBE_INTERNAL_DISPATCH_SOCKET", str(target))
@@ -488,53 +597,55 @@ def test_notify_vault_request_created_sync_round_trip(tmp_path, socket_path):
     assert result["body"] == {"ok": True, "queued": True}
 
 
-def test_turn_state_os_error_raises_unavailable(tmp_path, socket_path):
+def test_turn_state_os_error_raises_unavailable(monkeypatch, socket_path):
     """Socket files can exist on Docker Desktop bind mounts while connection
     operations raise platform ``OSError`` values (for example errno 95). The UI
     route must see the same unavailable signal as a missing socket and degrade
     instead of returning 500."""
-    sock = socket_path
+    def unsupported(request):
+        raise OSError(95, "Operation not supported")
 
-    class FailingClient:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_args):
-            return None
-
-        async def get(self, _path):
-            raise OSError(95, "Operation not supported")
-
-    with patch("vibe.internal_client.httpx.AsyncClient", return_value=FailingClient()):
-        with pytest.raises(internal_client.InternalServerUnavailable) as exc:
-            asyncio.run(internal_client.turn_state("ses_x", socket_path=sock))
-
-    assert "Operation not supported" in str(exc.value)
+    monkeypatch.setattr(internal_client, "_async_transport", lambda _: httpx.MockTransport(unsupported))
+    with pytest.raises(internal_client.InternalServerUnavailable, match="Operation not supported"):
+        asyncio.run(internal_client.turn_state("ses_x", socket_path=socket_path))
 
 
-def test_turn_state_uses_short_timeout(tmp_path, socket_path):
-    sock = socket_path
-    captured: dict = {}
+@pytest.mark.parametrize(("failure", "expected"), [
+    (httpx.RemoteProtocolError, internal_client.InternalServerUnavailable),
+    (httpx.ReadError, internal_client.InternalServerUnavailable),
+    (httpx.WriteError, internal_client.InternalServerUnavailable),
+    (httpx.ConnectTimeout, internal_client.InternalServerUnavailable),
+    (httpx.PoolTimeout, internal_client.InternalServerTimeout),
+    (httpx.WriteTimeout, internal_client.InternalServerTimeout),
+])
+def test_turn_state_translates_transport_failures(socket_path, monkeypatch, failure, expected):
+    def fail(request):
+        raise failure("turn probe failed")
 
-    class CapturingClient:
-        def __init__(self, *args, **kwargs):
-            captured["timeout"] = kwargs.get("timeout")
+    monkeypatch.setattr(internal_client, "_async_transport", lambda _: httpx.MockTransport(fail))
+    with pytest.raises(expected, match="turn probe failed") as caught:
+        asyncio.run(internal_client.turn_state("ses_x", socket_path=socket_path))
+    assert isinstance(caught.value.__cause__, failure)
 
-        async def __aenter__(self):
-            return self
 
-        async def __aexit__(self, *_args):
-            return None
+def test_turn_state_uses_short_timeout(monkeypatch, socket_path):
+    def slow(request):
+        timeout = request.extensions["timeout"]
+        if request.url.path == "/internal/health":
+            assert timeout["connect"] == 1.0 and timeout["read"] == 2.0
+            return httpx.Response(200, json={"ok": True, "service": "vibe-remote-internal", "version": 1})
+        assert timeout["connect"] == 0.2 and timeout["read"] == 1.0
+        raise httpx.ReadTimeout("slow internal turn-state")
 
-        async def get(self, _path):
-            raise httpx.ReadTimeout("slow internal turn-state")
+    monkeypatch.setattr(internal_client, "_async_transport", lambda _: httpx.MockTransport(slow))
 
-    with patch("vibe.internal_client.httpx.AsyncClient", CapturingClient):
-        with pytest.raises(internal_client.InternalServerTimeout):
-            asyncio.run(internal_client.turn_state("ses_x", socket_path=sock))
+    async def exercise():
+        # A previous health probe must not leave its longer deadline on the shared client.
+        assert await internal_client.health_identity(socket_path)
+        with pytest.raises(internal_client.InternalServerTimeout, match="slow internal turn-state"):
+            await internal_client.turn_state("ses_x", socket_path=socket_path)
 
-    assert captured["timeout"].connect == 0.2
-    assert captured["timeout"].read == 1.0
+    asyncio.run(exercise())
 
 
 def test_socket_verifier_accepts_umask_created_owner_only_mode(socket_path) -> None:

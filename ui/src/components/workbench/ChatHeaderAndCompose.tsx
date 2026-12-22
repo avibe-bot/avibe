@@ -41,6 +41,7 @@ export interface ComposeProps {
   /** The live route picker for the composer's action row; null when read-only. */
   actions: React.ReactNode;
   readVoiceContext: ComposerProps['readVoiceContext'];
+  readHeldRevision?: ComposerProps['readHeldRevision'];
   onSend: (text: string, attachments?: ComposerAttachment[], references?: MentionReference[], metadata?: Record<string, unknown>) => void;
   onStop?: () => void;
   busy: boolean;
@@ -60,17 +61,9 @@ export interface ComposeProps {
   sendsNow?: boolean;
   /** Who a message spoken by holding the composer goes to. */
   voiceTarget: VoiceTarget;
-  /** Armed 找你 ask that the next send answers, or null. */
-  replyTarget?: ComposerProps['replyTarget'];
-  /** True while the previously armed ask's closed notice is shown in the chip's place. */
-  replyClosed?: ComposerProps['replyClosed'];
-  /** Dismiss the armed reply chip. */
-  onDismissReply?: ComposerProps['onDismissReply'];
-  /** Polite screen-reader announcement when a reply chip arms or closes meanwhile. */
-  replyAnnouncement?: ComposerProps['replyAnnouncement'];
 }
 
-export const Compose = memo(function Compose({ composerRef, actions, readVoiceContext, onSend, onStop, busy, sessionId, initialDraft, onDraftChange, onSearchAgents, onSearchSessions, readOnlyReason, botName, sendsNow, voiceTarget, replyTarget, replyClosed, onDismissReply, replyAnnouncement }: ComposeProps) {
+export const Compose = memo(function Compose({ composerRef, actions, readVoiceContext, readHeldRevision, onSend, onStop, busy, sessionId, initialDraft, onDraftChange, onSearchAgents, onSearchSessions, readOnlyReason, botName, sendsNow, voiceTarget }: ComposeProps) {
   const { t } = useTranslation();
   const readOnly = readOnlyReason !== null;
   return (
@@ -93,6 +86,7 @@ export const Compose = memo(function Compose({ composerRef, actions, readVoiceCo
         onSearchAgents={onSearchAgents}
         onSearchSessions={onSearchSessions}
         readVoiceContext={readVoiceContext}
+        readHeldRevision={readHeldRevision}
         layout="stacked"
         actions={actions}
         // Read-only archived session: reuse the composer's own disabled +
@@ -126,10 +120,6 @@ export const Compose = memo(function Compose({ composerRef, actions, readVoiceCo
         // Where a hold would record, the Bot's line also names the gesture.
         holdPlaceholder={botName ? t('voice.composer.botPlaceholder', { name: botName }) : undefined}
         voiceTarget={voiceTarget}
-        replyTarget={replyTarget}
-        replyClosed={replyClosed}
-        onDismissReply={onDismissReply}
-        replyAnnouncement={replyAnnouncement}
         autoFocus={!readOnly}
       />
     </div>

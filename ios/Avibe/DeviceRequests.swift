@@ -1720,9 +1720,15 @@ final class DeviceRequestLoop {
         case 426:
             stopped[link.instanceID] = (link.bearer, .updateRequired)
             if poll?.link == link { fencePoll() }
-        case 429, 503:
+        case 429:
             let delay = response.retryAfter.flatMap { $0.isFinite ? $0 : nil } ?? 30
             raiseFloor(link.instanceID, to: now().addingTimeInterval(min(max(1, delay), Self.maxWait)))
+        case 503:
+            if let delay = response.retryAfter, delay.isFinite {
+                raiseFloor(link.instanceID, to: now().addingTimeInterval(min(max(1, delay), Self.maxWait)))
+            } else {
+                backOff(link)
+            }
         default:
             // A refusal that may lift (bare, ineligible, not the instance's)
             // or any other failure: kept, unused for a while.
