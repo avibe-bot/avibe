@@ -1152,7 +1152,8 @@
       "unknownFailure": "未知登录失败。"
     },
     "stop": {
-      "noActiveSession": "此频道没有要停止的活动会话。"
+      "noActiveSession": "此频道没有要停止的活动会话。",
+      "waitCanceled": "已停止，额度恢复后不会自动继续。"
     }
   },
   "button": {

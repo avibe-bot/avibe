@@ -1147,6 +1147,19 @@ class CommandHandlers(BaseHandler):
                 cancel_error = True
             if not cancel_error:
                 if isinstance(result, dict) and result.get("ok"):
+                    if (
+                        result.get("status") == "canceled"
+                        and not result.get("interrupt_accepted")
+                        and not (context.platform_specific or {}).get("suppress_stop_no_active_notice")
+                    ):
+                        channel_context = self._get_channel_context(context)
+                        try:
+                            await self._get_im_client(context).send_message(
+                                channel_context,
+                                self._t("command.stop.waitCanceled"),
+                            )
+                        except Exception:
+                            logger.warning("Failed to send IM wait-stop confirmation", exc_info=True)
                     return True
                 code = result.get("code") if isinstance(result, dict) else None
                 reason = result.get("reason") if isinstance(result, dict) else None
