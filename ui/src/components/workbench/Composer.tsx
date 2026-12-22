@@ -580,6 +580,11 @@ export interface ComposerHandle {
    *  and staged attachments stay), then focus with the caret at the end. It
    *  never sends. False while voice capture owns the draft. */
   appendLine: (text: string, surface?: 'ask_vibey') => boolean;
+  /** `appendLine` for a sentence the page offers him to send (the Show Page
+   *  entry): when the draft already ends with that line it is not added again,
+   *  only focused with the caret at the end. It never sends. False, changing
+   *  nothing, while the box is disabled, sending, or voice capture owns it. */
+  stageLine: (text: string) => boolean;
   /** Replace the whole draft from outside and focus the input with the caret at
    *  the end — the home's suggestion cards seed a starting task the user then
    *  edits. It never sends, and refuses while voice capture owns the draft. */
@@ -2185,6 +2190,22 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   // ChatPage owns the window listener because the shortcut applies across that
   // page, while the composer remains the sole owner of voice state and actions.
   // No deps array keeps every exposed operation on the latest render state.
+  const appendDraftLine = (text: string, surface?: 'ask_vibey') => {
+    setInputSurface(surface ?? inputSurfaceRef.current);
+    draftEditedRef.current = true;
+    if (useMentions) {
+      mentionRef.current?.append(text, '\n');
+      mentionRef.current?.focus();
+      return;
+    }
+    const next = valueRef.current ? `${valueRef.current}\n${text}` : text;
+    valueRef.current = next;
+    setHasText(next.trim().length > 0);
+    setValue(next);
+    onDraftChange?.(next);
+    seedFocusRef.current = true;
+  };
+
   useImperativeHandle(ref, () => ({
     addFiles: (files: File[]) => void uploadFiles(files),
     stageFiles: (files: File[], surface?: 'ask_vibey') => {
@@ -2204,19 +2225,27 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     },
     appendLine: (text: string, surface?: 'ask_vibey') => {
       if (voiceDraftLocked()) return false;
-      setInputSurface(surface ?? inputSurfaceRef.current);
-      draftEditedRef.current = true;
-      if (useMentions) {
-        mentionRef.current?.append(text, '\n');
-        mentionRef.current?.focus();
+      appendDraftLine(text, surface);
+      return true;
+    },
+    stageLine: (text: string) => {
+      if (disabledRef.current || pendingRef.current || voiceDraftLocked()) return false;
+      if (useMentions && !mentionRef.current) return false;
+      const lastLine = valueRef.current.trimEnd().split('\n').at(-1)?.trim();
+      if (lastLine !== text.trim()) {
+        appendDraftLine(text);
         return true;
       }
-      const next = valueRef.current ? `${valueRef.current}\n${text}` : text;
-      valueRef.current = next;
-      setHasText(next.trim().length > 0);
-      setValue(next);
-      onDraftChange?.(next);
-      seedFocusRef.current = true;
+      if (useMentions) {
+        // An empty insert after selecting the end moves the caret there.
+        mentionRef.current?.append('', '');
+        mentionRef.current?.focus();
+      } else {
+        const el = textareaRef.current;
+        el?.focus();
+        el?.setSelectionRange(el.value.length, el.value.length);
+        revealComposerAboveKeyboard();
+      }
       return true;
     },
     setDraft: (text: string) => {

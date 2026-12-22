@@ -875,7 +875,7 @@ describe('ShowPageShareControl payload sequencing without prior access', () => {
 describe('ShowPageShareControl request surface', () => {
   // The property: opening this panel READS a Show Page, it never creates one.
   // `POST .../ensure` reports the first-creation edge exactly once, and only the
-  // caller that sends the "visualize this session" prompt may consume it — so
+  // caller that offers the "visualize this session" prompt may consume it — so
   // this panel must stay off that endpoint no matter which branch it opens
   // through. Asserted as a subset check against the declared read-only surface
   // instead of a list of forbidden calls: an API this component starts calling

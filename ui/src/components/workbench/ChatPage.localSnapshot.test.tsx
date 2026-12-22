@@ -4,6 +4,7 @@ import './ChatPage.duplicateKeyGuard';
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
+import type { Ref } from 'react';
 import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom';
 
 import type { InboxSession, SessionRuntimeState, VibeAgentBrief, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
@@ -70,6 +71,7 @@ const mocks = vi.hoisted(() => ({
     onAuthorizationChanged: (data: { resource_kinds?: string[] }) => void;
   },
   composer: null as ComposerProps | null,
+  stageLine: vi.fn((_text: string) => true),
   inbox: { unreadBySession: {} as Record<string, number>, markRead: vi.fn(), inboxSessions: [] as InboxSession[] },
 }));
 
@@ -134,8 +136,15 @@ vi.mock('./useSessionActions', () => ({
 }));
 
 vi.mock('./ShowPageLaunchControl', () => ({
-  ShowPageLaunchControl: ({ onToggle }: { onToggle?: () => void }) => (
-    <button type="button" data-testid="show-page-launch" onClick={onToggle}>show page</button>
+  ShowPageLaunchControl: ({ sessionId, onToggle, onPrepareLaunch }: {
+    sessionId: string;
+    onToggle?: () => void;
+    onPrepareLaunch?: (sessionId: string) => Promise<boolean>;
+  }) => (
+    <>
+      <button type="button" data-testid="show-page-launch" onClick={onToggle}>show page</button>
+      <button type="button" data-testid="show-page-new-window" onClick={() => void onPrepareLaunch?.(sessionId)}>new window</button>
+    </>
   ),
 }));
 
@@ -181,9 +190,10 @@ vi.mock('./useShowPageAnnotation', () => ({
 // records how often it mounted, which draft it was handed, and renders the
 // actions row (the route picker) the page gives it.
 vi.mock('./Composer', async () => {
-  const { useState } = await import('react');
+  const { useImperativeHandle, useState } = await import('react');
   return {
-    Composer: (props: ComposerProps) => {
+    Composer: (props: ComposerProps & { ref?: Ref<unknown> }) => {
+      useImperativeHandle(props.ref, () => ({ stageLine: (text: string) => mocks.stageLine(text) }));
       mocks.composer = props;
       mocks.busyHistory.push(Boolean(props.busy));
       const [instance] = useState(() => {
@@ -1534,5 +1544,86 @@ describe('ChatPage history this device saved', () => {
         expect(screen.queryByTestId('show-page-share')).toBeNull();
       }
     });
+  });
+});
+
+// The entry that turns a conversation into a Show Page puts the build request
+// into the composer, focused, and never sends it: one tap had sent it, twice by
+// mistake. The page is still created (or opened) as before.
+describe('Show Page entry stages the build request', () => {
+  const frame = () => document.querySelector<HTMLIFrameElement>(`iframe[data-avibe-show-session="${SESSION}"]`);
+  const posts = () => mocks.apiFetch.mock.calls.filter(([url, init]) => (
+    String(url).endsWith('/messages') && String((init as RequestInit | undefined)?.method ?? 'GET').toUpperCase() === 'POST'
+  ));
+  const open = async () => {
+    mocks.api.getSessionBootstrap.mockResolvedValue(bootstrap([message('m1', 'hello')]));
+    mount();
+    await screen.findByText('hello');
+  };
+
+  beforeEach(() => {
+    mocks.stageLine.mockReset().mockReturnValue(true);
+    mocks.api.ensureShowPage.mockReset();
+  });
+
+  it('creates the page, stages the sentence once, stays in Chat, and the next tap opens the page', async () => {
+    mocks.api.ensureShowPage.mockResolvedValueOnce({ ok: true, existed: false, visibility: 'private' });
+    await open();
+    fireEvent.click(await screen.findByTestId('show-page-launch'));
+    await waitFor(() => expect(mocks.stageLine).toHaveBeenCalledTimes(1));
+    expect(mocks.stageLine).toHaveBeenCalledWith('chat.showPage.prompt');
+    expect(mocks.api.ensureShowPage).toHaveBeenCalledWith(SESSION);
+    expect(frame()).toBeNull();
+    expect(screen.getByTestId('composer')).toBeTruthy();
+    expect(posts()).toHaveLength(0);
+
+    mocks.api.ensureShowPage.mockResolvedValueOnce({ ok: true, existed: true, visibility: 'private' });
+    fireEvent.click(screen.getByTestId('show-page-launch'));
+    await waitFor(() => expect(frame()?.getAttribute('src')).toBe(`/show/${SESSION}/?vibe-embed=1`));
+    expect(mocks.stageLine).toHaveBeenCalledTimes(1);
+    expect(posts()).toHaveLength(0);
+  });
+
+  it('stages the sentence from a launch elsewhere (new window) without sending it', async () => {
+    mocks.api.ensureShowPage.mockResolvedValueOnce({ ok: true, existed: false, visibility: 'private' });
+    await open();
+    fireEvent.click(await screen.findByTestId('show-page-new-window'));
+    await waitFor(() => expect(mocks.stageLine).toHaveBeenCalledWith('chat.showPage.prompt'));
+    expect(frame()).toBeNull();
+    expect(posts()).toHaveLength(0);
+  });
+
+  it('opens the page as before when the composer refuses the sentence, and offers it on the next open', async () => {
+    mocks.stageLine.mockReturnValueOnce(false);
+    mocks.api.ensureShowPage.mockResolvedValue({ ok: true, existed: false, visibility: 'private' });
+    await open();
+    fireEvent.click(await screen.findByTestId('show-page-launch'));
+    await waitFor(() => expect(frame()).not.toBeNull());
+    expect(mocks.stageLine).toHaveBeenCalledTimes(1);
+
+    // Back to Chat, then open again: the page exists now, the sentence is still owed.
+    fireEvent.click(screen.getByTestId('show-page-launch'));
+    await waitFor(() => expect(frame()).toBeNull());
+    mocks.api.ensureShowPage.mockResolvedValue({ ok: true, existed: true, visibility: 'private' });
+    fireEvent.click(screen.getByTestId('show-page-launch'));
+    await waitFor(() => expect(mocks.stageLine).toHaveBeenCalledTimes(2));
+    expect(frame()).toBeNull();
+
+    // Staged now: a further open neither offers it again nor keeps him in Chat.
+    fireEvent.click(screen.getByTestId('show-page-launch'));
+    await waitFor(() => expect(frame()).not.toBeNull());
+    expect(mocks.stageLine).toHaveBeenCalledTimes(2);
+    expect(posts()).toHaveLength(0);
+  });
+
+  it('stages nothing and stays in Chat when the page cannot be created', async () => {
+    mocks.api.ensureShowPage.mockRejectedValueOnce(new Error('ensure failed'));
+    await open();
+    fireEvent.click(await screen.findByTestId('show-page-launch'));
+    await waitFor(() => expect(mocks.api.ensureShowPage).toHaveBeenCalledTimes(1));
+    await act(async () => {});
+    expect(mocks.stageLine).not.toHaveBeenCalled();
+    expect(frame()).toBeNull();
+    expect(posts()).toHaveLength(0);
   });
 });

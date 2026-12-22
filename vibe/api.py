@@ -2049,7 +2049,7 @@ def ensure_show_page(session_id: str, *, user_context: Any = None) -> dict:
     """Create the session's Show Page if it doesn't exist yet; report which.
 
     ``existed`` tells the caller whether the page was already initialized, so the
-    workbench can ALSO send the "visualize this session" prompt only on first
+    workbench can ALSO offer the "visualize this session" prompt only on first
     creation. Mirrors the CLI ``vibe show path`` (ensure + return).
     """
     from core.show_pages import ShowPageStore, show_page_payload

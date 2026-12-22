@@ -410,9 +410,10 @@ export const ChatPage: React.FC = () => {
     setShowPageBusy(false);
     if (remember) writeChatViewMode(sid, 'chat');
   }, []);
-  // Sessions whose first-open visualize prompt failed to send — retry it on the
-  // next toggle (the page row already exists, so `existed` alone won't re-prompt).
-  const showPagePromptRetryRef = useRef<Set<string>>(new Set());
+  // Sessions whose page was created but whose visualize sentence never reached the
+  // composer (it was sending or voice owned the draft): stage it on the next open
+  // (the page row already exists, so `existed` alone would never offer it again).
+  const showPagePromptPendingRef = useRef<Set<string>>(new Set());
   const [showPageUrl, setShowPageUrl] = useState<string | null>(null);
   // Show Page mode as the page actually RENDERS it. A read-only (archived)
   // session withdraws the whole Show Page action cluster — Visualize, Share and
@@ -3357,8 +3358,8 @@ export const ChatPage: React.FC = () => {
   );
 
   // One action path serves inline view changes and external launches. Every
-  // target first ensures the page and sends the same first-build prompt; only
-  // the inline target changes this chat's remembered surface.
+  // target first ensures the page and offers the same first-build sentence in
+  // the composer; only the inline target changes this chat's remembered surface.
   const performShowPageAction = useCallback(
     async (sid: string, target: 'inline' | 'prepare'): Promise<boolean> => {
       if (!canOpenShowPage || readOnly) return false;
@@ -3382,7 +3383,18 @@ export const ChatPage: React.FC = () => {
         // was in flight. The request id closes the same-session ?view=chat race.
         if (sessionIdRef.current !== sid || showPageRequestRef.current !== request) return false;
         if (res?.ok) {
-          if (target === 'inline') {
+          // First open puts the build request into the composer, focused, and he
+          // sends it himself: one tap sent it before, twice by mistake (2026-12).
+          // Nothing is sent here. A staged inline open stays in Chat so the
+          // sentence is in view (the composer is hidden under the page); when it
+          // could not be staged the page opens as before and the next open
+          // offers it again. Never on a read-only (archived) session: the header
+          // withdraws the toggle there, so this backstops a raced invocation.
+          const offerPrompt = !readOnly && (res.existed === false || showPagePromptPendingRef.current.has(sid));
+          const staged = offerPrompt && (composerRef.current?.stageLine(t('chat.showPage.prompt')) ?? false);
+          if (staged) showPagePromptPendingRef.current.delete(sid);
+          else if (offerPrompt) showPagePromptPendingRef.current.add(sid);
+          if (target === 'inline' && !staged) {
             // Public pages are served under /p/<share_id>/; private under /show/<id>/.
             setShowPageUrl(
               showPageEmbeddedPath(
@@ -3393,21 +3405,6 @@ export const ChatPage: React.FC = () => {
             );
             setShowPageMode(true);
             writeChatViewMode(sid, 'show-page');
-          }
-          // First open (or a prior prompt that failed to send) asks the agent to
-          // build the visualization. sendMessage returns false on a failed send;
-          // track it so the NEXT toggle retries — the page row exists after this,
-          // so `existed` alone would never re-prompt a created-but-unprompted page.
-          // Never on a read-only (archived) session: the store refuses to CREATE a
-          // page there, but a session archived after a failed prompt is still in the
-          // retry set, and re-prompting it would only 409. The header no longer
-          // offers the toggle at all once the session reads archived, so this is the
-          // callback-level backstop for an invocation that raced that render.
-          if (!readOnly && (res.existed === false || showPagePromptRetryRef.current.has(sid))) {
-            void sendMessage(t('chat.showPage.prompt')).then((sent) => {
-              if (sent === false) showPagePromptRetryRef.current.add(sid);
-              else showPagePromptRetryRef.current.delete(sid);
-            });
           }
           return true;
         }
@@ -3421,7 +3418,7 @@ export const ChatPage: React.FC = () => {
         }
       }
     },
-    [canCreateShowPage, canOpenShowPage, readOnly, api, sendMessage, t],
+    [canCreateShowPage, canOpenShowPage, readOnly, api, t],
   );
 
   const openShowPage = useCallback(
