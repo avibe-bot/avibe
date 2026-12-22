@@ -98,7 +98,8 @@ async def test_service_seeds_once_then_stamps_real_callback_without_history_look
     assert sum(sql.startswith("INSERT OR REPLACE INTO task_clock") for sql, _ in statements) == 1
     assert not any("ORDER BY agent_runs" in sql for sql, _ in statements)
     with backend.engine.connect() as conn:
-        for prefix, expected in (("INSERT OR REPLACE INTO task_clock", "SEARCH d USING INDEX"),
+        for prefix, expected in (("SELECT 1 FROM run_definitions d", "SEARCH d USING INDEX ix_definitions_armed_kind"),
+                                 ("INSERT OR REPLACE INTO task_clock", "SEARCH d USING INDEX ix_definitions_armed_kind"),
                                  ("UPDATE task_clock", "SEARCH task_clock USING INDEX")):
             sql, params = next(pair for pair in statements if pair[0].startswith(prefix))
             plan = "\n".join(r[3] for r in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params))
