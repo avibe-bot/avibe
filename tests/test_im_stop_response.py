@@ -273,7 +273,10 @@ async def test_slash_stop_not_in_flight_keeps_ordinary_no_active_answer(enable_q
     assert _T("command.stop.noActiveSession") in send.await_args.args[1]
 
 
-async def test_slash_stop_unrecognised_room_skips_gate_and_uses_handle_stop(enable_quota):
+async def test_slash_stop_unrecognised_room_skips_gate_and_uses_handle_stop(enable_quota, monkeypatch):
+    import core.services.agent_run_target as target_mod
+
+    monkeypatch.setattr(target_mod, "find_existing_session_for_context", Mock(return_value=None))
     fallback = AsyncMock(return_value=False)
     handler, gate, send = _slash_handler(
         anchor_session=None,
@@ -289,7 +292,10 @@ async def test_slash_stop_unrecognised_room_skips_gate_and_uses_handle_stop(enab
     assert send.await_count == 0
 
 
-async def test_slash_stop_unrecognised_room_real_handle_stop_reports_adapter_error(enable_quota):
+async def test_slash_stop_unrecognised_room_real_handle_stop_reports_adapter_error(enable_quota, monkeypatch):
+    import core.services.agent_run_target as target_mod
+
+    monkeypatch.setattr(target_mod, "find_existing_session_for_context", Mock(return_value=None))
     agent_stop = AsyncMock(side_effect=RuntimeError("adapter error"))
     handler, gate, send = _slash_handler(
         anchor_session=None,
@@ -410,8 +416,15 @@ async def test_inline_stop_exception_reports_stop_failed_and_returns_false(enabl
     ["ok_turn", "ok_wait", "not_in_flight", "quota_wait_not_canceled", "interrupt_accepted"],
 )
 async def test_slash_stop_routes_through_gate_when_wait_lookup_raises(
-    enable_quota, sid_source, cancel_case
+    enable_quota, monkeypatch, sid_source, cancel_case
 ):
+    import core.services.agent_run_target as target_mod
+
+    monkeypatch.setattr(
+        target_mod,
+        "find_existing_session_for_context",
+        Mock(return_value={"id": "ses_1"} if sid_source == "anchor" else None),
+    )
     cancel_results = {
         "ok_turn": {"ok": True, "status": "cancel_requested"},
         "ok_wait": {"ok": True, "status": "canceled"},
@@ -816,12 +829,9 @@ async def test_slash_stop_real_sqlite_room_lookup_exception_falls_back_and_repor
     """When room lookup raises on real SQLite, fallback runs once via real handle_stop
     and always answers with ONE error.stopFailed (never noActiveSession, never 0, never 2)."""
     import sqlite3
-    from contextlib import closing
-    from pathlib import Path
     from sqlalchemy import event
     from storage import message_deliveries as store, quota_continuations as quota
     from storage.models import agent_sessions, state_meta
-    from storage.sessions_service import SQLiteSessionsService
     from storage.settings_service import upsert_scope
     from tests.backend_failure_retry_helpers import seed_failed_notice
     from tests.test_quota_continuation import SID, _evidence
@@ -874,32 +884,24 @@ async def test_slash_stop_real_sqlite_room_lookup_exception_falls_back_and_repor
     )
     gate.controller.agent_service.handle_stop = fake_agent_stop
 
-    db_path = Path(engine.url.database)
-    with closing(SQLiteSessionsService(db_path)) as sessions_service:
-        handler = CommandHandlers.__new__(CommandHandlers)
-        handler.controller = gate.controller
-        handler.config = gate.controller.config
-        handler._skip_bot_room = AsyncMock(return_value=False)
-        handler._get_session_key = Mock(return_value="telegram::C1")
-        handler.sessions = SimpleNamespace(
-            find_session_for_anchor=lambda scope_key, anchor: sessions_service.find_session_for_anchor(
-                scope_key=scope_key,
-                session_anchor=anchor,
-            )
-        )
-        send = AsyncMock()
-        handler._get_im_client = lambda _ctx: SimpleNamespace(send_message=send)
+    handler = CommandHandlers.__new__(CommandHandlers)
+    handler.controller = gate.controller
+    handler.config = gate.controller.config
+    handler._skip_bot_room = AsyncMock(return_value=False)
+    handler._get_session_key = Mock(return_value="telegram::C1")
+    send = AsyncMock()
+    handler._get_im_client = lambda _ctx: SimpleNamespace(send_message=send)
 
-        def fail_room_lookup(conn, cursor, sql, params, *rest):
-            if sql.startswith("SELECT") and "scopes" in sql:
-                raise sqlite3.OperationalError("private room lookup fault")
+    def fail_room_lookup(conn, cursor, sql, params, *rest):
+        if sql.startswith("SELECT") and "scopes" in sql:
+            raise sqlite3.OperationalError("private room lookup fault")
 
-        event.listen(sessions_service.engine, "before_cursor_execute", fail_room_lookup)
-        try:
-            ctx = _slash_context(session_id=None)
-            ok = await handler.handle_im_stop(ctx)
-        finally:
-            event.remove(sessions_service.engine, "before_cursor_execute", fail_room_lookup)
+    event.listen(engine, "before_cursor_execute", fail_room_lookup)
+    try:
+        ctx = _slash_context(session_id=None)
+        ok = await handler.handle_im_stop(ctx)
+    finally:
+        event.remove(engine, "before_cursor_execute", fail_room_lookup)
 
     assert ok is False
     assert len(interrupted_requests) == 1
@@ -931,12 +933,10 @@ async def test_slash_stop_real_sqlite_room_lookup_exception_falls_back_and_repor
 async def test_slash_stop_real_sqlite_empty_lookup_and_switch_off_unchanged(
     managers, monkeypatch, case
 ):
-    from contextlib import closing
-    from pathlib import Path
+    import core.services.agent_run_target as target_mod
     import storage.state_switches as switches
     from storage import message_deliveries as store
     from storage.models import agent_sessions, state_meta
-    from storage.sessions_service import SQLiteSessionsService
     from storage.settings_service import upsert_scope
     from tests.test_quota_continuation import SID
 
@@ -971,6 +971,9 @@ async def test_slash_stop_real_sqlite_empty_lookup_and_switch_off_unchanged(
             Mock(side_effect=RuntimeError("switch read fault")),
         )
 
+    find_spy = Mock(wraps=target_mod.find_existing_session_for_context)
+    monkeypatch.setattr(target_mod, "find_existing_session_for_context", find_spy)
+
     active = case == "unknown_room_active"
     agent_stop = AsyncMock(return_value=active)
     gate.controller.session_turns = gate
@@ -981,25 +984,16 @@ async def test_slash_stop_real_sqlite_empty_lookup_and_switch_off_unchanged(
     )
     gate.controller.agent_service.handle_stop = agent_stop
 
-    db_path = Path(engine.url.database)
-    with closing(SQLiteSessionsService(db_path)) as sessions_service:
-        find_spy = Mock(
-            side_effect=lambda scope_key, anchor: sessions_service.find_session_for_anchor(
-                scope_key=scope_key,
-                session_anchor=anchor,
-            )
-        )
-        handler = CommandHandlers.__new__(CommandHandlers)
-        handler.controller = gate.controller
-        handler.config = gate.controller.config
-        handler._skip_bot_room = AsyncMock(return_value=False)
-        handler._get_session_key = Mock(return_value="telegram::C1")
-        handler.sessions = SimpleNamespace(find_session_for_anchor=find_spy)
-        send = AsyncMock()
-        handler._get_im_client = lambda _ctx: SimpleNamespace(send_message=send)
+    handler = CommandHandlers.__new__(CommandHandlers)
+    handler.controller = gate.controller
+    handler.config = gate.controller.config
+    handler._skip_bot_room = AsyncMock(return_value=False)
+    handler._get_session_key = Mock(return_value="telegram::C1")
+    send = AsyncMock()
+    handler._get_im_client = lambda _ctx: SimpleNamespace(send_message=send)
 
-        ctx = _slash_context(session_id=None)
-        ok = await handler.handle_im_stop(ctx)
+    ctx = _slash_context(session_id=None)
+    ok = await handler.handle_im_stop(ctx)
 
     agent_stop.assert_awaited_once()
     if case in {"switch_off", "switch_read_fails"}:
@@ -1048,18 +1042,24 @@ async def test_slash_stop_base_session_id_exception_reuses_fallback_with_one_err
 
 
 @pytest.mark.parametrize("where", ["find_session", "fallback"])
-async def test_slash_stop_room_lookup_cancelled_error_propagates(enable_quota, where):
+async def test_slash_stop_room_lookup_cancelled_error_propagates(enable_quota, monkeypatch, where):
+    import core.services.agent_run_target as target_mod
+
     if where == "find_session":
         fallback = AsyncMock(return_value=True)
         handler, gate, send = _slash_handler(handle_stop_mock=fallback)
-        handler.sessions = SimpleNamespace(
-            find_session_for_anchor=Mock(side_effect=asyncio.CancelledError())
+        monkeypatch.setattr(
+            target_mod,
+            "find_existing_session_for_context",
+            Mock(side_effect=asyncio.CancelledError()),
         )
     else:
         fallback = AsyncMock(side_effect=asyncio.CancelledError())
         handler, gate, send = _slash_handler(handle_stop_mock=fallback)
-        handler.sessions = SimpleNamespace(
-            find_session_for_anchor=Mock(side_effect=RuntimeError("lookup fault"))
+        monkeypatch.setattr(
+            target_mod,
+            "find_existing_session_for_context",
+            Mock(side_effect=RuntimeError("lookup fault")),
         )
     ctx = _slash_context(session_id=None)
 
@@ -1206,3 +1206,734 @@ async def test_inline_stop_real_sqlite_wait_only_then_repeat_and_active_turn(
     await _activate(gate)
     assert await handler._handle_inline_stop(ctx) is True
     assert send.await_count == 2
+
+
+def _seed_scope_settings(conn, scope_id: str, *, workdir: str) -> None:
+    from storage.models import scope_settings
+
+    conn.execute(
+        scope_settings.insert().values(
+            scope_id=scope_id,
+            enabled=1,
+            role=None,
+            workdir=workdir,
+            agent_name="codex",
+            agent_backend="codex",
+            agent_variant="codex",
+            model=None,
+            reasoning_effort=None,
+            require_mention=None,
+            settings_version=1,
+            settings_json="{}",
+            created_at="2026-06-04T05:00:00Z",
+            updated_at="2026-06-04T05:00:00Z",
+        )
+    )
+
+
+def _db_session_snapshot(engine):
+    from sqlalchemy import select
+    from storage.models import agent_sessions, scopes
+
+    with engine.connect() as conn:
+        session_rows = conn.execute(
+            select(agent_sessions.c.id, agent_sessions.c.scope_id, agent_sessions.c.session_anchor)
+            .order_by(agent_sessions.c.id)
+        ).all()
+        scope_ids = sorted(conn.scalars(select(scopes.c.id)).all())
+    return (
+        len(session_rows),
+        len(scope_ids),
+        {row.id: (row.scope_id, row.session_anchor) for row in session_rows},
+    )
+
+
+def _platform_im_client_stub(platform: str, send: AsyncMock):
+    use_dm_threads = platform in {"slack", "lark"}
+    use_msg_id_channel = platform != "telegram"
+    use_thread_reply = platform != "wechat"
+    return SimpleNamespace(
+        send_message=send,
+        should_use_thread_for_reply=lambda: use_thread_reply,
+        should_use_thread_for_dm_session=lambda: use_dm_threads,
+        should_use_message_id_for_channel_session=lambda _ctx=None: use_msg_id_channel,
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "slack_channel",
+        "slack_thread",
+        "slack_dm",
+        "slack_dm_thread",
+        "discord_channel",
+        "discord_thread",
+        "telegram_group",
+        "telegram_topic_no_settings",
+        "telegram_topic_with_settings",
+        "telegram_topic_legacy_anchor",
+        "telegram_dm",
+        "lark_thread",
+        "wechat_dm",
+    ],
+)
+async def test_im_stop_matches_ordinary_session_across_platforms_without_mutating_db(
+    managers, tmp_path, case
+):
+    from config.v2_settings import make_thread_native_id
+    from core.handlers.session_handler import SessionHandler
+    from core.message_context import build_context_session_key, resolve_context_thread_id
+    from core.services.agent_run_target import resolve_agent_run_target
+    from storage import message_deliveries as store, quota_continuations as quota
+    from storage.models import agent_sessions, state_meta
+    from storage.settings_service import upsert_scope
+    from tests.backend_failure_retry_helpers import seed_failed_notice
+    from tests.test_quota_continuation import _evidence
+
+    gate, _, engine, _, _ = managers
+    workdir = str(tmp_path)
+    now = store.turn_now_iso()
+
+    specs = {
+        "slack_channel": (
+            "slack",
+            ("channel", "C1"),
+            None,
+            MessageContext(user_id="U1", channel_id="C1", platform="slack", message_id=None, platform_specific={"platform": "slack", "is_dm": False}),
+            MessageContext(user_id="U1", channel_id="C1", platform="slack", message_id="trig1", platform_specific={"platform": "slack", "command": "/stop", "trigger_id": "trig1", "is_dm": False}),
+            None,
+        ),
+        "slack_thread": (
+            "slack",
+            ("channel", "C1"),
+            None,
+            MessageContext(user_id="U1", channel_id="C1", thread_id="1700.001", message_id="1700.002", platform="slack", platform_specific={"platform": "slack", "is_dm": False}),
+            MessageContext(user_id="U1", channel_id="C1", thread_id="1700.001", message_id="trig2", platform="slack", platform_specific={"platform": "slack", "command": "/stop", "trigger_id": "trig2", "is_dm": False}),
+            MessageContext(user_id="U1", channel_id="C1", thread_id="1700.001", message_id="1700.003", platform="slack", platform_specific={"platform": "slack", "is_dm": False}),
+        ),
+        "slack_dm": (
+            "slack",
+            ("user", "U1"),
+            None,
+            MessageContext(user_id="U1", channel_id="D1", platform="slack", message_id=None, platform_specific={"platform": "slack", "is_dm": True}),
+            MessageContext(user_id="U1", channel_id="D1", platform="slack", message_id="trig3", platform_specific={"platform": "slack", "command": "/stop", "trigger_id": "trig3", "is_dm": True}),
+            None,
+        ),
+        "slack_dm_thread": (
+            "slack",
+            ("user", "U1"),
+            None,
+            MessageContext(user_id="U1", channel_id="D1", thread_id="1700.009", message_id="1700.010", platform="slack", platform_specific={"platform": "slack", "is_dm": True}),
+            MessageContext(user_id="U1", channel_id="D1", thread_id="1700.009", message_id="trig4", platform="slack", platform_specific={"platform": "slack", "command": "/stop", "trigger_id": "trig4", "is_dm": True}),
+            MessageContext(user_id="U1", channel_id="D1", thread_id="1700.009", message_id="1700.011", platform="slack", platform_specific={"platform": "slack", "is_dm": True}),
+        ),
+        "discord_channel": (
+            "discord",
+            ("channel", "111"),
+            None,
+            MessageContext(user_id="U1", channel_id="111", platform="discord", message_id=None, platform_specific={"platform": "discord", "is_dm": False}),
+            MessageContext(user_id="U1", channel_id="111", platform="discord", message_id=None, platform_specific={"platform": "discord", "is_dm": False}),
+            None,
+        ),
+        "discord_thread": (
+            "discord",
+            ("channel", "111"),
+            None,
+            MessageContext(user_id="U1", channel_id="111", thread_id="222", message_id="333", platform="discord", platform_specific={"platform": "discord", "is_dm": False}),
+            MessageContext(user_id="U1", channel_id="111", thread_id="222", message_id=None, platform_specific={"platform": "discord", "is_dm": False}),
+            MessageContext(user_id="U1", channel_id="111", thread_id="222", message_id="334", platform="discord", platform_specific={"platform": "discord", "is_dm": False}),
+        ),
+        "telegram_group": (
+            "telegram",
+            ("channel", "-1001"),
+            None,
+            MessageContext(user_id="U1", channel_id="-1001", thread_id=None, message_id="50", platform="telegram", platform_specific={"is_dm": False, "chat_type": "supergroup", "is_forum": False, "is_topic_message": False}),
+            MessageContext(user_id="U1", channel_id="-1001", thread_id=None, message_id="51", platform="telegram", platform_specific={"is_dm": False, "chat_type": "supergroup", "is_forum": False, "is_topic_message": False}),
+            None,
+        ),
+        "telegram_topic_no_settings": (
+            "telegram",
+            ("channel", "-1001"),
+            None,
+            MessageContext(user_id="U1", channel_id="-1001", thread_id="42", message_id="60", platform="telegram", platform_specific={"is_dm": False, "chat_type": "supergroup", "is_forum": True, "is_topic_message": True}),
+            MessageContext(user_id="U1", channel_id="-1001", thread_id="42", message_id="61", platform="telegram", platform_specific={"is_dm": False, "chat_type": "supergroup", "is_forum": True, "is_topic_message": True}),
+            MessageContext(user_id="U1", channel_id="-1001", thread_id="42", message_id="62", platform="telegram", platform_specific={"is_dm": False, "chat_type": "supergroup", "is_forum": True, "is_topic_message": True}),
+        ),
+        "telegram_topic_with_settings": (
+            "telegram",
+            ("channel", "-1001"),
+            ("thread", make_thread_native_id("-1001", "42")),
+            MessageContext(user_id="U1", channel_id="-1001", thread_id="42", message_id="70", platform="telegram", platform_specific={"is_dm": False, "chat_type": "supergroup", "is_forum": True, "is_topic_message": True}),
+            MessageContext(user_id="U1", channel_id="-1001", thread_id="42", message_id="71", platform="telegram", platform_specific={"is_dm": False, "chat_type": "supergroup", "is_forum": True, "is_topic_message": True}),
+            MessageContext(user_id="U1", channel_id="-1001", thread_id="42", message_id="72", platform="telegram", platform_specific={"is_dm": False, "chat_type": "supergroup", "is_forum": True, "is_topic_message": True}),
+        ),
+        "telegram_topic_legacy_anchor": (
+            "telegram",
+            ("channel", "-1001"),
+            ("thread", make_thread_native_id("-1001", "42")),
+            MessageContext(user_id="U1", channel_id="-1001", thread_id="42", message_id="80", platform="telegram", platform_specific={"is_dm": False, "chat_type": "supergroup", "is_forum": True, "is_topic_message": True}),
+            MessageContext(user_id="U1", channel_id="-1001", thread_id="42", message_id="81", platform="telegram", platform_specific={"is_dm": False, "chat_type": "supergroup", "is_forum": True, "is_topic_message": True}),
+            MessageContext(user_id="U1", channel_id="-1001", thread_id="42", message_id="82", platform="telegram", platform_specific={"is_dm": False, "chat_type": "supergroup", "is_forum": True, "is_topic_message": True}),
+        ),
+        "telegram_dm": (
+            "telegram",
+            ("user", "555"),
+            None,
+            MessageContext(user_id="555", channel_id="555", thread_id=None, message_id="90", platform="telegram", platform_specific={"is_dm": True, "chat_type": "private", "is_forum": False, "is_topic_message": False}),
+            MessageContext(user_id="555", channel_id="555", thread_id=None, message_id="91", platform="telegram", platform_specific={"is_dm": True, "chat_type": "private", "is_forum": False, "is_topic_message": False}),
+            None,
+        ),
+        "lark_thread": (
+            "lark",
+            ("channel", "oc_1"),
+            None,
+            MessageContext(user_id="ou_1", channel_id="oc_1", thread_id="om_root", message_id="om_1", platform="lark", platform_specific={"platform": "lark", "is_dm": False}),
+            MessageContext(user_id="ou_1", channel_id="oc_1", thread_id="om_root", message_id="om_2", platform="lark", platform_specific={"platform": "lark", "is_dm": False}),
+            MessageContext(user_id="ou_1", channel_id="oc_1", thread_id="om_root", message_id="om_3", platform="lark", platform_specific={"platform": "lark", "is_dm": False}),
+        ),
+        "wechat_dm": (
+            "wechat",
+            ("user", "wx_u1"),
+            None,
+            MessageContext(user_id="wx_u1", channel_id="wx_u1", thread_id=None, message_id="wx_1", platform="wechat", platform_specific={"platform": "wechat", "is_dm": True}),
+            MessageContext(user_id="wx_u1", channel_id="wx_u1", thread_id=None, message_id="wx_2", platform="wechat", platform_specific={"platform": "wechat", "is_dm": True}),
+            None,
+        ),
+    }
+
+    platform, primary_scope, topic_scope, ordinary_ctx, slash_ctx, inline_ctx = specs[case]
+
+    with engine.begin() as conn:
+        conn.execute(
+            state_meta.insert().values(
+                key="experimental.quota_auto_continue",
+                value_json='{"enabled":true}',
+                updated_at=now,
+            )
+        )
+        primary_id = upsert_scope(conn, platform, primary_scope[0], primary_scope[1], now=now)
+        _seed_scope_settings(conn, primary_id, workdir=workdir)
+        if topic_scope is not None:
+            topic_id = upsert_scope(
+                conn,
+                platform,
+                topic_scope[0],
+                topic_scope[1],
+                now=now,
+                parent_scope_id=primary_id,
+            )
+            _seed_scope_settings(conn, topic_id, workdir=workdir)
+
+    send = AsyncMock()
+    im_client = _platform_im_client_stub(platform, send)
+    controller = gate.controller
+    controller.sqlite_engine = engine
+    controller.session_turns = gate
+    controller.primary_platform = platform
+    controller.config = SimpleNamespace(platform=platform, language="en")
+    controller.im_client = im_client
+    controller.get_im_client_for_context = lambda _ctx: im_client
+    controller.agent_service = SimpleNamespace(
+        agents={"codex": object()},
+        default_agent="codex",
+        _turn_gates={},
+        handle_stop=AsyncMock(return_value=False),
+    )
+    controller._get_session_key = lambda ctx: build_context_session_key(ctx, platform=platform)
+    controller.get_cwd = lambda ctx: resolve_agent_run_target(
+        ctx, controller=controller, create_session=False
+    ).workdir
+    controller.resolve_agent_run_target = lambda ctx, base_session_id=None, source="human", create_session=True: (
+        resolve_agent_run_target(
+            ctx,
+            controller=controller,
+            base_session_id=base_session_id,
+            source=source,
+            create_session=create_session,
+        )
+    )
+
+    session_handler = SessionHandler.__new__(SessionHandler)
+    session_handler.controller = controller
+    session_handler.config = controller.config
+    session_handler.im_client = im_client
+    controller.session_handler = session_handler
+
+    # Let the ORDINARY message path create the Session row.
+    base_id = session_handler.get_base_session_id(ordinary_ctx)
+    target = resolve_agent_run_target(ordinary_ctx, controller=controller, base_session_id=base_id)
+    sid = target.agent_session_id
+    assert sid
+
+    if case == "telegram_topic_legacy_anchor":
+        with engine.begin() as conn:
+            conn.execute(
+                agent_sessions.update()
+                .where(agent_sessions.c.id == sid)
+                .values(session_anchor="telegram_42")
+            )
+
+    before_snapshot = _db_session_snapshot(engine)
+
+    # /stop must resolve to the exact same Session id without mutating sessions, scopes, or anchors.
+    with engine.begin() as conn:
+        seed_failed_notice(conn, session_id=sid, evidence=_evidence())
+
+    cmd_handler = CommandHandlers.__new__(CommandHandlers)
+    cmd_handler.controller = controller
+    cmd_handler.config = controller.config
+    cmd_handler.im_client = im_client
+    cmd_handler._skip_bot_room = AsyncMock(return_value=False)
+
+    assert await cmd_handler.handle_im_stop(slash_ctx) is True
+    assert send.await_count == 1
+    assert send.await_args.args[1] == "Stopped. It will not continue when the quota returns."
+    with engine.connect() as conn:
+        assert quota.pending(conn, sid) is None
+    assert _db_session_snapshot(engine) == before_snapshot
+
+    # Typed "stop" (where the platform reaches it) must resolve to the exact same Session id too.
+    if inline_ctx is not None:
+        assert resolve_context_thread_id(inline_ctx) or inline_ctx.thread_id
+        with engine.begin() as conn:
+            seed_failed_notice(conn, session_id=sid, evidence=_evidence())
+
+        msg_handler = MessageHandler.__new__(MessageHandler)
+        msg_handler.controller = controller
+        msg_handler.config = controller.config
+        msg_handler.im_client = im_client
+        msg_handler.session_handler = session_handler
+        msg_handler.sessions = SimpleNamespace()
+
+        send.reset_mock()
+        assert await msg_handler._handle_inline_stop(inline_ctx) is True
+        assert send.await_count == 1
+        assert send.await_args.args[1] == "Stopped. It will not continue when the quota returns."
+        with engine.connect() as conn:
+            assert quota.pending(conn, sid) is None
+        assert _db_session_snapshot(engine) == before_snapshot
+
+
+async def _start_blocked_prewrite_turn(gate, sid: str, monkeypatch) -> str:
+    """Start a real durable Turn paused in ``starting`` prewrite phase until canceled."""
+    from core.native_dispatch_phase import DISPATCH_PHASE_PREWRITE, set_dispatch_phase
+    from core.services.dispatch import TurnDispatchOutcome
+    from core.session_turns import DeliveryRequest, SessionTurnManager
+    from tests.test_session_delivery_fsm import _context
+
+    gate._run = SessionTurnManager._run.__get__(gate, SessionTurnManager)
+    gate.controller.emit_agent_message = AsyncMock()
+    gate.controller.scheduled_task_service = SimpleNamespace(
+        settle_agent_runs_without_result=lambda *_args, **_kwargs: None,
+    )
+    entered = asyncio.Event()
+
+    async def blocked_prewrite(_controller, dispatch_context, *_args, **_kwargs):
+        set_dispatch_phase(dispatch_context, DISPATCH_PHASE_PREWRITE)
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            return TurnDispatchOutcome(
+                error=None,
+                settled_by=None,
+                backend_dispatch_attempted=False,
+            )
+
+    monkeypatch.setattr("core.session_turns.dispatch_turn_with_outcome", blocked_prewrite)
+    admission = await gate.deliver(
+        DeliveryRequest(sid, "p3", "working", source="harness"),
+        context=_context(sid),
+    )
+    assert admission.turn_id
+    await asyncio.wait_for(entered.wait(), timeout=1.0)
+    return admission.turn_id
+
+
+@pytest.mark.parametrize("has_topic_settings", [False, True], ids=["channel_scope", "topic_settings_scope"])
+@pytest.mark.parametrize("state", ["wait_only", "wait_and_active_turn", "starting_turn"])
+@pytest.mark.parametrize("entry", ["slash", "inline"])
+async def test_telegram_topic_stop_handles_wait_active_turn_and_starting_turn(
+    managers, monkeypatch, tmp_path, has_topic_settings, state, entry
+):
+    from config.v2_settings import make_thread_native_id
+    from core.handlers.session_handler import SessionHandler
+    from core.message_context import build_context_session_key
+    from core.services.agent_run_target import resolve_agent_run_target
+    from core.session_turns import DeliveryRequest
+    from storage import message_deliveries as store, quota_continuations as quota
+    from storage.models import state_meta
+    from storage.settings_service import upsert_scope
+    from tests.backend_failure_retry_helpers import seed_failed_notice
+    from tests.test_quota_continuation import _evidence
+    from tests.test_session_delivery_fsm import _activate, _context
+
+    gate, _, engine, _, _ = managers
+    workdir = str(tmp_path)
+    now = store.turn_now_iso()
+
+    with engine.begin() as conn:
+        conn.execute(
+            state_meta.insert().values(
+                key="experimental.quota_auto_continue",
+                value_json='{"enabled":true}',
+                updated_at=now,
+            )
+        )
+        channel_scope_id = upsert_scope(conn, "telegram", "channel", "-1001", now=now)
+        _seed_scope_settings(conn, channel_scope_id, workdir=workdir)
+        if has_topic_settings:
+            topic_scope_id = upsert_scope(
+                conn,
+                "telegram",
+                "thread",
+                make_thread_native_id("-1001", "42"),
+                now=now,
+                parent_scope_id=channel_scope_id,
+            )
+            _seed_scope_settings(conn, topic_scope_id, workdir=workdir)
+
+    send = AsyncMock()
+    im_client = _platform_im_client_stub("telegram", send)
+    controller = gate.controller
+    controller.sqlite_engine = engine
+    controller.session_turns = gate
+    controller.primary_platform = "telegram"
+    controller.config = SimpleNamespace(platform="telegram", language="en")
+    controller.im_client = im_client
+    controller.get_im_client_for_context = lambda _ctx: im_client
+    controller.agent_service = SimpleNamespace(
+        agents={"codex": object()},
+        default_agent="codex",
+        _turn_gates={},
+        handle_stop=AsyncMock(return_value=False),
+    )
+    controller._get_session_key = lambda ctx: build_context_session_key(ctx, platform="telegram")
+    controller.get_cwd = lambda ctx: resolve_agent_run_target(
+        ctx, controller=controller, create_session=False
+    ).workdir
+    controller.resolve_agent_run_target = lambda ctx, base_session_id=None, source="human", create_session=True: (
+        resolve_agent_run_target(
+            ctx,
+            controller=controller,
+            base_session_id=base_session_id,
+            source=source,
+            create_session=create_session,
+        )
+    )
+
+    session_handler = SessionHandler.__new__(SessionHandler)
+    session_handler.controller = controller
+    session_handler.config = controller.config
+    session_handler.im_client = im_client
+    controller.session_handler = session_handler
+
+    def _tg_topic_ctx(msg_id: str) -> MessageContext:
+        return MessageContext(
+            user_id="U1",
+            channel_id="-1001",
+            thread_id="42",
+            message_id=msg_id,
+            platform="telegram",
+            platform_specific={
+                "is_dm": False,
+                "chat_type": "supergroup",
+                "chat_title": "Forum",
+                "is_forum": True,
+                "is_topic_message": True,
+            },
+        )
+
+    ordinary = _tg_topic_ctx("100")
+    sid = resolve_agent_run_target(
+        ordinary,
+        controller=controller,
+        base_session_id=session_handler.get_base_session_id(ordinary),
+    ).agent_session_id
+    assert sid
+    before_snapshot = _db_session_snapshot(engine)
+
+    turn_id = None
+    if state in {"wait_only", "wait_and_active_turn"}:
+        with engine.begin() as conn:
+            seed_failed_notice(conn, session_id=sid, evidence=_evidence())
+    if state == "wait_and_active_turn":
+        turn_ctx = _context(sid)
+        admitted = await gate.deliver(
+            DeliveryRequest(session_id=sid, priority="p3", content="primary"),
+            context=turn_ctx,
+        )
+        assert admitted.turn_id
+        turn_id = admitted.turn_id
+        turn_ctx.platform_specific["turn_token"] = turn_id
+        turn_ctx.platform_specific["agent_runtime_turn_token"] = f"runtime-{turn_id}"
+        gate._active_identity = lambda _backend, _session_id, logical_id: (
+            logical_id,
+            f"native-{logical_id}",
+        )
+        gate.on_native_start(
+            turn_ctx,
+            backend="codex",
+            runtime_key=f"runtime-key-{turn_id}",
+            runtime_turn_id=f"runtime-{turn_id}",
+        )
+    elif state == "starting_turn":
+        turn_id = await _start_blocked_prewrite_turn(gate, sid, monkeypatch)
+
+    stop_ctx = _tg_topic_ctx("101")
+    if entry == "slash":
+        cmd_handler = CommandHandlers.__new__(CommandHandlers)
+        cmd_handler.controller = controller
+        cmd_handler.config = controller.config
+        cmd_handler.im_client = im_client
+        cmd_handler._skip_bot_room = AsyncMock(return_value=False)
+        ok = await cmd_handler.handle_im_stop(stop_ctx)
+    else:
+        msg_handler = MessageHandler.__new__(MessageHandler)
+        msg_handler.controller = controller
+        msg_handler.config = controller.config
+        msg_handler.im_client = im_client
+        msg_handler.session_handler = session_handler
+        msg_handler.sessions = SimpleNamespace()
+        ok = await msg_handler._handle_inline_stop(stop_ctx)
+
+    assert ok is True
+    assert _db_session_snapshot(engine) == before_snapshot
+    with engine.connect() as conn:
+        assert quota.pending(conn, sid) is None
+        if state == "wait_only":
+            assert send.await_count == 1
+            assert send.await_args.args[1] == "Stopped. It will not continue when the quota returns."
+            assert store.active_turn(conn, sid) is None
+        elif state == "wait_and_active_turn":
+            assert send.await_count == 0
+            assert store.get_turn(conn, turn_id)["control_receipt_outcome"] == "accepted"
+        else:
+            assert send.await_count == 0
+            stopped_turn = store.get_turn(conn, turn_id)
+            assert stopped_turn["state"] == "terminal"
+            assert stopped_turn["terminal_outcome"] == "not_written"
+            assert stopped_turn["settled_by"] == "stopped"
+            assert store.active_turn(conn, sid) is None
+
+
+@pytest.mark.parametrize("entry", ["slash", "inline"])
+async def test_stop_on_unknown_thread_does_not_create_session_row(managers, tmp_path, entry):
+    from core.handlers.session_handler import SessionHandler
+    from core.message_context import build_context_session_key
+    from core.services.agent_run_target import resolve_agent_run_target
+    from storage import message_deliveries as store
+    from storage.models import state_meta
+    from storage.settings_service import upsert_scope
+
+    gate, _, engine, _, _ = managers
+    now = store.turn_now_iso()
+    with engine.begin() as conn:
+        conn.execute(
+            state_meta.insert().values(
+                key="experimental.quota_auto_continue",
+                value_json='{"enabled":true}',
+                updated_at=now,
+            )
+        )
+        scope_id = upsert_scope(conn, "slack", "channel", "C_EMPTY", now=now)
+        _seed_scope_settings(conn, scope_id, workdir=str(tmp_path))
+
+    send = AsyncMock()
+    im_client = _platform_im_client_stub("slack", send)
+    controller = gate.controller
+    controller.sqlite_engine = engine
+    controller.session_turns = gate
+    controller.primary_platform = "slack"
+    controller.config = SimpleNamespace(platform="slack", language="en")
+    controller.im_client = im_client
+    controller.get_im_client_for_context = lambda _ctx: im_client
+    controller.agent_service = SimpleNamespace(
+        agents={"codex": object()},
+        default_agent="codex",
+        _turn_gates={},
+        handle_stop=AsyncMock(return_value=False),
+    )
+    controller._get_session_key = lambda ctx: build_context_session_key(ctx, platform="slack")
+    controller.get_cwd = lambda ctx: resolve_agent_run_target(
+        ctx, controller=controller, create_session=False
+    ).workdir
+    controller.resolve_agent_run_target = lambda ctx, base_session_id=None, source="human", create_session=True: (
+        resolve_agent_run_target(
+            ctx,
+            controller=controller,
+            base_session_id=base_session_id,
+            source=source,
+            create_session=create_session,
+        )
+    )
+    session_handler = SessionHandler.__new__(SessionHandler)
+    session_handler.controller = controller
+    session_handler.config = controller.config
+    session_handler.im_client = im_client
+    controller.session_handler = session_handler
+
+    before_snapshot = _db_session_snapshot(engine)
+    ctx = MessageContext(
+        user_id="U1",
+        channel_id="C_EMPTY",
+        thread_id="1700.999",
+        message_id="1700.999",
+        platform="slack",
+        platform_specific={"platform": "slack", "is_dm": False},
+    )
+
+    if entry == "slash":
+        cmd_handler = CommandHandlers.__new__(CommandHandlers)
+        cmd_handler.controller = controller
+        cmd_handler.config = controller.config
+        cmd_handler.im_client = im_client
+        cmd_handler._skip_bot_room = AsyncMock(return_value=False)
+        ok = await cmd_handler.handle_im_stop(ctx)
+    else:
+        msg_handler = MessageHandler.__new__(MessageHandler)
+        msg_handler.controller = controller
+        msg_handler.config = controller.config
+        msg_handler.im_client = im_client
+        msg_handler.session_handler = session_handler
+        msg_handler.sessions = SimpleNamespace()
+        ok = await msg_handler._handle_inline_stop(ctx)
+
+    assert ok is False
+    assert send.await_count == 1
+    assert _T("command.stop.noActiveSession") in send.await_args.args[1]
+    assert _db_session_snapshot(engine) == before_snapshot
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "lookup_failed",
+        "wait_lookup_then_cancel_raises",
+        "confirmed_wait_then_cancel_raises",
+        "confirmed_wait_then_stop_failed",
+    ],
+)
+async def test_slash_stop_failure_line_never_leaks_not_active_when_wait_may_exist(
+    enable_quota, case
+):
+    async def claude_like_not_active(_agent_name, request):
+        request.stop_failure_reason = "not_active"
+        return False
+
+    if case == "lookup_failed":
+        handler, _, send = _slash_handler(agent_stop=AsyncMock(side_effect=claude_like_not_active))
+        handler.controller.session_handler = SimpleNamespace(
+            get_base_session_id=Mock(side_effect=RuntimeError("lookup fault")),
+            get_session_info=lambda _ctx: ("telegram_C1", "/tmp", "telegram_C1:/tmp"),
+        )
+        ctx = _slash_context(session_id=None)
+    elif case == "wait_lookup_then_cancel_raises":
+        handler, _, send = _slash_handler(
+            wait_side_effect=RuntimeError("wait lookup fault"),
+            cancel_side_effect=RuntimeError("cancel fault"),
+            agent_stop=AsyncMock(side_effect=claude_like_not_active),
+        )
+        ctx = _slash_context(session_id="ses_1")
+    elif case == "confirmed_wait_then_cancel_raises":
+        handler, _, send = _slash_handler(
+            owned_wait=True,
+            owned_turn=False,
+            cancel_side_effect=RuntimeError("cancel fault"),
+            agent_stop=AsyncMock(side_effect=claude_like_not_active),
+        )
+        ctx = _slash_context(session_id="ses_1")
+    else:
+        handler, _, send = _slash_handler(
+            owned_wait=True,
+            owned_turn=False,
+            cancel_result={"ok": False, "code": "stop_failed"},
+            agent_stop=AsyncMock(side_effect=claude_like_not_active),
+        )
+        ctx = _slash_context(session_id="ses_1")
+
+    ok = await handler.handle_im_stop(ctx)
+
+    assert ok is False
+    assert send.await_count == 1
+    sent = send.await_args.args[1]
+    assert "Error sending stop command: stop_failed" in sent
+    assert "not_active" not in sent
+
+
+@pytest.mark.parametrize("state", ["starting_turn", "nothing_running", "cancelled"])
+async def test_slash_stop_active_turn_lookup_exception_routes_through_gate_cancel(
+    managers, monkeypatch, state
+):
+    from core.session_turns import DeliveryRequest
+    from storage import message_deliveries as store
+    from storage.models import state_meta
+    from tests.test_quota_continuation import SID
+    from tests.test_session_delivery_fsm import _context
+
+    gate, _, engine, _, _ = managers
+    with engine.begin() as conn:
+        conn.execute(
+            state_meta.insert().values(
+                key="experimental.quota_auto_continue",
+                value_json='{"enabled":true}',
+                updated_at=store.turn_now_iso(),
+            )
+        )
+
+    turn_id = None
+    if state == "starting_turn":
+        turn_id = await _start_blocked_prewrite_turn(gate, SID, monkeypatch)
+
+    gate.controller.session_turns = gate
+    gate.controller.config = SimpleNamespace(language="en")
+    gate.controller.session_handler = SimpleNamespace(
+        get_base_session_id=lambda _ctx: "telegram_C1",
+        get_session_info=lambda _ctx: ("telegram_C1", "/tmp", "telegram_C1:/tmp"),
+    )
+    gate.controller.agent_service.handle_stop = AsyncMock(return_value=False)
+
+    if state == "cancelled":
+        monkeypatch.setattr(
+            gate,
+            "_has_active_durable_turn_async",
+            AsyncMock(side_effect=asyncio.CancelledError()),
+        )
+    else:
+        monkeypatch.setattr(
+            gate,
+            "_has_active_durable_turn_async",
+            AsyncMock(side_effect=RuntimeError("active turn read fault")),
+        )
+
+    handler = CommandHandlers.__new__(CommandHandlers)
+    handler.controller = gate.controller
+    handler.config = gate.controller.config
+    handler._skip_bot_room = AsyncMock(return_value=False)
+    handler._get_session_key = Mock(return_value="telegram::C1")
+    send = AsyncMock()
+    handler._get_im_client = lambda _ctx: SimpleNamespace(send_message=send)
+    ctx = _slash_context(session_id=SID)
+
+    if state == "cancelled":
+        with pytest.raises(asyncio.CancelledError):
+            await handler.handle_im_stop(ctx)
+        assert send.await_count == 0
+        return
+
+    ok = await handler.handle_im_stop(ctx)
+
+    if state == "starting_turn":
+        assert ok is True
+        assert send.await_count == 0
+        with engine.connect() as conn:
+            stopped_turn = store.get_turn(conn, turn_id)
+            assert stopped_turn["state"] == "terminal"
+            assert stopped_turn["terminal_outcome"] == "not_written"
+            assert stopped_turn["settled_by"] == "stopped"
+            assert store.active_turn(conn, SID) is None
+    else:
+        assert ok is False
+        assert send.await_count == 1
+        assert _T("command.stop.noActiveSession") in send.await_args.args[1]

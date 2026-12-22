@@ -1957,20 +1957,37 @@ class MessageHandler(BaseHandler):
             if not self.session_handler:
                 raise RuntimeError("Session handler not initialized")
 
-            base_session_id, working_path, composite_key = self.session_handler.get_session_info(context)
+            base_getter = getattr(self.session_handler, "get_base_session_id", None)
+            working_path: Optional[str] = None
+            composite_key: Optional[str] = None
+            if callable(base_getter):
+                base_session_id = base_getter(context)
+            else:
+                base_session_id, working_path, composite_key = self.session_handler.get_session_info(context)
             session_key = self._get_session_key(context)
-            agent_name = self.controller.resolve_agent_for_context(context)
             manager = getattr(self.controller, "session_turns", None)
             cancel = getattr(manager, "cancel", None)
             session_id = str(
                 (context.platform_specific or {}).get("agent_session_id") or ""
             ).strip()
-            if not session_id:
-                getter = getattr(self.sessions, "get_agent_session_row_id", None)
-                if callable(getter):
-                    session_id = str(
-                        getter(session_key, base_session_id, agent_name) or ""
-                    ).strip()
+            if not session_id and callable(cancel):
+                engine_getter = getattr(manager, "_sqlite_engine", None)
+                db_engine = (
+                    engine_getter()
+                    if callable(engine_getter)
+                    else getattr(self.controller, "sqlite_engine", None)
+                )
+                if db_engine is not None:
+                    from core.services.agent_run_target import find_existing_session_for_context
+
+                    existing = await asyncio.to_thread(
+                        find_existing_session_for_context,
+                        context,
+                        controller=self.controller,
+                        base_session_id=base_session_id,
+                        engine=db_engine,
+                    )
+                    session_id = str((existing or {}).get("id") or "").strip()
             if session_id and callable(cancel):
                 from storage.state_switches import quota_auto_continue_enabled
 
@@ -2003,6 +2020,14 @@ class MessageHandler(BaseHandler):
                         notice = f"❌ {self._t('error.stopFailed', error=detail)}"
                     await self._get_im_client(context).send_message(context, notice)
                 return handled
+            agent_name = self.controller.resolve_agent_for_context(context)
+            if working_path is None:
+                working_path_getter = getattr(self.session_handler, "get_working_path", None)
+                if callable(working_path_getter):
+                    working_path = working_path_getter(context)
+                    composite_key = f"{base_session_id}:{working_path}"
+                else:
+                    base_session_id, working_path, composite_key = self.session_handler.get_session_info(context)
             request = AgentRequest(
                 context=context,
                 message="stop",
