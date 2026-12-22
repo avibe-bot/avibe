@@ -1,4 +1,5 @@
 import asyncio
+from concurrent.futures import Future
 import json
 import logging
 import unittest
@@ -1111,10 +1112,36 @@ class WeChatBotTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(result, "")
 
+    async def test_shutdown_times_out_without_cancelling_transport_completion(self):
+        bot = self._make_bot()
+        bot._loop = asyncio.get_running_loop()
+        bot._stop_event = asyncio.Event()
+        stopped = bot._stopped = Future()  # The transport never acknowledges stop.
+        with patch("modules.im.wechat._SHUTDOWN_WAIT_SECONDS", 0.05):
+            with self.assertLogs("modules.im.wechat", level="WARNING") as logs:
+                await asyncio.wait_for(bot.shutdown(), timeout=1)
+        self.assertTrue(bot._stop_event.is_set())
+        self.assertIn("transport did not stop", logs.output[0])
+        self.assertFalse(stopped.done())
+        stopped.set_result(None)  # A late transport exit can still publish completion.
+
+    async def test_shutdown_skips_absent_closed_and_finished_transports(self):
+        bot = self._make_bot()
+        with patch("modules.im.wechat.asyncio.wrap_future") as wrap:
+            await bot.shutdown()  # Never started.
+            bot._loop = asyncio.new_event_loop()
+            bot._loop.close()
+            bot._stop_event = asyncio.Event()
+            bot._stopped = Future()
+            await bot.shutdown()  # Gone before publishing completion.
+            bot._loop = asyncio.get_running_loop()
+            bot._stopped.set_result(None)
+            await bot.shutdown()  # Finished, loop still alive.
+            wrap.assert_not_called()
+
     async def test_startup_does_not_emit_false_session_warning_or_call_non_ilink_urls(self):
         captured_urls: list[str] = []
-        requests = []
-        closed = []
+        timeouts = []
 
         class _Response:
             ok = True
@@ -1134,17 +1161,15 @@ class WeChatBotTests(unittest.IsolatedAsyncioTestCase):
 
         class _Session:
             def __init__(self, *args, **kwargs):
-                pass
+                timeouts.append(kwargs["timeout"].total)
 
             async def __aenter__(self):
                 return self
 
             async def __aexit__(self, exc_type, exc, tb):
-                closed.append(self)
                 return False
 
             def post(self, url, *args, **kwargs):
-                requests.append((self, kwargs.get("timeout")))
                 captured_urls.append(str(url))
                 return _Response()
 
@@ -1175,11 +1200,7 @@ class WeChatBotTests(unittest.IsolatedAsyncioTestCase):
             messages,
         )
         self.assertEqual([url.rsplit("/", 1)[1] for url in captured_urls], ["notifystart", "notifystop"])
-        (start, start_timeout), (stop, stop_timeout) = requests
-        self.assertIs(start, stop)
-        self.assertEqual(closed.count(stop), 1)
-        self.assertEqual(start_timeout.total, 10)
-        self.assertEqual(stop_timeout.total, 1.5)
+        self.assertEqual(timeouts, [10, 1.5])
         for url in captured_urls:
             self.assertIn("/ilink/bot/", url, url)
             self.assertNotIn("getLoginStatus", url)

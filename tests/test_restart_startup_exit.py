@@ -835,7 +835,7 @@ def test_worker_lazy_import_static_guard_rejects_unpreloaded_import(tmp_path):
     ), violations
 
 
-@pytest.mark.parametrize("module", ["core.controller", "vibe.ui_server", "modules.im.wechat"])
+@pytest.mark.parametrize("module", ["core.controller", "vibe.ui_server"])
 def test_optional_imports_are_cold_until_first_use(tmp_path, module):
     _child(tmp_path, """
         __import__(sys.argv[2])
@@ -847,9 +847,6 @@ def test_optional_imports_are_cold_until_first_use(tmp_path, module):
             assert ANTIGRAVITY_AUTH_MODES is auth.ANTIGRAVITY_AUTH_MODES
             assert resolve_antigravity_cli_path is auth.resolve_antigravity_cli_path
             from core.audio_asr import aiohttp
-            assert aiohttp is sys.modules['aiohttp']
-        elif sys.argv[2] == 'modules.im.wechat':
-            from modules.im.wechat_api import aiohttp
             assert aiohttp is sys.modules['aiohttp']
         else:
             from vibe.ui_server import ClientSession

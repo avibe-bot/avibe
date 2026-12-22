@@ -7,20 +7,16 @@ auth/QR status endpoints are GET; QR issuance is POST.
 Ported from the TypeScript reference implementation.
 """
 
-from __future__ import annotations
-
 import asyncio
-from contextlib import nullcontext
 import base64
 import logging
 import re
 import struct
 import uuid
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional
 from urllib.parse import quote, urljoin
 
-if TYPE_CHECKING:
-    import aiohttp
+import aiohttp
 
 from .base import SendRejected
 
@@ -62,8 +58,8 @@ UPLOAD_MEDIA_VOICE = 4
 DEFAULT_LONG_POLL_TIMEOUT_MS = 35_000
 DEFAULT_LONG_POLL_TIMEOUT_GRACE_MS = 5_000
 DEFAULT_API_TIMEOUT_MS = 15_000
-NOTIFY_STOP_TIMEOUT_MS = 1_500
 DEFAULT_CONFIG_TIMEOUT_MS = 10_000
+NOTIFY_STOP_TIMEOUT_MS = 1_500
 DEFAULT_QR_FETCH_TIMEOUT_MS = 30_000
 
 # WeChat's iLink gateway validates the client metadata against the OpenClaw
@@ -142,22 +138,12 @@ def _build_headers(token: Optional[str] = None, body_bytes: Optional[bytes] = No
 # ---------------------------------------------------------------------------
 
 
-def __getattr__(name: str) -> Any:
-    # Preserve the module-level patch point without loading HTTP on import.
-    if name == "aiohttp":
-        import aiohttp
-
-        return aiohttp
-    raise AttributeError(name)
-
-
 async def _api_fetch(
     base_url: str,
     endpoint: str,
     body: dict,
     token: Optional[str] = None,
     timeout_ms: int = DEFAULT_API_TIMEOUT_MS,
-    *, session: Optional[aiohttp.ClientSession] = None,
 ) -> dict:
     """Common POST wrapper: POST JSON to a Weixin API endpoint.
 
@@ -172,15 +158,11 @@ async def _api_fetch(
     body_bytes = body_str.encode("utf-8")
     headers = _build_headers(token=token, body_bytes=body_bytes)
 
-    import aiohttp
-
     timeout = aiohttp.ClientTimeout(total=timeout_ms / 1000.0)
     logger.debug("POST %s body_bytes=%d", url, len(body_bytes))
 
-    client = nullcontext(session) if session is not None else aiohttp.ClientSession(timeout=timeout)
-    options = {"timeout": timeout} if session is not None else {}
-    async with client as http:
-        async with http.post(url, data=body_bytes, headers=headers, **options) as resp:
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.post(url, data=body_bytes, headers=headers) as resp:
             raw_text = await resp.text()
             logger.debug(
                 "%s status=%d response_chars=%d",
@@ -204,7 +186,6 @@ async def get_updates(
     token: str,
     get_updates_buf: str = "",
     timeout_ms: int = DEFAULT_LONG_POLL_TIMEOUT_MS,
-    *, session: Optional[aiohttp.ClientSession] = None,
 ) -> dict:
     """Long-poll ``getUpdates``.
 
@@ -226,8 +207,6 @@ async def get_updates(
     body_bytes = body_str.encode("utf-8")
     headers = _build_headers(token=token, body_bytes=body_bytes)
 
-    import aiohttp
-
     timeout = aiohttp.ClientTimeout(total=(timeout_ms + DEFAULT_LONG_POLL_TIMEOUT_GRACE_MS) / 1000.0)
     logger.debug(
         "get_updates: POST %s timeout=%dms buf_len=%d",
@@ -237,10 +216,8 @@ async def get_updates(
     )
 
     try:
-        client = nullcontext(session) if session is not None else aiohttp.ClientSession(timeout=timeout)
-        options = {"timeout": timeout} if session is not None else {}
-        async with client as http:
-            async with http.post(url, data=body_bytes, headers=headers, **options) as resp:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(url, data=body_bytes, headers=headers) as resp:
                 raw_text = await resp.text()
                 logger.debug(
                     "getUpdates: status=%d response_chars=%d",
@@ -269,7 +246,6 @@ async def send_message(
     to_user_id: str,
     context_token: str,
     item_list: List[Dict[str, Any]],
-    *, session: Optional[aiohttp.ClientSession] = None,
 ) -> dict:
     """Send a single message downstream.
 
@@ -302,7 +278,6 @@ async def send_message(
         "ilink/bot/sendmessage",
         msg,
         token=token,
-        session=session,
         timeout_ms=DEFAULT_API_TIMEOUT_MS,
     )
 
@@ -311,7 +286,6 @@ async def get_upload_url(
     base_url: str,
     token: str,
     params: Dict[str, Any],
-    *, session: Optional[aiohttp.ClientSession] = None,
 ) -> dict:
     """Get a pre-signed CDN upload URL for a file.
 
@@ -328,7 +302,6 @@ async def get_upload_url(
         "ilink/bot/getuploadurl",
         params,
         token=token,
-        session=session,
         timeout_ms=DEFAULT_API_TIMEOUT_MS,
     )
 
@@ -338,7 +311,6 @@ async def get_config(
     token: str,
     ilink_user_id: str,
     context_token: Optional[str] = None,
-    *, session: Optional[aiohttp.ClientSession] = None,
 ) -> dict:
     """Fetch bot config (includes ``typing_ticket``) for a given user.
 
@@ -353,7 +325,6 @@ async def get_config(
         "ilink/bot/getconfig",
         body,
         token=token,
-        session=session,
         timeout_ms=DEFAULT_CONFIG_TIMEOUT_MS,
     )
 
@@ -364,7 +335,6 @@ async def send_typing(
     ilink_user_id: str,
     typing_ticket: str,
     status: int = TYPING_START,
-    *, session: Optional[aiohttp.ClientSession] = None,
 ) -> dict:
     """Send a typing indicator to a user.
 
@@ -384,7 +354,6 @@ async def send_typing(
         "ilink/bot/sendtyping",
         body,
         token=token,
-        session=session,
         timeout_ms=DEFAULT_CONFIG_TIMEOUT_MS,
     )
 
@@ -392,7 +361,6 @@ async def send_typing(
 async def notify_start(
     base_url: str,
     token: str,
-    *, session: Optional[aiohttp.ClientSession] = None,
 ) -> dict:
     """Notify the iLink server that this WeChat client is starting."""
     return await _api_fetch(
@@ -400,7 +368,6 @@ async def notify_start(
         "ilink/bot/msg/notifystart",
         {},
         token=token,
-        session=session,
         timeout_ms=DEFAULT_CONFIG_TIMEOUT_MS,
     )
 
@@ -408,7 +375,6 @@ async def notify_start(
 async def notify_stop(
     base_url: str,
     token: str,
-    *, session: Optional[aiohttp.ClientSession] = None,
 ) -> dict:
     """Notify the iLink server that this WeChat client is stopping."""
     return await _api_fetch(
@@ -416,7 +382,6 @@ async def notify_stop(
         "ilink/bot/msg/notifystop",
         {},
         token=token,
-        session=session,
         timeout_ms=NOTIFY_STOP_TIMEOUT_MS,
     )
 
@@ -448,8 +413,6 @@ async def get_bot_qrcode(
     logger.info("Fetching QR code from: %s", url)
 
     body = json.dumps({"local_token_list": local_token_list or []}).encode("utf-8")
-    import aiohttp
-
     timeout = aiohttp.ClientTimeout(total=timeout_ms / 1000.0)
     async with aiohttp.ClientSession(timeout=timeout) as session:
         async with session.post(url, data=body, headers=_build_headers(body_bytes=body)) as resp:
@@ -485,8 +448,6 @@ async def get_qrcode_status(
     if verify_code:
         url += f"&verify_code={quote(verify_code, safe='')}"
     headers = _build_common_headers()
-
-    import aiohttp
 
     timeout = aiohttp.ClientTimeout(total=timeout_ms / 1000.0)
     logger.debug("Long-poll QR status from: %s", url)

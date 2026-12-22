@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 from urllib.parse import quote, urlparse
 
-from modules.im.wechat_api import __getattr__ as __getattr__  # lazy aiohttp patch point
+import aiohttp
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.padding import PKCS7
 
@@ -240,8 +240,6 @@ async def upload_buffer_to_cdn(
     download_param: Optional[str] = None
     last_error: Optional[Exception] = None
 
-    import aiohttp
-
     timeout = aiohttp.ClientTimeout(total=60)
     async with aiohttp.ClientSession(timeout=timeout) as session:
         for attempt in range(1, _UPLOAD_MAX_RETRIES + 1):
@@ -390,8 +388,6 @@ async def download_and_decrypt(
     url = _build_cdn_download_url(cdn_base_url, encrypted_query_param)
     logger.debug("CDN download: GET %s", sanitize_endpoint_text(url))
 
-    import aiohttp
-
     timeout = aiohttp.ClientTimeout(total=60)
     async with aiohttp.ClientSession(timeout=timeout) as session:
         async with session.get(url) as resp:
@@ -426,8 +422,6 @@ async def download_and_decrypt_to_path(
         target.parent.mkdir(parents=True, exist_ok=True)
         target.unlink(missing_ok=True)
     ciphertext_limit = aes_ecb_padded_size(max_bytes) if max_bytes is not None else None
-    import aiohttp
-
     timeout = aiohttp.ClientTimeout(total=timeout_seconds)
     cipher = Cipher(algorithms.AES(key), modes.ECB())
     decryptor = cipher.decryptor()
@@ -492,8 +486,6 @@ async def download_plain_to_path(
     if target_fd is None:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.unlink(missing_ok=True)
-    import aiohttp
-
     timeout = aiohttp.ClientTimeout(total=timeout_seconds)
     total = 0
     try:
@@ -537,8 +529,6 @@ async def download_plain(
 
     url = _build_cdn_download_url(cdn_base_url, encrypted_query_param)
     logger.debug("CDN plain download: GET %s", sanitize_endpoint_text(url))
-
-    import aiohttp
 
     timeout = aiohttp.ClientTimeout(total=60)
     async with aiohttp.ClientSession(timeout=timeout) as session:

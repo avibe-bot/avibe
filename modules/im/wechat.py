@@ -15,10 +15,9 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set
+from typing import Any, Callable, Dict, List, Optional, Set
 
-if TYPE_CHECKING:
-    import aiohttp
+import aiohttp
 import base64
 
 from .base import (
@@ -36,7 +35,6 @@ from core.live_database_files import DatabaseReadDenied
 from vibe.i18n import t as i18n_t
 from vibe.proxy import resolve_proxy
 from modules.im import wechat_api as _wechat_api_mod
-from modules.im.wechat_api import __getattr__ as __getattr__  # lazy aiohttp patch point
 from modules.im import wechat_cdn as _wechat_cdn_mod
 from modules.im.message_facts import (
     is_original_human_wechat_attachment,
@@ -110,6 +108,7 @@ _SHORT_RETRY_SECONDS = 2
 _LONG_RETRY_SECONDS = 30
 _MAX_CONSECUTIVE_FAILURES = 3
 _RECEIVE_DRAIN_SECONDS = 1.5  # Inside MultiIMClient's two-second thread join.
+_SHUTDOWN_WAIT_SECONDS = _RECEIVE_DRAIN_SECONDS + _wechat_api_mod.NOTIFY_STOP_TIMEOUT_MS / 1000 + 0.5
 _MAX_RECEIVE_ATTEMPTS = 5  # 2 + 4 + 8 + 16 seconds for transient failures before skipping one item.
 _DEDUP_SET_MAX = 1000
 
@@ -190,13 +189,6 @@ class WeChatConfig(BaseIMConfig):
 # ---------------------------------------------------------------------------
 
 
-def _session_options(session: Optional["aiohttp.ClientSession"]) -> dict[str, Any]:
-    # Preserve the standalone API signature when no transport pool is available.
-    if session is None or getattr(session, "closed", False):
-        return {}
-    return {"session": session}
-
-
 class _WeChatAPI:
     """Thin async wrapper delegating to the ``wechat_api`` module.
 
@@ -215,7 +207,6 @@ class _WeChatAPI:
         sync_buf: str,
         timeout_ms: int = _POLL_TIMEOUT_MS,
         proxy: Optional[str] = None,
-        *, session: Optional["aiohttp.ClientSession"] = None,
     ) -> dict:
         """Long-poll for new messages."""
         return await _wechat_api_mod.get_updates(
@@ -223,7 +214,6 @@ class _WeChatAPI:
             token,
             sync_buf,
             timeout_ms=timeout_ms,
-            **_session_options(session),
         )
 
     async def send_message(
@@ -234,7 +224,6 @@ class _WeChatAPI:
         context_token: str,
         item_list: List[Dict[str, Any]],
         proxy: Optional[str] = None,
-        *, session: Optional["aiohttp.ClientSession"] = None,
     ) -> dict:
         """Send a message (one or more items) to a user."""
         return await _wechat_api_mod.send_message(
@@ -243,7 +232,6 @@ class _WeChatAPI:
             to_user_id,
             context_token,
             item_list,
-            **_session_options(session),
         )
 
     async def send_typing(
@@ -254,7 +242,6 @@ class _WeChatAPI:
         typing_ticket: str,
         status: int = _wechat_api_mod.TYPING_START,
         proxy: Optional[str] = None,
-        *, session: Optional["aiohttp.ClientSession"] = None,
     ) -> bool:
         """Send a typing indicator (best-effort)."""
         try:
@@ -264,7 +251,6 @@ class _WeChatAPI:
                 to_user_id,
                 typing_ticket,
                 status=status,
-                **_session_options(session),
             )
             _raise_if_wechat_api_error(resp, "send_typing")
             return True
@@ -278,7 +264,6 @@ class _WeChatAPI:
         ilink_user_id: str,
         context_token: Optional[str] = None,
         proxy: Optional[str] = None,
-        *, session: Optional["aiohttp.ClientSession"] = None,
     ) -> dict:
         """Fetch per-user WeChat bot config."""
 
@@ -287,7 +272,6 @@ class _WeChatAPI:
             token,
             ilink_user_id,
             context_token=context_token,
-            **_session_options(session),
         )
 
 
@@ -303,7 +287,7 @@ class _WeChatCDN:
     """Thin async wrapper around iLink CDN upload/download."""
 
     def __init__(self, timeout_total: int = 120):
-        self._timeout_total = timeout_total
+        self._timeout = aiohttp.ClientTimeout(total=timeout_total)
 
     async def upload_file_to_cdn(
         self,
@@ -446,6 +430,7 @@ class WeChatBot(BaseIMClient):
 
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._stop_event: Optional[asyncio.Event] = None
+        self._stopped: Optional[Future[None]] = None
         self._poll_task: Optional[asyncio.Task] = None
         self._draining_poll = False
         self._message_callback_tasks: Set[asyncio.Task[Any]] = set()
@@ -464,9 +449,6 @@ class WeChatBot(BaseIMClient):
         self._poll_timeout_ms: int = _POLL_TIMEOUT_MS
         self._session_expired_logged: bool = False
         self._connection_notified: bool = False
-        self._session: Optional["aiohttp.ClientSession"] = None
-        self._poll_session: Optional["aiohttp.ClientSession"] = None
-        self._stopped: Optional[Future[None]] = None
 
         # Injected collaborators (set by controller)
         self.settings_manager: Any = None
@@ -663,7 +645,6 @@ class WeChatBot(BaseIMClient):
                 context_token,
                 item_list,
                 proxy=self._proxy_url,
-                **self._session_kwargs(),
             )
             code = _get_wechat_error_code(resp)
             if _is_session_expired_code(code):
@@ -769,7 +750,6 @@ class WeChatBot(BaseIMClient):
             user_id,
             context_token=context_token or None,
             proxy=self._proxy_url,
-            **self._session_kwargs(),
         )
         _raise_if_wechat_api_error(resp, "get_config")
 
@@ -803,7 +783,6 @@ class WeChatBot(BaseIMClient):
             typing_ticket,
             status=_wechat_api_mod.TYPING_START,
             proxy=self._proxy_url,
-            **self._session_kwargs(),
         )
         if not ok:
             self._typing_tickets.pop((user_id, context_token), None)
@@ -831,7 +810,6 @@ class WeChatBot(BaseIMClient):
             typing_ticket,
             status=_wechat_api_mod.TYPING_CANCEL,
             proxy=self._proxy_url,
-            **self._session_kwargs(),
         )
         if not ok:
             self._typing_tickets.pop((user_id, context_token), None)
@@ -896,7 +874,6 @@ class WeChatBot(BaseIMClient):
                 context_token,
                 item_list,
                 proxy=self._proxy_url,
-                **self._session_kwargs(),
             )
             if _is_session_expired_code(_get_wechat_error_code(resp)):
                 self._mark_session_expired(_get_wechat_error_code(resp))
@@ -954,7 +931,6 @@ class WeChatBot(BaseIMClient):
                 context_token,
                 item_list,
                 proxy=self._proxy_url,
-                **self._session_kwargs(),
             )
             if _is_session_expired_code(_get_wechat_error_code(resp)):
                 self._mark_session_expired(_get_wechat_error_code(resp))
@@ -1012,7 +988,6 @@ class WeChatBot(BaseIMClient):
                 context_token,
                 item_list,
                 proxy=self._proxy_url,
-                **self._session_kwargs(),
             )
             if _is_session_expired_code(_get_wechat_error_code(resp)):
                 self._mark_session_expired(_get_wechat_error_code(resp))
@@ -1116,12 +1091,6 @@ class WeChatBot(BaseIMClient):
     # Run / shutdown
     # ------------------------------------------------------------------
 
-    def _session_kwargs(self, *, poll: bool = False) -> dict[str, Any]:
-        # Controller-loop sends must never borrow the transport loop's pool.
-        if asyncio.get_running_loop() is not self._loop:
-            return {}
-        return _session_options(self._poll_session if poll else self._session)
-
     async def _notify_connection_state(self, action: str) -> None:
         """Best-effort online-state notification for the iLink gateway."""
         if not self.config.bot_token:
@@ -1130,15 +1099,13 @@ class WeChatBot(BaseIMClient):
             if action == "start":
                 if self._connection_notified:
                     return
-                notify = _wechat_api_mod.notify_start
+                resp = await _wechat_api_mod.notify_start(self.config.base_url, self.config.bot_token)
             elif action == "stop":
                 if not self._connection_notified:
                     return
-                self._connection_notified = False
-                notify = _wechat_api_mod.notify_stop
+                resp = await _wechat_api_mod.notify_stop(self.config.base_url, self.config.bot_token)
             else:
                 raise ValueError(f"unknown WeChat notify action: {action}")
-            resp = await notify(self.config.base_url, self.config.bot_token, **self._session_kwargs())
             _raise_if_wechat_api_error(resp, f"notify_{action}")
             self._connection_notified = action == "start"
         except Exception as exc:
@@ -1164,7 +1131,13 @@ class WeChatBot(BaseIMClient):
         """Async startup + poll loop until ``stop()`` is signalled."""
         self._loop = asyncio.get_running_loop()
         self._stop_event = asyncio.Event()
+        stopped = self._stopped = Future()
+        try:
+            await self._run_transport()
+        finally:
+            stopped.set_result(None)
 
+    async def _run_transport(self) -> None:
         # Notify on_ready callback (starts UI server even without token)
         if self._on_ready:
             try:
@@ -1185,34 +1158,21 @@ class WeChatBot(BaseIMClient):
             "WeChat bot starting poll loop; session health is reported by the first poll"
         )
 
-        import aiohttp
+        await self._notify_connection_state("start")
 
-        # Cancelling an outstanding long poll discards its connection. Keep
-        # that traffic separate so it can't consume the idle control socket.
-        stopped = self._stopped = Future()
+        # Start poll loop as a background task
+        self._draining_poll = False
+        self._poll_task = asyncio.create_task(self._poll_loop())
+
+        logger.info("WeChat bot started, entering poll loop")
+
         try:
-            async with (
-                aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar(),
-                                      connector=aiohttp.TCPConnector(keepalive_timeout=75)) as control,
-                aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar()) as poll,
-            ):
-                self._session, self._poll_session = control, poll
-                try:
-                    await self._notify_connection_state("start")
-                    self._draining_poll = False
-                    self._poll_task = asyncio.create_task(self._poll_loop())
-                    logger.info("WeChat bot started, entering poll loop")
-                    await self._stop_event.wait()
-                finally:
-                    try:
-                        drain_started = time.monotonic()
-                        await self._stop_poll()
-                        notify_started = time.monotonic()
-                        await self._notify_connection_state("stop")
-                    finally:
-                        self._session = self._poll_session = None
+            await self._stop_event.wait()
         finally:
-            stopped.set_result(None)
+            drain_started = time.monotonic()
+            await self._stop_poll()
+            notify_started = time.monotonic()
+            await self._notify_connection_state("stop")
         logger.info(
             "Shutdown phase=wechat_stop drain_ms=%d notify_stop_ms=%d",
             round((notify_started - drain_started) * 1000), round((time.monotonic() - notify_started) * 1000),
@@ -1221,12 +1181,14 @@ class WeChatBot(BaseIMClient):
 
     def stop(self) -> None:
         """Signal the bot to stop."""
-        if self._stop_event is None:
+        loop, event = self._loop, self._stop_event
+        if event is None or loop is None or not loop.is_running():
             return
-        if self._loop and self._loop.is_running():
-            self._loop.call_soon_threadsafe(self._stop_event.set)
-        else:
-            self._stop_event.set()
+        try:
+            loop.call_soon_threadsafe(event.set)
+        except RuntimeError:
+            if not loop.is_closed():  # The loop may have closed after is_running().
+                raise
 
     async def _stop_poll(self) -> None:
         task = self._poll_task
@@ -1239,11 +1201,14 @@ class WeChatBot(BaseIMClient):
     async def shutdown(self) -> None:
         """Best-effort async shutdown for platform resources."""
         self.stop()
-        if self._stopped is not None:
-            # The transport loop owns the drain, stop POST and pool teardown.
-            await asyncio.shield(asyncio.wrap_future(self._stopped))
-        else:
-            await self._notify_connection_state("stop")
+        stopped, loop = self._stopped, self._loop
+        if stopped is not None and not stopped.done() and loop is not None and loop.is_running():
+            # Only the transport drains polling and notifies iLink. A caller
+            # giving up must not cancel the transport's completion signal.
+            try:
+                await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(stopped)), _SHUTDOWN_WAIT_SECONDS)
+            except asyncio.TimeoutError:
+                logger.warning("WeChat transport did not stop within %.1f seconds", _SHUTDOWN_WAIT_SECONDS)
         # Persist sync buffer so we don't re-process old messages on restart
         self._save_sync_buf()
 
@@ -1289,7 +1254,6 @@ class WeChatBot(BaseIMClient):
                     self._sync_buf,
                     timeout_ms=self._poll_timeout_ms,
                     proxy=self._proxy_url,
-                    **self._session_kwargs(poll=True),
                 )
 
                 errcode = _get_updates_error_code(resp)
