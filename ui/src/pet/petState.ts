@@ -197,7 +197,9 @@ export const latestExchange = (
   }
   const botMessages = transcript.filter(isBotMessage);
   const agentResults = transcript.filter(isAgentResult);
-  const unreadResults = agentResults.filter((message) => message.read_at === null);
+  const unreadResults = agentResults.filter(
+    (message) => message.read_at === null && !isWithdrawnBotMessage(message),
+  );
   const lastBot = botMessages[botMessages.length - 1] ?? null;
   // Only a promoted result: any other result before the latest input keeps
   // being shown after it, as before.
@@ -212,12 +214,13 @@ export const latestExchange = (
   const unreadComplete = unreadResults.length === 0
     ? unreadCount <= 0 || !hasOlder
     : !hasOlder || (agentResults[0].read_at !== null && unreadResults.length >= unreadCount);
-  // A withdrawn latest Bot message (plain `result` or successor) has no words:
-  // show nothing rather than an empty bubble or an older superseded reply.
-  if (lastBot && isWithdrawnBotMessage(lastBot)) {
-    return { user, results: [], unreadComplete, answersEarlierInput: false };
-  }
   if (unreadResults.length === 0) {
+    // When nothing is unread and the latest Bot message is withdrawn (plain
+    // `result` or successor), show nothing rather than an empty bubble or an
+    // older superseded reply.
+    if (lastBot && isWithdrawnBotMessage(lastBot)) {
+      return { user, results: [], unreadComplete, answersEarlierInput: false };
+    }
     const shown = lastBot ? [lastBot] : [];
     return {
       user,
@@ -226,10 +229,10 @@ export const latestExchange = (
       answersEarlierInput: answersEarlierInput(shown),
     };
   }
-  // When a non-withdrawn successor sits after the newest unread `result`, show
-  // it as the latest message without counting it as unread.
-  const lastUnreadResult = unreadResults[unreadResults.length - 1];
-  const shown = lastBot && isRevisionSuccessor(lastBot) && transcript.indexOf(lastBot) > transcript.indexOf(lastUnreadResult)
+  // When a non-withdrawn successor is the latest Bot message, append it as the
+  // latest shown message without counting it as unread. A withdrawn successor
+  // is not appended so earlier unread `result` rows remain visible and markable.
+  const shown = lastBot && isRevisionSuccessor(lastBot) && !isWithdrawnBotMessage(lastBot)
     ? [...unreadResults, lastBot]
     : unreadResults;
   return { user, results: shown, unreadComplete, answersEarlierInput: answersEarlierInput(shown) };

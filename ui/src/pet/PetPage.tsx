@@ -935,6 +935,7 @@ const PetSurface: React.FC = () => {
     && !data.running
     && !failure
     && exchange.results.length === 0
+    && exchange.unreadComplete
     && !uncertain
     && !queued
     && vaultRequests.length === 0
@@ -1013,8 +1014,8 @@ const PetSurface: React.FC = () => {
     if (turnReply) setReplyUnreadDotClearedFor(turnReply.id);
     setDetailOpen(false);
     void setPanel(false);
-    const lastUnread = exchange.results.at(-1);
-    if (binding && lastUnread && isAgentResult(lastUnread) && lastUnread.read_at === null && exchange.unreadComplete) {
+    const lastUnread = exchange.results.filter(isAgentResult).at(-1);
+    if (binding && lastUnread?.read_at === null && exchange.unreadComplete) {
       void inbox.markRead(binding, lastUnread.id);
     }
     if (!binding) {

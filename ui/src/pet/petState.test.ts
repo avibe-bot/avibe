@@ -318,14 +318,45 @@ describe('revision_successor and withdrawn messages in Pet state', () => {
     expect(openQuickReplies([restored, user('Old B'), out])).toBeNull();
   });
 
-  it('does not let a successor satisfy unread counts, and surfaces the successor ahead of an unread earlier result', () => {
+  it('does not let a successor satisfy unread counts, and surfaces the successor ahead of an unread earlier result (read_at null and read_at set)', () => {
     const unreadEarlier = result({ id: 'm1', text: 'Older unread', read_at: null });
-    const succ = successor({ text: 'Newer split words', read_at: null });
+    const succNullRead = successor({ text: 'Newer split words', read_at: null });
 
     // Unread completeness still sees only 1 unread `result` against unreadCount=2.
-    const ex = latestExchange([unreadEarlier, user('late'), succ], true, 2);
-    expect(ex.unreadComplete).toBe(false);
-    expect(ex.results.at(-1)).toBe(succ);
+    const exNull = latestExchange([unreadEarlier, user('late'), succNullRead], true, 2);
+    expect(exNull.unreadComplete).toBe(false);
+    expect(exNull.results).toEqual([unreadEarlier, succNullRead]);
+
+    // Server shape: successor carries `read_at` set, with an unread `result` before it.
+    const succReadSet = successor({
+      id: 'succ_read',
+      text: 'Server-shaped successor',
+      read_at: '2026-12-23T03:58:44Z',
+    });
+    const exReadSet = latestExchange([unreadEarlier, user('late'), succReadSet], false, 1);
+    expect(exReadSet.unreadComplete).toBe(true);
+    expect(exReadSet.results).toEqual([unreadEarlier, succReadSet]);
+  });
+
+  it('keeps earlier unread results visible when the last row is a withdrawn result or withdrawn successor', () => {
+    const unreadEarlier = result({ id: 'r1', text: 'Still unread', read_at: null });
+    const withdrawnRes = result({
+      id: 'w_res',
+      text: '',
+      revision: 2,
+      withdrawn: true,
+      revised_at: '2026-12-23T04:13:00Z',
+    });
+    const withdrawnSucc = successor({
+      id: 'w_succ',
+      text: '',
+      withdrawn: true,
+      revised_at: '2026-12-23T04:13:36Z',
+      read_at: '2026-12-23T04:13:36Z',
+    });
+
+    expect(latestExchange([user(), unreadEarlier, withdrawnRes], false, 1).results).toEqual([unreadEarlier]);
+    expect(latestExchange([unreadEarlier, user('late'), withdrawnSucc], false, 1).results).toEqual([unreadEarlier]);
   });
 
   it('supersedes a successor once the Bot answers with a new result', () => {
@@ -343,13 +374,14 @@ describe('revision_successor and withdrawn messages in Pet state', () => {
       content: { quick_replies: ['Old button'] },
     });
 
-    // 1. Plain withdrawn `result` (switch on).
+    // 1. Plain withdrawn `result` (switch on), even if stale buttons remain in content.
     const withdrawnResult = result({
       id: 'm_w_res',
       text: '',
       revision: 2,
       withdrawn: true,
       revised_at: '2026-12-23T04:13:00Z',
+      content: { quick_replies: ['Stale button'] },
     });
     expect(latestExchange([olderWithButtons, withdrawnResult], false, 0).results).toEqual([]);
     expect(openQuickReplies([olderWithButtons, withdrawnResult])).toBeNull();

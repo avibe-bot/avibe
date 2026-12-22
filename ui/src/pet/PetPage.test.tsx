@@ -2393,6 +2393,131 @@ describe('desktop mini v2 interaction contract', () => {
     await waitFor(() => expect(document.querySelector('.pet-mini-slot.is-open')).toBeNull());
   });
 
+  it('keeps an earlier unread result shown and marked read when the last row is a withdrawn result or withdrawn successor', async () => {
+    reviseLatest = true;
+    const u = message('u_keep', 'S', { author: 'user', type: 'user', text: 'hi' });
+    const unreadR1 = message('r1_unread', 'S', { text: 'Still unread reply', read_at: null });
+    const withdrawnRes = message('w_last', 'S', {
+      text: '',
+      revision: 2,
+      withdrawn: true,
+      revised_at: '2026-12-23T04:13:00Z',
+      content: {},
+    });
+    const withdrawnSucc = message('sw_last', 'S', {
+      type: 'output',
+      revision_successor: true,
+      withdrawn: true,
+      revised_at: '2026-12-23T04:13:36Z',
+      read_at: '2026-12-23T04:13:36Z',
+      text: '',
+      content: {},
+    });
+
+    // 1. Withdrawn `result` after an unread `result` -> unread `result` is shown and marked read.
+    tails.S = [u, unreadR1, withdrawnRes];
+    unreadBySession = { S: 1 };
+    mainSession('S');
+    const v1 = render(<PetPage />);
+    await showDetail();
+    await waitFor(() =>
+      expect(document.querySelector('.pet-mini-detail-result')?.textContent).toContain('Still unread reply'),
+    );
+    await waitFor(() => expect(markRead).toHaveBeenCalledWith('S', 'r1_unread'));
+    v1.unmount();
+
+    // 2. Withdrawn successor after an unread `result` -> unread `result` is shown and marked read.
+    markRead.mockClear();
+    tails.S = [unreadR1, u, withdrawnSucc];
+    unreadBySession = { S: 1 };
+    mainSession('S');
+    const v2 = render(<PetPage />);
+    await showDetail();
+    await waitFor(() =>
+      expect(document.querySelector('.pet-mini-detail-result')?.textContent).toContain('Still unread reply'),
+    );
+    await waitFor(() => expect(markRead).toHaveBeenCalledWith('S', 'r1_unread'));
+    v2.unmount();
+  });
+
+  it('double-click marks the last unread result before a server-shaped successor (read_at set) and never marks a read_at:null successor', async () => {
+    const { petBridge } = await import('./petBridge');
+    const openSpy = vi.spyOn(petBridge, 'open').mockResolvedValue();
+    try {
+      reviseLatest = true;
+      const u = message('u_dbl', 'S', { author: 'user', type: 'user', text: 'late' });
+      // 1. [unread result, his reply, server-shaped successor with read_at set]: double-click marks the unread result.
+      const unreadR1 = message('r1_dbl', 'S', { text: 'Unread earlier', read_at: null });
+      const serverSucc = message('s_dbl_read', 'S', {
+        type: 'output',
+        revision_successor: true,
+        text: 'Newer server successor',
+        read_at: '2026-12-23T03:58:44Z',
+      });
+      tails.S = [unreadR1, u, serverSucc];
+      unreadBySession = { S: 1 };
+      mainSession('S');
+      const v1 = render(<PetPage />);
+      await waitFor(() => expect(api.listSessionMessages).toHaveBeenCalled());
+      await userEvent.dblClick(screen.getByLabelText('pet.recentTurns'));
+      await waitFor(() => expect(markRead).toHaveBeenCalledWith('S', 'r1_dbl'));
+      v1.unmount();
+
+      // 2. [read result, his reply, successor with read_at: null]: double-click must NOT mark the successor read.
+      markRead.mockClear();
+      tails.S = [
+        message('r0_read', 'S', { text: 'Already read' }),
+        u,
+        message('s_dbl_null', 'S', {
+          type: 'output',
+          revision_successor: true,
+          text: 'Null-read successor',
+          read_at: null,
+        }),
+      ];
+      unreadBySession = {};
+      mainSession('S');
+      const v2 = render(<PetPage />);
+      await waitFor(() => expect(api.listSessionMessages).toHaveBeenCalled());
+      await userEvent.dblClick(screen.getByLabelText('pet.recentTurns'));
+      await waitFor(() => expect(openSpy).toHaveBeenCalled());
+      expect(markRead).not.toHaveBeenCalled();
+      v2.unmount();
+    } finally {
+      openSpy.mockRestore();
+    }
+  });
+
+  it('keeps the history drawer open with pet.moreInAvibe when unread rows lie past the loaded tail and the latest row is withdrawn', async () => {
+    reviseLatest = true;
+    const rows = [
+      message('r0_read', 'S', { text: 'Read row' }),
+      message('u_tail', 'S', { author: 'user', type: 'user', text: 'hi' }),
+      message('w_tail', 'S', {
+        text: '',
+        revision: 2,
+        withdrawn: true,
+        revised_at: '2026-12-23T04:13:00Z',
+        content: {},
+      }),
+    ];
+    tails.S = rows;
+    unreadBySession = { S: 1 };
+    const origList = api.listSessionMessages.getMockImplementation();
+    api.listSessionMessages.mockImplementation(
+      async () => ({ messages: rows, next_before_id: 'older_cursor', has_more: true }) as never,
+    );
+    try {
+      mainSession('S');
+      render(<PetPage />);
+      await showDetail();
+      expect(await screen.findByText('pet.moreInAvibe')).toBeTruthy();
+      expect(document.querySelector('.pet-mini-detail-result')).toBeNull();
+    } finally {
+      if (origList) api.listSessionMessages.mockImplementation(origList);
+    }
+  });
+
   it('keeps quick replies behind the same uncertain-send lock as typed input', async () => {
     tails.S = [message('u', 'S', { author: 'user', type: 'user' }), message('q1', 'S', { content: { quick_replies: ['Yes', 'No'] } })];
     api.sendSessionMessage.mockRejectedValueOnce(new Error('connection lost'));
