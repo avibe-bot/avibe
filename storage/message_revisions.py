@@ -98,6 +98,10 @@ def optional(conn: Connection, *, invalidate: str | None = None):
         with conn.begin_nested():
             yield
     except Exception as exc:
+        # SQLite can roll back the entire transaction, not just this savepoint.
+        # SQLAlchemy's outer transaction object can still look active then.
+        if not conn.connection.driver_connection.in_transaction:
+            raise
         # SQLite exceptions can contain the message text and model payload.
         log = logging.getLogger(__name__)
         log.warning('Optional revision bookkeeping failed: %s', type(exc).__name__)
@@ -108,6 +112,8 @@ def optional(conn: Connection, *, invalidate: str | None = None):
                         revision=NULL, reason=NULL, attempt_fence=NULL, revising_until=NULL WHERE session_id=?''',
                         (invalidate,))
             except Exception as fault:
+                if not conn.connection.driver_connection.in_transaction:
+                    raise
                 log.warning('Revision invalidation failed: %s', type(fault).__name__)
 
 

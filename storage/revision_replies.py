@@ -302,9 +302,11 @@ def _successor(conn, split, at, user_id=None, ordinal=0):
 
 
 def _owns_unanswered_head(conn, split):
-    # A second reply shares the fence. Keep both button checks too: a tap
-    # while disabled leaves no shared marker and its ACK may still be pending.
-    return conn.exec_driver_sql('''
+    from storage.messages_service import TRANSCRIPT_TYPES
+
+    # Accepted input from any route protects the display. A queued owner
+    # reply shares the fence; disabled taps still need the choice/ACK guards.
+    return conn.exec_driver_sql(f'''
         SELECT 1 FROM message_revision_heads h JOIN messages m ON m.id=h.message_id AND m.session_id=h.session_id
         WHERE h.session_id=? AND h.message_id=? AND h.freeze_delivery_id=? AND h.state IN ('live','withdrawn')
           AND h.reason IS NULL AND json_extract(m.content_json,'$.quick_reply_chosen') IS NULL
@@ -313,7 +315,13 @@ def _owns_unanswered_head(conn, split):
               WHERE a.session_id=h.session_id AND a.request_id=h.message_id AND a.delivery_id IS NOT NULL
                 AND d.state!='retired'
           )
-    ''', (split['session_id'], split['message_id'], split['delivery_id'])).first() is not None
+          AND NOT EXISTS (
+              SELECT 1 FROM messages later WHERE later.session_id=h.session_id
+                AND coalesce(later.delivered_at,later.created_at) >= coalesce(m.delivered_at,m.created_at)
+                AND (coalesce(later.delivered_at,later.created_at),later.id) > (coalesce(m.delivered_at,m.created_at),m.id)
+                AND later.type IN ({','.join('?' for _ in TRANSCRIPT_TYPES)})
+          )
+    ''', (split['session_id'], split['message_id'], split['delivery_id'], *TRANSCRIPT_TYPES)).first() is not None
 
 
 def _resume(conn, split):
