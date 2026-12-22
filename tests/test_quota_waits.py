@@ -1,6 +1,6 @@
 """Quota wait facts, the automatic Task admission bound and idle observation."""
 import asyncio
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 import json
 import sqlite3
@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 from apscheduler.events import EVENT_JOB_SUBMITTED, JobSubmissionEvent
-from sqlalchemy import select
+from sqlalchemy import event, select
 
 from core.scheduled_tasks import ScheduledTaskService, ScheduledTaskStore, TaskExecutionStore
 from core.services.who import Roster
@@ -210,6 +210,101 @@ def test_cron_fence_survives_pid_delivery_and_restart_and_records_due_once(store
     assert _fire(restarted, "daily", "follower")
     assert _fire(restarted, "daily", "extra") is None
     restarted.engine.dispose()
+
+
+@contextmanager
+def _fail_cron_read(store, policy, *, persistent=False, lose_writer=False, occupied=False):
+    with store.engine.begin() as conn:
+        _enable(conn)
+        session(conn, SID)
+    store.upsert_scheduled_task(dict(id="daily", session_id=SID, session_policy=policy, schedule_type="cron",
+                                     cron="* * * * *", prompt="private task", created_at=AT))
+    if occupied:
+        assert _fire(store, "daily", "prior")
+        with store.engine.begin() as conn:
+            conn.execute(agent_runs.update().where(agent_runs.c.id == "prior").values(status="running", pid=123))
+    attempts = []
+    restored = []
+
+    def before_begin(conn):
+        conn.exec_driver_sql("PRAGMA busy_timeout = 321")
+
+    def fail(conn, cursor, sql, params, *rest):
+        if "FROM agent_runs" not in sql or "definition_id =" not in sql or "FROM message_deliveries" not in sql:
+            return
+        raw = cursor.connection
+        attempts.append((conn.get_transaction(), raw.in_transaction, raw.execute("PRAGMA busy_timeout").fetchone()[0]))
+        if lose_writer:
+            raw.rollback()
+        if len(attempts) == 1:
+            raise sqlite3.OperationalError("database is locked")
+        if persistent:
+            raise sqlite3.OperationalError("private failure")
+
+    def before_commit(conn):
+        restored.append(conn.exec_driver_sql("PRAGMA busy_timeout").scalar_one())
+
+    event.listen(store.engine, "begin", before_begin)
+    event.listen(store.engine, "before_cursor_execute", fail)
+    event.listen(store.engine, "commit", before_commit)
+    try:
+        yield
+    finally:
+        event.remove(store.engine, "begin", before_begin)
+        event.remove(store.engine, "before_cursor_execute", fail)
+        event.remove(store.engine, "commit", before_commit)
+    assert len(attempts) == (1 if lose_writer else 2)
+    assert all(tx is attempts[0][0] and active and timeout <= 20 for tx, active, timeout in attempts)
+    assert restored == [321]
+
+
+@pytest.mark.parametrize("policy", ["existing", "create_per_run"])
+@pytest.mark.parametrize("persistent", [False, True])
+def test_hfr_161_cron_blocker_read_retries_once(store, policy, persistent, caplog):
+    with _fail_cron_read(store, policy, persistent=persistent):
+        result = _fire(store, "daily", "first", cron_due_at="2026-11-29T20:01:00+08:00")
+    assert bool(result) is not persistent
+    if persistent:
+        assert caplog.messages == ["Missed cron firing: blocker read failed for definition_id=daily due_at=2026-11-29T12:01:00+00:00"]
+        assert "private" not in caplog.text
+        assert _fire(store, "daily", "next", cron_due_at="2026-11-29T12:02:00Z")
+    else:
+        assert not caplog.messages
+    with store.engine.connect() as conn:
+        assert list(conn.scalars(select(agent_runs.c.id))) == ["next" if persistent else "first"]
+
+
+def test_cron_blocker_retry_records_one_skip_instead_of_a_second_run(store):
+    with _fail_cron_read(store, "existing", occupied=True):
+        assert _fire(store, "daily", "blocked", cron_due_at="2026-11-29T20:01:00+08:00") is None
+    history = store.get_run("prior")["metadata"]["quota_skipped_ticks"]
+    assert history["count"] == 1 and history["last_due_at"] == "2026-11-29T12:01:00+00:00"
+    assert store.get_run("blocked") is None
+
+
+def test_cron_blocker_read_cannot_retry_without_the_writer(store, caplog):
+    with _fail_cron_read(store, "existing", lose_writer=True):
+        assert _fire(store, "daily", "lost", cron_due_at="2026-11-29T12:01:00Z") is None
+    assert len(caplog.messages) == 1 and "definition_id=daily" in caplog.text
+    assert store.get_run("lost") is None
+
+
+def test_cron_blocker_retry_stops_before_an_ambiguous_commit(store, monkeypatch):
+    from sqlalchemy.exc import OperationalError
+
+    commit = store.engine.dialect.do_commit
+
+    def lost_ack(dbapi_conn):
+        commit(dbapi_conn)
+        raise sqlite3.OperationalError("database is locked")
+
+    with _fail_cron_read(store, "existing"):
+        monkeypatch.setattr(store.engine.dialect, "do_commit", lost_ack)
+        with pytest.raises(OperationalError, match="database is locked"):
+            _fire(store, "daily", "only", cron_due_at="2026-11-29T12:01:00Z")
+    with store.engine.connect() as conn:
+        assert list(conn.scalars(select(agent_runs.c.id))) == ["only"]
+        assert "quota_skipped_ticks" not in json.loads(conn.scalar(select(agent_runs.c.metadata_json)))
 
 
 def test_only_automatic_agent_ticks_take_the_extended_slot(store):
