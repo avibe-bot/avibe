@@ -294,13 +294,6 @@ async def test_room_envelope_claim_is_atomic_and_replays_only_the_sent_text(app,
     assert closed['ok'] and 'message_id' not in closed and 'silent_envelope' not in closed
     assert envelopes() == [('Decision', 'author')]
     assert (await send('<envelope closes="Never opened"/>'))['ok']
-    from datetime import date
-    from scripts.whiteboard_report import envelope_part
-
-    with db.connect() as conn:
-        metrics = envelope_part(conn.connection.driver_connection, date.min, date.max)
-    assert metrics['closed_by'] == {'author_via_closes': 1}
-    assert metrics['closes_matched_false'] == 1  # Replay of the same call must not count twice.
     items = room_request(db, OWNER, 'messages', room_id=rid, params={})['messages']
     assert [item['text'] for item in items if item['direction'] == 'out'] == ['Please decide.']
     assert [data['message_id'] for kind, data in published if kind == 'room.message' and data['direction'] == 'out'] == [sent['message_id']]

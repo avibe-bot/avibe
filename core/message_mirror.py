@@ -48,6 +48,7 @@ from core.services import sessions as workbench_sessions_service
 from modules.im.base import MessageContext
 from core.tool_activity import SOURCE_KEY, linked_step
 from storage import agent_events_service, assistant_history, message_deliveries, messages_service, settings_service, session_envelopes as envelope_store, tool_activity_service
+from storage import message_revisions
 from storage.agent_session_rows import reserve_write_lock
 from storage.db import get_cached_sqlite_engine, retry_sqlite_write
 from storage.workbench_sessions_service import needs_session_agent_activity_touch
@@ -83,13 +84,17 @@ _MIRROR_CONTEXT_KEYS = (
 
 def _snapshot_context(context: MessageContext) -> MessageContext:
     spec = context.platform_specific or {}
+    snapshot = {key: spec[key] for key in _MIRROR_CONTEXT_KEYS if key in spec}
+    # IM room input can run inside a Workbench Bot Session. Carry only the
+    # fact, never the sender or the room payload, to the display writer.
+    snapshot['has_im_origin'] = bool(spec.get('im_origin') or spec.get('bot_im_origins'))
     return MessageContext(
         user_id=context.user_id,
         channel_id=context.channel_id,
         platform=context.platform,
         thread_id=context.thread_id,
         message_id=context.message_id,
-        platform_specific=deepcopy({key: spec[key] for key in _MIRROR_CONTEXT_KEYS if key in spec}),
+        platform_specific=deepcopy(snapshot),
     )
 
 
@@ -606,6 +611,9 @@ def persist_agent_message(
     hosted: Optional[dict] = None,
     turn_reply: Optional[tuple[str, str]] = None,
     presentation: Optional[PresentationDecision] = None,
+    final_reply: bool = False,
+    has_files: bool = False,
+    has_secrets: bool = False,
 ) -> Optional[dict]:
     """Worker-side synchronous API; loop callers use ``persist_agent_message_async``.
 
@@ -620,6 +628,7 @@ def persist_agent_message(
             envelope=envelope,
             metadata=metadata, native_message_id=native_message_id, existing_row_id=existing_row_id,
             hosted=hosted, turn_reply=turn_reply, presentation=presentation,
+            final_reply=final_reply, has_files=has_files, has_secrets=has_secrets,
         )),
     )
     return _finish_mirror(_retry_mirror(operation), error_sink)
@@ -650,6 +659,9 @@ def _persist_agent_message_attempt(
     hosted: Optional[dict] = None,
     turn_reply: Optional[tuple[str, str]] = None,
     presentation: Optional["PresentationDecision"] = None,
+    final_reply: bool = False,
+    has_files: bool = False,
+    has_secrets: bool = False,
 ) -> Optional[_MirrorCommit]:
     """Persist one agent output into the workbench ``messages`` store.
 
@@ -966,10 +978,14 @@ def _persist_agent_message_attempt(
                     # The unique row may be local-only history from an earlier
                     # suppress_delivery attempt. This call occurs after the visible
                     # output send, so only now may that row become a receipt.
-                    if envelope and envelope.get("closes"):
+                    guarded = (context.platform == 'avibe' and row_session_id
+                               and message_revisions.guard_replay(conn, row_session_id))
+                    if guarded or (envelope and envelope.get("closes")):
                         previous = messages_service.get_native_message(
                             conn, platform=context.platform, scope_id=scope_id, native_message_id=native_message_id,
                         )
+                        if guarded and previous and previous['session_id'] != row_session_id:
+                            return None  # A shared unscoped native ID cannot move another Session's reply.
                         if previous and previous["session_id"] == row_session_id:
                             _keep_close_result(previous["content"], content)
                     appended_row = messages_service.promote_suppressed_native_message(
@@ -994,10 +1010,19 @@ def _persist_agent_message_attempt(
                     )
                     if matched is not None:
                         appended_row["content"]["envelope"]["closes_matched"] = matched
+                if (appended_row is not None and context.platform == 'avibe' and not suppress_delivery
+                        and spec_for(message_type)['transcript']):
+                    message_revisions.receipt(
+                        conn, appended_row, committed=existing_row_id is not None,
+                        final=(final_reply and not context.platform_specific.get('has_im_origin')
+                               and (not native_message_id or native_message_id == appended_row['native_message_id'])),
+                        files=has_files, secrets=has_secrets, author_id=identity.get('author_agent_id'),
+                        turn_token=context.platform_specific.get('turn_token'),
+                    )
                 # Recompute the session's inbox row so the realtime event can patch
                 # the browser without a refetch. avibe-only: the workbench inbox is
                 # scoped to avibe sessions (IM rows persist but aren't shown there).
-                if context.platform == "avibe" and session_id and not suppress_delivery:
+                if appended_row is not None and context.platform == "avibe" and session_id and not suppress_delivery:
                     inbox_row = messages_service.get_inbox_session(conn, session_id)
             # Both branches rejoin here: a chat row and a tool-call trace event are
             # equally proof the agent is working, and the session list ranked on
@@ -1139,6 +1164,14 @@ def _write_committed_row(
         old_metadata = json.loads(row["metadata_json"] or "{}")
     except (TypeError, ValueError):
         body, old_metadata = {}, {}
+    # Recovery normally stops at delivered_committed_row. Two workers may
+    # both miss that preflight; never replay over an outward revision, even
+    # after the owner has disabled the feature. A suppressed row can graduate.
+    if (row['type'] == 'result' and 'revision' in body and 'revised_at' in body) or (
+        platform == 'avibe' and 'kind' in body and old_metadata.get('delivery_suppressed') is not True
+        and message_revisions.guard_replay(conn, row['session_id'])
+    ):
+        return None
     _keep_close_result(body, content)
     body = {key: value for key, value in body.items() if key not in _DISPLAY_CONTENT_KEYS}
     body.update({key: value for key, value in (content or {}).items() if key != "model"})

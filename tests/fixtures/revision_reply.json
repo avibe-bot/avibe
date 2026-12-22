@@ -1,0 +1,435 @@
+{
+  "sets": [
+    "A",
+    "B",
+    "C"
+  ],
+  "default": "B",
+  "note": "expected[set] is one entry per member, in member order; null = no line. Run through render(case, slots, set, include_time_info).",
+  "fixtures": [
+    {
+      "name": "F1",
+      "about": "(a) equal, message revised to @3, typed",
+      "members": [
+        {
+          "case": "current",
+          "slots": {
+            "id": "msg_000648a1f3c2e0b19d4e7a2",
+            "r": 3,
+            "first_line": "Build 412 passed except the iOS job (red); ready to ship?"
+          }
+        }
+      ],
+      "expected": {
+        "A": [
+          "[Reply: the device held msg_000648a1f3c2e0b19d4e7a2@3, your latest version of it.]"
+        ],
+        "B": [
+          "[Reply: the sending device had revision 3 of your message msg_000648a1f3c2e0b19d4e7a2, its latest revision.]"
+        ],
+        "C": [
+          "[Reply: the sending device had revision 3 of your message msg_000648a1f3c2e0b19d4e7a2 (\"Build 412 passed except the iOS job (red); ready to ship?\"), its latest revision.]"
+        ]
+      }
+    },
+    {
+      "name": "F2",
+      "about": "(a) equal, never revised (@1): no line",
+      "members": [
+        {
+          "case": "current",
+          "slots": {
+            "id": "msg_000648a1f3c2e0b19d4e7a2",
+            "r": 1,
+            "first_line": "Build 412 passed, ready to ship?"
+          }
+        }
+      ],
+      "expected": {
+        "A": [
+          null
+        ],
+        "B": [
+          null
+        ],
+        "C": [
+          null
+        ]
+      }
+    },
+    {
+      "name": "F3",
+      "about": "(b) split, typed",
+      "members": [
+        {
+          "case": "split",
+          "slots": {
+            "id": "msg_000648a1f3c2e0b19d4e7a2",
+            "r": 2,
+            "k": 3,
+            "T": "2026-12-22 23:10:41 UTC+08:00",
+            "first_line": "Build 412 passed, ready to ship?"
+          }
+        }
+      ],
+      "expected": {
+        "A": [
+          "[Reply sent 2026-12-22 23:10:41 UTC+08:00: the device held msg_000648a1f3c2e0b19d4e7a2@2. Its revision 3 is newer; it was shown after this message.]"
+        ],
+        "B": [
+          "[Reply sent 2026-12-22 23:10:41 UTC+08:00: the sending device had revision 2 of your message msg_000648a1f3c2e0b19d4e7a2. Revision 3 is newer and is shown below the user's reply.]"
+        ],
+        "C": [
+          "[Reply sent 2026-12-22 23:10:41 UTC+08:00: the sending device had revision 2 of your message msg_000648a1f3c2e0b19d4e7a2 (\"Build 412 passed, ready to ship?\"). Revision 3 is newer and is shown below the user's reply.]"
+        ]
+      }
+    },
+    {
+      "name": "F5",
+      "about": "(d) k is a withdrawal",
+      "members": [
+        {
+          "case": "withdrawn",
+          "slots": {
+            "id": "msg_000648a1f3c2e0b19d4e7a2",
+            "r": 2,
+            "k": 3,
+            "T": "2026-12-22 23:10:41 UTC+08:00",
+            "first_line": "Build 412 passed, ready to ship?"
+          }
+        }
+      ],
+      "expected": {
+        "A": [
+          "[Reply sent 2026-12-22 23:10:41 UTC+08:00: the device held msg_000648a1f3c2e0b19d4e7a2@2. Your withdrawal of it, revision 3, is newer; it was shown after this message. Revision 2 stays displayed.]"
+        ],
+        "B": [
+          "[Reply sent 2026-12-22 23:10:41 UTC+08:00: the sending device had revision 2 of your message msg_000648a1f3c2e0b19d4e7a2. Your withdrawal of it (revision 3) is newer; revision 2 stays displayed.]"
+        ],
+        "C": [
+          "[Reply sent 2026-12-22 23:10:41 UTC+08:00: the sending device had revision 2 of your message msg_000648a1f3c2e0b19d4e7a2 (\"Build 412 passed, ready to ship?\"). Your withdrawal of it (revision 3) is newer; revision 2 stays displayed.]"
+        ]
+      }
+    },
+    {
+      "name": "F6",
+      "about": "(e) tap on a button of @1 while @2 has other buttons",
+      "members": [
+        {
+          "case": "tap",
+          "slots": {
+            "id": "msg_000648a1f3c2e0b19d4e7a2",
+            "r": 1,
+            "k": 2,
+            "T": "2026-12-22 23:10:41 UTC+08:00",
+            "first_line": "Deploy v1.4 to staging?"
+          }
+        }
+      ],
+      "expected": {
+        "A": [
+          "[Reply sent 2026-12-22 23:10:41 UTC+08:00: a tap on a button of msg_000648a1f3c2e0b19d4e7a2@1, which the device held. Its revision 2 is newer; it was shown after this message.]"
+        ],
+        "B": [
+          "[Reply sent 2026-12-22 23:10:41 UTC+08:00: a tap on a button of revision 1 of your message msg_000648a1f3c2e0b19d4e7a2. Revision 2 is newer and is shown below the user's reply.]"
+        ],
+        "C": [
+          "[Reply sent 2026-12-22 23:10:41 UTC+08:00: a tap on a button of revision 1 of your message msg_000648a1f3c2e0b19d4e7a2 (\"Deploy v1.4 to staging?\"). Revision 2 is newer and is shown below the user's reply.]"
+        ]
+      }
+    },
+    {
+      "name": "F7",
+      "about": "(f) message revised to @3, no witness sent: UNKNOWN (A: no line)",
+      "members": [
+        {
+          "case": "unknown",
+          "slots": {
+            "id": "msg_000648a1f3c2e0b19d4e7a2",
+            "revised": true
+          }
+        }
+      ],
+      "expected": {
+        "A": [
+          null
+        ],
+        "B": [
+          "[Reply: it is not recorded which revision of your message msg_000648a1f3c2e0b19d4e7a2 the sending device had.]"
+        ],
+        "C": [
+          "[Reply: it is not recorded which revision of your message msg_000648a1f3c2e0b19d4e7a2 the sending device had.]"
+        ]
+      }
+    },
+    {
+      "name": "F8",
+      "about": "(g) two replies in one input, both held @2; member 1 split the message, member 2 is a tap",
+      "members": [
+        {
+          "case": "split",
+          "slots": {
+            "id": "msg_000648a1f3c2e0b19d4e7a2",
+            "r": 2,
+            "k": 3,
+            "T": "2026-12-22 23:10:41 UTC+08:00",
+            "i": 1,
+            "n": 2,
+            "first_line": "Build 412 passed, ready to ship?"
+          }
+        },
+        {
+          "case": "tap",
+          "slots": {
+            "id": "msg_000648a1f3c2e0b19d4e7a2",
+            "r": 2,
+            "k": 3,
+            "T": "2026-12-22 23:11:02 UTC+08:00",
+            "i": 2,
+            "n": 2,
+            "first_line": "Build 412 passed, ready to ship?",
+            "split": false
+          }
+        }
+      ],
+      "expected": {
+        "A": [
+          "[Reply 1 of 2 sent 2026-12-22 23:10:41 UTC+08:00: the device held msg_000648a1f3c2e0b19d4e7a2@2. Its revision 3 is newer; it was shown after this message.]",
+          "[Reply 2 of 2 sent 2026-12-22 23:11:02 UTC+08:00: a tap on a button of msg_000648a1f3c2e0b19d4e7a2@2, which the device held. Its revision 3 is newer.]"
+        ],
+        "B": [
+          "[Reply 1 of 2 sent 2026-12-22 23:10:41 UTC+08:00: the sending device had revision 2 of your message msg_000648a1f3c2e0b19d4e7a2. Revision 3 is newer and is shown below the user's reply.]",
+          "[Reply 2 of 2 sent 2026-12-22 23:11:02 UTC+08:00: a tap on a button of revision 2 of your message msg_000648a1f3c2e0b19d4e7a2. Revision 3 is newer.]"
+        ],
+        "C": [
+          "[Reply 1 of 2 sent 2026-12-22 23:10:41 UTC+08:00: the sending device had revision 2 of your message msg_000648a1f3c2e0b19d4e7a2 (\"Build 412 passed, ready to ship?\"). Revision 3 is newer and is shown below the user's reply.]",
+          "[Reply 2 of 2 sent 2026-12-22 23:11:02 UTC+08:00: a tap on a button of revision 2 of your message msg_000648a1f3c2e0b19d4e7a2 (\"Build 412 passed, ready to ship?\"). Revision 3 is newer.]"
+        ]
+      }
+    },
+    {
+      "name": "U1",
+      "about": "UNKNOWN on a revised message: witness present but unverifiable (foreign id)",
+      "members": [
+        {
+          "case": "unknown",
+          "slots": {
+            "id": "msg_000648a1f3c2e0b19d4e7a2",
+            "revised": true
+          }
+        }
+      ],
+      "expected": {
+        "A": [
+          null
+        ],
+        "B": [
+          "[Reply: it is not recorded which revision of your message msg_000648a1f3c2e0b19d4e7a2 the sending device had.]"
+        ],
+        "C": [
+          "[Reply: it is not recorded which revision of your message msg_000648a1f3c2e0b19d4e7a2 the sending device had.]"
+        ]
+      }
+    },
+    {
+      "name": "U2",
+      "about": "UNKNOWN on a never-revised message: no line in any set",
+      "members": [
+        {
+          "case": "unknown",
+          "slots": {
+            "id": "msg_000648a1f3c2e0b19d4e7a2",
+            "revised": false
+          }
+        }
+      ],
+      "expected": {
+        "A": [
+          null
+        ],
+        "B": [
+          null
+        ],
+        "C": [
+          null
+        ]
+      }
+    },
+    {
+      "name": "U3",
+      "about": "verified held @2, newest @3, this reply did not split the message",
+      "members": [
+        {
+          "case": "stale_older",
+          "slots": {
+            "id": "msg_000648a1f3c2e0b19d4e7a2",
+            "r": 2,
+            "k": 3,
+            "T": "2026-12-22 23:10:41 UTC+08:00",
+            "first_line": "Price check: is $40 right?"
+          }
+        }
+      ],
+      "expected": {
+        "A": [
+          "[Reply sent 2026-12-22 23:10:41 UTC+08:00: the device held msg_000648a1f3c2e0b19d4e7a2@2. Its revision 3 is newer.]"
+        ],
+        "B": [
+          "[Reply sent 2026-12-22 23:10:41 UTC+08:00: the sending device had revision 2 of your message msg_000648a1f3c2e0b19d4e7a2. Revision 3 is newer.]"
+        ],
+        "C": [
+          "[Reply sent 2026-12-22 23:10:41 UTC+08:00: the sending device had revision 2 of your message msg_000648a1f3c2e0b19d4e7a2 (\"Price check: is $40 right?\"). Revision 3 is newer.]"
+        ]
+      }
+    },
+    {
+      "name": "X1",
+      "about": "extra: include_time_info off drops \"sent {T}\" (T not needed)",
+      "include_time_info": false,
+      "members": [
+        {
+          "case": "split",
+          "slots": {
+            "id": "msg_000648a1f3c2e0b19d4e7a2",
+            "r": 2,
+            "k": 3,
+            "first_line": "Build 412 passed, ready to ship?"
+          }
+        }
+      ],
+      "expected": {
+        "A": [
+          "[Reply: the device held msg_000648a1f3c2e0b19d4e7a2@2. Its revision 3 is newer; it was shown after this message.]"
+        ],
+        "B": [
+          "[Reply: the sending device had revision 2 of your message msg_000648a1f3c2e0b19d4e7a2. Revision 3 is newer and is shown below the user's reply.]"
+        ],
+        "C": [
+          "[Reply: the sending device had revision 2 of your message msg_000648a1f3c2e0b19d4e7a2 (\"Build 412 passed, ready to ship?\"). Revision 3 is newer and is shown below the user's reply.]"
+        ]
+      }
+    },
+    {
+      "name": "X2",
+      "about": "extra: tap on an older or already split message (split=false): no tail",
+      "members": [
+        {
+          "case": "tap",
+          "slots": {
+            "id": "msg_000648a1f3c2e0b19d4e7a2",
+            "r": 1,
+            "k": 2,
+            "T": "2026-12-22 23:10:41 UTC+08:00",
+            "first_line": "Deploy v1.4 to staging?",
+            "split": false
+          }
+        }
+      ],
+      "expected": {
+        "A": [
+          "[Reply sent 2026-12-22 23:10:41 UTC+08:00: a tap on a button of msg_000648a1f3c2e0b19d4e7a2@1, which the device held. Its revision 2 is newer.]"
+        ],
+        "B": [
+          "[Reply sent 2026-12-22 23:10:41 UTC+08:00: a tap on a button of revision 1 of your message msg_000648a1f3c2e0b19d4e7a2. Revision 2 is newer.]"
+        ],
+        "C": [
+          "[Reply sent 2026-12-22 23:10:41 UTC+08:00: a tap on a button of revision 1 of your message msg_000648a1f3c2e0b19d4e7a2 (\"Deploy v1.4 to staging?\"). Revision 2 is newer.]"
+        ]
+      }
+    },
+    {
+      "name": "X3",
+      "about": "extra: first line neutralised for C (quotes, brackets, backslash, control chars, 80-char cut)",
+      "members": [
+        {
+          "case": "split",
+          "slots": {
+            "id": "msg_000648a1f3c2e0b19d4e7a2",
+            "r": 2,
+            "k": 3,
+            "T": "2026-12-22 23:10:41 UTC+08:00",
+            "first_line": "\u001b[1m​Ship \"v1.4\" now?\\ [yes] xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\nsecond line"
+          }
+        }
+      ],
+      "expected": {
+        "A": [
+          "[Reply sent 2026-12-22 23:10:41 UTC+08:00: the device held msg_000648a1f3c2e0b19d4e7a2@2. Its revision 3 is newer; it was shown after this message.]"
+        ],
+        "B": [
+          "[Reply sent 2026-12-22 23:10:41 UTC+08:00: the sending device had revision 2 of your message msg_000648a1f3c2e0b19d4e7a2. Revision 3 is newer and is shown below the user's reply.]"
+        ],
+        "C": [
+          "[Reply sent 2026-12-22 23:10:41 UTC+08:00: the sending device had revision 2 of your message msg_000648a1f3c2e0b19d4e7a2 (\"(1mShip 'v1.4' now?/ (yes) xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx…\"). Revision 3 is newer and is shown below the user's reply.]"
+        ]
+      }
+    },
+    {
+      "name": "X4",
+      "about": "extra: batch where only member 2 has a line (member 1 is never-revised-equal: none)",
+      "members": [
+        {
+          "case": "current",
+          "slots": {
+            "id": "msg_000648a1f3c2e0b19d4e7a2",
+            "r": 1,
+            "i": 1,
+            "n": 2
+          }
+        },
+        {
+          "case": "current",
+          "slots": {
+            "id": "msg_000648a1f3c2e0b19d4e7a2",
+            "r": 3,
+            "i": 2,
+            "n": 2,
+            "first_line": "Build 412 passed, ready to ship?"
+          }
+        }
+      ],
+      "expected": {
+        "A": [
+          null,
+          "[Reply 2 of 2: the device held msg_000648a1f3c2e0b19d4e7a2@3, your latest version of it.]"
+        ],
+        "B": [
+          null,
+          "[Reply 2 of 2: the sending device had revision 3 of your message msg_000648a1f3c2e0b19d4e7a2, its latest revision.]"
+        ],
+        "C": [
+          null,
+          "[Reply 2 of 2: the sending device had revision 3 of your message msg_000648a1f3c2e0b19d4e7a2 (\"Build 412 passed, ready to ship?\"), its latest revision.]"
+        ]
+      }
+    },
+    {
+      "name": "X5",
+      "about": "extra: a second typed reply on a message already split over a withdrawal (split=false)",
+      "members": [
+        {
+          "case": "withdrawn",
+          "slots": {
+            "id": "msg_000648a1f3c2e0b19d4e7a2",
+            "r": 2,
+            "k": 3,
+            "T": "2026-12-22 23:10:41 UTC+08:00",
+            "first_line": "Build 412 passed, ready to ship?",
+            "split": false
+          }
+        }
+      ],
+      "expected": {
+        "A": [
+          "[Reply sent 2026-12-22 23:10:41 UTC+08:00: the device held msg_000648a1f3c2e0b19d4e7a2@2. Your withdrawal of it, revision 3, is newer. Revision 2 stays displayed.]"
+        ],
+        "B": [
+          "[Reply sent 2026-12-22 23:10:41 UTC+08:00: the sending device had revision 2 of your message msg_000648a1f3c2e0b19d4e7a2. Your withdrawal of it (revision 3) is newer; revision 2 stays displayed.]"
+        ],
+        "C": [
+          "[Reply sent 2026-12-22 23:10:41 UTC+08:00: the sending device had revision 2 of your message msg_000648a1f3c2e0b19d4e7a2 (\"Build 412 passed, ready to ship?\"). Your withdrawal of it (revision 3) is newer; revision 2 stays displayed.]"
+        ]
+      }
+    }
+  ]
+}

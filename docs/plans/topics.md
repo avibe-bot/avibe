@@ -7,9 +7,7 @@ A topic (`top_<ulid>`) is an owner-to-Bot room anchored by its own store record,
 - **No creation cap**: creating a topic is never refused for a count limit. Paginated reads use `limit` default `50`, max `200`.
 - **Lifecycle**: topics are archived/reopened, never deleted; message history is append-only (`seq` dense from `1`).
 - **Titles**: `title_source: "auto"` takes the first line of the opening message (trimmed, word-bounded, <= 40 chars; `"New topic"` if the first line is blank). Renaming sets `title_source: "user"` (non-empty single-line text, <= 200 chars).
-- **Independent switches** (`state_meta`, default off, `storage/rooms_setting.py`):
-  - Topics: `experimental.topics` -> `{"enabled": true}` (`topics_enabled`). When off, topic reads/writes fail with `topics_disabled` and nothing else changes.
-  - Card rooms: `experimental.session-whiteboard` -> `{"enabled": true, "rooms": {"enabled": true}}` (`rooms_enabled`). Card summaries (`core/room_thread.py`) ignore topic scopes (`top_*`).
+- **Switch** (`state_meta`, default off, `storage/rooms_setting.py`): `experimental.topics` -> `{"enabled": true}` (`topics_enabled`). When off, topic reads/writes fail with `topics_disabled` and nothing else changes.
 
 ## Store Shapes & Transactions (T1a)
 
@@ -31,7 +29,7 @@ Optional fields are omitted when absent (never emitted as empty strings or `null
 
 ### Authority & Headers
 
-All `/api/topics*` routes enforce the same `401`/`403` authority as card rooms (`/api/rooms/*`: `HttpAuthorizationPolicy("owner")` and `require_room_owner`): unauthenticated requests get `401`; non-owners and remotely delegated owners (even with the `owner` role) are denied with `403`. Only direct instance owners are admitted. Success responses set `Cache-Control: private, no-store`.
+All `/api/topics*` routes enforce `401`/`403` owner authority (`HttpAuthorizationPolicy("owner")` and `require_room_owner`): unauthenticated requests get `401`; non-owners and remotely delegated owners (even with the `owner` role) are denied with `403`. Only direct instance owners are admitted. Success responses set `Cache-Control: private, no-store`.
 
 ### Endpoints
 

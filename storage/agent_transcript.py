@@ -534,6 +534,10 @@ class SQLiteTranscriptStore:
                 content={"model": stored_model},
                 metadata=row_metadata_for_write or None,
             )
+            if resolved_type in ('result', 'error'):
+                from storage.message_revisions import pending
+
+                pending(conn, row)
             return ContextEntry(
                 session_id, seq, "response", row["id"], message=replace(stored_message, transcript_row_id=row["id"]),
                 payload=_with_carry_facts("response", stored_model, row_metadata), created_at=_epoch(row["created_at"]),
@@ -693,10 +697,11 @@ class SQLiteTranscriptStore:
                     return {"ok": True, "changed": False, "message": existing}
             if stopped_turn_id and not _queue_reset_steers(conn, session_id, stopped_turn_id, after=reset_seq):
                 return {"ok": False, "code": "session_reset_busy"}
-            from storage import person_stop
+            from storage import message_revisions, person_stop
 
             # A pending Stop pointer must not leak across a reset.
             person_stop.clear(conn, session_id)
+            message_revisions.clear_head(conn, session_id)
             payload = compaction_payload(
                 view, len(view.units), mode="dropped", reason="overflow", checkpoint="", state=(),
                 earlier_record=None, tokens_before=tokens_before, threshold=0, window=0,

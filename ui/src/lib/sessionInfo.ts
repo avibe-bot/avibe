@@ -31,6 +31,7 @@ export type SessionInfo =
       capabilities?: InstanceCapabilities;
       author_id?: string | null;
       session_whiteboard?: boolean;
+      revise_latest?: boolean;
     }
   | { remote: true; authenticated: false; authorization_refresh_required?: boolean }
   | {
@@ -59,6 +60,8 @@ export type SessionInfo =
       access_digest?: string;
       /** True when the instance owner enabled the experimental session-whiteboard switch. */
       session_whiteboard?: boolean;
+      /** True when the instance owner enabled the experimental revise-latest switch. */
+      revise_latest?: boolean;
     };
 
 export const DENIED_INSTANCE_CAPABILITIES: InstanceCapabilities = {
@@ -113,6 +116,7 @@ export const normalizeSessionInfo = (value: unknown): SessionInfo => {
       capabilities: OWNER_INSTANCE_CAPABILITIES,
       ...authorIdField(value.author_id),
       ...(value.session_whiteboard === true ? { session_whiteboard: true } : {}),
+      ...(value.revise_latest === true ? { revise_latest: true } : {}),
     };
   }
 
@@ -169,5 +173,6 @@ export const normalizeSessionInfo = (value: unknown): SessionInfo => {
       : {}),
     ...(typeof value.access_digest === 'string' && value.access_digest ? { access_digest: value.access_digest } : {}),
     ...(value.session_whiteboard === true ? { session_whiteboard: true } : {}),
+    ...(value.revise_latest === true ? { revise_latest: true } : {}),
   };
 };

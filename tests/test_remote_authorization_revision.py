@@ -348,6 +348,7 @@ def test_session_endpoint_only_adds_fields_to_its_released_shape(
     assert _session_set_cookie(response) is None
     if state == "current":
         assert body.pop("session_whiteboard") is False
+        assert body.pop("revise_latest") is False
         assert body.pop("event_stream_transport") == "websocket-sse-v1"
         assert body.pop("instance_id") == "inst_123"
         assert body.pop("session_expires_at") == _cookie_payload(cookie)["exp"]
@@ -361,6 +362,7 @@ def test_session_endpoint_only_adds_fields_to_its_released_shape(
     ).get_json() == {"remote": True, "authenticated": False}
     local = app.test_client().get("/api/session", base_url="http://localhost").get_json()
     assert local.pop("session_whiteboard") is False
+    assert local.pop("revise_latest") is False
     assert local.pop("event_stream_transport") == "websocket-sse-v1"
     assert set(local) == {"remote", "instance_kind", "instance_role", "capabilities", "author_id"}
 

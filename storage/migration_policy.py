@@ -84,7 +84,7 @@ _ADDITIVE_INDEX_DROPS = REDUNDANT_BACKGROUND_INDEXES | REDUNDANT_MESSAGE_INDEXES
 _STARTUP_FTS_TABLES = frozenset({"message_search_fts", "messages_fts"})
 _STARTUP_FTS_PREFIXES = tuple(name + "_" for name in _STARTUP_FTS_TABLES)
 STARTUP_MIGRATION_HEAVY_TABLES = frozenset({
-    "messages", "agent_events", "message_deliveries", "agent_runs", "message_search_documents", "payload_blobs",
+    "message_revisions", "messages", "agent_events", "message_deliveries", "agent_runs", "message_search_documents", "payload_blobs",
     *_STARTUP_FTS_TABLES,
 })
 # Shallow shards see only selected old tags. Freeze the exact gh-v3.2.15rc7
@@ -594,8 +594,10 @@ def startup_migration_problem(source: str) -> str | None:
         for operation in operations:
             if isinstance(operation, ops.ExecuteSQLOp):
                 continue  # Exact SQL and effects checked by _validate_search_journal_operations.
+            # Independent literal columns can only create an empty table (or
+            # leave it alone). Never assume it is empty for a subsequent index.
             if _heavy_table(operation.table_name) and not (
-                isinstance(operation, (ops.AddColumnOp, ops.DropIndexOp)) and _operation_safe(operation)
+                isinstance(operation, (ops.CreateTableOp, ops.AddColumnOp, ops.DropIndexOp)) and _operation_safe(operation)
             ):
                 return f"unproven operation on heavy table {operation.table_name!r}"
     except (SyntaxError, TypeError, ValueError, IndexError, AttributeError, sa.exc.ArgumentError) as exc:

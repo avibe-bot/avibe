@@ -472,6 +472,9 @@ def test_service_main_owns_monitor_shutdown(monkeypatch, tmp_path) -> None:
         def request_shutdown(self, reason: str) -> None:
             calls.append(f"controller.shutdown:{reason}")
 
+        def release_shutdown_references(self) -> None:
+            calls.append("controller.release")
+
     loaded_config = SimpleNamespace(
         runtime=SimpleNamespace(log_level="INFO", default_cwd="/tmp"),
         platform="avibe",
@@ -568,3 +571,4 @@ def test_service_main_owns_monitor_shutdown(monkeypatch, tmp_path) -> None:
     assert calls.index("controller.after-signal") < calls.index(phases[0])
     assert calls.index(phases[1]) < calls.index("diagnostics.stop") < calls.index(phases[2])
     assert calls.index(phases[-2]) < calls.index("lock.release") < calls.index(phases[-1])
+    assert calls.index("lock.release") < calls.index("controller.release") < calls.index(phases[-1])

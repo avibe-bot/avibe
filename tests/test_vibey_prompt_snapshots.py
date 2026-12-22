@@ -153,6 +153,35 @@ def test_an_observed_checkpoint_cannot_refresh_changes_from_a_later_warm_turn(tm
     assert fresh_checkpoint.state.snapshot.prefix == candidate
 
 
+def test_retired_envelope_in_a_saved_prefix_keeps_its_original_removal_deadline(tmp_path):
+    # Reduced v1 files from a Session that switched off after caching the optional block.
+    store = SnapshotStore(tmp_path / "agent_core")
+    directory = store.directory("s")
+    directory.mkdir(parents=True)
+    revision = "fa08ac157bba13b30b1f85f5aa5e4ea57e4e584fea5d4317105050c3c3100349"
+    (directory / "snapshot.json").write_text(json.dumps({
+        "version": 1, "revision": revision, "applied_at": 1, "route": ["route"], "checkpoint_seq": 0,
+        "prefix": {"system": "base\nold", "tools": [], "hosted": {}, "components": [
+            {"id": "base-capabilities-body", "content": "base"},
+            {"id": "message-envelope-prompt", "content": "\nold", "contract_revision": "v1"},
+        ]},
+    }))
+    (directory / "pending.json").write_text(json.dumps({
+        "version": 1, "snapshot_revision": revision, "observed_checkpoint_seq": 0, "written": {},
+        "components": [{"component": "message-envelope-prompt", "name": "settings", "tier": 2,
+                        "revision": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+                        "pending_since": 100}],
+    }))
+    current = Prefix("base", (Component("base-capabilities-body", "base"),), ())
+    warm = choose(store.load("s"), current, now=1899)
+    assert warm.reason is None and warm.state.snapshot.prefix.system == "base\nold"
+    change, = warm.state.pending
+    assert (change.component, change.tier, change.pending_since) == ("message-envelope-prompt", 2, 100)
+    expired = choose(warm.state, current, now=1900)
+    assert expired.reason == "deadline" and expired.state.snapshot.prefix == current
+    assert not expired.state.pending
+
+
 def test_restart_drops_retired_image_tool_from_a_warm_prefix(tmp_path):
     """MH-HOSTED-VIBEY-007: a saved spec must not return through FrozenTool on upgrade."""
     store = SnapshotStore(tmp_path)

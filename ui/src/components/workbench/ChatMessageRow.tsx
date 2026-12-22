@@ -1,6 +1,6 @@
 import { HealthRequestCard } from '../health/HealthRequest';
 import { readHealthRequest } from '../../lib/healthRequests';
-import { Fragment, memo, useLayoutEffect, useMemo, useRef } from 'react';
+import { Fragment, memo, useLayoutEffect, useMemo, useRef, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, useNavigate } from 'react-router-dom';
 import { ArrowLeft, ArrowUpRight, Bell, ChevronDown, Clock, GitFork, Info } from 'lucide-react';
@@ -45,6 +45,14 @@ import { BackendAvatar } from '../visual';
 import { formatMentionsPlainText, type MentionReference } from '../../lib/mentions';
 import { bindCitations, remapCitations } from '../../lib/citations';
 import { QuickReplies } from './QuickReplies';
+import { BubbleRevisionFooter, HeadStamp } from './RewrittenParts';
+import {
+  createVisitRevisionTracker,
+  formatRevisionHeadStamp,
+  type VisitRevisionTracker,
+} from '../../lib/messageRevision';
+import { useReviseLatestEnabled } from '../../lib/useReviseLatestEnabled';
+import { useRevisingActive } from '../../lib/useRevisingActive';
 import { isConfiguredAssistantId } from '@/lib/agentBackends';
 
 /**
@@ -241,6 +249,16 @@ export type MessageRowProps = {
   /** Exact previously measured height (px) while this far-off-screen settled row's
    *  inner body is offloaded; null/undefined renders the full row body. */
   offloadedHeight?: number | null;
+  /** Per-visit revision tracker (latches since-line decisions and records shown revisions). */
+  visitRevisions?: VisitRevisionTracker;
+  /** Invoked once a rewritten bubble's last line has been on screen (stub in PR 1). */
+  onRevisionShown?: (messageId: string, revision: number) => void;
+  /** Transcript scroll container ref used as IntersectionObserver root for shown-revision tracking. */
+  transcriptScrollRef?: RefObject<HTMLDivElement | null>;
+  /** True once the authoritative bootstrap for this session has hydrated (gates since-line latch). */
+  transcriptHydrated?: boolean;
+  /** True while this chat surface is actively presented and unobstructed to the reader. */
+  surfaceVisible?: boolean;
 };
 
 // Memoized row wrapper that keeps the outer `[data-message-id]` DOM node
@@ -340,6 +358,11 @@ const MessageRowInner = memo(function MessageRowInner({
   onHarnessOpenChange,
   pending = false,
   enterClassName,
+  visitRevisions,
+  onRevisionShown,
+  transcriptScrollRef,
+  transcriptHydrated = true,
+  surfaceVisible = true,
   omitOuterWrapper,
 }: MessageRowProps & { omitOuterWrapper: boolean }) {
   const { t } = useTranslation();
@@ -348,6 +371,9 @@ const MessageRowInner = memo(function MessageRowInner({
   // row's memo, so a personal↔organization change repaints the transcript
   // without the page having to re-create every row's props.
   const { instanceKind } = useInstanceAuthorization();
+  const reviseLatestEnabled = useReviseLatestEnabled();
+  const fallbackVisitRevisions = useMemo(() => createVisitRevisionTracker(), []);
+  const revisionTracker = visitRevisions ?? fallbackVisitRevisions;
   // Harness rows are collapsed by default; the Transcript holds which are open.
   const expanded = harnessOpen;
   // A Harness row's body while it is open, and for the moment it takes to leave once closed.
@@ -368,6 +394,27 @@ const MessageRowInner = memo(function MessageRowInner({
   // still withholds the Agent-only Markdown affordances from it.
   const isAgent = row.kind === 'agent' || row.kind === 'agentNotice';
   const isBoundary = row.kind === 'boundary';
+  const isAgentRevisionEligible = reviseLatestEnabled && row.kind === 'agent';
+  const isWithdrawn = isAgentRevisionEligible && message.withdrawn === true;
+  const isRevising = useRevisingActive(message.revising, isWithdrawn, isAgentRevisionEligible);
+  const effectiveReadOnly = Boolean(readOnly || isRevising);
+  const canEvaluateSinceLine = isAgentRevisionEligible && !isWithdrawn && transcriptHydrated;
+  const showSinceLine = canEvaluateSinceLine && revisionTracker.peekSinceLine(message, true);
+  useLayoutEffect(() => {
+    if (canEvaluateSinceLine) {
+      revisionTracker.latchSinceLine(message, true);
+    }
+  }, [canEvaluateSinceLine, revisionTracker, message]);
+  const headStamp = formatRevisionHeadStamp(message, {
+    enabled: isAgentRevisionEligible,
+    isRevising,
+    isWithdrawn,
+    t,
+  });
+  const headStampTitle =
+    isAgentRevisionEligible && !isRevising && message.revised_at
+      ? formatLocalDateTime(message.revised_at)
+      : undefined;
   // ...and, separately, who wrote it. Only the agent's own words may carry the
   // agent-authored Markdown affordances, and its reverse annotation is still its
   // own words even though a different card draws it.
@@ -437,20 +484,20 @@ const MessageRowInner = memo(function MessageRowInner({
     : [];
   const quickReplyChosen = typeof qr?.quick_reply_chosen === 'string' ? qr.quick_reply_chosen : null;
   const quickRepliesNode =
-    quickReplyOptions.length > 0 && onQuickReply ? (
+    !isWithdrawn && quickReplyOptions.length > 0 && onQuickReply ? (
       <QuickReplies
         options={quickReplyOptions}
         chosen={quickReplyChosen}
-        // Archived: keep the record (which options were offered, which was
-        // chosen) but lock the group so no click can start a rejected send.
-        readOnly={readOnly}
+        // Archived or in-flight rewrite: keep the record (which options were offered,
+        // which was chosen) but lock the group so no click can start a send.
+        readOnly={effectiveReadOnly}
         onChoose={(choice) => onQuickReply(message.id, choice)}
       />
     ) : null;
   // Unlike a `$<NAME>` marker in the reply text, attached requests are live
   // pending state, not authored transcript content. Archive expires that state,
   // so a stale tab must withdraw the card instead of preserving a false action.
-  const vaultRequestsNode = !readOnly && vaultRequests?.length && onVaultRequestResolved ? (
+  const vaultRequestsNode = !effectiveReadOnly && !isWithdrawn && vaultRequests?.length && onVaultRequestResolved ? (
     <div className="flex w-full flex-col gap-2 pt-1">
       {vaultRequests.map((request) => (
         <VaultRequestCard key={request.id} request={request} onResolved={onVaultRequestResolved} />
@@ -466,7 +513,7 @@ const MessageRowInner = memo(function MessageRowInner({
   // original line breaks stay visible (a harness prompt often mixes authored
   // Markdown with line-oriented waiter output); agent/system replies are
   // authored Markdown and must not get stray hard breaks.
-  const bodyNode = resultPresentation.body ? (
+  const bodyNode = isWithdrawn ? null : resultPresentation.body ? (
     <Markdown
       content={resultPresentation.body}
       // An annotation the user typed is the user's own words (rule 05), so it
@@ -485,11 +532,9 @@ const MessageRowInner = memo(function MessageRowInner({
       // domain the backend wrote.
       citations={citationBinding}
       localFileWorkdir={agentAuthored ? sessionWorkdir : undefined}
-      onOpenLocalFile={agentAuthored ? onOpenLocalFile : undefined}
-      // …and on an archived transcript the card is locked: archiving EXPIRED the
-      // session's provision requests, so an enabled Provide button would tell the
-      // reader an agent is waiting for this secret when none is.
-      readOnly={readOnly}
+      onOpenLocalFile={agentAuthored && !isRevising ? onOpenLocalFile : undefined}
+      // …and on an archived transcript or in-flight rewrite the card is locked.
+      readOnly={effectiveReadOnly}
       findQuery={findQuery}
       findActiveOccurrence={findActiveOccurrence}
       className="vr-markdown--inherit-size"
@@ -508,10 +553,16 @@ const MessageRowInner = memo(function MessageRowInner({
   // and an opacity transition would keep restyling and painting after each crossing.
   const time = (
     <span
-      className="inline-flex max-w-full flex-wrap items-center gap-x-1.5 gap-y-0.5 px-1 font-mono text-[10px] text-muted opacity-0 group-hover/message:opacity-100 group-focus-within/message:opacity-100 pointer-coarse:opacity-100"
+      aria-hidden={isWithdrawn || undefined}
+      className={clsx(
+        'inline-flex max-w-full flex-wrap items-center gap-x-1.5 gap-y-0.5 px-1 font-mono text-[10px] text-muted',
+        isWithdrawn
+          ? 'invisible'
+          : 'opacity-0 group-hover/message:opacity-100 group-focus-within/message:opacity-100 pointer-coarse:opacity-100',
+      )}
     >
       <span className="whitespace-nowrap">{formatLocalDateTime(message.created_at)}</span>
-      {resultPresentation.footer ? <span className="min-w-0 break-words">{resultPresentation.footer}</span> : null}
+      {!isWithdrawn && resultPresentation.footer ? <span className="min-w-0 break-words">{resultPresentation.footer}</span> : null}
     </span>
   );
 
@@ -828,28 +879,73 @@ const MessageRowInner = memo(function MessageRowInner({
         : (agentDisplayName || fallbackAgentLabel))
     : safeAuthorName;
   const agentInner = (
-    <div className="group/message flex max-w-[min(92%,860px)] flex-col items-start gap-1">
+    <div
+      data-message-withdrawn={isWithdrawn ? '' : undefined}
+      className="group/message flex max-w-[min(92%,860px)] flex-col items-start gap-1"
+    >
       {/* The working bubble draws the same head: a reply that takes its place keeps it still. */}
-      <div {...{ [HEAD_ATTRIBUTE]: '' }} className="flex items-center gap-2 px-0.5">
+      <div
+        {...{ [HEAD_ATTRIBUTE]: '' }}
+        className={clsx('flex items-center gap-2 px-0.5', isAgentRevisionEligible && 'max-w-full')}
+      >
         {agentIdentity && replyBotName ? (
           <BotAvatar avatar={replyBotAvatar} name={replyBotName} size={24} />
         ) : (
           <RoleAvatar tone={isAgent ? 'mint' : 'muted'}>{agentIdentity ? <BackendAvatar backend={agentBackend ?? sessionAgentBackend ?? ''} /> : <Info />}</RoleAvatar>
         )}
-        {name && <span className="text-[11px] font-medium text-muted">{name}</span>}
+        {name && (
+          <span
+            className={clsx(
+              'text-[11px] font-medium text-muted',
+              isAgentRevisionEligible && 'min-w-0 truncate',
+            )}
+          >
+            {name}
+          </span>
+        )}
+        {headStamp ? <HeadStamp title={headStampTitle}>{headStamp}</HeadStamp> : null}
         {message.edited === true && (
           <span
             data-message-edited=""
-            className="rounded border border-gold/35 bg-gold/10 px-1.5 py-px text-[10px] leading-tight text-gold-ink"
+            className={clsx(
+              'rounded border border-gold/35 bg-gold/10 px-1.5 py-px text-[10px] leading-tight text-gold-ink',
+              isAgentRevisionEligible && 'shrink-0',
+            )}
           >
             {t('chat.messageEditedTag')}
           </span>
         )}
       </div>
-      {bodyNode || attachmentsNode ? (
-        <div className={isAgent ? AGENT_BUBBLE : SYSTEM_BUBBLE} style={messageFontStyle}>
+      {!isWithdrawn && (bodyNode || attachmentsNode) ? (
+        <div
+          data-message-bubble=""
+          className={isAgent ? AGENT_BUBBLE : SYSTEM_BUBBLE}
+          style={messageFontStyle}
+          onClickCapture={
+            isRevising
+              ? (event) => {
+                  const target = event.target;
+                  if (target instanceof Element && target.closest('a, button')) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                  }
+                }
+              : undefined
+          }
+        >
           {bodyNode}
           {attachmentsNode}
+          {isAgentRevisionEligible && (
+            <BubbleRevisionFooter
+              messageId={message.id}
+              revision={message.revision}
+              showSinceLine={showSinceLine}
+              surfaceVisible={surfaceVisible}
+              transcriptHydrated={transcriptHydrated}
+              transcriptScrollRef={transcriptScrollRef}
+              onRevisionShown={onRevisionShown}
+            />
+          )}
         </div>
       ) : null}
       {quickRepliesNode}

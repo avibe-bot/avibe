@@ -416,13 +416,23 @@ def test_workbench_dispatch_propagates_attachment_and_resolved_identity(
     assert Path(payload["files"][0]["path"]).read_bytes() == b"attachment-bytes"
 
 
-@pytest.mark.parametrize("lookup", [1, 2], ids=["target", "writer"])
-def test_wait_view_failure_does_not_block_workbench_send(isolated_state, tmp_path, caplog, lookup):
+@pytest.mark.parametrize("pending", [False, True], ids=["ordinary", "waiting"])
+@pytest.mark.parametrize("lookup", [None, 1, 2], ids=["healthy", "target", "writer"])
+def test_wait_view_failure_does_not_block_workbench_send(isolated_state, tmp_path, caplog, pending, lookup):
     from sqlalchemy import event
     from sqlalchemy.engine import Engine
+    from storage import quota_continuations as quota
+    from tests.backend_failure_retry_helpers import seed_failed_notice
+    from tests.test_quota_continuation import _evidence
     from vibe.ui_server import app
 
-    _, sid = _make_session(tmp_path)
+    scope, sid = _make_session(tmp_path)
+    engine = create_sqlite_engine()
+    if pending:
+        with engine.begin() as conn:
+            seed_failed_notice(conn, session_id=sid, scope_id=scope, backend="claude", evidence=_evidence(backend="claude"))
+            wait = quota.pending(conn, sid)
+            assert wait and wait["state"] == "queued"
     reads = 0
 
     def fail(conn, cursor, sql, args, *rest):
@@ -439,9 +449,19 @@ def test_wait_view_failure_does_not_block_workbench_send(isolated_state, tmp_pat
             response = client.post(f"/api/sessions/{sid}/messages", json={"text": "hello"}, headers=csrf_headers(client))
     finally:
         event.remove(Engine, "before_cursor_execute", fail)
-    assert response.status_code == 201 and reads >= lookup
+    assert response.status_code == 201 and reads >= 2
     sent.assert_awaited_once()
-    assert caplog.text.count("Quota wait view unavailable") == 1 and "private view failure" not in caplog.text
+    did = sent.await_args.args[0]["user_message_id"]
+    assert did == response.get_json()["id"]
+    with engine.connect() as conn:
+        person = message_deliveries.get_delivery(conn, did)
+        assert person["state"] == "accepted"
+        message = message_deliveries.execution_delivery_payload(conn, person)
+        assert message["author"] == message["source"] == "user" and message["text"] == "hello"
+        if pending:
+            assert did != wait["id"] and message_deliveries.get_delivery(conn, wait["id"]) == wait
+    assert caplog.text.count("Quota wait view unavailable") == int(lookup is not None)
+    assert "private view failure" not in caplog.text
 
 
 def test_workbench_send_keeps_its_client_message_id_on_the_answer_and_the_message(

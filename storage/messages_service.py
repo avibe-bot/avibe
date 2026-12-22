@@ -124,6 +124,11 @@ def _row_to_payload(
         # A transcript row's model payload (the Avibe Agent's context) is not display:
         # no reader of a message payload uses it, and it can be large or private.
         content.pop("model", None)
+        # These are durable display coordinates, not nested public content.
+        # In particular a disabled experiment must not leak old coordinates.
+        if 'revision' in content and row.get('type') == 'result':
+            for key in ('revision', 'revised_at', 'withdrawn', 'revising', 'revising_until', 'frozen_from'):
+                content.pop(key, None)
         if isinstance(content.get("quick_replies"), list) and content["quick_replies"]:
             from core.message_answers import revision
 

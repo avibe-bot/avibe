@@ -17,6 +17,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -164,6 +165,70 @@ def test_readiness_is_published_by_the_code_that_reaches_the_serving_loop(startu
     # And there was a startup for it to be speaking for, rather than the publish
     # standing at the head of an otherwise empty sequence.
     assert startup.events[0] != "published ready"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["serving", "bind_error", "unscheduled"])
+async def test_first_health_reply_precedes_optional_startup(monkeypatch, tmp_path, mode):
+    """Publication alone cannot show whether the loop can actually answer a probe."""
+    from core import control_ipc
+
+    controller = Controller.__new__(Controller)
+    _install_runtime_ready_dependencies(controller, [])
+    controller._delivery_recovery_complete = asyncio.Event()
+    controller._internal_server_listening = asyncio.Event()
+    published = asyncio.Event()
+    order = []
+
+    async def recover():
+        controller._delivery_recovery_complete.set()
+
+    def announce():
+        order.append("listening" if controller._internal_server_listening.is_set() else "no listener")
+        published.set()
+
+    def slow_maintenance():
+        order.append("maintenance")
+        time.sleep(0.15)  # stand in for a synchronous first tick on this loop
+        raise asyncio.CancelledError  # no other services in this test
+
+    controller._recover_runtime_owners = recover
+    controller._publish_readiness_unless_im_runtime_failed = announce
+    controller._schedule_bot_session_maintenance = slow_maintenance
+    descriptor = tmp_path / "control.json"
+    if mode == "bind_error":
+        monkeypatch.setattr(control_ipc.WindowsLoopbackHost, "bind", Mock(side_effect=OSError("bind failed")))
+    server = None
+    if mode != "unscheduled":
+        server = internal_server.start(controller, descriptor_path=descriptor, platform_name="nt")
+        controller._internal_server_task = server
+        await asyncio.sleep(0)  # build the real app before timing the readiness handoff
+    ready = asyncio.create_task(controller._on_runtime_ready())
+    try:
+        await asyncio.wait_for(published.wait(), timeout=10 if mode == "serving" else 1)
+        if mode == "serving":
+            endpoint = control_ipc.load_descriptor(descriptor)
+            reader, writer = await asyncio.open_connection(endpoint.host, endpoint.port)
+            try:
+                writer.write(("GET /internal/health HTTP/1.1\r\nHost: localhost\r\n"
+                              f"Authorization: Bearer {endpoint.bearer_token}\r\nConnection: close\r\n\r\n").encode())
+                response = await asyncio.wait_for(reader.read(), timeout=2)
+                assert response.startswith(b"HTTP/1.1 200")
+                assert order == ["listening"]
+            finally:
+                writer.close()
+                await writer.wait_closed()
+        elif mode == "bind_error":
+            assert controller._internal_server_listening.is_set()
+            assert isinstance(server.exception(), OSError)
+        with pytest.raises(asyncio.CancelledError):
+            await ready
+        assert order[-1] == "maintenance"
+    finally:
+        tasks = [ready] if server is None else [ready, server]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 def test_recovery_that_fails_takes_readiness_down_with_it(startup):
