@@ -15,7 +15,7 @@ Live writes and post-readiness background migration require `avault >= 0.1.15` (
 
 ## Mail identity (separate consuming principal)
 
-A letter is not a Vault secret. The local Avibe mail service is the sole consuming principal for `avault mail provision|attest|seal|open`, first released in `avault 0.1.21`. These mail-only verbs use private pipes for one-shot requests and responses, never the resident `avault agent` socket. `open` returns plaintext only to that service, and only for a correctly signed letter addressed to the authenticated slot. Agents and User Vault callers cannot request the opener through Avibe or receive its result.
+A letter is not a Vault secret. The local Avibe mail service is the sole consuming principal for `avault mail provision|attest|seal|open`, first released in `avault 0.1.21`. These mail-only verbs use private pipes for one-shot requests and responses, never the resident `avault agent` socket. `open` returns plaintext only to that service, and only for a correctly signed letter addressed to the authenticated slot. Agents and User Vault callers cannot request the opener through Avibe. A Bot sees a letter only after admission, through a separately authorized mailbox read.
 
 Neither `sys.*` operations nor User Vault delivery, grants or signing accept mail slots or letters. Avibe stores the sealed slot and public metadata in `state/mail-key.json`; private keys stay in `avault`. There is no Python crypto fallback. The machine-rooted OS-account boundary and its same-UID limits apply. See `avault/docs/DESIGN.md` §10.3 and Appendix C for the `avault:mail:*:v1` slot domains and wire contract.
 
@@ -45,9 +45,9 @@ Neither `sys.*` operations nor User Vault delivery, grants or signing accept mai
 
 ## 0. TL;DR
 
-Build **`avault`** — a small, hardened **Rust** key-custody core under the `avibe-bot` org — and make it the only component in Avibe that holds custody keys or performs Vault cryptography. We write it fresh (we do **not** fork `vt`), but we borrow `vt`'s proven ideas: a pure crypto core (`derive_dek` / AEAD-with-AAD / `Zeroizing`) and the "agent-as-DEK-broker" release protocol.
+Build **`avault`** — a small, hardened **Rust** key-custody core under the `avibe-bot` org — and make it the only component in Avibe that holds custody or mail private keys, or performs Vault or mail cryptography. We write it fresh (we do **not** fork `vt`), but we borrow `vt`'s proven ideas: a pure crypto core (`derive_dek` / AEAD-with-AAD / `Zeroizing`) and the "agent-as-DEK-broker" release protocol.
 
-For **User Vault**, Avibe (Python) handles metadata and orchestration. It relays ciphertext and sealed blobs ("blind boxes"); `avault` never returns User Vault plaintext or custody keys. Two separate local consumers receive only their own data: `system unseal` returns `sys.*` runtime credentials to the Avibe service, and `avault mail open` returns verified letter bytes to the Avibe mail service. Neither accepts User Vault records.
+For **User Vault**, Avibe (Python) handles metadata and orchestration. It relays ciphertext and sealed blobs ("blind boxes"); `avault` never returns User Vault plaintext or custody keys. Three separate local consumers receive only their own data: `system unseal` returns `sys.*` runtime credentials to the Avibe service, `browser-channel` returns ephemeral Noise session keys to the Avibe service, and `avault mail open` returns verified letter bytes to the Avibe mail service. None of them accepts User Vault records.
 
 `avault` integrates the same way `askill` does: a dependency that `vibe runtime prepare` ensures, resolved on `PATH`, surfaced in Settings · Dependencies.
 
@@ -105,7 +105,7 @@ Forking it means inheriting the macOS shell we would rip out, while still rebuil
 
 **Goals**
 
-- One hardened Rust component is the sole holder of custody keys and sole Vault crypto engine.
+- One hardened Rust component is the sole holder of custody and mail private keys, and the sole Vault and mail crypto engine.
 - For User Vault, Python never holds custody keys, decrypts values or keeps reusable secret state.
 - Cross-platform (macOS / Linux / headless), local-first.
 - Two explicit trust roots selectable per secret.
@@ -188,7 +188,7 @@ accepts a plaintext POST in Avibe; browser blind-box create is the product bound
 
 ## 6. Components & responsibilities
 
-The diagram and table cover **User Vault** only. The separate `sys.*` and mail consumers are described above.
+The diagram and table cover **User Vault** only. The separate `sys.*`, browser-channel, and mail consumers are described above.
 
 ```
 ┌────────────┐   blind box / signature   ┌──────────────────────┐
