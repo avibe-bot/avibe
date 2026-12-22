@@ -899,6 +899,7 @@ class SessionTurnManager:
         self._build_context = build_context
         self._engine: Engine | None = None
         self._queued_outage_probes: dict[tuple[asyncio.AbstractEventLoop, str, str], asyncio.Task[bool]] = {}
+        self._inflight_outage_probes: set[asyncio.Task[bool]] = set()
         self.in_flight: dict[str, Turn] = {}
         self._pending_terminals: dict[str, _PendingDurableTerminal] = {}
         self._inflight_terminals: dict[str, _InFlightTerminalize] = {}
@@ -11571,13 +11572,26 @@ class SessionTurnManager:
         async def probe() -> bool:
             # Never share an in-flight or completed snapshot: another connection
             # (or the same pooled connection) may already have committed a hold.
-            await asyncio.sleep(0)
-            del self._queued_outage_probes[key]
+            try:
+                await asyncio.sleep(0)
+            finally:
+                if self._queued_outage_probes.get(key) is asyncio.current_task():
+                    del self._queued_outage_probes[key]
             return await self._run_off_loop(read)
 
+        def finish(done: asyncio.Task[bool]) -> None:
+            # Cancellation before the coroutine starts skips its finally block.
+            if self._queued_outage_probes.get(key) is done:
+                del self._queued_outage_probes[key]
+            self._inflight_outage_probes.discard(done)
+            if not done.cancelled():
+                done.exception()  # All shielded waiters may have disconnected.
+
         task = self._queued_outage_probes.get(key)
-        if task is None:
+        if task is None or task.done():
             task = self._queued_outage_probes[key] = asyncio.create_task(probe())
+            self._inflight_outage_probes.add(task)
+            task.add_done_callback(finish)
         return await asyncio.shield(task)
 
     async def record_verified_outage_recovery(self, backend: str, model: str, observed_at: datetime) -> None:

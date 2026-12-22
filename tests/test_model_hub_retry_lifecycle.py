@@ -389,6 +389,120 @@ async def test_healthy_settlements_skip_only_when_no_outage_waits(tmp_path, sqli
         await healthy_burst()
 
 
+async def test_cancelled_outage_waiter_does_not_orphan_probe_failure(monkeypatch):
+    import gc
+    import threading
+    from core.session_turns import SessionTurnManager
+
+    manager = SessionTurnManager()
+    loop = asyncio.get_running_loop()
+    started, finished, release = asyncio.Event(), asyncio.Event(), threading.Event()
+    errors = []
+
+    def fail_read():
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(5)
+        raise RuntimeError("probe failed after disconnect")
+
+    monkeypatch.setattr(manager, "_sqlite_engine", fail_read)
+    previous = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _, context: errors.append(context["message"]))
+    try:
+        waiter = asyncio.create_task(manager.has_waiting_outage_route("codex", "model"))
+        await asyncio.sleep(0)
+        probe, = manager._queued_outage_probes.values()
+        probe.add_done_callback(lambda _: finished.set())
+        del probe
+        await asyncio.wait_for(started.wait(), 5)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        del waiter
+        release.set()
+        await asyncio.wait_for(finished.wait(), 5)
+        gc.collect()
+        assert "Task exception was never retrieved" not in errors
+        assert not manager._inflight_outage_probes
+    finally:
+        release.set()
+        loop.set_exception_handler(previous)
+
+
+@pytest.mark.parametrize("started", [False, True])
+async def test_cancelled_queued_outage_probe_does_not_poison_route(monkeypatch, started):
+    from core.session_turns import SessionTurnManager
+
+    manager = SessionTurnManager()
+    monkeypatch.setattr(manager, "_run_off_loop", AsyncMock(return_value=False))
+    waiter = asyncio.create_task(manager.has_waiting_outage_route("codex", "model"))
+    await asyncio.sleep(0)
+    probe, = manager._queued_outage_probes.values()
+    if started:
+        await asyncio.sleep(0)  # Cancel during the batching yield, not before the coroutine starts.
+    probe.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    assert not manager._queued_outage_probes
+    assert not await manager.has_waiting_outage_route("codex", "model")
+    manager._run_off_loop.assert_awaited_once()
+
+
+@pytest.mark.parametrize("late_proof", [False, True])
+async def test_outage_hold_committed_during_probe(tmp_path, sqlite_db_factory, monkeypatch, late_proof):
+    """MH-RETRY-RECOVERY-001: neither share a stale read nor date old evidence after a new hold."""
+    import threading
+    from core.session_turns import SessionTurnManager
+    from storage import message_deliveries as deliveries
+    from storage.db import sqlite_engine_scope
+
+    service, clock, models = configured_service(tmp_path)
+    source = service.store.load().sources[0]
+    route = ("codex", models["codex"])
+    generation = service._reserve_settlement_generation(source.id, model_id="shared-model")
+    manager = SessionTurnManager()
+    service.on_verified_route_inference = manager.record_verified_outage_recovery
+    monkeypatch.setattr(deliveries, "turn_now_iso", lambda: clock.now().isoformat())
+    loop = asyncio.get_running_loop()
+    started, release = asyncio.Event(), threading.Event()
+    read = deliveries.has_waiting_outage_route
+    observed_at = clock.now().isoformat()
+    recorder_checks = []
+
+    def pause_first(conn, route, timestamp=None):
+        if timestamp is not None:
+            recorder_checks.append(timestamp)
+        if started.is_set():
+            return read(conn, route, timestamp)
+        # Pause after a negative snapshot, or before the first read so that
+        # an older inference will see a newer hold and reach the write fence.
+        snapshot = None if late_proof else read(conn, route)
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(10)
+        return read(conn, route) if late_proof else snapshot
+
+    monkeypatch.setattr(deliveries, "has_waiting_outage_route", pause_first)
+    with sqlite_engine_scope(sqlite_db_factory(tmp_path / "overlap.db")) as engine:
+        manager._engine = engine
+        first = asyncio.create_task(service._record_recovery_success(
+            source.id, generation, backend=route[0], model_id=route[1], target_model_id="shared-model",
+        ) if late_proof else manager.has_waiting_outage_route(*route))
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            clock.advance(1)
+            with engine.begin() as conn:  # The first worker still owns its connection.
+                deliveries.mark_outage_route_waiting(conn, route)
+            assert await asyncio.wait_for(manager.has_waiting_outage_route(*route), 5)
+        finally:
+            release.set()
+            result = await first
+        if late_proof:
+            assert recorder_checks == [observed_at]
+        else:
+            assert result is False
+        with engine.connect() as conn:
+            assert not deliveries.outage_route_state(conn, route).get("verified")
+
+
 @pytest.mark.parametrize("case", ["live", "persisted", "needs_action", "error", "callback"])
 async def test_recovery_without_held_route_still_checks_ownership(tmp_path, caplog, case):
     service, clock, models = configured_service(tmp_path)
