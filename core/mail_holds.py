@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
 
 from sqlalchemy import func, select
@@ -11,57 +11,79 @@ from sqlalchemy.engine import Connection
 
 from core import mail
 from core.mail import MailError, MailStore
-from core.mail_pins import Binding, Peer, PinChange, _install, blocked, snapshot, validate_peer
-from storage.models import mail_changes as changes, mail_decisions as decisions, mail_held as held, mail_outbox as outbox
+from core.mail_pins import Binding, Peer, PinChange, _install, ask, blocked, snapshot, validate_peer
+from storage.models import (
+    mail_changes as changes, mail_decisions as decisions, mail_held as held, mail_outbox as outbox, mail_pins as pins,
+)
 from vibe.authorization import AuthorizationContext, current_invocation_authority, require_room_owner
 
 MAX_HELD = 100
 MAX_HELD_BYTES = 4 * 1024 * 1024
+RETENTION = timedelta(days=14)
 BLOCKED = "blocked"
 
 
 @dataclass(frozen=True)
 class Question:
-    id: str
-    change: PinChange
+    instance_id: str
+    key_id: str
+    change: PinChange  # Display evidence; a rename never invalidates an answer.
     blocked: bool
+    held_count: int  # Saturates at 101 for more than 100.
 
 
 @dataclass(frozen=True)
 class Hold:
+    binding: Binding
     recipient_key_id: str
     letter_id: str
     sender: Peer
     sealed: bytes
+    sequence: int
 
 
-def expire(conn: Connection, binding: Binding, now: datetime) -> int:
-    # Pending questions have no deadline. Blocking starts a deadline measured
-    # from arrival, not from the answer or the next maintenance pass.
-    return conn.execute(held.delete().filter_by(**asdict(binding), state="aging").where(
-        held.c.arrived_at <= (now - timedelta(days=14)).isoformat())).rowcount
+def expire(conn: Connection, binding: Binding, now: datetime, sender_id: str | None = None) -> int:
+    query = held.delete().filter_by(**asdict(binding), state="aging")
+    if sender_id is not None:
+        query = query.filter_by(sender_id=sender_id)
+    return conn.execute(query.where(held.c.expires_at <= now.isoformat())).rowcount
 
 
 def keep(conn: Connection, change: PinChange, recipient_key_id: str, letter_id: str, sealed: bytes, now: datetime) -> bool:
-    peer = change.current
-    expire(conn, change.binding, now)
-    scope = dict(**asdict(change.binding), sender_id=peer.instance_id)
+    sender = change.current.instance_id
+    expire(conn, change.binding, now, sender)
+    scope = dict(**asdict(change.binding), sender_id=sender)
     count, size = conn.execute(select(func.count(), func.sum(func.length(held.c.sealed))).select_from(held)
                                .filter_by(**scope)).one()
     if count >= MAX_HELD or (size or 0) + len(sealed) > MAX_HELD_BYTES:
+        conn.execute(changes.update().filter_by(**asdict(change.binding), instance_id=sender, state="pending")
+                     .values(overflow=changes.c.overflow + 1))
         return False
+    aging = blocked(conn, change.binding, sender)
     conn.execute(held.insert().values(
-        **scope, recipient_key_id=recipient_key_id, letter_id=letter_id, sealed=sealed, label=peer.label,
+        **scope, recipient_key_id=recipient_key_id, letter_id=letter_id, sealed=sealed,
         change_json=change.encode(), arrived_at=now.isoformat(),
-        state="aging" if blocked(conn, change.binding, peer) else "pending",
+        state="aging" if aging else "pending", expires_at=(now + RETENTION).isoformat() if aging else None,
     ))
     return True
 
 
-def ready(conn: Connection, binding: Binding, sender_id: str) -> list[Hold]:
-    rows = conn.execute(select(held).filter_by(**asdict(binding), sender_id=sender_id, state="ready")
-                        .order_by(held.c.arrived_at))
-    return [Hold(r.recipient_key_id, r.letter_id, PinChange.decode(r.change_json).current, r.sealed) for r in rows]
+def ready(conn: Connection, binding: Binding, sender_id: str | None = None, *, sequence: int | None = None) -> list[Hold]:
+    # Ready certifies the *original* signed pair, even after another rotation.
+    # Only the displayed label tracks the current pin. SQLite assigns sequence
+    # under the writer reservation, independent of clock skew and timestamp ties.
+    label = select(pins.c.label).filter_by(**asdict(binding)).where(pins.c.instance_id == held.c.sender_id).scalar_subquery()
+    query = select(held, label.label("current_label")).filter_by(**asdict(binding), state="ready")
+    if sender_id is not None:
+        query = query.filter_by(sender_id=sender_id)
+    if sequence is not None:
+        query = query.filter_by(sequence=sequence)
+    result = []
+    for row in conn.execute(query.order_by(held.c.sequence).limit(MAX_HELD)):
+        signed = PinChange.decode(row.change_json).current
+        sender = replace(signed, label=row.current_label)
+        result.append(Hold(binding, row.recipient_key_id, row.letter_id, sender, row.sealed, row.sequence))
+    return result
 
 
 class MailOwner:
@@ -89,8 +111,15 @@ class MailOwner:
     def questions(self) -> list[Question]:
         self._authorize()
         with self.store._connection() as conn:
-            rows = conn.execute(select(changes).filter_by(**asdict(self.binding)))
-            return [Question(r.id, PinChange.decode(r.change_json), r.state == "blocked") for r in rows]
+            scope = asdict(self.binding)
+            now = mail._now().isoformat()
+            count = select(func.count()).select_from(held).filter_by(**scope).where(
+                held.c.sender_id == changes.c.instance_id,
+                (held.c.state == "pending") | (held.c.expires_at > now),
+            ).scalar_subquery()
+            rows = conn.execute(select(changes, count.label("n")).filter_by(**scope))
+            return [Question(r.instance_id, r.key_id, PinChange.decode(r.change_json), r.state == BLOCKED,
+                             min(MAX_HELD + 1, r.n + r.overflow)) for r in rows]
 
     def dropped(self, sender_id: str) -> int:
         self._authorize()
@@ -98,64 +127,66 @@ class MailOwner:
             return conn.scalar(select(func.count()).select_from(decisions).filter_by(
                 **asdict(self.binding), sender_id=sender_id, action="dropped"))
 
-    def _load(self, conn: Connection, question_id: str, state: str) -> PinChange:
-        raw = conn.scalar(select(changes.c.change_json).filter_by(**asdict(self.binding), id=question_id, state=state))
-        if not raw:
-            raise MailError("stale_change")
-        return PinChange.decode(raw)
-
-    def block(self, question_id: str) -> None:
+    def block(self, instance_id: str) -> None:
+        """A no grants no trust. It does not depend on any displayed key or address."""
         self._authorize()
+        scope = asdict(self.binding)
         with self.store._connection(write=True) as conn:
-            change = self._load(conn, question_id, "pending")
-            peer = change.current
-            scope = asdict(self.binding)
-            if change != snapshot(conn, self.binding, peer) or blocked(conn, self.binding, peer):
+            changed = conn.execute(changes.update().filter_by(**scope, instance_id=instance_id, state="pending")
+                                   .values(state=BLOCKED, overflow=0))
+            if not changed.rowcount:
                 raise MailError("stale_change")
-            conn.execute(changes.update().where(changes.c.id == question_id).values(state="blocked"))
-            conn.execute(changes.delete().filter_by(**scope, instance_id=peer.instance_id, state="pending"))
-            # Match existing work by identity, never another peer's historical label.
-            conn.execute(held.update().filter_by(**scope, sender_id=peer.instance_id).values(state="aging"))
-            expire(conn, self.binding, mail._now())
-            conn.execute(outbox.update().filter_by(**scope, target_id=peer.instance_id).where(
+            now = mail._now()
+            expire(conn, self.binding, now, instance_id)
+            conn.execute(held.update().filter_by(**scope, sender_id=instance_id).values(
+                state="aging", expires_at=(now + RETENTION).isoformat()))
+            conn.execute(outbox.update().filter_by(**scope, target_id=instance_id).where(
                 outbox.c.state.in_(("held", "waiting"))).values(state="failed", reason=BLOCKED))
 
-    def approve(self, question_id: str, directory: Peer) -> list[Hold]:
-        """Only the authenticated owner, with an exact fresh directory result."""
-        return self._accept(question_id, directory, undo=False)
+    def approve(self, instance_id: str, shown_key_id: str, directory: Peer) -> list[Hold]:
+        return self._accept(instance_id, shown_key_id, directory, "pending")
 
-    def unblock(self, question_id: str, directory: Peer) -> list[Hold]:
-        """Only the authenticated owner, with a fresh lookup of the blocked instance."""
-        return self._accept(question_id, directory, undo=True)
+    def unblock(self, instance_id: str, shown_key_id: str, directory: Peer | None) -> list[Hold]:
+        """With no directory record remove only the block, granting no new trust."""
+        if directory is not None:
+            return self._accept(instance_id, shown_key_id, directory, BLOCKED)
+        self._authorize()
+        with self.store._connection(write=True) as conn:
+            conn.execute(changes.delete().filter_by(**asdict(self.binding), instance_id=instance_id, state=BLOCKED))
+        return []
 
-    def _accept(self, question_id: str, directory: Peer, *, undo: bool) -> list[Hold]:
+    def _accept(self, instance_id: str, shown_key_id: str, directory: Peer, state: str) -> list[Hold]:
         self._authorize()
         with self.store._connection(write=True) as conn:
             validate_peer(directory, self.binding, self.local_label)
-            old = self._load(conn, question_id, "blocked" if undo else "pending")
-            change = snapshot(conn, self.binding, directory)
-            if directory.instance_id != old.current.instance_id or (not undo and change != old):
+            scope = dict(**asdict(self.binding), instance_id=instance_id, state=state)
+            key_id = conn.scalar(select(changes.c.key_id).filter_by(**scope))
+            if not key_id or directory.instance_id != instance_id:
                 raise MailError("stale_change")
-            scope = asdict(self.binding)
-            sender = directory.instance_id
-            conn.execute(changes.delete().filter_by(**scope, instance_id=sender))
-            if blocked(conn, self.binding, directory):
-                raise MailError(BLOCKED)
-            _install(conn, change)
-            now = mail._now()
-            expire(conn, self.binding, now)
-            # A different key is never authority to open older ciphertext. Mark
-            # matching rows durably, so a crash before open does not strand them.
-            rows = conn.execute(select(held.c.letter_id, held.c.recipient_key_id, held.c.change_json)
-                                .filter_by(**scope, sender_id=sender)).all()
-            for row in rows:
-                signed = PinChange.decode(row.change_json).current
-                state = "ready" if signed.keys() == directory.keys() else "aging"
-                conn.execute(held.update().filter_by(**scope, sender_id=sender, letter_id=row.letter_id,
-                             recipient_key_id=row.recipient_key_id).values(state=state))
-            expire(conn, self.binding, now)
-            # Already failed work stays terminal. Retry only for this identity;
-            # prepare will recheck the directory before the next seal.
-            conn.execute(outbox.update().filter_by(**scope, target_id=sender, state="held").values(
-                state="waiting", change_json=None, target_label=directory.label, peer_json=json.dumps(asdict(directory))))
-            return ready(conn, self.binding, sender)
+            change = snapshot(conn, self.binding, directory)
+            if shown_key_id == key_id == directory.key_id:
+                _install(conn, change)  # Also checks both halves against retired keys.
+                conn.execute(changes.delete().filter_by(**scope))
+                return self._release(conn, directory)
+            # Commit the replacement question before telling the caller to
+            # refresh. A stale undo lifts the block but confers no trust.
+            ask(conn, change)
+        raise MailError("stale_change")
+
+    def _release(self, conn: Connection, directory: Peer) -> list[Hold]:
+        scope = asdict(self.binding)
+        sender = directory.instance_id
+        now = mail._now()
+        expire(conn, self.binding, now, sender)
+        # At most 100. Do not revoke earlier approvals on a later rotation.
+        rows = conn.execute(select(held.c.sequence, held.c.change_json, held.c.expires_at)
+                            .filter_by(**scope, sender_id=sender).where(held.c.state != "ready")).all()
+        for row in rows:
+            signed = PinChange.decode(row.change_json).current
+            release = signed.keys() == directory.keys()
+            until = row.expires_at or (now + RETENTION).isoformat()
+            conn.execute(held.update().filter_by(sequence=row.sequence).values(
+                state="ready" if release else "aging", expires_at=None if release else until))
+        conn.execute(outbox.update().filter_by(**scope, target_id=sender, state="held").values(
+            state="waiting", peer_json=json.dumps(asdict(directory))))
+        return ready(conn, self.binding, sender)

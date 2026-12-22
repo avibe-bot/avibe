@@ -221,12 +221,15 @@ def test_open_budget_outbox_and_arrival_queries_seek_their_private_indexes(clien
     _receive(client, thread_id="unseen")
     client.queue("ses_alice", BOB, "bob", "", "")
     client.pending()
+    client.ready_holds()
+    client.last_accepted()
     plans = []
     with client.store.engine.connect() as conn:
         for sql, params in statements.copy():
             if sql.startswith("SELECT") and any(t.name in sql for t in PRIVATE):
                 plans.extend(r[3] for r in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params))
-    for name in ("ix_mail_decisions_arrivals", "ix_mail_open_limits_expiry", "ix_mail_outbox_state", "ix_mail_peer_refs_wire"):
+    for name in ("ix_mail_decisions_arrivals", "ix_mail_open_limits_expiry", "ix_mail_outbox_state",
+                 "ix_mail_peer_refs_wire", "ix_mail_held_ready", "ix_mail_outbox_accepted"):
         assert any(name in step for step in plans), plans
     assert not any("SCAN mail_" in step or "TEMP B-TREE" in step for step in plans), plans
 
@@ -343,21 +346,27 @@ def test_first_contact_rename_changed_keys_and_reassigned_address(client):
     owner = _owner(client)
     question = next(q for q in owner.questions() if q.change.current == ROTATED)
     assert question.change == PinChange(BINDING, ROTATED, replace(BOB, label="renamed"), None)
+    updated = replace(ROTATED, sign_key="other", key_id="latest")
     with pytest.raises(MailError, match="stale_change"):
-        owner.approve(question.id, replace(ROTATED, sign_key="other"))
-    owner.approve(question.id, ROTATED)
+        owner.approve(question.instance_id, question.key_id, updated)
+    replacement = next(q for q in owner.questions() if q.change.current == updated)
+    assert question not in owner.questions()
+    owner.approve(replacement.instance_id, replacement.key_id, updated)
     for rollback in (BOB, replace(BOB, sign_key="new"), replace(BOB, seal_key="new"),
                      replace(BOB, seal_key="a1", sign_key="new"), replace(BOB, seal_key="new", sign_key="x3")):
         assert _receive(client, rollback).action == "held"
         question = next(q for q in owner.questions() if q.change.current == rollback)
         with pytest.raises(MailError, match="retired_key"):
-            owner.approve(question.id, rollback)
+            owner.approve(question.instance_id, question.key_id, rollback)
     for binding in (Binding("https://other.test", HOME.instance_id), Binding(ORIGIN, "different")):
         other = PeerMailStore(client.store, binding, HOME.label)
         assert _receive(other, BOB).action == "stored"
 
 
 def test_outbox_changes_on_retry_and_late_failure_do_not_requeue(client):
+    fault = client.queue("ses_alice", BOB, "bob", "", "private")
+    assert client.prepare(fault.letter_id, replace(OTHER, label=BOB.label)) is None
+    assert client.status(fault.letter_id).reason == "address_changed" and not _owner(client).questions()
     msg = client.queue("ses_alice", BOB, "bob", "", "private")
     assert client.prepare(msg.letter_id, ROTATED) is None and not client.pending()
     assert client.prepare(msg.letter_id, BOB) is None
