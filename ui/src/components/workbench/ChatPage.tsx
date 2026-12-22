@@ -106,12 +106,6 @@ import type { ComposerAttachment, ComposerHandle } from './Composer';
 import type { MentionReference } from '../../lib/mentions';
 import { activityGroupsForForeground, activityRowFromMessage, hasUnconfirmedHostedInterruption, groupFromWire, initialLiveActivity, isActivityMessageType, liveActivityReducer, type ActivityForeground, type ActivityGroup, type ActivityRow, type LiveActivityEvent, type LiveActivityState, type TurnActivityGroupWire } from '../../lib/agentActivity';
 import { errorMessage } from '@/lib/errorMessage';
-import {
-  buildBoundReplyPayload,
-  classifyBoundReplyResponse,
-  useArmedReply,
-  useWhiteboardEnabled,
-} from '@/lib/board';
 import { pendingInitialMessageHandoff } from '@/lib/chatInitialMessage';
 import { sessionAgentBackend, sessionAgentDisplayName } from './sessionAgentName';
 import { ActivityStrip, PendingSendLine, QueueRow, QueueStrip } from './ChatQueueAndActivity';
@@ -398,24 +392,6 @@ export const ChatPage: React.FC = () => {
   const readOnly = isSessionReadOnly(session);
   const writable = canChat && !readOnly;
   const metadataWritable = sessionCanChat && !readOnly;
-  const whiteboardEnabled = useWhiteboardEnabled();
-  const {
-    armedReply,
-    armedReplyRef,
-    replyNotice,
-    clearClosedNotice,
-    dismissReply,
-    beginBoundSend,
-    confirmBoundSend,
-    discardBoundSend,
-    restoreBoundSend,
-    recoverBoundReply,
-    markMessageAnswered,
-  } = useArmedReply({
-    sessionId,
-    enabled: whiteboardEnabled,
-    writable,
-  });
   // The shared Messaging settings use this same capability boundary: Editors
   // can persist display preferences, while Viewers can only observe them.
   const canEditAgentActivityVisibility = capabilities.can_chat || capabilities.can_use_system;
@@ -2135,9 +2111,7 @@ export const ChatPage: React.FC = () => {
         }
         pass.sends.delete(clientId);
         pass.streamed.delete(clientId);
-        if (composerRef.current.withdrawUnsent(send) && send.boundReply) {
-          markMessageAnswered(send.boundReply.messageId);
-        }
+        composerRef.current.withdrawUnsent(send);
       }
       if (!pass.retry || pass.running) return;
     }
@@ -2236,13 +2210,6 @@ export const ChatPage: React.FC = () => {
             tryAgain();
             return false;
           }
-          if (stored.boundReply) {
-            recoverBoundReply(
-              stored.boundReply,
-              stored.text,
-              stored.attachments.map((a) => a.token),
-            );
-          }
           current.sends.set(stored.clientId, stored);
           return true;
         });
@@ -2254,7 +2221,7 @@ export const ChatPage: React.FC = () => {
         current.running = false;
       }
     })();
-  }, [sessionId, hydratedTranscriptSessionId, writable, messages, queue, readerPrincipal, readerProvisional, restoreRetry, api, recoverBoundReply, markMessageAnswered]);
+  }, [sessionId, hydratedTranscriptSessionId, writable, messages, queue, readerPrincipal, readerProvisional, restoreRetry, api]);
 
   // The fire-and-forget turn survives browser disconnects, so a freshly loaded /
   // reconnected page asks the controller whether a turn is still in flight and
@@ -3027,24 +2994,10 @@ export const ChatPage: React.FC = () => {
       // feature; the backend enqueues it (202) instead of refusing.
       const ready = (attachments ?? []).filter((a) => a.status === 'ready');
       if (!sessionId || (!text.trim() && ready.length === 0)) return;
-      const wantsBoundReply =
-        fromComposer
-        && whiteboardEnabled
-        && !metadata?.quick_reply_for
-        && Boolean(armedReplyRef.current)
-        && armedReplyRef.current?.sessionId === sessionId;
-      // Bound replies require either non-empty text or at least one ready file.
-      if (wantsBoundReply && !text.trim() && ready.length === 0) {
-        return false;
-      }
       // Retire any pending Find or unread navigation at the shared send
       // boundary (covering composer submit, quick-reply clicks, and voice sends).
       cancelFindForSendRef.current?.();
       cancelPendingUnreadJump();
-      if (fromComposer) clearClosedNotice();
-      const boundTicket = wantsBoundReply
-        ? beginBoundSend(text, ready.map((a) => a.token))
-        : null;
       const refs = references ?? [];
       const content =
         ready.length > 0 || refs.length > 0
@@ -3077,12 +3030,12 @@ export const ChatPage: React.FC = () => {
       // brings it (usePendingSends). Quick-reply clicks tag the row with the
       // agent message they answer, so the choice can be derived on reload.
       const clientId = newClientMessageId();
-      // Held-revision witness for non-bound sends (never touched on the bound-reply branch):
-      // set in two places only — quick-reply taps (`metadata.held_revision`) and
-      // typed composer sends (newest Bot message revision held at this click;
-      // omitted for voice, historical windows, switch off, or when that row has no revision).
+      // Held-revision witness: set in two places only — quick-reply taps
+      // (`metadata.held_revision`) and typed composer sends (newest Bot message
+      // revision held at this click; omitted for voice, historical windows,
+      // switch off, or when that row has no revision).
       let heldRevision: HeldRevision | null = null;
-      if (!boundTicket && reviseLatestEnabled) {
+      if (reviseLatestEnabled) {
         const explicitHeld = parseHeldRevision(metadata?.held_revision);
         if (explicitHeld) {
           heldRevision = explicitHeld;
@@ -3096,19 +3049,11 @@ export const ChatPage: React.FC = () => {
       const baseMetadata = metadata
         ? Object.fromEntries(Object.entries(metadata).filter(([key]) => key !== 'held_revision'))
         : undefined;
-      const sentMetadata = boundTicket
-        ? {
-            ...Object.fromEntries(
-              Object.entries(metadata ?? {}).filter(([key]) => key !== 'quick_reply_for'),
-            ),
-            input_surface: 'board',
-            ...clientMessageMetadata(clientId),
-          }
-        : {
-            ...baseMetadata,
-            ...(heldRevision ? { held_revision: heldRevision } : {}),
-            ...clientMessageMetadata(clientId),
-          };
+      const sentMetadata = {
+        ...baseMetadata,
+        ...(heldRevision ? { held_revision: heldRevision } : {}),
+        ...clientMessageMetadata(clientId),
+      };
       const sentAt = new Date().toISOString();
       // The composer emptied in this same task: until the answer settles this send,
       // its words stay on the device, so a page torn down meanwhile can give them
@@ -3130,17 +3075,6 @@ export const ChatPage: React.FC = () => {
             ...(a.width !== undefined ? { width: a.width } : {}),
             ...(a.height !== undefined ? { height: a.height } : {}),
           })),
-          ...(boundTicket
-            ? {
-                boundReply: {
-                  sessionId: boundTicket.reply.sessionId,
-                  messageId: boundTicket.reply.messageId,
-                  subject: boundTicket.reply.subject,
-                  revision: boundTicket.reply.revision,
-                  operationId: boundTicket.operationId,
-                },
-              }
-            : {}),
         });
       }
       // The row is drawn once, where the send goes (owner, 2026-11-12): it must
@@ -3203,21 +3137,13 @@ export const ChatPage: React.FC = () => {
         // stream — we don't hold the response open. ``apiFetch`` attaches the
         // CSRF token that ``protect_mutating_ui_requests`` requires under
         // remote-access mode (raw ``fetch`` would 403).
-        const requestBody = boundTicket
-          ? buildBoundReplyPayload({
-              text,
-              reply: boundTicket.reply,
-              operationId: boundTicket.operationId,
-              ...(content ? { content } : {}),
-              metadata: sentMetadata,
-            })
-          : {
-              text,
-              ...(content ? { content } : {}),
-              metadata: sentMetadata,
-              // Not the composer's submit: what the person is typing there stays saved.
-              ...(keepDraft ? { keep_draft: true } : {}),
-            };
+        const requestBody = {
+          text,
+          ...(content ? { content } : {}),
+          metadata: sentMetadata,
+          // Not the composer's submit: what the person is typing there stays saved.
+          ...(keepDraft ? { keep_draft: true } : {}),
+        };
         // This POST does not wait for the header's route writes, so a prompt sent
         // in the same breath as a model pick can be admitted on the route the row
         // still holds. The client cannot close that window: routing a turn and
@@ -3235,7 +3161,6 @@ export const ChatPage: React.FC = () => {
           // Archive is terminal. Clear the original session's draft even when
           // this response settles after navigation, and do not return false:
           // false tells Composer to restore a retryable submission.
-          if (boundTicket) discardBoundSend();
           cancelPendingDraftSave(sessionId);
           api.convergeSessionArchived(sessionId);
           if (sessionId === sessionIdRef.current) {
@@ -3244,57 +3169,7 @@ export const ChatPage: React.FC = () => {
           }
           return;
         }
-        const boundOutcome = boundTicket ? classifyBoundReplyResponse(response.status, body) : null;
-        if (boundTicket && boundOutcome === 'stale') {
-          discardBoundSend();
-          if (body?.draft_advanced !== false) {
-            void api.recoverSessionDraftAfterRejectedSend(sessionId);
-          }
-          if (sessionId === sessionIdRef.current) {
-            void syncTurnStateRef.current?.();
-            setWorking(false);
-            setError(t('live.reply.stale'));
-          }
-          return false;
-        }
-        if (boundTicket && boundOutcome === 'operation_conflict') {
-          restoreBoundSend(boundTicket, { resetOperationId: true });
-          if (body?.draft_advanced !== false) {
-            void api.recoverSessionDraftAfterRejectedSend(sessionId);
-          }
-          if (sessionId === sessionIdRef.current) {
-            void syncTurnStateRef.current?.();
-            setWorking(false);
-            setError(t('live.reply.conflict'));
-          }
-          return false;
-        }
-        if (boundTicket && boundOutcome === 'duplicate_failed') {
-          // A retired duplicate delivery will never run: reset operation_id so the next retry
-          // dispatches fresh.
-          restoreBoundSend(boundTicket, { resetOperationId: true });
-          if (body?.draft_advanced !== false) {
-            void api.recoverSessionDraftAfterRejectedSend(sessionId);
-          }
-          if (sessionId === sessionIdRef.current) {
-            void syncTurnStateRef.current?.();
-            setWorking(false);
-            setError(t('live.reply.conflict'));
-          }
-          return false;
-        }
-        if (boundTicket && boundOutcome === 'duplicate_pending') {
-          // Server already holds this delivery: keep text and chip cleared consistently,
-          // show no error, and keep the idempotent operation_id until a terminal outcome arrives.
-          onAccepted?.();
-          if (sessionId === sessionIdRef.current) {
-            void reloadLatestMessages();
-            void refreshQueue();
-          }
-          return;
-        }
         if (!response.ok) {
-          if (boundTicket) restoreBoundSend(boundTicket);
           // The server committed this message but could not confirm its dispatch: it holds it, and
           // recovery delivers it. Not accepted for the composer (the error shows), but taken for a resend.
           if (body?.dispatch_error === 'dispatch_pending') onAccepted?.();
@@ -3352,17 +3227,8 @@ export const ChatPage: React.FC = () => {
         // error on the chat they moved to (Codex P2). The turn still ran for the
         // original session; its rows live there.
         // The instance holds this message now, whatever page the reader is on.
-        if (boundTicket) confirmBoundSend();
-        if (typeof metadata?.quick_reply_for === 'string' && metadata.quick_reply_for) {
-          markMessageAnswered(metadata.quick_reply_for);
-        }
         onAccepted?.();
         if (sessionId !== sessionIdRef.current) return;
-        if (boundTicket && boundOutcome === 'duplicate_accepted' && !body?.id && !body?.queued) {
-          void reloadLatestMessages();
-          void refreshQueue();
-          return;
-        }
         if (body?.already_answered) {
           // A duplicate quick-reply the backend already had (stale tab / missed
           // event): no turn started HERE. Reconcile authoritatively rather than
@@ -3413,7 +3279,6 @@ export const ChatPage: React.FC = () => {
           if (place !== 'transcript') setSentRowFollow((n) => n + 1);
         }
       } catch (err) {
-        if (boundTicket) restoreBoundSend(boundTicket);
         if (!metadata?.quick_reply_for) {
           void api.recoverSessionDraftAfterRejectedSend(sessionId);
         }
@@ -3454,14 +3319,6 @@ export const ChatPage: React.FC = () => {
       t,
       writable,
       reviseLatestEnabled,
-      whiteboardEnabled,
-      armedReplyRef,
-      clearClosedNotice,
-      beginBoundSend,
-      confirmBoundSend,
-      discardBoundSend,
-      restoreBoundSend,
-      markMessageAnswered,
     ],
   );
 
@@ -4645,16 +4502,6 @@ export const ChatPage: React.FC = () => {
     [sendMessage],
   );
   const focusComposerInput = useCallback(() => composerRef.current?.focusInput(), []);
-  const handleDismissReply = useCallback(() => {
-    dismissReply();
-    focusComposerInput();
-  }, [dismissReply, focusComposerInput]);
-  const replyAnnouncement = useMemo(() => {
-    if (!replyNotice) return null;
-    return replyNotice.kind === 'armed'
-      ? t('live.reply.armed', { subject: replyNotice.subject })
-      : t('live.reply.closed');
-  }, [replyNotice, t]);
 
   const transcriptFind = useMemo(
     () =>
@@ -5195,10 +5042,6 @@ export const ChatPage: React.FC = () => {
           botName={conversationBotName}
           sendsNow={steerSetting}
           voiceTarget={composeVoiceTarget}
-          replyTarget={armedReply}
-          replyClosed={replyNotice?.kind === 'closed'}
-          onDismissReply={handleDismissReply}
-          replyAnnouncement={replyAnnouncement}
           // Hidden with the rest of the chat surface in Show Page mode, which is
           // also where the header used to withdraw the picker. A Bot's route is
           // owner-only (PATCH /api/sessions/<bot_id> returns 403 otherwise).

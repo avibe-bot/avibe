@@ -23,7 +23,7 @@ import threading
 import time
 from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from enum import Enum
 from html.parser import HTMLParser
@@ -33,7 +33,6 @@ from typing import TYPE_CHECKING, Any, Callable, Mapping
 from urllib.parse import parse_qsl, quote, unquote, urlencode, urlparse, urlsplit, urlunsplit
 
 import psutil
-from aiohttp import ClientConnectionError, ClientSession, WSMsgType
 from fastapi import Request as FastAPIRequest, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, Response as FastAPIResponse
 from fastapi.exception_handlers import http_exception_handler
@@ -93,7 +92,7 @@ from modules.agents.catalog import (
     NATIVE_CLI_BACKENDS,
     display_name_for_backend,
 )
-from vibe import board_cache, direct_path_use
+from vibe import direct_path_use
 from vibe.direct_ingress import DIRECT_INGRESS_SCOPE_KEY
 from vibe import declared_proxy, ui_network_access
 from vibe.network_position import BindingState, binding_state, position_snapshot
@@ -5703,6 +5702,14 @@ def _websocket_normalized_host(websocket: Any) -> str:
     return _normalized_host(_websocket_effective_request_host(websocket))
 
 
+def __getattr__(name: str) -> Any:
+    if name in {"ClientSession", "ClientConnectionError", "WSMsgType"}:
+        import aiohttp
+
+        return getattr(aiohttp, name)
+    raise AttributeError(name)
+
+
 async def _proxy_show_runtime_websocket(
     websocket: WebSocket,
     session_id: str,
@@ -5737,7 +5744,11 @@ async def _proxy_show_runtime_websocket(
         runtime_path,
         envelope=ShowRuntimeProtocolEnvelope(context),
     )
-    async with ClientSession() as session:
+    # Keep the module's replaceable session factory, but only load aiohttp
+    # for an HMR connection, not for every server startup.
+    from aiohttp import ClientConnectionError, WSMsgType
+
+    async with sys.modules[__name__].ClientSession() as session:
         try:
             upstream = await asyncio.wait_for(
                 session.ws_connect(
@@ -14656,7 +14667,7 @@ async def sessions_messages_create(session_id: str):
     from modules.im.message_facts import workbench_message_kind
     from storage import messages_service, resource_access_service
     from storage.agent_session_rows import session_is_runtime_owned
-    from vibe import internal_client
+    from vibe import board_cache, internal_client
 
     from core import message_answers
 
@@ -14676,8 +14687,11 @@ async def sessions_messages_create(session_id: str):
     incoming_metadata = payload.get('metadata') or {}
     if not isinstance(incoming_metadata, dict):
         return _coded_error_response('invalid_answer', 'invalid_answer', 400)
+    from storage import revision_replies
     incoming_metadata.pop('answers_message', None)
     incoming_metadata.pop('_answer_reference', None)
+    incoming_metadata.pop(revision_replies.FACTS, None)
+    held = incoming_metadata.pop('held_revision', None)
     payload['metadata'] = incoming_metadata
     try:
         answer = message_answers.parse(payload)
@@ -14777,6 +14791,12 @@ async def sessions_messages_create(session_id: str):
             engine.connect, resolve_attachment_specs, session_id=session_id, attachments=raw_attachments,
         )
 
+    # Do not freeze a reply or advance a draft for an empty composer. Retry
+    # resolves its retained input later; old file-only answers still need their
+    # operation replay check before refusing a fresh retired shape.
+    if not retry_for and not answer and not dispatch_text.strip() and not attachment_specs:
+        return jsonify({'error': 'empty submission'}), 400
+
     switched: dict[str, Any] = {}
 
     reserved_answer = answer
@@ -14833,7 +14853,7 @@ async def sessions_messages_create(session_id: str):
 
     def _persist_user_row() -> dict | None:
         """Atomically persist one unaccepted submission as a Delivery."""
-        nonlocal reserved_answer, quota_wake
+        nonlocal reserved_answer, quota_wake, message_kind
 
         from core.input_admission import InputEnvelope, InputProvenance, InputSender, admit_input
         from storage import message_deliveries
@@ -14846,30 +14866,28 @@ async def sessions_messages_create(session_id: str):
 
             # The durable display shares the failure notice's owner language.
             retry_language = settings_service.load_config_or_default().language
-        with ExitStack() as after_write, engine.begin() as conn:
+        with engine.begin() as conn:
             reserve_write_lock(conn)
             if workbench_sessions_service.is_session_archived(conn, session_id):
                 return None
             authorization = getattr(g, "authorization_context", None)
+            reply = None if retry_for else revision_replies.admission(session_id, authorization, held)
             if continue_agent is None:
                 current_session = workbench_sessions_service.get_session(
                     conn, session_id, authorization_context=authorization, bot_conversation=True,
+                    **({'reply_admission': reply} if reply is not None else {}),
                 )
                 if authorization is not None and not _session_can_chat(conn, authorization, session_id):
                     raise PermissionError("session chat access denied")
                 _require_workbench_send_target(conn, current_session, user_context)
             if answer is not None:
                 refused = message_answers.prepare(
-                    conn, session_id, web_push_user_key, answer, context=authorization, metadata=incoming_metadata,
-                    resolved_files=len(attachment_specs),
+                    conn, session_id, web_push_user_key, answer, context=authorization, reply=reply,
                 )
                 if refused is not None and refused.get("legacy_passthrough"):
                     # Released clients dispatch unmatched targets/options as ordinary input.
                     reserved_answer = None
                 elif refused is not None:
-                    # A replay can acknowledge an interrupted dispatch under this lock.
-                    if refused.get('publish_answer'):
-                        after_write.callback(board_cache.invalidate)
                     return {"_response": refused}
             # The notice action has its own durable identity. Ordinary sends take
             # their 24h key under the same write lock as the new reservation.
@@ -14923,10 +14941,12 @@ async def sessions_messages_create(session_id: str):
                 surface_hint=surface_hint,
             )
             message_metadata["terminal_source"] = resolved_input.terminal
-            # Keep only the bounded measurement hint, never a routing or terminal fact.
-            # prepare() sets answers_message only for an admitted whiteboard answer.
-            if message_metadata.get("answers_message") and surface_hint == "board":
-                message_metadata["input_surface"] = "board"
+            if reply is not None:
+                reply.load(conn)
+                if reply.unverified:
+                    message_metadata.pop('quick_reply_for', None)
+                    incoming_metadata.pop('quick_reply_for', None)
+                    message_kind = workbench_message_kind(payload, None)
             message_metadata.pop(WEB_PUSH_AUTHORIZATION_CONTEXTS_METADATA, None)
             if web_push_authorization_context is not None:
                 message_metadata[WEB_PUSH_AUTHORIZATION_CONTEXTS_METADATA] = [
@@ -14987,11 +15007,20 @@ async def sessions_messages_create(session_id: str):
                 # Only the live, flag-gated Retry lookup can supply this owner.
                 quota_wake = row.get("dedupe_key") == f"quota:{session_id}"
             else:
+                witnessed = reply is not None and (reply.head is not None or reply.target is not None)
                 row = admit_input(
                     conn, envelope, delivery_id=delivery_id, dedupe_key=dedupe_key,
+                    admission_context={revision_replies.FACTS: True} if witnessed else None,
                 ).delivery
+                if witnessed:
+                    try:
+                        reply.freeze(conn, row, reserved_answer)
+                    except Exception as exc:
+                        # Do not commit a Delivery without the freeze it requires.
+                        raise revision_replies.ReservationFailed from exc
             if reserved_answer is not None:
-                message_answers.bind(conn, session_id, web_push_user_key, reserved_answer, row["id"])
+                message_answers.bind(conn, session_id, web_push_user_key, reserved_answer, row['id'],
+                                     unverified=bool(reply and reply.unverified))
             if not (answer_action or retry_for or keep_draft):
                 message_deliveries.set_draft(conn, session_id, None)
             draft = message_deliveries.get_draft_state(conn, session_id)
@@ -15006,6 +15035,9 @@ async def sessions_messages_create(session_id: str):
 
     try:
         message = await asyncio.to_thread(_persist_user_row)
+    except revision_replies.ReservationFailed as exc:
+        logger.error('Revision reservation rolled back: %s', type(exc.__cause__).__name__)
+        return _coded_error_response('unavailable', 'unavailable', 503)
     except ConfiguredAssistantRefusal as err:
         return _assistant_refusal_response(err)
     except RetryUnavailable as error:
@@ -15195,8 +15227,6 @@ async def sessions_messages_create(session_id: str):
                 receipt, changed = message_answers.acknowledge(
                     conn, session_id, web_push_user_key, reserved_answer, str(message["id"]),
                 )
-            if changed:
-                board_cache.invalidate()
             return receipt, changed
 
         answer_receipt, newly_acknowledged = await asyncio.to_thread(acknowledge)
@@ -16326,6 +16356,8 @@ async def board_dispatches_get(starlette_request: FastAPIRequest, session_id: st
 
 
 async def _board_read(starlette_request, session_id):
+    from vibe import board_cache
+
     async def handler():
         context = getattr(g, "authorization_context", None)
         if context is None or not context.has_role("member"):
@@ -16358,6 +16390,8 @@ async def inbox_questions_get(starlette_request: FastAPIRequest):
 
 @app.get('/api/inbox/envelopes', include_in_schema=False)
 async def inbox_envelopes_get(starlette_request: FastAPIRequest):
+    from vibe import board_cache
+
     async def handler():
         context = getattr(g, 'authorization_context', None)
         if context is None or not context.has_role('member'):
@@ -16377,6 +16411,7 @@ async def _change_envelope(starlette_request, message_id, *, reopen):
         from core.vibe_agents import ensure_agent_selection_access, ensure_session_agent_access
         from storage.configured_assistants import configured_id
         from storage.envelopes import change
+        from vibe import board_cache
 
         context = getattr(g, 'authorization_context', None)
         if context is None or not context.has_role('member'):

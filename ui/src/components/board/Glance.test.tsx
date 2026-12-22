@@ -4,12 +4,10 @@ import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationContext';
-import { WorkbenchInboxContext, type InboxState } from '@/context/WorkbenchInboxContext';
 import i18n from '@/i18n';
 import { OTHER_SESSIONS_LANE_KEY, deriveGlance, type BoardBot, type BoardSession, type EnvelopeRow } from '@/lib/board';
 import { clearLocalSnapshots } from '@/lib/localSnapshots';
 import { OWNER_INSTANCE_CAPABILITIES } from '@/lib/sessionInfo';
-import { InboxPage } from '@/components/workbench/InboxPage';
 
 import { Glance } from './Glance';
 import { GlanceMount } from './GlanceMount';
@@ -110,23 +108,6 @@ function RouteProbe() {
   const loc = useLocation();
   return <div data-testid="route-probe">{`${loc.pathname}${loc.search}`}</div>;
 }
-
-const emptyInboxState: InboxState = {
-  inboxSessions: [],
-  unreadBySession: {},
-  totalUnread: 0,
-  unreadSessions: 0,
-  unreadByCategory: { bot: 0, session: 0 },
-  badgeTotal: 0,
-  nextCursor: null,
-  feedStatus: 'loaded',
-  loading: false,
-  loadingMore: false,
-  refresh: async () => {},
-  loadMore: async () => {},
-  markRead: async () => true,
-  activateFeed: () => () => {},
-};
 
 describe('Glance view', () => {
   beforeEach(async () => {
@@ -346,11 +327,10 @@ describe('GlanceMount interactive wiring', () => {
             instanceKind: null,
             instanceRole: 'owner',
             capabilities: OWNER_INSTANCE_CAPABILITIES,
-            sessionWhiteboard: true,
           }}
         >
           <Routes>
-            <Route path="/inbox" element={<GlanceMount />} />
+            <Route path="/inbox" element={<GlanceMount enabled />} />
             <Route path="/chat/:sessionId" element={<RouteProbe />} />
           </Routes>
         </InstanceAuthorizationContext.Provider>
@@ -395,10 +375,9 @@ describe('GlanceMount interactive wiring', () => {
             instanceKind: null,
             instanceRole: 'owner',
             capabilities: OWNER_INSTANCE_CAPABILITIES,
-            sessionWhiteboard: true,
           }}
         >
-          <GlanceMount />
+          <GlanceMount enabled />
         </InstanceAuthorizationContext.Provider>
       </MemoryRouter>,
     );
@@ -442,10 +421,9 @@ describe('GlanceMount interactive wiring', () => {
             instanceKind: null,
             instanceRole: 'owner',
             capabilities: OWNER_INSTANCE_CAPABILITIES,
-            sessionWhiteboard: true,
           }}
         >
-          <GlanceMount />
+          <GlanceMount enabled />
         </InstanceAuthorizationContext.Provider>
       </MemoryRouter>,
     );
@@ -516,10 +494,9 @@ describe('GlanceMount interactive wiring', () => {
               instanceKind: null,
               instanceRole: 'owner',
               capabilities: OWNER_INSTANCE_CAPABILITIES,
-              sessionWhiteboard: true,
             }}
           >
-            <GlanceMount />
+            <GlanceMount enabled />
           </InstanceAuthorizationContext.Provider>
         </MemoryRouter>,
       );
@@ -558,78 +535,13 @@ describe('GlanceMount interactive wiring', () => {
   });
 });
 
-describe('InboxPage mount gating', () => {
+describe('其他会话 strip', () => {
   beforeEach(async () => {
     await i18n.changeLanguage('zh');
-    mockApiFetch.mockReset();
-    mockConnectWorkbenchEvents.mockClear();
   });
 
   afterEach(() => {
     cleanup();
-  });
-
-  function renderInbox(sessionWhiteboard: boolean) {
-    return render(
-      <MemoryRouter initialEntries={['/inbox']}>
-        <InstanceAuthorizationContext.Provider
-          value={{
-            remote: false,
-            instanceKind: null,
-            instanceRole: 'owner',
-            capabilities: OWNER_INSTANCE_CAPABILITIES,
-            sessionWhiteboard,
-          }}
-        >
-          <WorkbenchInboxContext.Provider value={emptyInboxState}>
-            <InboxPage onOpenSearch={() => {}} />
-          </WorkbenchInboxContext.Provider>
-        </InstanceAuthorizationContext.Provider>
-      </MemoryRouter>,
-    );
-  }
-
-  it('makes ZERO requests and leaves the Inbox DOM unchanged when session-whiteboard is off', () => {
-    const { container } = renderInbox(false);
-    expect(mockApiFetch).not.toHaveBeenCalled();
-    expect(mockConnectWorkbenchEvents).not.toHaveBeenCalled();
-    expect(container.querySelector('[data-glance]')).toBeNull();
-    expect(screen.queryByText('现场')).toBeNull();
-  });
-
-  it('renders no summary when session-whiteboard is on but GET /api/board returns 404', async () => {
-    mockApiFetch.mockImplementation(async () => jsonResponse({ error: 'not_found' }, 404));
-    const { container } = renderInbox(true);
-    await waitFor(() =>
-      expect(mockApiFetch.mock.calls.some(([url]) => url === '/api/board')).toBe(true),
-    );
-    expect(container.querySelector('[data-glance]')).toBeNull();
-  });
-
-  it('mounts Glance at the top of Inbox above mobile search when session-whiteboard and E4 are active', async () => {
-    mockApiFetch.mockImplementation(async (url: string) => {
-      if (url === '/api/board') {
-        return jsonResponse({
-          enabled: true,
-          bots: [makeBot('pm', '产品经理', '在带 2.5')],
-          sessions: [makeSession('s1', 'pm', 'go')],
-        });
-      }
-      if (url === '/api/inbox/envelopes') {
-        return jsonResponse({ enabled: true, rows: [], truncated: false });
-      }
-      return jsonResponse({ ok: true });
-    });
-
-    const { container } = renderInbox(true);
-    await waitFor(() => expect(container.querySelector('[data-glance]')).toBeTruthy());
-
-    const glance = container.querySelector('[data-glance]')!;
-    const searchBtn = screen.getByRole('button', { name: /搜索/ });
-    // Glance precedes the mobile search button in DOM order.
-    expect(
-      Boolean(glance.compareDocumentPosition(searchBtn) & Node.DOCUMENT_POSITION_FOLLOWING),
-    ).toBe(true);
   });
 
   it('renders the 其他会话 strip last with a 30 px desktop spacer, no phone spacer, muted semibold name, dots, and null-lane asks', async () => {

@@ -67,6 +67,25 @@ def test_gc_observation_is_thresholded_bounded_and_removed_on_stop(caplog, monke
     assert callbacks == [unrelated_callback]
 
 
+def test_restart_reindexes_even_when_no_modules_loaded():
+    loop = asyncio.new_event_loop()
+    watchdog = EventLoopWatchdog(loop, poll_seconds=60)
+    try:
+        watchdog.start()
+        watchdog._index_own_step()
+        assert "core.loop_watchdog" in watchdog._own_queue
+        count = watchdog._own_seen_count
+        watchdog.stop()
+        assert not watchdog._own_queue
+        watchdog.start()
+        assert len(sys.modules) == count
+        watchdog._index_own_step()
+        assert "core.loop_watchdog" in watchdog._own_queue
+    finally:
+        watchdog.stop()
+        loop.close()
+
+
 def test_turn_end_and_job_start_stack_labels_resolve_real_code():
     from core.agent_core.tools.jobs import LocalJobHost
     from core.session_turns import SessionTurnManager
@@ -77,6 +96,9 @@ def test_turn_end_and_job_start_stack_labels_resolve_real_code():
         watchdog._refresh_code_labels()
         for fn in (LocalJobHost.start, LocalJobHost._spawn, SessionTurnManager._resume_linked_control_successor):
             assert watchdog._code_labels[id(fn.__code__)][1][1] == fn.__qualname__
+        watchdog.stop()
+        assert not watchdog._code_labels
+        assert not watchdog._unresolved_targets
     finally:
         loop.close()
 

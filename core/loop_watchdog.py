@@ -257,6 +257,8 @@ class EventLoopWatchdog:
             return
         self._stopped.clear()
         self._answered_at = self._monotonic()
+        if not self._unresolved_targets and not self._code_labels:
+            self._unresolved_targets = [(module, attr) for module, attrs in _CODE_TARGETS for attr in attrs]
         self._refresh_code_labels()
         gc.callbacks.append(self._gc_callback)
         self._thread = threading.Thread(target=self._run, name="event-loop-watchdog", daemon=True)
@@ -267,9 +269,18 @@ class EventLoopWatchdog:
             gc.callbacks.remove(self._gc_callback)
         self._gc_started_at = None
         self._stopped.set()
-        thread, self._thread = self._thread, None
-        if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout=self._poll_seconds * 2)
+        thread = self._thread
+        if thread is not None:
+            if thread is not threading.current_thread():
+                thread.join(timeout=self._poll_seconds * 2)
+            if thread.is_alive():
+                return  # A slow census may still be using these indexes.
+        self._thread = None
+        self._code_labels.clear()
+        self._indexed_modules.clear()
+        self._own_queue.clear()
+        self._own_seen_count = 0
+        self._unresolved_targets.clear()
 
     def _answer(self) -> None:
         # No stack work on the loop, just scalar heartbeat state.

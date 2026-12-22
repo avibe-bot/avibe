@@ -29,7 +29,6 @@ export const InstanceAuthorizationProvider = ({
         capabilities: session.capabilities ?? OWNER_INSTANCE_CAPABILITIES,
         readerPrincipal: session.author_id ?? null,
         provisional,
-        sessionWhiteboard: session.session_whiteboard === true,
         reviseLatest: session.revise_latest === true,
       };
     }
@@ -39,7 +38,6 @@ export const InstanceAuthorizationProvider = ({
         instanceKind: null,
         instanceRole: null,
         capabilities: DENIED_INSTANCE_CAPABILITIES,
-        sessionWhiteboard: false,
         reviseLatest: false,
       };
     }
@@ -50,7 +48,6 @@ export const InstanceAuthorizationProvider = ({
       capabilities: session.capabilities,
       readerPrincipal: session.author_id ?? null,
       provisional,
-      sessionWhiteboard: session.session_whiteboard === true,
       reviseLatest: session.revise_latest === true,
     };
   }, [provisional, session]);
