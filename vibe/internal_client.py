@@ -23,7 +23,7 @@ import logging
 import os
 import stat
 import weakref
-from http.cookiejar import CookieJar
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 from pathlib import Path
 from typing import Any, AsyncIterator, Optional
 
@@ -164,10 +164,16 @@ def _resolve_generation(socket_path: Optional[Path]) -> _UnaryKey:
     )
 
 
+class DiscardCookies(DefaultCookiePolicy):
+    def set_ok(self, cookie, request) -> bool:
+        return False
+
+    def return_ok(self, cookie, request) -> bool:
+        return False
+
+
 class _UnaryClient:
     def __init__(self, key: _UnaryKey) -> None:
-        from vibe.control_http import DiscardCookies
-
         endpoint, _ = key
         self.key = key
         self.client = httpx.AsyncClient(

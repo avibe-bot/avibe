@@ -37,7 +37,7 @@ from config import paths
 from config.atomic_io import write_atomic
 from config.home_record import rebase_into_home
 from config.v2_config import CONFIG_LOCK, V2Config, config_file_lock, config_recovery_refusal
-from vibe import api, cloudflare_network, control_http, desktop_redeem_evidence, runtime
+from vibe import api, cloudflare_network, desktop_redeem_evidence, runtime
 from vibe import instance_address, tunnel_quality
 from vibe.authorization import normalize_instance_role
 from vibe.binding_admission import pairing_operation, publication_operation, run_pairing_operation
@@ -2467,7 +2467,7 @@ def _device_json_request(
         **notice_headers(notice_language),
     }
     try:
-        response = control_http.request(
+        response = requests.request(
             method,
             _resource_acl_device_url(config, suffix),
             json=payload,
@@ -5580,7 +5580,7 @@ def _json_request(
         }
         if headers:
             request_headers.update(headers)
-        response = control_http.post(
+        response = requests.post(
             url,
             json=payload,
             headers=request_headers,

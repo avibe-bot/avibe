@@ -23,7 +23,6 @@ from sqlalchemy.engine import Connection
 
 from storage.db import get_cached_sqlite_engine
 from storage.models import state_meta
-from vibe import control_http
 from vibe.i18n import notice_headers, notice_language
 
 
@@ -1067,7 +1066,7 @@ def _backend_request(
         else f"{backend_url}/api/v1/instances/{quote(instance_id, safe='')}/permissions"
     )
     try:
-        response = control_http.request(
+        response = requests.request(
             method,
             endpoint,
             json=dict(payload) if payload is not None else None,

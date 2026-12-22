@@ -1,9 +1,10 @@
-# Passive version and control transport latency
+# Passive version polling and local Controller IPC
 
-Cold release feeds delay page polls, and sequential control requests repeatedly pay connection setup. Keep the work live, but move passive discovery off the request path and reuse only connections.
+Cold version polls waited on remote feeds (observed median 2,826 ms, maximum 3,758 ms). Repeated health and turn-state reads also opened new local connections even within a single device readiness check. Address these two costs without changing the UI, schema or authorization decisions.
 
-- Scope non-waiting cold reads to the version route. Reuse the feed single-flight, error backoff and write ordering; retain valid stale data for 24 hours after freshness expires. Gate upstream replies in a route test: existing cache tests exercise synchronous callers or replace the version provider entirely.
-- Pool stateless device JSON connections per worker, leaving owner checks, request headers, redirects, environment, TLS and pinned pairing intact. Count accepted connections and inspect subsequent requests against a loopback server; request stubs cannot detect cookie or socket reuse.
-- Revalidate Controller endpoint identity for each health or turn read. Share only on the same loop and generation, retire on failure or rotation and close on shutdown. Exercise real keep-alive sockets and descriptor changes because existing per-call mock transports hide stale connections.
+- Only `GET /api/version` starts cold feed refreshes without waiting for them. Keep single-flight reads, error backoff and write ordering. Serve valid stale data for up to 24 hours after fresh expiry. Hold both upstream responses in a route test to prove the poll returns first; direct cold reads and explicit checks still wait.
+- Revalidate Controller identity on each health or turn-state read. Share the cookie-rejecting client only on the same event loop and endpoint generation. Retire it on transport failure, rotation, idle expiry or loop shutdown. Verify real Unix socket reuse and replacement, Windows descriptor changes, error translation and cleanup.
 
-No schema, protocol, UI or copy changes. Verify focused Python suites and changed-file lint, SQLite results and diff checks before delivery.
+## Why external HTTPS pooling is excluded
+
+In a 48-hour sample of 29 manifest and health-day PUTs, 18 were 11 minutes to 37 hours apart, six overlapped on different threads, and only five were sequential within 2.4–5.5 seconds. Even those five could land on different workers in the 40-thread pool. Reuse would be rare, while a half-open connection after sleep or a network change could consume a full 5, 8 or 20 second timeout. Leave the external permissions and remote-access transports unchanged.
