@@ -48,7 +48,9 @@ from storage.agent_session_rows import (
     unchanged_text,
 )
 from storage.db import (
+    SQLITE_WRITE_RETRY_DELAYS,
     SqliteInvalidationProbe,
+    _is_sqlite_busy,
     create_sqlite_engine,
     get_cached_sqlite_engine,
     is_migration_lock_held_by_current_thread,
@@ -1972,6 +1974,35 @@ _SKIP_SAMPLE_SIZE = 4  # At each end of a potentially indefinite hold.
 _CRON_BLOCKER_BUSY_MS = 20
 
 
+def _cron_tick_time(due_at: Optional[str], created_at: str) -> str:
+    from storage.harness_delivery import due_time
+
+    instant = _parse_iso_instant(due_at) or due_time({}, created_at)
+    return instant.astimezone(timezone.utc).isoformat()
+
+
+def _reserve_cron_writer(conn, definition_id: str, due_at: Optional[str], created_at: str) -> bool:
+    # Retry only a failed BEGIN IMMEDIATE. No definition read, skip, enqueue
+    # or possibly committed transaction may run a second time.
+    raw = conn.connection.dbapi_connection
+    if raw.in_transaction:
+        reserve_write_lock(conn)
+        return True
+    for delay in (*SQLITE_WRITE_RETRY_DELAYS, None):
+        try:
+            reserve_write_lock(conn)
+            return True
+        except Exception as exc:
+            if not _is_sqlite_busy(exc) or conn.closed or conn.invalidated or raw.in_transaction:
+                raise
+        if delay is None:
+            break
+        time.sleep(delay)
+    logger.error("Missed cron firing: writer busy for definition_id=%s due_at=%s",
+                 definition_id, _cron_tick_time(due_at, created_at))
+    return False
+
+
 def _read_cron_blocker(conn, statement):
     # Already holding the writer. Bound busy waits on both reads, not on the
     # subsequent skip or enqueue. Never give the pool a shortened timeout.
@@ -1999,12 +2030,6 @@ def _read_cron_blocker(conn, statement):
 
 def _skip_unstarted_cron(conn, definition, values, due_at: Optional[str]) -> bool:
     """The writer serializes automatic Agent ticks with Turn acceptance and rebinding."""
-    def tick_time():
-        from storage.harness_delivery import due_time
-
-        instant = _parse_iso_instant(due_at) or due_time({}, values["created_at"])
-        return instant.astimezone(timezone.utc).isoformat()
-
     r, d = agent_runs.c, message_deliveries.c
     unaccepted = select(d.id).where(d.id == r.delivery_id, d.state.in_(_UNSTARTED_DELIVERY_STATES)).exists()
     statement = select(r.id, r.metadata_json).where(
@@ -2017,14 +2042,14 @@ def _skip_unstarted_cron(conn, definition, values, due_at: Optional[str]) -> boo
         blocker = _read_cron_blocker(conn, statement)
     except Exception:
         logger.error("Missed cron firing: blocker read failed for definition_id=%s due_at=%s",
-                     values["definition_id"], tick_time())
+                     values["definition_id"], _cron_tick_time(due_at, values["created_at"]))
         return True
     if blocker is None:
         return False
     metadata = _json_loads(blocker.metadata_json, {})
     if not isinstance(metadata, dict):
         return True
-    tick = {"due_at": tick_time(), "cron": definition["cron"],
+    tick = {"due_at": _cron_tick_time(due_at, values["created_at"]), "cron": definition["cron"],
             "timezone": definition["timezone"], "generation": definition["updated_at"]}
     history = metadata.get("quota_skipped_ticks")
     samples = history.get("samples") if isinstance(history, dict) else None
@@ -2789,7 +2814,14 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
         if not definition_id:
             raise ValueError("definition id is required")
         with run_update_event_transaction(self.engine) as conn:
-            reserve_write_lock(conn)
+            # Cron callbacks carry no one-shot identity. Recheck the current
+            # definition below only after obtaining the writer, as before.
+            if (suppress_scheduler_successor and expected_run_at is None
+                    and values["source_kind"] == "scheduler" and values["run_type"] == "scheduled"):
+                if not _reserve_cron_writer(conn, definition_id, cron_due_at, values["created_at"]):
+                    return None
+            else:
+                reserve_write_lock(conn)
             definition = conn.execute(
                 select(
                     run_definitions.c.definition_type,

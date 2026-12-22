@@ -193,6 +193,62 @@ def test_admission_decisions(store, missing):
             assert _watch(store, key) == (outcome != "event" or status == "succeeded"), key
 
 
+@pytest.mark.parametrize("due, expected", [("2026-11-29T20:01:00+08:00", "12:01"), (None, "11:55")])
+def test_cron_writer_exhaustion_names_only_the_missed_tick(store, monkeypatch, caplog, due, expected):
+    store.upsert_scheduled_task(dict(id="daily", schedule_type="cron", cron="* * * * *", prompt="private", created_at=AT))
+    attempts = []
+
+    def busy(conn):
+        attempts.append(conn)
+        raise sqlite3.OperationalError("database is locked")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(bg, "reserve_write_lock", busy)
+        assert _fire(store, "daily", "miss", cron_due_at=due) is None
+    assert len(attempts) == 3 and len(set(attempts)) == 1
+    assert caplog.messages == [f"Missed cron firing: writer busy for definition_id=daily due_at=2026-11-29T{expected}:00+00:00"]
+    assert "private" not in caplog.text and "locked" not in caplog.text
+    assert store.get_run("miss") is None
+    assert _fire(store, "daily", "next", cron_due_at="2026-11-29T12:02:00Z")
+
+
+@pytest.mark.parametrize("failure", ["not_busy", "after_begin", "commit", "one_shot", "manual"])
+def test_cron_writer_retry_never_replays_other_failures(store, monkeypatch, failure):
+    from sqlalchemy.exc import OperationalError
+
+    once = failure == "one_shot"
+    store.upsert_scheduled_task(dict(id="daily", schedule_type="at" if once else "cron", run_at=AT, created_at=AT))
+    reserve = bg.reserve_write_lock
+    attempts = []
+
+    def fail(conn):
+        attempts.append(conn)
+        if failure in ("after_begin", "commit"):
+            reserve(conn)
+            if failure == "commit":
+                return
+        raise sqlite3.OperationalError("disk I/O error" if failure == "not_busy" else "database is locked")
+
+    commit = store.engine.dialect.do_commit
+
+    def lost_ack(raw):
+        commit(raw)
+        raise sqlite3.OperationalError("database is locked")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(bg, "reserve_write_lock", fail)
+        if failure == "commit":
+            patch.setattr(store.engine.dialect, "do_commit", lost_ack)
+        with pytest.raises((sqlite3.OperationalError, OperationalError)):
+            if failure == "manual":
+                store.enqueue_definition_run(dict(id="run", task_id="daily", source_kind="cli", run_type="scheduled",
+                                                  status="queued", created_at=AT))
+            else:
+                _fire(store, "daily", "run", **(_IDENTITY if once else {}))
+    assert len(attempts) == 1
+    assert bool(store.get_run("run")) == (failure == "commit")
+
+
 def test_concurrent_fires_reserve_one_successor(store):
     store.upsert_scheduled_task(dict(id="cron", schedule_type="cron", created_at=AT))
     gate = Barrier(2)
