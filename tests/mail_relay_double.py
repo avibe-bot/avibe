@@ -4,12 +4,17 @@ import hashlib
 import http.client
 import io
 import json
+import math
 import os
+import threading
 from collections import Counter
 from dataclasses import asdict
 from datetime import timedelta
 from types import SimpleNamespace
 from uuid import uuid4
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric import ed25519, x25519
 
 from core.mail_pins import Peer
 from tests.test_mail import NOW
@@ -25,6 +30,19 @@ def key_id(x, a):
     return custody.encode_field(hashlib.sha256(b"avibe-mail:key:v1\x00" + keys).digest())
 
 
+def proof_input(name, x, a):
+    return (b"avibe-mail:register:v1\0" + len(name).to_bytes(4, "big") + name.encode("ascii")
+            + custody.decode_field(x, 32) + custody.decode_field(a, 32))
+
+
+def check_keys(x, a):
+    raw = custody.decode_field(x, 32)
+    if x == a or int.from_bytes(raw, "little") >= 2**255 - 19:
+        raise ValueError
+    x25519.X25519PrivateKey.from_private_bytes(b"\x08" * 32).exchange(x25519.X25519PublicKey.from_public_bytes(raw))
+    return ed25519.Ed25519PublicKey.from_public_bytes(custody.decode_field(a, 32))
+
+
 class Pipes:
     """Opaque handles for offline fault injection. Interop tests replace this with verified avault."""
 
@@ -32,18 +50,28 @@ class Pipes:
         self.calls = Counter()
         self.letters = {}
         self.locked = False
+        self.signers = {}
 
     def __call__(self, path, operation, request):
         self.calls[operation] += 1
         if self.locked:
             raise custody.MailCustodyError(authorization_required=True)
         if operation == "provision":
-            x, a = (custody.encode_field(os.urandom(32)) for _ in range(2))
+            signer = ed25519.Ed25519PrivateKey.generate()
+            a = custody.encode_field(signer.public_key().public_bytes_raw())
+            x = custody.encode_field(x25519.X25519PrivateKey.generate().public_key().public_bytes_raw())
+            self.signers[a] = signer
             return dict(request, seal_key=x, sign_key=a, key_id=key_id(x, a), sealed_slot=custody.encode_field(os.urandom(93)))
-        if operation == "attest":
-            return {"proof": custody.encode_field(bytes(64))}
         slot = request["slot"]
+        if operation == "attest":
+            a = slot["sign_key"]
+            signed = self.signers[a].sign(proof_input(slot["instance_id"], slot["seal_key"], a))
+            return {"proof": custody.encode_field(signed)}
         if operation == "seal":
+            try:
+                check_keys(request["recipient"]["seal_key"], request["recipient"]["sign_key"])
+            except ValueError:
+                raise custody.MailCustodyError() from None
             sealed = custody.encode_field(os.urandom(4144))
             self.letters[sealed] = (request["recipient"]["key_id"], request["letter_id"], dict(
                 status="opened", kind=1, sender_id=slot["instance_id"], sender_seal_key=slot["seal_key"],
@@ -61,6 +89,11 @@ class Pipes:
 class Connection:
     def __init__(self, server):
         self.server = server
+        self.sock = self
+        self.interrupted = threading.Event()
+
+    def shutdown(self, how):
+        self.interrupted.set()
 
     def set_debuglevel(self, level):
         assert level == 0
@@ -85,10 +118,18 @@ class Connection:
             assert method == "POST"
         status, body = self.server.dispatch(caller, action, json.loads(data) if data else {})
         raw = body if isinstance(body, bytes) else json.dumps(body, separators=(",", ":")).encode()
-        self.data = (f"HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nRetry-After: 73\r\n"
-                     f"Content-Length: {len(raw)}\r\n\r\n").encode() + raw
+        retry = "" if self.server.retry is None else f"Retry-After: {self.server.retry}\r\n"
+        if self.server.chunked:
+            framing = "Transfer-Encoding: chunked"
+            raw = f"{len(raw):x}\r\n".encode() + raw + b"\r\n0\r\n\r\n"
+        else:
+            framing = f"Content-Length: {len(raw)}"
+        self.data = (f"HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\n{retry}{framing}\r\n\r\n").encode() + raw
 
     def getresponse(self):
+        if self.server.stall and self.interrupted.wait(2):
+            self.server.interrupted = True
+            raise TimeoutError
         response = http.client.HTTPResponse(SimpleNamespace(makefile=lambda mode: io.BytesIO(self.data)))
         response.begin()
         return response
@@ -101,6 +142,14 @@ class RelayDouble:
     def __init__(self, monkeypatch):
         self.now = NOW
         self.devices = {}
+        self.accounts = {}
+        self.retired = {}
+        self.barred = {}
+        self.buckets = {}
+        self.note_expiry = {}
+        self.retry = 73
+        self.chunked = self.stall = self.interrupted = False
+        self.global_bytes = 0
         self.registered = {}
         self.keys = {}
         self.state = {}
@@ -140,7 +189,56 @@ class RelayDouble:
             raise OSError
         return result
 
+    def charge(self, name, action):
+        bucket = "key" if action in ("put", "get", "delete") else action
+        limits = {"key": ((12, 12 / 60), (24, 24 / 60)), "lookup": ((30, 1), (120, 4)),
+                  "send": ((60, 120 / 3600), (1000, 1000 / 86400)), "replace": ((3, 1 / 86400),)}
+        account = self.accounts.get(name, name)
+        scopes = ((account, name), (account,))
+        changes = {}
+        for scope, (cap, rate) in zip(scopes, limits.get(bucket, ((12, .1), (300, 5)))):
+            key = (bucket, scope)
+            when, remaining = self.buckets.get(key, (self.now, cap))
+            remaining = min(cap, remaining + max(0, (self.now - when).total_seconds()) * rate)
+            if remaining < 1:
+                self.retry = math.ceil((1 - remaining) / rate)
+                return False
+            changes[key] = (self.now, remaining - 1)
+        self.buckets.update(changes)
+        return True
+
+    def note(self, key, reason):
+        row = self.rows.pop(key)
+        self.notes[key] = row.sender, dict(id=key, letter_id=row.row["letter_id"], reason=reason)
+        self.note_expiry[key] = self.now + timedelta(days=7)
+
+    def retire(self, name, *, transfer=False):
+        self.registered.pop(name, None)
+        if previous := self.keys.pop(name, None):
+            self.retired.setdefault(name, set()).update(previous.keys()[:2])
+            for key, row in list(self.rows.items()):
+                if row.to == name:
+                    self.note(key, "key_replaced")
+        if transfer:
+            self.barred[name] = self.devices[name]
+            self.state[name] = uuid4().hex
+
+    def visible(self, name):
+        for key, (owner, item) in list(self.notes.items()):
+            if key in self.note_expiry and self.note_expiry[key] <= self.now:
+                del self.notes[key]
+            elif owner == name:
+                yield item
+        for key, row in self.rows.items():
+            if row.sender == name and row.expires <= self.now < row.expires + timedelta(days=7):
+                yield dict(id=key, letter_id=row.row["letter_id"], reason="expired")
+
     def apply(self, name, action, body):
+        if self.barred.get(name) == self.devices[name]:
+            return 409, {"error": "rebind_required"}
+        if not self.charge(name, action):
+            return 429, {"error": "rate_limited"}
+
         def record():
             return dict(key_id=self.keys[name].key_id if name in self.keys else None,
                         on=bool(self.registered.get(name)), state=self.state.get(name, "none"))
@@ -148,14 +246,27 @@ class RelayDouble:
         if action == "get":
             return 200, record()
         if action in ("put", "delete"):
+            if action == "put":
+                x, a = body["seal_key"], body["sign_key"]
+                try:
+                    check_keys(x, a).verify(custody.decode_field(body["proof"], 64), proof_input(name, x, a))
+                except (ValueError, InvalidSignature):
+                    return 400, {"error": "invalid_request"}
+                old = self.keys.get(name)
+                peer = Peer(name, old.label if old else name.lower(), x, a, key_id(x, a))
+                if old == peer and self.live(name):
+                    return 200, record()
             if body["state"] != record()["state"]:
                 return 409, dict(error="state_changed", **record())
             if action == "put":
-                custody.decode_field(body["proof"], 64)
-                x, a = body["seal_key"], body["sign_key"]
-                peer = Peer(name, name.lower(), x, a, key_id(x, a))
-                if self.keys.get(name) == peer and self.live(name):
-                    return 200, record()
+                if {x, a} & self.retired.get(name, set()):
+                    return 409, {"error": "new_key_required"}
+                if old and old != peer:
+                    if {x, a}.intersection(old.keys()[:2]):
+                        return 409, {"error": "new_key_required"}
+                    if not self.charge(name, "replace"):
+                        return 429, {"error": "rate_limited"}
+                    self.retire(name)
                 self.keys[name] = peer
                 self.registered[name] = self.devices[name]
             else:
@@ -172,8 +283,11 @@ class RelayDouble:
             for key in body["kept"]:
                 if key in self.notes and self.notes[key][0] == name:
                     del self.notes[key]
-            return 200, {"notes": [item for owner, item in self.notes.values() if owner == name][:64]}
-        if not self.live(name) or body["key_id"] != self.keys[name].key_id:
+                if key in self.rows and self.rows[key].sender == name and self.rows[key].expires <= self.now:
+                    del self.rows[key]
+            return 200, {"notes": list(self.visible(name))[:64]}
+        if (name not in self.keys or body["key_id"] != self.keys[name].key_id
+                or (action in ("send", "pull") and not self.live(name))):
             return 409, {"error": "state_changed"}
         if action == "send":
             to = body["recipient_id"]
@@ -181,22 +295,32 @@ class RelayDouble:
                 return 404, {"error": "no_mailbox"}
             if self.keys[to].key_id != body["recipient_key_id"]:
                 return 409, {"error": "key_changed"}
-            if sum(owner == name for owner, _ in self.notes.values()) >= 500:
+            if len(list(self.visible(name))) >= 500:
                 return 409, {"error": "notes_waiting"}
             size = len(body["sealed"]) * 3 // 4
             assert size in (4144, 16432, 65584) and custody.decode_field(body["sealed"], size)
-            waiting = [r for r in self.rows.values() if r.to == to]
-            for group, cap, mib in ((waiting, 500, 16), ([r for r in waiting if r.sender == name], 100, 4)):
+            if self.global_bytes + sum(r.size for r in self.rows.values()) + size > 1024**3:
+                return 503, {"error": "unavailable"}
+            account = self.accounts.get(name, name)
+            waiting = [r for r in self.rows.values() if r.to == to and r.expires > self.now]
+            mine = [r for r in self.rows.values() if r.account == account and r.expires > self.now]
+            if len(mine) >= 1000 or sum(r.size for r in mine) + size > 16 * 1024**2:
+                self.retry = 3600
+                return 429, {"error": "rate_limited"}
+            for group, cap, mib in ((waiting, 500, 16), ([r for r in waiting if r.account == account], 100, 4)):
                 if len(group) >= cap or sum(r.size for r in group) + size > mib * 1024**2:
                     return 409, {"error": "mailbox_full"}
             key = uid()
             self.rows[key] = SimpleNamespace(sender=name, to=to, lease=self.now, next=self.now, delay=120, size=size,
+                account=account, expires=self.now + timedelta(days=14),
                 row=dict(id=key, letter_id=body["letter_id"], key_id=body["recipient_key_id"], sealed=body["sealed"]))
             return 200, {"accepted": True}
         if action == "pull":
             letters = []
             for row in self.rows.values():
-                if row.to != name or row.next > self.now or row.row["key_id"] != body["key_id"]:
+                left = (row.expires - self.now).total_seconds()
+                if (row.to != name or row.row["key_id"] != body["key_id"] or row.lease > self.now
+                        or left <= 120 or (row.next > self.now and left > 600)):
                     continue
                 item = dict(row.row, lease_token=uid())
                 if len(letters) >= 64 or len(json.dumps(letters + [item])) + 38 > 1_572_864:
@@ -213,11 +337,13 @@ class RelayDouble:
             key = item["id"]
             row = self.rows.get(key)
             if row and row.to == name:
-                if item["lease_token"] != row.row["lease_token"] or (action == "refuse" and self.now >= row.lease):
+                if (item["lease_token"] != row.row.get("lease_token") or self.now >= row.expires
+                        or (action == "refuse" and self.now >= row.lease)):
                     results.append(dict(id=key, status=409, error="lease_expired"))
                     continue
-                del self.rows[key]
                 if action == "refuse":
-                    self.notes[key] = (row.sender, dict(id=key, letter_id=row.row["letter_id"], reason=item["reason"]))
+                    self.note(key, item["reason"])
+                else:
+                    del self.rows[key]
             results.append(dict(id=key, status=200))
         return (409 if all(r["status"] == 409 for r in results) else 200), {"results": results}

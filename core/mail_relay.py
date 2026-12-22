@@ -6,16 +6,23 @@ import hashlib
 import http.client
 import json
 import re
+import socket
+import threading
 import time
+from concurrent.futures import Future, InvalidStateError
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Callable, Literal
 
+from core import mail
 from core.mail_pins import Peer
 from vibe import mail_custody as custody, remote_access
 
 PULL_BYTES = 1_572_864
 BATCH = 64
+_DEADLINE = 20
+_PULL_DEADLINE = 100
+_CONNECTING = threading.BoundedSemaphore(1)
 _LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 Refusal = Literal["no_such_bot", "unreadable", "unverified_sender"]
 
@@ -189,63 +196,140 @@ def _read(response: http.client.HTTPResponse, cap: int, deadline: float) -> _Obj
     return obj
 
 
+def _connect(origin: str, deadline: float, handoff: Future) -> None:
+    # getaddrinfo and a proxy's CONNECT header loop have no total timeout.
+    # Bound even a stuck resolver to one worker. It never receives the device
+    # secret, a request, or a callback that could dispatch after cancellation.
+    try:
+        conn, host = _dial(origin, deadline)
+    except Exception:
+        conn = None
+    finally:
+        _CONNECTING.release()
+    try:
+        if conn is None:
+            handoff.set_exception(RelayError(Failure.NETWORK))
+        else:
+            handoff.set_result((conn, host))
+    except InvalidStateError:  # Timeout already cancelled the handoff.
+        if conn is not None:
+            conn.close()
+
+
+def _dial(origin: str, deadline: float):
+    target, _ = remote_access._normalize_pairing_backend_url(origin)
+    proxy = remote_access._validated_backend_proxy_url(origin)
+    if not target or target.base_url != origin or (target.requires_proxy and not proxy):
+        raise RelayError(Failure.NETWORK)
+    for conn in remote_access._validated_backend_connections(target, 5.0, proxy):
+        if time.monotonic() >= deadline:
+            conn.close()
+            break
+        conn.set_debuglevel(0)
+        try:
+            conn.connect()
+        except (OSError, http.client.HTTPException):
+            conn.close()
+            continue  # No request bytes sent yet.
+        return conn, target.host_header
+    raise RelayError(Failure.NETWORK)
+
+
+def _connection(origin: str, deadline: float):
+    if not _CONNECTING.acquire(blocking=False):
+        raise RelayError(Failure.NETWORK)
+    handoff = Future()
+    try:
+        threading.Thread(target=_connect, args=(origin, deadline, handoff), daemon=True).start()
+    except RuntimeError:
+        _CONNECTING.release()
+        raise RelayError(Failure.NETWORK) from None
+    try:
+        return handoff.result(timeout=max(0, deadline - time.monotonic()))
+    except TimeoutError:
+        if not handoff.cancel():
+            handoff.result()[0].close()
+        raise RelayError(Failure.NETWORK) from None
+
+
+def _interrupt(sock) -> None:
+    # HTTPResponse can own the last reference to a connection-close socket.
+    # close() alone does not interrupt a header or chunk-line read on its file.
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+
+
 class Relay:
     """One admitted service step. Fence again after DNS/TLS and before sending any credential."""
 
-    def __init__(self, credentials: tuple[str, str, str], check: Callable[[], None]):
+    def __init__(self, credentials: tuple[str, str, str], check: Callable[[], None], *, limits=None):
         origin, instance, secret = credentials
         self.origin = custody.validate_backend_origin(origin)
         self.prefix = f"/api/v1/instances/{custody.validate_instance_id(instance)}/mail/"
         _require(re.fullmatch(r"[\x21-\x2b\x2d-\x7e]{1,512}", secret))
         self.secret = secret
         self.check = check
+        self.limits: dict[str, float] = {} if limits is None else limits
+
+    def available(self, bucket: str) -> bool:
+        return not 0 < self.limits.get(bucket, 0) - mail._now().timestamp() <= 3600
 
     def _call(self, action: str, payload=None):
+        bucket = "key" if action in ("get", "put", "delete") else action
+        if not self.available(bucket):
+            raise RelayError(Failure.LIMIT)
+        try:
+            return self._request(action, payload)
+        except RelayError as exc:
+            if exc.code == Failure.LIMIT:
+                self.limits[bucket] = mail._now().timestamp() + (exc.retry_after or 30)
+            raise
+
+    def _request(self, action: str, payload=None):
         method = action.upper() if action in ("get", "put", "delete") else "POST"
         path = self.prefix + ("key" if method != "POST" else action)
         data = None if payload is None else json.dumps(payload, separators=(",", ":")).encode("ascii")
         cap = {"send": 98_304, "notes": 16_384, "ack": 16_384, "refuse": 16_384}.get(action, 2048)
         _require(not data or len(data) <= cap)
+        deadline = time.monotonic() + (_PULL_DEADLINE if action == "pull" else _DEADLINE)
         self.check()
+        conn, host = _connection(self.origin, deadline)
         try:
-            target, _ = remote_access._normalize_pairing_backend_url(self.origin)
-            proxy = remote_access._validated_backend_proxy_url(self.origin)
-            if not target or target.base_url != self.origin or (target.requires_proxy and not proxy):
+            self.check()  # Not a network failure: preserve identity and admission errors.
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 raise RelayError(Failure.NETWORK)
-            headers = {"Host": target.host_header, "X-Vibe-Device-Secret": self.secret, "Connection": "close"}
+            headers = {"Host": host, "X-Vibe-Device-Secret": self.secret, "Connection": "close"}
             if data is not None:
                 headers["Content-Type"] = "application/json"
-            deadline = time.monotonic() + 8
-            for conn in remote_access._validated_backend_connections(target, 5.0, proxy):
-                try:
-                    conn.set_debuglevel(0)
+            watchdog = threading.Timer(remaining, _interrupt, args=(conn.sock,))
+            watchdog.daemon = True
+            watchdog.start()
+            try:
+                conn.request(method, path, data, headers)
+                with conn.getresponse() as response:
+                    status = response.status
                     try:
-                        conn.connect()
-                    except (OSError, http.client.HTTPException):
-                        if time.monotonic() < deadline:
-                            continue  # No request bytes sent yet.
+                        obj = _read(response, PULL_BYTES if action == "pull" else 16_384, deadline)
+                    except (RelayError, OSError, http.client.HTTPException):
+                        if status == 404:
+                            raise RelayError(Failure.ABSENT) from None
                         raise
-                    self.check()
-                    _require(time.monotonic() < deadline)
-                    conn.request(method, path, data, headers)
-                    with conn.getresponse() as response:
-                        status = response.status
-                        try:
-                            obj = _read(response, PULL_BYTES if action == "pull" else 16_384, deadline)
-                        except (RelayError, OSError, http.client.HTTPException):
-                            if status == 404:
-                                raise RelayError(Failure.ABSENT) from None
-                            raise
-                        if status == 200 or (status == 409 and action in ("ack", "refuse") and "results" in obj):
-                            return status, obj
-                        delay = response.getheader("Retry-After", "")
-                        retry = int(delay) if re.fullmatch("[0-9]{1,6}", delay) else 0
-                        raise _error(status, obj, action, retry)
-                finally:
-                    conn.close()
-        except (ValueError, OSError, RuntimeError, http.client.HTTPException):
-            pass
-        raise RelayError(Failure.NETWORK) from None
+                    if time.monotonic() >= deadline:
+                        raise RelayError(Failure.NETWORK)
+                    if status == 200 or (status == 409 and action in ("ack", "refuse") and "results" in obj):
+                        return status, obj
+                    delay = response.getheader("Retry-After", "")
+                    retry = min(int(delay.lstrip("0")[:5] or "0"), 3600) if re.fullmatch("[0-9]+", delay) else 0
+                    raise _error(status, obj, action, retry)
+            except (ValueError, OSError, RuntimeError, http.client.HTTPException):
+                raise RelayError(Failure.NETWORK) from None
+            finally:
+                watchdog.cancel()
+        finally:
+            conn.close()
 
     def get(self) -> Record:
         return _record(self._call("get")[1])
