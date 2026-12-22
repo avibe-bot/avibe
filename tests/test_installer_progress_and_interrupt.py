@@ -1034,6 +1034,38 @@ class PosixInstallerProgressAndInterruptTests(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
 
+            # Hardlink and regular copy fallbacks must also be recognized as committed.
+            hardlink_launcher = tmp / "stable-bin" / "vibe-hardlink"
+            os.link(cand, hardlink_launcher)
+            res_hl = subprocess.run(
+                ["bash", str(probe), str(hardlink_launcher), str(gen)],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(res_hl.returncode, 0, res_hl.stdout + res_hl.stderr)
+
+            copy_launcher = tmp / "stable-bin" / "vibe-copy"
+            shutil.copy2(cand, copy_launcher)
+            res_cp = subprocess.run(
+                ["bash", str(probe), str(copy_launcher), str(gen)],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(res_cp.returncode, 0, res_cp.stdout + res_cp.stderr)
+
+            other_launcher = tmp / "stable-bin" / "vibe-other"
+            other_launcher.write_text("#!/bin/sh\necho old\n", encoding="utf-8")
+            other_launcher.chmod(other_launcher.stat().st_mode | stat.S_IEXEC)
+            res_other = subprocess.run(
+                ["bash", str(probe), str(other_launcher), str(gen)],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertNotEqual(res_other.returncode, 0, res_other.stdout + res_other.stderr)
+
 
 @unittest.skipIf(os.name != "nt", "Windows install.ps1 tests run on Windows runners")
 class WindowsInstallerProgressAndInterruptTests(unittest.TestCase):

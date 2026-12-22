@@ -67,6 +67,7 @@ REMOTE_ACCESS_PAIRED=""
 ACTIVE_INSTALL_SCRATCH=""
 ACTIVE_INSTALL_GENERATION=""
 ACTIVE_INSTALL_STABLE_LAUNCHER=""
+ACTIVE_INSTALL_ACTIVATION_STARTED="0"
 ACTIVE_INSTALL_COMMITTED="0"
 ACTIVE_INSTALL_CHILD_PID=""
 ACTIVE_INSTALL_SLEEP_PID=""
@@ -641,12 +642,21 @@ launcher_points_to_generation() {
     [ -e "$launcher" ] || [ -L "$launcher" ] || return 1
     local resolved resolved_real gen_real
     resolved="$(resolve_binary_path "$launcher" 2>/dev/null || true)"
-    [ -n "$resolved" ] || return 1
-    resolved_real="$(physical_path "$resolved")"
-    gen_real="$(physical_path "$generation")"
-    case "$resolved_real" in
-        "$gen_real"|"$gen_real"/*) return 0 ;;
-    esac
+    if [ -n "$resolved" ]; then
+        resolved_real="$(physical_path "$resolved")"
+        gen_real="$(physical_path "$generation")"
+        case "$resolved_real" in
+            "$gen_real"|"$gen_real"/*) return 0 ;;
+        esac
+    fi
+    # Recognize hardlink/copy fallbacks from _prepare_launcher_replacement()
+    # when activation replaced a non-symlink launcher before interruption.
+    local candidate="$generation/bin/vibe"
+    if [ -f "$launcher" ] && [ ! -L "$launcher" ] && [ -f "$candidate" ]; then
+        if [ "$launcher" -ef "$candidate" ] || cmp -s "$launcher" "$candidate" 2>/dev/null; then
+            return 0
+        fi
+    fi
     return 1
 }
 
@@ -666,7 +676,8 @@ cleanup_interrupted_install() {
     fi
     if [ -n "$ACTIVE_INSTALL_GENERATION" ] && [ -d "$ACTIVE_INSTALL_GENERATION" ]; then
         if [ "$ACTIVE_INSTALL_COMMITTED" != "1" ] &&
-            ! launcher_points_to_generation "$ACTIVE_INSTALL_STABLE_LAUNCHER" "$ACTIVE_INSTALL_GENERATION"; then
+            { [ "$ACTIVE_INSTALL_ACTIVATION_STARTED" != "1" ] ||
+                ! launcher_points_to_generation "$ACTIVE_INSTALL_STABLE_LAUNCHER" "$ACTIVE_INSTALL_GENERATION"; }; then
             rm -rf -- "$ACTIVE_INSTALL_GENERATION" 2>/dev/null || true
         fi
         ACTIVE_INSTALL_GENERATION=""
@@ -875,6 +886,7 @@ uv_tool_install() {
     mkdir -p "$generation_tools" "$generation_bin" "$stable_bin_dir"
     ACTIVE_INSTALL_GENERATION="$generation_root"
     ACTIVE_INSTALL_STABLE_LAUNCHER="$stable_bin_dir/vibe"
+    ACTIVE_INSTALL_ACTIVATION_STARTED="0"
     ACTIVE_INSTALL_COMMITTED="0"
     # Publish before the source snapshot. Collection in another activation
     # retains this installer's entire handoff while the shell is still alive.
@@ -973,6 +985,7 @@ uv_tool_install() {
             return 1
         fi
         if [ -n "$activation_owner" ]; then
+            ACTIVE_INSTALL_ACTIVATION_STARTED="1"
             local act_status=0
             (
                 cd "$AVIBE_RUNTIME_HOME" || exit 1
@@ -1018,6 +1031,7 @@ uv_tool_install() {
                 ACTIVE_INSTALL_STABLE_LAUNCHER=""
                 return 1
             fi
+            ACTIVE_INSTALL_ACTIVATION_STARTED="1"
             if ! ln -s "$VIBE_CANDIDATE_BIN_PATH" "$stable_bin_dir/vibe"; then
                 warn "legacy candidate Avibe launcher could not be activated"
                 rm -rf -- "$generation_root"
