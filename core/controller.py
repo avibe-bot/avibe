@@ -455,6 +455,7 @@ class Controller:
         # recovery, and supervisor activation, then releases HTTP serving and
         # the scheduler/watch services together.
         self._delivery_recovery_complete = asyncio.Event()
+        self._internal_server_listening = asyncio.Event()
 
         self._log_init_phase("turn_manager", turn_started)
         hub_started = time.monotonic()
@@ -1519,16 +1520,38 @@ class Controller:
         # --- everything above must have succeeded for the service to be up ---
         # A no-op in any process that does not hold the service lock, so the
         # embedded and test paths that run a controller are unaffected.
+        # Recovery releases serve() to bind. Publishing immediately can beat
+        # uvicorn's registration of that socket on this very loop. IPC remains
+        # best effort: failure (or no listener at all) must not veto startup.
+        listener = getattr(self, "_internal_server_task", None)
+        if listener is not None and not listener.done():
+            try:
+                await asyncio.wait_for(self._internal_server_listening.wait(), timeout=2.0)
+            except Exception as exc:
+                logger.warning("Internal listener startup wait failed (%s)", type(exc).__name__)
+        if self.shutdown_requested or getattr(self, "_cleanup_owns_loop", False):
+            return
+
         readiness_started_at = time.monotonic()
         self._publish_readiness_unless_im_runtime_failed()
-        try:
-            self._schedule_bot_session_maintenance()
-        except Exception as exc:
-            logger.warning("Bot Session maintenance not scheduled (%s)", type(exc).__name__)
         try:
             self._log_startup_phase("ready", readiness_started_at)
         except Exception:
             logger.exception("Failed to log startup readiness phase")
+        try:
+            # Accept, read and reply span multiple loop turns. Leave a probe
+            # interval free of optional imports and first-tick work, without
+            # detaching those starts from the IM ready callback's lifetime.
+            if listener is not None and not listener.done():
+                await asyncio.sleep(0.1)
+            if self.shutdown_requested or getattr(self, "_cleanup_owns_loop", False):
+                return
+        except Exception:
+            logger.exception("Failed to yield to internal health probes")
+        try:
+            self._schedule_bot_session_maintenance()
+        except Exception as exc:
+            logger.warning("Bot Session maintenance not scheduled (%s)", type(exc).__name__)
         try:
             vibey_agent = getattr(agent_service, "agents", {}).get("vibey")
             schedule_maintenance = getattr(vibey_agent, "schedule_post_readiness_maintenance", None)
@@ -2842,6 +2865,31 @@ class Controller:
                     pass
                 self._loop.close()
                 self._loop = None
+
+    def release_shutdown_references(self) -> None:
+        """Drop the stopped service's side of ownership cycles, never shared internals.
+
+        Called by main only after logging and safe instance-lock release. Handlers,
+        IM callbacks and runtime closures point back here. Removing our edges also
+        lets refcounting reclaim their otherwise acyclic payloads before atexit.
+        """
+        if not self.service_lock_safe_to_release or getattr(self, "_loop", None) is not None:
+            return
+        for name in (
+            "session_turns", "session_turn_gate", "message_handler", "session_handler",
+            "command_handler", "settings_handler", "message_dispatcher", "processing_indicator",
+            "runtime_work_supervisor", "runtime_ownership", "runtime_activation", "_runtime_work_tokens",
+            "im_client", "im_clients", "_removed_im_clients", "_im_run_exception",
+            "agent_service", "agent_auth_service", "backend_restart_coordinator", "vibey_recovery",
+            "scheduled_task_service", "watch_service", "runtime_command_watcher", "native_inventory_refresh",
+            "model_hub_service", "model_hub_engine_adapter", "update_checker", "_loop_watchdog",
+            "mcp_runtime", "live_activity_service", "show_git_checkpoint_service", "skill_observability",
+            "_shutdown_task", "_runtime_work_shutdown_task", "_pending_session_binds",
+            "claude_sessions", "receiver_tasks", "stored_session_mappings", "session_last_activity",
+            "session_turn_started", "claude_active_sessions", "_agent_status_seq", "_agent_status_inflight",
+            "sessions", "session_manager", "settings_manager", "platform_settings_managers",
+        ):
+            self.__dict__.pop(name, None)
 
     def _get_idle_cleanup_timeouts(self) -> tuple[int, int]:
         """Return normalized idle cleanup timeouts for Claude and Codex."""

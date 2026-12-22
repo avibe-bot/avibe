@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import signal
+import sys
 import time
 import uuid
 from collections.abc import Mapping
@@ -76,26 +77,25 @@ OPENCODE_DIRECT_SETUP_URLS = {"opencode": "https://opencode.ai/auth"}
 CLAUDE_PROBE_DISCONNECT_TIMEOUT_SECONDS = 3.0
 CLAUDE_PROBE_PROCESS_EXIT_GRACE_SECONDS = 0.2
 
-from modules.agents.antigravity.auth import (  # noqa: E402
-    ANTIGRAVITY_ADC_LOGIN_COMMAND as ANTIGRAVITY_ADC_LOGIN_COMMAND,
-    ANTIGRAVITY_AUTH_MODES as ANTIGRAVITY_AUTH_MODES,
-    ANTIGRAVITY_CODE_PROMPT_RE as ANTIGRAVITY_CODE_PROMPT_RE,
-    ANTIGRAVITY_OAUTH_METHODS as ANTIGRAVITY_OAUTH_METHODS,
-    agy_version_at_least,
-    antigravity_acp_command as antigravity_acp_command,
-    authenticate_antigravity_client as authenticate_antigravity_client,
-    build_antigravity_auth_env as build_antigravity_auth_env,
-    bump_antigravity_auth_epoch as bump_antigravity_auth_epoch,
-    classify_antigravity_auth_error as classify_antigravity_auth_error,
-    create_antigravity_login_opener_shims,
-    detect_antigravity_adc as detect_antigravity_adc,
-    extract_acp_live_models as extract_acp_live_models,
-    extract_antigravity_oauth_url as extract_antigravity_oauth_url,
-    logout_antigravity_via_acp as logout_antigravity_via_acp,
-    probe_antigravity_passive_status as probe_antigravity_passive_status,
-    resolve_antigravity_cli_path as resolve_antigravity_cli_path,
-    run_antigravity_connection_probe as run_antigravity_connection_probe,
-)
+# Resolve through this module even for our own calls: callers can replace the
+# same re-exports without having to patch the backend's private implementation.
+_auth = sys.modules[__name__]
+_ANTIGRAVITY_EXPORTS = {
+    "ANTIGRAVITY_ADC_LOGIN_COMMAND", "ANTIGRAVITY_AUTH_MODES", "ANTIGRAVITY_CODE_PROMPT_RE",
+    "ANTIGRAVITY_OAUTH_METHODS", "agy_version_at_least", "antigravity_acp_command",
+    "authenticate_antigravity_client", "build_antigravity_auth_env", "bump_antigravity_auth_epoch",
+    "classify_antigravity_auth_error", "create_antigravity_login_opener_shims", "detect_antigravity_adc",
+    "extract_acp_live_models", "extract_antigravity_oauth_url", "logout_antigravity_via_acp",
+    "probe_antigravity_passive_status", "resolve_antigravity_cli_path", "run_antigravity_connection_probe",
+}
+
+
+def __getattr__(name: str) -> Any:
+    if name not in _ANTIGRAVITY_EXPORTS:
+        raise AttributeError(name)
+    from modules.agents.antigravity import auth
+
+    return getattr(auth, name)
 
 
 async def _native_auth_thread(function: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
@@ -326,7 +326,7 @@ def classify_auth_error(backend: str, error_text: str) -> bool:
         return http_401 or any(needle in text for needle in needles)
 
     if backend == "antigravity":
-        return http_401 or classify_antigravity_auth_error(text)
+        return http_401 or _auth.classify_antigravity_auth_error(text)
 
     return False
 
@@ -848,7 +848,7 @@ class AgentAuthService:
         default_cli = default_cli_for_backend(backend) or backend
         cli_path = getattr(backend_cfg, "cli_path", None) or getattr(backend_cfg, "binary", None)
         if backend == "antigravity":
-            return resolve_antigravity_cli_path(cli_path or default_cli)
+            return _auth.resolve_antigravity_cli_path(cli_path or default_cli)
         if runtime_projected:
             return cli_path or default_cli
         from config.v2_compat import runtime_agent_cli_path
@@ -1344,7 +1344,7 @@ class AgentAuthService:
             elif uses_adc_recovery:
                 recovery_text = (
                     f"{error_text}\n\n"
-                    f"{self._t('command.setup.antigravityAdcRecoveryPrompt', command=ANTIGRAVITY_ADC_LOGIN_COMMAND)}"
+                    f"{self._t('command.setup.antigravityAdcRecoveryPrompt', command=_auth.ANTIGRAVITY_ADC_LOGIN_COMMAND)}"
                 )
                 delivered_id = await self._send_message(
                     delivery_context,
@@ -1380,7 +1380,7 @@ class AgentAuthService:
         elif uses_adc_recovery:
             durable_prompt = self._t(
                 "command.setup.antigravityAdcRecoveryPrompt",
-                command=ANTIGRAVITY_ADC_LOGIN_COMMAND,
+                command=_auth.ANTIGRAVITY_ADC_LOGIN_COMMAND,
             )
         else:
             durable_prompt = self._t("command.setup.resetPromptPlain", backend=backend)
@@ -1760,10 +1760,10 @@ class AgentAuthService:
 
     def _resolve_antigravity_oauth_method(self, auth_method: str | None) -> str:
         candidate = (auth_method or "").strip()
-        if candidate in ANTIGRAVITY_OAUTH_METHODS:
+        if candidate in _auth.ANTIGRAVITY_OAUTH_METHODS:
             return candidate
         configured = (getattr(self._resolve_backend_config("antigravity"), "auth_mode", None) or "").strip()
-        return configured if configured in ANTIGRAVITY_OAUTH_METHODS else "oauth-personal"
+        return configured if configured in _auth.ANTIGRAVITY_OAUTH_METHODS else "oauth-personal"
 
     async def _start_antigravity_login_process(
         self,
@@ -1777,20 +1777,20 @@ class AgentAuthService:
 
         binary = await _native_auth_thread(self._get_cli_binary, "antigravity")
         env = await _native_auth_thread(
-            build_antigravity_auth_env,
+            _auth.build_antigravity_auth_env,
             self._resolve_backend_config("antigravity"),
             auth_mode=auth_method,
             cli_path=binary,
         )
         health = await probe_cli("antigravity", binary, env=env) if auth_method == "oauth-personal" else None
-        if health and agy_version_at_least(health.version, "1.5.28"):
+        if health and _auth.agy_version_at_least(health.version, "1.5.28"):
             cmd = [binary, "login", "--no-browser"]
         else:
-            cmd = antigravity_acp_command(binary, login=True)
+            cmd = _auth.antigravity_acp_command(binary, login=True)
 
             def isolate_opener() -> None:
                 # Register cleanup in the worker even if the caller cancels during creation.
-                owner_flow.antigravity_opener_shim_dir = create_antigravity_login_opener_shims()
+                owner_flow.antigravity_opener_shim_dir = _auth.create_antigravity_login_opener_shims()
 
             await _native_auth_thread(isolate_opener)
             if shim_dir := owner_flow.antigravity_opener_shim_dir:
@@ -2407,7 +2407,7 @@ class AgentAuthService:
         if backend == "antigravity":
             binary = await _native_auth_thread(self._get_cli_binary, "antigravity")
             cfg = self._resolve_backend_config("antigravity")
-            probe = await probe_antigravity_passive_status(
+            probe = await _auth.probe_antigravity_passive_status(
                 binary,
                 config=cfg,
                 auth_mode=flow.auth_method or "oauth-personal",
@@ -3272,7 +3272,7 @@ class AgentAuthService:
             from modules.agents.antigravity.models import invalidate_antigravity_live_models
 
             await _native_auth_thread(invalidate_antigravity_live_models)
-            logout_ok, logout_error = await logout_antigravity_via_acp(
+            logout_ok, logout_error = await _auth.logout_antigravity_via_acp(
                 binary, config=self._resolve_backend_config("antigravity")
             )
         else:
@@ -3311,7 +3311,7 @@ class AgentAuthService:
             return {"ok": False, "error": "remove_failed"}
 
         if backend == "antigravity":
-            await _native_auth_thread(bump_antigravity_auth_epoch)
+            await _native_auth_thread(_auth.bump_antigravity_auth_epoch)
 
         # Notify the live controller — reuse the same hook path the
         # OAuth-success flow uses, but skip the auth_mode persistence
@@ -3396,13 +3396,13 @@ class AgentAuthService:
                     else:
                         cfg = config.agents.antigravity
                 cli = getattr(cfg, "cli_path", None) or getattr(cfg, "binary", None) or "agy"
-                return resolve_antigravity_cli_path(cli), cfg
+                return _auth.resolve_antigravity_cli_path(cli), cfg
 
             try:
                 binary, antigravity_cfg = await _native_auth_thread(_probe_input)
             except (ValueError, OSError) as exc:
                 return {"ok": False, "error": "config_unavailable", "detail": str(exc)}
-            return await run_antigravity_connection_probe(
+            return await _auth.run_antigravity_connection_probe(
                 binary=binary,
                 cwd=probe_cwd,
                 model=model,
@@ -4461,8 +4461,8 @@ class AgentAuthService:
         if clean := sanitize_process_output(text):
             flow.last_status_text = clean
         if not flow.url:
-            flow.url = extract_antigravity_oauth_url(flow.pty_output_buffer, eof=eof)
-        if flow.url or ANTIGRAVITY_CODE_PROMPT_RE.search(sanitize_process_output(flow.pty_output_buffer)):
+            flow.url = _auth.extract_antigravity_oauth_url(flow.pty_output_buffer, eof=eof)
+        if flow.url or _auth.ANTIGRAVITY_CODE_PROMPT_RE.search(sanitize_process_output(flow.pty_output_buffer)):
             flow.awaiting_code = True
 
     @staticmethod
@@ -4561,7 +4561,7 @@ class AgentAuthService:
             elif flow.backend == "antigravity":
                 target_mode = (
                     flow.auth_method
-                    if flow.auth_method in ANTIGRAVITY_OAUTH_METHODS
+                    if flow.auth_method in _auth.ANTIGRAVITY_OAUTH_METHODS
                     else "oauth-personal"
                 )
                 await self._complete_antigravity_login(target_mode, strict=True)
@@ -5168,7 +5168,7 @@ class AgentAuthService:
                 raise
         finally:
             if backend == "antigravity":
-                await _native_auth_thread(bump_antigravity_auth_epoch)
+                await _native_auth_thread(_auth.bump_antigravity_auth_epoch)
 
     async def _complete_antigravity_login(self, auth_mode: str, *, strict: bool = False) -> None:
         from modules.agents.antigravity.auth import refresh_personal_menu_after_login
