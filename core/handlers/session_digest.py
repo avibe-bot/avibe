@@ -131,7 +131,7 @@ class Digests:
             return _reply('running', sid)
         if refusal:
             return refusal
-        prefix = self.sent.latest.get(sid) if self.sent else None
+        prefix = self.sent.get(sid) if self.sent else None
         if not prefix:
             miss = self.sent.misses.get(sid) if self.sent else None
             if isinstance(miss, TooLarge):
