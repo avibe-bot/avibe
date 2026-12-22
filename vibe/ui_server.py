@@ -12788,13 +12788,27 @@ async def sessions_bootstrap(session_id: str):
         except internal_client.InternalServerTimeout:
             return None, None
 
-    payload, (turn_body, controller_available) = await asyncio.gather(
-        asyncio.to_thread(_read_session_bootstrap, session_id, authorization_context, session), runtime(),
-    )
+    turn_task = asyncio.create_task(runtime())
+    read_task = asyncio.create_task(asyncio.to_thread(_read_session_bootstrap, session_id, authorization_context, session))
+    try:
+        (payload, shared_bot), (turn_body, controller_available) = await asyncio.gather(
+            asyncio.shield(read_task), asyncio.shield(turn_task),
+        )
+    except BaseException:
+        # Cancelling to_thread would discard our handle without stopping SQLite.
+        # Cancel only IPC and drain both, even across repeated disconnects.
+        turn_task.cancel()
+        drain = asyncio.gather(read_task, turn_task, return_exceptions=True)
+        while not drain.done():
+            try:
+                await asyncio.shield(drain)
+            except asyncio.CancelledError:
+                continue
+        raise
     payload["turn_state"] = _session_runtime_projection(
         turn_body, pending_input_count=_web_pending_input_count(payload["queued"]),
         controller_available=controller_available, authorization_context=authorization_context,
-        shared_bot=bool(authorization_context and not authorization_context.is_instance_owner and _is_bot_session(session_id)),
+        shared_bot=shared_bot,
     )
     return jsonify(payload)
 
@@ -12954,7 +12968,7 @@ def _read_session_bootstrap(session_id, authorization_context, session):
         "first_unread_message_id": unread_summary["first_unread_message_id"],
         **({"restore_points": restore_points_payload} if restore_points_payload is not None else {}),
         **({"context_rewrite": context_rewrite_payload} if context_rewrite_payload is not None else {}),
-    }
+    }, shared_bot
 
 
 def _session_archived_response():
