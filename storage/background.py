@@ -3,6 +3,7 @@ from __future__ import annotations
 import heapq
 import json
 import logging
+import time
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -1968,27 +1969,62 @@ _UNSTARTED_DELIVERY_STATES = tuple(
     state for state, policy in DELIVERY_STATE_MATRIX.items() if policy.ordering != "terminal"
 )
 _SKIP_SAMPLE_SIZE = 4  # At each end of a potentially indefinite hold.
+_CRON_BLOCKER_BUSY_MS = 20
+
+
+def _read_cron_blocker(conn, statement):
+    # Already holding the writer. Bound busy waits on both reads, not on the
+    # subsequent skip or enqueue. Never give the pool a shortened timeout.
+    previous = int(conn.exec_driver_sql("PRAGMA busy_timeout").scalar_one())
+    try:
+        if previous > _CRON_BLOCKER_BUSY_MS:
+            conn.exec_driver_sql(f"PRAGMA busy_timeout = {_CRON_BLOCKER_BUSY_MS}")
+        try:
+            return conn.execute(statement).first()
+        except Exception:
+            # Some SQLite errors implicitly roll back the transaction. Never
+            # retry under a new snapshot or without the original writer.
+            if conn.invalidated or not conn.connection.dbapi_connection.in_transaction:
+                raise
+        time.sleep(0.005)
+        return conn.execute(statement).first()
+    finally:
+        if previous > _CRON_BLOCKER_BUSY_MS and not conn.invalidated:
+            try:
+                conn.exec_driver_sql(f"PRAGMA busy_timeout = {previous}")
+            except Exception:
+                conn.invalidate()
+                raise
 
 
 def _skip_unstarted_cron(conn, definition, values, due_at: Optional[str]) -> bool:
     """The writer serializes automatic Agent ticks with Turn acceptance and rebinding."""
+    def tick_time():
+        from storage.harness_delivery import due_time
+
+        instant = _parse_iso_instant(due_at) or due_time({}, values["created_at"])
+        return instant.astimezone(timezone.utc).isoformat()
+
     r, d = agent_runs.c, message_deliveries.c
     unaccepted = select(d.id).where(d.id == r.delivery_id, d.state.in_(_UNSTARTED_DELIVERY_STATES)).exists()
-    blocker = conn.execute(select(r.id, r.metadata_json).where(
+    statement = select(r.id, r.metadata_json).where(
         r.definition_id == values["definition_id"], literal_column("+agent_runs.source_kind") == "scheduler",
         literal_column("+agent_runs.run_type") == "scheduled",
         func.unlikely(r.status.in_(_status_query_values("queued") + _status_query_values("running"))),
         or_(r.delivery_id.is_(None), unaccepted),
-    ).limit(1)).first()
+    ).limit(1)
+    try:
+        blocker = _read_cron_blocker(conn, statement)
+    except Exception:
+        logger.error("Missed cron firing: blocker read failed for definition_id=%s due_at=%s",
+                     values["definition_id"], tick_time())
+        return True
     if blocker is None:
         return False
     metadata = _json_loads(blocker.metadata_json, {})
     if not isinstance(metadata, dict):
         return True
-    from storage.harness_delivery import due_time
-
-    instant = _parse_iso_instant(due_at) or due_time({}, values["created_at"])
-    tick = {"due_at": instant.astimezone(timezone.utc).isoformat(), "cron": definition["cron"],
+    tick = {"due_at": tick_time(), "cron": definition["cron"],
             "timezone": definition["timezone"], "generation": definition["updated_at"]}
     history = metadata.get("quota_skipped_ticks")
     samples = history.get("samples") if isinstance(history, dict) else None
