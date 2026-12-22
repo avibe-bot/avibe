@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 
 from config.v2_config import V2Config
-from core import mail, mail_exchange, mail_peer, mail_relay
+from core import mail, mail_exchange, mail_failures, mail_peer, mail_relay
 from core.mail import Address, MailStore
 from core.mail_exchange import MailExchange, Outcome, State
 from core.mail_exchange_work import ExchangeWork
@@ -618,6 +618,8 @@ def test_terminal_send_reasons(homes, code, outcome):
     homes.relay.override["send"] = (404 if code == "no_mailbox" else 409), {"error": code}
     result = homes.send()
     assert result.outcome == outcome and result.letter_id
+    with homes.use("One").engine.connect() as conn:
+        assert mail_failures.count(conn, "alice") == 0  # The send result already told this Bot.
     homes.tick("One")
     assert homes.relay.calls["send"] == 1 and not homes.relay.rows
 
@@ -1051,17 +1053,23 @@ def test_lost_acceptance_still_collects_a_definitive_note_after_giving_up(homes)
     assert homes.tick("One", restart=True) == State.RETRY
     service = homes.use("One")
     assert homes.outcome("One", pending.letter_id) == Outcome.NOT_CONFIRMED
+    with service.engine.connect() as conn:
+        assert mail_failures.count(conn, "alice") == 1
     homes.tick("Two")
     assert server.notes
     assert MailStore(service.engine).purge(1) == 0
     homes.tick("One", restart=True)
     service = homes.use("One")
     assert not server.notes and homes.outcome("One", pending.letter_id) == Outcome.NO_SUCH_BOT
+    with service.engine.connect() as conn:
+        assert mail_failures.count(conn, "alice") == 1
     polls = server.calls["notes"]
     server.advance(901)
     homes.tick("One")
     assert server.calls["notes"] == polls
     assert MailStore(service.engine).purge(1) == 1
+    with service.engine.connect() as conn:
+        assert not mail_failures.count(conn, "alice")
 
 
 def test_approved_outbox_gets_full_deadline(homes):

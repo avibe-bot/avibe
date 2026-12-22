@@ -16,6 +16,7 @@ from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection, Engine
 
 from config.v2_config import V2Config
+from core import mail_failures
 from core.bots import BOT_BACKEND, bot_handle_for_session_id, is_valid_handle, list_bots_in
 from core.ulid import ulid
 from core.vibe_agents import MAIN_BOT_HANDLE
@@ -131,17 +132,19 @@ class Letter(Envelope):
 RELAY_NOTES = frozenset({"no_such_bot", "unverified_sender", "unreadable", "expired", "key_replaced"})
 
 
-def outbox_end(reason: str | None) -> dict:
-    """End one or many rows without claiming a possibly accepted send never happened.
-
-    Only an acceptance, a failure note or a definitive rejection of the first
-    dispatch answers for the letter. Evaluate local ends per row under the writer.
-    """
-    if reason is None:
-        return dict(state="accepted", reason=None)
-    if reason not in RELAY_NOTES:
-        reason = case((mail_outbox.c.attempted_at.is_not(None), "not_confirmed"), else_=reason)
-    return dict(state="failed", reason=reason)
+def outbox_end(conn: Connection, where, reason: str | None, **values) -> None:
+    """End one or many receipts and change the sender's unseen set under the same writer."""
+    c = mail_outbox.c
+    # Only crossing the failed boundary changes membership. In particular, a
+    # late note refining not_confirmed cannot re-arm an already listed failure.
+    crossing = c.state == "failed" if reason is None else c.state != "failed"
+    affected = select(letters.c.from_bot, letters.c.id).join(mail_outbox, c.row_id == letters.c.id).where(
+        where, crossing, letters.c.route == "outgoing")
+    mail_failures.reconcile(conn, affected, failed_at=_now().isoformat() if reason is not None else None)
+    state = "accepted" if reason is None else "failed"
+    if reason is not None and reason not in RELAY_NOTES:
+        reason = case((c.attempted_at.is_not(None), "not_confirmed"), else_=reason)
+    conn.execute(mail_outbox.update().where(where).values(state=state, reason=reason, **values))
 
 
 @dataclass(frozen=True)
@@ -404,15 +407,23 @@ class MailStore:
 
     def list_for(
         self, bot: str, *, unread: bool = False, sent: bool = False, limit: int = 50, letter_id: str | None = None,
+        session_id: str | None = None,
     ) -> list[Envelope]:
-        with self._connection() as conn:
+        acknowledge = sent and session_id is not None
+        with self._connection(write=acknowledge) as conn:
+            if acknowledge and _sender(conn, session_id) != bot:
+                raise MailError("not_a_bot")
             query = _envelopes().where(_sent(bot) if sent else _inbox(bot))
             if letter_id is not None:
                 query = query.where(letters.c.id == letter_id)
             if unread:
                 query = query.where(letters.c.read_at.is_(None))
             query = query.order_by(letters.c.date.desc(), letters.c.id.desc()).limit(max(0, limit))
-            return _history(conn, query)
+            rows = _history(conn, query)
+            if acknowledge:
+                mail_failures.forget(conn, bot, (row.id for row in rows if isinstance(row, OutgoingEnvelope)
+                                                 and row.outgoing.state == "failed"), listed=True)
+            return rows
 
     def log(self, *, bot: str | None = None, limit: int = 50, full: bool = False) -> list[Envelope]:
         with self._connection() as conn:
@@ -447,6 +458,8 @@ class MailStore:
                                                  c.state.in_(("waiting", "held")) | recent | uncertain).exists()
                 expired &= ~pending
                 deletable = peers.where(~pending)
+                mail_failures.reconcile(conn, select(letters.c.from_bot, letters.c.id).where(
+                    expired, letters.c.route == "outgoing"))
                 conn.execute(mail_peer_refs.delete().where(mail_peer_refs.c.row_id.in_(deletable)))
                 conn.execute(mail_outbox.delete().where(mail_outbox.c.row_id.in_(deletable)))
             return conn.execute(letters.delete().where(expired)).rowcount

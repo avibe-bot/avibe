@@ -1,6 +1,7 @@
 """Mail waiting cycles across the actual supervisor, admission writer and durable Turn manager."""
 
 import asyncio
+from argparse import Namespace
 import json
 from threading import Event
 from unittest.mock import AsyncMock
@@ -9,16 +10,20 @@ import pytest
 from sqlalchemy import event, select
 
 from config.v2_config import V2Config
-from core.agent_input import harness_label, mail_notice_text
+from core import mail_failures
+from core.agent_input import harness_label, mail_failure_notice_text, mail_notice_text
+from core.handlers.mail import execute_mail
 from core.inbox_events import bus
 from core.mail import MailError, MailStore
 from core.mail_notice import MailNoticeHandler, _owed, after_read, notify_arrival
+from core.mail_peer import PeerMailStore
 from core.runtime_work import RuntimeWorkLane, RuntimeWorkSupervisor
 from core.services.agent_steering import SteerOutcome, result as steer_result
 from core.session_turns import DeliveryRequest, SETTLED_BY_BACKEND_REFRESH, SETTLED_BY_STOPPED
 from storage import message_deliveries as deliveries
 from storage.models import agent_sessions, agents, message_deliveries, messages, runtime_records, session_turns, state_meta
 from tests.test_mail import _seed
+from tests.test_mail_peer import BINDING, BOB, HOME
 from tests.test_session_delivery_fsm import _context, _fsm_schema_template, _rows, managers  # noqa: F401
 
 
@@ -54,6 +59,112 @@ def _accept(manager, context, turn_id, backend="vibey"):
     context.platform_specific.update(turn_token=turn_id, agent_runtime_turn_token=f"runtime-{turn_id}")
     manager._active_identity = lambda backend, sid, logical: (logical, f"native-{logical}")
     manager.on_native_start(context, backend=backend, runtime_key=f"key-{turn_id}", runtime_turn_id=f"runtime-{turn_id}")
+
+
+def _failed(client, reason="no_such_bot"):
+    queued = client.queue("ses_alice", BOB, "bob", "secret subject", "private body")
+    client.finish(queued.letter_id)
+    client.finish(queued.letter_id, reason=reason)
+    return queued
+
+
+async def test_failure_notice_is_sender_only_once_until_a_list_shows_a_failure(mailbox, managers):
+    store, handler = mailbox
+    client = PeerMailStore(store, BINDING, HOME.label)
+    first = _failed(client)
+    item, = _items(handler)
+    _failed(client)
+    # Neither another Bot nor the owner nor a caller omitting all rows acknowledges it.
+    assert not store.list_for("bob", sent=True, session_id="ses_bob")
+    assert not store.list_for("alice", sent=True, session_id="ses_alice", limit=0)
+    assert len(store.log(full=True)) == 2
+    with pytest.raises(MailError, match="not_a_bot"):
+        store.list_for("alice", sent=True, session_id="ses_bob")
+    manager = handler.manager
+    manager._run = AsyncMock()
+    await handler.process(item)
+    session, context, text = manager._run.await_args.args[:3]
+    assert session == "ses_alice" and text == mail_failure_notice_text(2)
+    notice, = _rows(store.engine)
+    assert notice["priority"] == "p3" and harness_label(context.platform_specific) == "Mail"
+    with store.engine.connect() as conn:
+        markers = conn.execute(select(runtime_records)).all()
+    captured = str((markers, notice, context.platform_specific))
+    assert all(value not in captured for value in ("secret subject", "private body", first.envelope.to_addr,
+                                                   first.letter_id, first.envelope.id, "no_such_bot"))
+    _accept(manager, context, notice["turn_id"])
+    assert await manager.terminalize_turn(notice["turn_id"])
+    _failed(client, "expired")
+    restarted = MailNoticeHandler(managers[1])
+    assert not _items(restarted)
+    page = execute_mail(store.engine, "ses_alice", Namespace(mail_command="list", unread=False, sent=True, limit=1))
+    assert len(page["letters"]) == 1
+    assert not _items(restarted)  # The page itself does not ask for a reminder.
+    _failed(client)
+    next_item, = _items(restarted)
+    await restarted.process(next_item)
+    assert [r["dispatch_text"] for r in _rows(store.engine)] == [mail_failure_notice_text(n) for n in (2, 3)]
+
+
+def test_failure_scan_and_unseen_count_use_marker_indexes(mailbox):
+    store, handler = mailbox
+    _failed(PeerMailStore(store, BINDING, HOME.label))
+    statements = []
+    event.listen(store.engine, "before_cursor_execute", lambda c, cur, sql, args, *a: statements.append((sql, args)))
+    assert _items(handler)
+    with store.engine.connect() as conn:
+        assert mail_failures.count(conn, "alice") == 1
+        plans = [row[3] for sql, args in statements.copy() if "runtime_records" in sql and sql.startswith("SELECT")
+                 for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, args)]
+    assert sum("SEARCH runtime_records" in p and "record_type" in p for p in plans) >= 5, plans
+    assert not any("SCAN runtime_records" in p or "TEMP B-TREE" in p for p in plans), plans
+
+
+async def test_overturned_and_refined_failures_do_not_reappear(mailbox):
+    store, handler = mailbox
+    client = PeerMailStore(store, BINDING, HOME.label)
+    keys = [client.queue("ses_alice", BOB, "bob", "", "").letter_id for _ in range(2)]
+    for key in keys:
+        assert client.prepare(key, BOB)
+        client.attempting(key)
+        client.finish(key, reason="given_up")
+        assert client.status(key).reason == "not_confirmed"
+    stale, = _items(handler)
+    client.finish(keys[0])
+    with store.engine.connect() as conn:
+        assert mail_failures.count(conn, "alice") == 1
+    store.list_for("alice", sent=True, session_id="ses_alice")
+    client.finish(keys[1], reason="no_such_bot")
+    assert client.status(keys[1]).reason == "no_such_bot"
+    await handler.process(stale)
+    assert not _rows(store.engine) and not _items(handler)
+
+
+async def test_failure_claim_respects_off_and_unwritten_recovery_without_consuming_inbox(mailbox):
+    store, handler = mailbox
+    client = PeerMailStore(store, BINDING, HOME.label)
+    _failed(client)
+    store.create("ses_bob", "alice", "subject", "body")
+    item, = _items(handler)  # One idle slot for both markers.
+    switch = state_meta.update().filter_by(key="experimental.mailbox")
+    with store.engine.begin() as conn:
+        conn.execute(switch.values(value_json='{"enabled":false}'))
+    await handler.process(item)
+    assert not _items(handler) and not _rows(store.engine)
+    with store.engine.begin() as conn:
+        conn.execute(switch.values(value_json='{"enabled":true}'))
+    await handler.process(item)
+    notice, = _rows(store.engine)
+    assert notice["dispatch_text"] == mail_failure_notice_text(1)
+    result = handler.manager._settle_durable_prewrite_failure(
+        notice["turn_id"], outcome=SETTLED_BY_STOPPED, failure_evidence={"retire_input": True})
+    assert result["changed"]
+    with store.engine.connect() as conn:
+        assert _owed(conn, "alice", failed=True) and _owed(conn, "alice")
+    store.list_for("alice", sent=True, session_id="ses_alice")
+    inbox, = _items(handler)
+    await handler.process(inbox)
+    assert _rows(store.engine)[-1]["dispatch_text"] == mail_notice_text(1)
 
 
 async def test_busy_bot_never_steered_and_only_current_count_reaches_dispatch_and_message(mailbox):

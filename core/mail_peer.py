@@ -17,7 +17,7 @@ from sqlalchemy import case, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection
 
-from core import mail, mail_holds
+from core import mail, mail_failures, mail_holds
 from core.mail import Address, Envelope, MailError, MailStore, Outgoing
 from core.mail_content import Content, build_content, parse_content
 from core.mail_pins import Binding, Peer, blocked, check_pin, remember_local, validate_peer
@@ -114,9 +114,9 @@ class PeerMailStore:
         with self.store._connection(write=True) as conn:
             c = outbox.c
             other = (c.backend_origin != self.binding.backend_origin) | (c.local_instance_id != self.binding.local_instance_id)
-            conn.execute(outbox.update().where(c.state.in_(("held", "waiting")), other).values(
-                **mail.outbox_end("pairing_reset"), backend_origin=None, local_instance_id=None,
-                peer_json=None, target_id=None, wire_parent=None, wire_thread=None))
+            mail.outbox_end(conn, c.state.in_(("held", "waiting")) & other, "pairing_reset",
+                            backend_origin=None, local_instance_id=None, peer_json=None, target_id=None,
+                            wire_parent=None, wire_thread=None)
             remember_local(conn, self.binding, self.local_label)
 
     def _open_budget(self, conn: Connection, now: datetime) -> Wait | None:
@@ -391,9 +391,9 @@ class PeerMailStore:
         status, _ = self.receipt(letter_id, session_id=session_id)
         return status
 
-    def receipt(self, letter_id: str, *, session_id: str | None) -> tuple[Outgoing | None, str | None]:
-        """Read address and state under the same ownership check, including detached history."""
-        with self.store._connection() as conn:
+    def receipt(self, letter_id: str, *, session_id: str | None, answering: bool = False) -> tuple[Outgoing | None, str | None]:
+        """Only a direct command result acknowledges a failure, never a service read."""
+        with self.store._connection(write=answering) as conn:
             c = outbox.c
             query = select(c.state, c.reason, c.queued_at, c.row_id, c.waiting_since, c.attempted_at).where(
                 c.letter_id == letter_id)
@@ -407,6 +407,8 @@ class PeerMailStore:
             row = conn.execute(query).first()
             if not row:
                 return None, None
+            if answering and session_id is not None and row.state == "failed":
+                mail_failures.forget(conn, sender, [row.row_id])
             return (Outgoing(*row[:-1]), row.to_addr) if session_id is not None else (Outgoing(*row), None)
 
     def last_accepted(self) -> datetime | None:
@@ -441,23 +443,23 @@ class PeerMailStore:
             if not row:
                 return None
             validate_peer(directory, self.binding, self.local_label)
-            update = outbox.update().where(outbox.c.letter_id == letter_id)
+            target = outbox.c.letter_id == letter_id
             if row.target_id != directory.instance_id:
                 # Retry lookup is by immutable instance ID, never by label.
-                conn.execute(update.values(mail.outbox_end("address_changed")))
+                mail.outbox_end(conn, target, "address_changed")
                 return None
             letter = conn.execute(select(letters).where(letters.c.id == row.row_id)).first()
             if not letter:
-                conn.execute(update.values(mail.outbox_end("missing_letter")))
+                mail.outbox_end(conn, target, "missing_letter")
                 return None
             if directory.instance_id != letter.peer_instance_id:
-                conn.execute(update.values(mail.outbox_end("address_changed")))
+                mail.outbox_end(conn, target, "address_changed")
                 return None
             if blocked(conn, self.binding, directory.instance_id):
-                conn.execute(update.values(mail.outbox_end(mail_holds.BLOCKED)))
+                mail.outbox_end(conn, target, mail_holds.BLOCKED)
                 return None
             if check_pin(conn, self.binding, self.local_label, directory):
-                conn.execute(update.values(state="held"))
+                conn.execute(outbox.update().where(target).values(state="held"))
                 return None
             # A relay may accept a send whose response is lost. A reply can
             # arrive before finish(), so install the mapping before the attempt.
@@ -524,9 +526,9 @@ class PeerMailStore:
                     return
             if not conn.scalar(select(letters.c.id).where(letters.c.id == row.row_id)):
                 reason = "missing_letter"
-            outcome = mail.outbox_end(reason)
+            outcome = {}
             if not reason or reason in mail.RELAY_NOTES:
                 conn.execute(limits.delete().filter_by(**asdict(self.binding), kind="note", entry_id=letter_id))
                 outcome["attempted_at"] = None  # The answer is now known.
-            conn.execute(outbox.update().where(outbox.c.letter_id == letter_id).values(
-                **outcome, accepted_at=row.accepted_at if reason else mail._now().isoformat()))
+            mail.outbox_end(conn, outbox.c.letter_id == letter_id, reason, **outcome,
+                            accepted_at=row.accepted_at if reason else mail._now().isoformat())

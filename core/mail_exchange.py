@@ -109,7 +109,7 @@ def _future(stamp: float) -> bool:
 
 
 def _outcome(store: PeerMailStore, session_id: str, letter_id: str) -> Result:
-    status, to_addr = store.receipt(letter_id, session_id=session_id)
+    status, to_addr = store.receipt(letter_id, session_id=session_id, answering=True)
     if not status:
         raise LookupError
     try:

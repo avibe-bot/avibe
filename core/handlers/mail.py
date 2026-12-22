@@ -29,7 +29,7 @@ def _execute(store: MailStore, session_id: str, args: Namespace) -> dict:
         if verb == "log":
             rows = store.log(bot=args.bot, limit=args.limit, full=args.full)
         else:
-            rows = store.list_for(bot, unread=args.unread, sent=args.sent, limit=args.limit)
+            rows = store.list_for(bot, unread=args.unread, sent=args.sent, limit=args.limit, session_id=session_id)
         return {"letters": [asdict(row) for row in rows]}
     if verb == "read":
         if args.ids:

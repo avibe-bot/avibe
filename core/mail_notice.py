@@ -8,10 +8,11 @@ import logging
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import or_, select, union_all
+from sqlalchemy import or_, select, union
 from sqlalchemy.engine import Connection, Engine
 
-from core.agent_input import mail_notice_text
+from core import mail_failures
+from core.agent_input import mail_failure_notice_text, mail_notice_text
 from core.bots import bot_session_id
 from core.inbox_events import bus
 from core.input_admission import InputEnvelope, InputProvenance, InputSender, admit_input
@@ -120,12 +121,13 @@ def _eligible(conn: Connection, bot: str) -> bool:
     return bool(mailbox_enabled(conn) and visible_bot_session_agent_id(conn, bot_session_id(bot)))
 
 
-def _owed(conn: Connection, bot: str) -> bool:
+def _owed(conn: Connection, bot: str, *, failed: bool = False) -> bool:
     marker = conn.execute(select(records.c.record_type, records.c.payload_json).where(
-        records.c.id == _notice_id(bot),
+        records.c.id == (mail_failures.marker_id(bot) if failed else _notice_id(bot)),
     )).first()
-    if not marker or marker.record_type != NOTICE_DELIVERED:
-        return bool(marker and marker.record_type == NOTICE_WAITING)
+    waiting, delivered = (mail_failures.WAITING, mail_failures.DELIVERED) if failed else (NOTICE_WAITING, NOTICE_DELIVERED)
+    if not marker or marker.record_type != delivered:
+        return bool(marker and marker.record_type == waiting)
 
     payload = _marker_payload(marker.payload_json)
     delivery_id = payload.get("delivery_id")
@@ -134,7 +136,9 @@ def _owed(conn: Connection, bot: str) -> bool:
     boundary = payload.get(_NOTICE_CYCLE_LAST_LETTER)
     if _retired_unseen_delivery(conn, bot, delivery_id):
         renotices = _count_value(payload, _NOTICE_RENOTICE_COUNT) or 0
-        return renotices < NOTICE_MAX_RENOTICES or _has_newer_unread_letter(conn, bot, boundary)
+        return renotices < NOTICE_MAX_RENOTICES or (not failed and _has_newer_unread_letter(conn, bot, boundary))
+    if failed:
+        return False  # No reminder, even on a new failure, until a sent listing.
 
     # Acceptance rules out automatic retries. Only a new arrival after this
     # particular Turn ended can spend the next slot in the same retry budget.
@@ -148,35 +152,48 @@ def _owed(conn: Connection, bot: str) -> bool:
     return bool(terminal_at) and _has_newer_unread_letter(conn, bot, boundary, terminal_at=terminal_at)
 
 
+def _next_notice(conn: Connection, bot: str) -> str | None:
+    if _owed(conn, bot, failed=True):
+        return mail_failures.marker_id(bot)
+    if _owed(conn, bot) and _has_unread(conn, bot):
+        return _notice_id(bot)
+    return None
+
+
 def _reserve(conn: Connection, bot: str) -> dict | None:
     # This runs under the P3 writer reservation, *after* the idle/FIFO guard.
-    if not _eligible(conn, bot) or not _owed(conn, bot):
+    if not _eligible(conn, bot):
         return None
-    count = _unread_count(conn, bot)
+    marker_id = _next_notice(conn, bot)
+    if marker_id is None:
+        return None
+    failed = marker_id == mail_failures.marker_id(bot)
+    count = mail_failures.count(conn, bot) if failed else _unread_count(conn, bot)
     if not count:
         return None
-    latest = _latest_unread_letter(conn, bot)
-    if latest is None:
+    latest = None if failed else _latest_unread_letter(conn, bot)
+    if not failed and latest is None:
         return None
     marker = conn.execute(select(records.c.record_type, records.c.payload_json).where(
-        records.c.id == _notice_id(bot),
+        records.c.id == marker_id,
     )).first()
+    delivered = mail_failures.DELIVERED if failed else NOTICE_DELIVERED
     payload = _marker_payload(marker.payload_json if marker else None)
     previous = _count_value(payload, _NOTICE_RENOTICE_COUNT) or 0
-    if marker is not None and marker.record_type == NOTICE_DELIVERED and previous < NOTICE_MAX_RENOTICES:
+    if marker is not None and marker.record_type == delivered and previous < NOTICE_MAX_RENOTICES:
         renotices = previous + 1
     else:
         renotices = 0
     delivery_id = deliveries.new_delivery_id()
-    conn.execute(records.update().where(records.c.id == _notice_id(bot)).values(
-        record_type=NOTICE_DELIVERED, updated_at=deliveries.turn_now_iso(),
+    conn.execute(records.update().where(records.c.id == marker_id).values(
+        record_type=delivered, updated_at=deliveries.turn_now_iso(),
         payload_json=json.dumps({
             "delivery_id": delivery_id,
             _NOTICE_RENOTICE_COUNT: renotices,
             _NOTICE_CYCLE_LAST_LETTER: latest,
         }),
     ))
-    text = mail_notice_text(count)
+    text = mail_failure_notice_text(count) if failed else mail_notice_text(count)
     envelope = InputEnvelope(
         session_id=bot_session_id(bot), scope_id=None, sender=InputSender("harness"), kind="harness",
         provenance=InputProvenance(source="harness", origin="harness", trigger="mail"),
@@ -195,19 +212,19 @@ class MailNoticeHandler:
             if not mailbox_enabled(conn):
                 return [], False
             key = records.c.record_key
-            # Merge two indexed ranges rather than sorting the marker history.
+            # Merge indexed ranges, yielding a Bot with both notices only once.
             page = select(key).where(key > (cursor or ""))
             if occupied:
                 page = page.where(key.not_in(occupied))
-            query = union_all(page.where(records.c.record_type == NOTICE_WAITING),
-                              page.where(records.c.record_type == NOTICE_DELIVERED))
+            query = union(*(page.where(records.c.record_type == kind) for kind in (
+                NOTICE_WAITING, NOTICE_DELIVERED, mail_failures.WAITING, mail_failures.DELIVERED)))
             bots = conn.scalars(query.order_by(key).limit(limit + 1)).all()
             items = []
             for bot in bots[:limit]:
                 sid = bot_session_id(bot)
-                blocked = (not _owed(conn, bot) or not visible_bot_session_agent_id(conn, sid)
+                blocked = (not _next_notice(conn, bot) or not visible_bot_session_agent_id(conn, sid)
                            or deliveries.active_turn(conn, sid) is not None
-                           or deliveries.ordering_head(conn, sid) is not None or not _has_unread(conn, bot))
+                           or deliveries.ordering_head(conn, sid) is not None)
                 items.append(RuntimeWorkItem(bot, bot, cursor_only=blocked, rearm_after_process=len(bots) > limit))
             return items, len(bots) > limit
 
