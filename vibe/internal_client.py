@@ -1071,6 +1071,10 @@ async def restore_points(data: dict[str, Any], *, socket_path: Optional[Path] = 
     return await _context_request("/internal/restore-points", data, socket_path)
 
 
+async def revise_latest_settings(data: dict[str, Any], *, socket_path: Optional[Path] = None) -> dict[str, Any]:
+    return await _context_request('/internal/revise-latest/settings', data, socket_path)
+
+
 async def session_digest(data: dict[str, Any], *, socket_path: Optional[Path] = None) -> dict[str, Any]:
     return await _context_request("/internal/session-digest", data, socket_path, timeout=135 if data.get('wait') else 30)
 

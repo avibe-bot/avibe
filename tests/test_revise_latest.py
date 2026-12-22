@@ -1,0 +1,254 @@
+"""Exercise the two Bot display writers and the owner-only gate."""
+import json
+
+import pytest
+from sqlalchemy import event
+
+from core.bots import BotService
+from core.message_mirror import persist_agent_message_async
+from modules.im import MessageContext
+from storage import messages_service
+from storage.agent_transcript import SQLiteTranscriptStore
+from storage.db import get_cached_sqlite_engine
+from tests.test_agent_transcript import _assistant, _user
+from tests.test_member_management_parity import management_http  # noqa: F401
+from tests.test_ui_session_stream import isolated_state  # noqa: F401
+
+
+@pytest.fixture
+async def bot(isolated_state):
+    with BotService() as service:
+        service.ensure_main_bot()
+    engine = get_cached_sqlite_engine()
+    with engine.begin() as conn:
+        user = messages_service.append(conn, scope_id=None, session_id='ses_main', platform='avibe',
+                                       author='user', source='user', text='go')
+    await SQLiteTranscriptStore(engine).consume_input('ses_main', user['id'], _user('go'))
+    return MessageContext(user_id='owner', channel_id='ses_main', platform='avibe',
+                          platform_specific={'agent_session_id': 'ses_main'})
+
+
+def _head(engine):
+    with engine.connect() as conn:
+        return conn.exec_driver_sql("SELECT * FROM message_revision_heads WHERE session_id='ses_main'").mappings().first()
+
+
+def _put(engine, enabled):
+    from storage import message_revisions
+    with engine.begin() as conn:
+        conn.exec_driver_sql('BEGIN IMMEDIATE')
+        message_revisions.update_settings(conn, {'enabled': enabled})
+
+
+def test_only_owner_can_enable_and_unknown_setting_keys_survive(management_http, monkeypatch):
+    path = '/api/settings/experimental/revise-latest'
+    owner = management_http('owner')
+    assert owner('GET', path).get_json() == {'enabled': False}
+    from core.handlers.revise_latest import settings_request
+    from vibe import internal_client
+
+    monkeypatch.setattr(internal_client, 'revise_latest_settings', settings_request)
+    for role in ('member', 'viewer'):
+        client = management_http(role)
+        assert client('GET', path).status_code == 403
+        assert client('PUT', path, payload={'enabled': True}).status_code == 403
+    for invalid in ({'enabled': 1}, {'enabled': 'yes'}, {'other': True}, [], {'enabled': False, 'other': 1}):
+        assert owner('PUT', path, payload=invalid).status_code == 400
+    engine = get_cached_sqlite_engine()
+    with engine.begin() as conn:
+        conn.exec_driver_sql('INSERT INTO state_meta VALUES(?,?,?)', ('experimental.revise-latest', '{"enabled":1,"future":4}', 'now'))
+    assert owner('GET', path).get_json() == {'enabled': False}
+    assert owner('PUT', path, payload={'enabled': True}).get_json() == {'enabled': True}
+    for role in ('owner', 'member', 'viewer'):
+        assert management_http(role)('GET', '/api/session').get_json()['revise_latest'] is (role != 'viewer')
+    with engine.connect() as conn:
+        value = conn.exec_driver_sql("SELECT value_json FROM state_meta WHERE key='experimental.revise-latest'").scalar_one()
+        assert json.loads(value)['future'] == 4
+
+
+async def test_off_costs_one_cold_lookup_then_no_revision_sql_in_either_writer(bot):
+    engine = get_cached_sqlite_engine()
+    store = SQLiteTranscriptStore(engine)
+    trace = []
+
+    def record(conn, cursor, sql, params, *_):
+        if 'message_revision' in sql or 'experimental.revise-latest' in params:
+            trace.append(sql)
+
+    event.listen(engine, 'before_cursor_execute', record)
+    try:
+        for text in ('cold', 'warm'):
+            item = await store.append_response('ses_main', _assistant(text), final=True)
+            row = await persist_agent_message_async(bot, 'result', text, existing_row_id=item.row_id)
+            assert row['content']['text'] == text
+            assert len(trace) == 1 and 'state_meta' in trace[0]
+    finally:
+        event.remove(engine, 'before_cursor_execute', record)
+    assert not _head(engine)
+    _put(engine, True)
+    item = await store.append_response('ses_main', _assistant('new'), final=True)
+    assert _head(engine)['message_id'] == item.row_id
+
+
+async def test_visible_before_mirror_is_not_editable_and_freeze_survives_promotion(bot):
+    engine = get_cached_sqlite_engine()
+    with engine.begin() as conn:
+        conn.exec_driver_sql('INSERT INTO state_meta VALUES(?,?,?)', ('experimental.revise-latest', '{"enabled":true}', 'now'))
+    item = await SQLiteTranscriptStore(engine).append_response('ses_main', _assistant('model words'), final=True)
+    pending = _head(engine)
+    assert pending and pending['state'] == 'pending' and pending['revision'] is None
+    with engine.begin() as conn:
+        before = conn.exec_driver_sql('SELECT * FROM messages WHERE id=?', (item.row_id,)).mappings().one()
+        conn.exec_driver_sql("UPDATE message_revision_heads SET freeze_delivery_id='reply' WHERE session_id='ses_main'")
+    await persist_agent_message_async(bot, 'result', 'display', existing_row_id=item.row_id,
+                                      quick_replies=['Yes', 'No'], final_reply=True)
+    head = _head(engine)
+    assert (head['message_id'], head['revision'], head['freeze_delivery_id']) == (item.row_id, 1, 'reply')
+    with engine.connect() as conn:
+        row = conn.exec_driver_sql('SELECT * FROM messages WHERE id=?', (item.row_id,)).mappings().one()
+        for key in ('created_at', 'delivered_at', 'read_at', 'context_seq'):
+            assert before[key] == row[key]
+        body = json.loads(row['content_json'])
+        assert body.pop('model') == json.loads(before['content_json'])['model']
+        assert body == {'text': 'display', 'kind': 'result', 'revision': 1, 'withdrawn': False,
+                        'revised_at': None, 'quick_replies': ['Yes', 'No']}
+        snapshot = conn.exec_driver_sql('SELECT display_json FROM message_revisions').scalar_one()
+        assert json.loads(snapshot) == body
+    _put(engine, False)
+    assert await persist_agent_message_async(bot, 'result', 'replay', existing_row_id=item.row_id) is None
+    with engine.connect() as conn:
+        visible = messages_service.get_message(conn, item.row_id)
+        assert visible['text'] == 'display'
+        assert 'revision' not in visible['content']
+        assert conn.exec_driver_sql('SELECT count(*) FROM message_revisions').scalar_one() == 1
+
+
+async def test_unsupported_speech_closes_without_falling_back_or_editing_an_im_result(bot):
+    engine = get_cached_sqlite_engine()
+    _put(engine, True)
+    store = SQLiteTranscriptStore(engine)
+    older = await store.append_response('ses_main', _assistant('older'), final=True)
+    for reason, text, kwargs in [
+        ('attachment', 'see file', {'has_files': True}),
+        ('media', '![photo](/api/media/one)', {}),
+        ('card', 'a card', {'metadata': {'card': {'kind': 'summary'}}}),
+        ('vault_marker', 'a request', {'has_secrets': True}),
+        ('envelope', 'ask', {'envelope': {'subject': 'ask'}}),
+        (None, 'not final', {'final_reply': False}),
+    ]:
+        row = await persist_agent_message_async(bot, 'result', text, **{'final_reply': True, **kwargs})
+        blocked = _head(engine)
+        assert blocked['message_id'] == row['id'] and blocked['state'] == 'unsupported'
+        assert blocked['reason'] == reason and blocked['revision'] is None
+    await persist_agent_message_async(bot, 'result', 'older', existing_row_id=older.row_id, final_reply=True)
+    assert _head(engine) == blocked
+    bot.platform_specific['bot_im_origins'] = [{'platform': 'slack'}]
+    await persist_agent_message_async(bot, 'result', 'via IM', final_reply=True)
+    assert _head(engine)['state'] == 'unsupported'
+    with engine.connect() as conn:
+        assert not conn.exec_driver_sql('SELECT 1 FROM message_revisions').first()
+
+
+async def test_native_promotion_and_retries_do_not_replace_a_newer_head_or_reset_buttons(bot):
+    engine = get_cached_sqlite_engine()
+    _put(engine, True)
+    native = {'native_message_id': 'receipt', 'final_reply': True}
+    bot.platform_specific['suppress_delivery'] = True
+    local = await persist_agent_message_async(bot, 'result', 'local', metadata={'delivery_suppressed': True}, **native)
+    assert not _head(engine)
+    del bot.platform_specific['suppress_delivery']
+    receipt = await persist_agent_message_async(bot, 'result', 'sent', quick_replies=['Yes'], **native)
+    assert receipt['id'] == local['id'] and _head(engine)['message_id'] == local['id']
+    with engine.begin() as conn:
+        assert messages_service.set_quick_reply_chosen(conn, 'ses_main', receipt['id'], 'Yes')
+        messages_service.mark_session_read(conn, 'ses_main')
+    await persist_agent_message_async(bot, 'assistant', 'internal')
+    await persist_agent_message_async(bot, 'toolcall', 'step')
+    assert _head(engine)['message_id'] == receipt['id']
+    newer = await persist_agent_message_async(bot, 'notify', 'newer')
+    assert await persist_agent_message_async(bot, 'result', 'replayed', **native) is None
+    assert _head(engine)['message_id'] == newer['id']
+    with engine.connect() as conn:
+        assert messages_service.get_quick_reply_chosen(conn, 'ses_main', receipt['id']) == 'Yes'
+        assert conn.exec_driver_sql('SELECT count(*) FROM message_revisions').scalar_one() == 1
+
+
+async def test_only_the_permanent_bot_can_hold_a_head_and_reenable_never_reopens_pending(bot, tmp_path):
+    from tests.test_ui_session_stream import _make_session
+
+    engine = get_cached_sqlite_engine()
+    _put(engine, True)
+    _, sid = _make_session(tmp_path)
+    ordinary = MessageContext(user_id='owner', channel_id=sid, platform='avibe', platform_specific={'agent_session_id': sid})
+    row = await persist_agent_message_async(ordinary, 'result', 'dispatcher return', final_reply=True)
+    assert row['session_id'] == sid
+    with engine.connect() as conn:
+        assert not conn.exec_driver_sql('SELECT 1 FROM message_revision_heads').first()
+    item = await SQLiteTranscriptStore(engine).append_response('ses_main', _assistant('one'), final=True)
+    old = _head(engine)
+    _put(engine, False)
+    _put(engine, True)
+    await persist_agent_message_async(bot, 'result', 'one', existing_row_id=item.row_id, final_reply=True)
+    assert _head(engine) == old
+    bot.platform_specific['resolved_vibe_agent'] = {'id': 'wrong'}
+    row = await persist_agent_message_async(bot, 'result', 'different author', final_reply=True)
+    head = _head(engine)
+    assert head['message_id'] == row['id'] and head['state'] == 'unsupported'
+    assert head['generation'] != old['generation']
+
+
+async def test_dispatcher_records_only_the_final_and_preserves_its_button_block(bot, monkeypatch):
+    from core.message_output import MessageOutput
+    from tests.test_message_dispatcher_turn_end import _Controller
+
+    engine = get_cached_sqlite_engine()
+    _put(engine, True)
+    controller = _Controller('avibe')
+    controller.config.reply_enhancements = True
+    monkeypatch.setattr('core.web_push_notifications.maybe_notify_inbox_message', lambda *_: None)
+    await controller.emit_agent_message(bot, 'result', 'not yet final', output=MessageOutput(completes_turn=False))
+    assert _head(engine)['state'] == 'unsupported'
+    item = await SQLiteTranscriptStore(engine).append_response('ses_main', _assistant('model'), final=True)
+    await controller.emit_agent_message(bot, 'result', 'Ready?\n---\n[Yes] | [No]',
+                                        output=MessageOutput(completes_turn=True, persisted_row_id=item.row_id))
+    assert _head(engine)['revision'] == 1
+    with engine.connect() as conn:
+        snapshot = json.loads(conn.exec_driver_sql('SELECT display_json FROM message_revisions').scalar_one())
+        assert snapshot['quick_replies'] == ['Yes', 'No'] and snapshot['text'] == 'Ready?'
+
+
+async def test_vibey_receipt_plans_and_recovery_ranges_never_walk_history(bot):
+    engine = get_cached_sqlite_engine()
+    _put(engine, True)
+    statements = []
+
+    def capture(conn, cursor, sql, params, *_):
+        if (('message_revision_heads h JOIN' in sql or 'session_envelopes WHERE message_id' in sql
+             or 'experimental.revise-latest' in params or 'main.agent_events INDEXED BY' in sql
+             or 'AS bot_agent_id' in sql or 'UPDATE messages SET content_json=json_set' in sql)):
+            statements.append((sql, params))
+
+    event.listen(engine, 'before_cursor_execute', capture)
+    try:
+        item = await SQLiteTranscriptStore(engine).append_response('ses_main', _assistant('one'), final=True)
+        await persist_agent_message_async(bot, 'result', 'one', existing_row_id=item.row_id, final_reply=True)
+    finally:
+        event.remove(engine, 'before_cursor_execute', capture)
+    assert _head(engine)['revision'] == 1
+    statements.extend([
+        ('SELECT display_json FROM message_revisions WHERE message_id=? AND revision=?', (item.row_id, 1)),
+        ('SELECT receipt_json FROM message_revisions WHERE op_key=?', ('op',)),
+        ('SELECT * FROM message_revision_splits WHERE delivery_id=?', ('d',)),
+        ('SELECT * FROM message_revision_splits WHERE state=? ORDER BY delivery_id LIMIT 10', ('pending',)),
+        ('SELECT * FROM message_revision_heads WHERE revising_until<=? ORDER BY revising_until,session_id LIMIT 10', ('now',)),
+    ])
+    plans = []
+    with engine.connect() as conn:
+        for sql, params in statements:
+            plan = [r[3] for r in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + sql, params)]
+            assert not any('SCAN ' in step or 'TEMP B-TREE' in step for step in plan), plan
+            plans.extend(plan)
+    for key in ('state_meta', 'agent_sessions', 'agents', 'ix_agent_events_session_type_context_seq',
+                'session_envelopes', 'messages', 'message_revision_heads', 'message_revisions',
+                'ix_message_revision_splits_pending', 'ix_message_revision_heads_expiry'):
+        assert any('SEARCH ' in step and key in step for step in plans), plans

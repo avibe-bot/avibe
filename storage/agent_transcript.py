@@ -534,6 +534,10 @@ class SQLiteTranscriptStore:
                 content={"model": stored_model},
                 metadata=row_metadata_for_write or None,
             )
+            if resolved_type in ('result', 'error'):
+                from storage.message_revisions import pending
+
+                pending(conn, row)
             return ContextEntry(
                 session_id, seq, "response", row["id"], message=replace(stored_message, transcript_row_id=row["id"]),
                 payload=_with_carry_facts("response", stored_model, row_metadata), created_at=_epoch(row["created_at"]),

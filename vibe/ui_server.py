@@ -5937,6 +5937,7 @@ _POINT_SETTING = "/api/settings/experimental/restore-points"
 _POINTS = "/api/sessions/{session_id}/restore-points"
 
 
+_REVISE_LATEST_SETTING = "/api/settings/experimental/revise-latest"
 _WHITEBOARD_SETTING = "/api/settings/experimental/session-whiteboard"
 _EDIT_SETTING = "/api/settings/experimental/context-rewrite"
 _EDITOR = "/api/sessions/{session_id}/context-rewrite"
@@ -6025,9 +6026,36 @@ def _editor_refusal(code: str, *, setting: str | None = None, **fields):
 
 
 def _context_owner_path(path: str) -> bool:
-    return path in {_POINT_SETTING, _EDIT_SETTING, _WHITEBOARD_SETTING} or (
+    return path in {_POINT_SETTING, _EDIT_SETTING, _WHITEBOARD_SETTING, _REVISE_LATEST_SETTING} or (
         path.startswith("/api/sessions/") and ("/restore-points" in path or "/context-rewrite" in path)
     )
+
+
+@app.get(_REVISE_LATEST_SETTING, include_in_schema=False)
+@app.put(_REVISE_LATEST_SETTING, include_in_schema=False)
+async def revise_latest_setting(starlette_request: FastAPIRequest):
+    async def handler():
+        from core.handlers.request_preview import preview_caller
+        from storage import message_revisions
+        from vibe import internal_client
+
+        authority = getattr(g, 'authorization_context', None)
+        if not authority or not authority.is_instance_owner:
+            return jsonify({'ok': False, 'code': 'not_owner'}), 403
+        try:
+            if request.method == 'GET':
+                value = await _session_db(lambda: _projects_engine().connect(), message_revisions.enabled)
+                return jsonify({'enabled': value})
+            result = await internal_client.revise_latest_settings({
+                'authority': preview_caller(authority), 'settings': request.json,
+            })
+        except Exception as exc:
+            logger.warning('Revise-latest setting unavailable: %s', type(exc).__name__)
+            return jsonify({'ok': False, 'code': 'unavailable'}), 503
+        status = 200 if 'enabled' in result else {'invalid_payload': 400, 'not_owner': 403}.get(result.get('code'), 503)
+        return jsonify(result), status
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
 
 
 @app.get(_WHITEBOARD_SETTING, include_in_schema=False)
@@ -11142,18 +11170,20 @@ def instance_address_change():
     return _instance_address_response(body, status)
 
 
-def _session_whiteboard(context) -> bool:
-    from storage import session_digest
+def _session_experiments(context) -> dict[str, bool]:
+    from storage import message_revisions, session_digest
 
+    flags = {'session_whiteboard': False, 'revise_latest': False}
     if not context.has_role('member'):
-        return False
+        return flags
     try:
         with _projects_engine().connect() as conn:
-            return session_digest.enabled(conn)
+            flags['session_whiteboard'] = session_digest.enabled(conn)
+            flags['revise_latest'] = message_revisions.enabled(conn)
     except Exception:
         # Bootstrap also runs before the instance database is available.
-        logger.debug('Session whiteboard unavailable during bootstrap', exc_info=True)
-        return False
+        logger.debug('Session experiments unavailable during bootstrap', exc_info=True)
+    return flags
 
 
 @app.route("/api/session", methods=["GET"])
@@ -11178,7 +11208,7 @@ def api_session():
                 "remote": False,
                 "instance_kind": instance_kind,
                 "instance_role": "owner",
-                "session_whiteboard": _session_whiteboard(context),
+                **_session_experiments(context),
                 "capabilities": context.capability_projection(),
                 "event_stream_transport": "websocket-sse-v1",
                 # The principal this browser's Chat rows are written as, so the
@@ -11242,7 +11272,7 @@ def api_session():
                         "instance_kind": instance_kind,
                         "instance_role": context.instance_role,
                         "capabilities": context.capability_projection(),
-                        "session_whiteboard": _session_whiteboard(context),
+                        **_session_experiments(context),
                         "event_stream_transport": "websocket-sse-v1",
                         "authorization_state": "current",
                         "instance_id": config.remote_access.vibe_cloud.instance_id,
