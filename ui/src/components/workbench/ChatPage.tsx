@@ -60,9 +60,15 @@ import {
   createVisitRevisionTracker,
   drainPendingUnheldRevisions,
   fenceWindowAgainstHeld,
+  heldRevisionForMessage,
   isElementPartlyInScrollViewport,
+  latestHeldBotRevision,
+  parseHeldRevision,
   recordPendingUnheldRevision,
   revisionOf,
+  SEEN_REVISIONS_COALESCE_MS,
+  type HeldRevision,
+  type VisitRevisionTracker,
 } from '../../lib/messageRevision';
 import { useReviseLatestEnabled } from '../../lib/useReviseLatestEnabled';
 import { useLatestRef } from '../../lib/useLatestRef';
@@ -211,6 +217,40 @@ const RESTORE_RETRY_MAX_MS = 60_000;
 // module load — the platform can't change mid-session — and shown as the archive
 // row's hint so the shortcut is discoverable instead of folklore.
 const ARCHIVE_SHORTCUT_LABEL = archiveSessionShortcutLabel();
+
+// Drain unsent seen_revisions in <=20-item batches via standalone `mark_read: false` calls.
+// Kept at module scope so the recursive continuation never triggers a React Compiler bailout.
+function drainSeenRevisionsBatches(
+  api: ReturnType<typeof useApi>,
+  sid: string,
+  tracker: VisitRevisionTracker,
+  rows: readonly WorkbenchMessage[],
+  getActiveRows: (targetSessionId: string) => readonly WorkbenchMessage[] | null,
+): void {
+  const batch = tracker.takeUnsentSeenRevisions(rows);
+  if (batch.entries.length === 0) return;
+  void api
+    .markSessionRead(sid, undefined, {
+      handleError: false,
+      seenRevisions: batch.entries,
+      markRead: false,
+    })
+    .then(
+      (result) =>
+        typeof result?.updated === 'number' ||
+        Boolean(result?.unread_by_session) ||
+        Boolean((result as { ok?: boolean } | null)?.ok),
+      () => false,
+    )
+    .then((ok) => {
+      batch.finish(ok);
+      // After a success, drain any remaining >20 batch for the same Session
+      // (including after switching away); after a failure, do not loop.
+      if (ok) {
+        drainSeenRevisionsBatches(api, sid, tracker, getActiveRows(sid) ?? rows, getActiveRows);
+      }
+    });
+}
 
 const INLINE_MEDIA_IMAGE_RE = /!\[[^\]]*\]\((\/api\/media\/[^)\s]+)\)/g;
 const EMPTY_IMAGE_URLS: readonly string[] = [];
@@ -622,10 +662,12 @@ export const ChatPage: React.FC = () => {
       cancelled = true;
     };
   }, [messages]);
-  // In-memory stub for PR 1 (no network call); PR 3 forwards `visitRevisions.getShownRevisions()` on mark-read.
+  // Coalesced standalone `seen_revisions` flush scheduler (wired next to the ordinary mark-read effect).
+  const scheduleSeenRevisionsFlushRef = useRef<() => void>(() => undefined);
   const handleRevisionShown = useCallback(
     (messageId: string, revision: number) => {
       visitRevisions.markRevisionShown(messageId, revision);
+      scheduleSeenRevisionsFlushRef.current();
     },
     [visitRevisions],
   );
@@ -2695,7 +2737,9 @@ export const ChatPage: React.FC = () => {
                   )
                 : null;
             if (isElementPartlyInScrollViewport(bubble, scroller)) {
-              cb.visitRevisions.noteWatchedLand(msg.id, nextRev);
+              if (cb.visitRevisions.noteWatchedLand(msg.id, nextRev)) {
+                scheduleSeenRevisionsFlushRef.current();
+              }
             }
           }
         }
@@ -2986,7 +3030,30 @@ export const ChatPage: React.FC = () => {
       // brings it (usePendingSends). Quick-reply clicks tag the row with the
       // agent message they answer, so the choice can be derived on reload.
       const clientId = newClientMessageId();
-      const sentMetadata = { ...metadata, ...clientMessageMetadata(clientId) };
+      // Held-revision witness: set in two places only — quick-reply taps
+      // (`metadata.held_revision`) and typed composer sends (newest Bot message
+      // revision held at this click; omitted for voice, historical windows,
+      // switch off, or when that row has no revision).
+      let heldRevision: HeldRevision | null = null;
+      if (reviseLatestEnabled) {
+        const explicitHeld = parseHeldRevision(metadata?.held_revision);
+        if (explicitHeld) {
+          heldRevision = explicitHeld;
+        } else if (fromComposer && !metadata?.quick_reply_for && metadata?.input !== 'voice') {
+          heldRevision = latestHeldBotRevision(messagesRef.current, {
+            reviseLatestEnabled: true,
+            historicalWindow: historicalWindowRef.current,
+          });
+        }
+      }
+      const baseMetadata = metadata
+        ? Object.fromEntries(Object.entries(metadata).filter(([key]) => key !== 'held_revision'))
+        : undefined;
+      const sentMetadata = {
+        ...baseMetadata,
+        ...(heldRevision ? { held_revision: heldRevision } : {}),
+        ...clientMessageMetadata(clientId),
+      };
       const sentAt = new Date().toISOString();
       // The composer emptied in this same task: until the answer settles this send,
       // its words stay on the device, so a page torn down meanwhile can give them
@@ -3251,6 +3318,7 @@ export const ChatPage: React.FC = () => {
       reloadLatestMessages,
       t,
       writable,
+      reviseLatestEnabled,
     ],
   );
 
@@ -3425,11 +3493,27 @@ export const ChatPage: React.FC = () => {
   // reload (the answered state is derived from this metadata).
   const handleQuickReply = useCallback(
     // Send the chosen label as a normal user turn, tagged with the agent message
-    // it answers. The backend records the choice on THAT agent message (the
-    // message text is the label), so the lock derives from one authoritative
-    // field. Returns sendMessage's result so the group can unlock on a failed send.
-    (messageId: string, choice: string) => sendMessage(choice, undefined, { quick_reply_for: messageId }),
-    [sendMessage],
+    // it answers and the revision of that row as drawn. The backend records the
+    // choice on THAT agent message (the message text is the label), so the lock
+    // derives from one authoritative field. Returns sendMessage's result so the
+    // group can unlock on a failed send.
+    (messageId: string, choice: string, drawnRevision?: number | null) => {
+      const held = !reviseLatestEnabled
+        ? null
+        : drawnRevision !== undefined
+          ? (typeof drawnRevision === 'number' && Number.isSafeInteger(drawnRevision) && drawnRevision > 0
+            ? { message_id: messageId, revision: drawnRevision }
+            : null)
+          : heldRevisionForMessage(
+              messagesRef.current.find((row) => row.id === messageId),
+              true,
+            );
+      return sendMessage(choice, undefined, {
+        quick_reply_for: messageId,
+        ...(held ? { held_revision: held } : {}),
+      });
+    },
+    [reviseLatestEnabled, sendMessage],
   );
 
   const handleFailureRetry = useCallback(async (messageId: string, options?: FailureRetryOptions): Promise<boolean> => {
@@ -3906,6 +3990,65 @@ export const ChatPage: React.FC = () => {
   // the Inbox has put the count back, so its own clear is never seen after it.
   const refusedReadRef = useRef<{ sessionId: string; count: number } | null>(null);
   const currentSessionInboxUnread = sessionId ? inbox.unreadBySession[sessionId] ?? 0 : 0;
+  const seenRevisionsTimerRef = useRef<number | null>(null);
+  const pendingSeenFlushRef = useRef<{
+    sessionId: string;
+    tracker: typeof visitRevisions;
+    rows: readonly WorkbenchMessage[];
+  } | null>(null);
+  const cancelSeenRevisionsTimer = useCallback(() => {
+    if (seenRevisionsTimerRef.current !== null) {
+      window.clearTimeout(seenRevisionsTimerRef.current);
+      seenRevisionsTimerRef.current = null;
+    }
+    pendingSeenFlushRef.current = null;
+  }, []);
+  const seenRevisionsContextRef = useLatestRef({
+    sessionId,
+    reviseLatestEnabled,
+    canChat,
+    visitRevisions,
+  });
+  const flushSeenRevisions = useCallback(
+    (sid: string, tracker: VisitRevisionTracker, rows: readonly WorkbenchMessage[]) => {
+      drainSeenRevisionsBatches(api, sid, tracker, rows, (targetSessionId) =>
+        targetSessionId === sessionIdRef.current ? messagesRef.current : null,
+      );
+    },
+    [api],
+  );
+  const scheduleSeenRevisionsFlush = useCallback(() => {
+    const ctx = seenRevisionsContextRef.current;
+    if (!ctx.reviseLatestEnabled || !ctx.canChat || !ctx.sessionId) return;
+    const rows = messagesRef.current;
+    if (!ctx.visitRevisions.hasUnsentSeenRevisions(rows)) return;
+    pendingSeenFlushRef.current = {
+      sessionId: ctx.sessionId,
+      tracker: ctx.visitRevisions,
+      rows,
+    };
+    if (seenRevisionsTimerRef.current !== null) return;
+    seenRevisionsTimerRef.current = window.setTimeout(() => {
+      seenRevisionsTimerRef.current = null;
+      const pending = pendingSeenFlushRef.current;
+      pendingSeenFlushRef.current = null;
+      if (pending) {
+        const currentRows =
+          pending.sessionId === sessionIdRef.current ? messagesRef.current : pending.rows;
+        flushSeenRevisions(pending.sessionId, pending.tracker, currentRows);
+      }
+    }, SEEN_REVISIONS_COALESCE_MS);
+  }, [flushSeenRevisions, seenRevisionsContextRef]);
+  useEffect(() => {
+    scheduleSeenRevisionsFlushRef.current = scheduleSeenRevisionsFlush;
+    return () => {
+      const pending = pendingSeenFlushRef.current;
+      cancelSeenRevisionsTimer();
+      if (pending) {
+        flushSeenRevisions(pending.sessionId, pending.tracker, pending.rows);
+      }
+    };
+  }, [scheduleSeenRevisionsFlush, cancelSeenRevisionsTimer, flushSeenRevisions, sessionId, visitRevisions]);
   useEffect(() => {
     // Org members without chat capability are viewers; viewing must not
     // consume the owner's unread state.
@@ -3929,7 +4072,23 @@ export const ChatPage: React.FC = () => {
     }
     const refused = refusedReadRef.current;
     if (refused?.sessionId === sessionId && refused.count === count) return;
-    void markInboxRead(sessionId).then((applied) => {
+    const seenRows = messagesRef.current;
+    const seenBatch = reviseLatestEnabled
+      ? visitRevisions.takeUnsentSeenRevisions(seenRows)
+      : null;
+    if (seenBatch && seenBatch.entries.length > 0) {
+      cancelSeenRevisionsTimer();
+    }
+    const markPromise =
+      seenBatch && seenBatch.entries.length > 0
+        ? markInboxRead(sessionId, undefined, seenBatch.entries)
+        : markInboxRead(sessionId);
+    void markPromise.then((applied) => {
+      seenBatch?.finish(applied);
+      if (applied && seenBatch && seenBatch.entries.length > 0) {
+        const nextRows = sessionId === sessionIdRef.current ? messagesRef.current : seenRows;
+        flushSeenRevisions(sessionId, visitRevisions, nextRows);
+      }
       if (!applied) refusedReadRef.current = { sessionId, count };
       else {
         if (refusedReadRef.current?.sessionId === sessionId) refusedReadRef.current = null;
@@ -3952,6 +4111,10 @@ export const ChatPage: React.FC = () => {
     isDesktop,
     foregroundAppWindowId,
     canChat,
+    reviseLatestEnabled,
+    visitRevisions,
+    cancelSeenRevisionsTimer,
+    flushSeenRevisions,
   ]);
 
   const handleJumpToUnread = useCallback(() => {

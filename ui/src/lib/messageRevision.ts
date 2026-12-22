@@ -1,18 +1,78 @@
 import type { TFunction } from 'i18next';
 import type { WorkbenchMessage } from '../context/ApiContext';
+import { chatRowKind } from './chatRowKind';
 import { formatLocalDayOrClockTime } from './relativeTime';
-
-/**
- * Maximum time a `revising` operation key may legitimately stay set before the
- * UI drops the in-flight indicator locally (matches wire-agreed.md #2).
- */
-export const REVISING_CEILING_MS = 30_000;
 
 /**
  * Continuous intersection duration required before a rewritten bubble's last
  * line counts as shown to the owner (avoids counting passing scrolls).
  */
 export const REVISION_SHOWN_DWELL_MS = 500;
+
+/** Maximum `seen_revisions` entries sent on a single mark-read request (wire-agreed.md). */
+export const MAX_SEEN_REVISIONS_PER_REQUEST = 20;
+
+/** Coalesce window for standalone `seen_revisions` mark-read calls so a burst is one request. */
+export const SEEN_REVISIONS_COALESCE_MS = 1_000;
+
+/**
+ * The revision this device HELD at the click (never "what the owner saw").
+ * Sent in `metadata.held_revision` on typed composer sends and quick-reply taps.
+ */
+export interface HeldRevision {
+  message_id: string;
+  revision: number;
+}
+
+/** Validate a persisted or wire `{ message_id, revision }` held-revision object. */
+export function parseHeldRevision(value: unknown): HeldRevision | null {
+  if (!value || typeof value !== 'object') return null;
+  const candidate = value as Partial<HeldRevision>;
+  if (
+    typeof candidate.message_id !== 'string' ||
+    candidate.message_id.length === 0 ||
+    typeof candidate.revision !== 'number' ||
+    !Number.isSafeInteger(candidate.revision) ||
+    candidate.revision <= 0
+  ) {
+    return null;
+  }
+  return { message_id: candidate.message_id, revision: candidate.revision };
+}
+
+/** Build the held-revision witness for a specific drawn message, or null when omitted. */
+export function heldRevisionForMessage(
+  message: Pick<WorkbenchMessage, 'id' | 'revision'> | null | undefined,
+  reviseLatestEnabled: boolean,
+): HeldRevision | null {
+  if (!reviseLatestEnabled || !message || !message.id) return null;
+  const rev = revisionOf(message);
+  if (rev === null || !Number.isSafeInteger(rev) || rev <= 0) return null;
+  return { message_id: message.id, revision: rev };
+}
+
+/**
+ * Held-revision witness for a typed composer send: the newest Bot/agent message
+ * in the loaded window (including a withdrawn one), taken at the click.
+ * Omitted when the switch is off, when the loaded window is historical (tail not
+ * loaded), or when that newest Bot message carries no revision.
+ */
+export function latestHeldBotRevision(
+  messages: readonly WorkbenchMessage[],
+  options: {
+    reviseLatestEnabled: boolean;
+    historicalWindow: boolean;
+  },
+): HeldRevision | null {
+  if (!options.reviseLatestEnabled || options.historicalWindow) return null;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const row = messages[i];
+    if (chatRowKind(row).kind === 'agent') {
+      return heldRevisionForMessage(row, true);
+    }
+  }
+  return null;
+}
 
 const ISO_FRACTION_RE = /\.(\d+)(?=Z$|[+-]\d{2}:?\d{2}$)/;
 
@@ -40,8 +100,8 @@ export function revisionOf(
 /**
  * Monotonic revision fence:
  * - An incoming row whose `revision` is strictly LOWER than the held row's is ignored (`false`).
- * - EQUAL is applied (`true`): `message.updated` also carries quick-reply writes, delivery
- *   changes, and `revising` set/clear at the same revision.
+ * - EQUAL is applied (`true`): `message.updated` also carries quick-reply writes and delivery
+ *   changes at the same revision.
  * - A row without `revision` (either held or incoming) has no fence (`true`).
  */
 export function shouldAcceptIncomingRevision(
@@ -185,8 +245,7 @@ export function preserveProvenanceOnReplacement(
  *   patch if provided, and may only monotonically:
  *   1. add `quick_reply_chosen` when `held` has none (`""` counts as a typed answer),
  *   2. fill a null/empty `read_at`,
- *   3. raise `seen_revision`,
- *   4. clear `revising` (never set it).
+ *   3. raise `seen_revision`.
  * - If either row lacks a numeric `revision`, there is no revision fence.
  */
 export function mergeReadRow(
@@ -227,12 +286,8 @@ export function mergeReadRow(
       ? incoming.seen_revision
       : null;
   const raiseSeenRevision = incSeen !== null && (heldSeen === null || incSeen > heldSeen);
-  const clearRevising =
-    typeof base.revising === 'string' &&
-    base.revising.length > 0 &&
-    (incoming.revising == null || incoming.revising === '');
 
-  if (!addQuickReplyChosen && !fillReadAt && !raiseSeenRevision && !clearRevising) {
+  if (!addQuickReplyChosen && !fillReadAt && !raiseSeenRevision) {
     return base;
   }
 
@@ -243,7 +298,6 @@ export function mergeReadRow(
       : {}),
     ...(fillReadAt ? { read_at: incoming.read_at } : {}),
     ...(raiseSeenRevision ? { seen_revision: incSeen } : {}),
-    ...(clearRevising ? { revising: null } : {}),
   };
 }
 
@@ -363,14 +417,21 @@ export interface ShownRevisionEntry {
   revision: number;
 }
 
+export interface SeenRevisionsBatch {
+  entries: ShownRevisionEntry[];
+  /** Call once the mark-read request settles; `true` marks them acknowledged for this visit. */
+  finish: (succeeded: boolean) => void;
+}
+
 /**
  * Per-visit tracker (reset when ChatPage unmounts or the session changes):
  * - Memos `messageId@revision -> boolean` so a since-line that was due when this
  *   visit first rendered that revision stays visible for the rest of the visit
  *   even after `seen_revision` catches up from a later fetch, and a watched-land
  *   revision stays suppressed (`false`) for the visit.
- * - Tracks the highest revision counted as shown per message (in-memory stub for
- *   PR 1; PR 3 forwards these as `seen_revisions` on mark-read).
+ * - Tracks shown, in-flight, and acknowledged revisions per message so each
+ *   newly shown revision not yet covered by `row.seen_revision` is reported via
+ *   `POST /api/sessions/<id>/mark-read` (`seen_revisions`) at most once per visit.
  */
 export interface VisitRevisionTracker {
   /** Pure read of whether the since-line should render for this message right now. */
@@ -392,17 +453,29 @@ export interface VisitRevisionTracker {
   /**
    * Record a rewrite that arrived live while the row's bubble was at least partly
    * in the viewport: suppresses the since-line for this revision and counts it shown.
+   * Returns true if `shownRevisions` was raised for this message.
    */
-  noteWatchedLand: (messageId: string, revision: number) => void;
+  noteWatchedLand: (messageId: string, revision: number) => boolean;
   /** Record that `(messageId, revision)` has been on screen. Returns true if newly raised. */
   markRevisionShown: (messageId: string, revision: number) => boolean;
   /** Snapshot of revisions counted as shown during this visit (highest per message). */
   getShownRevisions: () => ShownRevisionEntry[];
+  /** True when at least one shown revision is unsent and not yet covered by its row's `seen_revision`. */
+  hasUnsentSeenRevisions: (
+    messages: readonly Pick<WorkbenchMessage, 'id' | 'seen_revision'>[],
+  ) => boolean;
+  /** Claim up to `limit` unsent shown revisions for an outgoing mark-read request. */
+  takeUnsentSeenRevisions: (
+    messages: readonly Pick<WorkbenchMessage, 'id' | 'seen_revision'>[],
+    limit?: number,
+  ) => SeenRevisionsBatch;
 }
 
 export function createVisitRevisionTracker(): VisitRevisionTracker {
   const sinceMemo = new Map<string, boolean>();
   const shownRevisions = new Map<string, number>();
+  const acknowledgedRevisions = new Map<string, number>();
+  const inFlightRevisions = new Map<string, number>();
 
   const markRevisionShown = (messageId: string, revision: number): boolean => {
     if (!messageId || !Number.isFinite(revision) || revision <= 1) return false;
@@ -434,14 +507,70 @@ export function createVisitRevisionTracker(): VisitRevisionTracker {
     return due;
   };
 
-  const noteWatchedLand = (messageId: string, revision: number): void => {
-    if (!messageId || !Number.isFinite(revision) || revision <= 1) return;
+  const noteWatchedLand = (messageId: string, revision: number): boolean => {
+    if (!messageId || !Number.isFinite(revision) || revision <= 1) return false;
     sinceMemo.set(revisionMemoKey(messageId, revision), false);
-    markRevisionShown(messageId, revision);
+    return markRevisionShown(messageId, revision);
   };
 
   const getShownRevisions = (): ShownRevisionEntry[] =>
     Array.from(shownRevisions, ([message_id, revision]) => ({ message_id, revision }));
+
+  const collectUnsent = (
+    messages: readonly Pick<WorkbenchMessage, 'id' | 'seen_revision'>[],
+    limit: number,
+  ): ShownRevisionEntry[] => {
+    if (shownRevisions.size === 0 || limit <= 0) return [];
+    const seenById = new Map<string, number>();
+    for (const row of messages) {
+      if (typeof row.seen_revision === 'number' && Number.isFinite(row.seen_revision)) {
+        seenById.set(row.id, row.seen_revision);
+      }
+    }
+    const entries: ShownRevisionEntry[] = [];
+    for (const [message_id, revision] of shownRevisions) {
+      if (!Number.isSafeInteger(revision) || revision <= 1) continue;
+      if ((acknowledgedRevisions.get(message_id) ?? 0) >= revision) continue;
+      if ((inFlightRevisions.get(message_id) ?? 0) >= revision) continue;
+      if ((seenById.get(message_id) ?? 0) >= revision) continue;
+      entries.push({ message_id, revision });
+      if (entries.length >= limit) break;
+    }
+    return entries;
+  };
+
+  const hasUnsentSeenRevisions: VisitRevisionTracker['hasUnsentSeenRevisions'] = (messages) =>
+    collectUnsent(messages, 1).length > 0;
+
+  const takeUnsentSeenRevisions: VisitRevisionTracker['takeUnsentSeenRevisions'] = (
+    messages,
+    limit = MAX_SEEN_REVISIONS_PER_REQUEST,
+  ) => {
+    const entries = collectUnsent(messages, limit);
+    if (entries.length === 0) {
+      return { entries, finish: () => undefined };
+    }
+    for (const { message_id, revision } of entries) {
+      inFlightRevisions.set(message_id, revision);
+    }
+    let settled = false;
+    return {
+      entries,
+      finish: (succeeded: boolean) => {
+        if (settled) return;
+        settled = true;
+        for (const { message_id, revision } of entries) {
+          if (inFlightRevisions.get(message_id) === revision) {
+            inFlightRevisions.delete(message_id);
+          }
+          if (succeeded) {
+            const prevAck = acknowledgedRevisions.get(message_id) ?? 0;
+            if (revision > prevAck) acknowledgedRevisions.set(message_id, revision);
+          }
+        }
+      },
+    };
+  };
 
   return {
     peekSinceLine,
@@ -449,21 +578,22 @@ export function createVisitRevisionTracker(): VisitRevisionTracker {
     noteWatchedLand,
     markRevisionShown,
     getShownRevisions,
+    hasUnsentSeenRevisions,
+    takeUnsentSeenRevisions,
   };
 }
 
 /** Format the head stamp text for an agent message under `revise_latest`, or `null` for plain revision 1. */
 export function formatRevisionHeadStamp(
-  message: Pick<WorkbenchMessage, 'revision' | 'revised_at' | 'withdrawn' | 'revising'>,
+  message: Pick<WorkbenchMessage, 'revision' | 'revised_at' | 'withdrawn'>,
   options: {
     enabled: boolean;
-    isRevising: boolean;
     isWithdrawn: boolean;
     t: TFunction;
     now?: Date;
   },
 ): string | null {
-  const { enabled, isRevising, isWithdrawn, t, now } = options;
+  const { enabled, isWithdrawn, t, now } = options;
   if (!enabled) return null;
 
   if (isWithdrawn) {
@@ -471,10 +601,6 @@ export function formatRevisionHeadStamp(
     return stampTime && stampTime !== '—'
       ? t('chat.withdrawnStamp', { time: stampTime })
       : t('chat.withdrawnStampNoTime');
-  }
-
-  if (isRevising) {
-    return t('chat.rewritingStamp');
   }
 
   const rev = revisionOf(message);
