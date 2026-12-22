@@ -94,7 +94,8 @@ export function ComposerHoldCard({
   pending?: {
     target: string | null;
     onInsert: (text: string) => boolean;
-    onSend?: (text: string) => Promise<boolean>;
+    onSend?: (text: string, extraMetadata?: Record<string, unknown> | null) => Promise<boolean>;
+    readSendMetadata?: () => Record<string, unknown> | null | undefined;
   };
 }) {
   const { phase, outcome, dismiss, canUndoCancel = false } = hold;
@@ -118,7 +119,12 @@ export function ComposerHoldCard({
       <div className="absolute inset-x-0 bottom-full z-40 mb-3 flex flex-col items-center">
         <ErrorBoundary variant="inline" onError={LazyPendingVoiceTakes.reset} fallback={() => null}>
           <Suspense fallback={null}>
-            <LazyPendingVoiceTakes target={pending.target} onInsert={pending.onInsert} onSend={pending.onSend} />
+            <LazyPendingVoiceTakes
+              target={pending.target}
+              onInsert={pending.onInsert}
+              onSend={pending.onSend}
+              readSendMetadata={pending.readSendMetadata}
+            />
           </Suspense>
         </ErrorBoundary>
       </div>

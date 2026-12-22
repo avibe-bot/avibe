@@ -788,6 +788,15 @@ def is_quota_row(row: Mapping[str, Any]) -> bool:
     return isinstance(key, str) and (key == f"quota:{row.get('session_id')}" or key.startswith("quota-member:"))
 
 
+def count_queued(conn: Connection, session_id: str) -> int:
+    """Count the operational queue without sorting or loading Delivery snapshots."""
+    # delivery_payload always returns a dict, even for missing or invalid JSON.
+    # Only retired (unconfirmed) inputs can be omitted for lack of a payload.
+    c = message_deliveries.c
+    query = select(c.session_id, c.dedupe_key).where(c.session_id == session_id, c.state == "queued")
+    return sum(1 for row in conn.execute(query).mappings() if not is_quota_row(row))
+
+
 def list_queued(
     conn: Connection, session_id: str, *, include_steering: bool = False
 ) -> list[dict[str, Any]]:

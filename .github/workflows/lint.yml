@@ -322,6 +322,7 @@ jobs:
 
   master-full-backstop:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     if: always() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     needs: [changes, ruff, show-router-integration, build-linux-artifacts, migration-release-guard, npm-wrapper, ui-checks, manifest-consistency, python-smoke, rehearsal-contract, model-hub-hosted-wire, model-hub-lifecycle-native, macos-native-checks, unit-test-shards, ui-tests, scenario-evidence, ui-browser-checks, desktop-shell, install-upgrade-shards, web-fetch-runtime, windows-install-smoke-runners, windows-agent, windows-model-hub, windows-control-ipc, unit-tests, install-upgrade-regression, windows-install-smoke]
     steps:
@@ -338,6 +339,7 @@ jobs:
     needs: changes
     if: fromJSON(needs.changes.outputs.dispatch_jobs)['ruff'] == 'run'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
@@ -367,6 +369,7 @@ jobs:
     if: fromJSON(needs.changes.outputs.dispatch_jobs)['ui-checks'] == 'run'
     name: ui-checks (static)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
@@ -450,6 +453,7 @@ jobs:
     if: fromJSON(needs.changes.outputs.dispatch_jobs)['ui-tests'] == 'run'
     name: ui-checks (tests ${{ matrix.shard }}/${{ strategy.job-total }})
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
@@ -708,6 +712,7 @@ jobs:
     needs: changes
     if: fromJSON(needs.changes.outputs.dispatch_jobs)['show-router-integration'] == 'run'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -747,6 +752,7 @@ jobs:
     needs: changes
     if: fromJSON(needs.changes.outputs.dispatch_jobs)['build-linux-artifacts'] == 'run'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -1330,6 +1336,7 @@ jobs:
 
   unit-tests:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     needs: [changes, unit-test-shards, scenario-evidence, ui-checks, ui-tests, ui-browser-checks, model-hub-hosted-wire, model-hub-lifecycle-native, macos-native-checks, manifest-consistency, python-smoke, desktop-shell, ruff, show-router-integration, build-linux-artifacts, migration-release-guard, npm-wrapper, rehearsal-contract]
     if: always() && needs.changes.outputs.portfolio != 'true'
     steps:
@@ -1397,6 +1404,7 @@ jobs:
     needs: changes
     if: fromJSON(needs.changes.outputs.dispatch_jobs)['migration-release-guard'] == 'run'
     runs-on: ubuntu-latest
+    timeout-minutes: 12
     # Every pytest run in this job writes its junit report here (tests/conftest.py).
     env:
       AVIBE_CI_JUNIT_DIR: ${{ github.workspace }}/ci-junit
@@ -1479,6 +1487,7 @@ jobs:
     if: fromJSON(needs.changes.outputs.dispatch_jobs)['npm-wrapper'] == 'run'
     # Fork PR code must never execute on a persistent self-hosted machine.
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
@@ -1497,6 +1506,7 @@ jobs:
   install-upgrade-shards:
     name: install-upgrade-regression (${{ matrix.suite }}, ${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
     needs: [changes, build-linux-artifacts]
     if: fromJSON(needs.changes.outputs.dispatch_jobs)['install-upgrade-shards'] == 'run'
     strategy:
@@ -1601,6 +1611,7 @@ jobs:
 
   install-upgrade-regression:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     needs: [changes, install-upgrade-shards, macos-native-checks]
     if: always() && needs.changes.outputs.portfolio != 'true'
     steps:
@@ -1613,6 +1624,7 @@ jobs:
   windows-install-smoke-runners:
     name: windows-install-smoke (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
     needs: [changes, build-linux-artifacts]
     if: fromJSON(needs.changes.outputs.dispatch_jobs)['windows-install-smoke-runners'] == 'run'
     # Relevant PRs and full master both cover x64 and ARM; MG_THIN skips both.
@@ -1817,6 +1829,7 @@ jobs:
 
   windows-install-smoke:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     needs: [changes, windows-install-smoke-runners, web-fetch-runtime, macos-native-checks, windows-agent, windows-model-hub, windows-control-ipc]
     if: always() && needs.changes.outputs.portfolio != 'true'
     steps:
@@ -1982,6 +1995,7 @@ jobs:
 
   windows-control-ipc:
     runs-on: windows-latest
+    timeout-minutes: 12
     needs: [changes, build-linux-artifacts]
     if: fromJSON(needs.changes.outputs.dispatch_jobs)['windows-control-ipc'] == 'run'
     # Every pytest run in this job writes its junit report here (tests/conftest.py).
@@ -2075,6 +2089,12 @@ jobs:
       # all, and it needs neither a packaged Runtime nor an installer.
       - name: Verify the Windows service lock keeps its record readable
         run: python -m pytest tests/test_service_lock_record.py -q
+
+      # Startup overlaps controller imports with runtime config resolution on a
+      # worker thread; Windows takes the CLI unseal and DACL/windows_files
+      # preload branch that Linux cannot exercise.
+      - name: Verify startup overlap and worker preload boundaries on Windows
+        run: python -m pytest tests/test_restart_startup_exit.py -q -ra
 
       - name: Verify inactive Windows Computer Use admission foundation
         timeout-minutes: 5

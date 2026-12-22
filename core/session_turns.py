@@ -822,6 +822,15 @@ class _TerminalizeTxResult:
     claimed_successor_was_linked: bool = False
 
 
+@dataclass
+class _TurnStateRead:
+    pending_input_count: int = 0
+    harness_activities: list[dict[str, Any]] = field(default_factory=list)
+    durable_turn: dict[str, Any] | None = None
+    restored_owner: dict[str, Any] | None = None
+    projected_running: bool = False
+
+
 @dataclass(frozen=True)
 class _RuntimeStartOwner:
     """Proof that one exact Session runtime boundary owns this transaction."""
@@ -956,15 +965,15 @@ class SessionTurnManager:
         return self._engine
 
     def _durable_schema_available(self) -> bool:
-        engine = self._sqlite_engine()
-        with engine.connect() as conn:
-            return conn.dialect.has_table(
-                conn,
-                "session_turns",
-            ) and conn.dialect.has_table(
-                conn,
-                "message_deliveries",
-            ) and conn.dialect.has_table(conn, "agent_sessions")
+        with self._sqlite_engine().connect() as conn:
+            return self._has_durable_schema(conn)
+
+    @staticmethod
+    def _has_durable_schema(conn: Connection) -> bool:
+        return all(
+            conn.dialect.has_table(conn, table)
+            for table in ("session_turns", "message_deliveries", "agent_sessions")
+        )
 
     def is_in_flight(self, session_id: Optional[str]) -> bool:
         """True when ``session_id`` has an active (RUNNING) turn."""
@@ -13923,7 +13932,11 @@ class SessionTurnManager:
                     recovered.append(queued_session_id)
         return recovered
 
-    def _repair_ownerless_running_projection(self, session_id: str) -> bool:
+    def _live_turn(self, session_id: str) -> Turn | None:
+        entry = self.in_flight.get(session_id)
+        return entry if entry is not None and not entry.task.done() else None
+
+    def _repair_ownerless_running_projection(self, session_id: str, *, observed_running: bool = False) -> bool:
         """Clear a legacy running projection only after an exact owner recheck.
 
         Runs on the controller loop, so no loop-side section that writes the running
@@ -13937,14 +13950,12 @@ class SessionTurnManager:
         engine = self._sqlite_engine()
         if not callable(getattr(engine, "connect", None)):
             return False
-        if not self._durable_schema_available():
-            return False
-        # Most sessions are not projected running: answer them without the writer.
-        with engine.connect() as conn:
-            status = conn.execute(
-                select(agent_sessions.c.agent_status).where(agent_sessions.c.id == session_id)
-            ).scalar_one_or_none()
-        if status != "running":
+        if not observed_running:
+            # Stop has no turn-state read to reuse.
+            with engine.connect() as conn:
+                if not self._has_durable_schema(conn) or not self._projected_running(conn, session_id):
+                    return False
+        if self._live_turn(session_id) is not None:
             return False
         with engine.begin() as conn:
             if not _try_reserve_write_lock(conn):
@@ -13967,17 +13978,93 @@ class SessionTurnManager:
             )
         return changed
 
+    @staticmethod
+    def _projected_running(conn: Connection, session_id: str) -> bool:
+        return conn.execute(
+            select(agent_sessions.c.agent_status).where(agent_sessions.c.id == session_id)
+        ).scalar_one_or_none() == "running"
+
+    def _restored_turn_owner(self, conn: Connection, turn: dict[str, Any]) -> dict[str, Any]:
+        turn_id = str(turn["id"])
+        initial = delivery_store.delivery_for_turn(conn, turn_id)
+        record: dict[str, Any] = {}
+        if initial is not None:
+            record = delivery_store.delivery_payload(initial)
+            if initial.get("message_id"):
+                message = messages_service.get_message(
+                    conn, str(initial["message_id"]), session_id=turn["session_id"]
+                )
+                if message is not None:
+                    record = message
+        provenance = delivery_store.scheduled_delivery_provenance(record)
+        spec = provenance["platform_specific"] if provenance else {}
+        run_ids = sorted(self._agent_run_ids_from_spec(spec))
+        for run_id in delivery_store.accepted_agent_run_ids_for_turn(conn, turn_id):
+            if run_id not in run_ids:
+                run_ids.append(run_id)
+        native_message_id = str(record.get("native_message_id") or "")
+        if native_message_id.startswith("agent_run:"):
+            native_run_id = native_message_id.removeprefix("agent_run:")
+            if native_run_id and native_run_id not in run_ids:
+                run_ids.insert(0, native_run_id)
+        owner_run_id = str(spec.get("task_execution_id") or "").strip()
+        return {
+            "source": str(
+                spec.get("task_trigger_kind") or spec.get("turn_source") or ("scheduled" if provenance else "human")
+            ),
+            "acquired_at": turn.get("started_at") or turn.get("created_at"),
+            "run_id": owner_run_id or (run_ids[0] if run_ids else None),
+            "run_ids": run_ids,
+            "runtime_key": str(turn.get("runtime_key") or "").strip() or None,
+            "native_turn_started": turn["state"] == "active",
+            "backend_alive": None,
+        }
+
+    def _read_turn_state(self, session_id: str, live: bool) -> _TurnStateRead:
+        """Read SQLite only; never access loop-owned Turns, probes or registries here."""
+        read = _TurnStateRead()
+        try:
+            with self._sqlite_engine().connect() as conn:
+                read.pending_input_count = delivery_store.count_queued(conn, session_id)
+                if self._has_durable_schema(conn):
+                    read.durable_turn = delivery_store.active_turn(conn, session_id)
+                    if not live:
+                        if read.durable_turn is None:
+                            read.projected_running = self._projected_running(conn, session_id)
+                        else:
+                            read.restored_owner = self._restored_turn_owner(conn, read.durable_turn)
+                read.harness_activities = derive_session_harness_activities(conn, session_id)
+        except Exception:
+            logger.debug("turn_state: incomplete durable projection", exc_info=True)
+        return read
+
     def turn_state(self, session_id: str) -> dict:
         """Compose orthogonal foreground, inbox, Activity, and connection facts."""
-        entry = self.in_flight.get(session_id)
-        active = entry is not None and not entry.task.done()
+        read = self._read_turn_state(session_id, self._live_turn(session_id) is not None)
+        return self._compose_turn_state(session_id, read)
+
+    async def turn_state_async(self, session_id: str) -> dict:
+        live = self._live_turn(session_id) is not None
+        read = await asyncio.to_thread(self._read_turn_state, session_id, live)
+        if live and self._live_turn(session_id) is None:
+            # The owner finished while reading. Refresh the durable fallback we
+            # skipped, rather than resurrecting a stale Turn or losing its successor.
+            read = await asyncio.to_thread(self._read_turn_state, session_id, False)
+        return self._compose_turn_state(session_id, read)
+
+    def _compose_turn_state(self, session_id: str, read: _TurnStateRead) -> dict:
+        # Sample all loop-owned facts together *after* the last await. A Turn
+        # registered during the read always wins over the durable projection.
+        entry = self._live_turn(session_id)
+        durable_turn = read.durable_turn
+        active = entry is not None or durable_turn is not None
         native_turn_started = False
         native_turn_id: str | None = None
         active_turn_id: str | None = None
         backend = ""
         backend_alive: Optional[bool] = None
         owner: dict[str, Any] | None = None
-        if active and entry is not None:
+        if entry is not None:
             payload = getattr(entry.context, "platform_specific", None) or {}
             active_turn_id = str(payload.get("turn_token") or "").strip() or None
             target = payload.get("agent_session_target")
@@ -14012,91 +14099,13 @@ class SessionTurnManager:
                 "native_turn_started": native_turn_started,
                 "backend_alive": backend_alive,
             }
-        pending_input_count = 0
-        harness_activities: list[dict[str, Any]] = []
-        try:
-            with self._sqlite_engine().begin() as conn:
-                pending_input_count = len(delivery_store.list_queued(conn, session_id))
-                if active and self._durable_schema_available():
-                    durable_turn = delivery_store.active_turn(conn, session_id)
-                    if (
-                        durable_turn is not None
-                        and str(durable_turn["id"]) == str(active_turn_id or "")
-                    ):
-                        native_turn_id = (
-                            str(durable_turn.get("native_turn_id") or "").strip()
-                            or None
-                        )
-                if not active and self._durable_schema_available():
-                    durable_turn = delivery_store.active_turn(conn, session_id)
-                    if durable_turn is not None:
-                        active = True
-                        active_turn_id = str(durable_turn["id"])
-                        native_turn_id = (
-                            str(durable_turn.get("native_turn_id") or "").strip()
-                            or None
-                        )
-                        native_turn_started = durable_turn["state"] == "active"
-                        backend = str(durable_turn.get("backend") or "").strip()
-                        initial = delivery_store.delivery_for_turn(
-                            conn,
-                            str(durable_turn["id"]),
-                        )
-                        record: dict[str, Any] = {}
-                        if initial is not None:
-                            record = delivery_store.delivery_payload(initial)
-                            if initial.get("message_id"):
-                                message = messages_service.get_message(
-                                    conn,
-                                    str(initial["message_id"]),
-                                    session_id=session_id,
-                                )
-                                if message is not None:
-                                    record = message
-                        metadata = record.get("metadata") or {}
-                        provenance = delivery_store.scheduled_delivery_provenance(record)
-                        restored_spec = (
-                            provenance.get("platform_specific")
-                            if isinstance(provenance, dict)
-                            and isinstance(provenance.get("platform_specific"), dict)
-                            else {}
-                        )
-                        owner_run_ids = sorted(self._agent_run_ids_from_spec(restored_spec))
-                        for run_id in delivery_store.accepted_agent_run_ids_for_turn(
-                            conn,
-                            str(durable_turn["id"]),
-                        ):
-                            if run_id not in owner_run_ids:
-                                owner_run_ids.append(run_id)
-                        native_message_id = str(record.get("native_message_id") or "")
-                        if native_message_id.startswith("agent_run:"):
-                            native_run_id = native_message_id.removeprefix("agent_run:")
-                            if native_run_id and native_run_id not in owner_run_ids:
-                                owner_run_ids.insert(0, native_run_id)
-                        owner_run_id = str(restored_spec.get("task_execution_id") or "").strip()
-                        if not owner_run_id and owner_run_ids:
-                            owner_run_id = owner_run_ids[0]
-                        owner = {
-                            "source": str(
-                                restored_spec.get("task_trigger_kind")
-                                or restored_spec.get("turn_source")
-                                or ("scheduled" if isinstance(provenance, dict) else "human")
-                            ),
-                            "acquired_at": durable_turn.get("started_at")
-                            or durable_turn.get("created_at"),
-                            "run_id": owner_run_id or None,
-                            "run_ids": owner_run_ids,
-                            "runtime_key": str(durable_turn.get("runtime_key") or "").strip()
-                            or None,
-                            "native_turn_started": native_turn_started,
-                            "backend_alive": None,
-                        }
-                try:
-                    harness_activities = derive_session_harness_activities(conn, session_id)
-                except Exception:
-                    logger.debug("turn_state: failed to derive harness activities", exc_info=True)
-        except Exception:
-            logger.debug("turn_state: failed to read queued input count", exc_info=True)
+        elif durable_turn is not None:
+            active_turn_id = str(durable_turn["id"])
+            native_turn_started = durable_turn["state"] == "active"
+            backend = str(durable_turn.get("backend") or "").strip()
+            owner = read.restored_owner
+        if durable_turn is not None and str(durable_turn["id"]) == str(active_turn_id or ""):
+            native_turn_id = str(durable_turn.get("native_turn_id") or "").strip() or None
         activity_state: dict[str, Any] = {
             "background_activities": [],
             "pending_activity_output_count": 0,
@@ -14119,14 +14128,14 @@ class SessionTurnManager:
             for item in activity_state.get("background_activities", [])
             if isinstance(item, dict)
         ]
-        background_activities.extend(harness_activities)
+        background_activities.extend(read.harness_activities)
         result = {
             "ok": True,
             "session_id": session_id,
             "in_flight": active,
             "native_turn_started": native_turn_started,
             "foreground": "running" if active else "idle",
-            "pending_input_count": pending_input_count,
+            "pending_input_count": read.pending_input_count,
             "background_activities": background_activities,
             "pending_activity_output_count": activity_state.get(
                 "pending_activity_output_count",
@@ -14134,9 +14143,9 @@ class SessionTurnManager:
             ),
             "connection": activity_state.get("connection", "unknown"),
             "recovered_agent_status": (
-                False
-                if active
-                else self._repair_ownerless_running_projection(session_id)
+                not active
+                and read.projected_running
+                and self._repair_ownerless_running_projection(session_id, observed_running=True)
             ),
         }
         if backend:

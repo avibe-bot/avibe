@@ -1,23 +1,16 @@
 """Inbox evidence, never an answer or a grant. All probes share the caller's read snapshot."""
 from __future__ import annotations
 
-import json
-from datetime import datetime, timedelta, timezone
 from functools import cache
 
 from sqlalchemy.engine import Connection
 
-from storage import context_visibility, project_access_service
+from storage import project_access_service
 from storage.agent_session_rows import INBOX_SESSION_VISIBILITIES, session_openable_in_chat
-from storage.delivery_states import DELIVERY_STATE_MATRIX
 from storage.messages_service import TRANSCRIPT_TYPES
-from storage.models import MESSAGE_TURN_ID_SQL
-from vibe.authorization import AuthorizationContext, require_instance_role
+from vibe.authorization import AuthorizationContext
 
-_WINDOW = 2048
-_LIMIT = 100
 _PROBE = 64
-_LIVE = tuple(state for state, policy in DELIVERY_STATE_MATRIX.items() if policy.ordering != 'terminal')
 
 
 def _placeholders(values):
@@ -72,97 +65,6 @@ def _visible_delivery(conn, mask, sid, delivery_id):
         WHERE d.id=? AND d.session_id=?
     ''', (delivery_id, sid)).first()
     return bool(row and mask.intact_turn(sid, row.turn_id) and mask.context(sid, row.id, row.context_seq))
-
-
-def _unanswered(conn, mask, q):
-    # Only a bound operation can win. Refusals have NULL delivery_id;
-    # retirement releases the reservation (core.message_answers.prepare).
-    bound = conn.exec_driver_sql('''
-        SELECT d.state, d.id FROM message_answer_operations a
-        JOIN message_deliveries d ON d.id=a.delivery_id AND d.session_id=a.session_id
-        WHERE a.session_id=? AND a.request_id=? AND a.delivery_id IS NOT NULL LIMIT ?
-    ''', (q.session_id, q.id, _PROBE + 1)).all()
-    for index, (state, delivery_id) in enumerate(bound):
-        if index == _PROBE:
-            return None
-        if state == 'retired':
-            continue
-        if state == 'accepted' and not _visible_delivery(conn, mask, q.session_id, delivery_id):
-            continue
-        return False
-    # A human submission is already in flight, even if queued before the
-    # question. As in answer admission, don't count its own claimed start.
-    pending = conn.exec_driver_sql(f'''
-        SELECT state, turn_id, json_extract(snapshot_json,'$.author'), json_extract(snapshot_json,'$.source')
-        FROM message_deliveries WHERE session_id=? AND state IN ({_placeholders(_LIVE)}) LIMIT ?
-    ''', (q.session_id, *_LIVE, _PROBE + 1)).all()
-    for index, (state, turn, author, source) in enumerate(pending):
-        if index == _PROBE:
-            return None
-        if author == 'user' and source != 'harness' and not (state == 'claimed' and turn and turn == q.turn_id):
-            return False
-    order = _order(mask, q.session_id, q.id, q.stamp)
-    for human in _humans(conn, mask, q.session_id, q.stamp):
-        if human is None:
-            return None
-        if human[0] > order or human[1] == q.id:
-            return False
-    return True
-
-
-def list_questions(conn: Connection, context: AuthorizationContext) -> dict:
-    from storage.revision_display import FIELDS, Projection
-
-    context = require_instance_role(context, 'member')
-    revisions = Projection(conn, context)
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
-    items = []
-    truncated = False
-    with context_visibility.scope(conn) as mask:
-        # LIMIT physical rows *before* checking for buttons, even in an
-        # instance with no questions. Never bring model bodies into Python.
-        recent = conn.exec_driver_sql(f'''
-            SELECT id, session_id, type, created_at, coalesce(delivered_at,created_at) AS stamp,
-                context_seq, {MESSAGE_TURN_ID_SQL} AS turn_id,
-                CASE WHEN json_valid(content_json) THEN CASE WHEN json_type(content_json,'$.quick_replies')='array'
-                    THEN json_extract(content_json,'$.quick_replies') END END AS labels,
-                CASE WHEN json_valid(content_json) THEN coalesce(json_extract(content_json,'$.quick_reply_chosen'),
-                    json_extract(content_json,'$.quick_reply_answer_kind')) END AS handled,
-                CASE WHEN json_valid(content_json) THEN CASE WHEN json_type(content_json,'$.quick_replies')='array'
-                    THEN json_extract(content_json, '$.revision', '$.revised_at', '$.withdrawn', '$.seen_revision') END END AS coordinates
-            FROM messages INDEXED BY ix_messages_author_created WHERE author='agent' AND created_at>=?
-            ORDER BY created_at DESC, rowid DESC LIMIT ?
-        ''', (cutoff, _WINDOW + 1)).all()
-        for index, q in enumerate(recent):
-            if index == _WINDOW:
-                truncated = True
-                break
-            if not q.session_id or q.type not in TRANSCRIPT_TYPES or q.handled is not None or not q.labels:
-                continue
-            chat = _chat(conn, context, q.session_id)
-            if not chat or chat.visibility not in INBOX_SESSION_VISIBILITIES:
-                continue
-            if mask and not mask.message(q.session_id, q.id, q.context_seq):
-                continue
-            labels = json.loads(q.labels)
-            if not isinstance(labels, list) or not labels or not all(isinstance(x, str) for x in labels):
-                continue
-            unanswered = _unanswered(conn, mask, q)
-            if unanswered is None:
-                truncated = True
-            if not unanswered:
-                continue
-            if len(items) == _LIMIT:
-                truncated = True
-                break
-            body = dict(zip(FIELDS, json.loads(q.coordinates)))
-            items.append({
-                **revisions.take(body, q.session_id, q.type),
-                'message_id': q.id, 'session_id': q.session_id, 'session_title': chat.title,
-                'created_at': q.created_at, 'labels': [label[:80] for label in labels[:8]],
-                'certainty': {'im_tap': 'unlinked_text', 'intent': 'unknown'},
-            })
-    return {'ok': True, 'questions': items, 'truncated': truncated}
 
 
 def dispatch_edge(conn: Connection, mask):

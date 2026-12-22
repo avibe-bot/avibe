@@ -26,11 +26,14 @@ const hold = vi.hoisted(() => ({
   discard: vi.fn(),
   sendLocked: vi.fn(),
   options: null as null | {
+    send?: (text: string, metadata: Record<string, unknown>) => Promise<boolean>;
+    sendMetadata?: () => Record<string, unknown> | null | undefined;
     context?: () => unknown;
     onRingStart?: () => void;
     gesture?: ((pointerType: string) => unknown) | unknown;
     holdSurface?: string;
   },
+  sendSessionMessage: vi.fn(),
   listSessionMessages: vi.fn(),
   prewarmVoiceCapture: vi.fn(async () => undefined),
   hasNativeVoiceCapture: vi.fn(() => false),
@@ -70,7 +73,7 @@ vi.mock('../../../lib/voiceRuntimeLoader', () => ({
 }));
 vi.mock('../../../context/ApiContext', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../../context/ApiContext')>()),
-  useApi: () => ({ sendSessionMessage: vi.fn(), listSessionMessages: hold.listSessionMessages }),
+  useApi: () => ({ sendSessionMessage: hold.sendSessionMessage, listSessionMessages: hold.listSessionMessages }),
 }));
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: (key: string) => key }),
@@ -361,6 +364,26 @@ describe('the hold every Bot avatar shares', () => {
       expect(sendAvatar).not.toBeNull();
       expect(sendAvatar!.className).toContain('shadow-glow-md-mint');
       expect(sendAvatar!.className).not.toContain('shadow-glow-xl-mint');
+    });
+  });
+
+  it('never attaches held_revision on BotHold even when voice context loads revised messages (whole body as today)', async () => {
+    hold.sendSessionMessage.mockReset().mockResolvedValue({ id: 'msg_bot_voice' });
+    hold.listSessionMessages.mockResolvedValue({
+      messages: [
+        { id: 'm_rev', author: 'agent', type: 'result', text: 'Rewritten reply', revision: 2, content: {} },
+      ],
+      next_after_id: null,
+    });
+    const { getByText } = render(view([pm, cso]));
+    fireEvent.pointerDown(getByText('pm'), { button: 0, pointerType: 'mouse' });
+    // BotHold shows no messages: it passes no sendMetadata and does not read held_revision from voice context.
+    expect(hold.options?.sendMetadata).toBeUndefined();
+    await hold.options?.context?.();
+    await expect(hold.options!.send!('Ping pm', { input: 'voice' })).resolves.toBe(true);
+    expect(hold.sendSessionMessage).toHaveBeenCalledExactlyOnceWith('ses_pm', {
+      text: 'Ping pm',
+      metadata: { input: 'voice' },
     });
   });
 });

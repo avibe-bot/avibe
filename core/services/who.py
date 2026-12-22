@@ -7,7 +7,6 @@ import logging
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from itertools import islice
 from heapq import nlargest
 import os
 import re
@@ -239,14 +238,6 @@ class Pending:
     def unanswered(self) -> tuple[dict, ...]:
         return tuple(row for row in self.envelopes if row['expects'] == 'reply' and row['answered_at'] is None)
 
-    @property
-    def blocked(self) -> bool:
-        return self.overflow[1] if self.overflow else any(row['when'] == 'blocked' for row in self.unanswered)
-
-    @property
-    def waiting(self) -> bool:
-        return bool(self.watches or self.tasks or self.children or self.queued or self.asks_open)
-
 
 class _DetailBatch:
     """Per-operation prefetched rows for a batch of Sessions; never retained across calls."""
@@ -397,7 +388,6 @@ class Roster:
             batch.live_states.setdefault(sid, None)
 
     def _prefetch_states(self, sids, batch: _DetailBatch) -> None:
-        # Only Who projects waits. The board uses live_state directly for digest freshness.
         # pending_heads excludes starting/active Turns; a wait outranks a generic Run.
         wanted = [sid for sid in sids if sid and sid not in batch.live_states]
         for sid, wait in quota_waits.visible_heads(self.conn, wanted, now=self.now).items():
@@ -776,26 +766,6 @@ class Roster:
             ids = ids_by_sid[sid]
             batch.children[sid] = ([c for c in ids if not self.hidden(c)], len(ids) > COUNT_WINDOW)
 
-    def pending_candidate_windows(self):
-        """Keep source boundaries: a full window can collapse to a single Session."""
-        from storage import envelopes
-
-        yield envelopes.unanswered_sessions(self.conn, COUNT_WINDOW)
-        for sql in (
-            "SELECT DISTINCT session_id FROM message_deliveries WHERE state='queued'",
-            "SELECT session_id FROM run_definitions WHERE definition_type='watch' AND enabled=1 "
-            "AND deleted_at IS NULL AND retired_at IS NULL",
-            "SELECT sender_session_id FROM session_delegations WHERE state='open'",
-            # Disqualify the source_kind prefix: globally it reaches every historic
-            # dispatch; only the live status range is bounded by work in flight.
-            f"SELECT r.source_actor FROM agent_runs r WHERE r.status IN ({_LIVE_STATUSES_SQL}) AND +{_DISPATCH_WAIT}",
-        ):
-            yield self.conn.exec_driver_sql(sql + ' LIMIT ?', (COUNT_WINDOW,)).scalars().all()
-        # One roster per board snapshot: share this armed-only keyset pass with
-        # the subsequent per-Session checks instead of repeating it per page.
-        self._task_owners = self._effective_tasks()
-        yield list(islice(self._task_owners, COUNT_WINDOW))
-
     def pending_for_sessions(self, sids, *, context, _batch: _DetailBatch | None = None) -> dict[str, Pending]:
         """For already readable Sessions. A trusted local roster may pass context=None."""
         from storage import envelopes, message_deliveries
@@ -921,22 +891,6 @@ class Roster:
             if goal := self._goal(sid, first_by_sid[sid], batch):
                 goals[sid] = goal["id"]
         return goals, provenance
-
-    def goal_lines(self, sids, batch: _DetailBatch, *, mask) -> dict[str, str]:
-        """Only the roster goal for already readable Sessions, even with a fresh own line."""
-        goals, _ = self._prefetch_inputs(sids, batch)
-        # A return can leave the roster winner on an abandoned branch. Never
-        # show it in Chat or search older history for a replacement.
-        if mask:
-            returned = [mid for sid, mid in goals.items() if mask.returned(sid)]
-            for chunk in _chunks(returned, _IN_BATCH_SIZE):
-                for row in self.query(
-                    f"SELECT id, session_id, context_seq FROM messages WHERE id IN ({_placeholders(len(chunk))})", *chunk
-                ):
-                    if not mask.message(row["session_id"], row["id"], row["context_seq"]):
-                        goals.pop(row["session_id"], None)
-        self._hydrate(goals.values())
-        return {sid: _snippet(self._bodies[goals[sid]] if sid in goals else batch.arrivals.get(sid)) for sid in sids}
 
     def session(self, sid):
         if self.hidden(sid):

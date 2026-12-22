@@ -40,7 +40,7 @@ from core.notification_categories import (
     split_unread_counts,
 )
 from storage import assistant_history, context_visibility, revision_display
-from storage.db import escape_sql_like
+from storage.db import escape_sql_like, try_read_index
 from storage.models import (
     agent_runs,
     agent_sessions,
@@ -1569,10 +1569,81 @@ def set_quick_reply_chosen(conn: Connection, session_id: str, message_id: str, c
     return True
 
 
-def _tail_page(conn, query, order_value, limit, include_private_metadata, include_local_error_detail, authorization_context):
+_HISTORY_INDEX = "ix_who_messages_legacy"
+_HISTORY_STREAM_BATCH = 32  # two SELECTs per prefix, well below SQLite's compound limit
+
+
+def _history_streams(conn, session_id, allowed):
+    # Seek the next distinct prefix, as in _unread_platform_filter. Author and
+    # type are NOT NULL; include imported values without a hard-coded catalog.
+    sql = f"""
+        WITH RECURSIVE authors(a) AS (
+            SELECT min(author) FROM messages INDEXED BY {_HISTORY_INDEX}
+            UNION ALL
+            SELECT (SELECT min(author) FROM messages INDEXED BY {_HISTORY_INDEX} WHERE author > a)
+            FROM authors WHERE a IS NOT NULL
+        ), streams(a, t) AS (
+            SELECT a, (SELECT min(type) FROM messages INDEXED BY {_HISTORY_INDEX}
+                       WHERE author = a AND session_id = :sid)
+            FROM authors WHERE a IS NOT NULL
+            UNION ALL
+            SELECT a, (SELECT min(type) FROM messages INDEXED BY {_HISTORY_INDEX}
+                       WHERE author = a AND session_id = :sid AND type > t)
+            FROM streams WHERE t IS NOT NULL
+        ) SELECT a, t FROM streams WHERE t IS NOT NULL
+    """
+    stmt = text(sql) if allowed is None else text(sql + " AND t IN :types").bindparams(
+        bindparam("types", value=allowed, expanding=True)
+    )
+    with try_read_index(_HISTORY_INDEX):
+        return conn.execute(stmt, {"sid": session_id}).all()
+    return None
+
+
+def _history_keys(conn, session_id, streams, limit, older, anchor, anchor_id):
+    # Split coalesce into disjoint ordered runs. SQLite can merge to LIMIT
+    # instead of sorting the Session. Only equal non-null delivery timestamps
+    # need a local id sort (created_at precedes id in the covering index).
+    order, op = ("DESC", "<") if older else ("ASC", ">")
+    params = {"sid": session_id, "limit": limit}
+    parts = []
+    for i, (author, kind) in enumerate(streams):
+        params[f"a{i}"] = author
+        params[f"t{i}"] = kind
+        for stamp, null_test in (("created_at", "IS NULL"), ("delivered_at", "IS NOT NULL")):
+            part = f"""SELECT {stamp} AS stamp, id FROM messages INDEXED BY {_HISTORY_INDEX}
+                       WHERE author = :a{i} AND session_id = :sid AND type = :t{i}
+                         AND delivered_at {null_test}"""
+            if anchor is not None:
+                part += f" AND ({stamp}, id) {op} (:anchor, :mid)"
+            parts.append(part)
+    if anchor is not None:
+        params.update(anchor=anchor, mid=anchor_id)
+    sql = " UNION ALL ".join(parts) + f" ORDER BY stamp {order}, id {order} LIMIT :limit"
+    return conn.exec_driver_sql(sql, params).all()
+
+
+def _hydrate_history(conn, ids):
+    # context_visibility.masked pins one read snapshot across selection and
+    # hydration. IN does not retain the selected order, and ids are global PKs.
+    if not ids:
+        return []
+    pk = "sqlite_autoindex_messages_1"
+    stmt = text(f"SELECT * FROM messages INDEXED BY {pk} WHERE id IN :ids").bindparams(
+        bindparam("ids", expanding=True)
+    )
+    rows = None
+    with try_read_index(pk):
+        rows = conn.execute(stmt, {"ids": ids}).mappings().all()
+    if rows is None:
+        rows = conn.execute(select(messages).where(messages.c.id.in_(ids))).mappings().all()
+    by_id = {row["id"]: row for row in rows}
+    return [by_id[mid] for mid in ids]
+
+
+def _tail_page(conn, records, limit, include_private_metadata, include_local_error_detail, authorization_context):
     # Newest rows first, then flip back to chronological for the caller.
     revisions = revision_display.Projection(conn, authorization_context)
-    query = query.order_by(order_value.desc(), messages.c.id.desc()).limit(limit + 1)
     rows = _attach_transcript_identity(
         conn,
         [
@@ -1580,7 +1651,7 @@ def _tail_page(conn, query, order_value, limit, include_private_metadata, includ
                 dict(row), include_private_metadata=include_private_metadata,
                 include_local_error_detail=include_local_error_detail, conn=conn, revisions=revisions,
             )
-            for row in conn.execute(query).mappings().all()
+            for row in records
         ],
         authorization_context=authorization_context,
     )
@@ -1607,8 +1678,9 @@ def activity_tail(conn, session_id, types, limit, authorization_context, mask):
     local = authorization_context is not None and require_instance_role(authorization_context, "viewer").can_manage_instance
     query = select(messages).where(messages.c.session_id == session_id, activity_message_filter(types),
                                    *context_visibility.visible_activity(mask, messages))
-    return _tail_page(conn, query, transcript_order_value(), min(max(int(limit), 1), 500), False, local,
-                      authorization_context)["messages"]
+    limit = min(max(int(limit), 1), 500)
+    query = query.order_by(transcript_order_value().desc(), messages.c.id.desc()).limit(limit + 1)
+    return _tail_page(conn, conn.execute(query).mappings().all(), limit, False, local, authorization_context)["messages"]
 
 
 @context_visibility.masked
@@ -1674,6 +1746,45 @@ def list_session_messages(
     if allowed is not None:
         query = query.where(messages.c.type.in_(allowed))
     effective_limit = min(max(int(limit), 1), 500)
+    streams = _history_streams(conn, session_id, allowed) if _mask is None else None
+
+    def window(*, older, anchor=None, anchor_id=None):
+        if streams is not None:
+            # Normally one batch. Imported author/type combinations may need
+            # more; only each batch's best limit+1 can enter the final page.
+            best = []
+            for start in range(0, len(streams), _HISTORY_STREAM_BATCH):
+                batch = streams[start:start + _HISTORY_STREAM_BATCH]
+                keys = _history_keys(conn, session_id, batch, effective_limit + 1, older, anchor, anchor_id)
+                best = sorted(best + keys, reverse=older)[:effective_limit + 1] if best else keys
+            ids = [row.id for row in best]
+        else:
+            # Returned Sessions need context_seq for membership and may have
+            # a rewritten order. Keep those predicates, not bodies, in the sort.
+            keys = query.with_only_columns(messages.c.id)
+            if anchor is not None:
+                if older:
+                    keys = keys.where(or_(order_value < anchor,
+                                          and_(order_value == anchor, messages.c.id < anchor_id)))
+                else:
+                    keys = keys.where(or_(order_value > anchor,
+                                          and_(order_value == anchor, messages.c.id > anchor_id)))
+            if older:
+                keys = keys.order_by(order_value.desc(), messages.c.id.desc())
+            else:
+                keys = keys.order_by(order_value, messages.c.id)
+            ids = conn.execute(keys.limit(effective_limit + 1)).scalars().all()
+        return _hydrate_history(conn, ids)
+
+    def payloads(records):
+        return [
+            _row_to_payload(
+                dict(row), include_private_metadata=include_private_metadata,
+                include_local_error_detail=include_local_error_detail, conn=conn, revisions=revisions,
+            )
+            for row in records
+        ]
+
     if around_id or around_native_id or around_turn_id or around_run_id:
         # Window centered on a specific message (deep-link / search jump). Resolve
         # the anchor's (created_at, id); an unknown id (or one in another session)
@@ -1748,52 +1859,13 @@ def list_session_messages(
         if anchor is None:
             return {"messages": [], "next_after_id": None, "next_before_id": None}
 
-        older_q = (
-            query.where(
-                or_(
-                    order_value < anchor,
-                    and_(order_value == anchor, messages.c.id < anchor_id),
-                )
-            )
-            .order_by(order_value.desc(), messages.c.id.desc())
-            .limit(effective_limit + 1)
-        )
-        older = [
-            _row_to_payload(
-                dict(row), include_private_metadata=include_private_metadata,
-                include_local_error_detail=include_local_error_detail, conn=conn, revisions=revisions,
-            )
-            for row in conn.execute(older_q).mappings().all()
-        ]
+        older = payloads(window(older=True, anchor=anchor, anchor_id=anchor_id))
         has_older = len(older) > effective_limit
         older = older[:effective_limit]
         older.reverse()
 
-        anchor_rows = [
-            _row_to_payload(
-                dict(row), include_private_metadata=include_private_metadata,
-                include_local_error_detail=include_local_error_detail, conn=conn, revisions=revisions,
-            )
-            for row in conn.execute(query.where(messages.c.id == anchor_id)).mappings().all()
-        ]
-
-        newer_q = (
-            query.where(
-                or_(
-                    order_value > anchor,
-                    and_(order_value == anchor, messages.c.id > anchor_id),
-                )
-            )
-            .order_by(order_value.asc(), messages.c.id.asc())
-            .limit(effective_limit + 1)
-        )
-        newer = [
-            _row_to_payload(
-                dict(row), include_private_metadata=include_private_metadata,
-                include_local_error_detail=include_local_error_detail, conn=conn, revisions=revisions,
-            )
-            for row in conn.execute(newer_q).mappings().all()
-        ]
+        anchor_rows = payloads(conn.execute(query.where(messages.c.id == anchor_id)).mappings().all())
+        newer = payloads(window(older=False, anchor=anchor, anchor_id=anchor_id))
         has_newer = len(newer) > effective_limit
         newer = newer[:effective_limit]
 
@@ -1808,67 +1880,17 @@ def list_session_messages(
             "next_before_id": older[0]["id"] if has_older and older else None,
             "anchor_id": anchor_id,
         }
-    if tail:
-        return _tail_page(conn, query, order_value, effective_limit, include_private_metadata, include_local_error_detail,
+    cursor = None if tail else before_id or after_id
+    anchor = None
+    if cursor:
+        anchor = conn.execute(
+            select(order_value).where(messages.c.id == cursor, messages.c.session_id == session_id, *membership)
+        ).scalar_one_or_none()
+    records = window(older=bool(tail or before_id), anchor=anchor, anchor_id=cursor)
+    if tail or before_id:
+        return _tail_page(conn, records, effective_limit, include_private_metadata, include_local_error_detail,
                           authorization_context)
-    if before_id:
-        anchor = conn.execute(
-            select(order_value).where(messages.c.id == before_id, messages.c.session_id == session_id, *membership)
-        ).scalar_one_or_none()
-        if anchor is not None:
-            query = query.where(
-                or_(
-                    order_value < anchor,
-                    and_(order_value == anchor, messages.c.id < before_id),
-                )
-            )
-        query = query.order_by(order_value.desc(), messages.c.id.desc()).limit(
-            effective_limit + 1
-        )
-        rows = _attach_transcript_identity(
-            conn,
-            [
-                _row_to_payload(
-                    dict(row), include_private_metadata=include_private_metadata,
-                    include_local_error_detail=include_local_error_detail, conn=conn, revisions=revisions,
-                )
-                for row in conn.execute(query).mappings().all()
-            ],
-            authorization_context=authorization_context,
-        )
-        has_older = len(rows) > effective_limit
-        rows = rows[:effective_limit]
-        rows.reverse()
-        return {
-            "messages": rows,
-            "next_after_id": None,
-            "next_before_id": rows[0]["id"] if has_older and rows else None,
-        }
-    if after_id:
-        anchor = conn.execute(
-            select(order_value).where(messages.c.id == after_id, messages.c.session_id == session_id, *membership)
-        ).scalar_one_or_none()
-        if anchor is not None:
-            query = query.where(
-                or_(
-                    order_value > anchor,
-                    and_(order_value == anchor, messages.c.id > after_id),
-                )
-            )
-    query = query.order_by(order_value.asc(), messages.c.id.asc()).limit(
-        effective_limit + 1
-    )
-    rows = _attach_transcript_identity(
-        conn,
-        [
-            _row_to_payload(
-                dict(row), include_private_metadata=include_private_metadata,
-                include_local_error_detail=include_local_error_detail, conn=conn, revisions=revisions,
-            )
-            for row in conn.execute(query).mappings().all()
-        ],
-        authorization_context=authorization_context,
-    )
+    rows = _attach_transcript_identity(conn, payloads(records), authorization_context=authorization_context)
     # Probe one extra row against the clamped page size: a full page alone does
     # not prove there is another page, but the extra row does.
     has_newer = len(rows) > effective_limit

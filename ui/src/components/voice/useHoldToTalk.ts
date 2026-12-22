@@ -156,6 +156,9 @@ export const HOLD_MIN_TAKE_MS = 500;
 export type HoldToTalkOptions = {
   /** Sends the final text; resolves true once the message is accepted. */
   send: (text: string, metadata: VoiceMessageMetadata) => Promise<boolean>;
+  /** Extra metadata captured when a press is accepted (before the hold threshold) and carried
+   *  on every send of that take (release, lock, interruption, retry, and undo-resume). */
+  sendMetadata?: () => Record<string, unknown> | null | undefined;
   /** Whether this press may become a hold; false leaves it to the system. `pointerType` is the
    *  press's (`mouse`, `touch`, `pen`): one surface can get both on a touchscreen laptop. */
   canHold?: (pointerType: string) => boolean;
@@ -246,6 +249,8 @@ type Press = {
   micTimer: ReturnType<typeof setTimeout> | null;
   /** The hold-start threshold actually applied to this press, when its timer was armed. */
   holdStart: HoldStartApplied | null;
+  /** Extra send metadata captured when this press was accepted (before `holdMs`). */
+  sendMetadata: Record<string, unknown> | null;
 };
 
 /** What the gesture reads from a pointer event, React's or the window's. */
@@ -280,6 +285,8 @@ type Take = {
   /** Set when a non-live undo-held prior take failed background transcription, so delivery detaches
    *  it for recovery in pending voice items instead of deleting its audio with `landed()`. */
   priorFailed?: boolean;
+  /** Extra send metadata captured at the first press that began this take (or null if none). */
+  sendMetadata: Record<string, unknown> | null;
 };
 
 type UndoSnapshot = {
@@ -298,7 +305,17 @@ type UndoSnapshot = {
   /** Background finalization of non-live locked take(s) cancelled with undo. */
   priorPromise?: Promise<string | null>;
   priorTakes?: Take[];
+  /** First press's extra send metadata preserved across cancel/undo. */
+  sendMetadata: Record<string, unknown> | null;
   timer: ReturnType<typeof setTimeout>;
+};
+
+const normalizeSendMetadata = (
+  value: Record<string, unknown> | null | undefined,
+): Record<string, unknown> | null => {
+  if (!value) return null;
+  const entries = Object.entries(value).filter(([, entry]) => entry !== undefined);
+  return entries.length > 0 ? Object.fromEntries(entries) : null;
 };
 
 const joinVoiceText = (prefix: string, next: string): string => {
@@ -579,6 +596,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
   }, []);
 
   const detachedPriorsRef = useRef<Take[]>([]);
+  const detachedSendMetadataRef = useRef<Record<string, unknown> | null>(null);
   const pendingPriorRef = useRef<{ promise: Promise<string | null>; token: symbol } | null>(null);
   const restoredSettleRef = useRef<symbol | null>(null);
   const attachPendingPrior = useCallback((promise: Promise<string | null>) => {
@@ -737,6 +755,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     // Nothing of the take is kept: its stored copy goes too (a no-op once it was discarded).
     pendingPriorRef.current = null;
     restoredSettleRef.current = null;
+    detachedSendMetadataRef.current = null;
     abortDetachedPriors();
     take.current?.priorTakes?.forEach((prior) => prior.dictation.abort());
     take.current?.dictation.abort();
@@ -790,11 +809,15 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
 
   const deliver = useCallback(async (words: string, mode: 'send' | 'edit-send' = 'send') => {
     const current = take.current;
+    const extraMetadata = current ? current.sendMetadata : detachedSendMetadataRef.current;
+    const metadata: VoiceMessageMetadata = extraMetadata
+      ? { ...extraMetadata, ...VOICE_MESSAGE_METADATA }
+      : VOICE_MESSAGE_METADATA;
     // The words are on their way as a message: a cancel could no longer take it back.
     setFinalizing(false);
     setSettleFor(mode);
     toPhase('settling');
-    const ok = await latest.current.send(words, VOICE_MESSAGE_METADATA).catch(() => false);
+    const ok = await latest.current.send(words, metadata).catch(() => false);
     // The words landed: the kept copy goes, whether or not this surface is still here.
     if (ok) {
       landDetachedPriors();
@@ -805,7 +828,10 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     }
     if (!mounted.current) return;
     if (ok) {
-      if (take.current === current) take.current = null;
+      if (take.current === current) {
+        take.current = null;
+        detachedSendMetadataRef.current = null;
+      }
       reset();
       updateText(words);
       toPhase('idle');
@@ -832,7 +858,10 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       current?.priorTakes?.forEach(settlePriorTake);
       if (current) current.priorTakes = undefined;
       current?.dictation.landed();
-      if (take.current === current) take.current = null;
+      if (take.current === current) {
+        take.current = null;
+        detachedSendMetadataRef.current = null;
+      }
       reset();
       toPhase('idle');
       latest.current.onEdit(cleaned);
@@ -944,9 +973,10 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     prefixText?: string;
     priorPromise?: Promise<string | null>;
     priorTakes?: Take[];
+    sendMetadata?: Record<string, unknown> | null;
   };
   // The take's own start, for the one case where a take starts another (below).
-  const restartTake = useRef<(granted: boolean, pressedAt: number) => void>(() => undefined);
+  const restartTake = useRef<(granted: boolean, pressedAt: number, sendMetadata: Record<string, unknown> | null) => void>(() => undefined);
   // `adopt`: the App recognised this hold itself and has been recording since touch-down; the
   // take is that one, taken, and the cue is already given.
   const startTakeWithRuntime = useCallback((
@@ -1032,8 +1062,10 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       ...(extra.priorTakes?.length ? { priorTakes: extra.priorTakes } : {}),
       ...(adopt ? { adopt } : {}),
       ...(desktopAdopt ? { desktopAdopt } : {}),
+      sendMetadata: extra.sendMetadata ?? null,
     };
     take.current = current;
+    detachedSendMetadataRef.current = null;
     // The last take's words (kept for its toast) are not this one's (except when undo-resuming).
     updateText(prefixText);
     updateStash('');
@@ -1082,7 +1114,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
         if (press.current) press.current.miss = 'gone';
         take.current = null;
         dictation.abort();
-        restartTake.current(true, pressedAt);
+        restartTake.current(true, pressedAt, current.sendMetadata);
         return;
       }
       // A macOS alert can take the press before its answer arrives. Keep that
@@ -1122,7 +1154,9 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     });
   }, [end, startTakeWithRuntime]);
   useEffect(() => {
-    restartTake.current = startTake;
+    restartTake.current = (granted, pressedAt, sendMetadata) => {
+      startTake(granted, pressedAt, undefined, { sendMetadata });
+    };
   }, [startTake]);
 
   const holdReached = useCallback(async () => {
@@ -1185,7 +1219,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     if (press.current !== current || current.taken) return;
     // Android asks from captureStart so only the selected main frame can start a take.
     if (hasNativeVoiceCapture() && isAndroidNativeShell()) {
-      startTake(permission === 'granted', current.startedAt);
+      startTake(permission === 'granted', current.startedAt, undefined, { sendMetadata: current.sendMetadata });
       return;
     }
     if (permission === 'denied') {
@@ -1194,7 +1228,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     }
     // macOS Desktop prompts macOS TCC natively during desktop_voice_start.
     if (isDesktopNativeVoice()) {
-      startTake(permission === 'granted', current.startedAt);
+      startTake(permission === 'granted', current.startedAt, undefined, { sendMetadata: current.sendMetadata });
       return;
     }
     if (permission === 'prompt' && !allowedOnAsk) {
@@ -1231,7 +1265,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       );
       return;
     }
-    startTake(permission === 'granted', current.startedAt);
+    startTake(permission === 'granted', current.startedAt, undefined, { sendMetadata: current.sendMetadata });
   }, [end, startTake]);
 
   /** The App recognised this press as a hold (lib/nativeVoiceHold) and gave the cue: the take it
@@ -1256,7 +1290,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     current.ringTimer = null;
     setProgress(1);
     setRingDurationMs(null);
-    startTake(true, current.startedAt, nativeTake);
+    startTake(true, current.startedAt, nativeTake, { sendMetadata: current.sendMetadata });
     return true;
   }, [startTake]);
 
@@ -1518,6 +1552,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     const at = phaseRef.current;
     if (at !== 'locked' && at !== 'interrupted') return;
     const current = take.current;
+    const savedSendMetadata = current ? current.sendMetadata : detachedSendMetadataRef.current;
     const savedGeo = geoRef.current;
     const savedSeconds = secondsRef.current;
     const savedText = textRef.current;
@@ -1533,6 +1568,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     armed.current = false;
     setFinalizing(false);
     take.current = null;
+    detachedSendMetadataRef.current = null;
 
     let interruptedTake: Take | null = null;
     let prefixText = '';
@@ -1614,6 +1650,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       prefixText,
       priorPromise,
       priorTakes,
+      sendMetadata: savedSendMetadata,
       timer,
     };
 
@@ -1642,6 +1679,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
 
     if (saved.phase === 'interrupted') {
       take.current = saved.interruptedTake;
+      detachedSendMetadataRef.current = saved.interruptedTake ? null : saved.sendMetadata;
       if (saved.priorTakes?.length) {
         if (saved.interruptedTake) saved.interruptedTake.priorTakes = saved.priorTakes;
         else detachedPriorsRef.current = [...detachedPriorsRef.current, ...saved.priorTakes];
@@ -1661,6 +1699,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     // restore the saved words as interrupted rather than clobbering the other capture or dropping words.
     if (saved.seconds >= LOCKED_MAX_SECONDS || isAnyVoiceCaptureActive() || !desktopVoiceLock.allowed()) {
       const reason: HoldInterruptReason = saved.seconds >= LOCKED_MAX_SECONDS ? 'cap' : 'system';
+      detachedSendMetadataRef.current = saved.sendMetadata;
       if (saved.priorTakes?.length) detachedPriorsRef.current = [...detachedPriorsRef.current, ...saved.priorTakes];
       setInterruptReason(reason);
       updateText(saved.prefixText);
@@ -1677,6 +1716,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       prefixText: saved.prefixText,
       priorPromise: saved.priorPromise,
       priorTakes: saved.priorTakes,
+      sendMetadata: saved.sendMetadata,
     });
   }, [attachPendingPrior, setGeo, startTake, toPhase, updateSeconds, updateStash, updateText]);
 
@@ -1784,6 +1824,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     }
     clearUndo(true);
     setOutcome(null);
+    const capturedSendMetadata = normalizeSendMetadata(latest.current.sendMetadata?.());
     const coarse = typeof window !== 'undefined' && Boolean(window.matchMedia?.('(pointer: coarse)').matches);
     const nextPointer: 'touch' | 'mouse' = coarse ? 'touch' : 'mouse';
     pointerRef.current = nextPointer;
@@ -1811,7 +1852,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     const permission = await permissionState();
     if (!mounted.current || phaseRef.current !== 'idle') return;
     if (hasNativeVoiceCapture() && isAndroidNativeShell()) {
-      startTake(permission === 'granted', Date.now(), undefined, { locked: true });
+      startTake(permission === 'granted', Date.now(), undefined, { locked: true, sendMetadata: capturedSendMetadata });
       return;
     }
     if (permission === 'denied') {
@@ -1820,7 +1861,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     }
     if (isDesktopNativeVoice()) {
       void nativeHapticNotify('success');
-      startTake(permission === 'granted', Date.now(), undefined, { locked: true });
+      startTake(permission === 'granted', Date.now(), undefined, { locked: true, sendMetadata: capturedSendMetadata });
       return;
     }
     if (permission === 'prompt' && !allowedOnAsk) {
@@ -1844,7 +1885,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       return;
     }
     void nativeHapticNotify('success');
-    startTake(permission === 'granted', Date.now(), undefined, { locked: true });
+    startTake(permission === 'granted', Date.now(), undefined, { locked: true, sendMetadata: capturedSendMetadata });
   }, [clearUndo, end, setGeo, startTake]);
 
   const systemTook = useCallback(() => {
@@ -1930,6 +1971,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     }
     pendingPriorRef.current = null;
     restoredSettleRef.current = null;
+    detachedSendMetadataRef.current = null;
     const keepDetached = phaseRef.current === 'interrupted'
       || phaseRef.current === 'editing'
       || phaseRef.current === 'settling';
@@ -2126,6 +2168,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     clearUndo(true);
     permissionAsk.current = null;
     handled.current = true;
+    const capturedSendMetadata = normalizeSendMetadata(latest.current.sendMetadata?.());
     const element = event.currentTarget;
     const isMouse = event.pointerType === 'mouse';
     pointerRef.current = isMouse ? 'mouse' : 'touch';
@@ -2213,6 +2256,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       earlyNativeTake: null,
       micTimer: null,
       holdStart: null,
+      sendMetadata: capturedSendMetadata,
     };
     press.current = current;
     // The App records its own takes; in a page (or on macOS Desktop with early native capture),
