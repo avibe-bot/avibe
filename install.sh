@@ -634,20 +634,6 @@ terminate_process_tree() {
     wait "$root_pid" 2>/dev/null || true
 }
 
-canonicalize_existing_path() {
-    local target="$1"
-    [ -n "$target" ] || return 1
-    if [ -d "$target" ]; then
-        (CDPATH= cd -- "$target" 2>/dev/null && pwd -P)
-        return $?
-    fi
-    local dir base dir_real
-    dir="$(dirname -- "$target")"
-    base="$(basename -- "$target")"
-    dir_real="$(CDPATH= cd -- "$dir" 2>/dev/null && pwd -P)" || return 1
-    printf '%s/%s\n' "$dir_real" "$base"
-}
-
 launcher_points_to_generation() {
     local launcher="$1"
     local generation="$2"
@@ -656,8 +642,8 @@ launcher_points_to_generation() {
     local resolved resolved_real gen_real
     resolved="$(resolve_binary_path "$launcher" 2>/dev/null || true)"
     [ -n "$resolved" ] || return 1
-    resolved_real="$(canonicalize_existing_path "$resolved" 2>/dev/null || printf '%s' "$resolved")"
-    gen_real="$(canonicalize_existing_path "$generation" 2>/dev/null || printf '%s' "$generation")"
+    resolved_real="$(physical_path "$resolved")"
+    gen_real="$(physical_path "$generation")"
     case "$resolved_real" in
         "$gen_real"|"$gen_real"/*) return 0 ;;
     esac

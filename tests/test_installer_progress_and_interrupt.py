@@ -102,12 +102,28 @@ def create_candidate_launcher(bin_dir: Path, cfg: dict) -> None:
         candidate = bin_dir / "vibe.exe"
         candidate.write_bytes(template + marker + payload)
     else:
+        module_dir = bin_dir / "test-module" / "vibe"
+        module_dir.mkdir(parents=True, exist_ok=True)
+        (module_dir / "__init__.py").write_text("", encoding="utf-8")
+        (module_dir / "cli.py").write_text(
+            "import runpy, sys\n"
+            "def main():\n"
+            "    try:\n"
+            f"        runpy.run_path({cfg['candidate_script']!r}, run_name='__main__')\n"
+            "    except SystemExit as exc:\n"
+            "        return exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)\n"
+            "    return 0\n",
+            encoding="utf-8",
+        )
         candidate = bin_dir / "vibe"
         candidate.write_text(
             f"#!{sys.executable}\n"
-            "import runpy, sys\n"
-            f"sys.argv[0] = {str(bin_dir / 'vibe')!r}\n"
-            f"runpy.run_path({cfg['candidate_script']!r}, run_name='__main__')\n",
+            "import sys\n"
+            "from pathlib import Path\n"
+            "sys.path.insert(0, str(Path(__file__).resolve().parent / 'test-module'))\n"
+            "from vibe.cli import main\n"
+            "if __name__ == '__main__':\n"
+            "    sys.exit(main())\n",
             encoding="utf-8",
         )
         candidate.chmod(candidate.stat().st_mode | stat.S_IEXEC)
@@ -629,8 +645,27 @@ class PosixInstallerProgressAndInterruptTests(unittest.TestCase):
                 encoding="utf-8",
             )
             old_vibe = old_bin / "vibe"
+            old_mod = old_bin / "test-module" / "vibe"
+            old_mod.mkdir(parents=True, exist_ok=True)
+            (old_mod / "__init__.py").write_text("", encoding="utf-8")
+            (old_mod / "cli.py").write_text(
+                "import runpy, sys\n"
+                "def main():\n"
+                "    try:\n"
+                f"        runpy.run_path({str(old_script)!r}, run_name='__main__')\n"
+                "    except SystemExit as exc:\n"
+                "        return exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)\n"
+                "    return 0\n",
+                encoding="utf-8",
+            )
             old_vibe.write_text(
-                f"#!{sys.executable}\nimport runpy\nrunpy.run_path({str(old_script)!r}, run_name='__main__')\n",
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                "from pathlib import Path\n"
+                "sys.path.insert(0, str(Path(__file__).resolve().parent / 'test-module'))\n"
+                "from vibe.cli import main\n"
+                "if __name__ == '__main__':\n"
+                "    sys.exit(main())\n",
                 encoding="utf-8",
             )
             old_vibe.chmod(old_vibe.stat().st_mode | stat.S_IEXEC)
