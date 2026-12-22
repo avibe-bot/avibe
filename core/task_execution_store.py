@@ -49,7 +49,6 @@ from storage.background import (
     snapshot_task_failure_owner,
 )
 from storage.pagination import PageRequest, PageResult, page_sequence
-from storage.task_clock import CronFire
 from vibe.i18n import t as i18n_t
 
 logger = logging.getLogger(__name__)
@@ -481,7 +480,6 @@ class TaskExecutionStore:
         source_kind: str = "cli",
         task: Optional[ScheduledTask] = None,
         cron_due_at: Optional[str] = None,
-        cron_fire: CronFire | None = None,
         suppress_scheduler_successor: bool = False,
         expected_run_at: Optional[str] = None,
         expected_timezone: Optional[str] = None,
@@ -541,7 +539,6 @@ class TaskExecutionStore:
             metadata=metadata,
             drop_definition_resource_context=True,
             cron_due_at=cron_due_at,
-            cron_fire=cron_fire,
             suppress_scheduler_successor=suppress_scheduler_successor,
             expected_run_at=expected_run_at,
             expected_timezone=expected_timezone,
@@ -573,7 +570,6 @@ class TaskExecutionStore:
         metadata: Optional[dict[str, Any]] = None,
         drop_definition_resource_context: bool = False,
         cron_due_at: Optional[str] = None,
-        cron_fire: CronFire | None = None,
         suppress_scheduler_successor: bool = False,
         expected_run_at: Optional[str] = None,
         expected_timezone: Optional[str] = None,
@@ -619,7 +615,6 @@ class TaskExecutionStore:
         snapshot = self._sqlite.enqueue_definition_run(
             self.queued_run_payload(request),
             cron_due_at=cron_due_at,
-            cron_fire=cron_fire,
             suppress_scheduler_successor=suppress_scheduler_successor,
             expected_run_at=expected_run_at,
             expected_timezone=expected_timezone,

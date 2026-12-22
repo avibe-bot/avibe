@@ -1,14 +1,15 @@
 # Cron coverage and scheduled Task recovery
 
-An in-memory scheduler cannot distinguish a missed firing from an intentional skip after restart. A one-shot already has an atomic owner: the Run that retires it. For cron, keep one inclusive UTC high-water mark per definition generation, outside the editable definition. Seed existing schedules forward only; never manufacture history. A result stamp does not re-arm a schedule. A schedule edit or resume does, even with the same expression.
+An in-memory scheduler cannot distinguish a missed firing from an intentional skip after restart. A one-shot already has an atomic owner: the Run that retires it. For cron, keep one inclusive UTC high-water mark per definition generation outside the editable definition. Seed existing schedules forward only; do not manufacture history. Result stamps do not re-arm a schedule. An edit or actual resume does, even with the same expression.
 
 ## Bookkeeping contract
 
-- No new executions, grace changes, prompts or notices in this change. No idle polling. Track only scheduled cron callbacks carrying the scheduler's due instant. Preserve existing one-shot, restart, quota and writer-retry rules.
-- Plan outside the writer with the scheduler's timezone-aware trigger. Check the generation and position again under the enqueue writer. A committed Run is primary evidence even if the optional cursor write failed. Never retry a possibly committed enqueue. Check scheduler evidence from earlier binaries before inferring a gap; old creation time is only a proxy.
-- The same-generation unstarted Agent Run covers a refused live tick. Only earlier uncovered firings count as misses. A replaced generation cannot take those facts; leave coverage unchanged. A command skipped behind its own failure report must not cause another report.
-- Verify rollback, predecessor writes, edits and re-arm, DST, concurrent blockers, writer errors and query plans. The migration adds an empty table; a same-epoch binary rollback leaves it in place.
+- Record what ran. Do not enumerate due times or infer gaps. No new executions, polling, grace changes, prompts or notices. Preserve existing one-shot, restart, quota and writer-retry rules.
+- Seed only missing or mismatched clocks at startup. Under the enqueue writer, advance a matching clock by key and stamp the Run with the generation, covered instant and live due. A stale callback before the reset cannot move the new clock. Never retry a possibly committed enqueue.
+- A same-generation unstarted scheduler Run can cover a refused live tick. A command skipped behind its own escalation keeps separate evidence. An incompatible blocker covers nothing.
+- Create, edit and resume require a fresh clock. Cleanup and live advancement use savepoints. A local failure must not undo teardown or lose an ordinary Run; a whole rollback must propagate. A live Run can retain the due without claiming a generation.
+- Verify rollback, predecessor writes, edits, re-arm, reordered callbacks, both blocker paths, failure isolation and query plans. Migration creates one empty table; a same-epoch binary rollback leaves it in place.
 
 ## Follow-up
 
-Use the same decision for wall-clock reconciliation on startup and wake. Cache next due times; read only after invalidation or when due. Pace recovery, not live callbacks. Recover Agent work once with timing facts. Never replay a missed command; use its existing failure policy. Check the resulting inputs and restart behavior in an isolated regression environment before enabling recovery.
+Before inferring misses, reconcile the cursor with committed scheduler evidence, including older binaries. Bound reads and trigger enumeration, serialize per definition, and require an exact comparison for recovery. Cache next due times. Pace recovery, not live callbacks. Recover Agent work once with timing facts. Never replay a missed command; use its existing failure policy. Verify the resulting inputs and restart behavior in an isolated regression environment.
