@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import inspect
 import json
-import sys
 import weakref
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -71,6 +71,9 @@ async def test_gateway_releases_ingress_after_resolution_while_upstream_is_open(
     class Messages(list):
         pass
 
+    class Body(bytes):
+        pass
+
     raw = []
     parsed = []
     source = _source("src_retention01", "Retention")
@@ -81,8 +84,12 @@ async def test_gateway_releases_ingress_after_resolution_while_upstream_is_open(
     read = aiohttp.web.Request.read
 
     async def observe_read(request):
-        body = await read(request)
-        raw.append(body)
+        # bytes subclasses cannot be weak-referenced. Track a marker owned only
+        # by the same buffer in aiohttp's cache and the gateway's local frame.
+        body = Body(await read(request))
+        body.marker = Tracked()
+        request._read_bytes = body
+        raw.append(weakref.ref(body.marker))
         return body
 
     def loads(data):
@@ -108,9 +115,9 @@ async def test_gateway_releases_ingress_after_resolution_while_upstream_is_open(
                 await asyncio.wait_for(handle.at_end.wait(), 5)
                 # ProbeAdapter records every request for assertions. Do not count the test's own copy.
                 service.adapter.requests.clear()
+                gc.collect()
                 assert len(parsed) == 2 and all(ref() is None for ref in parsed)
-                # Only our list and getrefcount's argument, not the frame or aiohttp's read cache.
-                assert len(raw) == 1 and sys.getrefcount(raw[0]) == 2
+                assert len(raw) == 1 and raw[0]() is None
                 handle.release.set()
                 assert b"response.completed" in await response.read()
     finally:
