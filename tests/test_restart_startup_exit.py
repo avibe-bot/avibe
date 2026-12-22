@@ -1,13 +1,19 @@
 """Startup overlap, fresh-process import boundaries and final interpreter teardown."""
 from __future__ import annotations
 
+import ast
 import builtins
+import hashlib
+import json
 import logging
+import os
+import platform
 import subprocess
 import sys
 import textwrap
 import threading
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -94,68 +100,688 @@ def _child(tmp_path, script, *args):
     return result.stdout.splitlines(), exited
 
 
-@pytest.mark.parametrize("mode", ["vault", "desktop", "disabled"])
+_AVAULT_TARGETS = (
+    "macos-arm64",
+    "macos-x64",
+    "linux-x64",
+    "linux-arm64",
+    "windows-x64",
+    "windows-arm64",
+)
+_FIXTURE_AVAULT_VERSION = "99.0.0"
+_FIXTURE_AVAULT_BYTES = b"#!/bin/sh\n# avibe startup preload guard fixture\n"
+
+
+def _prepare_real_avault_fixture(tmp_path: Path, mode: str) -> tuple[Path, Path, str, str]:
+    """Create a digest-verified fixture avault binary, manifest, config, and envelope."""
+    from config.v2_config import AgentsConfig, RuntimeConfig, SlackConfig, V2Config
+
+    binary_name = "avault.exe" if os.name == "nt" else "avault"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    fake_bin = bin_dir / binary_name
+    fake_bin.write_bytes(_FIXTURE_AVAULT_BYTES)
+    if os.name != "nt":
+        fake_bin.chmod(0o755)
+
+    digest = hashlib.sha256(_FIXTURE_AVAULT_BYTES).hexdigest()
+    manifest_path = tmp_path / "avault_verified_binaries.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "releases": {
+                    _FIXTURE_AVAULT_VERSION: {
+                        target: {"sha256": digest, "size": len(_FIXTURE_AVAULT_BYTES)}
+                        for target in _AVAULT_TARGETS
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    key = "sys.im.slack.default.bot_token"
+    config_generation = "a" * 32
+    disk_generation = "b" * 32 if mode == "rotation" else config_generation
+
+    disk_cfg = V2Config(
+        mode="self_host",
+        version="v2",
+        slack=SlackConfig(bot_token="", app_token=""),
+        runtime=RuntimeConfig(default_cwd="."),
+        agents=AgentsConfig(),
+    )
+    disk_cfg.agents.avault.cli_path = str(fake_bin)
+    if mode != "desktop":
+        disk_cfg.slack.bot_token_ref = key
+        disk_cfg.slack.bot_token_generation = disk_generation
+        if mode == "disabled":
+            disk_cfg.platforms.enabled = ["avibe"]
+        envelope_path = (
+            tmp_path
+            / "state"
+            / "vault"
+            / "system"
+            / "im.slack"
+            / f"default.bot_token.{disk_generation}.envelope.json"
+        )
+        envelope_path.parent.mkdir(parents=True, exist_ok=True)
+        envelope_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "key": key,
+                    "generation": disk_generation,
+                    "envelope": {"domain": "system", "key": key},
+                }
+            ),
+            encoding="utf-8",
+        )
+    config_path = tmp_path / "config" / "config.json"
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    disk_cfg.save(config_path)
+
+    if mode in ("agent", "agent_auth_error") and os.name != "nt":
+        physical_home = Path(os.path.realpath(tmp_path))
+        run_dir = physical_home / "run"
+        run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        run_dir.chmod(0o700)
+        stage_root = run_dir / "verified-avault"
+        stage_root.mkdir(mode=0o700, exist_ok=True)
+        stage_root.chmod(0o700)
+        gen_dir = stage_root / f"{_FIXTURE_AVAULT_VERSION}-{digest[:16]}"
+        gen_dir.mkdir(mode=0o700, exist_ok=True)
+        gen_dir.chmod(0o700)
+        gen_bin = gen_dir / binary_name
+        gen_bin.write_bytes(_FIXTURE_AVAULT_BYTES)
+        gen_bin.chmod(0o500)
+        resolved_bin = gen_bin.resolve()
+        st = resolved_bin.stat()
+        store_args = (
+            ["--store", "file"]
+            if platform.system().lower() == "linux"
+            and not any(Path(p).exists() for p in ("/dev/tpm0", "/dev/tpmrm0"))
+            else []
+        )
+        sidecar = tmp_path / "run" / "avault.sock.binary.json"
+        sidecar.parent.mkdir(parents=True, exist_ok=True)
+        sidecar.write_text(
+            json.dumps(
+                {
+                    "binary": str(resolved_bin),
+                    "dev": st.st_dev,
+                    "ino": st.st_ino,
+                    "size": st.st_size,
+                    "mtime_ns": st.st_mtime_ns,
+                    "store_args": store_args,
+                    "fingerprint": "fp-startup-preload-guard",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    return manifest_path, fake_bin, key, config_generation
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "desktop",
+        "disabled",
+        "cli",
+        "cli_error",
+        "rotation",
+        pytest.param("agent", marks=pytest.mark.skipif(os.name == "nt", reason="resident avault agent uses Unix sockets on POSIX")),
+        pytest.param("agent_auth_error", marks=pytest.mark.skipif(os.name == "nt", reason="resident avault agent uses Unix sockets on POSIX")),
+    ],
+)
 def test_real_controller_config_never_starts_cold_imports_on_worker(tmp_path, mode):
     # Running in pytest's interpreter would warm both overlapping module trees.
+    manifest_path, _fake_bin, key, config_generation = _prepare_real_avault_fixture(tmp_path, mode)
     _child(tmp_path, """
-        import importlib.machinery, json, logging, os, threading
+        import base64, importlib.machinery, json, logging, os, socket, subprocess, threading
         from pathlib import Path
-        from types import SimpleNamespace
-        os.environ['AVIBE_HOME'] = str(Path.cwd())
+        home = Path.cwd()
+        os.environ['AVIBE_HOME'] = str(home)
+        os.environ['HOME'] = str(home)
+        os.environ['USERPROFILE'] = str(home)
+        os.environ['LOCALAPPDATA'] = str(home / 'localappdata')
         mode = sys.argv[2]
+        manifest_path = Path(sys.argv[3])
+        key = sys.argv[4]
+        config_generation = sys.argv[5]
         os.environ['AVIBE_DESKTOP_MANAGED_RUNTIME'] = '1' if mode == 'desktop' else '0'
         import main
         from config.v2_config import AgentsConfig, RuntimeConfig, SlackConfig, V2Config
-        from vibe.system_secrets import SystemSecretStore
 
         config = V2Config(mode='self_host', version='v2', slack=SlackConfig(bot_token='', app_token=''),
                           runtime=RuntimeConfig(default_cwd='.'), agents=AgentsConfig())
         if mode != 'desktop':
-            key = config.slack.bot_token_ref = 'sys.im.slack.default.bot_token'
-            generation = config.slack.bot_token_generation = 'a' * 32
-            path = SystemSecretStore().path(key, generation)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(dict(schema_version=1, key=key, generation=generation,
-                                            envelope=dict(domain='system', key=key))))
+            config.slack.bot_token_ref = key
+            config.slack.bot_token_generation = config_generation
             if mode == 'disabled':
                 config.platforms.enabled = ['avibe']
 
-        cold, opened = [], []
-        def unseal(key, envelope):
-            opened.append((key, threading.current_thread() is threading.main_thread()))
-            return b'fixture'
+        cold, cli_calls, agent_calls = [], [], []
+        expected_socket = home / 'run' / 'avault.sock'
+
+        orig_run = subprocess.run
+        orig_popen = subprocess.Popen
+        orig_socket = socket.socket
+
+        def is_avault_cmd(cmd):
+            if not cmd:
+                return False
+            exe = Path(str(cmd[0])).name.lower()
+            return exe in ('avault', 'avault.exe')
+
+        def intercept_run(cmd, *args, **kwargs):
+            if is_avault_cmd(cmd):
+                idx = cmd.index('--key')
+                cli_calls.append((cmd[idx + 1], threading.current_thread() is threading.main_thread()))
+                if mode == 'cli_error':
+                    return subprocess.CompletedProcess(cmd, 77, stdout=b'', stderr=b'')
+                return subprocess.CompletedProcess(cmd, 0, stdout=b'fixture', stderr=b'')
+            if cmd and Path(str(cmd[0])).name.lower() == 'launchctl':
+                return subprocess.CompletedProcess(cmd, 1, stdout='', stderr='')
+            return orig_run(cmd, *args, **kwargs)
+
+        def intercept_popen(cmd, *args, **kwargs):
+            if is_avault_cmd(cmd):
+                raise FileNotFoundError('leaf spawn disabled for CLI fallback path')
+            return orig_popen(cmd, *args, **kwargs)
+
+        class FakeAgentSocket:
+            def __init__(self):
+                self._buf = bytearray()
+                self._resp = bytearray()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                self.close()
+
+            def settimeout(self, timeout):
+                pass
+
+            def close(self):
+                pass
+
+            def connect(self, address):
+                if Path(address) != expected_socket:
+                    raise FileNotFoundError(address)
+
+            def sendall(self, data):
+                self._buf.extend(data)
+                while len(self._buf) >= 4:
+                    size = int.from_bytes(self._buf[:4], 'big')
+                    if len(self._buf) < 4 + size:
+                        return
+                    payload = json.loads(bytes(self._buf[4:4 + size]).decode('utf-8'))
+                    del self._buf[:4 + size]
+                    req_type = payload.get('type')
+                    if req_type == 'pubkey':
+                        reply = {'ok': True, 'result': {'fingerprint': 'fp-startup-preload-guard'}}
+                    elif req_type == 'system.unseal':
+                        for item in payload.get('items', []):
+                            agent_calls.append((item['key'], threading.current_thread() is threading.main_thread()))
+                        if mode == 'agent_auth_error':
+                            reply = {
+                                'ok': False,
+                                'code': 'keychain_authorization_required',
+                                'error': 'authorization required',
+                            }
+                        else:
+                            reply = {
+                                'ok': True,
+                                'result': {
+                                    'items': [
+                                        {
+                                            'key': item['key'],
+                                            'ok': True,
+                                            'plaintext_b64': base64.b64encode(b'fixture').decode('ascii'),
+                                        }
+                                        for item in payload.get('items', [])
+                                    ]
+                                },
+                            }
+                    else:
+                        raise AssertionError(f'unexpected resident agent frame: {payload!r}')
+                    body = json.dumps(reply, separators=(',', ':')).encode('utf-8')
+                    self._resp.extend(len(body).to_bytes(4, 'big') + body)
+
+            def recv(self, size):
+                chunk = bytes(self._resp[:size])
+                del self._resp[:size]
+                return chunk
+
+        def intercept_socket(family=socket.AF_INET, *args, **kwargs):
+            if hasattr(socket, 'AF_UNIX') and family == socket.AF_UNIX:
+                return FakeAgentSocket()
+            return orig_socket(family, *args, **kwargs)
+
+        subprocess.run = intercept_run
+        subprocess.Popen = intercept_popen
+        if mode in ('agent', 'agent_auth_error'):
+            socket.socket = intercept_socket
 
         class ObserveImports:
             def find_spec(self, fullname, path, target=None):
                 if threading.current_thread() is not threading.main_thread():
                     cold.append(fullname)
-                if fullname != 'vibe.api':
+                if fullname != 'core.avault_verification':
                     return None
-                # Keep the real import graph cold. Replace only the avault
-                # transport once the actual API has finished loading.
+                # Keep the real import graph cold. Redirect only the digest
+                # manifest file path to our temporary fixture binary.
                 spec = importlib.machinery.PathFinder.find_spec(fullname, path)
                 execute = spec.loader.exec_module
-                def install(api):
-                    execute(api)
-                    api.avault_supports_system_secrets = lambda: True
-                    api._avault_agent_manager = lambda: SimpleNamespace(
-                        ensure_running=lambda: None, serves_current_binary=lambda: False)
-                    api.avault_system_unseal = unseal
+                def install(mod):
+                    execute(mod)
+                    mod.VERIFIED_BINARIES_PATH = manifest_path
+                    mod._DIGEST_TABLE_CACHE = None
                 spec.loader.exec_module = install
                 return spec
 
-        assert 'vibe.api' not in sys.modules and 'core.controller' not in sys.modules
+        for mod_name in ('vibe.api', 'core.avault_verification', 'core.controller', 'storage.migrations'):
+            assert mod_name not in sys.modules, mod_name
         sys.meta_path.insert(0, ObserveImports())
         controller, runtime = main._load_controller(config, logging.getLogger('startup'))
         assert not cold, cold
         assert controller is sys.modules['core.controller'].Controller
-        assert ('vibe.api' in sys.modules) == (mode == 'vault')
-        if mode == 'vault':
-            assert opened == [(key, False)] and runtime.slack.bot_token == 'fixture'
+        expects_vault = mode not in ('desktop', 'disabled')
+        assert ('vibe.api' in sys.modules) == expects_vault
+        assert ('core.avault_verification' in sys.modules) == expects_vault
+        if mode in ('cli', 'rotation'):
+            assert cli_calls == [(key, False)] and not agent_calls
+            assert runtime.slack.bot_token == 'fixture'
             assert not config.slack.bot_token
+        elif mode == 'cli_error':
+            assert cli_calls == [(key, False)] and not agent_calls
+            assert runtime.slack.bot_token == ''
+            assert 'slack' not in runtime.platforms['enabled']
+            paused = set(runtime.system_credentials.approval) | set(runtime.system_credentials.reentry)
+            assert 'slack' in paused
+        elif mode == 'agent':
+            assert agent_calls == [(key, False)] and not cli_calls
+            assert runtime.slack.bot_token == 'fixture'
+            assert not config.slack.bot_token
+        elif mode == 'agent_auth_error':
+            assert agent_calls == [(key, False)] and not cli_calls
+            assert runtime.slack.bot_token == ''
+            assert 'slack' not in runtime.platforms['enabled']
+            paused = set(runtime.system_credentials.approval) | set(runtime.system_credentials.reentry)
+            assert 'slack' in paused
         else:
-            assert not opened
-    """, mode)
+            assert not cli_calls and not agent_calls
+    """, mode, str(manifest_path), key, config_generation)
+
+
+_UNCONDITIONAL_WORKER_TARGETS: tuple[tuple[str, tuple[str, ...] | None], ...] = (
+    ("vibe/system_secrets.py", ("controller_secret_fields", "_referenced_fields")),
+    ("config/v2_compat.py", ("to_app_config", "runtime_agent_cli_path")),
+    ("vibe/cli_paths.py", ("resolve_cli_path",)),
+    ("vibe/upgrade.py", ("is_desktop_managed_runtime",)),
+    ("vibe/desktop_backends.py", ("is_desktop_backend_path", "resolve_published_desktop_backend")),
+)
+
+_REF_BACKED_WORKER_TARGETS: tuple[tuple[str, tuple[str, ...] | None], ...] = (
+    (
+        "vibe/system_secrets.py",
+        (
+            "controller_config",
+            "controller_secret_fields",
+            "_referenced_fields",
+            "_resolved_runtime",
+            "SystemSecretStore.resolve",
+            "SystemSecretStore._read",
+            "_unseal",
+            "_error_code",
+        ),
+    ),
+    ("config/v2_compat.py", ("to_app_config", "runtime_agent_cli_path")),
+    ("vibe/cli_paths.py", ("resolve_cli_path",)),
+    ("vibe/upgrade.py", ("is_desktop_managed_runtime",)),
+    ("vibe/desktop_backends.py", ("is_desktop_backend_path", "resolve_published_desktop_backend")),
+    (
+        "vibe/api.py",
+        (
+            "avault_supports_system_secrets",
+            "_avault_agent_manager",
+            "avault_system_unseal",
+            "_resolve_avault_cli_path",
+            "_probe_avault_version",
+            "_version_at_least",
+            "_prepare_verified_avault_launch",
+            "_avault_subprocess_env",
+            "_avault_authorization_required",
+            "_raise_if_agent_authorization_required",
+        ),
+    ),
+    ("vibe/avault_agent.py", None),
+    ("core/avault_verification.py", None),
+    ("core/private_fs.py", None),
+    ("config/v2_config.py", ("V2Config.load",)),
+)
+
+_WINDOWS_ONLY_MODULES = frozenset({
+    "ctypes.wintypes",
+    "winreg",
+    "msvcrt",
+    "core.agent_core.tools.windows_files",
+})
+
+
+def _extract_load_controller_preloads(
+    main_source: str,
+) -> tuple[list[tuple[str, str, str | None]], list[tuple[str, str, str | None]], list[tuple[str, str, str | None]]]:
+    """Extract (unconditional, ref_backed, nt_only) preload imports from main._load_controller."""
+    tree = ast.parse(main_source, filename="main.py")
+    fn = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_load_controller"
+    )
+    unconditional: list[tuple[str, str, str | None]] = []
+    ref_backed: list[tuple[str, str, str | None]] = []
+    nt_only: list[tuple[str, str, str | None]] = []
+
+    def _collect(stmts: list[ast.stmt]) -> list[tuple[str, str, str | None]]:
+        found: list[tuple[str, str, str | None]] = []
+        for stmt in stmts:
+            if isinstance(stmt, ast.Import):
+                for alias in stmt.names:
+                    found.append(("import", alias.name, None))
+            elif isinstance(stmt, ast.ImportFrom):
+                mod = stmt.module or ""
+                for alias in stmt.names:
+                    found.append(("from", mod, alias.name))
+        return found
+
+    def _is_nt_guard(test: ast.expr) -> bool:
+        return (
+            isinstance(test, ast.Compare)
+            and len(test.ops) == 1
+            and isinstance(test.ops[0], ast.Eq)
+            and len(test.comparators) == 1
+            and isinstance(test.left, ast.Attribute)
+            and isinstance(test.left.value, ast.Name)
+            and test.left.value.id == "os"
+            and test.left.attr == "name"
+            and isinstance(test.comparators[0], ast.Constant)
+            and test.comparators[0].value == "nt"
+        )
+
+    for stmt in fn.body:
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            unconditional.extend(_collect([stmt]))
+        elif (
+            isinstance(stmt, ast.If)
+            and isinstance(stmt.test, ast.Call)
+            and isinstance(stmt.test.func, ast.Name)
+            and stmt.test.func.id == "controller_secret_fields"
+        ):
+            for sub in stmt.body:
+                if isinstance(sub, (ast.Import, ast.ImportFrom)):
+                    ref_backed.extend(_collect([sub]))
+                elif isinstance(sub, ast.If) and _is_nt_guard(sub.test):
+                    nt_only.extend(_collect(sub.body))
+    return unconditional, ref_backed, nt_only
+
+
+def _resolve_relative_module(rel_path: str, module: str | None, level: int) -> str:
+    if level == 0:
+        return module or ""
+    pkg_parts = Path(rel_path).with_suffix("").parts[:-1]
+    base = pkg_parts[: len(pkg_parts) - (level - 1)] if level - 1 <= len(pkg_parts) else ()
+    return ".".join((*base, module)) if module else ".".join(base)
+
+
+def _collect_reachable_worker_imports(
+    root: Path,
+    targets: tuple[tuple[str, tuple[str, ...] | None], ...],
+    *,
+    source_overrides: Mapping[str, str] | None = None,
+) -> list[tuple[str, str, str, str | None]]:
+    """Collect (location, kind, module, name) lazy imports reachable from worker entrypoints."""
+    overrides = source_overrides or {}
+    collected: list[tuple[str, str, str, str | None]] = []
+
+    for rel_path, entrypoints in targets:
+        source = overrides[rel_path] if rel_path in overrides else (root / rel_path).read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=rel_path)
+        funcs: dict[str, ast.AST] = {}
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                funcs[node.name] = node
+            elif isinstance(node, ast.ClassDef):
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        funcs[f"{node.name}.{item.name}"] = item
+                        funcs.setdefault(item.name, item)
+
+        if entrypoints is None:
+            by_id: dict[int, tuple[str, ast.AST]] = {}
+            for name, fn in funcs.items():
+                if id(fn) not in by_id or "." in name:
+                    by_id[id(fn)] = (name, fn)
+            selected = list(by_id.values())
+        else:
+            seen: set[str] = set()
+            queue = list(entrypoints)
+            selected = []
+            while queue:
+                name = queue.pop(0)
+                if name in seen:
+                    continue
+                if name not in funcs:
+                    raise AssertionError(f"Audited worker entrypoint {rel_path}:{name} no longer exists")
+                seen.add(name)
+                fn = funcs[name]
+                selected.append((name, fn))
+                cls_prefix = name.split(".", 1)[0] if "." in name else None
+                for child in ast.walk(fn):
+                    candidates: list[str] = []
+                    if isinstance(child, ast.Call):
+                        if isinstance(child.func, ast.Name):
+                            candidates.append(child.func.id)
+                        elif isinstance(child.func, ast.Attribute):
+                            if (
+                                isinstance(child.func.value, ast.Name)
+                                and child.func.value.id in ("self", "cls")
+                                and cls_prefix
+                            ):
+                                candidates.append(f"{cls_prefix}.{child.func.attr}")
+                            elif (
+                                isinstance(child.func.value, ast.Name)
+                                and f"{child.func.value.id}.{child.func.attr}" in funcs
+                            ):
+                                candidates.append(f"{child.func.value.id}.{child.func.attr}")
+                            candidates.append(child.func.attr)
+                    elif isinstance(child, ast.Name):
+                        candidates.append(child.id)
+                    for cand in candidates:
+                        if cand in funcs and cand not in seen:
+                            queue.append(cand)
+
+        for name, fn in selected:
+            location = f"{rel_path}:{name}"
+            for child in ast.walk(fn):
+                if isinstance(child, ast.Import):
+                    for alias in child.names:
+                        collected.append((location, "import", alias.name, None))
+                elif isinstance(child, ast.ImportFrom):
+                    mod = _resolve_relative_module(rel_path, child.module, child.level)
+                    for alias in child.names:
+                        collected.append((location, "from", mod, alias.name))
+                elif (
+                    isinstance(child, ast.Call)
+                    and child.args
+                    and isinstance(child.args[0], ast.Constant)
+                    and isinstance(child.args[0].value, str)
+                    and (
+                        (isinstance(child.func, ast.Name) and child.func.id in ("__import__", "import_module"))
+                        or (isinstance(child.func, ast.Attribute) and child.func.attr == "import_module")
+                    )
+                ):
+                    collected.append((location, "import", child.args[0].value, None))
+    return collected
+
+
+def _find_unpreloaded_worker_imports(
+    tmp_path: Path,
+    *,
+    ref_backed: bool,
+    targets: tuple[tuple[str, tuple[str, ...] | None], ...],
+    source_overrides: Mapping[str, str] | None = None,
+) -> list[str]:
+    """Verify every reachable worker lazy import is preloaded in a fresh -I -B interpreter."""
+    root = Path(__file__).resolve().parents[1]
+    overrides = source_overrides or {}
+    main_source = overrides["main.py"] if "main.py" in overrides else (root / "main.py").read_text(encoding="utf-8")
+    unconditional, conditional, nt_only = _extract_load_controller_preloads(main_source)
+    assert unconditional and conditional and nt_only, "failed to extract main._load_controller preloads"
+
+    preloads = list(unconditional)
+    if ref_backed:
+        preloads.extend(conditional)
+        if os.name == "nt":
+            preloads.extend(nt_only)
+
+    nt_preload_targets: set[str] = set()
+    for kind, mod, name in nt_only:
+        nt_preload_targets.add(mod if kind == "import" else (f"{mod}.{name}" if mod and name else mod))
+    # msvcrt is Windows-only stdlib imported at top level of core.avault_verification.
+    if ref_backed and any(
+        (kind == "import" and mod == "core.avault_verification")
+        or (kind == "from" and mod == "core" and name == "avault_verification")
+        for kind, mod, name in conditional
+    ):
+        nt_preload_targets.add("msvcrt")
+
+    worker_imports = _collect_reachable_worker_imports(root, targets, source_overrides=overrides)
+    if not ref_backed:
+        # controller_config itself only invokes _resolved_runtime/SystemSecretStore when refs exist,
+        # so verify its direct local imports (PlatformCredentialHealth, to_app_config) here as well.
+        worker_imports.extend(
+            item
+            for item in _collect_reachable_worker_imports(
+                root, (("vibe/system_secrets.py", ("controller_config",)),), source_overrides=overrides
+            )
+            if item[0] == "vibe/system_secrets.py:controller_config"
+        )
+
+    payload = {
+        "preloads": preloads,
+        "imports": worker_imports,
+        "nt_preload_targets": sorted(nt_preload_targets),
+        "windows_only_modules": sorted(_WINDOWS_ONLY_MODULES),
+    }
+    lines, _ = _child(
+        tmp_path,
+        """
+        import json, os
+        from pathlib import Path
+        home = Path.cwd()
+        os.environ['AVIBE_HOME'] = str(home)
+        os.environ['HOME'] = str(home)
+        os.environ['USERPROFILE'] = str(home)
+        payload = json.loads(sys.argv[2])
+        import main
+
+        ns = {}
+        for kind, mod, name in payload['preloads']:
+            stmt = f'import {mod}' if kind == 'import' else f'from {mod} import {name}'
+            exec(stmt, ns, ns)
+
+        preloaded = frozenset(sys.modules)
+        nt_preloads = set(payload['nt_preload_targets'])
+        windows_only = set(payload['windows_only_modules'])
+        violations = []
+
+        for location, kind, mod, name in payload['imports']:
+            if kind == 'import':
+                if os.name != 'nt' and mod in windows_only:
+                    if mod not in nt_preloads:
+                        violations.append(f'{location}: import {mod} missing from os.name == "nt" preload')
+                    continue
+                if mod not in preloaded:
+                    violations.append(f'{location}: import {mod} not preloaded')
+            else:
+                sub = f'{mod}.{name}' if mod and name else mod
+                if os.name != 'nt' and (mod in windows_only or sub in windows_only):
+                    if sub not in nt_preloads and mod not in nt_preloads:
+                        violations.append(f'{location}: from {mod} import {name} missing from os.name == "nt" preload')
+                    continue
+                if mod not in preloaded:
+                    violations.append(f'{location}: from {mod} import {name} ({mod} not preloaded)')
+                elif sub in preloaded:
+                    continue
+                elif name != '*' and hasattr(sys.modules[mod], name):
+                    continue
+                else:
+                    violations.append(f'{location}: from {mod} import {name} ({sub} not preloaded)')
+        print(json.dumps(sorted(set(violations))))
+        """,
+        json.dumps(payload),
+    )
+    return json.loads(lines[-1])
+
+
+def test_worker_call_graph_lazy_imports_are_preloaded_in_load_controller(tmp_path):
+    unconditional_violations = _find_unpreloaded_worker_imports(
+        tmp_path, ref_backed=False, targets=_UNCONDITIONAL_WORKER_TARGETS
+    )
+    assert not unconditional_violations, unconditional_violations
+
+    ref_backed_violations = _find_unpreloaded_worker_imports(
+        tmp_path, ref_backed=True, targets=_REF_BACKED_WORKER_TARGETS
+    )
+    assert not ref_backed_violations, ref_backed_violations
+
+
+def test_worker_lazy_import_static_guard_rejects_unpreloaded_import(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    api_source = (root / "vibe/api.py").read_text(encoding="utf-8")
+    anchor = "def avault_system_unseal(key: str, envelope: dict[str, Any]) -> bytes:\n"
+    assert anchor in api_source
+    mutated_api = api_source.replace(
+        anchor,
+        anchor + "    from vibe import some_unpreloaded_module  # synthetic guard probe\n",
+        1,
+    )
+
+    verification_source = (root / "core/avault_verification.py").read_text(encoding="utf-8")
+    ver_anchor = "def prepare_verified_avault_launch(\n"
+    assert ver_anchor in verification_source
+    head, tail = verification_source.split(ver_anchor, 1)
+    # Inject a real unpreloaded repository module inside prepare_verified_avault_launch.
+    body_marker = "    resolved_target = target or avault_platform_target()[0]\n"
+    assert body_marker in tail
+    mutated_verification = head + ver_anchor + tail.replace(
+        body_marker,
+        "    from vibe import board_cache  # synthetic guard probe\n" + body_marker,
+        1,
+    )
+
+    violations = _find_unpreloaded_worker_imports(
+        tmp_path,
+        ref_backed=True,
+        targets=_REF_BACKED_WORKER_TARGETS,
+        source_overrides={
+            "vibe/api.py": mutated_api,
+            "core/avault_verification.py": mutated_verification,
+        },
+    )
+    assert any(
+        "vibe/api.py:avault_system_unseal" in item and "vibe.some_unpreloaded_module" in item
+        for item in violations
+    ), violations
+    assert any(
+        "core/avault_verification.py:prepare_verified_avault_launch" in item and "vibe.board_cache" in item
+        for item in violations
+    ), violations
 
 
 @pytest.mark.parametrize("module", ["core.controller", "vibe.ui_server"])
