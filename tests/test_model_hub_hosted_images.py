@@ -171,8 +171,9 @@ async def test_upstream_refusal_suppresses_retained_image_across_restart(tmp_pat
     assert service.adapter.invocations == []
 
 
-async def test_a_late_image_success_does_not_restore_a_removed_model(tmp_path, monkeypatch):
-    """MH-HOSTED-GATEWAY-007: an in-flight call can complete without recreating its route."""
+@pytest.mark.parametrize("remove_in_flight", [False, True], ids=["after-success", "in-flight"])
+async def test_removing_a_manual_image_does_not_restore_it_from_success(tmp_path, monkeypatch, remove_in_flight):
+    """MH-HOSTED-GATEWAY-007: a result can be delivered without recreating an explicitly removed route."""
     source = _sources()[0]
     source.models[-1].provenance = "manual"
     service = _vibey_service(tmp_path, [source], handles=[_served(PNG)])
@@ -183,11 +184,19 @@ async def test_a_late_image_success_does_not_restore_a_removed_model(tmp_path, m
         await service.delete_custom_model(source.id, "gpt-image-2")
         return result
 
-    monkeypatch.setattr(service, "_hosted_upstream_call", remove_before_settlement)
+    if remove_in_flight:
+        monkeypatch.setattr(service, "_hosted_upstream_call", remove_before_settlement)
     answer = await _call(service, {"prompt": "Sky", "model": "gpt-image-2"})
     assert answer["record"]["status"] == "completed"
+    if not remove_in_flight:
+        assert latest_ok(service, IMAGE) == (source.id, "gpt-image-2", "direct")
+        await service.delete_custom_model(source.id, "gpt-image-2")
     assert _offered(service) == []
-    assert not any(binding.retained_image_model_ids for binding in service._bindings(service.store.config))
+    restarted = _vibey_service(tmp_path, service.store.config.sources)
+    assert _offered(restarted) == []
+    assert not any(binding.retained_image_model_ids for binding in restarted._bindings(restarted.store.config))
+    with pytest.raises(ModelHubError, match="image_model_unavailable"):
+        await _call(restarted, {"prompt": "Sky", "model": "gpt-image-2"})
 
 
 async def test_a_live_vibey_turn_cannot_generate_images_even_when_enabled(tmp_path):

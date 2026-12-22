@@ -24,7 +24,7 @@ from vibe.model_hub_runtime.api_key_vendors import catalog_api_key_vendor_label
 
 from .adapter import InvokeCancelledError, RawCallOutcome, RawOutcomeKind
 from .async_owner import await_owned_task
-from .capability_evidence import EvidenceFeature, EvidenceRecord, identity_digest, utc_text
+from .capability_evidence import EvidenceFeature, EvidenceRecord, EvidenceStatus, identity_digest, utc_text
 from .classification import machine_codes_name_model, names_model_refusal
 from .config_store import ModelHubError
 from .evidence_rules import LearnedEvidence
@@ -334,11 +334,15 @@ class _ModelHubHostedToolsMixin:
             )
             return {"source": self._source_payload(source, config)}
 
-    async def _clear_evidence(self, config: ModelHubConfig, matches: Callable[[EvidenceRecord], bool]) -> None:
+    async def _clear_evidence(
+        self, config: ModelHubConfig, matches: Callable[[EvidenceRecord], bool], *, status: EvidenceStatus = "unsupported",
+    ) -> None:
         """Clear under the Source mutation lock, so the identities it keeps are the ones the config holds."""
 
         try:
-            await asyncio.to_thread(self.capability_evidence.clear, matches, live=lambda: self._evidence_sources(config))
+            await asyncio.to_thread(
+                self.capability_evidence.clear, matches, status=status, live=lambda: self._evidence_sources(config),
+            )
         except OSError:
             logger.warning("Model Hub could not persist an evidence clear; nothing changed", exc_info=True)
             raise ModelHubError("state_write_failed", status=500) from None

@@ -469,8 +469,9 @@ class CapabilityEvidenceStore:
         matches: Callable[[EvidenceRecord], bool],
         *,
         live: Callable[[], Iterable[ModelHubSourceConfig]],
+        status: EvidenceStatus = "unsupported",
     ) -> int:
-        """Remove the refusals ``matches`` selects: the file first, then memory; a failed write raises.
+        """Remove the selected records of one status: file first, then memory; a failed write raises.
 
         Returns how many were removed; zero writes nothing.
         """
@@ -478,7 +479,7 @@ class CapabilityEvidenceStore:
         with self._lock:
             _sources, identities = self._live_locked(live)
             removed = [
-                key for key, record in self._records.items() if record.status == "unsupported" and matches(record)
+                key for key, record in self._records.items() if record.status == status and matches(record)
             ]
             if not removed:
                 return 0

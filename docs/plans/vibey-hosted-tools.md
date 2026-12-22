@@ -751,7 +751,8 @@ every Agent backend and to Vibey through its shell, and it runs as one standalon
   could generate a catalog image even when `/v1/models` omitted its ID. Keep an omitted catalog ID for an eligible
   API-key Source only when the same Source ID and identity have a recorded direct success for that exact model.
   An explicitly retired ID or a recorded upstream refusal on that identity disqualifies it. Ordinary refusal
-  stamps for listed models still follow §3.2. The engine receives retained IDs through the private image
+  stamps for listed models still follow §3.2. Removing a manual catalog image also clears that pair's success,
+  so the removal cannot look like an upstream omission. The engine receives retained IDs through the private image
   registration, or the shared native model registration for Google. No retained ID becomes a Source inventory row.
   The upgrade test loads a released evidence record, checks the list and the standalone RPC, and inspects the rendered
   engine registration. For ordinary inventory, match GPT Image, Gemini Image, Imagen and Grok Imagine Image families,
