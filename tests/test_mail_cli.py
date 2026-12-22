@@ -888,6 +888,7 @@ async def test_remote_send_never_blocks_controller_loop_when_stores_lock_is_held
         assert resp["exit_code"] == 0 and resp["payload"]["outcome"] == "accepted"
 
         # Once _execute hands back _finish, _finish itself never takes WarmCliStores._lock on the loop.
+        # Hold the lock in another thread for up to 3s so regressing back to loop-thread locking fails at 2s instead of hanging.
         args = cli.build_parser().parse_args(
             ["mail", "send", "--to", "bob@other.avibe.email", "--subject", "s", "--body", "b"]
         )
@@ -896,9 +897,23 @@ async def test_remote_send_never_blocks_controller_loop_when_stores_lock_is_held
             send_executor=stores.acquire_mail_send_executor,
         )
         assert callable(finish)
-        with stores._lock:
+        finish_lock_held = threading.Event()
+        release_finish_lock = threading.Event()
+
+        def hold_for_finish():
+            with stores._lock:
+                finish_lock_held.set()
+                release_finish_lock.wait(timeout=3.0)
+
+        finish_holder = threading.Thread(target=hold_for_finish, daemon=True)
+        finish_holder.start()
+        try:
+            assert await asyncio.to_thread(finish_lock_held.wait, 5)
             finished = await asyncio.wait_for(finish(), timeout=2)
-        assert finished["ok"] is True and finished["outcome"] == "accepted"
+            assert finished["ok"] is True and finished["outcome"] == "accepted"
+        finally:
+            release_finish_lock.set()
+            finish_holder.join(timeout=5)
     finally:
         release_lock.set()
         holder.join(timeout=5)
@@ -913,8 +928,8 @@ async def test_remote_send_queue_budget_rejects_expired_waiters_and_admits_brief
     from core.handlers import mail as mail_handler
     from core.handlers.cli_requests import WarmCliStores, handle_control_request
 
-    assert mail_handler._remote_queue_budget("send") == 45.0
-    assert mail_handler._remote_queue_budget("reply") == 45.0
+    assert mail_handler._remote_queue_budget("send") == 15.0
+    assert mail_handler._remote_queue_budget("reply") == 15.0
 
     clock = [1000.0]
     monkeypatch.setattr(mail_handler, "_monotonic", lambda: clock[0])
@@ -958,7 +973,7 @@ async def test_remote_send_queue_budget_rejects_expired_waiters_and_admits_brief
             await asyncio.sleep(0.005)
         assert executor._work_queue.qsize() == 1
 
-        clock[0] = 1045.0
+        clock[0] = 1015.0
         brief = asyncio.create_task(handle_control_request(controller, send_req("brief")))
         for _ in range(200):
             if executor._work_queue.qsize() >= 2:
@@ -966,7 +981,7 @@ async def test_remote_send_queue_budget_rejects_expired_waiters_and_admits_brief
             await asyncio.sleep(0.005)
         assert executor._work_queue.qsize() == 2
 
-        clock[0] = 1046.0
+        clock[0] = 1016.0
         release_blockers.set()
         blocker_res, too_late_res, brief_res = await asyncio.gather(
             asyncio.gather(*blockers), too_late, brief,

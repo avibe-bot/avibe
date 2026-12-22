@@ -36,12 +36,12 @@ _REMOTE_SEND_MARGIN_SECONDS = 10.0
 
 
 def _remote_queue_budget(verb: str) -> float:
-    from core.control_requests import ADMISSION_SECONDS, EXECUTION_SECONDS, OPERATION_WAIT_SECONDS
+    from core.control_requests import EXECUTION_SECONDS, OPERATION_WAIT_SECONDS
     from core.mail_exchange import _SUBMIT_BUDGET
 
+    # Up to ADMISSION_SECONDS of the client's timeout may already have elapsed before _execute runs.
     wait = OPERATION_WAIT_SECONDS.get(f"mail.{verb}") or 0.0
-    cli_timeout = ADMISSION_SECONDS + wait + EXECUTION_SECONDS
-    return max(0.0, cli_timeout - _SUBMIT_BUDGET - _REMOTE_SEND_MARGIN_SECONDS)
+    return max(0.0, wait + EXECUTION_SECONDS - _SUBMIT_BUDGET - _REMOTE_SEND_MARGIN_SECONDS)
 
 
 def _resolve_send_target(to: str, current_label: str) -> tuple[str, Address | None]:
