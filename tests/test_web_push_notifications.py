@@ -4241,6 +4241,286 @@ def test_owner_delivery_lock_orders_ordinary_notification_before_read_clear(
     engine.dispose()
 
 
+def test_slow_read_clear_badge_relay_does_not_block_ordinary_push_and_preserves_newer_badge(
+    monkeypatch,
+    tmp_path,
+):
+    from time import monotonic
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    V2Config.default().save()
+    ensure_sqlite_state()
+    engine = create_sqlite_engine()
+    now = "2026-12-22T00:00:00Z"
+    endpoint = f"https://avibe.bot/api/push/apns/{'D' * 43}"
+    with engine.begin() as conn:
+        scope_id = upsert_scope(
+            conn,
+            platform="avibe",
+            scope_type="project",
+            native_id="proj_badge_nonblock",
+            now=now,
+        )
+        for sid in ("ses_read_clear", "ses_new_unread"):
+            conn.execute(
+                agent_sessions.insert().values(
+                    id=sid,
+                    scope_id=scope_id,
+                    agent_backend="claude",
+                    agent_variant="default",
+                    session_anchor=sid,
+                    native_session_id="",
+                    title=sid,
+                    status="active",
+                    metadata_json="{}",
+                    created_at=now,
+                    updated_at=now,
+                    last_active_at=now,
+                )
+            )
+        messages_service.append(
+            conn,
+            scope_id=scope_id,
+            session_id="ses_read_clear",
+            platform="avibe",
+            author="agent",
+            source="agent",
+            message_type="result",
+            text="Old",
+        )
+        subscription = web_push_service.upsert_subscription(
+            conn,
+            user_key="local",
+            payload={
+                "endpoint": endpoint,
+                "keys": {"p256dh": "native-key", "auth": "native-auth"},
+            },
+        )
+        web_push_service.mark_send_success(
+            conn,
+            subscription=subscription,
+            endpoint=endpoint,
+            badge_count=1,
+        )
+        assert messages_service.mark_session_read(conn, "ses_read_clear") == 1
+
+    badge_in_flight = threading.Event()
+    release_badge = threading.Event()
+    badge_calls = []
+    ordinary_calls = []
+
+    def stalled_badge(*, subscription, badge, **_kwargs):
+        if not badge_in_flight.is_set():
+            badge_in_flight.set()
+            assert release_badge.wait(5)
+        badge_calls.append(badge)
+
+    def send_ordinary(*, subscription, payload):
+        ordinary_calls.append(payload["badge_count"])
+
+    monkeypatch.setattr(web_push_notifications.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(web_push_notifications, "_remote_access_enabled", lambda: False)
+    monkeypatch.setattr("core.web_push.send_badge_update", stalled_badge)
+    monkeypatch.setattr("core.web_push.send_web_push", send_ordinary)
+
+    badge_thread = threading.Thread(
+        target=web_push_notifications._reconcile_badge_for_owner,
+        args=("local", None),
+    )
+    badge_thread.start()
+    try:
+        assert badge_in_flight.wait(5)
+        with engine.begin() as conn:
+            new_msg = messages_service.append(
+                conn,
+                scope_id=scope_id,
+                session_id="ses_new_unread",
+                platform="avibe",
+                author="agent",
+                source="agent",
+                message_type="result",
+                text="New",
+            )
+        start = monotonic()
+        web_push_notifications._send_to_enabled_subscriptions(
+            {
+                "title": "New",
+                "body": "New",
+                "session_id": "ses_new_unread",
+                "message_id": new_msg["id"],
+            }
+        )
+        elapsed = monotonic() - start
+        # Ordinary push finished while the slow read-clear relay was still stalled.
+        assert not release_badge.is_set()
+        assert elapsed < 2.0
+        assert ordinary_calls == [1]
+    finally:
+        release_badge.set()
+    badge_thread.join(5)
+
+    assert not badge_thread.is_alive()
+    # The late clear (0) must trigger a follow-up reconciliation back to 1.
+    assert badge_calls == [0, 1]
+    with engine.connect() as conn:
+        assert web_push_service.get_last_successful_badge(conn, endpoint=endpoint) == 1
+
+
+def test_slow_read_clear_badge_relay_preserves_ordinary_push_ordering(
+    monkeypatch,
+    tmp_path,
+):
+    from storage.lock import MigrationFileLock, MigrationLockTimeout
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    V2Config.default().save()
+    ensure_sqlite_state()
+    engine = create_sqlite_engine()
+    now = "2026-12-22T00:00:00Z"
+    endpoint = f"https://avibe.bot/api/push/apns/{'D' * 43}"
+    with engine.begin() as conn:
+        scope_id = upsert_scope(
+            conn,
+            platform="avibe",
+            scope_type="project",
+            native_id="proj_badge_ord_serial",
+            now=now,
+        )
+        for sid in ("ses_rc", "ses_o1", "ses_o2"):
+            conn.execute(
+                agent_sessions.insert().values(
+                    id=sid,
+                    scope_id=scope_id,
+                    agent_backend="claude",
+                    agent_variant="default",
+                    session_anchor=sid,
+                    native_session_id="",
+                    title=sid,
+                    status="active",
+                    metadata_json="{}",
+                    created_at=now,
+                    updated_at=now,
+                    last_active_at=now,
+                )
+            )
+        messages_service.append(
+            conn,
+            scope_id=scope_id,
+            session_id="ses_rc",
+            platform="avibe",
+            author="agent",
+            source="agent",
+            message_type="result",
+            text="Old",
+        )
+        subscription = web_push_service.upsert_subscription(
+            conn,
+            user_key="local",
+            payload={
+                "endpoint": endpoint,
+                "keys": {"p256dh": "native-key", "auth": "native-auth"},
+            },
+        )
+        web_push_service.mark_send_success(
+            conn,
+            subscription=subscription,
+            endpoint=endpoint,
+            badge_count=1,
+        )
+        assert messages_service.mark_session_read(conn, "ses_rc") == 1
+        m1 = messages_service.append(
+            conn,
+            scope_id=scope_id,
+            session_id="ses_o1",
+            platform="avibe",
+            author="agent",
+            source="agent",
+            message_type="result",
+            text="First",
+        )
+        m2 = messages_service.append(
+            conn,
+            scope_id=scope_id,
+            session_id="ses_o2",
+            platform="avibe",
+            author="agent",
+            source="agent",
+            message_type="result",
+            text="Second",
+        )
+
+    badge_in_flight = threading.Event()
+    release_badge = threading.Event()
+    first_in_flight = threading.Event()
+    release_first = threading.Event()
+    events = []
+
+    def stalled_badge(*, subscription, badge, **_kwargs):
+        if not badge_in_flight.is_set():
+            badge_in_flight.set()
+            assert release_badge.wait(5)
+        events.append(("badge", badge))
+
+    def send_ordinary(*, subscription, payload):
+        events.append(("ordinary_start", payload["session_id"]))
+        if payload["session_id"] == "ses_o1":
+            first_in_flight.set()
+            assert release_first.wait(5)
+        events.append(("ordinary_done", payload["session_id"]))
+
+    monkeypatch.setattr(web_push_notifications.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(web_push_notifications, "_remote_access_enabled", lambda: False)
+    monkeypatch.setattr("core.web_push.send_badge_update", stalled_badge)
+    monkeypatch.setattr("core.web_push.send_web_push", send_ordinary)
+
+    badge_thread = threading.Thread(
+        target=web_push_notifications._reconcile_badge_for_owner,
+        args=("local", None),
+    )
+    badge_thread.start()
+    try:
+        assert badge_in_flight.wait(5)
+        t1 = threading.Thread(
+            target=web_push_notifications._send_to_enabled_subscriptions,
+            args=({"title": "1", "body": "1", "session_id": "ses_o1", "message_id": m1["id"]},),
+        )
+        t2 = threading.Thread(
+            target=web_push_notifications._send_to_enabled_subscriptions,
+            args=({"title": "2", "body": "2", "session_id": "ses_o2", "message_id": m2["id"]},),
+        )
+        t1.start()
+        assert first_in_flight.wait(5)
+        # While t1 is in flight (and badge relay is stalled), the owner lock
+        # still serializes t2 behind t1.
+        lock_path = web_push_notifications._owner_delivery_lock("local").lock_path
+        with pytest.raises(MigrationLockTimeout):
+            with MigrationFileLock(lock_path, timeout_seconds=0):
+                pass
+        t2.start()
+        release_first.set()
+        t1.join(5)
+        t2.join(5)
+        assert not t1.is_alive() and not t2.is_alive()
+    finally:
+        release_first.set()
+        release_badge.set()
+    badge_thread.join(5)
+
+    assert not badge_thread.is_alive()
+    assert events[:4] == [
+        ("ordinary_start", "ses_o1"),
+        ("ordinary_done", "ses_o1"),
+        ("ordinary_start", "ses_o2"),
+        ("ordinary_done", "ses_o2"),
+    ]
+    with engine.connect() as conn:
+        assert web_push_service.get_last_successful_badge(
+            conn,
+            endpoint=endpoint,
+        ) == 2
+    engine.dispose()
+
+
 def test_send_to_enabled_subscriptions_skips_local_fallback_when_remote_access_enabled(monkeypatch, tmp_path):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     ensure_sqlite_state()
