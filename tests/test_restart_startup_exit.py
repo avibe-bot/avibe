@@ -552,21 +552,26 @@ def _collect_reachable_worker_imports(
         source = overrides[rel_path] if rel_path in overrides else (root / rel_path).read_text(encoding="utf-8")
         tree = ast.parse(source, filename=rel_path)
         funcs: dict[str, ast.AST] = {}
+        by_bare_name: dict[str, list[str]] = {}
+        class_hooks: dict[str, list[str]] = {}
         for node in tree.body:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 funcs[node.name] = node
+                by_bare_name.setdefault(node.name, []).append(node.name)
             elif isinstance(node, ast.ClassDef):
+                hooks: list[str] = []
                 for item in node.body:
                     if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                        funcs[f"{node.name}.{item.name}"] = item
-                        funcs.setdefault(item.name, item)
+                        qname = f"{node.name}.{item.name}"
+                        funcs[qname] = item
+                        by_bare_name.setdefault(item.name, []).append(qname)
+                        if item.name in ("__init__", "__post_init__"):
+                            hooks.append(qname)
+                if hooks:
+                    class_hooks[node.name] = hooks
 
         if entrypoints is None:
-            by_id: dict[int, tuple[str, ast.AST]] = {}
-            for name, fn in funcs.items():
-                if id(fn) not in by_id or "." in name:
-                    by_id[id(fn)] = (name, fn)
-            selected = list(by_id.values())
+            selected = list(funcs.items())
         else:
             seen: set[str] = set()
             queue = list(entrypoints)
@@ -585,22 +590,35 @@ def _collect_reachable_worker_imports(
                     candidates: list[str] = []
                     if isinstance(child, ast.Call):
                         if isinstance(child.func, ast.Name):
-                            candidates.append(child.func.id)
+                            if child.func.id in funcs:
+                                candidates.append(child.func.id)
+                            if child.func.id in class_hooks:
+                                candidates.extend(class_hooks[child.func.id])
+                            if child.func.id == "cls" and cls_prefix and cls_prefix in class_hooks:
+                                candidates.extend(class_hooks[cls_prefix])
                         elif isinstance(child.func, ast.Attribute):
                             if (
                                 isinstance(child.func.value, ast.Name)
                                 and child.func.value.id in ("self", "cls")
                                 and cls_prefix
                             ):
-                                candidates.append(f"{cls_prefix}.{child.func.attr}")
+                                qname = f"{cls_prefix}.{child.func.attr}"
+                                if qname in funcs:
+                                    candidates.append(qname)
+                                else:
+                                    candidates.extend(by_bare_name.get(child.func.attr, ()))
                             elif (
                                 isinstance(child.func.value, ast.Name)
                                 and f"{child.func.value.id}.{child.func.attr}" in funcs
                             ):
                                 candidates.append(f"{child.func.value.id}.{child.func.attr}")
-                            candidates.append(child.func.attr)
+                            else:
+                                candidates.extend(by_bare_name.get(child.func.attr, ()))
                     elif isinstance(child, ast.Name):
-                        candidates.append(child.id)
+                        if child.id in funcs:
+                            candidates.append(child.id)
+                        if child.id in class_hooks:
+                            candidates.extend(class_hooks[child.id])
                     for cand in candidates:
                         if cand in funcs and cand not in seen:
                             queue.append(cand)
@@ -718,7 +736,7 @@ def _find_unpreloaded_worker_imports(
                     violations.append(f'{location}: from {mod} import {name} ({mod} not preloaded)')
                 elif sub in preloaded:
                     continue
-                elif name != '*' and hasattr(sys.modules[mod], name):
+                elif name != '*' and name in vars(sys.modules[mod]):
                     continue
                 else:
                     violations.append(f'{location}: from {mod} import {name} ({sub} not preloaded)')
@@ -765,6 +783,28 @@ def test_worker_lazy_import_static_guard_rejects_unpreloaded_import(tmp_path):
         1,
     )
 
+    agent_source = (root / "vibe/avault_agent.py").read_text(encoding="utf-8")
+    agent_anchor = "    def _wait_for_socket_locked(self) -> None:\n"
+    assert agent_anchor in agent_source
+    # Inject a PEP 562 lazy export on a preloaded package (core.handlers.model_hub.__getattr__).
+    mutated_agent = agent_source.replace(
+        agent_anchor,
+        agent_anchor + "        from core.handlers.model_hub import ModelHubService  # synthetic PEP 562 probe\n",
+        1,
+    )
+
+    v2_config_source = (root / "config/v2_config.py").read_text(encoding="utf-8")
+    source_cfg_anchor = "class ModelHubSourceConfig(ModelHubSnapshotNode):\n"
+    assert source_cfg_anchor in v2_config_source
+    cfg_head, cfg_tail = v2_config_source.split(source_cfg_anchor, 1)
+    post_init_marker = "    def __post_init__(self) -> None:\n"
+    assert post_init_marker in cfg_tail
+    mutated_v2_config = cfg_head + source_cfg_anchor + cfg_tail.replace(
+        post_init_marker,
+        post_init_marker + "        from vibe import board_cache  # synthetic __post_init__ probe\n",
+        1,
+    )
+
     violations = _find_unpreloaded_worker_imports(
         tmp_path,
         ref_backed=True,
@@ -772,6 +812,8 @@ def test_worker_lazy_import_static_guard_rejects_unpreloaded_import(tmp_path):
         source_overrides={
             "vibe/api.py": mutated_api,
             "core/avault_verification.py": mutated_verification,
+            "vibe/avault_agent.py": mutated_agent,
+            "config/v2_config.py": mutated_v2_config,
         },
     )
     assert any(
@@ -780,6 +822,15 @@ def test_worker_lazy_import_static_guard_rejects_unpreloaded_import(tmp_path):
     ), violations
     assert any(
         "core/avault_verification.py:prepare_verified_avault_launch" in item and "vibe.board_cache" in item
+        for item in violations
+    ), violations
+    assert any(
+        "vibe/avault_agent.py:AvaultAgentManager._wait_for_socket_locked" in item
+        and "core.handlers.model_hub.ModelHubService" in item
+        for item in violations
+    ), violations
+    assert any(
+        "config/v2_config.py:ModelHubSourceConfig.__post_init__" in item and "vibe.board_cache" in item
         for item in violations
     ), violations
 
