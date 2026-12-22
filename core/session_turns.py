@@ -913,7 +913,10 @@ class SessionTurnManager:
         self._reset_stopped_turns: dict[str, str] = {}
         self._draining_backends: set[str] = set()
         self._deferred_restart_sessions: dict[str, set[str]] = {}
-        self._queue_recovery_locks: dict[str, asyncio.Lock] = {}
+        # Each owner and waiter holds its lock across acquisition and drain.
+        self._queue_recovery_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
+            weakref.WeakValueDictionary()
+        )
         self._session_lifecycle_states: weakref.WeakValueDictionary[
             str, _SessionLifecycleState
         ] = weakref.WeakValueDictionary()

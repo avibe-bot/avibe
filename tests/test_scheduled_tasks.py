@@ -4307,6 +4307,7 @@ def test_restart_recovers_delivery_owned_run_without_unrelated_run_arbitration(
         assert await controller.session_turns.recover_persisted_agent_run_queue(
             session_id
         ) == [session_id]
+        assert session_id not in controller.session_turns._queue_recovery_locks
         for _ in range(100):
             if session_id not in controller.session_turns.in_flight:
                 break
