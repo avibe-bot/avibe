@@ -296,6 +296,7 @@ def ensure_sqlite_state(
     """
     target_db = resolve_sqlite_path(db_path)
     target_state_dir = (state_dir or paths.get_state_dir()).expanduser().resolve()
+    guard_source_checkout_default_state_migration(target_db, state_dir=target_state_dir)
     ensured_key = (target_db, target_state_dir)
     with _ensured_lock:
         memo = _ensured_targets.get(ensured_key)
@@ -311,7 +312,6 @@ def ensure_sqlite_state(
 
         if _startup_head() is None and device_boundary(_script_directory(alembic_config(target_db))) is None:
             return ensured
-    guard_source_checkout_default_state_migration(target_db)
     if (_probe_current_sqlite_state(target_db, previously_ensured=True) if ensured is not None
             else probe_current_sqlite_state(target_db)):
         if ensured is not None:
@@ -360,8 +360,8 @@ def repair_sqlite_state(
     """
     target_db = resolve_sqlite_path(db_path)
     target_state_dir = (state_dir or paths.get_state_dir()).expanduser().resolve()
+    guard_source_checkout_default_state_migration(target_db, state_dir=target_state_dir)
     ensured_key = (target_db, target_state_dir)
-    guard_source_checkout_default_state_migration(target_db)
     if not target_db.exists() or not target_db.stat().st_size:
         _ensure_sqlite_target_dirs(
             target_state_dir=target_state_dir,
