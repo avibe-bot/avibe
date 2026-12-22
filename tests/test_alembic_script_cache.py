@@ -287,6 +287,48 @@ def test_declared_compatibility_epoch_cache_invalidates_and_preserves_errors(
         migrations.declared_compatibility_epoch(script, {"20261109_0077"})
 
 
+def test_installed_head_proof_rejects_ambiguous_history(tmp_path: Path) -> None:
+    from storage.installed_head import installed_head
+
+    versions = tmp_path / 'versions'
+    shutil.copytree(migrations.alembic_dir() / 'versions', versions)
+
+    def prove():
+        return installed_head(versions, migrations._versions_fingerprint(versions))
+
+    head = ScriptDirectory.from_config(migrations.alembic_config()).get_current_head()
+    assert prove() == head
+    extra = versions / '20990101_9999_example.py'
+    successor = (f'revision = "20990101_9999"\ndown_revision = "{head}"\n'
+                 'branch_labels = None\ndepends_on = None\n')
+    extra.write_text(successor)
+    assert prove() == '20990101_9999'
+    for invalid in (
+        successor.replace(repr(None), 'get_labels()'),
+        successor.replace(f'"{head}"', 'None'),
+        successor.replace(f'"{head}"', '"20261221_0136"'),
+        successor + 'def upgrade():\n    import COMPATIBILITY_EPOCH.child\n',
+        successor + 'revision = "something_else"\n',
+        successor + 'COMPATIBILITY_EPOCH = 5\n',
+        successor + 'globals().update(revision="other")\n',
+    ):
+        extra.write_text(invalid)
+        assert prove() is None
+    for encoded in (successor.encode('utf-8-sig'), b'# coding: latin-1\n# \xff\n' + successor.encode()):
+        extra.write_bytes(encoded)
+        assert prove() is None
+    extra.unlink()
+    assert prove() == head
+    historical = next(versions.glob('20261201_0107_*.py'))
+    original = historical.read_bytes()
+    historical.write_bytes(original + b'\n')
+    assert prove() is None
+    historical.write_bytes(original)
+    assert prove() == head
+    historical.unlink()
+    assert prove() is None
+
+
 def test_custom_version_locations_never_collides_with_installed_cache(tmp_path: Path) -> None:
     """Custom version_locations bypasses the installed cache even with the same script_location."""
     installed_cfg = migrations.alembic_config(tmp_path / "installed.sqlite")

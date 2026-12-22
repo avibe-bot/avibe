@@ -2,17 +2,26 @@
 from __future__ import annotations
 
 import logging
+import sys
 
 from fastapi import Request
 from starlette.background import BackgroundTask
 from starlette.responses import JSONResponse
 
 from config.v2_config import V2Config
-from vibe import connection_runtime as runtime, connection_settings as cs
+from vibe import connection_settings as cs
 from vibe.ui_compat import request as current_request
 
 logger = logging.getLogger(__name__)
 BASE = "/api/devices/connection"
+
+
+def __getattr__(name: str):
+    if name == 'runtime':
+        from vibe import connection_runtime
+
+        return connection_runtime
+    raise AttributeError(name)
 
 
 def _owner_binding():
@@ -53,11 +62,18 @@ def register_connection_routes(app):
 
     @app.get(BASE)
     async def connection_state(request: Request):
-        return await dispatch(request, lambda binding: _reply(runtime.view(binding)))
+        def view(binding):
+            runtime = sys.modules[__name__].runtime
+
+            return _reply(runtime.view(binding))
+
+        return await dispatch(request, view)
 
     @app.patch(BASE)
     async def connection_change(request: Request):
         def change(binding):
+            runtime = sys.modules[__name__].runtime
+
             key, new = cs.validated_change(current_request.json)
             op = runtime.prepare(binding, key, new)
             if op is None:

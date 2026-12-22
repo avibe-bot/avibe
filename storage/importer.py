@@ -232,26 +232,31 @@ def _probe_current_sqlite_state(db_path: Path | None, *, previously_ensured: boo
                 return ((stamp, epoch) == installed
                         and (stamp != '20261114_0089' or _epoch3_omission_recorded(rows[0][6]))
                         and _valid_import_receipts(rows[0][1:5]))
-            from storage.device_migration_target import cut_epoch, device_boundary
-            from storage.migrations import alembic_config, _script_directory
-            graph = _script_directory(alembic_config(target_db))
-            cut = device_boundary(graph)
-            boundary_epoch = cut_epoch(cut) if cut is not None else None
-            if cut is not None and stamp == cut.down_revision and epoch == boundary_epoch - 1:
-                # A memo for this predecessor must not short-circuit a later
-                # service-owned migration in the same interpreter.
-                from storage.db import sqlite_url
-                from storage.device_migration_target import live_guard
-                if live_guard(sqlite_url(target_db)) is not None:
-                    return False
-                # Receipts at the ceiling do not establish that a later build's
-                # application schema exists. Let locked preflight classify it.
-                if not previously_ensured and set(graph.get_heads()) != {cut.revision}:
-                    from storage.migrations import _compatible_schema_problem
-                    if _compatible_schema_problem(conn, script=graph):
+            from storage.migrations import HEAD_EPOCH, _startup_head
+            from storage.registry_binding import RegistryBinding
+            if epoch == HEAD_EPOCH and stamp == _startup_head() and stamp is not None:
+                RegistryBinding(target_db).check()
+            else:
+                from storage.device_migration_target import cut_epoch, device_boundary
+                from storage.migrations import alembic_config, _script_directory
+                graph = _script_directory(alembic_config(target_db))
+                cut = device_boundary(graph)
+                boundary_epoch = cut_epoch(cut) if cut is not None else None
+                if cut is not None and stamp == cut.down_revision and epoch == boundary_epoch - 1:
+                    # A memo for this predecessor must not short-circuit a later
+                    # service-owned migration in the same interpreter.
+                    from storage.db import sqlite_url
+                    from storage.device_migration_target import live_guard
+                    if live_guard(sqlite_url(target_db)) is not None:
                         return False
-            elif stamp != _installed_schema_revision() or epoch != _installed_schema_epoch():
-                return False
+                    # Receipts at the ceiling do not establish that a later build's
+                    # application schema exists. Let locked preflight classify it.
+                    if not previously_ensured and set(graph.get_heads()) != {cut.revision}:
+                        from storage.migrations import _compatible_schema_problem
+                        if _compatible_schema_problem(conn, script=graph):
+                            return False
+                elif stamp != _installed_schema_revision() or epoch != _installed_schema_epoch():
+                    return False
             if stamp == '20261114_0089':
                 _epoch3_omission_recorded(rows[0][6])
             # Import repair already completed in this process on this inode.
@@ -302,9 +307,9 @@ def ensure_sqlite_state(
         if not device_channel_release.SHIPS_V1:
             return ensured  # Ordinary OFF process: same inode, no writer can issue a cut here.
         from storage.device_migration_target import device_boundary
-        from storage.migrations import _script_directory, alembic_config
+        from storage.migrations import _script_directory, _startup_head, alembic_config
 
-        if device_boundary(_script_directory(alembic_config(target_db))) is None:
+        if _startup_head() is None and device_boundary(_script_directory(alembic_config(target_db))) is None:
             return ensured
     guard_source_checkout_default_state_migration(target_db)
     if (_probe_current_sqlite_state(target_db, previously_ensured=True) if ensured is not None
