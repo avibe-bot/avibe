@@ -95,8 +95,8 @@ def test_concurrent_edit_is_preserved(monkeypatch):
     from core import show_pages
     write_defaults = show_pages._write_default_runtime_files
 
-    def defaults_during_edit(*args):
-        write_defaults(*args)
+    def defaults_during_edit(*args, **kwargs):
+        write_defaults(*args, **kwargs)
         router.write_bytes(authored)
 
     monkeypatch.setattr(show_pages, "_write_default_runtime_files", defaults_during_edit)

@@ -115,7 +115,8 @@ export default function Item({ params, query }: PageProps) {
       }
       const rootPeriod = basePath.startsWith("/p/") ? "一季度" : "四季度"
       const targets = [
-        [`/?period=${encodeURIComponent(rootPeriod)}`, "Building your Show Page"],
+        // The fresh workspace keeps the stock home page; the others replaced it above.
+        [`/?period=${encodeURIComponent(rootPeriod)}`, sessionId === "sesfresh" ? "Nothing here yet" : "Building your Show Page"],
         ["/second", "# A second page"],
         ["/items/%E4%B8%AD%E6%96%87?view=%E5%91%A8&vibe-embed=1", "# Item 中文"]
       ]

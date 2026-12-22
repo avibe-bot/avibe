@@ -254,7 +254,7 @@ const isQueueDeliveryFenced = (item: WorkbenchMessage) =>
 // is a plain fire-and-forget POST; the reply arrives over the same stream.
 export const ChatPage: React.FC = () => {
   const { sessionId } = useParams<{ sessionId: string }>();
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const navigate = useNavigate();
   const { showToast } = useToast();
   const location = useLocation();
@@ -410,9 +410,10 @@ export const ChatPage: React.FC = () => {
     setShowPageBusy(false);
     if (remember) writeChatViewMode(sid, 'chat');
   }, []);
-  // Sessions whose first-open visualize prompt failed to send — retry it on the
-  // next toggle (the page row already exists, so `existed` alone won't re-prompt).
-  const showPagePromptRetryRef = useRef<Set<string>>(new Set());
+  // Sessions whose page was created but whose visualize sentence never reached the
+  // composer (it was sending or voice owned the draft): stage it on the next open
+  // (the page row already exists, so `existed` alone would never offer it again).
+  const showPagePromptPendingRef = useRef<Set<string>>(new Set());
   const [showPageUrl, setShowPageUrl] = useState<string | null>(null);
   // Show Page mode as the page actually RENDERS it. A read-only (archived)
   // session withdraws the whole Show Page action cluster — Visualize, Share and
@@ -3357,11 +3358,12 @@ export const ChatPage: React.FC = () => {
   );
 
   // One action path serves inline view changes and external launches. Every
-  // target first ensures the page and sends the same first-build prompt; only
-  // the inline target changes this chat's remembered surface.
+  // target first ensures the page; an open he made himself also offers the
+  // first-build sentence in the composer. Only the inline target changes this
+  // chat's remembered surface.
   const performShowPageAction = useCallback(
-    async (sid: string, target: 'inline' | 'prepare'): Promise<boolean> => {
-      if (!canOpenShowPage || readOnly) return false;
+    async (sid: string, target: 'inline' | 'prepare', fromUser: boolean): Promise<'opened' | 'staged' | 'failed'> => {
+      if (!canOpenShowPage || readOnly) return 'failed';
       // Read-only readers (Viewers, or callers without session-level edit
       // access) cannot call `/ensure`, which requires both instance and
       // project edit authority. When `/access` confirmed an existing page they
@@ -3372,17 +3374,31 @@ export const ChatPage: React.FC = () => {
           setShowPageMode(true);
           writeChatViewMode(sid, 'show-page');
         }
-        return true;
+        return 'opened';
       }
       const request = ++showPageRequestRef.current;
       setShowPageBusy(true);
       try {
-        const res = await api.ensureShowPage(sid);
+        // The UI language picks the stock page a NEW page starts with.
+        const res = await api.ensureShowPage(sid, i18n.language.toLowerCase().startsWith('zh') ? 'zh' : 'en');
         // Bail if the user switched chats or explicitly selected Chat while ensure
         // was in flight. The request id closes the same-session ?view=chat race.
-        if (sessionIdRef.current !== sid || showPageRequestRef.current !== request) return false;
+        if (sessionIdRef.current !== sid || showPageRequestRef.current !== request) return 'failed';
         if (res?.ok) {
-          if (target === 'inline') {
+          // First open puts the build request into the composer, focused, and he
+          // sends it himself: one tap sent it before, twice by mistake (2026-12).
+          // Nothing is sent here. A staged inline open stays in Chat so the
+          // sentence is in view (the composer is hidden under the page); when it
+          // could not be staged, or the open was a passive restore of the
+          // remembered view, the page opens as before and his next open offers
+          // it. Never on a read-only (archived) session: the header withdraws
+          // the toggle there, so this backstops a raced invocation.
+          const offerPrompt = !readOnly && (res.existed === false || showPagePromptPendingRef.current.has(sid));
+          const staged = offerPrompt && fromUser
+            && (composerRef.current?.stageLine(t('chat.showPage.prompt')) ?? false);
+          if (staged) showPagePromptPendingRef.current.delete(sid);
+          else if (offerPrompt) showPagePromptPendingRef.current.add(sid);
+          if (target === 'inline' && !staged) {
             // Public pages are served under /p/<share_id>/; private under /show/<id>/.
             setShowPageUrl(
               showPageEmbeddedPath(
@@ -3394,43 +3410,23 @@ export const ChatPage: React.FC = () => {
             setShowPageMode(true);
             writeChatViewMode(sid, 'show-page');
           }
-          // First open (or a prior prompt that failed to send) asks the agent to
-          // build the visualization. sendMessage returns false on a failed send;
-          // track it so the NEXT toggle retries — the page row exists after this,
-          // so `existed` alone would never re-prompt a created-but-unprompted page.
-          // Never on a read-only (archived) session: the store refuses to CREATE a
-          // page there, but a session archived after a failed prompt is still in the
-          // retry set, and re-prompting it would only 409. The header no longer
-          // offers the toggle at all once the session reads archived, so this is the
-          // callback-level backstop for an invocation that raced that render.
-          if (!readOnly && (res.existed === false || showPagePromptRetryRef.current.has(sid))) {
-            void sendMessage(t('chat.showPage.prompt')).then((sent) => {
-              if (sent === false) showPagePromptRetryRef.current.add(sid);
-              else showPagePromptRetryRef.current.delete(sid);
-            });
-          }
-          return true;
+          return staged ? 'staged' : 'opened';
         }
-        return false;
+        return 'failed';
       } catch {
         // apiFetch already surfaced a toast; stay in chat view.
-        return false;
+        return 'failed';
       } finally {
         if (sessionIdRef.current === sid && showPageRequestRef.current === request) {
           setShowPageBusy(false);
         }
       }
     },
-    [canCreateShowPage, canOpenShowPage, readOnly, api, sendMessage, t],
-  );
-
-  const openShowPage = useCallback(
-    (sid: string) => performShowPageAction(sid, 'inline'),
-    [performShowPageAction],
+    [canCreateShowPage, canOpenShowPage, readOnly, api, t, i18n],
   );
 
   const prepareShowPageLaunch = useCallback(
-    (sid: string) => performShowPageAction(sid, 'prepare'),
+    async (sid: string) => (await performShowPageAction(sid, 'prepare', true)) !== 'failed',
     [performShowPageAction],
   );
 
@@ -3441,8 +3437,8 @@ export const ChatPage: React.FC = () => {
       selectChatView(sid, true);
       return;
     }
-    await openShowPage(sid);
-  }, [openShowPage, selectChatView, sessionId, showPageMode]);
+    await performShowPageAction(sid, 'inline', true);
+  }, [performShowPageAction, selectChatView, sessionId, showPageMode]);
 
   // Restore a session's last selected surface after its authoritative row loads.
   // Explicit chat/message deep links win, and archived sessions permanently fall
@@ -3468,12 +3464,13 @@ export const ChatPage: React.FC = () => {
       setShowPageViewResolved(true);
       return;
     }
-    void openShowPage(sid).finally(() => {
+    // A passive restore never stages the sentence: only his own open does.
+    void performShowPageAction(sid, 'inline', false).finally(() => {
       if (sessionIdRef.current === sid && showPageRestoreAttemptRef.current === sid) {
         setShowPageViewResolved(true);
       }
     });
-  }, [deepLinkMessageId, openShowPage, openedFromNotification, readOnly, session?.id, sessionId, showChatSignal, showPageRestoreAccess]);
+  }, [deepLinkMessageId, performShowPageAction, openedFromNotification, readOnly, session?.id, sessionId, showChatSignal, showPageRestoreAccess]);
 
   // Keep the author preview on the authenticated route. The guest-facing /p
   // route has separate admission rules and intentionally rejects Limited pages

@@ -32,7 +32,7 @@ interface ShowPageLaunchControlProps {
   showPageMode: boolean;
   busy: boolean;
   onToggle: () => void;
-  /** Ensure the page and send the first-build prompt without changing chat view. */
+  /** Ensure the page and stage the first-build sentence in the composer, without changing chat view. */
   onPrepareLaunch: (sessionId: string) => Promise<boolean>;
 }
 

@@ -520,7 +520,7 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
         </div>
         {/* Right-aligned actions. The Show Page toggle swaps the chat surface for
             this session's Show Page (the header bar stays); first open initializes
-            the page + prompts the agent. It shows its label on desktop and stays
+            the page and puts the build request into the composer, unsent. It shows its label on desktop and stays
             icon-only on mobile. In Show Page mode a Share control sits beside the
             back-to-chat button. */}
         {/* In Show Page mode the order is: annotation control, launch/back, Share.

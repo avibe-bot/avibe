@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import os
 import re
 import secrets
@@ -626,10 +627,12 @@ def _load_or_create_show_event_secret() -> str:
     return secret
 
 
-def ensure_show_page_dir(session_id: str) -> Path:
+def ensure_show_page_dir(session_id: str, *, language: str = "en") -> Path:
+    """Create the page's workspace if missing. ``language`` picks the stock first
+    page and only matters for a fresh workspace; an existing one keeps its files."""
     page_dir = show_page_dir(session_id)
     page_dir.mkdir(parents=True, exist_ok=True)
-    _write_default_runtime_files(page_dir, validate_session_id(session_id))
+    _write_default_runtime_files(page_dir, validate_session_id(session_id), language=language)
     return page_dir
 
 
@@ -2571,7 +2574,7 @@ def show_page_payloads(
     ]
 
 
-def _write_default_runtime_files(page_dir: Path, session_id: str) -> None:
+def _write_default_runtime_files(page_dir: Path, session_id: str, *, language: str = "en") -> None:
     app_path = page_dir / "src" / "App.tsx"
     fresh_workspace = not app_path.exists()
     # Runtime-owned app shell + always-present workspace files. Each is written
@@ -2596,7 +2599,7 @@ def _write_default_runtime_files(page_dir: Path, session_id: str) -> None:
         files.update(
             {
                 "src/router.tsx": default_show_router(),
-                "src/pages/index.tsx": _default_page_home_tsx(),
+                "src/pages/index.tsx": _default_page_home_tsx(language),
                 "src/pages/second.tsx": _default_page_second_tsx(),
                 # App imports the router, so publish it after every generated
                 # dependency. A partial write remains recognizable as fresh.
@@ -3056,84 +3059,92 @@ export default function App() {
 """
 
 
-def _default_page_home_tsx() -> str:
-    # Default landing page: a live "building" placeholder the user sees right after
-    # clicking "Visualize". A pulsing dot signals work in progress; after a delay
-    # (only if it is genuinely taking a while) it reveals a copy-able nudge prompt.
-    # It also hints the built-in UI — it renders Card + Button and leaves Badge as a
-    # commented import. The agent replaces this file with the real content.
-    return """import { useEffect, useRef, useState } from "react"
-import { Button } from "@/components/ui/button"
-import { Card, CardContent } from "@/components/ui/card"
+# The stock first page's copy lives in the backend catalogs (``show.stockPage``). Its
+# request is the Workbench composer's sentence in the same language
+# (ui/src/i18n/{en,zh}.json ``chat.showPage.prompt``), so what he is told to send is
+# what the Visualize tap put in his composer.
+def _default_page_home_copy(language: str) -> dict[str, str]:
+    lang = show_page_template_language(language)
+    return {
+        "title": t("show.stockPage.title", lang),
+        "body": t("show.stockPage.body", lang),
+        "label": t("show.stockPage.label", lang),
+        "request": t("show.stockPage.request", lang),
+        "copy": t("show.stockPage.copy", lang),
+        "copied": t("show.stockPage.copied", lang),
+    }
+
+
+def show_page_template_language(language: Any) -> str:
+    """The stock page's language for a requested one: ``zh`` or else ``en``."""
+    return "zh" if language == "zh" else "en"
+
+
+def _default_page_home_tsx(language: str = "en") -> str:
+    # Default landing page of a NEW Show Page. It must be true whatever happened in
+    # the chat: before he sent the request (the Visualize tap only puts it in his
+    # composer), while the agent builds, or if he cleared it. So no progress mark
+    # and no timer: a title, one sentence, and the request with Copy from the
+    # start. It also hints the built-in UI (Card + Button, Badge as a commented
+    # import). The agent replaces this file with the real content.
+    copy = {key: json.dumps(value, ensure_ascii=False) for key, value in _default_page_home_copy(language).items()}
+    return f"""import {{ useRef, useState }} from "react"
+import {{ Button }} from "@/components/ui/button"
+import {{ Card, CardContent }} from "@/components/ui/card"
 // More built-in UI is available too, e.g.:
-// import { Badge } from "@/components/ui/badge"
+// import {{ Badge }} from "@/components/ui/badge"
 
-const NUDGE_PROMPT = "Please visualize this session as a Show Page."
-// Only offer the nudge if it is genuinely taking a while — don't nag on arrival.
-const NUDGE_AFTER_MS = 90_000
+// What to send in the chat to have this page built.
+const REQUEST = {copy["request"]}
 
-export default function Home() {
-  const [showNudge, setShowNudge] = useState(false)
+export default function Home() {{
   const [copied, setCopied] = useState(false)
   const codeRef = useRef<HTMLElement>(null)
 
-  useEffect(() => {
-    const timer = window.setTimeout(() => setShowNudge(true), NUDGE_AFTER_MS)
-    return () => window.clearTimeout(timer)
-  }, [])
-
-  async function copyPrompt() {
-    try {
-      await navigator.clipboard.writeText(NUDGE_PROMPT)
-    } catch {
+  async function copyRequest() {{
+    try {{
+      await navigator.clipboard.writeText(REQUEST)
+    }} catch {{
       // Clipboard may be unavailable (e.g. insecure context) — select the text
       // so the viewer can copy it manually.
       const node = codeRef.current
-      if (node) {
+      if (node) {{
         const range = document.createRange()
         range.selectNodeContents(node)
         const selection = window.getSelection()
         selection?.removeAllRanges()
         selection?.addRange(range)
-      }
+      }}
       return
-    }
+    }}
     setCopied(true)
     window.setTimeout(() => setCopied(false), 2000)
-  }
+  }}
 
   return (
     <div className="flex min-h-[70vh] items-center justify-center">
       <Card className="w-full max-w-md">
-        <CardContent className="flex flex-col items-center gap-4 px-8 py-12 text-center">
-          <span className="relative flex h-3.5 w-3.5" aria-hidden="true">
-            <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
-            <span className="relative inline-flex h-3.5 w-3.5 rounded-full bg-emerald-500" />
-          </span>
-          <div className="space-y-1.5">
-            <h1 className="text-lg font-semibold tracking-tight">Building your Show Page</h1>
-            <p className="text-sm text-muted-foreground">
-              Your agent is turning this session into a visual page. It will appear here automatically once it is ready.
-            </p>
+        <CardContent className="flex flex-col gap-4 px-8 py-10">
+          <div className="space-y-1.5 text-center">
+            <h1 className="text-lg font-semibold tracking-tight">{{{copy["title"]}}}</h1>
+            <p className="text-sm text-muted-foreground">{{{copy["body"]}}}</p>
           </div>
-          {showNudge && (
-            <div className="w-full space-y-2 border-t border-border pt-4 text-left duration-500 animate-in fade-in slide-in-from-bottom-1">
-              <p className="text-xs text-muted-foreground">Taking a while? Send this to your agent:</p>
-              <div className="flex items-center gap-2">
-                <code ref={codeRef} className="flex-1 truncate rounded bg-muted px-2 py-1.5 font-mono text-xs">
-                  {NUDGE_PROMPT}
-                </code>
-                <Button size="sm" variant="secondary" onClick={copyPrompt}>
-                  {copied ? "Copied" : "Copy"}
-                </Button>
-              </div>
+          <div className="space-y-2 border-t border-border pt-4">
+            <p className="text-xs text-muted-foreground">{{{copy["label"]}}}</p>
+            <div className="flex items-center gap-2">
+              <code ref={{codeRef}} className="flex-1 break-words rounded bg-muted px-2 py-1.5 font-mono text-xs">
+                {{REQUEST}}
+              </code>
+              <Button size="sm" variant="secondary" onClick={{copyRequest}}>
+                {{copied ? {copy["copied"]} : {copy["copy"]}}}
+              </Button>
             </div>
-          )}
+          </div>
         </CardContent>
       </Card>
     </div>
   )
-}
+}}
 """
 
 

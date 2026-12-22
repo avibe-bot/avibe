@@ -2671,14 +2671,12 @@ def test_fresh_workspace_scaffolds_placeholder_and_minimal_router(monkeypatch, t
     index = (page_dir / "index.html").read_text(encoding="utf-8")
     assert '<base href="%BASE_URL%">' in index
 
-    # The home page is the user-facing "building" placeholder: a pulsing dot, and a
-    # nudge prompt revealed only after a delay. It hints the built-in UI by rendering
-    # Card + Button, leaving Badge as a commented import.
+    # The home page says what is true whether or not the request was sent: no
+    # progress mark, no timer, the request with Copy from the start. It hints the
+    # built-in UI by rendering Card + Button, leaving Badge as a commented import.
     home = (page_dir / "src" / "pages" / "index.tsx").read_text(encoding="utf-8")
     assert "export default function" in home
-    assert "Building your Show Page" in home
-    assert "animate-ping" in home  # the pulsing "working" dot
-    assert "NUDGE_AFTER_MS = 90_000" in home  # nudge only after ~90s, no nagging on arrival
+    assert "Nothing here yet" in home
     assert "@/components/ui/card" in home
     assert "@/components/ui/button" in home  # Button is a live import now
     assert "// import { Badge }" in home  # Badge stays a commented hint
@@ -4755,3 +4753,40 @@ def test_show_mark_cli_posts_to_configured_ui_host_when_running(monkeypatch, tmp
     assert event == {"id": "show_evt_live"}
     assert captured["url"] == "http://100.97.103.112:15130/api/show/sessions/ses123/events"
     assert captured["timeout"] == 3
+
+
+@pytest.mark.parametrize(
+    ("language", "title", "label", "copy"),
+    [
+        ("en", "Nothing here yet", "Send this in the chat:", "Copy"),
+        ("zh", "这里还没有内容", "在对话里发送：", "复制"),
+    ],
+)
+def test_stock_home_page_offers_the_composer_request_from_the_start(language, title, label, copy):
+    # A new page's first screen must be true before the request was sent, while the
+    # agent builds, and after he cleared it: no progress mark, no timer, and the
+    # request (the composer's own sentence, same language) with Copy shown at once.
+    import json
+    from pathlib import Path
+
+    from core.show_pages import _default_page_home_tsx
+
+    home = _default_page_home_tsx(language)
+    locale = json.loads((Path(__file__).resolve().parents[1] / "ui" / "src" / "i18n" / f"{language}.json").read_text("utf-8"))
+    request = locale["chat"]["showPage"]["prompt"]
+
+    assert f"const REQUEST = {json.dumps(request, ensure_ascii=False)}" in home
+    assert json.dumps(title, ensure_ascii=False) in home
+    assert json.dumps(label, ensure_ascii=False) in home
+    assert json.dumps(copy, ensure_ascii=False) in home
+    assert "{REQUEST}" in home
+    for gone in ("animate-ping", "useEffect", "NUDGE", "showNudge", "Building your Show Page"):
+        assert gone not in home
+    # The request block is not behind any state: the only state is the Copy label.
+    assert home.count("useState(") == 1
+
+
+def test_stock_home_page_falls_back_to_english():
+    from core.show_pages import _default_page_home_tsx
+
+    assert _default_page_home_tsx("fr") == _default_page_home_tsx("en") == _default_page_home_tsx()

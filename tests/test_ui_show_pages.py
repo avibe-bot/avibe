@@ -14392,3 +14392,69 @@ def test_remote_instance_manager_can_repair_accessible_show_runtime(monkeypatch,
     can_repair = role in {"owner", "member", "editor"}
     assert manager.automatic_calls == [not can_repair]
     assert (b"show-runtime-retry-now" in response.content) == can_repair
+
+
+def _create_workbench_session(tmp_path) -> str:
+    from storage import projects_service
+    from storage import workbench_sessions_service as sessions_service
+
+    store = ShowPageStore()
+    project_path = tmp_path / "project"
+    project_path.mkdir(exist_ok=True)
+    try:
+        with store.engine.begin() as connection:
+            project = projects_service.create_project(connection, str(project_path))
+            return sessions_service.create_session(connection, scope_id=project["scope_id"], agent_backend="codex")["id"]
+    finally:
+        store.close()
+
+
+def test_ensure_writes_the_stock_page_in_the_requested_language_only_on_creation(monkeypatch, tmp_path):
+    from core.show_pages import show_page_dir
+    from vibe import api
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    _save_config(tmp_path)
+    session_id = _create_workbench_session(tmp_path)
+
+    created = api.ensure_show_page(session_id, language="zh")
+    home = show_page_dir(session_id) / "src" / "pages" / "index.tsx"
+    assert created["existed"] is False
+    assert "这里还没有内容" in home.read_text(encoding="utf-8")
+
+    # An existing page keeps its files, whatever language a later ensure names.
+    again = api.ensure_show_page(session_id, language="en")
+    assert again["existed"] is True
+    assert "这里还没有内容" in home.read_text(encoding="utf-8")
+
+
+def test_ensure_without_a_language_keeps_the_english_stock_page(monkeypatch, tmp_path):
+    from core.show_pages import show_page_dir
+    from vibe import api
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    _save_config(tmp_path)
+    session_id = _create_workbench_session(tmp_path)
+
+    api.ensure_show_page(session_id)
+    assert "Nothing here yet" in (show_page_dir(session_id) / "src" / "pages" / "index.tsx").read_text(encoding="utf-8")
+
+
+def test_ensure_route_passes_the_ui_language_through(monkeypatch, tmp_path):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    _save_config(tmp_path)
+    seen = []
+    monkeypatch.setattr(
+        "vibe.api.ensure_show_page",
+        lambda session_id, **kwargs: seen.append(kwargs.get("language")) or {"session_id": session_id, "visibility": "private"},
+    )
+    client = app.test_client()
+    for body in ({"language": "zh"}, {}, None):
+        response = client.post(
+            "/api/show-pages/ses123/ensure",
+            base_url="http://127.0.0.1:5123",
+            headers=csrf_headers(client, "http://127.0.0.1:5123"),
+            **({"json": body} if body is not None else {}),
+        )
+        assert response.status_code == 200
+    assert seen == ["zh", None, None]
