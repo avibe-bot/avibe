@@ -1245,8 +1245,17 @@ class CommandHandlers(BaseHandler):
             im_client = self._get_im_client(context)
             session_handler = self.controller.session_handler
             base_getter = getattr(session_handler, "get_base_session_id", None)
+            resolve_target = getattr(self.controller, "resolve_agent_run_target", None)
             working_path_getter = getattr(session_handler, "get_working_path", None)
-            if callable(base_getter) and callable(working_path_getter):
+            if callable(base_getter) and callable(resolve_target):
+                base_session_id = base_getter(context)
+                working_path = resolve_target(
+                    context,
+                    base_session_id=base_session_id,
+                    create_session=False,
+                ).workdir
+                composite_key = f"{base_session_id}:{working_path}"
+            elif callable(base_getter) and callable(working_path_getter):
                 base_session_id = base_getter(context)
                 working_path = working_path_getter(context)
                 composite_key = f"{base_session_id}:{working_path}"

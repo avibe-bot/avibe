@@ -2020,14 +2020,22 @@ class MessageHandler(BaseHandler):
                         notice = f"❌ {self._t('error.stopFailed', error=detail)}"
                     await self._get_im_client(context).send_message(context, notice)
                 return handled
-            agent_name = self.controller.resolve_agent_for_context(context)
             if working_path is None:
+                resolve_target = getattr(self.controller, "resolve_agent_run_target", None)
                 working_path_getter = getattr(self.session_handler, "get_working_path", None)
-                if callable(working_path_getter):
+                if callable(resolve_target):
+                    working_path = resolve_target(
+                        context,
+                        base_session_id=base_session_id,
+                        create_session=False,
+                    ).workdir
+                    composite_key = f"{base_session_id}:{working_path}"
+                elif callable(working_path_getter):
                     working_path = working_path_getter(context)
                     composite_key = f"{base_session_id}:{working_path}"
                 else:
                     base_session_id, working_path, composite_key = self.session_handler.get_session_info(context)
+            agent_name = self.controller.resolve_agent_for_context(context)
             request = AgentRequest(
                 context=context,
                 message="stop",

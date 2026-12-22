@@ -1937,3 +1937,126 @@ async def test_slash_stop_active_turn_lookup_exception_routes_through_gate_cance
         assert ok is False
         assert send.await_count == 1
         assert _T("command.stop.noActiveSession") in send.await_args.args[1]
+
+
+async def test_slash_stop_preserves_computed_anchor_with_switch_off_and_pinned_workdir(
+    managers, tmp_path
+):
+    from core.handlers.session_handler import SessionHandler
+    from core.message_context import build_context_session_key
+    from core.services.agent_run_target import resolve_agent_run_target
+    from storage import message_deliveries as store
+    from storage.models import agent_sessions
+    from storage.settings_service import upsert_scope
+
+    gate, _, engine, _, _ = managers
+    default_dir = tmp_path / "default"
+    pinned_dir = tmp_path / "pinned"
+    default_dir.mkdir()
+    pinned_dir.mkdir()
+    now = store.turn_now_iso()
+
+    with engine.begin() as conn:
+        scope_id = upsert_scope(conn, "telegram", "channel", "-1001", now=now)
+        _seed_scope_settings(conn, scope_id, workdir=str(default_dir))
+
+    send = AsyncMock()
+    im_client = _platform_im_client_stub("telegram", send)
+    stop_requests = []
+
+    async def capture_stop(agent_name, request):
+        stop_requests.append((agent_name, request))
+        return True
+
+    controller = gate.controller
+    controller.sqlite_engine = engine
+    controller.session_turns = gate
+    controller.primary_platform = "telegram"
+    controller.config = SimpleNamespace(platform="telegram", language="en")
+    controller.im_client = im_client
+    controller.get_im_client_for_context = lambda _ctx: im_client
+    controller.agent_service = SimpleNamespace(
+        agents={"codex": object(), "claude": object()},
+        default_agent="codex",
+        _turn_gates={},
+        handle_stop=capture_stop,
+    )
+    controller._get_session_key = lambda ctx: build_context_session_key(ctx, platform="telegram")
+    controller.get_cwd = lambda ctx: resolve_agent_run_target(
+        ctx, controller=controller, create_session=False
+    ).workdir
+    controller.resolve_agent_run_target = lambda ctx, base_session_id=None, source="human", create_session=True: (
+        resolve_agent_run_target(
+            ctx,
+            controller=controller,
+            base_session_id=base_session_id,
+            source=source,
+            create_session=create_session,
+        )
+    )
+    controller.resolve_agent_for_context = lambda ctx: (
+        ((ctx.platform_specific or {}).get("agent_run_target") or {}).get("agent_backend") or "codex"
+    )
+
+    session_handler = SessionHandler.__new__(SessionHandler)
+    session_handler.controller = controller
+    session_handler.config = controller.config
+    session_handler.im_client = im_client
+    controller.session_handler = session_handler
+
+    ordinary = MessageContext(
+        user_id="U1",
+        channel_id="-1001",
+        thread_id=None,
+        message_id="50",
+        platform="telegram",
+        platform_specific={
+            "is_dm": False,
+            "chat_type": "supergroup",
+            "is_forum": False,
+            "is_topic_message": False,
+        },
+    )
+    sid = resolve_agent_run_target(
+        ordinary,
+        controller=controller,
+        base_session_id=session_handler.get_base_session_id(ordinary),
+    ).agent_session_id
+    assert sid
+    with engine.begin() as conn:
+        conn.execute(
+            agent_sessions.update()
+            .where(agent_sessions.c.id == sid)
+            .values(workdir=str(pinned_dir), agent_backend="claude", agent_variant="claude")
+        )
+    before_snapshot = _db_session_snapshot(engine)
+
+    # Fresh /stop with quota switch OFF and a distinct message_id must preserve
+    # the channel anchor so it hits the pinned workdir/backend without creating a row.
+    slash_ctx = MessageContext(
+        user_id="U1",
+        channel_id="-1001",
+        thread_id=None,
+        message_id="999",
+        platform="telegram",
+        platform_specific={
+            "is_dm": False,
+            "chat_type": "supergroup",
+            "is_forum": False,
+            "is_topic_message": False,
+        },
+    )
+    cmd_handler = CommandHandlers.__new__(CommandHandlers)
+    cmd_handler.controller = controller
+    cmd_handler.config = controller.config
+    cmd_handler.im_client = im_client
+    cmd_handler._skip_bot_room = AsyncMock(return_value=False)
+
+    assert await cmd_handler.handle_im_stop(slash_ctx) is True
+    assert len(stop_requests) == 1
+    agent_name, request = stop_requests[0]
+    assert agent_name == "claude"
+    assert request.base_session_id == "telegram_-1001"
+    assert request.working_path == str(pinned_dir)
+    assert request.composite_session_id == f"telegram_-1001:{pinned_dir}"
+    assert _db_session_snapshot(engine) == before_snapshot
