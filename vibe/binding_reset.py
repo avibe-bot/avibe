@@ -242,7 +242,7 @@ def _advance(record, *, open_source=None):
     from storage.models import (instance_address_clearings, instance_address_clearing_receipts,
                                 mail_addresses, mail_changes, mail_decisions, mail_held, mail_open_limits, mail_outbox,
                                 mail_peer_refs, mail_pins, mail_retired_keys,
-                                remote_access_authorizations, remote_device_sessions)
+                                remote_access_authorizations, remote_device_sessions, state_meta)
     from sqlalchemy import select
     from storage.db import get_cached_sqlite_engine
     from storage.importer import ensure_sqlite_state
@@ -267,6 +267,7 @@ def _advance(record, *, open_source=None):
         with get_cached_sqlite_engine().begin() as conn:
             generations = set(conn.scalars(select(remote_device_sessions.c.binding).distinct()))
             conn.execute(remote_access_authorizations.delete())
+            conn.execute(state_meta.delete().filter_by(key="mail.exchange"))
             # A new pairing must not inherit correspondents, wire references,
             # delivery work or replay decisions. Already admitted mail stays.
             # Keep a detached receipt with the local history, never an address,
