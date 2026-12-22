@@ -1113,6 +1113,8 @@ class WeChatBotTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_startup_does_not_emit_false_session_warning_or_call_non_ilink_urls(self):
         captured_urls: list[str] = []
+        requests = []
+        closed = []
 
         class _Response:
             ok = True
@@ -1138,9 +1140,11 @@ class WeChatBotTests(unittest.IsolatedAsyncioTestCase):
                 return self
 
             async def __aexit__(self, exc_type, exc, tb):
+                closed.append(self)
                 return False
 
             def post(self, url, *args, **kwargs):
+                requests.append((self, kwargs.get("timeout")))
                 captured_urls.append(str(url))
                 return _Response()
 
@@ -1170,7 +1174,12 @@ class WeChatBotTests(unittest.IsolatedAsyncioTestCase):
             any("session health is reported by the first poll" in message for message in messages),
             messages,
         )
-        self.assertTrue(captured_urls, "startup should still use real iLink endpoints")
+        self.assertEqual([url.rsplit("/", 1)[1] for url in captured_urls], ["notifystart", "notifystop"])
+        (start, start_timeout), (stop, stop_timeout) = requests
+        self.assertIs(start, stop)
+        self.assertEqual(closed.count(stop), 1)
+        self.assertEqual(start_timeout.total, 10)
+        self.assertEqual(stop_timeout.total, 1.5)
         for url in captured_urls:
             self.assertIn("/ilink/bot/", url, url)
             self.assertNotIn("getLoginStatus", url)

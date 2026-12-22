@@ -76,6 +76,7 @@ class MigrationImportReport:
     counts: dict[str, int] = field(default_factory=dict)
     backup_attempt_id: str | None = None
     direct_backup_edge: DirectBackupEdge | None = None
+    schema_check: str = "probe"
 
 
 _ordinary_miss: ContextVar[tuple[Path, tuple[int, int] | None] | None] = ContextVar('ordinary_miss', default=None)
@@ -405,7 +406,10 @@ def repair_sqlite_state(
             # proved there was no importer work on its preflight snapshot. An omitted epoch-3
             # copy may short-circuit ONLY with that independent completion proof.
             # Pending importer work below must still run exactly as before.
-            report = MigrationImportReport(db_path=target_db, imported=False, direct_backup_edge=decision.direct_backup_edge)
+            report = MigrationImportReport(
+                db_path=target_db, imported=False, direct_backup_edge=decision.direct_backup_edge,
+                schema_check=decision.schema_check,
+            )
             with _ensured_lock:
                 _remember_ensure(ensured_key, report)
             return report
@@ -482,8 +486,7 @@ def repair_sqlite_state(
             engine.dispose()
         if report is None:
             raise RuntimeError("SQLite state initialization completed without a report")
-        if decision.direct_backup_edge is not None:
-            report = replace(report, direct_backup_edge=decision.direct_backup_edge)
+        report = replace(report, direct_backup_edge=decision.direct_backup_edge, schema_check=decision.schema_check)
         if not decision.backup_omitted:
             try:
                 complete_sqlite_backup_validation(target_db, backup_attempt)

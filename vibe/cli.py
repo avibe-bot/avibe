@@ -13148,6 +13148,10 @@ _CLI_MAINTENANCE_LOCK_HELD_MESSAGE = (
 )
 
 
+class _ServiceExitedDuringStart(RuntimeError):
+    """The service exited during the readiness wait, after launch."""
+
+
 def cmd_start(
     *,
     open_browser: bool | None = None,
@@ -13352,11 +13356,7 @@ def cmd_start(
         else:
             detail = runtime.service_exited_detail(service_pid)
             runtime.write_status("error", detail, service_pid, ui_pid)
-            failure = runtime.service_start_failure(service_pid)
-            raise RuntimeError(
-                failure["detail"] if failure
-                else f"Vibe service process pid={service_pid} exited before acquiring the service lock"
-            )
+            raise _ServiceExitedDuringStart(detail)
 
         ui_url = _local_ui_url(config)
 
@@ -19475,7 +19475,12 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
                 start_kwargs["desktop_receipt_version"] = args.desktop_receipt_version
             if args.desktop_ready_timeout is not None:
                 start_kwargs["desktop_ready_timeout"] = args.desktop_ready_timeout
-        sys.exit(cmd_start(**start_kwargs))
+        try:
+            sys.exit(cmd_start(**start_kwargs))
+        except _ServiceExitedDuringStart as exc:
+            # cmd_start has already rolled back both children it owned.
+            print(exc, file=sys.stderr)
+            sys.exit(1)
     if args.command == "desktop" and args.desktop_command == "endpoint":
         sys.exit(cmd_desktop_endpoint())
     if args.command == "desktop" and args.desktop_command == "remove-backends":

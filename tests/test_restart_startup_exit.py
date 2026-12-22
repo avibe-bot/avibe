@@ -835,7 +835,7 @@ def test_worker_lazy_import_static_guard_rejects_unpreloaded_import(tmp_path):
     ), violations
 
 
-@pytest.mark.parametrize("module", ["core.controller", "vibe.ui_server"])
+@pytest.mark.parametrize("module", ["core.controller", "vibe.ui_server", "modules.im.wechat"])
 def test_optional_imports_are_cold_until_first_use(tmp_path, module):
     _child(tmp_path, """
         __import__(sys.argv[2])
@@ -847,6 +847,9 @@ def test_optional_imports_are_cold_until_first_use(tmp_path, module):
             assert ANTIGRAVITY_AUTH_MODES is auth.ANTIGRAVITY_AUTH_MODES
             assert resolve_antigravity_cli_path is auth.resolve_antigravity_cli_path
             from core.audio_asr import aiohttp
+            assert aiohttp is sys.modules['aiohttp']
+        elif sys.argv[2] == 'modules.im.wechat':
+            from modules.im.wechat_api import aiohttp
             assert aiohttp is sys.modules['aiohttp']
         else:
             from vibe.ui_server import ClientSession
@@ -940,6 +943,21 @@ def test_locked_head_does_not_retry_or_load_alembic(tmp_path, sqlite_db_factory)
                     raise AssertionError('admitted exclusively locked database')
                 assert calls.call_count == 1, calls.call_count
                 assert 'alembic' not in sys.modules
+    """, str(db))
+
+
+def test_registry_repair_reports_schema_check(tmp_path, sqlite_db_factory):
+    db = sqlite_db_factory(tmp_path / 'current.sqlite')
+    _child(tmp_path, """
+        from pathlib import Path
+        from storage.importer import repair_sqlite_state
+        path = Path(sys.argv[2])
+        report = repair_sqlite_state(db_path=path, state_dir=path.parent, include_counts=False)
+        assert report.schema_check == 'installed_head'
+        assert 'alembic' not in sys.modules
+        import alembic
+        report = repair_sqlite_state(db_path=path, state_dir=path.parent, include_counts=False)
+        assert report.schema_check == 'alembic'
     """, str(db))
 
 
