@@ -13,6 +13,8 @@ from config.v2_config import V2Config
 from core import private_fs
 from storage.db import get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state
+from tests.test_pairing_recovery import pairing_host as pairing_host
+from tests.test_private_fs import restore_windows_inheritance, widen
 from tests.ui_server_test_helpers import _save_config
 from vibe import binding_admission, mail_custody as custody, mail_identity as identity
 
@@ -23,11 +25,7 @@ def _slot(origin, instance, index):
 
 
 @pytest.fixture
-def paired(tmp_path, monkeypatch):
-    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
-    config = _save_config(tmp_path, paired=True)
-    ensure_sqlite_state()
-    assert identity.mail_key_path() == tmp_path / "state/mail-key.json"
+def synthetic_slots(monkeypatch, tmp_path):
     generated = []
 
     def provision(path, *, backend_origin, instance_id):
@@ -37,11 +35,59 @@ def paired(tmp_path, monkeypatch):
 
     monkeypatch.setattr(custody, "provision", provision)
     monkeypatch.setattr(custody, "prepare_verified_avault_launch", lambda **kw: pytest.fail("unexpected helper"))
-    return config, generated
+    try:
+        yield generated
+    finally:
+        restore_windows_inheritance(tmp_path)
+
+
+@pytest.fixture
+def paired(tmp_path, monkeypatch, synthetic_slots):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    config = _save_config(tmp_path, paired=True)
+    ensure_sqlite_state()
+    assert identity.mail_key_path() == tmp_path / "state/mail-key.json"
+    return config, synthetic_slots
 
 
 def _installed():
     return identity.install_candidate(identity.create_candidate())
+
+
+@pytest.mark.parametrize("state", ["current", "candidate", "cleared"])
+def test_real_pair_to_different_instance_requires_consent_only_for_nonempty_slots(pairing_host, synthetic_slots, state):
+    from vibe import remote_access
+
+    assert remote_access.pair("key_A", "https://backend.test")["ok"]
+    old = identity.create_candidate() if state == "candidate" else _installed()
+    assert old.scope.instance_id == "inst_A"
+    if state == "cleared":
+        identity.clear_current(old)
+    path = identity.mail_key_path()
+    before = path.read_bytes()
+    assert remote_access.pair("key_B", "https://backend.test")["ok"]
+    if state == "cleared":
+        live = identity.read_snapshot()
+        with pytest.raises(identity.MailStateConflictError):
+            identity.retire_foreign_slot()
+        assert path.read_bytes() == before
+    else:
+        for action in (identity.read_snapshot, identity.create_candidate):
+            with pytest.raises(identity.MailForeignSlotError) as exc:
+                action()
+            assert synthetic_slots[0].sealed_slot not in repr(exc.value)
+        with pytest.raises(identity.MailStateConflictError):
+            identity.clear_current(old)
+        assert path.read_bytes() == before and len(synthetic_slots) == 1
+        live = identity.retire_foreign_slot()
+        assert live == identity.read_snapshot()
+        assert json.loads(path.read_bytes())["instance_id"] == "inst_B"
+    assert live.scope.instance_id == "inst_B" and live.current is live.candidate is None
+    pending = identity.create_candidate()
+    assert pending.candidate.instance_id == "inst_B" and pending.current is None
+    with pytest.raises(identity.MailStateConflictError):
+        identity.retire_foreign_slot()
+    assert identity.read_snapshot() == pending
 
 
 def test_candidate_lifecycle_never_persists_proof_or_replaces_on_unresolved_outcome(paired, monkeypatch):
@@ -150,7 +196,7 @@ def test_repair_fences_old_users_but_preserves_slot(paired, field):
     with pytest.raises(identity.MailStateConflictError):
         identity.clear_current(active)
     with pytest.raises(identity.MailStateConflictError):
-        identity.open_letter(active, addressed_key_id=active.current.key_id, config=config)
+        identity.open_letter(active, addressed_key_id=active.current.key_id, letter=None, config=config)
     after = identity.read_snapshot()
     assert after.current == active.current and after.revision != active.revision
     assert after.scope != active.scope and identity.mail_key_path().read_bytes() == before
@@ -187,14 +233,20 @@ def test_retirement_and_reset_refuse_admission_before_provision(paired):
     assert not generated and not identity.mail_key_path().exists()
 
 
+def _symlink(link, target, *, directory=False):
+    try:
+        link.symlink_to(target, target_is_directory=directory)
+    except OSError as error:
+        if getattr(error, "winerror", None) == 1314:
+            pytest.skip("Windows symlink privilege unavailable")
+        raise
+
+
 def test_symlink_lock_is_not_opened_or_truncated(paired, tmp_path):
     _, generated = paired
     target = tmp_path / "unrelated"
     target.write_bytes(b"untouched")
-    try:
-        identity.mail_key_path().with_suffix(".lock").symlink_to(target)
-    except OSError:
-        pytest.skip("symlinks unavailable")
+    _symlink(identity.mail_key_path().with_suffix(".lock"), target)
     with pytest.raises(identity.MailIdentityUnavailableError):
         identity.create_candidate()
     assert target.read_bytes() == b"untouched" and not generated
@@ -247,6 +299,24 @@ def test_attest_and_seal_discard_an_inflight_result_on_slot_change(paired, monke
                              letter_id="aabbccdd-1234-4e56-9a87-0123456789ab", content=b"synthetic")
 
 
+def test_identity_requires_one_explicit_letter_before_invoking_custody(paired, monkeypatch):
+    active = _installed()
+    calls = []
+
+    def open_letter(*args, **kwargs):
+        calls.append(kwargs)
+        return custody.MailOpenRejected()
+
+    monkeypatch.setattr(custody, "open_letter", open_letter)
+    for arguments in ({}, {"letter": None, "raw_letter_json": "null"}, {"raw_letter_json": bytearray()},
+                      {"raw_letter_json": memoryview(b"{}")}, {"raw_letter_json": {}}):
+        with pytest.raises(TypeError):
+            identity.open_letter(active, addressed_key_id=active.current.key_id, **arguments)
+    assert not calls
+    assert identity.open_letter(active, addressed_key_id=active.current.key_id, letter=None) == custody.MailOpenRejected()
+    assert calls[0]["letter"] is None
+
+
 @pytest.mark.parametrize("change", ["rotate", "reset", "epoch"])
 def test_open_only_current_and_withhold_both_content_and_disposition_on_change(paired, monkeypatch, change):
     config, _ = paired
@@ -269,30 +339,28 @@ def test_open_only_current_and_withhold_both_content_and_disposition_on_change(p
     monkeypatch.setattr(custody, "open_letter", open_letter)
     for key in (pending.candidate.key_id, None):
         with pytest.raises(custody.MailAddressingMismatchError):
-            identity.open_letter(pending, addressed_key_id=key)
+            identity.open_letter(pending, addressed_key_id=key, letter=None)
     assert not calls
     with pytest.raises(identity.MailStateConflictError):
-        identity.open_letter(pending, addressed_key_id=pending.current.key_id)
+        identity.open_letter(pending, addressed_key_id=pending.current.key_id, letter=None)
     assert calls == [pending.current]
 
 
 @pytest.mark.parametrize("damage", ["corrupt", "large", "duplicate", "missing", "proof", "slot_proof", "loose",
-                                    "symlink", "duplicate_id", "bad_schema", "bad_slot", "other_origin", "other_id"])
+                                    "symlink", "hardlink", "duplicate_id", "bad_schema", "bad_slot", "other_origin",
+                                    "other_id", "file_origin", "file_id", "foreign_bad_slot", "foreign_invalid_origin"])
 def test_invalid_snapshots_are_never_treated_as_uninitialized(paired, damage):
     _, generated = paired
     active = _installed()
     path = identity.mail_key_path()
     data = json.loads(path.read_bytes())
     if damage == "loose":
-        if os.name == "nt":
-            pytest.skip("POSIX mode")
-        path.chmod(0o644)
+        widen(path)
     elif damage == "symlink":
         moved = path.rename(path.with_suffix(".old"))
-        try:
-            path.symlink_to(moved)
-        except OSError:
-            pytest.skip("symlinks unavailable")
+        _symlink(path, moved)
+    elif damage == "hardlink":
+        os.link(path, path.with_suffix(".link"))
     elif damage == "large":
         path.write_bytes(path.read_bytes().ljust(16_385))
     elif damage == "corrupt":
@@ -316,9 +384,74 @@ def test_invalid_snapshots_are_never_treated_as_uninitialized(paired, damage):
             data["current"]["backend_origin"] = "https://other.test"
         elif damage == "other_id":
             data["current"]["instance_id"] = "other"
+        elif damage == "file_origin":
+            data["backend_origin"] = "https://other.test"
+        elif damage == "file_id":
+            data["instance_id"] = "other"
+        elif damage == "foreign_bad_slot":
+            data["instance_id"] = data["current"]["instance_id"] = "other"
+            data["current"]["sealed_slot"] = "invalid"
+        elif damage == "foreign_invalid_origin":
+            data.update(backend_origin="https://BAD.test", current=None)
         path.write_text(json.dumps(data))
     before = path.read_bytes()
-    for operation in (identity.read_snapshot, identity.create_candidate):
+    for operation in (identity.read_snapshot, identity.create_candidate, identity.retire_foreign_slot):
+        with pytest.raises(identity.MailIdentityUnavailableError) as exc:
+            operation()
+        assert type(exc.value) is identity.MailIdentityUnavailableError
+    assert path.read_bytes() == before and len(generated) == 1
+
+
+def test_symlinked_state_directory_is_not_a_mail_store(paired, tmp_path, monkeypatch):
+    _installed()
+    link = tmp_path / "redirected-state"
+    _symlink(link, identity.mail_key_path().parent, directory=True)
+    monkeypatch.setattr(identity, "get_state_dir", lambda: link)
+    for operation in (identity.read_snapshot, identity.create_candidate, identity.retire_foreign_slot):
         with pytest.raises(identity.MailIdentityUnavailableError):
             operation()
-    assert path.read_bytes() == before and len(generated) == 1
+
+
+def test_inode_swap_between_lstat_and_open_is_rejected(paired, monkeypatch):
+    _installed()
+    path = identity.mail_key_path()
+    replacement = path.rename(path.with_suffix(".other"))
+    _installed()
+    private = identity._private
+
+    def swap(target, info, fd=None):
+        ok = private(target, info, fd)
+        if fd is None:
+            replacement.replace(path)
+        return ok
+
+    monkeypatch.setattr(identity, "_private", swap)
+    with pytest.raises(identity.MailIdentityUnavailableError):
+        identity.read_snapshot()
+    assert not replacement.exists()
+
+
+@pytest.mark.parametrize("foreign", [False, True])
+def test_publication_rechecks_exact_bytes_after_staging(paired, monkeypatch, foreign):
+    config, _ = paired
+    active = _installed()
+    if foreign:
+        config.remote_access.vibe_cloud.instance_id = "new-instance"
+        config.save()
+    path = identity.mail_key_path()
+    changed = path.read_bytes() + b" "  # equivalent decoded state, different snapshot
+    fsync = os.fsync
+
+    def race(fd):
+        fsync(fd)
+        if list(path.parent.glob(".mail-key.json.*.tmp")):
+            path.write_bytes(changed)
+
+    monkeypatch.setattr(os, "fsync", race)
+    with pytest.raises(identity.MailStateConflictError):
+        if foreign:
+            identity.retire_foreign_slot()
+        else:
+            identity.clear_current(active)
+    assert path.read_bytes() == changed
+    assert not list(path.parent.glob(".mail-key.json.*.tmp"))

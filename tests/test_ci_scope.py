@@ -3355,6 +3355,21 @@ def test_macos_native_checks_consolidation_routing_isolation_and_fail_closed_val
     )
 
 
+def test_mail_paths_select_native_windows_custody_without_browser_proofs():
+    from scripts.ci_fast_pr import LINUX, selected
+
+    steps = workflow()["jobs"]["windows-control-ipc"]["steps"]
+    command = "python -m pytest tests/test_mail_custody.py tests/test_mail_identity.py -q -ra"
+    assert any(step.get("run") == command and not step.get("if") and not step.get("continue-on-error")
+               for step in steps)
+    for path in ("vibe/mail_custody.py", "vibe/mail_identity.py", "tests/test_mail_custody.py",
+                 "tests/test_mail_identity.py", "tests/fixtures/avault/mail_v1.json"):
+        _, jobs = selected(scope(path))
+        assert jobs - LINUX == {"windows-control-ipc"}, path
+        assert "build-linux-artifacts" in jobs, path
+        assert make_plan("PR", scope(path))["jobs"]["windows-control-ipc"] == "run", path
+
+
 def test_windows_startup_preload_paths_dispatch_windows_control_ipc_and_run_guard():
     """Startup preload guard runs in windows-control-ipc and is triggered by main/system_secrets/test edits."""
     from scripts.ci_fast_pr import LINUX, WINDOWS_STARTUP_PRELOAD_PATHS, selected

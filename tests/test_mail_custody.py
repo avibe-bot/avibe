@@ -125,10 +125,39 @@ def test_closed_requests_and_non_open_replies(wire):
         with pytest.raises(mail.MailCustodyError):
             _seal()
     count = len(wire.requests)
-    for content in (b"", bytes(65_537), "text"):
-        with pytest.raises(mail.MailCustodyError):
-            _seal(content)
+    with pytest.raises(mail.MailCustodyError):
+        _seal("text")
     assert len(wire.requests) == count
+
+
+def test_instance_content_limit_applies_in_both_directions(wire):
+    content = bytes(49_152)
+    sealed = mail.encode_field(bytes(65_536 + 48))
+    wire.reply = json.dumps({"sealed": sealed}).encode()
+    assert _seal(content) == sealed
+    for size in (0, 49_153):
+        with pytest.raises(mail.MailCustodyError):
+            _seal(bytes(size))
+    assert len(wire.requests) == 1
+    for size in (0, 49_152, 49_153):
+        reply = {**_DATA["letters"][0]["open"], "content": mail.encode_field(bytes(size))}
+        wire.reply = json.dumps(reply).encode()
+        result = _open(letter=_LETTER)
+        if size == 49_152:
+            assert isinstance(result, mail.MailOpenOpened) and result.content == content
+        else:
+            assert result == mail.MailOpenUnavailable()
+
+
+def test_open_requires_one_explicit_input(wire):
+    for arguments in ({}, {"letter": None, "raw_letter_json": "null"},
+                      {"raw_letter_json": bytearray()}, {"raw_letter_json": memoryview(b"{}")},
+                      {"raw_letter_json": _LETTER}):
+        with pytest.raises(TypeError):
+            _open(**arguments)
+    assert not wire.requests
+    assert _open(letter=None) == mail.MailOpenRejected()
+    assert wire.requests[-1][1]["letter"] is None
 
 
 def test_preflight_rebuilds_only_the_two_fields_and_never_forwards_raw_json(wire):
@@ -149,9 +178,9 @@ def test_preflight_rebuilds_only_the_two_fields_and_never_forwards_raw_json(wire
         assert mail.filter_untrusted_letter(item) is None
         assert _open(letter=item) == mail.MailOpenRejected()
         assert wire.requests[-1] == ("open", {"slot": _SLOT.to_wire(), "letter": None})
-    # Even if an earlier parser lost the duplicate, the raw letter is authoritative.
+    # Use raw JSON to retain duplicate detection through the adapter.
     duplicate = json.dumps(_LETTER)[:-1] + ',"sealed":"abc"}'
-    assert _open(letter=_LETTER, raw_letter_json=duplicate.encode()) == mail.MailOpenRejected()
+    assert _open(raw_letter_json=duplicate.encode()) == mail.MailOpenRejected()
     assert wire.requests[-1][1]["letter"] is None
 
 
@@ -174,21 +203,20 @@ def test_only_exact_opened_or_rejected_reply_is_a_decision(wire):
         assert mail.encode_field(result.content) == reply["content"]
     for change in ({"kind": True}, {"kind": 1.0}, {"kind": 3}, {"kind": 2}, {"sender_id": _SLOT.instance_id},
                    {"sender_id": "smtp.avibe.email"}, {"sender_seal_key": None}, {"sender_key_id": "?"},
-                   {"sender_sign_key": "AA"}, {"content": "AB"}, {"content": ""}, {"extra": "x"},
-                   {"content": mail.encode_field(bytes(65_537))}, {"status": "rejected"}):
+                   {"sender_sign_key": "AA"}, {"content": "AB"}, {"extra": "x"}, {"status": "rejected"}):
         wire.reply = json.dumps({**one, **change}).encode()
-        assert _open() == mail.MailOpenUnavailable()
+        assert _open(letter=None) == mail.MailOpenUnavailable()
     for change in ({"sender_id": "other"}, {"sender_seal_key": one["sender_seal_key"]},
                    {"content": mail.encode_field(bytes(1_048_577))}):
         wire.reply = json.dumps({**two, **change}).encode()
-        assert _open() == mail.MailOpenUnavailable()
+        assert _open(letter=None) == mail.MailOpenUnavailable()
     for reply in (b'{}', b'[]', b'{"status":"rejected","extra":0}', b'{"status":"opened"}', b'\xff',
                   b'{"status":"rejected","status":"rejected"}', b'{"status":"rejected"}{}', b'NaN', b'Infinity',
                   b'{"status":"rejected"}\n'):
         wire.reply = reply
-        assert _open() == mail.MailOpenUnavailable()
+        assert _open(letter=None) == mail.MailOpenUnavailable()
     wire.reply = json.dumps({**one, "content": mail.encode_field(_CANARY.encode())}).encode()
-    assert _CANARY not in repr(_open()) and _SLOT.sealed_slot not in repr(_SLOT)
+    assert _CANARY not in repr(_open(letter=None)) and _SLOT.sealed_slot not in repr(_SLOT)
 
 
 @pytest.mark.parametrize("failure", ["old", "unverified", "passphrase", "invalid_flags", "environment", "busy"])
@@ -212,7 +240,7 @@ def test_pre_launch_failures_are_not_letter_rejections(monkeypatch, helper, fail
         args = ["--store", "file-passphrase"] if failure == "passphrase" else ["--store", "file", "other"]
         monkeypatch.setattr(api, "_avault_store_args", lambda: args)
     try:
-        assert _open() == mail.MailOpenUnavailable()
+        assert _open(letter=None) == mail.MailOpenUnavailable()
         with pytest.raises(mail.MailCustodyError) as caught:
             _seal(_CANARY.encode())
         assert not caught.value.authorization_required and _CANARY not in str(caught.value)
@@ -244,7 +272,7 @@ def test_early_exit_during_large_write_reaps_and_preserves_authorization(monkeyp
     monkeypatch.setattr(subprocess, "Popen", start)
     assert _open(letter={"letter_id": _ID, "sealed": "A" * 1_485_547}) == mail.MailOpenUnavailable(exit_code == 77)
     with pytest.raises(mail.MailCustodyError) as caught:
-        _seal(_CANARY.encode() * 2400)
+        _seal(_CANARY.encode() * 2000)
     assert caught.value.authorization_required is (exit_code == 77)
     assert _CANARY not in repr(caught.value)
     assert len(children) == 2 and all(p.returncode == exit_code and p.stdin.closed and p.stdout.closed for p in children)
