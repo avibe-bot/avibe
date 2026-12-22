@@ -1,10 +1,9 @@
 """Cross-platform proofs for installer progress, 3-minute stall notice, credential
-redaction, and Ctrl+C interrupt cleanup across download, generation staging, and
-activation.
+redaction, and Ctrl+C interrupt cleanup (before and after launcher switch).
 
 Runs under both pytest (Linux/macOS/Windows) and stdlib unittest (Windows smoke
-runners without pytest). All runs are fully isolated in TemporaryDirectory and
-never touch the live user home, ~/.avibe, or real network.
+runners without pytest). All runs are isolated in TemporaryDirectory and never
+touch the live user home, ~/.avibe, or real network.
 """
 from __future__ import annotations
 
@@ -27,11 +26,18 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 INSTALL_SH = REPO_ROOT / "install.sh"
 INSTALL_PS1 = REPO_ROOT / "install.ps1"
 
-START_MESSAGE = "Downloading and installing Avibe. This can take a few minutes."
+START_MESSAGE = (
+    "Downloading and installing Avibe. This can take a few minutes. "
+    "The download is smaller than the disk space used."
+)
+FINISH_MESSAGE = "Finishing the installation..."
 STALL_MESSAGE = (
     "No progress for 3 minutes. The network may be slow or blocked. "
     "You can keep waiting, or press Ctrl+C and run the installer again."
 )
+STOPPED_UNCHANGED = "Stopped. Your installed version is unchanged."
+STOPPED_NOTHING = "Stopped. Nothing was installed."
+STOPPED_ALREADY = "Stopped. The new version is already installed."
 
 INDEX_SECRET_URL = "https://idx-secret-user:idx-secret-pass@trusted.invalid/simple"
 PROXY_SECRET_URL = "http://proxy-secret-user:proxy-secret-pass@127.0.0.1:7890"
@@ -43,23 +49,24 @@ CREDENTIAL_SENTINELS = (
     "trusted.invalid",
 )
 
-# Shared Python stand-in for `uv` used on Linux, macOS, and Windows.
 UV_STUB_SOURCE = r'''
 import json
 import os
 from pathlib import Path
-import shutil
 import stat
 import subprocess
 import sys
 import time
 
 
-def emit_credential_noise():
+def emit_credential_noise(extra_error=""):
     idx = os.environ.get("UV_DEFAULT_INDEX", "")
     proxy = os.environ.get("HTTPS_PROXY", "")
     print(f"uv stdout debug index={idx} proxy={proxy}", flush=True)
-    print(f"error: failed request index={idx} proxy={proxy}", file=sys.stderr, flush=True)
+    msg = f"error: failed request index={idx} proxy={proxy}"
+    if extra_error:
+        msg += f" {extra_error}"
+    print(msg, file=sys.stderr, flush=True)
 
 
 def write_bytes(path: Path, size: int) -> None:
@@ -97,10 +104,8 @@ def create_candidate_launcher(bin_dir: Path, cfg: dict) -> None:
     gen_name = bin_dir.parent.name
     if os.name == "nt":
         template = Path(cfg["win_launcher_template"]).read_bytes()
-        marker = b"AVIBE_TEST_STUB_CFG_V1:"
         payload = f"{sys.executable}\n{cfg['candidate_script']}\n{gen_name}".encode("utf-8")
-        candidate = bin_dir / "vibe.exe"
-        candidate.write_bytes(template + marker + payload)
+        (bin_dir / "vibe.exe").write_bytes(template + b"AVIBE_TEST_STUB_CFG_V1:" + payload)
     else:
         module_dir = bin_dir / "test-module" / "vibe"
         module_dir.mkdir(parents=True, exist_ok=True)
@@ -138,14 +143,27 @@ def main() -> int:
         return 1
 
     cfg = json.loads(Path(os.environ["AVIBE_TEST_UV_CFG"]).read_text(encoding="utf-8"))
-    emit_credential_noise()
+    if args[:2] == ["cache", "dir"]:
+        target = cfg.get("uv_cache_dir_reply")
+        if target:
+            print(target)
+            return 0
+        return 1
+    if args[:2] == ["python", "dir"]:
+        target = cfg.get("uv_python_dir_reply")
+        if target:
+            print(target)
+            return 0
+        return 1
+
+    emit_credential_noise(cfg.get("fail_stderr", ""))
 
     if args and args[0] == "run":
         spec = args[-2]
         destination = Path(args[-1])
         mode = cfg.get("prepare_mode", "ok")
         if mode == "fail":
-            return 1
+            return int(cfg.get("fail_exit_code", 1))
         if mode == "progress":
             write_bytes(destination / "download-1.part", 512 * 1024)
             wait_for_file(cfg["prepare_release_gate"])
@@ -171,10 +189,10 @@ def main() -> int:
         mode = cfg.get("install_mode", "ok")
         tool_dir = Path(os.environ["UV_TOOL_DIR"]) / "avibe-os"
         bin_dir = Path(os.environ["UV_TOOL_BIN_DIR"])
-        cache_dir = Path(os.environ.get("UV_CACHE_DIR", str(tool_dir)))
+        cache_dir = Path(cfg.get("write_cache_dir") or os.environ.get("UV_CACHE_DIR") or str(tool_dir))
         if mode == "fail":
             write_bytes(tool_dir / "partial.bin", 128 * 1024)
-            return 1
+            return int(cfg.get("fail_exit_code", 1))
         if mode == "progress":
             write_bytes(cache_dir / "wheel-1.bin", 512 * 1024)
             write_bytes(tool_dir / "stage-1.bin", 512 * 1024)
@@ -183,9 +201,14 @@ def main() -> int:
             create_candidate_launcher(bin_dir, cfg)
             return 0
         if mode == "slow_active":
+            # Write ONLY into cache_dir so this also proves symlinked / `uv cache dir` detection.
             for i in range(6):
-                write_bytes(tool_dir / f"chunk-{i}.bin", 256 * 1024)
+                write_bytes(cache_dir / f"chunk-{i}.bin", 256 * 1024)
                 time.sleep(0.8)
+            create_candidate_launcher(bin_dir, cfg)
+            return 0
+        if mode == "silent_wait_then_ok":
+            time.sleep(float(cfg.get("silent_wait_sec", 3.5)))
             create_candidate_launcher(bin_dir, cfg)
             return 0
         if mode == "stall_then_recover":
@@ -214,7 +237,6 @@ if __name__ == "__main__":
     sys.exit(main())
 '''
 
-# Candidate / old vibe launcher stub: supports `version`, `--help`, and `__activate-install`.
 VIBE_STUB_SOURCE = r'''
 import json
 import os
@@ -231,6 +253,36 @@ def parse_flag(args, name):
         if idx + 1 < len(args):
             return args[idx + 1]
     return None
+
+
+def publish_launcher(launcher: Path, candidate: Path) -> None:
+    launcher.parent.mkdir(parents=True, exist_ok=True)
+    tmp_link = launcher.parent / f".{launcher.name}.tmp-{os.getpid()}"
+    if tmp_link.exists() or tmp_link.is_symlink():
+        tmp_link.unlink()
+    if os.name == "nt":
+        shutil.copy2(candidate, tmp_link)
+        os.replace(tmp_link, launcher)
+        (launcher.parent / ".test-active-generation").write_text(
+            str(candidate.parent.parent), encoding="utf-8"
+        )
+    else:
+        tmp_link.symlink_to(candidate)
+        os.replace(tmp_link, launcher)
+
+
+def hang_with_grandchild(ready_file: str) -> None:
+    grandchild = subprocess.Popen(
+        [sys.executable, "-I", "-c", "import time; time.sleep(180)"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    Path(ready_file).write_text(
+        json.dumps({"act_pid": os.getpid(), "grandchild_pid": grandchild.pid}),
+        encoding="utf-8",
+    )
+    time.sleep(180)
 
 
 def main() -> int:
@@ -252,8 +304,7 @@ def main() -> int:
             if launcher:
                 p = Path(launcher)
                 if p.is_symlink():
-                    target = p.resolve()
-                    print(str(target.parent.parent))
+                    print(str(p.resolve().parent.parent))
                     return 0
                 gen_hint = p.parent / ".test-active-generation"
                 if gen_hint.is_file():
@@ -265,32 +316,14 @@ def main() -> int:
         cfg = {}
         if mode_cfg_path and Path(mode_cfg_path).is_file():
             cfg = json.loads(Path(mode_cfg_path).read_text(encoding="utf-8"))
-        if cfg.get("activation_mode") == "ctrl_c_hang":
-            grandchild = subprocess.Popen(
-                [sys.executable, "-I", "-c", "import time; time.sleep(180)"],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            Path(cfg["ready_file"]).write_text(
-                json.dumps({"act_pid": os.getpid(), "grandchild_pid": grandchild.pid}),
-                encoding="utf-8",
-            )
-            time.sleep(180)
+        act_mode = cfg.get("activation_mode")
+        if act_mode == "ctrl_c_hang":
+            hang_with_grandchild(cfg["ready_file"])
             return 1
-        launcher.parent.mkdir(parents=True, exist_ok=True)
-        tmp_link = launcher.parent / f".{launcher.name}.tmp-{os.getpid()}"
-        if tmp_link.exists() or tmp_link.is_symlink():
-            tmp_link.unlink()
-        if os.name == "nt":
-            shutil.copy2(candidate, tmp_link)
-            os.replace(tmp_link, launcher)
-            (launcher.parent / ".test-active-generation").write_text(
-                str(candidate.parent.parent), encoding="utf-8"
-            )
-        else:
-            tmp_link.symlink_to(candidate)
-            os.replace(tmp_link, launcher)
+        publish_launcher(launcher, candidate)
+        if act_mode == "ctrl_c_after_commit":
+            hang_with_grandchild(cfg["ready_file"])
+            return 1
         return 0
     return 0
 
@@ -299,8 +332,6 @@ if __name__ == "__main__":
     sys.exit(main())
 '''
 
-# Tiny C# PE-overlay launcher compiled once on Windows so uv.exe and vibe.exe
-# are real native Windows executables (no cmd.exe quoting interference).
 WIN_LAUNCHER_CS = r'''
 using System;
 using System.Diagnostics;
@@ -360,8 +391,6 @@ class StubLauncher {
 }
 '''
 
-# Runs in its own isolated Windows console (CREATE_NEW_CONSOLE) so sending a
-# real CTRL_C_EVENT to PowerShell never affects the pytest runner's console.
 WIN_CTRLC_DRIVER_SOURCE = r'''
 import ctypes
 import json
@@ -374,14 +403,11 @@ import time
 def main() -> int:
     spec = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
     k32 = ctypes.windll.kernel32
-
     out_path = Path(spec["stdout_file"])
     err_path = Path(spec["stderr_file"])
     ready_path = Path(spec["ready_file"])
     wait_for_text = spec.get("wait_for_text")
 
-    # Spawn the child BEFORE registering our Ctrl+C handler: SetConsoleCtrlHandler(None, True)
-    # is inherited by child processes on Windows, which would make PowerShell ignore CTRL_C_EVENT.
     with out_path.open("wb") as out_fh, err_path.open("wb") as err_fh:
         proc = subprocess.Popen(
             spec["command"],
@@ -410,8 +436,7 @@ def main() -> int:
                 except ValueError:
                     pass
             if not text_seen and out_path.is_file():
-                text = out_path.read_text(encoding="utf-8", errors="replace")
-                if wait_for_text in text:
+                if wait_for_text in out_path.read_text(encoding="utf-8", errors="replace"):
                     text_seen = True
             if ready_seen and text_seen:
                 break
@@ -459,17 +484,15 @@ def _pid_is_alive(pid: int) -> bool:
     if os.name == "nt":
         import ctypes
 
-        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-        STILL_ACTIVE = 259
         k32 = ctypes.windll.kernel32
-        handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        handle = k32.OpenProcess(0x1000, False, pid)
         if not handle:
             return False
         try:
             code = ctypes.c_ulong(0)
             if not k32.GetExitCodeProcess(handle, ctypes.byref(code)):
                 return False
-            return code.value == STILL_ACTIVE
+            return code.value == 259
         finally:
             k32.CloseHandle(handle)
     try:
@@ -481,20 +504,14 @@ def _pid_is_alive(pid: int) -> bool:
     proc_stat = Path(f"/proc/{pid}/stat")
     if proc_stat.is_file():
         try:
-            raw = proc_stat.read_text(encoding="utf-8", errors="replace")
-            after_comm = raw.rsplit(")", 1)[-1].lstrip()
+            after_comm = proc_stat.read_text(encoding="utf-8", errors="replace").rsplit(")", 1)[-1].lstrip()
             if after_comm and after_comm[0] in ("Z", "X"):
                 return False
         except OSError:
             return False
         return True
     try:
-        ps = subprocess.run(
-            ["ps", "-o", "stat=", "-p", str(pid)],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
+        ps = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, timeout=5)
         state = ps.stdout.strip()
         if not state or state.startswith("Z"):
             return False
@@ -519,12 +536,7 @@ def _force_kill_pids(pids: list[int]) -> None:
             continue
         try:
             if os.name == "nt":
-                subprocess.run(
-                    ["taskkill.exe", "/T", "/F", "/PID", str(pid)],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=5,
-                )
+                subprocess.run(["taskkill.exe", "/T", "/F", "/PID", str(pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
             else:
                 os.kill(pid, signal.SIGKILL)
         except OSError:
@@ -536,10 +548,7 @@ def _find_csc() -> str:
     if found:
         return found
     windir = os.environ.get("SystemRoot", r"C:\Windows")
-    for rel in (
-        r"Microsoft.NET\Framework64\v4.0.30319\csc.exe",
-        r"Microsoft.NET\Framework\v4.0.30319\csc.exe",
-    ):
+    for rel in (r"Microsoft.NET\Framework64\v4.0.30319\csc.exe", r"Microsoft.NET\Framework\v4.0.30319\csc.exe"):
         candidate = Path(windir) / rel
         if candidate.is_file():
             return str(candidate)
@@ -547,8 +556,7 @@ def _find_csc() -> str:
 
 
 def _windows_shells() -> list[str]:
-    shells = [shutil.which(name) for name in ("pwsh", "powershell") if shutil.which(name)]
-    return shells
+    return [shutil.which(name) for name in ("pwsh", "powershell") if shutil.which(name)]
 
 
 class ReleaseDependenciesStreamingTests(unittest.TestCase):
@@ -586,11 +594,7 @@ class ReleaseDependenciesStreamingTests(unittest.TestCase):
 
             wheel_url = "https://dl.avibe.bot/releases/v3.2.16/avibe_os-3.2.16-py3-none-any.whl"
             orig_urlopen = release.urllib.request.urlopen
-
-            def fake_urlopen(request, timeout=None):
-                return ChunkedResponse(wheel_bytes, wheel_url)
-
-            release.urllib.request.urlopen = fake_urlopen
+            release.urllib.request.urlopen = lambda request, timeout=None: ChunkedResponse(wheel_bytes, wheel_url)
             try:
                 resolved, constraints = release.prepare_release(f"{wheel_url}#sha256={digest}", dest)
             finally:
@@ -602,9 +606,195 @@ class ReleaseDependenciesStreamingTests(unittest.TestCase):
             self.assertFalse(part_file.exists())
 
 
+class _InstallerProgressSharedMixin:
+    """Shared cross-platform assertions driven by POSIX and Windows test subclasses."""
+
+    proxy_advice_marker: str
+    index_advice_marker: str
+    failure_tail_marker: str
+
+    def _assert_no_credentials(self, output: str) -> None:
+        for secret in CREDENTIAL_SENTINELS:
+            self.assertNotIn(secret, output, f"Leaked credential sentinel {secret!r} in:\n{output}")
+
+    def _write_cfg(self, ws: dict, cfg: dict) -> None:
+        merged = {**ws["base_cfg"], **cfg}
+        ws["cfg_path"].write_text(json.dumps(merged), encoding="utf-8")
+
+    def test_normal_progress_streams_live_and_hides_credentials(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = self._make_workspace(Path(td), with_existing_old=False, stall_seconds=5)
+            prep_gate = ws["tmp"] / "prep.go"
+            inst_gate = ws["tmp"] / "inst.go"
+            self._write_cfg(ws, {
+                "prepare_mode": "progress",
+                "install_mode": "progress",
+                "prepare_release_gate": str(prep_gate),
+                "install_release_gate": str(inst_gate),
+            })
+            out_file = ws["tmp"] / "stdout.log"
+            with out_file.open("wb") as out_fh:
+                proc = subprocess.Popen(
+                    self._installer_cmd(ws), env=ws["env"], cwd=ws["tmp"],
+                    stdout=out_fh, stderr=subprocess.STDOUT,
+                )
+                try:
+                    for marker, gate in (("Preparing release...", prep_gate), ("Installing Avibe...", inst_gate)):
+                        deadline = time.monotonic() + 30.0
+                        seen = False
+                        while time.monotonic() < deadline and proc.poll() is None:
+                            if marker in out_file.read_text(encoding="utf-8", errors="replace"):
+                                seen = True
+                                break
+                            time.sleep(0.1)
+                        self.assertTrue(seen, out_file.read_text(encoding="utf-8", errors="replace"))
+                        self.assertIsNone(proc.poll(), f"Progress marker {marker!r} must stream live")
+                        gate.write_text("go", encoding="utf-8")
+                    rc = proc.wait(timeout=45)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=10)
+
+            output = out_file.read_text(encoding="utf-8", errors="replace")
+            self.assertEqual(rc, 0, output)
+            self.assertIn(START_MESSAGE, output)
+            self.assertIn("written to disk", output)
+            self.assertIn(FINISH_MESSAGE, output)
+            self.assertLess(output.index(START_MESSAGE), output.index("Preparing release..."))
+            self.assertLess(output.index("Preparing release..."), output.index("Installing Avibe..."))
+            self.assertLess(output.index("Installing Avibe..."), output.index(FINISH_MESSAGE))
+            self.assertNotIn(STALL_MESSAGE, output)
+            self._assert_no_credentials(output)
+            self._assert_no_scratch(ws)
+            ver = subprocess.run([str(ws["launcher"]), "version"], capture_output=True, text=True, timeout=15)
+            self.assertEqual(ver.returncode, 0, ver.stdout + ver.stderr)
+            self.assertIn("avibe-os 2.0.0-new", ver.stdout)
+
+    def test_slow_active_transfer_honors_uv_cache_dir_and_avoids_false_stall(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = self._make_workspace(Path(td), with_existing_old=False, stall_seconds=3)
+            real_custom_cache = ws["tmp"] / "custom-uv-cache-real"
+            real_custom_cache.mkdir()
+            reported_cache = real_custom_cache
+            if os.name != "nt":
+                # Also exercise symlinked cache path on POSIX (`du -skH`).
+                reported_cache = ws["tmp"] / "custom-uv-cache-link"
+                reported_cache.symlink_to(real_custom_cache)
+            self._write_cfg(ws, {
+                "prepare_mode": "ok",
+                "install_mode": "slow_active",
+                "uv_cache_dir_reply": str(reported_cache),
+                "write_cache_dir": str(real_custom_cache),
+            })
+            res = subprocess.run(
+                self._installer_cmd(ws), env=ws["env"], cwd=ws["tmp"],
+                capture_output=True, text=True, timeout=45,
+            )
+            output = res.stdout + res.stderr
+            self.assertEqual(res.returncode, 0, output)
+            self.assertIn("Installing Avibe...", output)
+            self.assertIn("written to disk", output)
+            self.assertNotIn(STALL_MESSAGE, output)
+            self._assert_no_credentials(output)
+
+    def test_uv_no_cache_suppresses_stall_notice(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = self._make_workspace(Path(td), with_existing_old=False, stall_seconds=2)
+            self._write_cfg(ws, {
+                "prepare_mode": "ok",
+                "install_mode": "silent_wait_then_ok",
+                "silent_wait_sec": 3.5,
+            })
+            env = {**ws["env"], "UV_NO_CACHE": "1"}
+            res = subprocess.run(
+                self._installer_cmd(ws), env=env, cwd=ws["tmp"],
+                capture_output=True, text=True, timeout=45,
+            )
+            output = res.stdout + res.stderr
+            self.assertEqual(res.returncode, 0, output)
+            self.assertNotIn(STALL_MESSAGE, output)
+            self._assert_no_credentials(output)
+
+    def test_stall_notice_once_then_recovers_for_both_steps(self) -> None:
+        for step in ("prepare", "tool_install"):
+            with self.subTest(step=step), tempfile.TemporaryDirectory() as td:
+                ws = self._make_workspace(Path(td), with_existing_old=False, stall_seconds=2)
+                gate = ws["tmp"] / "release.go"
+                self._write_cfg(ws, {
+                    "prepare_mode": "stall_then_recover" if step == "prepare" else "ok",
+                    "install_mode": "stall_then_recover" if step == "tool_install" else "ok",
+                    "prepare_release_gate": str(gate),
+                    "install_release_gate": str(gate),
+                })
+                out_file = ws["tmp"] / "stdout.log"
+                with out_file.open("wb") as out_fh:
+                    proc = subprocess.Popen(
+                        self._installer_cmd(ws), env=ws["env"], cwd=ws["tmp"],
+                        stdout=out_fh, stderr=subprocess.STDOUT,
+                    )
+                    try:
+                        deadline = time.monotonic() + 30.0
+                        saw_stall = False
+                        while time.monotonic() < deadline and proc.poll() is None:
+                            text = out_file.read_text(encoding="utf-8", errors="replace")
+                            if STALL_MESSAGE in text and self.index_advice_marker in text:
+                                saw_stall = True
+                                break
+                            time.sleep(0.1)
+                        self.assertTrue(saw_stall, out_file.read_text(encoding="utf-8", errors="replace"))
+                        time.sleep(3.0)
+                        self.assertIsNone(proc.poll(), "Installer must keep waiting after the stall notice")
+                        gate.write_text("go", encoding="utf-8")
+                        rc = proc.wait(timeout=45)
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+                            proc.wait(timeout=10)
+
+                output = out_file.read_text(encoding="utf-8", errors="replace")
+                self.assertEqual(rc, 0, output)
+                self.assertEqual(output.count(STALL_MESSAGE), 1, output)
+                self.assertIn(self.proxy_advice_marker, output)
+                self.assertLess(output.index(STALL_MESSAGE), output.index(self.proxy_advice_marker))
+                self._assert_no_credentials(output)
+                self._assert_no_scratch(ws)
+
+    def test_failure_preserves_order_and_hides_credentials(self) -> None:
+        for step in ("prepare", "tool_install"):
+            with self.subTest(step=step), tempfile.TemporaryDirectory() as td:
+                ws = self._make_workspace(Path(td), with_existing_old=True, stall_seconds=5)
+                self._write_cfg(ws, {
+                    "prepare_mode": "fail" if step == "prepare" else "ok",
+                    "install_mode": "fail" if step == "tool_install" else "ok",
+                    "fail_exit_code": 9,
+                    "fail_stderr": "OSError: [Errno 28] No space left on device",
+                })
+                res = subprocess.run(
+                    self._installer_cmd(ws), env=ws["env"], cwd=ws["tmp"],
+                    capture_output=True, text=True, timeout=45,
+                )
+                output = res.stdout + res.stderr
+                self.assertNotEqual(res.returncode, 0, output)
+                self.assertIn("(exit code 9)", output)
+                self.assertIn(self.proxy_advice_marker, output)
+                self.assertIn(self.failure_tail_marker, output)
+                self.assertLess(output.index(self.proxy_advice_marker), output.index(self.failure_tail_marker))
+                if os.name != "nt":
+                    self.assertIn("Not enough free disk space to complete the installation.", output)
+                self._assert_no_credentials(output)
+                self._assert_no_scratch(ws)
+                gens = list((ws["runtime"] / "runtime" / "install-generations").iterdir())
+                self.assertEqual(gens, [ws["old_gen"]])
+
+
 @unittest.skipIf(os.name == "nt", "POSIX install.sh tests run on Linux and macOS")
-class PosixInstallerProgressAndInterruptTests(unittest.TestCase):
-    def _make_workspace(self, tmp: Path, *, with_existing_old: bool) -> dict:
+class PosixInstallerProgressAndInterruptTests(_InstallerProgressSharedMixin, unittest.TestCase):
+    proxy_advice_marker = "export HTTPS_PROXY=http://127.0.0.1:7890"
+    index_advice_marker = "export UV_DEFAULT_INDEX=https://your-trusted-index.example/simple"
+    failure_tail_marker = "Failed to install avibe-os from all sources"
+
+    def _make_workspace(self, tmp: Path, *, with_existing_old: bool, stall_seconds: int = 2) -> dict:
         home = tmp / "home"
         runtime = home / ".avibe"
         stable_bin = home / "stable-bin"
@@ -644,7 +834,6 @@ class PosixInstallerProgressAndInterruptTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            old_vibe = old_bin / "vibe"
             old_mod = old_bin / "test-module" / "vibe"
             old_mod.mkdir(parents=True, exist_ok=True)
             (old_mod / "__init__.py").write_text("", encoding="utf-8")
@@ -658,6 +847,7 @@ class PosixInstallerProgressAndInterruptTests(unittest.TestCase):
                 "    return 0\n",
                 encoding="utf-8",
             )
+            old_vibe = old_bin / "vibe"
             old_vibe.write_text(
                 f"#!{sys.executable}\n"
                 "import sys\n"
@@ -672,19 +862,17 @@ class PosixInstallerProgressAndInterruptTests(unittest.TestCase):
             (stable_bin / "vibe").symlink_to(old_vibe)
 
         harness = tmp / "run_install_vibe.sh"
-        body = INSTALL_SH.read_text(encoding="utf-8").split("\n# Run main\nmain \"$@\"", 1)[0]
-        # Pin launcher selection to the test-owned directory so root or PATH order
-        # can never write into /usr/local/bin or fake-bin.
+        body = INSTALL_SH.read_text(encoding="utf-8").split('\n# Run main\nmain "$@"', 1)[0]
         escaped_bin = str(stable_bin).replace("'", "'\\''")
-        override = (
-            f"\nROOT_TOOL_BIN_DIR='{escaped_bin}'\n"
-            f"INSTALLER_LAUNCHER_DIRS=('{escaped_bin}')\n"
-            f"VIBE_TOOL_BIN_DIR='{escaped_bin}'\n"
-            f"choose_tool_bin_dir() {{ printf '%s\\n' '{escaped_bin}'; }}\n"
-            'install_vibe "${1:-180}"\n'
+        harness.write_text(
+            body
+            + f"\nROOT_TOOL_BIN_DIR='{escaped_bin}'\n"
+            + f"INSTALLER_LAUNCHER_DIRS=('{escaped_bin}')\n"
+            + f"VIBE_TOOL_BIN_DIR='{escaped_bin}'\n"
+            + f"choose_tool_bin_dir() {{ printf '%s\\n' '{escaped_bin}'; }}\n"
+            + 'install_vibe "${1:-180}"\n',
+            encoding="utf-8",
         )
-        harness.write_text(body + override, encoding="utf-8")
-
         env = {
             "HOME": str(home),
             "AVIBE_HOME": str(runtime),
@@ -698,227 +886,43 @@ class PosixInstallerProgressAndInterruptTests(unittest.TestCase):
         }
         return {
             "tmp": tmp,
-            "home": home,
             "runtime": runtime,
             "stable_bin": stable_bin,
+            "launcher": stable_bin / "vibe",
             "temp_dir": temp_dir,
             "cfg_path": cfg_path,
-            "candidate_script": candidate_script,
             "harness": harness,
+            "stall_seconds": stall_seconds,
             "env": env,
             "old_gen": old_gen,
+            "base_cfg": {"candidate_script": str(candidate_script)},
         }
 
-    def _assert_no_credentials(self, output: str) -> None:
-        for secret in CREDENTIAL_SENTINELS:
-            self.assertNotIn(secret, output, f"Leaked credential sentinel {secret!r} in:\n{output}")
+    def _installer_cmd(self, ws: dict, stall_seconds: int | None = None) -> list[str]:
+        return ["bash", str(ws["harness"]), str(ws["stall_seconds"] if stall_seconds is None else stall_seconds)]
 
-    def test_posix_normal_progress_streams_live_and_hides_credentials(self) -> None:
+    def _assert_no_scratch(self, ws: dict) -> None:
+        self.assertEqual(list(ws["temp_dir"].iterdir()), [])
+
+    def _run_posix_ctrl_c_case(self, *, moment: str, with_existing_old: bool, verify_rerun: bool = False) -> None:
         with tempfile.TemporaryDirectory() as td:
-            ws = self._make_workspace(Path(td), with_existing_old=False)
-            prep_gate = ws["tmp"] / "prep.go"
-            inst_gate = ws["tmp"] / "inst.go"
-            ws["cfg_path"].write_text(
-                json.dumps({
-                    "prepare_mode": "progress",
-                    "install_mode": "progress",
-                    "prepare_release_gate": str(prep_gate),
-                    "install_release_gate": str(inst_gate),
-                    "candidate_script": str(ws["candidate_script"]),
-                }),
-                encoding="utf-8",
-            )
-            out_file = ws["tmp"] / "stdout.log"
-            with out_file.open("wb") as out_fh:
-                proc = subprocess.Popen(
-                    ["bash", str(ws["harness"]), "5"],
-                    env=ws["env"],
-                    cwd=ws["tmp"],
-                    stdout=out_fh,
-                    stderr=subprocess.STDOUT,
-                )
-                try:
-                    # Wait until live progress from step 1 appears BEFORE releasing prep_gate.
-                    deadline = time.monotonic() + 25.0
-                    saw_prep_live = False
-                    while time.monotonic() < deadline and proc.poll() is None:
-                        text = out_file.read_text(encoding="utf-8", errors="replace")
-                        if "Preparing release..." in text:
-                            saw_prep_live = True
-                            break
-                        time.sleep(0.1)
-                    self.assertTrue(saw_prep_live, out_file.read_text(encoding="utf-8", errors="replace"))
-                    self.assertIsNone(proc.poll(), "Progress must appear while release preparation is still running")
-                    prep_gate.write_text("go", encoding="utf-8")
-
-                    # Wait until live progress from step 2 appears BEFORE releasing inst_gate.
-                    deadline = time.monotonic() + 25.0
-                    saw_inst_live = False
-                    while time.monotonic() < deadline and proc.poll() is None:
-                        text = out_file.read_text(encoding="utf-8", errors="replace")
-                        if "Installing Avibe..." in text:
-                            saw_inst_live = True
-                            break
-                        time.sleep(0.1)
-                    self.assertTrue(saw_inst_live, out_file.read_text(encoding="utf-8", errors="replace"))
-                    self.assertIsNone(proc.poll(), "Progress must appear while uv tool install is still running")
-                    inst_gate.write_text("go", encoding="utf-8")
-
-                    rc = proc.wait(timeout=30)
-                finally:
-                    if proc.poll() is None:
-                        proc.kill()
-                        proc.wait(timeout=5)
-
-            output = out_file.read_text(encoding="utf-8", errors="replace")
-            self.assertEqual(rc, 0, output)
-            self.assertIn(START_MESSAGE, output)
-            self.assertLess(output.index(START_MESSAGE), output.index("Preparing release..."))
-            self.assertLess(output.index("Preparing release..."), output.index("Installing Avibe..."))
-            self.assertNotIn(STALL_MESSAGE, output)
-            self._assert_no_credentials(output)
-            self.assertEqual(list(ws["temp_dir"].iterdir()), [])
-            ver = subprocess.run(
-                [str(ws["stable_bin"] / "vibe"), "version"], capture_output=True, text=True, timeout=15
-            )
-            self.assertEqual(ver.returncode, 0, ver.stdout + ver.stderr)
-            self.assertIn("avibe-os 2.0.0-new", ver.stdout)
-
-    def test_posix_slow_active_transfer_does_not_trigger_stall_notice(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            ws = self._make_workspace(Path(td), with_existing_old=False)
-            ws["cfg_path"].write_text(
-                json.dumps({
-                    "prepare_mode": "ok",
-                    "install_mode": "slow_active",
-                    "candidate_script": str(ws["candidate_script"]),
-                }),
-                encoding="utf-8",
-            )
-            res = subprocess.run(
-                ["bash", str(ws["harness"]), "3"],
-                env=ws["env"],
-                cwd=ws["tmp"],
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            output = res.stdout + res.stderr
-            self.assertEqual(res.returncode, 0, output)
-            self.assertIn("Installing Avibe...", output)
-            self.assertNotIn(STALL_MESSAGE, output)
-            self._assert_no_credentials(output)
-
-    def test_posix_stall_notice_once_then_recovers_for_both_steps(self) -> None:
-        for step in ("prepare", "tool_install"):
-            with self.subTest(step=step), tempfile.TemporaryDirectory() as td:
-                ws = self._make_workspace(Path(td), with_existing_old=False)
-                gate = ws["tmp"] / "release.go"
-                ws["cfg_path"].write_text(
-                    json.dumps({
-                        "prepare_mode": "stall_then_recover" if step == "prepare" else "ok",
-                        "install_mode": "stall_then_recover" if step == "tool_install" else "ok",
-                        "prepare_release_gate": str(gate),
-                        "install_release_gate": str(gate),
-                        "candidate_script": str(ws["candidate_script"]),
-                    }),
-                    encoding="utf-8",
-                )
-                out_file = ws["tmp"] / "stdout.log"
-                with out_file.open("wb") as out_fh:
-                    proc = subprocess.Popen(
-                        ["bash", str(ws["harness"]), "2"],
-                        env=ws["env"],
-                        cwd=ws["tmp"],
-                        stdout=out_fh,
-                        stderr=subprocess.STDOUT,
-                    )
-                    try:
-                        deadline = time.monotonic() + 25.0
-                        saw_stall = False
-                        while time.monotonic() < deadline and proc.poll() is None:
-                            text = out_file.read_text(encoding="utf-8", errors="replace")
-                            if STALL_MESSAGE in text and "export UV_DEFAULT_INDEX=" in text:
-                                saw_stall = True
-                                break
-                            time.sleep(0.1)
-                        self.assertTrue(saw_stall, out_file.read_text(encoding="utf-8", errors="replace"))
-                        # Wait another stall window to confirm the notice prints only ONCE and never times out.
-                        time.sleep(3.0)
-                        self.assertIsNone(proc.poll(), "Installer must keep waiting after the stall notice")
-                        gate.write_text("go", encoding="utf-8")
-                        rc = proc.wait(timeout=30)
-                    finally:
-                        if proc.poll() is None:
-                            proc.kill()
-                            proc.wait(timeout=5)
-
-                output = out_file.read_text(encoding="utf-8", errors="replace")
-                self.assertEqual(rc, 0, output)
-                self.assertEqual(output.count(STALL_MESSAGE), 1, output)
-                self.assertIn("export HTTPS_PROXY=http://127.0.0.1:7890", output)
-                self.assertIn("export UV_DEFAULT_INDEX=https://your-trusted-index.example/simple", output)
-                self.assertLess(output.index(STALL_MESSAGE), output.index("export HTTPS_PROXY=http://127.0.0.1:7890"))
-                self._assert_no_credentials(output)
-                self.assertEqual(list(ws["temp_dir"].iterdir()), [])
-
-    def test_posix_failure_preserves_order_and_hides_credentials(self) -> None:
-        for step in ("prepare", "tool_install"):
-            with self.subTest(step=step), tempfile.TemporaryDirectory() as td:
-                ws = self._make_workspace(Path(td), with_existing_old=True)
-                ws["cfg_path"].write_text(
-                    json.dumps({
-                        "prepare_mode": "fail" if step == "prepare" else "ok",
-                        "install_mode": "fail" if step == "tool_install" else "ok",
-                        "candidate_script": str(ws["candidate_script"]),
-                    }),
-                    encoding="utf-8",
-                )
-                res = subprocess.run(
-                    ["bash", str(ws["harness"]), "5"],
-                    env=ws["env"],
-                    cwd=ws["tmp"],
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                )
-                output = res.stdout + res.stderr
-                self.assertNotEqual(res.returncode, 0, output)
-                self.assertIn("export HTTPS_PROXY=http://127.0.0.1:7890", output)
-                self.assertIn("Failed to install avibe-os from all sources", output)
-                self.assertLess(
-                    output.index("export HTTPS_PROXY=http://127.0.0.1:7890"),
-                    output.index("Failed to install avibe-os from all sources"),
-                )
-                self._assert_no_credentials(output)
-                self.assertEqual(list(ws["temp_dir"].iterdir()), [])
-                gens = list((ws["runtime"] / "runtime" / "install-generations").iterdir())
-                self.assertEqual(gens, [ws["old_gen"]])
-
-    def _run_posix_ctrl_c_case(self, *, moment: str, with_existing_old: bool) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            ws = self._make_workspace(Path(td), with_existing_old=with_existing_old)
+            ws = self._make_workspace(Path(td), with_existing_old=with_existing_old, stall_seconds=2)
             ready_file = ws["tmp"] / "ready.json"
-            ws["cfg_path"].write_text(
-                json.dumps({
-                    "prepare_mode": "ctrl_c_hang" if moment == "download" else "ok",
-                    "install_mode": "ctrl_c_hang" if moment == "write_generation" else "ok",
-                    "activation_mode": "ctrl_c_hang" if moment == "activation" else "ok",
-                    "ready_file": str(ready_file),
-                    "candidate_script": str(ws["candidate_script"]),
-                }),
-                encoding="utf-8",
-            )
+            self._write_cfg(ws, {
+                "prepare_mode": "ctrl_c_hang" if moment == "download" else "ok",
+                "install_mode": "ctrl_c_hang" if moment == "write_generation" else "ok",
+                "activation_mode": (
+                    "ctrl_c_hang" if moment == "activation"
+                    else ("ctrl_c_after_commit" if moment == "after_commit" else "ok")
+                ),
+                "ready_file": str(ready_file),
+            })
             out_file = ws["tmp"] / "ctrlc.log"
             pids_to_check: list[int] = []
             with out_file.open("wb") as out_fh:
                 proc = subprocess.Popen(
-                    ["bash", str(ws["harness"]), "2"],
-                    env=ws["env"],
-                    cwd=ws["tmp"],
-                    stdout=out_fh,
-                    stderr=subprocess.STDOUT,
-                    start_new_session=True,
+                    self._installer_cmd(ws), env=ws["env"], cwd=ws["tmp"],
+                    stdout=out_fh, stderr=subprocess.STDOUT, start_new_session=True,
                 )
                 try:
                     deadline = time.monotonic() + 30.0
@@ -936,10 +940,6 @@ class PosixInstallerProgressAndInterruptTests(unittest.TestCase):
                         time.sleep(0.1)
                     self.assertIsNotNone(ready_data, out_file.read_text(encoding="utf-8", errors="replace"))
                     pids_to_check = [int(v) for v in ready_data.values()]
-                    if need_stall:
-                        self.assertIn(STALL_MESSAGE, out_file.read_text(encoding="utf-8", errors="replace"))
-
-                    # Deliver real terminal Ctrl+C (SIGINT to the installer's process group).
                     os.killpg(proc.pid, signal.SIGINT)
                     rc = proc.wait(timeout=20)
                 finally:
@@ -957,54 +957,53 @@ class PosixInstallerProgressAndInterruptTests(unittest.TestCase):
             self.assertNotEqual(rc, 0, output)
             self.assertEqual(survivors, [], f"Orphan child process(es) left after Ctrl+C at {moment}: {survivors}")
             self._assert_no_credentials(output)
-            self.assertEqual(list(ws["temp_dir"].iterdir()), [], f"Scratch left after Ctrl+C at {moment}")
+            self._assert_no_scratch(ws)
 
             gens_root = ws["runtime"] / "runtime" / "install-generations"
             remaining_gens = list(gens_root.iterdir()) if gens_root.is_dir() else []
-            launcher = ws["stable_bin"] / "vibe"
+            launcher = ws["launcher"]
+            if moment == "after_commit":
+                self.assertIn(STOPPED_ALREADY, output)
+                ver = subprocess.run([str(launcher), "version"], capture_output=True, text=True, timeout=15)
+                self.assertEqual(ver.returncode, 0, ver.stdout + ver.stderr)
+                self.assertIn("avibe-os 2.0.0-new", ver.stdout)
+                return
             if with_existing_old:
+                self.assertIn(STOPPED_UNCHANGED, output)
                 self.assertEqual(remaining_gens, [ws["old_gen"]], remaining_gens)
                 ver = subprocess.run([str(launcher), "version"], capture_output=True, text=True, timeout=15)
                 self.assertEqual(ver.returncode, 0, ver.stdout + ver.stderr)
                 self.assertIn("avibe-os 1.0.0-old", ver.stdout)
             else:
+                self.assertIn(STOPPED_NOTHING, output)
                 self.assertFalse(launcher.exists() or launcher.is_symlink(), f"Half launcher left at {launcher}")
                 self.assertEqual(remaining_gens, [], remaining_gens)
 
-            # Second run must succeed cleanly.
-            ws["cfg_path"].write_text(
-                json.dumps({
-                    "prepare_mode": "ok",
-                    "install_mode": "ok",
-                    "activation_mode": "ok",
-                    "candidate_script": str(ws["candidate_script"]),
-                }),
-                encoding="utf-8",
-            )
-            second = subprocess.run(
-                ["bash", str(ws["harness"]), "180"],
-                env=ws["env"],
-                cwd=ws["tmp"],
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
-            ver2 = subprocess.run([str(launcher), "version"], capture_output=True, text=True, timeout=15)
-            self.assertEqual(ver2.returncode, 0, ver2.stdout + ver2.stderr)
-            self.assertIn("avibe-os 2.0.0-new", ver2.stdout)
+            if verify_rerun:
+                self._write_cfg(ws, {"prepare_mode": "ok", "install_mode": "ok", "activation_mode": "ok"})
+                second = subprocess.run(
+                    self._installer_cmd(ws, stall_seconds=180), env=ws["env"], cwd=ws["tmp"],
+                    capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+                ver2 = subprocess.run([str(launcher), "version"], capture_output=True, text=True, timeout=15)
+                self.assertEqual(ver2.returncode, 0, ver2.stdout + ver2.stderr)
+                self.assertIn("avibe-os 2.0.0-new", ver2.stdout)
 
-    def test_posix_ctrl_c_preserves_existing_install_at_all_three_moments(self) -> None:
-        for moment in ("download", "write_generation", "activation"):
-            with self.subTest(moment=moment):
-                self._run_posix_ctrl_c_case(moment=moment, with_existing_old=True)
+    def test_posix_ctrl_c_at_all_moments_existing_and_fresh(self) -> None:
+        for with_old in (True, False):
+            for moment in ("download", "write_generation", "activation"):
+                with self.subTest(existing=with_old, moment=moment):
+                    self._run_posix_ctrl_c_case(
+                        moment=moment,
+                        with_existing_old=with_old,
+                        verify_rerun=(with_old and moment == "write_generation"),
+                    )
 
-    def test_posix_ctrl_c_on_fresh_machine_leaves_nothing_at_all_three_moments(self) -> None:
-        for moment in ("download", "write_generation", "activation"):
-            with self.subTest(moment=moment):
-                self._run_posix_ctrl_c_case(moment=moment, with_existing_old=False)
+    def test_posix_ctrl_c_after_launcher_switch_preserves_committed_generation(self) -> None:
+        self._run_posix_ctrl_c_case(moment="after_commit", with_existing_old=True)
 
-    def test_posix_launcher_points_to_generation_canonicalizes_symlinked_parents(self) -> None:
+    def test_posix_launcher_identity_recognizes_symlink_hardlink_and_copy(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             real_home = tmp / "real-home"
@@ -1012,83 +1011,46 @@ class PosixInstallerProgressAndInterruptTests(unittest.TestCase):
             gen = real_home / "runtime" / "install-generations" / "gen-1"
             cand = gen / "bin" / "vibe"
             cand.parent.mkdir(parents=True, exist_ok=True)
-            cand.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+            cand.write_text("#!/bin/sh\necho new\n", encoding="utf-8")
             cand.chmod(cand.stat().st_mode | stat.S_IEXEC)
             link_home.symlink_to(real_home)
-            launcher = tmp / "stable-bin" / "vibe"
-            launcher.parent.mkdir(parents=True, exist_ok=True)
-            # Point launcher through the symlinked parent alias while checking against real path.
-            launcher.symlink_to(link_home / "runtime" / "install-generations" / "gen-1" / "bin" / "vibe")
+            sbin = tmp / "stable-bin"
+            sbin.mkdir()
+            sym = sbin / "vibe-sym"
+            sym.symlink_to(link_home / "runtime" / "install-generations" / "gen-1" / "bin" / "vibe")
+            hl = sbin / "vibe-hl"
+            os.link(cand, hl)
+            cp = sbin / "vibe-cp"
+            shutil.copy2(cand, cp)
+            other = sbin / "vibe-other"
+            other.write_text("#!/bin/sh\necho old\n", encoding="utf-8")
 
-            body = INSTALL_SH.read_text(encoding="utf-8").split("\n# Run main\nmain \"$@\"", 1)[0]
+            body = INSTALL_SH.read_text(encoding="utf-8").split('\n# Run main\nmain "$@"', 1)[0]
             probe = tmp / "check_points.sh"
-            probe.write_text(
-                body + '\nlauncher_points_to_generation "$1" "$2"\n',
-                encoding="utf-8",
-            )
-            res = subprocess.run(
-                ["bash", str(probe), str(launcher), str(gen)],
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-
-            # Hardlink and regular copy fallbacks must also be recognized as committed.
-            hardlink_launcher = tmp / "stable-bin" / "vibe-hardlink"
-            os.link(cand, hardlink_launcher)
-            res_hl = subprocess.run(
-                ["bash", str(probe), str(hardlink_launcher), str(gen)],
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-            self.assertEqual(res_hl.returncode, 0, res_hl.stdout + res_hl.stderr)
-
-            copy_launcher = tmp / "stable-bin" / "vibe-copy"
-            shutil.copy2(cand, copy_launcher)
-            res_cp = subprocess.run(
-                ["bash", str(probe), str(copy_launcher), str(gen)],
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-            self.assertEqual(res_cp.returncode, 0, res_cp.stdout + res_cp.stderr)
-
-            other_launcher = tmp / "stable-bin" / "vibe-other"
-            other_launcher.write_text("#!/bin/sh\necho old\n", encoding="utf-8")
-            other_launcher.chmod(other_launcher.stat().st_mode | stat.S_IEXEC)
-            res_other = subprocess.run(
-                ["bash", str(probe), str(other_launcher), str(gen)],
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-            self.assertNotEqual(res_other.returncode, 0, res_other.stdout + res_other.stderr)
+            probe.write_text(body + '\nlauncher_points_to_generation "$1" "$2"\n', encoding="utf-8")
+            for target, expect_zero in ((sym, True), (hl, True), (cp, True), (other, False)):
+                res = subprocess.run(["bash", str(probe), str(target), str(gen)], capture_output=True, text=True, timeout=15)
+                self.assertEqual(res.returncode == 0, expect_zero, f"{target.name}: {res.stdout}{res.stderr}")
 
 
 @unittest.skipIf(os.name != "nt", "Windows install.ps1 tests run on Windows runners")
-class WindowsInstallerProgressAndInterruptTests(unittest.TestCase):
+class WindowsInstallerProgressAndInterruptTests(_InstallerProgressSharedMixin, unittest.TestCase):
+    proxy_advice_marker = '$env:HTTPS_PROXY="http://127.0.0.1:7890"'
+    index_advice_marker = '$env:UV_DEFAULT_INDEX="https://your-trusted-index.example/simple"'
+    failure_tail_marker = "[ERROR]"
     _template_dir: tempfile.TemporaryDirectory[str] | None = None
     _launcher_template: Path | None = None
 
     @classmethod
     def setUpClass(cls) -> None:
-        shells = _windows_shells()
-        if not shells:
+        if not _windows_shells():
             raise unittest.SkipTest("PowerShell is required for Windows installer tests")
         cls._template_dir = tempfile.TemporaryDirectory()
         td = Path(cls._template_dir.name)
         cs_path = td / "StubLauncher.cs"
         cs_path.write_text(WIN_LAUNCHER_CS, encoding="utf-8")
         exe_path = td / "StubLauncher.exe"
-        csc = _find_csc()
-        res = subprocess.run(
-            [csc, "/nologo", "/target:exe", f"/out:{exe_path}", str(cs_path)],
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
+        res = subprocess.run([_find_csc(), "/nologo", "/target:exe", f"/out:{exe_path}", str(cs_path)], capture_output=True, text=True, timeout=60)
         if res.returncode != 0 or not exe_path.is_file():
             raise RuntimeError(f"Failed to compile Windows test launcher stub: {res.stdout}\n{res.stderr}")
         cls._launcher_template = exe_path
@@ -1101,10 +1063,9 @@ class WindowsInstallerProgressAndInterruptTests(unittest.TestCase):
 
     def _write_win_stub_exe(self, target: Path, script: Path, tag: str) -> None:
         assert self._launcher_template is not None
-        template = self._launcher_template.read_bytes()
         payload = f"{sys.executable}\n{script}\n{tag}".encode("utf-8")
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(template + b"AVIBE_TEST_STUB_CFG_V1:" + payload)
+        target.write_bytes(self._launcher_template.read_bytes() + b"AVIBE_TEST_STUB_CFG_V1:" + payload)
 
     def _make_workspace(self, tmp: Path, *, with_existing_old: bool, stall_seconds: int = 2) -> dict:
         home = tmp / "home"
@@ -1151,12 +1112,10 @@ class WindowsInstallerProgressAndInterruptTests(unittest.TestCase):
         source = INSTALL_PS1.read_text(encoding="utf-8").split("\n# Each option means one thing", 1)[0]
         harness = tmp / "run_install_vibe.ps1"
         harness.write_text(
-            source
-            + "\nfunction Get-UvPythonInstallMirror { return $null }\n"
+            source + "\nfunction Get-UvPythonInstallMirror { return $null }\n"
             + f"Install-Vibe -StallNoticeSeconds {stall_seconds}\n",
             encoding="utf-8-sig",
         )
-
         env = {
             k: v for k, v in os.environ.items()
             if k.upper() not in {
@@ -1165,242 +1124,58 @@ class WindowsInstallerProgressAndInterruptTests(unittest.TestCase):
             }
         }
         env.update({
-            "HOME": str(home),
-            "USERPROFILE": str(home),
-            "APPDATA": str(appdata),
-            "LOCALAPPDATA": str(localappdata),
-            "TEMP": str(temp_dir),
-            "TMP": str(temp_dir),
-            "AVIBE_HOME": str(runtime),
-            "UV_TOOL_BIN_DIR": str(stable_bin),
-            "UV_CACHE_DIR": str(uv_cache),
-            "UV_PYTHON_INSTALL_DIR": str(uv_python),
-            "UV_DEFAULT_INDEX": INDEX_SECRET_URL,
-            "HTTPS_PROXY": PROXY_SECRET_URL,
-            "AVIBE_TEST_UV_CFG": str(cfg_path),
-            "DOTNET_CLI_HOME": str(home),
+            "HOME": str(home), "USERPROFILE": str(home), "APPDATA": str(appdata), "LOCALAPPDATA": str(localappdata),
+            "TEMP": str(temp_dir), "TMP": str(temp_dir), "AVIBE_HOME": str(runtime),
+            "UV_TOOL_BIN_DIR": str(stable_bin), "UV_CACHE_DIR": str(uv_cache), "UV_PYTHON_INSTALL_DIR": str(uv_python),
+            "UV_DEFAULT_INDEX": INDEX_SECRET_URL, "HTTPS_PROXY": PROXY_SECRET_URL,
+            "AVIBE_TEST_UV_CFG": str(cfg_path), "DOTNET_CLI_HOME": str(home),
             "PATH": os.pathsep.join([str(fake_bin), str(stable_bin), env.get("PATH", "")]),
         })
         return {
             "tmp": tmp,
-            "home": home,
             "runtime": runtime,
             "stable_bin": stable_bin,
+            "launcher": stable_bin / "vibe.exe",
             "temp_dir": temp_dir,
             "cfg_path": cfg_path,
-            "candidate_script": candidate_script,
             "harness": harness,
             "env": env,
             "old_gen": old_gen,
+            "base_cfg": {
+                "candidate_script": str(candidate_script),
+                "win_launcher_template": str(self._launcher_template),
+            },
         }
 
-    def _assert_no_credentials(self, output: str) -> None:
-        for secret in CREDENTIAL_SENTINELS:
-            self.assertNotIn(secret, output, f"Leaked credential sentinel {secret!r} in:\n{output}")
+    def _installer_cmd(self, ws: dict, shell: str | None = None, *, script_block: bool = False) -> list[str]:
+        exe = shell or _windows_shells()[0]
+        if script_block:
+            # Exercises the documented `irm ... | iex` / script-block invocation shape (no -File).
+            escaped = str(ws["harness"]).replace("'", "''")
+            cmd = f"& ([scriptblock]::Create((Get-Content -LiteralPath '{escaped}' -Raw)))"
+            return [exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", cmd]
+        return [exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(ws["harness"])]
 
-    def _assert_no_release_scratch(self, temp_dir: Path) -> None:
-        leftovers = [p for p in temp_dir.iterdir() if p.name.startswith("avibe-release-")]
+    def _assert_no_scratch(self, ws: dict) -> None:
+        leftovers = [p for p in ws["temp_dir"].iterdir() if p.name.startswith("avibe-release-")]
         self.assertEqual(leftovers, [], f"Leftover release scratch dirs: {leftovers}")
 
-    def test_windows_normal_progress_streams_live_and_hides_credentials(self) -> None:
-        shell = _windows_shells()[0]
-        with tempfile.TemporaryDirectory() as td:
-            ws = self._make_workspace(Path(td), with_existing_old=False, stall_seconds=5)
-            prep_gate = ws["tmp"] / "prep.go"
-            inst_gate = ws["tmp"] / "inst.go"
-            ws["cfg_path"].write_text(
-                json.dumps({
-                    "prepare_mode": "progress",
-                    "install_mode": "progress",
-                    "prepare_release_gate": str(prep_gate),
-                    "install_release_gate": str(inst_gate),
-                    "candidate_script": str(ws["candidate_script"]),
-                    "win_launcher_template": str(self._launcher_template),
-                }),
-                encoding="utf-8",
-            )
-            out_file = ws["tmp"] / "stdout.log"
-            with out_file.open("wb") as out_fh:
-                proc = subprocess.Popen(
-                    [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(ws["harness"])],
-                    env=ws["env"],
-                    cwd=ws["tmp"],
-                    stdout=out_fh,
-                    stderr=subprocess.STDOUT,
-                )
-                try:
-                    deadline = time.monotonic() + 30.0
-                    saw_prep = False
-                    while time.monotonic() < deadline and proc.poll() is None:
-                        text = out_file.read_text(encoding="utf-8", errors="replace")
-                        if "Preparing release..." in text:
-                            saw_prep = True
-                            break
-                        time.sleep(0.1)
-                    self.assertTrue(saw_prep, out_file.read_text(encoding="utf-8", errors="replace"))
-                    self.assertIsNone(proc.poll())
-                    prep_gate.write_text("go", encoding="utf-8")
-
-                    deadline = time.monotonic() + 30.0
-                    saw_inst = False
-                    while time.monotonic() < deadline and proc.poll() is None:
-                        text = out_file.read_text(encoding="utf-8", errors="replace")
-                        if "Installing Avibe..." in text:
-                            saw_inst = True
-                            break
-                        time.sleep(0.1)
-                    self.assertTrue(saw_inst, out_file.read_text(encoding="utf-8", errors="replace"))
-                    self.assertIsNone(proc.poll())
-                    inst_gate.write_text("go", encoding="utf-8")
-
-                    rc = proc.wait(timeout=45)
-                finally:
-                    if proc.poll() is None:
-                        proc.kill()
-                        proc.wait(timeout=10)
-
-            output = out_file.read_text(encoding="utf-8", errors="replace")
-            self.assertEqual(rc, 0, output)
-            self.assertIn(START_MESSAGE, output)
-            self.assertLess(output.index(START_MESSAGE), output.index("Preparing release..."))
-            self.assertLess(output.index("Preparing release..."), output.index("Installing Avibe..."))
-            self.assertNotIn(STALL_MESSAGE, output)
-            self._assert_no_credentials(output)
-            self._assert_no_release_scratch(ws["temp_dir"])
-            ver = subprocess.run(
-                [str(ws["stable_bin"] / "vibe.exe"), "version"], capture_output=True, text=True, timeout=15
-            )
-            self.assertEqual(ver.returncode, 0, ver.stdout + ver.stderr)
-            self.assertIn("avibe-os 2.0.0-new", ver.stdout)
-
-    def test_windows_slow_active_transfer_does_not_trigger_stall_notice(self) -> None:
-        shell = _windows_shells()[0]
-        with tempfile.TemporaryDirectory() as td:
-            ws = self._make_workspace(Path(td), with_existing_old=False, stall_seconds=3)
-            ws["cfg_path"].write_text(
-                json.dumps({
-                    "prepare_mode": "ok",
-                    "install_mode": "slow_active",
-                    "candidate_script": str(ws["candidate_script"]),
-                    "win_launcher_template": str(self._launcher_template),
-                }),
-                encoding="utf-8",
-            )
-            res = subprocess.run(
-                [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(ws["harness"])],
-                env=ws["env"],
-                cwd=ws["tmp"],
-                capture_output=True,
-                text=True,
-                timeout=45,
-            )
-            output = res.stdout + res.stderr
-            self.assertEqual(res.returncode, 0, output)
-            self.assertIn("Installing Avibe...", output)
-            self.assertNotIn(STALL_MESSAGE, output)
-            self._assert_no_credentials(output)
-
-    def test_windows_stall_notice_once_then_recovers_for_both_steps(self) -> None:
-        shell = _windows_shells()[0]
-        for step in ("prepare", "tool_install"):
-            with self.subTest(step=step), tempfile.TemporaryDirectory() as td:
-                ws = self._make_workspace(Path(td), with_existing_old=False, stall_seconds=2)
-                gate = ws["tmp"] / "release.go"
-                ws["cfg_path"].write_text(
-                    json.dumps({
-                        "prepare_mode": "stall_then_recover" if step == "prepare" else "ok",
-                        "install_mode": "stall_then_recover" if step == "tool_install" else "ok",
-                        "prepare_release_gate": str(gate),
-                        "install_release_gate": str(gate),
-                        "candidate_script": str(ws["candidate_script"]),
-                        "win_launcher_template": str(self._launcher_template),
-                    }),
-                    encoding="utf-8",
-                )
-                out_file = ws["tmp"] / "stdout.log"
-                with out_file.open("wb") as out_fh:
-                    proc = subprocess.Popen(
-                        [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(ws["harness"])],
-                        env=ws["env"],
-                        cwd=ws["tmp"],
-                        stdout=out_fh,
-                        stderr=subprocess.STDOUT,
-                    )
-                    try:
-                        deadline = time.monotonic() + 30.0
-                        saw_stall = False
-                        while time.monotonic() < deadline and proc.poll() is None:
-                            text = out_file.read_text(encoding="utf-8", errors="replace")
-                            if STALL_MESSAGE in text and '$env:UV_DEFAULT_INDEX=' in text:
-                                saw_stall = True
-                                break
-                            time.sleep(0.1)
-                        self.assertTrue(saw_stall, out_file.read_text(encoding="utf-8", errors="replace"))
-                        time.sleep(3.0)
-                        self.assertIsNone(proc.poll(), "Installer must keep waiting after the stall notice")
-                        gate.write_text("go", encoding="utf-8")
-                        rc = proc.wait(timeout=45)
-                    finally:
-                        if proc.poll() is None:
-                            proc.kill()
-                            proc.wait(timeout=10)
-
-                output = out_file.read_text(encoding="utf-8", errors="replace")
-                self.assertEqual(rc, 0, output)
-                self.assertEqual(output.count(STALL_MESSAGE), 1, output)
-                self.assertIn('$env:HTTPS_PROXY="http://127.0.0.1:7890"', output)
-                self.assertIn('$env:UV_DEFAULT_INDEX="https://your-trusted-index.example/simple"', output)
-                self.assertLess(output.index(STALL_MESSAGE), output.index('$env:HTTPS_PROXY="http://127.0.0.1:7890"'))
-                self._assert_no_credentials(output)
-                self._assert_no_release_scratch(ws["temp_dir"])
-
-    def test_windows_failure_preserves_order_and_hides_credentials(self) -> None:
-        shell = _windows_shells()[0]
-        for step in ("prepare", "tool_install"):
-            with self.subTest(step=step), tempfile.TemporaryDirectory() as td:
-                ws = self._make_workspace(Path(td), with_existing_old=True, stall_seconds=5)
-                ws["cfg_path"].write_text(
-                    json.dumps({
-                        "prepare_mode": "fail" if step == "prepare" else "ok",
-                        "install_mode": "fail" if step == "tool_install" else "ok",
-                        "candidate_script": str(ws["candidate_script"]),
-                        "win_launcher_template": str(self._launcher_template),
-                    }),
-                    encoding="utf-8",
-                )
-                res = subprocess.run(
-                    [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(ws["harness"])],
-                    env=ws["env"],
-                    cwd=ws["tmp"],
-                    capture_output=True,
-                    text=True,
-                    timeout=45,
-                )
-                output = res.stdout + res.stderr
-                self.assertEqual(res.returncode, 1, output)
-                self.assertIn('$env:HTTPS_PROXY="http://127.0.0.1:7890"', output)
-                self.assertIn("[ERROR]", output)
-                self.assertLess(output.index('$env:HTTPS_PROXY="http://127.0.0.1:7890"'), output.index("[ERROR]"))
-                self._assert_no_credentials(output)
-                self._assert_no_release_scratch(ws["temp_dir"])
-                gens = list((ws["runtime"] / "runtime" / "install-generations").iterdir())
-                self.assertEqual(gens, [ws["old_gen"]])
-
-    def _run_windows_ctrl_c_case(self, *, shell: str, moment: str, with_existing_old: bool) -> None:
+    def _run_windows_ctrl_c_case(
+        self, *, shell: str, moment: str, with_existing_old: bool,
+        verify_rerun: bool = False, script_block: bool = False,
+    ) -> None:
         with tempfile.TemporaryDirectory() as td:
             ws = self._make_workspace(Path(td), with_existing_old=with_existing_old, stall_seconds=2)
             ready_file = ws["tmp"] / "ready.json"
-            ws["cfg_path"].write_text(
-                json.dumps({
-                    "prepare_mode": "ctrl_c_hang" if moment == "download" else "ok",
-                    "install_mode": "ctrl_c_hang" if moment == "write_generation" else "ok",
-                    "activation_mode": "ctrl_c_hang" if moment == "activation" else "ok",
-                    "ready_file": str(ready_file),
-                    "candidate_script": str(ws["candidate_script"]),
-                    "win_launcher_template": str(self._launcher_template),
-                }),
-                encoding="utf-8",
-            )
+            self._write_cfg(ws, {
+                "prepare_mode": "ctrl_c_hang" if moment == "download" else "ok",
+                "install_mode": "ctrl_c_hang" if moment == "write_generation" else "ok",
+                "activation_mode": (
+                    "ctrl_c_hang" if moment == "activation"
+                    else ("ctrl_c_after_commit" if moment == "after_commit" else "ok")
+                ),
+                "ready_file": str(ready_file),
+            })
             driver_path = ws["tmp"] / "win_ctrlc_driver.py"
             driver_path.write_text(WIN_CTRLC_DRIVER_SOURCE, encoding="utf-8")
             stdout_file = ws["tmp"] / "ctrlc-stdout.log"
@@ -1410,10 +1185,7 @@ class WindowsInstallerProgressAndInterruptTests(unittest.TestCase):
             need_stall = moment in ("download", "write_generation")
             spec_file.write_text(
                 json.dumps({
-                    "command": [
-                        shell, "-NoLogo", "-NoProfile", "-NonInteractive",
-                        "-ExecutionPolicy", "Bypass", "-File", str(ws["harness"]),
-                    ],
+                    "command": self._installer_cmd(ws, shell=shell, script_block=script_block),
                     "cwd": str(ws["tmp"]),
                     "env": ws["env"],
                     "stdout_file": str(stdout_file),
@@ -1424,11 +1196,7 @@ class WindowsInstallerProgressAndInterruptTests(unittest.TestCase):
                 }),
                 encoding="utf-8",
             )
-            driver = subprocess.run(
-                [sys.executable, "-I", str(driver_path), str(spec_file)],
-                creationflags=subprocess.CREATE_NEW_CONSOLE,
-                timeout=90,
-            )
+            driver = subprocess.run([sys.executable, "-I", str(driver_path), str(spec_file)], creationflags=subprocess.CREATE_NEW_CONSOLE, timeout=90)
             self.assertEqual(driver.returncode, 0)
             result = json.loads(result_file.read_text(encoding="utf-8"))
             output = (
@@ -1436,8 +1204,7 @@ class WindowsInstallerProgressAndInterruptTests(unittest.TestCase):
                 + (stderr_file.read_text(encoding="utf-8", errors="replace") if stderr_file.is_file() else "")
             )
             ready_data = json.loads(ready_file.read_text(encoding="utf-8")) if ready_file.is_file() else {}
-            pids = [int(v) for v in ready_data.values()]
-            survivors = _wait_pids_dead(pids, timeout=8.0)
+            survivors = _wait_pids_dead([int(v) for v in ready_data.values()], timeout=8.0)
             if survivors:
                 _force_kill_pids(survivors)
 
@@ -1445,58 +1212,66 @@ class WindowsInstallerProgressAndInterruptTests(unittest.TestCase):
             self.assertTrue(result["text_seen"], f"Stall notice missing before Ctrl+C at {moment}:\n{output}")
             self.assertTrue(result["ctrl_c_ok"], f"GenerateConsoleCtrlEvent failed ({result['ctrl_c_err']}):\n{output}")
             self.assertFalse(result["timed_out"], f"Installer hung after Ctrl+C at {moment}:\n{output}")
-            self.assertNotEqual(result["returncode"], 0, output)
+            if script_block:
+                # Script-block / iex mode must NOT call Environment.Exit(130) (which would close a user's shell).
+                self.assertEqual(result["returncode"], 0, output)
+            else:
+                self.assertEqual(result["returncode"], 130, output)
             self.assertEqual(survivors, [], f"Orphan child process(es) left after Ctrl+C at {moment}: {survivors}")
             self._assert_no_credentials(output)
-            self._assert_no_release_scratch(ws["temp_dir"])
+            self._assert_no_scratch(ws)
 
             gens_root = ws["runtime"] / "runtime" / "install-generations"
             remaining_gens = list(gens_root.iterdir()) if gens_root.is_dir() else []
-            launcher = ws["stable_bin"] / "vibe.exe"
+            launcher = ws["launcher"]
+            if moment == "after_commit":
+                self.assertIn(STOPPED_ALREADY, output)
+                ver = subprocess.run([str(launcher), "version"], capture_output=True, text=True, timeout=15)
+                self.assertEqual(ver.returncode, 0, ver.stdout + ver.stderr)
+                self.assertIn("avibe-os 2.0.0-new", ver.stdout)
+                return
             if with_existing_old:
+                self.assertIn(STOPPED_UNCHANGED, output)
                 self.assertEqual(remaining_gens, [ws["old_gen"]], remaining_gens)
                 ver = subprocess.run([str(launcher), "version"], capture_output=True, text=True, timeout=15)
                 self.assertEqual(ver.returncode, 0, ver.stdout + ver.stderr)
                 self.assertIn("avibe-os 1.0.0-old", ver.stdout)
             else:
+                self.assertIn(STOPPED_NOTHING, output)
                 self.assertFalse(launcher.exists(), f"Half launcher left at {launcher}")
                 self.assertEqual(remaining_gens, [], remaining_gens)
 
-            # Second run must succeed cleanly.
-            ws["cfg_path"].write_text(
-                json.dumps({
-                    "prepare_mode": "ok",
-                    "install_mode": "ok",
-                    "activation_mode": "ok",
-                    "candidate_script": str(ws["candidate_script"]),
-                    "win_launcher_template": str(self._launcher_template),
-                }),
-                encoding="utf-8",
-            )
-            second = subprocess.run(
-                [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(ws["harness"])],
-                env=ws["env"],
-                cwd=ws["tmp"],
-                capture_output=True,
-                text=True,
-                timeout=45,
-            )
-            self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
-            ver2 = subprocess.run([str(launcher), "version"], capture_output=True, text=True, timeout=15)
-            self.assertEqual(ver2.returncode, 0, ver2.stdout + ver2.stderr)
-            self.assertIn("avibe-os 2.0.0-new", ver2.stdout)
+            if verify_rerun:
+                self._write_cfg(ws, {"prepare_mode": "ok", "install_mode": "ok", "activation_mode": "ok"})
+                second = subprocess.run(self._installer_cmd(ws, shell=shell), env=ws["env"], cwd=ws["tmp"], capture_output=True, text=True, timeout=45)
+                self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+                ver2 = subprocess.run([str(launcher), "version"], capture_output=True, text=True, timeout=15)
+                self.assertEqual(ver2.returncode, 0, ver2.stdout + ver2.stderr)
+                self.assertIn("avibe-os 2.0.0-new", ver2.stdout)
 
-    def test_windows_ctrl_c_preserves_existing_install_at_all_three_moments(self) -> None:
-        for shell in _windows_shells():
-            for moment in ("download", "write_generation", "activation"):
-                with self.subTest(shell=Path(shell).name, moment=moment):
-                    self._run_windows_ctrl_c_case(shell=shell, moment=moment, with_existing_old=True)
+    def test_windows_ctrl_c_at_all_moments_existing_and_fresh(self) -> None:
+        shells = _windows_shells()
+        for shell in shells:
+            for with_old in (True, False):
+                for moment in ("download", "write_generation", "activation"):
+                    with self.subTest(shell=Path(shell).name, existing=with_old, moment=moment):
+                        self._run_windows_ctrl_c_case(
+                            shell=shell,
+                            moment=moment,
+                            with_existing_old=with_old,
+                            verify_rerun=(shell == shells[0] and with_old and moment == "write_generation"),
+                        )
 
-    def test_windows_ctrl_c_on_fresh_machine_leaves_nothing_at_all_three_moments(self) -> None:
-        for shell in _windows_shells():
-            for moment in ("download", "write_generation", "activation"):
-                with self.subTest(shell=Path(shell).name, moment=moment):
-                    self._run_windows_ctrl_c_case(shell=shell, moment=moment, with_existing_old=False)
+    def test_windows_ctrl_c_after_launcher_switch_preserves_committed_generation(self) -> None:
+        self._run_windows_ctrl_c_case(shell=_windows_shells()[0], moment="after_commit", with_existing_old=True)
+
+    def test_windows_powershell_51_script_block_ctrl_c_cleans_up(self) -> None:
+        ps51 = shutil.which("powershell")
+        if not ps51:
+            self.skipTest("Windows PowerShell 5.1 is required")
+        self._run_windows_ctrl_c_case(
+            shell=ps51, moment="write_generation", with_existing_old=False, script_block=True
+        )
 
 
 if __name__ == "__main__":

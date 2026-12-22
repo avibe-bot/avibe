@@ -17,7 +17,18 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$script:IsScriptFile = [bool]$MyInvocation.MyCommand.Path
+$script:IsFileInvocation = $false
+try {
+    foreach ($cmdArg in [System.Environment]::GetCommandLineArgs()) {
+        if ($cmdArg -ieq "-File" -or $cmdArg -ieq "-f") {
+            $script:IsFileInvocation = $true
+            break
+        }
+    }
+} catch {}
+$script:UvWatchCacheResolved = $false
+$script:UvWatchCachePaths = @()
+$script:UvWatchCacheDisabled = $false
 
 # Configuration
 $REPO = "avibe-bot/avibe"
@@ -553,45 +564,83 @@ function Format-NativeArgumentList {
     return ($formatted -join ' ')
 }
 
+function Test-UvNoCache {
+    return ($env:UV_NO_CACHE -match '^(?i)(1|true|yes|on)$')
+}
+
 function Get-UvProgressWatchPaths {
+    if ($script:UvWatchCacheResolved) {
+        return $script:UvWatchCachePaths
+    }
+    $script:UvWatchCacheResolved = $true
+    $script:UvWatchCachePaths = @()
+    if (Test-UvNoCache) {
+        $script:UvWatchCacheDisabled = $true
+        return $script:UvWatchCachePaths
+    }
+    $cacheDir = try {
+        $out = (& uv cache dir 2>$null | Select-Object -First 1)
+        if ($LASTEXITCODE -eq 0 -and $out) { $out.Trim() } else { $null }
+    } catch { $null }
+    if (-not $cacheDir) {
+        $cacheDir = if ($env:UV_CACHE_DIR) {
+            $env:UV_CACHE_DIR
+        } elseif ($env:LOCALAPPDATA) {
+            Join-Path $env:LOCALAPPDATA "uv\cache"
+        } else {
+            $null
+        }
+    }
+    $pythonDir = try {
+        $out = (& uv python dir 2>$null | Select-Object -First 1)
+        if ($LASTEXITCODE -eq 0 -and $out) { $out.Trim() } else { $null }
+    } catch { $null }
+    if (-not $pythonDir) {
+        $pythonDir = if ($env:UV_PYTHON_INSTALL_DIR) {
+            $env:UV_PYTHON_INSTALL_DIR
+        } elseif ($env:APPDATA) {
+            Join-Path $env:APPDATA "uv\python"
+        } else {
+            $null
+        }
+    }
     $paths = @()
-    $cacheDir = if ($env:UV_CACHE_DIR) {
-        $env:UV_CACHE_DIR
-    } elseif ($env:LOCALAPPDATA) {
-        Join-Path $env:LOCALAPPDATA "uv\cache"
-    } else {
-        $null
-    }
-    $pythonDir = if ($env:UV_PYTHON_INSTALL_DIR) {
-        $env:UV_PYTHON_INSTALL_DIR
-    } elseif ($env:APPDATA) {
-        Join-Path $env:APPDATA "uv\python"
-    } else {
-        $null
-    }
     foreach ($dir in @($cacheDir, $pythonDir)) {
         if ($dir -and -not ($paths -contains $dir)) {
             $paths += $dir
         }
     }
-    return $paths
+    $script:UvWatchCachePaths = $paths
+    return $script:UvWatchCachePaths
 }
 
 function Measure-DirectoryBytes {
-    param([string[]]$Paths)
+    param(
+        [string[]]$Paths,
+        [int]$BudgetMs = 0
+    )
 
     [int64]$total = 0
+    $timedOut = $false
+    $walkSw = [System.Diagnostics.Stopwatch]::StartNew()
+    $visitedDirs = 0
     foreach ($root in $Paths) {
+        if ($timedOut) { break }
         if (-not $root -or -not [System.IO.Directory]::Exists($root)) {
             continue
         }
-        $stack = New-Object System.Collections.Generic.Stack[System.IO.DirectoryInfo]
+        $stack = [System.Collections.Generic.Stack[System.IO.DirectoryInfo]]::new()
         try {
-            $stack.Push((New-Object System.IO.DirectoryInfo($root)))
+            $stack.Push([System.IO.DirectoryInfo]::new($root))
         } catch {
             continue
         }
         while ($stack.Count -gt 0) {
+            $visitedDirs++
+            if ($BudgetMs -gt 0 -and ($visitedDirs -band 31) -eq 0 -and $walkSw.ElapsedMilliseconds -gt $BudgetMs) {
+                $timedOut = $true
+                break
+            }
             $dir = $stack.Pop()
             try {
                 foreach ($file in $dir.GetFiles()) {
@@ -611,7 +660,14 @@ function Measure-DirectoryBytes {
             } catch {}
         }
     }
-    return $total
+    if ($BudgetMs -gt 0 -and $walkSw.ElapsedMilliseconds -gt $BudgetMs) {
+        $timedOut = $true
+    }
+    return @{
+        Bytes = $total
+        TimedOut = $timedOut
+        ElapsedMs = $walkSw.ElapsedMilliseconds
+    }
 }
 
 function Format-ProgressBytes {
@@ -628,7 +684,7 @@ function Format-ProgressBytes {
 # 1. Raw uv stdout/stderr are drained to Stream.Null without reaching the screen
 #    or disk (uv diagnostics may contain proxy or index credentials).
 # 2. Progress is derived from bytes written into staged/cache/Python directories
-#    and emitted incrementally; the same signal drives the 3-minute stall notice.
+#    after starting uv, with >=10x pass backoff and a 5s cache-walk cap.
 # 3. Ctrl+C (PipelineStoppedException) kills the entire child process tree in a
 #    pure-.NET finally block that still runs when the PowerShell pipeline stops.
 function Invoke-MonitoredNativeCommand {
@@ -638,7 +694,7 @@ function Invoke-MonitoredNativeCommand {
         [string]$WorkingDirectory = "",
         [string]$StageLabel = "",
         [string[]]$OwnedWatchPaths = @(),
-        [string[]]$CacheWatchPaths = @(),
+        [switch]$WatchUvCache,
         [int]$StallNoticeSeconds = 180,
         [ref]$StallNotified = ([ref]$false),
         [switch]$CaptureOutput
@@ -691,8 +747,8 @@ function Invoke-MonitoredNativeCommand {
     $watchEnabled = ($StageLabel.Length -gt 0) -or ($StallNoticeSeconds -gt 0)
     $pollIntervalSec = if ($StallNoticeSeconds -gt 0 -and $StallNoticeSeconds -lt 10) { 0.5 } else { 2.0 }
     $printIntervalSec = if ($StallNoticeSeconds -gt 0 -and $StallNoticeSeconds -lt 30) { 1.0 } else { 5.0 }
-    [int64]$prevOwnedBytes = if ($watchEnabled) { Measure-DirectoryBytes -Paths $OwnedWatchPaths } else { 0 }
-    [int64]$prevCacheBytes = if ($watchEnabled) { Measure-DirectoryBytes -Paths $CacheWatchPaths } else { 0 }
+    [int64]$prevOwnedBytes = 0
+    [int64]$prevCacheBytes = 0
     [int64]$progressBytes = 0
     [int64]$lastSeenProgressBytes = 0
     [int64]$lastPrintedBytes = 0
@@ -700,12 +756,20 @@ function Invoke-MonitoredNativeCommand {
     $lastProgressSec = 0.0
     $lastPollSec = 0.0
     $lastPrintSec = 0.0
+    $nextPollDelaySec = $pollIntervalSec
+    $cachePaths = @()
 
     $proc = $null
     $procId = 0
     $stdoutTask = $null
     $stderrTask = $null
     try {
+        # Snapshot only the brand-new staging dir (1-2 files) before starting uv;
+        # start uv immediately so it never waits behind a pre-existing cache walk.
+        if ($watchEnabled) {
+            $ownedInit = Measure-DirectoryBytes -Paths $OwnedWatchPaths -BudgetMs 2000
+            $prevOwnedBytes = $ownedInit.Bytes
+        }
         $proc = New-Object System.Diagnostics.Process
         $proc.StartInfo = $psi
         if (-not $proc.Start()) {
@@ -726,6 +790,25 @@ function Invoke-MonitoredNativeCommand {
             $stderrTask = $proc.StandardError.BaseStream.CopyToAsync([System.IO.Stream]::Null)
         }
 
+        if ($watchEnabled) {
+            $baseStart = $stopwatch.Elapsed.TotalSeconds
+            if ($WatchUvCache -and -not $script:UvWatchCacheDisabled) {
+                $cachePaths = Get-UvProgressWatchPaths
+                if (-not $script:UvWatchCacheDisabled -and $cachePaths.Count -gt 0) {
+                    $cacheInit = Measure-DirectoryBytes -Paths $cachePaths -BudgetMs 5000
+                    if ($cacheInit.TimedOut) {
+                        $script:UvWatchCacheDisabled = $true
+                    } else {
+                        $prevCacheBytes = $cacheInit.Bytes
+                    }
+                }
+            }
+            $baseElapsed = $stopwatch.Elapsed.TotalSeconds - $baseStart
+            $lastPollSec = $stopwatch.Elapsed.TotalSeconds
+            $lastProgressSec = $lastPollSec
+            $nextPollDelaySec = [Math]::Max($pollIntervalSec, $baseElapsed * 10.0)
+        }
+
         while (-not $proc.HasExited) {
             Start-Sleep -Milliseconds 200
             if ($proc.HasExited) {
@@ -734,35 +817,47 @@ function Invoke-MonitoredNativeCommand {
             if (-not $watchEnabled) {
                 continue
             }
-            $elapsedSec = $stopwatch.Elapsed.TotalSeconds
-            if (($elapsedSec - $lastPollSec) -ge $pollIntervalSec) {
-                $lastPollSec = $elapsedSec
-                [int64]$curOwnedBytes = Measure-DirectoryBytes -Paths $OwnedWatchPaths
-                [int64]$curCacheBytes = Measure-DirectoryBytes -Paths $CacheWatchPaths
-                if ($curOwnedBytes -gt $prevOwnedBytes) {
-                    $progressBytes += ($curOwnedBytes - $prevOwnedBytes)
+            $nowSec = $stopwatch.Elapsed.TotalSeconds
+            if (($nowSec - $lastPollSec) -ge $nextPollDelaySec) {
+                $passStart = $stopwatch.Elapsed.TotalSeconds
+                $ownedRes = Measure-DirectoryBytes -Paths $OwnedWatchPaths -BudgetMs 5000
+                if ($ownedRes.Bytes -gt $prevOwnedBytes) {
+                    $progressBytes += ($ownedRes.Bytes - $prevOwnedBytes)
                 }
-                if ($curCacheBytes -gt $prevCacheBytes) {
-                    $progressBytes += ($curCacheBytes - $prevCacheBytes)
+                $prevOwnedBytes = $ownedRes.Bytes
+
+                if ($WatchUvCache -and -not $script:UvWatchCacheDisabled -and $cachePaths.Count -gt 0) {
+                    $cacheRes = Measure-DirectoryBytes -Paths $cachePaths -BudgetMs 5000
+                    if ($cacheRes.TimedOut) {
+                        $script:UvWatchCacheDisabled = $true
+                    } else {
+                        if ($cacheRes.Bytes -gt $prevCacheBytes) {
+                            $progressBytes += ($cacheRes.Bytes - $prevCacheBytes)
+                        }
+                        $prevCacheBytes = $cacheRes.Bytes
+                    }
                 }
-                $prevOwnedBytes = $curOwnedBytes
-                $prevCacheBytes = $curCacheBytes
+
+                $endSec = $stopwatch.Elapsed.TotalSeconds
+                $passSec = $endSec - $passStart
+                $lastPollSec = $endSec
+                $nextPollDelaySec = [Math]::Max($pollIntervalSec, $passSec * 10.0)
 
                 if ($progressBytes -gt $lastSeenProgressBytes) {
                     $lastSeenProgressBytes = $progressBytes
-                    $lastProgressSec = $elapsedSec
+                    $lastProgressSec = $endSec
                 }
 
                 if ($StageLabel -and $progressBytes -gt $lastPrintedBytes -and
-                    ($lastPrintedBytes -eq 0 -or ($elapsedSec - $lastPrintSec) -ge $printIntervalSec)) {
-                    Write-Info "${StageLabel}... $(Format-ProgressBytes -Bytes $progressBytes)"
+                    ($lastPrintedBytes -eq 0 -or ($endSec - $lastPrintSec) -ge $printIntervalSec)) {
+                    Write-Info "${StageLabel}... $(Format-ProgressBytes -Bytes $progressBytes) written to disk"
                     try { [Console]::Out.Flush() } catch {}
                     $lastPrintedBytes = $progressBytes
-                    $lastPrintSec = $elapsedSec
+                    $lastPrintSec = $endSec
                 }
 
-                if ($StallNoticeSeconds -gt 0 -and -not $StallNotified.Value -and
-                    ($elapsedSec - $lastProgressSec) -ge $StallNoticeSeconds) {
+                if ($StallNoticeSeconds -gt 0 -and -not $script:UvWatchCacheDisabled -and -not $StallNotified.Value -and
+                    ($endSec - $lastProgressSec) -ge $StallNoticeSeconds) {
                     $StallNotified.Value = $true
                     Write-Warning "No progress for 3 minutes. The network may be slow or blocked. You can keep waiting, or press Ctrl+C and run the installer again."
                     Write-InstallNetworkAdvice
@@ -784,16 +879,13 @@ function Invoke-MonitoredNativeCommand {
         }
 
         if ($exitCode -eq 0 -and $watchEnabled -and $StageLabel) {
-            [int64]$finalOwnedBytes = Measure-DirectoryBytes -Paths $OwnedWatchPaths
-            [int64]$finalCacheBytes = Measure-DirectoryBytes -Paths $CacheWatchPaths
-            if ($finalOwnedBytes -gt $prevOwnedBytes) {
-                $progressBytes += ($finalOwnedBytes - $prevOwnedBytes)
-            }
-            if ($finalCacheBytes -gt $prevCacheBytes) {
-                $progressBytes += ($finalCacheBytes - $prevCacheBytes)
+            # Only check the small staging folder after exit; never re-walk uv's cache.
+            $finalOwned = Measure-DirectoryBytes -Paths $OwnedWatchPaths -BudgetMs 2000
+            if ($finalOwned.Bytes -gt $prevOwnedBytes) {
+                $progressBytes += ($finalOwned.Bytes - $prevOwnedBytes)
             }
             if ($progressBytes -gt $lastPrintedBytes) {
-                Write-Info "${StageLabel}... $(Format-ProgressBytes -Bytes $progressBytes)"
+                Write-Info "${StageLabel}... $(Format-ProgressBytes -Bytes $progressBytes) written to disk"
                 try { [Console]::Out.Flush() } catch {}
             }
         }
@@ -821,8 +913,14 @@ function Invoke-MonitoredNativeCommand {
                         # Terminate the full descendant tree bottom-up while $procId
                         # is still alive so nested children cannot be orphaned.
                         try {
+                            $sysDir = [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::System)
+                            $taskkillPath = if ($sysDir) {
+                                [System.IO.Path]::Combine($sysDir, "taskkill.exe")
+                            } else {
+                                "C:\Windows\System32\taskkill.exe"
+                            }
                             $tk = [System.Diagnostics.ProcessStartInfo]::new()
-                            $tk.FileName = "taskkill.exe"
+                            $tk.FileName = $taskkillPath
                             $tk.Arguments = "/T /F /PID $procId"
                             $tk.UseShellExecute = $false
                             $tk.CreateNoWindow = $true
@@ -864,7 +962,8 @@ function Invoke-UvToolInstallAttempt {
         [string[]]$Arguments,
         [string]$PythonInstallMirror,
         [int]$StallNoticeSeconds = 180,
-        [ref]$StallNotified = ([ref]$false)
+        [ref]$StallNotified = ([ref]$false),
+        [hashtable]$InterruptState = $null
     )
 
     $runtimeHome = Get-RuntimeHome
@@ -923,7 +1022,7 @@ function Invoke-UvToolInstallAttempt {
                 -Arguments (@("tool", "install") + $pythonArguments + $Arguments) `
                 -StageLabel "Installing Avibe" `
                 -OwnedWatchPaths @($generationRoot) `
-                -CacheWatchPaths (Get-UvProgressWatchPaths) `
+                -WatchUvCache `
                 -StallNoticeSeconds $StallNoticeSeconds `
                 -StallNotified $StallNotified
         } finally {
@@ -1001,6 +1100,7 @@ function Invoke-UvToolInstallAttempt {
                 } catch {}
             }
             if ($activationOwner) {
+                Write-Info "Finishing the installation..."
                 $activationArguments = @(
                     "__activate-install",
                     "--launcher", $stableLauncher,
@@ -1027,6 +1127,7 @@ function Invoke-UvToolInstallAttempt {
             } else {
                 # A legacy wheel may bootstrap a fresh machine. Existing
                 # installs must route through a protocol-aware current owner.
+                Write-Info "Finishing the installation..."
                 $activationStarted = $true
                 $activation = Activate-LegacyInstallCandidate `
                     -Candidate $candidate `
@@ -1073,6 +1174,7 @@ function Invoke-UvToolInstallAttempt {
         [System.Environment]::SetEnvironmentVariable("UV_TOOL_BIN_DIR", $previousToolBinDir, [System.EnvironmentVariableTarget]::Process)
         try { [System.Environment]::CurrentDirectory = $previousDotNetDir } catch {}
         if ($activated) {
+            if ($null -ne $InterruptState) { $InterruptState.Committed = $true }
             try {
                 if ([System.IO.File]::Exists($installerMarker)) {
                     [System.IO.File]::Delete($installerMarker)
@@ -1106,8 +1208,15 @@ function Invoke-UvToolInstallAttempt {
                         } finally {
                             $sha.Dispose()
                         }
-                    } catch {}
+                    } catch {
+                        # Fail closed: if the launcher or candidate cannot be read
+                        # (AV lock / sharing violation), keep the generation intact.
+                        $committedByLauncher = $true
+                    }
                 }
+            }
+            if ($committedByLauncher -and $null -ne $InterruptState) {
+                $InterruptState.Committed = $true
             }
             if (-not $committedByLauncher) {
                 for ($attempt = 0; $attempt -lt 20; $attempt++) {
@@ -1433,7 +1542,7 @@ if __name__ == "__main__":
             -WorkingDirectory $Destination `
             -StageLabel "Preparing release" `
             -OwnedWatchPaths @($Destination) `
-            -CacheWatchPaths (Get-UvProgressWatchPaths) `
+            -WatchUvCache `
             -StallNoticeSeconds $StallNoticeSeconds `
             -StallNotified $StallNotified
     } finally {
@@ -1449,6 +1558,11 @@ if __name__ == "__main__":
 function Install-Vibe {
     param([int]$StallNoticeSeconds = 180)
 
+    $script:UvWatchCacheResolved = $false
+    $script:UvWatchCachePaths = @()
+    $script:UvWatchCacheDisabled = $false
+    $stallNotified = $false
+
     Write-Info "Installing avibe-os (Python will be downloaded automatically if needed)..."
 
     $pythonInstallMirror = Get-UvPythonInstallMirror
@@ -1456,16 +1570,16 @@ function Install-Vibe {
         Write-Info "This uv downloads Python from GitHub; using Astral's CDN for any Python download instead"
     }
 
-    Write-Info "Downloading and installing Avibe. This can take a few minutes."
+    Write-Info "Downloading and installing Avibe. This can take a few minutes. The download is smaller than the disk space used."
 
-    $failure = Install-VibeFromSources -PythonInstallMirror $pythonInstallMirror -StallNoticeSeconds $StallNoticeSeconds
+    $failure = Install-VibeFromSources -PythonInstallMirror $pythonInstallMirror -StallNoticeSeconds $StallNoticeSeconds -StallNotified ([ref]$stallNotified)
     if (-not $failure) {
         return
     }
     # Preserve the older uv Python-CDN retry without changing the package source.
     if ($pythonInstallMirror) {
         Write-Info "Retrying without Astral's CDN for the Python download..."
-        $failure = Install-VibeFromSources -StallNoticeSeconds $StallNoticeSeconds
+        $failure = Install-VibeFromSources -StallNoticeSeconds $StallNoticeSeconds -StallNotified ([ref]$stallNotified)
         if (-not $failure) {
             return
         }
@@ -1480,7 +1594,8 @@ function Install-Vibe {
 function Install-VibeFromSources {
     param(
         [string]$PythonInstallMirror,
-        [int]$StallNoticeSeconds = 180
+        [int]$StallNoticeSeconds = 180,
+        [ref]$StallNotified = ([ref]$false)
     )
 
     $customPackageSpec = $env:AVIBE_INSTALL_PACKAGE_SPEC
@@ -1491,7 +1606,11 @@ function Install-VibeFromSources {
     $packageSpec = if ($customPackageSpec) { $customPackageSpec } else { $PACKAGE_NAME }
     $scratch = Join-Path ([System.IO.Path]::GetTempPath()) ("avibe-release-" + [Guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Path $scratch | Out-Null
-    $stallNotified = $false
+    $stableLauncherPath = Join-Path (Get-StableBinDirectory) "vibe.exe"
+    $interruptState = @{
+        HadExisting = [System.IO.File]::Exists($stableLauncherPath)
+        Committed = $false
+    }
     $completed = $false
     try {
         Write-Info "Preparing the selected Avibe release and its dependency constraints..."
@@ -1500,7 +1619,7 @@ function Install-VibeFromSources {
             -Destination $scratch `
             -PythonInstallMirror $PythonInstallMirror `
             -StallNoticeSeconds $StallNoticeSeconds `
-            -StallNotified ([ref]$stallNotified)
+            -StallNotified $StallNotified
         if (-not $prepared.Success) {
             # Download diagnostics may contain a user's proxy/index credentials.
             # Do not echo captured native output or the configured package spec.
@@ -1521,7 +1640,8 @@ function Install-VibeFromSources {
             -Arguments $arguments `
             -PythonInstallMirror $PythonInstallMirror `
             -StallNoticeSeconds $StallNoticeSeconds `
-            -StallNotified ([ref]$stallNotified)
+            -StallNotified $StallNotified `
+            -InterruptState $interruptState
         if ($result.Success) {
             if ($customPackageSpec) {
                 Write-Success "avibe-os installed successfully (from custom package spec)"
@@ -1559,11 +1679,22 @@ function Install-VibeFromSources {
             }
         }
         # ConsoleHost.Main returns 0 on PipelineStoppedException, overwriting
-        # Environment.ExitCode. Exit 130 after all cleanup when run via -File;
-        # interactive script-block / iex callers keep their session open.
+        # Environment.ExitCode. Exit 130 after all cleanup only when launched with
+        # -File; interactive prompt and script-block / iex runs keep their session open.
         if (-not $completed) {
+            $stoppedMsg = if ($interruptState.Committed) {
+                "[INFO] Stopped. The new version is already installed."
+            } elseif ($interruptState.HadExisting) {
+                "[INFO] Stopped. Your installed version is unchanged."
+            } else {
+                "[INFO] Stopped. Nothing was installed."
+            }
+            try {
+                [System.Console]::WriteLine($stoppedMsg)
+                [System.Console]::Out.Flush()
+            } catch {}
             $global:LASTEXITCODE = 130
-            if ($script:IsScriptFile) {
+            if ($script:IsFileInvocation) {
                 [System.Environment]::Exit(130)
             }
         }

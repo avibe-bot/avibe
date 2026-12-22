@@ -490,7 +490,7 @@ def test_install_script_keeps_vibe_available_on_current_path(tmp_path):
 
 
 def test_install_script_withholds_raw_package_manager_failure_output(tmp_path):
-    """Raw uv stderr can contain proxy/index credentials and must not be echoed on failure."""
+    """Raw uv stderr can contain proxy/index credentials, while known causes still surface safely."""
     home_dir = tmp_path / "home"
     home_dir.mkdir()
     path_dir = tmp_path / "path-bin"
@@ -503,8 +503,8 @@ def test_install_script_withholds_raw_package_manager_failure_output(tmp_path):
             echo "uv 0.13.5"
             exit 0
         fi
-        echo "error: Failed to fetch https://secret-user:secret-password@trusted.invalid/simple" >&2
-        exit 1
+        echo "error: Failed to build native-dependency: C compiler not found while fetching https://secret-user:secret-password@trusted.invalid/simple" >&2
+        exit 7
         """,
     )
     env = {
@@ -520,6 +520,8 @@ def test_install_script_withholds_raw_package_manager_failure_output(tmp_path):
     combined = result.stdout + result.stderr
 
     assert result.returncode != 0
+    assert "Could not prepare the selected Avibe release (exit code 7)" in combined
+    assert "missing build tools or compiler" in combined
     assert "Failed to install avibe-os from custom package spec" in result.stdout
     assert "export HTTPS_PROXY=http://127.0.0.1:7890" in combined
     assert "export UV_DEFAULT_INDEX=https://your-trusted-index.example/simple" in combined

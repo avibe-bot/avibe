@@ -100,7 +100,7 @@ function Invoke-MonitoredNativeCommand {
         [string]$WorkingDirectory = "",
         [string]$StageLabel = "",
         [string[]]$OwnedWatchPaths = @(),
-        [string[]]$CacheWatchPaths = @(),
+        [switch]$WatchUvCache,
         [int]$StallNoticeSeconds = 180,
         [ref]$StallNotified = ([ref]$false),
         [switch]$CaptureOutput

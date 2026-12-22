@@ -67,11 +67,20 @@ REMOTE_ACCESS_PAIRED=""
 ACTIVE_INSTALL_SCRATCH=""
 ACTIVE_INSTALL_GENERATION=""
 ACTIVE_INSTALL_STABLE_LAUNCHER=""
+ACTIVE_INSTALL_HAD_EXISTING="0"
 ACTIVE_INSTALL_ACTIVATION_STARTED="0"
 ACTIVE_INSTALL_COMMITTED="0"
 ACTIVE_INSTALL_CHILD_PID=""
 ACTIVE_INSTALL_SLEEP_PID=""
 ACTIVE_INSTALL_INTERRUPTED="0"
+INSTALL_STALL_SECONDS=180
+INSTALL_STALL_NOTIFIED="0"
+INSTALL_LAST_FAILURE_STAGE=""
+INSTALL_LAST_FAILURE_CODE=0
+INSTALL_LAST_FAILURE_CAUSE=""
+UV_WATCH_CACHE_DIRS_RESOLVED="0"
+UV_WATCH_CACHE_DIRS=()
+UV_WATCH_CACHE_DISABLED="0"
 
 print_banner() {
     echo -e "${BLUE}"
@@ -548,10 +557,29 @@ print_install_network_advice() {
     warn "Then rerun this installer. The index receives your trust; exact version pins do not authenticate dependency bytes."
 }
 
+pid_ppid_table() {
+    if [ -r /proc/self/stat ]; then
+        local f line rest state ppid _
+        for f in /proc/[0-9]*/stat; do
+            [ -r "$f" ] || continue
+            IFS= read -r line < "$f" 2>/dev/null || continue
+            rest="${line##*) }"
+            read -r state ppid _ <<< "$rest" 2>/dev/null || continue
+            case "$ppid" in
+                ''|*[!0-9]*) continue ;;
+            esac
+            f="${f#/proc/}"
+            printf '%s %s\n' "${f%/stat}" "$ppid"
+        done
+        return 0
+    fi
+    ps -eo pid=,ppid= 2>/dev/null || true
+}
+
 collect_descendant_pids() {
     local root_pid="$1"
     [ -n "$root_pid" ] || return 0
-    ps -eo pid=,ppid= 2>/dev/null | awk -v root="$root_pid" '
+    pid_ppid_table | awk -v root="$root_pid" '
         {
             pid = $1 + 0
             ppid = $2 + 0
@@ -573,9 +601,23 @@ collect_descendant_pids() {
     '
 }
 
+pid_is_direct_child() {
+    local target_pid="$1"
+    local table=""
+    table="$(pid_ppid_table)"
+    [ -n "$table" ] || return 0
+    printf '%s\n' "$table" | awk -v target="$target_pid" -v me="$$" '
+        ($1 + 0) == (target + 0) && ($2 + 0) == (me + 0) { found = 1 }
+        END { exit(found ? 0 : 1) }
+    '
+}
+
 terminate_process_tree() {
     local root_pid="$1"
     [ -n "$root_pid" ] || return 0
+    if ! pid_is_direct_child "$root_pid"; then
+        return 0
+    fi
 
     local tracked=""
     local round pids p alive
@@ -663,7 +705,7 @@ launcher_points_to_generation() {
 cleanup_interrupted_install() {
     local exit_code="${1:-130}"
     ACTIVE_INSTALL_INTERRUPTED="1"
-    trap '' INT TERM
+    trap '' INT TERM HUP
     if [ -n "$ACTIVE_INSTALL_SLEEP_PID" ]; then
         kill -TERM "$ACTIVE_INSTALL_SLEEP_PID" 2>/dev/null || true
         kill -KILL "$ACTIVE_INSTALL_SLEEP_PID" 2>/dev/null || true
@@ -674,10 +716,14 @@ cleanup_interrupted_install() {
         terminate_process_tree "$ACTIVE_INSTALL_CHILD_PID"
         ACTIVE_INSTALL_CHILD_PID=""
     fi
+    local committed="$ACTIVE_INSTALL_COMMITTED"
     if [ -n "$ACTIVE_INSTALL_GENERATION" ] && [ -d "$ACTIVE_INSTALL_GENERATION" ]; then
-        if [ "$ACTIVE_INSTALL_COMMITTED" != "1" ] &&
-            { [ "$ACTIVE_INSTALL_ACTIVATION_STARTED" != "1" ] ||
-                ! launcher_points_to_generation "$ACTIVE_INSTALL_STABLE_LAUNCHER" "$ACTIVE_INSTALL_GENERATION"; }; then
+        if [ "$committed" != "1" ] &&
+            [ "$ACTIVE_INSTALL_ACTIVATION_STARTED" = "1" ] &&
+            launcher_points_to_generation "$ACTIVE_INSTALL_STABLE_LAUNCHER" "$ACTIVE_INSTALL_GENERATION"; then
+            committed="1"
+        fi
+        if [ "$committed" != "1" ]; then
             rm -rf -- "$ACTIVE_INSTALL_GENERATION" 2>/dev/null || true
         fi
         ACTIVE_INSTALL_GENERATION=""
@@ -686,7 +732,65 @@ cleanup_interrupted_install() {
         rm -rf -- "$ACTIVE_INSTALL_SCRATCH" 2>/dev/null || true
         ACTIVE_INSTALL_SCRATCH=""
     fi
+    if [ "$committed" = "1" ]; then
+        info "Stopped. The new version is already installed."
+    elif [ "$ACTIVE_INSTALL_HAD_EXISTING" = "1" ]; then
+        info "Stopped. Your installed version is unchanged."
+    else
+        info "Stopped. Nothing was installed."
+    fi
     exit "$exit_code"
+}
+
+uv_no_cache_enabled() {
+    case "${UV_NO_CACHE:-}" in
+        1|true|TRUE|True|yes|YES|Yes|on|ON|On) return 0 ;;
+    esac
+    return 1
+}
+
+resolve_uv_watch_cache_dirs() {
+    if [ "$UV_WATCH_CACHE_DIRS_RESOLVED" = "1" ]; then
+        return 0
+    fi
+    UV_WATCH_CACHE_DIRS_RESOLVED="1"
+    UV_WATCH_CACHE_DIRS=()
+    if uv_no_cache_enabled; then
+        UV_WATCH_CACHE_DISABLED="1"
+        return 0
+    fi
+    local cache_dir="" python_dir=""
+    cache_dir="$(uv cache dir 2>/dev/null | head -n 1 || true)"
+    local cache_from_uv=1
+    if [ -z "$cache_dir" ]; then
+        cache_from_uv=0
+        cache_dir="${UV_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/uv}"
+    fi
+    python_dir="$(uv python dir 2>/dev/null | head -n 1 || true)"
+    if [ -z "$python_dir" ]; then
+        python_dir="${UV_PYTHON_INSTALL_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/uv/python}"
+    fi
+    local candidates=("$cache_dir")
+    if [ "$cache_from_uv" -eq 0 ] && [ -z "${UV_CACHE_DIR:-}" ] && [ "$(detect_os)" = "macos" ] && [ "$HOME/Library/Caches/uv" != "$cache_dir" ]; then
+        candidates+=("$HOME/Library/Caches/uv")
+    fi
+    if [ -n "$python_dir" ] && [ "$python_dir" != "$cache_dir" ]; then
+        candidates+=("$python_dir")
+    fi
+    local d existing dup
+    for d in "${candidates[@]}"; do
+        [ -n "$d" ] || continue
+        dup=0
+        for existing in ${UV_WATCH_CACHE_DIRS[@]+"${UV_WATCH_CACHE_DIRS[@]}"}; do
+            if [ "$existing" = "$d" ]; then
+                dup=1
+                break
+            fi
+        done
+        if [ "$dup" -eq 0 ]; then
+            UV_WATCH_CACHE_DIRS+=("$d")
+        fi
+    done
 }
 
 measure_dir_kb() {
@@ -696,23 +800,14 @@ measure_dir_kb() {
         return 0
     fi
     local raw=""
-    raw="$(du -sk "$dir" 2>/dev/null | awk 'NR==1 { print $1 + 0 }')" || true
+    raw="$(du -skH "$dir" 2>/dev/null | awk 'NR==1 { print $1 + 0 }')" || true
     printf '%s\n' "${raw:-0}"
 }
 
 measure_uv_cache_dirs_kb() {
     local total=0
-    local cache_dir="${UV_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/uv}"
-    local python_dir="${UV_PYTHON_INSTALL_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/uv/python}"
-    local dirs=("$cache_dir")
-    if [ -z "${UV_CACHE_DIR:-}" ] && [ "$(detect_os)" = "macos" ] && [ "$HOME/Library/Caches/uv" != "$cache_dir" ]; then
-        dirs+=("$HOME/Library/Caches/uv")
-    fi
-    if [ "$python_dir" != "$cache_dir" ]; then
-        dirs+=("$python_dir")
-    fi
     local dir kb
-    for dir in "${dirs[@]}"; do
+    for dir in ${UV_WATCH_CACHE_DIRS[@]+"${UV_WATCH_CACHE_DIRS[@]}"}; do
         kb="$(measure_dir_kb "$dir")"
         total=$((total + kb))
     done
@@ -728,17 +823,33 @@ format_progress_kb() {
     fi
 }
 
+classify_install_failure_file() {
+    local stderr_file="$1"
+    INSTALL_LAST_FAILURE_CAUSE=""
+    if [ -z "$stderr_file" ] || [ ! -f "$stderr_file" ]; then
+        return 0
+    fi
+    if LC_ALL=C grep -qiE 'no space left on device|enospc|disk full|not enough space' "$stderr_file" 2>/dev/null; then
+        INSTALL_LAST_FAILURE_CAUSE="Not enough free disk space to complete the installation."
+    elif LC_ALL=C grep -qiE 'sha-256 mismatch|hash mismatch|digest mismatch' "$stderr_file" 2>/dev/null; then
+        INSTALL_LAST_FAILURE_CAUSE="The downloaded Avibe package failed its integrity check."
+    elif LC_ALL=C grep -qiE 'c compiler|failed to build|gcc.*not found|clang.*not found|cc.*not found' "$stderr_file" 2>/dev/null; then
+        INSTALL_LAST_FAILURE_CAUSE="A dependency could not be built on this machine (missing build tools or compiler)."
+    fi
+}
+
 # Run a download/install subprocess without passing raw uv output to the screen
 # (uv diagnostics can contain proxy or index credentials). Progress is derived
-# strictly from bytes written into the staged directory and uv's cache/Python
-# directories; the same signal drives the one-time 3-minute stall notice.
+# from bytes written into the staged directory and uv's cache/Python directories;
+# uv starts before the baseline walk, each pass backs off >=10x its own duration,
+# and a >5s cache walk drops cache monitoring and suppresses the stall notice.
 run_monitored_install_command() {
     local stage_label="$1"
-    local stall_seconds="$2"
-    local owned_dir="$3"
-    local stall_marker="$4"
-    shift 4
+    local owned_dir="$2"
+    local stderr_file="$3"
+    shift 3
 
+    local stall_seconds="${INSTALL_STALL_SECONDS:-180}"
     local poll_sec=2
     local print_interval=5
     if [ "$stall_seconds" -gt 0 ] && [ "$stall_seconds" -lt 10 ]; then
@@ -748,24 +859,47 @@ run_monitored_install_command() {
         print_interval=1
     fi
 
-    local prev_owned_kb prev_cache_kb
+    if [ -n "$stderr_file" ]; then
+        (umask 077 && : > "$stderr_file") 2>/dev/null || stderr_file=""
+    fi
+
+    # Snapshot only the brand-new staging dir (1-2 files) before starting uv;
+    # start uv immediately so it never waits behind a pre-existing cache walk.
+    local prev_owned_kb=0 prev_cache_kb=0
     prev_owned_kb="$(measure_dir_kb "$owned_dir")"
-    prev_cache_kb="$(measure_uv_cache_dirs_kb)"
+
+    if [ -n "$stderr_file" ]; then
+        "$@" >/dev/null 2>"$stderr_file" &
+    else
+        "$@" >/dev/null 2>&1 &
+    fi
+    local child_pid="$!"
+    ACTIVE_INSTALL_CHILD_PID="$child_pid"
+
+    resolve_uv_watch_cache_dirs
+    local pass_start="$SECONDS"
+    if [ "$UV_WATCH_CACHE_DISABLED" != "1" ]; then
+        local cache_start="$SECONDS"
+        prev_cache_kb="$(measure_uv_cache_dirs_kb)"
+        if [ $((SECONDS - cache_start)) -gt 5 ]; then
+            UV_WATCH_CACHE_DISABLED="1"
+        fi
+    fi
+    local pass_elapsed=$((SECONDS - pass_start))
+    local next_poll_delay="$poll_sec"
+    if [ $((pass_elapsed * 10)) -gt "$next_poll_delay" ]; then
+        next_poll_delay=$((pass_elapsed * 10))
+    fi
 
     local progress_kb=0
     local last_seen_progress_kb=0
     local last_printed_kb=0
-    local local_stall_notified=0
     local last_progress_sec="$SECONDS"
     local last_poll_sec="$SECONDS"
     local last_print_sec=0
 
-    "$@" >/dev/null 2>&1 &
-    local child_pid="$!"
-    ACTIVE_INSTALL_CHILD_PID="$child_pid"
-
     while kill -0 "$child_pid" 2>/dev/null; do
-        sleep 0.2 2>/dev/null &
+        (sleep 0.2 2>/dev/null || sleep 1) &
         ACTIVE_INSTALL_SLEEP_PID="$!"
         wait "$ACTIVE_INSTALL_SLEEP_PID" 2>/dev/null || true
         ACTIVE_INSTALL_SLEEP_PID=""
@@ -774,19 +908,34 @@ run_monitored_install_command() {
             break
         fi
 
-        if [ $((SECONDS - last_poll_sec)) -ge "$poll_sec" ]; then
-            last_poll_sec="$SECONDS"
+        if [ $((SECONDS - last_poll_sec)) -ge "$next_poll_delay" ]; then
+            pass_start="$SECONDS"
             local cur_owned_kb cur_cache_kb
             cur_owned_kb="$(measure_dir_kb "$owned_dir")"
-            cur_cache_kb="$(measure_uv_cache_dirs_kb)"
             if [ "$cur_owned_kb" -gt "$prev_owned_kb" ]; then
                 progress_kb=$((progress_kb + cur_owned_kb - prev_owned_kb))
             fi
-            if [ "$cur_cache_kb" -gt "$prev_cache_kb" ]; then
-                progress_kb=$((progress_kb + cur_cache_kb - prev_cache_kb))
-            fi
             prev_owned_kb="$cur_owned_kb"
-            prev_cache_kb="$cur_cache_kb"
+
+            if [ "$UV_WATCH_CACHE_DISABLED" != "1" ]; then
+                local cache_t0="$SECONDS"
+                cur_cache_kb="$(measure_uv_cache_dirs_kb)"
+                if [ $((SECONDS - cache_t0)) -gt 5 ]; then
+                    UV_WATCH_CACHE_DISABLED="1"
+                else
+                    if [ "$cur_cache_kb" -gt "$prev_cache_kb" ]; then
+                        progress_kb=$((progress_kb + cur_cache_kb - prev_cache_kb))
+                    fi
+                    prev_cache_kb="$cur_cache_kb"
+                fi
+            fi
+
+            pass_elapsed=$((SECONDS - pass_start))
+            last_poll_sec="$SECONDS"
+            next_poll_delay="$poll_sec"
+            if [ $((pass_elapsed * 10)) -gt "$next_poll_delay" ]; then
+                next_poll_delay=$((pass_elapsed * 10))
+            fi
 
             if [ "$progress_kb" -gt "$last_seen_progress_kb" ]; then
                 last_seen_progress_kb="$progress_kb"
@@ -795,19 +944,16 @@ run_monitored_install_command() {
 
             if [ "$progress_kb" -gt "$last_printed_kb" ] &&
                 { [ "$last_printed_kb" -eq 0 ] || [ $((SECONDS - last_print_sec)) -ge "$print_interval" ]; }; then
-                info "${stage_label}... $(format_progress_kb "$progress_kb")"
+                info "${stage_label}... $(format_progress_kb "$progress_kb") written to disk"
                 last_printed_kb="$progress_kb"
                 last_print_sec="$SECONDS"
             fi
 
             if [ "$stall_seconds" -gt 0 ] &&
-                [ "$local_stall_notified" -eq 0 ] &&
-                { [ -z "$stall_marker" ] || [ ! -f "$stall_marker" ]; } &&
+                [ "$UV_WATCH_CACHE_DISABLED" != "1" ] &&
+                [ "$INSTALL_STALL_NOTIFIED" != "1" ] &&
                 [ $((SECONDS - last_progress_sec)) -ge "$stall_seconds" ]; then
-                local_stall_notified=1
-                if [ -n "$stall_marker" ]; then
-                    : > "$stall_marker" 2>/dev/null || true
-                fi
+                INSTALL_STALL_NOTIFIED="1"
                 warn "No progress for 3 minutes. The network may be slow or blocked. You can keep waiting, or press Ctrl+C and run the installer again."
                 print_install_network_advice
             fi
@@ -819,41 +965,26 @@ run_monitored_install_command() {
     ACTIVE_INSTALL_CHILD_PID=""
 
     if [ "$status" -eq 0 ]; then
-        local final_owned_kb final_cache_kb
+        # Only check the small staging folder after exit; never re-walk uv's cache.
+        local final_owned_kb
         final_owned_kb="$(measure_dir_kb "$owned_dir")"
-        final_cache_kb="$(measure_uv_cache_dirs_kb)"
         if [ "$final_owned_kb" -gt "$prev_owned_kb" ]; then
             progress_kb=$((progress_kb + final_owned_kb - prev_owned_kb))
         fi
-        if [ "$final_cache_kb" -gt "$prev_cache_kb" ]; then
-            progress_kb=$((progress_kb + final_cache_kb - prev_cache_kb))
-        fi
         if [ "$progress_kb" -gt "$last_printed_kb" ]; then
-            info "${stage_label}... $(format_progress_kb "$progress_kb")"
+            info "${stage_label}... $(format_progress_kb "$progress_kb") written to disk"
         fi
+    else
+        classify_install_failure_file "$stderr_file"
+    fi
+    if [ -n "$stderr_file" ]; then
+        rm -f -- "$stderr_file" 2>/dev/null || true
     fi
 
     return "$status"
 }
 
 uv_tool_install() {
-    local stall_seconds=180
-    local stall_marker=""
-    while [ "$#" -gt 0 ]; do
-        case "$1" in
-            --stall-seconds)
-                stall_seconds="$2"
-                shift 2
-                ;;
-            --stall-marker)
-                stall_marker="$2"
-                shift 2
-                ;;
-            *)
-                break
-                ;;
-        esac
-    done
     # uv writes a tool environment in place.  Give every attempt its own
     # durable generation and activate its launcher only after uv exits
     # successfully, so an interrupted copy cannot damage the active install.
@@ -923,7 +1054,12 @@ uv_tool_install() {
     # Withhold raw uv output (which may contain proxy or index credentials) and
     # report filesystem-derived progress instead. Activation/retention output
     # below still streams directly.
-    if run_monitored_install_command "Installing Avibe" "$stall_seconds" "$generation_root" "$stall_marker" \
+    local uv_stderr_file=""
+    if [ -n "$ACTIVE_INSTALL_SCRATCH" ] && [ -d "$ACTIVE_INSTALL_SCRATCH" ]; then
+        uv_stderr_file="$ACTIVE_INSTALL_SCRATCH/.uv-install.stderr"
+    fi
+    local uv_status=0
+    if run_monitored_install_command "Installing Avibe" "$generation_root" "$uv_stderr_file" \
         env ${UV_INSTALL_PYTHON_MIRROR:+"UV_PYTHON_INSTALL_MIRROR=$UV_INSTALL_PYTHON_MIRROR"} \
         UV_TOOL_DIR="$generation_tools" UV_TOOL_BIN_DIR="$generation_bin" uv tool install "$@" --python '>=3.10' --quiet; then
         VIBE_CANDIDATE_BIN_PATH="$generation_bin/vibe"
@@ -932,6 +1068,8 @@ uv_tool_install() {
             rm -rf -- "$generation_root"
             ACTIVE_INSTALL_GENERATION=""
             ACTIVE_INSTALL_STABLE_LAUNCHER=""
+            INSTALL_LAST_FAILURE_STAGE="install"
+            INSTALL_LAST_FAILURE_CODE=1
             return 1
         fi
         # The candidate's shared Python activation owner canonicalizes this
@@ -970,6 +1108,8 @@ uv_tool_install() {
             rm -rf -- "$generation_root"
             ACTIVE_INSTALL_GENERATION=""
             ACTIVE_INSTALL_STABLE_LAUNCHER=""
+            INSTALL_LAST_FAILURE_STAGE="install"
+            INSTALL_LAST_FAILURE_CODE=1
             return 1
         fi
         # Likewise, if the destination was an Avibe Desktop trampoline before
@@ -982,14 +1122,17 @@ uv_tool_install() {
             rm -rf -- "$generation_root"
             ACTIVE_INSTALL_GENERATION=""
             ACTIVE_INSTALL_STABLE_LAUNCHER=""
+            INSTALL_LAST_FAILURE_STAGE="install"
+            INSTALL_LAST_FAILURE_CODE=1
             return 1
         fi
+        info "Finishing the installation..."
         if [ -n "$activation_owner" ]; then
             ACTIVE_INSTALL_ACTIVATION_STARTED="1"
             local act_status=0
             (
                 cd "$AVIBE_RUNTIME_HOME" || exit 1
-                env -u PYTHONPATH -u PYTHONHOME AVIBE_HOME="$AVIBE_RUNTIME_HOME" "$activation_owner" \
+                exec env -u PYTHONPATH -u PYTHONHOME AVIBE_HOME="$AVIBE_RUNTIME_HOME" "$activation_owner" \
                     "${activation_args[@]}"
             ) &
             ACTIVE_INSTALL_CHILD_PID="$!"
@@ -1002,6 +1145,8 @@ uv_tool_install() {
                 fi
                 ACTIVE_INSTALL_GENERATION=""
                 ACTIVE_INSTALL_STABLE_LAUNCHER=""
+                INSTALL_LAST_FAILURE_STAGE="install"
+                INSTALL_LAST_FAILURE_CODE="$act_status"
                 return 1
             fi
         else
@@ -1011,7 +1156,7 @@ uv_tool_install() {
             local probe_status=0
             (
                 cd "$AVIBE_RUNTIME_HOME" || exit 1
-                env -u PYTHONPATH -u PYTHONHOME AVIBE_HOME="$AVIBE_RUNTIME_HOME" \
+                exec env -u PYTHONPATH -u PYTHONHOME AVIBE_HOME="$AVIBE_RUNTIME_HOME" \
                     "$VIBE_CANDIDATE_BIN_PATH" --help >/dev/null 2>&1
             ) &
             ACTIVE_INSTALL_CHILD_PID="$!"
@@ -1022,6 +1167,8 @@ uv_tool_install() {
                 rm -rf -- "$generation_root"
                 ACTIVE_INSTALL_GENERATION=""
                 ACTIVE_INSTALL_STABLE_LAUNCHER=""
+                INSTALL_LAST_FAILURE_STAGE="install"
+                INSTALL_LAST_FAILURE_CODE="$probe_status"
                 return 1
             fi
             if [ -e "$stable_bin_dir/vibe" ] || [ -L "$stable_bin_dir/vibe" ]; then
@@ -1029,6 +1176,8 @@ uv_tool_install() {
                 rm -rf -- "$generation_root"
                 ACTIVE_INSTALL_GENERATION=""
                 ACTIVE_INSTALL_STABLE_LAUNCHER=""
+                INSTALL_LAST_FAILURE_STAGE="install"
+                INSTALL_LAST_FAILURE_CODE=1
                 return 1
             fi
             ACTIVE_INSTALL_ACTIVATION_STARTED="1"
@@ -1037,6 +1186,8 @@ uv_tool_install() {
                 rm -rf -- "$generation_root"
                 ACTIVE_INSTALL_GENERATION=""
                 ACTIVE_INSTALL_STABLE_LAUNCHER=""
+                INSTALL_LAST_FAILURE_STAGE="install"
+                INSTALL_LAST_FAILURE_CODE=1
                 return 1
             fi
         fi
@@ -1050,18 +1201,20 @@ uv_tool_install() {
         fi
         rm -f -- "$generation_root/.avibe-installing" || warn "Could not remove the completed installer marker"
         return 0
+    else
+        uv_status=$?
     fi
     rm -rf -- "$generation_root"
     ACTIVE_INSTALL_GENERATION=""
     ACTIVE_INSTALL_STABLE_LAUNCHER=""
+    INSTALL_LAST_FAILURE_STAGE="install"
+    INSTALL_LAST_FAILURE_CODE="$uv_status"
     return 1
 }
 
 prepare_release_candidate() {
     local spec="$1"
     local destination="$2"
-    local stall_seconds="${3:-180}"
-    local stall_marker="${4:-}"
     local prev_pwd="$PWD"
     # Anchor explicit local wheels before leaving the caller's directory.
     if [[ "$spec" == *.whl && "$spec" != *://* && "$spec" != /* && -f "$spec" ]]; then
@@ -1327,13 +1480,12 @@ AVIBE_RELEASE_DEPENDENCIES
         return 1
     fi
     local status=0
-    if declare -F run_monitored_install_command >/dev/null 2>&1; then
-        run_monitored_install_command "Preparing release" "$stall_seconds" "$PWD" "$stall_marker" \
-            env ${UV_INSTALL_PYTHON_MIRROR:+"UV_PYTHON_INSTALL_MIRROR=$UV_INSTALL_PYTHON_MIRROR"} \
-            uv run --no-project --isolated --python '>=3.10' python -I "$PWD/release_dependencies.py" "$spec" "$PWD" || status=$?
-    else
+    run_monitored_install_command "Preparing release" "$PWD" "$PWD/.prepare.stderr" \
         env ${UV_INSTALL_PYTHON_MIRROR:+"UV_PYTHON_INSTALL_MIRROR=$UV_INSTALL_PYTHON_MIRROR"} \
-            uv run --no-project --isolated --python '>=3.10' python -I "$PWD/release_dependencies.py" "$spec" "$PWD" >/dev/null 2>&1 || status=$?
+        uv run --no-project --isolated --python '>=3.10' python -I "$PWD/release_dependencies.py" "$spec" "$PWD" || status=$?
+    if [ "$status" -ne 0 ]; then
+        INSTALL_LAST_FAILURE_STAGE="prepare"
+        INSTALL_LAST_FAILURE_CODE="$status"
     fi
     CDPATH= cd -- "$prev_pwd" || true
     return "$status"
@@ -1342,25 +1494,19 @@ AVIBE_RELEASE_DEPENDENCIES
 install_package_candidate() {
     local package_spec="$1"
     shift
-    local stall_seconds=180
-    local pass_stall_args=0
-    if [ "${1:-}" = "--stall-seconds" ]; then
-        stall_seconds="$2"
-        pass_stall_args=1
-        shift 2
-    fi
     local scratch
     scratch="$(mktemp -d)" || return 1
     ACTIVE_INSTALL_SCRATCH="$scratch"
-    local stall_marker="$scratch/.stall-notified"
-    if declare -F cleanup_interrupted_install >/dev/null 2>&1; then
-        trap 'cleanup_interrupted_install 130' INT
-        trap 'cleanup_interrupted_install 143' TERM
+    ACTIVE_INSTALL_HAD_EXISTING="0"
+    local stable_launcher="${VIBE_TOOL_BIN_DIR:-$HOME/.local/bin}/vibe"
+    if [ -e "$stable_launcher" ]; then
+        ACTIVE_INSTALL_HAD_EXISTING="1"
     fi
-    if ! prepare_release_candidate "$package_spec" "$scratch" "$stall_seconds" "$stall_marker"; then
-        if declare -F cleanup_interrupted_install >/dev/null 2>&1; then
-            trap - INT TERM
-        fi
+    trap 'cleanup_interrupted_install 130' INT
+    trap 'cleanup_interrupted_install 143' TERM
+    trap 'cleanup_interrupted_install 129' HUP
+    if ! prepare_release_candidate "$package_spec" "$scratch"; then
+        trap - INT TERM HUP
         rm -rf -- "$scratch"
         ACTIVE_INSTALL_SCRATCH=""
         return 1
@@ -1372,15 +1518,9 @@ install_package_candidate() {
     if [ -n "$constraints_path" ]; then
         constraint_args=(--constraints "$constraints_path")
     fi
-    local monitor_args=()
-    if [ "$pass_stall_args" -eq 1 ] || declare -F run_monitored_install_command >/dev/null 2>&1; then
-        monitor_args=(--stall-seconds "$stall_seconds" --stall-marker "$stall_marker")
-    fi
     local status=0
-    uv_tool_install ${monitor_args[@]+"${monitor_args[@]}"} "$resolved_spec" --force ${constraint_args[@]+"${constraint_args[@]}"} "$@" || status=$?
-    if declare -F cleanup_interrupted_install >/dev/null 2>&1; then
-        trap - INT TERM
-    fi
+    uv_tool_install "$resolved_spec" --force ${constraint_args[@]+"${constraint_args[@]}"} "$@" || status=$?
+    trap - INT TERM HUP
     rm -rf -- "$scratch"
     ACTIVE_INSTALL_SCRATCH=""
     return "$status"
@@ -1460,7 +1600,14 @@ install_uv() {
 
 # Install avibe-os using uv (uv auto-downloads Python if needed)
 install_vibe() {
-    local stall_seconds="${1:-180}"
+    INSTALL_STALL_SECONDS="${1:-180}"
+    INSTALL_STALL_NOTIFIED="0"
+    INSTALL_LAST_FAILURE_STAGE=""
+    INSTALL_LAST_FAILURE_CODE=0
+    INSTALL_LAST_FAILURE_CAUSE=""
+    UV_WATCH_CACHE_DIRS_RESOLVED="0"
+    UV_WATCH_CACHE_DISABLED="0"
+
     info "Installing avibe-os (Python will be downloaded automatically if needed)..."
     local install_package_spec="${AVIBE_INSTALL_PACKAGE_SPEC:-${VIBE_INSTALL_PACKAGE_SPEC:-}}"
 
@@ -1476,9 +1623,9 @@ install_vibe() {
         info "This uv downloads Python from GitHub; using Astral's CDN for any Python download instead"
     fi
 
-    info "Downloading and installing Avibe. This can take a few minutes."
+    info "Downloading and installing Avibe. This can take a few minutes. The download is smaller than the disk space used."
 
-    if install_vibe_from_sources "$install_package_spec" "$stall_seconds"; then
+    if install_vibe_from_sources "$install_package_spec"; then
         return 0
     fi
     if [ "${ACTIVE_INSTALL_INTERRUPTED:-0}" = "1" ]; then
@@ -1489,7 +1636,7 @@ install_vibe() {
     if [ -n "$UV_INSTALL_PYTHON_MIRROR" ]; then
         UV_INSTALL_PYTHON_MIRROR=""
         info "Retrying without Astral's CDN for the Python download..."
-        if install_vibe_from_sources "$install_package_spec" "$stall_seconds"; then
+        if install_vibe_from_sources "$install_package_spec"; then
             return 0
         fi
         if [ "${ACTIVE_INSTALL_INTERRUPTED:-0}" = "1" ]; then
@@ -1497,14 +1644,15 @@ install_vibe() {
         fi
     fi
 
-    if declare -F print_install_network_advice >/dev/null 2>&1; then
-        print_install_network_advice
-    else
-        warn "If PyPI or its dependency downloads are unreachable (including in mainland China), set HTTPS_PROXY to your HTTPS proxy before retrying."
-        warn "Example (replace the address with your proxy): export HTTPS_PROXY=http://127.0.0.1:7890"
-        warn "Or explicitly choose an index you trust: export UV_DEFAULT_INDEX=https://your-trusted-index.example/simple"
-        warn "Then rerun this installer. The index receives your trust; exact version pins do not authenticate dependency bytes."
+    if [ "$INSTALL_LAST_FAILURE_STAGE" = "prepare" ]; then
+        warn "Could not prepare the selected Avibe release (exit code ${INSTALL_LAST_FAILURE_CODE}). The current installation was not changed."
+    elif [ "$INSTALL_LAST_FAILURE_STAGE" = "install" ]; then
+        warn "Failed to install or activate the selected Avibe release (exit code ${INSTALL_LAST_FAILURE_CODE}). The previous installation was retained."
     fi
+    if [ -n "$INSTALL_LAST_FAILURE_CAUSE" ]; then
+        warn "$INSTALL_LAST_FAILURE_CAUSE"
+    fi
+    print_install_network_advice
     if [ -n "$install_package_spec" ]; then
         error "Failed to install avibe-os from custom package spec"
     fi
@@ -1513,10 +1661,9 @@ install_vibe() {
 
 install_vibe_from_sources() {
     local install_package_spec="$1"
-    local stall_seconds="${2:-180}"
 
     if [ -n "$install_package_spec" ]; then
-        install_package_candidate "$install_package_spec" --stall-seconds "$stall_seconds" || return 1
+        install_package_candidate "$install_package_spec" || return 1
         success "avibe-os installed successfully (from custom package spec)"
         return 0
     fi
@@ -1524,7 +1671,7 @@ install_vibe_from_sources() {
     # Resolve an exact official wheel and use its shipped dependency lock.
     # PyPI metadata falls back only to Avibe's first-party release mirror.
     # Never silently change dependency trust to a third-party index or Git HEAD.
-    if install_package_candidate "$PACKAGE_NAME" --stall-seconds "$stall_seconds"; then
+    if install_package_candidate "$PACKAGE_NAME"; then
         success "avibe-os installed successfully (locked release)"
     else
         return 1

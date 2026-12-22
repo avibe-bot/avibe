@@ -153,6 +153,7 @@ def test_failed_upgrade_keeps_running_process_and_old_launcher(monkeypatch, tmp_
 @pytest.mark.parametrize("custom", [False, True])
 def test_shell_failure_shows_proxy_and_index_before_exiting(tmp_path, custom):
     text = (ROOT / "install.sh").read_text(encoding="utf-8")
+    advice = text[text.index("print_install_network_advice()"):text.index("\npid_ppid_table()")]
     body = text.split("install_vibe() {", 1)[1].split("\ninstall_vibe_from_sources()", 1)[0]
     # Execute the real failure branch, while keeping installer/environment
     # mutation behind inert doubles. Test input is not interpolated into shell.
@@ -163,7 +164,7 @@ error() { printf '%s\\n' "$*"; exit 1; }
 choose_tool_bin_dir() { :; }
 uv_python_install_mirror() { :; }
 install_vibe_from_sources() { return 1; }
-install_vibe() {''' + body + "\ninstall_vibe\n"
+''' + advice + "\ninstall_vibe() {" + body + "\ninstall_vibe\n"
     env = {**os.environ, "AVIBE_INSTALL_PACKAGE_SPEC": "https://user:secret@private.example/pkg.whl" if custom else ""}
     result = subprocess.run(["bash", "-c", script], env=env, cwd=tmp_path, capture_output=True, text=True)
     assert result.returncode == 1

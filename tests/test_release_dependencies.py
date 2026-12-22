@@ -233,9 +233,9 @@ def test_shell_wheel_helper_isolated_from_paste_directory(tmp_path):
     # A non-module sentinel also detects accidental PYTHONPATH inheritance.
     (caller / "json.py").write_text("not valid Python!")
     script = (ROOT / "install.sh").read_text()
-    helper = script[script.index("prepare_release_candidate()"):script.index("install_package_candidate()")]
+    helper = script[script.index("uv_no_cache_enabled()"):script.index("uv_tool_install()")] + "\n" + script[script.index("prepare_release_candidate()"):script.index("install_package_candidate()")]
     result = subprocess.run(
-        ["bash", "-ec", helper + '\nprepare_release_candidate "$1" "$2"\npwd -P',
+        ["bash", "-ec", "info() { :; }\nwarn() { :; }\ndetect_os() { printf linux; }\n" + helper + '\nprepare_release_candidate "$1" "$2"\npwd -P',
          "bash", target.name, scratch.name], cwd=caller, capture_output=True, text=True, timeout=30,
         env={"HOME": str(tmp_path), "PATH": f"{Path(uv).parent}:{Path(sys.executable).parent}:/usr/bin:/bin",
              "UV_CACHE_DIR": str(tmp_path / "cache"), "UV_OFFLINE": "1", "UV_PYTHON_DOWNLOADS": "never",
