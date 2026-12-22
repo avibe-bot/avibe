@@ -90,7 +90,6 @@ PROMPT_MODULES: tuple[PromptModule, ...] = (
     PromptModule("codex-skill-reuse", "Codex Skill Reuse", "codex-skill-reuse.md", leading_newlines=1, trailing_newlines=1),
     PromptModule("codex-generated-images", "Codex-generated images", "codex-generated-images.md", leading_newlines=1, trailing_newlines=1, placeholders=("example_uri",)),
     PromptModule("show-pages-prompt", "Show Pages Prompt", "show-pages.md", leading_newlines=1, trailing_newlines=1),
-    PromptModule("message-envelope-prompt", "Message Envelope Prompt", "message-envelope.md", leading_newlines=1, trailing_newlines=1),
     PromptModule("quick-replies-prompt", "Quick Replies Prompt", "quick-replies.md", leading_newlines=1, trailing_newlines=1),
     PromptModule("vault-routing-prompt", "Vault Routing Prompt", "vault.md", leading_newlines=1, trailing_newlines=1),
     PromptModule("harness-routing-prompt", "Harness Routing Prompt", "harness.md", leading_newlines=1, trailing_newlines=1),
