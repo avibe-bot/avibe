@@ -591,7 +591,8 @@ async def test_later_speech_freezes_current_but_attributes_verified_older_target
         assert json.loads(raw)['text'] == 'newer' and 'quick_reply_chosen' not in raw
 
 
-async def test_first_stale_send_splits_even_after_a_harness_input(question, queue):
+@pytest.mark.parametrize('author', ['harness', 'user'])
+async def test_first_stale_send_splits_even_after_a_harness_or_member_input(question, queue, author):
     """A first send shows the words the owner answered. A retry would move
     the text by itself, long after the click, so only retries check later rows.
     """
@@ -599,8 +600,8 @@ async def test_first_stale_send_splits_even_after_a_harness_input(question, queu
 
     engine, mid = question
     with engine.begin() as conn:
-        messages_service.append(conn, session_id=SID, scope_id=None, platform='avibe', author='harness',
-                                source='harness', message_type='harness', text='wake')
+        messages_service.append(conn, session_id=SID, scope_id=None, platform='avibe', author=author, author_id='other',
+                                source=author, message_type=author, text='wake')
     assert (await asyncio.to_thread(_post, mid, held=2)).status_code == 202
     with engine.begin() as conn:
         assert conn.exec_driver_sql("SELECT content_text,json_extract(content_json,'$.revision') FROM messages "
