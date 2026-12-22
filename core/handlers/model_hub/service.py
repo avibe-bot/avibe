@@ -196,8 +196,8 @@ from .hosted_tools import (
     freeze_turn_tools,
     hop_hosted_tools,
     hosted_tools_status,
-    image_models_of,
     refused_executors,
+    retained_image_model_ids,
 )
 from .identifiers import (
     OPENCODE_PROVIDER_BY_NATIVE_PROTOCOL,
@@ -1367,7 +1367,13 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     if source is not None and source_supports_passthrough(source) and not source_model_retired(source, hop.model_id):
                         route_targets.setdefault(source.id, set()).add(hop.model_id)
         return [
-            replace(_binding(source), route_model_ids=tuple(sorted(route_targets.get(source.id, ()))))
+            replace(
+                _binding(source),
+                route_model_ids=tuple(sorted(route_targets.get(source.id, ()))),
+                retained_image_model_ids=(
+                    retained_image_model_ids(source, self.capability_evidence) if config.enabled else ()
+                ),
+            )
             for source in config.sources
             if source.supply_channel == "hub"
             and (source_supports_passthrough(source) or any(not model.retired for model in source.models))

@@ -23,6 +23,7 @@ from config.atomic_io import write_atomic
 from config.credential_fields import validate_system_key, valid_generation
 from config.v2_config import (
     GEMINI_NATIVE_BASE_URL,
+    is_model_hub_model_id,
     normalize_model_hub_base_url,
     on_gemini_openai_compatible_endpoint,
     validate_model_hub_protocol_vendor,
@@ -165,6 +166,7 @@ class SourceRecord:
     model_reasoning_efforts: tuple[tuple[str, tuple[str, ...]], ...] = ()
     route_model_ids: tuple[str, ...] = ()
     text_only_model_ids: tuple[str, ...] = ()
+    retained_image_model_ids: tuple[str, ...] = ()
 
     @classmethod
     def from_payload(cls, payload: dict[str, Any]) -> SourceRecord:
@@ -216,6 +218,9 @@ class SourceRecord:
             text_only_model_ids=_stored_text_only_model_ids(
                 str(payload["source_id"]), payload.get("text_only_model_ids", [])
             ),
+            retained_image_model_ids=_stored_retained_image_model_ids(
+                str(payload["source_id"]), payload.get("retained_image_model_ids", [])
+            ),
         )
 
 
@@ -229,6 +234,13 @@ def _stored_text_only_model_ids(source_id: str, raw: object) -> tuple[str, ...]:
             "Engine source %s has an unreadable text-only model list; its models are undeclared until the next sync",
             source_id,
         )
+        return ()
+    return tuple(dict.fromkeys(raw))
+
+
+def _stored_retained_image_model_ids(source_id: str, raw: object) -> tuple[str, ...]:
+    if not isinstance(raw, list) or not all(is_model_hub_model_id(model) for model in raw):
+        logger.warning("Engine source %s has an unreadable retained image list; it will be rebuilt on sync", source_id)
         return ()
     return tuple(dict.fromkeys(raw))
 
@@ -844,6 +856,11 @@ class EngineStateStore:
                     for model in text_only_model_ids
                 ):
                     raise EngineStateError("text-only model id is not registered")
+                retained_image_model_ids = tuple(dict.fromkeys(binding.retained_image_model_ids))
+                if retained_image_model_ids and (
+                    credential["kind"] != "api_key" or not all(is_model_hub_model_id(model) for model in retained_image_model_ids)
+                ):
+                    raise EngineStateError("invalid retained image model id")
                 records.append(
                     SourceRecord(
                         source_id=source_id,
@@ -857,6 +874,7 @@ class EngineStateStore:
                         prefix=prefix,
                         model_reasoning_efforts=tuple(reasoning_by_model.items()),
                         text_only_model_ids=text_only_model_ids,
+                        retained_image_model_ids=retained_image_model_ids,
                     )
                 )
             self._write_sources(records)
@@ -1802,6 +1820,7 @@ class EngineStateStore:
                             for model_id, efforts in source.model_reasoning_efforts
                         ],
                         "text_only_model_ids": list(source.text_only_model_ids),
+                        "retained_image_model_ids": list(source.retained_image_model_ids),
                     }
                     for source in sources
                 ]

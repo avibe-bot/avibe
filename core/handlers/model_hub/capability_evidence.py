@@ -8,8 +8,9 @@ most one record per (Source, model, feature, status):
   when the user clears it, or when the wire stamp it was learned under no longer
   matches (the Source's rendered engine entry, the engine release or the Avibe
   release changed).
-* ``verified`` is display history: a real response carried the feature. It
-  never changes routing, survives wire changes, and records how the call ran.
+* ``verified`` is history: a real response carried the feature. It survives
+  wire changes and records how the call ran. Image upgrade compatibility can
+  also use a direct success to retain a previously implicit catalog model.
 
 Absence is ``unknown``, and unknown is never negative (#2505). Records follow
 Source identity: a record whose Source identity has since changed reads as

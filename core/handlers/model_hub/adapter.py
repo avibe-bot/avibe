@@ -211,6 +211,8 @@ class SourceBinding:
     # declares text-only in its own models.dev entry. CLIProxyAPI replaces
     # tool-result images for such an openai-compatibility model instead of
     # forwarding them; every other model keeps them.
+    retained_image_model_ids: tuple[str, ...] = ()
+    # Previously implicit image models verified on this key, for the image registration only.
 
 
 class OriginNotAllowedError(Exception):

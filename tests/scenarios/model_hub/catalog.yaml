@@ -3269,6 +3269,10 @@ scenarios:
     layer: contract
     test: tests/test_model_hub_hosted_images.py::test_an_image_call_runs_directly_on_the_named_models_source
     related_tests:
+      - tests/test_model_hub_hosted_images.py::test_released_image_success_survives_inventory_upgrade
+      - tests/test_model_hub_hosted_images.py::test_retained_image_never_outlives_its_source_identity_or_inventory_opt_out
+      - tests/test_model_hub_hosted_images.py::test_upstream_refusal_suppresses_retained_image_across_restart
+      - tests/test_model_hub_hosted_images.py::test_a_late_image_success_does_not_restore_a_removed_model
       - tests/test_model_hub_hosted_images.py::test_a_ratio_and_reference_images_map_to_the_endpoints_fields
       - tests/test_model_hub_hosted_images.py::test_an_unlisted_image_model_is_refused_unrun
       - tests/test_model_hub_hosted_images.py::test_an_argument_the_model_does_not_take_fails_before_anything_runs

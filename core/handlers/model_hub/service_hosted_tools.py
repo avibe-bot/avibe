@@ -54,6 +54,7 @@ from .hosted_images import (
     unsupported_argument,
 )
 from .hosted_tools import (
+    IMAGE_CALL,
     IMAGE_TOOL,
     ImageInventory,
     ExecutorCandidate,
@@ -65,6 +66,7 @@ from .hosted_tools import (
     image_for_call,
     image_models_of,
     live_image_inventory,
+    retained_image_model_ids,
 )
 from .hosted_turn import ExecutorSlot, TurnHostedTools
 from .request import ModelHubRequest
@@ -305,6 +307,8 @@ class _ModelHubHostedToolsMixin:
             raise ModelHubError(refused.code, status=refused.status) from None
         async with self._mutation_lock:
             await self._clear_evidence(self.store.load(), matches)
+            if tool == IMAGE_TOOL:
+                self._engine_synced = False
         return await asyncio.to_thread(self.hosted_tools_status)
 
     async def clear_source_evidence(self, source_id: str, payload: object) -> dict:
@@ -375,7 +379,7 @@ class _ModelHubHostedToolsMixin:
         self, source: ModelHubSourceConfig, model_id: str, tool: str, mode: str,
         *, engine_release: str | None = None,
     ) -> None:
-        """Record a real success of a hosted tool (display only): the latest projection at once, the file hourly."""
+        """Record a real success of a hosted tool: update memory now and persist at most hourly."""
 
         record = EvidenceRecord(
             source_id=source.id,
@@ -838,9 +842,13 @@ class _ModelHubHostedToolsMixin:
                 failed_reason = Failure(result.record["error"], result.record.get("error_code"))
             answer = failed(failed_reason or failure(say, "modelHub.hostedTools.unreadable"))
             return {**answer, "execution": execution}
-        await self.record_hosted_success(
-            source, call.model, IMAGE_TOOL, "direct", engine_release=outcome.engine_release if outcome else None,
-        )
+        async with self._mutation_lock:
+            # A response can finish after the model was removed. It still delivers and meters, but it
+            # must not create the evidence that would reintroduce a model the latest inventory withdrew.
+            if await admitted() is not None:
+                await self.record_hosted_success(
+                    source, call.model, IMAGE_TOOL, "direct", engine_release=outcome.engine_release if outcome else None,
+                )
         execution["executor_source_name"] = source.display_name
         answer: dict[str, Any] = {"record": result.record, "execution": execution, "images": [
             {"data": data} for data in result.images
@@ -860,24 +868,38 @@ class _ModelHubHostedToolsMixin:
         registers there, so sibling models do not each fail once.
         """
 
-        if outcome.kind is not RawOutcomeKind.HTTP_ERROR or outcome.stream_started:
+        if (
+            outcome.kind is not RawOutcomeKind.HTTP_ERROR
+            or outcome.stream_started
+            or outcome.http_status not in {400, 404}
+        ):
+            return
+        names_model = machine_codes_name_model(outcome)
+        if not names_model and outcome.http_status != 404:
             return
         detail = f"{outcome.http_status} {outcome.error_code or outcome.error_type or 'error'}"[:64]
-        feature = EvidenceFeature.hosted(IMAGE_TOOL, "call")
-        if outcome.http_status in {400, 404} and machine_codes_name_model(outcome):
+
+        def current_source() -> ModelHubSourceConfig | None:
+            identity = identity_digest(source)
+            return next((item for item in self.store.load().sources
+                         if item.id == source.id and identity_digest(item) == identity), None)
+
+        async with self._mutation_lock:
+            live = await asyncio.to_thread(current_source)
+            if live is None:
+                return
+            retained_ids = await asyncio.to_thread(retained_image_model_ids, live, self.capability_evidence)
             refused = [model_id]
-        elif outcome.http_status == 404 and (not advertised or native_google_image(source.protocol, model_id)):
             # Explicit aliases and model-specific generateContent URLs say nothing about other IDs.
-            refused = [model_id]
-        elif outcome.http_status == 404:
-            specs = await asyncio.to_thread(image_models_of, source)
-            siblings = (spec.id for spec in specs if not native_google_image(source.protocol, spec.id))
-            refused = list(dict.fromkeys([model_id, *siblings]))
-        else:
-            return
-        await self.record_hosted_refusals(
-            source, [(refused_id, feature, detail) for refused_id in refused], engine_release=outcome.engine_release,
-        )
+            if not names_model and advertised and not native_google_image(source.protocol, model_id):
+                specs = await asyncio.to_thread(image_models_of, live, retained_ids=retained_ids)
+                siblings = (spec.id for spec in specs if not native_google_image(live.protocol, spec.id))
+                refused = list(dict.fromkeys([model_id, *siblings]))
+            await self.record_hosted_refusals(
+                source, [(refused_id, IMAGE_CALL, detail) for refused_id in refused], engine_release=outcome.engine_release,
+            )
+            if any(refused_id in retained_ids for refused_id in refused):
+                self._engine_synced = False
 
     def _image_call_cost(
         self,

@@ -9,24 +9,29 @@ import base64
 import json
 import struct
 from dataclasses import replace
+from datetime import timedelta
+from unittest.mock import AsyncMock
 
 import aiohttp
 import pytest
+import yaml
 
 from config.v2_config import ModelHubHostedToolConfig, ModelHubImageModelChoice, ModelHubModelConfig
 from core.handlers.model_hub import ModelHubError, hosted_images as images_module
 from core.handlers.model_hub import hosted_tools as hosted_tools_module
 from core.handlers.model_hub.adapter import RawOutcomeKind
-from core.handlers.model_hub.capability_evidence import EvidenceFeature
+from core.handlers.model_hub.capability_evidence import EvidenceFeature, EvidenceRecord, identity_digest, wire_stamp
 from core.handlers.model_hub.rpc import dispatch_model_hub_rpc
 from core.handlers.model_hub.stream_wire import ProtocolUsageReport
 from core.handlers.model_hub.turn_gateway import ModelHubTurnGateway
 from modules.agents.model_hub import ModelHubRuntimeRouter
 from tests.agent_core.tools.test_read import _png
 from tests.test_model_hub_hosted_evidence import latest_ok
-from tests.test_model_hub_l3 import InvokeHandle, LiveInvokeHandle, _outcome, _source, _usage_of
+from tests.test_model_hub_l3 import NOW, InvokeHandle, LiveInvokeHandle, _outcome, _source, _usage_of
 from tests.test_model_hub_vibey_consumer import _vibey_service
 from vibe.backend_model_catalog import HostedToolPrice, ImageModelPrice, ImageModelSpec
+from vibe.model_hub_runtime.config import image_prefix, registered_model_ids, render_engine_config
+from vibe.model_hub_runtime.state import EngineStateStore
 
 OPENAI = "src_oaiimage01"
 GEMINI = "src_gemimage01"
@@ -62,6 +67,127 @@ def _offered(service):
 
 async def _call(service, arguments):
     return await dispatch_model_hub_rpc(service, "generate_image", {"arguments": arguments})
+
+
+def _legacy_source(tmp_path, *, vendor="openai", protocol="openai_responses", model_id="gpt-image-2"):
+    # Shape of an affected relay: 13 discovered chat IDs and a separate successful image call.
+    source = _source(OPENAI, "Relay", vendor=vendor, protocol=protocol, model_id="relay-chat-0")
+    source.models.extend(ModelHubModelConfig(f"relay-chat-{index}", "discovered") for index in range(1, 13))
+    source.base_url = "https://relay.example.test"
+    store = EngineStateStore(tmp_path / "engine")
+    source.credential_ref = store.store_api_key(
+        "fixture-relay-key", vendor=vendor, protocol=protocol, base_url=source.base_url,
+    )
+    success = EvidenceRecord(
+        source.id, model_id, FEATURE, "verified", NOW - timedelta(days=1),
+        wire_stamp(engine="model-hub-engine-v8.1.28-4", avibe="3.2.14rc4", source=source, model_id=model_id),
+        identity_digest(source), mode="direct",
+    )
+    (tmp_path / "model_hub_capability_evidence.json").write_text(json.dumps([success.payload()]))
+    return source, store, success
+
+
+@pytest.mark.parametrize(("vendor", "protocol", "model_id"), [
+    ("openai", "openai_responses", "gpt-image-2"),
+    ("gemini", "google", "gemini-2.5-flash-image"),
+])
+async def test_released_image_success_survives_inventory_upgrade(tmp_path, vendor, protocol, model_id):
+    """MH-HOSTED-GATEWAY-007: the same historic call drives listing, dispatch, and real engine rendering."""
+    source, engine, success = _legacy_source(tmp_path, vendor=vendor, protocol=protocol, model_id=model_id)
+    if protocol == "google":
+        body = {"candidates": [{"content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": PNG}}]}}]}
+        handle = LiveInvokeHandle(_outcome(RawOutcomeKind.SUCCESS, source_id=source.id), (json.dumps(body).encode(),))
+    else:
+        handle = _served(PNG)
+    service = _vibey_service(tmp_path, [source], handles=[handle])
+    service.adapter.sync_sources = AsyncMock(side_effect=engine.sync_sources)
+
+    assert service.hosted_evidence().wire_for(source, model_id) != success.wire
+    assert _offered(service) == [model_id]
+    answer = await _call(service, {"prompt": "White background with a red dot", "model": model_id})
+    assert answer["record"]["status"] == "completed"
+    assert service.adapter.invocations == [(source.id, model_id, "vibey")]
+    (record,) = engine.list_sources()
+    assert record.retained_image_model_ids == (model_id,)
+    assert record.model_ids == tuple(model.id for model in source.models)
+    assert len(record.model_ids) == 13
+
+    instance_dir, secrets = engine.prepare_instance("fixture-install")
+    rendered = yaml.safe_load(render_engine_config(
+        instance_dir / "config.yaml", host="127.0.0.1", port=18231, auth_dir=engine.auth_dir,
+        runtime_secrets=secrets, sources=[record], state_store=engine,
+    ))
+    if protocol == "google":
+        (entry,) = rendered["gemini-api-key"]
+    else:
+        entry = next(item for item in rendered["openai-compatibility"] if item["prefix"] == image_prefix(record))
+        assert model_id not in registered_model_ids(record)
+    (model,) = [item for item in entry["models"] if item["alias"] == model_id]
+    assert model["name"] == model_id
+
+
+@pytest.mark.parametrize("changed", ["id", "base_url", "credential_ref", "credential_generation", "removed", "hub-off", "retired"])
+async def test_retained_image_never_outlives_its_source_identity_or_inventory_opt_out(tmp_path, changed):
+    """MH-HOSTED-GATEWAY-007: an unusable old binding confers no image route or registration."""
+    source, _, _ = _legacy_source(tmp_path)
+    service = _vibey_service(tmp_path, [source])
+    config = service.store.config
+    assert _offered(service) == ["gpt-image-2"]
+    if changed == "removed":
+        config.sources.clear()
+    elif changed == "hub-off":
+        config.enabled = False
+    elif changed == "retired":
+        source.models.append(ModelHubModelConfig("gpt-image-2", "discovered", retired=True))
+    else:
+        setattr(source, changed, {
+            "id": "src_replacement",
+            "base_url": "https://different.example.test",
+            "credential_ref": "cred_replacement",
+            "credential_generation": "replacement",
+        }[changed])
+    assert _offered(service) == []
+    assert not any(binding.retained_image_model_ids for binding in service._bindings(config))
+    with pytest.raises(ModelHubError, match="image_model_unavailable"):
+        await _call(service, {"prompt": "Sky", "model": "gpt-image-2"})
+    assert service.adapter.invocations == []
+
+
+@pytest.mark.parametrize(("status", "code"), [(400, "model_not_found"), (404, "not_found_error")])
+async def test_upstream_refusal_suppresses_retained_image_across_restart(tmp_path, status, code):
+    """MH-HOSTED-GATEWAY-007: old success cannot reintroduce an absent ID after an upstream refusal."""
+    source, _, _ = _legacy_source(tmp_path)
+    refusal = _outcome(RawOutcomeKind.HTTP_ERROR, status=status, code=code, source_id=source.id)
+    service = _vibey_service(tmp_path, [source], handles=[InvokeHandle(refusal)])
+    args = {"prompt": "Sky", "model": "gpt-image-2"}
+    assert (await _call(service, args))["record"]["status"] == "failed"
+    assert not service._engine_synced
+    service = _vibey_service(tmp_path, [source])
+    service.avibe_release = "after-the-refusal"
+    assert _offered(service) == []
+    assert not any(binding.retained_image_model_ids for binding in service._bindings(service.store.config))
+    with pytest.raises(ModelHubError, match="image_model_unavailable"):
+        await _call(service, args)
+    assert service.adapter.invocations == []
+
+
+async def test_a_late_image_success_does_not_restore_a_removed_model(tmp_path, monkeypatch):
+    """MH-HOSTED-GATEWAY-007: an in-flight call can complete without recreating its route."""
+    source = _sources()[0]
+    source.models[-1].provenance = "manual"
+    service = _vibey_service(tmp_path, [source], handles=[_served(PNG)])
+    call_upstream = service._hosted_upstream_call
+
+    async def remove_before_settlement(*args, **kwargs):
+        result = await call_upstream(*args, **kwargs)
+        await service.delete_custom_model(source.id, "gpt-image-2")
+        return result
+
+    monkeypatch.setattr(service, "_hosted_upstream_call", remove_before_settlement)
+    answer = await _call(service, {"prompt": "Sky", "model": "gpt-image-2"})
+    assert answer["record"]["status"] == "completed"
+    assert _offered(service) == []
+    assert not any(binding.retained_image_model_ids for binding in service._bindings(service.store.config))
 
 
 async def test_a_live_vibey_turn_cannot_generate_images_even_when_enabled(tmp_path):
