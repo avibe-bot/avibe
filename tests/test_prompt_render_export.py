@@ -444,17 +444,7 @@ def test_working_principles_remain_without_session_skills_or_optional_capabiliti
     assert rendered == render_prompt_context(request)
 
 
-def test_exported_sources_cover_all_rendered_branches(monkeypatch, tmp_path):
-    from config import paths
-    from storage import session_digest
-    from storage.db import sqlite_engine_scope
-    from storage.importer import ensure_sqlite_state
-
-    # The supplied Session contexts only render the envelope source on an enabled instance.
-    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
-    ensure_sqlite_state()
-    with sqlite_engine_scope(paths.get_sqlite_state_path()) as engine, engine.begin() as conn:
-        session_digest.update_settings(conn, {"enabled": True})
+def test_exported_sources_cover_all_rendered_branches(monkeypatch):
     visited = set()
     for backend, history, skill_mode in itertools.product(
         AGENT_BACKENDS, ("off", "managed", "self-managed"), ("empty", "manual", "pages"),
