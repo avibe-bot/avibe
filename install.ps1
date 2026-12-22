@@ -1486,6 +1486,7 @@ function Install-VibeFromSources {
     $scratch = Join-Path ([System.IO.Path]::GetTempPath()) ("avibe-release-" + [Guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Path $scratch | Out-Null
     $stallNotified = $false
+    $completed = $false
     try {
         Write-Info "Preparing the selected Avibe release and its dependency constraints..."
         $prepared = Prepare-ReleaseCandidate `
@@ -1497,11 +1498,13 @@ function Install-VibeFromSources {
         if (-not $prepared.Success) {
             # Download diagnostics may contain a user's proxy/index credentials.
             # Do not echo captured native output or the configured package spec.
+            $completed = $true
             return "Could not prepare the selected Avibe release (exit code $($prepared.ExitCode)). The current installation was not changed."
         }
         $resolvedSpec = [System.IO.File]::ReadAllText((Join-Path $scratch "package-spec")).Trim()
         $constraints = [System.IO.File]::ReadAllText((Join-Path $scratch "constraints-path")).Trim()
         if (-not $resolvedSpec) {
+            $completed = $true
             return "The release resolver returned no package. The current installation was not changed."
         }
         $arguments = @($resolvedSpec, "--force", "--refresh")
@@ -1519,10 +1522,17 @@ function Install-VibeFromSources {
             } else {
                 Write-Success "avibe-os installed successfully"
             }
+            $completed = $true
             return $null
         }
+        $completed = $true
         return "Failed to install or activate the selected Avibe release (exit code $($result.ExitCode)). The previous installation was retained."
     } finally {
+        # If unwinding via Ctrl+C (PipelineStoppedException) rather than returning
+        # normally, set a non-zero exit code so -File callers do not see exit 0.
+        if (-not $completed) {
+            try { [System.Environment]::ExitCode = 130 } catch {}
+        }
         # Pure .NET delete so Ctrl+C (PipelineStoppedException) always removes scratch.
         try {
             $tempRoot = [System.IO.Path]::GetTempPath()

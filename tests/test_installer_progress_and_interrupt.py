@@ -97,7 +97,7 @@ def create_candidate_launcher(bin_dir: Path, cfg: dict) -> None:
     gen_name = bin_dir.parent.name
     if os.name == "nt":
         template = Path(cfg["win_launcher_template"]).read_bytes()
-        marker = b"\nAVIBE_TEST_STUB_CFG:"
+        marker = b"AVIBE_TEST_STUB_CFG_V1:"
         payload = f"{sys.executable}\n{cfg['candidate_script']}\n{gen_name}".encode("utf-8")
         candidate = bin_dir / "vibe.exe"
         candidate.write_bytes(template + marker + payload)
@@ -332,7 +332,7 @@ class StubLauncher {
     static int Main(string[] args) {
         string self = Assembly.GetExecutingAssembly().Location;
         byte[] raw = File.ReadAllBytes(self);
-        byte[] marker = Encoding.UTF8.GetBytes("\nAVIBE_TEST_STUB_CFG:");
+        byte[] marker = Encoding.UTF8.GetBytes("AVIBE_TEST_STUB_CFG_V1:");
         int pos = -1;
         for (int i = raw.Length - marker.Length; i >= 0; i--) {
             bool match = true;
@@ -1072,7 +1072,7 @@ class WindowsInstallerProgressAndInterruptTests(unittest.TestCase):
         template = self._launcher_template.read_bytes()
         payload = f"{sys.executable}\n{script}\n{tag}".encode("utf-8")
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(template + b"\nAVIBE_TEST_STUB_CFG:" + payload)
+        target.write_bytes(template + b"AVIBE_TEST_STUB_CFG_V1:" + payload)
 
     def _make_workspace(self, tmp: Path, *, with_existing_old: bool, stall_seconds: int = 2) -> dict:
         home = tmp / "home"
