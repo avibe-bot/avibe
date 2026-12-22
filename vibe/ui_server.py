@@ -20620,12 +20620,16 @@ async def _stop_voicebox_listener_reconcile() -> None:
             logger.debug("voice hardware listener reconcile shutdown raised", exc_info=True)
 
 
-async def _reconcile_startup_dependencies_task() -> None:
+async def _reconcile_startup_dependencies_task(*, warm_feeds: bool = False) -> None:
     start = time.monotonic()
     try:
         await _wait_for_ui_host_ready()
         from vibe import api
 
+        if warm_feeds:
+            from vibe.upgrade import warm_version_feeds
+
+            warm_version_feeds()
         result = await asyncio.to_thread(api.reconcile_startup_dependencies)
         show_runtime = result.get("show_runtime") if isinstance(result.get("show_runtime"), dict) else {}
         policy = show_runtime.get("policy") if isinstance(show_runtime.get("policy"), dict) else {}
@@ -20713,7 +20717,9 @@ async def _start_startup_dependency_reconcile() -> None:
     global _startup_dependency_reconcile_task
     if _startup_dependency_reconcile_task is None or _startup_dependency_reconcile_task.done():
         _startup_dependency_reconcile_task = asyncio.create_task(
-            _reconcile_startup_dependencies_task(),
+            # Only the serving runtime should initiate remote update discovery,
+            # never a standalone ASGI client or dependency reconciliation.
+            _reconcile_startup_dependencies_task(warm_feeds=_UI_RUNTIME_ACTIVE),
             name="startup-dependency-reconcile",
         )
 
