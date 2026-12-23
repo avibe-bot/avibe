@@ -652,7 +652,7 @@ def remote_health(controller: dict) -> dict:
     since = min((s for state, s in zip(states, (controller.get('remote_access_since'), observed.since))
                  if state == worst and s), default=None)
     storage = ('sealed' if cloud.has_sealed_credentials() else
-               'plain_headless' if cloud.has_any_credential() and headless_marker_active() else 'plain')
+               'plain_headless' if REMOTE_ACCESS_SEALING_ENABLED and cloud.has_any_credential() and headless_marker_active() else 'plain')
     overall = max(controller.get('state', 'ok'), worst, key=CREDENTIAL_PRIORITY.index)
     platform_state = controller.get('platform_state', controller.get('state', 'ok') if controller.get('affected_platforms') else 'ok')
     affected = controller.get('platform_affected', controller.get('affected_platforms', []))

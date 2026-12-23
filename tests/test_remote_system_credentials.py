@@ -228,6 +228,10 @@ def test_headless_eligibility_requires_serving_and_thirty_gui_days(paired, monke
     system.record_remote_startup(serving=False)
     assert not system.headless_marker_active()
     system.record_remote_startup(serving=True)
+    assert system.headless_marker_active()
+    monkeypatch.setattr(system, 'REMOTE_ACCESS_SEALING_ENABLED', False)
+    assert system.remote_health({'state': 'ok'})['remote_access_storage'] == 'plain'
+    monkeypatch.setattr(system, 'REMOTE_ACCESS_SEALING_ENABLED', True)
     assert system.remote_health({'state': 'ok'})['remote_access_storage'] == 'plain_headless'
     for day, user in ((1, 'desktop'), (30, 'desktop'), (31, 'root'), (32, 'desktop'), (61, 'desktop'), (62, 'desktop')):
         login = 'healthy' if user == 'desktop' else 'outside_gui_session'
