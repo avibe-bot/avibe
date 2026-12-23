@@ -133,8 +133,7 @@ own. A Session has none of these; a Bot has all three.
   dispatched Run's `[Harness: ...]` label says where an answer goes: when the
   receiver may need to answer, it says `Write back when the work is done, when
   you need a decision, or when a problem changes the plan; not for progress.
-  Open with which of the three it is. Report to X with ...` (owner-approved
-  wording, 2026-11-18); a sender-Session's own dispatched
+  Report to X with ...` (updated 2026-12-23 to drop the rigid opening template); a sender-Session's own dispatched
   work keeps the PREFIX suppression rule. `--no-reply` is only for an existing
   Session or Bot and changes the line to `[No reply needed.]`; it opens no
   delegation and sends no read receipt. It rejects `--sync` and new/forked
@@ -185,16 +184,14 @@ own. A Session has none of these; a Bot has all three.
   Without automatic callbacks, a message between Bots is always one a Bot chose
   to send.
 - CLI examples in the prompts get parser-backed contract tests.
-- **Handing out work is resident; the Harness Skill is not** (owner decision,
-  2026-11-08). Every Bot dispatches on most Turns, so a short Bot-only section
-  ("Handing out work" below) opens with the boundary every Bot keeps (D9), then
-  says whom to hand work to, what a brief must
-  say, how to choose the model, how to bring a Session to the front, and how
-  to follow up. The `use-avibe-harness` Skill (about 4k tokens) stays out of
-  the Bot prompt, and a Bot loads it only to set a Task or Watch. The section
-  says a dispatched Session reports back, that Avibe sends the Bot a read receipt
-  with its last reply when one handles the message without writing back (D14),
-  and that following up is the Bot's when it was waiting on it.
+- **"How you work" is resident; the Harness Skill is not.** Every Bot
+  coordinates work frequently, so a short Bot-only section ("How you work"
+  below) explains how to balance quick checks against dedicated Sessions (D9),
+  firsthand honesty, reply priority, unprompted message restraint, and
+  self-contained Session briefs (`--project` or `--cwd`, `--title`, `--model`,
+  `--reasoning-effort`, `--visible`). The `use-avibe-harness` Skill stays out
+  of the resident prompt and is loaded on demand for full dispatch, fork,
+  queue, Task, Watch, and read receipt details.
 
 ### D5. Web surfaces
 
@@ -368,11 +365,12 @@ the way an engineer maintains a project.
 - Who the Bot is belongs to the user (the Agent definition); what it learns
   belongs to the Bot (the directory). The Bot cannot redefine itself by
   editing memory.
-- Writers (owner decision, 2026-11-08, narrowing "one writer"): the Bot's
-  permanent Session writes its memory files; a Session it dispatches into a
-  matter's folder writes only inside that folder; the memory Bot writes only
-  while that Bot has no running Turn. Forks write nothing and report what is
-  worth keeping in their result.
+- Writers (updated 2026-12-23): the Bot curates its own memory directory; the
+  earlier permanent-Session-only prompt lock was removed to leave room for
+  future fork-session memory consolidation, and the unshipped memory Bot
+  reference was removed from the resident prompt. Workers dispatched into a
+  Project or subfolder use `--project <name>` or `--cwd <dir>` so they do not
+  inherit the Bot's home.
 - Forks keep the Bot's working directory, so their system prompt and cached
   prefix match the source; a Project's instructions go into the fork's first
   input instead.
@@ -396,32 +394,11 @@ Layout:
 Each file has one author: the user, the memory Bot, or the Bot itself. A
 matter's folder also holds the work of the Sessions dispatched into it.
 
-Recommended layout (owner decision, 2026-11-08, replacing "no prescribed
-layout"). The Bot prompt recommends it; Avibe creates and enforces none of it.
-
-- **Matters.** One folder per matter the Bot follows, Project or not, in
-  `matters/`, named by date and subject. Its `AGENTS.md` is the matter's file:
-  the goal, what the Bot agreed with the user, the Sessions on it and what each
-  owns, and where it stands. The Bot's `AGENTS.md` lists the open matters, one
-  line each.
-- **Where a matter is worked.** A matter with a Project is worked there; one
-  without is worked scope-less in its folder, which is how a Bot's dispatch
-  already behaves (it inherits the Bot's directory and no scope). A brief
-  matter gets no Project; a matter gets one only once it is really managed as
-  a project.
-- **Finished matters** get their outcome recorded in their file and keep
-  their folders where they are, because their Sessions recorded that
-  directory; they are only dropped from the index.
-- **Project notes.** For each Project the Bot works in, a note in `projects/`:
-  what the Project is to the user, its standing Sessions and what each owns,
-  and how work is handed out there. It is not the Project's own `AGENTS.md`,
-  which is for the Sessions working there, loads into each of them, and may
-  sit in a shared repository; each Bot's view of a Project is its own. Matter
-  files link to the note, not the other way.
-- **The instruction loader is unchanged.** It loads every ancestor's
-  `AGENTS.md`, so a worker in a matter folder also loads the Bot's index (and
-  the shared layer); that is intended. The matter folder's own `AGENTS.md`, as
-  the worker's nearest file, keeps workers from writing into the Bot's index.
+Flexible layout (updated 2026-12-23, replacing the hardcoded `matters/` and
+`projects/` directory prescription). The Bot prompt guides structure via
+evergreen knowledge base, progressive disclosure, and single source of truth,
+plus the system fact that a subfolder's `AGENTS.md` auto-loads for any Session
+dispatched into it. Avibe creates and enforces no specific subfolder layout.
 
 ### D8. Shared layer and the user portrait
 
@@ -468,26 +445,14 @@ layout"). The Bot prompt recommends it; Avibe creates and enforces none of it.
   it learned), rewritten rather than appended. An agreement is recorded with
   its reason, and when it or the way of working costs the user more than it
   saves, the Bot says so with evidence and proposes the change.
-- Briefs and talking to the user (owner-approved wording, 2026-11-18): a
-  brief says what the Session may decide without the Bot; when the user
-  writes while the Bot is working, it answers them first; and a message to
-  the user waits for the next one unless it changes what they will do or
-  decide. These sit in "Handing out work".
-- Research and models (owner-approved wording, 2026-11-19): a search, or
-  anything that needs sources or a comparison, is not one read and goes to a
-  Session; and when a Bot starts a Session it always passes `--model`, and
-  `--reasoning-effort` whenever that model offers one, choosing from
-  `vibe agent models <agent>`. Scoped the same day because the CLI refuses
-  both flags with `--session-id` and `--bot`, and refuses any effort for a
-  model that offers none. A behaviour check had found the
-  main Bot doing sourced research itself in 2 of 2 runs and sending a brief
-  without `--model` in 1 of 2.
-- The main Bot's own section keeps only what is the main Bot's: the user's
-  first point of contact who sees everything, talking things through and
-  deciding with the user, a lead Session per lasting Project, suggesting a Bot
-  (the user decides), and what its memory holds.
-- Lead Sessions (owner decision, 2026-11-08): each lasting Project gets a
-  lead Session that coordinates its work, named in the main Bot's note on the
+- How a Bot works (updated 2026-12-23 in `bot-harness.md` and `bot-main.md`):
+  replaces the mechanical one-read threshold and fixed lead-Session hierarchy
+  with first-principles judgment (context crowding, reply latency, parallelism;
+  subsidiarity, single-threaded ownership (DRI), cognitive load, coordination
+  cost, and Mission Command). Briefs name `--project <name>` or `--cwd <dir>`,
+  `--title '<job>'`, `--model`, and `--reasoning-effort` when supported.
+  Unprompted background messages merit the user's attention rather than routine
+  progress.
   Project, and handed over to a fresh one when its context grows long. A
   Project's lead is usually a Project Session, not a Bot: Bots are scarce
   (D12). When an area needs a standing relationship with the user (they talk
@@ -707,7 +672,7 @@ Both tables reflect live definitions; use the first column in commands and menti
 | --- | --- | --- |
 {enabled_agents_rows}
 
-Collaborating via CLI: use `vibe who` when you need to see or update active work across Sessions; reach a Bot only via `--bot` (`vibe agent run --bot <bot> --message-file - <<'MSG_END'`), and start a fresh Session with `vibe agent run --agent <agent> --title '<job>' --message-file - <<'MSG_END'` (see `choose-model` for model/effort). Load `use-avibe-harness` for full dispatch, fork, queue, `--no-reply`, `--sync`, and read receipt semantics.
+Collaborating via CLI: check `vibe who --all` before starting or handing out work someone may already be on, and keep your own status current with `vibe who set`; reach a Bot only via `--bot` (`vibe agent run --bot <bot> --message-file - <<'MSG_END'`), continue an existing Session with `--session-id <id>`, or start a fresh Session with `vibe agent run --agent <agent> --title '<job>' --message-file - <<'MSG_END'` (see `choose-model` for model/effort). Load `use-avibe-harness` for full dispatch, fork, queue, `--no-reply`, `--sync`, and read receipt semantics.
 ```
 
 `{own_work}` is `; what you can readily do yourself, you can often just do` in an ordinary Session, and empty in a Bot's Session, whose "How you work" section already sets how it balances quick checks against bringing in a dedicated Session.
@@ -773,7 +738,7 @@ You are the user's standing partner here: think and decide with them, keep your 
 
 Be honest about what you checked firsthand versus what another Session reported. When the user writes while you are working, prioritize answering them. When reaching out unprompted from background work, share what genuinely merits their attention—not routine progress.
 
-When starting a fresh Session, give a self-contained brief (the goal, what is decided, what it may decide on its own, and what to report), pass `--title '<job>'`, `--model`, and `--reasoning-effort` when supported (`choose-model` helps; user preference comes first), and `--visible` if the user will talk to it. Use `vibe harness status` to track live work.
+When starting a fresh Session, pass `--project <name>` or `--cwd <dir>` (otherwise it runs in your home), give a self-contained brief (the goal, what is decided, what it may decide on its own, and what to report), pass `--title '<job>'`, `--model`, and `--reasoning-effort` when supported (`choose-model` helps; user preference comes first), and `--visible` if the user will talk to it. Use `vibe harness status` to track live work.
 ```
 
 ### The memory Bot

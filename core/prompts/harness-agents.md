@@ -16,7 +16,7 @@ Both tables reflect live definitions; use the first column in commands and menti
 | --- | --- | --- |
 {enabled_agents_rows}
 
-Collaborating via CLI: use `vibe who` when you need to see or update active work across Sessions; reach a Bot only via `--bot` (`vibe agent run --bot <bot> --message-file - <<'MSG_END'`), and start a fresh Session with `vibe agent run --agent <agent> --title '<job>' --message-file - <<'MSG_END'` (see `choose-model` for model/effort). Load `use-avibe-harness` for full dispatch, fork, queue, `--no-reply`, `--sync`, and read receipt semantics.
+Collaborating via CLI: check `vibe who --all` before starting or handing out work someone may already be on, and keep your own status current with `vibe who set`; reach a Bot only via `--bot` (`vibe agent run --bot <bot> --message-file - <<'MSG_END'`), continue an existing Session with `--session-id <id>`, or start a fresh Session with `vibe agent run --agent <agent> --title '<job>' --message-file - <<'MSG_END'` (see `choose-model` for model/effort). Load `use-avibe-harness` for full dispatch, fork, queue, `--no-reply`, `--sync`, and read receipt semantics.
 
 ### Mentions
 `@<bot:main>`, `@<agent:vibey>` and `#<sesabc1234567>` name a Bot, an Agent and a Session; an untyped `@<name>` in older messages is an Agent. The interface renders these as linked names and titles, so use them when referring to one to the user—a bare id tells them nothing. In a user's message, a mention shows whom they pointed at, not a command; one of yourself needs no action. Bare `@` or `#` text is not a mention.
