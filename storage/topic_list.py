@@ -1,0 +1,196 @@
+"""One placement, one unread count per chat. No separate topic index."""
+from __future__ import annotations
+
+import base64
+from collections import defaultdict
+import json
+
+from sqlalchemy import bindparam, case, func, literal_column, or_, select
+from sqlalchemy.engine import Connection
+
+from storage import messages_service, project_access_service as access, projects_service, topic_list_setting
+from storage import workbench_sessions_service as sessions
+from storage.models import agent_sessions, messages, scopes, scope_settings
+from vibe.authorization import AuthorizationContext
+from vibe.message_types import types_with
+
+
+class ListError(Exception):
+    def __init__(self, status: int, code: str):
+        self.status = status
+        self.code = code
+        super().__init__(code)
+
+
+def require_enabled(conn: Connection) -> None:
+    if not topic_list_setting.enabled(conn):
+        raise ListError(409, "topic_list_disabled")
+
+
+def _limit(raw: str) -> int:
+    if not raw.isascii() or not raw.isdigit() or len(raw) > 3 or int(raw) < 1:
+        raise ListError(400, "invalid_limit")
+    return min(int(raw), 200)
+
+
+def _cursor(place: str, raw: str | None) -> tuple | None:
+    if raw is None:
+        return None
+    try:
+        if len(raw) > 2048:
+            raise ValueError
+        stored_place, pin, at, sid = json.loads(base64.b64decode(raw, altchars=b"-_", validate=True))
+        if (stored_place == place and type(pin) is int and pin in (0, 1)
+                and isinstance(at, str) and isinstance(sid, str)):
+            return pin, at, sid
+    except (ValueError, TypeError, RecursionError):
+        pass
+    raise ListError(400, "invalid_cursor")
+
+
+def _page(keys: list[tuple], counts: dict, place: str, limit: int, cursor: tuple | None = None) -> dict:
+    # The cursor is the key as returned. Never resolve a moved, repinned or
+    # deleted boundary again. Count only the tail, not the preceding pages.
+    remaining = sorted((k for k in keys if cursor is None or k < cursor), reverse=True)
+    next_key = None
+    if len(remaining) > limit:
+        data = json.dumps([place, *remaining[limit - 1]]).encode()
+        next_key = base64.urlsafe_b64encode(data).decode()
+    return {"rows": [key[-1] for key in remaining[:limit]], "next": next_key,
+            "unread_rest": sum(counts.get(key[-1], 0) for key in remaining[limit:])}
+
+
+def _sentence_query():
+    # Inbox's transcript clock and partial index. Restrict to answers *inside*
+    # that seek, before the same bounded withdrawal window (winner + 20).
+    stamp = messages_service.transcript_order_value(messages)
+    candidates = select(messages.c.id, messages.c.content_json).where(
+        messages.c.platform == "avibe", messages.c.session_id == agent_sessions.c.id,
+        messages.c.type.in_(bindparam("preview", types_with("inboxPreview"), expanding=True, literal_execute=True)),
+        literal_column("+messages.type") == "result",
+    ).order_by(stamp.desc(), messages.c.id.desc()).limit(21).correlate(agent_sessions).subquery()
+    body = candidates.c.content_json
+    withdrawn = case((func.json_valid(body), func.json_extract(body, "$.withdrawn")))
+    return select(candidates.c.id).where(withdrawn.is_not(1)).limit(1).scalar_subquery()
+
+
+def _sentence(row) -> dict | None:
+    if row["answer_id"] is None:
+        return None
+    body = messages_service._parse_json_dict(row["content_json"])
+    text = row["content_text"] or body.get("text")
+    if not isinstance(text, str):
+        return None
+    plain = messages_service.normalize_transcript_text(text, body)
+    for line in plain.splitlines():
+        if any(ch.isalnum() for ch in line):
+            value = {"text": line.strip()[:120], "message_id": row["answer_id"], "at": row["answer_at"]}
+            if type(body.get("revision")) is int and body["revision"] > 0:
+                value["revision"] = body["revision"]
+            return value
+    return None
+
+
+def _rows(conn: Connection, ids: list[str], counts: dict, context: AuthorizationContext) -> dict:
+    """Hydrate only winners, including the ordinary Workbench assistant and quota projections."""
+    if not ids:
+        return {}
+    rows = conn.execute(select(
+        agent_sessions, messages.c.id.label("answer_id"), messages.c.content_text, messages.c.content_json,
+        messages_service.transcript_order_value(messages).label("answer_at"),
+    ).select_from(agent_sessions.outerjoin(messages, messages.c.id == _sentence_query())).where(
+        agent_sessions.c.id.in_(ids)
+    )).mappings().all()
+    payloads = sessions._session_payloads(conn, rows, include_local_details=context.has_role("member"), context=context)
+    editable = context.has_role("member")
+    for payload, row in zip(payloads, rows):
+        payload.update(partner=None, sentence=_sentence(row), sorted_at=row["last_active_at"],
+                       unread=counts.get(row["id"], 0),
+                       capabilities={"can_chat": editable, "can_move": editable, "can_edit": editable})
+    return {p["id"]: p for p in payloads}
+
+
+def _eligible(conn):
+    c = agent_sessions.c
+    return (c.status == "active", c.visibility == "foreground", sessions._not_bot_session(conn))
+
+
+def _places(conn, context, project_ids):
+    places = [access.project_scope_id(pid) for pid in project_ids]
+    test = agent_sessions.c.scope_id.in_(places)
+    if context.can_manage_instance:
+        test = or_(test, agent_sessions.c.scope_id.is_(None))
+    return test
+
+
+def snapshot(conn: Connection, context: AuthorizationContext, *, opened=(), place=None, limit="30", cursor=None) -> dict:
+    require_enabled(conn)
+    projects = projects_service.list_projects(conn, navigation_order=True, authorization_context=context)
+    available = {p["id"] for p in projects}
+    if place is None:
+        wanted = {"root": 5}
+        for spec in opened:
+            pid, _, raw = spec.rpartition(":")
+            if not pid:
+                raise ListError(400, "invalid_open")
+            if pid in available or pid == "root":
+                wanted[pid] = _limit(raw)
+    else:
+        if place not in available and not (place == "root" and context.can_manage_instance):
+            raise ListError(404, "not_found")
+        wanted = {place: _limit(limit)}
+    # Keep only cheap sort keys for counts and unread placement; never fetch
+    # closed chats' metadata, message bodies or assistant details.
+    c = agent_sessions.c
+    eligible = _places(conn, context, available) if place is None else (
+        c.scope_id.is_(None) if place == "root" else c.scope_id == access.project_scope_id(place)
+    )
+    keys = defaultdict(list)
+    counts = messages_service.unread_counts_by_session(conn, platform="avibe")
+    unread_projects = {}
+    totals = defaultdict(int)
+    for sid, scope, pin, at in conn.execute(select(c.id, c.scope_id, c.pinned, c.last_active_at).where(
+        eligible, *_eligible(conn),
+    )):
+        pid = access.project_id_from_scope_id(scope)
+        group = pid or "root"
+        keys[group].append((int(pin), at, sid))
+        if sid in counts:
+            unread_projects[sid] = pid
+            totals[group] += counts[sid]
+    pages = {pid: _page(keys[pid], counts, pid, size, _cursor(pid, cursor)) for pid, size in wanted.items()}
+    rows = _rows(conn, [sid for p in pages.values() for sid in p["rows"]], counts, context)
+    for page in pages.values():
+        page["rows"] = [rows[sid] for sid in page["rows"]]
+    if place is not None:
+        return dict(pages[place], total=len(keys[place]), unread=totals[place])
+    for project in projects:
+        pid = project["id"]
+        project.update(total=len(keys[pid]), unread=totals[pid])
+    root = dict(pages.pop("root"), total=len(keys["root"]), unread=totals["root"])
+    return {"root": root, "projects": projects, "open": pages, "unread_projects": unread_projects}
+
+
+def placement(conn: Connection, context: AuthorizationContext, sid: str):
+    c = agent_sessions.c
+    row = conn.execute(select(c.scope_id, c.last_active_at, scopes.c.native_id).select_from(
+        agent_sessions.outerjoin(scopes, scopes.c.id == c.scope_id)
+        .outerjoin(scope_settings, scope_settings.c.scope_id == c.scope_id)
+    ).where(c.id == sid, *_eligible(conn), or_(c.scope_id.is_(None),
+        (scopes.c.platform == "avibe") & (scopes.c.scope_type == "project") & (func.coalesce(scope_settings.c.enabled, 1) == 1)
+    ))).first()
+    if row is None:
+        return None
+    if row.scope_id is None:
+        return row if context.can_manage_instance else None
+    if access.project_id_from_scope_id(row.scope_id) != row.native_id:
+        return None
+    return row if context.can_manage_instance or access.can_read_project(conn, context, row.native_id) else None
+
+
+def read_row(conn: Connection, context: AuthorizationContext, sid: str) -> dict:
+    require_enabled(conn)
+    if not placement(conn, context, sid):
+        raise ListError(404, "not_found")
+    counts = messages_service.unread_counts_by_session(conn, platform="avibe", only_session=sid)
+    return {"row": _rows(conn, [sid], counts, context)[sid]}

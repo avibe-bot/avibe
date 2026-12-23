@@ -11136,14 +11136,17 @@ def instance_address_change():
 
 
 def _session_experiments(context) -> dict[str, bool]:
-    from storage import message_revisions
+    from storage import message_revisions, topic_list_setting
 
     flags = {'revise_latest': False}
-    if not context.has_role('member'):
+    if not context.can_read_instance:
         return flags
     try:
         with _projects_engine().connect() as conn:
-            flags['revise_latest'] = message_revisions.enabled(conn)
+            if context.has_role('member'):
+                flags['revise_latest'] = message_revisions.enabled(conn)
+            if topic_list_setting.enabled(conn):
+                flags['topic_list'] = True
     except Exception:
         # Bootstrap also runs before the instance database is available.
         logger.debug('Session experiments unavailable during bootstrap', exc_info=True)
@@ -12228,6 +12231,38 @@ def browse_mkdir():
 
 def _project_to_scope_id(project_id: str) -> str:
     return f"avibe::project::{project_id}"
+
+
+@app.get("/api/topic-list", include_in_schema=False)
+@app.get("/api/topic-list/page", include_in_schema=False)
+@app.get("/api/topic-list/row/{session_id}", include_in_schema=False)
+async def topic_list_read(starlette_request: FastAPIRequest):
+    from storage import topic_list
+
+    async def handler():
+        context = _request_authorization_context()
+        if not context or not context.can_read_instance:
+            return jsonify({"code": "forbidden"}), 403
+        args = starlette_request.query_params
+        sid = starlette_request.path_params.get("session_id")
+
+        def read(conn):
+            # SQLite's legacy transaction mode doesn't BEGIN on SELECT. Pin
+            # permission checks, sort keys, counts and message bodies together.
+            conn.exec_driver_sql("BEGIN")
+            if sid is not None:
+                return topic_list.read_row(conn, context, sid)
+            if starlette_request.url.path.endswith("/page"):
+                return topic_list.snapshot(conn, context, place=args.get("place", ""),
+                                           limit=args.get("limit", "30"), cursor=args.get("cursor"))
+            return topic_list.snapshot(conn, context, opened=args.getlist("open"))
+
+        try:
+            return jsonify(await _session_db(lambda: _projects_engine().connect(), read))
+        except topic_list.ListError as exc:
+            return jsonify({"code": exc.code}), exc.status
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
 
 
 @app.route("/api/sessions", methods=["GET"])
