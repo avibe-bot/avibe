@@ -2462,12 +2462,12 @@ def _watch_add_examples_text() -> str:
         f"""\
         Waiter exit codes:
           0      new event: start follow-up Run
-          {DEFAULT_RETRY_EXIT_CODE}     waiting (any --retry-exit-code): rerun after --retry-delay
+          {DEFAULT_RETRY_EXIT_CODE}     waiting (--retry-exit-code): rerun after --retry-delay
           {NO_EVENT_EXIT_CODE}     + stderr '{NO_EVENT_MARKER}': quiet cycle, no turn
           {DONE_EXIT_CODE}     + stderr '{DONE_MARKER}': end --forever (stdout = last report)
-          other  failure (124 = timeout): stop once; backoff retry in --forever
+          other  failure (124 = timeout): stop once; retry with backoff in --forever
         Once ends on 0 or marked {NO_EVENT_EXIT_CODE}; --forever re-arms until marked {DONE_EXIT_CODE}.
-        Bare {NO_EVENT_EXIT_CODE}/{DONE_EXIT_CODE} fail; pipes can drop exit/marker. Rapid 0s pause Watch.
+        Bare {NO_EVENT_EXIT_CODE}/{DONE_EXIT_CODE} fail; pipes can drop exit/marker. Rapid 0s pause.
 
         Examples:
           vibe watch add --name export --message 'The export finished. Check it.' -- python3 wait_export.py

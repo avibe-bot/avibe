@@ -33,7 +33,7 @@ const designFrames = frames([
     name: 'watch-retired',
     title: 'Harness · 已自行结束的等待器',
     width: 1192,
-    height: 900,
+    height: 1050,
     status: 'shipped',
     route: '/harness?tab=watches',
     fixtures: workbenchFixtures(harnessApi('watches')),
