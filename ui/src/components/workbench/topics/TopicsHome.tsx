@@ -37,7 +37,8 @@ import { TopicAllRow } from './TopicAllRow';
 import { PHONE_PROJECT_PREVIEW_LIMIT, TopicGroup } from './TopicGroup';
 import { TopicPlusMenu } from './TopicPlusMenu';
 import { TopicRow } from './TopicRow';
-import { TopicRowMenu, hasTopicRowMenuActions } from './TopicRowMenu';
+import { TopicRowMenu } from './TopicRowMenu';
+import { hasTopicRowMenuActions } from './topicMenuPolicy';
 import type { TopicMenuHandler, TopicMenuMode } from './topicMenuTypes';
 import { topicsTreeMotion } from './topicsTreeMotion';
 

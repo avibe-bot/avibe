@@ -73,7 +73,8 @@ import {
 import { useReviseLatestEnabled } from '../../lib/useReviseLatestEnabled';
 import { useTopicListEnabled } from '../../lib/topicList/useTopicListEnabled';
 import type { TopicPlace } from '../../lib/topicList/types';
-import { ChatTopicMoveHost, isMovableTopicSession } from './topics/ChatTopicMoveHost';
+import { ChatTopicMoveHost } from './topics/ChatTopicMoveHost';
+import { isMovableTopicSession } from './topics/topicMenuPolicy';
 import { useLatestRef } from '../../lib/useLatestRef';
 import type { MentionSearchResult } from './MentionEditor';
 import { archiveSessionShortcutLabel, isArchiveSessionChord, isArchiveSessionKeydown } from './chatShortcuts';
