@@ -85,6 +85,7 @@ DESKTOP_PYTHON_CONTRACT_FILES = frozenset({
     'desktop/src-tauri/examples/dsmoke_runner.rs',
     'desktop/src-tauri/examples/support/fixture_native_update.rs',
     'desktop/src-tauri/tests/run_desktop_main_flow_smoke.py',
+    'desktop/runtime-host/src/launcher.rs',
     'desktop/runtime-host/src/update.rs',
     'desktop/runtime-sources.json',
     'desktop/tauri.release.conf.json',

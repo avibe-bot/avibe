@@ -233,6 +233,17 @@ def _seed_workbench_config(avibe_home: Path, *, network_access: bool = False) ->
     cfg_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
 
+def _require_wildcard_ui(avibe_home: Path) -> None:
+    pid = base.read_pid_file(avibe_home / "runtime/vibe-ui.pid")
+    result = subprocess.run(
+        ["/usr/sbin/lsof", "-nP", "-a", "-p", str(pid), f"-i4TCP:{base.PORT}", "-sTCP:LISTEN", "-Fn"],
+        capture_output=True, text=True, timeout=10, check=False,
+    )
+    fields = [line for line in result.stdout.splitlines() if line.startswith(("p", "n"))]
+    if result.returncode or fields != [f"p{pid}", f"n*:{base.PORT}"]:
+        raise base.AttachAssertionError("script_ui_wildcard_unproved")
+
+
 def _probe_ready_status(timeout: float = 2.0) -> tuple[int | None, dict[str, Any]]:
     """Probe `http://127.0.0.1:<PORT>/ready`, returning `(http_status, json_body)` even on HTTP 503."""
     url = f"http://127.0.0.1:{base.PORT}/ready"
@@ -1496,17 +1507,6 @@ def _r7_not_run(release_tag: str) -> dict[str, Any]:
         "what_a_user_gets": "Not run: this tag's install.sh predates the uninstall fix (#6017).",
         "details": {"not_run_reason": "r7_tag_predates_installer_fix"},
     }
-
-
-def _require_wildcard_ui(avibe_home: Path) -> None:
-    pid = base.read_pid_file(avibe_home / "runtime/vibe-ui.pid")
-    result = subprocess.run(
-        ["/usr/sbin/lsof", "-nP", "-a", "-p", str(pid), f"-i4TCP:{base.PORT}", "-sTCP:LISTEN", "-Fn"],
-        capture_output=True, text=True, timeout=10, check=False,
-    )
-    fields = [line for line in result.stdout.splitlines() if line.startswith(("p", "n"))]
-    if result.returncode or fields != [f"p{pid}", f"n*:{base.PORT}"]:
-        raise base.AttachAssertionError("script_ui_wildcard_unproved")
 
 
 def _run_r1a(
