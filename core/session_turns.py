@@ -575,6 +575,7 @@ class _EarlyStop:
     start_attempt: str | None
     wait_id: str | None
     wait_cut: str | None = None
+    unknown_reason: str | None = None
     task: asyncio.Task[None] | None = None
 
     def matches_wait(self, row: dict[str, Any]) -> bool:
@@ -695,6 +696,8 @@ class DeliveryRequest:
     admission_only: bool = False
     # Private P3 producers whose immutable input only exists at Turn claim.
     reserve_when_idle: Callable[[Connection], dict[str, Any] | None] | None = None
+    # Evidence belongs to one press, never to a recovery pass or a later press.
+    early_stop_unknown: str | None = None
 
 
 class IdleReservationDeferred(Exception):
@@ -920,7 +923,7 @@ class SessionTurnManager:
         self._inflight_outage_probes: set[asyncio.Task[bool]] = set()
         self.in_flight: dict[str, Turn] = {}
         self._signaling_stops: dict[str, _EarlyStop] = {}  # stopped terminal evidence only
-        self._unknown_interrupts: dict[str, str] = {}  # do not send an ambiguous interrupt twice
+        self._unknown_interrupts: set[str] = set()  # not_active is not proof after an ambiguous signal
         self._early_stops: dict[str, _EarlyStop] = {}
         self._early_stop_waits: dict[str, str] = {}  # wait id -> fencing Turn id
         self._stop_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
@@ -6398,9 +6401,6 @@ class SessionTurnManager:
                             cancellation,
                         )
                 early = self._early_stops.get(current_id)
-                unknown = current_id in self._unknown_interrupts
-                if request.person_stop and unknown and current.get("control_state") == "reconciling":
-                    return DeliveryResult(None, None, "reconciling", current_id, "stop_unknown")
                 control_in_progress = (early is not None and not request.person_stop) or current.get("control_state") in {
                     "pending",
                     "interrupting",
@@ -6429,9 +6429,14 @@ class SessionTurnManager:
                         if updated is None:
                             return DeliveryResult(None, None, "refused", current_id, "replacement_supersede_lost")
                         current = updated
-                    if request.person_stop and unknown and current["control_state"] == "pending":
-                        # The native bind lagged dispatch. Record the unknown
-                        # receipt against the earlier control, keeping its origin.
+                    if request.person_stop and (
+                        (current["control_state"] == "pending" and request.early_stop_unknown)
+                        or (current["control_state"] == "reconciling" and (
+                            current_id in self._unknown_interrupts or early is not None
+                        ))
+                    ):
+                        # Reclaim an unclear interrupt for a fresh press, or
+                        # persist this press's own result, preserving origin.
                         if not delivery_store.cas_turn(
                             conn, current_id, expected_version=current["version"], expected_states=(current["state"],),
                             values={"control_state": "interrupting"},
@@ -6487,7 +6492,7 @@ class SessionTurnManager:
                         )
                         if claimed_delivery is None:
                             raise RuntimeError("P0 successor reservation claim lost")
-                    should_interrupt = current["state"] == "active" or early is not None or unknown
+                    should_interrupt = bool(current["state"] == "active" or early or request.early_stop_unknown)
                     attempt_id = delivery_store.new_attempt_id()
                     claimed_control = delivery_store.cas_turn(
                         conn,
@@ -6576,6 +6581,7 @@ class SessionTurnManager:
             interrupt_target_id,
             conversation_reset=request.conversation_reset,
             person_stop=request.person_stop,
+            unknown=request.early_stop_unknown,
         )
         return DeliveryResult(
             delivery_id,
@@ -6732,12 +6738,16 @@ class SessionTurnManager:
             runtime_turn.cancel_settled_by = None
         return stopped, stop_error
 
+    def _definitive_interrupt_failure(self, tid: str | None, reason: str | None, error: bool) -> bool:
+        # Claude also says not_active when the first interrupt failed and
+        # further calls cannot reach the client. That is not a terminal.
+        return not error and (reason == "refused" or (reason == "not_active" and tid not in self._unknown_interrupts))
+
     async def _interrupt_durable_turn(
         self, session_id: str, logical_turn_id: str | None, *,
-        conversation_reset: bool = False, person_stop: bool = False,
+        conversation_reset: bool = False, person_stop: bool = False, unknown: str | None = None,
     ) -> dict[str, Any]:
         early = logical_turn_id in self._early_stops
-        unknown = self._unknown_interrupts.get(logical_turn_id)
         runtime_turn, stop_context, unavailable_reason = self._interrupt_target(session_id, logical_turn_id)
         if stop_context is None and not early and not unknown:
             with self._sqlite_engine().begin() as conn:
@@ -6769,6 +6779,8 @@ class SessionTurnManager:
             stopped, stop_error = False, True
         else:
             stopped, stop_error = await self._signal_interrupt(session_id, runtime_turn, stop_context)
+        if stopped and logical_turn_id:
+            self._unknown_interrupts.discard(logical_turn_id)
         if stopped and conversation_reset and logical_turn_id and not early:
             # Only the P0 control-slot winner reaches the backend. An existing
             # Stop, a natural completion, or stale-owner cleanup cannot grant replay.
@@ -6803,7 +6815,7 @@ class SessionTurnManager:
                     "reason": None if saved is not None else "receipt_cas_lost",
                 }
             reason = unknown or str((stop_context.platform_specific or {}).get("stop_failure_reason") or "")
-            definitive = not stop_error and reason in {"not_active", "refused"}
+            definitive = self._definitive_interrupt_failure(logical_turn_id, reason, stop_error)
             terminal_proven = definitive and reason == "not_active"
             fallback_state: str | None = None
             successor_delivery_id = str(
@@ -8619,7 +8631,7 @@ class SessionTurnManager:
         if materialized_id:
             self._publish_materialized_delivery(materialized_id, *successors)
         if result.get("changed"):
-            self._unknown_interrupts.pop(turn_id, None)
+            self._unknown_interrupts.discard(turn_id)
             if (note := self._early_stops.get(turn_id)) and note.task and note.task.done():
                 self._forget_early_stop(turn_id)
             if result.get("retired_quota_owner"):
@@ -10508,9 +10520,7 @@ class SessionTurnManager:
         with self._sqlite_engine().begin() as conn:
             reserve_write_lock(conn)
             pending = delivery_store.pending_control_for_turn(conn, logical_turn_id)
-            if pending is None or (pending["control_state"] != "pending" and (
-                logical_turn_id in self._early_stops or logical_turn_id in self._unknown_interrupts
-            )):
+            if pending is None or (logical_turn_id in self._early_stops and pending["control_state"] != "pending"):
                 return False
             if (
                 str(pending.get("session_id") or "") != session_id
@@ -14861,9 +14871,18 @@ class SessionTurnManager:
 
     async def _record_early_stop(self, session_id: str, note: _EarlyStop) -> None:
         try:
-            await self._wait_for_stop_writer(note, accepted=True)
-            if not self._shutting_down:
-                await self.cancel(session_id, person_stop=True, _pinned=note)
+            delay = 0.25
+            while not self._shutting_down:
+                await self._wait_for_stop_writer(note, accepted=True)
+                if self._shutting_down:
+                    return
+                result = await self.cancel(session_id, person_stop=True, _pinned=note)
+                if result.get("reason") != "quota_wait_not_canceled":
+                    break
+                # Acceptance already answered the person. Keep this exact cut
+                # fenced until retirement succeeds or a later cut replaces it.
+                await asyncio.sleep(delay)
+                delay = min(30.0, delay * 2)
         except Exception:
             logger.exception("Could not record early Stop for Turn=%s", note.turn_id)
         finally:
@@ -14889,8 +14908,6 @@ class SessionTurnManager:
         async with self._stop_locks.setdefault(tid, asyncio.Lock()):
             if note := self._early_stops.get(tid):
                 return note if note.task and not note.task.done() else None
-            if tid in self._unknown_interrupts:
-                return None
             try:
                 await self._probe_stop_writer()
                 free = True
@@ -14904,7 +14921,8 @@ class SessionTurnManager:
                     return None  # ordinary idle Stop retires any wait and repairs stale running status
                 changed = owner["id"] != tid or owner["start_attempt_id"] != original["start_attempt_id"]
                 if not changed and (
-                    free or owner["control_state"] in {"interrupting", "waiting_terminal", "reconciling"}
+                    free or owner["control_state"] in {"interrupting", "waiting_terminal"}
+                    or (owner["control_state"] == "reconciling" and tid not in self._unknown_interrupts)
                 ):
                     return None
                 try:
@@ -14934,11 +14952,11 @@ class SessionTurnManager:
                 stopped, error = await self._signal_interrupt(session_id, turn, context)
                 if not stopped:
                     reason = (context.platform_specific or {}).pop("stop_failure_reason", None)
-                    if error or reason not in ("refused", "not_active"):
-                        # A second call can say not_active solely because the
-                        # first call failed ambiguously. It proves no terminal.
-                        self._unknown_interrupts[tid] = str(reason or "stop_error")
+                    if not self._definitive_interrupt_failure(tid, reason, error):
+                        target.unknown_reason = str(reason or "stop_error")
+                        self._unknown_interrupts.add(tid)
                 elif not self._shutting_down:
+                    self._unknown_interrupts.discard(tid)
                     self._early_stops[tid] = target
                     if target.wait_id:
                         self._early_stop_waits[target.wait_id] = tid
@@ -15039,7 +15057,7 @@ class SessionTurnManager:
             logger.warning("Turn Stop also failed after quota wait cancellation failed")
             return wait_failure
         if _pinned and result.get("status") == "stale_released":
-            self._unknown_interrupts.pop(_pinned.turn_id, None)
+            self._unknown_interrupts.discard(_pinned.turn_id)
             # The terminal may have committed a cut between the first wait
             # lookup and the exact owner check (including the P0 claim).
             if not canceled_wait and not wait_failure and await retire_wait():
@@ -15091,8 +15109,7 @@ class SessionTurnManager:
             }
         person_stop = person_stop and reset_turn_id is None and normalized_agent_run_id is None
         memory_dead = turn is None or turn.task.done()
-        if (owner is not None and memory_dead and not normalized_agent_run_id
-                and owner["id"] not in self._unknown_interrupts):
+        if owner is not None and memory_dead and not normalized_agent_run_id:
             owner_id = str(owner["id"])
             restored_identity = self._active_identity(
                 str(owner["backend"]),
@@ -15172,6 +15189,7 @@ class SessionTurnManager:
             expected_turn_id=(str(owner["id"]) if owner is not None else None),
             conversation_reset=reset_turn_id is not None,
             person_stop=person_stop,
+            early_stop_unknown=pinned.unknown_reason if pinned else None,
             cancel_agent_run_id=normalized_agent_run_id,
             suppress_agent_run_callback=suppress_callback,
             cancel_agent_run_by=stopped_by,

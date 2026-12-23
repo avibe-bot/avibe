@@ -195,7 +195,7 @@ async def test_start_whose_native_bind_timed_out_is_already_running(managers, re
                 assert result["ok"]
             manager.controller.command_handler.handle_stop.assert_awaited_once_with(ctx)
         await _recorded(manager, tid)
-        if replacement:
+        if replacement and not unknown:
             manager._active_identity = lambda *_: (tid, "bound-late")
             await manager.schedule_native_start(ctx, backend="codex", runtime_key="key", runtime_turn_id="token")
             await manager._run_pending_interrupt(SID, tid)
@@ -244,7 +244,7 @@ async def test_definitive_negative_allows_a_fresh_interrupt(managers, reason):
 
 
 @pytest.mark.parametrize("reason", ["exception", "missing"])
-async def test_ambiguous_interrupt_never_uses_a_second_not_active_as_proof(managers, reason):
+async def test_ambiguous_interrupt_does_not_prevent_release_when_runtime_is_gone(managers, reason):
     manager, _, engine, other, _ = managers
     tid, _ = await _activate(manager)
     with other.connect() as lock:
@@ -262,12 +262,71 @@ async def test_ambiguous_interrupt_never_uses_a_second_not_active_as_proof(manag
         signal = manager.controller.command_handler.handle_stop = AsyncMock(side_effect=interrupt)
         result = await manager.cancel(SID, person_stop=True)
     assert result["code"] == "stop_unknown" and not result["ok"]
-    assert (await manager.cancel(SID, person_stop=True))["code"] == "stop_unknown"
-    await manager._run_pending_interrupt(SID, tid)
+    signal.assert_awaited_once()
+    manager._active_identity = lambda *_: None
+    released = await manager.cancel(SID, person_stop=True)
+    assert released["status"] == "stale_released" and released["reason"] == "runtime_gone"
     signal.assert_awaited_once()
     with engine.connect() as conn:
-        assert store.active_turn(conn, SID)["id"] == tid
-        assert store.get_turn(conn, tid)["control_receipt_outcome"] == "unknown"
+        assert store.get_turn(conn, tid)["state"] == "terminal"
+    assert tid not in manager._unknown_interrupts
+
+
+@pytest.mark.parametrize("retry", ["free", "busy", "recovery"])
+async def test_codex_retry_after_unclear_interrupt(managers, retry):
+    from modules.agents.codex.agent import CodexAgent
+
+    manager, _, engine, other, _ = managers
+    tid, _ = await _activate(manager)
+    agent = object.__new__(CodexAgent)
+    agent._session_mgr = SimpleNamespace(get_thread_id=lambda _: "thread")
+    agent._turn_registry = SimpleNamespace(get_active_turn=lambda _: "native")
+    agent._user_stopped_turn_ids = set()
+    agent._event_handler = SimpleNamespace(clear_pending=lambda _: SimpleNamespace())
+    agent._remove_ack_reaction = AsyncMock()
+    agent.controller = SimpleNamespace(emit_agent_message=AsyncMock())
+    transport = SimpleNamespace(is_alive=True)
+    agent.transport_for_session = lambda _: transport
+    calls = []
+
+    async def stop(_, request):
+        calls.append(request.context.platform_specific["turn_token"])
+        return await agent.handle_stop(request)
+
+    _im_stop(manager, stop)
+    with other.connect() as lock:
+        async def rpc(method, params):
+            lock.rollback()
+            if len(calls) == 1:
+                raise TimeoutError("interrupt lost")
+            return {}
+
+        transport.send_request = AsyncMock(side_effect=rpc)
+        lock.exec_driver_sql("BEGIN IMMEDIATE")
+        result = await manager.cancel(SID, person_stop=True)
+        assert result["code"] == "stop_unknown" and calls == [tid]
+        if retry == "recovery":
+            # The adapter lost its local handle, not proof that the native Turn ended.
+            agent._turn_registry.get_active_turn = lambda _: None
+            await manager.recover_durable_delivery_state(SID)
+            assert calls == [tid, tid]
+            with engine.connect() as conn:
+                row = store.active_turn(conn, SID)
+                assert row["id"] == tid and row["control_receipt_outcome"] == "unknown"
+                assert json.loads(row["control_receipt_json"])["reason"] == "not_active"
+            return
+        if retry == "busy":
+            lock.exec_driver_sql("BEGIN IMMEDIATE")
+        second = await asyncio.wait_for(manager.cancel(SID, person_stop=True), 2)
+        assert second["status"] == "cancel_requested" and calls == [tid, tid]
+        assert bool(second.get("interrupt_accepted")) == (retry == "busy")
+    await _recorded(manager, tid)
+    assert transport.send_request.await_count == 2 and tid not in manager._unknown_interrupts
+    agent.controller.emit_agent_message.assert_awaited_once()
+    with engine.connect() as conn:
+        assert store.get_turn(conn, tid)["control_receipt_outcome"] == "accepted"
+    await manager._terminalize_durable_turn_async(tid, "canceled", settled_by="stopped")
+    await _assert_next_stop_fact(manager, engine, tid)
 
 
 async def _assert_next_stop_fact(manager, engine, tid):
@@ -331,6 +390,18 @@ async def test_claude_stop_during_signal(managers, monkeypatch, case):
     await _recorded(manager, tid)
     if case == "accepted":
         await _assert_next_stop_fact(manager, engine, tid)
+    elif case == "unknown":
+        assert (await manager.cancel(SID, person_stop=True))["code"] == "stop_unknown"
+        assert len(calls) == 2
+        await manager.recover_durable_delivery_state(SID)
+        assert len(calls) == 3
+        client.interrupt.assert_awaited_once()  # Claude refuses to call the ambiguous client again
+        with engine.connect() as conn:
+            row = store.active_turn(conn, SID)
+            assert row["id"] == tid and row["control_state"] == "reconciling"
+            assert row["control_receipt_outcome"] == "unknown"
+            assert json.loads(row["control_receipt_json"])["reason"] == "not_active"
+        assert not ends
     else:
         with engine.connect() as conn:
             row = store.active_turn(conn, SID)
@@ -607,6 +678,65 @@ async def test_quota_cut_inside_interrupt_retires_only_the_latest_matching_wait(
         assert waits[0].delivery_id == wait["id"]
         assert wait["state"] == ("retired" if newest == "pinned" else "queued")
     assert bool(_claim(manager, waits[-1])) == (newest == "other")
+
+
+@pytest.mark.parametrize("later_cut", [False, True])
+async def test_accepted_stop_retries_failed_retirement_without_fencing_a_later_cut(managers, monkeypatch, later_cut):
+    manager, _, engine, other, _ = managers
+    tid, _ = await _activate(manager)
+    failed, resume = asyncio.Event(), asyncio.Event()
+    wait_for_writer = manager._wait_for_stop_writer
+    attempts = []
+
+    async def before_attempt(*args, **kwargs):
+        if attempts:
+            await resume.wait()
+        await wait_for_writer(*args, **kwargs)
+
+    cancel = manager.cancel
+
+    async def observe(*args, **kwargs):
+        result = await cancel(*args, **kwargs)
+        if kwargs.get("_pinned"):
+            attempts.append(result)
+            failed.set()
+        return result
+
+    monkeypatch.setattr(manager, "_wait_for_stop_writer", before_attempt)
+    monkeypatch.setattr(manager, "cancel", observe)
+    with other.connect() as lock:
+        lock.exec_driver_sql("BEGIN IMMEDIATE")
+
+        async def interrupt(_):
+            lock.rollback()
+            _cut(manager, tid)
+            with engine.begin() as conn:
+                conn.exec_driver_sql("CREATE TRIGGER fail_first AFTER UPDATE ON message_deliveries "
+                                     "WHEN NEW.state='retired' BEGIN SELECT RAISE(ABORT, 'fault'); END")
+            return True
+
+        manager.controller.command_handler.handle_stop = AsyncMock(side_effect=interrupt)
+        assert (await manager.cancel(SID, person_stop=True))["interrupt_accepted"]
+        recorder = manager._early_stops[tid].task
+    try:
+        await asyncio.wait_for(failed.wait(), 2)
+        assert attempts[0]["reason"] == "quota_wait_not_canceled"
+        with engine.begin() as conn:
+            conn.exec_driver_sql("DROP TRIGGER fail_first")
+        original = _observe(manager)
+        assert not _claim(manager, original)
+        if later_cut:
+            later, _ = await _activate(manager, text="new work")
+            _cut(manager, later)
+            current = _observe(manager)
+            assert current.delivery_id == original.delivery_id and _claim(manager, current)
+    finally:
+        resume.set()
+        await asyncio.wait_for(recorder, 3)
+    assert len(attempts) == 2 and not manager._early_stops
+    manager.controller.command_handler.handle_stop.assert_awaited_once()
+    with engine.connect() as conn:
+        assert store.get_delivery(conn, original.delivery_id)["state"] == ("claimed" if later_cut else "retired")
 
 
 @pytest.mark.parametrize("fault", ["read", "retire"])

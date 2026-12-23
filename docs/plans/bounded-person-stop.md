@@ -7,10 +7,15 @@ Only acceptance leaves a Stop note. The normal P0 path later consumes it,
 or terminal settlement wins with the same attribution. While the signal
 is in progress only a canceled, stopped end may use the target. Do not
 wait for the adapter: it can be the caller delivering that very end.
-Only `refused` and `not_active` permit a fresh manager interrupt. An unclear
-result goes through the normal unknown receipt without a second signal.
+Only `refused` and a definitive `not_active` permit another manager signal
+on the same press. Carry an unclear result into the normal unknown receipt.
+A new press or recovery can try again, but after an unclear early signal
+`not_active` alone cannot prove that the Turn ended. Acceptance clears that
+uncertainty; independent evidence of a missing runtime still releases it.
 Retire the pinned wait even if the Turn ended, including a new wait whose
 latest cut belongs to that Turn. Recheck the cut under the writer lock.
+After acceptance keep the exact cut fenced and retry failed retirement
+with backoff up to 30 seconds, until it succeeds or the service stops.
 Isolate optional writes in savepoints after all settlement guards. On
 planned shutdown keep accepted notes until pending ends have flushed.
 
