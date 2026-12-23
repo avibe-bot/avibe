@@ -17,7 +17,7 @@ from sqlalchemy import case, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection
 
-from core import mail, mail_checks, mail_holds
+from core import mail, mail_checks, mail_failures, mail_holds
 from core.inbox_events import bus
 from core.mail import Address, Envelope, MailError, MailStore, Outgoing
 from core.mail_content import Content, build_content, parse_content
@@ -436,7 +436,12 @@ class PeerMailStore:
 
     def receipt(self, letter_id: str, *, session_id: str | None, answering: bool = False) -> tuple[Outgoing | None, str | None]:
         """Only a direct command result acknowledges a failure, never a service read."""
+        observed = []
         with self.store._connection() as conn:
+            if answering and session_id is not None and not conn.connection.driver_connection.in_transaction:
+                # SQLite's legacy mode doesn't start a transaction on SELECT.
+                # Read the outcome and its notice in one snapshot.
+                conn.exec_driver_sql("BEGIN")
             c = outbox.c
             query = select(c.state, c.reason, c.queued_at, c.row_id, c.waiting_since, c.attempted_at).where(
                 c.letter_id == letter_id)
@@ -450,8 +455,10 @@ class PeerMailStore:
             row = conn.execute(query).first()
             if not row:
                 return None, None
-        if answering and session_id is not None and row.state == "failed":
-            self.store.acknowledge_failures(sender, session_id, [row.row_id], listed=False)
+            if answering and session_id is not None and row.state == "failed":
+                observed = mail_failures.seen(conn, sender, row.row_id)
+        if observed:
+            self.store.acknowledge_failures(sender, session_id, observed, listed=False)
         return (Outgoing(*row[:-1]), row.to_addr) if session_id is not None else (Outgoing(*row), None)
 
     def last_accepted(self) -> datetime | None:

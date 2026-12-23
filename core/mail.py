@@ -433,7 +433,8 @@ class MailStore:
                 query = query.where(letters.c.read_at.is_(None))
             # The notice points to these results, including failures that took
             # longer to arrive than the newest page took to fill.
-            priority, stale = mail_failures.pending(conn, bot, limit) if acknowledge else ([], [])
+            observed, stale = mail_failures.pending(conn, bot, limit) if acknowledge else ({}, [])
+            priority = list(observed)
             first = {}
             for start in range(0, len(priority), 500):
                 page = _history(conn, query.where(letters.c.id.in_(priority[start:start + 500])))
@@ -445,17 +446,17 @@ class MailStore:
                 rows.extend(row for row in _history(conn, recent) if row.id not in first)
                 rows = rows[:limit]
         if first or stale:
-            self.acknowledge_failures(bot, session_id, list(first), listed=True, stale=stale)
+            self.acknowledge_failures(bot, session_id, [observed[uid] for uid in first], listed=True, stale=stale)
         return rows
 
-    def acknowledge_failures(self, bot: str, session_id: str, ids: list[str], *, listed: bool, stale=()) -> None:
+    def acknowledge_failures(self, bot: str, session_id: str, observed: list[mail_failures.Seen], *, listed: bool, stale=()) -> None:
         # A writer is needed only for these specific results. Never hide the
         # answer behind a busy writer or clear a different, later failure.
         def acknowledge():
             with self._connection(write=True) as conn:
                 if _sender(conn, session_id) != bot:
                     raise MailError("not_a_bot")
-                mail_failures.forget(conn, bot, ids, listed=listed, stale=stale)
+                mail_failures.forget(conn, bot, observed=observed, listed=listed, stale=stale)
 
         try:
             retry_sqlite_write(acknowledge)

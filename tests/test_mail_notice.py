@@ -228,6 +228,31 @@ def test_failure_scan_and_unseen_count_use_marker_indexes(mailbox):
     assert not any("SCAN runtime_records" in p or "TEMP B-TREE" in p for p in plans), plans
 
 
+@pytest.mark.parametrize("listed", [True, False])
+def test_acknowledging_old_failure_does_not_silence_replacement(mailbox, monkeypatch, listed):
+    store, handler = mailbox
+    client = PeerMailStore(store, BINDING, HOME.label)
+    key = client.queue("ses_alice", BOB, "bob", "", "").letter_id
+    assert client.prepare(key, BOB)
+    client.attempting(key)
+    client.finish(key, reason="given_up")
+    acknowledge = store.acknowledge_failures
+
+    def after_read(*args, **kwargs):
+        client.finish(key)
+        assert client.status(key).state == "accepted"
+        client.finish(key, reason="no_such_bot")
+        acknowledge(*args, **kwargs)
+
+    monkeypatch.setattr(store, "acknowledge_failures", after_read)
+    if listed:
+        assert store.list_for("alice", sent=True, session_id="ses_alice")[0].outgoing.reason == "not_confirmed"
+    else:
+        assert client.receipt(key, session_id="ses_alice", answering=True)[0].reason == "not_confirmed"
+    assert client.status(key).reason == "no_such_bot"
+    assert len(_items(handler)) == 1
+
+
 async def test_overturned_and_refined_failures_do_not_reappear(mailbox):
     store, handler = mailbox
     client = PeerMailStore(store, BINDING, HOME.label)
