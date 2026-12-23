@@ -159,12 +159,12 @@ async function renderExperimental(options: {
   return render(withApi ? <ApiContext.Provider value={stubApi}>{tree}</ApiContext.Provider> : tree);
 }
 
-let clockMs = 1_700_000_000_000;
+let clockMs = 10_000;
 
 beforeEach(() => {
   eventHandlers.length = 0;
-  clockMs = 1_700_000_000_000;
-  vi.spyOn(Date, 'now').mockImplementation(() => clockMs);
+  clockMs = 10_000;
+  vi.spyOn(performance, 'now').mockImplementation(() => clockMs);
   vi.stubGlobal('location', new URL('http://127.0.0.1:5123/settings/experimental'));
   Object.defineProperty(navigator, 'clipboard', {
     configurable: true,

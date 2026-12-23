@@ -456,7 +456,7 @@ export function useMailOwnState(owner: boolean): MailOwnStateController {
     if (!isNewKeyLine(current.line) || !current.seen) return;
     setFeedback(null);
     setConfirmDialogLine(current.line);
-    setConfirmSnapshot({ line: current.line, seen: current.seen, openedAt: Date.now() });
+    setConfirmSnapshot({ line: current.line, seen: current.seen, openedAt: performance.now() });
   }, [stateRef]);
 
   const onCloseConfirm = useCallback(() => {
@@ -480,7 +480,7 @@ export function useMailOwnState(owner: boolean): MailOwnStateController {
     }
     // Quiet anti-double-tap guard: ignore confirmation within 800ms of opening (mouse, touch, or key)
     // while keeping the question open so two rapid taps cannot confirm unread.
-    if (Date.now() - snapshot.openedAt < NEW_KEY_CONFIRM_MIN_OPEN_MS) {
+    if (performance.now() - snapshot.openedAt < NEW_KEY_CONFIRM_MIN_OPEN_MS) {
       return;
     }
     newKeySubmittingRef.current = true;
