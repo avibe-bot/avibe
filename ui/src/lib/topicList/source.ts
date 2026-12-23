@@ -634,12 +634,16 @@ export function createTopicListSource() {
   const takeMove = async (id: string, to: TopicPlace, row: TopicRowData, read: number): Promise<void> => {
     const mine = list;
     if (!list.reads.has(read) || chatOvertaken(id, read) || placeOvertaken(keyOf(to), read)) {
-      const { listSaid } = list;
+      const asked = beginRead();
       await readList();
-      // The read did not come through: then this answer is the best that is known.
-      if (mine === list && list.listSaid === listSaid) {
-        change(heldRow(list.state, id) ? moveTopic(id, { to, scopeId: row.scope_id }) : putTopic(row), { counts: true });
+      if (mine !== list) return;
+      // No list asked for since then has come through: this answer is the best that is
+      // known, with what the stream has told meanwhile on top of it.
+      if (list.listSaid < asked) {
+        const answer = heldRow(list.state, id) ? moveTopic(id, { to, scopeId: row.scope_id }) : putTopic(row);
+        change(sinceRead(asked, answer), { counts: true });
       }
+      endRead(asked);
       return;
     }
     // The stream told of this move already, or it will; whatever it said of the chat's

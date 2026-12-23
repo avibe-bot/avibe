@@ -908,6 +908,40 @@ describe('moving a topic', () => {
       expect([page.list.group('a').total, page.list.group('b').total]).toEqual([1, 2]);
     });
 
+    it.each([
+      ['archived', (server: Server) => { server.chats.delete('a002'); server.activity('a002', 'archived', { project_id: 'b' }); }, []],
+      ['moved on', (server: Server) => { server.movedElsewhere('a002', null)(); }, [null]],
+    ])('lets stand that it was %s meanwhile, though the list cannot be read', async (_what, tell, stands) => {
+      const { server, page } = await unsure();
+      act(() => server.requests[0].release());
+      await pass();
+      const list = server.requests.at(-1)!;
+      expect(list.what).toBe('list');
+      act(() => tell(server));
+      server.failNext(list, new Error('no network'));
+      server.server.failing = new Error('no network');
+      await letGo(server);
+      expect(where(page, 'a002')).toEqual(stands);
+    });
+
+    it('stands where he put it when only a read from before that came through', async () => {
+      const { server, page } = await unsure();
+      server.chats.get('a002')!.place = 'a';
+      act(() => server.tell((to) => to.onConnected?.()));
+      await pass();
+      server.chats.get('a002')!.place = 'b';
+      act(() => server.requests[0].release());
+      await pass();
+      // The list that was out already has it at its old place, and the next one fails.
+      server.server.failing = new Error('no network');
+      act(() => server.requests[2].release());
+      await pass();
+      expect(server.asked().slice(1)).toEqual(['list root:5 a:8 b:8', 'list root:5 a:8 b:8', 'list root:5 a:8 b:8']);
+      await letGo(server);
+      expect(where(page, 'a002')).toEqual(['b']);
+      expect([page.list.group('a').total, page.list.group('b').total]).toEqual([1, 2]);
+    });
+
     it('leaves nothing behind when another reader comes meanwhile', async () => {
       const { server, page, results } = await unsure();
       act(() => server.requests[0].release());
