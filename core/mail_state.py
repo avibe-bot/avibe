@@ -60,6 +60,7 @@ class Decision:
     started_at: float = 0
     version: str = ""
     after: str = ""
+    checked: int = 0  # last failed approved open, only while old custody is still lost
 
     @classmethod
     def ask(cls, view: Observation) -> Decision:

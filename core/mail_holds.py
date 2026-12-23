@@ -80,7 +80,7 @@ def mark_ready(conn: Connection, binding: Binding, peer: Peer, now: datetime) ->
 
 
 def ready(conn: Connection, binding: Binding, sender_id: str | None = None, *, sequence: int | None = None,
-          recipient: str | None = None) -> list[Hold]:
+          recipient: str | None = None, after: int = 0) -> list[Hold]:
     # Ready certifies the *original* signed pair, even after another rotation.
     # Only the displayed label tracks the current pin. SQLite assigns sequence
     # under the writer reservation, independent of clock skew and timestamp ties.
@@ -89,7 +89,7 @@ def ready(conn: Connection, binding: Binding, sender_id: str | None = None, *, s
     if sender_id is not None:
         query = query.filter_by(sender_id=sender_id)
     if recipient is not None:
-        query = query.filter_by(recipient_key_id=recipient)
+        query = query.filter_by(recipient_key_id=recipient).where(held.c.sequence > after)
     if sequence is not None:
         query = query.filter_by(sequence=sequence)
     result = []

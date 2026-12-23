@@ -121,24 +121,33 @@ class Registration:
     def _drain(self, *, lost=False):
         """Do not use the best-effort background release path for cutover."""
         key = self.current.key_id
+        # A lost key can have more approvals than one helper budget or one
+        # page. Do not spend every new budget on the same failed prefix. The
+        # cursor is valid only while fenced, for this slot, with renewed proof
+        # of loss. If it opens again, start at the oldest remaining approval.
+        after = self.decision.checked if lost else 0
         with self.lane.engine.connect() as conn:
-            holds = mail_holds.ready(conn, self.lane.binding, recipient=key)
-        unavailable = set()
+            holds = mail_holds.ready(conn, self.lane.binding, recipient=key, after=after)
         for hold in holds:
             if self.lane.store.open_budget():
-                raise _Pause(State.RETRY)
+                break
             try:
                 self.lane.release(hold)
             except custody.SlotUnavailable:
-                # The helper could use the candidate, failed the final old
-                # attestation and could not open this specific old letter.
-                # A quota, incomplete call or prompt cannot reach this branch.
                 if not lost:
                     raise
-                unavailable.add(hold.sequence)
+                after = hold.sequence
+            else:
+                # An unavailable reservation or non-terminal result leaves the
+                # row present. Never advance past it to a later failure.
+                with self.lane.engine.connect() as conn:
+                    if conn.scalar(select(held.c.sequence).filter_by(sequence=hold.sequence)) is not None:
+                        break
+        if after != self.decision.checked:
+            self._save(replace(self.decision, checked=after))
         with self.lane.engine.connect() as conn:
             remain = select(held.c.sequence).filter_by(**asdict(self.lane.binding), state="ready", recipient_key_id=key)
-            if conn.scalar(remain.where(held.c.sequence.not_in(unavailable)).limit(1)) is not None:
+            if conn.scalar(remain.where(held.c.sequence > after).limit(1)) is not None:
                 raise _Pause(State.RETRY)
 
     def _install(self):
