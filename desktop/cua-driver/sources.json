@@ -75,7 +75,7 @@
         },
         {
           "file": "patches/0007-windows-desktop-control.patch",
-          "sha256": "ddf19323f732e1ebdd19b80cd31915eefe2922ff6ae3d63315f99e9a9ee9a069"
+          "sha256": "ffb70c3420affaf4779f7fb9191836d9de066b274d9a07ed03fc97040397280d"
         }
       ],
       "desktop_control_profile": {

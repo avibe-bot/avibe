@@ -974,10 +974,10 @@ index 0000000..48c7919
 +}
 diff --git a/libs/cua-driver/rust/crates/platform-windows/src/tools/desktop_control.rs b/libs/cua-driver/rust/crates/platform-windows/src/tools/desktop_control.rs
 new file mode 100644
-index 0000000..41b0d78
+index 0000000..4b78ce3
 --- /dev/null
 +++ b/libs/cua-driver/rust/crates/platform-windows/src/tools/desktop_control.rs
-@@ -0,0 +1,1875 @@
+@@ -0,0 +1,1895 @@
 +//! Guarded Windows full-desktop observation and input tools for Avibe.
 +//!
 +//! Registration is gated on embedded mode, a managed policy ceiling listing
@@ -1557,11 +1557,6 @@ index 0000000..41b0d78
 +    SleepFn: FnMut(Duration),
 +{
 +    let steps = steps.max(1);
-+    let step_delay = if steps > 1 && duration_ms > 0 {
-+        Duration::from_millis((duration_ms / steps as u64).max(1))
-+    } else {
-+        Duration::ZERO
-+    };
 +
 +    recheck_policy().map_err(DispatchError::Refused)?;
 +    move_to(from.0, from.1)?;
@@ -1597,8 +1592,13 @@ index 0000000..41b0d78
 +            return Err(err);
 +        }
 +        guard.update_pos((x, y));
-+        if step < steps && !step_delay.is_zero() {
-+            sleep_step(step_delay);
++        if duration_ms > 0 {
++            let prev_ms = (duration_ms * (step as u64 - 1)) / steps as u64;
++            let next_ms = (duration_ms * step as u64) / steps as u64;
++            let delta = next_ms.saturating_sub(prev_ms);
++            if delta > 0 {
++                sleep_step(Duration::from_millis(delta));
++            }
 +        }
 +    }
 +
@@ -1684,17 +1684,18 @@ index 0000000..41b0d78
 +        let Some((id, action)) = input else {
 +            return Self::observe(&mut frames, &session, policy_path);
 +        };
-+        // Fail closed on runtime token, desktop availability, and disabled
-+        // policy before consulting stored frames so missing/expired frames
-+        // never mask those terminal refusals as `desktop_target_changed`.
++        // Fail closed on runtime token, disabled policy, and desktop
++        // availability before consulting stored frames so missing/expired
++        // frames never mask those terminal refusals as `desktop_target_changed`,
++        // and disabled mode never probes desktop state (matching `observe`).
 +        if let Err(err) = crate::security::ensure_driver_token_allowed() {
 +            return refusal(admission::map_security_error(&err));
 +        }
-+        if !crate::diagnostics::desktop_state().action_desktop_is_available() {
-+            return refusal(Refusal::DesktopUnavailable);
-+        }
 +        if let Err(reason) = DesktopPolicy::read(policy_path) {
 +            return refusal(reason);
++        }
++        if !crate::diagnostics::desktop_state().action_desktop_is_available() {
++            return refusal(Refusal::DesktopUnavailable);
 +        }
 +        let status = match frames.remove(&session) {
 +            Some(frame) if frame.id == id && frame.expires > Instant::now() => {
@@ -2627,7 +2628,26 @@ index 0000000..41b0d78
 +        let err_log = err_log.into_inner();
 +        assert_eq!(err_log.iter().filter(|e| e.0 == "up").count(), 1);
 +
-+        // 4. Panic while button is down STILL triggers RAII Drop release.
++        // 4. Requested duration_ms is honored exactly across all step counts,
++        // including single-step drags (`steps = 1`).
++        for (steps, duration_ms) in [(1usize, 5_000u64), (2, 500), (3, 100)] {
++            let mut slept_ms = 0u64;
++            let res = execute_drag_steps(
++                (0, 0),
++                (60, 60),
++                steps,
++                duration_ms,
++                |_, _| Ok(()),
++                |_, _| Ok(()),
++                |_, _| Ok(()),
++                || Ok(()),
++                |d| slept_ms += d.as_millis() as u64,
++            );
++            assert_eq!(res, Ok(()));
++            assert_eq!(slept_ms, duration_ms, "steps={steps}");
++        }
++
++        // 5. Panic while button is down STILL triggers RAII Drop release.
 +        let released = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 +        let released_clone = released.clone();
 +        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
