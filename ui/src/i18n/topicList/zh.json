@@ -68,7 +68,8 @@
     "task_owner_session_unavailable": "管理这个 Task 的对话已不可用。请在其他对话里重新创建这个 Task。",
     "not_in_list": "这个对话不能移动。",
     "move_project_archived": "这个项目已归档，不能移进去。",
-    "move_failed": "没能移过去，请检查网络后再试。"
+    "move_failed": "没能移过去，请检查网络后再试。",
+    "move_refused": "这里移不进去。"
   },
   "appShell": {
     "newSession": "新建话题"
