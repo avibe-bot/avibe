@@ -233,6 +233,31 @@ def test_render_activity_reports_an_edited_existing_comment() -> None:
     assert "Corrected text" in changed[0]
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_push_does_not_reannounce_moved_inline_finding_but_keeps_a_concurrent_edit(legacy):
+    module = _load_module()
+    # avibe-bot/avibe#6154: GitHub moved lines 825–828 to 856–859 without an edit.
+    moved = json.loads((Path(__file__).parent / "fixtures/review_comment_5028005117.json").read_text(encoding="utf-8"))
+    before = {**moved, **{key: moved[f"original_{key}"] for key in ("commit_id", "start_line", "line")}}
+    baseline = _success_state(head=before["commit_id"], review_comments=[before])
+    fingerprints = module._fingerprint_map([before])
+    if legacy:  # Cursor saved before switching to original coordinates.
+        fingerprints = {"5028005117": "d9e1cfd6debc03d4cd283027516664ec86ca81947edc2472ab4c969b94b1c8fa"}
+
+    def push(comment):
+        return module._render_activity(
+            repo="avibe-bot/avibe", pr_number=153, review_cursor=0, review_comment_cursor=before["id"],
+            issue_comment_cursor=0, reaction_cursor=0, pr_status="open", event_limit=8,
+            state=_success_state(head=moved["commit_id"], review_comments=[comment]),
+            previous_head_sha=before["commit_id"], snapshot=module._normalized_pr_snapshot(baseline),
+            review_comment_fingerprints=dict(fingerprints), coalesce_success=True, actionable_only=True,
+        )[0]
+
+    report = push(moved)
+    assert "pr_head" in report and "review_comment #5028005117" not in report
+    assert "Corrected finding" in push(dict(moved, body="Corrected finding"))
+
+
 def test_render_activity_ignores_non_codex_or_non_plus_one_reactions() -> None:
     module = _load_module()
     state = {
@@ -4846,6 +4871,53 @@ def _codex_review_state_summary(comment_id=640, *, head=COALESCED_HEAD, status="
         "updated_at": updated_at,
         "html_url": f"https://github.com/example/repo/pull/153#issuecomment-{comment_id}",
     }
+
+
+def _details_summary(*args, **kwargs):
+    comment = _codex_review_state_summary(*args, **kwargs)
+    running = kwargs.get("status") == "running"
+    heading = "🔄 Running" if running else "✅ Completed"
+    comment["body"] = comment["body"].replace(
+        "## Codex Review Summary", f"<details>\n<summary><strong>Codex Review Summary</strong>: {heading}</summary>",
+    ).replace("**Running** <", "**Running** since <") + "\n\n</details>"
+    return comment
+
+
+@pytest.mark.parametrize(("comment_id", "head", "timestamp"), [
+    (7940997674, "0e69ac6c0250d95d49a29829fa0a2e1297ef7559", "2026-12-22T21:16:58.441121Z"),
+    (7980214443, "ee9f22fb4ab0f7dd7decb61dd3ccf8d2ce417541", "2026-12-23T09:49:03.342047Z"),
+])
+def test_details_summary_edits_wait_for_same_head_green_ci(tmp_path, comment_id, head, timestamp):
+    module = _load_module()
+    path = tmp_path / "ci.json"
+    pending = _ci_run(head=head, status="in_progress", conclusion=None)
+    _seed_ci_state(module, path, pending, head=head)
+    options = ("--coalesce-success", "--actionable-only")
+    running = _details_summary(comment_id, head=head, status="running", findings=None)
+    passed = _details_summary(comment_id, head=head, updated_at=timestamp)
+    for comment in (running, passed):
+        state = _success_state(pending, head=head, issue_comments=[comment])
+        assert _ci_cycle(module, path, [state], extra_args=options)[:2] == (124, "")
+    green = _success_state(_ci_run(head=head), head=head, issue_comments=[passed])
+    rc, output, _ = _ci_cycle(module, path, [green], extra_args=options)
+    assert rc == 0 and "CI + Codex review success candidate" in output
+    assert f"issue_comment #{comment_id}" in output
+
+
+@pytest.mark.parametrize(("old", "new"), [
+    ("✅ Completed", "✅ Completed with advice"), ("Codex Review Summary", "Other"),
+    ("\n\n</details>", ""), ("\n\n</details>", "\nRead this finding\n</details>"),
+])
+def test_unrecognized_details_summary_still_wakes(tmp_path, old, new):
+    module = _load_module()
+    path = tmp_path / "ci.json"
+    pending = _ci_run(head=COALESCED_HEAD, status="in_progress", conclusion=None)
+    _seed_ci_state(module, path, pending, head=COALESCED_HEAD)
+    comment = _details_summary()
+    comment["body"] = new.join(comment["body"].rsplit(old, 1))
+    state = _success_state(pending, issue_comments=[comment])
+    rc, output, _ = _ci_cycle(module, path, [state], extra_args=("--coalesce-success",))
+    assert rc == 0 and "issue_comment #640" in output
 
 
 def test_a_pass_seen_with_its_head_change_still_pairs_with_the_later_green_ci(tmp_path):
