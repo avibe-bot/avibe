@@ -1,12 +1,15 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { useTranslation } from 'react-i18next';
 
 import {
+  ApiError,
   useApi,
   type MailCheckAnswer,
   type MailCheckAnswerRequest,
   type MailCheckCard,
 } from './ApiContext';
 import { useInstanceAuthorization } from './InstanceAuthorizationContext';
+import { ToastContext } from './ToastContext';
 import { useLatestRef } from '../lib/useLatestRef';
 
 export type MailCheckNoticeKind = 'changed' | 'later';
@@ -86,6 +89,8 @@ export const useMailChecks = (): MailChecksState => useContext(MailChecksContext
  */
 export function useMailChecksSource(): MailChecksState {
   const api = useApi();
+  const { t } = useTranslation();
+  const toast = useContext(ToastContext);
   const { capabilities, mailboxEnabled } = useInstanceAuthorization();
   const enabled = capabilities.is_instance_owner === true && mailboxEnabled === true;
   const [checks, setChecks] = useState<MailCheckCard[]>([]);
@@ -123,7 +128,7 @@ export function useMailChecksSource(): MailChecksState {
     return api.getMailChecks({ handleError: false }).then(
       (res) => {
         if (mine !== seq.current) return null;
-        return Array.isArray(res?.checks) ? sortChecksNewestFirst(res.checks) : [];
+        return Array.isArray(res?.checks) ? sortChecksNewestFirst(res.checks) : null;
       },
       // Keep last known cards on transient read error.
       () => null,
@@ -231,20 +236,33 @@ export function useMailChecksSource(): MailChecksState {
             }
           }
         } else if (res.status === 503) {
-          // Leave card as it was; show the "try again later" line while keeping both buttons available.
-          const current = checksRef.current.find((item) => item.instance_id === instance_id);
-          if (current && current.state === 'open') {
-            setStoredNotices((prev) => ({
-              ...prev,
-              [instance_id]: { kind: 'later', stamp: cardStamp(current) },
-            }));
+          if (choice === 'yes') {
+            // Leave card as it was; show the "try again later" line while keeping both buttons available.
+            const current = checksRef.current.find((item) => item.instance_id === instance_id);
+            if (current && current.state === 'open') {
+              setStoredNotices((prev) => ({
+                ...prev,
+                [instance_id]: { kind: 'later', stamp: cardStamp(current) },
+              }));
+            }
+          } else {
+            // 503 to `no` or `allow_again` (e.g. busy database): never silence, announce via ordinary error notice.
+            toast?.showToast(t('mailCheck.answerFailed'), 'error', undefined, {
+              replaceKey: `mail-check-error:${instance_id}`,
+            });
           }
         }
         if (supersededActiveRead) {
           load();
         }
-      } catch {
-        // Failed call leaves the card exactly as it was.
+      } catch (err: unknown) {
+        // Failed call (500, network loss, etc.) leaves the card as it was and announces the failure.
+        const isConflict = err instanceof ApiError && err.status === 409;
+        if (!isConflict) {
+          toast?.showToast(t('mailCheck.answerFailed'), 'error', undefined, {
+            replaceKey: `mail-check-error:${instance_id}`,
+          });
+        }
       } finally {
         inFlightRef.current.delete(instance_id);
         setPendingByInstance((prev) => {
@@ -255,7 +273,7 @@ export function useMailChecksSource(): MailChecksState {
         });
       }
     },
-    [api, checksRef, enabled, load],
+    [api, checksRef, enabled, load, t, toast],
   );
 
   const visibleChecks = enabled ? checks : EMPTY_CHECKS;

@@ -10374,6 +10374,7 @@
     "yesAria": "Yes, keep writing ({{address}})",
     "noAria": "No, block ({{address}})",
     "allowAgainAria": "Allow again ({{address}})",
-    "settledAria": "{{address}} — {{summary}}"
+    "settledAria": "{{address}} — {{summary}}",
+    "answerFailed": "Avibe couldn't finish that action. Try again."
   }
 }

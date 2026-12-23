@@ -10374,6 +10374,7 @@
     "yesAria": "是，继续收发（{{address}}）",
     "noAria": "不是，拦下（{{address}}）",
     "allowAgainAria": "改回继续收发（{{address}}）",
-    "settledAria": "{{address}}，{{summary}}"
+    "settledAria": "{{address}}，{{summary}}",
+    "answerFailed": "Avibe 没能完成这一步，请重试。"
   }
 }

@@ -234,10 +234,24 @@ export function createInitialVaultApi(transport: ApiTransport) {
       opts?: { handleError?: boolean },
     ): Promise<{ requests: PendingDeviceRequest[] }> =>
       getCachedJson('/api/devices/requests/pending', 1500, opts),
-    getMailChecks: (
+    getMailChecks: async (
       opts?: { handleError?: boolean },
-    ): Promise<{ checks: MailCheckCard[] }> =>
-      getCachedJson('/api/mail/checks', 1500, opts),
+    ): Promise<{ checks: MailCheckCard[] }> => {
+      const { res, payloadJson } = await requestJson<{ checks?: MailCheckCard[]; error?: string }>(
+        '/api/mail/checks',
+        { method: 'GET' },
+        '/api/mail/checks',
+        { handleError: opts?.handleError ?? true, clearCache: false },
+      );
+      if (!res.ok || !Array.isArray(payloadJson?.checks)) {
+        throw new ApiError(
+          `Request failed: /api/mail/checks (${res.status})`,
+          res.status,
+          typeof payloadJson?.error === 'string' ? payloadJson.error : null,
+        );
+      }
+      return { checks: payloadJson.checks };
+    },
     answerMailCheck: async (body: MailCheckAnswerRequest): Promise<MailCheckAnswerResponse> => {
       const { res, payloadJson } = await requestJson<{ card?: MailCheckCard | null; error?: string }>(
         '/api/mail/checks/answer',

@@ -1,10 +1,19 @@
 /* @vitest-environment jsdom */
 
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react';
+import type { ReactNode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { MailCheckAnswerResponse, MailCheckCard, WorkbenchEventHandlers } from './ApiContext';
+import { ApiError, type MailCheckAnswerResponse, type MailCheckCard, type WorkbenchEventHandlers } from './ApiContext';
 import { useMailChecksSource } from './MailChecksContext';
+import { ToastContext } from './ToastContext';
+
+const showToast = vi.hoisted(() => vi.fn());
+vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
+
+const toastWrapper = ({ children }: { children: ReactNode }) => (
+  <ToastContext.Provider value={{ showToast }}>{children}</ToastContext.Provider>
+);
 
 const api = vi.hoisted(() => ({
   getMailChecks: vi.fn(),
@@ -131,14 +140,52 @@ describe('useMailChecksSource', () => {
     expect(result.current.pendingByInstance['inst-harbor']).toBeUndefined();
     expect(result.current.checks).toEqual([kept]);
     expect(result.current.openChecks).toEqual([]);
+  });
 
-    // A failed network call leaves the card unchanged and clears busy.
-    api.answerMailCheck.mockRejectedValueOnce(new Error('network down'));
+  it('never silences failed calls: 503 to no, 500, and network failure keep the card and show an error toast', async () => {
+    const open = sampleCard();
+    api.getMailChecks.mockResolvedValueOnce({ checks: [open] });
+    const { result } = renderHook(() => useMailChecksSource(), { wrapper: toastWrapper });
+    await waitFor(() => expect(result.current.checks).toEqual([open]));
+    const snap = { instance_id: open.instance_id, key_id: open.key_id, address: open.address, cause: open.cause };
+
+    // 503 to `yes`: uses the inline `later` notice, NOT the generic error toast.
+    api.answerMailCheck.mockResolvedValueOnce({ status: 503, error: 'later' });
     await act(async () => {
-      await result.current.answer(snapshot, 'allow_again');
+      await result.current.answer(snap, 'yes');
     });
-    expect(result.current.checks).toEqual([kept]);
+    expect(result.current.checks).toEqual([open]);
+    expect(result.current.noticeByInstance['inst-harbor']).toBe('later');
+    expect(showToast).not.toHaveBeenCalled();
+
+    // 503 to `no`: keeps the card unchanged, clears inline `later` notice, shows ordinary error toast.
+    api.answerMailCheck.mockResolvedValueOnce({ status: 503, error: 'later' });
+    await act(async () => {
+      await result.current.answer(snap, 'no');
+    });
+    expect(result.current.checks).toEqual([open]);
+    expect(result.current.noticeByInstance['inst-harbor']).toBeUndefined();
+    expect(showToast).toHaveBeenCalledTimes(1);
+    expect(showToast).toHaveBeenLastCalledWith('mailCheck.answerFailed', 'error', undefined, {
+      replaceKey: 'mail-check-error:inst-harbor',
+    });
+
+    // 500 server error: keeps the card unchanged, shows ordinary error toast.
+    api.answerMailCheck.mockRejectedValueOnce(new ApiError('Request failed: /api/mail/checks/answer (500)', 500, null));
+    await act(async () => {
+      await result.current.answer(snap, 'no');
+    });
+    expect(result.current.checks).toEqual([open]);
+    expect(showToast).toHaveBeenCalledTimes(2);
+
+    // No connection / network rejection: keeps the card unchanged, shows ordinary error toast.
+    api.answerMailCheck.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    await act(async () => {
+      await result.current.answer(snap, 'yes');
+    });
+    expect(result.current.checks).toEqual([open]);
     expect(result.current.pendingByInstance['inst-harbor']).toBeUndefined();
+    expect(showToast).toHaveBeenCalledTimes(3);
   });
 
   it('handles 409 open, 409 settled, 409 null, 200 null, and 503 later per contract sections 6 and 9', async () => {
@@ -249,5 +296,25 @@ describe('useMailChecksSource', () => {
     });
     await waitFor(() => expect(result.current.checks).toEqual([second, keptFirst]));
     expect(result.current.openChecks).toEqual([second]);
+  });
+
+  it('preserves existing checks when a refresh returns an HTTP error body without a checks array', async () => {
+    const existing = sampleCard();
+    api.getMailChecks.mockResolvedValueOnce({ checks: [existing] });
+    const { result } = renderHook(() => useMailChecksSource(), { wrapper: toastWrapper });
+    await waitFor(() => expect(result.current.checks).toEqual([existing]));
+
+    // Simulate a non-2xx JSON body lacking `checks` (e.g. 503 {"error":"later"}) as well as a rejected read.
+    api.getMailChecks.mockResolvedValueOnce({ error: 'later' } as unknown as { checks: MailCheckCard[] });
+    act(() => handlers?.onMailChecksUpdated?.());
+    await waitFor(() => expect(api.getMailChecks).toHaveBeenCalledTimes(2));
+    expect(result.current.checks).toEqual([existing]);
+    expect(result.current.openChecks).toEqual([existing]);
+
+    api.getMailChecks.mockRejectedValueOnce(new ApiError('Request failed: /api/mail/checks (503)', 503, 'later'));
+    act(() => handlers?.onMailChecksUpdated?.());
+    await waitFor(() => expect(api.getMailChecks).toHaveBeenCalledTimes(3));
+    expect(result.current.checks).toEqual([existing]);
+    expect(result.current.openChecks).toEqual([existing]);
   });
 });
