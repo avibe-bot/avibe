@@ -75,7 +75,7 @@ export const REWRITE_WASH_ATTRIBUTE = 'data-rewrite-wash';
 export const REWRITE_GHOST_ATTRIBUTE = 'data-rewrite-ghost';
 /** Marks the inert bubble-outline shell layer painted behind a resizing rewrite row. */
 export const REWRITE_SHELL_ATTRIBUTE = 'data-rewrite-shell';
-/** Fallback button safety-hold duration (ms) when CSS motion tokens are absent (jsdom). */
+/** Fallback button safety-hold duration (ms) when CSS motion tokens are unavailable (e.g. before stylesheets load). */
 export const REWRITE_BUTTON_HOLD_FALLBACK_MS = 530;
 /** Duration (ms) of the pale mint wash behind newly rewritten paragraphs (matches `.msg-highlight`). */
 export const REWRITE_WASH_MS = 3000;
@@ -1315,14 +1315,6 @@ type ActiveRewriteSwap = {
   cleanups: Array<() => void>;
 };
 
-function isRowOnScreen(rowEl: Element, scrollEl: Element): boolean {
-  const view = scrollEl.getBoundingClientRect();
-  const box = rowEl.getBoundingClientRect();
-  // In jsdom without mocked layout geometry, both rects are 0x0; treat mounted non-offloaded rows as on screen.
-  if (view.height === 0 && view.width === 0 && box.height === 0 && box.width === 0) return true;
-  return isElementPartlyInScrollViewport(rowEl, scrollEl);
-}
-
 function captureBox(column: HTMLElement, colLeft: number, el: HTMLElement): CapturedBox {
   const span = layoutBox(column, el);
   const rect = el.getBoundingClientRect();
@@ -1590,7 +1582,7 @@ export function useTranscriptMotion({
           id,
           revision: prevRev,
           withdrawn: rowEl.querySelector('[data-message-withdrawn]') !== null,
-          onScreen: isRowOnScreen(rowEl, el),
+          onScreen: isElementPartlyInScrollViewport(rowEl, el),
           pinned: pinnedRef.current === true,
           rowTop: rowSpan.top,
           rowBottom: rowSpan.bottom,

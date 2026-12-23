@@ -1384,10 +1384,25 @@ describe('ChatPage revise-latest sends (held_revision + seen_revisions)', () => 
       });
       mocks.api.getSessionBootstrap.mockResolvedValue(makeBootstrap([rev1]));
 
+      const makeRect = (left: number, top: number, width: number, height: number): DOMRect => ({
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+        width,
+        height,
+        x: left,
+        y: top,
+        toJSON: () => ({}),
+      });
       // 1. Switch ON: live SSE message.updated raising revision triggers rewrite wash on changed block only.
       mocks.reviseLatest = true;
       const viewOn = mountChat();
       await screen.findByText('旧的第二段。');
+      const scrollerOn = viewOn.container.querySelector<HTMLElement>('[data-testid="chat-transcript"]')!;
+      const rowOn = viewOn.container.querySelector<HTMLElement>('[data-message-id="m_live_rev"]')!;
+      scrollerOn.getBoundingClientRect = () => makeRect(0, 0, 390, 700);
+      rowOn.getBoundingClientRect = () => makeRect(0, 100, 350, 120);
       act(() => {
         mocks.events?.onMessageUpdated?.(rev2);
       });
@@ -1403,10 +1418,14 @@ describe('ChatPage revise-latest sends (held_revision + seen_revisions)', () => 
       expect(viewOn.container.querySelectorAll('[data-rewrite-ghost="m_live_rev"]')).toHaveLength(1);
       viewOn.unmount();
 
-      // 2. Switch OFF: same live SSE message.updated triggers NO wash and NO ghost.
+      // 2. Switch OFF: same live SSE message.updated on an on-screen row triggers NO wash and NO ghost.
       mocks.reviseLatest = false;
       const viewOff = mountChat();
       await screen.findByText('旧的第二段。');
+      const scrollerOff = viewOff.container.querySelector<HTMLElement>('[data-testid="chat-transcript"]')!;
+      const rowOff = viewOff.container.querySelector<HTMLElement>('[data-message-id="m_live_rev"]')!;
+      scrollerOff.getBoundingClientRect = () => makeRect(0, 0, 390, 700);
+      rowOff.getBoundingClientRect = () => makeRect(0, 100, 350, 120);
       act(() => {
         mocks.events?.onMessageUpdated?.(rev2);
       });

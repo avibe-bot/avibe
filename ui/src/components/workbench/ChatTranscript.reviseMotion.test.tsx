@@ -250,7 +250,27 @@ function mountTranscript(
     </I18nextProvider>
   );
 
+  const makeRect = (left: number, top: number, width: number, height: number): DOMRect => ({
+    left,
+    top,
+    right: left + width,
+    bottom: top + height,
+    width,
+    height,
+    x: left,
+    y: top,
+    toJSON: () => ({}),
+  });
+  const seedOnScreenGeometry = (container: HTMLElement) => {
+    const scroller = container.querySelector<HTMLElement>('[data-testid="chat-transcript"]');
+    if (scroller) scroller.getBoundingClientRect = () => makeRect(0, 0, 390, 700);
+    container.querySelectorAll<HTMLElement>('[data-message-id]').forEach((row, index) => {
+      row.getBoundingClientRect = () => makeRect(0, 100 + index * 120, 350, 100);
+    });
+  };
+
   const view = render(wrap(props));
+  seedOnScreenGeometry(view.container);
   if (options.pinned === false) {
     followingTailRef.current = false;
   }
