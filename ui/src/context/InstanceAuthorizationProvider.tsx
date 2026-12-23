@@ -67,11 +67,8 @@ export const InstanceAuthorizationProvider = ({
       const controller = new AbortController();
       activeController = controller;
       const mine = ++mailboxRefreshSeq.current;
-      void apiFetch('/api/session', {
-        cache: 'no-store',
-        signal: controller.signal,
-        headers: { Accept: 'application/json' },
-      })
+      // The same request as readAuthSession: on a new stream both then share one answer.
+      void apiFetch('/api/session', { signal: controller.signal })
         .then(async (res) => {
           if (!res.ok) throw new Error(`session_http_${res.status}`);
           const payload: unknown = await res.json();
