@@ -13,7 +13,7 @@ import pytest
 from sqlalchemy import event, select
 
 from config.v2_config import V2Config
-from core import mail, mail_notice, mail_peer
+from core import mail, mail_failures, mail_notice, mail_peer
 from core.mail import MailError, MailStore
 from core.mail_peer import Decision, Opened, PeerMailStore, Wait
 from core.mail_holds import MailOwner
@@ -214,6 +214,32 @@ def test_failed_decision_write_rolls_back_pin_letter_notice_and_hold(client):
             assert _receive(client).action == "stored"
 
 
+def test_outbox_failure_and_sender_notice_are_one_commit(client):
+    engine = client.store.engine
+    key = client.queue("ses_alice", BOB, "bob", "", "").letter_id
+    client.finish(key)
+
+    def interrupt(conn, cursor, stmt, *args):
+        if stmt.startswith("UPDATE mail_outbox"):
+            raise RuntimeError("interrupted")
+
+    event.listen(engine, "before_cursor_execute", interrupt)
+    try:
+        with pytest.raises(RuntimeError, match="interrupted"):
+            client.finish(key, reason="expired")
+    finally:
+        event.remove(engine, "before_cursor_execute", interrupt)
+    assert client.status(key).state == "accepted"
+    with engine.connect() as conn:
+        assert not mail_failures.count(conn, "alice")
+        assert not mail_notice._owed(conn, "alice", failed=True)
+    client.finish(key, reason="expired")
+    client.finish(key, reason="expired")
+    with engine.connect() as conn:
+        assert mail_failures.count(conn, "alice") == 1
+        assert mail_notice._owed(conn, "alice", failed=True)
+
+
 def test_receipt_belongs_to_sender_even_without_original_pairing(client):
     queued = client.queue("ses_alice", BOB, "bob", "", "")
     for binding in (Binding("", ""), replace(BINDING, local_instance_id="another")):
@@ -407,7 +433,7 @@ def test_outbox_changes_on_retry_and_late_failure_do_not_requeue(client):
 
 def test_migration_is_additive_private_and_reversible_with_mail_present(tmp_path):
     path = tmp_path / "mail.sqlite"
-    parent, revision = "20261222_0137", "20261223_0138"
+    parent, revision = "20261222_0137", "20261223_0139"
     source = (Path(__file__).parents[1] / "storage/alembic/versions/20261223_0138_mail_peers.py").read_text()
     assert classify_migration_source(source).permitted == "additive" and startup_migration_problem(source) is None
     migrations.run_migrations(path, revision=parent)
@@ -417,9 +443,32 @@ def test_migration_is_additive_private_and_reversible_with_mail_present(tmp_path
         VALUES (?, ?, 'root','a','b','alice','bob','subject','t',0,2,'text/plain','ok','{}','local','instance','t')"""
     with sqlite3.connect(path) as db:
         db.execute(old_write, ("one", "msg-1"))
+    source = (Path(__file__).parents[1] / "storage/alembic/versions/20261223_0139_mail_checks.py").read_text()
+    assert classify_migration_source(source).permitted == "additive" and startup_migration_problem(source) is None
+    migrations.run_migrations(path, revision="20261223_0138")
+    old_question = """INSERT INTO mail_changes
+        (backend_origin,local_instance_id,instance_id,key_id,overflow,state,change_json)
+        VALUES ('backend','here',?,'key',0,'pending',?) ON CONFLICT DO UPDATE SET state='pending'"""
+    evidence = PinChange(BINDING, ROTATED, BOB, None).encode()
+    with sqlite3.connect(path) as db:
+        db.execute(old_question, ("one", evidence))
     migrations.run_migrations(path, revision=revision)
     with sqlite3.connect(path) as db:
         db.execute(old_write, ("two", "msg-2"))
+        db.execute("UPDATE mail_changes SET state='kept',letters=2,placed_at='now'")
+        indexes = {r[1] for r in db.execute("PRAGMA index_list(mail_outbox)")}
+        assert "ix_mail_outbox_recent" in indexes and "ix_mail_outbox_target" not in indexes
+        # The predecessor's target predicate still seeks the same four leading keys.
+        query = ("SELECT row_id FROM mail_outbox WHERE backend_origin=? AND local_instance_id=? "
+                 "AND target_id=? AND state=?")
+        plan = db.execute("EXPLAIN QUERY PLAN " + query, ("backend", "here", "one", "held")).fetchone()[3]
+        assert "SEARCH" in plan and "ix_mail_outbox_recent" in plan and "target_id=? AND state=?" in plan
+        # Downgrade is selecting the old binary on the expanded schema, not removing the columns.
+        state, raw = db.execute("SELECT state,change_json FROM mail_changes").fetchone()
+        assert state == "kept" and PinChange.decode(raw).current == ROTATED
+        db.execute(old_question, ("two", evidence))
+        db.execute(old_question, ("one", evidence))
+        assert db.execute("SELECT count(*) FROM mail_changes WHERE state='pending'").fetchone() == (2,)
     command.stamp(config, parent)
     migrations.run_migrations(path, revision=revision)
     with sqlite3.connect(path) as db:

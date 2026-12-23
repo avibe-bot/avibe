@@ -60,6 +60,7 @@ _COMPUTER_SCRIPT_REQUEST_MAX_BYTES = 8 * 1024 * 1024
 # `{"source_id": ..., "selection": {"kind": ..., "count": ...}}`: a Source id, one short word and a number.
 _RESET_CARD_REQUEST_MAX_BYTES = 1024
 _FAST_CLI_REQUEST_MAX_BYTES = 64 * 1024
+_MAIL_LOOKUP_TIMEOUT = 20.0
 _COMPUTER_USE_RUNTIME_LOG_INTERVAL = 60.0
 _last_computer_use_runtime_log = 0.0
 
@@ -2399,6 +2400,48 @@ def create_app(
             return JSONResponse(status_code=400, content={"ok": False, "error": "invalid_event_data"})
         bus.publish(event_type, data)
         return {"ok": True}
+
+    # The controller runs this app on one loop. Bound the worker, not the
+    # request: losing the caller or reaching its deadline can't stop a thread.
+    mail_lookup: asyncio.Task | None = None
+
+    @app.post("/internal/mail/lookup")
+    async def _mail_lookup(request: Request) -> Any:
+        nonlocal mail_lookup
+        if mail_lookup is not None:
+            return {"peer": None}
+        deadline = time.monotonic() + _MAIL_LOOKUP_TIMEOUT
+        try:
+            payload = await _bounded_json_object(request, limit=512)
+        except _RequestBodyTooLarge:
+            payload = {}
+        if set(payload) != {"instance_id"} or not isinstance(payload["instance_id"], str):
+            return JSONResponse(status_code=400, content={"error": "invalid_request"})
+
+        def lookup():
+            from dataclasses import asdict
+
+            lane = getattr(controller, "mail_exchange", None)
+            service = lane.service if lane and not lane.stopped else None
+            peer = service.lookup(payload["instance_id"], deadline) if service else None
+            return asdict(peer) if peer and not lane.stopped and service is lane.service else None
+
+        async def worker():
+            nonlocal mail_lookup
+            try:
+                return await asyncio.to_thread(lookup)
+            finally:
+                mail_lookup = None
+
+        # The body read yielded; check and claim the slot without another await.
+        if mail_lookup is not None or time.monotonic() >= deadline:
+            return {"peer": None}
+        mail_lookup = asyncio.create_task(worker())
+        try:
+            peer = await asyncio.wait_for(asyncio.shield(mail_lookup), timeout=max(0, deadline - time.monotonic()))
+        except asyncio.TimeoutError:
+            peer = None
+        return {"peer": peer}
 
     @app.post("/internal/vault/request-created")
     async def _vault_request_created(request: Request) -> Any:

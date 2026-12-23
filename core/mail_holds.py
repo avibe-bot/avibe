@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from sqlalchemy import func, select
 from sqlalchemy.engine import Connection
 
-from core import mail
+from core import mail, mail_checks
 from core.mail import MailError, MailStore
 from core.mail_pins import Binding, Peer, PinChange, _install, ask, blocked, snapshot, validate_peer
 from storage.models import (
@@ -68,7 +68,7 @@ def keep(conn: Connection, change: PinChange, recipient_key_id: str, letter_id: 
     return True
 
 
-def mark_ready(conn: Connection, binding: Binding, peer: Peer, now: datetime) -> None:
+def mark_ready(conn: Connection, binding: Binding, peer: Peer, now: datetime) -> int:
     """The same keys can regain trust by ordinary delivery after a block was lifted offline."""
     # At most 100. Never revive expired work, or revoke an earlier approval.
     rows = select(held.c.sequence, held.c.change_json).filter_by(**asdict(binding), sender_id=peer.instance_id).where(
@@ -76,6 +76,7 @@ def mark_ready(conn: Connection, binding: Binding, peer: Peer, now: datetime) ->
     matching = [r.sequence for r in conn.execute(rows) if PinChange.decode(r.change_json).current.keys() == peer.keys()]
     if matching:
         conn.execute(held.update().where(held.c.sequence.in_(matching)).values(state="ready", expires_at=None))
+    return len(matching)
 
 
 def ready(conn: Connection, binding: Binding, sender_id: str | None = None, *, sequence: int | None = None) -> list[Hold]:
@@ -100,7 +101,7 @@ class MailOwner:
     """Owner path only. No Bot or Agent Session can list, answer or undo these questions.
 
     Pass the authenticated owner explicitly, never a role from request data. The
-    service keeps the live binding fenced across lookup and decision. Returned
+    caller keeps the live binding fenced across lookup and decision. Returned
     holds stay sealed for the exchange worker; never serialize them to a screen.
     """
 
@@ -127,7 +128,7 @@ class MailOwner:
                 held.c.sender_id == changes.c.instance_id,
                 (held.c.state == "pending") | (held.c.expires_at > now),
             ).scalar_subquery()
-            rows = conn.execute(select(changes, count.label("n")).filter_by(**scope))
+            rows = conn.execute(select(changes, count.label("n")).filter_by(**scope).where(changes.c.state != "kept"))
             return [Question(r.instance_id, r.key_id, PinChange.decode(r.change_json), r.state == BLOCKED,
                              min(MAX_HELD + 1, r.n + r.overflow)) for r in rows]
 
@@ -140,18 +141,24 @@ class MailOwner:
     def block(self, instance_id: str) -> None:
         """A no grants no trust. It does not depend on any displayed key or address."""
         self._authorize()
-        scope = asdict(self.binding)
         with self.store._connection(write=True) as conn:
-            changed = conn.execute(changes.update().filter_by(**scope, instance_id=instance_id, state="pending")
-                                   .values(state=BLOCKED, overflow=0))
-            if not changed.rowcount:
-                raise MailError("stale_change")
-            now = mail._now()
-            expire(conn, self.binding, now, instance_id)
-            conn.execute(held.update().filter_by(**scope, sender_id=instance_id).values(
-                state="aging", expires_at=(now + RETENTION).isoformat()))
-            conn.execute(outbox.update().filter_by(**scope, target_id=instance_id).where(
-                outbox.c.state.in_(("held", "waiting"))).values(mail.outbox_end(BLOCKED)))
+            self._block(conn, instance_id)
+
+    def _block(self, conn: Connection, instance_id: str, answer_json: str | None = None) -> None:
+        scope = asdict(self.binding)
+        now = mail._now()
+        expire(conn, self.binding, now, instance_id)
+        # Superseded keys and earlier refusals already have their own deadline.
+        kept = conn.execute(held.update().filter_by(**scope, sender_id=instance_id).where(held.c.state != "aging").values(
+            state="aging", expires_at=(now + RETENTION).isoformat())).rowcount
+        changed = conn.execute(changes.update().filter_by(**scope, instance_id=instance_id, state="pending").values(
+            state=BLOCKED, overflow=0, letters=kept, answered_at=now.isoformat(), answer_json=answer_json))
+        if not changed.rowcount:
+            raise MailError("stale_change")
+        c = outbox.c
+        mail.outbox_end(conn, (c.backend_origin == self.binding.backend_origin) &
+                        (c.local_instance_id == self.binding.local_instance_id) &
+                        (c.target_id == instance_id) & c.state.in_(("held", "waiting")), BLOCKED)
 
     def approve(self, instance_id: str, shown_key_id: str, shown_label: str, directory: Peer) -> list[Hold]:
         return self._accept(instance_id, shown_key_id, shown_label, directory, "pending")
@@ -170,31 +177,91 @@ class MailOwner:
         with self.store._connection(write=True) as conn:
             validate_peer(directory, self.binding, self.local_label)
             scope = dict(**asdict(self.binding), instance_id=instance_id, state=state)
-            key_id = conn.scalar(select(changes.c.key_id).filter_by(**scope))
-            if not key_id or directory.instance_id != instance_id:
+            row = conn.execute(select(changes).filter_by(**scope)).first()
+            if not row or directory.instance_id != instance_id:
                 raise MailError("stale_change")
-            change = snapshot(conn, self.binding, directory)
-            # Only a free or already owned label is a harmless rename. A fresh
-            # claim on somebody else's address needs its own visible question.
-            unseen_move = change.moved and directory.label != shown_label
-            if shown_key_id == key_id == directory.key_id and not unseen_move:
-                _install(conn, change)  # Also checks both halves against retired keys.
-                conn.execute(changes.delete().filter_by(**scope))
-                return self._release(conn, directory)
-            # Commit the replacement question before telling the caller to
-            # refresh. A stale undo lifts the block but confers no trust.
-            ask(conn, change)
+            shown = mail_checks.Shown.of(PinChange.decode(row.change_json))
+            if shown.key_id == shown_key_id and shown.address == shown_label + mail._SUFFIX:
+                answer = mail_checks.Answer(shown, "yes" if state == "pending" else "allow_again")
+                if self._confirm(conn, answer, directory):
+                    return ready(conn, self.binding, instance_id)
         raise MailError("stale_change")
 
-    def _release(self, conn: Connection, directory: Peer) -> list[Hold]:
+    def checks(self, conn: Connection, instance_id: str | None = None) -> list[mail_checks.Card]:
+        self._authorize()
+        return mail_checks.cards(conn, self.binding, instance_id)
+
+    def answer(self, conn: Connection, request: mail_checks.Answer, directory: Peer | None = None,
+               *, preview: bool = False) -> mail_checks.Result | None:
+        """Preview may ask for a lookup. Always repeat the checks under the writer, even on lookup failure."""
+        self._authorize()
+        shown, answer = request.shown, request.answer
+        peer = shown.instance_id
+        scope = dict(**asdict(self.binding), instance_id=peer)
+        row = conn.execute(select(changes).filter_by(**scope)).first()
+        if not row or not row.placed_at:
+            return mail_checks.Result(200 if answer == "allow_again" and not row else 409)
+        current = PinChange.decode(row.change_json)
+        evidence = mail_checks.Shown.of(current)
+        encoded = json.dumps(asdict(request), sort_keys=True)
+
+        def result(status, *, changed=False):
+            return mail_checks.Result(status, self.checks(conn, peer)[0], changed)
+
+        if row.state != (BLOCKED if answer == "allow_again" else "pending"):
+            # A rename or a no to a changed key may have different evidence on the record.
+            repeat = row.answer_json == encoded or (answer == "no" and row.state == BLOCKED and shown == evidence)
+            return result(200 if repeat else 409)
+        if answer != "no" and (shown != evidence or row.key_id != shown.key_id):
+            return result(409)
+        if answer == "yes" and current.retired_key:
+            return result(409)
+        if preview:
+            return None
+        if answer == "no":
+            self._block(conn, peer, encoded)
+        elif directory is None:
+            if answer != "allow_again":
+                return mail_checks.Result(503)
+            conn.execute(changes.delete().filter_by(**scope, state=BLOCKED))
+            return mail_checks.Result(200, changed=True)
+        elif directory.instance_id != peer:
+            return result(409)
+        elif not self._confirm(conn, request, directory):
+            return result(409, changed=True)
+        return result(200, changed=True)
+
+    def _confirm(self, conn: Connection, request: mail_checks.Answer, directory: Peer) -> bool:
+        validate_peer(directory, self.binding, self.local_label)
+        shown = request.shown
+        change = snapshot(conn, self.binding, directory)
+        fresh = mail_checks.Shown.of(change)
+        renamed = fresh.address != shown.address and not change.moved
+        if (fresh != shown and not (renamed and fresh.key_id == shown.key_id)) or (
+                change.retired_key and request.answer == "allow_again"):
+            # A stale undo lifts the block, but grants no trust.
+            ask(conn, change)
+            return False
+        _install(conn, change)  # Also checks both halves against retired keys.
+        count = self._release(conn, directory)
+        scope = dict(**asdict(self.binding), instance_id=directory.instance_id)
+        if renamed:
+            original = PinChange.decode(conn.scalar(select(changes.c.change_json).filter_by(**scope)))
+            change = replace(original, current=directory)
+        conn.execute(changes.update().filter_by(**scope).values(
+            state="kept", change_json=change.encode(), letters=count, overflow=0,
+            answer_json=json.dumps(asdict(request), sort_keys=True), answered_at=mail._now().isoformat()))
+        return True
+
+    def _release(self, conn: Connection, directory: Peer) -> int:
         scope = asdict(self.binding)
         sender = directory.instance_id
         now = mail._now()
         expire(conn, self.binding, now, sender)
-        mark_ready(conn, self.binding, directory, now)
+        incoming = mark_ready(conn, self.binding, directory, now)
         # Superseded keys get a deadline; already aging letters keep theirs.
         conn.execute(held.update().filter_by(**scope, sender_id=sender, state="pending").values(
             state="aging", expires_at=(now + RETENTION).isoformat()))
-        conn.execute(outbox.update().filter_by(**scope, target_id=sender, state="held").values(
+        outgoing = conn.execute(outbox.update().filter_by(**scope, target_id=sender, state="held").values(
             state="waiting", waiting_since=now.isoformat(), peer_json=json.dumps(asdict(directory))))
-        return ready(conn, self.binding, sender)
+        return incoming + outgoing.rowcount

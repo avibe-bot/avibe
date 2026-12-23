@@ -1182,6 +1182,11 @@ async def restore_points(data: dict[str, Any], *, socket_path: Optional[Path] = 
     return await _context_request("/internal/restore-points", data, socket_path)
 
 
+async def mail_lookup(instance_id: str) -> dict[str, Any] | None:
+    result = await _context_request("/internal/mail/lookup", {"instance_id": instance_id}, None, timeout=20)
+    return result.get("peer")
+
+
 async def revise_latest_settings(data: dict[str, Any], *, socket_path: Optional[Path] = None) -> dict[str, Any]:
     return await _context_request('/internal/revise-latest/settings', data, socket_path)
 

@@ -8,7 +8,7 @@ import logging
 import random
 import threading
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta
 from enum import Enum
 from typing import Callable
@@ -74,6 +74,7 @@ class Result:
     letter_id: str | None = None
     row_id: str | None = None
     to_addr: str | None = None
+    attempted_at: str | None = None
 
 
 class _NotWaiting(Exception):
@@ -109,7 +110,7 @@ def _future(stamp: float) -> bool:
 
 
 def _outcome(store: PeerMailStore, session_id: str, letter_id: str) -> Result:
-    status, to_addr = store.receipt(letter_id, session_id=session_id)
+    status, to_addr = store.receipt(letter_id, session_id=session_id, answering=True)
     if not status:
         raise LookupError
     try:
@@ -118,7 +119,7 @@ def _outcome(store: PeerMailStore, session_id: str, letter_id: str) -> Result:
         outcome = Outcome.FAILED
     if status.state == "failed" and outcome in (Outcome.WAITING, Outcome.HELD, Outcome.ACCEPTED):
         outcome = Outcome.FAILED
-    return Result(outcome, letter_id, status.row_id, to_addr)
+    return Result(outcome, letter_id, status.row_id, to_addr, status.attempted_at)
 
 
 @dataclass
@@ -188,7 +189,7 @@ class _InHand:
 class _Round:
     """One live admission. Never hold a config or database writer lock across network/helper I/O."""
 
-    def __init__(self, exchange: MailExchange, deadline: float | None = None):
+    def __init__(self, exchange: MailExchange, deadline: float | None = None, *, independent: bool = False):
         self.exchange = exchange
         self.engine = exchange.engine
         self.config = V2Config.load(recover=False)
@@ -207,7 +208,9 @@ class _Round:
         self.store = PeerMailStore(MailStore(self.engine, self.config), self.binding, self.label)
         self.marker, self.stale_marker = _Marker.read(self.engine, self.binding)
         self.network_failed = False
-        self.relay = Relay(credentials, self.check, limits=exchange.limits, stop=exchange.stop)
+        # A lookup may overlap the long pull. Share its rate limits, never its abort callback.
+        stop = exchange.lookup_stop if independent else exchange.stop
+        self.relay = Relay(credentials, self.check, limits=exchange.limits, stop=stop)
         self.relay.deadline = deadline
         self.state = State.READY
         self.attested = False
@@ -537,11 +540,13 @@ class _Round:
                 return  # The store owns the terminal block decision.
             previous = mail_pins.snapshot(conn, self.binding, peer).previous
         if not previous or previous.keys() != peer.keys():
-            # queue can establish a first pin. Only avault validates both
-            # points. Use a disposable, never transmitted seal before pinning.
-            self.check()
-            identity.seal_letter(self.snapshot, recipient=self._recipient(peer), letter_id=str(uuid4()),
-                                 content=b"\0", config=self.config)
+            self.validate_keys(peer)
+
+    def validate_keys(self, peer: Peer) -> None:
+        # Only avault validates both points. Never send this disposable seal.
+        self.check()
+        identity.seal_letter(self.snapshot, recipient=self._recipient(peer), letter_id=str(uuid4()),
+                             content=b"\0", config=self.config)
 
     def preflight(self, session_id, address, subject, body, reply_to) -> None:
         self.target, self.author = self.commit(
@@ -616,6 +621,9 @@ class _Round:
             if time.monotonic() >= request_deadline or self.exchange.stop.is_set():
                 self.store.declined(letter_id, dispatch)
                 raise RelayError(Failure.NETWORK)
+            if self.submission:
+                # Keep the fallback accurate if shutdown prevents the receipt read.
+                self.submission = replace(self.submission, attempted_at=dispatch.previous or dispatch.stamp)
 
         for attempt in range(2):
             dispatch = None
@@ -641,7 +649,9 @@ class _Round:
                 return
             except RelayError as exc:
                 if dispatch and not exc.code.uncertain_after_write:
-                    self.commit(self.store.declined, letter_id, dispatch)
+                    self.store.declined(letter_id, dispatch)
+                    if self.submission:
+                        self.submission = replace(self.submission, attempted_at=dispatch.previous)
                 if exc.code in (Failure.NO_MAILBOX, Failure.FULL):
                     # Only the *first* definitive answer describes this letter.
                     # A prior dispatch could have succeeded despite a lost reply.
@@ -768,6 +778,7 @@ class MailExchange:
     def __init__(self, engine: Engine):
         self.engine = engine
         self.stop = RelayStop()
+        self.lookup_stop = RelayStop()
         self.submitting = threading.Event()
         self._submit_lock = threading.Lock()
         self._submitters = 0
@@ -784,6 +795,33 @@ class MailExchange:
         self.misses: dict[str, list[float]] = {}
         self.cleanup_at = self.notes_at = 0.0
         self._scope = None
+
+    def lookup(self, instance_id: str, deadline: float) -> Peer | None:
+        """Directory validation only. No exchange lane lock, registration or change to a pin."""
+        try:
+            custody.validate_instance_id(instance_id)
+            if self.stop.is_set() or self.state not in (State.READY, State.RETRY) or not self.active:
+                return None
+            with self.engine.connect() as conn:
+                if not mail.mailbox_enabled(conn):
+                    return None
+            current = _Round(self, deadline, independent=True)
+            if not current.enabled or self._scope != (current.scope, current.switch, current.label):
+                return None
+            current.snapshot = identity.read_snapshot(config=current.config)
+            if not current.snapshot.current or self.active != current.snapshot.revision:
+                return None
+            peer = current.relay.lookup(instance_id=instance_id)
+            mail_pins.validate_peer(peer, current.binding, current.label)
+            current.validate_keys(peer)
+            current.check()
+            if self.state in (State.READY, State.RETRY) and self.active == current.snapshot.revision:
+                return peer
+        except (_Pause, MailError, RelayError, identity.MailIdentityUnavailableError, custody.MailCustodyError):
+            pass
+        except Exception as exc:
+            _unexpected("lookup", exc)
+        return None
 
     def _pause(self, state: State, retry: float = 0) -> None:
         self.state = state
@@ -823,7 +861,16 @@ class MailExchange:
                      Failure.REPLACE: State.OWNER}.get(exc.code, State.RETRY)
             if exc.code == Failure.ABSENT:
                 round_.marker.absent_until = _now() + 3600
-                round_.commit(round_.marker.save, self.engine)
+                try:
+                    round_.commit(round_.marker.save, self.engine)
+                except Exception as failure:
+                    # The cooldown is secondary. If admission just closed,
+                    # never tell a Bot its durable submission did not happen.
+                    if not round_.submission:
+                        raise
+                    if not isinstance(failure, (_Pause, identity.MailIdentityUnavailableError)):
+                        _unexpected("cooldown", failure)
+                    return round_.submission
             if exc.code in (Failure.STATE, Failure.PROTOCOL, Failure.NO_MAILBOX):
                 self.active = None
             self._pause(state, exc.retry_after)

@@ -19,6 +19,7 @@ from core.mail_pins import Peer
 from vibe import mail_custody as custody, remote_access
 
 PULL_BYTES = 1_572_864
+MAIL_CLIENT_VERSION = "1"  # Exchange only. Version 2 also presents owner checks.
 BATCH = 64
 _DEADLINE = 20
 _PULL_DEADLINE = 100
@@ -266,7 +267,16 @@ def _dial(origin: str, deadline: float, handoff: Future):
 
 
 def _connection(origin: str, deadline: float, stop: RelayStop):
-    if not _CONNECTING.acquire(blocking=False):
+    # Only DNS/connect uses this slot, not a live pull. Allow an overlapping
+    # lookup or send to finish connecting, but still bound a stuck resolver.
+    until = min(deadline, time.monotonic() + 5)
+    while not stop.is_set():
+        remaining = until - time.monotonic()
+        if remaining <= 0:
+            raise RelayError(Failure.NETWORK)
+        if _CONNECTING.acquire(timeout=min(.05, remaining)):
+            break
+    else:
         raise RelayError(Failure.NETWORK)
     handoff = Future()
     stop.on_stop(handoff.cancel)
@@ -342,7 +352,8 @@ class Relay:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise RelayError(Failure.NETWORK)
-            headers = {"Host": host, "X-Vibe-Device-Secret": self.secret, "Connection": "close"}
+            headers = {"Host": host, "X-Vibe-Device-Secret": self.secret, "Connection": "close",
+                       "X-Avibe-Mail-Client": MAIL_CLIENT_VERSION}
             if data is not None:
                 headers["Content-Type"] = "application/json"
             watchdog = threading.Timer(remaining, _interrupt, args=(conn.sock,))

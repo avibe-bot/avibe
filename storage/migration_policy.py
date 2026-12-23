@@ -75,7 +75,9 @@ _ENVELOPE_INDEXES = {
 }
 # Frozen 0127 pair. ix_messages_scope_created still serves history and FK cascades.
 REDUNDANT_MESSAGE_INDEXES = frozenset({("messages", "ix_messages_scope_unread")})
-_ADDITIVE_INDEX_DROPS = REDUNDANT_BACKGROUND_INDEXES | REDUNDANT_MESSAGE_INDEXES
+_ADDITIVE_INDEX_DROPS = REDUNDANT_BACKGROUND_INDEXES | REDUNDANT_MESSAGE_INDEXES | {
+    ("mail_outbox", "ix_mail_outbox_target"),  # Exact prefix of ix_mail_outbox_recent, no hard hint.
+}
 # Unbounded history with wide text/JSON or FTS payloads. Even a small
 # partial index can read overflow pages for every row before readiness.
 # Narrow session_turns and smaller session/config tables still need timing
