@@ -70,3 +70,12 @@ def test_workflow_security_boundaries() -> None:
         assert job["runs-on"] == "macos-26"
         assert "refs/heads/master" in job["if"]
         assert "workflow_dispatch" in job["if"]
+
+
+def test_cleanup_case_kills_only_recorded_runtime_pids(tmp_path: Path) -> None:
+    rows = [{"pid": 101, "role": "desktop_app"}, {"pid": 202, "role": "runtime_service"}, {"pid": 303, "role": "other"}, {"pid": 404, "role": "desktop_app"}]
+    killed: list[tuple[int, int]] = []
+    with mock.patch.object(gate.intel_smoke, "stop_bundled_runtime") as stop_rt, mock.patch.object(gate, "_ps_case", return_value=rows), mock.patch.object(gate.os, "kill", side_effect=lambda p, s: killed.append((p, s))), mock.patch.object(gate.time, "sleep"):
+        gate._cleanup_case(tmp_path, tmp_path, [{"runtime_version": "3.2.15rc12"}], {}, {101, 202, 303, 999})
+    assert stop_rt.call_count == 1
+    assert killed == [(101, 15), (202, 15), (101, 9), (202, 9)]

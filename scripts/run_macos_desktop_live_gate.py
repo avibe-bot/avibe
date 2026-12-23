@@ -108,6 +108,7 @@ def _local_request(method: str, path: str, payload: dict[str, Any] | None = None
 
 def _ps_case(case_root: Path) -> list[dict[str, Any]]:
     roots = {str(case_root), str(case_root.resolve())}
+    app_bins = {f"{r}/Applications/Avibe.app/Contents/MacOS/avibe-desktop" for r in roots}
     out = intel_smoke.command("/bin/ps", "-axo", "pid=,ppid=,pgid=,command=").decode("utf-8", errors="replace")
     rows: list[dict[str, Any]] = []
     for line in out.splitlines():
@@ -117,13 +118,13 @@ def _ps_case(case_root: Path) -> list[dict[str, Any]]:
         pid, cmd = int(parts[0]), parts[3]
         if pid == os.getpid() or not any(r in cmd for r in roots):
             continue
+        m = re.search(r"trees\.noindex/([^/\s]+)/([^/\s]+)", cmd)
         role = (
-            "desktop_app" if ("/Contents/MacOS/avibe-desktop" in cmd and "WebKit" not in cmd)
-            else "runtime_ui" if ("vibe.ui_server" in cmd and "run_ui_server" in cmd)
-            else "runtime_service" if ("service_main.py" in cmd or re.search(r"(?:^|\s|/)main\.py(?:\s|$)", cmd))
+            "desktop_app" if (any(b in cmd for b in app_bins) and "WebKit" not in cmd)
+            else "runtime_ui" if (m and "vibe.ui_server" in cmd and "run_ui_server" in cmd)
+            else "runtime_service" if (m and ("service_main.py" in cmd or re.search(r"(?:^|\s|/)main\.py(?:\s|$)", cmd)))
             else "other"
         )
-        m = re.search(r"trees\.noindex/([^/\s]+)/([^/\s]+)", cmd)
         rows.append({"pid": pid, "role": role, "runtime_slot": f"{m.group(1)}/{m.group(2)}" if m else None})
     return rows
 
@@ -158,16 +159,16 @@ def _extract_signed_app(spec: ReleaseSpec, dl_dir: Path, extract_root: Path, *, 
     tag_dir.mkdir(parents=True, exist_ok=True)
     digest = base.signed_digest_for_tag(spec.tag, intel_smoke.ARM, tag_dir, token=token)
     dmg = intel_smoke.verified_dmg(spec.tag, intel_smoke.ARM, digest, tag_dir)
-    if extract_root.exists():
-        shutil.rmtree(extract_root)
+    shutil.rmtree(extract_root, ignore_errors=True)
     extract_root.mkdir(parents=True)
     app, binary, manifest = base._verify_extracted_app(dmg, spec.desktop_version, f"0081;{int(time.time()):x};Safari;", extract_root, None)
     rid = str(manifest["archive_sha256"])
     return {"spec": spec, "dmg_sha256": digest, "app": app, "binary": binary, "binary_sha256": base.sha256_file(binary), "manifest": manifest, "runtime_id": rid, "slot_prefix": f"{manifest['runtime_version']}/{rid[:16]}"}
 
 
-def _launch_and_hydrate(bundle: dict[str, Any], env: dict[str, str], case_root: Path, suffix: str = "") -> subprocess.Popen[bytes]:
+def _launch_and_hydrate(bundle: dict[str, Any], env: dict[str, str], case_root: Path, owned_pids: set[int], suffix: str = "") -> subprocess.Popen[bytes]:
     proc = subprocess.Popen([str(bundle["binary"])], cwd=case_root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    owned_pids.add(proc.pid)
     deadline = time.monotonic() + 180.0
     while time.monotonic() < deadline:
         if proc.poll() is not None:
@@ -191,14 +192,12 @@ def _create_sentinel(avibe_home: Path, tag: str) -> dict[str, str]:
     st_p, p_body = _local_request("POST", "/api/projects", {"folder_path": str(proj_dir), "display_name": "MacGate Sentinel Project"})
     proj = p_body.get("project") if isinstance(p_body.get("project"), dict) else p_body
     pid = str(proj["id"]) if st_p in (200, 201) and isinstance(proj, dict) and proj.get("id") else ""
-    if not pid:
-        raise GateError("sentinel_project_create_failed", "product_failure")
     title = f"MacGate Sentinel {tag}-{int(time.time())}"
-    st_s, s_body = _local_request("POST", "/api/sessions", {"project_id": pid, "title": title})
+    st_s, s_body = _local_request("POST", "/api/sessions", {"project_id": pid, "title": title}) if pid else (0, {})
     sess = s_body.get("session") if isinstance(s_body.get("session"), dict) else s_body
     sid = str(sess["id"]) if st_s in (200, 201) and isinstance(sess, dict) and sess.get("id") else ""
     if not sid:
-        raise GateError("sentinel_session_create_failed", "product_failure")
+        raise GateError("sentinel_create_failed", "product_failure")
     sfile = avibe_home / SENTINEL_FILE_REL
     sfile.write_text(json.dumps({"session_id": sid, "title": title}, sort_keys=True) + "\n", encoding="utf-8")
     return {"session_id": sid, "title": title, "file_sha256": base.sha256_file(sfile)}
@@ -286,23 +285,33 @@ def _wait_zero_case_processes(case_root: Path, timeout: float = 45.0) -> None:
     intel_smoke.wait_for(lambda: not any(r["role"] in {"desktop_app", "runtime_service", "runtime_ui"} for r in _ps_case(case_root)), timeout)
 
 
-def _cleanup_case(case_root: Path) -> None:
+def _kill_quiet(pid: int, sig: int) -> None:
+    try: os.kill(pid, sig)
+    except OSError: pass
+
+
+def _cleanup_case(case_root: Path, home: Path, manifests: list[dict[str, Any]], desktop_env: dict[str, str], owned_pids: set[int]) -> None:
+    for manifest in manifests:
+        try: intel_smoke.stop_bundled_runtime(home, manifest, desktop_env)
+        except Exception: pass
     for sig in (15, 9):
-        for r in _ps_case(case_root):
-            try:
-                os.kill(r["pid"], sig)
-            except OSError:
-                pass
+        targets = sorted(owned_pids & {r["pid"] for r in _ps_case(case_root) if r["role"] in {"desktop_app", "runtime_service", "runtime_ui"}})
+        if not targets:
+            return
+        for pid in targets:
+            _kill_quiet(pid, sig)
         time.sleep(1.5)
 
 
 def run_relaunch(target_tag: str, case_root: Path, dl_dir: Path, *, token: str | None) -> dict[str, Any]:
     spec = parse_release_tag(target_tag, "invalid_target_tag")
-    _, avibe_home, desktop_env = _prepare_env(case_root)
+    home, avibe_home, desktop_env = _prepare_env(case_root)
     bundle = _extract_signed_app(spec, dl_dir, case_root / "Applications", token=token)
+    owned_pids: set[int] = set()
     try:
-        proc = _launch_and_hydrate(bundle, desktop_env, case_root)
+        proc = _launch_and_hydrate(bundle, desktop_env, case_root, owned_pids)
         ps = evaluate_single_runtime(_ps_case(case_root), bundle["slot_prefix"], proc.pid)
+        owned_pids.update((ps["app"], ps["service"], ps["ui"]))
         sentinel, cycles = _create_sentinel(avibe_home, spec.tag), []
         for name, choice, keep in (("cycle_1_keep", "Keep Runtime running", True), ("cycle_2_keep", "Keep Runtime running", True), ("cycle_3_stop", "Quit and stop Runtime", False)):
             method = _quit_via_dialog(ps["app"], choice, name, proc)
@@ -313,8 +322,9 @@ def run_relaunch(target_tag: str, case_root: Path, dl_dir: Path, *, token: str |
             else:
                 _wait_zero_case_processes(case_root)
                 intel_smoke.wait_for(lambda: not intel_smoke.occupied(), 20)
-            proc = _launch_and_hydrate(bundle, desktop_env, case_root, "_relaunch")
+            proc = _launch_and_hydrate(bundle, desktop_env, case_root, owned_pids, "_relaunch")
             ps_next = evaluate_single_runtime(_ps_case(case_root), bundle["slot_prefix"], proc.pid)
+            owned_pids.update((ps_next["app"], ps_next["service"], ps_next["ui"]))
             if keep and (ps_next["service"] != ps["service"] or ps_next["ui"] != ps["ui"]):
                 raise GateError("keep_relaunch_replaced_runtime", "product_failure")
             if not keep and (base.pid_alive(ps["service"]) or base.pid_alive(ps["ui"])):
@@ -325,7 +335,7 @@ def run_relaunch(target_tag: str, case_root: Path, dl_dir: Path, *, token: str |
         _wait_zero_case_processes(case_root)
         return {"case": "a_relaunch", "target_tag": spec.tag, "dmg_sha256": bundle["dmg_sha256"], "runtime_id": bundle["runtime_id"], "cycles": cycles}
     finally:
-        _cleanup_case(case_root)
+        _cleanup_case(case_root, home, [bundle["manifest"]], desktop_env, owned_pids)
 
 
 def run_self_update(previous_tag: str, target_tag: str, case_root: Path, dl_dir: Path, *, token: str | None) -> dict[str, Any]:
@@ -334,10 +344,11 @@ def run_self_update(previous_tag: str, target_tag: str, case_root: Path, dl_dir:
     home, avibe_home, desktop_env = _prepare_env(case_root)
     ref = _extract_signed_app(target_spec, dl_dir, case_root / "ref-target", token=token)
     orig = _extract_signed_app(prev_spec, dl_dir, case_root / "Applications", token=token)
-    app_dest, status_path, channel_path = orig["app"], home / UPDATE_STATUS_REL, home / UPDATE_CHANNEL_REL
+    app_dest, status_path, channel_path, owned_pids = orig["app"], home / UPDATE_STATUS_REL, home / UPDATE_CHANNEL_REL, set()
     try:
-        proc = _launch_and_hydrate(orig, desktop_env, case_root, "_predecessor")
+        proc = _launch_and_hydrate(orig, desktop_env, case_root, owned_pids, "_predecessor")
         ps_before = evaluate_single_runtime(_ps_case(case_root), orig["slot_prefix"], proc.pid)
+        owned_pids.update((ps_before["app"], ps_before["service"], ps_before["ui"]))
         sentinel = _create_sentinel(avibe_home, prev_spec.tag)
         exact_ver = {f"v{prev_spec.package_version}".lower(), prev_spec.package_version.lower(), f"v{prev_spec.desktop_version}".lower(), prev_spec.desktop_version.lower()}
         open_m = _click_ax(ps_before["app"], "open_updates_popover", lambda n: n.in_web_area and n.role in {"AXPopUpButton", "AXButton"} and any(_norm(lbl) in exact_ver for lbl in n.labels), verify_after=lambda nodes: any(k in rc8._web_area_joined(nodes) for k in ("version & updates", "get pre-release updates", "check for updates")))
@@ -366,6 +377,7 @@ def run_self_update(previous_tag: str, target_tag: str, case_root: Path, dl_dir:
             apps = [r["pid"] for r in _ps_case(case_root) if r["role"] == "desktop_app" and r["pid"] != ps_before["app"]]
             if apps:
                 new_pid = apps[0]
+                owned_pids.add(new_pid)
             if plist_ok and (not _is_pid_running(ps_before["app"], proc)) and new_pid is not None:
                 code, ready = rc8._probe_ready_status(timeout=2.0)
                 ver = intel_smoke.local_json("/api/version")
@@ -380,21 +392,19 @@ def run_self_update(previous_tag: str, target_tag: str, case_root: Path, dl_dir:
         if updated_sha != ref["binary_sha256"]:
             raise GateError("updated_binary_sha256_mismatch", "product_failure")
         ps_after = evaluate_single_runtime(_ps_case(case_root), ref["slot_prefix"], new_pid)
+        owned_pids.update((ps_after["app"], ps_after["service"], ps_after["ui"]))
         if _is_pid_running(ps_before["app"], proc) or base.pid_alive(ps_before["service"]) or base.pid_alive(ps_before["ui"]):
             raise GateError("old_processes_still_alive_after_self_update", "product_failure")
         if sum(1 for n in rc8._wait_for_workbench_ax(new_pid, timeout=45.0) if n.in_web_area) < rc8.MIN_WORKBENCH_WEB_NODES:
             raise GateError("updated_workbench_not_hydrated", "product_failure")
         sentinel_ok = _verify_sentinel(avibe_home, sentinel)
-        try:
-            os.kill(new_pid, 15)
-        except OSError:
-            pass
+        _kill_quiet(new_pid, 15)
         time.sleep(1.5)
         intel_smoke.stop_bundled_runtime(home, ref["manifest"], desktop_env)
         _wait_zero_case_processes(case_root)
         return {"case": "b_self_update", "previous_tag": prev_spec.tag, "target_tag": target_spec.tag, "check_action": plan["check_action"], "previous_dmg_sha256": orig["dmg_sha256"], "target_dmg_sha256": ref["dmg_sha256"], "updated_binary_sha256": updated_sha, "runtime_id": ref["runtime_id"], "old_pids_all_gone": True, "sentinel_preserved": sentinel_ok, "click_methods": {"open": open_m, "check": check_m, "install": install_m}, "new_runtime_slots": ps_after["slots"]}
     finally:
-        _cleanup_case(case_root)
+        _cleanup_case(case_root, home, [ref["manifest"], orig["manifest"]], desktop_env, owned_pids)
 
 
 def main() -> int:
@@ -405,12 +415,10 @@ def main() -> int:
     parser.add_argument("--evidence-dir", required=True)
     args = parser.parse_args()
     if any(os.environ.get(k) != v for k, v in (("GITHUB_ACTIONS", "true"), ("RUNNER_ENVIRONMENT", "github-hosted"), ("GITHUB_REPOSITORY", intel_smoke.REPO), ("GITHUB_EVENT_NAME", "workflow_dispatch"), ("GITHUB_REF", "refs/heads/master"))) or platform.system() != "Darwin" or platform.machine() != "arm64":
-        print("Refusing to run outside hosted GitHub Actions workflow_dispatch from master on arm64 macOS.", file=sys.stderr)
         return 2
     evidence_dir, runner_temp = Path(args.evidence_dir).resolve(), Path(os.environ["RUNNER_TEMP"]).resolve()
     case_root, dl_dir = runner_temp / f"macos-gate-{args.case}", runner_temp / "macos-gate-downloads"
-    if case_root.exists():
-        shutil.rmtree(case_root)
+    shutil.rmtree(case_root, ignore_errors=True)
     for d in (evidence_dir, case_root, dl_dir):
         d.mkdir(parents=True, exist_ok=True)
     started, rc = time.monotonic(), 1
@@ -425,8 +433,9 @@ def main() -> int:
         verdict["classification"], verdict["error_code"] = "unexpected_error", type(exc).__name__
     finally:
         verdict["elapsed_seconds"] = round(time.monotonic() - started, 2)
-        (evidence_dir / "verdict.json").write_text(json.dumps(verdict, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        print(json.dumps(verdict, indent=2, sort_keys=True))
+        out = json.dumps(verdict, indent=2, sort_keys=True)
+        (evidence_dir / "verdict.json").write_text(out + "\n", encoding="utf-8")
+        print(out)
     return rc
 
 
