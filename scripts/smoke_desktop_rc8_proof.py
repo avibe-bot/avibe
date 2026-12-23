@@ -22,7 +22,7 @@ real `vibe`, and real signed/notarized `Avibe.app` binaries with zero screenshot
   Settings > General shows take-over row -> AX click Settings row re-opens Ask dialog ->
   dismissing leaves script service untouched.
 - R1c (`r1c_network_access_takeover`): Repeat R1a on a separate home with network access
-  enabled, verifying the script UI's wildcard TCP listener before launching Desktop.
+  enabled, verifying the script UI's wildcard TCP listener before attach and acceptance.
 - R2 (`r2_desktop_only_home`): Fresh Desktop-only home starts cleanly -> Workbench +
   Settings > General + Desktop-shell settings hydrated -> 0 ask, 0 take-over row, and
   0 `desktop-migration.json` created.
@@ -1535,9 +1535,9 @@ def _run_r1a(
     try:
         case_d._start_cli_service(vibe_bin, case_root, service_env)
         service_started = True
+        app_proc, app_pgid, app_known = matrix._launch_desktop(main_bundle.binary, desktop_env, case_root)
         if network_access:
             _require_wildcard_ui(avibe_home)
-        app_proc, app_pgid, app_known = matrix._launch_desktop(main_bundle.binary, desktop_env, case_root)
         bootstrap_log = home / base.BOOTSTRAP_LOG_REL
         pre_bootstrap = matrix._wait_desktop_attach(app_proc, bootstrap_log)
         app_known.update(base.pgid_member_entries(app_pgid))
@@ -1648,6 +1648,8 @@ def _run_r1a(
             settings_offer_action_absent=settings_offer_action_absent,
             relaunch_ask_absent=relaunch_ask_absent,
         )
+        if network_access:
+            details["script_listener"] = f"*:{base.PORT}"
 
         # R7: the old install's uninstall on this taken-over home, Desktop still running it.
         if r7_sink is not None:
@@ -1672,8 +1674,6 @@ def _run_r1a(
         app_proc, app_pgid, app_known = None, None, {}
         intel_smoke.stop_bundled_runtime(home, main_bundle.manifest, desktop_env)
         intel_smoke.wait_for(lambda: not intel_smoke.occupied(), 30)
-        if network_access:
-            details["script_listener"] = f"*:{base.PORT}"
         return {
             "id": "R1c" if network_access else "R1a",
             "status": "pass",

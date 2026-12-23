@@ -1720,7 +1720,7 @@ def test_r1c_requires_a_real_wildcard_before_takeover(monkeypatch, tmp_path, lis
     config = tmp_path / "h/.avibe/config/config.json"
 
     def lsof(argv, **kwargs):
-        assert "_start_cli_service" in calls and "_launch_desktop" not in calls
+        assert "_start_cli_service" in calls and "_launch_desktop" in calls and "_wait_desktop_attach" not in calls
         assert json.loads(config.read_text())["ui"]["setup_host"] == "0.0.0.0"
         assert argv[0] == "/usr/sbin/lsof" and "-a" in argv and argv[argv.index("-p") + 1] == "1"
         assert f"-i4TCP:{attach.PORT}" in argv and "-sTCP:LISTEN" in argv
@@ -1736,7 +1736,7 @@ def test_r1c_requires_a_real_wildcard_before_takeover(monkeypatch, tmp_path, lis
     else:
         with pytest.raises(attach.AttachAssertionError, match="wildcard"):
             rc8._run_r1a(**kwargs)
-        assert "_launch_desktop" not in calls
+        assert "_wait_desktop_attach" not in calls and "cleanup_app_process_group" in calls
 
 
 def test_run_rc8_proof_does_not_run_r7_for_a_pre_fix_tag(monkeypatch, tmp_path):
