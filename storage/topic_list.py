@@ -82,8 +82,13 @@ def _sentence(row, context: AuthorizationContext) -> dict | None:
     text = row["content_text"] or body.get("text")
     if not isinstance(text, str):
         return None
+    # Persisted labels may since have become private. Omit markers before
+    # truncation instead of exposing raw tokens or fetching a roster per row.
+    from core.mention_resolution import omit_mention_markers
+
     plain = messages_service.normalize_transcript_text(text, {**body, "references": []})
     for line in plain.splitlines():
+        line = omit_mention_markers(line)
         if any(ch.isalnum() for ch in line):
             value = {"text": line.strip()[:120], "message_id": row["answer_id"], "at": row["answer_at"]}
             if context.has_role("member") and type(body.get("revision")) is int and body["revision"] > 0:

@@ -76,6 +76,47 @@ def test_first_frame_and_its_continuations(management_http, tmp_path):
     assert management_http("viewer")("PATCH", session_url, payload={"project_id": None}).status_code == 403
 
 
+@pytest.mark.parametrize("role", ["viewer", "member", "owner"])
+def test_everyone_who_can_move_a_topic_to_root_can_still_read_it(management_http, tmp_path, role):
+    client = management_http(role)
+    with get_cached_sqlite_engine().begin() as conn:
+        topic_list_setting.update_settings(conn, {"enabled": True})
+        sid = _chat(conn, _create(conn, tmp_path / "placed"))
+    path = f"/api/topic-list/row/{sid}"
+    before = client("GET", path).get_json()["row"]
+    response = client("PATCH", f"/api/sessions/{sid}", payload={"project_id": None})
+    if role == "viewer":
+        assert not before["capabilities"]["can_move"] and response.status_code == 403
+        assert client("GET", path).get_json()["row"] == before
+        return
+    assert before["capabilities"]["can_move"] and response.status_code == 200
+    moved = response.get_json()["row"]
+    assert moved["project_id"] is None and moved["id"] == sid
+    assert client("GET", path).get_json()["row"] == moved
+    assert client("GET", "/api/topic-list").get_json()["root"]["rows"] == [moved]
+    assert client("GET", "/api/topic-list/page?place=root").get_json()["rows"] == [moved]
+
+
+def test_uncertain_pairing_cannot_commit_or_announce_a_return(management_http, tmp_path, monkeypatch):
+    from vibe import network_position
+    from vibe.sse_broker import broker
+
+    client = management_http("owner")
+    path = "/api/settings/experimental/topic-list"
+    assert client("PUT", path, payload={"enabled": True}).status_code == 200
+    with get_cached_sqlite_engine().begin() as conn:
+        sid = _chat(conn, _create(conn, tmp_path / "placed"))
+        sessions.update_session(conn, sid, scope_id=None)
+    changes = []
+    monkeypatch.setattr(broker, "publish", lambda kind, data: changes.append(kind))
+    monkeypatch.setattr(network_position, "position_snapshot", lambda: (None, BindingState.UNAVAILABLE))
+    refusal = client("PUT", path, payload={"enabled": False})
+    assert (refusal.status_code, refusal.get_json()) == (503, {"code": "unavailable"})
+    assert client("GET", path).get_json() == {"enabled": True}
+    assert client("GET", "/api/topic-list").get_json()["root"]["rows"][0]["id"] == sid
+    assert "experiments.changed" not in changes
+
+
 def test_personal_pairing_does_not_mean_shared_until_another_reader_is_current(isolated_state):
     from storage.models import remote_access_authorizations as auth
 
@@ -177,6 +218,18 @@ def test_page_key_survives_moves_and_the_last_page_does_not_recount_earlier_unre
         assert (last["unread_rest"], last["next"]) == (0, None)
         with pytest.raises(topic_list.ListError, match="invalid_cursor"):
             topic_list.snapshot(conn, owner, place=b["id"], cursor=page["next"])
+
+
+def test_sentences_never_repeat_mention_tokens_or_stored_private_labels(isolated_state):
+    db = get_cached_sqlite_engine()
+    topic_list_setting.apply(db, {"enabled": True})
+    with db.begin() as conn:
+        sid = _chat(conn)
+        _answer(conn, sid, "@<bot:product> `#<sesprivate>` #sesabc\nReady @<agent:worker>\nnext",
+                content={"references": [{"kind": "bot", "handle": "product", "display_name": "stale"}]})
+        sentence = topic_list.read_row(conn, instance_owner_context(), sid)["row"]["sentence"]
+    assert sentence["text"] == "Ready"
+    assert _event("inbox.session.updated", {"session_id": sid})["sentence"] == sentence
 
 
 def test_only_current_result_and_only_list_chats_gain_live_fields(isolated_state):
