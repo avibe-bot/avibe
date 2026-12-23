@@ -621,25 +621,10 @@ def _open_recovery_tail(
     )
 
 
-class _RecoveryProbe(SimpleNamespace):
-    def _durable_recovery_query(self):
-        return VibeyAgent._durable_recovery_query(self)
-
-    def _durable_recovery_turn_query(self, **kwargs):
-        return VibeyAgent._durable_recovery_turn_query(self, **kwargs)
-
-    def _durable_recovery_sessions(self):
-        return VibeyAgent._durable_recovery_sessions(self)
-
-    def _durable_recovery_turns(self):
-        return VibeyAgent._durable_recovery_turns(self)
-
-    def _unsettled_interrupted_sessions_query(self):
-        return VibeyAgent._unsettled_interrupted_sessions_query(self)
-
-
 def _recovery_probe(engine):
-    return _RecoveryProbe(_engine=engine)
+    agent = object.__new__(VibeyAgent)
+    agent._engine = engine
+    return agent
 
 
 def test_vibey_open_tail_candidates_cover_every_durable_restart_owner(engine, session):
@@ -700,7 +685,7 @@ def test_vibey_open_tail_candidates_cover_every_durable_restart_owner(engine, se
 
     event.listen(engine, "before_cursor_execute", record)
     try:
-        found = set(VibeyAgent._sessions_with_open_tail(_recovery_probe(engine)))
+        found = set(_recovery_probe(engine)._sessions_with_open_tail())
     finally:
         event.remove(engine, "before_cursor_execute", record)
     assert sum(sql.count("session_turns.state IN") for sql in statements) == 1
@@ -851,7 +836,7 @@ def test_vibey_recovery_excludes_ten_thousand_settled_interrupted_turns(engine, 
         conn.execute(messages.insert(), response_rows)
         conn.execute(agent_events.insert(), result_rows)
 
-    assert VibeyAgent._sessions_with_open_tail(_recovery_probe(engine)) == []
+    assert _recovery_probe(engine)._sessions_with_open_tail() == []
 
 
 def test_vibey_open_tail_candidates_include_unfinished_agent_run_and_skip_history_only_tail(engine, session):
@@ -921,7 +906,7 @@ def test_vibey_open_tail_candidates_include_unfinished_agent_run_and_skip_histor
 
     event.listen(engine, "before_cursor_execute", capture)
     try:
-        found = set(VibeyAgent._sessions_with_open_tail(_recovery_probe(engine)))
+        found = set(_recovery_probe(engine)._sessions_with_open_tail())
     finally:
         event.remove(engine, "before_cursor_execute", capture)
     assert run_session in found
@@ -4183,7 +4168,7 @@ async def test_startup_hands_an_orphaned_foreground_job_to_its_watch(engine, ses
     harness.new_agent()
     scan = harness.agent._sessions_with_open_tail
 
-    def unavailable():
+    def unavailable(_conn):
         raise RuntimeError("database is locked")
 
     harness.agent._sessions_with_open_tail = unavailable

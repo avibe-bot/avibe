@@ -540,10 +540,7 @@ class MultiSettingsManager:
         self.settings_file = settings_file
         self.platform = primary_platform
         self.primary_platform = primary_platform
-        self.sessions_store = SessionsStore()
-        # Construction publishes the first generation. A concurrent writer can
-        # still invalidate it before the migration checks below.
-        self.sessions_store.maybe_reload()
+        self.sessions_store = SessionsStore(lazy_load=True)
         self.sessions_store.migrate_active_polls(primary_platform)
         self.sessions_store.migrate_session_mappings(primary_platform)
         self.sessions = SessionsFacade(self.sessions_store)

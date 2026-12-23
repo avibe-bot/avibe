@@ -242,21 +242,54 @@ def migrate_session_state_mappings(state: SessionState, default_platform: str) -
     return migrated_count, len(old_keys), len(empty_keys)
 
 
-@dataclass
 class SessionsStore:
-    sessions_path: Path = field(default_factory=paths.get_sessions_path)
-    state: SessionState = field(default_factory=SessionState)
-
     _AGENT_SESSION_LOOKUP_CACHE_MAX = 256
 
-    def __post_init__(self) -> None:
-        self.sessions_path = Path(self.sessions_path)
+    def __init__(
+        self, sessions_path: Path | None = None, state: SessionState | None = None, *, lazy_load: bool = False,
+    ) -> None:
+        self.sessions_path = Path(paths.get_sessions_path() if sessions_path is None else sessions_path)
+        # The old constructor accepted state but always replaced it from SQLite.
+        # Never treat a caller-supplied placeholder as a published snapshot.
+        self.lazy_load = lazy_load
+        self._state: SessionState | None = None
         self.db_path: Path | None = None
         self._service = None
         self._agent_session_lookup_cache: OrderedDict[tuple[str, str, str], Optional[str]] = OrderedDict()
         self._agent_session_lookup_lock = RLock()
+        self._bulk_lock = RLock()
         self._ensure_service()
-        self.load()
+        if not self.lazy_load:
+            self.load()
+
+    @property
+    def _bulk_loaded(self) -> bool:
+        return self._state is not None
+
+    def _ensure_bulk_loaded(self) -> SessionState:
+        if self._state is None:
+            with self._bulk_lock:
+                if self._state is None:
+                    self.load()
+                if self._state is None:
+                    # A concurrent close can reject publication. Never substitute
+                    # an empty snapshot, especially on the way to save_state().
+                    raise RuntimeError("Session state load was not published")
+        return self._state
+
+    @property
+    def state(self) -> SessionState:
+        return self._ensure_bulk_loaded()
+
+    @state.setter
+    def state(self, value: SessionState) -> None:
+        self._state = value
+
+    def _mirror_write(self) -> bool:
+        # If the first load read before our SQLite commit, wait for it to
+        # publish and update that mirror. Otherwise a later load sees the write.
+        with self._bulk_lock:
+            return self._bulk_loaded
 
     def _ensure_service(self) -> None:
         target_db = Path(self.sessions_path).with_name("vibe.sqlite")
@@ -281,6 +314,15 @@ class SessionsStore:
             service.close()
 
     def load(self) -> None:
+        # Serialize first publication (including explicit load() calls), not
+        # subsequent refreshes: the service orders those by generation.
+        if self._bulk_loaded:
+            self._load_snapshot()
+        else:
+            with self._bulk_lock:
+                self._load_snapshot()
+
+    def _load_snapshot(self) -> None:
         self._ensure_service()
         service = self._service
         publish_target = getattr(service, "_bulk_publish_target", None)
@@ -306,6 +348,8 @@ class SessionsStore:
                 self._agent_session_lookup_cache.clear()
 
     def maybe_reload(self) -> None:
+        if not self._bulk_loaded:
+            return
         self._ensure_service()
         service = self._service
         if service.has_external_write():
@@ -320,11 +364,16 @@ class SessionsStore:
     def migrate_active_polls(self, default_platform: str) -> None:
         """Migrate legacy active_polls that lack ``platform`` or use scoped settings_key.
 
-        Should be called once after load() when the runtime knows the primary
+        Should be called once when the runtime knows the primary
         platform.  For pre-multi-platform installs every active poll was
         created under a single platform, so ``default_platform`` is safe to
         use as the backfill value.
         """
+        if not self._bulk_loaded:
+            self._ensure_service()
+            polls = self._service.read_active_polls()
+            if not any(not poll.get("platform") or "::" in (poll.get("settings_key") or "") for poll in polls.values()):
+                return
         migrated = migrate_session_state_active_polls(self.state, default_platform)
         if migrated:
             self.save()
@@ -356,6 +405,10 @@ class SessionsStore:
 
         Also removes empty orphan keys left behind by the migration.
         """
+        if not self._bulk_loaded:
+            self._ensure_service()
+            if not self._service.has_legacy_session_mapping_keys():
+                return
         previous_keys = set(self.state.session_mappings.keys())
         migrated_count, old_key_count, empty_key_count = migrate_session_state_mappings(self.state, default_platform)
         removed_keys = previous_keys - set(self.state.session_mappings.keys())
@@ -391,8 +444,10 @@ class SessionsStore:
         if user_id not in self.state.active_slack_threads:
             self.state.active_slack_threads[user_id] = {}
 
-    @staticmethod
-    def _count_session_mappings(agent_maps: Dict[str, Any]) -> int:
+    def _cached_mapping_count(self, user_id: str) -> int:
+        if not self._bulk_loaded:
+            return 0
+        agent_maps = self.state.session_mappings.get(user_id, {})
         return sum(len(thread_map) for thread_map in agent_maps.values() if isinstance(thread_map, dict))
 
     def _sync_session_mappings_for_user(self, user_id: str) -> None:
@@ -442,6 +497,10 @@ class SessionsStore:
                 self._agent_session_lookup_cache.popitem(last=False)
             return value
 
+    def count_agent_session_mappings(self, agent_name: str) -> int:
+        self._ensure_service()
+        return self._service.count_agent_session_mappings(agent_name)
+
     def list_agent_session_mappings(
         self,
         user_id: str,
@@ -482,7 +541,8 @@ class SessionsStore:
             vibe_agent_id=vibe_agent_id,
             vibe_agent_name=vibe_agent_name,
         )
-        self.get_agent_map(user_id, agent_name).setdefault(thread_id, "")
+        if self._mirror_write():
+            self.get_agent_map(user_id, agent_name).setdefault(thread_id, "")
         return agent_session_id
 
     def find_session_for_anchor(self, user_id: str, session_anchor: str):
@@ -519,9 +579,10 @@ class SessionsStore:
         # WRITE-ONCE in the in-memory cache too: the map mirrors the (write-once)
         # table, so don't overwrite an existing native — otherwise a later
         # ``save_state`` flush could reintroduce a changed native id.
-        agent_map = self.get_agent_map(user_id, agent_name)
-        if not agent_map.get(thread_id):
-            agent_map[thread_id] = session_id
+        if self._mirror_write():
+            agent_map = self.get_agent_map(user_id, agent_name)
+            if not agent_map.get(thread_id):
+                agent_map[thread_id] = session_id
         return agent_session_id
 
     def materialize_agent_session_route(
@@ -639,24 +700,26 @@ class SessionsStore:
 
     def remove_agent_session(self, user_id: str, agent_name: str, thread_id: str) -> bool:
         self._ensure_service()
-        self._ensure_user_namespace(user_id)
-        before = self._count_session_mappings(self.state.session_mappings[user_id])
+        before = self._cached_mapping_count(user_id)
         removed = self._service.delete_agent_session(
             scope_key=user_id,
             agent_name=agent_name,
             session_anchor=thread_id,
         )
+        if not self._mirror_write():
+            return removed
         self._sync_session_mappings_for_user(user_id)
-        after = self._count_session_mappings(self.state.session_mappings[user_id])
+        after = self._cached_mapping_count(user_id)
         return bool(removed or after < before)
 
     def clear_agent_sessions(self, user_id: str, agent_name: str | None = None) -> int:
         self._ensure_service()
-        self._ensure_user_namespace(user_id)
-        before = self._count_session_mappings(self.state.session_mappings[user_id])
+        before = self._cached_mapping_count(user_id)
         removed = self._service.delete_agent_sessions(scope_key=user_id, agent_name=agent_name)
+        if not self._mirror_write():
+            return removed
         self._sync_session_mappings_for_user(user_id)
-        after = self._count_session_mappings(self.state.session_mappings[user_id])
+        after = self._cached_mapping_count(user_id)
         return max(removed, max(before - after, 0))
 
     def clear_session_base(self, user_id: str, base_session_id: str) -> int:
@@ -678,14 +741,15 @@ class SessionsStore:
         """
 
         self._ensure_service()
-        self._ensure_user_namespace(user_id)
-        before = self._count_session_mappings(self.state.session_mappings[user_id])
+        before = self._cached_mapping_count(user_id)
         removed = self._service.delete_agent_sessions(
             scope_key=user_id,
             session_anchor_prefix=base_session_id,
         )
+        if not self._mirror_write():
+            return removed
         self._sync_session_mappings_for_user(user_id)
-        after = self._count_session_mappings(self.state.session_mappings[user_id])
+        after = self._cached_mapping_count(user_id)
         return max(removed, max(before - after, 0))
 
     def get_thread_map(self, user_id: str, channel_id: str) -> Dict[str, float]:
@@ -700,12 +764,15 @@ class SessionsStore:
     def mark_thread_active(self, user_id: str, channel_id: str, thread_ts: str, last_active_at: float) -> None:
         self._ensure_service()
         self._service.mark_thread_active(user_id, channel_id, thread_ts, last_active_at)
-        self._ensure_user_namespace(user_id)
-        self.state.active_slack_threads[user_id].setdefault(channel_id, {})[thread_ts] = last_active_at
+        if self._mirror_write():
+            self._ensure_user_namespace(user_id)
+            self.state.active_slack_threads[user_id].setdefault(channel_id, {})[thread_ts] = last_active_at
 
     def remove_active_thread(self, user_id: str, channel_id: str, thread_ts: str) -> bool:
         self._ensure_service()
         removed = self._service.delete_active_thread(user_id, channel_id, thread_ts)
+        if not self._mirror_write():
+            return removed
         channel_map = self.get_thread_map(user_id, channel_id)
         if thread_ts in channel_map:
             del channel_map[thread_ts]
@@ -740,6 +807,8 @@ class SessionsStore:
 
     def is_message_in_processed_set(self, channel_id: str, thread_ts: str, message_ts: str) -> bool:
         """Check if a message ID is in the processed set."""
+        if not self._bulk_loaded:
+            return self.has_processed_message(channel_id, thread_ts, message_ts)
         return message_ts in self._get_processed_set(channel_id, thread_ts)
 
     def has_processed_message(self, channel_id: str, thread_ts: str, message_ts: str) -> bool:
@@ -756,6 +825,8 @@ class SessionsStore:
         return exists
 
     def _remember_processed_message(self, channel_id: str, thread_ts: str, message_ts: str) -> None:
+        if not self._mirror_write():
+            return
         if channel_id not in self.state.processed_message_ts:
             self.state.processed_message_ts[channel_id] = {}
         value = self.state.processed_message_ts[channel_id].get(thread_ts)
@@ -810,13 +881,14 @@ class SessionsStore:
         """Add an active poll to track."""
         self._ensure_service()
         self._service.upsert_active_poll(poll_info)
-        self.state.active_polls[poll_info.opencode_session_id] = poll_info.to_dict()
+        if self._mirror_write():
+            self.state.active_polls[poll_info.opencode_session_id] = poll_info.to_dict()
 
     def remove_active_poll(self, opencode_session_id: str) -> bool:
         """Remove an active poll."""
         self._ensure_service()
         removed = self._service.delete_active_poll(opencode_session_id)
-        if opencode_session_id in self.state.active_polls:
+        if self._mirror_write() and opencode_session_id in self.state.active_polls:
             del self.state.active_polls[opencode_session_id]
             removed = True
         return removed
@@ -836,9 +908,7 @@ class SessionsStore:
 
     def update_active_poll(self, poll_info: ActivePollInfo) -> None:
         """Update an existing active poll."""
-        self._ensure_service()
-        self._service.upsert_active_poll(poll_info)
-        self.state.active_polls[poll_info.opencode_session_id] = poll_info.to_dict()
+        self.add_active_poll(poll_info)
 
     def save(self) -> None:
         self._ensure_service()

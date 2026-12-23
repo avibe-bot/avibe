@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import json
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -144,7 +145,7 @@ def test_sessions_store_reloads_external_sqlite_writes(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("dirty", [False, True])
-def test_multi_settings_reuses_initial_sessions_unless_invalidated(monkeypatch, dirty):
+def test_multi_settings_defers_sessions_until_first_bulk_access(monkeypatch, dirty):
     from modules.settings_manager import MultiSettingsManager
 
     original = SQLiteSessionsService.load_state
@@ -161,10 +162,110 @@ def test_multi_settings_reuses_initial_sessions_unless_invalidated(monkeypatch, 
     monkeypatch.setattr(SQLiteSessionsService, "load_state", load_then_write)
     manager = MultiSettingsManager(["slack", "discord"])
     try:
+        store = manager.sessions_store
+        store.maybe_reload()
+        assert loads == 0
+        assert store.state.processed_message_ts == {}
+        assert loads == 1
+        store.maybe_reload()
         assert loads == (2 if dirty else 1)
-        assert bool(manager.sessions_store.state.processed_message_ts) is dirty
+        assert bool(store.state.processed_message_ts) is dirty
     finally:
         manager.sessions_store.close()
+
+
+def test_lazy_point_writes_and_migration_checks_do_not_load_history_before_save(tmp_path, monkeypatch):
+    path = tmp_path / "sessions.json"
+    poll = ActivePollInfo("p1", "base", "C1", "thread", "C1", "/repo", platform="slack")
+    with closing(SessionsStore(path)) as seed:
+        seed.add_active_poll(poll)
+        seed.add_to_processed_set("C1", "thread", "old")
+        seed.bind_agent_session("slack::C1", "claude", "thread", "native")
+        seed.mark_thread_active("slack::C1", "C1", "thread", 123.0)
+
+    with closing(SessionsStore(path, lazy_load=True)) as store:
+        with monkeypatch.context() as m:
+            m.setattr(store, "load", lambda: pytest.fail("point operation hydrated all Sessions"))
+            store.migrate_active_polls("slack")
+            store.migrate_session_mappings("slack")
+            assert store.has_processed_message("C1", "thread", "old")
+            assert not store.try_add_to_processed_set("C1", "thread", "old")
+            assert store.try_add_to_processed_set("C1", "thread", "new")
+            assert store.is_message_in_processed_set("C1", "thread", "new")
+            assert store.get_all_active_polls()["p1"].platform == "slack"
+            poll.seen_tool_calls = ["one"]
+            store.update_active_poll(poll)
+            assert store.lookup_agent_session_id("slack::C1", "claude", "thread") == "native"
+            assert store.ensure_agent_session_id("slack::C1", "claude", "other")
+            store.bind_agent_session("slack::C1", "claude", "other", "second")
+            assert len(store.list_agent_session_mappings("slack::C1")) == 2
+            assert store.count_agent_session_mappings("claude") == 2
+        # Construction or a failed initial read must never leave a placeholder
+        # that save() can pass to the writer. The next attempt should retry.
+        with patch.object(store._service, "load_state", side_effect=RuntimeError("read failed")), patch.object(
+            store._service, "save_state"
+        ) as save:
+            with pytest.raises(RuntimeError, match="read failed"):
+                store.save()
+            save.assert_not_called()
+        store.save()
+        assert store.state.session_mappings["slack::C1"]["claude"] == {"thread": "native", "other": "second"}
+    with closing(SessionsStore(path)) as check:
+        assert check.state.active_polls["p1"]["seen_tool_calls"] == ["one"]
+        assert check.state.active_slack_threads["slack::C1"]["C1"]["thread"] == 123.0
+        assert set(check.state.processed_message_ts["C1"]["thread"]) == {"old", "new"}
+
+
+@pytest.mark.parametrize("legacy", ["mapping", "poll"])
+def test_lazy_migrations_hydrate_only_for_legacy_rows(tmp_path, legacy):
+    path = tmp_path / "sessions.json"
+    with closing(SessionsStore(path)) as seed:
+        key = "C1" if legacy == "mapping" else "discord::C1"
+        seed.bind_agent_session(key, "claude", "discord_thread", "native")
+        poll = ActivePollInfo("p1", "base", "C1", "thread", "C1", "/repo", platform="discord")
+        if legacy == "poll":
+            poll.settings_key = "discord::C1"
+            poll.platform = ""
+        seed.add_active_poll(poll)
+    with closing(SessionsStore(path, lazy_load=True)) as store:
+        store.migrate_active_polls("slack")
+        assert store._bulk_loaded is (legacy == "poll")
+        store.migrate_session_mappings("slack")
+        assert store._bulk_loaded
+    with closing(SessionsStore(path, lazy_load=True)) as restarted:
+        restarted.migrate_active_polls("slack")
+        restarted.migrate_session_mappings("slack")
+        assert not restarted._bulk_loaded
+        assert restarted.lookup_agent_session_id("discord::C1", "claude", "discord_thread") == "native"
+        restored = restarted.get_active_poll("p1")
+        assert (restored.platform, restored.settings_key) == ("discord", "C1")
+
+
+def test_lazy_mapping_probe_and_string_count_match_legacy_projection(tmp_path):
+    path = tmp_path / "sessions.json"
+    with closing(SessionsStore(path, lazy_load=True)) as store:
+        with store._service.engine.begin() as conn:
+            for i, (anchor, variant, native, metadata) in enumerate([
+                ("one", "claude", "", "not-json"),
+                ("two", "claude", "__json__:bad", "{}"),
+                ("three", "claude", '__json__:"encoded"', "{}"),
+                ("four", "claude", "__json__:[]", "{}"),
+                ("other", "custom", "ignored", "{}"),
+                ("same", "claude", "shadowed", "{}"),
+                ("same", "claude", "__json__:null", "{}"),
+                ("same", "claude", "distinct", '{"legacy_scope_key":"slack::C1"}'),
+            ]):
+                conn.execute(agent_sessions.insert().values(
+                    id=f"s{i}", agent_backend="claude" if variant == "custom" else "codex",
+                    agent_variant=variant, session_anchor=anchor, native_session_id=native,
+                    status="archived", visibility="foreground", agent_status="idle", pinned=0,
+                    metadata_json=metadata, created_at="now", updated_at="now",
+                ))
+        store.migrate_session_mappings("slack")
+        assert store.count_agent_session_mappings("claude") == 4
+        assert not store._bulk_loaded
+        assert sum(isinstance(value, str) for agents in store.state.session_mappings.values()
+                   for value in agents.get("claude", {}).values()) == 4
 
 
 def test_sessions_store_preserves_write_during_initial_load_for_first_refresh(

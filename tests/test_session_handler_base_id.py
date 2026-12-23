@@ -988,6 +988,30 @@ def test_claude_teardown_is_intentional_probes_the_callers_client() -> None:
     assert handler.claude_teardown_is_intentional(composite_key, error) is False
 
 
+def test_restore_session_mappings_counts_at_info_but_reads_details_at_debug(caplog, tmp_path):
+    import logging
+    from contextlib import closing
+
+    from config.v2_sessions import SessionsStore
+    from modules.sessions_facade import SessionsFacade
+
+    controller = _Controller(platform="slack", dm_threads=False)
+    with closing(SessionsStore(tmp_path / "sessions.json", lazy_load=True)) as store:
+        store.bind_agent_session("slack::C1", "claude", "thread", "native")
+        store.bind_agent_session("slack::C1", "codex", "other", "ignored")
+        controller.sessions = SessionsFacade(store)
+        handler = SessionHandler(controller)
+        with caplog.at_level(logging.INFO, logger="core.handlers.session_handler"):
+            handler.restore_session_mappings()
+        assert not store._bulk_loaded
+        assert "Session restoration complete. Restored 1 session mappings." in caplog.messages
+        caplog.clear()
+        with caplog.at_level(logging.DEBUG, logger="core.handlers.session_handler"):
+            handler.restore_session_mappings()
+        assert "  - thread -> native (user slack::C1)" in caplog.messages
+        assert "Session restoration complete. Restored 1 session mappings." in caplog.messages
+
+
 def test_restore_session_mappings_logs_per_mapping_at_debug_and_summary_at_info(caplog) -> None:
     import logging
 

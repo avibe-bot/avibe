@@ -28,11 +28,12 @@ from config.workdirs import ensure_workdir
 from core.read_attribution import track_read_op
 from modules.agents.catalog import AGENT_BACKENDS, display_name_for_backend
 from config.v2_config import V2Config
-from config.v2_sessions import ActivePollInfo, SessionState
+from config.v2_sessions import ActivePollInfo, SessionState, is_legacy_session_mapping_key
 from config.v2_settings import _split_scoped_key
 from storage import assistant_history, loop_writers, message_revisions
 from storage import message_deliveries as delivery_store
 from storage.agent_session_rows import (
+    JSON_VALUE_PREFIX,
     SUPERSEDED_ANCHOR_INFIX,
     UNOWNED_SESSION_BACKENDS,
     create_agent_session_row,
@@ -2565,19 +2566,88 @@ class SQLiteSessionsService:
             ] = str(row["id"])
         return result
 
+    @staticmethod
+    def _session_mapping_rows():
+        return select(
+            agent_sessions.c.scope_id,
+            agent_sessions.c.agent_variant,
+            agent_sessions.c.session_anchor,
+            agent_sessions.c.native_session_id,
+            agent_sessions.c.metadata_json,
+            scopes.c.platform,
+            scopes.c.scope_type,
+            scopes.c.native_id,
+        ).join(scopes, scopes.c.id == agent_sessions.c.scope_id, isouter=True)
+
+    def has_legacy_session_mapping_keys(self) -> bool:
+        """Only inspect possible raw keys; a persisted row always contributes a mapping."""
+        # A resolved Scope always contributes '::'. Without one, only a
+        # nonempty bare scope_id can be legacy. A metadata override takes
+        # precedence even for a scoped Session. Keep unusual JSON (escaped
+        # keys, non-string values, etc.) on the canonical decoder's path.
+        scope_id = agent_sessions.c.scope_id
+        metadata = agent_sessions.c.metadata_json
+        key = "legacy_scope_key"
+        key_pos = func.instr(metadata, key)
+        override = func.json_extract(case((func.json_valid(metadata), metadata), else_="{}"), f"$.{key}")
+        # SQLite returns the first duplicate JSON key; Python takes the last.
+        repeated_key = func.instr(func.substr(metadata, key_pos + len(key)), key) > 0
+        possible_raw_key = or_(
+            and_(scope_id != "", func.instr(scope_id, "::") == 0),
+            func.instr(metadata, "\\u") > 0,
+            and_(
+                key_pos > 0,
+                or_(func.instr(override, "::") == 0, func.typeof(override) != "text", repeated_key),
+            ),
+        )
+        with self.engine.connect() as conn, conn.execute(self._session_mapping_rows().where(possible_raw_key)) as rows:
+            return any(
+                is_legacy_session_mapping_key(_legacy_scope_key(row), {row["agent_variant"]: {}})
+                for row in rows.mappings()
+            )
+
+    def count_agent_session_mappings(self, agent_name: str) -> int:
+        """Count string-valued mapping entries, not backend-owned Sessions."""
+        if not agent_name:
+            return 0
+        variant = agent_sessions.c.agent_variant
+        matches = variant.in_(("", "default")) if agent_name == "default" else variant == agent_name
+        anchor = agent_sessions.c.session_anchor
+        native = agent_sessions.c.native_session_id
+        # A unique anchor with an ordinary native id contributes exactly one.
+        # Only collisions (including scopeless rows) and encoded values need
+        # the legacy scope projection and last-row-wins decoding in Python.
+        unusual = or_(
+            func.substr(native, 1, len(JSON_VALUE_PREFIX)) == JSON_VALUE_PREFIX,
+            func.typeof(native) != "text",
+        )
+        with self.engine.connect() as conn:
+            # Both reads must see the same snapshot, even in sqlite3 legacy mode.
+            conn.exec_driver_sql("BEGIN")
+            total, distinct_anchors, has_unusual = conn.execute(
+                select(func.count(), func.count(anchor.distinct()), func.max(unusual)).where(matches)
+            ).one()
+            if total == distinct_anchors and not has_unusual:
+                return total
+            exceptional = unusual
+            if total != distinct_anchors:
+                collisions = select(anchor).where(matches).group_by(anchor).having(func.count() > 1)
+                exceptional = or_(unusual, anchor.in_(collisions))
+            rows = conn.execute(
+                self._session_mapping_rows()
+                .where(matches, exceptional)
+                .order_by(literal_column("agent_sessions.rowid"))
+            ).mappings()
+            strings = {}
+            for row in rows:
+                total -= 1
+                strings[_legacy_scope_key(row), row["session_anchor"]] = isinstance(
+                    decode_session_value(row["native_session_id"]), str
+                )
+            return total + sum(strings.values())
+
     def _load_session_mappings(self, conn: Connection) -> dict[str, dict[str, dict[str, Any]]]:
-        rows = conn.execute(
-            select(
-                agent_sessions.c.scope_id,
-                agent_sessions.c.agent_variant,
-                agent_sessions.c.session_anchor,
-                agent_sessions.c.native_session_id,
-                agent_sessions.c.metadata_json,
-                scopes.c.platform,
-                scopes.c.scope_type,
-                scopes.c.native_id,
-            ).join(scopes, scopes.c.id == agent_sessions.c.scope_id, isouter=True)
-        ).mappings()
+        rows = conn.execute(self._session_mapping_rows()).mappings()
         result: dict[str, dict[str, dict[str, Any]]] = {}
         for row in rows:
             scope_key = _legacy_scope_key(row)

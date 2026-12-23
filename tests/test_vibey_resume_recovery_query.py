@@ -320,7 +320,11 @@ def test_global_recovery_seeks_only_vibey_sessions(recovery_engine):
         plan = _recovery_query_plan(recovery_engine, agent._sessions_with_unconsumed_inputs)
         assert "SEARCH session_turns USING COVERING INDEX ix_session_turns_recovery_owner (backend=?)" in plan, plan
         assert "ix_messages_vibey_recovery_input (context_seq=? AND session_id=?)" in plan, plan
-        assert "SCAN messages" not in plan and "SCAN message_deliveries" not in plan, plan
+        assert "ix_messages_vibey_recovery_input (context_seq=? AND session_id>?)" in plan, plan
+        assert "ix_session_turns_recovery_owner (backend=? AND state=? AND session_id>?)" in plan, plan
+        assert "USE TEMP B-TREE" not in plan, plan
+        for table in ("messages", "message_deliveries", "session_turns"):
+            assert f"SCAN {table}" not in plan, plan
 
 
 def test_consumed_vibey_history_does_not_drive_input_recovery(recovery_engine):
@@ -377,6 +381,85 @@ def test_consumed_vibey_history_does_not_drive_input_recovery(recovery_engine):
     finally:
         event.remove(recovery_engine, "checkout", measure)
         event.remove(recovery_engine, "checkin", stop)
+
+
+def test_recovery_leaps_over_disjoint_history_and_keeps_boundary_matches(recovery_engine):
+    """Neither index can drive a linear walk, even when both have thousands of distinct Sessions."""
+    from storage.models import message_deliveries as deliveries, messages, session_turns
+
+    agent = _agent(recovery_engine)
+    assert agent._sessions_with_unconsumed_inputs() == []
+    ordinary = dict(author="user", source="user", message_type="user", text="pending")
+    _accepted_input(recovery_engine, _SESSION, 0, **ordinary)
+    with recovery_engine.begin() as conn:
+        conn.execute(messages.update().values(context_seq=1))
+        session, turn, delivery, message = [
+            dict(conn.execute(table.select()).mappings().one())
+            for table in (agent_sessions, session_turns, deliveries, messages)
+        ]
+    assert agent._sessions_with_unconsumed_inputs() == []
+
+    # Alternate blocks, not individual keys: one seek should skip a whole
+    # block. Include an overshoot in each direction and a match in two states.
+    with recovery_engine.begin() as conn:
+        for prefix, backend in (("b", "vibey"), ("c", "claude"), ("d", "vibey"), ("f", "codex")):
+            ids = [f"{prefix}-{i:04d}" for i in range(1000)]
+            conn.execute(agent_sessions.insert(), [
+                dict(session, id=s, agent_backend=backend, agent_variant=backend, session_anchor=s, native_session_id=s)
+                for s in ids
+            ])
+            conn.execute(session_turns.insert(), [
+                dict(turn, id=s, session_id=s, initial_delivery_id=s, start_attempt_id=s, backend=backend) for s in ids
+            ])
+            conn.execute(messages.insert(), [
+                dict(message, id=s, session_id=s, context_seq=1 if backend == "vibey" else None) for s in ids
+            ])
+            conn.execute(deliveries.insert(), [
+                dict(delivery, id=s, session_id=s, message_id=s, turn_id=s) for s in ids
+            ])
+        for s in ("a", "e", "g", "z"):
+            _insert_session(conn, s)
+    for s in ("a", "e", "z"):
+        _accepted_input(recovery_engine, s, 1, **ordinary)
+    _, overlap = _accepted_input(recovery_engine, "e", 2, **ordinary)
+    _, active = _accepted_input(recovery_engine, "g", 1, **ordinary)
+    with recovery_engine.begin() as conn:
+        conn.execute(session_turns.update().where(session_turns.c.id.in_([overlap, active])).values(
+            state="active", terminal_outcome=None, terminal_at=None, settled_by=None,
+        ))
+        conn.exec_driver_sql("ANALYZE")
+
+    # Only measure the actual statement, not pool setup or fixture writes.
+    with recovery_engine.connect() as conn:
+        db = conn.connection.driver_connection
+        ticks = 0
+
+        def tick():
+            nonlocal ticks
+            ticks += 1
+            return 0
+
+        db.set_progress_handler(tick, 100)
+        try:
+            assert agent._sessions_with_unconsumed_inputs(conn) == ["a", "e", "g", "z"]
+        finally:
+            db.set_progress_handler(None, 0)
+        assert 0 < ticks < 50, ticks  # <5,000 VM steps, not a probe per historical Session
+
+
+def test_recovery_candidates_share_one_checkout(recovery_engine):
+    _accepted_input(recovery_engine, _SESSION, 0, author="user", source="user", message_type="user", text="pending")
+    checkouts = []
+
+    def capture(db, *_):
+        checkouts.append(db)
+
+    event.listen(recovery_engine, "checkout", capture)
+    try:
+        assert _agent(recovery_engine)._recovery_candidates() == [_SESSION]
+    finally:
+        event.remove(recovery_engine, "checkout", capture)
+    assert len(checkouts) == 1
 
 
 def test_recovery_queries_seek_the_partial_index(recovery_engine) -> None:

@@ -33,7 +33,7 @@ import secrets
 import shutil
 import time
 import traceback
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -42,7 +42,7 @@ from typing import Any, AsyncIterator, Mapping, Optional, Sequence
 
 import httpx
 from sqlalchemy import and_, literal_column, or_, select, text as sql_text, union
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Connection, Engine
 
 from config import paths
 from core.agent_core.agent.events import (
@@ -800,9 +800,10 @@ class VibeyAgent(BaseAgent):
 
     def _recovery_candidates(self) -> list[str]:
         started = time.monotonic()
-        tails = self._sessions_with_open_tail()
-        inputs_started = time.monotonic()
-        inputs = self._sessions_with_unconsumed_inputs()
+        with self._engine.connect() as conn:
+            tails = self._sessions_with_open_tail(conn)
+            inputs_started = time.monotonic()
+            inputs = self._sessions_with_unconsumed_inputs(conn)
         logger.info(
             "Vibey recovery queries open_tail_ms=%d unconsumed_inputs_ms=%d",
             round((inputs_started - started) * 1000), round((time.monotonic() - inputs_started) * 1000),
@@ -917,7 +918,7 @@ class VibeyAgent(BaseAgent):
             """
         )
 
-    def _durable_recovery_sessions(self) -> set[str]:
+    def _durable_recovery_sessions(self, conn: Connection) -> set[str]:
         """Additional durable owners beyond the nonterminal Turns already loaded.
 
         The transcript check is exact, but it must not begin by walking all
@@ -927,20 +928,18 @@ class VibeyAgent(BaseAgent):
         Terminal interrupted Turns are considered only through the latest Session
         tail and only while that tail still has an unmatched tool call.
         """
-        with self._engine.connect() as conn:
-            started = time.monotonic()
-            candidates = set(conn.execute(self._durable_recovery_query()).scalars())
-            interrupted_started = time.monotonic()
-            candidates.update(conn.execute(self._unsettled_interrupted_sessions_query()).scalars())
-            logger.info(
-                "Vibey recovery queries delivery_run_ms=%d interrupted_ms=%d",
-                round((interrupted_started - started) * 1000), round((time.monotonic() - interrupted_started) * 1000),
-            )
+        started = time.monotonic()
+        candidates = set(conn.execute(self._durable_recovery_query()).scalars())
+        interrupted_started = time.monotonic()
+        candidates.update(conn.execute(self._unsettled_interrupted_sessions_query()).scalars())
+        logger.info(
+            "Vibey recovery queries delivery_run_ms=%d interrupted_ms=%d",
+            round((interrupted_started - started) * 1000), round((time.monotonic() - interrupted_started) * 1000),
+        )
         return {str(session_id) for session_id in candidates if session_id is not None}
 
-    def _durable_recovery_turns(self) -> dict[str, set[str]]:
-        with self._engine.connect() as conn:
-            rows = conn.execute(self._durable_recovery_turn_query(include_id=True)).all()
+    def _durable_recovery_turns(self, conn: Connection) -> dict[str, set[str]]:
+        rows = conn.execute(self._durable_recovery_turn_query(include_id=True)).all()
         turns: dict[str, set[str]] = {}
         for session_id, turn_id in rows:
             turns.setdefault(str(session_id), set()).add(str(turn_id))
@@ -2928,7 +2927,7 @@ class VibeyAgent(BaseAgent):
             seq = conn.execute(select(messages.c.context_seq).where(messages.c.id == message_id)).scalar()
         return seq is not None
 
-    def _sessions_with_open_tail(self) -> list[str]:
+    def _sessions_with_open_tail(self, conn: Connection | None = None) -> list[str]:
         """Find Sessions whose current transcript tail still owns an open call.
 
         The exact transcript check is intentionally downstream of durable-owner
@@ -2938,12 +2937,16 @@ class VibeyAgent(BaseAgent):
         """
         from sqlalchemy import func
 
+        if conn is None:
+            with self._engine.connect() as owned:
+                return self._sessions_with_open_tail(owned)
+
         started = time.monotonic()
-        durable_turns = self._durable_recovery_turns()
+        durable_turns = self._durable_recovery_turns(conn)
         live_done = time.monotonic()
         # The same rows own both the indexed lookup and the Session fallback
         # when a legacy response has no Turn metadata.
-        candidate_sessions = durable_turns.keys() | self._durable_recovery_sessions()
+        candidate_sessions = durable_turns.keys() | self._durable_recovery_sessions(conn)
         turn_ids = {turn_id for ids in durable_turns.values() for turn_id in ids}
         responses = []
         turn_started = time.monotonic()
@@ -2951,28 +2954,27 @@ class VibeyAgent(BaseAgent):
             # Keep this expression byte-identical to ix_messages_turn_id; SQLite
             # will otherwise fall back to the all-history transcript index.
             turn_id_expr = literal_column(f"({MESSAGE_TURN_ID_SQL})")
-            with self._engine.connect() as conn:
-                last_response = (
-                    select(turn_id_expr.label("turn_id"), func.max(messages.c.context_seq).label("seq"))
-                    .where(
-                        turn_id_expr.in_(turn_ids),
-                        messages.c.context_seq.is_not(None),
-                        messages.c.type.in_(RESPONSE_TYPES),
+            last_response = (
+                select(turn_id_expr.label("turn_id"), func.max(messages.c.context_seq).label("seq"))
+                .where(
+                    turn_id_expr.in_(turn_ids),
+                    messages.c.context_seq.is_not(None),
+                    messages.c.type.in_(RESPONSE_TYPES),
+                )
+                .group_by(turn_id_expr)
+                .subquery()
+            )
+            responses.extend(
+                conn.execute(
+                    select(messages.c.session_id, messages.c.context_seq, messages.c.content_json).join(
+                        last_response,
+                        and_(
+                            turn_id_expr == last_response.c.turn_id,
+                            messages.c.context_seq == last_response.c.seq,
+                        ),
                     )
-                    .group_by(turn_id_expr)
-                    .subquery()
-                )
-                responses.extend(
-                    conn.execute(
-                        select(messages.c.session_id, messages.c.context_seq, messages.c.content_json).join(
-                            last_response,
-                            and_(
-                                turn_id_expr == last_response.c.turn_id,
-                                messages.c.context_seq == last_response.c.seq,
-                            ),
-                        )
-                    ).all()
-                )
+                ).all()
+            )
 
         # Legacy rows predating the per-response Turn metadata still need the
         # session-based check. Restrict that fallback to durable Sessions for
@@ -2981,30 +2983,29 @@ class VibeyAgent(BaseAgent):
         seen_sessions = {str(session_id) for session_id, _seq, _raw in responses}
         legacy_sessions = candidate_sessions - seen_sessions
         if legacy_sessions:
-            with self._engine.connect() as conn:
-                # A grouped MAX still visits every response in a long Session.
-                # Drive one descending context seek per missing owner instead;
-                # the newest context row may be an input, not a response.
-                owners = func.json_each(json.dumps(sorted(legacy_sessions))).table_valued("value")
-                history = messages.alias("history")
-                latest_id = (
-                    select(history.c.id)
-                    .where(
-                        history.c.session_id == owners.c.value,
-                        history.c.context_seq.is_not(None),
-                        history.c.type.in_(RESPONSE_TYPES),
-                    )
-                    .order_by(history.c.context_seq.desc())
-                    .limit(1)
-                    .correlate(owners)
-                    .scalar_subquery()
+            # A grouped MAX still visits every response in a long Session.
+            # Drive one descending context seek per missing owner instead;
+            # the newest context row may be an input, not a response.
+            owners = func.json_each(json.dumps(sorted(legacy_sessions))).table_valued("value")
+            history = messages.alias("history")
+            latest_id = (
+                select(history.c.id)
+                .where(
+                    history.c.session_id == owners.c.value,
+                    history.c.context_seq.is_not(None),
+                    history.c.type.in_(RESPONSE_TYPES),
                 )
-                responses.extend(
-                    conn.execute(
-                        select(messages.c.session_id, messages.c.context_seq, messages.c.content_json)
-                        .select_from(owners.join(messages, messages.c.id == latest_id))
-                    ).all()
-                )
+                .order_by(history.c.context_seq.desc())
+                .limit(1)
+                .correlate(owners)
+                .scalar_subquery()
+            )
+            responses.extend(
+                conn.execute(
+                    select(messages.c.session_id, messages.c.context_seq, messages.c.content_json)
+                    .select_from(owners.join(messages, messages.c.id == latest_id))
+                ).all()
+            )
 
         results_started = time.monotonic()
         candidates = []
@@ -3016,14 +3017,13 @@ class VibeyAgent(BaseAgent):
             ]
             if not calls:
                 continue
-            with self._engine.connect() as conn:
-                settled = conn.execute(
-                    select(func.count()).select_from(agent_events).where(
-                        agent_events.c.session_id == session_id,
-                        agent_events.c.event_type == "tool_result",
-                        agent_events.c.context_seq > seq,
-                    )
-                ).scalar()
+            settled = conn.execute(
+                select(func.count()).select_from(agent_events).where(
+                    agent_events.c.session_id == session_id,
+                    agent_events.c.event_type == "tool_result",
+                    agent_events.c.context_seq > seq,
+                )
+            ).scalar()
             if settled < len(calls):
                 candidates.append(str(session_id))
 
@@ -3034,42 +3034,55 @@ class VibeyAgent(BaseAgent):
         )
         return sorted(candidates)
 
-    def _sessions_with_unconsumed_inputs(self) -> list[str]:
+    def _sessions_with_unconsumed_inputs(self, connection: Connection | None = None) -> list[str]:
         """Sessions with inputs accepted into a ``vibey`` Turn that no run consumed (T3)."""
-        with self._engine.connect() as conn:
+        # Leapfrog two sorted indexes, one cursor pair per Turn state. Each
+        # recursive row advances just the lagging cursor to the other's key;
+        # on equality emit a candidate and advance the owner strictly past it.
+        # A NULL on either side ends that state. Neither long consumed Vibey
+        # runs nor other backends' null-context inputs need individual probes.
+        with (self._engine.connect() if connection is None else nullcontext(connection)) as conn:
             rows = conn.execute(
                 sql_text(
-                    # Initial batches come from one Session's FIFO/request; steer
-                    # acceptance checks Turn ownership; both use that Session's
-                    # snapshot. Seek distinct (state, session_id) prefixes rather
-                    # than walking completed Turns or hydrating their deliveries.
-                    """with recursive states(state) as (
+                    f"""with recursive states(state) as (
                         select min(state) from session_turns indexed by ix_session_turns_recovery_owner
                         where backend = :backend
                         union all
                         select (select min(state) from session_turns indexed by ix_session_turns_recovery_owner
                                 where backend = :backend and state > states.state)
                         from states where state is not null
-                    ), owners(state, session_id) as (
+                    ), seeds(state, owner_id) as materialized (
                         select state, (select min(session_id) from session_turns indexed by ix_session_turns_recovery_owner
                                        where backend = :backend and state = states.state)
                         from states where state is not null
+                    ), leap(state, owner_id, input_id) as (
+                        select state, owner_id,
+                               (select min(session_id) from messages indexed by ix_messages_vibey_recovery_input
+                                where {VIBEY_RECOVERY_INPUT_PREDICATE} and session_id >= seeds.owner_id)
+                        from seeds
                         union all
-                        select state, (select min(session_id) from session_turns indexed by ix_session_turns_recovery_owner
-                                       where backend = :backend and state = owners.state
-                                       and session_id > owners.session_id)
-                        from owners where session_id is not null
-                    ), vibey_sessions as materialized (
-                        select distinct session_id from owners where session_id is not null
+                        select state,
+                               case when owner_id < input_id then
+                                   (select min(session_id) from session_turns indexed by ix_session_turns_recovery_owner
+                                    where backend = :backend and state = leap.state and session_id >= leap.input_id)
+                               when owner_id = input_id then
+                                   (select min(session_id) from session_turns indexed by ix_session_turns_recovery_owner
+                                    where backend = :backend and state = leap.state and session_id > leap.owner_id)
+                               else owner_id end,
+                               case when input_id < owner_id then
+                                   (select min(session_id) from messages indexed by ix_messages_vibey_recovery_input
+                                    where {VIBEY_RECOVERY_INPUT_PREDICATE} and session_id >= leap.owner_id)
+                               else input_id end
+                        from leap where owner_id is not null and input_id is not null
                     )
-                    select distinct messages.session_id from vibey_sessions """
-                    "cross join messages indexed by ix_messages_vibey_recovery_input "
-                    "on messages.session_id = vibey_sessions.session_id "
-                    "cross join message_deliveries on message_deliveries.message_id = messages.id "
-                    "cross join session_turns on session_turns.id = message_deliveries.turn_id "
-                    f"where {VIBEY_RECOVERY_INPUT_PREDICATE} "
-                    "and messages.session_id is not null "
-                    "and message_deliveries.state = 'accepted' and session_turns.backend = :backend"
+                    select owner_id from leap where owner_id = input_id and exists (
+                        select 1 from messages indexed by ix_messages_vibey_recovery_input
+                        cross join message_deliveries indexed by ix_message_deliveries_message
+                            on message_deliveries.message_id = messages.id
+                        cross join session_turns on session_turns.id = message_deliveries.turn_id
+                        where {VIBEY_RECOVERY_INPUT_PREDICATE} and messages.session_id = leap.owner_id
+                        and message_deliveries.state = 'accepted' and session_turns.backend = :backend
+                    )"""
                 ),
                 {"backend": BACKEND},
             ).scalars()

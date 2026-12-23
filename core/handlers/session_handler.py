@@ -3184,16 +3184,19 @@ class SessionHandler(BaseHandler):
         """Restore session mappings from settings on startup"""
         logger.info("Initializing session mappings from saved settings...")
 
-        session_state = self.sessions.get_all_session_mappings()
-
-        restored_count = 0
         debug_enabled = logger.isEnabledFor(logging.DEBUG)
-        for user_id, agent_map in session_state.items():
-            claude_map = agent_map.get("claude", {}) if isinstance(agent_map, dict) else {}
-            for thread_id, claude_session_id in claude_map.items():
-                if isinstance(claude_session_id, str):
-                    if debug_enabled:
-                        logger.debug("  - %s -> %s (user %s)", thread_id, claude_session_id, user_id)
-                    restored_count += 1
+        store = getattr(self.sessions, "sessions_store", self.sessions)
+        count = getattr(store, "count_agent_session_mappings", None)
+        if not debug_enabled and callable(count):
+            restored_count = count("claude")
+        else:
+            restored_count = 0
+            for user_id, agent_map in self.sessions.get_all_session_mappings().items():
+                claude_map = agent_map.get("claude", {}) if isinstance(agent_map, dict) else {}
+                for thread_id, claude_session_id in claude_map.items():
+                    if isinstance(claude_session_id, str):
+                        if debug_enabled:
+                            logger.debug("  - %s -> %s (user %s)", thread_id, claude_session_id, user_id)
+                        restored_count += 1
 
         logger.info("Session restoration complete. Restored %d session mappings.", restored_count)
