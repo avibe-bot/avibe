@@ -20,8 +20,7 @@ import {
 } from '../sessionRowLayout';
 import { TopicCount } from './TopicCount';
 import { TopicFace } from './TopicFace';
-import { TOPIC_LONG_PRESS_MS } from './TopicRow';
-import type { TopicMenuHandler } from './topicMenuTypes';
+import { TOPIC_LONG_PRESS_MS, type TopicMenuHandler } from './topicMenuTypes';
 
 const LONG_PRESS_MOVE_TOLERANCE_PX = 8;
 const TITLE_WIDTHS = ['w-[72%]', 'w-[52%]', 'w-[64%]', 'w-[44%]', 'w-[58%]'];
@@ -37,7 +36,6 @@ function SidebarTopicRenameEditor({
 }) {
   const { t } = useTranslation();
   const { renameSession } = useWorkbenchProjectsActions();
-  const commitOwnAction = useCommitOwnTopicAction();
   useHoldTopicList(true);
   const surfaceActiveRef = useLatestRef(useRouteSurfaceActive());
   const [draft, setDraft] = useState(topic.title ?? '');
@@ -56,9 +54,7 @@ function SidebarTopicRenameEditor({
     onDone?.();
     if (trimmed === (topic.title ?? '').trim()) return;
     try {
-      commitOwnAction();
       await renameSession(topic.project_id, topic.id, trimmed);
-      commitOwnAction();
     } catch {
       // apiFetch already surfaced the error toast.
     }

@@ -151,9 +151,7 @@ const SidebarTopicGroup = memo(function SidebarTopicGroup({
       setRenameDraft(project.display_name);
       return;
     }
-    commitOwnAction();
     await renameProject(project.id, trimmed);
-    commitOwnAction();
     setRenaming(false);
   };
 
@@ -469,10 +467,11 @@ export function SidebarTopics({
 
   const handleToggleProject = useCallback(
     (projectId: string) => {
-      hold.commitOwnAction();
+      // Opening/closing a Project is adopted per-group by `useHeldTopicTree`
+      // without disturbing waiting rows in the root or other Projects.
       topicList.toggle(projectId);
     },
-    [hold, topicList],
+    [topicList],
   );
 
   const handleReorderProjects = useCallback(
