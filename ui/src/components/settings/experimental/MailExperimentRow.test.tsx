@@ -466,6 +466,13 @@ describe('MailExperimentRow — pairing navigation & solved disappearance', () =
     await waitFor(() =>
       expect(screen.queryByText("The mail key can't be read right now. Avibe keeps trying. Letters are waiting.")).toBeNull(),
     );
+
+    // Stream reconnect (`onConnected`) recovers changes missed while disconnected.
+    current = makeState({ enabled: true, line: 'pair_again' });
+    act(() => {
+      for (const h of [...eventHandlers]) h.onConnected?.();
+    });
+    await screen.findByText('Pair this Avibe again to exchange letters with other Avibes.');
   });
 });
 

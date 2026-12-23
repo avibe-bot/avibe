@@ -282,6 +282,9 @@ export function useMailOwnState(owner: boolean): MailOwnStateController {
           onMailStateUpdated: () => {
             refresh();
           },
+          onConnected: () => {
+            refresh();
+          },
         })
       : undefined;
     return () => {
