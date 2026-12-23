@@ -56,15 +56,20 @@ function open(server: ReturnType<typeof topicServer>, reader = 'local', on = tru
     useEffect(() => { page.list = list; });
     return null;
   };
-  const app = (authorId: string) => (
+  const app = (authorId: string | null, topicList = on) => (
     <WorkbenchProjectsProvider>
-      <InstanceAuthorizationProvider session={{ remote: false, instance_kind: null, topic_list: on, author_id: authorId }}>
-        <Probe />
-      </InstanceAuthorizationProvider>
+      {authorId === null ? null : (
+        <InstanceAuthorizationProvider session={{ remote: false, instance_kind: null, topic_list: topicList, author_id: authorId || null }}>
+          <Probe />
+        </InstanceAuthorizationProvider>
+      )}
     </WorkbenchProjectsProvider>
   );
   const view = render(app(reader));
-  return Object.assign(page, { as: (other: string) => view.rerender(app(other)) });
+  return Object.assign(page, {
+    /** Another reader, or null for nobody: signed out. */
+    as: (other: string | null, topicList?: boolean) => view.rerender(app(other, topicList)),
+  });
 }
 
 const settle = (ms = 100) => act(async () => { await new Promise((resolve) => setTimeout(resolve, ms)); });
@@ -251,6 +256,58 @@ it('of one reader goes at once when another is named: projects, what was open, a
   expect(page.list.projects).toBeNull();
   expect(page.frames.at(-1)).toMatchObject({ projects: [], open: [], root: null, a: null });
   expect(server.asked()).toEqual(['list root:5']);
+});
+
+it.each([
+  ['after a sign-out', async (page: ReturnType<typeof open>) => { page.as(null); await settle(); page.as('remote:second'); }],
+  ['named while the switch was off, which then turns on', async (page: ReturnType<typeof open>) => {
+    page.as('remote:first', false);
+    await settle();
+    apiRef.current = Object.assign(apiRef.current as object, { getWorkbenchProjectsBootstrap: vi.fn(() => new Promise(() => undefined)) });
+    page.as('remote:second', false);
+    await settle();
+    page.as('remote:second', true);
+  }],
+  ['who comes with the switch turning on', async (page: ReturnType<typeof open>) => {
+    page.as('remote:first', false);
+    await settle();
+    page.as('remote:second', true);
+  }],
+])('of one reader, projects included, is not drawn for another %s', async (_when, change) => {
+  const server = fullServer();
+  const page = open(server, 'remote:first');
+  await settle();
+  expect(page.list.projects).toHaveLength(2);
+  act(() => page.list.toggle('a'));
+  await settle();
+  server.server.holding = true;
+  server.requests.length = 0;
+  await change(page);
+  await settle();
+  expect(page.list.projects).toBeNull();
+  // Nor asked for: what the first one had open stays the first one's.
+  expect(new Set(server.asked())).toEqual(new Set(['list root:5']));
+});
+
+it.each([
+  ['before', 100],
+  ['after', 0],
+])('reads a Project that was drawn from the device %s a list landed that was asked for before the reader was named', async (_when, wait) => {
+  const server = await visit();
+  server.requests.length = 0;
+  server.server.holding = true;
+  const page = open(server, '');
+  await settle();
+  expect(server.asked()).toEqual(['list root:5']);
+  server.answer('a11', 400, 'since then');
+  page.as('local');
+  await settle(wait);
+  act(() => server.requests[0].release());
+  await settle();
+  expect(page.frames.at(-1)).toMatchObject({ live: true, open: ['a'] });
+  act(() => { for (const request of server.requests) request.release(); });
+  await settle();
+  expect(page.frames.at(-1)!.a![0]).toBe('a11');
 });
 
 it('asks nothing for a list that is off when another reader is named', async () => {

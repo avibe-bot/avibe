@@ -453,6 +453,9 @@ export const keepProjects = (projects: readonly Pick<WorkbenchProject, 'id'>[]):
  *  said, so one that fails is simply gone and nothing has to be put back. */
 export function layMoves(state: TopicState, moves: ReadonlyMap<string, TopicPlace>): TopicState {
   let shown = state;
-  for (const [id, to] of moves) shown = moveTopic(id, { to })(shown);
+  for (const [id, to] of moves) {
+    // One the list does not know, or not any more, has nothing to draw or to count.
+    if (placeOf(shown, id) !== undefined) shown = moveTopic(id, { to })(shown);
+  }
   return shown;
 }

@@ -69,6 +69,8 @@ export interface TopicListHost {
    *  once the ones the reader left open are known. */
   openProjects(): Promise<string[]>;
   isOpen(projectId: string): boolean;
+  /** Whether the page has its own map of unread messages, the Inbox's. */
+  unreadKnown(): boolean;
   inTree(projectId: string): boolean;
   /** The list to draw: what the server said, and the moves to lay over it. */
   publish(state: TopicState, moves: ReadonlyMap<string, TopicPlace>): void;
@@ -86,6 +88,10 @@ type Move = { to: TopicPlace; confirmShared: boolean; settle: (result: MoveResul
 /** ``moved``: it is what the stream said of a chat's place. */
 type Kept = { at: number; change: TopicChange; counts: boolean; moved?: { id: string; to: TopicPlace } };
 
+/** ``timer``: the stream has told another place meanwhile, and at the end of the wait
+ *  the list is asked where the chat stands. */
+type Echo = { to: TopicPlace; until: number; timer: ReturnType<typeof setTimeout> | null };
+
 // Everything that belongs to one reader's list. An authorization change, a sign-out
 // or another reader replaces it whole: what is still under way then holds the old
 // one, finds it replaced, and changes nothing.
@@ -97,14 +103,11 @@ const freshList = () => ({
   reads: new Set<number>(),
   kept: [] as Kept[],
   /** Moves of this page the server has answered and the stream has not told yet. */
-  echoes: new Map<string, { to: TopicPlace; until: number }>(),
+  echoes: new Map<string, Echo>(),
   listRead: null as Promise<void> | null,
   listAgain: false,
   placeReads: new Set<string>(),
   rowReads: new Map<string, Promise<void>>(),
-  /** Moves answered after a newer read of the chat: still shown at their target until
-   *  the list has been read once more and says where the chat really stands. */
-  settling: new Map<string, TopicPlace>(),
   /** Chats this page has taken out and counted off, until the next whole answer. */
   left: new Set<string>(),
   /** Advanced each time the rows of a place are replaced or paged on. */
@@ -474,7 +477,6 @@ export function createTopicListSource() {
     group.stale && shows(key) && (key === answered || !list.placeReads.has(key)));
 
   const onActivity = (data: SessionActivity) => {
-    const mine = list;
     const id = data.session_id;
     const before = list.state;
     // Only a chat of this list brings its place; for a Project this reader may not
@@ -486,17 +488,16 @@ export function createTopicListSource() {
       const echo = list.echoes.get(id);
       if (echo && Date.now() < echo.until) {
         // The stream is still behind what the server answered this page: until it
-        // tells that very move, what it says of this chat's place is older.
-        if (listed && echo.to === place) list.echoes.delete(id);
-        else setTimeout(() => {
-          // That move was never told, so this was no older word: ask where things stand.
-          if (mine !== list || list.echoes.get(id) !== echo) return;
+        // tells that very move, what it says of this chat's place is older. If that
+        // move is never told, this was no older word, and the list is asked.
+        if (listed && echo.to === place) dropEcho(id);
+        else echo.timer ??= setTimeout(() => {
           list.echoes.delete(id);
           dueList();
         }, echo.until - Date.now());
         return;
       }
-      list.echoes.delete(id);
+      dropEcho(id);
       forgetStored(id);
       if (!listed) {
         gone(id, 'previous_project_id' in data ? data.previous_project_id : undefined);
@@ -505,6 +506,9 @@ export function createTopicListSource() {
       change(moveTopic(id, { from: data.previous_project_id, to: place, scopeId: data.scope_id ?? null }), {
         counts: true, moved: { id, to: place },
       });
+      // How many unread messages went with it is not known without its row; it matters
+      // while the numbers are the answer's own.
+      if (id in before.unreadPlaces && !heldRow(before, id) && !host.unreadKnown()) dueList();
       // It came from where the page holds no rows: read the one that arrived.
       if (known !== place && !heldRow(list.state, id)) isMissing(id, keyOf(place));
       return;
@@ -575,18 +579,28 @@ export function createTopicListSource() {
   // ── Moves ───────────────────────────────────────────────────────────────────
 
   const showMoves = () => {
-    list.shownMoves = new Map([...list.settling, ...[...list.moves].map(([id, { now, next }]) => [id, (next ?? now).to] as const)]);
+    list.shownMoves = new Map([...list.moves].map(([id, { now, next }]) => [id, (next ?? now).to]));
     host.publish(list.state, list.shownMoves);
+  };
+
+  const dropEcho = (id: string) => {
+    const timer = list.echoes.get(id)?.timer;
+    if (timer) clearTimeout(timer);
+    list.echoes.delete(id);
+  };
+
+  const dropEchoes = () => {
+    for (const id of [...list.echoes.keys()]) dropEcho(id);
   };
 
   const sendMove = async (id: string, move: Move): Promise<void> => {
     const mine = list;
     const read = beginRead();
     let result: MoveResult;
-    let row: TopicRowData | null = null;
     try {
-      row = await host.api().moveSession(id, move.to, { confirmShared: move.confirmShared });
+      const row = await host.api().moveSession(id, move.to, { confirmShared: move.confirmShared });
       result = 'moved';
+      if (mine === list) await takeMove(id, move.to, row, read);
     } catch (error) {
       const code = (error as { code?: unknown } | null)?.code;
       result = code === PROJECT_SHARED ? 'ask-shared' : 'failed';
@@ -599,60 +613,52 @@ export function createTopicListSource() {
       mine.moves.get(id)?.next?.settle('failed');
       return;
     }
-    // A read asked for later has answered already. It may be from before this move or
-    // from after another one, or an archive, that followed it: nothing here can tell.
-    const unsure = row !== null && (!list.reads.has(read) || chatOvertaken(id, read) || placeOvertaken(keyOf(move.to), read));
-    if (row && !unsure) accept(id, move.to, row, read);
     endRead(read);
     const next = list.moves.get(id)?.next ?? null;
-    if (next && (unsure || placeOf(list.state, id) !== next.to)) {
+    if (next && placeOf(list.state, id) !== next.to) {
       list.moves.set(id, { now: next, next: null });
       showMoves();
       move.settle(result);
       return sendMove(id, next);
     }
     list.moves.delete(id);
-    if (row && unsure) void askWhere(id, row);
     showMoves();
     move.settle(result);
     next?.settle('moved');
   };
 
-  /** Take in where the server has put a chat, with its row. */
-  const accept = (id: string, to: TopicPlace, row: TopicRowData, read: number) => {
+  /** Take in where the server has put a chat, with its row. A read asked for later may
+   *  have answered already, from before this move or from after what followed it (another
+   *  move, an archive), and nothing here can tell. The move is not over then: it is
+   *  drawn as before, and its successor waits, until the list has been read once more. */
+  const takeMove = async (id: string, to: TopicPlace, row: TopicRowData, read: number): Promise<void> => {
+    const mine = list;
+    if (!list.reads.has(read) || chatOvertaken(id, read) || placeOvertaken(keyOf(to), read)) {
+      const { listSaid } = list;
+      await readList();
+      // The read did not come through: then this answer is the best that is known.
+      if (mine === list && list.listSaid === listSaid) {
+        change(heldRow(list.state, id) ? moveTopic(id, { to, scopeId: row.scope_id }) : putTopic(row), { counts: true });
+      }
+      return;
+    }
     // The stream told of this move already, or it will; whatever it said of the chat's
     // place before that is from before this answer.
     const told = list.kept.filter((entry) => entry.at > read && entry.moved?.id === id && entry.moved.to === to).at(-1);
     if (!told) {
-      const now = Date.now();
-      list.echoes = new Map([...list.echoes].filter(([, echo]) => echo.until > now));
-      list.echoes.set(id, { to, until: now + ECHO_WAIT_MS });
+      dropEcho(id);
+      for (const [other, echo] of [...list.echoes]) if (echo.until <= Date.now()) dropEcho(other);
+      list.echoes.set(id, { to, until: Date.now() + ECHO_WAIT_MS, timer: null });
     }
     saysOf(read, null, [id]);
     change(sinceRead(read, putTopic(row), (entry) => entry.moved?.id !== id || (!!told && entry.at > told.at)), { counts: true });
-  };
-
-  /** Read the list for a chat whose move was answered too late to know. It is shown at
-   *  its target until then; if the read fails, that is the best that is known. */
-  const askWhere = async (id: string, row: TopicRowData) => {
-    const mine = list;
-    const { listSaid } = list;
-    list.settling.set(id, row.project_id);
-    await readList();
-    if (mine !== list) return;
-    list.settling.delete(id);
-    if (list.listSaid === listSaid) {
-      const to = row.project_id;
-      change(heldRow(list.state, id) ? moveTopic(id, { to, scopeId: row.scope_id }) : putTopic(row), { counts: true });
-    }
-    showMoves();
   };
 
   /** Move a chat: drawn at once, sent one after the other, and the last word for a
    *  chat is where it ends up. */
   const move = (id: string, to: TopicPlace, { confirmShared = false }: { confirmShared?: boolean } = {}): Promise<MoveResult> => {
     const under = list.moves.get(id);
-    if (!under && !list.settling.has(id) && placeOf(list.state, id) === to) return Promise.resolve('moved');
+    if (!under && placeOf(list.state, id) === to) return Promise.resolve('moved');
     return new Promise((settle) => {
       const asked: Move = { to, confirmShared, settle };
       if (under) {
@@ -735,6 +741,7 @@ export function createTopicListSource() {
 
   const discard = () => {
     clearDue();
+    dropEchoes();
     if (list.storeTimer !== null) clearTimeout(list.storeTimer);
     const had = list;
     list = freshList();
@@ -782,9 +789,7 @@ export function createTopicListSource() {
 
     /** The stream is new, or back: what it told before is told, and what it did not is
      *  not coming, the echo of a move included. */
-    reconnected() {
-      list.echoes.clear();
-    },
+    reconnected: dropEchoes,
 
     /** Now, as reads are dated; and whether an answer asked for since has had this
      *  chat's row, for a read of the chat that does not go through here. */
@@ -810,6 +815,7 @@ export function createTopicListSource() {
     /** The page goes away: nothing may fire after it. */
     dispose() {
       clearDue();
+      dropEchoes();
       if (list.storeTimer !== null) store();
     },
   };

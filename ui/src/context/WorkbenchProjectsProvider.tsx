@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { useApi } from './ApiContext';
 import { useToast } from './ToastContext';
+import { WorkbenchInboxStoreContext } from './WorkbenchInboxContext';
 import type { ProjectDefaultAgent, WorkbenchProject, WorkbenchSession, WorkbenchSessionCreate } from './ApiContext';
 import {
   WorkbenchProjectsActionsContext,
@@ -259,6 +260,7 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
   const [topicsOn, setTopicsOn] = useState(isTopicListOn);
   if (!topicsOn) sessionsRef.current = sessions;
   const { source: topics, shown: shownTopics, draw: drawTopics } = useTopicListStore();
+  const inboxStore = useContext(WorkbenchInboxStoreContext);
   // Projects whose topics are on screen by themselves, whether or not they are open in
   // the list (``useTopicList({ place })``), by how many surfaces show them.
   const placesOnScreenRef = useRef(new Map<string, number>());
@@ -415,7 +417,12 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
   /** The rows of projects opened by something other than a click: the stored ones, or
    *  a skeleton while the read that opened them is out. */
   const drawOpenedRows = useCallback((projectIds: readonly string[]) => {
-    const unloaded = projectIds.filter((projectId) => !sessionsRef.current[projectId]?.sessions && !paintCachedWindow(projectId));
+    const missing = projectIds.filter((projectId) => !sessionsRef.current[projectId]?.sessions);
+    const unloaded = missing.filter((projectId) => !paintCachedWindow(projectId));
+    // The list's read can be from before the reader was named, and then it did not ask for
+    // these: with the topic list on, drawn rows are owed a read of their own like missing
+    // ones, until an answer has brought them (``listRead``).
+    if (isTopicListOn()) for (const projectId of missing) restoredUnloadedRef.current.add(projectId);
     if (unloaded.length === 0) return;
     for (const projectId of unloaded) restoredUnloadedRef.current.add(projectId);
     if (isTopicListOn()) {
@@ -655,7 +662,20 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
     )?.[0] ?? null;
   }, []);
 
-  const applyProjectsSnapshot = useCallback((nextProjects: WorkbenchProject[]) => {
+  // Whose projects are held, as of the read that brought them; null until a reader is
+  // named. Unlike the topics' reader it outlives a sign-out and a turn of the switch,
+  // because the projects do.
+  const projectsReaderRef = useRef<string | null>(null);
+  const forgetProjects = useCallback(() => {
+    commitProjects(null, { confirmed: null });
+    setPaintedSnapshot(null);
+    liveProjectIdsRef.current = null;
+    projectsReaderRef.current = null;
+    setProjectsError(null);
+  }, [commitProjects, setPaintedSnapshot]);
+
+  const applyProjectsSnapshot = useCallback((nextProjects: WorkbenchProject[], reader: string | null) => {
+    projectsReaderRef.current = reader;
     const accessibleIds = new Set(nextProjects.map((project) => project.id));
     // A live answer replaces the whole list, painted rows included, and ends the
     // local snapshot's part in this document.
@@ -866,6 +886,7 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
       return;
     }
     bootstrapReadInFlightRef.current = true;
+    const reader = getLocalSnapshotPrincipal();
     // The list this read commits opens what the reader left open, so it waits for
     // that set (see ``restoreExpansion``).
     const restoring = pendingExpansion();
@@ -885,7 +906,7 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
         ? { cache: options?.cache, projectIds: open, status: 'active', limit: SESSIONS_PAGE_SIZE }
         : { cache: options?.cache });
       const projectsCurrent = readOwnershipRef.current.isCurrent(read, 'projects');
-      if (projectsCurrent) applyProjectsSnapshot(result.projects);
+      if (projectsCurrent) applyProjectsSnapshot(result.projects, reader);
       if (!readOwnershipRef.current.isCurrent(read, 'projects-bootstrap')) {
         retryAfterMutation();
         return;
@@ -1059,6 +1080,7 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
       return;
     }
     bootstrapReadInFlightRef.current = true;
+    const reader = getLocalSnapshotPrincipal();
     const restoring = pendingExpansion();
     if (restoring) await restoring;
     const retryAfterInvalidation = (read: WorkbenchSessionReadStamp) => {
@@ -1092,7 +1114,7 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
       if (groups.length === 0) {
         if (!canIssueRead('revalidation')) return;
         const result = await api.getWorkbenchProjectsBootstrap({ cache: false });
-        if (readOwnershipRef.current.isCurrent(read, 'projects')) applyProjectsSnapshot(result.projects);
+        if (readOwnershipRef.current.isCurrent(read, 'projects')) applyProjectsSnapshot(result.projects, reader);
       } else {
         let nextProjects: WorkbenchProject[] | null = null;
         const pages: Record<string, { sessions: WorkbenchSession[]; next_before_id: string | null }> = {};
@@ -1126,7 +1148,7 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
           }
         }
         if (readOwnershipRef.current.isCurrent(read, 'projects') && nextProjects) {
-          applyProjectsSnapshot(nextProjects);
+          applyProjectsSnapshot(nextProjects, reader);
         }
         const currentPages = Object.fromEntries(
           Object.entries(pages).filter(([projectId]) =>
@@ -1172,12 +1194,13 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
       return [...new Set([...expandedRef.current, ...placesOnScreenRef.current.keys(), ...stored])];
     },
     isOpen: (projectId) => expandedRef.current.has(projectId) || placesOnScreenRef.current.has(projectId),
+    unreadKnown: () => inboxStore?.getSnapshot().unreadLoaded === true,
     inTree: projectIsInTree,
     projects: {
       begin: () => readOwnershipRef.current.beginRead('projects'),
       accept: (stamp, listed) => {
         if (!readOwnershipRef.current.isCurrent(stamp as WorkbenchSessionReadStamp, 'projects')) return false;
-        applyProjectsSnapshot(listed);
+        applyProjectsSnapshot(listed, getLocalSnapshotPrincipal());
         return true;
       },
     },
@@ -1186,7 +1209,8 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
       // What the answer brought is not owed any more; after a failure the list's own
       // retry reads everything.
       for (const projectId of [...restoredUnloadedRef.current]) {
-        if (error !== null || sessionsRef.current[projectId]?.sessions) restoredUnloadedRef.current.delete(projectId);
+        const { sessions: rows, painted } = topics.state().groups[projectId] ?? {};
+        if (error !== null || (rows && !painted)) restoredUnloadedRef.current.delete(projectId);
       }
       loadRestoredWindows();
     },
@@ -1257,6 +1281,9 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
       clearAgentActivityReconcileTimer();
       // The next list brings the open projects' rows with it, as the first one does.
       liveProjectIdsRef.current = null;
+      // Projects kept from another reader, or from before anyone is named, are not drawn
+      // as this list's.
+      if (on && projectsReaderRef.current !== null && projectsReaderRef.current !== getLocalSnapshotPrincipal()) forgetProjects();
       treeInitialFetched.current = false;
       if (!read || !isActive()) return;
       drawOpenedRows(open);
@@ -1264,7 +1291,7 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
     };
     turnOver();
     return subscribeTopicListSwitch(turnOver);
-  }, [acceptProjectsMutation, acceptSessionMutation, clearAgentActivityReconcileTimer, drawOpenedRows, isActive, readTreeForActiveConsumer, topics]);
+  }, [acceptProjectsMutation, acceptSessionMutation, clearAgentActivityReconcileTimer, drawOpenedRows, forgetProjects, isActive, readTreeForActiveConsumer, topics]);
 
   // Paint the last known list while the first live bootstrap is in flight. Only
   // for a document that reads the tree (the same demand that starts the
@@ -1343,6 +1370,7 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
       if (painted.length === 0 && !storedAny) return;
       const listed = new Set(painted.map((project) => project.id));
       setPaintedSnapshot({ principal, ids: listed });
+      projectsReaderRef.current = principal;
       commitProjects(painted);
       restoreExpansion(listed, { live: false });
       // A bootstrap in flight asked for these windows and reads what it left out
@@ -1365,13 +1393,15 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
       }
       // Another reader's topics go as well, with their projects, live ones included.
       // Then the new reader's list is read: last, so that it asks for nothing of theirs.
-      if (isTopicListOn() && principal && topics.dropForReader(principal)) {
-        commitProjects(null, { confirmed: null });
-        setPaintedSnapshot(null);
-        liveProjectIdsRef.current = null;
-        setProjectsError(null);
-        if (isActive()) void topics.readList();
+      if (isTopicListOn() && principal) {
+        const otherTopics = topics.dropForReader(principal);
+        const otherProjects = projectsReaderRef.current !== null && projectsReaderRef.current !== principal;
+        if (otherTopics || otherProjects) {
+          forgetProjects();
+          if (isActive()) void topics.readList();
+        }
       }
+      if (principal) projectsReaderRef.current ??= principal;
       void seed(principal);
     });
     return () => {
@@ -1379,7 +1409,7 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
       seedSnapshotRef.current = () => {};
       unsubscribe();
     };
-  }, [commitProjects, forgetSessionsOfUnlistedProjects, isActive, loadRestoredWindows, pendingExpansion, restoreExpansion, setPaintedSnapshot, topics]);
+  }, [commitProjects, forgetProjects, forgetSessionsOfUnlistedProjects, isActive, loadRestoredWindows, pendingExpansion, restoreExpansion, setPaintedSnapshot, topics]);
 
   // Every change to what is open is stored at once, so a reload cannot lose a
   // toggle: an expand, a collapse, a project a new Session opened, or one that

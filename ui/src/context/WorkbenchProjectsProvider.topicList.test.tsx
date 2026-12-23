@@ -828,6 +828,7 @@ describe('moving a topic', () => {
     await pass();
     // Not known yet: a chat the list still has stays where he put it until it says so.
     expect(where(page, 'a002')).toEqual(meanwhile);
+    expect(page.list.group('b').total).toBe(1 + meanwhile.length);
     server.server.holding = false;
     act(() => { for (const request of server.requests) request.release(); });
     await pass(SETTLED);
@@ -854,13 +855,82 @@ describe('moving a topic', () => {
     expect([page.list.group('a').total, page.list.group('b').total]).toEqual([1, 2]);
   });
 
+  describe('whose first answer came after a newer read, followed by another move', () => {
+    /** The first move is answered, and the list it waits for is being read. */
+    const unsure = async () => {
+      const opened = await twoOpen();
+      const { server, page } = opened;
+      const results: unknown[] = [];
+      server.server.holding = true;
+      act(() => { void page.list.move('a002', 'b').then((value) => results.push(value)); });
+      server.chats.get('a002')!.place = 'a';
+      act(() => server.tell((to) => to.onConnected?.()));
+      await pass();
+      server.chats.get('a002')!.place = 'b';
+      act(() => server.requests[1].release());
+      await pass();
+      return { ...opened, results };
+    };
+    const letGo = async (server: Server) => {
+      server.server.holding = false;
+      act(() => { for (const request of server.requests) request.release(); });
+      await pass(SETTLED);
+    };
+
+    it('ends where the second one said, though the list cannot be read', async () => {
+      const { server, page, results } = await unsure();
+      act(() => server.requests[0].release());
+      await pass();
+      // He decides again while the page is asking; the asking fails, the move does not.
+      act(() => { void page.list.move('a002', null).then((value) => results.push(value)); });
+      expect(where(page, 'a002')).toEqual([null]);
+      expect(results).toEqual([]);
+      const list = server.requests.at(-1)!;
+      expect(list.what).toBe('list');
+      server.failNext(list, new Error('no network'));
+      await letGo(server);
+      expect(server.chats.get('a002')!.place).toBeNull();
+      expect(where(page, 'a002')).toEqual([null]);
+      expect([null, 'a', 'b'].map((place) => page.list.group(place).total)).toEqual([1, 1, 1]);
+      expect(results).toEqual(['moved', 'moved']);
+    });
+
+    it.each([
+      ['is asked about', () => 'ask-shared', (server: Server) => { server.shared.add('c'); server.server.projects.push('c'); }],
+      ['is refused', () => 'failed', () => undefined],
+    ])('stands where the first one put it when the second %s', async (_what, answer, prepare) => {
+      const { server, page, results } = await unsure();
+      prepare(server);
+      act(() => { void page.list.move('a002', 'c').then((value) => results.push(value)); });
+      await letGo(server);
+      expect(results).toEqual(['moved', answer()]);
+      expect(where(page, 'a002')).toEqual(['b']);
+      expect([page.list.group('a').total, page.list.group('b').total]).toEqual([1, 2]);
+    });
+
+    it('leaves nothing behind when another reader comes meanwhile', async () => {
+      const { server, page, results } = await unsure();
+      act(() => server.requests[0].release());
+      await pass();
+      server.chats.clear();
+      act(() => server.tell((to) => to.onAuthorizationChanged?.({})));
+      await letGo(server);
+      expect(results).toEqual(['moved']);
+      expect([ids(page, null), page.list.group('b').total]).toEqual([[], 0]);
+    });
+  });
+
   it('asks where a chat stands when the word of its own move never came', async () => {
     const { server, page } = await twoOpen();
     act(() => { void page.list.move('a002', 'b'); });
     await pass();
+    const timers = vi.getTimerCount();
     act(server.movedElsewhere('a002', null));
-    // Perhaps older than his own move: not taken yet.
+    act(server.movedElsewhere('a002', 'a'));
+    act(server.movedElsewhere('a002', null));
+    // Perhaps older than his own move: not taken yet, and waited for once.
     expect(where(page, 'a002')).toEqual(['b']);
+    expect(vi.getTimerCount()).toBe(timers + 1);
     await pass(15_000);
     expect(where(page, 'a002')).toEqual([null]);
     expect(server.asked()).toEqual(['move a002 b', 'list root:5 a:8 b:8']);
@@ -928,7 +998,8 @@ describe('unread messages are counted once', () => {
     act(server.movedElsewhere('b1', 'a'));
     await pass(SETTLED);
     expect(ids(page, 'a')).toContain('b1');
-    expect(page.unread.all()).toBe(5);
+    expect([page.unread.of('b1'), ...placesOf(page), page.unread.all()]).toEqual([5, 0, 5, 0, 5]);
+    expect(server.asked()).toEqual(['list root:5 a:8']);
   });
 
   it('are not taken off the rest for a row that is still drawn where its chat stood', async () => {
