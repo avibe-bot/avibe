@@ -26,7 +26,8 @@ import { useTopicUnread } from '@/lib/topicList/useTopicUnread';
 import { SkeletonHandoverRows } from '../listSkeletons';
 import { TopicCount } from './TopicCount';
 import { TopicRow, TopicRowsSkeleton } from './TopicRow';
-import { TopicRowMenu, hasTopicRowMenuActions } from './TopicRowMenu';
+import { TopicRowMenu } from './TopicRowMenu';
+import { hasTopicRowMenuActions } from './topicMenuPolicy';
 import type { TopicMenuHandler, TopicMenuMode } from './topicMenuTypes';
 
 export interface TopicsPlacePageProps {
@@ -45,7 +46,7 @@ function TopicsPlaceContent({
 }: TopicsPlacePageProps & { place: TopicPlace }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
-  const topicList = useTopicList();
+  const topicList = useTopicList({ place });
   const unread = useTopicUnread();
   const sentinelRef = useRef<HTMLDivElement | null>(null);
   const [menuState, setMenuState] = useState<{
@@ -105,27 +106,14 @@ function TopicsPlaceContent({
     rows: liveGroup.rows,
     total: liveGroup.total,
     hasMore: liveGroup.hasMore,
+    loadingMore: liveGroup.loadingMore,
     showAll: liveGroup.hasMore,
   });
 
   const project = place === null ? null : (topicList.projects ?? []).find((p) => p.id === place) ?? null;
-  const placeReady = place === null || project !== null;
   const projectMissing = place !== null && topicList.projectsLoaded && project === null;
-
-  // Load initial rows once the place exists in the project tree (e.g. direct navigation
-  // to `/topics/:projectId` for a closed Project in a fresh document).
-  const initialRequestedRef = useRef(false);
-  useEffect(() => {
-    initialRequestedRef.current = false;
-  }, [place]);
-
-  useEffect(() => {
-    if (!placeReady) return;
-    if (liveGroup.rows === null && !liveGroup.loading && !liveGroup.error && !initialRequestedRef.current) {
-      initialRequestedRef.current = true;
-      topicList.reload(place);
-    }
-  }, [liveGroup.error, liveGroup.loading, liveGroup.rows, place, placeReady, topicList]);
+  const treeError = place !== null && !project && Boolean(topicList.projectsError);
+  const hasError = liveGroup.error || treeError;
 
   const autoPagingRef = useRef({ inFlight: false, rowCount: 0, paused: false });
   const prevLoadingMoreRef = useRef(liveGroup.loadingMore);
@@ -188,7 +176,7 @@ function TopicsPlaceContent({
   const rows = held.rows ?? [];
   const shownIds = rows.map((row) => row.id);
   const moreUnread = liveGroup.hasMore ? unread.beyond(place, shownIds) : 0;
-  const rowsLoading = !projectMissing && (liveGroup.loading || held.rows === null) && rows.length === 0 && !liveGroup.error;
+  const rowsLoading = !projectMissing && !hasError && (liveGroup.loading || held.rows === null) && rows.length === 0;
   const flipIds = rows.map((row) => row.id);
   const flipGroup = `${place ?? 'root'}:${rowsLoading ? 'loading' : 'ready'}`;
 
@@ -211,10 +199,10 @@ function TopicsPlaceContent({
           <div className="flex flex-col gap-0.5 px-2 py-2">
             {rowsLoading && <TopicRowsSkeleton rows={6} />}
 
-            {liveGroup.error && rows.length === 0 && !rowsLoading && (
+            {hasError && rows.length === 0 && !rowsLoading && (
               <button
                 type="button"
-                onClick={() => topicList.reload(place)}
+                onClick={() => topicList.reload(treeError ? null : place)}
                 className="flex items-center justify-center gap-2 rounded-lg px-3 py-6 text-[13px] text-muted transition hover:text-foreground"
               >
                 <RotateCw className="size-3.5" />
@@ -222,7 +210,7 @@ function TopicsPlaceContent({
               </button>
             )}
 
-            {(held.rows !== null || projectMissing) && rows.length === 0 && !liveGroup.loading && !liveGroup.error && (
+            {(held.rows !== null || projectMissing) && rows.length === 0 && !liveGroup.loading && !hasError && (
               <div className="px-3 py-6 text-center text-[13px] text-muted">{t('projects.noSessions')}</div>
             )}
 

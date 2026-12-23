@@ -9,26 +9,18 @@ import { Popover, PopoverAnchor, PopoverContent } from '@/components/ui/popover'
 import type { WorkbenchProject } from '@/context/ApiContext';
 import { useCommitOwnTopicAction, useHoldTopicList } from '@/lib/topicList/heldOrder';
 import type { TopicList, TopicPlace, TopicRowData } from '@/lib/topicList/types';
+import { useLatestRef } from '@/lib/useLatestRef';
 import type { SessionActionDescriptor } from '../sessionActions';
 import { isSessionReadOnly } from '../sessionArchived';
 import { useSessionActions } from '../useSessionActions';
 import { MovePlacesList } from './MovePlacesList';
 import { MoveSharedConfirmDialog } from './MoveSharedConfirmDialog';
 import { TopicFace } from './TopicFace';
+import { hasTopicRowMenuActions } from './topicMenuPolicy';
 import type { TopicMenuHandler, TopicMenuMode } from './topicMenuTypes';
 import { useSheetBackClose } from './useSheetBackClose';
 
 export type { TopicMenuHandler, TopicMenuMode };
-
-/**
- * Whether opening a row menu for `topic` will have at least one actionable entry.
- * Callers can check this before opening, and `TopicRowMenu` also enforces it so an
- * empty menu can never hold the list or push a sheet history entry.
- */
-export function hasTopicRowMenuActions(topic: TopicRowData | null): boolean {
-  if (!topic || isSessionReadOnly(topic)) return false;
-  return Boolean(topic.capabilities.can_move || topic.capabilities.can_edit);
-}
 
 export interface TopicRowMenuProps {
   /** Active topic whose menu is open, or null when closed. */
@@ -99,7 +91,7 @@ export const TopicRowMenu: React.FC<TopicRowMenuProps> = (props) => {
   }, [commitOwnAction, onOwnAction]);
 
   if (!topic || !canOpen) return null;
-  return <TopicRowMenuSession {...props} topic={topic} onOwnAction={handleOwnAction} />;
+  return <TopicRowMenuSession key={topic.id} {...props} topic={topic} onOwnAction={handleOwnAction} />;
 };
 
 const TopicRowMenuSession: React.FC<TopicRowMenuProps & { topic: TopicRowData }> = ({
@@ -123,9 +115,8 @@ const TopicRowMenuSession: React.FC<TopicRowMenuProps & { topic: TopicRowData }>
   const mountedRef = useRef(true);
   const suppressFocusReturnRef = useRef(false);
   const archiveTriggeredRef = useRef(false);
-  const actionButtonsRef = useRef<Array<HTMLButtonElement | null>>([]);
-  const anchorRef = useRef<HTMLElement | null>(anchorEl);
-  anchorRef.current = anchorEl;
+  const anchorRef = useLatestRef(anchorEl);
+  const onOwnActionRef = useLatestRef(onOwnAction);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -133,16 +124,6 @@ const TopicRowMenuSession: React.FC<TopicRowMenuProps & { topic: TopicRowData }>
       mountedRef.current = false;
     };
   }, []);
-
-  // Reset step when opening on a different topic.
-  useEffect(() => {
-    setStep('actions');
-    setPendingShared(null);
-    setMoving(false);
-    movingRef.current = false;
-    suppressFocusReturnRef.current = false;
-    archiveTriggeredRef.current = false;
-  }, [topic.id]);
 
   const restoreFocusToRow = useCallback(() => {
     if (suppressFocusReturnRef.current) {
@@ -158,7 +139,7 @@ const TopicRowMenuSession: React.FC<TopicRowMenuProps & { topic: TopicRowData }>
           : null;
       if (!focusedDialog && target.isConnected) target.focus();
     });
-  }, []);
+  }, [anchorRef]);
 
   const closeMenu = useCallback(
     (options?: { suppressFocusReturn?: boolean }) => {
@@ -187,14 +168,11 @@ const TopicRowMenuSession: React.FC<TopicRowMenuProps & { topic: TopicRowData }>
     onClose();
   }, [onArchived, onClose, onOwnAction, topic]);
 
-  const onOwnActionRef = useRef(onOwnAction);
-  onOwnActionRef.current = onOwnAction;
-
   const handleSessionPatched = useCallback(() => {
     // Re-sync held order after async writes (e.g. setSessionPinned) commit,
     // even if the menu closed before the network call finished.
     onOwnActionRef.current?.();
-  }, []);
+  }, [onOwnActionRef]);
 
   const { actions: sessionActions, archiveDialog } = useSessionActions({
     session: topic,
@@ -233,7 +211,7 @@ const TopicRowMenuSession: React.FC<TopicRowMenuProps & { topic: TopicRowData }>
         group: 'organize',
         icon: FolderInput,
         label: t('topics.menu.move'),
-        onSelect: () => setStep('move'),
+        onSelect: () => undefined,
       });
     }
     const byId = new Map(sessionActions.map((action) => [action.id, action]));
@@ -241,37 +219,40 @@ const TopicRowMenuSession: React.FC<TopicRowMenuProps & { topic: TopicRowData }>
     const pin = byId.get('pin');
     const archive = byId.get('archive');
 
-    if (rename) {
-      entries.push({
-        ...rename,
-        onSelect: () => {
-          suppressFocusReturnRef.current = true;
-          rename.onSelect();
-          onClose();
-        },
-      });
-    }
-    if (pin) {
-      entries.push({
-        ...pin,
-        onSelect: () => {
-          onOwnAction?.();
-          pin.onSelect();
-          closeMenu();
-        },
-      });
-    }
-    if (archive) {
-      entries.push({
-        ...archive,
-        onSelect: () => {
-          setStep('archive');
-          archive.onSelect();
-        },
-      });
-    }
+    if (rename) entries.push(rename);
+    if (pin) entries.push(pin);
+    if (archive) entries.push(archive);
     return entries;
-  }, [closeMenu, onClose, onOwnAction, sessionActions, t, topic]);
+  }, [sessionActions, t, topic]);
+
+  const handleSelectAction = useCallback(
+    (entry: SessionActionDescriptor) => {
+      if (entry.disabled) return;
+      if (entry.id === 'move') {
+        setStep('move');
+        return;
+      }
+      if (entry.id === 'rename') {
+        suppressFocusReturnRef.current = true;
+        entry.onSelect();
+        onClose();
+        return;
+      }
+      if (entry.id === 'pin') {
+        onOwnAction?.();
+        entry.onSelect();
+        closeMenu();
+        return;
+      }
+      if (entry.id === 'archive') {
+        setStep('archive');
+        entry.onSelect();
+        return;
+      }
+      entry.onSelect();
+    },
+    [closeMenu, onClose, onOwnAction],
+  );
 
   const hasVisibleSheet = step === 'move' || step === 'shared' || (step === 'actions' && orderedEntries.length > 0);
   // Browser Back closes an open sheet (actions, move list, or shared confirm) without
@@ -343,88 +324,6 @@ const TopicRowMenuSession: React.FC<TopicRowMenuProps & { topic: TopicRowData }>
     }
   }, [move, onClose, onMoved, onOwnAction, pendingShared, restoreFocusToRow, topic.id]);
 
-  const moveActionFocus = (from: number, delta: number) => {
-    if (orderedEntries.length === 0) return;
-    const next = (from + delta + orderedEntries.length) % orderedEntries.length;
-    actionButtonsRef.current[next]?.focus();
-  };
-
-  const renderActionRows = (variant: 'sheet' | 'popover') => {
-    const isSheet = variant === 'sheet';
-    return (
-      <div role="group" aria-label={t('workbench.sessionActions')} className="flex flex-col">
-        {orderedEntries.map((entry, index) => {
-          const Icon = entry.icon;
-          const isMove = entry.id === 'move';
-          return (
-            <button
-              key={entry.id}
-              ref={(node) => {
-                actionButtonsRef.current[index] = node;
-              }}
-              type="button"
-              disabled={entry.disabled}
-              data-topic-action={entry.id}
-              onClick={() => {
-                if (entry.disabled) return;
-                entry.onSelect();
-              }}
-              onKeyDown={(event) => {
-                if (event.key === 'ArrowDown') {
-                  event.preventDefault();
-                  moveActionFocus(index, 1);
-                } else if (event.key === 'ArrowUp') {
-                  event.preventDefault();
-                  moveActionFocus(index, -1);
-                } else if (event.key === 'Home') {
-                  event.preventDefault();
-                  actionButtonsRef.current[0]?.focus();
-                } else if (event.key === 'End') {
-                  event.preventDefault();
-                  actionButtonsRef.current[orderedEntries.length - 1]?.focus();
-                } else if (event.key === 'ArrowRight' && isMove && !isSheet) {
-                  event.preventDefault();
-                  setStep('move');
-                }
-              }}
-              className={clsx(
-                isSheet
-                  ? 'flex w-full items-center gap-3 rounded-lg px-3 py-3 text-left text-sm'
-                  : 'flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-scope-sentence',
-                'transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
-                entry.disabled
-                  ? 'cursor-not-allowed text-muted'
-                  : entry.danger
-                    ? 'text-pink-ink hover:bg-pink/[0.08] active:bg-pink/[0.12]'
-                    : 'text-foreground hover:bg-wash active:bg-wash-press',
-              )}
-            >
-              {entry.pending ? (
-                <Loader2
-                  className={clsx(isSheet ? 'size-4.5' : 'size-3.5', 'shrink-0 animate-spin text-muted')}
-                  aria-hidden="true"
-                />
-              ) : (
-                <Icon
-                  className={clsx(
-                    isSheet ? 'size-4.5' : 'size-3.5',
-                    'shrink-0',
-                    entry.danger && !entry.disabled ? '' : 'text-muted',
-                  )}
-                  aria-hidden="true"
-                />
-              )}
-              <span className="min-w-0 flex-1 truncate">{entry.label}</span>
-              {isMove && !isSheet ? (
-                <ChevronRight className="size-3.5 shrink-0 text-muted" aria-hidden="true" />
-              ) : null}
-            </button>
-          );
-        })}
-      </div>
-    );
-  };
-
   if (orderedEntries.length === 0 && step === 'actions') {
     return null;
   }
@@ -455,7 +354,13 @@ const TopicRowMenuSession: React.FC<TopicRowMenuProps & { topic: TopicRowData }>
                   <TopicFace topic={topic} size={24} />
                   <span className="min-w-0 truncate">{displayTitle}</span>
                 </DialogTitle>
-                {renderActionRows('sheet')}
+                <TopicActionRows
+                  entries={orderedEntries}
+                  variant="sheet"
+                  label={t('workbench.sessionActions')}
+                  onSelect={handleSelectAction}
+                  onEnterMove={() => setStep('move')}
+                />
               </>
             ) : (
               <>
@@ -507,7 +412,13 @@ const TopicRowMenuSession: React.FC<TopicRowMenuProps & { topic: TopicRowData }>
             }}
           >
             {step === 'actions' ? (
-              renderActionRows('popover')
+              <TopicActionRows
+                entries={orderedEntries}
+                variant="popover"
+                label={t('workbench.sessionActions')}
+                onSelect={handleSelectAction}
+                onEnterMove={() => setStep('move')}
+              />
             ) : (
               <div className="flex flex-col">
                 <button
@@ -542,5 +453,92 @@ const TopicRowMenuSession: React.FC<TopicRowMenuProps & { topic: TopicRowData }>
 
       {step === 'archive' ? archiveDialog : null}
     </>
+  );
+};
+
+const TopicActionRows: React.FC<{
+  entries: readonly SessionActionDescriptor[];
+  variant: 'sheet' | 'popover';
+  label: string;
+  onSelect: (entry: SessionActionDescriptor) => void;
+  onEnterMove: () => void;
+}> = ({ entries, variant, label, onSelect, onEnterMove }) => {
+  const buttonsRef = useRef<Array<HTMLButtonElement | null>>([]);
+  const isSheet = variant === 'sheet';
+
+  const moveFocus = (from: number, delta: number) => {
+    if (entries.length === 0) return;
+    const next = (from + delta + entries.length) % entries.length;
+    buttonsRef.current[next]?.focus();
+  };
+
+  return (
+    <div role="group" aria-label={label} className="flex flex-col">
+      {entries.map((entry, index) => {
+        const Icon = entry.icon;
+        const isMove = entry.id === 'move';
+        return (
+          <button
+            key={entry.id}
+            ref={(node) => {
+              buttonsRef.current[index] = node;
+            }}
+            type="button"
+            disabled={entry.disabled}
+            data-topic-action={entry.id}
+            onClick={() => onSelect(entry)}
+            onKeyDown={(event) => {
+              if (event.key === 'ArrowDown') {
+                event.preventDefault();
+                moveFocus(index, 1);
+              } else if (event.key === 'ArrowUp') {
+                event.preventDefault();
+                moveFocus(index, -1);
+              } else if (event.key === 'Home') {
+                event.preventDefault();
+                buttonsRef.current[0]?.focus();
+              } else if (event.key === 'End') {
+                event.preventDefault();
+                buttonsRef.current[entries.length - 1]?.focus();
+              } else if (event.key === 'ArrowRight' && isMove && !isSheet) {
+                event.preventDefault();
+                onEnterMove();
+              }
+            }}
+            className={clsx(
+              isSheet
+                ? 'flex w-full items-center gap-3 rounded-lg px-3 py-3 text-left text-sm'
+                : 'flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-scope-sentence',
+              'transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+              entry.disabled
+                ? 'cursor-not-allowed text-muted'
+                : entry.danger
+                  ? 'text-pink-ink hover:bg-pink/[0.08] active:bg-pink/[0.12]'
+                  : 'text-foreground hover:bg-wash active:bg-wash-press',
+            )}
+          >
+            {entry.pending ? (
+              <Loader2
+                className={clsx(isSheet ? 'size-4.5' : 'size-3.5', 'shrink-0 animate-spin text-muted')}
+                aria-hidden="true"
+              />
+            ) : (
+              <Icon
+                className={clsx(
+                  isSheet ? 'size-4.5' : 'size-3.5',
+                  'shrink-0',
+                  entry.danger && !entry.disabled ? '' : 'text-muted',
+                )}
+                aria-hidden="true"
+              />
+            )}
+            <span className="min-w-0 flex-1 truncate">{entry.label}</span>
+            {isMove && !isSheet ? (
+              <ChevronRight className="size-3.5 shrink-0 text-muted" aria-hidden="true" />
+            ) : null}
+          </button>
+        );
+      })}
+    </div>
   );
 };

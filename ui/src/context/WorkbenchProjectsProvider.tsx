@@ -259,6 +259,9 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
   const [topicsOn, setTopicsOn] = useState(isTopicListOn);
   if (!topicsOn) sessionsRef.current = sessions;
   const { source: topics, shown: shownTopics, draw: drawTopics } = useTopicListStore();
+  // Projects whose topics are on screen by themselves, whether or not they are open in
+  // the list (``useTopicList({ place })``), by how many surfaces show them.
+  const placesOnScreenRef = useRef(new Map<string, number>());
   const expandedRef = useRef<Set<string>>(new Set());
   expandedRef.current = expanded;
   // Projects with an in-flight session fetch — serialises first-page / load-more /
@@ -455,7 +458,7 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
     const owed = [...restoredUnloadedRef.current];
     restoredUnloadedRef.current.clear();
     for (const projectId of owed) {
-      if (expandedRef.current.has(projectId)) fetchSessionsRunnerRef.current(projectId);
+      if (expandedRef.current.has(projectId) || placesOnScreenRef.current.has(projectId)) fetchSessionsRunnerRef.current(projectId);
     }
   }, []);
 
@@ -1166,9 +1169,9 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
     openProjects: async () => {
       // The first list waits for the projects the reader left open, as the bootstrap does.
       const stored = await (pendingExpansion() ?? []);
-      return [...new Set([...expandedRef.current, ...stored])];
+      return [...new Set([...expandedRef.current, ...placesOnScreenRef.current.keys(), ...stored])];
     },
-    isOpen: (projectId) => expandedRef.current.has(projectId),
+    isOpen: (projectId) => expandedRef.current.has(projectId) || placesOnScreenRef.current.has(projectId),
     inTree: projectIsInTree,
     projects: {
       begin: () => readOwnershipRef.current.beginRead('projects'),
@@ -1722,6 +1725,24 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
     [fetchSessions, paintCachedWindow],
   );
 
+  const showPlace = useCallback((projectId: string) => {
+    const onScreen = placesOnScreenRef.current;
+    const state = sessionsRef.current[projectId];
+    const current = onScreen.has(projectId) || expandedRef.current.has(projectId);
+    onScreen.set(projectId, (onScreen.get(projectId) ?? 0) + 1);
+    if (!current || !state?.sessions) {
+      if (!state?.sessions) drawOpenedRows([projectId]);
+      // Before the list is there this is refused, and the list brings the rows or, if
+      // it was asked for already, has them read when it lands (``listRead``).
+      if (!state?.sessions || state.error || state.stale) void fetchSessions(projectId);
+    }
+    return () => {
+      const left = (onScreen.get(projectId) ?? 1) - 1;
+      if (left > 0) onScreen.set(projectId, left);
+      else onScreen.delete(projectId);
+    };
+  }, [drawOpenedRows, fetchSessions]);
+
   // ── A project the server no longer has leaves the tree at once ─────────────
   // Archiving it here, or learning from a refused write that it was archived or
   // deleted elsewhere. The reads in flight still describe the project, so they
@@ -2258,8 +2279,9 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
       reload: (place) => void (place === null ? topics.readList() : topics.readPlace(place)),
       move: topics.move,
       activate,
+      show: showPlace,
     };
-  }, [activate, isExpanded, projects, projectsError, projectsLoaded, shownTopics, toggleExpanded, topics, topicsOn]);
+  }, [activate, isExpanded, projects, projectsError, projectsLoaded, showPlace, shownTopics, toggleExpanded, topics, topicsOn]);
 
   const valueRef = useLatestRef(value);
   useLayoutEffect(() => {

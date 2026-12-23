@@ -195,4 +195,15 @@ describe('TopicRow (phone)', () => {
     expect(failedMark?.querySelector('.animate-ping')).toBeNull();
     expect(link.getAttribute('aria-label')).toContain('workbench.sessionStatus.failed');
   });
+
+  it('opens onMenu via Shift+F10, ContextMenu key, and right-click without double-firing on touch long press', () => {
+    const onMenu = vi.fn();
+    renderRow({ topic: makeTopic(), unread: 0, onMenu });
+
+    const link = screen.getByRole('link');
+    fireEvent.keyDown(link, { key: 'F10', shiftKey: true });
+    fireEvent.keyDown(link, { key: 'ContextMenu' });
+    fireEvent.contextMenu(link);
+    expect(onMenu).toHaveBeenCalledTimes(3);
+  });
 });

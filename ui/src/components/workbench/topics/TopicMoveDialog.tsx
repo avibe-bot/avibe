@@ -30,8 +30,12 @@ interface PendingSharedMove {
  * Standalone "Move to…" sheet/dialog with the shared-Project confirmation step
  * (ui/design: topics/one-list/phone-move, topics/one-list/phone-move-ask). Used from the chat header's ⋯ menu.
  */
-export const TopicMoveDialog: React.FC<TopicMoveDialogProps> = ({
-  open,
+export const TopicMoveDialog: React.FC<TopicMoveDialogProps> = (props) => {
+  if (!props.open) return null;
+  return <TopicMoveDialogSession key={props.sessionId} {...props} />;
+};
+
+const TopicMoveDialogSession: React.FC<TopicMoveDialogProps> = ({
   sessionId,
   currentPlace,
   projects,
@@ -54,14 +58,6 @@ export const TopicMoveDialog: React.FC<TopicMoveDialogProps> = ({
     };
   }, []);
 
-  useEffect(() => {
-    if (!open) {
-      setPendingShared(null);
-      setMoving(false);
-      movingRef.current = false;
-    }
-  }, [open, sessionId]);
-
   const restoreFocus = useCallback(() => {
     const target = returnFocusEl;
     if (!target?.isConnected) return;
@@ -81,7 +77,7 @@ export const TopicMoveDialog: React.FC<TopicMoveDialogProps> = ({
     restoreFocus();
   }, [onClose, restoreFocus]);
 
-  useSheetBackClose(open, closeAll);
+  useSheetBackClose(true, closeAll);
 
   const handleSelectPlace = useCallback(
     async (place: TopicPlace) => {
@@ -101,6 +97,7 @@ export const TopicMoveDialog: React.FC<TopicMoveDialogProps> = ({
           return;
         }
         if (result === 'moved') {
+          onOwnAction?.();
           onMoved?.(sessionId, place);
         }
         setPendingShared(null);
@@ -126,6 +123,7 @@ export const TopicMoveDialog: React.FC<TopicMoveDialogProps> = ({
       const result = await move(sessionId, projectId, { confirmShared: true });
       if (!mountedRef.current) return;
       if (result === 'moved') {
+        onOwnAction?.();
         onMoved?.(sessionId, projectId);
       }
       setPendingShared(null);
@@ -138,8 +136,6 @@ export const TopicMoveDialog: React.FC<TopicMoveDialogProps> = ({
       }
     }
   }, [move, onClose, onMoved, onOwnAction, pendingShared, restoreFocus, sessionId]);
-
-  if (!open) return null;
 
   if (pendingShared) {
     return (

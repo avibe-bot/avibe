@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 
 import type { WorkbenchProject } from '@/context/ApiContext';
+import { REMOTE_AUTH_STATE_EVENT } from '@/lib/remoteAuth';
 import {
   HOLD_RELEASE_DELAY_MS,
   TopicListHoldProvider,
@@ -261,13 +262,14 @@ describe('heldOrder (the list stands still under his finger)', () => {
     expect(screen.getByTestId('project-ids').textContent).toBe('c,b');
   });
 
-  it('appends rows immediately on commitLoadMore without reordering existing frozen rows', () => {
-    function PagingHarness({ rows, hasMore }: { rows: TopicRowData[]; hasMore: boolean }) {
+  it('appends rows immediately on commitLoadMore without reordering existing frozen rows or consuming early on background arrivals', () => {
+    function PagingHarness({ rows, hasMore, loadingMore = false }: { rows: TopicRowData[]; hasMore: boolean; loadingMore?: boolean }) {
       const hold = useTopicListHoldController();
       const held = useHeldTopicRows(hold, 'proj_alpha', {
         rows,
         total: 10,
         hasMore,
+        loadingMore,
         showAll: hasMore,
       });
       const [expanded, setExpanded] = useState(false);
@@ -291,12 +293,20 @@ describe('heldOrder (the list stands still under his finger)', () => {
     const view = render(<PagingHarness rows={[makeTopic('r1'), makeTopic('r2')]} hasMore />);
     // Mouse moves over list -> held.
     fireEvent.pointerMove(screen.getByTestId('pager'), { pointerType: 'mouse' });
-    // User clicks load more; server responds with reordered top + newly appended r3, r4.
+    // Background live topic arrives while held -> stays hidden.
+    view.rerender(<PagingHarness rows={[makeTopic('bg_1'), makeTopic('r1'), makeTopic('r2')]} hasMore />);
+    expect(screen.getByTestId('ids').textContent).toBe('r1,r2');
+
+    // User clicks load more -> loadingMore becomes true; background bg_1 must NOT consume the pending expand.
     fireEvent.click(screen.getByTestId('load-more'));
+    view.rerender(<PagingHarness rows={[makeTopic('bg_1'), makeTopic('r1'), makeTopic('r2')]} hasMore loadingMore />);
+    expect(screen.getByTestId('ids').textContent).toBe('r1,r2');
+
+    // Server responds with reordered top + newly appended r3, r4 (`loadingMore: false`).
     view.rerender(
-      <PagingHarness rows={[makeTopic('r2'), makeTopic('r1'), makeTopic('r3'), makeTopic('r4')]} hasMore={false} />,
+      <PagingHarness rows={[makeTopic('bg_1'), makeTopic('r2'), makeTopic('r1'), makeTopic('r3'), makeTopic('r4')]} hasMore={false} loadingMore={false} />,
     );
-    // Own load-more appended r3, r4 immediately WITHOUT reordering frozen r1, r2 above them.
+    // Own load-more appended r3, r4 immediately WITHOUT reordering frozen r1, r2 or leaking bg_1!
     expect(screen.getByTestId('ids').textContent).toBe('r1,r2,r3,r4');
   });
 
@@ -422,5 +432,103 @@ describe('heldOrder (the list stands still under his finger)', () => {
     fireEvent.touchStart(screen.getByTestId('unheld-pager'), { touches: [{ clientX: 10, clientY: 10 }] });
     view.rerender(<UnheldPager rows={[makeTopic('foreign'), makeTopic('a'), makeTopic('b')]} />);
     expect(screen.getByTestId('ids').textContent).toBe('a,b');
+  });
+
+  it('drops cached rows and projects immediately when authorization invalidates the list even while a menu holds it', () => {
+    function AuthTree({
+      projects,
+      rows,
+    }: {
+      projects: WorkbenchProject[] | null;
+      rows: TopicRowData[] | null;
+    }) {
+      const hold = useTopicListHoldController({ externalHold: true });
+      const held = useHeldTopicTree(hold, {
+        root: { rows: [], total: 0, hasMore: false, showAll: false },
+        projects: projects
+          ? projects.map((project) => ({
+              project,
+              open: true,
+              slice: { rows, total: rows?.length ?? 0, hasMore: false, showAll: false },
+            }))
+          : null,
+      });
+      return (
+        <div data-testid="auth-tree">
+          <div data-testid="project-count">{held.projects === null ? 'null' : held.projects.length}</div>
+          <div data-testid="row-ids">{(held.projects?.[0]?.slice.rows ?? []).map((r) => r.id).join(',')}</div>
+        </div>
+      );
+    }
+
+    const view = render(<AuthTree projects={[PROJECT_ALPHA]} rows={[makeTopic('secret_1')]} />);
+    expect(screen.getByTestId('row-ids').textContent).toBe('secret_1');
+
+    // Authorization invalidates the tree (`projects -> null`) while externalHold is still active.
+    view.rerender(<AuthTree projects={null} rows={null} />);
+    expect(screen.getByTestId('project-count').textContent).toBe('null');
+    expect(screen.getByTestId('row-ids').textContent).toBe('');
+
+    // Replacement response excluding the revoked project arrives -> must NOT resurrect the old project.
+    view.rerender(<AuthTree projects={[]} rows={[]} />);
+    expect(screen.getByTestId('project-count').textContent).toBe('0');
+
+    // Also verify REMOTE_AUTH_STATE_EVENT('changed') flushes held snapshots even without an intermediate null render.
+    const projBeta: WorkbenchProject = { ...PROJECT_ALPHA, id: 'proj_beta', display_name: 'Beta' };
+    view.rerender(<AuthTree projects={[PROJECT_ALPHA]} rows={[makeTopic('old_1')]} />);
+    act(() => {
+      window.dispatchEvent(new CustomEvent(REMOTE_AUTH_STATE_EVENT, { detail: { state: 'changed' } }));
+    });
+    view.rerender(<AuthTree projects={[projBeta]} rows={[makeTopic('fresh_1', { project_id: 'proj_beta' })]} />);
+    expect(screen.getByTestId('row-ids').textContent).toBe('fresh_1');
+  });
+
+  it('refreshes live in-row content for a held row displaced past the preview limit', () => {
+    function PreviewTree({ rows }: { rows: TopicRowData[] }) {
+      const hold = useTopicListHoldController();
+      const held = useHeldTopicTree(hold, {
+        root: { rows: [], total: 0, hasMore: false, showAll: false },
+        projects: [
+          {
+            project: PROJECT_ALPHA,
+            open: true,
+            slice: { rows, limit: 2, total: rows.length, hasMore: true, showAll: true },
+          },
+        ],
+      });
+      const shown = held.projects?.[0]?.slice.rows ?? [];
+      return (
+        <div data-testid="preview-tree" {...hold.bind}>
+          {shown.map((row) => (
+            <div key={row.id} data-testid={`item-${row.id}`}>
+              {row.agent_status}:{row.sentence?.text}
+            </div>
+          ))}
+        </div>
+      );
+    }
+
+    const view = render(
+      <PreviewTree rows={[makeTopic('p1'), makeTopic('p2', { agent_status: 'running' })]} />,
+    );
+    fireEvent.touchStart(screen.getByTestId('preview-tree'), { touches: [{ clientX: 10, clientY: 10 }] });
+
+    // Background activity pushes p2 to index 2 (past limit: 2) AND flips p2 from running to idle.
+    view.rerender(
+      <PreviewTree
+        rows={[
+          makeTopic('p_new'),
+          makeTopic('p1'),
+          makeTopic('p2', {
+            agent_status: 'idle',
+            sentence: { text: 'Finished while displaced', message_id: 'm_done', at: '2026-12-23T09:10:00Z' },
+          }),
+        ]}
+      />,
+    );
+
+    // Preview membership stays [p1, p2], AND p2 refreshes live to idle + new sentence!
+    expect(screen.getByTestId('item-p2').textContent).toBe('idle:Finished while displaced');
+    expect(screen.queryByTestId('item-p_new')).toBeNull();
   });
 });

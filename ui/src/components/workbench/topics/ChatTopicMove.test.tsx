@@ -7,7 +7,8 @@ import i18n from '@/i18n';
 import type { WorkbenchProject, WorkbenchSession } from '@/context/ApiContext';
 import { TopicListContext, type TopicListStore } from '@/lib/topicList/useTopicList';
 import { useSessionActions } from '../useSessionActions';
-import { ChatTopicMoveHost, isMovableTopicSession } from './ChatTopicMoveHost';
+import { ChatTopicMoveHost } from './ChatTopicMoveHost';
+import { isMovableTopicSession } from './topicMenuPolicy';
 import { prefersLongPressSheet } from './topicMenuDevice';
 
 vi.mock('@/context/ApiContext', () => ({

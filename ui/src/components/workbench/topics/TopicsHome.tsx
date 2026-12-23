@@ -37,7 +37,8 @@ import { TopicAllRow } from './TopicAllRow';
 import { PHONE_PROJECT_PREVIEW_LIMIT, TopicGroup } from './TopicGroup';
 import { TopicPlusMenu } from './TopicPlusMenu';
 import { TopicRow } from './TopicRow';
-import { TopicRowMenu, hasTopicRowMenuActions } from './TopicRowMenu';
+import { TopicRowMenu } from './TopicRowMenu';
+import { hasTopicRowMenuActions } from './topicMenuPolicy';
 import type { TopicMenuHandler, TopicMenuMode } from './topicMenuTypes';
 import { topicsTreeMotion } from './topicsTreeMotion';
 
@@ -187,12 +188,12 @@ export function TopicsHome({
   );
 
   const liveRoot = topicList.group(null);
-  const liveRootRows = liveRoot.rows ? liveRoot.rows.slice(0, PHONE_ROOT_PREVIEW_LIMIT) : null;
-  const liveRootShownCount = liveRootRows?.length ?? 0;
+  const liveRootShownCount = liveRoot.rows ? Math.min(liveRoot.rows.length, PHONE_ROOT_PREVIEW_LIMIT) : 0;
 
   const held = useHeldTopicTree(hold, {
     root: {
-      rows: liveRootRows,
+      rows: liveRoot.rows,
+      limit: PHONE_ROOT_PREVIEW_LIMIT,
       total: liveRoot.total,
       hasMore: liveRoot.hasMore,
       showAll: liveRootShownCount > 0 && (liveRoot.total > liveRootShownCount || liveRoot.hasMore),
@@ -201,13 +202,14 @@ export function TopicsHome({
       ? topicList.projects.map((project) => {
           const open = topicList.isOpen(project.id);
           const group = topicList.group(project.id);
-          const sliced = open && group.rows ? group.rows.slice(0, PHONE_PROJECT_PREVIEW_LIMIT) : open ? null : [];
-          const shownCount = sliced?.length ?? 0;
+          const rows = open ? group.rows : [];
+          const shownCount = rows ? Math.min(rows.length, PHONE_PROJECT_PREVIEW_LIMIT) : 0;
           return {
             project,
             open,
             slice: {
-              rows: sliced,
+              rows,
+              limit: PHONE_PROJECT_PREVIEW_LIMIT,
               total: group.total,
               hasMore: group.hasMore,
               showAll: open && shownCount > 0 && (group.total > shownCount || group.hasMore),
