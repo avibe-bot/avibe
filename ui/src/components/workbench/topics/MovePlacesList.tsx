@@ -41,7 +41,9 @@ export const MovePlacesList: React.FC<MovePlacesListProps> = ({
   const buttonsRef = useRef<Array<HTMLButtonElement | null>>([]);
 
   const entries = useMemo<PlaceEntry[]>(() => {
-    const activeProjects = projects.filter((project) => !project.archived);
+    const writableProjects = projects.filter(
+      (project) => !project.archived && (project.capabilities.can_chat || project.id === currentPlace),
+    );
     return [
       {
         id: null,
@@ -49,7 +51,7 @@ export const MovePlacesList: React.FC<MovePlacesListProps> = ({
         label: t('topics.menu.noProject'),
         current: currentPlace === null,
       },
-      ...activeProjects.map((project) => ({
+      ...writableProjects.map((project) => ({
         id: project.id as TopicPlace,
         key: project.id,
         label: project.display_name,

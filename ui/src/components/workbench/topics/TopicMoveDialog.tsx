@@ -1,6 +1,7 @@
 import * as React from 'react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { RotateCw } from 'lucide-react';
 
 import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog';
 import type { WorkbenchProject } from '@/context/ApiContext';
@@ -13,7 +14,10 @@ export interface TopicMoveDialogProps {
   open: boolean;
   sessionId: string;
   currentPlace: TopicPlace;
-  projects: readonly WorkbenchProject[];
+  /** null while the topic list is still loading. */
+  projects: readonly WorkbenchProject[] | null;
+  projectsError?: string | null;
+  onReloadProjects?: () => void;
   move: TopicList['move'];
   onClose: () => void;
   onMoved?: (sessionId: string, to: TopicPlace) => void;
@@ -39,6 +43,8 @@ const TopicMoveDialogSession: React.FC<TopicMoveDialogProps> = ({
   sessionId,
   currentPlace,
   projects,
+  projectsError = null,
+  onReloadProjects,
   move,
   onClose,
   onMoved,
@@ -70,11 +76,12 @@ const TopicMoveDialogSession: React.FC<TopicMoveDialogProps> = ({
     });
   }, [returnFocusEl]);
 
-  const closeAll = useCallback(() => {
-    if (movingRef.current) return;
+  const closeAll = useCallback((): boolean => {
+    if (movingRef.current) return false;
     setPendingShared(null);
     onClose();
     restoreFocus();
+    return true;
   }, [onClose, restoreFocus]);
 
   useSheetBackClose(true, closeAll);
@@ -84,12 +91,11 @@ const TopicMoveDialogSession: React.FC<TopicMoveDialogProps> = ({
       if (movingRef.current || place === currentPlace) return;
       movingRef.current = true;
       setMoving(true);
-      onOwnAction?.();
       try {
         const result = await move(sessionId, place);
         if (!mountedRef.current) return;
         if (result === 'ask-shared' && place !== null) {
-          const project = projects.find((entry) => entry.id === place);
+          const project = (projects ?? []).find((entry) => entry.id === place);
           setPendingShared({
             projectId: place,
             projectName: project?.display_name ?? place,
@@ -118,7 +124,6 @@ const TopicMoveDialogSession: React.FC<TopicMoveDialogProps> = ({
     movingRef.current = true;
     setMoving(true);
     const { projectId } = pendingShared;
-    onOwnAction?.();
     try {
       const result = await move(sessionId, projectId, { confirmShared: true });
       if (!mountedRef.current) return;
@@ -148,6 +153,9 @@ const TopicMoveDialogSession: React.FC<TopicMoveDialogProps> = ({
     );
   }
 
+  const loadingProjects = projects === null && !projectsError;
+  const loadFailed = projects === null && Boolean(projectsError);
+
   return (
     <Dialog
       open
@@ -168,13 +176,37 @@ const TopicMoveDialogSession: React.FC<TopicMoveDialogProps> = ({
         <DialogTitle className="px-3 pb-1.5 text-sm font-semibold">
           {t('topics.menu.moveTitle')}
         </DialogTitle>
-        <MovePlacesList
-          projects={projects}
-          currentPlace={currentPlace}
-          busy={moving}
-          variant="sheet"
-          onSelect={(place) => void handleSelectPlace(place)}
-        />
+        {loadingProjects ? (
+          <div data-topic-move-skeleton="" className="flex flex-col gap-1 px-1 py-1" aria-busy="true">
+            {[0, 1, 2, 3].map((row) => (
+              <div
+                key={row}
+                className="flex h-11 items-center gap-3 rounded-lg px-2"
+              >
+                <span className="size-4.5 shrink-0 animate-pulse rounded bg-wash" />
+                <span className="h-3.5 flex-1 animate-pulse rounded bg-wash" />
+              </div>
+            ))}
+          </div>
+        ) : loadFailed ? (
+          <button
+            type="button"
+            data-topic-move-retry=""
+            onClick={() => onReloadProjects?.()}
+            className="flex w-full items-center justify-center gap-2 rounded-lg px-3 py-6 text-sm text-muted transition hover:bg-wash hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <RotateCw className="size-4 shrink-0" aria-hidden="true" />
+            <span>{t('projects.loadFailed')}</span>
+          </button>
+        ) : (
+          <MovePlacesList
+            projects={projects ?? []}
+            currentPlace={currentPlace}
+            busy={moving}
+            variant="sheet"
+            onSelect={(place) => void handleSelectPlace(place)}
+          />
+        )}
       </DialogContent>
     </Dialog>
   );

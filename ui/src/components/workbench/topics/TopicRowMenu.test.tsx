@@ -70,7 +70,16 @@ vi.mock('@/lib/sheetDrag', () => ({
   useSheetDrag: () => undefined,
 }));
 
-function makeProject(id: string, displayName: string): WorkbenchProject {
+function tap(element: Element) {
+  fireEvent.pointerDown(element);
+  fireEvent.click(element);
+}
+
+function makeProject(
+  id: string,
+  displayName: string,
+  canChat = true,
+): WorkbenchProject {
   return {
     id,
     scope_id: `avibe::project::${id}`,
@@ -79,7 +88,7 @@ function makeProject(id: string, displayName: string): WorkbenchProject {
     created_at: '2026-12-20T00:00:00Z',
     last_active_at: '2026-12-23T00:00:00Z',
     archived: false,
-    capabilities: { can_chat: true, has_folder: true },
+    capabilities: { can_chat: canChat, has_folder: true },
   };
 }
 
@@ -158,14 +167,14 @@ function renderMenu(props: Partial<TopicRowMenuProps> = {}) {
   return {
     ...utils,
     anchorEl,
-    move,
-    onClose,
-    onRenameStart,
-    onOpenSession,
-    onArchived,
-    onMoved,
-    onOpenChange,
-    onOwnAction,
+    move: merged.move,
+    onClose: merged.onClose,
+    onRenameStart: merged.onRenameStart,
+    onOpenSession: merged.onOpenSession,
+    onArchived: merged.onArchived,
+    onMoved: merged.onMoved,
+    onOpenChange: merged.onOpenChange,
+    onOwnAction: merged.onOwnAction,
     rerenderMenu: (next: Partial<TopicRowMenuProps>) =>
       utils.rerender(
         <MemoryRouter>
@@ -207,13 +216,14 @@ describe('TopicRowMenu', () => {
     expect(screen.queryByText(/background/i)).toBeNull();
   });
 
-  it('lists "No project" first then Projects in order, with the current place marked and not pressable', async () => {
+  it('lists "No project" first then writable Projects in order, omitting read-only Projects and disabling current place', async () => {
     const { move } = renderMenu({
       mode: 'sheet',
       topic: makeTopic({ project_id: 'proj_alpha' }),
+      projects: [...PROJECTS, makeProject('proj_readonly', 'Readonly Team', false)],
     });
 
-    fireEvent.click(screen.getByRole('button', { name: 'Move to…' }));
+    tap(screen.getByRole('button', { name: 'Move to…' }));
 
     const placeButtons = screen
       .getAllByRole('button')
@@ -224,16 +234,17 @@ describe('TopicRowMenu', () => {
       'proj_beta',
       'proj_gamma',
     ]);
+    expect(screen.queryByText('Readonly Team')).toBeNull();
     expect(placeButtons[0].textContent).toContain('No project');
     expect(placeButtons[1].textContent).toContain('Alpha Studio');
     expect((placeButtons[1] as HTMLButtonElement).disabled).toBe(true);
     expect(placeButtons[1].getAttribute('aria-current')).toBe('true');
 
-    fireEvent.click(placeButtons[1]);
+    tap(placeButtons[1]);
     expect(move).not.toHaveBeenCalled();
 
     // Moving out to root ("No project") asks nothing and succeeds directly.
-    fireEvent.click(placeButtons[0]);
+    tap(placeButtons[0]);
     await waitFor(() => expect(move).toHaveBeenCalledWith('ses_demo_1', null));
   });
 
@@ -246,8 +257,8 @@ describe('TopicRowMenu', () => {
       move,
     });
 
-    fireEvent.click(screen.getByRole('button', { name: 'Move to…' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Beta Lab' }));
+    tap(screen.getByRole('button', { name: 'Move to…' }));
+    tap(screen.getByRole('button', { name: 'Beta Lab' }));
 
     expect(await screen.findByText('Move to Beta Lab?')).toBeTruthy();
     expect(
@@ -261,7 +272,7 @@ describe('TopicRowMenu', () => {
     expect(move).toHaveBeenCalledWith('ses_demo_1', 'proj_beta');
 
     // Confirm sends confirmShared: true
-    fireEvent.click(screen.getByRole('button', { name: 'Move' }));
+    tap(screen.getByRole('button', { name: 'Move' }));
     await waitFor(() =>
       expect(move).toHaveBeenNthCalledWith(2, 'ses_demo_1', 'proj_beta', { confirmShared: true }),
     );
@@ -278,8 +289,8 @@ describe('TopicRowMenu', () => {
       move,
     });
 
-    fireEvent.click(screen.getByRole('button', { name: '移到…' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Alpha Studio' }));
+    tap(screen.getByRole('button', { name: '移到…' }));
+    tap(screen.getByRole('button', { name: 'Alpha Studio' }));
 
     expect(await screen.findByText('移到「Alpha Studio」？')).toBeTruthy();
     expect(
@@ -288,7 +299,7 @@ describe('TopicRowMenu', () => {
     expect(screen.getByRole('button', { name: '移过去' })).toBeTruthy();
     expect(screen.getByRole('button', { name: '取消' })).toBeTruthy();
 
-    fireEvent.click(screen.getByRole('button', { name: '取消' }));
+    tap(screen.getByRole('button', { name: '取消' }));
     expect(move).toHaveBeenCalledTimes(1);
     expect(onClose).toHaveBeenCalled();
   });
@@ -344,23 +355,23 @@ describe('TopicRowMenu', () => {
 
     expect(onOpenChange).toHaveBeenCalledWith(true);
 
-    // Pin calls setSessionPinned and signals own action.
-    fireEvent.click(screen.getByRole('button', { name: /Pin/i }));
-    expect(onOwnAction).toHaveBeenCalled();
+    // Pin calls setSessionPinned and commits own action ONLY after the async write settles.
+    tap(screen.getByRole('button', { name: /Pin/i }));
     expect(mocks.setSessionPinned).toHaveBeenCalledWith('proj_alpha', 'ses_demo_1', true);
+    await waitFor(() => expect(onOwnAction).toHaveBeenCalledTimes(1));
     expect(onClose).toHaveBeenCalled();
 
     // Reopen and test Rename.
     onClose.mockClear();
     rerenderMenu({ topic: makeTopic({ id: 'ses_demo_2' }) });
-    fireEvent.click(screen.getByRole('button', { name: 'Rename' }));
+    tap(screen.getByRole('button', { name: 'Rename' }));
     expect(onRenameStart).toHaveBeenCalledWith(expect.objectContaining({ id: 'ses_demo_2' }));
     expect(onClose).toHaveBeenCalled();
 
     // Reopen and test Archive: opens shipped ArchiveSessionDialog without closing prematurely.
     onClose.mockClear();
     rerenderMenu({ topic: makeTopic({ id: 'ses_demo_3', title: 'Draft notes' }) });
-    fireEvent.click(screen.getByRole('button', { name: /Archive/i }));
+    tap(screen.getByRole('button', { name: /Archive/i }));
     expect(onClose).not.toHaveBeenCalled();
     expect(await screen.findByRole('dialog')).toBeTruthy();
 
@@ -410,11 +421,11 @@ describe('TopicRowMenu', () => {
 
     expect(acquireExternalHold).toHaveBeenCalledTimes(1);
 
-    // Move commits own action before and after the async move settles so held order stays synced.
-    fireEvent.click(screen.getByRole('button', { name: 'Move to…' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Beta Lab' }));
+    // Move commits own action ONLY after the async move succeeds.
+    tap(screen.getByRole('button', { name: 'Move to…' }));
+    tap(screen.getByRole('button', { name: 'Beta Lab' }));
     await waitFor(() => expect(move).toHaveBeenCalledWith('ses_demo_1', 'proj_beta'));
-    expect(commitOwnAction).toHaveBeenCalledTimes(2);
+    expect(commitOwnAction).toHaveBeenCalledTimes(1);
 
     rerender(
       <MemoryRouter>
@@ -575,13 +586,89 @@ describe('TopicRowMenu', () => {
       </MemoryRouter>,
     );
 
-    fireEvent.click(screen.getByRole('button', { name: /Pin/i }));
-    expect(commitOwnAction).toHaveBeenCalledTimes(1);
+    tap(screen.getByRole('button', { name: /Pin/i }));
+    // Never commits before the async write finishes (avoids jumping unrelated rows under finger).
+    expect(commitOwnAction).not.toHaveBeenCalled();
 
     // Resolve the async pin after the menu has already closed and unmounted its inner session.
     await act(async () => {
       resolvePin();
     });
-    expect(commitOwnAction).toHaveBeenCalledTimes(2);
+    expect(commitOwnAction).toHaveBeenCalledTimes(1);
+  });
+
+  it('swallows a stray post-long-press click on lift until the next pointerdown', async () => {
+    renderMenu({ mode: 'sheet' });
+
+    // Synthetic click immediately after long-press lift (no preceding pointerdown) is swallowed.
+    fireEvent.click(screen.getByRole('button', { name: /Pin/i }));
+    expect(mocks.setSessionPinned).not.toHaveBeenCalled();
+
+    // Real next tap (pointerdown -> click) goes through normally.
+    tap(screen.getByRole('button', { name: /Pin/i }));
+    expect(mocks.setSessionPinned).toHaveBeenCalledTimes(1);
+  });
+
+  it('restores focus to the moved row via [data-topic] when the original row element unmounted', async () => {
+    const movedRow = document.createElement('a');
+    movedRow.href = '#';
+    movedRow.setAttribute('data-topic', 'ses_demo_1');
+    movedRow.textContent = 'Moved row';
+    document.body.appendChild(movedRow);
+
+    const { anchorEl, move, rerenderMenu } = renderMenu({
+      mode: 'sheet',
+      topic: makeTopic({ id: 'ses_demo_1', project_id: 'proj_alpha' }),
+      move: vi.fn<TopicList['move']>(async () => {
+        // Simulate old row element unmounting as topic moves to Beta Lab.
+        anchorEl.remove();
+        return 'moved';
+      }),
+    });
+
+    tap(screen.getByRole('button', { name: 'Move to…' }));
+    tap(screen.getByRole('button', { name: 'Beta Lab' }));
+    await waitFor(() => expect(move).toHaveBeenCalledWith('ses_demo_1', 'proj_beta'));
+
+    rerenderMenu({ topic: null });
+    await waitFor(() => expect(document.activeElement).toBe(movedRow));
+  });
+
+  it('re-pushes the sheet history entry when Back fires mid-move so a subsequent Back closes the shared confirm', async () => {
+    let resolveMove!: (result: MoveResult) => void;
+    const move = vi.fn<TopicList['move']>(
+      () =>
+        new Promise<MoveResult>((resolve) => {
+          resolveMove = resolve;
+        }),
+    );
+    const { onClose } = renderMenu({
+      mode: 'sheet',
+      topic: makeTopic({ project_id: null }),
+      move,
+    });
+
+    tap(screen.getByRole('button', { name: 'Move to…' }));
+    tap(screen.getByRole('button', { name: 'Beta Lab' }));
+
+    // First Back while move is still in flight: sheet stays open and re-pushes its history token.
+    act(() => {
+      window.history.replaceState({ idx: 0 }, '', window.location.href);
+      window.dispatchEvent(new PopStateEvent('popstate', { state: { idx: 0 } }));
+    });
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Move returns ask-shared -> shared confirm dialog opens.
+    await act(async () => {
+      resolveMove('ask-shared');
+    });
+    expect(await screen.findByText('Move to Beta Lab?')).toBeTruthy();
+
+    // Second Back closes the shared confirm cleanly without leaving the page.
+    act(() => {
+      window.history.replaceState({ idx: 0 }, '', window.location.href);
+      window.dispatchEvent(new PopStateEvent('popstate', { state: { idx: 0 } }));
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 });

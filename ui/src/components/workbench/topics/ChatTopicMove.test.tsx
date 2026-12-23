@@ -202,6 +202,54 @@ describe('Chat topic move & switch-off parity', () => {
     expect(onClose).toHaveBeenCalled();
   });
 
+  it('ChatTopicMoveHost shows loading skeleton while projects are null and retry on error', () => {
+    const reload = vi.fn();
+    const loadingStore: TopicListStore = {
+      projects: null,
+      projectsLoaded: false,
+      projectsError: null,
+      group: () => ({
+        rows: null,
+        total: 0,
+        hasMore: false,
+        loading: true,
+        loadingMore: false,
+        error: false,
+      }),
+      isOpen: () => false,
+      toggle: vi.fn(),
+      loadMore: vi.fn(),
+      reload,
+      move: vi.fn(),
+      activate: () => () => undefined,
+    };
+
+    const { rerender } = render(
+      <TopicListContext.Provider value={loadingStore}>
+        <ChatTopicMoveHost session={makeSession()} onClose={vi.fn()} onMoved={vi.fn()} />
+      </TopicListContext.Provider>,
+    );
+
+    expect(document.querySelector('[data-topic-move-skeleton]')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'No project' })).toBeNull();
+
+    rerender(
+      <TopicListContext.Provider
+        value={{
+          ...loadingStore,
+          projectsError: 'load failed',
+        }}
+      >
+        <ChatTopicMoveHost session={makeSession()} onClose={vi.fn()} onMoved={vi.fn()} />
+      </TopicListContext.Provider>,
+    );
+
+    const retry = document.querySelector('[data-topic-move-retry]')!;
+    expect(retry).toBeTruthy();
+    fireEvent.click(retry);
+    expect(reload).toHaveBeenCalledWith(null);
+  });
+
   it('prefersLongPressSheet detects devices without hover (e.g. iPad)', () => {
     const touchWin = {
       matchMedia: (query: string) => ({ matches: query === '(hover: none)' }) as MediaQueryList,
