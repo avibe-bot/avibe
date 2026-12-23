@@ -67,14 +67,14 @@ def _shape(monkeypatch, case):
 # 0c0c037758, with fixed inputs, route and clock; repinned in #5507, #5962, #5981,
 # and again for the partner-aligned system prompt refactor (core/prompts/*.md).
 @pytest.mark.parametrize("case,snapshot,pending", [
-    ("web", "908c3b8057f5b7fb2c88009c3563f5ef8e1a6dc941620232001c225752435cc1",
-     "1dc19f4539c718787797af06747e791d3c089b6917735a43eeacdbd96be8e10a"),
-    ("main", "03ee8aadac2f3d190d9c52ecb419755d72833d965607126a5ee5af82ab7a8257",
-     "2fc17f066ac3f55ed01faed856125bd2c548163aaaddff55060c25883479ed24"),
-    ("gpt", "43923d2b67780b1d0c1fa0f027c07a0d1ba7d4cbbe94c5e3e73147bd39ce0de4",
-     "fb5acf174e02a266aae3ae162366134a0a9dd2b280b45b6d85e08e74038bbc82"),
-    ("truncated", "610bb6b62570c92259184f80a99483a27d440fc1e58cc7503793cb1e4d1b97ab",
-     "b7dfafb9e15876795e565529671d7dc88f8acbfd1060508f0ed5ba39c056b9d4"),
+    ("web", "3db51ebbee917efe5f10e0cdcc5cde1795979fca5e31035c5aaf5fa963c3d9b4",
+     "b1bc029bc497fb7744eea1532246b057de756e24ee9e65e5c4d6add4f569d0ad"),
+    ("main", "b25bb81c058b55812495e8fd1db8e1f2eb66f2eb81bcb6583e469b6a49f41fba",
+     "2d63c3ef8104476ee22d9051c4ccdea8ea98823bd866a8501e0a7946b36e46bb"),
+    ("gpt", "a94f5c2c16716e7fb890693c1c43c644d248cb212aa55a57bf7d888293fadb2b",
+     "b6d3b3bf0277f400931963b744124070cbb95e856e3e3ae6ee3a4cfd5631d72a"),
+    ("truncated", "b2d91c16dcbdad2df2c15d9c4411f44668477a7c1ae0267f5ea5c5b1741161bc",
+     "10527619b001f6e0f088817b5502038dc3be51b2b98e9256029f10f2a93ee949"),
 ])
 def test_whole_master_prefix_and_saved_spans(case, snapshot, pending, monkeypatch, tmp_path):
     tools, files, sections = _shape(monkeypatch, case)
@@ -109,7 +109,7 @@ def test_whole_master_prefix_and_saved_spans(case, snapshot, pending, monkeypatc
         assert snapshots.save("s", decision.state, snapshot=False)
         assert snapshots.load("s").snapshot == state.snapshot
         assert sha256((snapshots.directory("s") / "pending.json").read_bytes()).hexdigest() == (
-            "12a417daf1f6dbc19fe053f64771907222c474a5c9ab473142c3b1449a6a3e06"
+            "f544812be4646fbb96d2e4c52eca8ae93b8763f3b7dccc5ba6fdb3b4c88ff5f2"
         )
     elif case == "truncated":
         assert set(person) == {"file:/g/AGENTS.md", "file:/w/AGENTS.md"}
@@ -131,10 +131,10 @@ def test_whole_master_prefix_and_saved_spans(case, snapshot, pending, monkeypatc
 # #5962, #5981, for the room wording of the reply rule and tool description (main only), and for the partner-aligned
 # system prompt refactor (core/prompts/*.md).
 @pytest.mark.parametrize("case,digest", [
-    ("web", "a1e464359dee062cf02e959de780a638fe36821b5ea36117e0e5dbb147ac53bf"),
+    ("web", "51830b1a552bc09530e0b031281305b26669b774204df82abcf71679b3f71025"),
     # The main Bot with a bound DM keeps its room-addressed reply tool and rule.
-    ("main", "bb0c5722fa469c020d16d09625d3d1b934d22844d80808f6702d449390356e4d"),
-    ("truncated", "35aeefc3733fe89db351ddf785d107dd4f1d51994b7593020e6a71c8bcc21806"),
+    ("main", "91b0ef2876e4f72950fac3b5082dfd707a80e3d7ebc7c0345feb312a43bb1d12"),
+    ("truncated", "5f117ddd786d1ef41bca00761b0244a577afeb74395ea4b313439d0bb44ad8cf"),
 ])
 async def test_ordinary_detached_wire_matches_rc8(case, digest, engine, session, tmp_path, monkeypatch):
     tools, files, sections = _shape(monkeypatch, case)

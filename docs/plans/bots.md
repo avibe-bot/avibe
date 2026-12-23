@@ -433,12 +433,11 @@ dispatched into it. Avibe creates and enforces no specific subfolder layout.
   researched a comparison itself (seven web searches, two page reads, no
   dispatch); "Hand anything longer to a Session" keeps that case handed out.
   Bots keep their web tools; the prompt draws the line.
-- The boundary holds for every Bot (owner decision, 2026-11-09, superseding
-  "custom Bots are not as strict as main"). It opens the shared "Handing out
-  work" section: a Bot talks with the user, decides with them, and keeps its
-  memory; apart from first-hand checks of single facts it hands everything
-  else to Sessions. A Bot's definition says what it is responsible for, not
-  whether it does the work itself.
+- The shared boundary holds for every Bot (owner decision, 2026-11-09,
+  revised 2026-12-23 in "How you work" below): a Bot's definition says what it
+  is responsible for, while its working boundary balances quick firsthand
+  checks against dedicated Sessions by context crowding, reply latency, and
+  parallelism.
 - Memory and agreements (owner-approved wording, 2026-11-18): every Session
   stays in Avibe's queryable record, so a Bot's memory holds only what the
   record cannot give back (decisions and why, where each matter stands, what
@@ -452,10 +451,7 @@ dispatched into it. Avibe creates and enforces no specific subfolder layout.
   cost, and Mission Command). Briefs name `--project <name>` or `--cwd <dir>`,
   `--title '<job>'`, `--model`, and `--reasoning-effort` when supported.
   Unprompted background messages merit the user's attention rather than routine
-  progress.
-  Project, and handed over to a fresh one when its context grows long. A
-  Project's lead is usually a Project Session, not a Bot: Bots are scarce
-  (D12). When an area needs a standing relationship with the user (they talk
+  progress. When an area needs a standing relationship with the user (they talk
   to it often, it outlives single pieces of work or spans Projects, it needs a
   memory of its own), the main Bot suggests a Bot for it, and the user
   decides.
@@ -641,8 +637,8 @@ Owner decision, 2026-11-04, replacing manual drag reorder.
   will wake B. A callback only queued to A defers the safety net; actual acceptance
   answers the pair. A return that failed before acceptance can still need a notice.
 - The mechanism needs no system prompt change, mandatory callbacks, or
-  long-silent-running-turn timeout policy. Bots are told of it in one sentence
-  of "Handing out work" (follow-through, owner wording 2026-11-08). The
+  long-silent-running-turn timeout policy. Bots are told of follow-through in
+  "How you work" and the shared roster. The
   optional running-turn anomaly routing is deferred. Cycles are not broken:
   an open delegate still blocks the upstream notice, even in a cycle;
   recurring live definitions likewise keep their literal blocking rule.
@@ -672,7 +668,7 @@ Both tables reflect live definitions; use the first column in commands and menti
 | --- | --- | --- |
 {enabled_agents_rows}
 
-Collaborating via CLI: check `vibe who --all` before starting or handing out work someone may already be on, and keep your own status current with `vibe who set`; reach a Bot only via `--bot` (`vibe agent run --bot <bot> --message-file - <<'MSG_END'`), continue an existing Session with `--session-id <id>`, or start a fresh Session with `vibe agent run --agent <agent> --title '<job>' --message-file - <<'MSG_END'` (see `choose-model` for model/effort). Load `use-avibe-harness` for full dispatch, fork, queue, `--no-reply`, `--sync`, and read receipt semantics.
+Collaborating via CLI: check `vibe who --all` before starting or handing out work someone may already be on, and keep your own status current with `vibe who set '<line>'`; reach a Bot only via `--bot` (`vibe agent run --bot <bot> --message-file - <<'MSG_END'`), continue an existing Session with `--session-id <id>`, or start a fresh Session with `vibe agent run --agent <agent> --title '<job>' --message-file - <<'MSG_END'` (see `choose-model` for model/effort). Load `use-avibe-harness` for full dispatch, fork, queue, `--no-reply`, `--sync`, and read receipt semantics.
 ```
 
 `{own_work}` is `; what you can readily do yourself, you can often just do` in an ordinary Session, and empty in a Bot's Session, whose "How you work" section already sets how it balances quick checks against bringing in a dedicated Session.

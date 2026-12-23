@@ -136,7 +136,7 @@ def test_prompt_cli_examples_parse_against_the_real_cli(capsys):
     assert sum("--title" in example for example in examples) >= 2
     # Message text is taught as a quoted heredoc on `--message-file -`, so a quoted command in it is never run.
     assert sum("--message-file - <<'MSG_END'" in example for example in examples) >= 2
-    assert "vibe who --all" in examples and "vibe who set" in examples
+    assert "vibe who --all" in examples and "vibe who set '<line>'" in examples
     refused = {attr for attr, _flag in cli._BOT_RUN_CONFLICTS}
     parser = cli.build_parser()
     for example in examples:
