@@ -631,6 +631,26 @@ describe('NewTopicPage', () => {
     expect(readNewTopicDraft()).toBe('');
   });
 
+  it('reseeds the stored draft on cold reload once the first reader principal becomes known', async () => {
+    // Seed reader-cold's draft in sessionStorage, then simulate cold boot with null principal.
+    setLocalSnapshotPrincipal('reader-cold');
+    writeNewTopicDraft('Saved before reload');
+    forgetLocalSnapshots();
+    window.sessionStorage.setItem('avibe:new-topic-draft:v1:reader-cold', 'Saved before reload');
+    setLocalSnapshotPrincipal(null);
+
+    renderNewTopic();
+    expect((screen.getByLabelText('message-input') as HTMLTextAreaElement).value).toBe('');
+
+    act(() => {
+      setLocalSnapshotPrincipal('reader-cold');
+    });
+
+    await waitFor(() =>
+      expect((screen.getByLabelText('message-input') as HTMLTextAreaElement).value).toBe('Saved before reload'),
+    );
+  });
+
   it('double tap during in-flight send creates only one chat and failed send keeps words and staged files', async () => {
     mocks.composerAttachments = [
       {
