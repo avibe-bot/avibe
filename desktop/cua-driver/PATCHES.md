@@ -183,11 +183,13 @@ cannot be identified in time is shown); every other window on screen is
 captured, except windows macOS cannot attribute to an app, which are left out
 of the image.
 Window capture and event delivery are separate system operations; the result
-does not claim that dispatch verified the intended UI effect. macOS scene/capture
-failures use `desktop_scene_unavailable`, while `desktop_unavailable` remains
-the Windows locked-or-unavailable-desktop refusal. Desktop drag requests
-return `desktop_drag_unsupported` before any input. The window-scoped drag
-tool is unchanged.
+does not claim that dispatch verified the intended UI effect. macOS scene/capture failures use `desktop_scene_unavailable`, while
+`desktop_unavailable` remains the Windows locked-or-unavailable-desktop refusal.
+Desktop drag requests map and verify both `from` and `to` across displays
+(allowing bare desktop at `to` only when both observed and live stacks agree),
+audit both endpoints, recheck live policy across drag steps, and release the
+mouse button unconditionally via an RAII drop guard once `mouseDown` has been
+posted. The window-scoped drag tool is unchanged.
 
 The future host integration must provide a managed ceiling listing both
 tools and the absolute `AVIBE_MAC_DESKTOP_CONTROL_POLICY` path. The file must

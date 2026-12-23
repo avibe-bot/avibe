@@ -1506,9 +1506,6 @@ class ComputerUseServer:
         # one of its fields.
         if not session_cli_arguments_allowed(name, arguments):
             return _error_result("invalid_arguments", dispatched=False)
-        action = arguments.get("action") if name == DESKTOP_INPUT else None
-        if isinstance(action, dict) and action.get("kind") == "drag":
-            return _error_result("desktop_drag_unsupported", dispatched=False)
         parsed_handle = None
         if handle_descriptor is not _NO_SCRIPT_HANDLE:
             try:

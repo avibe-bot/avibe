@@ -689,38 +689,54 @@ async def test_desktop_switch_is_checked_at_the_driver_pipe(tmp_path: Path, monk
 
 
 @pytest.mark.asyncio
-async def test_desktop_drag_never_reaches_the_driver(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setattr(computer_server, "desktop_control_enabled", lambda: True)
-    state_path, _ = _state(
+async def test_desktop_drag_forwards_when_enabled_and_blocks_when_disabled(
+    tmp_path: Path, monkeypatch
+) -> None:
+    enabled = True
+    monkeypatch.setattr(computer_server, "desktop_control_enabled", lambda: enabled)
+    monkeypatch.setattr(computer_server, "publish_desktop_policy", lambda _path: True)
+    state_path, state = _state(
         tmp_path, snapshot_source=Path("desktop/cua-driver/desktop-control/tools-v0.31.0.json")
     )
-
-    def unexpected_driver_lookup():
-        pytest.fail("refused drag attempted to look up the driver")
-
+    upstream = FakeUpstream()
     server = ComputerUseServer(
         state_path=state_path,
-        status_reader=unexpected_driver_lookup,
+        status_reader=lambda: ComputerUseStatus("ready", None, state),
+        upstream_factory=lambda _state: asyncio.sleep(0, result=upstream),
     )
+    drag_action = {
+        "kind": "drag",
+        "from": {"display_id": 1, "x": 3, "y": 4},
+        "to": {"display_id": 2, "x": 5, "y": 6},
+        "button": "left",
+        "steps": 12,
+        "duration_ms": 300,
+    }
+    forwarded = await server.call_tool(
+        "avibe_desktop_input",
+        {"session": "ses-owner", "frame_id": "frame-1", "action": drag_action},
+        handle_descriptor=None,
+    )
+    assert not forwarded.get("isError")
+    tool_calls = [(params["name"], params["arguments"]) for method, params in upstream.calls if method == "tools/call"]
+    assert tool_calls == [
+        ("start_session", {"session": "ses-owner"}),
+        ("avibe_desktop_input", {"session": "ses-owner", "frame_id": "frame-1", "action": drag_action}),
+    ]
+
+    enabled = False
     refused = await server.call_tool(
         "avibe_desktop_input",
-        {
-            "session": "ses-owner",
-            "frame_id": "unused",
-            "action": {
-                "kind": "drag",
-                "from": {"display_id": 1, "x": 3, "y": 4},
-                "to": {"display_id": 2, "x": 5, "y": 6},
-            },
-        },
+        {"session": "ses-owner", "frame_id": "frame-2", "action": drag_action},
         handle_descriptor=None,
     )
     assert refused["isError"] is True
     assert refused["structuredContent"] == {
-        "code": "desktop_drag_unsupported",
+        "code": "desktop_mode_disabled",
         "dispatched": False,
         "params": {},
     }
+    assert len(upstream.calls) == 2
 
 
 @pytest.mark.asyncio

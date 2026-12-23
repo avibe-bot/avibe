@@ -183,6 +183,14 @@ export interface DesktopPoint {
 
 export type DesktopAction =
   | { kind: "click" | "double_click" | "right_click" | "move"; point: DesktopPoint }
+  | {
+      kind: "drag";
+      from: DesktopPoint;
+      to: DesktopPoint;
+      button?: "left" | "right" | "middle";
+      steps?: number;
+      duration_ms?: number;
+    }
   | { kind: "key"; key: string }
   | { kind: "hotkey"; key: string; modifiers: string[] }
   | { kind: "type"; text: string };

@@ -478,9 +478,9 @@ boundary.
 
 On a Mac with **Allow full desktop control** enabled, any active Turn can use
 `vibe computer observe desktop --json` and `vibe computer desktop-input` for
-verified clicks, pointer movement and keyboard input. Full desktop control
-does not support dragging (`desktop_drag_unsupported`). The window-scoped
-`vibe computer drag` command above is unchanged.
+verified clicks, pointer movement, drags (including across windows and
+displays), and keyboard input. The window-scoped `vibe computer drag` command
+above is unchanged.
 
 ### `vibe data query`
 
