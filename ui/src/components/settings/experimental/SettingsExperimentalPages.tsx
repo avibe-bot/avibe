@@ -26,7 +26,7 @@ import {
   onContextRewriteSettingChanged,
 } from './contextRewriteApi';
 import { VoiceboxExperimentRow } from './SettingsVoiceboxPage';
-import { MailExperimentRow } from './MailExperimentRow';
+import { MailExperimentAlert, MailExperimentRow, useMailOwnState } from './MailExperimentRow';
 import {
   SOURCE_FILTER_HOOKS,
   SourceFilterApiError,
@@ -291,6 +291,7 @@ export const SettingsExperimentalPage: React.FC = () => {
   const owner = capabilities.is_instance_owner && !provisional;
   const restorePoints = useRestorePointsSetting(owner);
   const contextRewrite = useContextRewriteSetting(owner);
+  const mailOwnState = useMailOwnState(owner);
   return (
     <SettingsPageShell
       activeTab="experimental"
@@ -379,7 +380,7 @@ export const SettingsExperimentalPage: React.FC = () => {
           </div>
         )}
         {owner && <VoiceboxExperimentRow />}
-        {owner && <MailExperimentRow />}
+        {owner && <MailExperimentRow controller={mailOwnState} />}
       </div>
       {owner && restorePoints.errorKind && (
         <p role="alert" className="text-[12px] text-destructive">
@@ -399,6 +400,7 @@ export const SettingsExperimentalPage: React.FC = () => {
           )}
         </p>
       )}
+      {owner && <MailExperimentAlert feedback={mailOwnState.feedback} />}
     </SettingsPageShell>
   );
 };

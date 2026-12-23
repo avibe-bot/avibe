@@ -1,9 +1,11 @@
 // Settings › Experimental › Letters between Bots (ui/design: mail/own-state/*,
-// kit/mail-own-state.tsx, contract-own-state.md draft 3).
+// kit/mail-own-state.tsx @ 4099ee9512, contract-own-state.md draft 3).
 // Owner-only switch; when on and this Avibe itself cannot exchange letters with other
 // Avibes, one quiet line stands under the row with the one thing to do. Switching off
 // is immediate and never asks; making a new key asks once with a destructive dialog
-// pinned to the `seen` that was on screen when the question opened.
+// pinned to the `seen` that was on screen when the question opened. Failures (including
+// `result: "unchanged"`) render under the list via `MailExperimentAlert`, matching how
+// this page reports that a switch could not be saved.
 import React, { useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
@@ -44,6 +46,31 @@ type FeedbackNotice =
   | { kind: 'new_key_failed' }
   | { kind: 'allow_stale_login_session' }
   | { kind: 'allow_failed'; reason: string | null; detail: string | null };
+
+export interface MailExperimentFeedback {
+  kind: FeedbackNotice['kind'];
+  text: string;
+  detail: string | null;
+}
+
+export interface MailOwnStateController {
+  owner: boolean;
+  state: MailOwnState | null;
+  toggling: boolean;
+  atTheMac: boolean;
+  allowRunning: boolean;
+  allowBusy: boolean;
+  newKeyBusy: boolean;
+  activeConfirm: ConfirmSnapshot | null;
+  feedback: MailExperimentFeedback | null;
+  onToggle: () => void;
+  onPair: () => void;
+  onPairAgain: () => void;
+  onAllow: () => void;
+  onOpenNewKeyConfirm: () => void;
+  onCloseConfirm: () => void;
+  onConfirmNewKey: () => Promise<void>;
+}
 
 function isNewKeyLine(line: MailOwnStateLine | null): line is NewKeyLine {
   return line === 'key_gone' || line === 'letters_left';
@@ -87,12 +114,11 @@ function lineTextKey(line: MailOwnStateLine, allowRunning: boolean): string {
   }
 }
 
-export const MailExperimentRow: React.FC = () => {
+export function useMailOwnState(owner: boolean): MailOwnStateController {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const api = useContext(ApiContext);
-  const { capabilities, provisional, remote } = useInstanceAuthorization();
-  const owner = capabilities.is_instance_owner && !provisional;
+  const { remote } = useInstanceAuthorization();
 
   const [state, setState] = useState<MailOwnState | null>(null);
   const [toggling, setToggling] = useState(false);
@@ -268,7 +294,7 @@ export const MailExperimentRow: React.FC = () => {
     return () => window.clearInterval(timer);
   }, [allowRunning, applyAvaultStatus]);
 
-  const handleToggle = useCallback(() => {
+  const onToggle = useCallback(() => {
     const current = stateRef.current;
     if (!current || !owner) return;
     const nextEnabled = !current.enabled;
@@ -299,27 +325,37 @@ export const MailExperimentRow: React.FC = () => {
     mutationChainRef.current = task.then(() => undefined, () => undefined);
   }, [applyState, owner, stateRef]);
 
-  const handleAllow = useCallback(async () => {
+  const onPair = useCallback(() => {
+    navigate(DEVICES_PATH);
+  }, [navigate]);
+
+  const onPairAgain = useCallback(() => {
+    navigate(`${CONNECTION_PATH}${CONNECTION_REBIND_HASH}`);
+  }, [navigate]);
+
+  const onAllow = useCallback(() => {
     if (allowSubmittingRef.current || allowRunning) return;
     allowSubmittingRef.current = true;
     allowRequestedRef.current = true;
     setAllowSubmitting(true);
     setFeedback(null);
-    try {
-      const next = await mailOwnStateApi.authorizeAvault();
-      if (!liveRef.current) return;
-      applyAvaultStatus(next, true);
-    } catch {
-      if (!liveRef.current) return;
-      allowRequestedRef.current = false;
-      setFeedback({ kind: 'allow_failed', reason: 'failed', detail: null });
-    } finally {
+    void mailOwnStateApi.authorizeAvault().then(
+      (next) => {
+        if (!liveRef.current) return;
+        applyAvaultStatus(next, true);
+      },
+      () => {
+        if (!liveRef.current) return;
+        allowRequestedRef.current = false;
+        setFeedback({ kind: 'allow_failed', reason: 'failed', detail: null });
+      },
+    ).finally(() => {
       allowSubmittingRef.current = false;
       if (liveRef.current) setAllowSubmitting(false);
-    }
+    });
   }, [allowRunning, applyAvaultStatus]);
 
-  const handleOpenNewKeyConfirm = useCallback(() => {
+  const onOpenNewKeyConfirm = useCallback(() => {
     const current = stateRef.current;
     if (!current || !current.enabled || current.working || newKeySubmittingRef.current) return;
     if (!isNewKeyLine(current.line) || !current.seen) return;
@@ -327,7 +363,11 @@ export const MailExperimentRow: React.FC = () => {
     setConfirmSnapshot({ line: current.line, seen: current.seen });
   }, [stateRef]);
 
-  const handleConfirmNewKey = useCallback(async () => {
+  const onCloseConfirm = useCallback(() => {
+    setConfirmSnapshot(null);
+  }, []);
+
+  const onConfirmNewKey = useCallback(async () => {
     if (newKeySubmittingRef.current) return;
     const snapshot = confirmSnapshot;
     const current = stateRef.current;
@@ -368,21 +408,90 @@ export const MailExperimentRow: React.FC = () => {
     }
   }, [confirmSnapshot, refresh, stateRef]);
 
-  if (!owner) return null;
-
-  const activeLine = state?.enabled === true ? state.line : null;
-  const allowBusy = allowSubmitting || allowRunning;
-  const newKeyBusy = newKeySubmitting || state?.working === true;
-
   // Derived check ensures zero render frame with a stale dialog if line/seen changed.
   const activeConfirm: ConfirmSnapshot | null =
-    confirmSnapshot
+    owner
+    && confirmSnapshot
     && state?.enabled === true
     && state.line === confirmSnapshot.line
     && state.seen === confirmSnapshot.seen
     && !state.working
       ? confirmSnapshot
       : null;
+
+  let resolvedFeedback: MailExperimentFeedback | null = null;
+  if (owner && feedback) {
+    switch (feedback.kind) {
+      case 'load_failed':
+        resolvedFeedback = { kind: feedback.kind, text: t('settings.experimental.mail.errors.loadFailed'), detail: null };
+        break;
+      case 'save_failed':
+        resolvedFeedback = { kind: feedback.kind, text: t('settings.experimental.mail.errors.saveFailed'), detail: null };
+        break;
+      case 'unchanged':
+        resolvedFeedback = { kind: feedback.kind, text: t('settings.experimental.mail.errors.unchanged'), detail: null };
+        break;
+      case 'new_key_conflict':
+        resolvedFeedback = { kind: feedback.kind, text: t('settings.experimental.mail.errors.newKeyConflict'), detail: null };
+        break;
+      case 'new_key_later':
+        resolvedFeedback = { kind: feedback.kind, text: t('settings.experimental.mail.errors.later'), detail: null };
+        break;
+      case 'new_key_failed':
+        resolvedFeedback = { kind: feedback.kind, text: t('settings.experimental.mail.errors.newKeyFailed'), detail: null };
+        break;
+      case 'allow_stale_login_session':
+        resolvedFeedback = { kind: feedback.kind, text: t('errors.stale_login_session'), detail: null };
+        break;
+      case 'allow_failed':
+        resolvedFeedback = { kind: feedback.kind, text: t(avaultFailureKey(feedback.reason)), detail: feedback.detail };
+        break;
+    }
+  }
+
+  return {
+    owner,
+    state,
+    toggling,
+    atTheMac,
+    allowRunning,
+    allowBusy: allowSubmitting || allowRunning,
+    newKeyBusy: newKeySubmitting || state?.working === true,
+    activeConfirm,
+    feedback: resolvedFeedback,
+    onToggle,
+    onPair,
+    onPairAgain,
+    onAllow,
+    onOpenNewKeyConfirm,
+    onCloseConfirm,
+    onConfirmNewKey,
+  };
+}
+
+export const MailExperimentRow: React.FC<{ controller: MailOwnStateController }> = ({ controller }) => {
+  const { t } = useTranslation();
+  const {
+    owner,
+    state,
+    toggling,
+    atTheMac,
+    allowRunning,
+    allowBusy,
+    newKeyBusy,
+    activeConfirm,
+    onToggle,
+    onPair,
+    onPairAgain,
+    onAllow,
+    onOpenNewKeyConfirm,
+    onCloseConfirm,
+    onConfirmNewKey,
+  } = controller;
+
+  if (!owner) return null;
+
+  const activeLine = state?.enabled === true ? state.line : null;
 
   let actionButton: React.ReactNode = null;
   if (activeLine === 'pair') {
@@ -392,7 +501,7 @@ export const MailExperimentRow: React.FC = () => {
         variant="secondary"
         size="xs"
         className="shrink-0 self-start md:self-center"
-        onClick={() => navigate(DEVICES_PATH)}
+        onClick={onPair}
       >
         {t('settings.experimental.mail.action.pair')}
       </Button>
@@ -404,7 +513,7 @@ export const MailExperimentRow: React.FC = () => {
         variant="secondary"
         size="xs"
         className="shrink-0 self-start md:self-center"
-        onClick={() => navigate(`${CONNECTION_PATH}${CONNECTION_REBIND_HASH}`)}
+        onClick={onPairAgain}
       >
         {t('settings.experimental.mail.action.pairAgain')}
       </Button>
@@ -418,7 +527,7 @@ export const MailExperimentRow: React.FC = () => {
         className="shrink-0 self-start md:self-center"
         disabled={allowBusy}
         aria-busy={allowBusy}
-        onClick={() => void handleAllow()}
+        onClick={onAllow}
       >
         {allowBusy ? <Loader2 className="size-3.5 animate-spin" aria-hidden="true" /> : null}
         {atTheMac
@@ -435,44 +544,12 @@ export const MailExperimentRow: React.FC = () => {
         className="shrink-0 self-start md:self-center"
         disabled={newKeyBusy || !state?.seen}
         aria-busy={newKeyBusy}
-        onClick={handleOpenNewKeyConfirm}
+        onClick={onOpenNewKeyConfirm}
       >
         {newKeyBusy ? <Loader2 className="size-3.5 animate-spin" aria-hidden="true" /> : null}
         {t('settings.experimental.mail.action.newKey')}
       </Button>
     );
-  }
-
-  let feedbackText: string | null = null;
-  let feedbackDetail: string | null = null;
-  if (feedback) {
-    switch (feedback.kind) {
-      case 'load_failed':
-        feedbackText = t('settings.experimental.mail.errors.loadFailed');
-        break;
-      case 'save_failed':
-        feedbackText = t('settings.experimental.mail.errors.saveFailed');
-        break;
-      case 'unchanged':
-        feedbackText = t('settings.experimental.mail.errors.unchanged');
-        break;
-      case 'new_key_conflict':
-        feedbackText = t('settings.experimental.mail.errors.newKeyConflict');
-        break;
-      case 'new_key_later':
-        feedbackText = t('settings.experimental.mail.errors.later');
-        break;
-      case 'new_key_failed':
-        feedbackText = t('settings.experimental.mail.errors.newKeyFailed');
-        break;
-      case 'allow_stale_login_session':
-        feedbackText = t('errors.stale_login_session');
-        break;
-      case 'allow_failed':
-        feedbackText = t(avaultFailureKey(feedback.reason));
-        feedbackDetail = feedback.detail;
-        break;
-    }
   }
 
   return (
@@ -488,7 +565,7 @@ export const MailExperimentRow: React.FC = () => {
         <ToggleSwitch
           enabled={state?.enabled ?? false}
           disabled={state === null || toggling}
-          onClick={handleToggle}
+          onClick={onToggle}
           label={t('settings.experimental.mail.title')}
         />
       </div>
@@ -500,18 +577,12 @@ export const MailExperimentRow: React.FC = () => {
           {actionButton}
         </div>
       ) : null}
-      {feedbackText ? (
-        <div role="alert" data-mail-feedback={feedback?.kind} className="flex flex-col gap-0.5 pl-12 text-xs leading-relaxed text-destructive">
-          <span>{feedbackText}</span>
-          {feedbackDetail ? <span className="break-words font-mono text-[11px] text-muted">{feedbackDetail}</span> : null}
-        </div>
-      ) : null}
       <ConfirmDialog
         open={activeConfirm !== null}
         onOpenChange={(open) => {
-          if (!open) setConfirmSnapshot(null);
+          if (!open) onCloseConfirm();
         }}
-        onConfirm={handleConfirmNewKey}
+        onConfirm={onConfirmNewKey}
         destructive
         title={t('settings.experimental.mail.confirmNewKey.title')}
         description={
@@ -522,6 +593,17 @@ export const MailExperimentRow: React.FC = () => {
         confirmLabel={t('settings.experimental.mail.confirmNewKey.confirm')}
         cancelLabel={t('settings.experimental.mail.confirmNewKey.cancel')}
       />
+    </div>
+  );
+};
+
+/** Renders row failures (including `unchanged`) under the Experimental list, matching restore-points. */
+export const MailExperimentAlert: React.FC<{ feedback: MailExperimentFeedback | null }> = ({ feedback }) => {
+  if (!feedback) return null;
+  return (
+    <div role="alert" data-mail-feedback={feedback.kind} className="flex flex-col gap-0.5 text-xs text-destructive">
+      <p>{feedback.text}</p>
+      {feedback.detail ? <p className="break-words font-mono text-[11px] text-muted">{feedback.detail}</p> : null}
     </div>
   );
 };

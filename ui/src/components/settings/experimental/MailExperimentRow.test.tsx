@@ -462,9 +462,14 @@ describe('MailExperimentRow — Make a new key', () => {
     await waitFor(() => expect(rowBtn.disabled).toBe(true));
 
     // Exchange finishes with result: "unchanged" (returned once).
+    // Alert renders UNDER the Experimental list (outside the row card), while the key_gone line stays.
     mailbox = makeState({ enabled: true, line: 'key_gone', seen: 'seen-hash-A', working: false, result: 'unchanged' });
     emitMailStateUpdated();
-    await screen.findByText('Nothing was changed. Try again later.');
+    const unchangedAlert = await screen.findByText('Nothing was changed. Try again later.');
+    const mailRow = document.querySelector('[data-experiment="mail"]') as HTMLElement;
+    expect(mailRow.contains(unchangedAlert)).toBe(false);
+    expect(mailRow.parentElement?.contains(unchangedAlert)).toBe(false);
+    expect(within(mailRow).getByText(/This Avibe's mail key is gone/)).toBeTruthy();
     expect(rowBtn.disabled).toBe(false);
 
     // Subsequent GET has result: null; notice stays rendered once (not duplicated), and clears once solved.
