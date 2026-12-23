@@ -325,6 +325,20 @@ def _collect_vibey(controller: "Controller") -> list[dict[str, Any]]:
     return rows
 
 
+def _antigravity_session_id(session: Any) -> Optional[str]:
+    # On a subagent's first Turn, the process is bound to a separate native
+    # Session. Only the request knows the person's pinned Stop target.
+    turn = session.active_turn
+    if turn is not None and not turn.settled:
+        from core.agent_session_context import resolve_context_agent_session_target
+
+        context = getattr(getattr(turn, "request", None), "context", None)
+        target = resolve_context_agent_session_target(context)
+        if target and target.get("id"):
+            return target["id"]
+    return getattr(session, "agent_session_id", None) or None
+
+
 def _collect_antigravity(controller: "Controller", now: float) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     agent = _get_agent(controller, "antigravity")
@@ -346,7 +360,7 @@ def _collect_antigravity(controller: "Controller", now: float) -> list[dict[str,
             _make_row(
                 backend="antigravity",
                 state="active" if is_active else "idle",
-                session_id=getattr(session, "agent_session_id", None),
+                session_id=_antigravity_session_id(session),
                 base_session_id=session.base_session_id,
                 composite_key=runtime_key,
                 workdir=session.workdir or None,
@@ -505,6 +519,10 @@ def _enrich_from_db(rows: list[dict[str, Any]]) -> None:
                 _choose_session_meta(r, meta_by_anchor.get(r.get("base_session_id")) or []))
         if meta:
             _apply_session_meta(r, meta)
+        elif r.get("session_id"):
+            # A successful miss has no graph node. Keep the runtime reachable
+            # as an unlinked row. On a DB error we returned before this loop.
+            r["session_id"] = None
 
 
 def _choose_session_meta(r: dict[str, Any], candidates: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
@@ -833,7 +851,7 @@ async def _end_opencode(controller: "Controller", base_session_id: Optional[str]
 def _adapter_session_id(
     controller: "Controller", backend: Optional[str], base: Optional[str], composite_key: Optional[str],
 ) -> Optional[str]:
-    """Recover a missing button identity from the exact runtime, never a base prefix."""
+    """Resolve the current Session from the exact runtime, never a base prefix."""
     if backend == "codex" and base:
         return _codex_session_id(getattr(_get_agent(controller, backend), "_session_mgr", None), base)
     if backend == "claude":
@@ -846,7 +864,7 @@ def _adapter_session_id(
         sessions = getattr(_get_agent(controller, backend), "_sessions", {}) or {}
         for key, session in _safe_items(sessions):
             if (not composite_key or key == composite_key) and session.base_session_id == base:
-                return getattr(session, "agent_session_id", None) or None
+                return _antigravity_session_id(session)
     return None
 
 
@@ -1141,6 +1159,20 @@ async def _stop_active_agent(
             # see absence before its success can be reported.
             logger.warning("end: queued continuation could not be retired")
 
+    return await _stop_runtime_agent(
+        controller, backend=backend, session_id=session_id, composite_key=composite_key, base_session_id=base_session_id,
+    )
+
+
+async def _stop_runtime_agent(
+    controller: "Controller",
+    *,
+    backend: Optional[str],
+    session_id: Optional[str],
+    composite_key: Optional[str],
+    base_session_id: Optional[str],
+) -> dict[str, Any]:
+    """Interrupt only the clicked runtime, without canceling a Session owner."""
     handler = getattr(controller, "command_handler", None)
     handle_stop = getattr(handler, "handle_stop", None)
     if not callable(handle_stop):
@@ -1246,7 +1278,7 @@ def _inflight_turn_matches_row(
 
 
 class _OwnerReadFailed(Exception):
-    """A failed lookup does not authorize a runtime-only Stop."""
+    """A runtime interrupt alone cannot confirm Stop when ownership is unknown."""
 
 
 def _load_durable_owner(manager: Any, session_id: str) -> Optional[dict[str, Any]]:
@@ -1457,21 +1489,23 @@ async def end_running_agent(
     # active turn never falls through to the idle path (which would skip the
     # canonical stop / gate + terminal-result release).
     base = _effective_base_session_id(base_session_id, composite_key)
-    if not session_id:
-        session_id = _adapter_session_id(controller, backend, base, composite_key)
+    # The base may have been rebound since the browser polled. Stop and the
+    # continuation check must both address the Session running there now.
+    session_id = _adapter_session_id(controller, backend, base, composite_key) or session_id
     owner_unknown = False
     try:
         live_state = _resolve_live_state(
             controller, backend=backend, session_id=session_id, composite_key=composite_key, base_session_id=base,
         )
     except _OwnerReadFailed:
-        # No authorization to interrupt a Turn or silently take the idle path.
-        if state != "active":
-            return {"ok": False, "error": "stop_failed"}
+        # Still use live adapter state: idle Disconnect and close-after must
+        # free their runtimes even when the durable Turn cannot be read.
         owner_unknown = True
-    else:
-        if live_state is not None:
-            state = live_state
+        live_state = _resolve_live_state(
+            controller, backend=backend, session_id=None, composite_key=composite_key, base_session_id=base,
+        )
+    if live_state is not None:
+        state = live_state
 
     if state == "active":
         # Capture the Claude OS pid BEFORE the stop disconnects the client — once
@@ -1495,7 +1529,9 @@ async def end_running_agent(
                 quota_enabled = _quota_stop_enabled(manager)
             except Exception:
                 logger.warning("end: could not determine quota Stop policy")
-        stop_result = {"ok": False, "error": "stop_failed"}
+        # With the switch off, keep the normal second owner lookup, as before.
+        if quota_enabled is False:
+            owner_unknown = False
         if not owner_unknown:
             try:
                 stop_result = await _stop_active_agent(
@@ -1504,6 +1540,12 @@ async def end_running_agent(
                 )
             except _OwnerReadFailed:
                 owner_unknown = True
+        if owner_unknown:
+            # A failed owner read precedes any interrupt. Do not guess the
+            # Turn, but still perform the ordinary adapter Stop exactly once.
+            stop_result = await _stop_runtime_agent(
+                controller, backend=backend, session_id=session_id, composite_key=composite_key, base_session_id=base,
+            )
         stop_ok = bool(stop_result.get("ok"))
         # The canonical stop interrupts the turn (and releases its runtime gate via
         # the turn's own context — verified in Incus) but does NOT free the rest of
@@ -1518,6 +1560,8 @@ async def end_running_agent(
             if teardown.get("process_killed"):
                 stop_result["process_killed"] = True
         elif not stop_ok:
+            if owner_unknown and quota_enabled is not False:
+                return {**stop_result, "error": "stop_failed"}
             return stop_result
         elif backend == "opencode":
             teardown = await _end_opencode(controller, base_session_id)
@@ -1539,9 +1583,8 @@ async def end_running_agent(
                 logger.debug("end: claude reap after stop failed for %s", claude_pid, exc_info=True)
         # Neither a successful interrupt nor a freed process proves that a
         # Session's queued work is gone. Check after the last teardown await.
-        if owner_unknown or (
-            session_id and manager is not None and quota_enabled is not False
-            and not await _continuation_cleared(manager, session_id)
+        if session_id and manager is not None and quota_enabled is not False and (
+            owner_unknown or not await _continuation_cleared(manager, session_id)
         ):
             stop_result.pop("action", None)
             return {**stop_result, "ok": False, "error": "stop_failed"}

@@ -2,6 +2,8 @@
 
 import asyncio
 import threading
+from contextlib import closing
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -16,7 +18,7 @@ from storage.models import agent_sessions
 from tests.backend_failure_retry_helpers import seed_failed_notice
 from tests.test_person_stop import _enable
 from tests.test_quota_continuation import SID, _claim, _evidence, _observe
-from tests.test_session_delivery_fsm import _context, _fsm_schema_template, managers  # noqa: F401
+from tests.test_session_delivery_fsm import _context, _fsm_schema_template, _seed_session, managers  # noqa: F401
 
 
 BACKENDS = ['codex', 'antigravity', 'claude', 'opencode']
@@ -177,7 +179,7 @@ async def test_disabled_end_reuses_stop_decision_without_reading_wait(managers, 
     assert reads == ['experimental.quota_auto_continue']
 
 
-def _row(gate, backend, base, monkeypatch):
+def _row(gate, backend, base, monkeypatch, *, native_owner=SID, request=None):
     """Expose a live adapter registry entry, not a pre-enriched button payload."""
     controller = gate.controller
     key = f'{base}:/tmp'
@@ -194,8 +196,8 @@ def _row(gate, backend, base, monkeypatch):
         rows = running_agents._collect_codex(controller)
     elif backend == 'antigravity':
         agent._sessions = {key: SimpleNamespace(
-            base_session_id=base, agent_session_id=SID, workdir='/tmp', client=SimpleNamespace(is_alive=True, pid=None),
-            active_turn=SimpleNamespace(settled=False), retired=False, native_session_id=None, current_model=None,
+            base_session_id=base, agent_session_id=native_owner, workdir='/tmp', client=SimpleNamespace(is_alive=True, pid=None),
+            active_turn=SimpleNamespace(settled=False, request=request), retired=False, native_session_id=None, current_model=None,
             turn_started_at=0, last_activity=0)}
         rows = running_agents._collect_antigravity(controller, 1)
     else:
@@ -231,6 +233,75 @@ async def test_subagent_row_recovers_session_and_stops_its_turn(managers, monkey
     assert row['session_id'] == SID and row['title'] == 'Original Session'
 
 
+@pytest.mark.parametrize('omit_session', [False, True])
+async def test_first_antigravity_subagent_stop_uses_request_not_native_binding(managers, monkeypatch, omit_session):
+    from modules.agents.antigravity.agent import AntigravityAgent
+    from modules.agents.base import AgentRequest
+    from storage.sessions_service import SQLiteSessionsService
+
+    gate, _, engine, _, _ = managers
+    wait = _waiting(gate, 'antigravity', ANCHOR)
+    await _active(gate, 'antigravity', route={'base_session_id': SUB})
+    context = _context()
+    context.platform_specific['agent_session_target'].update(agent_backend='antigravity', session_anchor=ANCHOR)
+    request = AgentRequest(context=context, message='hello', user_message='hello', working_path='/tmp',
+                           base_session_id=SUB, composite_session_id=f'{SUB}:/tmp', session_key='avibe::project::p1',
+                           subagent_name='review:worker')
+    # Use the actual adapter bind and SQLite write, without launching a client.
+    adapter = object.__new__(AntigravityAgent)
+    with closing(SQLiteSessionsService(Path(engine.url.database))) as service:
+        def bind(key, backend, anchor, native, **kwargs):
+            return service.bind_agent_session(scope_key=key, agent_name=backend, session_anchor=anchor,
+                                              native_session_id=native, **kwargs)
+
+        adapter.sessions = SimpleNamespace(bind_agent_session=bind)
+        hidden = adapter.bind_agent_session_id(request, 'native-reviewer')
+        assert hidden and hidden != SID and service.get_agent_session_by_id(hidden)['session_anchor'] == SUB
+    assert request.context.platform_specific['agent_session_id'] == SID
+    row = _row(gate, 'antigravity', SUB, monkeypatch, native_owner=hidden, request=request)
+    result = await _press(gate, row, omit_session=omit_session)
+    assert result['ok'] and _state(engine, wait) == 'retired'
+    assert row['session_id'] == SID and row['title'] == 'Original Session'
+    runtime = gate.controller.agent_service.agents['antigravity']._sessions[row['composite_key']]
+    assert runtime.agent_session_id == hidden
+
+
+@pytest.mark.parametrize('backend', NAMESPACED)
+async def test_rebound_adapter_stops_only_the_current_session(managers, monkeypatch, backend):
+    gate, _, engine, _, _ = managers
+    wait = _waiting(gate, backend)
+    stale_sid = 'old-session'
+    _seed_session(engine, stale_sid)
+    with engine.begin() as conn:
+        seed_failed_notice(conn, session_id=stale_sid, backend=backend, evidence=_evidence(backend=backend))
+        stale_wait = quota.pending(conn, stale_sid)
+    assert stale_wait and stale_wait['state'] == 'queued'
+    row = _row(gate, backend, SID, monkeypatch)
+    row['session_id'] = stale_sid
+    result = await _press(gate, row)
+    assert result['ok'] and _state(engine, wait) == 'retired'
+    assert _state(engine, stale_wait) == 'queued'
+    context = gate.controller.command_handler.handle_stop.await_args.args[0]
+    assert context.platform_specific['agent_session_target']['id'] == SID
+
+
+@pytest.mark.parametrize('unreadable', [False, True])
+def test_adapter_row_missing_from_storage_is_unlinked_only_after_a_successful_read(managers, monkeypatch, unreadable):
+    gate, _, engine, _, _ = managers
+    _row(gate, 'codex', SID, monkeypatch)
+    row, = running_agents._collect_codex(gate.controller)
+    assert row['session_id'] == SID
+    with engine.begin() as conn:
+        conn.execute(agent_sessions.delete().where(agent_sessions.c.id == SID))
+    if unreadable:
+        @event.listens_for(engine, 'before_cursor_execute')
+        def fail(conn, cursor, sql, args, *rest):
+            if 'FROM agent_sessions' in sql:
+                raise RuntimeError('unavailable')
+    running_agents._enrich_from_db([row])
+    assert row['session_id'] == (SID if unreadable else None)
+
+
 @pytest.mark.parametrize('backend', BACKENDS)
 async def test_successful_interrupt_cannot_mask_an_unreadable_wait_after_stop(managers, monkeypatch, backend):
     gate, _, engine, _, _ = managers
@@ -256,7 +327,8 @@ async def test_successful_interrupt_cannot_mask_an_unreadable_wait_after_stop(ma
 
 
 @pytest.mark.parametrize('backend', BACKENDS)
-async def test_unknown_durable_owner_does_not_fall_back_to_a_successful_stop(managers, monkeypatch, backend):
+@pytest.mark.parametrize('failed_read', [1, 2])
+async def test_unknown_durable_owner_still_interrupts_but_never_reports_success(managers, monkeypatch, backend, failed_read):
     gate, _, engine, _, _ = managers
     wait = _waiting(gate, backend)
     await _active(gate, backend)
@@ -265,19 +337,52 @@ async def test_unknown_durable_owner_does_not_fall_back_to_a_successful_stop(man
     observed = []
 
     def fail_once(conn, cursor, sql, args, *rest):
-        if not observed and 'FROM session_turns' in sql and SID in args:
+        if 'FROM session_turns' in sql and SID in args:
             observed.append(sql)
-            raise RuntimeError('private owner read failure')
+            if len(observed) == failed_read:
+                raise RuntimeError('private owner read failure')
 
     event.listen(engine, 'before_cursor_execute', fail_once)
     try:
         first = await _press(gate, row)
     finally:
         event.remove(engine, 'before_cursor_execute', fail_once)
-    assert observed and not first['ok'] and first['error'] == 'stop_failed'
+    assert len(observed) >= failed_read and not first['ok'] and first['error'] == 'stop_failed'
     assert _state(engine, wait) == 'queued'
-    gate.controller.command_handler.handle_stop.assert_not_awaited()
+    gate.controller.command_handler.handle_stop.assert_awaited_once()
     assert (await _press(gate, row))['ok'] and _state(engine, wait) == 'retired'
+
+
+@pytest.mark.parametrize('state', ['idle', None], ids=['disconnect', 'close-after'])
+@pytest.mark.parametrize('enabled', [False, True])
+async def test_owner_read_failure_does_not_block_idle_teardown(managers, monkeypatch, state, enabled):
+    gate, _, engine, _, _ = managers
+    gate.controller.session_turns = gate
+    if enabled:
+        wait = _waiting(gate, 'codex')
+    _row(gate, 'codex', SID, monkeypatch)
+    adapter = gate.controller.agent_service.agents['codex']
+    adapter._turn_registry.get_active_turn = lambda base: None
+    monkeypatch.setattr(store, 'active_turn', Mock(side_effect=RuntimeError('owner unavailable')))
+    result = await end_running_agent(gate.controller, backend='codex', state=state, session_id=SID, base_session_id=SID)
+    store.active_turn.assert_called_once()
+    assert result['ok'] and result['action'] == 'ended'
+    adapter.end_session.assert_awaited_once_with(SID)
+    gate.controller.command_handler.handle_stop.assert_not_awaited()
+    if enabled:
+        assert _state(engine, wait) == 'queued'
+
+
+@pytest.mark.parametrize('backend', BACKENDS)
+async def test_disabled_owner_read_failure_keeps_runtime_stop(managers, monkeypatch, backend):
+    gate, _, _, _, _ = managers
+    gate.controller.session_turns = gate
+    row = _row(gate, backend, SID, monkeypatch)
+    monkeypatch.setattr(store, 'active_turn', Mock(side_effect=RuntimeError('owner unavailable')))
+    result = await _press(gate, row)
+    store.active_turn.assert_called()
+    assert result['ok'] and result['action'] == 'stopped'
+    gate.controller.command_handler.handle_stop.assert_awaited_once()
 
 
 @pytest.mark.parametrize('backend', BACKENDS)
