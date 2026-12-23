@@ -627,6 +627,15 @@ pub(crate) fn on_bootstrap_ready(app: &AppHandle) {
 }
 
 #[cfg(target_os = "macos")]
+fn should_settle_failed_remote_request(
+    decision: avibe_runtime_host::update_rollback::RollbackDecision,
+    notice: BootstrapNoticeCode,
+) -> bool {
+    decision != avibe_runtime_host::update_rollback::RollbackDecision::RolledBack
+        && notice != BootstrapNoticeCode::DatabaseMigrationTimeout
+}
+
+#[cfg(target_os = "macos")]
 pub(crate) async fn maybe_rollback_after_launch_failure(
     app: &AppHandle,
     host: &std::sync::Arc<RuntimeHost>,
@@ -709,15 +718,13 @@ pub(crate) async fn maybe_rollback_after_launch_failure(
                 .record("update.rollback", &[("decision", decision.as_log_str().to_owned())]);
         }
     }
-    match decision {
-        RollbackDecision::RolledBack => true,
-        RollbackDecision::NotEligible | RollbackDecision::RefusedOccupied => false,
-        RollbackDecision::NotPending if status.notice.code == BootstrapNoticeCode::DatabaseMigrationTimeout => false,
-        _ => {
-            settle_restarting_remote(app, Settlement::Failed("startup_failed"));
-            false
-        }
+    if decision == RollbackDecision::RolledBack {
+        return true;
     }
+    if should_settle_failed_remote_request(decision, status.notice.code) {
+        settle_restarting_remote(app, Settlement::Failed("startup_failed"));
+    }
+    false
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -3058,6 +3065,36 @@ mod tests {
                 SystemTime::UNIX_EPOCH,
             );
             assert_eq!(ready_remote_request_outcome(&receipt, "3.2.4"), None, "{other:?}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn req4_terminal_ineligible_failures_settle_remote_request_except_migration_timeout() {
+        use avibe_runtime_host::update_rollback::RollbackDecision;
+        assert!(!should_settle_failed_remote_request(
+            RollbackDecision::RolledBack,
+            BootstrapNoticeCode::RuntimeSpawnFailed,
+        ));
+        assert!(!should_settle_failed_remote_request(
+            RollbackDecision::NotEligible,
+            BootstrapNoticeCode::DatabaseMigrationTimeout,
+        ));
+        for (decision, code) in [
+            (RollbackDecision::NotEligible, BootstrapNoticeCode::DatabaseDiskFull),
+            (RollbackDecision::NotEligible, BootstrapNoticeCode::RegistryUnreadable),
+            (RollbackDecision::NotEligible, BootstrapNoticeCode::RuntimeOwnershipLost),
+            (RollbackDecision::RefusedOccupied, BootstrapNoticeCode::ReadyTimeout),
+            (
+                RollbackDecision::RefusedDatabaseIncompatible,
+                BootstrapNoticeCode::LauncherExited,
+            ),
+            (RollbackDecision::NotPending, BootstrapNoticeCode::RuntimeSpawnFailed),
+        ] {
+            assert!(
+                should_settle_failed_remote_request(decision, code),
+                "expected remote settlement for {decision:?} / {code:?}"
+            );
         }
     }
 

@@ -4361,13 +4361,22 @@ async fn stop_new_runtime_for_rollback_distinguishes_clear_occupied_predecessor_
         RollbackStopOutcome::Clear
     );
 
-    // 5. Active database migration => Occupied (Req 5).
+    // 5. Active database migration => Occupied BEFORE issuing stop (Req 5).
+    // Transitions Migrating -> Nothing if stop were mistakenly called.
     let launcher = FakeLauncher::bundled();
-    let host = runtime_host(FakeProbe::serving([Served::Migrating]), launcher, fast_settings());
+    let host = runtime_host(
+        FakeProbe::serving([Served::Migrating, Served::Nothing]),
+        launcher.clone(),
+        fast_settings(),
+    );
     assert_eq!(
         host.stop_new_runtime_for_rollback(Some(&orig), Some(&predecessor()))
             .await,
         RollbackStopOutcome::Occupied
+    );
+    assert!(
+        launcher.stops().is_empty(),
+        "must not stop a Runtime while a database migration is active"
     );
 
     // 6. New Runtime still answering after stop => StopFailed.

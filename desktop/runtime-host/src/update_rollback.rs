@@ -18,6 +18,7 @@ use crate::status::{BootstrapNoticeCode, BootstrapPhase, BootstrapStatus};
 pub const UPDATE_ROLLBACK_FILE: &str = "update-rollback.json";
 pub const UPDATE_ROLLBACK_SCHEMA_VERSION: u32 = 1;
 pub const MACOS_ROLLBACK_BACKUP_NAME: &str = ".avibe-rollback-previous.app";
+pub const MACOS_ROLLBACK_DISPLACED_NAME: &str = ".avibe-rollback-previous.app.rollback-replaced";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -279,8 +280,8 @@ pub fn cleanup_on_ready(store: &UpdateRollbackStore, current_version: &str, app_
             continue;
         };
         if name == MACOS_ROLLBACK_BACKUP_NAME
+            || name == MACOS_ROLLBACK_DISPLACED_NAME
             || name.starts_with(".avibe-update-")
-            || name.ends_with(".rollback-replaced")
         {
             let _ = remove_path_no_follow(&entry.path());
         }
@@ -297,10 +298,19 @@ pub trait SwapFs {
 /// falling back to a 3-step rename through a sibling displaced path only on
 /// `ErrorKind::Unsupported`.
 pub fn swap_bundle_pair(fs: &mut impl SwapFs, current: &Path, other: &Path) -> Result<(), String> {
+    swap_bundle_pair_inner(fs, current, other, false)
+}
+
+fn swap_bundle_pair_inner(
+    fs: &mut impl SwapFs,
+    current: &Path,
+    other: &Path,
+    require_backup_retained: bool,
+) -> Result<(), String> {
     match fs.atomic_swap(current, other) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::Unsupported => {
-            let displaced = other.with_extension("app.rollback-replaced");
+            let displaced = other.with_file_name(MACOS_ROLLBACK_DISPLACED_NAME);
             fs.remove_no_follow(&displaced)
                 .map_err(|e| format!("swap cleanup failed: {e}"))?;
             fs.rename(current, &displaced)
@@ -314,7 +324,14 @@ pub fn swap_bundle_pair(fs: &mut impl SwapFs, current: &Path, other: &Path) -> R
                 })?;
                 return Err(format!("swap failed; previous app restored: {error}"));
             }
-            let _ = fs.rename(&displaced, other);
+            if !require_backup_retained {
+                let _ = fs.rename(&displaced, other);
+            } else if let Err(error) = fs.rename(&displaced, other) {
+                if fs.rename(current, other).is_ok() {
+                    let _ = fs.rename(&displaced, current);
+                }
+                return Err(format!("could not retain previous app at {}: {error}", other.display()));
+            }
             Ok(())
         }
         Err(error) => Err(format!("atomic swap failed; current app retained: {error}")),
@@ -333,7 +350,7 @@ pub fn atomic_swap_forward(
         .map_err(|e| format!("could not clear previous backup: {e}"))?;
     fs.rename(replacement, backup)
         .map_err(|e| format!("application retained: {e}"))?;
-    if let Err(error) = swap_bundle_pair(fs, current, backup) {
+    if let Err(error) = swap_bundle_pair_inner(fs, current, backup, true) {
         let _ = fs.rename(backup, replacement);
         return Err(error);
     }
@@ -411,9 +428,10 @@ mod tests {
 
         let backup = app_parent.join(MACOS_ROLLBACK_BACKUP_NAME);
         let stale_staging = app_parent.join(".avibe-update-aborted");
-        let stale_displaced = app_parent.join(".avibe-rollback-previous.app.rollback-replaced");
+        let stale_displaced = app_parent.join(MACOS_ROLLBACK_DISPLACED_NAME);
+        let foreign_displaced = app_parent.join("OtherApp.rollback-replaced");
         let live_app = app_parent.join("Avibe.app");
-        for dir in [&backup, &stale_staging, &stale_displaced, &live_app] {
+        for dir in [&backup, &stale_staging, &stale_displaced, &foreign_displaced, &live_app] {
             fs::create_dir_all(dir).unwrap();
             fs::write(dir.join("marker"), b"ok").unwrap();
         }
@@ -433,7 +451,11 @@ mod tests {
 
         assert!(!backup.exists(), "kept backup must be deleted once Ready");
         assert!(!stale_staging.exists(), "interrupted staging dir must be cleared");
-        assert!(!stale_displaced.exists(), "interrupted displaced dir must be cleared");
+        assert!(!stale_displaced.exists(), "Avibe displaced dir must be cleared");
+        assert!(
+            foreign_displaced.exists(),
+            "unrelated sibling ending in .rollback-replaced must never be deleted"
+        );
         assert!(live_app.exists(), "live app must never be touched");
         assert_eq!(store.read().unwrap(), None, "normal good start leaves no record behind");
     }
@@ -784,9 +806,23 @@ mod tests {
                 steps: 0,
                 support_atomic_swap: false,
             };
-            let _ = atomic_swap_forward(&mut swap_fs, &current, &replacement, &backup, || Ok(()));
+            let result = atomic_swap_forward(&mut swap_fs, &current, &replacement, &backup, || Ok(()));
             let active = read_bundle_version(&current);
-            assert!(matches!(active.as_deref(), Some("3.2.15") | Some("3.2.16")));
+            if fail_at.is_some() {
+                assert!(
+                    result.is_err(),
+                    "fallback failure at step {fail_at:?} must report error"
+                );
+                assert_eq!(
+                    active.as_deref(),
+                    Some("3.2.15"),
+                    "fallback failure at step {fail_at:?} must keep/restore old app"
+                );
+            } else {
+                assert!(result.is_ok());
+                assert_eq!(active.as_deref(), Some("3.2.16"));
+                assert_eq!(read_bundle_version(&backup).as_deref(), Some("3.2.15"));
+            }
         }
 
         // ENOTSUP 3-step fallback rollback swap stopping at every step (2, 3, 4, 5, complete).

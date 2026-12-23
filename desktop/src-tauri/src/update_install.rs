@@ -395,7 +395,8 @@ mod tests {
         let result = atomic_swap_forward(&mut fs, &current, &next, &backup, || Ok(()));
         assert!(result.is_err());
         assert_eq!(
-            std::fs::read(backup.with_extension("app.rollback-replaced")).unwrap(),
+            std::fs::read(backup.with_file_name(avibe_runtime_host::update_rollback::MACOS_ROLLBACK_DISPLACED_NAME))
+                .unwrap(),
             b"old"
         );
     }

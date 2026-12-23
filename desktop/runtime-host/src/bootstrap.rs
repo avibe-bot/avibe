@@ -1069,6 +1069,9 @@ impl RuntimeHost {
         allowed_predecessor_runtime_id: Option<&str>,
     ) -> RollbackStopOutcome {
         let (resolved, initial) = self.removal_presence(origin).await;
+        if initial == Presence::Migrating {
+            return RollbackStopOutcome::Occupied;
+        }
         let new_id = resolved
             .as_ref()
             .and_then(|r| r.expected_runtime_id())
