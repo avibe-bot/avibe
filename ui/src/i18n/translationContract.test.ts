@@ -9,6 +9,9 @@ import type { SourceStatePresentation } from '../components/settings/models/sour
 import { FilesApiError, fileBrowserErrorMessage } from '../lib/filesApi';
 import { platformText } from '../lib/platforms';
 import { desktopEn as en, desktopZh as zh } from './desktop';
+import { setTopicListCopyEnabled } from './topicList';
+import topicListEn from './topicList/en.json';
+import topicListZh from './topicList/zh.json';
 import type { TranslationKey } from './types';
 import type { ResourceTextPaths, TranslationPaths } from './resourceTypes';
 import type baseEn from './en.json';
@@ -60,7 +63,10 @@ function compilerContract(t: TFunction, key: TranslationKey) {
   t('settings.models.addKey.field.vendor.toUpperCase');
   // @ts-expect-error no phantom descendants under a literal dotted key
   t('settings.models.addKey.field.vendor.search.typo');
-  return [proxy, app, state, text, title, plural, fallback, parent, child, method];
+  const moveNotInList: string = t('errors.not_in_list');
+  const moveProjectArchived: string = t('errors.move_project_archived');
+  const moveFailed: string = t('errors.move_failed');
+  return [proxy, app, state, text, title, plural, fallback, parent, child, method, moveNotInList, moveProjectArchived, moveFailed];
 }
 void compilerContract;
 
@@ -147,5 +153,32 @@ describe('resource type representation and dynamic boundaries', () => {
     expect(platformText(instance.t, 'slack', 'title', '')).toBe(instance.t('platform.slack.title'));
     expect(platformText(instance.t, 'slack', 'title', 'future.key')).toBe('future.key');
     expect(platformText(instance.t, 'slack', 'title', 'common')).toBe('common');
+  });
+
+  it.each(['en', 'zh'] as const)('overlays topicList copy without copying unchanged strings in %s', async (lng) => {
+    const instance = translator(lng);
+    const shipped = lng === 'en' ? en : zh;
+    const overlay = lng === 'en' ? topicListEn : topicListZh;
+
+    // Switch off: shipped words stand untouched and switch-only error keys are absent.
+    expect(instance.t('workbench.nav.newChat')).toBe(shipped.workbench.nav.newChat);
+    expect(instance.exists('errors.not_in_list')).toBe(false);
+
+    // Switch on: overridden strings and switch-only move errors resolve, unchanged keys fall back.
+    await setTopicListCopyEnabled(true, instance);
+    expect(instance.t('workbench.nav.newChat')).toBe(overlay.workbench.nav.newChat);
+    expect(instance.t('vaults.approval.thisSessionOnly')).toBe(overlay.vaults.approval.thisSessionOnly);
+    expect(instance.t('errors.not_in_list')).toBe(overlay.errors.not_in_list);
+    expect(instance.t('errors.move_project_archived')).toBe(overlay.errors.move_project_archived);
+    expect(instance.t('errors.move_failed')).toBe(overlay.errors.move_failed);
+    expect(instance.t('common.save')).toBe(shipped.common.save);
+    expect(instance.t('vaults.hd.wallet.lastSigned', { when: 'now', session: 'alpha' })).toBe(
+      lng === 'en' ? 'Last signed now · “alpha”' : '最近签名：now · 对话「alpha」',
+    );
+
+    // Switch back off: full return to shipped copy.
+    await setTopicListCopyEnabled(false, instance);
+    expect(instance.t('workbench.nav.newChat')).toBe(shipped.workbench.nav.newChat);
+    expect(instance.exists('errors.not_in_list')).toBe(false);
   });
 });

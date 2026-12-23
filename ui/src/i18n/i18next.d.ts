@@ -1,11 +1,15 @@
 import type en from './en.json';
 import type accountEn from './desktop/en.json';
+import type topicListEn from './topicList/en.json';
 import type { ResourcePaths, ResourceTextPaths, ResourceValue } from './resourceTypes';
 import type { DefaultNamespace, Namespace, TOptions } from 'i18next';
 import 'i18next';
 
 type MergedResources = typeof en & typeof accountEn;
-export type TranslationTextKey = ResourceTextPaths<typeof en> | ResourceTextPaths<typeof accountEn>;
+export type TranslationTextKey =
+  | ResourceTextPaths<typeof en>
+  | ResourceTextPaths<typeof accountEn>
+  | ResourceTextPaths<typeof topicListEn>;
 type AnyResourceKey = ResourcePaths<typeof en> | ResourcePaths<typeof accountEn>;
 type PluralSuffix = 'zero' | 'one' | 'two' | 'few' | 'many' | 'other';
 type PluralBase<K extends string> = K extends `${string}_${string}`

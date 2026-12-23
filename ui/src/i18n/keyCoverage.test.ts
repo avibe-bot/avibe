@@ -219,6 +219,11 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { desktopEn as en, desktopZh as zh } from './desktop';
+import baseEn from './en.json';
+import baseZh from './zh.json';
+import topicListEn from './topicList/en.json';
+import topicListZh from './topicList/zh.json';
+import { TOPIC_LIST_ONLY_KEYS } from './topicList';
 
 import { createInstance, type i18n as I18n } from 'i18next';
 import { API, type Checker, type Type } from 'typescript/unstable/sync';
@@ -641,10 +646,53 @@ const referencedCallSites = (): Reference[] => {
   }
 };
 
-/** The app's locales, and the bundle each one resolves against. */
+const mergeOverlay = (base: Record<string, unknown>, overlay: Record<string, unknown>): Record<string, unknown> => {
+  const merged: Record<string, unknown> = { ...base };
+  for (const [key, value] of Object.entries(overlay)) {
+    const existing = merged[key];
+    if (
+      value && typeof value === 'object' && !Array.isArray(value)
+      && existing && typeof existing === 'object' && !Array.isArray(existing)
+    ) {
+      merged[key] = mergeOverlay(existing as Record<string, unknown>, value as Record<string, unknown>);
+    } else {
+      merged[key] = value;
+    }
+  }
+  return merged;
+};
+
+const pickOverlayKeys = (overlay: Record<string, unknown>, keys: readonly string[]): Record<string, unknown> => {
+  const picked: Record<string, unknown> = {};
+  for (const dotted of keys) {
+    const parts = dotted.split('.');
+    let src: unknown = overlay;
+    for (const part of parts) {
+      if (!src || typeof src !== 'object' || !(part in src)) {
+        src = undefined;
+        break;
+      }
+      src = (src as Record<string, unknown>)[part];
+    }
+    if (typeof src !== 'string') continue;
+    let dst = picked;
+    for (const part of parts.slice(0, -1)) {
+      dst = (dst[part] ??= {}) as Record<string, unknown>;
+    }
+    dst[parts[parts.length - 1]] = src;
+  }
+  return picked;
+};
+
+/** The app's locales, and the bundle each one resolves against (plus switch-only overlay keys). */
 const BUNDLES: { lng: string; bundle: unknown }[] = [
-  { lng: 'en', bundle: en },
-  { lng: 'zh', bundle: zh },
+  { lng: 'en', bundle: mergeOverlay(en as Record<string, unknown>, pickOverlayKeys(topicListEn as Record<string, unknown>, TOPIC_LIST_ONLY_KEYS)) },
+  { lng: 'zh', bundle: mergeOverlay(zh as Record<string, unknown>, pickOverlayKeys(topicListZh as Record<string, unknown>, TOPIC_LIST_ONLY_KEYS)) },
+];
+
+const TOPIC_LIST_BUNDLES: { lng: string; base: Record<string, unknown>; overlay: Record<string, unknown>; merged: unknown }[] = [
+  { lng: 'en', base: baseEn as Record<string, unknown>, overlay: topicListEn as Record<string, unknown>, merged: mergeOverlay(en as Record<string, unknown>, topicListEn as Record<string, unknown>) },
+  { lng: 'zh', base: baseZh as Record<string, unknown>, overlay: topicListZh as Record<string, unknown>, merged: mergeOverlay(zh as Record<string, unknown>, topicListZh as Record<string, unknown>) },
 ];
 
 /** One locale, resolved with no fallback: a zh gap must not be filled by en. */
@@ -1936,4 +1984,58 @@ describe('app i18n key coverage', () => {
   it('keeps every name the app can ask for resolving in both locales or neither', () => {
     expect(parityGaps(appCandidateKeys(referenced), BUNDLES, appContainers)).toEqual([]);
   });
+
+  it.each(TOPIC_LIST_BUNDLES)(
+    'validates topicList overlay keys, placeholders and call-site coverage in $lng',
+    ({ lng, base, overlay, merged }) => {
+      const switchOnly = new Set<string>(TOPIC_LIST_ONLY_KEYS);
+      const flatten = (node: Record<string, unknown>, prefix = ''): [string, string][] =>
+        Object.entries(node).flatMap(([key, value]) => {
+          const path = prefix ? `${prefix}.${key}` : key;
+          if (value && typeof value === 'object' && !Array.isArray(value)) {
+            return flatten(value as Record<string, unknown>, path);
+          }
+          expect(typeof value, `${lng}:${path} must be a string`).toBe('string');
+          return [[path, value as string]];
+        });
+      const lookup = (root: Record<string, unknown>, dotted: string): unknown => {
+        let cur: unknown = root;
+        for (const part of dotted.split('.')) {
+          if (!cur || typeof cur !== 'object' || !(part in cur)) return undefined;
+          cur = (cur as Record<string, unknown>)[part];
+        }
+        return cur;
+      };
+      const placeholders = (text: string): string[] => [...text.matchAll(/\{\{[^}]+\}\}/g)].map((m) => m[0]).sort();
+
+      const entries = flatten(overlay);
+      expect(entries.length).toBeGreaterThan(0);
+
+      for (const [key, text] of entries) {
+        expect(text.trim().length, `${lng}:${key} must not be blank`).toBeGreaterThan(0);
+        const shipped = lookup(base, key);
+        if (switchOnly.has(key)) {
+          expect(shipped, `${lng}:${key} is switch-only and must not exist in shipped catalog`).toBeUndefined();
+        } else {
+          expect(typeof shipped, `${lng}:${key} must exist as a string in shipped catalog`).toBe('string');
+          expect(text, `${lng}:${key} duplicates unchanged shipped copy`).not.toBe(shipped);
+          expect(placeholders(text), `${lng}:${key} placeholders must match shipped catalog`).toEqual(
+            placeholders(shipped as string),
+          );
+        }
+      }
+
+      for (const key of TOPIC_LIST_ONLY_KEYS) {
+        expect(typeof lookup(overlay, key), `${lng}:${key} missing from topicList overlay`).toBe('string');
+      }
+
+      const instance = localeInstance(lng, merged);
+      expect(
+        referenced
+          .filter((reference) => !absentEverywhere.has(reference.key))
+          .filter((reference) => missingCopy(instance, lng, reference))
+          .map(label),
+      ).toEqual([]);
+    },
+  );
 });
