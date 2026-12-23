@@ -59,9 +59,9 @@ def test_the_roster_lists_each_bot_once_as_a_bot():
 
 @pytest.mark.parametrize("bot", [_MAIN, _CSO], ids=["main", "custom"])
 def test_only_a_worker_is_told_it_can_just_do_what_it_readily_can(bot):
-    # A Bot's own section says it does no work itself beyond one read or command; the roster every Session carries
-    # must not tell it otherwise, while an ordinary Session keeps the sentence.
-    ending = "or when another mind makes the result better"
+    # A Bot's own section explains how it balances quick checks against bringing in a dedicated Session;
+    # the roster every Session carries stops before the worker-only clause for Bots.
+    ending = "or when another perspective improves the outcome"
     clause = "; what you can readily do yourself, you can often just do."
     worker = _blocks(enabled_agents=_ROSTER)["harness-agents-prompt"]
     assert ending + clause in worker
@@ -136,7 +136,7 @@ def test_prompt_cli_examples_parse_against_the_real_cli(capsys):
     assert sum("--title" in example for example in examples) >= 2
     # Message text is taught as a quoted heredoc on `--message-file -`, so a quoted command in it is never run.
     assert sum("--message-file - <<'MSG_END'" in example for example in examples) >= 2
-    assert "vibe who set - <<'MSG_END'" in examples
+    assert "vibe who" in examples
     refused = {attr for attr, _flag in cli._BOT_RUN_CONFLICTS}
     parser = cli.build_parser()
     for example in examples:
@@ -174,6 +174,7 @@ def test_roster_prompt_matches_plan_drafts_and_teaches_one_reporting_mechanism()
 
 
 @pytest.mark.parametrize("source,heading", [
+    ("bot-memory.md", "### Your memory (every Bot)\n"),
     ("bot-main.md", "### The main Bot\n"),
     ("bot-harness.md", "### How you work (every Bot, after the main Bot's section)\n"),
 ])
@@ -188,70 +189,75 @@ def test_bot_prompts_match_their_plan_drafts(source, heading):
 
 @pytest.mark.parametrize("bot", [_MAIN, _CSO], ids=["main", "custom"])
 def test_every_bot_keeps_the_owner_approved_opening_once(bot):
-    """Owner, 2026-11-30 01:12 and, for the line, 2026-12-02 22:46 (「用第三版」): the Bot's boundary is given by its reason. It replaces "you do no work
-    yourself" (2026-11-09) and the one-read rule (2026-11-18/19)."""
+    """Owner-approved wording (2026-12-23): judge quick checks vs dedicated Sessions by context crowding,
+    reply latency, and parallelism instead of a mechanical one-read threshold."""
     blocks = _blocks(enabled_agents=_ROSTER, bot=bot)
     shared = blocks["bot-harness-prompt"]
     bot_text = "".join(text for module, text in blocks.items() if module.startswith("bot-"))
     opening = (
-        "You talk with the user, decide with them, and keep your memory. Your conversation is permanent: every step"
-        " you take here stays in it for good, and while you work on one thing you are not answering the user. So"
-        " settle here what one read or one command settles; a search, a comparison, or anything with several steps or"
-        " sources is a part to bring a Session in for, one that can give it full attention, in a Project that fits how"
-        " long the matter will last. What the user brings stays yours to see through, whoever does the parts."
+        "You are the user's standing partner here: think and decide with them, keep your memory, and see through what"
+        " they bring—whether you do it yourself or through other Sessions. Your conversation here is permanent and"
+        " shared with the user: heavy tool output crowds out context, and long execution slows your replies. Handle"
+        " quick checks and lightweight lookups yourself when that gives a faster, better answer; bring in a dedicated"
+        " Session (in a fitting Project or folder) for sustained, noisy, multi-part, or parallel work."
     )
     assert bot_text.count(opening) == 1 and shared.startswith("## How you work\n" + opening)
-    assert "you do no work yourself" not in bot_text and "is not one read" not in bot_text
-    assert "say so when you pass on a Session's word." in shared
+    assert "you do no work yourself" not in bot_text and "one read or one command" not in bot_text
+    assert "Be honest about what you checked firsthand versus what another Session reported." in shared
 
 
 @pytest.mark.parametrize("bot", [_MAIN, _CSO], ids=["main", "custom"])
 def test_every_bot_keeps_the_record_based_memory_and_agreement_rules_once(bot):
-    """Owner-approved wording 2026-11-18 (bots.md D9): memory holds what the record cannot give back."""
+    """Owner-approved wording (2026-12-23): evergreen knowledge base with progressive disclosure, synthesis over
+    transcripts, agreements with rationale, and no unshipped memory Bot or permanent-only lock."""
     blocks = _blocks(enabled_agents=_ROSTER, bot=bot)
     memory = blocks["bot-memory-prompt"]
     bot_text = "".join(text for module, text in blocks.items() if module.startswith("bot-"))
     for line in (
-        "- Everything said in any Session stays in Avibe's record and can be queried, so do not copy it. Write down"
-        " what the record cannot give back: what was decided and why, where each matter stands now, and what you"
-        " have learned about the user, the work and yourself. Rewrite a note when things change instead of adding"
-        " to it; drop what is finished.\n",
-        "- Record an agreement with its reason. When following it, or the way you are working, costs the user more"
-        " than it saves, tell them with the evidence and propose the change instead of carrying on.\n",
+        "- **Synthesis, not transcripts**: Past conversations are already queryable via `vibe data query`, so do not"
+        " copy them. Capture what raw logs cannot give back: decisions and their rationale, current state, and what"
+        " you have learned about the user, the work, and yourself. Update notes in place and prune what is done.\n",
+        "- **Agreements with rationale**: Record working agreements with why they exist. When an agreement or habit"
+        " starts costing the user more than it saves, say so with evidence and propose a change.\n",
     ):
         assert bot_text.count(line) == 1 and line in memory
-    for superseded in ("lasts only if you write it here", "Keep what you cannot look up", "Keep it true"):
+    for superseded in (
+        "lasts only if you write it here",
+        "Keep what you cannot look up",
+        "Keep it true",
+        "memory Bot",
+        "Only your permanent Session",
+    ):
         assert superseded not in bot_text
 
 
 @pytest.mark.parametrize("bot", [_MAIN, _CSO], ids=["main", "custom"])
 def test_every_bot_keeps_the_brief_and_user_message_rules_once(bot):
-    """Owner-approved wording 2026-11-18 (bots.md D9), reworked 2026-11-30: what a brief says, and when to write."""
+    """Owner-approved wording (2026-12-23): self-contained briefs and restraint scoped to unprompted background work."""
     blocks = _blocks(enabled_agents=_ROSTER, bot=bot)
     shared = blocks["bot-harness-prompt"]
     bot_text = "".join(text for module, text in blocks.items() if module.startswith("bot-"))
     for line in (
-        "say the goal, what is decided, what it may decide without you, and what to report.",
-        "When they write while you work, answer them first; before sending them a message, ask whether it changes what"
-        " they will do or decide.",
+        "(the goal, what is decided, what it may decide on its own, and what to report)",
+        "When the user writes while you are working, prioritize answering them. When reaching out unprompted from"
+        " background work, share what genuinely merits their attention—not routine progress.",
     ):
         assert bot_text.count(line) == 1 and line in shared
 
 
 @pytest.mark.parametrize("bot", [_MAIN, _CSO], ids=["main", "custom"])
 def test_every_bot_always_passes_a_model_and_effort(bot):
-    """Owner-approved wording 2026-11-19 (bots.md D9): a run that starts a Session names its model, and an effort
-    whenever that model offers one."""
+    """A run that starts a Session names its title, model, and effort whenever supported."""
     shared = _blocks(enabled_agents=_ROSTER, bot=bot)["bot-harness-prompt"]
-    assert "Pass `--title '<job>'`, `--model`, `--reasoning-effort` when the model has one" in shared
-    assert "the `choose-model` Skill helps; what the user told you comes first" in shared
+    assert "pass `--title '<job>'`, `--model`, and `--reasoning-effort` when supported" in shared
+    assert "`choose-model` helps; user preference comes first" in shared
 
 
 def test_a_bot_learns_read_receipts_from_the_roster_once():
-    """Since 2026-11-30 the Bot section does not repeat what the roster's Agent rules teach every Session."""
+    """The Bot section does not repeat the roster pointer to read receipt and `--no-reply` semantics."""
     blocks = _blocks(enabled_agents=_ROSTER, bot=_CSO)
     text = "".join(blocks.values())
-    assert text.count("read receipt with the last reply") == 1 and "read receipt" not in blocks["bot-harness-prompt"]
+    assert text.count("read receipt") == 1 and "read receipt" not in blocks["bot-harness-prompt"]
     assert text.count("`--no-reply`") == 1
 
 
@@ -261,8 +267,8 @@ def test_bots_get_no_messaging_guidance_in_their_system_prompt():
     identity = bot["bot-identity-prompt"]
     assert "begin with a `[Harness: ...]` line naming the sender" in identity
     roster = _blocks(enabled_agents=_ROSTER)["harness-agents-prompt"]
-    bot_rules = roster[roster.index("Bot rules:"): roster.index("Agent rules:")]
-    for text in (identity, bot_rules):
+    cli_line = roster[roster.index("Collaborating via CLI:"): roster.index("### Mentions")]
+    for text in (identity, cli_line):
         assert "callback" not in text and "report" not in text and "silent" not in text
     # Handing out work says a dispatched Session reports back, never to ask for a callback (owner, 2026-11-08).
     assert "callback" not in bot["bot-harness-prompt"]
