@@ -29,6 +29,7 @@ import {
   clearNewTopicDraft,
   isNewTopicSendInFlight,
   readNewTopicDraft,
+  readNewTopicDraftResetVersion,
   readNewTopicUncertain,
   subscribeNewTopicDraftState,
   writeNewTopicDraft,
@@ -88,6 +89,11 @@ const NewTopicPageInner: React.FC = () => {
     readNewTopicUncertain,
     () => null,
   );
+  const draftResetVersion = useSyncExternalStore(
+    subscribeNewTopicDraftState,
+    readNewTopicDraftResetVersion,
+    () => 0,
+  );
 
   const handleUncertain = useCallback((sessionId: string, errorMessage: string) => {
     writeNewTopicUncertain({ sessionId, error: errorMessage });
@@ -128,7 +134,14 @@ const NewTopicPageInner: React.FC = () => {
   const pinnedProjectMissing = ns.loaded && pinnedProjectId !== null && pinnedProject === null;
   const activeProject = pinnedProjectMissing ? null : (pinnedProject ?? ns.target);
 
-  const [initialDraft] = useState<string>(() => readNewTopicDraft());
+  const [draftSeed, setDraftSeed] = useState<{ version: number; text: string }>(() => ({
+    version: draftResetVersion,
+    text: readNewTopicDraft(),
+  }));
+  if (draftSeed.version !== draftResetVersion) {
+    setDraftSeed({ version: draftResetVersion, text: readNewTopicDraft() });
+  }
+  const initialDraft = draftSeed.text;
   const [newProjectOpen, setNewProjectOpen] = useState(false);
   const [pendingNavigation, setPendingNavigation] = useState<PendingNavigation | null>(null);
   const sendingGuardRef = useRef(false);
@@ -437,6 +450,7 @@ const NewTopicPageInner: React.FC = () => {
           />
 
           <Composer
+            key={draftResetVersion}
             ref={composerRef}
             stageMedia
             layout="stacked"

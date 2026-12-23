@@ -391,8 +391,14 @@ describe('NewTopicPage', () => {
     fireEvent.change(screen.getByLabelText('message-input'), { target: { value: 'Send then leave' } });
     fireEvent.click(screen.getByTestId('send-btn'));
 
-    // Leave the page immediately while createSession is still in flight.
+    // Leave the page immediately while createSession is still in flight, then
+    // reopen /topics/new BEFORE the background send finishes.
     view1.unmount();
+    const viewReopened = renderNewTopic();
+    await waitFor(() =>
+      expect((screen.getByLabelText('message-input') as HTMLTextAreaElement).value).toBe('Send then leave'),
+    );
+    expect((screen.getByTestId('send-btn') as HTMLButtonElement).disabled).toBe(true);
 
     await act(async () => {
       resolveCreate(makeSession('ses_left_ok', 'proj_recent'));
@@ -401,6 +407,11 @@ describe('NewTopicPage', () => {
     await waitFor(() => expect(mocks.apiFetch).toHaveBeenCalledTimes(1));
     expect(mocks.createSessionForProject).toHaveBeenCalledTimes(1);
     expect(readNewTopicDraft()).toBe('');
+    // The reopened composer clears its text once the background send succeeds so it cannot resend.
+    await waitFor(() =>
+      expect((screen.getByLabelText('message-input') as HTMLTextAreaElement).value).toBe(''),
+    );
+    viewReopened.unmount();
 
     // Now test failure after leaving: draft keeps the words when the user returns.
     let resolveFailPost!: (res: unknown) => void;

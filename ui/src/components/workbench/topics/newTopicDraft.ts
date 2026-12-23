@@ -16,6 +16,7 @@ const memoryDrafts = new Map<string, string>();
 const memoryUncertain = new Map<string, NewTopicUncertainState>();
 let lastKnownPrincipal: string | null = getLocalSnapshotPrincipal();
 let inFlightSends = 0;
+let draftResetVersion = 0;
 const stateListeners = new Set<() => void>();
 
 function notify(): void {
@@ -58,6 +59,7 @@ function clearAllScopes(): void {
   if (lastKnownPrincipal) {
     clearScope(lastKnownPrincipal);
   }
+  draftResetVersion += 1;
   notify();
 }
 
@@ -68,6 +70,7 @@ subscribeLocalSnapshotPrincipal((next) => {
   if (next === null) return;
   if (lastKnownPrincipal !== null && next !== lastKnownPrincipal) {
     clearScope(lastKnownPrincipal);
+    draftResetVersion += 1;
     notify();
   }
   lastKnownPrincipal = next;
@@ -87,6 +90,10 @@ export function subscribeNewTopicDraftState(listener: () => void): () => void {
 
 export function isNewTopicSendInFlight(): boolean {
   return inFlightSends > 0;
+}
+
+export function readNewTopicDraftResetVersion(): number {
+  return draftResetVersion;
 }
 
 export function beginNewTopicSend(): () => void {
@@ -182,5 +189,6 @@ export function writeNewTopicUncertain(state: NewTopicUncertainState | null): vo
 export function clearNewTopicDraft(): void {
   const scope = scopeKey();
   clearScope(scope);
+  draftResetVersion += 1;
   notify();
 }
