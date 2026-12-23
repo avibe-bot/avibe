@@ -162,6 +162,9 @@ def test_failure_listing_never_needs_a_writer_to_show_the_results(mailbox, monke
     failed = _failed(client)
     with monkeypatch.context() as patch:
         patch.setattr(mail, "reserve_write_lock", busy)
+        assert client.receipt(failed.letter_id, session_id="ses_alice", answering=True)[0].state == "failed"
+        assert attempts == [1]  # An immediate send result never retries under the pairing lock.
+        attempts.clear()
         assert not store.list_for("alice", sent=True, session_id="ses_alice", limit=0)
         assert not attempts
         assert store.list_for("alice", sent=True, session_id="ses_alice")[0].id == failed.envelope.id

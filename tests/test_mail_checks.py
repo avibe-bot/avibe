@@ -306,6 +306,8 @@ async def test_answer_fences_changes_after_lookup_started(homes, monkeypatch, ra
         assert status == 409
         if race == "another_no":
             assert result["card"]["state"] == "blocked"
+        elif race in ("new_pairing", "off_on"):
+            assert result["card"] == asdict(before) and result["card"]["state"] == "open"
         elif race == "twice":
             assert result["card"]["key_id"] == NEXT.key_id and result["card"]["state"] == "open"
         else:
@@ -392,6 +394,7 @@ async def test_local_no_without_relay_secret_never_hides_a_live_question(homes, 
     result = await web.request_checks(store.store.engine, instance_owner_context(), request)
     if binding_locked:
         assert result == ({"error": "later"}, 503)
+        assert await web.request_checks(store.store.engine, instance_owner_context(), None) == ({"error": "later"}, 503)
         assert _cards(store) == [card]
     else:
         assert result[1] == 200 and result[0]["card"]["state"] == "blocked"

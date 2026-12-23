@@ -84,13 +84,13 @@ def _attempt(engine: Engine, context: AuthorizationContext, answer: Answer | Non
             # Keep using the live pairing and its retirement guard. A locked
             # registry binding is not evidence that the question disappeared.
             refusal = answer is not None and answer.answer == "no"
-            if refusal and cloud.enabled and not cloud.session_secret and not reset_in_progress():
+            if (refusal or answer is None) and cloud.enabled and not cloud.session_secret and not reset_in_progress():
                 return Result(503)
             if not credentials:
                 if not cloud.enabled or reset_in_progress():
                     return gone
                 if not cloud.instance_id or not cloud.backend_url or not cloud.session_secret:
-                    return Result(503) if answer else gone
+                    return Result(503)
                 if not refusal and answer is not None:
                     return Result(503)
                 origin, instance = cloud.backend_url.rstrip("/"), cloud.instance_id
@@ -107,8 +107,13 @@ def _attempt(engine: Engine, context: AuthorizationContext, answer: Answer | Non
             with store._connection(write=answer is not None and not preview) as conn:
                 version = conn.scalar(select(state_meta.c.updated_at).filter_by(key="experimental.mailbox"))
                 live = _Admission(binding, pairing_epoch(config), device_binding(config), version)
-                if ((expected and live != expected) or reset_in_progress()
-                        or pairing_retired(conn, binding=live.device, epoch=live.epoch)):
+                if reset_in_progress() or pairing_retired(conn, binding=live.device, epoch=live.epoch):
+                    return gone
+                if expected and live != expected:
+                    if live.binding == expected.binding and answer is not None:
+                        current = owner.checks(conn, answer.shown.instance_id)
+                        if current and current[0].state == "open":
+                            return Result(409, current[0])
                     return gone
                 if answer is None:
                     return owner.checks(conn)
