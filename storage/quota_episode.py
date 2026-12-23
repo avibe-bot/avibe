@@ -153,22 +153,55 @@ def _promote(conn: Connection, mid: str) -> str | None:
     return mid if promoted.rowcount == 1 else None
 
 
-def _bind(conn: Connection, turn: Row, inputs: list[Row], mid: str, *, staged: bool) -> Row:
+def _first(conn: Connection, sid: str, mid: str, cut: str) -> Row:
     from storage.agent_session_rows import is_bot_session
 
+    if is_bot_session(conn, sid):
+        raw = conn.scalar(select(messages.c.metadata_json).where(messages.c.id == mid))
+        conn.execute(update(messages).where(messages.c.id == mid).values(
+            metadata_json=store._canonical_json({**json.loads(raw), UNREAD: True})))
+    return {"first": mid, "anchor": mid, "push": "owed", "cut": cut}
+
+
+def saved_progress(engine: Engine, spec: Row, sid: str) -> None:
+    """After a successful mirror commit, before publishing the saved output or tool."""
+    from storage.agent_session_rows import try_reserve_write_lock
+
+    if spec.get("task_trigger_kind") != "quota_continuation" or not spec.get("turn_token"):
+        return
+    try:
+        with engine.begin() as conn:
+            if not try_reserve_write_lock(conn):
+                return
+            with optional_step(conn):
+                turn = store.get_turn(conn, spec["turn_token"])
+                initial = (turn or {}).get("initial_delivery_id") or ""
+                if not initial.startswith("~quota_") or turn["session_id"] != sid or turn["state"] != "active":
+                    return
+                receipt = _read(conn, sid)
+                if not receipt or receipt.get("progress") == initial:
+                    return
+                effect = {"consumed": initial}
+                if not receipt.get("label"):
+                    receipt["label"] = effect["label"] = _promote(conn, initial)
+                receipt["progress"] = initial
+                _save(conn, sid, receipt)
+        publish(engine, sid, effect)
+    except Exception:
+        # The output already committed. Never retry it or suppress its publication.
+        logger.warning("Could not project quota progress for Session=%s", sid)
+
+
+def _bind(conn: Connection, turn: Row, inputs: list[Row], mid: str, *, staged: bool) -> Row:
     sid, initial = turn["session_id"], turn["initial_delivery_id"]
     receipt = _read(conn, sid)
     first = not receipt
     if first:
-        receipt = {"first": mid, "anchor": mid, "push": "owed"}
-        if is_bot_session(conn, sid):
-            raw = conn.scalar(select(messages.c.metadata_json).where(messages.c.id == mid))
-            conn.execute(update(messages).where(messages.c.id == mid).values(
-                metadata_json=store._canonical_json({**json.loads(raw), UNREAD: True})))
+        receipt = _first(conn, sid, mid, turn["terminal_at"])
     evidence = json.loads(turn["terminal_evidence_json"])
     cut = evidence["ending"]
     trial = initial.startswith("~quota_")
-    progress = trial and _progress(conn, turn, cut)
+    progress = trial and (receipt.get("progress") == initial or _progress(conn, turn, cut))
     result = {}
     if progress and not receipt.get("label"):
         receipt["label"] = _promote(conn, initial)
@@ -366,7 +399,18 @@ def recover(engine: Engine, tid: str, *, observed: str | None = None) -> None:
                 if not released:
                     _forget(conn, tid, mid)
                     return
-                effect = _record_effect(conn, turn, {"notice": released, "push": True})
+                # The drain can beat settlement. Give the first line its unread
+                # mark now and let a later bind inherit the exact hand-over.
+                effect = {"notice": released, "push": True}
+                try:
+                    with optional_step(conn):
+                        if not _read(conn, sid):
+                            _save(conn, sid, _first(conn, sid, released, turn["created_at"]))
+                            effect = {"notice": released, "owed": released}
+                except StepFailed:
+                    effect = {"notice": released, "push": True}
+                    logger.warning("Could not attach recovered quota receipt for Turn=%s", tid)
+                effect = _record_effect(conn, turn, effect)
             elif effect.get("expires") and datetime.now(timezone.utc) >= datetime.fromisoformat(effect["expires"]):
                 _forget(conn, tid, mid)
                 return
@@ -414,7 +458,13 @@ def publish(engine: Engine, sid: str, effect: Row) -> None:
                 inbox = messages_service.get_inbox_session(conn, sid)
             # False is definitive ineligibility, never an acknowledgement.
             scheduled = not stale and maybe_notify_inbox_message(row, inbox)
+            from storage.agent_session_rows import try_reserve_write_lock
+
             with engine.begin() as conn:
+                # Restart settlement may publish synchronously on the controller
+                # loop. On contention leave the durable debt to the next scan.
+                if not try_reserve_write_lock(conn):
+                    raise RuntimeError("quota push receipt writer busy")
                 if owed and not stale:
                     conn.execute(text("""
                         UPDATE state_meta SET value_json=json_set(value_json, '$.push', :status), updated_at=:now

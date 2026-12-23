@@ -361,6 +361,14 @@ def _apply_live_facts(steps: list[dict], live_facts: dict[str, Any] | None) -> l
     return overlaid
 
 
+def _saved_progress(engine, context: MessageContext, session_id: str | None) -> None:
+    spec = context.platform_specific or {}
+    if session_id and spec.get("task_trigger_kind") == "quota_continuation":
+        from storage import quota_episode
+
+        quota_episode.saved_progress(engine, spec, session_id)
+
+
 async def publish_tool_projection(
     context: MessageContext, response_id: str, *, call_id: str | None = None,
     facts: dict[str, Any] | None = None, live_facts: dict[str, Any] | None = None,
@@ -411,6 +419,8 @@ async def publish_tool_projection(
             if needs_touch:
                 with track_read_op("mirror_tx"), engine.begin() as wconn:
                     ranked = workbench_sessions_service.touch_session_agent_activity(wconn, session_id)
+        if steps:
+            _saved_progress(engine, frozen, session_id)
         enabled = frozen.platform == "avibe" and not spec.get("suppress_delivery") and _activity_streaming_enabled()
 
         def after_commit() -> None:
@@ -782,6 +792,7 @@ def _persist_agent_message_attempt(
                                 conn, session_id
                             )
                     tool_event_row = projected_step
+                    _saved_progress(engine, context, session_id)
 
                     def publish_omitted() -> None:
                         if activity_ranked:
@@ -1083,6 +1094,8 @@ def _persist_agent_message_attempt(
                 activity_ranked = workbench_sessions_service.touch_session_agent_activity(
                     conn, row_session_id
                 )
+        if tool_event_row is not None or (appended_row and message_type in ("output", "result", "interim", "assistant")):
+            _saved_progress(engine, context, row_session_id)
         # Only return publication work after commit; no subscriber runs in a retry.
         def publish() -> None:
             # Rank changes carry no message content and also announce hidden

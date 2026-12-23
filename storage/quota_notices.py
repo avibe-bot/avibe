@@ -87,6 +87,10 @@ def _projection(conn: Connection, sid: str) -> tuple[str, str, Row] | None:
         if (not owner or owner["session_id"] != sid or owner["turn_id"] != live["id"]
                 or owner["state"] != "accepted" or not quota.cuts(owner)):
             return None
+        from storage import quota_episode
+
+        if quota_episode._read(conn, sid).get("progress") == initial:
+            return None
         running = True
     linked = quota.current_ending(conn, owner, for_notice=True)
     if not linked:
