@@ -2,14 +2,29 @@ import * as React from 'react';
 import { useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Check, ChevronDown, Folder, FolderPlus } from 'lucide-react';
+import clsx from 'clsx';
 
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+import { BackendAvatar } from '@/components/visual/BackendIcon';
 import type { VibeAgentBrief, WorkbenchProject } from '@/context/ApiContext';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 import { agentDisplayLabel } from '@/lib/agentBackends';
 import { canCreateLocalProject } from '@/lib/sessionInfo';
-import { cn } from '@/lib/utils';
-import { TopicFace } from './TopicFace';
+
+type Backend = Parameters<typeof BackendAvatar>[0]['backend'];
+
+const AgentChipFace: React.FC<{ backend: string | null | undefined; size: number }> = ({
+  backend,
+  size,
+}) => (
+  <span
+    aria-hidden="true"
+    className="grid shrink-0 place-items-center rounded-full bg-wash text-muted"
+    style={{ width: size, height: size }}
+  >
+    <BackendAvatar backend={(backend || 'vibey') as Backend} size={Math.round(size * 0.62)} />
+  </span>
+);
 
 export interface NewTopicChipsProps {
   /** Selectable Agents (Agents only in this step). */
@@ -31,10 +46,10 @@ export interface NewTopicChipsProps {
 }
 
 const CHIP_CLASS =
-  'inline-flex h-8 min-w-0 max-w-[48%] items-center gap-1.5 rounded-full border border-edge bg-surface pr-2 text-[12.5px] font-medium text-foreground shadow-elevation-0 transition hover:bg-wash focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60';
+  'inline-flex h-8 min-w-0 max-w-[48%] items-center gap-1.5 rounded-full border border-edge bg-surface pr-2 text-scope-sentence font-medium text-foreground shadow-elevation-0 transition hover:bg-wash focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60';
 
 const ITEM_CLASS =
-  'flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-[13px] text-foreground transition hover:bg-wash focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring';
+  'flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-scope-row text-foreground transition hover:bg-wash focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring';
 
 /**
  * Two chips right above the new-topic composer (ui/design: topics/held P10):
@@ -86,9 +101,9 @@ export const NewTopicChips: React.FC<NewTopicChipsProps> = ({
             data-new-topic-agent-chip=""
             disabled={disabled || agents.length === 0}
             aria-label={t('topics.new.whoLabel')}
-            className={cn(CHIP_CLASS, 'pl-1')}
+            className={clsx(CHIP_CLASS, 'pl-1')}
           >
-            <TopicFace backend={activeBackend} size={24} />
+            <AgentChipFace backend={activeBackend} size={24} />
             <span className="truncate">{activeAgentLabel}</span>
             <ChevronDown className="size-3.5 shrink-0 text-muted" aria-hidden="true" />
           </button>
@@ -133,7 +148,7 @@ export const NewTopicChips: React.FC<NewTopicChipsProps> = ({
                   }}
                   className={ITEM_CLASS}
                 >
-                  <TopicFace backend={agent.backend} size={20} />
+                  <AgentChipFace backend={agent.backend} size={20} />
                   <span className="min-w-0 flex-1 truncate">{label}</span>
                   {selected ? <Check className="size-4 shrink-0 text-mint-ink" aria-hidden="true" /> : null}
                 </button>
@@ -151,7 +166,7 @@ export const NewTopicChips: React.FC<NewTopicChipsProps> = ({
               data-new-topic-project-chip=""
               disabled={disabled}
               aria-label={t('topics.new.projectLabel')}
-              className={cn(CHIP_CLASS, 'pl-2.5')}
+              className={clsx(CHIP_CLASS, 'pl-2.5')}
             >
               <Folder className="size-3.5 shrink-0 text-muted" aria-hidden="true" />
               <span className="truncate">
@@ -234,7 +249,7 @@ export const NewTopicChips: React.FC<NewTopicChipsProps> = ({
                       projectItemsRef.current[totalItems - 1]?.focus();
                     }
                   }}
-                  className={cn(
+                  className={clsx(
                     ITEM_CLASS,
                     projects.length > 0 && 'mt-1 border-t border-border pt-2',
                     'text-muted hover:text-foreground',

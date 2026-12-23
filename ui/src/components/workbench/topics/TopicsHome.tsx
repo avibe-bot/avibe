@@ -252,6 +252,17 @@ export function TopicsHome({
     },
     [captureListForReturn, navigate],
   );
+  const effectiveOnNewTopicInProject = useCallback(
+    (projectId: string) => {
+      if (onNewTopicInProject) {
+        onNewTopicInProject(projectId);
+        return;
+      }
+      captureListForReturn();
+      navigate(`/topics/new?project=${encodeURIComponent(projectId)}`);
+    },
+    [captureListForReturn, navigate, onNewTopicInProject],
+  );
 
   const showEmpty =
     topicList.projects !== null &&
@@ -357,7 +368,7 @@ export function TopicsHome({
                       onTopicMenu={effectiveOnTopicMenu}
                       renamingSessionId={effectiveRenamingId}
                       onRenameDone={effectiveOnRenameDone}
-                      onNewTopicInProject={onNewTopicInProject}
+                      onNewTopicInProject={effectiveOnNewTopicInProject}
                     />
                   );
                 }}

@@ -15,6 +15,7 @@ export const APPLICATION_ROUTE_PATHS = [
   '/harness',
   '/vaults',
   '/projects',
+  '/topics/new',
   '/more',
   '/pet',
   '/apps',
