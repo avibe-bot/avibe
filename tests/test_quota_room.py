@@ -1,0 +1,334 @@
+"""One real Slack thread and the normal dispatcher, with a controlled transport."""
+
+import asyncio
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from sqlalchemy import select
+
+from core.backend_failure import emit_backend_failure
+from core.handlers.model_hub.provenance import QuotaCutFacts, QuotaNotice
+from core.internal_server import _build_session_context
+from core.session_turns import DeliveryRequest
+from storage import message_deliveries as store, quota_continuations as quota
+from storage.models import agent_sessions, messages, state_meta
+from storage.settings_service import upsert_scope
+from tests.test_harness_failure_visibility import _workbench_session
+from tests.test_model_hub_quota_cut import EXHAUSTED
+from tests.test_quota_episode import _manager, episode  # noqa: F401
+
+SID = "ses_im"
+THREAD = "1700000000.000100"
+
+
+class Room:
+    def __init__(self, engine, scope):
+        self.engine = engine
+        self.scope = scope
+        self.sends = []
+        self.outcomes = []
+        self.start()
+
+    def start(self):
+        self.gate = gate = _manager(self.engine)
+        self.controller = ctl = gate.controller
+        ctl.config.platform = "slack"
+        ctl.im_client = self
+        ctl.im_clients = {"slack": self}
+        self.calls = []
+        ctl._schedule_controller_callback = lambda callback, *args: self.calls.append((callback, args))
+        ctl.get_im_client_for_context = lambda ctx: self
+        ctl._session_id_from_context = lambda ctx: ctx.platform_specific["agent_session_id"]
+        ctl.model_hub_service = SimpleNamespace(route_eligible_for_held_trial=AsyncMock(return_value=True),
+                                                held_trial_matches_route=AsyncMock(return_value=True))
+        ctl.scheduled_task_service = SimpleNamespace(_failure_notice_route=lambda sid: ("vibey", "fixture-model"))
+        gate.bind_context(_build_session_context)
+        gate._run = self.run
+
+    def should_use_thread_for_reply(self):
+        return True
+
+    async def send_message(self, context, text, **kwargs):
+        self.sends.append((context.channel_id, context.thread_id, text))
+        result = self.outcomes.pop(0) if self.outcomes else f"m{len(self.sends)}"
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    async def run(self, session, context, text, **kwargs):
+        self.current = context
+        runtime = "rt-" + kwargs["logical_turn_id"]
+        context.platform_specific.update(agent_backend="vibey", agent_runtime_turn_token=runtime)
+        await self.gate.schedule_native_start(context, backend="vibey", runtime_key="base", runtime_turn_id=runtime)
+
+    async def person(self, text):
+        ctx = _build_session_context(SID, user_id="U1", message_id=f"1700000000.{len(self.sends)+2:06d}")
+        result = await self.gate.deliver(DeliveryRequest(session_id=SID, priority="p3", content=text, platform="slack",
+                                                         scope_id=self.scope, author_id="U1"), context=ctx)
+        assert result.turn_id
+
+    async def trial(self):
+        rows, _ = self.gate.scan_runtime_delivery_recovery(limit=50, occupied=frozenset())
+        assert await self.gate.recover_outage_head(next(o for o in rows if o.session_id == SID))
+        assert self.current.platform_specific["task_trigger_kind"] == "quota_continuation"
+
+    async def flush(self):
+        while self.calls:
+            callback, args = self.calls.pop(0)
+            await callback(*args)
+
+    async def drain(self):
+        with self.engine.begin() as conn:
+            conn.execute(state_meta.update().where(state_meta.c.key.startswith("quota_due:")).values(
+                updated_at="2020-01-01T00:00:00.000000Z"))
+        await asyncio.to_thread(self.gate.scan_runtime_delivery_recovery, limit=50, occupied=frozenset())
+        await self.flush()
+
+    async def cut(self, *, wrote=False, lookup_error=False, flush=True, reset=None, model="fixture-model"):
+        token = self.current.platform_specific["turn_token"]
+        facts = QuotaCutFacts("quota_exhausted", "vibey", model, "source", "Fixture", reset, wrote, wrote)
+
+        def lookup(t, backend):
+            if lookup_error:
+                raise RuntimeError("lookup failed")
+            return facts if t == token else None
+
+        self.controller.model_hub_turn_gateway = SimpleNamespace(correlation=SimpleNamespace(
+            quota_cut_facts=lookup, terminal_projection=lambda t, backend: replace(EXHAUSTED, quota_notice=QuotaNotice("Fixture")),
+        ))
+        await emit_backend_failure(self.controller, self.current, "vibey", "raw provider text")
+        for _ in range(150):
+            with self.engine.connect() as conn:
+                if store.get_turn(conn, token)["state"] == "terminal" and (self.calls or not conn.scalar(
+                    select(state_meta.c.key).where(state_meta.c.key == f"quota_due:{token}")
+                )):
+                    break
+            await asyncio.sleep(0.01)
+        else:
+            pytest.fail("failure did not settle")
+        if flush:
+            await self.flush()
+        return token
+
+
+@pytest.fixture
+def room(episode, monkeypatch):
+    engine, _ = episode
+    _workbench_session(SID, project="tmp_im")
+    with engine.begin() as conn:
+        scope = upsert_scope(conn, "slack", "channel", "C1", now=store.turn_now_iso())
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id == SID).values(
+            scope_id=scope, session_anchor="slack_" + THREAD, agent_backend="vibey", model="fixture-model"))
+    monkeypatch.setattr(store, "quota_trial_deferred", lambda *args: False)
+    return Room(engine, scope)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("progress", [False, True])
+async def test_room_recut_chain(room, episode, progress):
+    await room.person("please do it")
+    await room.cut()
+    for index in range(3):
+        if index == 1:
+            room.engine.dispose()
+            room.start()
+        await room.trial()
+        await room.cut(wrote=progress and index == 1)
+    await room.person("are you there?")
+    await room.cut()
+    assert len(room.sends) == 2 + int(progress)
+    assert all((channel, thread) == ("C1", THREAD) and "continues by itself" in text
+               for channel, thread, text in room.sends)
+    with room.engine.connect() as conn:
+        assert quota.pending(conn, SID)
+        assert not conn.scalar(select(state_meta.c.key).where(state_meta.c.key.startswith("quota_due:")))
+    assert not episode[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["lookup_error", "stage_error", "ordinary"])
+async def test_no_positive_receipt_sends_directly(room, mode):
+    await room.person("go")
+    if mode == "stage_error":
+        with room.engine.begin() as conn:
+            conn.exec_driver_sql("CREATE TRIGGER no_due BEFORE INSERT ON state_meta WHEN NEW.key LIKE 'quota_due:%' "
+                                 "BEGIN SELECT RAISE(ABORT,'no pending receipt'); END")
+    if mode == "ordinary":
+        await emit_backend_failure(room.controller, room.current, "vibey", "ordinary failure")
+    else:
+        await room.cut(lookup_error=mode == "lookup_error", flush=False)
+    assert not room.calls
+    assert room.sends == [("C1", THREAD, "ordinary failure" if mode == "ordinary" else "Fixture quota used up.")]
+    with room.engine.connect() as conn:
+        assert conn.scalars(select(messages.c.type).where(messages.c.session_id == SID, messages.c.author == "agent")).all() == ["notify"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["busy", "lost_callback", "lost_reply", "two_unknowns", "lost_mark"])
+async def test_room_recovers_at_most_one_unknown_send(room, mode, monkeypatch):
+    from storage import quota_episode
+
+    await room.person("go")
+    tid = await room.cut(flush=False)
+    assert not room.sends
+    if mode == "busy":
+        with room.engine.connect() as blocker:
+            blocker.exec_driver_sql("BEGIN IMMEDIATE")
+            await asyncio.wait_for(room.flush(), 1)
+            assert not room.sends
+    elif mode == "lost_mark":
+        with monkeypatch.context() as patch:
+            patch.setattr(quota_episode, "finish_room", lambda *args: None)
+            await room.flush()
+    elif mode != "lost_callback":
+        room.outcomes = [RuntimeError("no acknowledgement")] + ([None] if mode == "two_unknowns" else [])
+        await room.flush()
+    with room.engine.connect() as conn:
+        assert not quota_episode._read(conn, SID)
+        assert quota_episode._due(conn, tid)
+    room.engine.dispose()
+    room.start()
+    await room.drain()
+    await room.drain()
+    count = 1 if mode in ("busy", "lost_callback") else 2
+    assert len(room.sends) == count
+    with room.engine.connect() as conn:
+        assert not quota_episode._due(conn, tid)
+        receipt = quota_episode._read(conn, SID)
+        if mode == "two_unknowns":
+            assert not receipt
+        else:
+            assert receipt["push"] == "told"
+            assert conn.scalar(select(messages.c.native_message_id).where(messages.c.id == receipt["first"])) == f"m{count}"
+    await room.trial()
+    await room.cut()
+    assert len(room.sends) == count + int(mode == "two_unknowns")
+
+
+@pytest.mark.asyncio
+async def test_room_stop_before_handover_removes_wait_text_and_defeats_silence(room):
+    from tests.test_quota_continuation import _im_stop
+
+    await room.person("go")
+    await room.cut()
+    await room.trial()
+    await room.cut(flush=False)
+    interrupt = AsyncMock()
+    handler, _, sent = _im_stop(room.gate, interrupt)
+    handler.controller.session_handler.get_session_info = lambda _: (SID, "/", SID)
+    incoming = _build_session_context(SID, user_id="U1")
+    assert await handler.handle_im_stop(incoming)
+    assert not interrupt.await_count and sent.await_count == 1
+    with room.engine.connect() as conn:
+        assert not quota.pending(conn, SID)
+    await room.flush()
+    assert room.sends[1:] == [("C1", THREAD, "Fixture quota used up.")]
+
+
+@pytest.mark.asyncio
+async def test_room_switch_keeps_ack_for_same_thread(room):
+    await room.person("go")
+    await room.cut()
+    with room.engine.begin() as conn:
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id == SID).values(model="other-model"))
+    hub = room.controller.model_hub_service
+    room.controller.scheduled_task_service._failure_notice_route = lambda sid: ("vibey", "other-model")
+    hub.held_trial_matches_route = AsyncMock(side_effect=lambda *args, route: args == route)
+    hub._managed_recovery_route = AsyncMock(return_value=SimpleNamespace(backend="vibey", requested_model="other-model"))
+    rows, _ = room.gate.scan_runtime_delivery_recovery(limit=50, occupied=frozenset())
+    assert not await room.gate.recover_outage_head(next(o for o in rows if o.session_id == SID))
+    with room.engine.connect() as conn:
+        assert store.outage_route(conn, quota.pending(conn, SID)) == ("vibey", "other-model")
+    await room.trial()
+    await room.cut(model="other-model")
+    assert len(room.sends) == 1
+
+
+@pytest.mark.asyncio
+async def test_room_authorization_and_ack_never_cross_threads(room):
+    await room.person("go")
+    await room.cut()
+    other = "1700000000.000200"
+    with room.engine.begin() as conn:
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id == SID).values(session_anchor="slack_" + other))
+    await room.trial()
+    await room.cut()
+    assert [s[1] for s in room.sends] == [THREAD, other]
+    await room.person("again")
+    await room.cut(flush=False)
+    with room.engine.begin() as conn:
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id == SID).values(session_anchor="slack_" + THREAD))
+    await room.flush()
+    await room.drain()
+    assert [s[1] for s in room.sends] == [THREAD, other]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["crash", "settlement"])
+async def test_recovery_before_terminal_uses_the_same_room_and_no_web_push(room, episode, fault):
+    from tests.test_quota_continuation import _evidence
+    from tests.test_quota_staged import _end, _stage
+
+    await room.person("go")
+    tid = room.current.platform_specific["turn_token"]
+    await _stage(room.current, tid)
+    assert not room.sends
+    if fault == "settlement":
+        with room.engine.begin() as conn:
+            conn.exec_driver_sql("CREATE TRIGGER no_end BEFORE UPDATE ON session_turns WHEN NEW.state='terminal' "
+                                 "BEGIN SELECT RAISE(ABORT,'failed end'); END")
+        result = await room.gate._schedule_delivered_terminal_off_loop(
+            session_id=SID, turn_id=tid, outcome="failed", settled_by="result",
+            evidence=_evidence(backend="vibey"), fallback_agent_status=None,
+        )
+        assert result.get("defer_queue_resume")
+        await room.flush()
+    else:
+        room.engine.dispose()
+        room.start()
+        await room.drain()
+    assert room.sends == [("C1", THREAD, "ordinary failure")]
+    with room.engine.connect() as conn:
+        assert store.get_turn(conn, tid)["state"] == "active"
+    if fault == "crash":
+        assert _end(room.gate, tid, evidence=_evidence(backend="vibey"))["changed"]
+    await room.flush()
+    await room.drain()
+    assert len(room.sends) == 1 and not episode[1]
+
+
+@pytest.mark.asyncio
+async def test_saved_tool_is_progress_and_twelve_steps_take_one_writer(room, monkeypatch):
+    from core.message_mirror import persist_agent_message_async
+    from storage import agent_session_rows
+
+    await room.person("go")
+    await room.cut()
+    await room.trial()
+    with monkeypatch.context() as patch:
+        reserve = agent_session_rows.try_reserve_write_lock
+        attempts = []
+
+        def counted(conn):
+            attempts.append(True)
+            return reserve(conn)
+
+        patch.setattr(agent_session_rows, "try_reserve_write_lock", counted)
+        for i in range(12):
+            await persist_agent_message_async(room.current, "tool_call", f"checking {i}")
+        assert len(attempts) == 1
+    await room.cut()
+    assert len(room.sends) == 2
+
+
+@pytest.mark.asyncio
+async def test_timed_room_line_uses_existing_localized_projection(room):
+    room.controller.config.language = "zh"
+    await room.person("go")
+    reset = datetime.now(timezone.utc) + timedelta(minutes=12)
+    await room.cut(reset=reset)
+    assert len(room.sends) == 1 and reset.astimezone().strftime("%H:%M") in room.sends[0][2]
+    assert "届时自动继续" in room.sends[0][2]

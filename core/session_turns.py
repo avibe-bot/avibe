@@ -919,6 +919,7 @@ class SessionTurnManager:
     ) -> None:
         self.controller = controller
         self._build_context = build_context
+        self._quota_room_sends: set[str] = set()
         self._engine: Engine | None = None
         self._queued_outage_probes: dict[tuple[asyncio.AbstractEventLoop, str, str], asyncio.Task[bool]] = {}
         self._inflight_outage_probes: set[asyncio.Task[bool]] = set()
@@ -7891,11 +7892,48 @@ class SessionTurnManager:
             await self._release_pending_quota(pending)
             return {"defer_queue_resume": True}
 
+    def _schedule_quota_room(self, sid: str, effect: dict[str, Any]) -> None:
+        self.controller._schedule_controller_callback(self._send_quota_room, sid, effect)
+
+    async def _send_quota_room(self, sid: str, effect: dict[str, Any]) -> None:
+        from modules.im.base import MessageContext
+        from storage import quota_episode
+
+        mid = effect["mid"]
+        if mid in self._quota_room_sends:
+            return
+        self._quota_room_sends.add(mid)
+        try:
+            engine = self._sqlite_engine()
+            platform, channel, thread = effect["room"]
+            # Only use the original address. claim_room revalidates it against
+            # the current Session under the writer before either send.
+            context = MessageContext(user_id="workbench", channel_id=channel, platform=platform,
+                                     thread_id=thread or None, platform_specific={"agent_session_id": sid})
+            # The ordinary getter may fall back to a different platform.
+            client = self.controller.im_clients.get(platform)
+            if client is None:
+                return
+            body = await self._run_off_loop(lambda: quota_episode.claim_room(engine, sid, effect))
+            if body is None:
+                return
+            try:
+                native_id = await client.send_message(context, body, parse_mode="markdown")
+            except Exception:
+                native_id = None
+            await self._run_off_loop(lambda: quota_episode.finish_room(engine, sid, effect, body, native_id))
+        except Exception:
+            logger.warning("Quota room hand-over deferred for Message=%s", mid)
+        finally:
+            self._quota_room_sends.discard(mid)
+
     async def _release_pending_quota(self, pending: _PendingDurableTerminal) -> None:
         from storage import quota_episode
 
         if pending.is_delivered_outcome and pending.result is None:
-            await self._run_off_loop(lambda: quota_episode.recover(self._sqlite_engine(), pending.turn_id))
+            await self._run_off_loop(lambda: quota_episode.recover(
+                self._sqlite_engine(), pending.turn_id, schedule_room=self._schedule_quota_room,
+            ))
 
     def _flush_late_carry_notices(self, conn: Connection, session_id: str) -> bool:
         """What a receipt accepted after its Turn ended owes, in the same transaction.
@@ -9356,7 +9394,7 @@ class SessionTurnManager:
             from storage import quota_episode
 
             try:
-                quota_episode.publish(self._sqlite_engine(), session_id, effect)
+                quota_episode.publish(self._sqlite_engine(), session_id, effect, schedule_room=self._schedule_quota_room)
             except Exception:
                 logger.warning("Could not publish quota receipt for Turn=%s", turn_id)
         return _TerminalizeTxResult(
@@ -11230,6 +11268,7 @@ class SessionTurnManager:
 
             self._quota_due_cursor = quota_episode.drain(
                 self._sqlite_engine(), getattr(self, "_quota_due_cursor", ""), self.TERMINAL_WRITE_RETRY_SECONDS + 1,
+                schedule_room=self._schedule_quota_room,
             )
         page_limit = max(1, int(limit))
         with self._sqlite_engine().connect() as conn:
