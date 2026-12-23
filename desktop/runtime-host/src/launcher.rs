@@ -1245,8 +1245,6 @@ fn run_readonly_database_revision_check(
 ///    `::`; `0.0.0.0` never matches `::1`; an unparseable or unattributed
 ///    socket on the port fails closed). Requires EVERY effective listener PID
 ///    to belong to this home's lock holder / recorded UI PID lineage.
-///    On macOS require a unique kernel listener plus a live accepted socket
-///    on the lock holder or the verified UI rather than a global process scan.
 ///
 /// Exits 0 iff proved; exits non-zero on any mismatch, missing proof, or error.
 pub(crate) const VERIFY_ORIGIN_OWNER_SCRIPT: &str = concat!(
@@ -1270,11 +1268,6 @@ pub(crate) const VERIFY_ORIGIN_OWNER_SCRIPT: &str = concat!(
     "    sys.exit(2)\n",
     "if runtime._process_home_matches_current(lock_proc, require_marker=False) is not True:\n",
     "    sys.exit(2)\n",
-    "if sys.platform == 'darwin':\n",
-    "    try:\n",
-    "        sys.exit(0 if runtime._macos_origin_owned(lock_proc, target_ip, port) else 4)\n",
-    "    except Exception:\n",
-    "        sys.exit(4)\n",
     "allowed_pids = {lock_pid}\n",
     "ui_pid = runtime._read_pid_file(paths.get_runtime_ui_pid_path())\n",
     "if ui_pid and runtime.pid_alive(ui_pid):\n",
@@ -1377,6 +1370,14 @@ pub(crate) const VERIFY_ORIGIN_OWNER_SCRIPT: &str = concat!(
     "if exact_pids:\n",
     "    effective_pids = exact_pids\n",
     "elif unattributed['wildcard'] or not scan_complete:\n",
+    "    if (sys.platform == 'darwin' and not exact_pids and not unattributed['exact'] and not unattributed['wildcard']\n",
+    "            and not scan_complete and wildcard_pids and all(related(pid) for pid in wildcard_pids)\n",
+    "            and len(wildcard_pids) == 1 and wildcard_pids <= allowed_pids):\n",
+    "        owner = lock_proc if lock_pid in wildcard_pids else ui_proc\n",
+    "        try:\n",
+    "            sys.exit(0 if runtime._macos_origin_owned(lock_proc, owner, target_ip, port) else 4)\n",
+    "        except Exception:\n",
+    "            pass\n",
     "    sys.exit(4)\n",
     "elif wildcard_pids:\n",
     "    effective_pids = wildcard_pids\n",
@@ -4284,9 +4285,7 @@ mod tests {
         std::fs::write(
             root.join("psutil.py"),
             concat!(
-                // Exercise the scan on every host. test_desktop_origin_owner.py covers Darwin.
-                "import json, os, sys\n",
-                "sys.platform = 'linux'\n",
+                "import json, os\n",
                 "CONN_LISTEN = 'LISTEN'\n",
                 "class Error(Exception): pass\n",
                 "class AccessDenied(Error): pass\n",

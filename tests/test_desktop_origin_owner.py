@@ -55,6 +55,7 @@ def origin(monkeypatch):
     ui.cmdline.return_value = ["python", "-c", "from vibe.ui_server import run_ui_server; run_ui_server()"]
     unrelated.net_connections.side_effect = psutil.AccessDenied()
     monkeypatch.setattr(os, "geteuid", lambda: 1000, raising=False)
+    monkeypatch.setattr(os, "getpgid", lambda pid: pid, raising=False)
     monkeypatch.setattr(psutil, "net_connections", Mock(side_effect=psutil.AccessDenied()))
     monkeypatch.setattr(psutil, "process_iter", Mock(return_value=[holder, ui, unrelated]))
     monkeypatch.setattr(psutil, "Process", {p.pid: p for p in (holder, ui, unrelated)}.__getitem__)
@@ -79,9 +80,7 @@ def origin(monkeypatch):
 
 def test_wildcard_accepted_by_our_ui_despite_access_denied_elsewhere(verify, origin):
     assert verify() == 0
-    psutil.net_connections.assert_not_called()
-    psutil.process_iter.assert_not_called()
-    origin.unrelated.net_connections.assert_not_called()
+    origin.unrelated.net_connections.assert_called_once()  # the scan was incomplete
     assert socket.create_connection.call_args.args[0] == ("127.0.0.1", 5123)
     assert 0 < socket.create_connection.call_args.kwargs["timeout"] <= 1
     origin.client.__exit__.assert_called_once()
@@ -91,16 +90,50 @@ def test_wildcard_accepted_by_our_ui_despite_access_denied_elsewhere(verify, ori
 def test_kernel_table_failure_closes_probe_and_refuses(verify, origin, failure):
     subprocess.run.side_effect = failure
     assert verify() == 4
-    assert subprocess.run.call_args.args[0][0] == "/usr/sbin/netstat"
+    assert subprocess.run.call_args.args[0] == ["/usr/sbin/netstat", "-anWl", "-p", "tcp"]  # keep long IPv6 literals intact
     assert 0 < subprocess.run.call_args.kwargs["timeout"] <= 2 and subprocess.run.call_args.kwargs["check"]
     origin.client.__exit__.assert_called_once()
 
 
-@pytest.mark.parametrize("bad_row", ["Some tcp sockets may have been created.", "tcp4 0 0 *.5123 *.* UNKNOWN", "truncated"])
+@pytest.mark.parametrize("bad_row", [
+    "Some tcp sockets may have been created.", "tcp4 0 0 *.5123 *.* UNKNOWN", "truncated",
+    "tcp6 0 0 *.9123 *.* UNKNOWN", "tcp4 0 0 *.* *.* LISTEN", "tcp4 0 0 *.* 127.0.0.1.99 CLOSED",
+    "invalid 0 0 *.* *.* CLOSED", "tcp6 0 bad *.* *.* CLOSED", "tcp4 0 0 *.+123 *.* LISTEN",
+    "tcp4 0 0 *.１２３ *.* LISTEN", "tcp4 0 0 malformed.234 *.* LISTEN", "tcp4 0 0 *.234 127.0.0.1.99 LISTEN",
+])
 def test_unrecognized_table_never_hides_a_competitor(verify, origin, bad_row):
     origin.table.stdout += bad_row + "\n"
     assert verify() == 4
     origin.client.__exit__.assert_called_once()
+
+
+@pytest.mark.parametrize("case, code", [("exact", 0), ("exact-foreign", 4), ("complete-wildcard", 0),
+                                      ("unattributed", 4), ("multiple", 4), ("no-listener", 4)])
+def test_macos_other_scan_decisions_never_probe(verify, origin, case, code):
+    if case == "exact":
+        origin.listener.laddr = Addr("127.0.0.1", 5123)
+    elif case == "exact-foreign":
+        origin.unrelated.net_connections.side_effect = None
+        origin.unrelated.net_connections.return_value = [SimpleNamespace(status="LISTEN", laddr=Addr("127.0.0.1", 5123))]
+        origin.unrelated.ppid.return_value = 1
+        origin.holder.ppid.return_value = 1
+    elif case == "complete-wildcard":
+        psutil.process_iter.return_value = [origin.holder, origin.ui]
+    elif case == "unattributed":
+        psutil.net_connections.side_effect = None
+        psutil.net_connections.return_value = [origin.listener]
+    elif case == "multiple":
+        origin.holder.net_connections.return_value = [origin.listener]
+    else:
+        origin.ui.net_connections.return_value = []
+    assert verify() == code
+    socket.create_connection.assert_not_called()
+    subprocess.run.assert_not_called()
+
+
+def test_other_ports_and_unbound_sockets_cannot_compete(verify, origin):
+    origin.table.stdout += "tcp4 0 0 *.* *.* CLOSED\ntcp6 0 0 *.* *.* CLOSED\ntcp6 0 0 *.9123 *.* LISTEN\n"
+    assert verify() == 0
 
 
 @pytest.mark.parametrize("platform", ["win32", "linux"])
@@ -152,25 +185,41 @@ def test_missing_or_stale_proof_refuses(verify, origin, monkeypatch, failure):
     assert verify() != 0
 
 
+@pytest.mark.parametrize("failure", ["wrong-peer", "not-running", "changed-home"])
+def test_reject_changed_peer_phase_or_home(verify, origin, monkeypatch, failure):
+    if failure == "wrong-peer":
+        origin.client.getpeername.return_value = ("127.0.0.1", 5124)
+    elif failure == "not-running":
+        monkeypatch.setattr(runtime, "service_instance_running", lambda pid: False)
+    else:
+        monkeypatch.setattr(runtime, "_process_home_matches_current", lambda proc, **kw: not subprocess.run.called)
+    assert verify() == 4
+    origin.client.__exit__.assert_called_once()
+    if failure != "wrong-peer":
+        subprocess.run.assert_called_once()
+
+
 def test_only_a_consistent_kernel_snapshot_counts(verify, origin):
     origin.table.stdout = origin.table.stdout.replace("*.5123", "127.0.0.1.5123")
     assert verify() != 0  # The process had a wildcard, but the table now has only an exact bind.
-    origin.listener.laddr = Addr("127.0.0.1", 5123)
-    assert verify() == 0
+    origin.table.stdout = origin.table.stdout.replace("127.0.0.1.5123", "*.5123")
     origin.table.stdout = origin.table.stdout.replace("Proto Recv-Q", "tcp4 0 0 127.0.0.1.5123 *.* LISTEN")
     assert verify() != 0  # A missing header must not hide a competing row.
 
 
-def test_mapped_ipv4_and_delayed_accept(verify, origin):
+@pytest.mark.parametrize("prefix, expected", [("::ffff:", 0), ("::", 4)])
+def test_dual_stack_delayed_accept(verify, origin, prefix, expected):
+    # macOS psutil can report IPv4-compatible ::127.0.0.1 rather than mapped IPv4. Refuse ambiguity.
     origin.listener.laddr = Addr("::", 5123)
     origin.table.stdout = origin.table.stdout.replace("tcp4", "tcp46")
-    origin.accepted.laddr, origin.accepted.raddr = Addr("::ffff:127.0.0.1", 5123), Addr("::ffff:127.0.0.1", 60000)
-    origin.ui.net_connections.side_effect = [[origin.listener], [origin.listener, origin.accepted], [origin.listener, origin.accepted]]
-    assert verify() == 0
+    origin.accepted.laddr, origin.accepted.raddr = Addr(prefix + "127.0.0.1", 5123), Addr(prefix + "127.0.0.1", 60000)
+    rows = [origin.listener, origin.accepted]
+    origin.ui.net_connections.side_effect = [[origin.listener], [origin.listener]] + [rows] * 21
+    assert verify() == expected
 
 
 def test_recheck_detects_loss_of_our_connection(verify, origin):
-    origin.ui.net_connections.side_effect = [[origin.listener, origin.accepted], [origin.listener]]
+    origin.ui.net_connections.side_effect = [[origin.listener], [origin.listener, origin.accepted], [origin.listener]]
     assert verify() != 0
 
 
@@ -185,10 +234,13 @@ def test_ipv6_requires_a_matching_family_and_accept(verify, origin):
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Darwin socket table and psutil")
-@pytest.mark.parametrize("family,host", [(socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")])
-def test_macos_observes_own_real_loopback_accept(verify, family, host):
-    with socket.socket(family) as server, ThreadPoolExecutor(max_workers=1) as pool:
-        server.bind((host, 0))
+@pytest.mark.parametrize("family,bind,host", [(socket.AF_INET, "0.0.0.0", "127.0.0.1"), (socket.AF_INET6, "::", "::1")])
+def test_macos_observes_real_wildcard_accept(verify, monkeypatch, family, bind, host):
+    # Only enumerate this test process. Keep an unrelated socket unbound while the proof runs.
+    monkeypatch.setattr(psutil, "net_connections", Mock(side_effect=psutil.AccessDenied()))
+    monkeypatch.setattr(psutil, "process_iter", lambda: [])
+    with socket.socket(family), socket.socket(family) as server, ThreadPoolExecutor(max_workers=1) as pool:
+        server.bind((bind, 0))
         server.listen()
         server.settimeout(3)
         accepted = pool.submit(server.accept)
