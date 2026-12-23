@@ -4,15 +4,16 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from sqlalchemy import event
+from sqlalchemy import select
 
 from core import mail_state
 from core.mail_exchange import Address, MigrationLockTimeout, State
 from core.mail_exchange_work import ExchangeWork
 from storage import models
 from tests.test_mail_exchange import _hold_after_rotation, homes as homes
-from tests.test_mail_recovery_histories import _pair
-from tests.test_mail_registration import _ask, _backup_and_change_directory, _held, owner as owner
+from tests.test_mail_peer import _owner
+from tests.test_mail_recovery_histories import Stop, _interrupt, _pair, _previous_build
+from tests.test_mail_registration import _ask, _backup_and_change_directory, owner as owner
 from vibe import mail_custody as custody, mail_identity as identity
 
 
@@ -165,31 +166,24 @@ async def test_submission_first_observes_loss_before_the_ordinary_tick(homes, ow
     assert (await owner())[0]["line"] == "key_gone"
 
 
-def test_repair_after_file_loss_prunes_only_when_an_own_slot_is_installed(homes):
+async def test_first_registration_never_discards_an_earlier_pairings_letters(homes, owner):
     _hold_after_rotation(homes)
+    engine = homes.use("Two").engine
+    with engine.connect() as conn:
+        before = conn.execute(select(models.mail_held)).all()
+    assert len(before) == 1 and before[0].local_instance_id == "Two" and before[0].sealed
     identity.mail_key_path().unlink()
     _pair(homes, "Third")
     homes.relay.losses["put"] = "before"
-    assert homes.tick("Two") == State.RETRY and _held(homes)
+    assert homes.tick("Two") == State.RETRY
     homes.relay.advance(130)
-    engine = homes.use("Two").engine
-    statements = []
-
-    def record(conn, cursor, sql, params, *args):
-        if sql.startswith("SELECT mail_held.backend_origin, mail_held.local_instance_id"):
-            statements.append((sql, params))
-
-    event.listen(engine, "before_cursor_execute", record)
-    try:
-        assert homes.tick("Two") == State.READY
-    finally:
-        event.remove(engine, "before_cursor_execute", record)
+    assert homes.tick("Two") == State.READY
     assert identity.read_snapshot().current.key_id == homes.relay.keys["Third"].key_id
-    assert not _held(homes)
+    assert homes.tick("Two", restart=True) == State.READY
+    view, _ = await owner()
+    assert view["line"] is None and not view["seen"] and not view["working"]
     with engine.connect() as conn:
-        plans = [row[3] for sql, params in statements
-                 for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)]
-    assert len(plans) >= 2 and all("SEARCH mail_held" in plan for plan in plans), plans
+        assert conn.execute(select(models.mail_held)).all() == before
 
 
 async def test_missing_helper_during_replacement_is_visible_while_working(homes, owner, monkeypatch):
@@ -207,6 +201,108 @@ async def test_missing_helper_during_replacement_is_visible_while_working(homes,
     homes.relay.advance(130)
     assert homes.tick("Two") == State.READY
     assert (await owner())[0]["line"] is None
+
+
+async def test_retained_candidate_does_not_restart_the_old_keys_clock(homes, owner, monkeypatch):
+    homes.start()
+    lost = identity.read_snapshot().current.key_id
+
+    def helper(path, op, request):
+        if request.get("slot", {}).get("key_id") == lost:
+            raise custody.SlotUnavailable()
+        return homes.pipes(path, op, request)
+
+    monkeypatch.setattr(custody, "_call", helper)
+    assert homes.tick("Two", restart=True) == State.CUSTODY
+    homes.relay.advance(86401)
+    assert homes.tick("Two", restart=True) == State.OWNER
+    seen = await _ask(owner)
+    homes.relay.override["put"] = 403, {"error": "forbidden"}
+    homes.tick("Two")
+    del homes.relay.override["put"]
+    assert identity.read_snapshot().candidate and (await owner())[0]["result"] == "unchanged"
+    homes.relay.advance(901)
+    assert homes.tick("Two", restart=True) == State.OWNER
+    view, _ = await owner()
+    assert view["line"] == "key_gone" and view["seen"] and view["seen"] != seen
+
+
+async def test_successful_use_of_the_same_key_resets_the_clock(homes, owner, monkeypatch):
+    homes.start()
+    failing = True
+
+    def helper(path, op, request):
+        if failing and request.get("slot"):
+            raise custody.SlotUnavailable()
+        return homes.pipes(path, op, request)
+
+    monkeypatch.setattr(custody, "_call", helper)
+    assert homes.tick("Two", restart=True) == State.CUSTODY
+    failing = False
+    homes.relay.advance(130)
+    assert homes.tick("Two") == State.READY
+    homes.relay.advance(86401)
+    failing = True
+    for _ in range(3):
+        assert homes.tick("Two", restart=True) == State.CUSTODY
+        assert (await owner())[0]["line"] is None
+        homes.relay.advance(130)
+
+
+@pytest.mark.parametrize("reply,line", [((404, b"missing"), "not_offered"),
+                                        ((409, {"error": "rebind_required"}), "pair_again")])
+async def test_definite_refusal_after_foreign_disposal_ends_the_pause(homes, owner, reply, line):
+    _hold_after_rotation(homes)
+    _pair(homes, "Third")
+    assert homes.tick("Two") == State.OWNER
+    await _ask(owner)
+    homes.relay.override["put"] = reply
+    homes.tick("Two")
+    view, _ = await owner()
+    assert view["line"] == line and not view["working"] and view["result"] is None
+    with homes.use("Two").engine.connect() as conn:
+        assert not mail_state.approvals_paused(conn) and not conn.scalar(select(models.mail_held.c.sequence))
+
+
+async def test_authorized_staged_install_can_finish_cleanup_after_predecessor(homes, owner, monkeypatch):
+    _hold_after_rotation(homes)
+    identity.mail_key_path().unlink()
+    homes.relay.retire("Two")
+    assert homes.tick("Two") == State.OWNER
+    await _ask(owner)
+    with monkeypatch.context() as patch:
+        _interrupt(patch, identity, "_publish", 1)
+        with pytest.raises(Stop):
+            homes.tick("Two")
+    candidate = identity.read_snapshot().candidate
+    _previous_build(homes)
+    assert candidate and identity.read_snapshot().current == candidate
+    with homes.use("Two").engine.connect() as conn:
+        assert conn.scalar(select(models.mail_held.c.sequence))
+    assert homes.tick("Two", restart=True) == State.READY
+    with homes.use("Two").engine.connect() as conn:
+        assert not conn.scalar(select(models.mail_held.c.sequence)) and not mail_state.approvals_paused(conn)
+
+
+@pytest.mark.parametrize("stuck", [0, 99, 100])
+def test_older_key_holds_cannot_fill_the_release_page(homes, stuck):
+    store = _hold_after_rotation(homes)
+    engine, held = homes.use("Two").engine, models.mail_held
+    with engine.begin() as conn:
+        pending = dict(conn.execute(select(held)).mappings().one())
+        del pending["sequence"]
+        conn.execute(held.delete())
+        if stuck:
+            conn.execute(held.insert(), [dict(pending, letter_id=f"stuck-{i}", recipient_key_id="x" * 43,
+                                               state="ready", sender_id=f"peer-{i // 50}") for i in range(stuck)])
+        conn.execute(held.insert().values(**pending))
+    peer = homes.relay.keys["One"]
+    _owner(store).approve(peer.instance_id, peer.key_id, peer.label, peer)
+    before = len(homes.received())
+    assert homes.tick("Two") == State.READY
+    assert len(homes.received()) == before + 1
+    with engine.connect() as conn:
+        assert conn.scalars(select(held.c.recipient_key_id)).all() == ["x" * 43] * stuck
 
 
 def test_one_failed_attest_cannot_lose_the_first_put(homes, monkeypatch):

@@ -57,10 +57,12 @@ async def test_generated_live_recovery(homes, owner, monkeypatch, seed):
         relay = Relay(("https://backend.test", name, server.devices[name]), lambda: None)
         relay.put(server.state[name], pending.candidate, identity.attest_snapshot(pending))
         if case == "predecessor":
-            readable = False  # predecessor replaced the only old slot externally
+            # A restored working file without a replacement receipt is not
+            # authority to discard even the approvals it cannot open.
+            before = store.ready_holds()
             _previous_build(homes)
             await step()
-            assert not _held(homes)
+            assert store.ready_holds() == before
         elif case == "approval":
             await step()
             assert len(homes.received()) == n + 1
@@ -182,6 +184,9 @@ async def test_generated_live_recovery(homes, owner, monkeypatch, seed):
     assert state == State.READY and view["line"] is None and not view["working"], (case, history)
     saved = identity.read_snapshot()
     assert server.live(name) and saved.current.key_id == server.keys[name].key_id
-    assert not _held(homes)
-    if readable:
-        assert len(homes.received()) == n + 1, (case, history)
+    if case == "predecessor":
+        assert store.ready_holds() == before
+    else:
+        assert not _held(homes)
+        if readable:
+            assert len(homes.received()) == n + 1, (case, history)

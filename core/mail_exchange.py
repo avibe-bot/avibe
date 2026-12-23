@@ -642,11 +642,12 @@ class _Round:
 
     def release_holds(self) -> None:
         """Replay only owner-approved sealed holds, including after a crash. Never settle them twice."""
-        for hold in self.store.ready_holds():
+        # Limit after selecting this key. An entire older page may still be
+        # sealed under a different key after restoring a backup.
+        for hold in self.store.ready_holds(recipient=self.snapshot.current.key_id):
             if self.exchange.submitting.is_set() or self.store.open_budget():
                 break
-            if hold.recipient_key_id == self.snapshot.current.key_id:
-                self.work("hold", self.release, hold, item=hold.sequence)
+            self.work("hold", self.release, hold, item=hold.sequence)
 
     def release(self, hold) -> None:
         if self.commit(self.store.reserve_open, "hold:" + hold.letter_id):

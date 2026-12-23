@@ -242,7 +242,7 @@ async def test_one_click_under_generated_orders_of_restores_windows_repairs_and_
     prior = None
     order = ["restore", "pair", "off", "on", "loss", "click", "click", "click", "tick", "tick", "tick", "restart"]
     random.Random(seed).shuffle(order)
-    for index, action in enumerate(order):
+    for action in order:
         if action == "restore":
             invalidated = True
             identity.mail_key_path().write_bytes(good)
@@ -274,14 +274,8 @@ async def test_one_click_under_generated_orders_of_restores_windows_repairs_and_
             if enabled:
                 assert len(homes.received()) == 2, order
         elif enabled:
-            # Restoring the other installation's working file removes the
-            # only old slot. Ordinary registration then removes its stranded
-            # holds. Until that restore, every approved letter must survive.
-            total = len(homes.received()) + len(store.ready_holds())
-            if "restore" not in order[:index + 1]:
-                assert total == 2, order
-            elif total != 2:
-                assert identity.mail_key_path().read_bytes() == good and not _held(homes), order
+            # Restoring a working file is not permission to discard anything.
+            assert len(homes.received()) + len(store.ready_holds()) == 2, order
         homes.relay.advance(10)
     # Return to the readable old backup if nothing was published. Never
     # simulate recovery by accepting another destructive decision.
@@ -572,15 +566,14 @@ async def test_limit_and_repair_keep_the_only_pair_a_delayed_put_may_name(homes,
     assert identity.read_snapshot().current == candidate
 
 
-async def test_socket_only_offers_cached_state_and_worker_wake(homes, owner):
+async def test_socket_only_offers_cached_state_and_an_in_memory_wake(homes, owner):
     _hold_after_rotation(homes)
     _backup_and_change_directory(homes)
     view, _ = await owner()
-    entered, release = threading.Event(), threading.Event()
+    notifications = []
 
     def notify(*lanes):
-        entered.set()
-        release.wait(5)
+        notifications.append(threading.get_ident())
 
     service = homes.use("Two")
     lane = ExchangeWork(service.engine, SimpleNamespace(notify=notify))
@@ -590,14 +583,9 @@ async def test_socket_only_offers_cached_state_and_worker_wake(homes, owner):
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         url = "/internal/mail/state"
         assert (await client.post(url, json={"seen": view["seen"]})).status_code == 400
-        wake = asyncio.create_task(client.post(url, json={"wake": True}))
-        try:
-            assert await asyncio.to_thread(entered.wait, 2)
-            answer = await asyncio.wait_for(client.post(url, json={}), 1)
-            assert not wake.done() and answer.json()["seen"] == view["seen"]
-        finally:
-            release.set()
-            await wake
+        wake = await client.post(url, json={"wake": True})
+        assert wake.status_code == 200 and notifications == [threading.get_ident()]
+        assert (await client.post(url, json={})).json()["seen"] == view["seen"]
     assert homes.relay.calls == before
     with service.engine.connect() as conn:
         assert not mail_state.approvals_paused(conn)
