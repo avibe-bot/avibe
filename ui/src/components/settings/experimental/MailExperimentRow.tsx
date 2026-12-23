@@ -40,7 +40,7 @@ interface ConfirmSnapshot {
 type FeedbackNotice =
   | { kind: 'load_failed' }
   | { kind: 'save_failed' }
-  | { kind: 'unchanged'; line: MailOwnStateLine | null; seen: string | null }
+  | { kind: 'unchanged' }
   | { kind: 'new_key_conflict' }
   | { kind: 'new_key_later' }
   | { kind: 'new_key_failed' }
@@ -159,13 +159,15 @@ export function useMailOwnState(owner: boolean): MailOwnStateController {
         return prev?.kind === 'save_failed' ? prev : null;
       }
       if (next.result === 'unchanged') {
-        return { kind: 'unchanged', line: next.line, seen: next.seen };
+        return { kind: 'unchanged' };
+      }
+      // Retain one-shot `unchanged` until the owner acts, turns mail off, or leaves the page,
+      // even if an immediate follow-up `mail.state.updated` GET returns `result: null`.
+      if (prev?.kind === 'unchanged') {
+        return prev;
       }
       if (next.line === null) {
         // Solved: clear stale line/action feedback so the quiet row returns cleanly.
-        return null;
-      }
-      if (prev?.kind === 'unchanged' && (prev.line !== next.line || prev.seen !== next.seen)) {
         return null;
       }
       if ((prev?.kind === 'allow_failed' || prev?.kind === 'allow_stale_login_session') && next.line !== 'allow') {

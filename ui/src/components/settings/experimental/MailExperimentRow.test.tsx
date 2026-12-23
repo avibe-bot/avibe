@@ -472,14 +472,23 @@ describe('MailExperimentRow — Make a new key', () => {
     expect(within(mailRow).getByText(/This Avibe's mail key is gone/)).toBeTruthy();
     expect(rowBtn.disabled).toBe(false);
 
-    // Subsequent GET has result: null; notice stays rendered once (not duplicated), and clears once solved.
-    mailbox = makeState({ enabled: true, line: 'key_gone', seen: 'seen-hash-A', working: false, result: null });
+    // Immediate follow-up GET with result: null (even if seen/line changes) retains `unchanged`
+    // until the owner acts or leaves the page, keeping backend GET one-shot.
+    mailbox = makeState({ enabled: true, line: 'key_gone', seen: 'seen-hash-B', working: false, result: null });
     emitMailStateUpdated();
     expect(screen.getAllByText('Nothing was changed. Try again later.')).toHaveLength(1);
 
-    mailbox = makeState({ enabled: true, line: null, seen: null, working: false, result: null });
-    emitMailStateUpdated();
+    // Clicking "Make a new key" (owner acts) clears the previous unchanged notice.
+    fireEvent.click(rowBtn);
     await waitFor(() => expect(screen.queryByText('Nothing was changed. Try again later.')).toBeNull());
+    fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Cancel' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+    // Leaving and re-entering the page does not replay one-shot `unchanged` (backend returns result: null).
+    cleanup();
+    await renderExperimental({ lng: 'en' });
+    await screen.findByText(/This Avibe's mail key is gone/);
+    expect(screen.queryByText('Nothing was changed. Try again later.')).toBeNull();
   });
 
   it('uses letters_left dialog description and closes without sending if the line or seen changes while open', async () => {
