@@ -1414,6 +1414,20 @@ def _resolve_live_state(
     return None
 
 
+async def _quota_wait_remains(manager: Any, session_id: Optional[str]) -> bool:
+    """Report whether a queued quota wait stays behind after an idle Disconnect."""
+    if not session_id or manager is None:
+        return False
+    has_wait = getattr(manager, "has_quota_wait", None)
+    if not callable(has_wait):
+        return False
+    try:
+        return await has_wait(session_id) is True
+    except Exception:  # noqa: BLE001
+        logger.warning("end: quota wait could not be verified after Disconnect")
+        return False
+
+
 async def _continuation_cleared(manager: Any, session_id: str) -> bool:
     """A wait can be accepted while the adapter is tearing down its runtime."""
     def running_continuation() -> bool:
@@ -1588,6 +1602,13 @@ async def end_running_agent(
     else:
         return {"ok": False, "error": "unknown_target"}
 
+    if (
+        isinstance(result, dict)
+        and result.get("ok")
+        and result.get("action") == "ended"
+        and await _quota_wait_remains(getattr(controller, "session_turns", None), session_id)
+    ):
+        result["quota_wait_remains"] = True
     return result
 
 

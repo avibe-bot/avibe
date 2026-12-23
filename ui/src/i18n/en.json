@@ -6165,6 +6165,7 @@
       "endOrphan": "Kill process",
       "confirmEnd": "Confirm",
       "endedToast": "Ended",
+      "endedQuotaWaitToast": "Ended. It continues by itself when the quota returns.",
       "endFailedToast": "Couldn't end ({{error}})",
       "pidShared": "(shared)"
     },

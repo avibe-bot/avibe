@@ -163,7 +163,10 @@ export const AgentGraphDetail: React.FC<AgentGraphDetailProps> = ({
         pid: row.pid,
       });
       if (result.ok) {
-        showToast(t('agents.running.endedToast'), 'success');
+        showToast(
+          t(result.quota_wait_remains ? 'agents.running.endedQuotaWaitToast' : 'agents.running.endedToast'),
+          'success',
+        );
         onRefresh();
       } else {
         showToast(t('agents.running.endFailedToast', { error: result.error || 'failed' }), 'error');

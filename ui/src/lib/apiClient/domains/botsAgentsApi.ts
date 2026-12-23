@@ -444,7 +444,13 @@ export function createBotsAgentsApi(transport: ApiTransport) {
       composite_key?: string | null;
       base_session_id?: string | null;
       pid?: number | null;
-    }): Promise<{ ok: boolean; unreachable?: boolean; error?: string; action?: string }> => {
+    }): Promise<{
+      ok: boolean;
+      unreachable?: boolean;
+      error?: string;
+      action?: string;
+      quota_wait_remains?: boolean;
+    }> => {
       const res = await apiFetch('/api/running-agents/end', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
