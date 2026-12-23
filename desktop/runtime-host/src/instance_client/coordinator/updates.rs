@@ -131,6 +131,11 @@ impl CommittedUpdate {
             return Ok(Outcome::Unauthorized);
         }
         if !response.success() {
+            // A non-JSON error (e.g. proxy 502/504/524 HTML) ended without an
+            // answer from Avibe rather than an explicit refusal.
+            if body.is_null() {
+                return Err(ClientError::new("instance_unreachable"));
+            }
             let code = body.get("error").or_else(|| body.get("code")).and_then(Value::as_str);
             return Ok(Outcome::Refused(instance_update::error_code(code)));
         }
@@ -370,6 +375,7 @@ impl Coordinator {
             _ => return Err(ClientError::new("invalid_action")),
         };
         let now = instance_update::utc_now();
+        let mut installed_from: Option<String> = None;
         self.publish_instance(admitted, |update| {
             if update.status != Status::Ready || !update.can_manage {
                 return Err(ClientError::new("instance_unauthorized"));
@@ -398,7 +404,7 @@ impl Coordinator {
             if !snapshot["install"].is_null() || update.following(now) {
                 return Err(ClientError::new("update_in_progress"));
             }
-            let installed_from = (kind == Action::Install)
+            installed_from = (kind == Action::Install)
                 .then(|| snapshot["current"].as_str().map(str::to_owned))
                 .flatten();
             if let Some(target) = &target {
@@ -423,7 +429,7 @@ impl Coordinator {
                 error_code: None,
                 updated_at: instance_update::now(),
                 following: true,
-                installed_from,
+                installed_from: installed_from.clone(),
             });
             Ok(())
         })?;
@@ -437,19 +443,48 @@ impl Coordinator {
                 Err(_) => admitted.epoch.check()?,
             }
         };
-        let failure = match &outcome {
-            Err(error) if error.code == "stale_generation" => return Err(error.clone()),
-            Err(error) => Some(error.code.clone()),
-            Ok(Outcome::Unauthorized) => Some("instance_unauthorized".to_owned()),
-            Ok(Outcome::Refused(code)) => Some(code.clone()),
-            // `/api/upgrade` answers 200 with `ok: false` when its installer fails.
-            Ok(Outcome::Ok(reply)) if reply["ok"] != true => Some(instance_update::error_code(
-                reply.get("code").and_then(Value::as_str).or(match kind {
-                    Action::Install => Some("install_failed"),
-                    _ => None,
-                }),
-            )),
-            Ok(Outcome::Ok(_)) => None,
+        // If `/api/upgrade` ended without an answer from Avibe (e.g. 15-minute
+        // transport limit or cut proxy connection), read the version once before
+        // calling it failed: follow a running install or accept the new version.
+        let mut recovered_read: Option<(Value, bool)> = None;
+        if kind == Action::Install
+            && path == "/api/upgrade"
+            && matches!(&outcome, Err(error) if error.code != "stale_generation")
+        {
+            match session
+                .read(&admitted.epoch, &admitted.account_id, &admitted.instance_id)
+                .await
+            {
+                Err(error) if error.code == "stale_generation" => return Err(error),
+                Ok(Ok((snapshot, can_manage))) => {
+                    let running_now = instance_update::running(&snapshot, Action::Install);
+                    let upgraded_now = installed_from
+                        .as_deref()
+                        .is_some_and(|from| snapshot["current"].as_str().is_some_and(|cur| cur != from));
+                    if running_now || upgraded_now {
+                        recovered_read = Some((snapshot, can_manage));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let failure = if recovered_read.is_some() {
+            None
+        } else {
+            match &outcome {
+                Err(error) if error.code == "stale_generation" => return Err(error.clone()),
+                Err(error) => Some(error.code.clone()),
+                Ok(Outcome::Unauthorized) => Some("instance_unauthorized".to_owned()),
+                Ok(Outcome::Refused(code)) => Some(code.clone()),
+                // `/api/upgrade` answers 200 with `ok: false` when its installer fails.
+                Ok(Outcome::Ok(reply)) if reply["ok"] != true => Some(instance_update::error_code(
+                    reply.get("code").and_then(Value::as_str).or(match kind {
+                        Action::Install => Some("install_failed"),
+                        _ => None,
+                    }),
+                )),
+                Ok(Outcome::Ok(_)) => None,
+            }
         };
         self.publish_instance(admitted, |update| {
             let Some(receipt) = update
@@ -466,7 +501,15 @@ impl Coordinator {
             };
             receipt.error_code = failure.clone();
             receipt.updated_at = instance_update::now();
-            if let Ok(Outcome::Ok(reply)) = &outcome {
+            if let Some((snapshot, can_manage)) = &recovered_read {
+                update.status = Status::Ready;
+                update.snapshot = Some(instance_update::keep_checked_offer(
+                    snapshot.clone(),
+                    update.checked.as_ref(),
+                ));
+                update.can_manage = *can_manage;
+                update.fetched_at = Some(instance_update::now());
+            } else if let Ok(Outcome::Ok(reply)) = &outcome {
                 update.install_ref = reply["request_id"].as_str().map(str::to_owned);
                 // A standalone Runtime answers a check (or a channel switch) at once.
                 // Its offer may be a silent release that its unprompted version

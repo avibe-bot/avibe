@@ -34,6 +34,12 @@ struct Runtime {
     /// Before standalone checks: no `/api/update/check`.
     no_check: bool,
     upgrade_refused: bool,
+    /// Cut `POST /api/upgrade` without an answer from Avibe (`network_unavailable`).
+    cut_upgrade_request: bool,
+    /// How many `/api/version` polls after a cut `/api/upgrade` still report `install` running.
+    install_polls_after_cut: StdMutex<usize>,
+    /// After `install_polls_after_cut` runs out, report `install_failed` instead of upgrading.
+    fail_after_cut: bool,
     /// The upgrade is accepted, but the Runtime never comes back newer.
     never_restarts: bool,
     /// The newer Runtime still has no claim protocol.
@@ -65,17 +71,53 @@ impl Transport for Runtime {
         let (switched, upgraded) = *self.state.lock().unwrap();
         let prereleases = self.prereleases || switched;
         let offered = !upgraded && (self.stable_update || (prereleases && self.prerelease_update));
+        let upgrade_sent = self.calls.lock().unwrap().iter().any(|c| c == "POST /api/upgrade");
         let version = |checked: bool| {
+            let mut installing = false;
+            let mut failed_after = false;
+            if self.cut_upgrade_request && upgrade_sent && !upgraded {
+                let mut left = self.install_polls_after_cut.lock().unwrap();
+                if *left > 0 {
+                    *left -= 1;
+                    installing = true;
+                } else if self.fail_after_cut {
+                    failed_after = true;
+                }
+            }
             json!({
                 "current": if upgraded { "3.2.9rc1" } else { "3.2.7" },
                 "latest": "3.2.9rc1",
                 "has_update": offered && (checked || !self.silent),
                 "prereleases": prereleases,
                 "managed_by": if self.managed { json!("desktop") } else { Value::Null },
+                "install": if installing { json!({"phase": "installing", "target": "3.2.9rc1", "started_at": "2026-12-23T00:00:00Z"}) } else { Value::Null },
+                "upgrade_result": if failed_after { json!({"state": "install_failed"}) } else { Value::Null },
             })
         };
         let (status, body) = match (r.method.as_str(), path.as_str()) {
-            ("GET", "/api/version") => (200, version(false)),
+            ("GET", "/api/version") => {
+                if self.cut_upgrade_request && upgrade_sent && !upgraded && !self.never_restarts && !self.fail_after_cut
+                {
+                    let left = *self.install_polls_after_cut.lock().unwrap();
+                    if left == 0 {
+                        self.state.lock().unwrap().1 = true;
+                    }
+                }
+                let (_, now_upgraded) = *self.state.lock().unwrap();
+                let body = if now_upgraded {
+                    json!({
+                        "current": "3.2.9rc1",
+                        "latest": "3.2.9rc1",
+                        "has_update": false,
+                        "prereleases": prereleases,
+                        "managed_by": Value::Null,
+                        "install": Value::Null,
+                    })
+                } else {
+                    version(false)
+                };
+                (200, body)
+            }
             ("POST", "/api/update/check") if self.no_check => (404, Value::Null),
             ("POST", "/api/update/check") => {
                 assert_eq!(r.body, Some(json!({})));
@@ -101,6 +143,8 @@ impl Transport for Runtime {
                     (200, json!({"ok": false, "code": "desktop_managed_runtime"}))
                 } else if self.upgrade_refused {
                     (200, json!({"ok": false, "message": "Upgrade failed."}))
+                } else if self.cut_upgrade_request {
+                    return Err(ClientError::new("network_unavailable"));
                 } else {
                     if !self.never_restarts {
                         self.state.lock().unwrap().1 = true;
@@ -551,4 +595,73 @@ async fn a_restart_too_short_for_recovery_still_ends_upgraded() {
     monitor.await.unwrap();
     assert!(started.elapsed() < Duration::from_secs(30));
     assert!(host.claim_source().is_some());
+}
+
+/// When `POST /api/upgrade` is cut after its limit while the Runtime is still
+/// installing past `UPGRADE_WAIT` (5 min), "Upgrade and try again" follows the
+/// reported install until the new version arrives; if no install runs (or the
+/// install finishes with `install_failed`), it fails promptly instead of hanging.
+#[tokio::test(start_paused = true)]
+async fn a_cut_local_upgrade_follows_a_long_running_install_past_upgrade_wait() {
+    // 200 polls at 2s = >6.5 minutes after the cut (past UPGRADE_WAIT = 5 min), then upgraded.
+    let runtime = Runtime {
+        describes: true,
+        stable_update: true,
+        cut_upgrade_request: true,
+        install_polls_after_cut: StdMutex::new(200),
+        ..Default::default()
+    };
+    let (c, runtime, host, _root) = setup(runtime, "3.2.9").await;
+    let started = tokio::time::Instant::now();
+    assert_eq!(state(c.upgrade_local_runtime(&host).await), "upgraded");
+    assert!(started.elapsed() > UPGRADE_WAIT);
+    assert_eq!(upgrades(&runtime), 1);
+    assert!(!c.state().local.runtime_too_old);
+
+    // Cut request when install already finished and new version runs -> upgraded immediately.
+    let runtime = Runtime {
+        describes: true,
+        stable_update: true,
+        cut_upgrade_request: true,
+        install_polls_after_cut: StdMutex::new(0),
+        ..Default::default()
+    };
+    let (c, _runtime, host, _root) = setup(runtime, "3.2.9").await;
+    let started = tokio::time::Instant::now();
+    assert_eq!(state(c.upgrade_local_runtime(&host).await), "upgraded");
+    assert!(started.elapsed() < POLL);
+
+    // Cut request where Runtime reports no install on old version -> fails immediately.
+    let runtime = Runtime {
+        describes: true,
+        stable_update: true,
+        cut_upgrade_request: true,
+        never_restarts: true,
+        install_polls_after_cut: StdMutex::new(0),
+        ..Default::default()
+    };
+    let (c, _runtime, host, _root) = setup(runtime, "3.2.9").await;
+    let started = tokio::time::Instant::now();
+    assert_eq!(
+        state(c.upgrade_local_runtime(&host).await),
+        "local_runtime_upgrade_failed"
+    );
+    assert!(started.elapsed() < POLL);
+
+    // Cut request where install runs briefly then ends with install_failed -> fails promptly.
+    let runtime = Runtime {
+        describes: true,
+        stable_update: true,
+        cut_upgrade_request: true,
+        fail_after_cut: true,
+        install_polls_after_cut: StdMutex::new(3),
+        ..Default::default()
+    };
+    let (c, _runtime, host, _root) = setup(runtime, "3.2.9").await;
+    let started = tokio::time::Instant::now();
+    assert_eq!(
+        state(c.upgrade_local_runtime(&host).await),
+        "local_runtime_upgrade_failed"
+    );
+    assert!(started.elapsed() < Duration::from_secs(15));
 }

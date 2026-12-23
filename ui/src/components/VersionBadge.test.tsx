@@ -14,6 +14,7 @@ import clientStates from '../desktop/__fixtures__/instance-client-v1/states.json
 // Copied from tests/fixtures/windows_pip_self_update.json on backend PR #4894.
 import windowsPipFixture from './update/__fixtures__/windows_pip_self_update.json';
 import type { DesktopRemoteUpdateResult, UpdateControlResult, VersionInfo, UpgradeResult } from '../context/ApiContext';
+import { ApiError } from '../lib/apiClient/transport';
 import {
   DESKTOP_OPEN_UPDATES_EVENT,
   DESKTOP_UPDATE_STATE_EVENT,
@@ -2085,5 +2086,107 @@ describe('Windows pip self-update block contract', () => {
     await vi.waitFor(() => expect(screen.getByRole('switch', { name: i18n.t('update.setting.autoUpdate') }).getAttribute('aria-checked')).toBe('true'));
     expect(screen.queryByText(i18n.t('update.status.autoUpdatePaused'))).toBeNull();
     expect(screen.getByText(i18n.t('update.status.available'))).toBeTruthy();
+  });
+
+  it.each([
+    ['gateway 524 HTML cut after 2 minutes', () => new ApiError('Upgrade request failed', 524, null)],
+    ['network cut after 2 minutes', () => new TypeError('Failed to fetch')],
+  ] as const)('follows a running install instead of failing when /api/upgrade hits %s', async (_label, makeCutError) => {
+    vi.useFakeTimers();
+    const reload = vi.fn();
+    const origLocation = window.location;
+    Object.defineProperty(window, 'location', { configurable: true, value: { ...origLocation, reload } });
+    try {
+      const base = {
+        current: '3.2.12',
+        latest: '3.2.13',
+        has_update: true,
+        error: null,
+        prereleases: false,
+        auto_update: true,
+        host_actions: ['check', 'prereleases', 'auto_update', 'install'],
+        build: { kind: 'package' as const },
+        install: null,
+      };
+      const running = {
+        ...base,
+        install: { phase: 'installing' as const, target: '3.2.13', started_at: '2026-12-23T00:00:00Z' },
+      };
+      api.getVersion
+        .mockResolvedValueOnce(base)
+        .mockResolvedValueOnce(running)
+        .mockResolvedValueOnce({ ...base, current: '3.2.13', has_update: false, install: null });
+      api.getConfig.mockResolvedValue({ update: { auto_update: true, prereleases: false } });
+      // Stand-in cuts POST /api/upgrade after 2 minutes while the install keeps running.
+      api.doUpgrade.mockImplementationOnce(() => new Promise((_resolve, reject) => {
+        window.setTimeout(() => reject(makeCutError()), 2 * 60_000);
+      }));
+
+      render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      fireEvent.click(screen.getByTitle('v3.2.12'));
+      fireEvent.click(screen.getByRole('button', { name: i18n.t('update.action.update') }));
+
+      // At 2 minutes the cut request reads /api/version once, sees the live install,
+      // and keeps showing Installing without flashing "The update didn't finish".
+      await act(async () => { await vi.advanceTimersByTimeAsync(2 * 60_000); });
+      expect(screen.getByText(i18n.t('update.status.installing'))).toBeTruthy();
+      expect(screen.queryByText(i18n.t('update.failure.install.title'))).toBeNull();
+
+      // Next follow poll observes the new version and reloads into it.
+      await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
+      expect(reload).toHaveBeenCalledTimes(1);
+    } finally {
+      Object.defineProperty(window, 'location', { configurable: true, value: origLocation });
+      vi.useRealTimers();
+    }
+  });
+
+  it('reports done when a cut /api/upgrade finds the new version already running, and keeps real failures failed', async () => {
+    const base = {
+      current: '3.2.12',
+      latest: '3.2.13',
+      has_update: true,
+      error: null,
+      prereleases: false,
+      auto_update: true,
+      host_actions: ['check', 'prereleases', 'auto_update', 'install'],
+      build: { kind: 'package' as const },
+      install: null,
+    };
+    api.getConfig.mockResolvedValue({ update: { auto_update: true, prereleases: false } });
+
+    // Case 1: cut request, single version read sees the new version already running -> done.
+    api.getVersion
+      .mockResolvedValueOnce(base)
+      .mockResolvedValueOnce({ ...base, current: '3.2.13', has_update: false, install: null });
+    api.doUpgrade.mockRejectedValueOnce(new ApiError('Upgrade request failed', 524, null));
+    const first = render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
+    fireEvent.click(await screen.findByTitle('v3.2.12'));
+    fireEvent.click(await screen.findByRole('button', { name: i18n.t('update.action.update') }));
+    expect(await screen.findByText(i18n.t('update.status.updatedTo', { version: '3.2.13' }))).toBeTruthy();
+    expect(screen.queryByText(i18n.t('update.failure.install.title'))).toBeNull();
+    first.unmount();
+
+    // Case 2: Avibe explicitly answers ok: false -> stays failed without calling /api/version.
+    api.getVersion.mockClear();
+    api.getVersion.mockResolvedValueOnce(base);
+    api.doUpgrade.mockResolvedValueOnce({ ok: false, message: 'Upgrade failed.', output: null, restarting: false });
+    const second = render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
+    fireEvent.click(await screen.findByTitle('v3.2.12'));
+    fireEvent.click(await screen.findByRole('button', { name: i18n.t('update.action.update') }));
+    expect(await screen.findByText(i18n.t('update.failure.install.title'))).toBeTruthy();
+    expect(api.getVersion).toHaveBeenCalledTimes(1);
+    second.unmount();
+
+    // Case 3: cut request, single version read shows no install on the old version -> stays failed.
+    api.getVersion.mockClear();
+    api.getVersion.mockResolvedValueOnce(base).mockResolvedValueOnce(base);
+    api.doUpgrade.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
+    fireEvent.click(await screen.findByTitle('v3.2.12'));
+    fireEvent.click(await screen.findByRole('button', { name: i18n.t('update.action.update') }));
+    expect(await screen.findByText(i18n.t('update.failure.install.title'))).toBeTruthy();
+    expect(api.getVersion).toHaveBeenCalledTimes(2);
   });
 });

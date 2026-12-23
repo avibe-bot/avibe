@@ -5,6 +5,7 @@ import {
   type VersionInfo,
   type UpgradeResult,
 } from '../context/ApiContext';
+import { ApiError } from '../lib/apiClient/transport';
 import { StatusContext } from '../context/StatusContext';
 import { AlertCircle, GitCommitHorizontal, RefreshCw } from 'lucide-react';
 import { mobileHeaderPopoverClassName } from './ui/badge-variants';
@@ -630,6 +631,7 @@ export const VersionBadge: React.FC<{
       if (upgrading) return;
       setUpgrading(true);
       setUpgradeResult(null);
+      const startedFrom = versionInfo.current;
       const target = versionInfo?.latest ?? undefined;
       setUpgradeTarget(target ?? null);
       try {
@@ -665,6 +667,26 @@ export const VersionBadge: React.FC<{
           void checkVersion(true);
         }
       } catch (error) {
+        // A cut connection or proxy timeout (e.g. 524/504 HTML) ends the request
+        // without an answer from Avibe while the install may still be running.
+        const withoutAnswer = !(error instanceof ApiError)
+          || (error.code === null && error.status >= 500);
+        if (withoutAnswer) {
+          try {
+            const fresh = await api.getVersion({ cache: false, background: true });
+            applyVersionRead(fresh);
+            if (installRunning(fresh)) {
+              return;
+            }
+            if (normalizeVersion(fresh.current) !== normalizeVersion(startedFrom)) {
+              setUpgradeTarget(fresh.current);
+              setUpgradeResult({ ok: true, message: '', output: null, restarting: false });
+              return;
+            }
+          } catch {
+            // Version read failed too; fall through to failure as today.
+          }
+        }
         setUpgradeResult({ ok: false, message: String(error), output: null, restarting: false });
       } finally {
         setUpgrading(false);
