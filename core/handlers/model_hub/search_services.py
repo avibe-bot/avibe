@@ -147,6 +147,21 @@ def _put(value: dict, path: str, item: Any) -> None:
     value[keys[-1]] = item
 
 
+def _in_body_failure(rule: Mapping[str, Any], body: Mapping[str, Any]) -> bool:
+    """Whether a 200 body reports its own failure: an unfinished status, or an error other than "no results"."""
+    state = _path(body, f"{rule['metadata']}.{rule['status']}")
+    error = _path(body, rule["error"])
+    return (state is not None and state != rule["success"]) or (error is not None and error != rule["no_results"])
+
+
+def _title_with_site(title: str, site: Any) -> str:
+    """Name the publisher when the link itself only shows the search engine's redirect host."""
+    if not isinstance(site, str) or not site.strip():
+        return title
+    suffix = f" ({site.strip()[:253]})"
+    return title[:300 - len(suffix)] + suffix
+
+
 def search_request(service: Mapping[str, Any], query: str, results: int) -> dict[str, Any]:
     mapping = service["request"]
     request = dict(mapping.get("defaults", {}))
@@ -196,6 +211,16 @@ def map_response(
     if keyless_mcp and isinstance(body, Mapping):
         body, mcp_result = _keyless_mcp_content(body, mapping["results"])
     rows = _path(body, mapping["results"])
+    completion = mapping.get("completion")
+    in_body_failure = False
+    if completion and status == 200 and isinstance(body, Mapping):
+        in_body_failure = _in_body_failure(completion, body)
+        if rows is None and (
+            isinstance(_path(body, completion["metadata"]), Mapping) or _path(body, completion["error"]) is not None
+        ):
+            # A finished search without the results field found nothing.
+            rows = []
+    redirect_site = mapping.get("redirect_site")
     sources: list[dict[str, str]] = []
     if isinstance(rows, list):
         for row in rows:
@@ -218,6 +243,11 @@ def map_response(
                     )
                 if isinstance(value, str):
                     item[field] = value[:bound]
+            if (
+                redirect_site and "title" in item and parsed.path == redirect_site["path"]
+                and f".{parsed.hostname}".endswith(f".{redirect_site['host']}")
+            ):
+                item["title"] = _title_with_site(item["title"], _path(row, redirect_site["site"]))
             sources.append(item)
             if len(sources) >= results:
                 break
@@ -242,6 +272,9 @@ def map_response(
         # Exa's catalog status set is shared with credentialed Exa. For the
         # keyless path, only the explicit content-filter tags above are a
         # refusal; an unrecognized HTTP error is an unavailable service.
+        code = "service_unavailable"
+    elif in_body_failure:
+        # The provider's own message stays out of the record.
         code = "service_unavailable"
     elif status == 200:
         if not isinstance(rows, list) or (rows and not sources):
@@ -291,7 +324,8 @@ def map_response(
         # but never become billable or carry a provider cost estimate.
         billable, uncertain = False, False
     elif sent:
-        if status == 200:
+        # A failure reported inside a 200 body is not a finished search.
+        if status == 200 and not in_body_failure:
             if not billing["nonempty_only"]:
                 billable = True
             elif isinstance(rows, list):
