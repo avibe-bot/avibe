@@ -1048,6 +1048,33 @@ pub fn trampoline_backup_exists(backup_dir: &Path) -> bool {
     read_backup_metadata(backup_dir).is_some()
 }
 
+/// Resolves the original script launcher path recorded inside `backup_dir`'s
+/// `backup.json` (either a POSIX symlink target or a Windows/generation marker
+/// under `generations_root`), without mutating disk state.
+pub fn read_backup_generation_launcher(
+    backup_dir: &Path,
+    generations_root: &Path,
+    is_windows: bool,
+) -> Option<PathBuf> {
+    let meta = read_backup_metadata(backup_dir)?;
+    match meta.kind {
+        BackupLauncherKind::Symlink { target } => Some(target),
+        BackupLauncherKind::File { .. } => {
+            let gen_name = meta.generation_marker_content.as_deref()?.trim();
+            if gen_name.is_empty()
+                || gen_name.contains('/')
+                || gen_name.contains('\\')
+                || gen_name == "."
+                || gen_name == ".."
+            {
+                return None;
+            }
+            let exe = if is_windows { "vibe.exe" } else { "vibe" };
+            Some(generations_root.join(gen_name).join("bin").join(exe))
+        }
+    }
+}
+
 /// Backs up the verified original script launcher under `backup_root` BEFORE
 /// atomically replacing `launcher` with the POSIX `/bin/sh` trampoline (`0o755`).
 ///

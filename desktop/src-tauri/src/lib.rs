@@ -2155,6 +2155,7 @@ fn workbench_navigation_failure_status(ready: &BootstrapStatus, origin: &Loopbac
 /// anywhere earlier — before a navigation is known to have succeeded — leaves a
 /// live connection behind on every path that then fails.
 fn start_runtime_monitor(app: AppHandle, origin: LoopbackOrigin, activity: Arc<AtomicU8>) {
+    migration::note_managed_runtime_active(&app);
     notifications::start(&app, origin.clone());
     let host = app.state::<Shell>().host.clone();
     let generation = app.state::<Shell>().monitor_generation.clone();

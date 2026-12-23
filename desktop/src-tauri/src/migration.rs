@@ -310,6 +310,24 @@ pub(crate) fn clear_pending_desktop_autostart_for_current_home(app: &AppHandle) 
     clear_pending_desktop_autostart_if_waiting(&controller.store, &home)
 }
 
+/// Clears any prior "Not now" / rollback re-offer dismissal once Desktop is
+/// actively serving its own managed Runtime on the current home again, so a
+/// future script-service occurrence prompts once. Read-only when not set.
+pub(crate) fn note_managed_runtime_active(app: &AppHandle) {
+    let Some(shell) = app.try_state::<Shell>() else {
+        return;
+    };
+    if !shell.host.has_owned_runtime() || shell.host.has_external_adoption() {
+        return;
+    }
+    let Some(home) = current_avibe_home() else {
+        return;
+    };
+    if let Some(controller) = app.try_state::<MigrationController>() {
+        let _ = controller.store.clear_reoffer_dismissed_if_set(&home);
+    }
+}
+
 fn complete_pending_desktop_autostart(app: &AppHandle, home: &Path) {
     let Some(controller) = app.try_state::<MigrationController>() else {
         return;
