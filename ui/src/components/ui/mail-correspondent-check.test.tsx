@@ -295,6 +295,21 @@ describe('MailCorrespondentCheckView', () => {
     fireEvent.pointerDown(screen.getByRole('button', { name: /Allow again/ }));
     fireEvent.click(screen.getByRole('button', { name: /Allow again/ }), { detail: 1 });
     expect(answer).toHaveBeenCalledTimes(3);
+
+    // Holding a finger down for 3 seconds (> 2s) before the card changes and lifting still
+    // rejects the click on the replacement question (the 2s window starts at lift, not press).
+    vi.useFakeTimers();
+    try {
+      rerender(wrap(<MailCorrespondentCheck check={k2} surface="inbox" />, { answer }));
+      fireEvent.pointerDown(yes());
+      vi.advanceTimersByTime(3000);
+      rerender(wrap(<MailCorrespondentCheck check={k3} surface="inbox" />, { answer }));
+      fireEvent.pointerUp(yes());
+      fireEvent.click(yes(), { detail: 1 });
+      expect(answer).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('uses role="alert" for both 409 changed and 503 later notices', () => {
