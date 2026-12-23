@@ -147,6 +147,26 @@ def test_embedded_task_examples_parse_against_the_real_cli():
         cli.build_parser().parse_args(argv)  # SystemExit(2) if an example rots
 
 
+def test_agent_run_denials_omit_deprecated_callback_flag_and_parse_against_cli():
+    from vibe import cli
+
+    for tool_name, tool_input in (
+        ("Agent", {"run_in_background": True}),
+        ("Workflow", {}),
+        ("run_workflow", {}),
+        ("invoke_subagent", {}),
+        ("swarm", {}),
+    ):
+        reason = policy.check_tool_call(tool_name, tool_input).reason
+        assert "--callback-session-id" not in reason
+        assert "through a callback" not in reason
+        match = re.search(r"vibe agent run [^\n`]+", reason)
+        assert match is not None
+        cmd = re.sub(r"\s*<<\S+.*$", "", match.group(0))
+        argv = shlex.split(cmd)[1:]
+        cli.build_parser().parse_args(argv)
+
+
 def test_missing_tool_input_is_treated_as_the_tool_default():
     assert policy.check_tool_call("Agent", None).denied
 
