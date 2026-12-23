@@ -1,5 +1,18 @@
 """Workbench placement, authorization and the one Inbox count."""
-from storage import messages_service, projects_service, topic_list_setting, workbench_sessions_service as sessions
+from contextlib import contextmanager
+import json
+from types import SimpleNamespace
+
+import pytest
+from sqlalchemy import event, select
+
+from storage import messages_service, projects_service, topic_list, topic_list_setting, workbench_sessions_service as sessions
+from storage import project_access_service as access
+from storage.models import agent_events, agent_sessions, messages, scopes
+from tests.test_core_services_sessions import isolated_state  # noqa: F401
+from vibe.authorization import AuthorizationContext, instance_owner_context
+from vibe.network_position import BindingState
+from vibe.ui_server import _workbench_payload_for_delivery
 from storage.db import get_cached_sqlite_engine
 from tests.test_member_management_parity import management_http  # noqa: F401
 
@@ -49,7 +62,281 @@ def test_first_frame_and_its_continuations(management_http, tmp_path):
     assert owner("PATCH", session_url, payload={"project_id": None, "title": "x"}).status_code == 400
     moved = owner("PATCH", session_url, payload={"project_id": None}).get_json()["row"]
     assert moved["project_id"] is None and moved["unread"] == 1
+    assert owner("PATCH", session_url, payload={"scope_id": scope}).status_code == 400
     refused = owner("PATCH", session_url, payload={"project_id": pid})
     assert (refused.status_code, refused.get_json()["code"]) == (409, "project_shared")
     accepted = owner("PATCH", session_url, payload={"project_id": pid, "confirm_shared": True})
     assert accepted.get_json()["row"]["project_id"] == pid
+    with get_cached_sqlite_engine().begin() as conn:
+        sid = _chat(conn)
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id == sid).values(session_anchor=chat["id"]))
+    collision = owner("PATCH", f"/api/sessions/{sid}", payload={"project_id": pid, "confirm_shared": True})
+    assert (collision.status_code, collision.get_json()["code"]) == (409, "anchor_conflict")
+    assert owner("GET", f"{url}/row/{sid}").get_json()["row"]["project_id"] is None
+    assert management_http("viewer")("PATCH", session_url, payload={"project_id": None}).status_code == 403
+
+
+def test_personal_pairing_does_not_mean_shared_until_another_reader_is_current(isolated_state):
+    from storage.models import remote_access_authorizations as auth
+
+    cloud = SimpleNamespace(instance_kind="personal", instance_id="paired")
+    binding = (SimpleNamespace(remote_access=SimpleNamespace(vibe_cloud=cloud)), BindingState.BOUND)
+    with get_cached_sqlite_engine().begin() as conn:
+        pid = _create(conn, isolated_state / "p")["id"]
+        for name, source, state, expiry in [("one", "owner", "current", None), ("two", "member", "stale", None),
+                                             ("third", "member", "current", 1)]:
+            conn.execute(auth.insert().values(id=name, instance_id="paired", subject=name, created_at=1,
+                         scope_kind="instance", scope_ref="paired",
+                         claims_json=json.dumps({"vibe_instance_access_source": source}),
+                         authorization_state=state, expires_at=expiry))
+        assert not topic_list.shared(conn, pid, binding)
+        conn.execute(auth.update().where(auth.c.id == "two").values(authorization_state="current"))
+        assert topic_list.shared(conn, pid, binding)
+        assert not topic_list.shared(conn, pid, (None, BindingState.UNBOUND))
+
+
+def test_omitted_chats_are_not_addressable_or_movable(isolated_state):
+    from storage.settings_service import upsert_scope
+
+    db, owner = get_cached_sqlite_engine(), instance_owner_context()
+    with db.begin() as conn:
+        topic_list_setting.update_settings(conn, {"enabled": True})
+        project = _create(conn, isolated_state / "p")
+        room = upsert_scope(conn, platform="slack", scope_type="channel", native_id="C1", now="2026-01-01")
+        im, hidden, archived, closed = _chat(conn), _chat(conn, visibility="background"), _chat(conn), _chat(conn, project)
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id == im).values(scope_id=room))
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id == archived).values(status="archived"))
+        projects_service.archive_project(conn, project["id"])
+        bot = "ses_main"
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id == _chat(conn)).values(id=bot, session_anchor=bot))
+        for sid in (im, hidden, archived, closed, bot):
+            _answer(conn, sid, "not here")
+            with pytest.raises(topic_list.ListError, match="not_found"):
+                topic_list.read_row(conn, owner, sid)
+            with pytest.raises(topic_list.ListError, match="not_in_list"):
+                topic_list.move(conn, owner, sid, {"project_id": None}, None)
+        frame = topic_list.snapshot(conn, owner)
+        assert not frame["unread_projects"] and not frame["root"]["rows"]
+        with pytest.raises(topic_list.ListError, match="project_archived"):
+            topic_list.move(conn, owner, _chat(conn), {"project_id": project["id"]}, None)
+
+
+def _create(conn, folder):
+    folder.mkdir()
+    return projects_service.create_project(conn, str(folder))
+
+
+def _chat(conn, project=None, **kwargs):
+    return sessions.create_session(conn, scope_id=project["scope_id"] if project else None,
+                                   agent_backend="codex", **kwargs)["id"]
+
+
+def _answer(conn, sid, text, **fields):
+    return messages_service.append(conn, scope_id=None, session_id=sid, platform="avibe", author="agent",
+                                   text=text, message_type=fields.pop("kind", "result"), **fields)["id"]
+
+
+def _event(kind, data, context=None):
+    projected = _workbench_payload_for_delivery(context or instance_owner_context(), kind,
+                                               json.dumps({"type": kind, "data": data}))
+    return json.loads(projected)["data"] if projected else None
+
+
+def test_page_key_survives_moves_and_the_last_page_does_not_recount_earlier_unread(isolated_state):
+    db, owner = get_cached_sqlite_engine(), instance_owner_context()
+    with db.begin() as conn:
+        topic_list_setting.update_settings(conn, {"enabled": True})
+        a, b = [_create(conn, isolated_state / name) for name in ("a", "b")]
+        conn.execute(scopes.update().values(first_seen_at="2026-01-01"))
+        projects_service._save_project_order(conn, [])  # A legacy home with no manual order.
+        ids = sorted(_chat(conn, a) for _ in range(7))
+        for sid in ids:
+            _answer(conn, sid, "line")
+        _answer(conn, ids[0], "second")
+        for _ in range(6):
+            _chat(conn)
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id.in_(ids)).values(
+            last_active_at="2026-03-01", created_at="2026-03-01"))
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id.in_(ids[:3])).values(pinned=1))
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id == ids[0]).values(
+            metadata_json="not json", last_active_at=None))
+        pid = a["id"]
+        first = topic_list.snapshot(conn, owner, opened=[f"{pid}:2"])
+        assert len(first["root"]["rows"]) == 5
+        assert [p["id"] for p in first["projects"]] == sorted([pid, b["id"]])
+        page = first["open"][pid]
+        assert [r["id"] for r in page["rows"]] == [ids[2], ids[1]] and page["unread_rest"] == 6
+        sessions.update_session(conn, ids[1], scope_id=b["scope_id"], pinned=False)
+        tail = topic_list.snapshot(conn, owner, place=pid, cursor=page["next"], limit="2")
+        assert [r["id"] for r in tail["rows"]] == [ids[0], ids[6]]
+        assert tail["rows"][0]["sorted_at"] == "2026-03-01"
+        assert (tail["unread_rest"], tail["total"], tail["unread"]) == (3, 6, 7)
+        last = topic_list.snapshot(conn, owner, place=pid, cursor=tail["next"])
+        assert (last["unread_rest"], last["next"]) == (0, None)
+        with pytest.raises(topic_list.ListError, match="invalid_cursor"):
+            topic_list.snapshot(conn, owner, place=b["id"], cursor=page["next"])
+
+
+def test_only_current_result_and_only_list_chats_gain_live_fields(isolated_state):
+    db, owner = get_cached_sqlite_engine(), instance_owner_context()
+    with db.begin() as conn:
+        p = _create(conn, isolated_state / "p")
+        chat, hidden = _chat(conn, p), _chat(conn, p, visibility="background")
+        original = _answer(conn, chat, "\n\n**Useful** [answer](https://example.org)\nnext", content={"revision": 2})
+        withdrawn = _answer(conn, chat, "", content={"withdrawn": True, "revision": 3}, read_at="2026-01-01")
+        _answer(conn, chat, "internal note", kind="assistant")
+        _answer(conn, hidden, "secret")
+        conn.execute(messages.update().where(messages.c.id == withdrawn).values(delivered_at="2099-01-01"))
+    data = {"session_id": chat, "preview_text": "old"}
+    topic_list_setting.subscribe(db)
+    with event_counter(db) as reads:
+        assert _event("inbox.session.updated", data) == data
+        assert _event("session.activity", {**data, "event": "agent_activity"}) == {**data, "event": "agent_activity"}
+    assert not reads
+    topic_list_setting.apply(db, {"enabled": True})
+    with db.connect() as conn:
+        row = topic_list.read_row(conn, owner, chat)["row"]
+        for sid in (hidden, "absent"):
+            with pytest.raises(topic_list.ListError, match="not_found"):
+                topic_list.read_row(conn, owner, sid)
+    assert row["sentence"]["message_id"] == original
+    assert row["sentence"]["text"] == "Useful answer" and row["sentence"]["revision"] == 2
+    assert _event("inbox.session.updated", data)["sentence"] == row["sentence"]
+    assert _event("inbox.session.updated", {"session_id": hidden}) == {"session_id": hidden}
+    unread = _event("inbox.unread.changed", {"session_id": chat})
+    assert unread["unread_projects"] == {chat: p["id"]}
+    for name in ("created", "updated", "user_message", "agent_activity", "show_event"):
+        with event_counter(db) as reads:
+            fields = _event("session.activity", {"session_id": chat, "event": name})
+        assert fields["project_id"] == p["id"] and fields["sorted_at"] == row["sorted_at"]
+        assert len(reads) == 1
+    with db.begin() as conn:
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id == chat).values(status="archived"))
+    assert _event("session.activity", {"session_id": chat, "event": "archived"})["project_id"] == p["id"]
+    assert _event("inbox.session.updated", data) == data
+
+
+def _restrict(conn, project, names):
+    access.apply_project_access_intent(conn, {
+        "project_id": project["id"], "mode": "restricted", "revision": 1,
+        "bindings": [{"principal_kind": "email", "principal_value": f"{name}@example.org", "access_role": "viewer"}
+                     for name in names],
+    })
+
+
+def test_moved_discloses_only_the_recipients_side(isolated_state):
+    db = get_cached_sqlite_engine()
+    topic_list_setting.apply(db, {"enabled": True})
+    with db.begin() as conn:
+        old, new = [_create(conn, isolated_state / name) for name in ("old", "new")]
+        _restrict(conn, old, ["loses", "both"])
+        _restrict(conn, new, ["gains", "both"])
+        sid = _chat(conn, old)
+        _answer(conn, sid, "answer")
+        member = AuthorizationContext(instance_role="member")
+        _, moved = topic_list.move(conn, member, sid, {"project_id": new["id"]}, (None, BindingState.UNBOUND))
+    minimal = {"session_id": sid, "event": "moved"}
+    for name, expected in [("loses", dict(minimal, previous_project_id=old["id"])),
+                           ("gains", dict(minimal, project_id=new["id"])), ("both", moved), ("neither", None)]:
+        viewer = AuthorizationContext(instance_role="viewer", email=f"{name}@example.org")
+        assert _event("session.activity", dict(moved, title="private", scope_id=new["scope_id"]), viewer) == expected
+        with db.begin() as conn:
+            page = topic_list.snapshot(conn, viewer, opened=[f"{new['id']}:1"])
+            assert (sid in page["unread_projects"]) == (name in {"gains", "both"})
+            if name in {"gains", "both"}:
+                assert not any(page["open"][new["id"]]["rows"][0]["capabilities"].values())
+            with pytest.raises(topic_list.ListError, match="forbidden"):
+                topic_list.move(conn, viewer, sid, {"project_id": None}, None)
+    for context in (member, instance_owner_context()):
+        assert _event("session.activity", moved, context) == moved
+        assert _event("session.activity", dict(moved, project_id=None), context)["project_id"] is None
+
+
+def test_switch_round_trip_respects_manual_moves_and_keeps_work_running(isolated_state):
+    db = get_cached_sqlite_engine()
+    binding = (None, BindingState.UNBOUND)
+    with db.begin() as conn:
+        topic_list_setting.update_settings(conn, {"enabled": True}, binding=binding)
+        old, other = [_create(conn, isolated_state / name) for name in ("old", "other")]
+        running, manual = _chat(conn, old), _chat(conn, old)
+        conn.execute(agent_sessions.update().values(agent_status="running", native_session_id="native"))
+        for sid in (running, manual):
+            sessions.update_session(conn, sid, scope_id=None)
+        topic_list_setting.update_settings(conn, {"enabled": False}, binding=binding)
+        assert sessions.get_session(conn, running)["project_id"] == old["id"]
+    db.dispose()
+    with db.begin() as conn:
+        sessions.update_session(conn, manual, scope_id=other["scope_id"])
+        topic_list_setting.update_settings(conn, {"enabled": True}, binding=binding)
+        assert sessions.get_session(conn, manual)["project_id"] == other["id"]
+        row = sessions.get_session(conn, running)
+        assert (row["project_id"], row["session_anchor"], row["native_session_id"], row["agent_status"]) == (
+            None, running, "native", "running")
+        events = conn.execute(select(agent_events).where(agent_events.c.session_id == running)).mappings().all()
+        assert sorted(ev["source"] for ev in events) == ["person", "switch", "switch"]
+        assert all(ev["visibility"] == "audit" and ev["event_type"] == "topic_moved" and ev["context_seq"] is None
+                   for ev in events)
+
+
+def test_unsafe_returns_stay_at_root_and_a_failed_commit_changes_nothing(isolated_state, monkeypatch):
+    db = get_cached_sqlite_engine()
+    cloud = SimpleNamespace(instance_kind="personal", instance_id="paired")
+    binding = (SimpleNamespace(remote_access=SimpleNamespace(vibe_cloud=cloud)), BindingState.BOUND)
+    with db.begin() as conn:
+        topic_list_setting.update_settings(conn, {"enabled": True}, binding=binding)
+        a, b, c, d = [_create(conn, isolated_state / name) for name in "abcd"]
+        ids = [_chat(conn, p) for p in (a, b, c, d)]
+        for sid in ids:
+            sessions.update_session(conn, sid, scope_id=None)
+        projects_service.archive_project(conn, a["id"])
+        _restrict(conn, b, ["someone"])
+        conn.execute(scopes.delete().where(scopes.c.id == c["scope_id"]))
+    with monkeypatch.context() as m:
+        def crash(*args):
+            raise RuntimeError("restart before commit")
+        m.setattr(topic_list_setting, "record_move", crash)
+        with pytest.raises(RuntimeError, match="restart before commit"), db.begin() as conn:
+            topic_list_setting.update_settings(conn, {"enabled": False}, binding=binding)
+    db.dispose()
+    with db.begin() as conn:
+        assert topic_list_setting.enabled(conn)
+        assert all(sessions.get_session(conn, sid)["project_id"] is None for sid in ids)
+        topic_list_setting.update_settings(conn, {"enabled": False}, binding=binding)
+        assert [sessions.get_session(conn, sid)["project_id"] for sid in ids] == [None, None, None, d["id"]]
+
+
+@contextmanager
+def event_counter(db):
+    queries = []
+
+    def record(conn, cursor, statement, params, *args):
+        queries.append((statement, params))
+
+    event.listen(db, "before_cursor_execute", record)
+    try:
+        yield queries
+    finally:
+        event.remove(db, "before_cursor_execute", record)
+
+
+def test_page_cost_does_not_follow_history_or_open_rows(isolated_state):
+    db = get_cached_sqlite_engine()
+    with db.begin() as conn:
+        topic_list_setting.update_settings(conn, {"enabled": True})
+        project = _create(conn, isolated_state / "primary")
+        conn.exec_driver_sql("""WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<12400)
+            INSERT INTO agent_sessions(id,scope_id,session_anchor,agent_backend,agent_variant,native_session_id,
+                status,visibility,pinned,created_at,updated_at,last_active_at,metadata_json)
+            SELECT 's'||x, ?, 's'||x,'codex','codex','','active',CASE WHEN x<=565 THEN 'foreground' ELSE 'background' END,
+                0,'2026-01-01','2026-01-01','2026-01-01','{}' FROM n""", (project["scope_id"],))
+        _answer(conn, "s99", "example")
+        with event_counter(db) as queries:
+            page = topic_list.snapshot(conn, instance_owner_context(), opened=[f"{project['id']}:48"])
+        assert page["projects"][0]["total"] == 565
+        assert len(page["open"][project["id"]]["rows"]) == 48
+        plans = [row[-1] for sql, params in queries if "messages" in sql
+                 for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)]
+        assert len(queries) <= 10
+        assert any("ix_messages_inbox_agent_reply" in line and "session_id=?" in line for line in plans)
+        assert any("ix_messages_unread_session" in line for line in plans)
+        assert not any("SCAN messages" in line or "TEMP B-TREE FOR ORDER BY" in line for line in plans)

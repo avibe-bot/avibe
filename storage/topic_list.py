@@ -10,7 +10,7 @@ from sqlalchemy.engine import Connection
 
 from storage import messages_service, project_access_service as access, projects_service, topic_list_setting
 from storage import workbench_sessions_service as sessions
-from storage.agent_session_rows import reserve_write_lock
+from storage.agent_session_rows import is_bot_session_id, reserve_write_lock
 from storage.models import agent_sessions, messages, remote_access_authorizations, scopes, scope_settings
 from vibe.authorization import AuthorizationContext
 from vibe.message_types import types_with
@@ -82,7 +82,7 @@ def _sentence(row) -> dict | None:
     text = row["content_text"] or body.get("text")
     if not isinstance(text, str):
         return None
-    plain = messages_service.normalize_transcript_text(text, body)
+    plain = messages_service.normalize_transcript_text(text, {**body, "references": []})
     for line in plain.splitlines():
         if any(ch.isalnum() for ch in line):
             value = {"text": line.strip()[:120], "message_id": row["answer_id"], "at": row["answer_at"]}
@@ -92,13 +92,17 @@ def _sentence(row) -> dict | None:
     return None
 
 
+def _answer_columns():
+    return (messages.c.id.label("answer_id"), messages.c.content_text, messages.c.content_json,
+            messages_service.transcript_order_value(messages).label("answer_at"))
+
+
 def _rows(conn: Connection, ids: list[str], counts: dict, context: AuthorizationContext) -> dict:
     """Hydrate only winners, including the ordinary Workbench assistant and quota projections."""
     if not ids:
         return {}
     rows = conn.execute(select(
-        agent_sessions, messages.c.id.label("answer_id"), messages.c.content_text, messages.c.content_json,
-        messages_service.transcript_order_value(messages).label("answer_at"),
+        agent_sessions, *_answer_columns(),
     ).select_from(agent_sessions.outerjoin(messages, messages.c.id == _sentence_query())).where(
         agent_sessions.c.id.in_(ids)
     )).mappings().all()
@@ -116,7 +120,7 @@ def _eligible(conn):
     return (c.status == "active", c.visibility == "foreground", sessions._not_bot_session(conn))
 
 
-def _places(conn, context, project_ids):
+def _places(context, project_ids):
     places = [access.project_scope_id(pid) for pid in project_ids]
     test = agent_sessions.c.scope_id.in_(places)
     if context.can_manage_instance:
@@ -143,14 +147,14 @@ def snapshot(conn: Connection, context: AuthorizationContext, *, opened=(), plac
     # Keep only cheap sort keys for counts and unread placement; never fetch
     # closed chats' metadata, message bodies or assistant details.
     c = agent_sessions.c
-    eligible = _places(conn, context, available) if place is None else (
+    eligible = _places(context, available) if place is None else (
         c.scope_id.is_(None) if place == "root" else c.scope_id == access.project_scope_id(place)
     )
     keys = defaultdict(list)
     counts = messages_service.unread_counts_by_session(conn, platform="avibe")
     unread_projects = {}
     totals = defaultdict(int)
-    for sid, scope, pin, at in conn.execute(select(c.id, c.scope_id, c.pinned, func.coalesce(c.last_active_at, c.created_at)).where(
+    for sid, scope, pin, at in conn.execute(select(c.id, c.scope_id, c.pinned, func.coalesce(func.nullif(c.last_active_at, ""), c.created_at)).where(
         eligible, *_eligible(conn),
     )):
         pid = access.project_id_from_scope_id(scope)
@@ -172,14 +176,27 @@ def snapshot(conn: Connection, context: AuthorizationContext, *, opened=(), plac
     return {"root": root, "projects": projects, "open": pages, "unread_projects": unread_projects}
 
 
-def placement(conn: Connection, context: AuthorizationContext, sid: str):
+def _live_placement(*, include_archived=False):
     c = agent_sessions.c
-    row = conn.execute(select(c.scope_id, func.coalesce(c.last_active_at, c.created_at).label("sorted_at"), scopes.c.native_id).select_from(
+    query = select(c.id, c.scope_id, func.coalesce(func.nullif(c.last_active_at, ""), c.created_at).label("sorted_at"),
+                   scopes.c.native_id).select_from(
         agent_sessions.outerjoin(scopes, scopes.c.id == c.scope_id)
         .outerjoin(scope_settings, scope_settings.c.scope_id == c.scope_id)
-    ).where(c.id == sid, *_eligible(conn), or_(c.scope_id.is_(None),
+    ).where(c.visibility == "foreground", or_(c.scope_id.is_(None),
         (scopes.c.platform == "avibe") & (scopes.c.scope_type == "project") & (func.coalesce(scope_settings.c.enabled, 1) == 1)
-    ))).first()
+    ))
+    return query if include_archived else query.where(c.status == "active")
+
+
+def placement(conn: Connection, context: AuthorizationContext, sid: str, *, answer=False, archived=False):
+    if not isinstance(sid, str) or not sid:
+        return None
+    if is_bot_session_id(sid) and sessions.is_bot_session(conn, sid):
+        return None
+    query = _live_placement(include_archived=archived).where(agent_sessions.c.id == sid)
+    if answer:
+        query = query.add_columns(*_answer_columns()).outerjoin(messages, messages.c.id == _sentence_query())
+    row = conn.execute(query).first()
     if row is None:
         return None
     if row.scope_id is None:
@@ -187,6 +204,24 @@ def placement(conn: Connection, context: AuthorizationContext, sid: str):
     if access.project_id_from_scope_id(row.scope_id) != row.native_id:
         return None
     return row if context.can_manage_instance or access.can_read_project(conn, context, row.native_id) else None
+
+
+def unread_places(conn: Connection, counts: dict) -> dict:
+    """Input is the recipient's Inbox map, on this same read snapshot."""
+    if not counts:
+        return {}
+    query = _live_placement().where(agent_sessions.c.id.in_(counts.keys()), sessions._not_bot_session(conn))
+    return {r.id: r.native_id for r in conn.execute(query) if access.project_id_from_scope_id(r.scope_id) == r.native_id}
+
+
+def activity_fields(conn: Connection, context: AuthorizationContext, sid: str, *, answer=False, archived=False) -> dict:
+    row = placement(conn, context, sid, answer=answer, archived=archived)
+    if row is None:
+        return {}
+    fields = {"project_id": row.native_id, "sorted_at": row.sorted_at}
+    if answer:
+        fields["sentence"] = _sentence(row._mapping)
+    return fields
 
 
 def read_row(conn: Connection, context: AuthorizationContext, sid: str) -> dict:
@@ -213,9 +248,10 @@ def shared(conn: Connection, pid: str, binding) -> bool:
     # not a second login by the actual owner or an expired invitation.
     auth = remote_access_authorizations.c
     reader = conn.execute(select(auth.subject).where(
-        auth.instance_id == cloud.instance_id, auth.authorization_state == "current",
+        auth.instance_id == cloud.instance_id, auth.authorization_state == "current", auth.scope_kind == "instance",
         or_(auth.expires_at.is_(None), auth.expires_at > int(time.time())),
-        func.json_extract(auth.claims_json, "$.vibe_instance_access_source").is_not("owner"),
+        func.coalesce(func.json_extract(auth.claims_json, "$.vibe_instance_access_source"),
+                      func.json_extract(auth.claims_json, "$.instance_access_source")).is_not("owner"),
     ).limit(1)).first()
     return reader is not None
 
@@ -252,6 +288,12 @@ def move(conn: Connection, context: AuthorizationContext, sid: str, payload: dic
             raise ListError(403, "forbidden")
         if not payload.get("confirm_shared") and shared(conn, pid, binding):
             raise ListError(409, "project_shared")
+        # Legacy custom anchors can collide. Never change a live client key
+        # to make room; refuse before any writes under this same writer lock.
+        c = agent_sessions.c
+        anchor = select(c.session_anchor).where(c.id == sid).scalar_subquery()
+        if conn.scalar(select(c.id).where(c.scope_id == target, c.session_anchor == anchor)):
+            raise ListError(409, "anchor_conflict")
     sessions.update_session(conn, sid, scope_id=target, authorization_context=context)
     return read_row(conn, context, sid), {
         "event": "moved", "session_id": sid, "previous_project_id": old.native_id, "project_id": pid,

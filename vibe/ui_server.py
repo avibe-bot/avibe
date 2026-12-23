@@ -13252,6 +13252,18 @@ def _publish_session_update_activity(
 
     previous_scope_id = previous_session.get("scope_id")
     current_scope_id = session.get("scope_id")
+    if previous_scope_id != current_scope_id and session.get("visibility") == previous_session.get("visibility") == "foreground":
+        from storage import project_access_service as access, topic_list_setting
+
+        if topic_list_setting.events_enabled(_projects_engine()) and all(
+            scope is None or access.project_id_from_scope_id(scope) for scope in (previous_scope_id, current_scope_id)
+        ):
+            broker.publish("session.activity", {
+                "event": "moved", "session_id": session_id,
+                "project_id": access.project_id_from_scope_id(current_scope_id),
+                "previous_project_id": access.project_id_from_scope_id(previous_scope_id),
+            })
+            return
     placement_changed = (
         previous_scope_id != current_scope_id
         or previous_session.get("visibility") != session.get("visibility")
@@ -13291,14 +13303,13 @@ def _publish_session_update_activity(
 async def sessions_update(session_id: str):
     from core.services import sessions as workbench_sessions_service
     from core.vibe_agents import AgentIsBotError
+    from storage import topic_list, topic_list_setting
     from storage.workbench_sessions_service import BOT_SESSION_UPDATABLE_FIELDS
     from vibe import internal_client
     from vibe.sse_broker import broker
 
     payload = request.json or {}
     if isinstance(payload, dict) and "project_id" in payload:
-        from storage import topic_list
-
         context = _request_authorization_context()
 
         def move():
@@ -13392,6 +13403,10 @@ async def sessions_update(session_id: str):
             from storage.agent_session_rows import reserve_write_lock
 
             reserve_write_lock(conn)
+            if "scope_id" in updatable and topic_list_setting.enabled(conn):
+                # The old raw scope edit must not bypass shared confirmation.
+                # CLI scope moves use the storage service, not this web route.
+                raise topic_list.ListError(400, "invalid_payload")
             if identity_requested and (updatable.get("agent_id") or updatable.get("agent_name")):
                 identity = workbench_sessions_service.require_enabled_agent_identity(
                     conn,
@@ -13418,6 +13433,8 @@ async def sessions_update(session_id: str):
 
     try:
         session, previous_session = await asyncio.to_thread(commit_update)
+    except topic_list.ListError as exc:
+        return jsonify({"code": exc.code}), exc.status
     except LookupError as err:
         return jsonify({"error": str(err)}), 404
     except workbench_sessions_service.SessionArchivedError:
@@ -16226,6 +16243,13 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str)
             unread_by_session,
             bot_session_ids=current_bot_session_ids(conn),
         )
+        from storage import topic_list, topic_list_setting
+
+        if topic_list_setting.events_enabled(engine):
+            try:
+                data["unread_projects"] = topic_list.unread_places(conn, unread_by_session)
+            except Exception:
+                logger.debug("Topic unread projection unavailable", exc_info=True)
         current_badge_total = notification_badge_total(
             unread_by_category,
             get_notification_preferences(_notification_user_key_for_context(context)),
@@ -16250,12 +16274,14 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str)
 def _workbench_payload_for_delivery(context, event_type, payload):
     # Per-event disclosure is independent of a socket's stable admission. Both
     # operations can block on SQLite; keep them on one worker, in this order.
+    from storage import topic_list, topic_list_setting
+
     if event_type == "session.activity":
         data = _workbench_event_data(payload)
         if data and data.get("event") == "moved":
             from storage import project_access_service
 
-            if not context or not context.can_read_instance:
+            if not context or not context.can_read_instance or not topic_list_setting.events_enabled(_projects_engine()):
                 return None
             moved = {"event": "moved", "session_id": data["session_id"]}
             with _projects_engine().connect() as conn:
@@ -16268,7 +16294,25 @@ def _workbench_payload_for_delivery(context, event_type, payload):
             return json.dumps({"type": event_type, "data": moved}, separators=(",", ":"))
     if not _workbench_event_visible_to_context(context, event_type, payload):
         return None
-    return _workbench_event_payload_for_context(context, event_type, payload)
+    projected = _workbench_event_payload_for_context(context, event_type, payload)
+    if (not projected or not context or event_type not in {"session.activity", "inbox.session.updated"}
+            or not topic_list_setting.events_enabled(_projects_engine())):
+        return projected
+    data = _workbench_event_data(projected)
+    if not data:
+        return projected
+    try:
+        with _projects_engine().connect() as conn:
+            fields = topic_list.activity_fields(
+                conn, context, data.get("session_id"), answer=event_type == "inbox.session.updated",
+                archived=data.get("event") == "archived",
+            )
+    except Exception:
+        logger.debug("Topic projection unavailable", exc_info=True)
+        return projected
+    if not fields:
+        return projected
+    return json.dumps({**json.loads(projected), "data": {**data, **fields}}, separators=(",", ":"))
 
 
 @app.route("/api/events", methods=["GET"])
