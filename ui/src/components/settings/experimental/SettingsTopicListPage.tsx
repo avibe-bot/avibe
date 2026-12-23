@@ -70,7 +70,7 @@ const TopicListOwnerPage: React.FC = () => {
   const [confirmed, setConfirmed] = useState<boolean | null>(null);
   const [pendingDesired, setPendingDesired] = useState<boolean | null>(null);
   const [saving, setSaving] = useState(false);
-  const [retryingLoad, setRetryingLoad] = useState(false);
+  const [retryingLoad, setRetryingLoad] = useState(true);
   const [errorKind, setErrorKind] = useState<'load' | 'save' | null>(null);
 
   const liveRef = useRef(true);
@@ -88,41 +88,41 @@ const TopicListOwnerPage: React.FC = () => {
     errorKindRef.current = errorKind;
   }, [errorKind]);
 
-  const readSetting = useCallback(async (mode: 'load' | 'refresh') => {
-    if (loopRunningRef.current) return;
+  // Every setState happens inside the request's promise callbacks, never synchronously in an effect.
+  const readSetting = useCallback((mode: 'load' | 'refresh') => {
+    if (loopRunningRef.current) return Promise.resolve();
     activeReadControllerRef.current?.abort();
     const controller = new AbortController();
     activeReadControllerRef.current = controller;
     const epoch = ++readEpochRef.current;
-    if (mode === 'load' && liveRef.current) {
-      setRetryingLoad(true);
-    }
-    try {
-      const next = await topicListSettingApi.get(controller.signal);
-      if (!liveRef.current || loopRunningRef.current || readEpochRef.current !== epoch || controller.signal.aborted) {
-        return;
-      }
-      const changed = confirmedRef.current !== next.enabled;
-      confirmedRef.current = next.enabled;
-      setConfirmed(next.enabled);
-      if (mode === 'load' || changed || errorKindRef.current === 'load') {
-        setErrorKind(null);
-      }
-    } catch {
-      if (!liveRef.current || loopRunningRef.current || readEpochRef.current !== epoch || controller.signal.aborted) {
-        return;
-      }
-      if (mode === 'load' && confirmedRef.current === null) {
-        setErrorKind('load');
-      }
-    } finally {
+    return topicListSettingApi.get(controller.signal).then(
+      (next) => {
+        if (!liveRef.current || loopRunningRef.current || readEpochRef.current !== epoch || controller.signal.aborted) {
+          return;
+        }
+        const changed = confirmedRef.current !== next.enabled;
+        confirmedRef.current = next.enabled;
+        setConfirmed(next.enabled);
+        if (mode === 'load' || changed || errorKindRef.current === 'load') {
+          setErrorKind(null);
+        }
+      },
+      () => {
+        if (!liveRef.current || loopRunningRef.current || readEpochRef.current !== epoch || controller.signal.aborted) {
+          return;
+        }
+        if (mode === 'load' && confirmedRef.current === null) {
+          setErrorKind('load');
+        }
+      },
+    ).finally(() => {
       if (activeReadControllerRef.current === controller) {
         activeReadControllerRef.current = null;
       }
       if (mode === 'load' && liveRef.current && readEpochRef.current === epoch) {
         setRetryingLoad(false);
       }
-    }
+    });
   }, []);
 
   useEffect(() => {
@@ -342,7 +342,10 @@ const TopicListOwnerPage: React.FC = () => {
                 variant="ghost"
                 size="xs"
                 disabled={retryingLoad}
-                onClick={() => { void readSetting('load'); }}
+                onClick={() => {
+                setRetryingLoad(true);
+                void readSetting('load');
+              }}
               >
                 {t('common.retry')}
               </Button>
