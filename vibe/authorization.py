@@ -82,6 +82,7 @@ _VIEWER_WORKBENCH_EVENTS = frozenset(
         BOTS_CHANGED_EVENT,
         "connected",
         DEVICE_REQUESTS_UPDATED_EVENT,
+        "experiments.changed",
         "inbox.session.updated",
         "inbox.unread.changed",
         "notifications.preferences.updated",

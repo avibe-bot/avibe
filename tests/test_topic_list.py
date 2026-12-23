@@ -4,6 +4,26 @@ from storage.db import get_cached_sqlite_engine
 from tests.test_member_management_parity import management_http  # noqa: F401
 
 
+def test_only_owner_changes_the_instance_flag(management_http, monkeypatch):
+    from vibe.sse_broker import broker
+
+    path = "/api/settings/experimental/topic-list"
+    changes = []
+    monkeypatch.setattr(broker, "publish", lambda kind, data: changes.append((kind, data)))
+    for role in ("viewer", "member"):
+        client = management_http(role)
+        for verb in ("GET", "PUT"):
+            assert client(verb, path, payload={"enabled": True}).status_code == 403
+    owner = management_http("owner")
+    assert "topic_list" not in owner("GET", "/api/session").get_json()
+    assert owner("GET", path).get_json() == {"enabled": False}
+    assert owner("PUT", path, payload={"enabled": 1}).status_code == 400
+    assert not changes
+    assert owner("PUT", path, payload={"enabled": True}).get_json() == {"enabled": True}
+    assert changes == [("experiments.changed", {"topic_list": True})]
+    assert management_http("viewer")("GET", "/api/session").get_json()["topic_list"] is True
+
+
 def test_first_frame_and_its_continuations(management_http, tmp_path):
     owner = management_http("owner")
     url = "/api/topic-list"

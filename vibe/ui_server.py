@@ -5960,6 +5960,7 @@ _POINTS = "/api/sessions/{session_id}/restore-points"
 
 
 _REVISE_LATEST_SETTING = "/api/settings/experimental/revise-latest"
+_TOPIC_LIST_SETTING = "/api/settings/experimental/topic-list"
 _WHITEBOARD_SETTING = "/api/settings/experimental/session-whiteboard"
 _EDIT_SETTING = "/api/settings/experimental/context-rewrite"
 _EDITOR = "/api/sessions/{session_id}/context-rewrite"
@@ -6048,9 +6049,35 @@ def _editor_refusal(code: str, *, setting: str | None = None, **fields):
 
 
 def _context_owner_path(path: str) -> bool:
-    return path in {_POINT_SETTING, _EDIT_SETTING, _WHITEBOARD_SETTING, _REVISE_LATEST_SETTING} or (
+    return path in {_POINT_SETTING, _EDIT_SETTING, _WHITEBOARD_SETTING, _REVISE_LATEST_SETTING, _TOPIC_LIST_SETTING} or (
         path.startswith("/api/sessions/") and ("/restore-points" in path or "/context-rewrite" in path)
     )
+
+
+@app.get(_TOPIC_LIST_SETTING, include_in_schema=False)
+@app.put(_TOPIC_LIST_SETTING, include_in_schema=False)
+async def topic_list_setting_route(starlette_request: FastAPIRequest):
+    async def handler():
+        from storage import topic_list_setting
+        from vibe.sse_broker import broker
+
+        context = _request_authorization_context()
+        if not context or not context.is_instance_owner:
+            return jsonify({"code": "not_owner"}), 403
+        try:
+            if request.method == "GET":
+                value = await _session_db(lambda: _projects_engine().connect(), topic_list_setting.enabled)
+                return jsonify({"enabled": value})
+            result = await asyncio.to_thread(topic_list_setting.apply, _projects_engine(), request.json)
+        except topic_list_setting.InvalidSetting:
+            return jsonify({"code": "invalid_payload"}), 400
+        except Exception:
+            logger.warning("Topic list setting unavailable", exc_info=True)
+            return jsonify({"code": "unavailable"}), 503
+        broker.publish("experiments.changed", {"topic_list": result["enabled"]})
+        return jsonify(result)
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
 
 
 @app.get(_REVISE_LATEST_SETTING, include_in_schema=False)
@@ -15929,7 +15956,7 @@ def _workbench_event_visible_to_context(context, event_type: str, payload: str) 
             data is not None
             and data.get("user_key") == _notification_user_key_for_context(context)
         )
-    if event_type == "bots.changed":
+    if event_type in {"bots.changed", "experiments.changed"}:
         return context is None or context.can_read_instance
     data = _workbench_event_data(payload)
     session_id = data.get("session_id") if data is not None else None
@@ -16273,6 +16300,12 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
     from vibe.authorization import can_receive_workbench_event
     from vibe.inbox_bridge import is_bridge_connected
     from vibe.sse_broker import SSE_BROKER_CLOSED_EVENT, broker
+
+    from storage import topic_list_setting
+    try:
+        await asyncio.to_thread(lambda: topic_list_setting.subscribe(_projects_engine()))
+    except Exception:
+        logger.debug("Topic list setting unavailable at subscription", exc_info=True)
 
     stream_via = "direct" if _is_direct_ingress_request() else "other"
     authorization_context = getattr(g, "authorization_context", None)
