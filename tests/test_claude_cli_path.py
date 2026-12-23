@@ -183,6 +183,28 @@ async def test_claude_prompt_guidance_respects_the_effective_tool_allowlist(
     assert all("include_computer_use" not in kwargs for kwargs in captured)
 
 
+@pytest.mark.asyncio
+async def test_claude_custom_agent_prompt_preserves_claude_code_preset(
+    tmp_path: Path,
+) -> None:
+    """Custom Vibe Agent instructions append to the claude_code preset instead of replacing it."""
+    handler = SessionHandler(_Controller(tmp_path))
+    context = MessageContext(user_id="U123", channel_id="C123")
+    result = await handler._build_claude_system_prompt(
+        context=context,
+        session_key="test::C123",
+        agent_name="claude-reviewer",
+        session_anchor="slack_C123",
+        agent_system_prompt="Focus on security boundaries.",
+        model="claude-opus-5-6",
+    )
+
+    assert isinstance(result, dict)
+    assert result["type"] == "preset"
+    assert result["preset"] == "claude_code"
+    assert "Focus on security boundaries." in result["append"]
+
+
 @pytest.mark.parametrize("allowed_tools", [["Read", "Bash"], None])
 def test_selected_agent_launch_uses_cli_skill_path_without_computer_use_mcp(
     monkeypatch: pytest.MonkeyPatch,

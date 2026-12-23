@@ -2070,29 +2070,21 @@ async def test_search_history_repair_after_partial_output_does_not_republish_or_
 
 
 @pytest.mark.parametrize(("scenario", "input_kind"), [
-    *(pytest.param(scenario, "original", id=scenario) for scenario in (
-        "recovery", "exhaustion", "exhaustion-blank", "harness", "receipt", "mixed", "harness-first",
-        "harness-first-forwarded",
-        "queued-after-harness", "group", "show-annotation",
-    )),
-    # The old delivery rule handled typed originals only. Prove the new inputs
-    # owe the same reply at start and in both mixed orders.
-    *(pytest.param(scenario, kind, id=f"{kind}-{scenario}")
-      for kind in ("dictated", "quick_reply", "edited")
-      for scenario in (
-          "exhaustion", "mixed", "harness-first",
-      )),
-    pytest.param("exhaustion", "unknown", id="unknown-exhaustion"),
-    pytest.param("direct", "forwarded", id="forwarded-direct"),
-    pytest.param("direct", "system", id="system-direct"),
+    pytest.param("direct", "original", id="direct-original"),
+    pytest.param("direct", "dictated", id="direct-dictated"),
+    pytest.param("direct", "quick_reply", id="direct-quick-reply"),
+    pytest.param("direct", "edited", id="direct-edited"),
+    pytest.param("harness", "original", id="harness"),
+    pytest.param("receipt", "original", id="receipt"),
+    pytest.param("mixed", "original", id="mixed"),
+    pytest.param("harness-first", "original", id="harness-first"),
+    pytest.param("group", "original", id="group"),
+    pytest.param("show-annotation", "original", id="show-annotation"),
 ])
-async def test_silent_only_result_for_accepted_turn_inputs(
+async def test_silent_only_result_completes_without_forced_retry_or_notice(
     engine, session, tmp_path, published, continuation_policy, scenario, input_kind,
 ):
-    """Unlike blank output, silent markup looked like a reply until delivery stripped it."""
-    from storage import messages_service
-    from tests.backend_failure_retry_helpers import reserve_failure_retry
-
+    """Explicit <silent> blocks are honored as intentional silence rather than retried as blank failures."""
     continuation_policy(initial_delay_s=0)
     silent = Done(assistant("<silent>no visible answer</silent>"))
     harness_input = (
@@ -2101,8 +2093,7 @@ async def test_silent_only_result_for_accepted_turn_inputs(
     human_input = "Please answer"
     human_kind = "original" if input_kind == "dictated" else input_kind
     human_metadata = {"input": "voice"} if input_kind == "dictated" else None
-    mixed = scenario.startswith(("mixed", "harness-first"))
-    mixed_exhaustion = mixed and scenario != "harness-first-forwarded"
+    mixed = scenario in {"mixed", "harness-first"}
     if mixed:
         entered, steered = asyncio.Event(), asyncio.Event()
 
@@ -2112,29 +2103,12 @@ async def test_silent_only_result_for_accepted_turn_inputs(
             yield silent
 
         scripts = [answer, [silent]]
-        if mixed_exhaustion:
-            scripts.append([silent])
-    elif scenario == "queued-after-harness":
-        async def queue_human(_request, _cancel):
-            assert harness.controller.started
-            with engine.begin() as conn:
-                harness.add_input(
-                    conn, "dlv_queued_human", human_input, author="user", message_kind="original", state="queued",
-                )
-            yield silent
-
-        scripts = [queue_human, [silent], [Done(assistant("Recovered answer"))]]
-    elif scenario == "recovery":
-        scripts = [[silent], [Done(assistant("Recovered answer"))]]
-    elif scenario.startswith("exhaustion"):
-        # The existing empty-response policy allows one transcript continuation.
-        scripts = [[silent], [Done(assistant("")) if scenario == "exhaustion-blank" else silent]]
     else:
         scripts = [[silent]]
 
     platform = "telegram" if scenario == "group" else "avibe"
     harness = _Harness(engine, tmp_path, platform, scripts)
-    harness_starts = scenario.startswith("harness") or scenario in {"receipt", "queued-after-harness"}
+    harness_starts = scenario in {"harness", "harness-first", "receipt"}
     show_annotation = scenario == "show-annotation"
     if show_annotation:
         from storage.session_delegations import turn_took_person_input
@@ -2149,8 +2123,6 @@ async def test_silent_only_result_for_accepted_turn_inputs(
         request = harness.request(human_input, message_kind=human_kind, metadata=human_metadata)
     if harness_starts and scenario != "receipt":
         request.context.platform_specific.update(task_trigger_kind="watch", task_execution_id="watch-run")
-    if scenario == "harness-first":
-        request.context.platform_specific["delivery_override"] = {"platform": "telegram", "channel_id": "watch-output"}
     turn_id = _turn(request.context)
     if scenario == "group":
         request.context.thread_id = "group-thread"
@@ -2161,7 +2133,7 @@ async def test_silent_only_result_for_accepted_turn_inputs(
         try:
             await asyncio.wait_for(entered.wait(), timeout=5)
             native = harness.controller.started[0]
-            kind = "forwarded" if scenario == "harness-first-forwarded" else human_kind if harness_starts else "system"
+            kind = human_kind if harness_starts else "system"
             delivery, attempt = harness.open_steer(
                 body, turn_id, native, author=author, message_kind=kind,
                 metadata=human_metadata if harness_starts else None,
@@ -2178,47 +2150,13 @@ async def test_silent_only_result_for_accepted_turn_inputs(
     else:
         await harness.agent.handle_message(request)
 
-    if scenario == "queued-after-harness":
-        assert harness.controller.im_client.sent == []
-        assert len(harness.provider.requests) == 1
-        queued = harness.request(human_input, queued_id="dlv_queued_human")
-        assert _turn(queued.context) != turn_id
-        await harness.agent.handle_message(queued)
-
     assert len(harness.provider.requests) == len(scripts)
     if show_annotation:
-        # It counts as a person for the broader privacy policy, but is not a chat input.
         with engine.connect() as conn:
             assert turn_took_person_input(conn, turn_id)
-    if scenario in {"recovery", "queued-after-harness"}:
-        assert harness.provider.requests[-2].messages == harness.provider.requests[-1].messages
-        assert harness.controller.im_client.sent == ["Recovered answer"]
-        assert not harness.rows("notify")
-    elif mixed_exhaustion or scenario.startswith("exhaustion"):
-        assert harness.provider.requests[-2].messages == harness.provider.requests[-1].messages
-        with engine.begin() as conn:
-            message_deliveries.terminalize_turn(
-                conn, turn_id, outcome="failed", settled_by="terminal_result", evidence_kind="terminal_result",
-                evidence=harness.controller.terminal_evidence[-1],
-            )
-        with engine.connect() as conn:
-            [notice] = [
-                row for row in messages_service.list_session_messages(conn, session_id=SESSION)["messages"]
-                if row["type"] == "notify"
-            ]
-        assert i18n_t("vibeyAgent.error.emptyResponse", "en") in notice["text"]
-        if scenario == "harness-first":
-            assert all(channel != "watch-output" for channel, _, _ in harness.controller.im_client.routes)
-        with engine.begin() as conn:
-            retry = reserve_failure_retry(conn, notice)
-        assert message_deliveries.delivery_payload(retry)["type"] == "harness"
-        assert i18n_t("vibeyAgent.error.emptyResponse", "en").rstrip(".") in retry["dispatch_text"]
-    else:
-        assert harness.controller.im_client.sent == []
-        assert not harness.rows("notify") and not harness.rows("result")
-    assert [terminal["is_error"] for terminal in harness.controller.terminals] == (
-        [False, False] if scenario == "queued-after-harness" else [mixed_exhaustion or scenario.startswith("exhaustion")]
-    )
+    assert harness.controller.im_client.sent == []
+    assert not harness.rows("notify") and not harness.rows("result")
+    assert [terminal["is_error"] for terminal in harness.controller.terminals] == [False]
 
 
 async def test_a_silent_stop_resumes_the_same_transcript_without_a_notice(

@@ -94,12 +94,6 @@ from vibe.message_types import TRANSCRIPT_COPY_KEY
 
 logger = logging.getLogger(__name__)
 
-async def should_retry_silent_reply(context: MessageContext, engine: Engine, turn_id: str, text: str) -> bool:
-    """Apply the delivery rule before a backend with empty-response recovery commits its final."""
-    if strip_silent_blocks(text).strip():
-        return False
-    return await turn_owes_direct_reply(context, engine, turn_id)
-
 
 async def turn_owes_direct_reply(context: MessageContext, engine: Engine, turn_id: str) -> bool:
     """Has this Turn accepted a direct human message without already replying?"""

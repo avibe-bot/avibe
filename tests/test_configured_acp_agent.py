@@ -202,3 +202,14 @@ async def test_only_noncontinuable_native_receives_bounded_same_session_history(
         assert prompt.endswith("new input")
     finally:
         await agent.shutdown_runtime()
+
+
+@pytest.mark.asyncio
+async def test_acp_wechat_omits_quick_replies_prompt(tmp_path):
+    agent, ctl, _ = adapter(tmp_path)
+    try:
+        await agent.handle_message(make_request(message="hi", workdir=tmp_path, platform="wechat"))
+        prompt = sessions(tmp_path)["sess-1"]["history"][0]["prompt"]
+        assert "## Quick-reply buttons" not in prompt
+    finally:
+        await agent.shutdown_runtime()
