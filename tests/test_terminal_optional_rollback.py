@@ -3,6 +3,7 @@
 import asyncio
 
 import pytest
+from sqlalchemy import event
 from sqlalchemy.exc import DBAPIError
 
 from core import inbox_events, web_push_notifications
@@ -149,6 +150,44 @@ def test_closure_cannot_fail_a_run_without_retiring_its_delivery(harness, action
     with engine.connect() as conn:
         assert store.get_delivery(conn, row["id"])["state"] == ("queued" if action == "ROLLBACK" else "retired")
         assert quota.pending(conn, "sesB") == wait
+
+
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_failed_release_never_commits_the_optional_writes(managers, cleanup_fails, caplog):
+    gate, _, engine, other, _ = managers
+    tid, _ = asyncio.run(_activate(gate))
+    opened = []
+
+    def fail(conn, cursor, statement, *args):
+        # The reservation can contain smaller optional steps. Fault only its
+        # outer RELEASE, after its Delivery and history have been written.
+        if statement.startswith("SAVEPOINT ") and not opened:
+            opened.append(statement.split()[-1])
+        if not opened or not statement.endswith(opened[0]):
+            return
+        if statement.startswith("RELEASE ") and len(opened) == 1:
+            opened.append("failed")
+            raise RuntimeError("release failed")
+        if cleanup_fails and statement.startswith("ROLLBACK TO "):
+            raise RuntimeError("rollback failed")
+
+    event.listen(engine, "before_cursor_execute", fail)
+    try:
+        def settle():
+            return gate._terminalize_durable_turn(tid, "failed", settled_by="result",
+                                                   evidence_kind="terminal_result", evidence=_evidence())
+
+        if cleanup_fails:
+            with pytest.raises(RuntimeError, match="rollback failed"):
+                settle()
+        else:
+            assert settle()["changed"]
+            assert caplog.text.count("Quota continuation reservation failed") == 1
+    finally:
+        event.remove(engine, "before_cursor_execute", fail)
+    with other.connect() as conn:
+        assert store.get_turn(conn, tid)["state"] == ("active" if cleanup_fails else "terminal")
+        assert quota.pending(conn, SID) is None
 
 
 @pytest.mark.parametrize("step", ["late_input", "deferred_stop"])
