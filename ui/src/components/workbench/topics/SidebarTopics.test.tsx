@@ -410,6 +410,12 @@ describe('SidebarTopics (desktop sidebar)', () => {
 
     fireEvent.contextMenu(row);
     expect(onTopicMenu).toHaveBeenCalledTimes(3);
+
+    // Next mouse press resets the touch long-press mark so mouse right-click and left-click work on first try!
+    fireEvent.pointerDown(rowButton, { pointerType: 'mouse', button: 2 });
+    fireEvent.contextMenu(row);
+    expect(onTopicMenu).toHaveBeenCalledTimes(4);
+    expect(onTopicMenu).toHaveBeenLastCalledWith(topic, expect.any(HTMLElement), 'popover');
   });
 
   it('wires TopicRowMenu, TopicPlusMenu, and per-Project + -> /topics/new inside WorkbenchSidebar, and places error below loaded list', () => {

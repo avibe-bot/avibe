@@ -181,13 +181,15 @@ export const SidebarTopicRow = memo(function SidebarTopicRow({
       : null;
 
   const handlePointerDown = (event: PointerEvent<HTMLButtonElement>) => {
+    // Always clear a prior touch long-press mark on any new pointer press (including mouse),
+    // so a subsequent mouse click or right click never gets blocked by an earlier touch hold.
+    longPressFiredRef.current = false;
     if (!onMenu || !canManageMetadata) return;
     const isTouch =
       event.pointerType === 'touch' ||
       (event.pointerType !== 'mouse' && typeof window !== 'undefined' && window.matchMedia?.('(hover: none)').matches);
     if (!isTouch) return;
     cancelLongPress();
-    longPressFiredRef.current = false;
     startRef.current = { x: event.clientX, y: event.clientY };
 
     const onAnyScroll = () => cancelLongPress();
