@@ -1,0 +1,455 @@
+/* @vitest-environment jsdom */
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { MemoryRouter, Route, Routes, useParams } from 'react-router-dom';
+
+import type { WorkbenchProject } from '@/context/ApiContext';
+import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationContext';
+import { UnsavedChangesContext } from '@/context/unsavedChangesContext';
+import {
+  WorkbenchProjectsActionsContext,
+  WorkbenchProjectsContext,
+  type WorkbenchProjectsActions,
+  type WorkbenchProjectsTree,
+} from '@/context/WorkbenchProjectsContext';
+import { OWNER_INSTANCE_CAPABILITIES } from '@/lib/sessionInfo';
+import { TopicListContext, type TopicListStore } from '@/lib/topicList/useTopicList';
+import { TopicUnreadContext } from '@/lib/topicList/useTopicUnread';
+import type { TopicGroup, TopicPlace, TopicRowData, TopicUnread } from '@/lib/topicList/types';
+import { WorkbenchSidebar } from '../WorkbenchSidebar';
+import { SidebarTopics } from './SidebarTopics';
+import { TOPIC_LONG_PRESS_MS } from './TopicRow';
+
+vi.mock('@/context/WorkbenchInboxContext', () => ({
+  useWorkbenchInbox: () => ({
+    totalUnread: 0,
+    badgeTotal: 0,
+    unreadSessions: [],
+    inboxSessions: [],
+    loading: false,
+    feedStatus: 'idle',
+    refresh: vi.fn(),
+    markRead: vi.fn(),
+    unreadBySession: {},
+  }),
+}));
+vi.mock('@/context/PendingVaultRequestsContext', () => ({
+  usePendingVaultRequestsList: () => ({ requests: [] }),
+}));
+vi.mock('@/context/PendingDeviceRequestsContext', () => ({
+  usePendingDeviceRequestsList: () => ({ requests: [] }),
+}));
+vi.mock('../bots/BotStrip', () => ({ BotStrip: () => null }));
+vi.mock('../LazyNewProjectDialog', () => ({
+  LazyNewProjectDialog: Object.assign(() => null, { preload: vi.fn().mockResolvedValue(undefined) }),
+}));
+vi.mock('../ProjectAgentsMdDialog', () => ({ ProjectAgentsMdDialog: () => null }));
+vi.mock('../ProjectSettingsDialog', () => ({ ProjectSettingsDialog: () => null }));
+vi.mock('../useChatPrefetch', () => ({ useChatPrefetch: () => {} }));
+vi.mock('@/apps/useAppLaunch', () => ({ useAppLaunch: () => vi.fn() }));
+
+vi.mock('react-i18next', () => ({
+  useTranslation: () => ({
+    t: (key: string, opts?: Record<string, unknown>) => {
+      if (key === 'topics.all') return `All ${opts?.count}`;
+      return key;
+    },
+  }),
+}));
+
+const PROJ_OAK: WorkbenchProject = {
+  id: 'proj_oak',
+  scope_id: 'avibe::project::proj_oak',
+  display_name: 'Oak',
+  folder_path: '/workspace/oak',
+  created_at: '2026-12-01T00:00:00Z',
+  last_active_at: '2026-12-23T09:00:00Z',
+  archived: false,
+  capabilities: { can_chat: true, has_folder: true },
+};
+
+const PROJ_PINE: WorkbenchProject = {
+  id: 'proj_pine',
+  scope_id: 'avibe::project::proj_pine',
+  display_name: 'Pine',
+  folder_path: '/workspace/pine',
+  created_at: '2026-12-01T00:00:00Z',
+  last_active_at: '2026-12-23T08:00:00Z',
+  archived: false,
+  capabilities: { can_chat: true, has_folder: true },
+};
+
+function makeTopic(id: string, projectId: string | null, index = 0, overrides: Partial<TopicRowData> = {}): TopicRowData {
+  return {
+    id,
+    scope_id: projectId ? `avibe::project::${projectId}` : null,
+    project_id: projectId,
+    title: `Desk Topic ${index}`,
+    agent_id: 'agent_vibey',
+    agent_name: 'Vibey',
+    agent_backend: 'vibey',
+    agent_variant: null,
+    model: null,
+    reasoning_effort: null,
+    status: 'active',
+    pinned: false,
+    agent_status: 'idle',
+    workdir: projectId ? `/workspace/${projectId}` : null,
+    native_session_id: `native_${id}`,
+    created_at: '2026-12-20T00:00:00Z',
+    updated_at: '2026-12-20T00:00:00Z',
+    last_active_at: '2026-12-23T08:00:00Z',
+    partner: null,
+    sentence: { text: `Should never render in sidebar ${index}`, message_id: `m_${id}`, at: '2026-12-23T09:00:00Z' },
+    sorted_at: '2026-12-23T09:00:00Z',
+    capabilities: { can_chat: true, can_move: true, can_edit: true },
+    ...overrides,
+  };
+}
+
+function makeActions(): WorkbenchProjectsActions {
+  return {
+    createSessionForProject: vi.fn().mockResolvedValue(null),
+    forkSession: vi.fn().mockResolvedValue(null),
+    renameProject: vi.fn().mockResolvedValue(undefined),
+    updateProjectDescription: vi.fn().mockResolvedValue(undefined),
+    reorderProjects: vi.fn().mockResolvedValue(undefined),
+    isReorderingProjects: false,
+    setProjectDefaultAgent: vi.fn(),
+    isSavingDefaultAgent: () => false,
+    archiveProject: vi.fn().mockResolvedValue(undefined),
+    renameSession: vi.fn().mockResolvedValue(undefined),
+    setSessionPinned: vi.fn().mockResolvedValue(undefined),
+    archiveSession: vi.fn().mockResolvedValue(undefined),
+    createProject: vi.fn().mockResolvedValue(null),
+  };
+}
+
+function makeLegacyTree(actions: WorkbenchProjectsActions): WorkbenchProjectsTree {
+  return {
+    ...actions,
+    projects: [PROJ_OAK],
+    projectsLoaded: true,
+    projectsError: null,
+    refreshProjects: vi.fn().mockResolvedValue(undefined),
+    activate: vi.fn(() => () => {}),
+    sessionsOf: () => ({ sessions: [], loading: false, loadingMore: false, cursor: null, error: false }),
+    expanded: new Set(),
+    isExpanded: () => false,
+    toggleExpanded: vi.fn(),
+    loadMore: vi.fn(),
+    reloadSessions: vi.fn(),
+    creatingSession: () => false,
+  };
+}
+
+function makeUnread(counts: {
+  byId?: Record<string, number>;
+  byPlace?: Record<string, number>;
+  beyond?: (place: TopicPlace, shownIds: readonly string[]) => number;
+  all?: number;
+}): TopicUnread {
+  return {
+    of: (id) => counts.byId?.[id] ?? 0,
+    total: (place) => counts.byPlace?.[place ?? 'root'] ?? 0,
+    beyond: (place, shownIds) => (counts.beyond ? counts.beyond(place, shownIds) : 0),
+    all: () => counts.all ?? 0,
+  };
+}
+
+const UNSAVED_CHANGES_OK = {
+  setRegistration: () => {},
+  authorizeRouteAction: () => ({ runNavigation: (go: () => void) => go() }),
+};
+
+const ChatProbe = () => <div data-testid="chat-route">{useParams().sessionId}</div>;
+
+describe('SidebarTopics (desktop sidebar)', () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+  });
+
+  afterEach(() => {
+    cleanup();
+    window.localStorage.clear();
+    vi.useRealTimers();
+  });
+
+  it('keeps WorkbenchSidebar identical to master when topic_list switch is off', () => {
+    const actions = makeActions();
+    const legacyTree = makeLegacyTree(actions);
+    const topicActivate = vi.fn(() => () => {});
+    const topicStore: TopicListStore = {
+      projects: [PROJ_OAK],
+      projectsLoaded: true,
+      projectsError: null,
+      group: () => ({ rows: [], total: 0, hasMore: false, loading: false, loadingMore: false, error: false }),
+      isOpen: () => false,
+      toggle: vi.fn(),
+      loadMore: vi.fn(),
+      reload: vi.fn(),
+      move: vi.fn().mockResolvedValue('moved'),
+      activate: topicActivate,
+    };
+
+    render(
+      <UnsavedChangesContext.Provider value={UNSAVED_CHANGES_OK}>
+      <InstanceAuthorizationContext.Provider
+        value={{
+          remote: false,
+          instanceKind: null,
+          instanceRole: 'owner',
+          capabilities: OWNER_INSTANCE_CAPABILITIES,
+          topicList: false,
+        }}
+      >
+        <WorkbenchProjectsContext.Provider value={legacyTree}>
+          <WorkbenchProjectsActionsContext.Provider value={actions}>
+            <TopicListContext.Provider value={topicStore}>
+              <MemoryRouter initialEntries={['/']}>
+                <WorkbenchSidebar />
+              </MemoryRouter>
+            </TopicListContext.Provider>
+          </WorkbenchProjectsActionsContext.Provider>
+        </WorkbenchProjectsContext.Provider>
+      </InstanceAuthorizationContext.Provider>
+      </UnsavedChangesContext.Provider>,
+    );
+
+    expect(screen.getByText('workbench.projectsLabel')).toBeTruthy();
+    expect(document.querySelector('[data-sidebar-topics]')).toBeNull();
+    expect(topicActivate).not.toHaveBeenCalled();
+    expect(legacyTree.activate).toHaveBeenCalledTimes(1);
+  });
+
+  it('draws one-line rows without sentence/time, enforces unread counts (open, closed, beyond, folded), and activates selected row', () => {
+    const actions = makeActions();
+    const legacyTree = makeLegacyTree(actions);
+    const oakRows = Array.from({ length: 9 }, (_, i) => makeTopic(`oak_${i}`, PROJ_OAK.id, i));
+    const pineRows = [makeTopic('pine_0', PROJ_PINE.id, 0)];
+    const onOpenSearch = vi.fn();
+
+    const groups: Record<string, TopicGroup> = {
+      root: { rows: [], total: 0, hasMore: false, loading: false, loadingMore: false, error: false },
+      [PROJ_OAK.id]: { rows: oakRows, total: 12, hasMore: true, loading: false, loadingMore: false, error: false },
+      [PROJ_PINE.id]: { rows: pineRows, total: 1, hasMore: false, loading: false, loadingMore: false, error: false },
+    };
+
+    const topicStore: TopicListStore = {
+      projects: [PROJ_OAK, PROJ_PINE],
+      projectsLoaded: true,
+      projectsError: null,
+      group: (place) => groups[place ?? 'root'],
+      isOpen: (id) => id === PROJ_OAK.id,
+      toggle: vi.fn(),
+      loadMore: vi.fn(),
+      reload: vi.fn(),
+      move: vi.fn().mockResolvedValue('moved'),
+      activate: vi.fn(() => () => {}),
+    };
+
+    const unread = makeUnread({
+      byId: { oak_0: 3 },
+      byPlace: { [PROJ_OAK.id]: 9, [PROJ_PINE.id]: 4 },
+      beyond: (place) => (place === PROJ_OAK.id ? 6 : 0),
+      all: 13,
+    });
+
+    render(
+      <UnsavedChangesContext.Provider value={UNSAVED_CHANGES_OK}>
+      <InstanceAuthorizationContext.Provider
+        value={{
+          remote: false,
+          instanceKind: null,
+          instanceRole: 'owner',
+          capabilities: OWNER_INSTANCE_CAPABILITIES,
+          topicList: true,
+        }}
+      >
+        <WorkbenchProjectsContext.Provider value={legacyTree}>
+          <WorkbenchProjectsActionsContext.Provider value={actions}>
+            <TopicListContext.Provider value={topicStore}>
+              <TopicUnreadContext.Provider value={unread}>
+                <MemoryRouter initialEntries={['/chat/oak_1']}>
+                  <Routes>
+                    <Route path="/chat/:sessionId" element={<><WorkbenchSidebar onOpenSearch={onOpenSearch} /><ChatProbe /></>} />
+                  </Routes>
+                </MemoryRouter>
+              </TopicUnreadContext.Provider>
+            </TopicListContext.Provider>
+          </WorkbenchProjectsActionsContext.Provider>
+        </WorkbenchProjectsContext.Provider>
+      </InstanceAuthorizationContext.Provider>
+      </UnsavedChangesContext.Provider>,
+    );
+
+    // Switch on: legacy tree is NOT activated; sidebar topics renders.
+    expect(legacyTree.activate).not.toHaveBeenCalled();
+    const section = document.querySelector('[data-sidebar-topics]') as HTMLElement;
+    expect(section).toBeTruthy();
+
+    // Unfolded heading has NO unread count.
+    const heading = section.querySelector('[data-topics-heading]') as HTMLElement;
+    expect(heading.querySelector('[data-unread-count]')).toBeNull();
+
+    // First day: empty root draws nothing.
+    expect(section.querySelector('[data-topic-root]')).toBeNull();
+
+    // Open Project Oak: no count on Project row; 8 rows shown; no sentence rendered; oak_1 is selected; All 12 has beyond(6).
+    const oakGroup = section.querySelector(`[data-topic-group="${PROJ_OAK.id}"]`) as HTMLElement;
+    const oakHeaderRow = oakGroup.firstElementChild as HTMLElement;
+    expect(oakHeaderRow.querySelector('[data-unread-count]')).toBeNull();
+    expect(oakGroup.querySelectorAll('[data-topic]').length).toBe(8);
+    expect(screen.queryByText(/Should never render in sidebar/)).toBeNull();
+
+    const selectedRow = oakGroup.querySelector('[data-topic="oak_1"]') as HTMLElement;
+    expect(selectedRow.className).toContain('session-row-selected');
+
+    const unreadRow = oakGroup.querySelector('[data-topic="oak_0"]') as HTMLElement;
+    expect(unreadRow.querySelector('[data-unread-count]')?.textContent).toBe('3');
+
+    const oakAll = oakGroup.querySelector('[data-topics-all]') as HTMLAnchorElement;
+    expect(oakAll.textContent).toContain('All 12');
+    expect(oakAll.querySelector('[data-unread-count]')?.textContent).toBe('6');
+
+    // Closed Project Pine: count 4 on Project row; NOTHING below it.
+    const pineGroup = section.querySelector(`[data-topic-group="${PROJ_PINE.id}"]`) as HTMLElement;
+    expect(pineGroup.querySelector('[data-unread-count]')?.textContent).toBe('4');
+    expect(pineGroup.querySelectorAll('[data-topic]').length).toBe(0);
+
+    // Fold the whole section: heading carries unread.all() = 13!
+    const toggleSectionBtn = within(heading).getByRole('button', { name: /topics\.title/ });
+    fireEvent.click(toggleSectionBtn);
+    expect(heading.querySelector('[data-unread-count]')?.textContent).toBe('13');
+
+    // Search button works even while folded.
+    fireEvent.click(within(heading).getByRole('button', { name: 'workbench.search.entry' }));
+    expect(onOpenSearch).toHaveBeenCalledTimes(1);
+  });
+
+  it('supports right-click, ⋯ button, pin toggle, and touch long-press menu on sidebar rows', () => {
+    vi.useFakeTimers();
+    const actions = makeActions();
+    const onTopicMenu = vi.fn();
+    const topic = makeTopic('root_1', null, 0);
+
+    const topicStore: TopicListStore = {
+      projects: [],
+      projectsLoaded: true,
+      projectsError: null,
+      group: (place) =>
+        place === null
+          ? { rows: [topic], total: 1, hasMore: false, loading: false, loadingMore: false, error: false }
+          : { rows: [], total: 0, hasMore: false, loading: false, loadingMore: false, error: false },
+      isOpen: () => false,
+      toggle: vi.fn(),
+      loadMore: vi.fn(),
+      reload: vi.fn(),
+      move: vi.fn().mockResolvedValue('moved'),
+    };
+
+    render(
+      <UnsavedChangesContext.Provider value={UNSAVED_CHANGES_OK}>
+      <InstanceAuthorizationContext.Provider
+        value={{
+          remote: false,
+          instanceKind: null,
+          instanceRole: 'owner',
+          capabilities: OWNER_INSTANCE_CAPABILITIES,
+          topicList: true,
+        }}
+      >
+        <WorkbenchProjectsActionsContext.Provider value={actions}>
+          <TopicListContext.Provider value={topicStore}>
+            <TopicUnreadContext.Provider value={makeUnread({})}>
+              <MemoryRouter initialEntries={['/']}>
+                <SidebarTopics onTopicMenu={onTopicMenu} />
+              </MemoryRouter>
+            </TopicUnreadContext.Provider>
+          </TopicListContext.Provider>
+        </WorkbenchProjectsActionsContext.Provider>
+      </InstanceAuthorizationContext.Provider>
+      </UnsavedChangesContext.Provider>,
+    );
+
+    const row = document.querySelector('[data-topic="root_1"]') as HTMLElement;
+    expect(row).toBeTruthy();
+
+    // Right-click opens popover menu.
+    fireEvent.contextMenu(row);
+    expect(onTopicMenu).toHaveBeenLastCalledWith(topic, expect.any(HTMLElement), 'popover');
+
+    // Clicking ⋯ opens popover menu.
+    fireEvent.click(within(row).getByRole('button', { name: 'workbench.sessionActions' }));
+    expect(onTopicMenu).toHaveBeenCalledTimes(2);
+    expect(onTopicMenu).toHaveBeenLastCalledWith(topic, expect.any(HTMLElement), 'popover');
+
+    // Pin button calls setSessionPinned directly.
+    fireEvent.click(within(row).getByRole('button', { name: 'workbench.sessionPin' }));
+    expect(actions.setSessionPinned).toHaveBeenCalledWith(null, 'root_1', true);
+
+    // Touch long-press (iPad / no-hover) opens sheet menu.
+    const rowButton = row.querySelector('button') as HTMLButtonElement;
+    fireEvent.pointerDown(rowButton, { pointerType: 'touch', clientX: 20, clientY: 20 });
+    act(() => {
+      vi.advanceTimersByTime(TOPIC_LONG_PRESS_MS);
+    });
+    expect(onTopicMenu).toHaveBeenCalledTimes(3);
+    expect(onTopicMenu).toHaveBeenLastCalledWith(topic, row, 'sheet');
+  });
+
+  it('draws running (mint ping) and failed (still red) state dots on the face in the sidebar', () => {
+    const actions = makeActions();
+    const runningTopic = makeTopic('run_1', null, 0, { agent_status: 'running' });
+    const failedTopic = makeTopic('fail_1', null, 1, { agent_status: 'failed' });
+
+    const topicStore: TopicListStore = {
+      projects: [],
+      projectsLoaded: true,
+      projectsError: null,
+      group: (place) =>
+        place === null
+          ? { rows: [runningTopic, failedTopic], total: 2, hasMore: false, loading: false, loadingMore: false, error: false }
+          : { rows: [], total: 0, hasMore: false, loading: false, loadingMore: false, error: false },
+      isOpen: () => false,
+      toggle: vi.fn(),
+      loadMore: vi.fn(),
+      reload: vi.fn(),
+      move: vi.fn().mockResolvedValue('moved'),
+    };
+
+    render(
+      <UnsavedChangesContext.Provider value={UNSAVED_CHANGES_OK}>
+        <InstanceAuthorizationContext.Provider
+          value={{
+            remote: false,
+            instanceKind: null,
+            instanceRole: 'owner',
+            capabilities: OWNER_INSTANCE_CAPABILITIES,
+            topicList: true,
+          }}
+        >
+          <WorkbenchProjectsActionsContext.Provider value={actions}>
+            <TopicListContext.Provider value={topicStore}>
+              <TopicUnreadContext.Provider value={makeUnread({})}>
+                <MemoryRouter initialEntries={['/']}>
+                  <SidebarTopics />
+                </MemoryRouter>
+              </TopicUnreadContext.Provider>
+            </TopicListContext.Provider>
+          </WorkbenchProjectsActionsContext.Provider>
+        </InstanceAuthorizationContext.Provider>
+      </UnsavedChangesContext.Provider>,
+    );
+
+    const runRow = document.querySelector('[data-topic="run_1"]') as HTMLElement;
+    const failRow = document.querySelector('[data-topic="fail_1"]') as HTMLElement;
+    expect(runRow.querySelector('[data-topic-running]')).toBeTruthy();
+    expect(runRow.querySelector('[data-topic-running] .animate-ping')).toBeTruthy();
+    expect(within(runRow).getByText('workbench.sessionStatus.running')).toBeTruthy();
+    expect(failRow.querySelector('[data-topic-failed]')).toBeTruthy();
+    expect(failRow.querySelector('[data-topic-failed] .animate-ping')).toBeNull();
+    expect(within(failRow).getByText('workbench.sessionStatus.failed')).toBeTruthy();
+  });
+});
