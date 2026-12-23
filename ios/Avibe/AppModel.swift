@@ -1269,16 +1269,16 @@ final class AppModel: ObservableObject {
         handlePushTap(PushNotificationTap(accountID: notice.accountID, instanceOrigin: notice.instanceOrigin, url: "/"))
         let deadline = ContinuousClock.now.advanced(by: deviceRequestTapOpenWait)
         Task { @MainActor [weak self] in
-            // Health's decision needs its instance open; a schedule's does not,
-            // but the person asked to go there, so it is waited for (a while).
-            while let self, self.openDeviceInstanceID != notice.instanceID, ContinuousClock.now < deadline {
-                try? await Task.sleep(for: .milliseconds(200))
-            }
             // This tap's own open is one request; a second one is newer.
             let current: @MainActor () -> Bool = { [weak self] in
                 self?.openDeviceInstanceID == notice.instanceID && (self?.instanceOpenRequest ?? Int.max) <= before + 1
             }
-            guard let self, current() else { return }
+            while let self, self.instanceOpenRequest <= before + 1, ContinuousClock.now < deadline {
+                if current(), self.deviceLink.use(accountID: notice.accountID, instanceID: notice.instanceID) != nil { break }
+                try? await Task.sleep(for: .milliseconds(200))
+            }
+            guard let self, current(),
+                  self.deviceLink.use(accountID: notice.accountID, instanceID: notice.instanceID) != nil else { return }
             // Asked again when the claim is back, right before the handler gets it.
             _ = await self.deviceRequests.claimExact(
                 requestID: notice.requestID, instanceID: notice.instanceID, operation: notice.operation,

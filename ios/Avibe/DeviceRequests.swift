@@ -1631,7 +1631,9 @@ final class DeviceRequestLoop {
         }
         let route = route(link.origin)
         guard route != .unavailable else {
-            backOff(link)
+            // A local path may still be preparing; no request reached the
+            // instance. Wait without escalating the network failure count.
+            raiseFloor(link.instanceID, to: now().addingTimeInterval(1))
             return (nil, false, true)
         }
         let floor = notBefore[link.instanceID]?.version

@@ -577,7 +577,9 @@ def _persist_link(conn, owner, subject, installation, candidate_digest, now, dev
 def close_admission(conn, credential, now, *, code=None):
     """Do not ACK just because a candidate hasn't redeemed yet. Serialize closure with installation."""
     key = digest(credential)
-    record = conn.execute(select(digests).where(digests.c.digest == key)).mappings().first()
+    record = conn.execute(select(digests.c.adoption_id, digests.c.admission_hash, digests.c.state).where(
+        digests.c.digest == key,
+    )).mappings().first()
     admission_hash = digest(code) if code is not None else None
     if admission_hash is not None:
         if not record or record['adoption_id'] or record['admission_hash'] != admission_hash:
