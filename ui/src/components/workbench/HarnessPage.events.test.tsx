@@ -17,7 +17,11 @@ import { HarnessPage } from './HarnessPage';
 // stream is the only thing that wakes it: this drives the real page from a bare
 // frame rather than asserting on a stream stub that never emits.
 
-type WorkbenchEventHandlers = { onRunsUpdated?: (data: unknown) => void };
+type WorkbenchEventHandlers = {
+  onConnected?: () => void;
+  onBotsChanged?: (data: unknown) => void;
+  onRunsUpdated?: (data: unknown) => void;
+};
 
 const eventHandlers: WorkbenchEventHandlers[] = [];
 
@@ -101,7 +105,18 @@ describe('PERMISSIONS-016 HarnessPage wakes an Editor on the bare runs.updated f
     });
 
     await waitFor(() => expect(api.getHarnessBootstrap.mock.calls.length).toBeGreaterThan(before));
-    // The Agent catalog the rows are labelled from refreshes on the same signal.
-    await waitFor(() => expect(api.listVibeAgents.mock.calls.length).toBeGreaterThan(agentsBefore));
+    // Run updates coalesce into a Harness bootstrap refetch without redundantly
+    // polling the Agent catalog; reconnect and Bot/Agent catalog events own that.
+    expect(api.listVibeAgents.mock.calls.length).toBe(agentsBefore);
+
+    await act(async () => {
+      for (const handler of [...eventHandlers]) handler.onBotsChanged?.({});
+    });
+    await waitFor(() => expect(api.listVibeAgents.mock.calls.length).toBe(agentsBefore + 1));
+
+    await act(async () => {
+      for (const handler of [...eventHandlers]) handler.onConnected?.();
+    });
+    await waitFor(() => expect(api.listVibeAgents.mock.calls.length).toBe(agentsBefore + 2));
   });
 });

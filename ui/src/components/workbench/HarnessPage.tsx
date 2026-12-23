@@ -167,6 +167,8 @@ const DEFINITION_STATUS_OPTIONS = DEFINITION_STATUS_FILTERS.map((value) => ({
 type RunTypeFilter = string;
 
 const PAGE_LIMIT = 30;
+const SSE_REFRESH_DEBOUNCE_MS = 250;
+const SSE_REFRESH_MAX_WAIT_MS = 1_000;
 const EMPTY_DEFINITION_COUNTS: HarnessDefinitionCounts = {
   total: 0,
   running: 0,
@@ -361,11 +363,27 @@ export const HarnessPage: React.FC = () => {
     );
   }, [setSearchParams]);
 
-  const refresh = useCallback(async () => {
+  const sseRefreshTimerRef = useRef<number | null>(null);
+  const sseRefreshMaxTimerRef = useRef<number | null>(null);
+
+  const clearScheduledSseRefresh = useCallback(() => {
+    if (sseRefreshTimerRef.current !== null) {
+      window.clearTimeout(sseRefreshTimerRef.current);
+      sseRefreshTimerRef.current = null;
+    }
+    if (sseRefreshMaxTimerRef.current !== null) {
+      window.clearTimeout(sseRefreshMaxTimerRef.current);
+      sseRefreshMaxTimerRef.current = null;
+    }
+  }, []);
+
+  const refresh = useCallback(async (options?: { silent?: boolean }) => {
+    const silent = options?.silent === true;
+    clearScheduledSseRefresh();
     const seq = refreshSeq.current + 1;
     refreshSeq.current = seq;
     const isCurrent = () => refreshSeq.current === seq;
-    setLoading(true);
+    if (!silent) setLoading(true);
     setError(null);
     const query = debouncedSearch || undefined;
     try {
@@ -409,6 +427,7 @@ export const HarnessPage: React.FC = () => {
     }
   }, [
     api,
+    clearScheduledSseRefresh,
     tab,
     debouncedSearch,
     statusFilter,
@@ -419,6 +438,7 @@ export const HarnessPage: React.FC = () => {
     watchesPage,
     runsPage,
   ]);
+  const refreshRef = useLatestRef(refresh);
 
   useEffect(() => {
     refresh();
@@ -434,6 +454,7 @@ export const HarnessPage: React.FC = () => {
       // Harness data remains usable when the optional Agent metadata lookup fails.
     }
   }, [api]);
+  const refreshAgentsRef = useLatestRef(refreshAgents);
 
   useEffect(() => {
     void refreshAgents();
@@ -442,20 +463,40 @@ export const HarnessPage: React.FC = () => {
     };
   }, [refreshAgents]);
 
+  const scheduleSseRefresh = useCallback(() => {
+    if (sseRefreshTimerRef.current !== null) {
+      window.clearTimeout(sseRefreshTimerRef.current);
+    }
+    const flush = () => {
+      clearScheduledSseRefresh();
+      void refreshRef.current({ silent: true });
+    };
+    sseRefreshTimerRef.current = window.setTimeout(flush, SSE_REFRESH_DEBOUNCE_MS);
+    if (sseRefreshMaxTimerRef.current === null) {
+      sseRefreshMaxTimerRef.current = window.setTimeout(flush, SSE_REFRESH_MAX_WAIT_MS);
+    }
+  }, [clearScheduledSseRefresh, refreshRef]);
+
   useEffect(() => {
-    return api.connectWorkbenchEvents({
-      // A definition row changed somewhere else -- another surface, the CLI, or
-      // the scheduler retiring a schedule. The list this page shows IS that row,
-      // so it refetches; the Agent catalog is unaffected by a definition edit.
-      onDefinitionsUpdated: () => {
-        void refresh();
+    const disconnect = api.connectWorkbenchEvents({
+      // Refresh the Agent catalog on reconnect or Bot/Agent catalog changes,
+      // rather than on every run status tick.
+      onConnected: () => {
+        void refreshAgentsRef.current();
       },
-      onRunsUpdated: () => {
-        void refresh();
-        void refreshAgents();
+      onBotsChanged: () => {
+        void refreshAgentsRef.current();
       },
+      // A definition or run row changed somewhere else -- coalesce bursts into
+      // one silent refetch without flickering the loading indicator.
+      onDefinitionsUpdated: scheduleSseRefresh,
+      onRunsUpdated: scheduleSseRefresh,
     });
-  }, [api, refresh, refreshAgents]);
+    return () => {
+      disconnect();
+      clearScheduledSseRefresh();
+    };
+  }, [api, clearScheduledSseRefresh, refreshAgentsRef, scheduleSseRefresh]);
 
   const markPending = useCallback((id: string, value: boolean) => {
     setPendingMutation((prev) => {
@@ -466,7 +507,6 @@ export const HarnessPage: React.FC = () => {
     });
   }, []);
 
-  const refreshRef = useLatestRef(refresh);
   const statusFilterRef = useLatestRef(statusFilter);
   const tasksCountRef = useLatestRef(tasks.length);
   const tasksPageRef = useLatestRef(tasksPage);
