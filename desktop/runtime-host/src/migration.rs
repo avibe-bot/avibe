@@ -2358,15 +2358,15 @@ impl HostTakeoverOps {
         .unwrap_or(false)
     }
 
-    fn discovery_context(&self, checked_home: &Path) -> ScriptLauncherDiscoveryContext {
+    fn discovery_context(avibe_home: PathBuf, private_install_root: PathBuf) -> ScriptLauncherDiscoveryContext {
         let login_path = match login_shell_path() {
             LoginPath::Resolved(path) => Some(path),
             LoginPath::Inherited(_) => std::env::var_os("PATH"),
         };
         let home_dir = user_home_dir();
         ScriptLauncherDiscoveryContext {
-            avibe_home: checked_home.to_path_buf(),
-            private_install_root: self.host.private_install_root().unwrap_or_default(),
+            avibe_home,
+            private_install_root,
             autostart_plist: macos_autostart_plist_path(home_dir.as_deref()),
             candidate_launchers: vibe_executable_candidates(
                 std::env::var_os(VIBE_PATH_ENV).as_deref(),
@@ -2432,8 +2432,11 @@ impl TakeoverOps for HostTakeoverOps {
         &self,
         checked_home: &Path,
     ) -> Result<PathBuf, LauncherVerificationError> {
-        let ctx = self.discovery_context(checked_home);
-        tokio::task::spawn_blocking(move || discover_verified_script_launcher(&ctx))
+        let (home, root) = (
+            checked_home.to_path_buf(),
+            self.host.private_install_root().unwrap_or_default(),
+        );
+        tokio::task::spawn_blocking(move || discover_verified_script_launcher(&Self::discovery_context(home, root)))
             .await
             .unwrap_or(Err(LauncherVerificationError::LauncherUnverified))
     }
@@ -2444,10 +2447,14 @@ impl TakeoverOps for HostTakeoverOps {
         existing_record: Option<&HomeMigrationRecord>,
         running_script_version: Option<&str>,
     ) -> Result<ResolvedTakeoverLauncher, LauncherVerificationError> {
-        let ctx = self.discovery_context(checked_home);
+        let (home, root) = (
+            checked_home.to_path_buf(),
+            self.host.private_install_root().unwrap_or_default(),
+        );
         let existing_owned = existing_record.cloned();
         let running_ver = running_script_version.map(str::to_owned);
         tokio::task::spawn_blocking(move || {
+            let ctx = Self::discovery_context(home, root);
             discover_verified_takeover_launcher(&ctx, existing_owned.as_ref(), running_ver.as_deref())
         })
         .await
