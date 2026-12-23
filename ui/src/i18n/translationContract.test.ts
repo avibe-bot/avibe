@@ -67,12 +67,13 @@ function compilerContract(t: TFunction, key: TranslationKey) {
   const moveNotInList: string = t('errors.not_in_list');
   const moveProjectArchived: string = t('errors.move_project_archived');
   const moveFailed: string = t('errors.move_failed');
+  const moveRefused: string = t('errors.move_refused');
   // Pin TopicListOnlyKey against TOPIC_LIST_ONLY_KEYS in both directions.
   const onlyKeyFromConst: TopicListOnlyKey = '' as (typeof TOPIC_LIST_ONLY_KEYS)[number];
   const onlyKeyFromType: (typeof TOPIC_LIST_ONLY_KEYS)[number] = '' as TopicListOnlyKey;
   return [
     proxy, app, state, text, title, plural, fallback, parent, child, method,
-    moveNotInList, moveProjectArchived, moveFailed, onlyKeyFromConst, onlyKeyFromType,
+    moveNotInList, moveProjectArchived, moveFailed, moveRefused, onlyKeyFromConst, onlyKeyFromType,
   ];
 }
 void compilerContract;
@@ -178,6 +179,7 @@ describe('resource type representation and dynamic boundaries', () => {
     expect(instance.t('errors.not_in_list')).toBe(overlay.errors.not_in_list);
     expect(instance.t('errors.move_project_archived')).toBe(overlay.errors.move_project_archived);
     expect(instance.t('errors.move_failed')).toBe(overlay.errors.move_failed);
+    expect(instance.t('errors.move_refused')).toBe(overlay.errors.move_refused);
     expect(instance.t('common.save')).toBe(shipped.common.save);
     expect(instance.t('vaults.hd.wallet.lastSigned', { when: 'now', session: 'alpha' })).toBe(
       lng === 'en' ? 'Last signed now · “alpha”' : '最近签名：now · 对话「alpha」',
