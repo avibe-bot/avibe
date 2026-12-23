@@ -13,7 +13,8 @@ export { RECONNECT_LIMIT_MS };
 const FOLLOW_POLL_MS = 3000;
 export const WATCH_POLL_MS = 5000;
 // Both end by themselves: an install the Runtime never finishes reporting, or a panel that never opened.
-export const FOLLOW_LIMIT_MS = 30 * 60_000;
+export const FOLLOW_LIMIT_MS = 2 * 60 * 60_000;
+export const SILENCE_LIMIT_MS = 30 * 60_000;
 export const WATCH_LIMIT_MS = 2 * 60_000;
 /** Modest foreground idle poll for desktop-managed hosts (reads local status file, never POST check). */
 export const MANAGED_IDLE_POLL_MS = 15_000;
@@ -87,13 +88,13 @@ export function useFollowInstall(info: VersionInfo | null, onRead: (info: Versio
   const readVersion = useCoalescedVersionRead();
   const { migrating } = useServiceReadiness();
   const migratingRef = useRef(migrating);
-  const reconnectControllerRef = useRef<{ pause: () => void; resume: () => void } | null>(null);
+  const reconnectControllerRef = useRef<{ pause: () => void; resume: () => void; clear: () => void } | null>(null);
   const managed = info?.managed_by === 'desktop';
   // The install being reported, by what tells it from the next one.
   const reported = enabled && installRunning(info)
     ? info?.install?.started_at ?? info?.remote_request?.request_id ?? 'install' : null;
-  // Following one install stops after its limit (and for desktop-managed hosts, a bounded reconnect outage);
-  // another install is followed afresh. Standalone Runtimes keep the full follow limit through slow restarts.
+  // Following one install stops after its limit (or after a bounded outage without an answer);
+  // another install is followed afresh.
   const [gaveUp, setGaveUp] = useState<{ id: string; reason: 'limit' | 'outage' } | null>(null);
   const [disconnectedId, setDisconnectedId] = useState<string | null>(null);
   const timedOut = reported !== null && gaveUp?.id === reported;
@@ -114,11 +115,13 @@ export function useFollowInstall(info: VersionInfo | null, onRead: (info: Versio
   });
   // The version the followed install started from, kept until a read shows it ended.
   const started = useRef<string | null>(null);
+  const lastAnswerAtRef = useRef(0);
   const reloadReported = useRef(false);
   useEffect(() => {
     if (running && started.current === null) started.current = latest.current.info?.current ?? null;
   }, [running]);
   const resetOutage = useCallback(() => {
+    reconnectControllerRef.current?.clear();
     setDisconnectedId(null);
     setGaveUp((previous) => (previous?.reason === 'outage' ? null : previous));
   }, []);
@@ -135,6 +138,7 @@ export function useFollowInstall(info: VersionInfo | null, onRead: (info: Versio
     }
     // Ended on the version it started from: nothing changed on this page.
     if (!installRunning(fresh)) started.current = null;
+    lastAnswerAtRef.current = Date.now();
     resetOutage();
     latest.current.onRead(fresh);
   }, [resetOutage]);
@@ -146,6 +150,7 @@ export function useFollowInstall(info: VersionInfo | null, onRead: (info: Versio
   useEffect(() => {
     if (!running || reported === null) return;
     let stopped = false;
+    lastAnswerAtRef.current = Date.now();
     let timer: number | undefined;
     let reconnectTimer: number | undefined;
     let reconnectDeadline: number | undefined;
@@ -164,7 +169,7 @@ export function useFollowInstall(info: VersionInfo | null, onRead: (info: Versio
       reconnectRemainingMs = undefined;
     };
     const armReconnectTimer = (delayMs: number) => {
-      if (!managed || stopped || reconnectTimer !== undefined) return;
+      if (stopped || reconnectTimer !== undefined) return;
       reconnectDeadline = Date.now() + delayMs;
       reconnectTimer = window.setTimeout(() => {
         if (stopped) return;
@@ -176,18 +181,19 @@ export function useFollowInstall(info: VersionInfo | null, onRead: (info: Versio
       }, delayMs);
     };
     const startReconnect = () => {
-      if (!managed) return;
       if (reconnectTimer !== undefined) return;
+      const limit = managed ? RECONNECT_LIMIT_MS : Math.max(0, SILENCE_LIMIT_MS - (Date.now() - lastAnswerAtRef.current));
       if (migratingRef.current) {
         // Outage started during database migration: hold the full budget until migration ends.
-        if (reconnectRemainingMs === undefined) reconnectRemainingMs = RECONNECT_LIMIT_MS;
+        if (reconnectRemainingMs === undefined) reconnectRemainingMs = limit;
         return;
       }
-      const budget = reconnectRemainingMs ?? RECONNECT_LIMIT_MS;
+      const budget = reconnectRemainingMs ?? limit;
       reconnectRemainingMs = budget;
       armReconnectTimer(budget);
     };
     reconnectControllerRef.current = {
+      clear: clearReconnect,
       pause: () => {
         if (reconnectTimer !== undefined && reconnectDeadline !== undefined) {
           reconnectRemainingMs = Math.max(0, reconnectDeadline - Date.now());

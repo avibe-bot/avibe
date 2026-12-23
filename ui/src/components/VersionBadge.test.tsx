@@ -2276,4 +2276,151 @@ describe('Windows pip self-update block contract', () => {
       vi.useRealTimers();
     }
   });
+
+  it('remembers the Update click time across closing and reopening the panel so the slow notice shows right away', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-23T04:00:00Z'));
+    try {
+      api.getVersion.mockResolvedValueOnce({
+        current: '3.2.12',
+        latest: '3.2.13',
+        has_update: true,
+        error: null,
+        prereleases: false,
+        auto_update: true,
+        host_actions: ['check', 'prereleases', 'auto_update', 'install'],
+        build: { kind: 'package' },
+        install: null,
+      });
+      api.getConfig.mockResolvedValueOnce({ update: { auto_update: true, prereleases: false } });
+      api.doUpgrade.mockImplementationOnce(() => new Promise(() => {}));
+
+      render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+
+      const badge = screen.getByTitle('v3.2.12');
+      fireEvent.click(badge);
+      fireEvent.click(screen.getByRole('button', { name: i18n.t('update.action.update') }));
+      expect(screen.getByText(i18n.t('update.status.installing'))).toBeTruthy();
+      expect(screen.queryByText(i18n.t('update.status.installingSlow'))).toBeNull();
+
+      // Close the panel while the upgrade runs, wait 6 minutes, then reopen it.
+      fireEvent.click(badge);
+      await act(async () => { await vi.advanceTimersByTimeAsync(6 * 60_000); });
+      fireEvent.click(badge);
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      expect(screen.getByText(i18n.t('update.status.installing'))).toBeTruthy();
+      expect(screen.getByText(i18n.t('update.status.installingSlow'))).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('frees the panel buttons after 30 minutes without an answer, and resets the 30 minutes when one answer arrives', async () => {
+    vi.useFakeTimers();
+    try {
+      const base = {
+        current: '3.2.12',
+        latest: '3.2.13',
+        has_update: true,
+        error: null,
+        prereleases: false,
+        auto_update: true,
+        host_actions: ['check', 'prereleases', 'auto_update', 'install'],
+        build: { kind: 'package' as const },
+        install: null,
+      };
+      api.getConfig.mockResolvedValue({ update: { auto_update: true, prereleases: false } });
+
+      // Subcase 1: silent for 30 minutes after a cut -> slow notice stays hidden, buttons free at 30 min.
+      vi.setSystemTime(new Date('2026-12-23T04:00:00Z'));
+      const running1 = {
+        ...base,
+        install: { phase: 'installing' as const, target: '3.2.13', started_at: '2026-12-23T04:00:00Z' },
+      };
+      let calls = 0;
+      api.getVersion.mockImplementation(() => {
+        calls += 1;
+        if (calls === 1) return Promise.resolve({ ...base });
+        if (calls === 2) return Promise.resolve({ ...running1 });
+        return Promise.reject(new TypeError('Failed to fetch'));
+      });
+      api.doUpgrade.mockRejectedValueOnce(new ApiError('Upgrade request failed', 524, null));
+
+      const first = render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      fireEvent.click(screen.getByTitle('v3.2.12'));
+      fireEvent.click(screen.getByRole('button', { name: i18n.t('update.action.update') }));
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+
+      const checkButton = () => screen.getByRole('button', { name: i18n.t('update.action.check') }) as HTMLButtonElement;
+      expect(checkButton().disabled).toBe(true);
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(29 * 60_000 + 57_000); });
+      expect(checkButton().disabled).toBe(true);
+      expect(screen.queryByText(i18n.t('update.status.installingSlow'))).toBeNull();
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
+      expect(screen.getByText(i18n.t('update.status.installing'))).toBeTruthy();
+      expect(screen.queryByText(i18n.t('update.status.installingSlow'))).toBeNull();
+      expect(checkButton().disabled).toBe(false);
+      for (const sw of screen.getAllByRole('switch') as HTMLButtonElement[]) {
+        expect(sw.disabled).toBe(false);
+      }
+      // Ordinary follower must not re-lock the panel after the silence cap fired.
+      await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+      expect(checkButton().disabled).toBe(false);
+      first.unmount();
+
+      // Subcase 2: one good answer at 20 minutes clears disconnected and restarts the 30-minute clock.
+      const t0 = Date.parse('2026-12-23T05:00:00Z');
+      vi.setSystemTime(new Date(t0));
+      const running2 = {
+        ...base,
+        install: { phase: 'installing' as const, target: '3.2.13', started_at: '2026-12-23T05:00:00Z' },
+      };
+      calls = 0;
+      let midAnswered = false;
+      api.getVersion.mockImplementation(() => {
+        calls += 1;
+        if (calls === 1) return Promise.resolve({ ...base });
+        if (calls === 2) return Promise.resolve({ ...running2 });
+        if (!midAnswered && Date.now() >= t0 + 20 * 60_000) {
+          midAnswered = true;
+          return Promise.resolve({ ...running2 });
+        }
+        return Promise.reject(new TypeError('Failed to fetch'));
+      });
+      api.doUpgrade.mockRejectedValueOnce(new ApiError('Upgrade request failed', 524, null));
+
+      render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      fireEvent.click(screen.getByTitle('v3.2.12'));
+      fireEvent.click(screen.getByRole('button', { name: i18n.t('update.action.update') }));
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(19 * 60_000 + 57_000); });
+      expect(checkButton().disabled).toBe(true);
+      expect(screen.queryByText(i18n.t('update.status.installingSlow'))).toBeNull();
+
+      // Good answer at 20 minutes: clears disconnected (slow notice reappears) and resets 30-min clock.
+      await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      expect(midAnswered).toBe(true);
+      expect(screen.getByText(i18n.t('update.status.installingSlow'))).toBeTruthy();
+      expect(checkButton().disabled).toBe(true);
+
+      // Next poll fails -> slow notice hides again, and 29m57s after the 20m answer buttons stay locked.
+      await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
+      expect(screen.queryByText(i18n.t('update.status.installingSlow'))).toBeNull();
+      await act(async () => { await vi.advanceTimersByTimeAsync(29 * 60_000 + 54_000); });
+      expect(checkButton().disabled).toBe(true);
+
+      // 30 minutes after the 20-minute answer (50 minutes total): buttons are free.
+      await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
+      expect(checkButton().disabled).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

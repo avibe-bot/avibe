@@ -9519,6 +9519,7 @@
       "downloading": "Downloading the update…",
       "downloadingProgress": "Downloading the update: {{progress}}%",
       "installing": "Installing the update…",
+      "installingSlow": "This is taking longer than usual. The network may be slow or blocked. Avibe keeps trying, and your current version keeps working.",
       "restarting": "Restarting Avibe…",
       "restartingHost": "The computer running Avibe is restarting it. Reconnecting automatically…",
       "restartBlocked": "The new version is installed, but Avibe couldn't restart by itself. Restart Avibe to finish the update.",
