@@ -1,6 +1,6 @@
 import type { TFunction } from 'i18next';
 import type { TranslationKey } from '@/i18n/types';
-import { lazy, memo, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   AlertTriangle,
@@ -33,7 +33,8 @@ import { Dialog, DialogContent } from '../ui/dialog';
 import { Skeleton, SkeletonShimmer } from '../ui/skeleton';
 import { copyTextToClipboard } from '../../lib/utils';
 import { bindCitations } from '../../lib/citations';
-import { ITEM_FOR_ATTRIBUTE, ITEM_KEY_ATTRIBUTE, registerRevealNode, REVEAL_ATTRIBUTE, SUMMARY_FRAME_ATTRIBUTE, SUMMARY_HEAD_ATTRIBUTE, WORKING_ATTRIBUTE, type DepartureKind } from '../../lib/transcriptMotion';
+import { BeforeCommit, ITEM_FOR_ATTRIBUTE, ITEM_KEY_ATTRIBUTE, registerRevealNode, REVEAL_ATTRIBUTE, SUMMARY_FRAME_ATTRIBUTE, SUMMARY_HEAD_ATTRIBUTE, WORKING_ATTRIBUTE, type DepartureKind } from '../../lib/transcriptMotion';
+import { useLatestRef } from '../../lib/useLatestRef';
 import { canAnimate, motionTiming, useDisclosure } from '../../lib/motion';
 import {
   filterActivityRows,
@@ -496,6 +497,8 @@ export const ActivityCard = memo(function ActivityCard({
   onDisableActivity,
   statusLabel,
   onDepart,
+  onBeforeLiveRowsCommit,
+  onAfterLiveRowsCommit,
 }: {
   liveStore?: LiveActivityStore;
   rows?: ActivityRow[];
@@ -508,6 +511,10 @@ export const ActivityCard = memo(function ActivityCard({
   statusLabel?: string | null;
   /** Told when the card leaves the transcript, while it is still in the document (lib/transcriptMotion). */
   onDepart?: (node: HTMLElement, kind: DepartureKind) => void;
+  /** Optional M1 glide bridge: capture transcript row positions before a live-store row commit grows the card. */
+  onBeforeLiveRowsCommit?: () => void;
+  /** Optional M1 glide bridge: pin + glide transcript rows after a captured live-store row commit. */
+  onAfterLiveRowsCommit?: () => void;
 }) {
   const { t } = useTranslation();
   const storeSnapshot = useSyncExternalStore(
@@ -535,6 +542,38 @@ export const ActivityCard = memo(function ActivityCard({
   const compactBodyRef = useRef<HTMLDivElement>(null);
   const compactContentRef = useRef<HTMLDivElement>(null);
   const [compactAtCap, setCompactAtCap] = useState(false);
+  const compactAtCapRef = useRef(false);
+  const liveMotionPendingRef = useRef(false);
+  const liveMotionBridgeRef = useLatestRef({
+    fullPresent: full.present,
+    onBefore: onBeforeLiveRowsCommit,
+    onAfter: onAfterLiveRowsCommit,
+  });
+  const handleBeforeLiveRowsCommit = useCallback(() => {
+    const { fullPresent, onBefore } = liveMotionBridgeRef.current;
+    if (!onBefore) {
+      liveMotionPendingRef.current = false;
+      return;
+    }
+    const atCap = fullPresent
+      ? Boolean(
+          scrollRef.current
+          && scrollRef.current.clientHeight > 0
+          && scrollRef.current.scrollHeight > scrollRef.current.clientHeight + 1,
+        )
+      : compactAtCapRef.current;
+    if (atCap) {
+      liveMotionPendingRef.current = false;
+      return;
+    }
+    liveMotionPendingRef.current = true;
+    onBefore();
+  }, [liveMotionBridgeRef]);
+  useLayoutEffect(() => {
+    if (!liveMotionPendingRef.current) return;
+    liveMotionPendingRef.current = false;
+    liveMotionBridgeRef.current.onAfter?.();
+  }, [rows, liveMotionBridgeRef]);
 
   // Auto-follow the tail in the expanded scroller unless the reader scrolled up.
   useEffect(() => {
@@ -555,13 +594,16 @@ export const ActivityCard = memo(function ActivityCard({
     if (!el) return;
     const measure = () => {
       if (el.clientHeight <= 0) {
+        compactAtCapRef.current = false;
         setCompactAtCap(false);
         return;
       }
       const style = getComputedStyle(el);
       const padY = (parseFloat(style.paddingTop) || 0) + (parseFloat(style.paddingBottom) || 0);
       const contentClipped = content ? content.offsetHeight + padY > el.clientHeight + 1 : false;
-      setCompactAtCap(el.scrollHeight > el.clientHeight + 1 || contentClipped);
+      const clipped = el.scrollHeight > el.clientHeight + 1 || contentClipped;
+      compactAtCapRef.current = clipped;
+      setCompactAtCap(clipped);
     };
     measure();
     const observer = new ResizeObserver(measure);
@@ -577,6 +619,9 @@ export const ActivityCard = memo(function ActivityCard({
       {...{ [ITEM_KEY_ATTRIBUTE]: 'activity-live', [WORKING_ATTRIBUTE]: '' }}
       className="flex w-full justify-start"
     >
+      {liveStore && onBeforeLiveRowsCommit && (
+        <BeforeCommit onBefore={handleBeforeLiveRowsCommit} token={rows} />
+      )}
       <div className="flex w-full max-w-[min(92%,860px)] flex-col overflow-hidden rounded-2xl rounded-tl-md border border-mint/25 bg-background">
         {/* Header — the label/clock region toggles compact ↔ expanded; the eye pill
             (B) is a sibling button (never nested) that flips tool-row visibility. */}

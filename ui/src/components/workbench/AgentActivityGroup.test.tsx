@@ -436,4 +436,101 @@ describe('ActivityCard compact top fade mask', () => {
     });
     expect(screen.getByText('store-step-2')).toBeTruthy();
   });
+
+  it('invokes live-row motion capture/afterCommit while growing and skips once capped', () => {
+    const callbacks = new Set<ResizeObserverCallback>();
+    class FakeResizeObserver implements ResizeObserver {
+      private readonly cb: ResizeObserverCallback;
+      constructor(cb: ResizeObserverCallback) {
+        this.cb = cb;
+        callbacks.add(cb);
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {
+        callbacks.delete(this.cb);
+      }
+    }
+    vi.stubGlobal('ResizeObserver', FakeResizeObserver);
+
+    const store = createLiveActivityStore();
+    const row = (n: number) => ({
+      id: `m1-row-${n}`,
+      kind: 'assistant' as const,
+      text: `m1-step-${n}`,
+      created_at: `2026-11-30T00:00:0${n}Z`,
+    });
+    store.update([row(1)], Date.now());
+
+    const onBefore = vi.fn();
+    const onAfter = vi.fn();
+    const { container, rerender } = render(
+      <ActivityCard
+        liveStore={store}
+        expanded={false}
+        onToggleExpanded={vi.fn()}
+        showToolCalls
+        onToggleTools={vi.fn()}
+        onBeforeLiveRowsCommit={onBefore}
+        onAfterLiveRowsCommit={onAfter}
+      />,
+    );
+
+    // Initial mount must not double-trigger the live-row motion bridge.
+    expect(onBefore).toHaveBeenCalledTimes(0);
+    expect(onAfter).toHaveBeenCalledTimes(0);
+
+    // Compact mode below cap: new live row triggers capture + afterCommit for M1 glide.
+    act(() => {
+      store.update([row(1), row(2)], Date.now());
+    });
+    expect(onBefore).toHaveBeenCalledTimes(1);
+    expect(onAfter).toHaveBeenCalledTimes(1);
+
+    // Once compact viewport hits COMPACT_CAP_PX (clipped), subsequent live ticks skip motion.
+    const body = container.querySelector<HTMLElement>('[data-transcript-key="activity-live"] > div > div:nth-child(2)')!;
+    const content = body.firstElementChild as HTMLElement;
+    Object.defineProperty(body, 'clientHeight', { configurable: true, value: 110 });
+    Object.defineProperty(body, 'scrollHeight', { configurable: true, value: 160 });
+    Object.defineProperty(content, 'offsetHeight', { configurable: true, value: 160 });
+    act(() => {
+      for (const cb of callbacks) cb([], {} as ResizeObserver);
+    });
+
+    act(() => {
+      store.update([row(1), row(2), row(3)], Date.now());
+    });
+    expect(onBefore).toHaveBeenCalledTimes(1);
+    expect(onAfter).toHaveBeenCalledTimes(1);
+
+    // Expanded mode: triggers glide while below 40vh cap, then skips once overflowing.
+    rerender(
+      <ActivityCard
+        liveStore={store}
+        expanded
+        onToggleExpanded={vi.fn()}
+        showToolCalls
+        onToggleTools={vi.fn()}
+        onBeforeLiveRowsCommit={onBefore}
+        onAfterLiveRowsCommit={onAfter}
+      />,
+    );
+    const scroller = container.querySelector<HTMLElement>('.overflow-y-auto')!;
+    let scrollerScrollHeight = 120;
+    Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 300 });
+    Object.defineProperty(scroller, 'scrollHeight', { configurable: true, get: () => scrollerScrollHeight });
+
+    act(() => {
+      store.update([row(1), row(2), row(3), row(4)], Date.now());
+    });
+    expect(onBefore).toHaveBeenCalledTimes(2);
+    expect(onAfter).toHaveBeenCalledTimes(2);
+
+    scrollerScrollHeight = 450;
+    act(() => {
+      store.update([row(1), row(2), row(3), row(4), row(5)], Date.now());
+    });
+    expect(onBefore).toHaveBeenCalledTimes(2);
+    expect(onAfter).toHaveBeenCalledTimes(2);
+  });
 });

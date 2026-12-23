@@ -23,6 +23,8 @@ import { AgentRoutePicker } from './AgentRoutePicker';
 import { findInChatShortcutLabel } from './chatShortcuts';
 import { ChatSessionActionMenu, type SessionActionDescriptor } from './sessionActions';
 import { lazyPage } from '../../lib/lazyPage';
+import { isChunkLoadError } from '../../lib/chunkLoadError';
+import { useLatestRef } from '../../lib/useLatestRef';
 import { ErrorBoundary } from '../ui/error-boundary';
 import { ShowPageLaunchControl } from './ShowPageLaunchControl';
 import type { AnnotationBridge } from './useShowPageAnnotation';
@@ -49,6 +51,22 @@ const preloadShowPageControls = () => {
   void LazyShowPageShareControl.preload().catch(() => {});
   void LazyShowPageAnnotateControl.preload().catch(() => {});
 };
+
+// Reserve the exact size-7 trigger footprint while lazy Show Page header controls
+// resolve so reopening directly into Show Page mode never shifts the launch button.
+const LAZY_HEADER_CONTROL_FALLBACK = <span className="inline-block size-7 shrink-0" aria-hidden="true" />;
+
+function LazyHeaderControlFailed({ error }: { error: unknown }) {
+  const { t } = useTranslation();
+  const { showToast } = useToast();
+  const key = isChunkLoadError(error) ? 'errorBoundary.chunkLoadBody' as const : 'errorBoundary.body' as const;
+  const latest = useLatestRef({ showToast, t, key });
+  useEffect(() => {
+    const { showToast: toast, t: translate, key: messageKey } = latest.current;
+    toast(translate(messageKey), 'error');
+  }, [latest]);
+  return null;
+}
 
 export interface ComposeProps {
   composerRef: React.Ref<ComposerHandle>;
@@ -311,13 +329,15 @@ export interface ChatHeaderBarProps {
   onOpenContextRewrite?: () => void;
   /** Open the reset-conversation confirmation for a Bot's permanent Session. */
   onResetConversation?: () => void;
+  /** Preload dormant dialogs opened from the `⋯` session menu on hover/focus. */
+  onPreloadSessionDialogs?: () => void;
   // Lets the menu's Rename row focus the title field that already lives here.
   titleFieldRef?: React.Ref<TitleFieldHandle>;
 }
 
 // Exported for the read-only regression test (ChatArchivedReadOnly.test.tsx),
 // which renders the header alone rather than mounting the whole page.
-export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defaultAgentName, onPatch, onBack, showPageMode, showPageBusy, onToggleShowPage, onPrepareShowPageLaunch, onShowPageVisibilityChange, onShareOpenChange, annotation, onAnnotateOpenChange, readOnlyReason, writable = readOnlyReason === null, showPageAccess = null, canOpenShowPage = true, canManageShowPage = true, canReadShowPageDetail = writable, canManageInstance = false, canPinToDock = false, sessionActions, onOpenFind, onOpenRestorePoints, onOpenContextRewrite, onResetConversation, titleFieldRef }: ChatHeaderBarProps) {
+export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defaultAgentName, onPatch, onBack, showPageMode, showPageBusy, onToggleShowPage, onPrepareShowPageLaunch, onShowPageVisibilityChange, onShareOpenChange, annotation, onAnnotateOpenChange, readOnlyReason, writable = readOnlyReason === null, showPageAccess = null, canOpenShowPage = true, canManageShowPage = true, canReadShowPageDetail = writable, canManageInstance = false, canPinToDock = false, sessionActions, onOpenFind, onOpenRestorePoints, onOpenContextRewrite, onResetConversation, onPreloadSessionDialogs, titleFieldRef }: ChatHeaderBarProps) {
   const { t } = useTranslation();
   // A Bot's conversation (docs/plans/bots.md D5) shows the Bot — avatar and display
   // name, on a phone also the switch to the other Bots (BotConversationTitle) — in
@@ -481,6 +501,7 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
             actions={headerSessionActions}
             label={t('workbench.sessionActions')}
             viewport="wide"
+            onTriggerIntent={onPreloadSessionDialogs}
           />
         )}
         {!showPageMode && session.context_edited === true && (
@@ -539,8 +560,8 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
             onFocus={showLaunchControl && !showPageMode ? preloadShowPageControls : undefined}
           >
             {showPageActions.annotate && writable && (
-              <ErrorBoundary variant="inline" fallback={() => null}>
-                <Suspense fallback={null}>
+              <ErrorBoundary variant="inline" fallback={({ error }) => <LazyHeaderControlFailed error={error} />}>
+                <Suspense fallback={LAZY_HEADER_CONTROL_FALLBACK}>
                   <LazyShowPageAnnotateControl
                     state={annotation.state}
                     onEnable={annotation.enable}
@@ -562,8 +583,8 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
               />
             )}
             {showShareControl && (
-              <ErrorBoundary key={session.id} variant="inline" fallback={() => null}>
-                <Suspense fallback={null}>
+              <ErrorBoundary key={session.id} variant="inline" fallback={({ error }) => <LazyHeaderControlFailed error={error} />}>
+                <Suspense fallback={LAZY_HEADER_CONTROL_FALLBACK}>
                   <LazyShowPageShareControl
                     sessionId={session.id}
                     showRoute={showPagePrivatePath(session.id)}
@@ -582,6 +603,7 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
                 actions={headerSessionActions}
                 label={t('workbench.sessionActions')}
                 viewport="compact"
+                onTriggerIntent={onPreloadSessionDialogs}
               />
             )}
           </div>

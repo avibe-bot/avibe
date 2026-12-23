@@ -271,7 +271,9 @@ export const ChatSessionActionMenu: React.FC<{
   label: string;
   /** ``compact``: the mobile bar (below ``md``). ``wide``: desktop, beside the title. */
   viewport: 'compact' | 'wide';
-}> = ({ actions, label, viewport }) => {
+  /** Optional warm-up callback triggered on hover/focus of the `⋯` menu trigger. */
+  onTriggerIntent?: () => void;
+}> = ({ actions, label, viewport, onTriggerIntent }) => {
   const [open, setOpen] = useState(false);
   const compact = viewport === 'compact';
   const visibleActions = compact ? mobileChatSessionActions(actions) : chatHeaderSessionActions(actions);
@@ -282,7 +284,13 @@ export const ChatSessionActionMenu: React.FC<{
     <div className={compact ? 'md:hidden' : '-ml-1.5 hidden shrink-0 md:block'}>
       <Popover open={open} onOpenChange={setOpen}>
         <PopoverTrigger asChild>
-          <SessionActionsTrigger label={label} open={open} variant="bar" />
+          <SessionActionsTrigger
+            label={label}
+            open={open}
+            variant="bar"
+            onMouseEnter={onTriggerIntent}
+            onFocus={onTriggerIntent}
+          />
         </PopoverTrigger>
         <SessionActionMenuContent
           actions={visibleActions}

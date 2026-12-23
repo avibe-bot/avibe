@@ -2,7 +2,8 @@
 import 'fake-indexeddb/auto';
 import './ChatPage.duplicateKeyGuard';
 
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { useEffect, type ComponentProps } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 
@@ -78,6 +79,11 @@ const mocks = vi.hoisted(() => ({
   displayName: (bot: Bot) => bot.display_name || 'Vibey',
   openProfile: vi.fn(),
   setHideDetails: vi.fn().mockResolvedValue(true),
+  resetDialog: {
+    mounts: 0,
+    unmounts: 0,
+    openStates: [] as boolean[],
+  },
 }));
 
 vi.mock('react-i18next', () => ({
@@ -159,6 +165,24 @@ vi.mock('./Composer', () => ({
     );
   },
 }));
+
+vi.mock('./ResetConversationDialog', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./ResetConversationDialog')>();
+  function TrackedResetConversationDialog(props: ComponentProps<typeof actual.ResetConversationDialog>) {
+    mocks.resetDialog.openStates.push(props.open);
+    useEffect(() => {
+      mocks.resetDialog.mounts += 1;
+      return () => {
+        mocks.resetDialog.unmounts += 1;
+      };
+    }, []);
+    return <actual.ResetConversationDialog {...props} />;
+  }
+  return {
+    ...actual,
+    ResetConversationDialog: TrackedResetConversationDialog,
+  };
+});
 
 import { ChatPage } from './ChatPage';
 
@@ -386,6 +410,9 @@ beforeEach(async () => {
   vi.clearAllMocks();
   mocks.composer = null;
   mocks.events = null;
+  mocks.resetDialog.mounts = 0;
+  mocks.resetDialog.unmounts = 0;
+  mocks.resetDialog.openStates = [];
   mocks.api.waitForAgentActivityConfigMutations.mockResolvedValue(undefined);
   mocks.api.getCachedSessionDraft.mockReturnValue(null);
   mocks.api.getWorkbenchPrefs.mockResolvedValue({ ok: true, background_work_banner_enabled: true });
@@ -478,5 +505,34 @@ describe('Bot conversation capabilities (reads only, reads and chats, owner)', (
     expect(screen.getByText('bots.conversation.editProfile')).toBeTruthy();
     expect(screen.getByText('bots.conversation.hideDetails')).toBeTruthy();
     expect(screen.getByText('bots.conversation.reset')).toBeTruthy();
+  });
+
+  it('owner: keeps ResetConversationDialog dormant until opened and mounted with open=false on close for Radix exit animation', async () => {
+    setupCapability('owner', true);
+    renderBotChat();
+
+    await screen.findByText('依赖审计已完成，无高危项。');
+    // Dormant before first open: lazy dialog is not mounted.
+    expect(mocks.resetDialog.mounts).toBe(0);
+
+    // Hover/focus on the ⋯ trigger preloads without mounting the dialog.
+    const menuTrigger = screen.getAllByRole('button', { name: 'workbench.sessionActions' })[0];
+    fireEvent.mouseEnter(menuTrigger);
+    expect(mocks.resetDialog.mounts).toBe(0);
+
+    fireEvent.click(menuTrigger);
+    fireEvent.click(await screen.findByText('bots.conversation.reset'));
+
+    const cancelButton = await screen.findByRole('button', { name: 'common.cancel' });
+    expect(mocks.resetDialog.mounts).toBe(1);
+    expect(mocks.resetDialog.unmounts).toBe(0);
+    expect(mocks.resetDialog.openStates[mocks.resetDialog.openStates.length - 1]).toBe(true);
+
+    // Closing via Cancel flips open=false while keeping the dialog mounted so Radix plays its M6 exit.
+    fireEvent.click(cancelButton);
+    await waitFor(() => {
+      expect(mocks.resetDialog.openStates[mocks.resetDialog.openStates.length - 1]).toBe(false);
+    });
+    expect(mocks.resetDialog.unmounts).toBe(0);
   });
 });

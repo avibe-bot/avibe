@@ -125,6 +125,19 @@ const LazyRestorePointReturnToast = lazyPage(() =>
   import('./RestorePointReturnConfirm').then((module) => module.RestorePointReturnToast),
 );
 
+const preloadResetConversationDialog = () => {
+  LazyResetConversationDialog.reset();
+  void LazyResetConversationDialog.preload().catch(() => {});
+};
+const preloadRestorePointsPanel = () => {
+  LazyRestorePointsPanel.reset();
+  void LazyRestorePointsPanel.preload().catch(() => {});
+};
+const preloadSessionDialogsBoth = () => {
+  preloadResetConversationDialog();
+  preloadRestorePointsPanel();
+};
+
 // While a turn is in flight, reconcile the working/Stop state against the
 // controller on this cadence (the backend ``GET /turn-state`` is authoritative).
 // This recovers a DROPPED ``turn.end`` without ever killing a live turn on a
@@ -972,10 +985,14 @@ export const ChatPage: React.FC = () => {
   // once the card is mounted). The ref is updated synchronously so same-tick
   // reads (generation, settled) are current.
   const dispatchLive = useCallback((event: LiveActivityEvent) => {
+    const prevHasLiveRows = liveStateRef.current.rows.length > 0;
     const next = liveActivityReducer(liveStateRef.current, event);
     liveStateRef.current = next;
     liveActivityStore.update(next.rows, next.startedAt);
-    setHasLiveRows(next.rows.length > 0);
+    const nextHasLiveRows = next.rows.length > 0;
+    if (nextHasLiveRows !== prevHasLiveRows) {
+      setHasLiveRows(nextHasLiveRows);
+    }
   }, [liveActivityStore]);
   // Lifecycle guards for ``syncTurnState``'s clear-on-idle (Codex P2):
   //  - ``turnEpochRef`` fences lifecycle changes and confirmed live state.
@@ -4498,6 +4515,9 @@ export const ChatPage: React.FC = () => {
     ? botDisplayName(conversationBot)
     : botConversation ? session?.title?.trim() || t('bots.mainDefaultName') : null;
   const [resetDialogSessionId, setResetDialogSessionId] = useState<string | null>(null);
+  // Keep LazyResetConversationDialog mounted once opened so Radix plays its M6
+  // exit animation on close instead of unmounting in the same commit.
+  const [resetDialogMounted, setResetDialogMounted] = useState(false);
   const [resetBusy, setResetBusy] = useState(false);
   const [resetError, setResetError] = useState<{ sessionId: string; message: string } | null>(null);
   const [unsupportedResetSessionIds, setUnsupportedResetSessionIds] = useState<Set<string>>(() => new Set());
@@ -4517,6 +4537,7 @@ export const ChatPage: React.FC = () => {
   const openResetDialog = useCallback(() => {
     if (!loadedSessionId) return;
     setResetError(null);
+    setResetDialogMounted(true);
     setResetDialogSessionId(loadedSessionId);
   }, [loadedSessionId]);
   const openContextRewrite = useCallback(() => {
@@ -4937,6 +4958,15 @@ export const ChatPage: React.FC = () => {
           onOpenRestorePoints={canUseRestorePoints ? openRestorePoints : undefined}
           onOpenContextRewrite={canUseContextRewrite ? openContextRewrite : undefined}
           onResetConversation={canResetConversation ? openResetDialog : undefined}
+          onPreloadSessionDialogs={
+            canResetConversation && canUseRestorePoints
+              ? preloadSessionDialogsBoth
+              : canResetConversation
+                ? preloadResetConversationDialog
+                : canUseRestorePoints
+                  ? preloadRestorePointsPanel
+                  : undefined
+          }
           titleFieldRef={titleFieldRef}
         />
 
@@ -5136,8 +5166,14 @@ export const ChatPage: React.FC = () => {
       {/* Archive confirm — mounted at the chat surface (not inside the header's
           popover) so the ⌘⇧D chord can open it in Show Page mode too. */}
       {sessionArchiveDialog}
-      {conversationBotName && resetDialogOpen && (
-        <LazyDialog onFailed={() => { LazyResetConversationDialog.reset(); handleResetDialogOpenChange(false); }}>
+      {conversationBotName && (resetDialogMounted || resetDialogOpen) && (
+        <LazyDialog
+          onFailed={() => {
+            LazyResetConversationDialog.reset();
+            setResetDialogMounted(false);
+            handleResetDialogOpenChange(false);
+          }}
+        >
           <LazyResetConversationDialog
             open={resetDialogOpen}
             onOpenChange={handleResetDialogOpenChange}

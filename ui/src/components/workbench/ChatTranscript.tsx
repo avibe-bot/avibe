@@ -23,6 +23,7 @@ import { findFoldedNoticeId, groupNoticeRuns, stableNoticeGroupKeys } from '../.
 import { prefersReducedMotion } from '../../lib/motion';
 import { anchorForTouched, pickScrollAnchor, resolveScrollAnchor, topInContent, type ScrollAnchor } from '../../lib/transcriptScrollAnchor';
 import { BeforeCommit, useTranscriptMotion } from '../../lib/transcriptMotion';
+import { useLatestRef } from '../../lib/useLatestRef';
 import { isMessageRowOffloadEligible, TAIL_KEEP_MOUNTED_COUNT, useTranscriptRowOffload } from './useTranscriptRowOffload';
 import { UnreadDivider, UnreadJumpChip } from './ChatUnreadIndicator';
 import type { ActiveFindMatch } from '../../lib/chatFind';
@@ -1990,6 +1991,29 @@ export const Transcript = memo(function Transcript({
   // jumps or a skeleton hands over, which bring their own.
   const { afterCommit } = motion;
   const motionStill = Boolean(jumpTarget) || Boolean(unreadJumpTarget) || skeleton || rowHandover !== undefined;
+  const liveMotionRef = useLatestRef({
+    capture: motion.capture,
+    pinnedRef,
+    restoreScrollPosition,
+    afterCommit,
+    isLiveMessage,
+    motionStill,
+  });
+  const handleBeforeLiveActivityCommit = useCallback(() => {
+    liveMotionRef.current.capture();
+  }, [liveMotionRef]);
+  const handleAfterLiveActivityCommit = useCallback(() => {
+    const {
+      pinnedRef: pinned,
+      restoreScrollPosition: restore,
+      afterCommit: finish,
+      isLiveMessage: live,
+      motionStill: still,
+    } = liveMotionRef.current;
+    if (pinned.current) restore();
+    finish(live, still);
+    if (!pinned.current) restore();
+  }, [liveMotionRef]);
   useLayoutEffect(() => {
     afterCommit(isLiveMessage, motionStill);
   }, [contentCommitToken, afterCommit, isLiveMessage, motionStill]);
@@ -2313,6 +2337,8 @@ export const Transcript = memo(function Transcript({
             <ActivityCard
               key="activity-live"
               onDepart={motion.depart}
+              onBeforeLiveRowsCommit={handleBeforeLiveActivityCommit}
+              onAfterLiveRowsCommit={handleAfterLiveActivityCommit}
               liveStore={activity.liveStore}
               rows={activity.liveRows}
               startedAtMs={activity.liveStartedAt}
