@@ -36,19 +36,22 @@ const pick = <T,>(zh: T, en: T): T => (isEn ? en : zh);
 
 // ----- The case: this Avibe's release Bot writes with the QA Bot of another Avibe about a release -----
 
-const ADDRESS = 'qa@harbor.avibe.email';
+// The Bot writes to one Bot over there; the question is about that Avibe (a sealed letter does not say
+// which of its Bots wrote), so the card names the Avibe's address, without a Bot.
+const PEER = 'qa@harbor.avibe.email';
+const ADDRESS = 'harbor.avibe.email';
 const release = bot('release', pick('发布负责人', 'Release lead'), pick('版本发布与验收', 'Releases and sign-off'), { kind: 'emoji', emoji: '🚀', hue: 262 });
 const bots = [mainBot, release];
 const ID = release.session_id;
 
 const says = (id: string, author: 'user' | 'agent', zh: string, en: string, minutesAgo: number) => message(ID, id, author, pick(zh, en), minutesAgo);
 const held = pick(
-  `给 ${ADDRESS} 的第二封信还没发出去，要你先确认还是不是原来的对方，信等着你的回答。`,
-  `My second letter to ${ADDRESS} has not been sent. You are asked first whether it is still the same correspondent; the letter waits for your answer.`,
+  `给 ${PEER} 的第二封信还没发出去，要你先确认还是不是原来的对方，信等着你的回答。`,
+  `My second letter to ${PEER} has not been sent. You are asked first whether it is still the same correspondent; the letter waits for your answer.`,
 );
 const transcript: WorkbenchMessage[] = [
   says('m1', 'user', '候选版的 Windows 安装包，让 harbor 那边的 QA 再验一遍，过了就发。', "Have the QA on harbor check the candidate's Windows installer once more. Ship when it passes.", 20 * 60),
-  says('m2', 'agent', `已经写信给 ${ADDRESS}，附了安装包的校验值。回信到了我告诉你。`, `I wrote to ${ADDRESS} with the installer's checksums. I'll tell you when the answer is in.`, 20 * 60 - 1),
+  says('m2', 'agent', `已经写信给 ${PEER}，附了安装包的校验值。回信到了我告诉你。`, `I wrote to ${PEER} with the installer's checksums. I'll tell you when the answer is in.`, 20 * 60 - 1),
   says('m3', 'agent', held, held, 12),
 ];
 
