@@ -156,7 +156,11 @@ export function TopicsHome({
 
   const handleReorderProjects = useCallback(
     async (order: string[], expectedOrder: string[]) => {
-      await reorderProjects(order, expectedOrder);
+      const pending = reorderProjects(order, expectedOrder);
+      // Provider applies the reordered Projects optimistically at once; commit immediately
+      // so the drop does not snap back, then again on settle to cover a server refusal.
+      hold.commitOwnAction({ projectOrder: true });
+      await pending;
       hold.commitOwnAction({ projectOrder: true });
     },
     [hold, reorderProjects],
