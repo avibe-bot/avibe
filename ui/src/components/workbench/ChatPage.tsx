@@ -39,7 +39,7 @@ import { canMarkConversationRead, usePageActive, usePagePresented } from '../../
 import { useRouteSurfaceActive, useRouteSurfaceWindowEvent } from '../../lib/routeSurfaceActivity';
 import { useIsDesktop } from '../../lib/useIsDesktop';
 import { loadVoiceContext, voiceContextFromMessages, type VoiceContextSource } from '../../lib/voiceContext';
-import { needsHarnessProvenanceReconcile } from '../../lib/chatTrigger';
+import { isRetryInput, needsHarnessProvenanceReconcile } from '../../lib/chatTrigger';
 import type { FailureRetryOptions } from './FailureRetry';
 import { ResetConversationDialog } from './ResetConversationDialog';
 import { RestorePointsPanel } from './RestorePointsPanel';
@@ -4495,7 +4495,7 @@ export const ChatPage: React.FC = () => {
   // change: Send now still acts on the real queue head.
   const shownQueueRows = useMemo(() => {
     if (stripRows.length === 0) return EMPTY_QUEUE_ROWS;
-    const strip = stripRows.filter((row) => !isSendingRow(row));
+    const strip = stripRows.filter((row) => !isSendingRow(row) && !isRetryInput(row));
     const visible = details.harnessMessages
       ? strip
       : strip.filter((row) => chatRowKind(row).kind !== 'harness');
