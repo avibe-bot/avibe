@@ -345,9 +345,10 @@ describe('what the reader does to a topic', () => {
 
   it('a row read on its own neither puts it back where it stood nor undoes a rename', async () => {
     const reads: ((value: unknown) => void)[] = [];
-    const { server, page } = await openedPage((put) => { many(put, 2, 'a'); put.chats.get('a002')!.native = null; }, {
+    const { server, page } = await openedPage((put) => { many(put, 2, 'a'); for (const chat of put.chats.values()) chat.native = null; }, {
       more: { getSession: vi.fn(() => new Promise((resolve) => { reads.push(resolve); })) },
     });
+    act(server.answer('a002', 80, 'its words'));
     const early = sessionOf(server.chats.get('a002')!);
     act(() => server.tell((to) => to.onTurnEnd?.({ session_id: 'a002' })));
     act(server.movedElsewhere('a002', null));
@@ -357,7 +358,17 @@ describe('what the reader does to a topic', () => {
     // It is asked again, and even that answer may be from before the move.
     await act(async () => { reads[1]({ ...early, title: 'Renamed', native_session_id: 'bound' }); });
     expect(page.list.group(null).rows).toMatchObject([{ id: 'a002', project_id: null, title: 'Renamed', native_session_id: 'bound' }]);
+    // Such a read knows nothing of the row's words and time, and takes none away.
+    expect(page.list.group(null).rows).toMatchObject([{ sentence: { text: 'its words' }, sorted_at: at(80) }]);
     expect(ids(page, 'a')).toEqual(['a001']);
+
+    // Nor does it bring back what a list read since then has corrected.
+    act(() => server.tell((to) => to.onTurnEnd?.({ session_id: 'a001' })));
+    server.chats.get('a001')!.title = 'Renamed in a gap';
+    act(() => server.tell((to) => to.onConnected?.()));
+    await pass();
+    await act(async () => { reads[2]?.({ ...sessionOf(server.chats.get('a001')!), title: 'Topic a001' }); });
+    expect(page.list.group('a').rows![0].title).toBe('Renamed in a gap');
   });
 });
 
@@ -415,6 +426,61 @@ describe('the list comes back', () => {
     expect(ids(page, 'b')).toEqual(['b001', 'b003']);
     expect(page.list.group('b')).toMatchObject({ total: 2, loading: false, rows: [{ title: 'Renamed in the gap' }, {}] });
     expect(page.list.group('a').rows![0]).toMatchObject({ id: 'a001', title: 'Renamed too' });
+  });
+
+  it('keeps a chat that a page brought back, when an older read of it says there is none', async () => {
+    const { server, page } = await openedPage((put) => { many(put, 2, 'a'); });
+    const back = server.put('back', { place: 'a', at: at(50) });
+    server.chats.delete('back');
+    server.server.holding = true;
+    act(() => server.activity('back', 'created', { project_id: 'a' }));
+    await pass(SETTLED);
+    expect(server.asked()).toEqual(['row back']);
+    server.chats.set('back', back);
+    act(() => page.list.reload('a'));
+    await pass();
+    act(() => server.requests[1].release());
+    await pass();
+    expect(ids(page, 'a')).toEqual(['back', 'a002', 'a001']);
+    act(() => server.requests[0].release());
+    await pass(SETTLED);
+    expect(ids(page, 'a')).toEqual(['back', 'a002', 'a001']);
+    expect(page.list.group('a').total).toBe(3);
+  });
+
+  it('has a chat that spoke while the first rows were still being read', async () => {
+    const server = topicServer({ projects: ['a', 'b'] });
+    many(server, 9, null);
+    many(server, 12, 'a');
+    server.server.holding = true;
+    const page = open(server);
+    await pass();
+    act(server.answer('null001', 60, 'at the root'));
+    act(() => server.requests[0].release());
+    server.server.holding = false;
+    await pass(SETTLED);
+    expect(ids(page, null)![0]).toBe('null001');
+
+    server.server.holding = true;
+    act(() => page.list.toggle('a'));
+    await pass();
+    act(server.answer('a001', 70, 'in a'));
+    act(() => server.requests.at(-1)!.release());
+    server.server.holding = false;
+    await pass(SETTLED);
+    expect(ids(page, 'a')![0]).toBe('a001');
+  });
+
+  it('shows a Project that was closed meanwhile as it is, when it opens again', async () => {
+    const { server, page } = await openedPage((put) => { many(put, 12, 'a'); });
+    act(() => page.list.toggle('a'));
+    act(server.answer('a001', 60, 'while it was closed'));
+    await pass(SETTLED);
+    expect(server.asked()).toEqual([]);
+    act(() => page.list.toggle('a'));
+    await pass(SETTLED);
+    expect(ids(page, 'a')![0]).toBe('a001');
+    expect(server.asked()).toEqual(['page a:8']);
   });
 
   it('keeps the page the reader loaded while the read was out', async () => {
@@ -609,6 +675,31 @@ describe('moving a topic', () => {
     await pass();
     act(first);
     expect(where(page, 'a002')).toEqual([null]);
+    act(server.movedElsewhere('a002', null));
+    expect(where(page, 'a002')).toEqual([null]);
+  });
+
+  it('goes on with another window after a gap that swallowed the word of its own move', async () => {
+    const { server, page } = await twoOpen();
+    act(() => { void page.list.move('a002', 'b'); });
+    await pass();
+    // The stream broke before it told that move. It is back; the list is being read
+    // when another window moves the chat on.
+    server.server.holding = true;
+    act(() => server.tell((to) => to.onConnected?.()));
+    await pass();
+    act(server.movedElsewhere('a002', null));
+    act(() => server.requests.at(-1)!.release());
+    server.server.holding = false;
+    await pass(SETTLED);
+    expect(where(page, 'a002')).toEqual([null]);
+    expect([page.list.group('b').total, page.list.group(null).total]).toEqual([1, 1]);
+  });
+
+  it('waits for the word of its own move only so long', async () => {
+    const { server, page } = await twoOpen();
+    act(() => { void page.list.move('a002', 'b'); });
+    await pass(60_000);
     act(server.movedElsewhere('a002', null));
     expect(where(page, 'a002')).toEqual([null]);
   });
