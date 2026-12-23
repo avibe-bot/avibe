@@ -67,7 +67,7 @@ function Get-UvPythonInstallMirror {
     return $null
 }
 function Invoke-NativeCommand {
-    param([string]$FilePath, [string[]]$Arguments)
+    param([string]$FilePath, [string[]]$Arguments, [switch]$Heartbeat)
     $record = @{ file = $FilePath; arguments = @($Arguments); mirror = $env:UV_PYTHON_INSTALL_MIRROR; cwd = $PWD.Path }
     if ($FilePath -eq "uv" -and $Arguments[0] -eq "tool") {
         $constraintAt = [array]::IndexOf($Arguments, "--constraints")
@@ -159,3 +159,163 @@ Install-Vibe
         assert not preparation[1]["mirror"]
     assert not any(item["arguments"][0] in {"stop", "restart", "start"} for item in commands)
     assert not any("--candidate" in item["arguments"] for item in commands)
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+def test_powershell_heartbeat_slow_notice_redacts_password_and_stops_on_ctrlc(tmp_path, shell):
+    """Verify Windows heartbeat, single 5-min notice, password hiding, $LASTEXITCODE, and Ctrl+C."""
+    import time
+
+    if shell is None or os.name != "nt":
+        pytest.skip("Windows PowerShell is required for Windows heartbeat coverage")
+
+    source = (ROOT / "install.ps1").read_text(encoding="utf-8").split("\n# Each option means one thing", 1)[0]
+    assert "$interval = 30" in source and "$slowAfter = 300" in source
+    fast_source = source.replace("$interval = 30", "$interval = 1", 1).replace("$slowAfter = 300", "$slowAfter = 2", 1)
+    stub_py = tmp_path / "slow_uv_stub.py"
+    stub_py.write_text(
+        "import os, sys, time\n"
+        "from pathlib import Path\n"
+        "if os.environ.get('TEST_PID_FILE'):\n"
+        "    Path(os.environ['TEST_PID_FILE']).write_text(str(os.getpid()), encoding='utf-8')\n"
+        "sys.stdout.write('https://secret-user:secret-password@proxy.example\\n'); sys.stdout.flush()\n"
+        "sys.stderr.write('https://secret-user:secret-password@index.example\\n'); sys.stderr.flush()\n"
+        "time.sleep(float(sys.argv[1]))\n"
+        "sys.exit(int(sys.argv[2]))\n",
+        encoding="utf-8",
+    )
+
+    # Part 1: elapsed formatting, continuous timer + one-time 5-min notice across two
+    # -Heartbeat calls (prepare + install / retry), $LASTEXITCODE propagation, and
+    # zero secret stdout/stderr leakage on both success and failure.
+    script = tmp_path / "heartbeat-test.ps1"
+    script.write_text(
+        fast_source + r'''
+Write-Host ("FMT=" + (Format-InstallElapsed 30) + "|" + (Format-InstallElapsed 60) + "|" + (Format-InstallElapsed 90))
+$script:InstallHeartbeatSw = [System.Diagnostics.Stopwatch]::StartNew()
+$script:InstallHeartbeatNextTick = $null
+$script:SlowNoticeShown = $false
+$r = Invoke-NativeCommand -FilePath $env:TEST_PYTHON -Arguments @($env:TEST_STUB, "2.6", "0") -Heartbeat
+if (-not $r.Success -or $LASTEXITCODE -ne 0 -or $r.Output -or $r.Stdout -or $r.Stderr) { throw "unexpected heartbeat success result: LASTEXITCODE=$LASTEXITCODE" }
+$f = Invoke-NativeCommand -FilePath $env:TEST_PYTHON -Arguments @($env:TEST_STUB, "2.2", "1") -Heartbeat
+if ($f.Success -or $f.ExitCode -ne 1 -or $LASTEXITCODE -ne 1 -or $f.Output -or $f.Stdout -or $f.Stderr) { throw "unexpected heartbeat failure result: LASTEXITCODE=$LASTEXITCODE" }
+Write-Host ("LASTEXITCODE_AFTER_FAIL=" + $LASTEXITCODE)
+''',
+        encoding="utf-8-sig",
+    )
+    env = {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
+    env.update({
+        "TEST_PYTHON": sys.executable,
+        "TEST_STUB": str(stub_py),
+    })
+    res = subprocess.run(
+        [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)],
+        env=env, cwd=tmp_path, capture_output=True, text=True, timeout=60,
+    )
+    out = res.stdout + res.stderr
+    assert res.returncode == 0, out
+    assert "FMT=30 s|1 min|1 min 30 s" in out
+    assert "Still installing... (" in out
+    slow_msg = (
+        "This is taking longer than usual. If your network is slow or blocked, "
+        "you can keep waiting, or press Ctrl+C and run the installer again."
+    )
+    assert out.count(slow_msg) == 1
+    assert '$env:HTTPS_PROXY="http://127.0.0.1:7890"' in out
+    assert '$env:UV_DEFAULT_INDEX="https://your-trusted-index.example/simple"' in out
+    assert "LASTEXITCODE_AFTER_FAIL=1" in out
+    assert "secret-user" not in out and "secret-password" not in out
+    assert "Downloading and installing Avibe. This can take a few minutes." in source
+    assert "Finishing the installation..." in source
+    print(f"\n[{Path(shell).name}] heartbeat output (password hidden=True):\n{out.strip()}")
+
+    # Part 2: real CTRL_C_EVENT stops the heartbeat immediately, kills stand-in process,
+    # and emits zero later lines.
+    ctrlc_source = source.replace("$interval = 30", "$interval = 1", 1).replace("$slowAfter = 300", "$slowAfter = 60", 1)
+    ctrlc_ps1 = tmp_path / "heartbeat-ctrlc.ps1"
+    ctrlc_ps1.write_text(
+        ctrlc_source + '\n$null = Invoke-NativeCommand -FilePath $env:TEST_PYTHON -Arguments @($env:TEST_STUB, "30", "0") -Heartbeat\n',
+        encoding="utf-8-sig",
+    )
+    driver = tmp_path / "win_ctrlc.py"
+    driver.write_text(
+        "import ctypes, json, subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        "spec = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))\n"
+        "k32 = ctypes.windll.kernel32\n"
+        "k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_bool, ctypes.c_uint32]\n"
+        "k32.OpenProcess.restype = ctypes.c_void_p\n"
+        "k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]\n"
+        "k32.WaitForSingleObject.restype = ctypes.c_uint32\n"
+        "k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]\n"
+        "k32.GetExitCodeProcess.restype = ctypes.c_bool\n"
+        "k32.CloseHandle.argtypes = [ctypes.c_void_p]\n"
+        "out = Path(spec['out'])\n"
+        "pid_file = Path(spec['pid_file'])\n"
+        "with out.open('wb') as fh:\n"
+        "    p = subprocess.Popen(spec['cmd'], env=spec['env'], stdin=subprocess.DEVNULL, stdout=fh, stderr=subprocess.STDOUT)\n"
+        "    ht = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_uint)\n"
+        "    ref = ht(lambda t: t == 0)\n"
+        "    k32.SetConsoleCtrlHandler(ref, True)\n"
+        "    end = time.monotonic() + 20.0\n"
+        "    seen = False\n"
+        "    stub_pid = None\n"
+        "    while time.monotonic() < end and p.poll() is None:\n"
+        "        if pid_file.exists():\n"
+        "            txt = pid_file.read_text(encoding='utf-8').strip()\n"
+        "            if txt.isdigit(): stub_pid = int(txt)\n"
+        "        if stub_pid and 'Still installing...' in out.read_text(encoding='utf-8', errors='replace'):\n"
+        "            seen = True; break\n"
+        "        time.sleep(0.1)\n"
+        "    ok = bool(k32.GenerateConsoleCtrlEvent(0, 0)) if seen and p.poll() is None else False\n"
+        "    try: p.wait(timeout=15)\n"
+        "    except subprocess.TimeoutExpired: p.kill(); p.wait(timeout=5)\n"
+        "    k32.SetConsoleCtrlHandler(ref, False)\n"
+        "stub_alive = None\n"
+        "if stub_pid:\n"
+        "    h = k32.OpenProcess(0x00101000, False, stub_pid)\n"
+        "    if not h:\n"
+        "        stub_alive = False\n"
+        "    else:\n"
+        "        k32.WaitForSingleObject(h, 5000)\n"
+        "        code = ctypes.c_uint32(0)\n"
+        "        k32.GetExitCodeProcess(h, ctypes.byref(code))\n"
+        "        k32.CloseHandle(h)\n"
+        "        stub_alive = (code.value == 259)\n"
+        "Path(spec['res']).write_text(json.dumps({'seen': seen, 'ok': ok, 'stub_pid': stub_pid, 'stub_alive': stub_alive}), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    ctrlc_out = tmp_path / "ctrlc.out"
+    ctrlc_res = tmp_path / "ctrlc.res.json"
+    ctrlc_spec = tmp_path / "ctrlc.spec.json"
+    stub_pid_file = tmp_path / "stub.pid"
+    ctrlc_env = dict(env)
+    ctrlc_env["TEST_PID_FILE"] = str(stub_pid_file)
+    ctrlc_spec.write_text(
+        json.dumps({
+            "cmd": [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(ctrlc_ps1)],
+            "env": ctrlc_env,
+            "out": str(ctrlc_out),
+            "res": str(ctrlc_res),
+            "pid_file": str(stub_pid_file),
+        }),
+        encoding="utf-8",
+    )
+    subprocess.run(
+        [sys.executable, "-I", str(driver), str(ctrlc_spec)],
+        creationflags=subprocess.CREATE_NEW_CONSOLE,
+        timeout=60,
+        check=True,
+    )
+    info = json.loads(ctrlc_res.read_text(encoding="utf-8"))
+    assert info["seen"] and info["ok"] and info["stub_pid"] and info["stub_alive"] is False, info
+    ctrlc_text = ctrlc_out.read_text(encoding="utf-8", errors="replace")
+    count_at_exit = ctrlc_text.count("Still installing...")
+    time.sleep(2.4)
+    count_later = ctrlc_out.read_text(encoding="utf-8", errors="replace").count("Still installing...")
+    assert count_later == count_at_exit, ctrlc_out.read_text(encoding="utf-8", errors="replace")
+    print(
+        f"[{Path(shell).name}] ctrlc ended cleanly: stub_pid={info['stub_pid']} "
+        f"stub_alive={info['stub_alive']} lines_at_exit={count_at_exit} lines_later={count_later}\n"
+        f"{ctrlc_text.strip()}"
+    )
