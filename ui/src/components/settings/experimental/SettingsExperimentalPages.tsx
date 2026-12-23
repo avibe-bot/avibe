@@ -26,7 +26,8 @@ import {
   onContextRewriteSettingChanged,
 } from './contextRewriteApi';
 import { VoiceboxExperimentRow } from './SettingsVoiceboxPage';
-import { MailExperimentAlert, MailExperimentRow, useMailOwnState } from './MailExperimentRow';
+import { MailExperimentAlert, MailExperimentRow } from './MailExperimentRow';
+import { useMailOwnState } from './useMailOwnState';
 import {
   SOURCE_FILTER_HOOKS,
   SourceFilterApiError,
