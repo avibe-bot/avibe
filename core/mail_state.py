@@ -87,24 +87,46 @@ def read(conn: Connection) -> Decision | None:
     raw = conn.scalar(select(state_meta.c.value_json).filter_by(key=JOURNAL))
     if raw is None:
         return None
-    decision = Decision(**json.loads(raw))
-    if decision.phase not in {"asked", "drain", "foreign", "stage", "dispatch", "install", "reject", "done", "unchanged"}:
-        raise ValueError("Unknown mail recovery state")
+    # Additive fields can be ignored and are dropped on the next write.
+    # An incompatible schema (absent means 1) or invalid receipt is never
+    # authority to replace a key. Reconcile file and directory without it.
+    try:
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            return None
+        schema = data.get("schema", 1)
+        if type(schema) is not int or schema != 1:
+            return None
+        decision = Decision(**{k: v for k, v in data.items() if k in Decision.__dataclass_fields__})
+    except (TypeError, ValueError, RecursionError):
+        return None
+    strings = (decision.phase, decision.pairing, decision.revision, decision.remote, decision.cause,
+               decision.version, decision.after, decision.installed)
+    if (not all(isinstance(value, str) for value in strings)
+            or decision.phase not in {"asked", "drain", "foreign", "stage", "dispatch", "install", "reject", "done", "unchanged"}
+            or decision.cause not in {"missing", "unreadable", "foreign", "orphan", "retired", "named", "empty"}
+            or (decision.seen is not None and not isinstance(decision.seen, str))
+            or (decision.phase == "asked" and not decision.seen)
+            or type(decision.started_at) not in (int, float) or not 0 <= decision.started_at < 2**63
+            or type(decision.checked) is not int or not 0 <= decision.checked < 2**63
+            or type(decision.discarded) is not bool):
+        return None
     return decision
 
 
-def expire_request(engine: Engine) -> None:
+def expire_request(engine: Engine) -> bool:
     """An unstarted decision expires even while credentials, custody or relay are down."""
     with engine.connect() as conn:
         job = read(conn)
     if not job or job.phase != "asked" or 0 <= mail._now().timestamp() - job.started_at < 600:
-        return
+        return False
     with engine.begin() as conn:
         reserve_write_lock(conn)
         if read(conn) != job:
-            return
+            return False
         replace(job, phase="unchanged").save(conn)
     bus.publish(UPDATED, {})
+    return True
 
 
 def approvals_paused(conn: Connection) -> bool:

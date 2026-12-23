@@ -4,7 +4,9 @@ import { act, cleanup, renderHook, waitFor } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { ApiError, type MailCheckAnswerResponse, type MailCheckCard, type WorkbenchEventHandlers } from './ApiContext';
+import { ApiError, MailCheckLostAnswerError, type MailCheckAnswerResponse, type MailCheckCard, type WorkbenchEventHandlers } from './ApiContext';
+import { createInitialVaultApi } from '../lib/apiClient/domains/initialCoreApi';
+import type { ApiTransport } from '../lib/apiClient/transport';
 import { useMailChecksSource } from './MailChecksContext';
 import { ToastContext } from './ToastContext';
 
@@ -326,5 +328,150 @@ describe('useMailChecksSource', () => {
     await waitFor(() => expect(api.getMailChecks).toHaveBeenCalledTimes(3));
     expect(result.current.checks).toEqual([existing]);
     expect(result.current.openChecks).toEqual([existing]);
+  });
+
+  it('reconciles with a fresh GET when an event-triggered GET already completed while an answer was in flight', async () => {
+    const first = sampleCard({ key_id: 'key-1' });
+    const newerOpen = sampleCard({ key_id: 'key-2', cause: 'moved', placed_at: '2026-12-23T06:15:00Z' });
+    api.getMailChecks.mockResolvedValueOnce({ checks: [first] });
+
+    const { result } = renderHook(() => useMailChecksSource(), { wrapper: toastWrapper });
+    await waitFor(() => expect(result.current.checks).toEqual([first]));
+
+    let resolveAnswer!: (value: MailCheckAnswerResponse) => void;
+    api.answerMailCheck.mockImplementationOnce(
+      () => new Promise<MailCheckAnswerResponse>((resolve) => { resolveAnswer = resolve; }),
+    );
+
+    let answerPromise!: Promise<void>;
+    act(() => {
+      answerPromise = result.current.answer(
+        { instance_id: first.instance_id, key_id: first.key_id, address: first.address, cause: first.cause },
+        'yes',
+      );
+    });
+
+    // Intervening SSE read starts AND COMPLETES before the delayed POST returns.
+    api.getMailChecks.mockResolvedValueOnce({ checks: [newerOpen] });
+    act(() => handlers?.onMailChecksUpdated?.());
+    await waitFor(() => expect(result.current.checks).toEqual([newerOpen]));
+
+    // Delayed POST returns the earlier settled card; replacement GET must reconcile back to newerOpen.
+    const earlierKept = { ...first, state: 'kept' as const, answered_at: '2026-12-23T06:10:00Z' };
+    api.getMailChecks.mockResolvedValueOnce({ checks: [newerOpen] });
+    await act(async () => {
+      resolveAnswer({ status: 200, card: earlierKept });
+      await answerPromise;
+    });
+    await waitFor(() => expect(result.current.checks).toEqual([newerOpen]));
+    expect(result.current.openChecks).toEqual([newerOpen]);
+  });
+
+  it('keeps cards across authorization.changed if the refresh fails, retries once, and clears on 403', async () => {
+    const existing = sampleCard();
+    api.getMailChecks.mockResolvedValueOnce({ checks: [existing] });
+    const { result } = renderHook(() => useMailChecksSource(), { wrapper: toastWrapper });
+    await waitFor(() => expect(result.current.checks).toEqual([existing]));
+
+    vi.useFakeTimers();
+    api.getMailChecks.mockRejectedValueOnce(new ApiError('Request failed: /api/mail/checks (500)', 500, null));
+    act(() => handlers?.onAuthorizationChanged?.({}));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    // Existing cards are NOT blanked while the refresh failed transiently.
+    expect(result.current.checks).toEqual([existing]);
+
+    // Bounded retry fires once after 3s and installs the fresh card.
+    const refreshed = sampleCard({ letters: 5 });
+    api.getMailChecks.mockResolvedValueOnce({ checks: [refreshed] });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3100);
+    });
+    vi.useRealTimers();
+    await waitFor(() => expect(result.current.checks).toEqual([refreshed]));
+
+    // 403 refusal clears cards immediately without retaining stale data.
+    api.getMailChecks.mockRejectedValueOnce(new ApiError('Request failed: /api/mail/checks (403)', 403, 'forbidden'));
+    act(() => handlers?.onMailChecksUpdated?.());
+    await waitFor(() => expect(result.current.checks).toEqual([]));
+  });
+
+  it('treats MailCheckLostAnswerError (gateway 502-530 or missing card field) as no-response and re-reads', async () => {
+    const open = sampleCard();
+    api.getMailChecks.mockResolvedValueOnce({ checks: [open] });
+    const { result } = renderHook(() => useMailChecksSource(), { wrapper: toastWrapper });
+    await waitFor(() => expect(result.current.checks).toEqual([open]));
+
+    const readsBefore = api.getMailChecks.mock.calls.length;
+    api.getMailChecks.mockResolvedValueOnce({ checks: [open] });
+    api.answerMailCheck.mockRejectedValueOnce(new MailCheckLostAnswerError());
+    await act(async () => {
+      await result.current.answer(
+        { instance_id: open.instance_id, key_id: open.key_id, address: open.address, cause: open.cause },
+        'no',
+      );
+    });
+    expect(result.current.checks).toEqual([open]);
+    expect(showToast).toHaveBeenLastCalledWith('mailCheck.answerNoResponse', 'error', undefined, {
+      replaceKey: 'mail-check-error:inst-harbor',
+    });
+    await waitFor(() => expect(api.getMailChecks.mock.calls.length).toBeGreaterThan(readsBefore));
+  });
+});
+
+describe('answerMailCheck wire validation (P2-2 gateway statuses & P2-3 strict card field)', () => {
+  const payload = {
+    instance_id: 'inst-harbor',
+    key_id: 'key-1',
+    address: 'harbor.avibe.email',
+    cause: 'key' as const,
+    answer: 'yes' as const,
+  };
+
+  function makeVaultApi(status: number, payloadJson: unknown) {
+    const clearReadCacheMatching = vi.fn();
+    const transport = {
+      requestJson: vi.fn().mockResolvedValue({ res: { status, ok: status >= 200 && status < 300 }, payloadJson }),
+      clearReadCacheMatching,
+      getJson: vi.fn(),
+      getCachedJson: vi.fn(),
+      postJson: vi.fn(),
+      patchJson: vi.fn(),
+    } as unknown as ApiTransport;
+    return createInitialVaultApi(transport);
+  }
+
+  it.each([502, 504, 524, 530])('throws MailCheckLostAnswerError on gateway status %i without instance error', async (status) => {
+    const vaultApi = makeVaultApi(status, {});
+    await expect(vaultApi.answerMailCheck(payload)).rejects.toBeInstanceOf(MailCheckLostAnswerError);
+  });
+
+  it('throws MailCheckLostAnswerError on gateway 503 without error field, while keeping 503 later and 500 ApiError', async () => {
+    await expect(makeVaultApi(503, { error_code: 5030 }).answerMailCheck(payload)).rejects.toBeInstanceOf(
+      MailCheckLostAnswerError,
+    );
+    await expect(makeVaultApi(503, { error: 'later' }).answerMailCheck(payload)).resolves.toEqual({
+      status: 503,
+      error: 'later',
+    });
+    await expect(makeVaultApi(500, { error: 'internal' }).answerMailCheck(payload)).rejects.toBeInstanceOf(ApiError);
+  });
+
+  it.each([
+    { status: 200, body: {}, label: '200 foreign HTML/empty object without card field' },
+    { status: 200, body: { ok: true }, label: '200 unrelated JSON without card field' },
+    { status: 200, body: { card: { bad: true } }, label: '200 malformed card object' },
+    { status: 409, body: {}, label: '409 proxy error without card field' },
+  ])('throws MailCheckLostAnswerError on $label instead of removing the card', async ({ status, body }) => {
+    await expect(makeVaultApi(status, body).answerMailCheck(payload)).rejects.toBeInstanceOf(MailCheckLostAnswerError);
+  });
+
+  it('accepts 200/409 when explicit card: null or valid Card is present', async () => {
+    await expect(makeVaultApi(200, { card: null }).answerMailCheck(payload)).resolves.toEqual({ status: 200, card: null });
+    await expect(makeVaultApi(409, { card: null }).answerMailCheck(payload)).resolves.toEqual({ status: 409, card: null });
+    const card = sampleCard({ state: 'kept' });
+    await expect(makeVaultApi(200, { card }).answerMailCheck(payload)).resolves.toEqual({ status: 200, card });
   });
 });

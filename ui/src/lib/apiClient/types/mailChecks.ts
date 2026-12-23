@@ -34,3 +34,11 @@ export type MailCheckAnswerResponse =
   | { status: 200; card: MailCheckCard | null }
   | { status: 409; card: MailCheckCard | null }
   | { status: 503; error: 'later' };
+
+/** Raised when a mail-check answer request did not receive a valid answer from Avibe itself. */
+export class MailCheckLostAnswerError extends Error {
+  constructor() {
+    super('mail_check_lost_answer');
+    this.name = 'MailCheckLostAnswerError';
+  }
+}

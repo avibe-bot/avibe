@@ -429,6 +429,39 @@ async def test_retrying_exchange_waits_for_connect_slot_and_stops_a_stalled_look
     assert await asyncio.wait_for(lookup, 1) is None and homes.relay.interrupted
 
 
+def test_shutdown_quiesces_before_waiting_for_a_relay_stop_worker():
+    from concurrent.futures import ThreadPoolExecutor
+
+    from core.controller import Controller
+
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        release, entered = threading.Event(), asyncio.Event()
+        order = []
+
+        def occupy():
+            loop.call_soon_threadsafe(entered.set)
+            release.wait(5)
+
+        controller = Controller.__new__(Controller)
+        controller.runtime_work_supervisor = SimpleNamespace(quiesce=lambda: order.append("quiesce"), stop=AsyncMock())
+        controller.mail_exchange = SimpleNamespace(stop=lambda: order.append("stop"))
+        busy = loop.run_in_executor(None, occupy)
+        await asyncio.wait_for(entered.wait(), 2)
+        shutdown = asyncio.create_task(controller._stop_runtime_work_stack())
+        try:
+            await asyncio.sleep(0)  # let shutdown reach its first suspension
+            assert not busy.done() and order == ["quiesce"]
+        finally:
+            release.set()
+            await busy
+            await asyncio.wait_for(shutdown, 2)
+        assert order == ["quiesce", "stop"]
+
+    asyncio.run(exercise())
+
+
 async def test_internal_lookup_slot_outlives_request_deadline(monkeypatch):
     # A request timeout cancels a waiter, not a Python thread. The live-pull
     # test alone cannot detect pool exhaustion after a string of timeouts.

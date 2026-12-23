@@ -114,7 +114,7 @@ def _resolve(engine, context, view, seen, *, consume):
                 return ({}, 202), True
             line = "not_offered" if managed and view.line == "pair_again" else view.line
             if job and job.working and job.seen:
-                if line not in ("allow", "pair_again", "not_offered"):
+                if line not in ("allow", "pair_again", "not_offered", "unreadable"):
                     line = job.line
                 return _answer(True, line, working=True), False
             result = None

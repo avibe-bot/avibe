@@ -22,19 +22,20 @@ import { parseNotificationPreferences, type NotificationPreferences } from '../.
 import type { SessionInfo } from '../../sessionInfo';
 import { getExistingWebPushSubscription, getWebPushDeviceId } from '../../webPushIdentity';
 import { ApiError, CONFIG_CACHE_TTL_MS, type ApiTransport } from '../transport';
-import type {
-  BackendConnectionState,
-  DockResponse,
-  MacOSLoginSessionStatus,
-  MailCheckAnswerRequest,
-  MailCheckAnswerResponse,
-  MailCheckCard,
-  PendingDeviceRequest,
-  RemoteAccessStatus,
-  VaultRequest,
-  VersionInfo,
-  VibeAgentBrief,
-  WorkbenchPrefs,
+import {
+  MailCheckLostAnswerError,
+  type BackendConnectionState,
+  type DockResponse,
+  type MacOSLoginSessionStatus,
+  type MailCheckAnswerRequest,
+  type MailCheckAnswerResponse,
+  type MailCheckCard,
+  type PendingDeviceRequest,
+  type RemoteAccessStatus,
+  type VaultRequest,
+  type VersionInfo,
+  type VibeAgentBrief,
+  type WorkbenchPrefs,
 } from '../types';
 
 /**
@@ -253,7 +254,7 @@ export function createInitialVaultApi(transport: ApiTransport) {
       return { checks: payloadJson.checks };
     },
     answerMailCheck: async (body: MailCheckAnswerRequest): Promise<MailCheckAnswerResponse> => {
-      const { res, payloadJson } = await requestJson<{ card?: MailCheckCard | null; error?: string }>(
+      const { res, payloadJson } = await requestJson<Record<string, unknown>>(
         '/api/mail/checks/answer',
         {
           method: 'POST',
@@ -263,21 +264,42 @@ export function createInitialVaultApi(transport: ApiTransport) {
         '/api/mail/checks/answer',
         { handleError: false, clearCache: false },
       );
-      if (res.status === 200) {
+      const obj = payloadJson && typeof payloadJson === 'object' && !Array.isArray(payloadJson)
+        ? payloadJson
+        : null;
+      const isGateway = (res.status >= 502 && res.status <= 504) || (res.status >= 520 && res.status <= 530);
+      const hasInstanceError = typeof obj?.error === 'string' || typeof obj?.code === 'string';
+      const isValidCard = (value: unknown): value is MailCheckCard =>
+        Boolean(
+          value
+          && typeof value === 'object'
+          && !Array.isArray(value)
+          && typeof (value as Record<string, unknown>).instance_id === 'string'
+          && typeof (value as Record<string, unknown>).key_id === 'string'
+          && typeof (value as Record<string, unknown>).address === 'string'
+          && typeof (value as Record<string, unknown>).state === 'string',
+        );
+      if (res.status === 200 || res.status === 409) {
+        // Only a JSON body carrying our explicit `card` field (Card | null) is our answer;
+        // a foreign 200 HTML/login page, truncated body, or proxy 409 has no `card` field.
+        if (!obj || !('card' in obj) || (obj.card !== null && !isValidCard(obj.card))) {
+          throw new MailCheckLostAnswerError();
+        }
         clearReadCacheMatching((path) => path === '/api/mail/checks');
-        return { status: 200, card: payloadJson?.card ?? null };
+        return res.status === 200
+          ? { status: 200, card: obj.card }
+          : { status: 409, card: obj.card };
       }
-      if (res.status === 409) {
-        clearReadCacheMatching((path) => path === '/api/mail/checks');
-        return { status: 409, card: payloadJson?.card ?? null };
-      }
-      if (res.status === 503 && payloadJson?.error === 'later') {
+      if (res.status === 503 && obj?.error === 'later') {
         return { status: 503, error: 'later' };
+      }
+      if (isGateway && !hasInstanceError) {
+        throw new MailCheckLostAnswerError();
       }
       throw new ApiError(
         `Request failed: /api/mail/checks/answer (${res.status})`,
         res.status,
-        typeof payloadJson?.error === 'string' ? payloadJson.error : null,
+        typeof obj?.error === 'string' ? obj.error : typeof obj?.code === 'string' ? obj.code : null,
       );
     },
   };

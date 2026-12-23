@@ -134,6 +134,7 @@ class _Marker:
     collecting: bool = False
     paused_pairing: str = ""
     unavailable_since: float = 0
+    unavailable_slot: str = ""
 
     @classmethod
     def read(cls, engine, binding):
@@ -145,7 +146,7 @@ class _Marker:
         if data.get("binding", tag) == tag:
             saved.withdraw = data.get("withdraw", False)
             saved.collecting = data.get("collecting") is True
-            for attr in ("rejected", "deleting", "paused_pairing"):
+            for attr in ("rejected", "deleting", "paused_pairing", "unavailable_slot"):
                 value = data.get(attr)
                 if isinstance(value, str) and len(value) == 64:
                     setattr(saved, attr, value)
@@ -295,8 +296,7 @@ class _Round:
                 self.exchange.active = None
             retry = exc.retry_after
         except custody.MailCustodyError as exc:
-            if exc.authorization_required or isinstance(exc, custody.SlotUnavailable):
-                self.exchange.active = None
+            self.exchange.active = None
             state = State.KEYCHAIN if exc.authorization_required else State.CUSTODY
         except MailError as exc:
             if exc.code == "mailbox_disabled":
@@ -749,6 +749,7 @@ class MailExchange:
         self.requires_lease = runtime.service_instance_lock_attached_to_process()
         self.state = State.OFF
         self.active: str | None = None
+        self.candidate_recheck = 0.0
         self.label = None
         self.in_hand: _InHand | None = None
         self.next_pull = self.retry_at = self.address_until = 0.0
@@ -760,6 +761,7 @@ class MailExchange:
         self._scope = None
         self.observation = mail_state.Observation()
         self._last_request = None
+        self.lane_busy = False
 
     def _observe(self, view: mail_state.Observation) -> None:
         if self.observation != view:
@@ -801,7 +803,10 @@ class MailExchange:
             self.active = None
 
     def _cycle(self, submit=None, *, wake=False, deadline=None, recheck=False) -> Result | None:
-        mail_state.expire_request(self.engine)
+        if (not submit and not self.stop.is_set()
+                and (not self.requires_lease or runtime.current_process_owns_service_instance())
+                and mail_state.expire_request(self.engine)):
+            self.retry_at = 0
         round_ = _Round(self, deadline)
         job = round_.decision
         requested = job and job.phase == "asked" and job.seen != self._last_request
@@ -887,16 +892,20 @@ class MailExchange:
                 view = replace(view, line="not_offered")
             elif self.state == State.KEYCHAIN:
                 view = replace(view, line="allow")
-            if not submit:
+            # A send may discover a fault and start a long pause before the
+            # next tick. A failed preflight without evidence must not erase it.
+            if not submit or view.line:
                 self._observe(view)
         return round_.submission or (round_.unqueued(Outcome.UNAVAILABLE) if submit else None)
 
     def tick(self, *, wake: bool = False, recheck: bool = False) -> float:
         """Run on the supervisor's worker; never let data-bearing exceptions reach its logger."""
+        self.lane_busy = False
         try:
             with MigrationFileLock(get_state_dir() / "mail-exchange.lock", timeout_seconds=0):
                 self._cycle(wake=wake, recheck=recheck)
         except MigrationLockTimeout:
+            self.lane_busy = True
             return 2
         except _Pause as exc:
             self._pause(exc.state)

@@ -10,6 +10,7 @@ import { VaultRequestSessionLink } from '@/components/ui/vault-request-session-l
 import type { MailCheckAnswer, MailCheckCard } from '@/context/ApiContext';
 import { useMailChecks, type MailCheckAnswerSnapshot, type MailCheckNoticeKind } from '@/context/MailChecksContext';
 import { isMailCheckBlockRetentionExpired } from '@/lib/mailCheckPlacement';
+import { pressBeganElsewhere } from '@/lib/pointerPressGuard';
 import { cn } from '@/lib/utils';
 
 const ADDR_SENTINEL = '\u0000MAIL_CHECK_ADDRESS\u0000';
@@ -65,8 +66,12 @@ export function MailCorrespondentCheckView({
   const busy = busyAnswer !== null;
   const frame = cn('w-full rounded-xl border', skins[surface]);
 
-  const submit = (choice: MailCheckAnswer) => {
+  const questionId = `${check.instance_id}\0${check.key_id}\0${check.address}\0${check.cause}`;
+  const pressTarget = (choice: MailCheckAnswer) => `${questionId}\0${choice}`;
+
+  const submit = (event: { detail: number }, choice: MailCheckAnswer) => {
     if (busy || !onAnswer) return;
+    if (pressBeganElsewhere(event, pressTarget(choice))) return;
     onAnswer(
       {
         instance_id: check.instance_id,
@@ -116,10 +121,11 @@ export function MailCorrespondentCheckView({
             type="button"
             variant="ghost"
             size="sm"
+            data-press-guard={pressTarget('allow_again')}
             disabled={busy}
             aria-busy={busyAnswer === 'allow_again'}
             aria-label={t('mailCheck.allowAgainAria', { address: check.address })}
-            onClick={() => submit('allow_again')}
+            onClick={(event) => submit(event, 'allow_again')}
             className="-mr-1.5 shrink-0 self-end sm:mr-0 sm:self-center"
           >
             {busyAnswer === 'allow_again' ? <Loader2 className="size-3.5 animate-spin" aria-hidden="true" /> : null}
@@ -152,7 +158,7 @@ export function MailCorrespondentCheckView({
       className={cn(frame, 'flex flex-col gap-2.5')}
     >
       {notice === 'changed' ? (
-        <p role="status" aria-live="polite" className="text-xs font-medium text-gold-ink">
+        <p role="alert" className="text-xs font-medium text-gold-ink">
           {t('mailCheck.changedNotice')}
         </p>
       ) : null}
@@ -193,10 +199,11 @@ export function MailCorrespondentCheckView({
               type="button"
               variant="secondary"
               size="sm"
+              data-press-guard={pressTarget('yes')}
               disabled={busy}
               aria-busy={busyAnswer === 'yes'}
               aria-label={t('mailCheck.yesAria', { address: check.address })}
-              onClick={() => submit('yes')}
+              onClick={(event) => submit(event, 'yes')}
             >
               {busyAnswer === 'yes' ? <Loader2 className="size-3.5 animate-spin" aria-hidden="true" /> : null}
               {t('mailCheck.yes')}
@@ -206,10 +213,11 @@ export function MailCorrespondentCheckView({
             type="button"
             variant="secondary"
             size="sm"
+            data-press-guard={pressTarget('no')}
             disabled={busy}
             aria-busy={busyAnswer === 'no'}
             aria-label={t('mailCheck.noAria', { address: check.address })}
-            onClick={() => submit('no')}
+            onClick={(event) => submit(event, 'no')}
           >
             {busyAnswer === 'no' ? <Loader2 className="size-3.5 animate-spin" aria-hidden="true" /> : null}
             {t('mailCheck.no')}
@@ -231,8 +239,12 @@ export function MailCorrespondentCheck({
   nowMs?: number;
 }) {
   const { pendingByInstance, noticeByInstance, answer } = useMailChecks();
+  // Key on key_id + address + cause so if the question changes while a pointer or key is
+  // held down on a button, the old button unmounts and cannot submit an answer for the next question.
+  const questionKey = `${check.key_id}\0${check.address}\0${check.cause}`;
   return (
     <MailCorrespondentCheckView
+      key={questionKey}
       check={check}
       surface={surface}
       busyAnswer={pendingByInstance[check.instance_id] ?? null}
