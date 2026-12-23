@@ -271,6 +271,10 @@ def in_process_cli_control(monkeypatch):
         def model_hub_service(self):
             return cli_control_support.lent.model_hub_service
 
+        @property
+        def mail_exchange(self):
+            return cli_control_support.lent.mail_exchange
+
     class RequestStore:
         """Built on first use: Agent Run reads this store before its refusals."""
 

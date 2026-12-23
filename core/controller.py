@@ -2791,6 +2791,12 @@ class Controller:
                 await stop_supervisor()
             except BaseException as exc:  # noqa: BLE001
                 errors.append(exc)
+        cli_stores = getattr(self, "cli_control_stores", None)
+        if cli_stores is not None:
+            try:
+                await asyncio.to_thread(cli_stores.close)
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
         if errors:
             self._shutdown_tainted = True
             raise RuntimeError("runtime work stack shutdown failed") from errors[0]
@@ -2889,6 +2895,7 @@ class Controller:
             "session_turns", "session_turn_gate", "message_handler", "session_handler",
             "command_handler", "settings_handler", "message_dispatcher", "processing_indicator",
             "runtime_work_supervisor", "runtime_ownership", "runtime_activation", "_runtime_work_tokens", "mail_exchange",
+            "cli_control_stores",
             "im_client", "im_clients", "_removed_im_clients", "_im_run_exception",
             "agent_service", "agent_auth_service", "backend_restart_coordinator", "vibey_recovery",
             "scheduled_task_service", "watch_service", "runtime_command_watcher", "native_inventory_refresh",
@@ -3710,6 +3717,13 @@ class Controller:
             phase1_coroutines.append(("Vibey recovery", vibey_recovery.stop, 5))
 
         _run_loop_coroutines(phase1_coroutines)
+
+        cli_stores = getattr(self, "cli_control_stores", None)
+        if cli_stores is not None:
+            try:
+                cli_stores.close()
+            except Exception as e:
+                logger.debug(f"CLI control stores cleanup skipped: {e}")
 
         try:
             from core import internal_server as _internal_server
