@@ -1,8 +1,11 @@
 """Focused contract tests for the standing macOS Desktop live gate."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import re
+import subprocess
+import sys
 from unittest import mock
 import pytest
 import yaml
@@ -79,3 +82,37 @@ def test_cleanup_case_kills_only_recorded_runtime_pids(tmp_path: Path) -> None:
         gate._cleanup_case(tmp_path, tmp_path, [{"runtime_version": "3.2.15rc12"}], {}, {101, 202, 303, 999})
     assert stop_rt.call_count == 1
     assert killed == [(101, 15), (202, 15), (101, 9), (202, 9)]
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="osacompile is macOS-only")
+@pytest.mark.parametrize("name", ["_QUIT_TRIGGER_OSA", "_QUIT_CLICK_OSA", "_WINDOW_DIAG_OSA"])
+def test_embedded_applescripts_compile_cleanly_on_macos(tmp_path: Path, name: str) -> None:
+    out_scpt = tmp_path / f"{name}.scpt"
+    cp = subprocess.run(["/usr/bin/osacompile", "-o", str(out_scpt), "-"], input=getattr(gate, name).encode("utf-8"), capture_output=True, timeout=15, check=False)
+    assert cp.returncode == 0, cp.stderr.decode("utf-8", errors="replace")
+
+
+def test_osascript_fails_loudly_on_nonzero_returncode() -> None:
+    fake = subprocess.CompletedProcess(["/usr/bin/osascript"], 1, b"", b"syntax error (-2741)")
+    with mock.patch.object(gate.subprocess, "run", return_value=fake), pytest.raises(gate.GateError) as exc:
+        gate._osascript("broken", "123", step="cycle_1_trigger")
+    assert exc.value.code == "cycle_1_trigger_osascript_failed"
+    assert exc.value.detail == {"step": "cycle_1_trigger", "returncode": 1, "stderr": "syntax error (-2741)", "stdout": ""}
+
+
+def test_main_persists_error_detail_on_gate_error_and_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ev_dir = tmp_path / "ev"
+    env = {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted", "GITHUB_REPOSITORY": gate.intel_smoke.REPO, "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/master", "RUNNER_TEMP": str(tmp_path), "MACOS_GATE_TARGET_TAG": "gh-v3.2.15rc13"}
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr(gate.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(gate.platform, "machine", lambda: "arm64")
+    monkeypatch.setattr(sys, "argv", ["prog", "--case", "relaunch", "--evidence-dir", str(ev_dir)])
+    with mock.patch.object(gate, "run_relaunch", side_effect=gate.GateError("cycle_1_keep_quit_dialog_not_found", "automation_click_failure", {"windows": "Avibe(12):[Avibe]", "processes": [{"pid": 12}]})):
+        assert gate.main() == 1
+    v1 = json.loads((ev_dir / "verdict.json").read_text(encoding="utf-8"))
+    assert v1["error_detail"] == {"windows": "Avibe(12):[Avibe]", "processes": [{"pid": 12}]}
+    with mock.patch.object(gate, "run_relaunch", side_effect=TimeoutError("port busy")):
+        assert gate.main() == 1
+    v2 = json.loads((ev_dir / "verdict.json").read_text(encoding="utf-8"))
+    assert v2["error_detail"] == {"type": "TimeoutError", "message": "port busy"}

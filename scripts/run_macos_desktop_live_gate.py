@@ -255,34 +255,97 @@ def _click_ax(pid: int, step: str, predicate: Any, *, verify_after: Any = None, 
     raise GateError(f"{step}_click_failed", "automation_click_failure", {"step": step})
 
 
-def _osascript(script: str, *args: str) -> str:
-    return subprocess.run(["/usr/bin/osascript", "-", *args], input=script.encode("utf-8"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20, check=False).stdout.decode("utf-8", errors="replace").strip()
+def _osascript(script: str, *args: str, step: str = "osascript") -> str:
+    try:
+        cp = subprocess.run(["/usr/bin/osascript", "-", *args], input=script.encode("utf-8"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20, check=False)
+    except subprocess.TimeoutExpired as exc:
+        raise GateError(f"{step}_osascript_timeout", "automation_click_failure", {"step": step, "timeout_seconds": exc.timeout}) from exc
+    out = cp.stdout.decode("utf-8", errors="replace").strip()
+    err = cp.stderr.decode("utf-8", errors="replace").strip()
+    if cp.returncode != 0:
+        raise GateError(f"{step}_osascript_failed", "automation_click_failure", {"step": step, "returncode": cp.returncode, "stderr": err[:400], "stdout": out[:200]})
+    return out
 
 
-_QUIT_TRIGGER_OSA = 'on run argv\n  set p to item 1 of (every process of application "System Events" whose unix id is ((item 1 of argv) as integer))\n  tell application "System Events"\n    set frontmost of p to true\n    delay 0.4\n    try\n      set m to menu bar item 2 of menu bar 1 of p\n      click m\n      delay 0.3\n      click menu item "Quit Avibe" of menu 1 of m\n    on error\n      keystroke "q" using command down\n    end try\n  end tell\nend run\n'
+_QUIT_TRIGGER_OSA = (
+    "on run argv\n"
+    "  set tPid to (item 1 of argv) as integer\n"
+    '  tell application "System Events"\n'
+    "    set ps to (every process whose unix id is tPid)\n"
+    '    if (count of ps) is 0 then return "gone"\n'
+    "    set p to item 1 of ps\n"
+    "    set frontmost of p to true\n"
+    "    delay 0.4\n"
+    "    try\n"
+    "      set m to menu bar item 2 of menu bar 1 of p\n"
+    "      click m\n"
+    "      delay 0.3\n"
+    '      click menu item "Quit Avibe" of menu 1 of m\n'
+    '      return "clicked_menu"\n'
+    "    on error\n"
+    '      keystroke "q" using command down\n'
+    '      return "keystroke_cmd_q"\n'
+    "    end try\n"
+    "  end tell\n"
+    "end run\n"
+)
 _QUIT_CLICK_OSA = 'on run argv\n  set tPid to (item 1 of argv) as integer\n  set lbl to (item 2 of argv) as text\n  tell application "System Events"\n    set ps to (every process whose unix id is tPid)\n    if (count of ps) is 0 then return "gone"\n    repeat with w in windows of (item 1 of ps)\n      if exists button lbl of w then\n        click button lbl of w\n        return "clicked_window"\n      end if\n      repeat with s in sheets of w\n        if exists button lbl of s then\n          click button lbl of s\n          return "clicked_sheet"\n        end if\n      end repeat\n    end repeat\n    repeat with unc in (every process whose name is "UserNotificationCenter")\n      repeat with w in windows of unc\n        set hit to false\n        try\n          repeat with txt in static texts of w\n            if (value of txt as text) contains "Quit Avibe" then set hit to true\n          end repeat\n        end try\n        if hit and (exists button lbl of w) then\n          click button lbl of w\n          return "clicked_unc"\n        end if\n      end repeat\n    end repeat\n    return "not_found"\n  end tell\nend run\n'
+_WINDOW_DIAG_OSA = (
+    'tell application "System Events"\n'
+    '  set diag to ""\n'
+    "  repeat with p in every process\n"
+    "    try\n"
+    "      set wc to (count of windows of p)\n"
+    "      if wc > 0 then\n"
+    '        set diag to diag & (name of p as text) & "(" & (unix id of p as text) & ",front=" & (frontmost of p as text) & "):"\n'
+    "        repeat with w in windows of p\n"
+    '          set diag to diag & "[" & (name of w as text) & "]"\n'
+    "        end repeat\n"
+    '        set diag to diag & "; "\n'
+    "      end if\n"
+    "    end try\n"
+    "  end repeat\n"
+    "  return diag\n"
+    "end tell\n"
+)
 
 
-def _quit_via_dialog(pid: int, choice_label: str, step: str, proc: subprocess.Popen[bytes] | None = None) -> str:
+def _window_snapshot() -> str:
+    try:
+        return _osascript(_WINDOW_DIAG_OSA, step="window_diag")[:1000]
+    except GateError as err:
+        return f"diag_error:{err.code}:{err.detail}"
+
+
+def _wait_step(pred: Any, timeout: float, step: str, case_root: Path) -> None:
+    try:
+        intel_smoke.wait_for(pred, timeout)
+    except TimeoutError as exc:
+        raise GateError(f"{step}_timeout", "product_failure", {"step": step, "timeout_seconds": timeout, "processes": _ps_case(case_root)}) from exc
+
+
+def _quit_via_dialog(pid: int, choice_label: str, step: str, case_root: Path, proc: subprocess.Popen[bytes] | None = None) -> str:
     ax_helper.activate_app(pid)
     time.sleep(0.4)
-    _osascript(_QUIT_TRIGGER_OSA, str(pid))
-    deadline, method = time.monotonic() + 18.0, ""
+    trigger_res = _osascript(_QUIT_TRIGGER_OSA, str(pid), step=f"{step}_trigger")
+    deadline, method, last_probe = time.monotonic() + 18.0, "", ""
     while time.monotonic() < deadline and not method:
         if not _is_pid_running(pid, proc):
             method = "exited_without_dialog"
-        elif (res := _osascript(_QUIT_CLICK_OSA, str(pid), choice_label)) in {"clicked_window", "clicked_sheet", "clicked_unc", "gone"}:
-            method = f"osascript:{res}"
         else:
-            time.sleep(0.8)
+            last_probe = _osascript(_QUIT_CLICK_OSA, str(pid), choice_label, step=f"{step}_click")
+            if last_probe in {"clicked_window", "clicked_sheet", "clicked_unc", "gone"}:
+                method = f"osascript:{last_probe}"
+            else:
+                time.sleep(0.8)
     if not method:
-        raise GateError(f"{step}_quit_dialog_not_found", "automation_click_failure", {"step": step})
-    intel_smoke.wait_for(lambda: not _is_pid_running(pid, proc), 35)
+        raise GateError(f"{step}_quit_dialog_not_found", "automation_click_failure", {"step": step, "trigger": trigger_res, "last_probe": last_probe, "processes": _ps_case(case_root), "windows": _window_snapshot()})
+    _wait_step(lambda: not _is_pid_running(pid, proc), 35, f"{step}_app_exit", case_root)
     return method
 
 
-def _wait_zero_case_processes(case_root: Path, timeout: float = 45.0) -> None:
-    intel_smoke.wait_for(lambda: not any(r["role"] in {"desktop_app", "runtime_service", "runtime_ui"} for r in _ps_case(case_root)), timeout)
+def _wait_zero_case_processes(case_root: Path, step: str = "zero_case_processes", timeout: float = 45.0) -> None:
+    _wait_step(lambda: not any(r["role"] in {"desktop_app", "runtime_service", "runtime_ui"} for r in _ps_case(case_root)), timeout, step, case_root)
 
 
 def _kill_quiet(pid: int, sig: int) -> None:
@@ -314,25 +377,25 @@ def run_relaunch(target_tag: str, case_root: Path, dl_dir: Path, *, token: str |
         owned_pids.update((ps["app"], ps["service"], ps["ui"]))
         sentinel, cycles = _create_sentinel(avibe_home, spec.tag), []
         for name, choice, keep in (("cycle_1_keep", "Keep Runtime running", True), ("cycle_2_keep", "Keep Runtime running", True), ("cycle_3_stop", "Quit and stop Runtime", False)):
-            method = _quit_via_dialog(ps["app"], choice, name, proc)
+            method = _quit_via_dialog(ps["app"], choice, name, case_root, proc)
             if keep:
                 time.sleep(1.0)
                 if not (base.pid_alive(ps["service"]) and base.pid_alive(ps["ui"])):
-                    raise GateError("runtime_died_on_keep_quit", "product_failure")
+                    raise GateError("runtime_died_on_keep_quit", "product_failure", {"cycle": name, "processes": _ps_case(case_root)})
             else:
-                _wait_zero_case_processes(case_root)
-                intel_smoke.wait_for(lambda: not intel_smoke.occupied(), 20)
+                _wait_zero_case_processes(case_root, f"{name}_zero_processes")
+                _wait_step(lambda: not intel_smoke.occupied(), 20, f"{name}_port_release", case_root)
             proc = _launch_and_hydrate(bundle, desktop_env, case_root, owned_pids, "_relaunch")
             ps_next = evaluate_single_runtime(_ps_case(case_root), bundle["slot_prefix"], proc.pid)
             owned_pids.update((ps_next["app"], ps_next["service"], ps_next["ui"]))
             if keep and (ps_next["service"] != ps["service"] or ps_next["ui"] != ps["ui"]):
-                raise GateError("keep_relaunch_replaced_runtime", "product_failure")
+                raise GateError("keep_relaunch_replaced_runtime", "product_failure", {"before": ps, "after": ps_next})
             if not keep and (base.pid_alive(ps["service"]) or base.pid_alive(ps["ui"])):
-                raise GateError("old_runtime_pids_still_alive", "product_failure")
+                raise GateError("old_runtime_pids_still_alive", "product_failure", {"before": ps, "processes": _ps_case(case_root)})
             cycles.append({"cycle": name, "quit_choice": choice, "quit_method": method, "kept_runtime": keep, "sentinel": _verify_sentinel(avibe_home, sentinel)})
             ps = ps_next
-        _quit_via_dialog(ps["app"], "Quit and stop Runtime", "final_stop", proc)
-        _wait_zero_case_processes(case_root)
+        _quit_via_dialog(ps["app"], "Quit and stop Runtime", "final_stop", case_root, proc)
+        _wait_zero_case_processes(case_root, "final_stop_zero_processes")
         return {"case": "a_relaunch", "target_tag": spec.tag, "dmg_sha256": bundle["dmg_sha256"], "runtime_id": bundle["runtime_id"], "cycles": cycles}
     finally:
         _cleanup_case(case_root, home, [bundle["manifest"]], desktop_env, owned_pids)
@@ -422,15 +485,16 @@ def main() -> int:
     for d in (evidence_dir, case_root, dl_dir):
         d.mkdir(parents=True, exist_ok=True)
     started, rc = time.monotonic(), 1
-    verdict: dict[str, Any] = {"schema_version": 1, "case": args.case, "run_id": os.environ.get("GITHUB_RUN_ID"), "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT"), "status": "fail", "classification": None, "error_code": None, "result": None}
+    verdict: dict[str, Any] = {"schema_version": 1, "case": args.case, "run_id": os.environ.get("GITHUB_RUN_ID"), "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT"), "status": "fail", "classification": None, "error_code": None, "error_detail": None, "result": None}
     try:
         target_tag = os.environ.get("MACOS_GATE_TARGET_TAG", "").strip()
         verdict["result"] = run_relaunch(target_tag, case_root, dl_dir, token=token) if args.case == "relaunch" else run_self_update(os.environ.get("MACOS_GATE_PREVIOUS_TAG", "").strip(), target_tag, case_root, dl_dir, token=token)
         verdict["status"], rc = "pass", 0
     except GateError as err:
-        verdict["classification"], verdict["error_code"] = err.classification, err.code
+        verdict["classification"], verdict["error_code"], verdict["error_detail"] = err.classification, err.code, err.detail
     except Exception as exc:
         verdict["classification"], verdict["error_code"] = "unexpected_error", type(exc).__name__
+        verdict["error_detail"] = {"type": type(exc).__name__, "message": str(exc)[:400]}
     finally:
         verdict["elapsed_seconds"] = round(time.monotonic() - started, 2)
         out = json.dumps(verdict, indent=2, sort_keys=True)
