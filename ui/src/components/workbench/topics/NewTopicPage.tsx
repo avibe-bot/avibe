@@ -17,6 +17,7 @@ import { canCreateLocalProject } from '@/lib/sessionInfo';
 import { useTopicListEnabled } from '@/lib/topicList/useTopicListEnabled';
 import type { UnsavedChangesActionAuthorization } from '@/lib/unsavedChangesRegistry';
 import { useIsDesktop } from '@/lib/useIsDesktop';
+import { useIosKeyboardInset } from '@/lib/useIosKeyboardInset';
 import { useNewSession, type NewSessionSendResult } from '@/lib/useNewSession';
 import { AgentRoutePicker } from '../AgentRoutePicker';
 import { Composer, type ComposerAttachment, type ComposerHandle } from '../Composer';
@@ -35,7 +36,7 @@ interface PendingNavigation {
 }
 
 /**
- * Full-page new-topic surface (ui/design: topics/held P10, header without extra buttons).
+ * Full-page new-topic surface (ui/design: topics/one-list/phone-new-topic).
  *
  * The chat is created ONLY on the first explicit Send through the shared `useNewSession`
  * hook — never on opening the page — so changing Project before sending always creates
@@ -62,7 +63,9 @@ const NewTopicPageInner: React.FC = () => {
   const { bots, listed: botsListed } = useBots();
   const authorizeRouteAction = useUnsavedChangesActionGuard();
   const canCreateProject = canCreateLocalProject(capabilities);
+  const surfaceRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<ComposerHandle>(null);
+  useIosKeyboardInset(surfaceRef);
 
   const lastSentRef = useRef<NewSessionSendResult | null>(null);
   const ns = useNewSession({
@@ -236,6 +239,7 @@ const NewTopicPageInner: React.FC = () => {
 
   return (
     <div
+      ref={surfaceRef}
       data-new-topic-page=""
       className="fixed inset-x-0 bottom-0 top-[var(--macos-stale-login-session-notice-h,0px)] z-40 flex flex-col bg-background md:relative md:inset-auto md:z-auto md:-mx-10 md:-my-8 md:h-[var(--app-vvh)] md:bg-transparent"
     >

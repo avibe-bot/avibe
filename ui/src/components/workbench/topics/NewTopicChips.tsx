@@ -52,7 +52,7 @@ const ITEM_CLASS =
   'flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-scope-row text-foreground transition hover:bg-wash focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring';
 
 /**
- * Two chips right above the new-topic composer (ui/design: topics/held P10):
+ * Two chips right above the new-topic composer (ui/design: topics/one-list/phone-new-topic):
  * 1. Who answers (Agents only in this step)
  * 2. The Project it works in (last used, or the Project whose ＋ opened this page)
  */

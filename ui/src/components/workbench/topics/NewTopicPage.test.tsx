@@ -22,6 +22,7 @@ const mocks = vi.hoisted(() => ({
   uploadWorkbenchAttachment: vi.fn(),
   recordLocalStoreSession: vi.fn(async () => undefined),
   recordLocalStoreStreamRow: vi.fn(async () => undefined),
+  useIosKeyboardInset: vi.fn(),
   lastRoutePickerProps: null as Record<string, unknown> | null,
   lastComposerProps: null as Record<string, unknown> | null,
   composerAttachments: [] as ComposerAttachment[],
@@ -108,6 +109,10 @@ vi.mock('@/lib/routeSurfaceActivity', () => ({
 
 vi.mock('@/lib/useIsDesktop', () => ({
   useIsDesktop: () => false,
+}));
+
+vi.mock('@/lib/useIosKeyboardInset', () => ({
+  useIosKeyboardInset: (ref: React.RefObject<HTMLDivElement | null>) => mocks.useIosKeyboardInset(ref),
 }));
 
 vi.mock('../AgentRoutePicker', () => ({
@@ -342,6 +347,10 @@ describe('NewTopicPage', () => {
     // Header has no Show Page / ⋯ / rename / archive controls.
     const header = document.querySelector('[data-chat-header]')!;
     expect(header.querySelectorAll('button')).toHaveLength(1);
+    // Mobile keyboard inset hook is bound to the fixed full-viewport surface.
+    expect(mocks.useIosKeyboardInset).toHaveBeenCalled();
+    const surfaceRefArg = mocks.useIosKeyboardInset.mock.calls[0]?.[0] as React.RefObject<HTMLDivElement | null>;
+    expect(surfaceRefArg?.current).toBe(document.querySelector('[data-new-topic-page]'));
 
     // No session created before first message!
     expect(mocks.createSessionForProject).not.toHaveBeenCalled();
