@@ -9,7 +9,8 @@ import type { SourceStatePresentation } from '../components/settings/models/sour
 import { FilesApiError, fileBrowserErrorMessage } from '../lib/filesApi';
 import { platformText } from '../lib/platforms';
 import { desktopEn as en, desktopZh as zh } from './desktop';
-import { setTopicListCopyEnabled } from './topicList';
+import { setTopicListCopyEnabled, type TOPIC_LIST_ONLY_KEYS } from './topicList';
+import type { TopicListOnlyKey } from './i18next';
 import topicListEn from './topicList/en.json';
 import topicListZh from './topicList/zh.json';
 import type { TranslationKey } from './types';
@@ -66,7 +67,13 @@ function compilerContract(t: TFunction, key: TranslationKey) {
   const moveNotInList: string = t('errors.not_in_list');
   const moveProjectArchived: string = t('errors.move_project_archived');
   const moveFailed: string = t('errors.move_failed');
-  return [proxy, app, state, text, title, plural, fallback, parent, child, method, moveNotInList, moveProjectArchived, moveFailed];
+  // Pin TopicListOnlyKey against TOPIC_LIST_ONLY_KEYS in both directions.
+  const onlyKeyFromConst: TopicListOnlyKey = '' as (typeof TOPIC_LIST_ONLY_KEYS)[number];
+  const onlyKeyFromType: (typeof TOPIC_LIST_ONLY_KEYS)[number] = '' as TopicListOnlyKey;
+  return [
+    proxy, app, state, text, title, plural, fallback, parent, child, method,
+    moveNotInList, moveProjectArchived, moveFailed, onlyKeyFromConst, onlyKeyFromType,
+  ];
 }
 void compilerContract;
 

@@ -1,7 +1,7 @@
 import i18n, { type i18n as I18n } from 'i18next';
 
 import { forDevicePlatform } from '../device';
-import { APP_LANGUAGES, type AppLanguage } from '../options';
+import { APP_LANGUAGES, appLanguageFor, type AppLanguage } from '../options';
 
 /** Namespace that overlays the topic-list vocabulary on top of the shipped catalog. */
 export const TOPIC_LIST_NS = 'topicList';
@@ -55,16 +55,65 @@ function settle(load: (done: (errors: unknown) => void) => unknown): Promise<voi
   });
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * In static two-language instances (`src/i18n/index.ts`, where `fallbackLng` is
+ * `'en'`), i18next walks every fallback language inside `topicList` before
+ * checking `translation`. Mirror shipped Chinese strings into the in-memory
+ * `zh/topicList` bundle for keys overridden only in English so English-only
+ * overrides never bleed onto a Chinese page (while `zh.json` on disk keeps zero
+ * copies of unchanged strings).
+ */
+function shadowFallbackOnlyKeys(
+  targetOverlay: Record<string, unknown>,
+  fallbackOverlay: Record<string, unknown>,
+  shippedTarget: Record<string, unknown> | undefined,
+): Record<string, unknown> {
+  if (!shippedTarget) return targetOverlay;
+  const out: Record<string, unknown> = { ...targetOverlay };
+  for (const [key, fallbackVal] of Object.entries(fallbackOverlay)) {
+    const existing = out[key];
+    const shipped = shippedTarget[key];
+    if (isPlainObject(fallbackVal)) {
+      const shadowed = shadowFallbackOnlyKeys(
+        isPlainObject(existing) ? existing : {},
+        fallbackVal,
+        isPlainObject(shipped) ? shipped : undefined,
+      );
+      if (Object.keys(shadowed).length > 0) out[key] = shadowed;
+    } else if (existing === undefined && shipped !== undefined) {
+      out[key] = shipped;
+    }
+  }
+  return out;
+}
+
 async function ensureTopicListLoaded(instance: I18n): Promise<void> {
   const hasBackend = Boolean(
     (instance.services as { backendConnector?: { backend?: unknown } } | undefined)?.backendConnector?.backend,
   );
   if (hasBackend) {
+    const activeLng = appLanguageFor(instance.resolvedLanguage || instance.language || 'en');
     const switching = (instance as I18n & { isLanguageChangingTo?: string }).isLanguageChangingTo;
+    const switchingLng = switching ? appLanguageFor(switching) : null;
     await Promise.all([
       settle((done) => instance.loadNamespaces(TOPIC_LIST_NS, done)),
-      switching ? settle((done) => instance.reloadResources(switching, TOPIC_LIST_NS, done as () => void)) : undefined,
+      switchingLng
+        ? settle((done) => instance.reloadResources(switchingLng, TOPIC_LIST_NS, done as () => void))
+        : undefined,
     ]);
+    // i18next caches a failed backend read as state -1 and later loadNamespaces()
+    // calls skip it without error. If the active language bundle is still absent,
+    // force a reload and verify the bundle actually landed.
+    if (!instance.hasResourceBundle(activeLng, TOPIC_LIST_NS)) {
+      await settle((done) => instance.reloadResources(activeLng, TOPIC_LIST_NS, done as () => void));
+    }
+    if (!instance.hasResourceBundle(activeLng, TOPIC_LIST_NS)) {
+      throw new Error(`topicList bundle failed to load for ${activeLng}`);
+    }
     return;
   }
 
@@ -73,12 +122,29 @@ async function ensureTopicListLoaded(instance: I18n): Promise<void> {
   const languages = APP_LANGUAGES.filter(
     (lng) => instance.hasResourceBundle(lng, 'translation') && !instance.hasResourceBundle(lng, TOPIC_LIST_NS),
   );
-  await Promise.all(
-    languages.map(async (lng) => {
-      const loaded = await TOPIC_LIST_BUNDLES[lng]();
-      instance.addResourceBundle(lng, TOPIC_LIST_NS, forDevicePlatform(loaded.default), true, true);
-    }),
+  if (languages.length === 0) return;
+  const loadedEntries = await Promise.all(
+    languages.map(
+      async (lng) =>
+        [lng, forDevicePlatform((await TOPIC_LIST_BUNDLES[lng]()).default) as Record<string, unknown>] as const,
+    ),
   );
+  const loadedByLng = Object.fromEntries(loadedEntries) as Partial<Record<AppLanguage, Record<string, unknown>>>;
+  const enBundle =
+    loadedByLng.en
+    ?? (instance.getResourceBundle('en', TOPIC_LIST_NS) as Record<string, unknown> | undefined);
+
+  for (const [lng, bundle] of loadedEntries) {
+    const finalBundle =
+      lng === 'zh' && enBundle
+        ? shadowFallbackOnlyKeys(
+            bundle,
+            enBundle,
+            instance.getResourceBundle('zh', 'translation') as Record<string, unknown> | undefined,
+          )
+        : bundle;
+    instance.addResourceBundle(lng, TOPIC_LIST_NS, finalBundle, true, true);
+  }
 }
 
 /** Whether the topic-list vocabulary overlay is currently active on `instance`. */
@@ -106,15 +172,21 @@ export async function preloadTopicListCopy(instance: I18n = i18n): Promise<boole
 /**
  * Synchronously switches the topic-list vocabulary overlay on or off.
  *
- * When `enabled` is false and the overlay was never turned on, this is a
- * no-op that touches nothing on `instance`. Call `preloadTopicListCopy()`
- * first before passing `true` so the chunk is already in memory.
+ * When `enabled` is false and the overlay was never turned on or preloaded,
+ * this is a no-op that touches nothing on `instance`. Call
+ * `preloadTopicListCopy()` first before passing `true` so the chunk is already
+ * in memory.
  */
 export function applyTopicListCopySync(enabled: boolean, instance: I18n = i18n): void {
   if (!instance.isInitialized) return;
   const existing = states.get(instance);
   if (!enabled && !existing?.enabled) {
     if (existing) existing.epoch += 1;
+    // Clear an abandoned preload so a later language switch does not download
+    // the other locale's overlay while the switch is off.
+    if (Array.isArray(instance.options.ns) && instance.options.ns.includes(TOPIC_LIST_NS)) {
+      instance.options.ns = instance.options.ns.filter((ns) => ns !== TOPIC_LIST_NS);
+    }
     return;
   }
 

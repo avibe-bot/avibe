@@ -621,22 +621,25 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
         const behindReplay = provisionalRef.current;
 
         const commitAuthorizationSession = (session: SessionInfo): Promise<void> | void => {
+            const applySession = () => {
+                provisionalRef.current = false;
+                setProvisional(false);
+                setAuthorizationSession(session);
+            };
             const wantsTopicList = 'topic_list' in session && session.topic_list === true;
             if (wantsTopicList && !isTopicListCopyEnabled()) {
                 return preloadTopicListCopy().then((loaded) => {
                     if (superseded()) return;
                     if (loaded) applyTopicListCopySync(true);
-                    setAuthorizationSession(session);
+                    applySession();
                 });
             }
             applyTopicListCopySync(wantsTopicList);
-            setAuthorizationSession(session);
+            applySession();
         };
 
         checkRemoteAuthForPath(location.pathname, getAuthSession).then(async ({ session, loginRequired, checkSetup }) => {
             if (superseded()) return;
-            provisionalRef.current = false;
-            setProvisional(false);
             const unavailable = session.remote && session.authenticated && session.authorization_state === 'unavailable';
             // Behind a mounted shell, no verdict is not a new session: the shell keeps its own.
             if (!(behindShell && unavailable)) {
@@ -645,6 +648,9 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
                     await pending;
                     if (superseded()) return;
                 }
+            } else {
+                provisionalRef.current = false;
+                setProvisional(false);
             }
             if (loginRequired) {
                 forgetBootSession();
@@ -729,8 +735,6 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
                 setAwaitingReconnect(true);
                 return;
             }
-            provisionalRef.current = false;
-            setProvisional(false);
             const retryUnavailable = Boolean(authCheck?.session.remote && authCheck.session.authenticated
                 && authCheck.session.authorization_state === 'unavailable');
             if (authCheck?.session && !(behindShell && retryUnavailable)) {
@@ -739,6 +743,9 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
                     await pending;
                     if (superseded()) return;
                 }
+            } else {
+                provisionalRef.current = false;
+                setProvisional(false);
             }
             if (authCheck?.loginRequired) {
                 forgetBootSession();
