@@ -3585,6 +3585,9 @@ pub fn run() {
                             if let Some(window) = app.get_window(MAIN_WINDOW) {
                                 instance_client::retire_claim_presentation(app);
                                 instance_client::retire_pending_account_presentation(app);
+                                if let Some(gate) = app.try_state::<native_frame::InitialMainWindowGate>() {
+                                    gate.mark_closed_to_tray();
+                                }
                                 let _ = window.hide();
                                 instance_client::retire_claim_presentation(app);
                             }

@@ -3953,13 +3953,6 @@ impl ClientView for NativeView {
     }
 }
 
-fn should_reveal_physical_window(
-    window_visible: bool,
-    gate: Option<&crate::native_frame::InitialMainWindowGate>,
-) -> bool {
-    window_visible && !gate.is_some_and(|gate| gate.is_background_startup())
-}
-
 fn reveal_view<R: tauri::Runtime>(
     app: &AppHandle<R>,
     view: &Webview<R>,
@@ -3985,10 +3978,10 @@ fn reveal_view<R: tauri::Runtime>(
     // restoration after an OS login launch, or after the user closed `main` to
     // the tray while a restore/switch was in flight; the restored WebView is
     // already active inside `main` when the user opens the window.
-    if should_reveal_physical_window(
-        view.window().is_visible().unwrap_or(false),
-        app.try_state::<crate::native_frame::InitialMainWindowGate>().as_deref(),
-    ) {
+    if !app
+        .try_state::<crate::native_frame::InitialMainWindowGate>()
+        .is_some_and(|gate| gate.should_stay_hidden())
+    {
         view.window().show().map_err(failure)?;
         view.set_focus().map_err(failure)?;
     }
@@ -4939,21 +4932,31 @@ mod tests {
     fn reveal_view_keeps_closed_window_hidden_after_background_startup_was_revealed() {
         // Hidden login startup: stays hidden.
         let hidden_start = crate::native_frame::InitialMainWindowGate::new(true);
-        assert!(!should_reveal_physical_window(false, Some(&hidden_start)));
+        assert!(hidden_start.is_background_startup());
+        assert!(hidden_start.should_stay_hidden());
 
-        // Hidden login startup, user opened then closed the window before remote restore finished:
-        // gate was already revealed, but window is now hidden -> must NOT pop back on screen.
+        // User opens the window during remote restore, then closes it to the tray before restore
+        // finishes: background startup ended, but closed_to_tray keeps reveal_view from popping
+        // the closed window back on screen (while keeping is_background_startup() false).
         hidden_start.mark_revealed();
-        assert!(!should_reveal_physical_window(false, Some(&hidden_start)));
-        assert!(should_reveal_physical_window(true, Some(&hidden_start)));
+        assert!(!hidden_start.is_background_startup());
+        assert!(!hidden_start.should_stay_hidden());
+        hidden_start.mark_closed_to_tray();
+        assert!(!hidden_start.is_background_startup());
+        assert!(hidden_start.should_stay_hidden());
 
-        // Normal launch closed to tray before restore/rebind finished -> stays hidden;
-        // visible window reveals and focuses normally.
+        // Reopening later clears closed_to_tray so subsequent transitions show normally.
+        hidden_start.mark_revealed();
+        assert!(!hidden_start.should_stay_hidden());
+
+        // Manual launch closed to tray before restore/rebind finished stays hidden until reopened.
         let manual = crate::native_frame::InitialMainWindowGate::new(false);
-        assert!(!should_reveal_physical_window(false, Some(&manual)));
-        assert!(should_reveal_physical_window(true, Some(&manual)));
-        assert!(should_reveal_physical_window(true, None));
-        assert!(!should_reveal_physical_window(false, None));
+        assert!(!manual.should_stay_hidden());
+        manual.mark_closed_to_tray();
+        assert!(!manual.is_background_startup());
+        assert!(manual.should_stay_hidden());
+        manual.mark_revealed();
+        assert!(!manual.should_stay_hidden());
     }
 
     #[test]
