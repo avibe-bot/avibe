@@ -212,6 +212,68 @@ describe('MailExperimentRow — owner-only visibility', () => {
     const rows = Array.from(container.querySelectorAll('[data-experiment]')).map((el) => el.getAttribute('data-experiment'));
     expect(rows[rows.length - 1]).toBe('mail');
   });
+
+  it('hides the row with no message and no further calls when the first GET returns 403 (admin with owner role)', async () => {
+    (stubApi.connectWorkbenchEvents as ReturnType<typeof vi.fn>).mockClear();
+    let mailboxCalls = 0;
+    stubSiblingRoutes((path) => {
+      if (path === MAILBOX_PATH) {
+        mailboxCalls += 1;
+        return json({ error: 'owner_required' }, 403);
+      }
+      return json({}, 404);
+    });
+    const { container } = await renderExperimental({ role: 'owner', remote: true, lng: 'en' });
+    await screen.findByText('Information cocoon');
+    await waitFor(() => expect(mailboxCalls).toBe(1));
+    // Wait past the retry delay to confirm 403 does NOT retry or show the row or any alert.
+    await new Promise((r) => setTimeout(r, 350));
+    expect(mailboxCalls).toBe(1);
+    expect(container.querySelector('[data-experiment="mail"]')).toBeNull();
+    expect(container.querySelector('[data-mail-feedback]')).toBeNull();
+    expect(screen.queryByText('Letters between Bots')).toBeNull();
+    expect(screen.queryByText("Couldn't load the mail setting. Try again.")).toBeNull();
+    expect(stubApi.connectWorkbenchEvents).not.toHaveBeenCalled();
+  });
+
+  it('retries once after a non-403 first-GET failure and renders cleanly if the retry succeeds', async () => {
+    let mailboxCalls = 0;
+    stubSiblingRoutes((path) => {
+      if (path === MAILBOX_PATH) {
+        mailboxCalls += 1;
+        return mailboxCalls === 1
+          ? json({ error: 'transient' }, 500)
+          : json(makeState({ enabled: true, line: 'pair' }));
+      }
+      return json({}, 404);
+    });
+    const { container } = await renderExperimental({ role: 'owner', lng: 'en' });
+    // Before retry completes, no error alert is shown.
+    await waitFor(() => expect(mailboxCalls).toBe(1));
+    expect(container.querySelector('[data-mail-feedback]')).toBeNull();
+    // Retry succeeds -> row appears with live state and zero error.
+    await screen.findByText('Pair this Avibe to exchange letters with other Avibes.');
+    expect(mailboxCalls).toBe(2);
+    expect(container.querySelector('[data-mail-feedback]')).toBeNull();
+  });
+
+  it('retries once on persistent non-403 first-GET failure and then shows the row with the load error', async () => {
+    let mailboxCalls = 0;
+    stubSiblingRoutes((path) => {
+      if (path === MAILBOX_PATH) {
+        mailboxCalls += 1;
+        return json({ error: 'down' }, 500);
+      }
+      return json({}, 404);
+    });
+    const { container } = await renderExperimental({ role: 'owner', lng: 'en' });
+    await screen.findByText("Couldn't load the mail setting. Try again.");
+    expect(mailboxCalls).toBe(2);
+    const row = container.querySelector('[data-experiment="mail"]') as HTMLElement;
+    expect(row).toBeTruthy();
+    const toggle = within(row).getByRole('switch', { name: 'Letters between Bots' }) as HTMLButtonElement;
+    expect(toggle.disabled).toBe(true);
+  });
 });
 
 describe('MailExperimentRow — switch behavior', () => {
@@ -229,7 +291,7 @@ describe('MailExperimentRow — switch behavior', () => {
     });
 
     await renderExperimental({ lng: 'en' });
-    const toggle = screen.getByRole('switch', { name: 'Letters between Bots' }) as HTMLButtonElement;
+    const toggle = (await screen.findByRole('switch', { name: 'Letters between Bots' })) as HTMLButtonElement;
     await waitFor(() => expect(toggle.disabled).toBe(false));
     expect(toggle.getAttribute('aria-checked')).toBe('false');
     expect(screen.queryByText('Pair this Avibe to exchange letters with other Avibes.')).toBeNull();
@@ -251,7 +313,7 @@ describe('MailExperimentRow — switch behavior', () => {
       return json(makeState({ enabled: false }));
     });
     await renderExperimental({ lng: 'zh' });
-    const toggle = screen.getByRole('switch', { name: '伙伴之间写信' }) as HTMLButtonElement;
+    const toggle = (await screen.findByRole('switch', { name: '伙伴之间写信' })) as HTMLButtonElement;
     await waitFor(() => expect(toggle.disabled).toBe(false));
     fireEvent.click(toggle);
     await screen.findByText('没能保存写信设置，请重试。');
@@ -313,10 +375,11 @@ describe.each([
       return json(makeState({ enabled: true, line, seen: 'seen-token-1' }));
     });
     const { container } = await renderExperimental({ lng });
+    await screen.findByText(expectedText);
     const row = container.querySelector('[data-experiment="mail"]') as HTMLElement;
+    expect(row).toBeTruthy();
     expect(within(row).getByText(title)).toBeTruthy();
     expect(within(row).getByText(description)).toBeTruthy();
-    await within(row).findByText(expectedText);
     const block = row.querySelector(`[data-mail-block="${line}"]`) as HTMLElement;
     expect(block).toBeTruthy();
     if (expectedButton) {
@@ -651,7 +714,7 @@ describe('MailExperimentRow — Make a new key', () => {
       return json({}, 404);
     });
     await renderExperimental({ lng: 'en' });
-    const toggle = screen.getByRole('switch', { name: 'Letters between Bots' }) as HTMLButtonElement;
+    const toggle = (await screen.findByRole('switch', { name: 'Letters between Bots' })) as HTMLButtonElement;
     await waitFor(() => expect(toggle.getAttribute('aria-checked')).toBe('true'));
 
     emitMailStateUpdated();

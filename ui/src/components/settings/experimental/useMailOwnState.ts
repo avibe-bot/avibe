@@ -21,6 +21,7 @@ import {
 
 const WORKING_POLL_MS = 3000;
 const AVAULT_POLL_MS = 1500;
+const INITIAL_RETRY_DELAY_MS = 250;
 
 export type NewKeyLine = 'key_gone' | 'letters_left';
 
@@ -28,6 +29,8 @@ export interface ConfirmSnapshot {
   line: NewKeyLine;
   seen: string;
 }
+
+type LoadPhase = 'loading' | 'ready' | 'forbidden' | 'failed';
 
 type FeedbackNotice =
   | { kind: 'load_failed' }
@@ -48,7 +51,7 @@ export interface MailExperimentFeedback {
 }
 
 export interface MailOwnStateController {
-  owner: boolean;
+  visible: boolean;
   state: MailOwnState | null;
   toggling: boolean;
   atTheMac: boolean;
@@ -68,6 +71,10 @@ export interface MailOwnStateController {
 
 export function isNewKeyLine(line: MailOwnStateLine | null): line is NewKeyLine {
   return line === 'key_gone' || line === 'letters_left';
+}
+
+function isForbiddenError(err: unknown): boolean {
+  return err instanceof MailOwnStateApiError && err.status === 403;
 }
 
 function avaultFailureKey(reason: string | null) {
@@ -93,6 +100,7 @@ export function useMailOwnState(owner: boolean): MailOwnStateController {
   const api = useContext(ApiContext);
   const { remote } = useInstanceAuthorization();
 
+  const [loadPhase, setLoadPhase] = useState<LoadPhase>('loading');
   const [state, setState] = useState<MailOwnState | null>(null);
   const [toggling, setToggling] = useState(false);
   const [confirmSnapshot, setConfirmSnapshot] = useState<ConfirmSnapshot | null>(null);
@@ -111,8 +119,20 @@ export function useMailOwnState(owner: boolean): MailOwnStateController {
   const stateRef = useLatestRef(state);
 
   const atTheMac = !remote && isLoopbackPageHost();
+  const visible = owner && (loadPhase === 'ready' || loadPhase === 'failed');
+  const activeReady = owner && loadPhase === 'ready';
+
+  const markForbidden = useCallback(() => {
+    setLoadPhase('forbidden');
+    setState(null);
+    setConfirmSnapshot(null);
+    setAvaultStatus(null);
+    setFeedback(null);
+    allowRequestedRef.current = false;
+  }, []);
 
   const applyState = useCallback((next: MailOwnState) => {
+    setLoadPhase('ready');
     setState(next);
     // Invariant 2: if the line or `seen` changes (or mail turns off / starts working) while
     // the new-key question is open, close it immediately without sending anything.
@@ -164,56 +184,87 @@ export function useMailOwnState(owner: boolean): MailOwnStateController {
         if (!liveRef.current || signal?.aborted || seq !== readSeqRef.current) return;
         applyState(next);
       },
-      () => {
+      (err: unknown) => {
         if (!liveRef.current || signal?.aborted || seq !== readSeqRef.current) return;
+        if (isForbiddenError(err)) {
+          markForbidden();
+          return;
+        }
         if (stateRef.current === null) {
+          setLoadPhase('failed');
           setFeedback({ kind: 'load_failed' });
         }
       },
     );
-  }, [applyState, stateRef]);
+  }, [applyState, markForbidden, stateRef]);
 
-  // Initial load + page reactivation refresh (owner only).
+  // Initial probe for `is_instance_owner` viewers:
+  // - Valid fields -> show the row (`ready`).
+  // - HTTP 403 -> not the real owner (e.g. an admin with owner role) -> stay hidden, no message, no further calls.
+  // - Any other failure -> retry once automatically; if that also fails, show the row with load_failed.
   useEffect(() => {
     if (!owner) return;
     liveRef.current = true;
     const controller = new AbortController();
-    const seq = ++readSeqRef.current;
-    mailOwnStateApi.get(controller.signal).then(
-      (next) => {
-        if (!liveRef.current || controller.signal.aborted || seq !== readSeqRef.current) return;
-        applyState(next);
-      },
-      () => {
-        if (!liveRef.current || controller.signal.aborted || seq !== readSeqRef.current) return;
-        if (stateRef.current === null) {
+    let retryTimer: number | null = null;
+
+    const runInitialProbe = (canRetry: boolean) => {
+      const seq = ++readSeqRef.current;
+      mailOwnStateApi.get(controller.signal).then(
+        (next) => {
+          if (!liveRef.current || controller.signal.aborted || seq !== readSeqRef.current) return;
+          applyState(next);
+        },
+        (err: unknown) => {
+          if (!liveRef.current || controller.signal.aborted || seq !== readSeqRef.current) return;
+          if (isForbiddenError(err)) {
+            markForbidden();
+            return;
+          }
+          if (canRetry) {
+            retryTimer = window.setTimeout(() => {
+              retryTimer = null;
+              runInitialProbe(false);
+            }, INITIAL_RETRY_DELAY_MS);
+            return;
+          }
+          setLoadPhase('failed');
           setFeedback({ kind: 'load_failed' });
-        }
-      },
-    );
+        },
+      );
+    };
+
+    runInitialProbe(true);
+    return () => {
+      liveRef.current = false;
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+      controller.abort();
+    };
+  }, [applyState, markForbidden, owner]);
+
+  // Re-read on page reactivation and live SSE updates ONLY once the initial probe confirmed
+  // access (never after 403, and not before the initial probe settles).
+  useEffect(() => {
+    if (!visible) return;
     const stopReactivated = onPageReactivated(() => {
       refresh();
     });
+    const unsubscribe = api?.connectWorkbenchEvents
+      ? api.connectWorkbenchEvents({
+          onMailStateUpdated: () => {
+            refresh();
+          },
+        })
+      : undefined;
     return () => {
-      liveRef.current = false;
-      controller.abort();
       stopReactivated();
+      unsubscribe?.();
     };
-  }, [applyState, owner, refresh, stateRef]);
-
-  // Live SSE updates (`mail.state.updated`, no content) when ApiProvider is mounted.
-  useEffect(() => {
-    if (!owner || !api?.connectWorkbenchEvents) return;
-    return api.connectWorkbenchEvents({
-      onMailStateUpdated: () => {
-        refresh();
-      },
-    });
-  }, [api, owner, refresh]);
+  }, [api, refresh, visible]);
 
   // While a new-key operation is working, poll gently alongside SSE so completion or
   // `result: "unchanged"` always lands promptly even across stream reconnects.
-  const isWorking = owner && state?.enabled === true && state.working === true;
+  const isWorking = activeReady && state?.enabled === true && state.working === true;
   useEffect(() => {
     if (!isWorking) return;
     const timer = window.setInterval(() => {
@@ -259,7 +310,7 @@ export function useMailOwnState(owner: boolean): MailOwnStateController {
     }
   }, [refresh]);
 
-  const showingAllowLine = owner && state?.enabled === true && state.line === 'allow';
+  const showingAllowLine = activeReady && state?.enabled === true && state.line === 'allow';
   useEffect(() => {
     if (!showingAllowLine) return;
     const controller = new AbortController();
@@ -289,7 +340,7 @@ export function useMailOwnState(owner: boolean): MailOwnStateController {
 
   const onToggle = useCallback(() => {
     const current = stateRef.current;
-    if (!current || !owner) return;
+    if (!current || !activeReady) return;
     const nextEnabled = !current.enabled;
     // Switching off does not ask: immediate offline PUT.
     pendingMutationsRef.current += 1;
@@ -305,15 +356,18 @@ export function useMailOwnState(owner: boolean): MailOwnStateController {
         readSeqRef.current += 1;
         applyState(next);
       } catch (err: unknown) {
-        if (liveRef.current) {
-          const receivedInstanceError =
-            err instanceof MailOwnStateApiError && !(err instanceof MailOwnStateLostAnswerError) && err.status > 0;
-          if (receivedInstanceError) {
-            setFeedback({ kind: 'save_failed' });
-          } else {
-            setFeedback({ kind: 'save_no_response' });
-            refresh();
-          }
+        if (!liveRef.current) return;
+        if (isForbiddenError(err)) {
+          markForbidden();
+          return;
+        }
+        const receivedInstanceError =
+          err instanceof MailOwnStateApiError && !(err instanceof MailOwnStateLostAnswerError) && err.status > 0;
+        if (receivedInstanceError) {
+          setFeedback({ kind: 'save_failed' });
+        } else {
+          setFeedback({ kind: 'save_no_response' });
+          refresh();
         }
       } finally {
         pendingMutationsRef.current -= 1;
@@ -323,7 +377,7 @@ export function useMailOwnState(owner: boolean): MailOwnStateController {
       }
     });
     mutationChainRef.current = task.then(() => undefined, () => undefined);
-  }, [applyState, owner, refresh, stateRef]);
+  }, [activeReady, applyState, markForbidden, refresh, stateRef]);
 
   const onPair = useCallback(() => {
     navigate(DEVICES_PATH);
@@ -399,28 +453,31 @@ export function useMailOwnState(owner: boolean): MailOwnStateController {
         setFeedback({ kind: 'new_key_later' });
       }
     } catch (err: unknown) {
-      if (liveRef.current) {
-        // An instance HTTP error response proves the new key was not started; a lost connection,
-        // gateway error (502-504/520-530 without instance error), or unreadable body may still
-        // have delivered the click, so say Avibe didn't answer and re-read.
-        const receivedInstanceError =
-          err instanceof MailOwnStateApiError && !(err instanceof MailOwnStateLostAnswerError) && err.status > 0;
-        if (receivedInstanceError) {
-          setFeedback({ kind: 'new_key_failed' });
-        } else {
-          setFeedback({ kind: 'new_key_no_response' });
-          refresh();
-        }
+      if (!liveRef.current) return;
+      if (isForbiddenError(err)) {
+        markForbidden();
+        return;
+      }
+      // An instance HTTP error response proves the new key was not started; a lost connection,
+      // gateway error (502-504/520-530 without instance error), or unreadable body may still
+      // have delivered the click, so say Avibe didn't answer and re-read.
+      const receivedInstanceError =
+        err instanceof MailOwnStateApiError && !(err instanceof MailOwnStateLostAnswerError) && err.status > 0;
+      if (receivedInstanceError) {
+        setFeedback({ kind: 'new_key_failed' });
+      } else {
+        setFeedback({ kind: 'new_key_no_response' });
+        refresh();
       }
     } finally {
       newKeySubmittingRef.current = false;
       if (liveRef.current) setNewKeySubmitting(false);
     }
-  }, [confirmSnapshot, refresh, stateRef]);
+  }, [confirmSnapshot, markForbidden, refresh, stateRef]);
 
   // Derived check ensures zero render frame with a stale dialog if line/seen changed.
   const activeConfirm: ConfirmSnapshot | null =
-    owner
+    activeReady
     && confirmSnapshot
     && state?.enabled === true
     && state.line === confirmSnapshot.line
@@ -430,7 +487,7 @@ export function useMailOwnState(owner: boolean): MailOwnStateController {
       : null;
 
   let resolvedFeedback: MailExperimentFeedback | null = null;
-  if (owner && feedback) {
+  if (visible && feedback) {
     switch (feedback.kind) {
       case 'load_failed':
         resolvedFeedback = { kind: feedback.kind, text: t('settings.experimental.mail.errors.loadFailed'), detail: null };
@@ -466,7 +523,7 @@ export function useMailOwnState(owner: boolean): MailOwnStateController {
   }
 
   return {
-    owner,
+    visible,
     state,
     toggling,
     atTheMac,

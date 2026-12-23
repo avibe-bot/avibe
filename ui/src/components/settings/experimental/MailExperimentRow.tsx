@@ -38,7 +38,7 @@ function lineTextKey(line: MailOwnStateLine, allowRunning: boolean) {
 export const MailExperimentRow: React.FC<{ controller: MailOwnStateController }> = ({ controller }) => {
   const { t } = useTranslation();
   const {
-    owner,
+    visible,
     state,
     toggling,
     atTheMac,
@@ -55,7 +55,7 @@ export const MailExperimentRow: React.FC<{ controller: MailOwnStateController }>
     onConfirmNewKey,
   } = controller;
 
-  if (!owner) return null;
+  if (!visible) return null;
 
   const activeLine = state?.enabled === true ? state.line : null;
   // Key the action block on line + seen so if the cause or `seen` changes while a pointer
