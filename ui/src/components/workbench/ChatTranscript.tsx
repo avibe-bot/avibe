@@ -7,7 +7,9 @@ import { ChevronDown, GitFork, Info, MessageSquare } from 'lucide-react';
 import clsx from 'clsx';
 import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
 import { useBots } from '../../context/BotsContext';
-import type { SessionRuntimeState, VaultRequest, VibeAgentBrief, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
+import type { MailCheckCard, SessionRuntimeState, VaultRequest, VibeAgentBrief, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
+import type { MailCheckPlacement } from '../../lib/mailCheckPlacement';
+import { MailCorrespondentCheck } from '../ui/mail-correspondent-check';
 import { isNotifyMessageType, isRetriedFailureNotice, isRetryableFailureNotice, isTerminalAgentMessage } from '../../lib/chatMessageTypes';
 import { chatRowKind } from '../../lib/chatRowKind';
 import { downloadFile, fileMeta } from '../../lib/filesApi';
@@ -307,12 +309,17 @@ interface TranscriptProps {
   onRevisionShown?: (messageId: string, revision: number) => void;
   /** True while this chat surface is actively presented and unobstructed to the reader. */
   surfaceVisible?: boolean;
+  /** Mail correspondent check cards placed at `placed_at` in this Bot's chat. */
+  mailChecks?: MailCheckPlacement;
+  /** Reports open mail check cards currently off-screen (plus any above the loaded window). */
+  onOffscreenOpenMailChecksChange?: (offscreen: MailCheckCard[]) => void;
 }
 
 // Exported for tests (like ChatHeaderBar / MessageRow / ThinkingBubble below):
 // the older-page trigger is a property of this subtree, and driving it through
 // the whole ChatPage would prove it only for one wiring of the props.
 const NO_PENDING_ROWS: ReadonlySet<string> = new Set();
+const NO_MAIL_CHECKS: MailCheckCard[] = [];
 const EVERY_ROW_LIVE = () => true;
 
 export const Transcript = memo(function Transcript({
@@ -364,6 +371,8 @@ export const Transcript = memo(function Transcript({
   visitRevisions,
   onRevisionShown,
   surfaceVisible = true,
+  mailChecks,
+  onOffscreenOpenMailChecksChange,
 }: TranscriptProps) {
   const { t, i18n } = useTranslation();
   const { instanceKind } = useInstanceAuthorization();
@@ -924,6 +933,78 @@ export const Transcript = memo(function Transcript({
     }
     return -1;
   }, [messages]);
+  const mailCheckRefs = useRef<Map<string, HTMLElement>>(new Map());
+  const offscreenMailIds = useRef<Set<string>>(new Set());
+  const reportedMailOffscreenRef = useRef<string>('');
+  const openRenderedMailChecks = useMemo<MailCheckCard[]>(() => {
+    if (!mailChecks) return NO_MAIL_CHECKS;
+    const out: MailCheckCard[] = [];
+    for (const card of mailChecks.beforeFirst) if (card.state === 'open') out.push(card);
+    for (const bucket of mailChecks.afterMessageId.values()) {
+      for (const card of bucket) if (card.state === 'open') out.push(card);
+    }
+    for (const card of mailChecks.atEnd) if (card.state === 'open') out.push(card);
+    return out.length === 0 ? NO_MAIL_CHECKS : out;
+  }, [mailChecks]);
+  const aboveWindowOpenMailChecks = mailChecks?.aboveWindowOpen ?? NO_MAIL_CHECKS;
+
+  const reportOffscreenMailChecks = useCallback(() => {
+    if (!onOffscreenOpenMailChecksChange) return;
+    const next = [
+      ...aboveWindowOpenMailChecks,
+      ...openRenderedMailChecks.filter((card) => offscreenMailIds.current.has(card.instance_id)),
+    ];
+    const key = next.map((card) => card.instance_id).join('\0');
+    if (key === reportedMailOffscreenRef.current) return;
+    reportedMailOffscreenRef.current = key;
+    onOffscreenOpenMailChecksChange(next.length === 0 ? NO_MAIL_CHECKS : next);
+  }, [aboveWindowOpenMailChecks, onOffscreenOpenMailChecksChange, openRenderedMailChecks]);
+
+  useEffect(() => {
+    if (!onOffscreenOpenMailChecksChange) return;
+    const activeIds = new Set(openRenderedMailChecks.map((card) => card.instance_id));
+    for (const id of [...offscreenMailIds.current]) {
+      if (!activeIds.has(id)) offscreenMailIds.current.delete(id);
+    }
+    if (openRenderedMailChecks.length === 0 || typeof IntersectionObserver === 'undefined') {
+      reportOffscreenMailChecks();
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          const id = (entry.target as HTMLElement).dataset.mailCheckId;
+          if (!id) continue;
+          if (entry.isIntersecting) offscreenMailIds.current.delete(id);
+          else offscreenMailIds.current.add(id);
+        }
+        reportOffscreenMailChecks();
+      },
+      { root: scrollRef.current, threshold: 0 },
+    );
+    mailCheckRefs.current.forEach((el) => observer.observe(el));
+    reportOffscreenMailChecks();
+    return () => observer.disconnect();
+  }, [onOffscreenOpenMailChecksChange, openRenderedMailChecks, reportOffscreenMailChecks]);
+
+  const renderMailCheck = (check: MailCheckCard) => (
+    <div
+      key={`mail-check:${check.instance_id}`}
+      data-mail-check-id={check.instance_id}
+      tabIndex={-1}
+      ref={
+        check.state === 'open'
+          ? (el) => {
+              if (el) mailCheckRefs.current.set(check.instance_id, el);
+              else mailCheckRefs.current.delete(check.instance_id);
+            }
+          : undefined
+      }
+      className="flex w-full pt-2 focus:outline-none"
+    >
+      <MailCorrespondentCheck check={check} surface="chat" />
+    </div>
+  );
   // One transcript row with the Activity chips positioned relative to it: 'before'
   // it (done/failed, hugging the reply from above) and 'after' it (interrupted, or
   // a Turn that did not reply, just below its trigger). A Harness group draws its
@@ -993,6 +1074,7 @@ export const Transcript = memo(function Transcript({
           answeredByLaterUser={(revisionOf(message) ?? 0) > 1 && index < lastUserMessageIndex}
         />
         {after?.map((group) => renderActivityChip(group))}
+        {mailChecks?.afterMessageId.get(message.id)?.map(renderMailCheck)}
       </>
     );
   };
@@ -2059,6 +2141,11 @@ export const Transcript = memo(function Transcript({
           className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4 py-5 [overflow-anchor:none] md:px-8"
         >
           {emptyBody}
+          {mailChecks?.atEnd.length ? (
+            <div className="mx-auto mt-3 flex w-full max-w-[1080px] shrink-0 flex-col gap-2">
+              {mailChecks.atEnd.map(renderMailCheck)}
+            </div>
+          ) : null}
           {footer ? <div className="mx-auto mt-3 w-full max-w-[1080px] shrink-0">{footer}</div> : null}
         </div>
       </div>
@@ -2213,6 +2300,7 @@ export const Transcript = memo(function Transcript({
           {skeleton && <TranscriptSkeleton older={transcriptItems.length > 0} />}
           {/* Degenerate null-anchor groups render at the TOP (never the tail). */}
           {activity?.enabled && activity.topGroups.map((group) => renderActivityChip(group))}
+          {mailChecks?.beforeFirst.map(renderMailCheck)}
           {(() => {
             const rendered: React.ReactNode[] = [];
             for (const item of transcriptItems) {
@@ -2324,6 +2412,7 @@ export const Transcript = memo(function Transcript({
               onDepart={motion.depart}
             />
           ) : null}
+          {mailChecks?.atEnd.map(renderMailCheck)}
           {footer}
         </div>
         </div>

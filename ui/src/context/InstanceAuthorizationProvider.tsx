@@ -22,14 +22,16 @@ export const InstanceAuthorizationProvider = ({
 }) => {
   const value = useMemo<InstanceAuthorizationValue>(() => {
     if (!session.remote) {
+      const capabilities = session.capabilities ?? OWNER_INSTANCE_CAPABILITIES;
       return {
         remote: false,
         instanceKind: session.instance_kind,
         instanceRole: session.instance_role ?? 'owner',
-        capabilities: session.capabilities ?? OWNER_INSTANCE_CAPABILITIES,
+        capabilities,
         readerPrincipal: session.author_id ?? null,
         provisional,
         reviseLatest: session.revise_latest === true,
+        mailboxEnabled: session.mailbox === true && capabilities.is_instance_owner === true,
       };
     }
     if (!session.authenticated || session.authorization_state !== 'current') {
@@ -39,6 +41,7 @@ export const InstanceAuthorizationProvider = ({
         instanceRole: null,
         capabilities: DENIED_INSTANCE_CAPABILITIES,
         reviseLatest: false,
+        mailboxEnabled: false,
       };
     }
     return {
@@ -49,6 +52,7 @@ export const InstanceAuthorizationProvider = ({
       readerPrincipal: session.author_id ?? null,
       provisional,
       reviseLatest: session.revise_latest === true,
+      mailboxEnabled: session.mailbox === true && session.capabilities.is_instance_owner === true,
     };
   }, [provisional, session]);
 

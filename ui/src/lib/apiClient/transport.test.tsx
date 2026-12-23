@@ -213,6 +213,7 @@ describe('createApiTransport', () => {
 const EXPECTED_API_CONTEXT_METHODS: readonly string[] = [
   'addMcp',
   'addSkill',
+  'answerMailCheck',
   'antigravityModels',
   'applyShowAccess',
   'approveMcp',
@@ -312,6 +313,7 @@ const EXPECTED_API_CONTEXT_METHODS: readonly string[] = [
   'getHomePreferences',
   'getLogs',
   'getMacOSLoginSessionStatus',
+  'getMailChecks',
   'getMainSession',
   'getMcpServer',
   'getNotificationPreferences',

@@ -33,6 +33,7 @@ import { useLatestRef } from '../../lib/useLatestRef';
 import { useWorkbenchInbox } from '../../context/WorkbenchInboxContext';
 import { usePendingVaultRequestsList } from '../../context/PendingVaultRequestsContext';
 import { usePendingDeviceRequestsList } from '../../context/PendingDeviceRequestsContext';
+import { useMailChecks } from '../../context/MailChecksContext';
 import { useWorkbenchProjectsActions, useWorkbenchProjectsTree } from '../../context/WorkbenchProjectsContext';
 import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
 import { useUnsavedChangesActionGuard } from '../../context/useUnsavedChangesActionGuard';
@@ -1020,7 +1021,8 @@ const SidebarInboxControl: React.FC<{
   // answered (ui/design: inbox/approvals/desktop).
   const { requests: pendingVaultRequests } = usePendingVaultRequestsList();
   const { requests: pendingDeviceRequests } = usePendingDeviceRequestsList();
-  const waitingRequests = pendingVaultRequests.length + pendingDeviceRequests.length;
+  const { openChecks: pendingMailChecks } = useMailChecks();
+  const waitingRequests = pendingVaultRequests.length + pendingDeviceRequests.length + pendingMailChecks.length;
   const badgeCount = badgeTotal + waitingRequests;
   const badge = useMemo(() => {
     if (badgeCount <= 0) return null;

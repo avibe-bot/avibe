@@ -1,0 +1,201 @@
+/* @vitest-environment jsdom */
+
+import { act, cleanup, renderHook, waitFor } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import type { MailCheckAnswerResponse, MailCheckCard, WorkbenchEventHandlers } from './ApiContext';
+import { useMailChecksSource } from './MailChecksContext';
+
+const api = vi.hoisted(() => ({
+  getMailChecks: vi.fn(),
+  answerMailCheck: vi.fn(),
+  connectWorkbenchEvents: vi.fn(),
+}));
+const authorization = vi.hoisted(() => ({
+  capabilities: { is_instance_owner: true },
+  mailboxEnabled: true,
+}));
+
+vi.mock('./ApiContext', async (original) => ({
+  ...(await original<typeof import('./ApiContext')>()),
+  useApi: () => api,
+}));
+vi.mock('./InstanceAuthorizationContext', () => ({
+  useInstanceAuthorization: () => authorization,
+}));
+
+const sampleCard = (over: Partial<MailCheckCard> = {}): MailCheckCard => ({
+  instance_id: 'inst-harbor',
+  key_id: 'key-1',
+  address: 'harbor.avibe.email',
+  cause: 'key',
+  can_confirm: true,
+  state: 'open',
+  letters: 2,
+  placed_at: '2026-12-23T06:00:00Z',
+  answered_at: null,
+  bot: { handle: 'release', session_id: 'ses_release', name: 'Release lead' },
+  ...over,
+});
+
+let handlers: WorkbenchEventHandlers | null = null;
+
+beforeEach(() => {
+  authorization.capabilities.is_instance_owner = true;
+  authorization.mailboxEnabled = true;
+  handlers = null;
+  api.connectWorkbenchEvents.mockImplementation((next: WorkbenchEventHandlers) => {
+    handlers = next;
+    return () => {};
+  });
+});
+
+afterEach(() => {
+  cleanup();
+  vi.clearAllMocks();
+});
+
+describe('useMailChecksSource', () => {
+  it('loads and subscribes to nothing when mailbox is off or viewer is not the owner', () => {
+    authorization.mailboxEnabled = false;
+    const off = renderHook(() => useMailChecksSource());
+    expect(off.result.current.enabled).toBe(false);
+    expect(off.result.current.checks).toEqual([]);
+    expect(off.result.current.openChecks).toEqual([]);
+    expect(api.getMailChecks).not.toHaveBeenCalled();
+    expect(api.connectWorkbenchEvents).not.toHaveBeenCalled();
+    off.unmount();
+
+    authorization.mailboxEnabled = true;
+    authorization.capabilities.is_instance_owner = false;
+    const member = renderHook(() => useMailChecksSource());
+    expect(member.result.current.enabled).toBe(false);
+    expect(api.getMailChecks).not.toHaveBeenCalled();
+    expect(api.connectWorkbenchEvents).not.toHaveBeenCalled();
+  });
+
+  it('sends the exact four values from the clicked snapshot, deduplicates double clicks, and clears busy on failure', async () => {
+    const initial = sampleCard({ key_id: 'key-old', address: 'old.avibe.email', cause: 'key' });
+    const newer = sampleCard({ key_id: 'key-new', address: 'new.avibe.email', cause: 'moved' });
+    api.getMailChecks.mockResolvedValueOnce({ checks: [initial] });
+
+    let resolveAnswer!: (value: MailCheckAnswerResponse) => void;
+    api.answerMailCheck.mockImplementationOnce(
+      () => new Promise<MailCheckAnswerResponse>((resolve) => { resolveAnswer = resolve; }),
+    );
+
+    const { result } = renderHook(() => useMailChecksSource());
+    await waitFor(() => expect(result.current.checks).toEqual([initial]));
+
+    // Newer card lands via event, but user clicked the earlier on-screen snapshot.
+    api.getMailChecks.mockResolvedValueOnce({ checks: [newer] });
+    act(() => handlers?.onMailChecksUpdated?.());
+    await waitFor(() => expect(result.current.checks).toEqual([newer]));
+
+    const snapshot = {
+      instance_id: initial.instance_id,
+      key_id: initial.key_id,
+      address: initial.address,
+      cause: initial.cause,
+    };
+    let p1!: Promise<void>;
+    let p2!: Promise<void>;
+    act(() => {
+      p1 = result.current.answer(snapshot, 'yes');
+      p2 = result.current.answer(snapshot, 'no'); // Double-click while in flight must be ignored.
+    });
+    expect(api.answerMailCheck).toHaveBeenCalledTimes(1);
+    expect(api.answerMailCheck).toHaveBeenCalledWith({
+      instance_id: 'inst-harbor',
+      key_id: 'key-old',
+      address: 'old.avibe.email',
+      cause: 'key',
+      answer: 'yes',
+    });
+    expect(result.current.pendingByInstance['inst-harbor']).toBe('yes');
+
+    const kept = sampleCard({ ...newer, state: 'kept', answered_at: '2026-12-23T06:10:00Z' });
+    await act(async () => {
+      resolveAnswer({ status: 200, card: kept });
+      await Promise.all([p1, p2]);
+    });
+    expect(result.current.pendingByInstance['inst-harbor']).toBeUndefined();
+    expect(result.current.checks).toEqual([kept]);
+    expect(result.current.openChecks).toEqual([]);
+
+    // A failed network call leaves the card unchanged and clears busy.
+    api.answerMailCheck.mockRejectedValueOnce(new Error('network down'));
+    await act(async () => {
+      await result.current.answer(snapshot, 'allow_again');
+    });
+    expect(result.current.checks).toEqual([kept]);
+    expect(result.current.pendingByInstance['inst-harbor']).toBeUndefined();
+  });
+
+  it('handles 409 open, 409 settled, 409 null, 200 null, and 503 later per contract sections 6 and 9', async () => {
+    const open = sampleCard();
+    api.getMailChecks.mockResolvedValueOnce({ checks: [open] });
+    const { result } = renderHook(() => useMailChecksSource());
+    await waitFor(() => expect(result.current.openChecks).toHaveLength(1));
+
+    const snap = { instance_id: open.instance_id, key_id: open.key_id, address: open.address, cause: open.cause };
+
+    // 503 later: card stays open unchanged, shows 'later' notice.
+    api.answerMailCheck.mockResolvedValueOnce({ status: 503, error: 'later' });
+    await act(async () => {
+      await result.current.answer(snap, 'yes');
+    });
+    expect(result.current.checks).toEqual([open]);
+    expect(result.current.noticeByInstance['inst-harbor']).toBe('later');
+
+    // 409 with updated open card: replaces card and shows 'changed' notice; surviving same-stamp reload.
+    const moved = sampleCard({ key_id: 'key-2', cause: 'moved', letters: 3 });
+    api.answerMailCheck.mockResolvedValueOnce({ status: 409, card: moved });
+    await act(async () => {
+      await result.current.answer(snap, 'yes');
+    });
+    expect(result.current.checks).toEqual([moved]);
+    expect(result.current.noticeByInstance['inst-harbor']).toBe('changed');
+    api.getMailChecks.mockResolvedValueOnce({ checks: [moved] });
+    act(() => handlers?.onMailChecksUpdated?.());
+    await waitFor(() => expect(result.current.noticeByInstance['inst-harbor']).toBe('changed'));
+
+    // 409 with settled record: shows the record and clears the notice.
+    const blocked = sampleCard({ ...moved, state: 'blocked', answered_at: '2026-12-23T06:20:00Z' });
+    api.answerMailCheck.mockResolvedValueOnce({ status: 409, card: blocked });
+    await act(async () => {
+      await result.current.answer(
+        { instance_id: moved.instance_id, key_id: moved.key_id, address: moved.address, cause: moved.cause },
+        'yes',
+      );
+    });
+    expect(result.current.checks).toEqual([blocked]);
+    expect(result.current.openChecks).toEqual([]);
+    expect(result.current.noticeByInstance['inst-harbor']).toBeUndefined();
+
+    // 200 with card: null (allow_again lifted block without new trust): removes card.
+    api.answerMailCheck.mockResolvedValueOnce({ status: 200, card: null });
+    await act(async () => {
+      await result.current.answer(
+        { instance_id: blocked.instance_id, key_id: blocked.key_id, address: blocked.address, cause: blocked.cause },
+        'allow_again',
+      );
+    });
+    expect(result.current.checks).toEqual([]);
+
+    // 409 with card: null (reset / switched off): removes card.
+    const reopened = sampleCard({ key_id: 'key-3' });
+    api.getMailChecks.mockResolvedValueOnce({ checks: [reopened] });
+    act(() => handlers?.onMailChecksUpdated?.());
+    await waitFor(() => expect(result.current.checks).toEqual([reopened]));
+
+    api.answerMailCheck.mockResolvedValueOnce({ status: 409, card: null });
+    await act(async () => {
+      await result.current.answer(
+        { instance_id: reopened.instance_id, key_id: reopened.key_id, address: reopened.address, cause: reopened.cause },
+        'no',
+      );
+    });
+    expect(result.current.checks).toEqual([]);
+  });
+});

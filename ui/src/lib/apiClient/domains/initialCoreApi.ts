@@ -26,6 +26,9 @@ import type {
   BackendConnectionState,
   DockResponse,
   MacOSLoginSessionStatus,
+  MailCheckAnswerRequest,
+  MailCheckAnswerResponse,
+  MailCheckCard,
   PendingDeviceRequest,
   RemoteAccessStatus,
   VaultRequest,
@@ -213,7 +216,7 @@ export function createInitialModelsApi(transport: ApiTransport) {
 export type InitialModelsApi = ReturnType<typeof createInitialModelsApi>;
 
 export function createInitialVaultApi(transport: ApiTransport) {
-  const { getCachedJson } = transport;
+  const { clearReadCacheMatching, getCachedJson, requestJson } = transport;
   return {
     getVaultRequests: (
       params?: { status?: string; type?: string; limit?: number; session?: string },
@@ -231,6 +234,38 @@ export function createInitialVaultApi(transport: ApiTransport) {
       opts?: { handleError?: boolean },
     ): Promise<{ requests: PendingDeviceRequest[] }> =>
       getCachedJson('/api/devices/requests/pending', 1500, opts),
+    getMailChecks: (
+      opts?: { handleError?: boolean },
+    ): Promise<{ checks: MailCheckCard[] }> =>
+      getCachedJson('/api/mail/checks', 1500, opts),
+    answerMailCheck: async (body: MailCheckAnswerRequest): Promise<MailCheckAnswerResponse> => {
+      const { res, payloadJson } = await requestJson<{ card?: MailCheckCard | null; error?: string }>(
+        '/api/mail/checks/answer',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        },
+        '/api/mail/checks/answer',
+        { handleError: false, clearCache: false },
+      );
+      if (res.status === 200) {
+        clearReadCacheMatching((path) => path === '/api/mail/checks');
+        return { status: 200, card: payloadJson?.card ?? null };
+      }
+      if (res.status === 409) {
+        clearReadCacheMatching((path) => path === '/api/mail/checks');
+        return { status: 409, card: payloadJson?.card ?? null };
+      }
+      if (res.status === 503 && payloadJson?.error === 'later') {
+        return { status: 503, error: 'later' };
+      }
+      throw new ApiError(
+        `Request failed: /api/mail/checks/answer (${res.status})`,
+        res.status,
+        typeof payloadJson?.error === 'string' ? payloadJson.error : null,
+      );
+    },
   };
 }
 

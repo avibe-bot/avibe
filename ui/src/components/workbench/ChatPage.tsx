@@ -13,13 +13,14 @@ import { useToast } from '../../context/ToastContext';
 import { useWorkbenchInbox } from '../../context/WorkbenchInboxContext';
 import { useWorkbenchProjectsSnapshotGetter } from '../../context/WorkbenchProjectsContext';
 import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
+import { useMailChecks } from '../../context/MailChecksContext';
 import { useBots } from '../../context/BotsContext';
 import { conversationDetails, isBotSessionId, isSelectableAgent, liveBotAgentNames, resolveSessionDisplayTitle } from '../../lib/bots';
 import type { VoiceTarget } from '../voice/VoiceCard';
 import { useRegisterComposerTarget, type ComposeTarget, type ComposerInsertTarget } from '../../context/ComposerBridgeContext';
 import { BrowserHandovers } from './BrowserHandovers';
 import { composeReady } from './composeReady';
-import type { SessionRuntimeState, VaultRequest, VibeAgentBrief, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
+import type { MailCheckCard, SessionRuntimeState, VaultRequest, VibeAgentBrief, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
 import { nativeDirectPageHidden } from '../../lib/native';
 import { apiFetch } from '../../lib/apiFetch';
 import { readChatViewMode, writeChatViewMode } from '../../lib/chatViewMemory';
@@ -32,6 +33,7 @@ import { dismissSoftKeyboard } from '../../lib/softKeyboard';
 import { isProxyMediaUrl } from '../../lib/mediaProxy';
 import { readMessageAttachments } from '../../lib/messageAttachments';
 import { isVaultApprovalRequest, placeVaultProvisionRequests } from '../../lib/vaultRequestPlacement';
+import { placeMailChecks } from '../../lib/mailCheckPlacement';
 import { editorPath, type ShowPageLinkInfo } from '../../lib/showPageLinks';
 import { showPageHeaderAccess, showPageRestoreAccessDecision, type ShowPageAccessProbe } from '../../lib/showPageAccess';
 import { showPageEmbeddedPath, showPagePrivatePath } from '../../apps/showPageAvatar';
@@ -133,6 +135,8 @@ const WORKING_RECONCILE_INTERVAL_MS = 60 * 1000;
 // working far longer ago than this, so it still clears (Codex P2).
 const WORKING_SETTLE_GRACE_MS = 4000;
 const ACTIVITY_RECONCILE_INTERVAL_MS = 10 * 1000;
+const EMPTY_MAIL_CHECKS: MailCheckCard[] = [];
+const EMPTY_VAULT_REQUESTS: VaultRequest[] = [];
 
 const emptyRuntimeState = (): SessionRuntimeState => ({
   in_flight: false,
@@ -614,6 +618,11 @@ export const ChatPage: React.FC = () => {
     [vaultRequests],
   );
   const [offscreenApprovals, setOffscreenApprovals] = useState<VaultRequest[]>([]);
+  const { enabled: mailChecksEnabled, checks: allMailChecks } = useMailChecks();
+  const [offscreenMailChecks, setOffscreenMailChecks] = useState<MailCheckCard[]>(EMPTY_MAIL_CHECKS);
+  useEffect(() => {
+    setOffscreenMailChecks(EMPTY_MAIL_CHECKS);
+  }, [sessionId, mailChecksEnabled]);
 
   // Back returns to the page the user came from, not a hardcoded inbox. The
   // history index is the source of truth: replaceState can assign a non-default
@@ -4607,6 +4616,37 @@ export const ChatPage: React.FC = () => {
     ],
   );
   const canShowTranscriptFooter = Boolean(sessionId && !readOnly && capabilities.can_use_vault_secrets);
+  const sessionMailChecks = useMemo<MailCheckCard[]>(
+    () => (mailChecksEnabled && sessionId && !readOnly
+      ? allMailChecks.filter((card) => card.bot.session_id === sessionId)
+      : EMPTY_MAIL_CHECKS),
+    [allMailChecks, mailChecksEnabled, readOnly, sessionId],
+  );
+  const openSessionMailChecks = useMemo<MailCheckCard[]>(
+    () => (sessionMailChecks.length === 0 ? EMPTY_MAIL_CHECKS : sessionMailChecks.filter((card) => card.state === 'open')),
+    [sessionMailChecks],
+  );
+  const mailCheckPlacement = useMemo(
+    () => placeMailChecks(messages, sessionMailChecks, { hasOlder }),
+    [hasOlder, messages, sessionMailChecks],
+  );
+  const focusMailCheck = useCallback((check: MailCheckCard): boolean => {
+    const root = transcriptScrollRef.current;
+    if (!root) return false;
+    const nodes = root.querySelectorAll<HTMLElement>('[data-mail-check-id]');
+    let target: HTMLElement | null = null;
+    for (const node of nodes) {
+      if (node.dataset.mailCheckId === check.instance_id) {
+        target = node;
+        break;
+      }
+    }
+    if (!target) return false;
+    target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    const focusable = target.querySelector<HTMLElement>('button:not([disabled])') ?? target;
+    focusable.focus({ preventScroll: true });
+    return true;
+  }, []);
   const transcriptFooter = useMemo(
     () =>
       canShowTranscriptFooter ? (
@@ -5006,6 +5046,8 @@ export const ChatPage: React.FC = () => {
           showHarnessMessages={details.harnessMessages}
             activity={transcriptActivity}
             footer={transcriptFooter}
+            mailChecks={mailCheckPlacement}
+            onOffscreenOpenMailChecksChange={mailChecksEnabled ? setOffscreenMailChecks : undefined}
             visitRevisions={visitRevisions}
             onRevisionShown={handleRevisionShown}
             surfaceVisible={!reviseLatestEnabled || chatSurfaceVisible}
@@ -5036,8 +5078,18 @@ export const ChatPage: React.FC = () => {
             botName={conversationBotName}
           />
         )}
-        {sessionId && !readOnly && capabilities.can_use_vault_secrets && pendingApprovals.length > 0 ? (
-          <VaultApprovalFloat offscreen={offscreenApprovals} pending={pendingApprovals} onResolved={refreshVaultRequests} />
+        {sessionId && !readOnly && (
+          (capabilities.can_use_vault_secrets && pendingApprovals.length > 0)
+          || (mailChecksEnabled && openSessionMailChecks.length > 0)
+        ) ? (
+          <VaultApprovalFloat
+            offscreen={capabilities.can_use_vault_secrets ? offscreenApprovals : EMPTY_VAULT_REQUESTS}
+            pending={capabilities.can_use_vault_secrets ? pendingApprovals : EMPTY_VAULT_REQUESTS}
+            onResolved={refreshVaultRequests}
+            offscreenMailChecks={mailChecksEnabled ? offscreenMailChecks : EMPTY_MAIL_CHECKS}
+            pendingMailChecks={mailChecksEnabled ? sessionMailChecks : EMPTY_MAIL_CHECKS}
+            onFocusMailCheck={focusMailCheck}
+          />
         ) : null}
         {/* key by session so the composer remounts per session — its draft-seeding
             + local value reset, instead of carrying across sessions (Codex P2).

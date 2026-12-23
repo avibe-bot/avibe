@@ -31,6 +31,7 @@ export type SessionInfo =
       capabilities?: InstanceCapabilities;
       author_id?: string | null;
       revise_latest?: boolean;
+      mailbox?: boolean;
     }
   | { remote: true; authenticated: false; authorization_refresh_required?: boolean }
   | {
@@ -59,6 +60,8 @@ export type SessionInfo =
       access_digest?: string;
       /** True when the instance owner enabled the experimental revise-latest switch. */
       revise_latest?: boolean;
+      /** True when `/api/session` reports `mailbox: true` for the owner while `experimental.mailbox` is on. */
+      mailbox?: boolean;
     };
 
 export const DENIED_INSTANCE_CAPABILITIES: InstanceCapabilities = {
@@ -113,6 +116,7 @@ export const normalizeSessionInfo = (value: unknown): SessionInfo => {
       capabilities: OWNER_INSTANCE_CAPABILITIES,
       ...authorIdField(value.author_id),
       ...(value.revise_latest === true ? { revise_latest: true } : {}),
+      ...(value.mailbox === true ? { mailbox: true } : {}),
     };
   }
 
@@ -169,5 +173,6 @@ export const normalizeSessionInfo = (value: unknown): SessionInfo => {
       : {}),
     ...(typeof value.access_digest === 'string' && value.access_digest ? { access_digest: value.access_digest } : {}),
     ...(value.revise_latest === true ? { revise_latest: true } : {}),
+    ...(value.mailbox === true && capabilities.is_instance_owner ? { mailbox: true } : {}),
   };
 };
