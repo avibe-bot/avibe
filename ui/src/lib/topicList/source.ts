@@ -110,7 +110,7 @@ const freshList = () => ({
   storeTimer: null as ReturnType<typeof setTimeout> | null,
   /** For whom the last answer was read, and the Projects as it named them. */
   answered: null as { reader: string; epoch: number; projects: WorkbenchProject[] } | null,
-  /** Whose rows these are; null while there are none. */
+  /** Whose list this is, read or still being read; null until a reader is named. */
   reader: null as string | null,
   /** The pages stored on the device that this document has not opened itself. */
   storedPages: {} as Record<string, StoredTopicPage>,
@@ -226,6 +226,8 @@ export function createTopicListSource() {
     const windows = new Map(list.windows);
     const reader = getLocalSnapshotPrincipal();
     const epoch = getLocalSnapshotEpoch();
+    // From here on this list is this reader's: what is asked for now is theirs too.
+    list.reader = reader ?? list.reader;
     const stamp = host.projects.begin();
     const echoes = [...list.echoes.keys()];
     // This read answers whatever was waiting for one.
@@ -254,7 +256,6 @@ export function createTopicListSource() {
       for (const id of echoes) list.echoes.delete(id);
       list.left.clear();
       for (const key of wanted.keys()) if (!since.includes(key)) answers(key, read);
-      list.reader = reader;
       list.answered = reader ? { reader, epoch, projects: answer.projects } : null;
       show(next);
       if (!host.projects.accept(stamp, answer.projects)) list.listAgain = true;
@@ -690,11 +691,13 @@ export function createTopicListSource() {
      *  sign-out, or the other way of reading. */
     discard,
 
-    /** Forget it if it is someone else's than ``reader``. Whether it was. */
+    /** This reader is named now: forget the list if it is someone else's, with the
+     *  reads that are out for them. Whether it was. */
     dropForReader(reader: string): boolean {
-      if (list.reader === null || list.reader === reader) return false;
-      discard();
-      return true;
+      const other = list.reader !== null && list.reader !== reader;
+      if (other) discard();
+      list.reader = reader;
+      return other;
     },
 
     /** The page goes away: nothing may fire after it. */

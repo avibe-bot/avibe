@@ -612,6 +612,19 @@ describe('unread messages are counted once', () => {
     await pass(SETTLED);
     expect(placesOf(page)).toEqual([1, 0, 5]);
     expect([page.unread.of('r1'), page.unread.all()]).toEqual([1, 6]);
+    // It goes with a chat that moves, and leaves with one that is archived.
+    server.server.holding = true;
+    act(() => { void page.list.move('r1', 'b'); });
+    expect(placesOf(page)).toEqual([0, 0, 6]);
+    act(() => server.requests.at(-1)!.release());
+    await pass();
+    expect(placesOf(page)).toEqual([0, 0, 6]);
+    act(() => page.list.toggle('b'));
+    await pass();
+    act(() => server.requests.at(-1)!.release());
+    await pass();
+    act(() => { server.chats.delete('b1'); server.activity('b1', 'archived', { project_id: 'b' }); });
+    expect(placesOf(page)).toEqual([0, 0, 1]);
   });
 });
 

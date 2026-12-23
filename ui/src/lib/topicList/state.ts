@@ -136,6 +136,13 @@ const counted = (state: TopicState, key: string, by: number): TopicState => {
   return withGroup(state, key, (group) => ({ ...group, total: Math.max(0, total + by) }));
 };
 
+/** The same for the answer's unread messages, which stand in until the page has its
+ *  own map; ``by`` is what one chat has. */
+const countedUnread = (state: TopicState, key: string, by: number): TopicState =>
+  by === 0 || !(key in state.readUnread)
+    ? state
+    : { ...state, readUnread: { ...state.readUnread, [key]: Math.max(0, state.readUnread[key] + by) } };
+
 const without = (state: TopicState, key: string, id: string): TopicState =>
   withGroup(state, key, (group) => {
     const rows = group.sessions?.filter((row) => row.id !== id);
@@ -209,6 +216,9 @@ export const putTopic = (row: TopicRowData, { arrived = false }: { arrived?: boo
   }
   // Known in another place without its row held there: it is counted off all the same.
   if (holders.length === 0 && known !== undefined && keyOf(known) !== to) next = counted(next, keyOf(known), -1);
+  const unread = (row as { unread?: number }).unread ?? heldRow(state, row.id)?.row.unread ?? 0;
+  if (known !== undefined) next = countedUnread(next, keyOf(known), -(heldRow(state, row.id)?.row.unread ?? unread));
+  if (known !== undefined || arrived) next = countedUnread(next, to, unread);
   const wasThere = known !== undefined && keyOf(known) === to;
   if (!wasThere && (arrived || known !== undefined)) next = counted(next, to, 1);
   next = put(next, to, row);
@@ -224,6 +234,7 @@ export const dropTopic = (id: string): TopicChange => (state) => {
   const holders = holdersOf(state, id);
   for (const key of holders) next = counted(without(next, key, id), key, -1);
   if (holders.length === 0 && known !== undefined) next = counted(next, keyOf(known), -1);
+  if (known !== undefined) next = countedUnread(next, keyOf(known), -(heldRow(state, id)?.row.unread ?? 0));
   const elsewhere = omit(next.elsewhere, id);
   const unreadPlaces = omit(next.unreadPlaces, id);
   return elsewhere === next.elsewhere && unreadPlaces === next.unreadPlaces ? next : { ...next, elsewhere, unreadPlaces };
