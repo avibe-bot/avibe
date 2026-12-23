@@ -208,6 +208,7 @@ impl PresentationQueue {
             intent.view == "account"
                 && intent.guarded
                 && intent.show_entry.is_none()
+                && !self.link.as_ref().is_some_and(|(id, _)| *id == intent.id)
                 && self.approval.as_ref().is_none_or(|a| a.intent != *intent)
         }) {
             self.complete(intent.id);
@@ -3952,6 +3953,13 @@ impl ClientView for NativeView {
     }
 }
 
+fn should_reveal_physical_window(
+    window_visible: bool,
+    gate: Option<&crate::native_frame::InitialMainWindowGate>,
+) -> bool {
+    window_visible && !gate.is_some_and(|gate| gate.is_background_startup())
+}
+
 fn reveal_view<R: tauri::Runtime>(
     app: &AppHandle<R>,
     view: &Webview<R>,
@@ -3974,12 +3982,13 @@ fn reveal_view<R: tauri::Runtime>(
     }
     view.show().map_err(failure)?;
     // Keep the physical window hidden during background startup remote-instance
-    // restoration after an OS login launch; the restored WebView is already
-    // active inside `main` when the user opens the window.
-    if !app
-        .try_state::<crate::native_frame::InitialMainWindowGate>()
-        .is_some_and(|gate| gate.is_background_startup())
-    {
+    // restoration after an OS login launch, or after the user closed `main` to
+    // the tray while a restore/switch was in flight; the restored WebView is
+    // already active inside `main` when the user opens the window.
+    if should_reveal_physical_window(
+        view.window().is_visible().unwrap_or(false),
+        app.try_state::<crate::native_frame::InitialMainWindowGate>().as_deref(),
+    ) {
         view.window().show().map_err(failure)?;
         view.set_focus().map_err(failure)?;
     }
@@ -4909,6 +4918,42 @@ mod tests {
         let show_intent = show_queue.pending;
         show_queue.retire_pending_account();
         assert_eq!(show_queue.pending, show_intent);
+
+        // Case 4: a deep link's local-return intent (owned by `queue.link`) is not dropped on close.
+        let mut links = crate::DeepLinks::default();
+        links.receive_owned(["avibe://settings"], Some(4));
+        let ticket = links.claim_local_return(12, 4).unwrap();
+        let mut link_queue = PresentationQueue::default();
+        let window = link_queue.window_created();
+        let receiver: Url = "tauri://localhost/account/index.html?view=account".parse().unwrap();
+        link_queue.document_started(window, &receiver);
+        link_queue.enqueue("account", ticket.action_owner, true, None);
+        let link_intent = link_queue.pending.unwrap();
+        link_queue.link = Some((link_intent.id, ticket));
+        link_queue.retire_pending_account();
+        assert_eq!(link_queue.pending, Some(link_intent));
+        assert!(link_queue.link.as_ref().is_some_and(|(id, _)| *id == link_intent.id));
+    }
+
+    #[test]
+    fn reveal_view_keeps_closed_window_hidden_after_background_startup_was_revealed() {
+        // Hidden login startup: stays hidden.
+        let hidden_start = crate::native_frame::InitialMainWindowGate::new(true);
+        assert!(!should_reveal_physical_window(false, Some(&hidden_start)));
+
+        // Hidden login startup, user opened then closed the window before remote restore finished:
+        // gate was already revealed, but window is now hidden -> must NOT pop back on screen.
+        hidden_start.mark_revealed();
+        assert!(!should_reveal_physical_window(false, Some(&hidden_start)));
+        assert!(should_reveal_physical_window(true, Some(&hidden_start)));
+
+        // Normal launch closed to tray before restore/rebind finished -> stays hidden;
+        // visible window reveals and focuses normally.
+        let manual = crate::native_frame::InitialMainWindowGate::new(false);
+        assert!(!should_reveal_physical_window(false, Some(&manual)));
+        assert!(should_reveal_physical_window(true, Some(&manual)));
+        assert!(should_reveal_physical_window(true, None));
+        assert!(!should_reveal_physical_window(false, None));
     }
 
     #[test]
