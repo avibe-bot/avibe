@@ -69,6 +69,8 @@ export interface NewSessionState {
    * returns the navigation target. Failures leave the caller's draft intact. */
   /** ``metadata`` rides on the first message (a spoken one is ``{ input: 'voice' }``). */
   send: (text: string, attachments?: ComposerAttachment[], metadata?: Record<string, unknown>) => Promise<{ sessionId: string } | null>;
+  /** Explicitly acknowledge and clear an uncertain send so the user can start fresh without auto-resubmitting. */
+  clearUncertain: () => void;
   upsertSelectProject: (project: WorkbenchProject) => void;
 }
 
@@ -515,6 +517,13 @@ export function useNewSession({
     [loaded, target, routeForCreate, speed, agents, createSessionForProject, createFailedText, errorText, continueAfterUnmount, onUncertainRef],
   );
 
+  const clearUncertain = useCallback(() => {
+    pendingSessionRef.current = null;
+    uncertainRef.current = null;
+    setUncertainSessionId(null);
+    setError(null);
+  }, []);
+
   // The dialog already committed the row through the provider (fenced against a
   // concurrent authorization change); this only points the sheet at it.
   const upsertSelectProject = useCallback((project: WorkbenchProject) => {
@@ -543,6 +552,7 @@ export function useNewSession({
     speed,
     setSpeed,
     send,
+    clearUncertain,
     upsertSelectProject,
   };
 }

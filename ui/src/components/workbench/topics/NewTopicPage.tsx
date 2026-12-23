@@ -2,7 +2,7 @@ import * as React from 'react';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { Link, Navigate, useNavigate, useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { ArrowLeft, MessageSquare } from 'lucide-react';
+import { ArrowLeft, MessageSquare, X } from 'lucide-react';
 import clsx from 'clsx';
 
 import { Button } from '@/components/ui/button';
@@ -12,6 +12,7 @@ import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext
 import { useUnsavedChangesActionGuard } from '@/context/useUnsavedChangesActionGuard';
 import { isSelectableAgent, liveBotAgentNames } from '@/lib/bots';
 import { desktopDragRegion } from '@/lib/desktopShell';
+import { getLocalSnapshotEpoch, getLocalSnapshotPrincipal } from '@/lib/localSnapshots';
 import { useRouteSurfaceActive } from '@/lib/routeSurfaceActivity';
 import { canCreateLocalProject } from '@/lib/sessionInfo';
 import { useTopicListEnabled } from '@/lib/topicList/useTopicListEnabled';
@@ -293,9 +294,17 @@ const NewTopicPageInner: React.FC = () => {
       if (authorization === null) return false;
 
       sendingGuardRef.current = true;
+      const startEpoch = getLocalSnapshotEpoch();
+      const startPrincipal = getLocalSnapshotPrincipal();
+      const sameReader = () =>
+        getLocalSnapshotEpoch() === startEpoch && getLocalSnapshotPrincipal() === startPrincipal;
       const endSend = beginNewTopicSend();
       try {
         const result = await ns.send(text, attachments, metadata);
+        // Never mutate draft/uncertain storage after sign-out or an account switch;
+        // return `true` so Composer does not restore the prior reader's text or
+        // call onDraftChange into the new reader's storage.
+        if (!sameReader()) return true;
         if (result) {
           // Clear draft unconditionally on success — even if the user left this
           // page while the send was in flight — so reopening never offers a duplicate.
@@ -324,6 +333,11 @@ const NewTopicPageInner: React.FC = () => {
       pinnedProjectMissing,
     ],
   );
+
+  const handleDismissUncertain = useCallback(() => {
+    writeNewTopicUncertain(null);
+    ns.clearUncertain();
+  }, [ns]);
 
   const fallbackAgentLabel =
     ns.effectiveDefaultAgentName || t('newSession.defaultAgent');
@@ -378,18 +392,32 @@ const NewTopicPageInner: React.FC = () => {
           {visibleError ? (
             <div
               role="alert"
-              className="break-words rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink"
+              className="flex items-start gap-2 break-words rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink"
             >
-              {visibleError}
+              <div className="min-w-0 flex-1">
+                {visibleError}
+                {activeUncertain ? (
+                  <Link
+                    className="ml-2 underline underline-offset-2"
+                    to={`/chat/${encodeURIComponent(activeUncertain.sessionId)}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    {t('newSession.inspectSession')}
+                  </Link>
+                ) : null}
+              </div>
               {activeUncertain ? (
-                <Link
-                  className="ml-2 underline underline-offset-2"
-                  to={`/chat/${encodeURIComponent(activeUncertain.sessionId)}`}
-                  target="_blank"
-                  rel="noopener noreferrer"
+                <button
+                  type="button"
+                  data-dismiss-uncertain=""
+                  onClick={handleDismissUncertain}
+                  aria-label={t('common.close')}
+                  title={t('common.close')}
+                  className="-mr-1 -mt-0.5 shrink-0 rounded p-1 text-destructive-ink/70 transition hover:bg-destructive/10 hover:text-destructive-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
-                  {t('newSession.inspectSession')}
-                </Link>
+                  <X className="size-3.5" aria-hidden="true" />
+                </button>
               ) : null}
             </div>
           ) : null}

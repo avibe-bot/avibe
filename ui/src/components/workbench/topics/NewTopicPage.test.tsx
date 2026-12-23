@@ -441,6 +441,39 @@ describe('NewTopicPage', () => {
     expect(screen.getByRole('link').getAttribute('href')).toBe('/chat/ses_created_1');
     expect((screen.getByLabelText('message-input') as HTMLTextAreaElement).value).toBe('Uncertain draft');
     expect((screen.getByTestId('send-btn') as HTMLButtonElement).disabled).toBe(true);
+
+    // Explicitly dismissing the warning clears uncertain state and re-enables Send without auto-resubmitting.
+    fireEvent.click(document.querySelector('[data-dismiss-uncertain]')!);
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(readNewTopicUncertain()).toBeNull();
+    expect((screen.getByTestId('send-btn') as HTMLButtonElement).disabled).toBe(false);
+    expect(mocks.apiFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not write the old reader’s draft after sign-out or account switch while send is pending', async () => {
+    let resolveCreate!: (session: WorkbenchSession) => void;
+    mocks.createSessionForProject.mockImplementationOnce(
+      () => new Promise<WorkbenchSession>((resolve) => { resolveCreate = resolve; }),
+    );
+
+    renderNewTopic();
+    await waitFor(() => expect((screen.getByLabelText('message-input') as HTMLTextAreaElement).disabled).toBe(false));
+
+    fireEvent.change(screen.getByLabelText('message-input'), { target: { value: 'Secret reader A text' } });
+    fireEvent.click(screen.getByTestId('send-btn'));
+
+    // Another account signs in while the request is in flight.
+    act(() => {
+      forgetLocalSnapshots();
+      setLocalSnapshotPrincipal('reader-b');
+    });
+
+    await act(async () => {
+      resolveCreate(makeSession('ses_stale_reader', 'proj_recent'));
+    });
+
+    // Reader B's draft must remain completely untouched.
+    expect(readNewTopicDraft()).toBe('');
   });
 
   it('pins the initial Project against activity elsewhere and holds Send if the pinned Project disappears', async () => {
