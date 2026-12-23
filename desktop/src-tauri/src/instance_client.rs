@@ -4889,7 +4889,7 @@ mod tests {
         });
         assert!(!queue.resume_ready_workbench());
 
-        // Case 3: already-approved account click and Show-entry intents are left intact.
+        // Case 3: dispatched/approved account click and Show-entry intents are left intact.
         let mut queue = PresentationQueue::default();
         let window = queue.window_created();
         let receiver: Url = "http://127.0.0.1:5123/".parse().unwrap();
@@ -4899,7 +4899,12 @@ mod tests {
         let attempt = queue.begin_guard(intent, receiver.to_string(), false).unwrap();
         assert!(!queue.guard_result(&attempt, "\"dispatched\""));
         queue.retire_pending_account();
-        assert_eq!(queue.pending, Some(intent));
+        assert_eq!(queue.approval.as_ref(), Some(&attempt));
+        assert!(queue.approve(&attempt, None, MAIN_WINDOW, &receiver));
+        let approved = queue.pending;
+        assert!(approved.is_some_and(|pending| !pending.guarded));
+        queue.retire_pending_account();
+        assert_eq!(queue.pending, approved);
         let (mut show_queue, _, _, _) = show_guard_fixture();
         let show_intent = show_queue.pending;
         show_queue.retire_pending_account();
