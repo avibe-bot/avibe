@@ -846,15 +846,16 @@ function applyOwnActionToFrozenTree(
   if ('projectOrder' in action) {
     if (frozen.projectIds === null || !live.projects) return;
     const known = new Set(frozen.projectIds);
-    const reordered: string[] = [];
-    for (const entry of live.projects) {
-      if (known.has(entry.project.id)) reordered.push(entry.project.id);
-    }
-    // Preserve any cached id that wasn't part of this reorder payload.
-    for (const id of frozen.projectIds) {
-      if (!reordered.includes(id)) reordered.push(id);
-    }
-    frozen.projectIds = reordered;
+    const liveIds = new Set(live.projects.map((entry) => entry.project.id));
+    const surviving = live.projects
+      .map((entry) => entry.project.id)
+      .filter((id) => known.has(id));
+    let cursor = 0;
+    // Keep any Project archived elsewhere during the reorder at its frozen slot
+    // (never jumping it to the end) while re-slotting surviving Projects in their new order.
+    frozen.projectIds = frozen.projectIds.map((id) =>
+      liveIds.has(id) ? (surviving[cursor++] ?? id) : id,
+    );
   }
 }
 
