@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import asyncio
 import contextlib
 from contextvars import ContextVar
 import errno
@@ -23,9 +22,6 @@ import sys
 import tempfile
 import threading
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -33,7 +29,6 @@ from textwrap import dedent
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, NamedTuple, Optional
 from uuid import uuid4
-from zoneinfo import ZoneInfo
 
 from config import paths
 from config.atomic_io import read_snapshot
@@ -101,6 +96,18 @@ DOCTOR_REPAIR_TARGETS = (
 )
 DOCTOR_DEFAULT_REPAIR_TARGETS = DOCTOR_REPAIR_TARGETS[:5]
 DOCTOR_DEPENDENCY_REPAIR_TARGETS = frozenset(DOCTOR_REPAIR_TARGETS[5:])
+
+
+def __getattr__(name: str) -> Any:
+    # Keep module-qualified access for callers that override these libraries.
+    if name == "asyncio":
+        import asyncio
+        return asyncio
+    if name == "urllib":
+        import urllib.error
+        import urllib.request
+        return urllib
+    raise AttributeError(name)
 
 
 def _doctor_repair_target(value: str) -> str:
@@ -534,36 +541,32 @@ def _task_error_payload(exc: Exception, *, help_command: str | None = None) -> d
     # a prose string to branch on. Fixing it at the printer means a command added later
     # inherits the code instead of having to remember it, and adds no third copy of the
     # payload builder below.
-    from core.scheduled_tasks import UnresolvableSessionTarget
-    from storage.migrations import ServiceUpdatePending
+    if not isinstance(exc, TaskCliError):
+        from core.scheduled_tasks_models import UnresolvableSessionTarget
+        from storage.migrations import ServiceUpdatePending
 
-    if isinstance(exc, ServiceUpdatePending):
-        return {"schema_version": 1, "ok": False, "kind": "error", "code": exc.code,
-                "error": str(exc), "execution": "not_executed"}
+        if isinstance(exc, ServiceUpdatePending):
+            return {"schema_version": 1, "ok": False, "kind": "error", "code": exc.code,
+                    "error": str(exc), "execution": "not_executed"}
 
-    if isinstance(exc, UnresolvableSessionTarget) and exc.reason == "reserved":
-        exc = _reserved_session_cli_error(exc)
+        if isinstance(exc, UnresolvableSessionTarget) and exc.reason == "reserved":
+            exc = _reserved_session_cli_error(exc)
     session_code = _login_session_code(exc)
     if session_code:
         exc = _login_session_cli_error(session_code, getattr(exc, "help_command", None) or help_command)
     elif _is_avault_authorization_required(exc):
         exc = _avault_authorization_required_cli_error(getattr(exc, "help_command", None) or help_command)
-    from storage.resource_access_service import (
-        HARNESS_ACCESS_FORBIDDEN_CODE,
-        ResourceAccessError,
-    )
+    if not isinstance(exc, TaskCliError):
+        from storage.resource_access_service import HARNESS_ACCESS_FORBIDDEN_CODE, ResourceAccessError
 
-    exc = _retyped_placement_refusal(exc, help_command=help_command)
-    if (
-        isinstance(exc, ResourceAccessError)
-        and exc.code == HARNESS_ACCESS_FORBIDDEN_CODE
-    ):
-        exc = TaskCliError(
-            str(exc),
-            code=exc.code,
-            hint="Harness work needs the Member role on this Avibe instance.",
-            help_command=help_command,
-        )
+        exc = _retyped_placement_refusal(exc, help_command=help_command)
+        if isinstance(exc, ResourceAccessError) and exc.code == HARNESS_ACCESS_FORBIDDEN_CODE:
+            exc = TaskCliError(
+                str(exc),
+                code=exc.code,
+                hint="Harness work needs the Member role on this Avibe instance.",
+                help_command=help_command,
+            )
     if isinstance(exc, TaskCliError):
         payload = {
             "schema_version": 1,
@@ -1091,6 +1094,8 @@ _PROMPT_RENDER_INPUT_ERRORS = {
 
 def cmd_debug_request_preview(args) -> int:
     """Print only structural metadata and private artifact paths, never the prepared request."""
+    import asyncio
+
     from vibe.authorization import require_instance_role
     from vibe.internal_client import request_preview
 
@@ -2741,6 +2746,8 @@ def _resolve_optional_message_input(
 
 
 def _normalize_run_at(value: str, timezone_name: str) -> str:
+    from zoneinfo import ZoneInfo
+
     dt = datetime.fromisoformat(value)
     tz = ZoneInfo(timezone_name)
     if dt.tzinfo is None:
@@ -4667,13 +4674,12 @@ def _who_read_result(
 
 
 def cmd_who(args) -> int:
-    from core.services.who import Roster, WhoNotFound, set_line
-    from vibe.who_output import render
-
     setting = args.who_command == 'set'
     help_command = 'vibe who set --help' if setting else 'vibe who --help'
     try:
         if args.who_command == 'refresh':
+            import asyncio
+
             from core.handlers.request_preview import ipc_caller
             from core.services.digest_question import COPY
             from vibe import internal_client
@@ -4721,6 +4727,9 @@ def cmd_who(args) -> int:
         line = None if args.clear else args.line or ''
         if line == '-':
             line = _read_utf8_input('-', flag='who set').removesuffix('\n').removesuffix('\r')
+        # Only an admitted write needs SQLite and the full post-write roster.
+        from core.services.who import Roster, WhoNotFound, set_line
+
         engine = _open_session_engine(read_only=False)
         try:
             with engine.begin() as conn:
@@ -4732,22 +4741,26 @@ def cmd_who(args) -> int:
                 conn.exec_driver_sql("BEGIN")
                 payload = Roster(conn, None, now).snapshot(
                     session_id=target, handle=args.bot, all_rows=args.all)
+        except WhoNotFound as exc:
+            raise TaskCliError(str(exc), code='not_found') from exc
         finally:
             engine.dispose()
         if args.json:
             _print_cli_payload('who', **payload)
         else:
+            from vibe.who_output import render
+
             print(render(payload))
         return 0
     except Exception as exc:
-        if isinstance(exc, WhoNotFound):
-            exc = TaskCliError(str(exc), code='not_found')
         _print_task_error(exc, help_command=help_command)
         return 1
 
 
 def cmd_harness_status(args) -> int:
     """Print one bounded operational snapshot across Harness work types."""
+
+    import asyncio
 
     from core.services.harness_status import build_harness_status
     from vibe import internal_client
@@ -5948,6 +5961,8 @@ async def _call_session_owner(turns, call: Callable[[Any], Any], status_code: Ca
     begun; the bound, and its ``InternalServerUnavailable`` reading, are the ones
     the HTTP client had.
     """
+    import asyncio
+
     from core.control_requests import LIVE_OWNER_SECONDS
     from vibe import internal_client
 
@@ -11091,6 +11106,8 @@ def _show_runtime_install(payload: dict) -> dict:
 
 
 def _show_runtime_doctor_items(*, language: str = "en", deep: bool = False) -> list[dict]:
+    import urllib.parse
+
     from core.show_runtime import ShowRuntimeManager
 
     items: list[dict] = []
@@ -14912,6 +14929,9 @@ def _post_session_queue_updated_to_live_ui(session_id: str) -> None:
 
 
 def _post_session_cli_event_to_live_ui(session_id: str, payload: dict) -> None:
+    import urllib.error
+    import urllib.request
+
     from config.v2_config import V2Config
     from vibe import runtime
     from urllib.parse import quote
@@ -17298,7 +17318,7 @@ def build_parser():
     lookup.add_argument('--bot', metavar='HANDLE', help='Show one Bot and the Sessions it dispatched')
     lookup.add_argument('--session-id', metavar='ID', help='Show one Session with every field (and its digest when the session-whiteboard switch is on)')
     _add_json_flag(who)
-    from core.services.digest_question import COPY as digest_copy
+    from core.services.digest_help import REFRESH_HELP as digest_copy
     who_commands = who.add_subparsers(dest='who_command')
     refresh = who_commands.add_parser('refresh', help=digest_copy['refresh.help.short'],
                                       description=digest_copy['refresh.help.command'],

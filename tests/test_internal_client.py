@@ -14,8 +14,10 @@ import json
 import os
 import socket
 import stat
+import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 from unittest.mock import patch
 
@@ -45,6 +47,118 @@ def socket_path():
     # short path rather than pytest's deliberately descriptive temp directory.
     with tempfile.TemporaryDirectory(prefix="avibe-uds-", dir="/tmp") as directory:
         yield _bind_socket_path(Path(directory) / "dispatch.sock")
+
+
+@pytest.mark.skipif(os.name != "posix" or not hasattr(socket, "AF_UNIX"), reason="requires POSIX UDS")
+def test_cold_sync_unix_requests_do_not_load_httpx(socket_path, tmp_path):
+    # Unlike MockTransport tests, exercise actual HTTP framing and a lost
+    # response in a process that has not imported the UI's client stack.
+    from http.server import BaseHTTPRequestHandler
+    from socketserver import UnixStreamServer
+
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            requests.append((self.command, self.path, None))
+            self.reply(200, {"ok": True, "service": "vibe-remote-internal", "version": 1})
+
+        def do_POST(self):
+            assert self.headers["Content-Type"] == "application/json"
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append((self.command, self.path, body))
+            if self.path == "/internal/events":
+                self.reply(503, {"error": "busy"})
+            elif body.get("case") == "timeout":
+                # Wait for the caller's read deadline, not a sleep in the server.
+                self.connection.settimeout(3)
+                assert self.connection.recv(1) == b""
+            elif body.get("case") == "old":
+                self.reply(404, {"detail": "Not Found"})
+            elif body.get("case") == "broken":
+                self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n{}")
+            elif self.path == "/internal/skill-observations":
+                self.reply(202, {"status": "queued"})
+            else:
+                self.reply(200, {"version": 1, "exit_code": 0, "execution": "completed",
+                                 "payload": {"ok": True, "message": "café"}}, chunked=True)
+
+        def reply(self, status, data, *, chunked=False):
+            content = json.dumps(data, ensure_ascii=False).encode()
+            self.send_response_only(status)
+            self.send_header("Content-Type", "application/json")
+            if chunked:
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                for chunk in (content[:5], content[5:]):
+                    self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
+                self.wfile.write(b"0\r\n\r\n")
+            else:
+                self.send_header("Content-Length", str(len(content)))
+                self.end_headers()
+                self.wfile.write(content)
+
+    probe = '''
+import sys
+from pathlib import Path
+from vibe import internal_client as ipc
+
+sock = Path(sys.argv[1])
+for missing in (sock.with_name("missing"), sock.with_name("refused")):
+    assert ipc.health_identity_sync(missing) is None
+    assert ipc.health_sync(missing) is False
+    try:
+        ipc.control_request_sync({}, socket_path=missing, timeout=1)
+    except ipc.InternalServerUnavailable:
+        pass
+    else:
+        raise AssertionError("expected a failed connection")
+assert ipc.health_identity_sync(sock)["version"] == 1
+assert ipc.record_skill_observation_sync({"name": "demo"}, socket_path=sock, timeout=2) == {"status": "queued"}
+assert ipc.control_request_sync({"text": "café"}, socket_path=sock, timeout=None)["payload"]["message"] == "café"
+refused = ipc.control_request_sync({"case": "old"}, socket_path=sock, timeout=2)
+assert refused["execution"] == "not_executed" and refused["payload"]["code"] == "service_unavailable"
+try:
+    ipc.publish_event_sync("changed", {"text": "café"}, socket_path=sock)
+except ipc.InternalServerUnavailable as exc:
+    assert "503" in str(exc) and "busy" in str(exc)
+else:
+    raise AssertionError("expected a rejected publish")
+for case in ("broken", "timeout"):
+    try:
+        ipc.control_request_sync({"case": case}, socket_path=sock, timeout=0.1)
+    except ipc.InternalServerTimeout as exc:
+        assert "may have executed" in str(exc)
+    else:
+        raise AssertionError("lost receipt must not invite replay")
+assert "httpx" not in sys.modules
+'''
+    _bind_socket_path(socket_path.with_name("refused"))
+    socket_path.unlink()
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("AVIBE_", "VIBE_"))}
+    env.update(HOME=str(tmp_path), AVIBE_HOME=str(tmp_path / "avibe"), PYTHONPATH=str(Path(__file__).resolve().parents[1]))
+    with UnixStreamServer(str(socket_path), Handler) as server:
+        socket_path.chmod(0o600)
+        thread = threading.Thread(target=server.serve_forever, args=(0.01,))
+        thread.start()
+        try:
+            result = subprocess.run([sys.executable, "-c", probe, str(socket_path)], cwd=tmp_path,
+                                    env=env, text=True, capture_output=True, timeout=15)
+        finally:
+            server.shutdown()
+            thread.join()
+    assert result.returncode == 0, result.stderr
+    assert requests == [
+        ("GET", "/internal/health", None),
+        ("POST", "/internal/skill-observations", {"name": "demo"}),
+        ("POST", "/internal/control", {"text": "café"}),
+        ("POST", "/internal/control", {"case": "old"}),
+        ("POST", "/internal/events", {"type": "changed", "data": {"text": "café"}}),
+        ("POST", "/internal/control", {"case": "broken"}),
+        ("POST", "/internal/control", {"case": "timeout"}),
+    ]
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows uses TCP for control IPC")

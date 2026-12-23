@@ -88,7 +88,21 @@ argv = json.loads(sys.argv[1])
 mode = sys.argv[2]
 try:
     from vibe import cli
-    if mode == "parse":
+    if mode == "cold_commands":
+        args = cli.build_parser().parse_args(argv)
+        assert cli.cmd_who(args) == 1  # no caller, no roster lookup or SQLite
+        from core import skill_observability as skills
+        event = skills.observation("skill.load_result", skills.load_result(
+            "missing", None, duration_ms=1, error_code="not_found",
+        ))
+        assert event["content"]["skill_name"] == "missing"
+        heavy = {
+            "asyncio", "zoneinfo", "urllib.request", "httpx", "sqlalchemy", "alembic",
+            "core.agent_core.messages", "core.services.digest_question", "core.services.who",
+            "storage.skill_observability",
+        }.intersection(sys.modules)
+        assert not heavy, sorted(heavy)
+    elif mode == "parse":
         args = cli.build_parser().parse_args(argv)
         print(json.dumps(vars(args)))
     elif argv is not None:
@@ -125,6 +139,12 @@ def _cold_probe(tmp_path, argv, *, remote=False, mode="main"):
         [sys.executable, "-c", _PROBE, json.dumps(argv), mode],
         cwd=tmp_path, env=env, text=True, capture_output=True, timeout=30,
     )
+
+
+def test_cold_parser_and_cli_observation_avoid_runtime_imports(tmp_path):
+    result = _cold_probe(tmp_path, ["who", "set", "testing"], mode="cold_commands")
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stderr)["code"] == "missing_caller_session"
 
 
 @pytest.mark.parametrize("remote", [False, True], ids=["local", "declared-remote"])

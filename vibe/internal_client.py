@@ -1,4 +1,4 @@
-"""``httpx`` wrapper for the Controller's cross-platform control IPC.
+"""HTTP clients for the Controller's cross-platform control IPC.
 
 C5 of Plan 2 (see ``docs/plans/workbench-dispatch-architecture.md``).
 The UI server runs as its own subprocess; this module is how it reaches
@@ -16,24 +16,24 @@ can degrade gracefully.
 
 from __future__ import annotations
 
-import asyncio
 import contextvars
 import json
 import logging
 import os
+import socket
 import stat
+import sys
 import weakref
-from http.cookiejar import CookieJar, DefaultCookiePolicy
 from pathlib import Path
-from typing import Any, AsyncIterator, Optional
-
-import httpx
+from typing import TYPE_CHECKING, Any, AsyncIterator, Optional
 
 from core import control_ipc
-logger = logging.getLogger(__name__)
 
-_SOCKET_ERRORS = (httpx.TransportError, OSError)
-_SOCKET_CONNECT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, OSError)
+if TYPE_CHECKING:
+    import httpx
+    from vibe._unix_http import UnixResponse
+
+logger = logging.getLogger(__name__)
 _OWNER_ONLY_SOCKET_MODES = frozenset({0o600, 0o700})
 _CHECK_POSIX_SOCKET_MODE = os.name != "nt"
 
@@ -51,6 +51,14 @@ class InternalServerUnavailable(Exception):
 
 class InternalServerTimeout(Exception):
     """Raised when the internal server accepts a probe but does not answer in time."""
+
+
+def __getattr__(name: str) -> Any:
+    # Preserve module-qualified transport overrides without loading httpx on CLI startup.
+    if name == "httpx":
+        import httpx
+        return httpx
+    raise AttributeError(name)
 
 
 def default_socket_path() -> Path:
@@ -92,23 +100,96 @@ async def _resolve_endpoint_async(
 ) -> control_ipc.ControlIpcClientEndpoint:
     """Keep endpoint discovery and filesystem checks off the UI event loop."""
 
+    import asyncio
+
     return await asyncio.to_thread(_resolve_endpoint, socket_path)
 
 
 def _async_transport(endpoint: control_ipc.ControlIpcClientEndpoint) -> httpx.AsyncBaseTransport:
+    import httpx
+
     if endpoint.transport == "unix":
         return httpx.AsyncHTTPTransport(uds=str(endpoint.socket_path))
     return httpx.AsyncHTTPTransport()
 
 
 def _sync_transport(endpoint: control_ipc.ControlIpcClientEndpoint) -> httpx.BaseTransport:
+    import httpx
+
     if endpoint.transport == "unix":
         return httpx.HTTPTransport(uds=str(endpoint.socket_path))
     return httpx.HTTPTransport()
 
 
+def _sync_request(
+    endpoint: control_ipc.ControlIpcClientEndpoint,
+    method: str,
+    path: str,
+    *,
+    timeout: float | None,
+    connect: float,
+    payload: dict[str, Any] | None = None,
+    content: bytes | None = None,
+) -> httpx.Response | UnixResponse:
+    """Submit once; distinguish failed connection from loss after submission.
+
+    Cold POSIX commands need only a single HTTP exchange. Keep the existing
+    transport (including any overrides) in processes already using httpx and
+    for Windows and authenticated TCP endpoints.
+    """
+    if (
+        endpoint.transport == "unix"
+        and endpoint.socket_path is not None
+        and _platform_name() == "posix"
+        and hasattr(socket, "AF_UNIX")
+        and "httpx" not in sys.modules
+    ):
+        from http.client import HTTPException
+
+        from vibe._unix_http import UnixHTTPConnection
+
+        if payload is not None:
+            content = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        headers = endpoint.headers
+        if content is not None:
+            headers["Content-Type"] = "application/json"
+        connection = UnixHTTPConnection(endpoint.socket_path, connect, timeout)
+        try:
+            try:
+                connection.connect()
+            except OSError as exc:
+                raise InternalServerUnavailable(str(exc)) from exc
+            try:
+                return connection.exchange(method, path, content, headers)
+            except (OSError, HTTPException) as exc:
+                raise InternalServerTimeout(str(exc)) from exc
+        finally:
+            connection.close()
+
+    import httpx
+
+    try:
+        client = httpx.Client(
+            transport=_sync_transport(endpoint), base_url=endpoint.base_url, headers=endpoint.headers,
+            timeout=httpx.Timeout(timeout, connect=connect),
+        )
+    except (httpx.TransportError, OSError) as exc:
+        raise InternalServerUnavailable(str(exc)) from exc
+    try:
+        with client:
+            if method == "GET":
+                return client.get(path)
+            if content is not None:
+                return client.post(path, content=content, headers={"Content-Type": "application/json"})
+            return client.post(path, json=payload)
+    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
+        raise InternalServerUnavailable(str(exc)) from exc
+    except (httpx.TransportError, OSError) as exc:
+        raise InternalServerTimeout(str(exc)) from exc
+
+
 def _validate_response(
-    response: httpx.Response,
+    response: httpx.Response | UnixResponse,
     endpoint: control_ipc.ControlIpcClientEndpoint,
 ) -> None:
     descriptor = endpoint.descriptor
@@ -163,21 +244,30 @@ def _resolve_generation(socket_path: Optional[Path]) -> _UnaryKey:
     )
 
 
-class DiscardCookies(DefaultCookiePolicy):
-    def set_ok(self, cookie, request) -> bool:
-        return False
+def _discard_cookies():
+    # http.cookiejar also imports urllib.request; only the async pool uses it.
+    from http.cookiejar import CookieJar, DefaultCookiePolicy
 
-    def return_ok(self, cookie, request) -> bool:
-        return False
+    class DiscardCookies(DefaultCookiePolicy):
+        def set_ok(self, cookie, request) -> bool:
+            return False
+
+        def return_ok(self, cookie, request) -> bool:
+            return False
+
+    return CookieJar(policy=DiscardCookies())
 
 
 class _UnaryClient:
     def __init__(self, key: _UnaryKey) -> None:
+        import asyncio
+        import httpx
+
         endpoint, _ = key
         self.key = key
         self.client = httpx.AsyncClient(
             transport=_async_transport(endpoint), base_url=endpoint.base_url, headers=endpoint.headers,
-            cookies=CookieJar(policy=DiscardCookies()),
+            cookies=_discard_cookies(),
         )
         self.active = 0
         self.retired = False
@@ -189,6 +279,8 @@ class _UnaryClient:
         self.reaper = contextvars.Context().run(loop.create_task, self._expire())
 
     async def _expire(self) -> None:
+        import asyncio
+
         try:
             while True:
                 await asyncio.sleep(5)
@@ -199,6 +291,8 @@ class _UnaryClient:
             await self.retire()
 
     async def retire(self) -> None:
+        import asyncio
+
         if not self.retired:
             self.retired = True
             loop_id = id(self.loop())
@@ -216,6 +310,9 @@ class _UnaryClient:
 
 async def _unary_get(path: str, socket_path: Optional[Path], timeout: httpx.Timeout) -> httpx.Response:
     """Only health and turn-state GETs share transport. Revalidate on every attempt."""
+    import asyncio
+    import httpx
+
     loop = asyncio.get_running_loop()
     for attempt in range(2):
         key = await asyncio.to_thread(_resolve_generation, socket_path)
@@ -266,6 +363,8 @@ async def stream_dispatch(
     flow (``_run_show_event_dispatch`` re-publishes each event as ``show.dispatch``).
     """
 
+    import httpx
+
     endpoint = await _resolve_endpoint_async(socket_path)
 
     transport = _async_transport(endpoint)
@@ -277,7 +376,7 @@ async def stream_dispatch(
         ) as client:
             try:
                 stream = client.stream("POST", "/internal/dispatch", json=payload)
-            except _SOCKET_ERRORS as exc:
+            except (httpx.TransportError, OSError) as exc:
                 raise InternalServerUnavailable(str(exc)) from exc
 
             async with stream as resp:
@@ -308,7 +407,7 @@ async def stream_dispatch(
                         yield (current_event or "message", parsed)
     except InternalServerUnavailable:
         raise
-    except _SOCKET_ERRORS as exc:
+    except (httpx.TransportError, OSError) as exc:
         raise InternalServerUnavailable(str(exc)) from exc
 async def stream_events(
     *,
@@ -323,6 +422,8 @@ async def stream_events(
     subscriber loop can back off and reconnect.
     """
 
+    import httpx
+
     endpoint = await _resolve_endpoint_async(socket_path)
     transport = _async_transport(endpoint)
     try:
@@ -334,7 +435,7 @@ async def stream_events(
         ) as client:
             try:
                 stream = client.stream("GET", "/internal/events")
-            except _SOCKET_ERRORS as exc:
+            except (httpx.TransportError, OSError) as exc:
                 raise InternalServerUnavailable(str(exc)) from exc
 
             async with stream as resp:
@@ -362,7 +463,7 @@ async def stream_events(
                         yield (current_event or "message", parsed)
     except InternalServerUnavailable:
         raise
-    except _SOCKET_ERRORS as exc:
+    except (httpx.TransportError, OSError) as exc:
         raise InternalServerUnavailable(str(exc)) from exc
 
 
@@ -374,6 +475,8 @@ async def publish_event(
     timeout: float = 5.0,
 ) -> dict[str, Any]:
     """Ask the Controller process to publish an allowlisted SSE notification."""
+
+    import httpx
 
     endpoint = await _resolve_endpoint_async(socket_path)
     transport = _async_transport(endpoint)
@@ -392,7 +495,7 @@ async def publish_event(
             return resp.json()
     except InternalServerUnavailable:
         raise
-    except _SOCKET_ERRORS as exc:
+    except (httpx.TransportError, OSError) as exc:
         raise InternalServerUnavailable(str(exc)) from exc
 
 
@@ -406,25 +509,15 @@ def publish_event_sync(
     """Synchronous wrapper for CLI/child-process notification publishers."""
 
     endpoint = _resolve_endpoint(socket_path)
-    transport = _sync_transport(endpoint)
     try:
-        with httpx.Client(
-            transport=transport,
-            base_url=endpoint.base_url,
-            headers=endpoint.headers,
-            timeout=httpx.Timeout(timeout, connect=2.0),
-        ) as client:
-            resp = client.post("/internal/events", json={"type": event_type, "data": data})
-            _validate_response(resp, endpoint)
-            if resp.status_code >= 400:
-                raise InternalServerUnavailable(
-                    f"events publish returned {resp.status_code}: {resp.content!r}"
-                )
-            return resp.json()
-    except InternalServerUnavailable:
-        raise
-    except _SOCKET_ERRORS as exc:
+        resp = _sync_request(endpoint, "POST", "/internal/events", timeout=timeout, connect=2.0,
+                             payload={"type": event_type, "data": data})
+    except InternalServerTimeout as exc:
         raise InternalServerUnavailable(str(exc)) from exc
+    _validate_response(resp, endpoint)
+    if resp.status_code >= 400:
+        raise InternalServerUnavailable(f"events publish returned {resp.status_code}: {resp.content!r}")
+    return resp.json()
 
 
 def control_request_sync(
@@ -446,31 +539,18 @@ def control_request_sync(
         return failure("invalid_control_request", str(exc))
     endpoint = _resolve_endpoint(socket_path)
     try:
-        client = httpx.Client(
-            transport=_sync_transport(endpoint),
-            base_url=endpoint.base_url,
-            headers=endpoint.headers,
-            timeout=httpx.Timeout(timeout, connect=5.0),
-        )
-    except (httpx.TransportError, OSError) as exc:
-        # Client/transport construction has not submitted any bytes.
-        raise InternalServerUnavailable(str(exc)) from exc
-    try:
-        with client:
-            response = client.post("/internal/control", content=content, headers={"Content-Type": "application/json"})
-            # Both are pre-handler refusals: auth middleware, or an older service
-            # without this endpoint. Never fall back to direct SQLite or auto-start.
-            if response.status_code in {401, 404}:
-                return failure("service_unavailable", "The service did not accept this control request")
-            try:
-                _validate_response(response, endpoint)
-                return validate_result(response.json())
-            except (InternalServerUnavailable, ValueError) as exc:
-                raise InternalServerTimeout("Control response is ambiguous; do not replay the request") from exc
-    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
-        raise InternalServerUnavailable(str(exc)) from exc
-    except (httpx.TransportError, OSError) as exc:
+        response = _sync_request(endpoint, "POST", "/internal/control", timeout=timeout, connect=5.0, content=content)
+    except InternalServerTimeout as exc:
         raise InternalServerTimeout("Control request may have executed; do not replay it") from exc
+    # Both are pre-handler refusals: auth middleware, or an older service
+    # without this endpoint. Never fall back to direct SQLite or auto-start.
+    if response.status_code in {401, 404}:
+        return failure("service_unavailable", "The service did not accept this control request")
+    try:
+        _validate_response(response, endpoint)
+        return validate_result(response.json())
+    except (InternalServerUnavailable, ValueError) as exc:
+        raise InternalServerTimeout("Control response is ambiguous; do not replay the request") from exc
 
 
 def record_skill_observation_sync(
@@ -480,18 +560,14 @@ def record_skill_observation_sync(
     """Best-effort queue submission; the response is not a durable receipt."""
     endpoint = _resolve_endpoint(socket_path)
     try:
-        with httpx.Client(
-            transport=_sync_transport(endpoint),
-            base_url=endpoint.base_url, headers=endpoint.headers,
-            timeout=httpx.Timeout(timeout),
-        ) as client:
-            response = client.post("/internal/skill-observations", json=observation)
-            _validate_response(response, endpoint)
-            if response.status_code != 202:
-                raise InternalServerUnavailable("Skill observation rejected")
-            return response.json()
-    except _SOCKET_ERRORS as exc:
+        response = _sync_request(endpoint, "POST", "/internal/skill-observations", timeout=timeout,
+                                 connect=timeout, payload=observation)
+    except (InternalServerUnavailable, InternalServerTimeout) as exc:
         raise InternalServerUnavailable("Skill observation transport unavailable") from exc
+    _validate_response(response, endpoint)
+    if response.status_code != 202:
+        raise InternalServerUnavailable("Skill observation rejected")
+    return response.json()
 
 
 def computer_use_sync(
@@ -517,25 +593,13 @@ def computer_use_sync(
         "arguments": arguments,
     }
     try:
-        with httpx.Client(
-            transport=_sync_transport(endpoint),
-            base_url=endpoint.base_url,
-            headers=endpoint.headers,
-            timeout=httpx.Timeout(timeout, connect=5.0),
-        ) as client:
-            response = client.post("/internal/computer-use", json=payload)
-            _validate_response(response, endpoint)
-            body = response.json() if response.content else {}
-    except _SOCKET_CONNECT_ERRORS as exc:
-        raise InternalServerUnavailable(str(exc)) from exc
-    except httpx.TimeoutException as exc:
+        response = _sync_request(endpoint, "POST", "/internal/computer-use", timeout=timeout, connect=5.0, payload=payload)
+    except InternalServerTimeout as exc:
         raise InternalServerTimeout(
             f"Computer Use request may have completed; observe again before retrying: {exc}"
         ) from exc
-    except httpx.TransportError as exc:
-        raise InternalServerTimeout(
-            f"Computer Use request may have completed; observe again before retrying: {exc}"
-        ) from exc
+    _validate_response(response, endpoint)
+    body = response.json() if response.content else {}
     if not isinstance(body, dict):
         raise InternalServerUnavailable("computer-use endpoint returned invalid JSON")
     return {"status_code": response.status_code, "body": body}
@@ -556,20 +620,10 @@ def mcp_request_sync(
     """
 
     endpoint = _resolve_endpoint(socket_path)
-    try:
-        with httpx.Client(
-            transport=_sync_transport(endpoint),
-            base_url=endpoint.base_url,
-            headers=endpoint.headers,
-            timeout=httpx.Timeout(None, connect=5.0),
-        ) as client:
-            response = client.post("/internal/mcp", json={"operation": operation, "payload": payload})
-            _validate_response(response, endpoint)
-            body = response.json() if response.content else {}
-    except _SOCKET_CONNECT_ERRORS as exc:
-        raise InternalServerUnavailable(str(exc)) from exc
-    except httpx.TransportError as exc:
-        raise InternalServerTimeout(str(exc)) from exc
+    response = _sync_request(endpoint, "POST", "/internal/mcp", timeout=None, connect=5.0,
+                             payload={"operation": operation, "payload": payload})
+    _validate_response(response, endpoint)
+    body = response.json() if response.content else {}
     if not isinstance(body, dict):
         raise InternalServerUnavailable("mcp endpoint returned invalid JSON")
     return body
@@ -583,6 +637,8 @@ async def mcp_request(
 ) -> dict[str, Any]:
     """Async twin of :func:`mcp_request_sync` for the Web UI process."""
 
+    import httpx
+
     endpoint = await _resolve_endpoint_async(socket_path)
     try:
         async with httpx.AsyncClient(
@@ -593,7 +649,7 @@ async def mcp_request(
         ) as client:
             response = await client.post("/internal/mcp", json={"operation": operation, "payload": payload})
             _validate_response(response, endpoint)
-    except _SOCKET_CONNECT_ERRORS as exc:
+    except (httpx.ConnectError, httpx.ConnectTimeout, OSError) as exc:
         raise InternalServerUnavailable(str(exc)) from exc
     except httpx.TransportError as exc:
         raise InternalServerTimeout(str(exc)) from exc
@@ -653,25 +709,12 @@ def _computer_script_post_sync(
     *,
     timeout: float,
 ) -> dict[str, Any]:
+    response = _sync_request(endpoint, "POST", path, timeout=timeout, connect=5.0, payload=payload)
+    _validate_response(response, endpoint)
     try:
-        with httpx.Client(
-            transport=_sync_transport(endpoint),
-            base_url=endpoint.base_url,
-            headers=endpoint.headers,
-            timeout=httpx.Timeout(timeout, connect=5.0),
-        ) as client:
-            response = client.post(path, json=payload)
-            _validate_response(response, endpoint)
-            try:
-                body = response.json() if response.content else {}
-            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-                raise InternalServerUnavailable(
-                    f"{path} returned invalid JSON"
-                ) from exc
-    except _SOCKET_CONNECT_ERRORS as exc:
-        raise InternalServerUnavailable(str(exc)) from exc
-    except (httpx.TimeoutException, httpx.TransportError) as exc:
-        raise InternalServerTimeout(str(exc)) from exc
+        body = response.json() if response.content else {}
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise InternalServerUnavailable(f"{path} returned invalid JSON") from exc
     if not isinstance(body, dict):
         raise InternalServerUnavailable(f"{path} returned invalid JSON")
     return {"status_code": response.status_code, "body": body}
@@ -781,6 +824,8 @@ async def dispatch_async(
     ``InternalServerTimeout`` because acceptance is unknown.
     """
 
+    import httpx
+
     endpoint = await _resolve_endpoint_async(socket_path)
     transport = _async_transport(endpoint)
     try:
@@ -792,7 +837,7 @@ async def dispatch_async(
         ) as client:
             resp = await client.post("/internal/dispatch_async", json=payload)
             _validate_response(resp, endpoint)
-    except _SOCKET_CONNECT_ERRORS as exc:
+    except (httpx.ConnectError, httpx.ConnectTimeout, OSError) as exc:
         raise InternalServerUnavailable(str(exc)) from exc
     except httpx.TimeoutException as exc:
         # Once the socket connected, a timeout is acceptance-unknown: the
@@ -803,6 +848,8 @@ async def dispatch_async(
 
 async def archive_session(session_id: str, *, socket_path: Optional[Path] = None) -> dict[str, Any]:
     """Await accepted archive completion, without a transport reporting deadline."""
+    import httpx
+
     endpoint = await _resolve_endpoint_async(socket_path)
     transport = _async_transport(endpoint)
     try:
@@ -814,7 +861,7 @@ async def archive_session(session_id: str, *, socket_path: Optional[Path] = None
         ) as client:
             resp = await client.post("/internal/sessions/archive", json={"session_id": session_id})
             _validate_response(resp, endpoint)
-    except _SOCKET_CONNECT_ERRORS as exc:
+    except (httpx.ConnectError, httpx.ConnectTimeout, OSError) as exc:
         raise InternalServerUnavailable(str(exc)) from exc
     except httpx.TimeoutException as exc:
         raise InternalServerTimeout(str(exc)) from exc
@@ -823,6 +870,8 @@ async def archive_session(session_id: str, *, socket_path: Optional[Path] = None
 
 async def connected_accounts() -> dict[str, Any]:
     """Read live adapters over the instance-fenced control socket; no persisted fallback."""
+    import httpx
+
     endpoint = await _resolve_endpoint_async(None)
     async with httpx.AsyncClient(
         transport=_async_transport(endpoint), base_url=endpoint.base_url, headers=endpoint.headers, timeout=1.0,
@@ -836,10 +885,17 @@ async def connected_accounts() -> dict[str, Any]:
 def notify_dm_names_cleared(platform: str, user_ids: list[str]) -> None:
     """Ask the transport owner to schedule lookups, never wait for the IM service."""
     endpoint = _resolve_endpoint(None)
-    with httpx.Client(transport=_sync_transport(endpoint), base_url=endpoint.base_url,
-                      headers=endpoint.headers, timeout=0.5) as client:
-        response = client.post("/internal/dm-names-cleared", json={"platform": platform, "user_ids": user_ids})
-        _validate_response(response, endpoint)
+    path = "/internal/dm-names-cleared"
+    response = _sync_request(endpoint, "POST", path, timeout=0.5, connect=0.5,
+                             payload={"platform": platform, "user_ids": user_ids})
+    _validate_response(response, endpoint)
+    if not 200 <= response.status_code < 300:
+        # This UI hint exposes HTTPStatusError directly, unlike CLI publishers.
+        import httpx
+
+        if not isinstance(response, httpx.Response):
+            response = httpx.Response(response.status_code, content=response.content,
+                                      request=httpx.Request("POST", endpoint.base_url + path))
         response.raise_for_status()
 
 
@@ -849,6 +905,8 @@ async def reconcile_platforms(
     timeout: float = 30.0,
 ) -> dict[str, Any]:
     """Ask the controller to hot-apply the persisted platform configuration."""
+
+    import httpx
 
     endpoint = await _resolve_endpoint_async(socket_path)
     transport = _async_transport(endpoint)
@@ -861,7 +919,7 @@ async def reconcile_platforms(
         ) as client:
             resp = await client.post("/internal/reconcile-platforms")
             _validate_response(resp, endpoint)
-    except _SOCKET_ERRORS as exc:
+    except (httpx.TransportError, OSError) as exc:
         raise InternalServerUnavailable(str(exc)) from exc
     return {"status_code": resp.status_code, "body": resp.json() if resp.content else {}}
 
@@ -877,6 +935,8 @@ async def scope_session_hint(
 ) -> bool:
     """Ask the controller whether a scope's current session runs another Agent than its route."""
 
+    import httpx
+
     endpoint = await _resolve_endpoint_async(socket_path)
     transport = _async_transport(endpoint)
     try:
@@ -891,7 +951,7 @@ async def scope_session_hint(
                 json={"platform": platform, "scope": scope, "id": native_id, "thread_id": thread_id},
             )
             _validate_response(resp, endpoint)
-    except _SOCKET_ERRORS as exc:
+    except (httpx.TransportError, OSError) as exc:
         raise InternalServerUnavailable(str(exc)) from exc
     if resp.status_code != 200:
         raise InternalServerUnavailable(f"scope session hint returned {resp.status_code}")
@@ -905,6 +965,8 @@ async def invalidate_activity_streaming(
 ) -> dict[str, Any]:
     """Make the controller re-read the persisted Agent Activity display flag."""
 
+    import httpx
+
     endpoint = await _resolve_endpoint_async(socket_path)
     transport = _async_transport(endpoint)
     try:
@@ -915,7 +977,7 @@ async def invalidate_activity_streaming(
         ) as client:
             resp = await client.post("/internal/invalidate-activity-streaming")
             _validate_response(resp, endpoint)
-    except _SOCKET_ERRORS as exc:
+    except (httpx.TransportError, OSError) as exc:
         raise InternalServerUnavailable(str(exc)) from exc
     return {"status_code": resp.status_code, "body": resp.json() if resp.content else {}}
 
@@ -923,10 +985,13 @@ async def invalidate_activity_streaming(
 async def backend_application(
     backend: str, *, socket_path: Optional[Path] = None, timeout: float = 5.0,
 ) -> dict[str, Any]:
+    import httpx
+
     from modules.agents.catalog import AGENT_BACKENDS
 
     if backend not in AGENT_BACKENDS:
         raise ValueError("unsupported_backend")
+
     endpoint = await _resolve_endpoint_async(socket_path)
     transport = _async_transport(endpoint)
     try:
@@ -935,7 +1000,7 @@ async def backend_application(
         ) as client:
             response = await client.get(f"/internal/backend-application/{backend}")
             _validate_response(response, endpoint)
-    except _SOCKET_ERRORS as exc:
+    except (httpx.TransportError, OSError) as exc:
         raise InternalServerUnavailable(str(exc)) from exc
     return {"status_code": response.status_code, "body": response.json() if response.content else {}}
 
@@ -948,6 +1013,8 @@ async def create_opencode_generation_lease(
     timeout: float = 180.0,
 ) -> dict[str, Any]:
     """Ask the controller to pin an OpenCode generation; it may start one first."""
+
+    import httpx
 
     endpoint = await _resolve_endpoint_async(socket_path)
     transport = _async_transport(endpoint)
@@ -963,7 +1030,7 @@ async def create_opencode_generation_lease(
                 json={"purpose": purpose, "ttl_seconds": ttl_seconds},
             )
             _validate_response(response, endpoint)
-    except _SOCKET_CONNECT_ERRORS as exc:
+    except (httpx.ConnectError, httpx.ConnectTimeout, OSError) as exc:
         raise InternalServerUnavailable(str(exc)) from exc
     except httpx.TimeoutException as exc:
         raise InternalServerTimeout(str(exc)) from exc
@@ -976,6 +1043,8 @@ async def release_opencode_generation_lease(
     socket_path: Optional[Path] = None,
     timeout: float = 10.0,
 ) -> dict[str, Any]:
+    import httpx
+
     endpoint = await _resolve_endpoint_async(socket_path)
     transport = _async_transport(endpoint)
     try:
@@ -984,7 +1053,7 @@ async def release_opencode_generation_lease(
         ) as client:
             response = await client.post(f"/internal/opencode/generation-leases/{lease_id}/release")
             _validate_response(response, endpoint)
-    except _SOCKET_ERRORS as exc:
+    except (httpx.TransportError, OSError) as exc:
         raise InternalServerUnavailable(str(exc)) from exc
     return {"status_code": response.status_code, "body": response.json() if response.content else {}}
 
@@ -997,20 +1066,9 @@ def run_opencode_major_upgrade_sync(
 ) -> dict[str, Any]:
     """Run a manual OpenCode 1.x -> 2.x upgrade under the controller's idle gate."""
     endpoint = _resolve_endpoint(socket_path)
-    transport = _sync_transport(endpoint)
-    try:
-        with httpx.Client(
-            transport=transport,
-            base_url=endpoint.base_url,
-            headers=endpoint.headers,
-            timeout=httpx.Timeout(timeout, connect=5.0),
-        ) as client:
-            response = client.post("/internal/opencode/major-upgrade", json={"upgrade": upgrade})
-            _validate_response(response, endpoint)
-    except _SOCKET_CONNECT_ERRORS as exc:
-        raise InternalServerUnavailable(str(exc)) from exc
-    except httpx.TimeoutException as exc:
-        raise InternalServerTimeout(str(exc)) from exc
+    response = _sync_request(endpoint, "POST", "/internal/opencode/major-upgrade", timeout=timeout,
+                             connect=5.0, payload={"upgrade": upgrade})
+    _validate_response(response, endpoint)
     return {"status_code": response.status_code, "body": response.json() if response.content else {}}
 
 
@@ -1027,6 +1085,8 @@ async def reconcile_agent_backends(
     neither success nor that it is safe to start another controller.
     """
 
+    import httpx
+
     endpoint = await _resolve_endpoint_async(socket_path)
     transport = _async_transport(endpoint)
     try:
@@ -1041,7 +1101,7 @@ async def reconcile_agent_backends(
                 json={"backends": backends},
             )
             _validate_response(resp, endpoint)
-    except _SOCKET_CONNECT_ERRORS as exc:
+    except (httpx.ConnectError, httpx.ConnectTimeout, OSError) as exc:
         raise InternalServerUnavailable(str(exc)) from exc
     except httpx.TransportError as exc:
         from storage.configured_assistants import configured_id
@@ -1061,6 +1121,8 @@ async def test_backend_auth(
 ) -> dict[str, Any]:
     """Run a Settings connection probe on the controller-owned Agent runtime."""
 
+    import httpx
+
     endpoint = await _resolve_endpoint_async(socket_path)
     transport = _async_transport(endpoint)
     payload: dict[str, Any] = {"backend": backend}
@@ -1075,7 +1137,7 @@ async def test_backend_auth(
         ) as client:
             resp = await client.post("/internal/backend-auth/test", json=payload)
             _validate_response(resp, endpoint)
-    except _SOCKET_CONNECT_ERRORS as exc:
+    except (httpx.ConnectError, httpx.ConnectTimeout, OSError) as exc:
         raise InternalServerUnavailable(str(exc)) from exc
     except httpx.TimeoutException as exc:
         raise InternalServerTimeout(str(exc)) from exc
@@ -1091,6 +1153,8 @@ async def propose_bot_handle(
 ) -> Optional[str]:
     """Ask the controller for the main Bot's model's handle proposal (``core.bot_handles``); None without one."""
 
+    import httpx
+
     endpoint = await _resolve_endpoint_async(socket_path)
     transport = _async_transport(endpoint)
     try:
@@ -1104,7 +1168,7 @@ async def propose_bot_handle(
                 "/internal/bots/handle-suggestion", json={"display_name": display_name, "role": role}
             )
             _validate_response(resp, endpoint)
-    except _SOCKET_CONNECT_ERRORS as exc:
+    except (httpx.ConnectError, httpx.ConnectTimeout, OSError) as exc:
         raise InternalServerUnavailable(str(exc)) from exc
     except httpx.TimeoutException as exc:
         raise InternalServerTimeout(str(exc)) from exc
@@ -1120,6 +1184,8 @@ async def notify_vault_request_created(
     timeout: float = 5.0,
 ) -> dict[str, Any]:
     """Ask the controller to send the IM degradation notice for a Vault request."""
+
+    import httpx
 
     endpoint = await _resolve_endpoint_async(socket_path)
     transport = _async_transport(endpoint)
@@ -1139,7 +1205,7 @@ async def notify_vault_request_created(
                 )
     except InternalServerUnavailable:
         raise
-    except _SOCKET_ERRORS as exc:
+    except (httpx.TransportError, OSError) as exc:
         raise InternalServerUnavailable(str(exc)) from exc
     return {"status_code": resp.status_code, "body": resp.json() if resp.content else {}}
 
@@ -1153,24 +1219,16 @@ def notify_vault_request_created_sync(
     """Synchronous wrapper for CLI/UI-server Vault request notifications."""
 
     endpoint = _resolve_endpoint(socket_path)
-    transport = _sync_transport(endpoint)
     try:
-        with httpx.Client(
-            transport=transport,
-            base_url=endpoint.base_url,
-            headers=endpoint.headers,
-            timeout=httpx.Timeout(timeout, connect=2.0),
-        ) as client:
-            resp = client.post("/internal/vault/request-created", json={"request": request_payload})
-            _validate_response(resp, endpoint)
-            if resp.status_code >= 400:
-                raise InternalServerUnavailable(
-                    f"vault request notification returned {resp.status_code}: {resp.content!r}"
-                )
-    except InternalServerUnavailable:
-        raise
-    except _SOCKET_ERRORS as exc:
+        resp = _sync_request(endpoint, "POST", "/internal/vault/request-created", timeout=timeout,
+                             connect=2.0, payload={"request": request_payload})
+    except InternalServerTimeout as exc:
         raise InternalServerUnavailable(str(exc)) from exc
+    _validate_response(resp, endpoint)
+    if resp.status_code >= 400:
+        raise InternalServerUnavailable(
+            f"vault request notification returned {resp.status_code}: {resp.content!r}"
+        )
     return {"status_code": resp.status_code, "body": resp.json() if resp.content else {}}
 
 
@@ -1191,6 +1249,8 @@ async def session_digest(data: dict[str, Any], *, socket_path: Optional[Path] = 
 
 
 async def _context_request(path: str, data: dict[str, Any], socket_path: Optional[Path], *, timeout: float = 30) -> dict[str, Any]:
+    import httpx
+
     endpoint = await _resolve_endpoint_async(socket_path)
     async with httpx.AsyncClient(
         transport=_async_transport(endpoint), base_url=endpoint.base_url, headers=endpoint.headers,
@@ -1204,6 +1264,8 @@ async def _context_request(path: str, data: dict[str, Any], socket_path: Optiona
 
 async def cancel_quota_continuation(session_id: str, delivery_id: str) -> dict[str, Any]:
     """Cancel only the named wait; never dispatch a Session-wide Stop."""
+    import httpx
+
     try:
         return await _context_request(
             "/internal/quota-continuations/cancel", {"session_id": session_id, "id": delivery_id}, None,
@@ -1216,6 +1278,8 @@ async def reset_bot_conversation(
     session_id: str, *, language: str, socket_path: Optional[Path] = None,
 ) -> dict[str, Any]:
     """Call the live Session owner after the Workbench authorization checks."""
+    import httpx
+
     endpoint = await _resolve_endpoint_async(socket_path)
     try:
         async with httpx.AsyncClient(
@@ -1226,7 +1290,7 @@ async def reset_bot_conversation(
                 f"/internal/bots/reset-conversation/{session_id}", params={"language": language},
             )
             _validate_response(response, endpoint)
-    except _SOCKET_ERRORS as exc:
+    except (httpx.TransportError, OSError) as exc:
         raise InternalServerUnavailable(str(exc)) from exc
     return {"status_code": response.status_code, "body": response.json()}
 
@@ -1246,6 +1310,8 @@ async def cancel_dispatch(
     so the UI route can fall back gracefully.
     """
 
+    import httpx
+
     endpoint = await _resolve_endpoint_async(socket_path)
     transport = _async_transport(endpoint)
     try:
@@ -1264,7 +1330,7 @@ async def cancel_dispatch(
                 params={"run_id": run_id} if run_id is not None else ({"person_stop": True} if person_stop else None),
             )
             _validate_response(resp, endpoint)
-    except _SOCKET_ERRORS as exc:
+    except (httpx.TransportError, OSError) as exc:
         raise InternalServerUnavailable(str(exc)) from exc
     return {"status_code": resp.status_code, "body": resp.json() if resp.content else {}}
 
@@ -1278,6 +1344,8 @@ async def end_running_agent(payload: dict[str, Any], *, socket_path: Optional[Pa
     so the timeout matches ``cancel_dispatch``.
     """
 
+    import httpx
+
     endpoint = await _resolve_endpoint_async(socket_path)
     transport = _async_transport(endpoint)
     try:
@@ -1289,7 +1357,7 @@ async def end_running_agent(payload: dict[str, Any], *, socket_path: Optional[Pa
         ) as client:
             resp = await client.post("/internal/running-agents/end", json=payload)
             _validate_response(resp, endpoint)
-    except _SOCKET_ERRORS as exc:
+    except (httpx.TransportError, OSError) as exc:
         raise InternalServerUnavailable(str(exc)) from exc
     return {"status_code": resp.status_code, "body": resp.json() if resp.content else {}}
 
@@ -1301,6 +1369,8 @@ async def _show_access_request(
     read_timeout: float | None,
     socket_path: Optional[Path] = None,
 ) -> dict[str, Any]:
+    import httpx
+
     endpoint = await _resolve_endpoint_async(socket_path)
     transport = _async_transport(endpoint)
     try:
@@ -1313,7 +1383,7 @@ async def _show_access_request(
             _validate_response(resp, endpoint)
     except httpx.ReadTimeout as exc:
         raise InternalServerTimeout(str(exc)) from exc
-    except _SOCKET_ERRORS as exc:
+    except (httpx.TransportError, OSError) as exc:
         raise InternalServerUnavailable(str(exc)) from exc
     return {"status_code": resp.status_code, "body": resp.json() if resp.content else {}}
 
@@ -1359,6 +1429,8 @@ async def send_now(
     failure so the UI route can degrade.
     """
 
+    import httpx
+
     endpoint = await _resolve_endpoint_async(socket_path)
     transport = _async_transport(endpoint)
     try:
@@ -1380,7 +1452,7 @@ async def send_now(
                 ),
             )
             _validate_response(resp, endpoint)
-    except _SOCKET_ERRORS as exc:
+    except (httpx.TransportError, OSError) as exc:
         raise InternalServerUnavailable(str(exc)) from exc
     return {"status_code": resp.status_code, "body": resp.json() if resp.content else {}}
 
@@ -1391,16 +1463,20 @@ async def turn_state(session_id: str, *, socket_path: Optional[Path] = None) -> 
     ``{status_code, body}``; socket failures become ``InternalServerUnavailable``
     and non-connect timeouts become ``InternalServerTimeout`` so routes can degrade."""
 
+    import httpx
+
     try:
         resp = await _unary_get(f"/internal/turn-state/{session_id}", socket_path, httpx.Timeout(1.0, connect=0.2))
     except (httpx.ReadTimeout, httpx.WriteTimeout, httpx.PoolTimeout) as exc:
         raise InternalServerTimeout(str(exc)) from exc
-    except _SOCKET_ERRORS as exc:
+    except (httpx.TransportError, OSError) as exc:
         raise InternalServerUnavailable(str(exc)) from exc
     return {"status_code": resp.status_code, "body": resp.json() if resp.content else {}}
 
 
 async def live_activity_request(operation: str, owner: str, activity_id: str, payload: dict, *, authorization: dict | None = None) -> dict:
+    import httpx
+
     endpoint = await _resolve_endpoint_async(None)
     try:
         async with httpx.AsyncClient(
@@ -1413,7 +1489,7 @@ async def live_activity_request(operation: str, owner: str, activity_id: str, pa
             _validate_response(response, endpoint)
             response.raise_for_status()
             return response.json()
-    except _SOCKET_ERRORS as exc:
+    except (httpx.TransportError, OSError) as exc:
         raise InternalServerUnavailable(str(exc)) from exc
 
 
@@ -1424,6 +1500,8 @@ async def request_preview(
     socket_path: Optional[Path] = None,
 ) -> dict[str, Any]:
     """Ask the controller to reconstruct locally; only a safe artifact summary crosses back."""
+    import httpx
+
     from core.handlers.request_preview import preview_caller
 
     # Check and capture the invoking principal before any IPC operation. Never drop remote claims.
@@ -1440,13 +1518,15 @@ async def request_preview(
             _validate_response(response, endpoint)
     except httpx.ReadTimeout as exc:
         raise InternalServerTimeout("Request preview timed out") from exc
-    except _SOCKET_CONNECT_ERRORS as exc:
+    except (httpx.ConnectError, httpx.ConnectTimeout, OSError) as exc:
         raise InternalServerUnavailable("Request preview controller unavailable") from exc
     return {"status_code": response.status_code, "body": response.json() if response.content else {}}
 
 
 async def desktop_update_idle(socket_path: Optional[Path] = None) -> dict[str, int]:
     """Read fresh controller inactivity; no fallback may assert idleness."""
+    import httpx
+
     endpoint = await _resolve_endpoint_async(socket_path)
     try:
         async with httpx.AsyncClient(
@@ -1459,7 +1539,7 @@ async def desktop_update_idle(socket_path: Optional[Path] = None) -> dict[str, i
             _validate_response(response, endpoint)
     except httpx.ReadTimeout as exc:
         raise InternalServerTimeout("Desktop update idle probe timed out") from exc
-    except _SOCKET_CONNECT_ERRORS as exc:
+    except (httpx.ConnectError, httpx.ConnectTimeout, OSError) as exc:
         raise InternalServerUnavailable("Desktop update idle probe unavailable") from exc
     if response.status_code != 200:
         raise InternalServerUnavailable("Desktop update idle probe failed")
@@ -1487,6 +1567,8 @@ async def list_running_agents(
     than ``turn_state``.
     """
 
+    import httpx
+
     endpoint = await _resolve_endpoint_async(socket_path)
     transport = _async_transport(endpoint)
     try:
@@ -1506,12 +1588,12 @@ async def list_running_agents(
             _validate_response(resp, endpoint)
     except httpx.ReadTimeout as exc:
         raise InternalServerTimeout(str(exc)) from exc
-    except _SOCKET_CONNECT_ERRORS as exc:
+    except (httpx.ConnectError, httpx.ConnectTimeout, OSError) as exc:
         raise InternalServerUnavailable(str(exc)) from exc
     return {"status_code": resp.status_code, "body": resp.json() if resp.content else {}}
 
 
-def _parse_health_response(response: httpx.Response) -> dict[str, Any] | None:
+def _parse_health_response(response: httpx.Response | UnixResponse) -> dict[str, Any] | None:
     if response.status_code != 200:
         return None
     try:
@@ -1541,6 +1623,8 @@ def _parse_health_response(response: httpx.Response) -> dict[str, Any] | None:
 async def health_identity(socket_path: Optional[Path] = None) -> dict[str, Any] | None:
     """Return the validated Controller health identity, or ``None`` on failure."""
 
+    import httpx
+
     try:
         response = await _unary_get("/internal/health", socket_path, httpx.Timeout(2.0, connect=1.0))
         return _parse_health_response(response)
@@ -1557,6 +1641,8 @@ async def desktop_capabilities(
     definitive schema-0 result; transport failures remain transient so the
     desktop shell can retain a same-Controller cached answer.
     """
+
+    import httpx
 
     endpoint = await _resolve_endpoint_async(socket_path)
     transport = _async_transport(endpoint)
@@ -1618,7 +1704,7 @@ async def desktop_capabilities(
         raise
     except httpx.TimeoutException as exc:
         raise InternalServerTimeout(str(exc)) from exc
-    except _SOCKET_ERRORS as exc:
+    except (httpx.TransportError, OSError) as exc:
         raise InternalServerUnavailable(str(exc)) from exc
 
 
@@ -1626,12 +1712,10 @@ def prepare_schedule_proof_sync(socket_path: Optional[Path] = None) -> bool:
     """No data or proof is transported: ask the owner service to refresh once."""
     try:
         endpoint = _resolve_endpoint(socket_path)
-        with httpx.Client(transport=_sync_transport(endpoint), base_url=endpoint.base_url,
-                          headers=endpoint.headers, timeout=httpx.Timeout(20.0, connect=1.0)) as client:
-            response = client.post('/internal/device-owner-proof/refresh')
-            _validate_response(response, endpoint)
-            return response.status_code == 200 and response.json() == {'ready': True}
-    except (httpx.TransportError, OSError, ValueError, InternalServerUnavailable):
+        response = _sync_request(endpoint, "POST", "/internal/device-owner-proof/refresh", timeout=20.0, connect=1.0)
+        _validate_response(response, endpoint)
+        return response.status_code == 200 and response.json() == {'ready': True}
+    except (InternalServerTimeout, ValueError, InternalServerUnavailable):
         return False
 
 
@@ -1640,16 +1724,9 @@ def health_identity_sync(socket_path: Optional[Path] = None) -> dict[str, Any] |
 
     try:
         endpoint = _resolve_endpoint(socket_path)
-        transport = _sync_transport(endpoint)
-        with httpx.Client(
-            transport=transport,
-            base_url=endpoint.base_url,
-            headers=endpoint.headers,
-            timeout=httpx.Timeout(2.0, connect=1.0),
-        ) as client:
-            response = client.get("/internal/health")
-            _validate_response(response, endpoint)
-            return _parse_health_response(response)
+        response = _sync_request(endpoint, "GET", "/internal/health", timeout=2.0, connect=1.0)
+        _validate_response(response, endpoint)
+        return _parse_health_response(response)
     except Exception:
         return None
 
@@ -1671,17 +1748,11 @@ def schedule_restart_sync(
 
     try:
         endpoint = _resolve_endpoint(socket_path)
-        with httpx.Client(
-            transport=_sync_transport(endpoint),
-            base_url=endpoint.base_url,
-            headers=endpoint.headers,
-            timeout=httpx.Timeout(30.0, connect=2.0),
-        ) as client:
-            response = client.post("/internal/restart", json=request)
-            _validate_response(response, endpoint)
-            if response.status_code != 200:
-                return None
-            payload = response.json()
+        response = _sync_request(endpoint, "POST", "/internal/restart", timeout=30.0, connect=2.0, payload=request)
+        _validate_response(response, endpoint)
+        if response.status_code != 200:
+            return None
+        payload = response.json()
     except Exception:
         return None
     if not isinstance(payload, dict) or not isinstance(payload.get("job_id"), str):
@@ -1714,24 +1785,17 @@ def health_sync(
 
     try:
         endpoint = _resolve_endpoint(socket_path)
-    except InternalServerUnavailable:
-        return False
-    transport = _sync_transport(endpoint)
-    try:
-        with httpx.Client(
-            transport=transport,
-            base_url=endpoint.base_url, headers=endpoint.headers,
-            timeout=httpx.Timeout(timeout, connect=min(timeout, 1.0)),
-        ) as client:
-            resp = client.get("/internal/health")
-            _validate_response(resp, endpoint)
-            return resp.status_code == 200 and (resp.json() or {}).get("ok") is True
+        resp = _sync_request(endpoint, "GET", "/internal/health", timeout=timeout, connect=min(timeout, 1.0))
+        _validate_response(resp, endpoint)
+        return resp.status_code == 200 and (resp.json() or {}).get("ok") is True
     except Exception:
         return False
 
 
 async def browser_channel_request(operation: str, data: dict[str, Any]) -> dict[str, Any]:
     """Use the same authenticated, instance-fenced IPC as other controller calls."""
+    import httpx
+
     endpoint = await _resolve_endpoint_async(None)
     # A snapshot can wait for the original handover before its transport timer starts.
     seconds = 25.0 if operation == "agent" and data.get("verb") == "snapshot" else 20.0
@@ -1744,6 +1808,8 @@ async def browser_channel_request(operation: str, data: dict[str, Any]) -> dict[
 
 
 async def browser_channel_events(ticket: str) -> AsyncIterator[dict[str, Any]]:
+    import httpx
+
     from core.browser_channel_contract import MAX_PROTECTED_FRAME_BYTES
     from core.mobile_health_contract import MobileError
 

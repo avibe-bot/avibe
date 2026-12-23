@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from collections import Counter
 import hashlib
 import json
@@ -14,9 +13,9 @@ import time
 from typing import Any, Sequence
 import uuid
 
+from config.json_time import utc_now_iso_z
 from core.caller_context import caller_context_from_env
-from core.managed_skills import ManagedSkill, SKILL_PROJECT_BASE_ENV, SKILL_WORKING_DIR_ENV, catalog_page
-from storage import skill_observability as store
+from core.managed_skills import ManagedSkill, SKILL_PROJECT_BASE_ENV, SKILL_WORKING_DIR_ENV, catalog_page, is_skill_name
 from vibe import __version__
 
 logger = logging.getLogger(__name__)
@@ -74,7 +73,7 @@ def load_result(
             revision = _digest([1, skill.name, skill.description, skill.disable_model_invocation, skill.body])
             body_bytes = len(skill.body.encode("utf-8"))
     else:
-        valid_name = isinstance(name, str) and len(name) <= 64 and store.NAME_RE.fullmatch(name)
+        valid_name = isinstance(name, str) and is_skill_name(name)
         project = os.environ.get(SKILL_PROJECT_BASE_ENV) or os.environ.get(SKILL_WORKING_DIR_ENV) or os.getcwd()
         descriptor = {
             "skill_key": _digest([1, "unresolved", str(Path(project).resolve()), name]) if valid_name else None,
@@ -111,7 +110,7 @@ def observation(
         "content": content,
         "metadata": {
             "schema_version": 1,
-            "observed_at": store.timestamp(store.utc_now()),
+            "observed_at": utc_now_iso_z(timespec="microseconds"),
             "observation_channel": "runtime_prompt" if content.get("entry_point") == "runtime_prompt" else "avibe_cli",
             "trigger_kind": trigger_kind,
             "backend": backend,
@@ -203,6 +202,8 @@ class SkillObservationRecorder:
     """One bounded queue and one serial writer, owned by the internal server."""
 
     def __init__(self, *, engine=None, enabled=collection_enabled):
+        import asyncio
+
         self.engine = engine
         self.enabled = enabled
         self.queue: asyncio.Queue = asyncio.Queue(maxsize=MAX_PENDING_OBSERVATIONS)
@@ -214,7 +215,7 @@ class SkillObservationRecorder:
                 0,
             )
         )
-        self.started_at = store.timestamp(store.utc_now())
+        self.started_at = utc_now_iso_z(timespec="microseconds")
 
     def enqueue(self, event: dict, *, trusted_runtime: bool = False) -> str:
         if self.closed or self.queue.full():
@@ -222,18 +223,27 @@ class SkillObservationRecorder:
             return "dropped"
         self.queue.put_nowait((event, trusted_runtime))
         if self.worker is None:
+            import asyncio
+
             self.worker = asyncio.create_task(self._drain(), name="skill-observations")
         self.counts["queued"] += 1
         return "queued"
 
     def _write(self, event: dict, trusted_runtime: bool) -> str:
+        from storage import skill_observability as store
         from storage.db import get_cached_sqlite_engine
 
         engine = self.engine if self.engine is not None else get_cached_sqlite_engine()
-        with engine.begin() as conn:
-            return store.record(conn, event, enabled=self.enabled, trusted_runtime=trusted_runtime)
+        try:
+            with engine.begin() as conn:
+                return store.record(conn, event, enabled=self.enabled, trusted_runtime=trusted_runtime)
+        except store.ObservationError as exc:
+            logger.warning("Skill observation rejected: %s", exc)
+            return "rejected"
 
     async def _drain(self) -> None:
+        import asyncio
+
         while True:
             event, trusted = await self.queue.get()
             try:
@@ -241,9 +251,6 @@ class SkillObservationRecorder:
                 self.counts[result] += 1
                 if result == "accepted" and event["session_id"] is None:
                     self.counts["uncorrelated"] += 1
-            except store.ObservationError as exc:
-                self.counts["rejected"] += 1
-                logger.warning("Skill observation rejected: %s", exc)
             except Exception:
                 self.counts["dropped"] += 1
                 logger.warning("Skill observation storage unavailable")
@@ -254,6 +261,8 @@ class SkillObservationRecorder:
         return {"started_at": self.started_at, "pending": self.queue.qsize(), **self.counts}
 
     async def close(self) -> None:
+        import asyncio
+
         self.closed = True
         # Drop queued optional work; join at most the one in-flight DB write.
         while not self.queue.empty():
