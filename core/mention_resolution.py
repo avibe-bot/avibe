@@ -769,6 +769,11 @@ def render_im_mentions(
     )
 
 
+def omit_mention_markers(text: str) -> str:
+    """Drop raw markers from plain previews that don't resolve live permissions."""
+    return _AGENT_MENTION_RE.sub("", text)
+
+
 def render_plain_mentions_in_conn(
     conn: Connection,
     text: str,
