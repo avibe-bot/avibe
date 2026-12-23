@@ -3484,7 +3484,7 @@ async def test_a_silent_final_after_narration_shows_no_reply(engine, session, tm
 
 @pytest.mark.parametrize(
     ("stop_reason", "final"),
-    [("stop", "You're welcome."), ("stop", "<silent>already answered</silent>"), ("length", "<silent>noted</silent>")],
+    [("stop", "You're welcome."), ("stop", "<silent>already answered</silent>"), ("length", "")],
     ids=["visible", "silent", "truncated"],
 )
 async def test_a_reply_a_steer_superseded_is_a_result_and_the_turn_ends_once_after_both(
@@ -3537,7 +3537,7 @@ async def test_a_reply_a_steer_superseded_is_a_result_and_the_turn_ends_once_aft
         if name == "turn.end" or (name == "message.new" and payload.get("type") == "result")
     ]
     if stop_reason == "length":
-        # Truncated narration was not a reply; the silent stop after it must retry.
+        # Truncated narration was not a reply; a genuine blank stop after it must retry.
         [reply_row] = harness.rows("result")
         assert reply_row["content_text"] == "Recovered answer"
         assert [push["message_id"] for push in pushes] == [reply_row["id"]]

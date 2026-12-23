@@ -420,6 +420,7 @@ class Agent:
         retry: RetryPolicy = RetryPolicy(),
         rehydrate: Optional[Callable[[Mapping[str, Any]], Sequence[Message]]] = None,
         context: Optional[ContextConfig] = None,
+        discard_blank_final: Optional[Callable[[], Awaitable[bool]]] = None,
     ) -> None:
         self.session_id = session_id
         self.models = models
@@ -432,6 +433,7 @@ class Agent:
             raise ValueError("max_tokens must be positive")
         self.max_tokens, self.reasoning_effort = max_tokens, reasoning_effort
         self.retry = retry
+        self._discard_blank_final = discard_blank_final
         self.rehydrate = rehydrate
         if context is not None and self.hooks:
             # Hooks with context management are a post-v1 design item (plan section 10).
@@ -1435,6 +1437,7 @@ class Agent:
         replied: bool,
         keep_open: bool = False,
         discard_silent_final: bool = False,
+        discard_blank_final: Optional[Callable[[], Awaitable[bool]]] = None,
     ) -> tuple[Optional[ContextEntry], bool]:
         """Commit the response and return whether it is final.
 
@@ -1458,7 +1461,9 @@ class Agent:
                 superseded = bool(pending) and replied and message.stop_reason != "length"
                 if (final or failed) and not keep_open:
                     self._open = False
-                discard = final and discard_silent_final
+                discard = final and (
+                    discard_silent_final or (discard_blank_final is not None and await discard_blank_final())
+                )
                 if not discard:
                     row = await self._response(message, final=final, replied=replied, superseded=superseded)
                 for item, is_steer in pending:
@@ -1569,6 +1574,9 @@ class Agent:
                         emit,
                         replied=replied,
                         discard_silent_final=discard_silent_final and blank_stop,
+                        discard_blank_final=(
+                            self._discard_blank_final if blank_stop and not discard_silent_final else None
+                        ),
                     )
                     discarded_final = final and response is None
                     empty_reply = final and (not replied or discarded_final)
@@ -1581,7 +1589,9 @@ class Agent:
                             f"Model stopped with {message.stop_reason} without a reply.",
                             "source",
                             cause=decided,
-                            continuable=True,
+                            # Only the original attempt grants a continuation. A second
+                            # blank final on a direct-reply Turn goes to the Retry-capable notice.
+                            continuable=discard_silent_final,
                         )
                     elif empty_reply or truncated_reply:
                         decided = self._outcome.primary("error")

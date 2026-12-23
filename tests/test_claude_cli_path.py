@@ -1432,8 +1432,10 @@ async def test_session_handler_reuses_claude_client_until_passed_agent_system_pr
 
     first = await handler.get_or_create_claude_session(context, agent_system_prompt=policy)
     prompt = first.options.system_prompt
-    assert prompt.endswith("\n\n" + policy)
-    assert prompt.count(policy) == 1
+    assert isinstance(prompt, dict)
+    assert prompt["type"] == "preset" and prompt["preset"] == "claude_code"
+    assert prompt["append"].endswith("\n\n" + policy)
+    assert prompt["append"].count(policy) == 1
 
     second = await handler.get_or_create_claude_session(context, agent_system_prompt=policy)
     assert second is first
@@ -1443,7 +1445,9 @@ async def test_session_handler_reuses_claude_client_until_passed_agent_system_pr
     third = await handler.get_or_create_claude_session(context, agent_system_prompt=edited_policy)
     assert third is not first
     assert clients == [first, third]
-    assert third.options.system_prompt.endswith("\n\n" + edited_policy)
+    assert isinstance(third.options.system_prompt, dict)
+    assert third.options.system_prompt["preset"] == "claude_code"
+    assert third.options.system_prompt["append"].endswith("\n\n" + edited_policy)
 
 
 def test_session_handler_includes_show_pages_despite_legacy_opt_out(

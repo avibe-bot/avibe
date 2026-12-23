@@ -1406,8 +1406,13 @@ class VibeyAgent(BaseAgent):
         """
         suite = self._tools()
 
+        async def discard_blank_final() -> bool:
+            turn_id = (request.context.platform_specific or {}).get("turn_token")
+            return bool(turn_id) and await turn_owes_direct_reply(request.context, self._engine, turn_id)
+
         agent = Agent(
             session_id=session_id,
+            discard_blank_final=discard_blank_final,
             models=router,
             tools=(),
             hooks=(),
