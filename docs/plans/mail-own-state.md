@@ -9,6 +9,12 @@ Mailbox is off by default. The exchange already owns registration and withdrawal
 * Recheck before starting within ten minutes. Fence approvals, settle readable approved letters, stage at most one candidate in the existing private file, attest from disk and publish against the observed state. A named candidate wins even without a journal. Finish cleanup of obsolete holds repeatably, not pins, blocks, received mail or open questions. Leave an available key alone. Keep the existing format and custody boundary.
 * Check for decisions even in backoff. New pairing, successful Vault authorization and a decision interrupt the pause, including the durable missing-relay hour. Expiry frees approvals even offline; do not reissue a spent observation. Any helper failure invalidates the active fast path, but is not by itself evidence of loss. If a working key has a spare candidate, check the directory again on a conflict, a new file or after one hour, not on each pull.
 
+## Rollback and limits
+
+`mail.replacement` is a recovery receipt, not a second source of keys. This release understands schema 1 (also the default when absent). It uses known fields and drops additional fields on the next write. An incompatible schema, unknown phase or cause, or malformed receipt supplies no decision. The switch remains available, the exchange reconciles the file with the directory, and a still-needed replacement requires fresh consent. A later release must change the schema if a new field changes authority or recovery semantics.
+
+A transient fault affecting only the old key throughout the entire proof (five consecutive helper calls in the observed case), while the new key works on both sides, is indistinguishable from loss and can cost an approved letter.
+
 ## Implementation and validation
 
 1. Add the observation and decision journal, bounded file comparisons, and integrate registration, recovery and approval exclusion in the existing exchange lane.

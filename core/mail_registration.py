@@ -11,7 +11,7 @@ import hashlib
 from dataclasses import asdict, replace
 from pathlib import Path
 
-from sqlalchemy import select
+from sqlalchemy import select, tuple_
 
 from config.v2_config import config_file_lock
 from core import mail, mail_checks, mail_holds, mail_state
@@ -34,6 +34,7 @@ class Registration:
         self.decision = lane.decision
         self.foreign = None
         self.damaged = False
+        self.raw = None
         with config_file_lock():
             lane.check()
             try:
@@ -227,6 +228,18 @@ class Registration:
             obsolete = conn.scalar(self._held(self.lane.binding, keep=keep))
         if obsolete is not None:
             self._cleanup(self.lane.binding, keep)
+        # A missing file can hide the prior pairing. Only after a confirmed
+        # installation, prune bindings neither slot can open. Use two indexed
+        # ranges, never a DISTINCT scan over all of this pairing's holds.
+        columns = held.c.backend_origin, held.c.local_instance_id
+        here = self.lane.binding.backend_origin, self.lane.binding.local_instance_id
+        for other in (tuple_(*columns) < here, tuple_(*columns) > here):
+            while True:
+                with self.lane.engine.connect() as conn:
+                    row = conn.execute(select(*columns).where(other).limit(1)).first()
+                if not row:
+                    break
+                self._cleanup(Binding(*row))
 
     def _reject(self, *, retired=False, unchanged=True):
         # A prior timed-out PUT may arrive after a later, definitive failure.
@@ -288,6 +301,7 @@ class Registration:
     def _used(self):
         if self.lane.marker.unavailable_since:
             self.lane.marker.unavailable_since = 0
+            self.lane.marker.unavailable_slot = ""
             self.lane.commit(self.lane.marker.save, self.lane.engine)
 
     def _offer(self, cause):
@@ -344,9 +358,11 @@ class Registration:
         return True
 
     def _unreadable(self, *, replaceable=True):
+        self.service.active = None  # Do not skip proving use once the file is readable again.
         marker = self.lane.marker
-        if not marker.unavailable_since:
-            marker.unavailable_since = _now()
+        slot = hashlib.sha256(self.raw).hexdigest() if self.raw is not None else ""
+        if not marker.unavailable_since or marker.unavailable_slot != slot:
+            marker.unavailable_since, marker.unavailable_slot = _now(), slot
             self.lane.commit(marker.save, self.lane.engine)
         age = _now() - marker.unavailable_since
         if age > 86400 and replaceable:
@@ -412,14 +428,36 @@ class Registration:
         if retired:
             identity.drop_candidate(self.lane.snapshot, config=self.lane.config)
         else:
-            slot = custody.provision(str(self.lane.config.agents.avault.cli_path or "avault"),
-                                     backend_origin=self.scope.backend_origin, instance_id=self.scope.instance_id)
+            helper = str(self.lane.config.agents.avault.cli_path or "avault")
+            slot = custody.provision(helper, backend_origin=self.scope.backend_origin, instance_id=self.scope.instance_id)
+            # The first PUT might still arrive. A single failed attest is
+            # not loss: retry from disk between successful new-slot uses.
+            self.lane.check()
+            custody.attest(helper, slot)
+            try:
+                self._attest("candidate")
+            except custody.SlotUnavailable:
+                self.lane.check()
+                custody.attest(helper, slot)
+            else:
+                self._used()
+                raise _Pause(State.RETRY)
             with identity._registration_lock(), config_file_lock():
                 self.lane.check()
                 identity._publish(self.scope, self.raw, None, slot)
         raise _Pause(State.RETRY)
 
     def register(self):
+        try:
+            self._register()
+        except custody.MailCustodyError as exc:
+            if exc.authorization_required:
+                raise
+            # Provision and resumed registration can also lose the helper.
+            # A missing helper explains a pause, never authorizes replacement.
+            self._unreadable(replaceable=False)
+
+    def _register(self):
         lane = self.lane
         pending = self.decision and self.decision.working
         # A retained candidate may still win a delayed PUT. Reconcile at most

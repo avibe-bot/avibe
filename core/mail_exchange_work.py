@@ -76,6 +76,8 @@ class ExchangeWork:
             return None
         hint = self.hint
         delay = self.service.tick(recheck=hint is not self.handled)
+        if self.service.lane_busy:
+            return delay  # A submit held the lock; no hint was consumed.
         self.handled = hint
         if self.hint is not hint:
             return 1
