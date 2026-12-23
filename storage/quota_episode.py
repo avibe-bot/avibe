@@ -476,8 +476,13 @@ def claim_room(engine: Engine, sid: str, effect: Row) -> str | None:
                         receipt = _read(conn, sid)
                         evidence = store._json_object(turn["terminal_evidence_json"])
                         notification = (evidence.get("output_provenance") or {}).get("turn_failure_notification") or {}
+                        told = receipt.get("room")
+                        same_recipient = told == room
+                        # Only an unthreaded Slack DM can reopen for the same person.
+                        if room[0] == "slack" and len(room) == 4 and not room[2] and isinstance(told, list):
+                            same_recipient = told[:1] == room[:1] and told[2:] == room[2:]
                         if (not attempts and notification.get("failure_id") == effect["failure"]
-                                and receipt.get("room") == room and receipt.get("push") == "told"):
+                                and same_recipient and receipt.get("push") == "told"):
                             progress = (receipt.get("progress") == turn["initial_delivery_id"]
                                         or _progress(conn, turn, cut, room=True))
                             discard = _empty_trial(conn, turn, store.deliveries_for_turn(conn, tid), cut, progress)
@@ -495,8 +500,11 @@ def claim_room(engine: Engine, sid: str, effect: Row) -> str | None:
 def finish_room(engine: Engine, sid: str, effect: Row, body: str, native_id: str | None, *,
                 deferred: bool = False) -> None:
     """Only a returned platform ID can turn this pending line into proof."""
+    from storage.agent_session_rows import reserve_write_lock
+
     tid, mid = effect["due"], effect["mid"]
     with engine.begin() as conn:
+        reserve_write_lock(conn)
         due = _due(conn, tid)
         if due.get("sid") != sid or due.get("effect") != effect:
             return

@@ -128,17 +128,21 @@ def room(episode, monkeypatch):
     return Room(engine, scope)
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("platform,user,chat", [("slack", "U1", "D1"), ("telegram", "123", "123")])
-async def test_direct_chat_uses_bound_address_across_reopen(room, platform, user, chat):
+def _bind_direct(room, platform, user, chat, *, anchor=SID):
     room.platform, room.user = platform, user
     with room.engine.begin() as conn:
         now = store.turn_now_iso()
         room.scope = upsert_scope(conn, platform, "user", user, now=now)
         conn.execute(scope_settings.insert().values(scope_id=room.scope, enabled=1, settings_version=1,
                      settings_json=json.dumps({"dm_chat_id": chat}), created_at=now, updated_at=now))
-        conn.execute(agent_sessions.update().where(agent_sessions.c.id == SID).values(scope_id=room.scope, session_anchor=SID))
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id == SID).values(scope_id=room.scope, session_anchor=anchor))
     room.start()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("platform,user,chat", [("slack", "U1", "D1"), ("telegram", "123", "123")])
+async def test_direct_chat_uses_bound_address_across_reopen(room, platform, user, chat):
+    _bind_direct(room, platform, user, chat)
     await room.person("go")
     assert room.current.channel_id == chat
     await room.cut()
@@ -155,6 +159,137 @@ async def test_direct_chat_uses_bound_address_across_reopen(room, platform, user
             settings_json=json.dumps({"dm_chat_id": "another"})))
     await room.flush()
     assert len(room.sends) == 1
+
+
+async def _exhaust_unreachable_room(room, tid):
+    from storage import quota_episode
+
+    await room.flush()
+    await room.drain()
+    await room.drain()
+    with room.engine.connect() as conn:
+        assert not quota_episode._due(conn, tid) and not quota_episode._read(conn, SID)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("direct", [False, True], ids=["lost-thread", "wrong-recipient"])
+async def test_discord_deferred_line_never_changes_audience(room, monkeypatch, direct):
+    import modules.im.discord as adapter
+    from tests.test_discord_indicator_target import _bot, _TextChannel, _Thread
+
+    if direct:
+        _bind_direct(room, "discord", "42", "100")
+    else:
+        room.platform = "discord"
+        with room.engine.begin() as conn:
+            room.scope = upsert_scope(conn, "discord", "channel", "100", now=store.turn_now_iso())
+            conn.execute(agent_sessions.update().where(agent_sessions.c.id == SID).values(
+                scope_id=room.scope, session_anchor="discord_101"))
+        room.start()
+    monkeypatch.setattr(adapter.discord, "Thread", _Thread)
+    monkeypatch.setattr(adapter.discord, "DMChannel", _TextChannel)
+    channel = _TextChannel("100")
+    channel.recipient = SimpleNamespace(id=42)
+    channel.send = AsyncMock(return_value=SimpleNamespace(id=1))
+    thread = _Thread("101", parent=channel)
+    thread.guild = SimpleNamespace(id=10)
+    thread.send = AsyncMock(return_value=SimpleNamespace(id=2))
+    channels = {"100": channel, "101": thread}
+    client = _bot(channels)
+    client.config = SimpleNamespace(guild_allowlist=[], guild_denylist=[])
+    client.settings_manager = None
+    client._fetch_channel = AsyncMock(wraps=client._fetch_channel)
+    room.controller.im_clients["discord"] = client
+    await room.person("go")
+    tid = await room.cut(flush=False)
+    channels.pop("101")
+    channel.recipient.id = 99
+    await _exhaust_unreachable_room(room, tid)
+    channel.send.assert_not_awaited()
+    assert [c.args[0] for c in client._fetch_channel.await_args_list] == ["100" if direct else "101"] * 2
+    channels["101"] = thread
+    channel.recipient.id = 42
+    await room.trial()
+    await room.cut()
+    (channel if direct else thread).send.assert_awaited_once()
+    (thread if direct else channel).send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["thread", "dm-thread", "dm"])
+async def test_slack_only_reopens_an_unthreaded_dm_for_the_same_person(room, kind):
+    from modules.im.slack import SlackApiError, SlackBot
+
+    if kind != "thread":
+        _bind_direct(room, "slack", "U1", "D1", anchor=SID if kind == "dm" else "slack_" + THREAD)
+    bot = object.__new__(SlackBot)
+    bot.settings_manager = None
+    bot.config = SimpleNamespace()
+    bot._ensure_clients = lambda: None
+    bot.markdown_converter = SimpleNamespace(convert=str)
+    post = AsyncMock(return_value={"ts": "42"})
+    opened = AsyncMock(return_value={"ok": True, "channel": {"id": "D2"}})
+    bot.web_client = SimpleNamespace(chat_postMessage=post, conversations_open=opened)
+    bot.send_message = AsyncMock(wraps=bot.send_message)
+    room.controller.im_clients["slack"] = bot
+    await room.person("go")
+    tid = await room.cut(flush=False)
+    lost = SlackApiError("gone", response={"error": "thread_not_found" if kind == "thread" else "channel_not_found"})
+    if kind == "dm":
+        post.side_effect = [lost, {"ts": "42"}]
+        await room.flush()
+        opened.assert_awaited_once_with(users=["U1"])
+        assert [c.kwargs["channel"] for c in post.await_args_list] == ["D1", "D2"]
+        with room.engine.begin() as conn:
+            conn.execute(scope_settings.update().where(scope_settings.c.scope_id == room.scope).values(
+                settings_json=json.dumps({"dm_chat_id": "D2"})))
+    else:
+        post.side_effect = lost
+        await _exhaust_unreachable_room(room, tid)
+        opened.assert_not_awaited()
+        assert bot.send_message.await_args.args[0].platform_specific["exact_room"] is True
+        assert [c.kwargs["thread_ts"] for c in post.await_args_list] == [THREAD, THREAD]
+    post.side_effect = None
+    await room.trial()
+    await room.cut()
+    assert post.await_count == (2 if kind == "dm" else 3)
+    if kind != "dm":
+        assert post.await_args.kwargs["thread_ts"] == THREAD
+
+
+@pytest.mark.asyncio
+async def test_stop_deferral_cannot_overwrite_a_resumed_turns_replacement(room, monkeypatch):
+    from storage import quota_episode
+    from storage.agent_session_rows import try_reserve_write_lock
+    from tests.test_quota_staged import _stage
+
+    await room.person("go")
+    tid = room.current.platform_specific["turn_token"]
+    first = await _stage(room.current, tid)
+    read = quota_episode._due
+    with room.engine.connect() as conn:
+        effect = read(conn, tid)["effect"]
+    assert effect["mid"] == first and quota_episode.claim_room(room.engine, SID, effect)
+    loop = asyncio.get_running_loop()
+    replacement = []
+
+    def race(conn, key):
+        due = read(conn, key)
+        # Let the new attempt commit in the read/write gap if the writer is free.
+        with room.engine.connect() as other:
+            free = try_reserve_write_lock(other)
+        if free:
+            replacement.append(asyncio.run_coroutine_threadsafe(_stage(room.current, tid, "new"), loop).result(3))
+        return due
+
+    with monkeypatch.context() as patch:
+        patch.setattr(quota_episode, "_due", race)
+        await asyncio.to_thread(quota_episode.finish_room, room.engine, SID, effect, "old", None, deferred=True)
+    newest = replacement[0] if replacement else await _stage(room.current, tid, "new")
+    with room.engine.connect() as conn:
+        assert newest != first and read(conn, tid)["mid"] == newest
+    await room.drain()
+    assert room.sends == [("C1", THREAD, "new")]
 
 
 @pytest.mark.asyncio

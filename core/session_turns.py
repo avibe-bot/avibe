@@ -7915,10 +7915,13 @@ class SessionTurnManager:
                 self._room_marks.pop(mid, None)
                 return
             platform, channel, thread, *direct = effect["room"]
-            # Only use the original address. claim_room revalidates it against
-            # the current Session under the writer before either send.
-            context = MessageContext(user_id=direct[0] if direct else "workbench", channel_id=channel, platform=platform,
-                                     thread_id=thread or None, platform_specific={"agent_session_id": sid, "is_dm": bool(direct)})
+            # claim_room verifies the original address. Only an unthreaded
+            # Slack DM may reopen for the same person.
+            exact = platform == "discord" or (platform == "slack" and (not direct or bool(thread)))
+            context = MessageContext(
+                user_id=direct[0] if direct else "workbench", channel_id=channel, platform=platform, thread_id=thread or None,
+                platform_specific={"agent_session_id": sid, "is_dm": bool(direct), "exact_room": exact},
+            )
             # The ordinary getter may fall back to a different platform.
             client = self.controller.im_clients.get(platform)
             if client is None or self._room_stopping(sid):
