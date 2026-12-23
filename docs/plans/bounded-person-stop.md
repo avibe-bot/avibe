@@ -16,8 +16,12 @@ Retire the pinned wait even if the Turn ended, including a new wait whose
 latest cut belongs to that Turn. Recheck the cut under the writer lock.
 After acceptance keep the exact cut fenced and retry failed retirement
 with backoff up to 30 seconds, until it succeeds or the service stops.
-Isolate optional writes in savepoints after all settlement guards. On
-planned shutdown keep accepted notes until pending ends have flushed.
+Isolate optional writes in savepoints after all settlement guards. A local
+fault skips one step; loss of the outer SQLite writer aborts settlement.
+On planned shutdown keep accepted notes through pending ends. If the end
+has not arrived, include the exact matching live Turn and start attempt in
+ordinary shutdown settlement even without a Run. Do not retry a busy writer
+or touch another direct Turn that startup should continue.
 
 An accepted OpenCode abort must not fail because its poll deletion failed.
 Give that delete alone 150 ms to acquire the writer, then let the existing
@@ -27,7 +31,8 @@ cleanup is pending.
 
 Verify file-backed writer holds, double presses, refusal, startup and restored
 owners, terminal races, continuation retirement, handoff and shutdown. The
-bound is to the interrupt, not a slow backend acknowledgment or a writer
-arriving after a successful probe. A crash before either control or terminal
-commit may forget the Stop and rerun a stopped Vibey Turn. If retirement
-has not committed, a queued wait can also resume on restart. No separate log.
+bound is to dispatch on a responsive controller: another Session's write
+can stall the whole controller. It does not cover a slow acknowledgment or
+a writer arriving after a successful probe. A crash or a writer still busy
+at shutdown can lose an acknowledged Stop before commit. Startup can then
+rerun a Vibey Turn or resume a queued wait. No separate intent log.

@@ -805,6 +805,90 @@ async def test_early_replacement_fault_cannot_roll_back_terminal(managers, monke
     assert caplog.messages.count(f"Could not apply early Stop control for Turn={tid}") == 1
 
 
+@pytest.mark.parametrize("replacement", [False, True])
+async def test_early_stop_savepoints_isolate_only_local_faults(managers, replacement):
+    """Fail every read and write, including reads after the control CAS or wait retirement."""
+    import sqlite3
+    from contextlib import closing
+
+    from sqlalchemy.exc import DBAPIError
+
+    from core.session_turns import _EarlyStop
+    from storage.models import message_deliveries, messages, session_turns
+
+    manager, _, engine, other, _ = managers
+    source, _ = await _activate(manager)
+    _cut(manager, source)
+    wait = _observe(manager)
+    tid, _ = await _activate(manager, text="separate")
+    if replacement:
+        await manager.deliver(DeliveryRequest(SID, "p0", "later"), context=_context())
+    with engine.connect() as conn:
+        before = store.get_turn(conn, tid)
+        assert quota.pending(conn, SID)["id"] == wait.delivery_id
+    manager._early_stops[tid] = _EarlyStop(tid, before["start_attempt_id"], wait.delivery_id, source)
+
+    def rows():
+        with engine.connect() as conn:
+            return [
+                conn.execute(select(table).order_by(*table.primary_key.columns)).all()
+                for table in (session_turns, message_deliveries, messages, state_meta)
+            ]
+
+    def settle(fail_at=None, *, lose_writer=False):
+        # Trace the first two savepoints only, not the later Stop fact projection.
+        steps = iter(("control", "wait"))
+        step = None
+        trace = []
+
+        def inject(conn, cursor, sql, *_):
+            nonlocal step
+            if sql.startswith("SAVEPOINT "):
+                step = next(steps, None)
+            elif sql.startswith(("RELEASE ", "ROLLBACK ")):
+                step = None
+            elif step:
+                trace.append((step, sql))
+                if len(trace) == fail_at:
+                    if lose_writer:
+                        conn.connection.driver_connection.rollback()
+                    raise RuntimeError("injected fault")
+
+        event.listen(engine, "before_cursor_execute", inject)
+        try:
+            result = manager._terminalize_durable_turn(tid, "canceled", settled_by="stopped", resume_successors=False)
+            assert result["changed"]
+        finally:
+            event.remove(engine, "before_cursor_execute", inject)
+        return trace
+
+    original = rows()
+    with closing(sqlite3.connect(":memory:")) as snapshot:
+        with engine.connect() as conn:
+            conn.connection.driver_connection.backup(snapshot)
+        statements = settle()
+        assert {step for step, sql in statements if sql.startswith("UPDATE ")} == {"control", "wait"}
+        for index, (step, sql) in enumerate(statements, 1):
+            with other.connect() as conn:
+                snapshot.backup(conn.connection.driver_connection)
+            # SQLite can lose the writer while SQLAlchemy still sees it as active.
+            # Its subsequent ROLLBACK TO can then mask the injected error.
+            with pytest.raises((DBAPIError, RuntimeError), match="no such savepoint|injected fault"):
+                settle(index, lose_writer=True)
+            assert rows() == original, (step, sql)
+
+            # Retry that very settlement with only a savepoint-local failure.
+            assert settle(index)[:index] == statements[:index]
+            with engine.connect() as conn:
+                turn = store.get_turn(conn, tid)
+                assert (turn["state"], turn["terminal_outcome"], turn["settled_by"]) == ("terminal", "canceled", "stopped")
+                assert turn["control_mode"] == (before["control_mode"] if step == "control" else "stop_only")
+                assert store.get_delivery(conn, wait.delivery_id)["state"] == ("queued" if step == "wait" else "retired")
+                if replacement:
+                    later = store.get_delivery(conn, before["control_successor_delivery_id"])
+                    assert later["state"] == "queued" and later["priority"] == ("p3" if step == "control" else "p1")
+
+
 @pytest.mark.parametrize("held", [False, True])
 @pytest.mark.parametrize("successor", [False, True])
 async def test_quota_cut_during_probe_still_retires_its_wait(managers, monkeypatch, held, successor):
@@ -930,6 +1014,79 @@ async def test_shutdown_flush_keeps_an_accepted_stop_through_terminal_commit(man
         assert json.loads(row["terminal_evidence_json"])["ending"]["cause"] == "person_stop"
         assert store.get_delivery(conn, wait.delivery_id)["state"] == "retired"
     assert not _claim(manager, wait)
+
+
+@pytest.mark.parametrize("shutdown", ["free", "busy", "different_attempt"])
+async def test_shutdown_before_a_direct_turn_delivers_its_end(managers, shutdown, caplog):
+    """MESSAGE-DELIVERY-327: restart continues the other direct Vibey Turn, not the stopped one."""
+    from tests.test_session_delivery_fsm import _seed_session
+
+    manager, restarted, engine, other, starts = managers
+    source, _ = await _activate(manager)
+    _cut(manager, source)
+    wait = _observe(manager)
+    _seed_session(engine, "neighbor")
+    with engine.begin() as conn:
+        conn.execute(agent_sessions.update().values(agent_backend="vibey", agent_name="vibey", agent_variant="vibey"))
+
+    # Keep the actual dispatched contexts, but deliver no end from either backend.
+    holders = []
+
+    async def project(sid, ctx, text, *, logical_turn_id, **kwargs):
+        mark_backend_dispatch_attempted(ctx)
+        holder = asyncio.create_task(asyncio.Event().wait())
+        holders.append(holder)
+        manager.in_flight[sid] = Turn(holder, ctx, logical_turn_id=logical_turn_id)
+        manager.on_native_start(ctx, backend="vibey", runtime_key=sid, runtime_turn_id=logical_turn_id)
+
+    manager._run = project
+    try:
+        tid = (await manager.deliver(DeliveryRequest(SID, "p3", "stop me"), context=_context())).turn_id
+        next_request = DeliveryRequest("neighbor", "p3", "continue")
+        neighbor = (await manager.deliver(next_request, context=_context("neighbor"))).turn_id
+        with engine.connect() as conn:
+            untouched = store.get_turn(conn, neighbor)
+            assert not store.accepted_agent_run_ids_for_turn(conn, tid)
+            assert not store.accepted_agent_run_ids_for_turn(conn, neighbor)
+            assert untouched["state"] == store.get_turn(conn, tid)["state"] == "active"
+        event.listen(engine, "checkout", lambda db, *_: db.execute("PRAGMA busy_timeout=25"))
+        with other.connect() as lock:
+            lock.exec_driver_sql("BEGIN IMMEDIATE")
+            assert (await manager.cancel(SID, person_stop=True))["interrupt_accepted"]
+            recorder = manager._early_stops[tid].task
+            if shutdown == "different_attempt":
+                manager.in_flight[SID].context.platform_specific["delivery_start_attempt_id"] = "another"
+            if shutdown != "busy":
+                lock.rollback()
+            # No yield to the recorder between releasing the writer and shutdown.
+            began = time.monotonic()
+            released = await manager.release_for_service_shutdown()
+            assert released == int(shutdown == "free") and recorder.done()
+            if shutdown == "busy":
+                assert time.monotonic() - began < 1
+                assert f"SQLite still busy at shutdown; could not record Stop for Turn={tid}" in caplog.messages
+        with engine.connect() as conn:
+            assert store.get_turn(conn, neighbor) == untouched
+            row = store.get_turn(conn, tid)
+            if shutdown == "free":
+                assert row["terminal_outcome"] == "canceled" and row["settled_by"] == "stopped"
+                assert json.loads(row["terminal_evidence_json"])["ending"]["cause"] == "person_stop"
+                assert store.get_delivery(conn, wait.delivery_id)["state"] == "retired"
+            else:
+                assert row["state"] == "active" and not row["control_mode"]
+                assert quota.pending(conn, SID)["id"] == wait.delivery_id
+    finally:
+        for holder in holders:
+            holder.cancel()
+        await asyncio.gather(*holders, return_exceptions=True)
+
+    starts.clear()
+    await restarted.recover_durable_delivery_state(service_restart=True)
+    if shutdown == "free":
+        assert starts == [(neighbor, "")]
+        assert not _claim(restarted, wait)
+    else:
+        assert sorted(starts) == sorted([(tid, ""), (neighbor, "")])
 
 
 async def test_shutdown_retires_the_waiter_while_the_writer_is_held(managers):

@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable, ContextManager, Iter
 
 from sqlalchemy import and_, bindparam, exists, func, literal, or_, select, text, update
 from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.exc import OperationalError
 
 from core.read_attribution import track_read_op
 from config.json_time import utc_now_iso as _utc_now_iso
@@ -8838,8 +8839,12 @@ class SessionTurnManager:
                     note = self._signaling_stops.get(turn_id)
                 note = note or self._early_stops.get(turn_id)
                 if note and note.matches(turn):
+                    from storage.message_revisions import rollback_guard
                     from storage.quota_callers import PERSON
 
+                    # A failed savepoint can also have rolled back the outer
+                    # writer. Never continue settlement on that stale snapshot.
+                    lost_write = rollback_guard(conn)
                     if evidence and "quota_cut" in evidence:
                         evidence = {k: v for k, v in evidence.items() if k != "quota_cut"}
                     try:
@@ -8857,6 +8862,8 @@ class SessionTurnManager:
                                 )
                         turn = updated or turn
                     except Exception:
+                        if lost_write():
+                            raise
                         logger.warning("Could not apply early Stop control for Turn=%s", turn_id)
                     if note.wait_id:
                         try:
@@ -8870,6 +8877,8 @@ class SessionTurnManager:
                             if retired:
                                 retired_quota_owner = note.wait_id
                         except Exception:
+                            if lost_write():
+                                raise
                             logger.warning("Could not retire early Stop wait for Turn=%s", turn_id)
                 if initial_batch and all(row["state"] == "claimed" for row in initial_batch):
                     if abandoned_start:
@@ -14333,7 +14342,7 @@ class SessionTurnManager:
         return str((row or {}).get("native_turn_id") or "").strip() or None
 
     async def release_for_service_shutdown(self) -> int:
-        """Fail exact accepted Run owners without draining replacement work.
+        """Settle accepted Run owners and early Stops without draining replacement work.
 
         A Vibey Turn nobody asked to stop is left as it is, Runs included: startup
         recovery continues it from its committed transcript and its Runs settle
@@ -14387,6 +14396,27 @@ class SessionTurnManager:
                     owner["cancel_requested"] = bool(
                         owner["cancel_requested"] or row["cancel_requested"]
                     )
+                # A direct Web/IM Turn has no Run. Only accepted Stops survive
+                # cancellation of the recorder; never infer one from a signal.
+                for turn_id, note in self._early_stops.items():
+                    if turn_id in owners:
+                        continue
+                    turn = delivery_store.get_turn(conn, turn_id)
+                    if not turn or turn["state"] not in delivery_store.TURN_OWNER_STATES or not note.matches(turn):
+                        continue
+                    projected = self.in_flight.get(turn["session_id"])
+                    if not projected or projected.logical_turn_id != turn_id or projected.task.done():
+                        continue
+                    if (projected.context.platform_specific or {}).get("delivery_start_attempt_id") != note.start_attempt:
+                        continue
+                    owners[turn_id] = {
+                        "turn_id": turn_id,
+                        "session_id": turn["session_id"],
+                        "backend": turn["backend"],
+                        "control_mode": turn["control_mode"],
+                        "cancel_requested": True,
+                        "stop_attempt": note.start_attempt,
+                    }
                 return owners
 
         pending_tasks: list[asyncio.Task[Any]] = []
@@ -14449,20 +14479,31 @@ class SessionTurnManager:
             if not user_stopped and owner["backend"] == "vibey":
                 continue
             settled_by = SETTLED_BY_STOPPED if user_stopped else SETTLED_BY_RESTARTED
-            terminal = await self._terminalize_durable_turn_async(
-                turn_id,
-                "canceled" if user_stopped else "failed",
-                settled_by=settled_by,
-                evidence_kind=(
-                    "service_shutdown_after_user_stop"
-                    if user_stopped
-                    else "service_shutdown"
-                ),
-                evidence={"reason": "scheduled_service_shutdown"},
-                resume_successors=False,
-            )
+            try:
+                terminal = await self._terminalize_durable_turn_async(
+                    turn_id,
+                    "canceled" if user_stopped else "failed",
+                    settled_by=settled_by,
+                    evidence_kind=(
+                        "service_shutdown_after_user_stop"
+                        if user_stopped
+                        else "service_shutdown"
+                    ),
+                    evidence={"reason": "scheduled_service_shutdown"},
+                    expected_start_attempt_id=owner.get("stop_attempt"),
+                    resume_successors=False,
+                )
+            except OperationalError as exc:
+                if "stop_attempt" not in owner or not _is_sqlite_busy(exc):
+                    raise
+                # Direct Stops follow the Run owners. Don't spend another
+                # writer timeout per Session when the database stays busy.
+                logger.warning("SQLite still busy at shutdown; could not record Stop for Turn=%s", turn_id)
+                break
             if terminal.get("changed"):
                 released_sessions.add(session_id)
+            elif "stop_attempt" in owner:
+                continue
             projected.cancel_defers_queue_resume = True
             if not projected.task.done():
                 projected.cancel_settled_by = settled_by
