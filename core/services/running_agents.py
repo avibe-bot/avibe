@@ -1489,9 +1489,10 @@ async def end_running_agent(
     # active turn never falls through to the idle path (which would skip the
     # canonical stop / gate + terminal-result release).
     base = _effective_base_session_id(base_session_id, composite_key)
-    # The base may have been rebound since the browser polled. Stop and the
-    # continuation check must both address the Session running there now.
-    session_id = _adapter_session_id(controller, backend, base, composite_key) or session_id
+    # Only the current Session is a Stop target. The clicked id also matters
+    # when deciding whether the browser can safely report success.
+    clicked_session_id = session_id
+    session_id = _adapter_session_id(controller, backend, base, composite_key) or clicked_session_id
     owner_unknown = False
     try:
         live_state = _resolve_live_state(
@@ -1583,11 +1584,15 @@ async def end_running_agent(
                 logger.debug("end: claude reap after stop failed for %s", claude_pid, exc_info=True)
         # Neither a successful interrupt nor a freed process proves that a
         # Session's queued work is gone. Check after the last teardown await.
-        if session_id and manager is not None and quota_enabled is not False and (
-            owner_unknown or not await _continuation_cleared(manager, session_id)
-        ):
-            stop_result.pop("action", None)
-            return {**stop_result, "ok": False, "error": "stop_failed"}
+        if session_id and manager is not None and quota_enabled is not False:
+            cleared = await _continuation_cleared(manager, session_id)
+            if clicked_session_id and clicked_session_id != session_id:
+                # A stale row never grants permission to cancel its old wait.
+                clicked_cleared = await _continuation_cleared(manager, clicked_session_id)
+                cleared = cleared and clicked_cleared
+            if owner_unknown or not cleared:
+                stop_result.pop("action", None)
+                return {**stop_result, "ok": False, "error": "stop_failed"}
         if not stop_ok:  # Only a successful stale-runtime teardown reaches here.
             result = {"ok": True, "action": "ended", "backend": backend}
             if stop_result.get("process_killed"):

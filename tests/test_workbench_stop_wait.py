@@ -266,23 +266,34 @@ async def test_first_antigravity_subagent_stop_uses_request_not_native_binding(m
     assert runtime.agent_session_id == hidden
 
 
-@pytest.mark.parametrize('backend', NAMESPACED)
-async def test_rebound_adapter_stops_only_the_current_session(managers, monkeypatch, backend):
+@pytest.mark.parametrize('backend,interrupted', [
+    ('claude', True), ('codex', True), ('antigravity', True), ('codex', False), ('antigravity', False),
+])
+@pytest.mark.parametrize('clicked_wait', [False, True])
+async def test_rebound_adapter_stops_only_the_current_session(managers, monkeypatch, backend, interrupted, clicked_wait):
     gate, _, engine, _, _ = managers
     wait = _waiting(gate, backend)
     stale_sid = 'old-session'
     _seed_session(engine, stale_sid)
-    with engine.begin() as conn:
-        seed_failed_notice(conn, session_id=stale_sid, backend=backend, evidence=_evidence(backend=backend))
-        stale_wait = quota.pending(conn, stale_sid)
-    assert stale_wait and stale_wait['state'] == 'queued'
+    if clicked_wait:
+        with engine.begin() as conn:
+            seed_failed_notice(conn, session_id=stale_sid, backend=backend, evidence=_evidence(backend=backend))
+            stale_wait = quota.pending(conn, stale_sid)
+            assert stale_wait and stale_wait['state'] == 'queued'
     row = _row(gate, backend, SID, monkeypatch)
     row['session_id'] = stale_sid
+    interrupt = gate.controller.command_handler.handle_stop
+    interrupt.return_value = interrupted
     result = await _press(gate, row)
-    assert result['ok'] and _state(engine, wait) == 'retired'
-    assert _state(engine, stale_wait) == 'queued'
-    context = gate.controller.command_handler.handle_stop.await_args.args[0]
+    interrupt.assert_awaited_once()
+    context = interrupt.await_args.args[0]
     assert context.platform_specific['agent_session_target']['id'] == SID
+    assert _state(engine, wait) == 'retired'
+    if clicked_wait:
+        assert _state(engine, stale_wait) == 'queued'
+        assert not result['ok'] and result['error'] == 'stop_failed' and 'action' not in result
+    else:
+        assert result['ok'] and result['action'] == ('stopped' if interrupted else 'ended')
 
 
 @pytest.mark.parametrize('unreadable', [False, True])
