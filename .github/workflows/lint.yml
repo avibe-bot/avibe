@@ -1659,11 +1659,19 @@ jobs:
           }
 
           # One replacement exercises retirement through the real Windows
-          # hardlink/copy launcher. Repeating the identical wheel three times
-          # asserts the same selected-generation transition at installation cost.
+          # hardlink/copy launcher. Verify the second install retires the first
+          # generation, leaves one generation, and points the launcher marker at the new one.
+          $root = Join-Path $env:USERPROFILE ".avibe\runtime\install-generations"
+          $marker = Join-Path $env:USERPROFILE ".local\bin\.vibe.exe.avibe-generation"
+          $firstGenerations = @(Get-ChildItem -LiteralPath $root -Directory)
+          if ($firstGenerations.Count -ne 1) {
+            throw "Expected one initial generation, found $($firstGenerations.Count)"
+          }
+          $firstGeneration = $firstGenerations[0].Name
+
           & .\install.ps1
           if ($LASTEXITCODE -ne 0) { throw "Replacement installer failed" }
-          $generations = @(Get-ChildItem "$env:USERPROFILE\.avibe\runtime\install-generations" -Directory)
+          $generations = @(Get-ChildItem -LiteralPath $root -Directory)
           if ($generations.Count -ne 1) {
             $names = ($generations | ForEach-Object { $_.Name }) -join ", "
             $logPath = Join-Path $env:USERPROFILE ".avibe\logs\vibe_remote.log"
@@ -1672,6 +1680,26 @@ jobs:
               Get-Content -LiteralPath $logPath -Tail 120
             }
             throw "Expected one selected generation, found $($generations.Count): $names"
+          }
+          if (-not (Test-Path -LiteralPath $marker -PathType Leaf)) {
+            throw "Launcher generation marker missing at $marker"
+          }
+          $selected = (Get-Content -LiteralPath $marker -Raw).Trim()
+          if (-not (Test-Path -LiteralPath $selected -PathType Container)) {
+            throw "Launcher marker does not point to an installed generation: $selected"
+          }
+          $selectedParent = [System.IO.Path]::GetFullPath((Split-Path -Parent $selected)).TrimEnd('\')
+          $expectedRoot = [System.IO.Path]::GetFullPath($root).TrimEnd('\')
+          if (-not $selectedParent.Equals($expectedRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "Launcher marker points outside ${root}: $selected"
+          }
+          $selectedName = Split-Path -Leaf $selected
+          $genNames = @($generations | ForEach-Object { $_.Name })
+          if ($genNames -notcontains $selectedName) {
+            throw "Launcher marker '$selectedName' is not among installed generations: $($genNames -join ', ')"
+          }
+          if ($selectedName -eq $firstGeneration) {
+            throw "Launcher marker still points at the first generation: $selected"
           }
 
       - name: Verify vibe in fresh PowerShell session
