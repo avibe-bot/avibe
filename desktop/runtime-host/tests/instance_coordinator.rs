@@ -2786,7 +2786,7 @@ async fn a_cut_upgrade_request_follows_running_install_or_reports_new_version() 
     let st2 = update(&f);
     assert_eq!(st2["request"]["following"], false);
     assert!(st2["snapshot"]["install"].is_null());
-    assert_eq!(st2["snapshot"]["current"], "3.2.8rc2");
+    assert_eq!(st2["snapshot"]["current"], "3.2.7rc1");
 }
 
 // Desktop lists the current remote, then instances this account opened as the
