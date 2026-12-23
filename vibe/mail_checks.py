@@ -80,11 +80,24 @@ def _attempt(engine: Engine, context: AuthorizationContext, answer: Answer | Non
             config = V2Config.load(recover=False)
             cloud = config.remote_access.vibe_cloud
             credentials = cloud.runtime_credentials()
+            # A local refusal grants no trust and needs no relay credential.
+            # Keep using the live pairing and its retirement guard. A locked
+            # registry binding is not evidence that the question disappeared.
+            refusal = answer is not None and answer.answer == "no"
+            if refusal and cloud.enabled and not cloud.session_secret and not reset_in_progress():
+                return Result(503)
             if not credentials:
-                return gone
-            origin, instance, _ = credentials
-            if cloud.backend_url not in (origin, origin + "/") or instance != cloud.instance_id:
-                return gone
+                if not cloud.enabled or reset_in_progress():
+                    return gone
+                if not cloud.instance_id or not cloud.backend_url or not cloud.session_secret:
+                    return Result(503) if answer else gone
+                if not refusal and answer is not None:
+                    return Result(503)
+                origin, instance = cloud.backend_url.rstrip("/"), cloud.instance_id
+            else:
+                origin, instance, _ = credentials
+            if not origin or cloud.backend_url not in (origin, origin + "/") or instance != cloud.instance_id:
+                return Result(503) if refusal else gone
             binding = Binding(origin, instance)
             if context.is_remote and context.instance_id != binding.local_instance_id:
                 if expected:
