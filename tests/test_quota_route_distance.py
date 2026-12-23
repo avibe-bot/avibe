@@ -1,8 +1,11 @@
 """The quota cooldown is shared by a FIFO route, not multiplied by its waiters."""
 
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
+from sqlalchemy import event
 
 from storage import message_deliveries as store
 from tests.backend_failure_retry_helpers import seed_failed_notice
@@ -91,3 +94,62 @@ def test_only_untimed_quota_trials_lengthen_distance(managers, policy_clock, mod
                 seed_failed_notice(conn, session_id="fresh", evidence=_evidence())
     policy_clock[0] = -60 if mode == "clock_back" else 11
     assert _try(gate, engine)
+
+
+def _deferred_route(gate, engine, policy_clock, monkeypatch, count):
+    _seed(engine, count)
+    policy_clock[0] = 5
+    _cut(gate, _try(gate, engine))
+    policy_clock[0] = 6
+    gate.controller.model_hub_service = SimpleNamespace(route_eligible_for_held_trial=AsyncMock(return_value=True))
+    monkeypatch.setattr(gate, "_outage_binding_matches", AsyncMock(return_value=True))
+    monkeypatch.setattr(gate, "_start_persisted_turn", AsyncMock(return_value=True))
+
+
+async def test_deferred_waiters_do_not_rewalk_the_route(managers, policy_clock, monkeypatch):
+    gate, _, engine, _, _ = managers
+    _deferred_route(gate, engine, policy_clock, monkeypatch, 31)
+    observed, _ = gate.scan_runtime_delivery_recovery(limit=200, occupied=frozenset())
+    heads = [o for o in observed if o.outage_route == ROUTE]
+    assert len(heads) == 31
+    statements = []
+
+    def count(conn, cursor, sql, *args):
+        statements.append(sql)
+
+    event.listen(engine, "before_cursor_execute", count)
+    try:
+        for obs in heads:
+            assert not await gate.recover_outage_head(obs)
+    finally:
+        event.remove(engine, "before_cursor_execute", count)
+    assert len(statements) <= 3 * len(heads)
+    gate.controller.model_hub_service.route_eligible_for_held_trial.assert_not_awaited()
+    gate._start_persisted_turn.assert_not_awaited()
+
+
+async def test_deferred_quota_does_not_hold_another_outage_on_the_route(managers, policy_clock, monkeypatch):
+    from storage.models import message_deliveries
+
+    gate, _, engine, _, _ = managers
+    _deferred_route(gate, engine, policy_clock, monkeypatch, 2)
+    sid = "person"
+    _seed_session(engine, sid)
+    with engine.begin() as conn:
+        row = store.insert_delivery(
+            conn, delivery_id=store.new_delivery_id(), session_id=sid, priority="p3", state="queued",
+            snapshot=store.message_snapshot(scope_id=None, session_id=sid, platform="avibe", author="user",
+                                            source="user", text="my message", message_kind="original"),
+            dispatch_text="my message",
+        )
+        store.park_outage_action_delivery(conn, row["id"], ROUTE, state="queued")
+        conn.execute(message_deliveries.update().where(message_deliveries.c.id == row["id"]).values(
+            submitted_at=store.turn_now_iso()))
+        assert [store.is_quota_row(r) for r in store.outage_holds(conn, ROUTE)] == [True, True, False]
+    observed, _ = gate.scan_runtime_delivery_recovery(limit=50, occupied=frozenset())
+    obs = next(o for o in observed if o.delivery_id == row["id"])
+    assert await gate.recover_outage_head(obs)
+    with engine.connect() as conn:
+        turn = store.active_turn(conn, sid)
+        assert turn["initial_delivery_id"] == row["id"]
+        gate._start_persisted_turn.assert_awaited_once_with(turn["id"], read_owner_off_loop=True)

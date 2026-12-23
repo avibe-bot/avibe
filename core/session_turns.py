@@ -11718,13 +11718,17 @@ class SessionTurnManager:
         if supervisor is not None:
             supervisor.notify(RuntimeWorkLane.SESSION_DELIVERIES, reset_cursor=True)
 
-    def _outage_candidates(self, route: tuple[str, str]) -> tuple[str | None, list[dict[str, Any]]]:
+    def _outage_candidates(
+        self, route: tuple[str, str], *, defer_quota: bool = False,
+    ) -> tuple[str | None, list[dict[str, Any]]]:
         with self._sqlite_engine().connect() as conn:
             generation = delivery_store.outage_hold_generation(conn, route)
             candidates = []
             for row in delivery_store.outage_holds(conn, route):
                 sid = str(row["session_id"])
-                if self._stop_fences_wait(row) or not delivery_store.is_session_outage_head(conn, row):
+                if self._stop_fences_wait(row) or (defer_quota and delivery_store.is_quota_row(row)):
+                    continue
+                if not delivery_store.is_session_outage_head(conn, row):
                     continue  # Never make an unobservable row the global gate.
                 if delivery_store.requires_explicit_start_retry(row) or delivery_store.active_turn(conn, sid):
                     continue
@@ -11927,19 +11931,19 @@ class SessionTurnManager:
             if replacement and replacement != route:
                 quota.try_wake(self.controller)
             return False
+        # After checking for a model switch, a sleeping quota head needs only
+        # one keyed route read, not a walk of every other waiting Session.
+        def deferred() -> bool:
+            with self._sqlite_engine().connect() as conn:
+                return delivery_store.quota_trial_deferred(conn, route)
+
+        spaced = await self._run_off_loop(deferred)
+        if spaced and str(observation.delivery_id).startswith("~quota_"):
+            return False
         hub = self.controller.model_hub_service
         if not await hub.route_eligible_for_held_trial(*route):
             return False
-        generation, candidates = await self._run_off_loop(partial(self._outage_candidates, route))
-        # The shared FIFO still chooses the trial. Never sleep on the writer or
-        # make a person (or another class of outage) wait for quota spacing.
-        if candidates and delivery_store.is_quota_row(candidates[0]):
-            def deferred():
-                with self._sqlite_engine().connect() as conn:
-                    return delivery_store.quota_trial_deferred(conn, route)
-
-            if await self._run_off_loop(deferred):
-                return False
+        generation, candidates = await self._run_off_loop(partial(self._outage_candidates, route, defer_quota=spaced))
         binding_cache = {observation.session_id: True}
         for candidate in candidates:
             sid = str(candidate["session_id"])
