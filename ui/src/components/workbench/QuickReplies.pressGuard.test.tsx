@@ -1,8 +1,11 @@
 /** @vitest-environment jsdom */
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { InstanceAuthorizationProvider } from '../../context/InstanceAuthorizationProvider';
+import { normalizeSessionInfo } from '../../lib/sessionInfo';
+import { REWRITE_BUTTON_HOLD_FALLBACK_MS } from '../../lib/transcriptMotion';
 import { QuickReplies } from './QuickReplies';
 
 function dispatchTouchClick(startTarget: Element, clickTarget: Element) {
@@ -68,50 +71,50 @@ describe('QuickReplies press-target guard', () => {
   });
 
   it('ignores a pointer/touch click whose press began at ANOTHER revision of the same message (finger held across swap)', () => {
-    const onChoose = vi.fn(() => true);
-    const view = render(
-      <QuickReplies
-        messageId="m1"
-        revision={1}
-        options={['同意', '取消']}
-        onChoose={onChoose}
-      />,
-    );
-    const btnRev1 = screen.getByRole('button', { name: '同意' }) as HTMLButtonElement;
+    vi.useFakeTimers();
+    try {
+      const session = normalizeSessionInfo({ remote: false, revise_latest: true });
+      const onChoose = vi.fn(() => true);
+      const renderRev = (revision: number) => (
+        <InstanceAuthorizationProvider session={session}>
+          <QuickReplies
+            messageId="m1"
+            revision={revision}
+            options={['同意', '取消']}
+            onChoose={onChoose}
+          />
+        </InstanceAuthorizationProvider>
+      );
+      const view = render(renderRev(1));
+      const btnRev1 = screen.getByRole('button', { name: '同意' }) as HTMLButtonElement;
 
-    // Finger goes down on rev 1 BEFORE the swap.
-    fireEvent.touchStart(btnRev1);
-    fireEvent.pointerDown(btnRev1);
+      // Finger goes down on rev 1 BEFORE the swap.
+      fireEvent.touchStart(btnRev1);
+      fireEvent.pointerDown(btnRev1);
 
-    // Live rewrite bumps revision to 2 with identical button text, holds, then unlocks.
-    view.rerender(
-      <QuickReplies
-        messageId="m1"
-        revision={2}
-        held
-        options={['同意', '取消']}
-        onChoose={onChoose}
-      />,
-    );
-    view.rerender(
-      <QuickReplies
-        messageId="m1"
-        revision={2}
-        held={false}
-        options={['同意', '取消']}
-        onChoose={onChoose}
-      />,
-    );
+      // Live rewrite bumps revision to 2 with identical button text -> real ~530 ms hold engages.
+      view.rerender(renderRev(2));
+      expect(view.container.querySelector('[data-quick-replies-held]')).not.toBeNull();
 
-    const btnRev2 = screen.getByRole('button', { name: '同意' }) as HTMLButtonElement;
-    // Finger lifts after the hold -> Chromium dispatches click (detail: 1) on the rev-2 button.
-    fireEvent.touchEnd(btnRev2);
-    fireEvent.pointerUp(btnRev2);
-    fireEvent(btnRev2, new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }));
+      // Hold timer expires while finger is still resting -> buttons unlock.
+      act(() => {
+        vi.advanceTimersByTime(REWRITE_BUTTON_HOLD_FALLBACK_MS);
+      });
+      expect(view.container.querySelector('[data-quick-replies-held]')).toBeNull();
 
-    expect(onChoose).not.toHaveBeenCalled();
-    expect(btnRev2.disabled).toBe(false);
-    expect(btnRev2.getAttribute('aria-pressed')).toBe('false');
+      const btnRev2 = screen.getByRole('button', { name: '同意' }) as HTMLButtonElement;
+      expect(btnRev2.disabled).toBe(false);
+      // Finger lifts after the hold -> Chromium dispatches click (detail: 1) on the rev-2 button.
+      fireEvent.touchEnd(btnRev2);
+      fireEvent.pointerUp(btnRev2);
+      fireEvent(btnRev2, new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }));
+
+      expect(onChoose).not.toHaveBeenCalled();
+      expect(btnRev2.disabled).toBe(false);
+      expect(btnRev2.getAttribute('aria-pressed')).toBe('false');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('allows keyboard activation (Enter) even after a prior pointer press elsewhere', async () => {

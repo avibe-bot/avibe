@@ -31,8 +31,6 @@ export const QuickReplies: React.FC<{
   // another message is the same non-interactive state, so it reuses it instead
   // of hiding the group and losing part of the transcript.
   readOnly?: boolean;
-  /** External override for tests or callers needing an explicit hold. */
-  held?: boolean;
   /** Message identity for the press-target guard and revision-raise safety hold. */
   messageId?: string;
   revision?: number | null;
@@ -50,7 +48,6 @@ export const QuickReplies: React.FC<{
   options,
   chosen,
   readOnly = false,
-  held = false,
   messageId,
   revision,
   surfaceVisible = true,
@@ -106,13 +103,12 @@ export const QuickReplies: React.FC<{
     activeHoldGen = 0;
   }
 
-  const selfHeld =
+  const isHeld =
     reviseLatestEnabled && activeHoldGen > 0 && surfaceVisible && !readOnly && selected === null;
-  const isHeld = held || selfHeld;
   const locked = readOnly || isHeld || selected !== null;
 
   React.useEffect(() => {
-    if (!selfHeld) return undefined;
+    if (!isHeld) return undefined;
     const { holdMs, fadeInFast } = readRewriteButtonTiming();
     const shouldFadeIn =
       !prefersReducedMotion() && (animateRevealRef ? animateRevealRef.current === true : true);
@@ -132,7 +128,7 @@ export const QuickReplies: React.FC<{
       clearTimeout(timer);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [selfHeld, activeHoldGen, animateRevealRef]);
+  }, [isHeld, activeHoldGen, animateRevealRef]);
 
   React.useLayoutEffect(() => {
     if (isHeld) return;
