@@ -173,7 +173,8 @@ def test_driver_workflow_receives_actionlint_validation():
 
 
 @pytest.mark.parametrize('fault', [None, 'missing-leg', 'sha', 'run', 'attempt', 'source', 'duplicate', 'missing-case',
-                                   'missing-refusal', 'missing-verdict', 'failed-refusal', 'exe', 'capture', 'changed-receipt'])
+                                   'missing-refusal', 'missing-verdict', 'failed-refusal', 'exe', 'capture', 'changed-receipt',
+                                   'dc-patch', 'dc-unverified', 'dc-policy', 'dc-snapshot', 'dc-wire'])
 def test_receipt_index_binds_candidate_binary_and_native_results(tmp_path, fault):
     binder = runpy.run_path(str(ROOT / 'desktop/scripts/windows_driver_evidence.py'))
     sha = 'b' * 40
@@ -187,8 +188,18 @@ def test_receipt_index_binds_candidate_binary_and_native_results(tmp_path, fault
     (release / 'production').mkdir()
     binary = b'candidate exe'
     digest = hashlib.sha256(binary).hexdigest()
+    dc_wire_bytes = b'{"tools":[]}\n'
+    dc_wire_digest = hashlib.sha256(dc_wire_bytes).hexdigest()
+    (release / 'production/desktop-control-wire.raw.json').write_bytes(dc_wire_bytes)
+    dc_profile = {
+        'policy': 'desktop-control/policy-windows.yaml',
+        'policy_sha256': '1' * 64,
+        'tool_snapshot': 'desktop-control/tools-windows-v0.31.0.json',
+        'tool_snapshot_sha256': '2' * 64,
+    }
     common = dict(schema_version=1, avibe_head=sha, source_commit='upstream', source_archive='source.tgz',
-                  source_archive_sha256='archive hash', patch_0001={}, patch_0002={}, patch_0007={}, ordinary_profile={})
+                  source_archive_sha256='archive hash', patch_0001={}, patch_0002={},
+                  patch_0007={'sha256': '7' * 64}, desktop_control_profile=dc_profile, ordinary_profile={})
     verdict = {'binary_sha256': digest, 'verdict': 'FAIL' if fault == 'failed-refusal' else 'PASS'}
     dp = dict(common, expected_test_count=25, test_binaries=['core', 'platform'])
     rp = dict(common, expected_test_count=0, test_binaries=[], production_binary_sha256=digest,
@@ -198,7 +209,14 @@ def test_receipt_index_binds_candidate_binary_and_native_results(tmp_path, fault
     write(release / 'provenance.json', {**rp, 'source_commit': 'wrong' if fault == 'source' else 'upstream'})
     (release / 'production/cua-driver.exe').write_bytes(b'other exe' if fault == 'exe' else binary)
     (release / 'production/cua-driver.exe.sha256').write_text(digest)
-    write(release / 'production/capture.json', {'binary_sha256': 'wrong' if fault == 'capture' else digest})
+    write(release / 'production/capture.json', {
+        'binary_sha256': 'wrong' if fault == 'capture' else digest,
+        'patch_0007_sha256': 'wrong' if fault == 'dc-patch' else '7' * 64,
+        'desktop_control_wire_verified': False if fault == 'dc-unverified' else True,
+        'desktop_control_policy_sha256': 'wrong' if fault == 'dc-policy' else '1' * 64,
+        'desktop_control_snapshot_sha256': 'wrong' if fault == 'dc-snapshot' else '2' * 64,
+        'desktop_control_wire_sha256': 'wrong' if fault == 'dc-wire' else dc_wire_digest,
+    })
     if fault != 'missing-verdict':
         write(transport / 'verdict.json', verdict)
 
@@ -227,6 +245,9 @@ def test_receipt_index_binds_candidate_binary_and_native_results(tmp_path, fault
             'missing-case': 'Missing or extra native receipts', 'missing-refusal': 'junit.xml',
             'missing-verdict': 'verdict.json', 'failed-refusal': 'source refusal verdict',
             'exe': 'Production binary digest', 'capture': 'Production binary digest', 'changed-receipt': 'file hash',
+            'dc-patch': 'desktop-control capture profile', 'dc-unverified': 'desktop-control capture profile',
+            'dc-policy': 'desktop-control capture profile', 'dc-snapshot': 'desktop-control capture profile',
+            'dc-wire': 'desktop-control capture profile',
         }
         with pytest.raises((ValueError, FileNotFoundError), match=reasons[fault]):
             binder['bind'](incoming, tmp_path, identity)

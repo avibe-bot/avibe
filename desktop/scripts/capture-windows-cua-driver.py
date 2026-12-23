@@ -175,6 +175,7 @@ def main() -> None:
     write_json(args.output_dir / "tools-list.json", tools_list)
 
     desktop_control_verified = False
+    desktop_control_fields: dict[str, Any] = {}
     if args.desktop_control_policy is not None or args.desktop_control_snapshot is not None:
         if args.desktop_control_policy is None or args.desktop_control_snapshot is None:
             raise RuntimeError(
@@ -216,6 +217,8 @@ def main() -> None:
                 raise RuntimeError(
                     f"desktop-control dump-docs --type mcp-wire failed with exit {completed.returncode}: {stderr}"
                 )
+            wire_raw_path = args.output_dir / "desktop-control-wire.raw.json"
+            wire_raw_path.write_bytes(completed.stdout)
             wire = json.loads(decode_utf8(completed.stdout, "desktop-control mcp-wire stdout"))
             actual_tools = wire.get("tools")
             expected_tools = json.loads(
@@ -231,6 +234,11 @@ def main() -> None:
                     "Windows desktop-control mcp-wire metadata does not match the pinned snapshot"
                 )
             desktop_control_verified = True
+            desktop_control_fields = {
+                "desktop_control_policy_sha256": digest(args.desktop_control_policy),
+                "desktop_control_snapshot_sha256": digest(args.desktop_control_snapshot),
+                "desktop_control_wire_sha256": digest(wire_raw_path),
+            }
 
     evidence = {
         "schema_version": 1,
@@ -246,6 +254,7 @@ def main() -> None:
         "tool_count": len(tools_list["result"]["tools"]),
         "tool_names": [tool["name"] for tool in tools_list["result"]["tools"]],
         "desktop_control_wire_verified": desktop_control_verified,
+        **desktop_control_fields,
         "capture_commands": {
             "version": [args.binary.name, "--version"],
             "dump_docs": [args.binary.name, "dump-docs", "--type", "mcp"],

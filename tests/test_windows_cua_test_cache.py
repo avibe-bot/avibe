@@ -69,6 +69,10 @@ def _stage_hermetic_runner_repo(tmp_path: Path) -> tuple[Path, Path, Path, Path]
     (patches_dir / "0002-windows-security-boundary.patch").write_text("patch2\n", encoding="utf-8")
     (patches_dir / "0007-windows-desktop-control.patch").write_text("patch7\n", encoding="utf-8")
     (patches_dir / "test-literal-report.patch").write_text("fixture patch\n", encoding="utf-8")
+    dc_dir = repo / "desktop/cua-driver/desktop-control"
+    dc_dir.mkdir(parents=True)
+    (dc_dir / "policy-windows.yaml").write_text("allow:\n  tools: []\n", encoding="utf-8")
+    (dc_dir / "tools-windows-v0.31.0.json").write_text('{"tools":[]}\n', encoding="utf-8")
 
     bin_dir = tmp_path / "fake-bin"
     bin_dir.mkdir()

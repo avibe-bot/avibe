@@ -76,7 +76,7 @@ def bind(incoming: Path, dest: Path, identity: dict) -> None:
 
     tests, production = [read(r / 'provenance.json') for r in roots]
     shared = ('schema_version', 'avibe_head', 'source_commit', 'source_archive', 'source_archive_sha256',
-              'patch_0001', 'patch_0002', 'patch_0007', 'ordinary_profile')
+              'patch_0001', 'patch_0002', 'patch_0007', 'desktop_control_profile', 'ordinary_profile')
     require(all(tests[k] == production[k] for k in shared), 'Native source or ordinary-user profile differs')
     require(tests['expected_test_count'] == 25 and production['expected_test_count'] == 0
             and production['test_binaries'] == [] and len(tests['test_binaries']) == 2, 'Invalid native test counts')
@@ -98,6 +98,17 @@ def bind(incoming: Path, dest: Path, identity: dict) -> None:
     verdict = read(release / 'logs/refusal-transport/verdict.json')
     require(production['production_binary_sha256'] == capture['binary_sha256'] == verdict['binary_sha256'] == binary
             and (release / 'production/cua-driver.exe.sha256').read_text().strip() == binary, 'Production binary digest mismatch')
+    dc_profile = production['desktop_control_profile']
+    dc_wire = release / 'production/desktop-control-wire.raw.json'
+    require(
+        capture.get('patch_0007_sha256') == production['patch_0007'].get('sha256')
+        and capture.get('desktop_control_wire_verified') is True
+        and capture.get('desktop_control_policy_sha256') == dc_profile.get('policy_sha256')
+        and capture.get('desktop_control_snapshot_sha256') == dc_profile.get('tool_snapshot_sha256')
+        and dc_wire.is_file()
+        and capture.get('desktop_control_wire_sha256') == digest(dc_wire),
+        'Windows desktop-control capture profile mismatch',
+    )
     require(verdict == production['native_refusal_transport'] and verdict['verdict'] == 'PASS', 'Missing source refusal verdict')
 
     # Preserve every public byte from either producer except the two JSON

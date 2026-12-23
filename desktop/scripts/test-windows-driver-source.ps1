@@ -94,6 +94,12 @@ $provenance = [ordered]@{
     patch_0001 = [ordered]@{ path = 'desktop/cua-driver/patches/0001-macos-raw-single-click.patch'; sha256 = $null }
     patch_0002 = [ordered]@{ path = 'desktop/cua-driver/patches/0002-windows-security-boundary.patch'; sha256 = $null }
     patch_0007 = [ordered]@{ path = 'desktop/cua-driver/patches/0007-windows-desktop-control.patch'; sha256 = $null }
+    desktop_control_profile = [ordered]@{
+        policy = 'desktop-control/policy-windows.yaml'
+        policy_sha256 = $null
+        tool_snapshot = 'desktop-control/tools-windows-v0.31.0.json'
+        tool_snapshot_sha256 = $null
+    }
     test_binaries = @()
     expected_test_count = $tests.Count
     ordinary_profile = [ordered]@{
@@ -317,6 +323,18 @@ try {
     $provenance.patch_0001.sha256 = Sha256 $patch1
     $provenance.patch_0002.sha256 = Sha256 $patch2
     $provenance.patch_0007.sha256 = Sha256 $patch7
+    $provenance.desktop_control_profile.policy_sha256 = Sha256 $desktopControlPolicy
+    $provenance.desktop_control_profile.tool_snapshot_sha256 = Sha256 $desktopControlSnapshot
+    $manifestObj = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+    if ($manifestObj.PSObject.Properties['driver'] -and $manifestObj.driver.PSObject.Properties['windows'] -and $manifestObj.driver.windows.PSObject.Properties['desktop_control_profile']) {
+        $pinnedDc = $manifestObj.driver.windows.desktop_control_profile
+        if ($pinnedDc.policy -ne $provenance.desktop_control_profile.policy -or
+            $pinnedDc.policy_sha256 -ne $provenance.desktop_control_profile.policy_sha256 -or
+            $pinnedDc.tool_snapshot -ne $provenance.desktop_control_profile.tool_snapshot -or
+            $pinnedDc.tool_snapshot_sha256 -ne $provenance.desktop_control_profile.tool_snapshot_sha256) {
+            throw 'Windows desktop_control_profile files do not match desktop/cua-driver/sources.json.'
+        }
+    }
     $provenance | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $provenancePath -Encoding UTF8
     Set-Content -LiteralPath $helperPath -Value $pythonHelper -Encoding UTF8
     $archivePath = Join-Path $sourceWork 'cua-driver-source.tar.gz'
@@ -537,7 +555,7 @@ try {
         foreach ($file in @(
             'capture.json', 'version.txt', 'version.stderr', 'dump-docs.raw.json',
             'dump-docs.json', 'dump-docs.stderr', 'tools-list.raw.jsonl',
-            'tools-list.json', 'tools-list.stderr'
+            'tools-list.json', 'tools-list.stderr', 'desktop-control-wire.raw.json'
         )) {
             $path = Join-Path $productionWork $file
             if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
