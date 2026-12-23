@@ -182,9 +182,10 @@ export const TopicGroup = memo(function TopicGroup({
 
   const shownRows = open ? (rows ?? []).slice(0, PHONE_PROJECT_PREVIEW_LIMIT) : [];
   const shownIds = shownRows.map((row) => row.id);
-  const closedUnread = open ? 0 : unread.total(project.id);
+  // Keep total unread visible on the header whenever the Project is closed OR open without loaded rows (loading/error).
+  const headerUnread = !open || rows === null || (error && shownRows.length === 0) ? unread.total(project.id) : 0;
   const beyondUnread = open && showAll ? unread.beyond(project.id, shownIds) : 0;
-  const rowsLoading = loading && shownRows.length === 0;
+  const rowsLoading = (loading || rows === null) && shownRows.length === 0 && !error;
 
   return (
     <div
@@ -223,7 +224,7 @@ export const TopicGroup = memo(function TopicGroup({
               <Folder className="project-drag-icon size-4 shrink-0 text-muted" />
             )}
             <span className="min-w-0 flex-1 truncate text-sm font-semibold">{project.display_name}</span>
-            <TopicCount count={closedUnread} />
+            <TopicCount count={headerUnread} />
           </button>
           {(canChat || canManageProjects) && (
             <Popover open={menuOpen} onOpenChange={setMenuOpen}>
@@ -290,9 +291,8 @@ export const TopicGroup = memo(function TopicGroup({
                         onClick={async () => {
                           setMenuOpen(false);
                           if (window.confirm(t('workbench.projectArchiveConfirm', { name: project.display_name }))) {
-                            commitOwnAction();
                             await archiveProject(project.id);
-                            commitOwnAction();
+                            commitOwnAction({ project: project.id });
                           }
                         }}
                       >

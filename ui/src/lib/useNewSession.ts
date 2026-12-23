@@ -4,7 +4,9 @@ import { useApi } from '../context/ApiContext';
 import { parseServerLocalizedRejection } from '../context/apiErrorParse';
 import { useWorkbenchProjectsTree } from '../context/WorkbenchProjectsContext';
 import type { ApiContextType, SessionSpeed, VibeAgentBrief, WorkbenchProject, WorkbenchSessionCreate } from '../context/ApiContext';
+import { getLocalSnapshotEpoch, getLocalSnapshotPrincipal } from './localSnapshots';
 import { sortProjectsByRecent } from './projectOrder';
+import { useLatestRef } from './useLatestRef';
 import { agentDisplayLabel, isConfiguredAssistantId } from './agentBackends';
 import { apiFetch } from './apiFetch';
 import { uploadWorkbenchAttachment, workbenchUploadErrorTranslationKey, WorkbenchUploadError, type WorkbenchUploadResult } from './workbenchUpload';
@@ -15,11 +17,17 @@ import type { TranslationKey } from '../i18n/types';
 interface UseNewSessionOptions {
   /** Re-run the per-open reset on the rising edge — sheets pass their `open`. Default true. */
   active?: boolean;
+  /** Optional Project id to pre-select (e.g. ＋ on a Project row); falls back to most recent. */
+  initialProjectId?: string | null;
+  /** Let an already-begun Send finish even after the page unmounts (NewTopicPage). Default false. */
+  continueAfterUnmount?: boolean;
   /** Pre-translated copy: the hook stays i18n-free, callers pass t(...) strings. */
   loadErrorText: string;
   createFailedText: string;
   /** Media/send errors use the same localized policy as the chat composer. */
   errorText?: (key: TranslationKey) => string;
+  /** Optional callback fired when a send enters the uncertain state (survives unmount when continueAfterUnmount is true). */
+  onUncertain?: (sessionId: string, errorMessage: string) => void;
 }
 
 // The agent/model/effort selection (agent route). Empty = the server default
@@ -137,9 +145,18 @@ export function createLatestAgentProjectionLoader(
 // selections (project + agent route), the transient sending/error state, and
 // target resolution. Navigation + draft + the sheet's open/close lifecycle stay
 // in the consumer.
-export function useNewSession({ active = true, loadErrorText, createFailedText, errorText }: UseNewSessionOptions): NewSessionState {
+export function useNewSession({
+  active = true,
+  initialProjectId = null,
+  continueAfterUnmount = false,
+  loadErrorText,
+  createFailedText,
+  errorText,
+  onUncertain,
+}: UseNewSessionOptions): NewSessionState {
   const api = useApi();
   const surfaceActive = useRouteSurfaceActive();
+  const onUncertainRef = useLatestRef(onUncertain);
   // `active` already gates the agent projection below; pass it to the tree too.
   // NewSessionSheet is mounted shell-wide, so an unconditional read would make
   // the tree bootstrap on every route again — exactly what activation prevents.
@@ -149,7 +166,12 @@ export function useNewSession({ active = true, loadErrorText, createFailedText, 
     projectsError,
     createSessionForProject,
   } = useWorkbenchProjectsTree({ active });
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(initialProjectId);
+  const [prevInitialProjectId, setPrevInitialProjectId] = useState<string | null>(initialProjectId);
+  if (prevInitialProjectId !== initialProjectId) {
+    setPrevInitialProjectId(initialProjectId);
+    setSelectedId(initialProjectId);
+  }
   const [error, setError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
   const sendingRef = useRef(false);
@@ -365,8 +387,16 @@ export function useNewSession({ active = true, loadErrorText, createFailedText, 
       if (uncertainRef.current) return null;
       const authorization = lifetime.current.authorization;
       const generation = lifetime.current.generation;
-      const currentAttempt = () => lifetime.current.mounted && lifetime.current.generation === generation;
-      const stillAuthorized = () => currentAttempt() && lifetime.current.active
+      const startEpoch = getLocalSnapshotEpoch();
+      const startPrincipal = getLocalSnapshotPrincipal();
+      const mountedAttempt = () => lifetime.current.mounted && lifetime.current.generation === generation;
+      const currentAttempt = () =>
+        continueAfterUnmount
+          ? getLocalSnapshotEpoch() === startEpoch && getLocalSnapshotPrincipal() === startPrincipal
+          : mountedAttempt();
+      const stillAuthorized = () =>
+        currentAttempt()
+        && (continueAfterUnmount || lifetime.current.active)
         && lifetime.current.authorization === authorization;
       const files = attachments;
       if (!stillAuthorized() || (!trimmed && files.length === 0) || sendingRef.current || !loaded || !target) return null;
@@ -420,9 +450,13 @@ export function useNewSession({ active = true, loadErrorText, createFailedText, 
         // keep the draft and require inspection instead of offering resend.
         const uncertain = () => {
           if (!currentAttempt()) return;
-          uncertainRef.current = pending.id;
-          setUncertainSessionId(pending.id);
-          setError(errorText?.('newSession.sendUncertain') ?? createFailedText);
+          const message = errorText?.('newSession.sendUncertain') ?? createFailedText;
+          onUncertainRef.current?.(pending.id, message);
+          if (mountedAttempt()) {
+            uncertainRef.current = pending.id;
+            setUncertainSessionId(pending.id);
+            setError(message);
+          }
         };
         let response: Response;
         try {
@@ -452,7 +486,7 @@ export function useNewSession({ active = true, loadErrorText, createFailedText, 
           if ([403, 404, 409].includes(response.status)) pendingSessionRef.current = null;
           const localized = parseServerLocalizedRejection(body);
           if (localized) {
-            setError(localized.message);
+            if (mountedAttempt()) setError(localized.message);
             return null;
           }
           throw new Error(createFailedText);
@@ -461,7 +495,7 @@ export function useNewSession({ active = true, loadErrorText, createFailedText, 
         pendingSessionRef.current = null;
         return { sessionId };
       } catch (error) {
-        if (!currentAttempt()) return null;
+        if (!mountedAttempt()) return null;
         // Retryable failures retain successful upload progress. A terminal
         // session boundary requires a new scope while the caller keeps Files.
         if (error instanceof WorkbenchUploadError && (
@@ -472,13 +506,13 @@ export function useNewSession({ active = true, loadErrorText, createFailedText, 
           : createFailedText);
         return null;
       } finally {
-        if (currentAttempt()) {
+        if (mountedAttempt()) {
           sendingRef.current = false;
           setSending(false);
         }
       }
     },
-    [loaded, target, routeForCreate, speed, agents, createSessionForProject, createFailedText, errorText],
+    [loaded, target, routeForCreate, speed, agents, createSessionForProject, createFailedText, errorText, continueAfterUnmount, onUncertainRef],
   );
 
   // The dialog already committed the row through the provider (fenced against a

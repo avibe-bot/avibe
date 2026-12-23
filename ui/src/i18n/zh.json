@@ -10352,6 +10352,25 @@
   "topics": {
     "title": "话题",
     "all": "全部 {{count}} 个",
-    "unreadCount": "{{count}} 条未读"
+    "unreadCount": "{{count}} 条未读",
+    "menu": {
+      "move": "移到…",
+      "moveTitle": "移到…",
+      "noProject": "不放进项目",
+      "sharedTitle": "移到「{{name}}」？",
+      "sharedDescription": "这个项目的其他成员能看到这个话题，包括以前的内容。",
+      "sharedConfirm": "移过去",
+      "sharedCancel": "取消"
+    },
+    "plus": {
+      "label": "新建",
+      "newTopic": "新话题",
+      "newProject": "新项目"
+    },
+    "new": {
+      "title": "新话题",
+      "whoLabel": "选择回答的 Agent",
+      "projectLabel": "选择项目"
+    }
   }
 }

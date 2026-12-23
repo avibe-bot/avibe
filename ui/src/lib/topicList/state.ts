@@ -404,7 +404,7 @@ export const applyTopicList = (answer: TopicListAnswer, keep: ReadonlySet<string
     } else {
       // Rows of a closed Project were not read with the others: shown at once when
       // it opens again, and read again then.
-      groups[key] = { ...EMPTY_GROUP, ...held, total, ...(held?.sessions && !page ? { stale: true } : {}) };
+      groups[key] = { ...EMPTY_GROUP, ...held, total, ...(held?.sessions && !page && !keep.has(key) ? { stale: true } : {}) };
     }
   };
   place(ROOT, answer.root.total, answer.root);

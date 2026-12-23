@@ -18,6 +18,7 @@ import { useAppLaunch } from '../apps/useAppLaunch';
 import { isAppAllowedForCapabilities } from '../apps/useVisibleBuiltinApps';
 import { ShellSidebarContext } from '../context/ShellSidebarContext';
 import { NewSessionSheetContext, type OpenNewSessionSheet } from '../context/NewSessionSheetContext';
+import { useTopicListEnabled } from '../lib/topicList/useTopicListEnabled';
 import { StandaloneAppTabContext } from '../context/StandaloneAppTabContext';
 import { useApi, type MacOSLoginSessionStatus } from '../context/ApiContext';
 import { useStatus } from '../context/StatusContext';
@@ -499,6 +500,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
   // implies visible, so the mount site has to carry the viewport too.
   const isDesktop = useIsDesktop();
   const { capabilities, provisional } = useInstanceAuthorization();
+  const topicListEnabled = useTopicListEnabled();
   const isWindowAppAllowed = useCallback(
     (appId: AppId) => isAppAllowedForCapabilities(appId, capabilities),
     [capabilities],
@@ -785,13 +787,14 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
   // These mobile surfaces render their own top chrome, so the shell's mobile
   // brand header AND the bottom tab bar are hidden on them.
   const isChat = surfaceLocation.pathname.startsWith('/chat/');
+  const isNewTopic = surfaceLocation.pathname === '/topics/new';
   const windowChrome = isDesktop && isChat && !chromeless && desktopDragRegion() !== undefined;
   const isSearch = surfaceLocation.pathname === '/search';
   const isSettings = settingsOpen;
   const isShowPageApp = surfaceLocation.pathname.startsWith('/apps/show/');
   const isBuiltinApp = isStandaloneAppRoutePath(surfaceLocation.pathname);
   const isFullHeightApp = chromeless || isBuiltinApp || isShowPageApp;
-  const isFullScreenMobile = isChat || isSearch || isSettings || isShowPageApp || isBuiltinApp;
+  const isFullScreenMobile = isChat || isNewTopic || isSearch || isSettings || isShowPageApp || isBuiltinApp;
   // `/` is the Workbench canvas root (ui/design: workbench/home/desktop). It reads
   // the surface location, so Settings opened over the home keeps the home's own
   // background behind the overlay.
@@ -1066,7 +1069,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
                 : undefined
         )}
       >
-        <MacOSLoginSessionNotice overlay={(isChat || isSearch) && !isDesktop} />
+        <MacOSLoginSessionNotice overlay={(isChat || isNewTopic || isSearch) && !isDesktop} />
         <div className={clsx(
           'w-full',
           isFullHeightApp
@@ -1096,7 +1099,11 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
         <WorkbenchMobileTabBar
           items={workbenchTabs}
           barHidden={!bottomNavVisible}
-          onNewSession={capabilities.can_chat ? () => openNewSessionSheet() : undefined}
+          onNewSession={
+            capabilities.can_chat
+              ? () => (topicListEnabled ? navigate('/topics/new') : openNewSessionSheet())
+              : undefined
+          }
         />
       )}
 

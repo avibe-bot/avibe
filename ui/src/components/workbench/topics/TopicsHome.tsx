@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useState, type ReactNode } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { FolderPlus, RotateCw } from 'lucide-react';
+import { RotateCw } from 'lucide-react';
 
-import { Button } from '@/components/ui/button';
 import { FlipList } from '@/components/ui/flip-list';
 import { useSkeletonHandover } from '@/components/ui/skeleton-handover';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
@@ -20,24 +20,26 @@ import {
   rememberMobileProjectsListScroll,
   writeAppShellScrollTop,
 } from '@/lib/mobileProjectsListMemory';
-import { canCreateLocalProject } from '@/lib/sessionInfo';
 import {
   TopicListHoldProvider,
   useHeldTopicTree,
   useTopicListHoldController,
 } from '@/lib/topicList/heldOrder';
+import type { TopicRowData } from '@/lib/topicList/types';
 import { useTopicList } from '@/lib/topicList/useTopicList';
 import { useTopicUnread } from '@/lib/topicList/useTopicUnread';
 
 import { BotStrip } from '../bots/BotStrip';
-import { NewProjectDialog } from '../NewProjectDialog';
 import { PageSectionTitle } from '../PageSectionTitle';
 import { SortableProjectList } from '../SortableProjectList';
 import { MobileProjectCardsSkeleton } from '../listSkeletons';
 import { TopicAllRow } from './TopicAllRow';
 import { PHONE_PROJECT_PREVIEW_LIMIT, TopicGroup } from './TopicGroup';
+import { TopicPlusMenu } from './TopicPlusMenu';
 import { TopicRow } from './TopicRow';
-import type { TopicMenuHandler } from './topicMenuTypes';
+import { TopicRowMenu } from './TopicRowMenu';
+import { hasTopicRowMenuActions } from './topicMenuPolicy';
+import type { TopicMenuHandler, TopicMenuMode } from './topicMenuTypes';
 import { topicsTreeMotion } from './topicsTreeMotion';
 
 /** How many root topics stand on the phone before 「全部 N 个 ›」. */
@@ -71,15 +73,37 @@ export function TopicsHome({
   onNewTopicInProject,
 }: TopicsHomeProps) {
   const { t } = useTranslation();
+  const navigate = useNavigate();
   const { capabilities } = useInstanceAuthorization();
-  const canCreateProject = canCreateLocalProject(capabilities);
   const topicList = useTopicList();
   const unread = useTopicUnread();
   const { reorderProjects, isReorderingProjects } = useWorkbenchProjectsActions();
-  const [showNewProject, setShowNewProject] = useState(false);
+  const [menuState, setMenuState] = useState<{
+    topic: TopicRowData;
+    anchorEl: HTMLElement | null;
+    mode: TopicMenuMode;
+  } | null>(null);
+  const [localRenamingId, setLocalRenamingId] = useState<string | null>(null);
+
+  const effectiveOnTopicMenu = useCallback<TopicMenuHandler>(
+    (topic, anchorEl, mode) => {
+      if (onTopicMenu) {
+        onTopicMenu(topic, anchorEl, mode);
+        return;
+      }
+      if (!hasTopicRowMenuActions(topic)) return;
+      setMenuState({ topic, anchorEl, mode: mode ?? 'sheet' });
+    },
+    [onTopicMenu],
+  );
+  const effectiveRenamingId = renamingSessionId !== undefined ? renamingSessionId : localRenamingId;
+  const effectiveOnRenameDone = useCallback(() => {
+    if (onRenameDone) onRenameDone();
+    else setLocalRenamingId(null);
+  }, [onRenameDone]);
 
   const hold = useTopicListHoldController({
-    externalHold: menuOpen,
+    externalHold: menuOpen || menuState !== null,
     getScrollElement: appShellScrollElement,
   });
 
@@ -156,9 +180,8 @@ export function TopicsHome({
 
   const handleReorderProjects = useCallback(
     async (order: string[], expectedOrder: string[]) => {
-      hold.commitOwnAction();
       await reorderProjects(order, expectedOrder);
-      hold.commitOwnAction();
+      hold.commitOwnAction({ projectOrder: true });
     },
     [hold, reorderProjects],
   );
@@ -200,7 +223,10 @@ export function TopicsHome({
   const rootShownIds = rootRows.map((row) => row.id);
   const rootBeyondUnread = held.root.showAll ? unread.beyond(null, rootShownIds) : 0;
 
-  const projectsSkeleton = topicList.projects === null && !topicList.projectsError;
+  const rootPending = liveRoot.rows === null && !liveRoot.error;
+  const projectsSkeleton =
+    (topicList.projects === null && !topicList.projectsError) ||
+    (heldProjects.length === 0 && rootRows.length === 0 && rootPending && !topicList.projectsError);
   const projectsHandover = useSkeletonHandover(projectsSkeleton);
 
   const heldByProjectId = new Map(heldProjects.map((entry) => [entry.project.id, entry]));
@@ -221,26 +247,39 @@ export function TopicsHome({
     },
   );
 
-  const defaultPlus = canCreateProject ? (
-    <Button
-      type="button"
-      variant="ghost"
-      size="icon"
-      onClick={() => setShowNewProject(true)}
-      aria-label={t('projects.newProject')}
-      title={t('projects.newProject')}
-      className="size-8 text-muted hover:text-foreground"
-    >
-      <FolderPlus className="size-[18px]" />
-    </Button>
-  ) : null;
+  const defaultPlus = <TopicPlusMenu variant="phone" />;
+
+  const handleOpenSession = useCallback(
+    (sessionId: string) => {
+      captureListForReturn();
+      navigate(`/chat/${encodeURIComponent(sessionId)}`);
+    },
+    [captureListForReturn, navigate],
+  );
+  const effectiveOnNewTopicInProject = useCallback(
+    (projectId: string) => {
+      if (onNewTopicInProject) {
+        onNewTopicInProject(projectId);
+        return;
+      }
+      captureListForReturn();
+      navigate(`/topics/new?project=${encodeURIComponent(projectId)}`);
+    },
+    [captureListForReturn, navigate, onNewTopicInProject],
+  );
 
   const showEmpty =
     topicList.projects !== null &&
     heldProjects.length === 0 &&
     rootRows.length === 0 &&
+    liveRoot.rows !== null &&
+    !liveRoot.loading &&
     !topicList.projectsError &&
     !liveRoot.error;
+
+  const hasVisibleList = rootRows.length > 0 || heldProjects.length > 0;
+  const showProjectsError = Boolean(topicList.projectsError) && (heldProjects.length === 0 || !topicList.projectsLoaded);
+  const showRootError = liveRoot.error && rootRows.length === 0 && !topicList.projectsError;
 
   return (
     <TopicListHoldProvider controller={hold}>
@@ -249,7 +288,9 @@ export function TopicsHome({
 
         {projectsSkeleton && <MobileProjectCardsSkeleton rows={4} />}
 
-        {topicList.projectsError && (heldProjects.length === 0 || !topicList.projectsLoaded) && (
+        {/* Only show load-failed above when no list is drawn yet; over a cached list, place
+            retry below the rows so a failed refresh never shifts rows under a resting finger. */}
+        {showProjectsError && !hasVisibleList && (
           <button
             type="button"
             onClick={() => topicList.reload(null)}
@@ -260,7 +301,7 @@ export function TopicsHome({
           </button>
         )}
 
-        {liveRoot.error && rootRows.length === 0 && !topicList.projectsError && (
+        {showRootError && !hasVisibleList && (
           <button
             type="button"
             onClick={() => topicList.reload(null)}
@@ -277,7 +318,7 @@ export function TopicsHome({
           </div>
         )}
 
-        {(rootRows.length > 0 || heldProjects.length > 0) && (
+        {hasVisibleList && (
           <FlipList ids={motion.ids} group={motion.group} className="flex flex-col gap-2">
             {/* Root topics (in no Project): nothing is drawn on first day when there are none. */}
             {rootRows.length > 0 && (
@@ -291,10 +332,10 @@ export function TopicsHome({
                       key={topic.id}
                       topic={topic}
                       unread={unread.of(topic.id)}
-                      onMenu={onTopicMenu}
+                      onMenu={effectiveOnTopicMenu}
                       onOpen={captureListForReturn}
-                      renaming={renamingSessionId === topic.id}
-                      onRenameDone={onRenameDone}
+                      renaming={effectiveRenamingId === topic.id}
+                      onRenameDone={effectiveOnRenameDone}
                     />
                   ))}
                   {held.root.showAll && (
@@ -336,10 +377,10 @@ export function TopicsHome({
                       onReload={topicList.reload}
                       onLeaveToChat={captureListForReturn}
                       onOpenAll={captureListForReturn}
-                      onTopicMenu={onTopicMenu}
-                      renamingSessionId={renamingSessionId}
-                      onRenameDone={onRenameDone}
-                      onNewTopicInProject={onNewTopicInProject}
+                      onTopicMenu={effectiveOnTopicMenu}
+                      renamingSessionId={effectiveRenamingId}
+                      onRenameDone={effectiveOnRenameDone}
+                      onNewTopicInProject={effectiveOnNewTopicInProject}
                     />
                   );
                 }}
@@ -348,12 +389,27 @@ export function TopicsHome({
           </FlipList>
         )}
 
-        {showNewProject && canCreateProject && (
-          <NewProjectDialog
-            onClose={() => setShowNewProject(false)}
-            onCreated={() => setShowNewProject(false)}
-          />
+        {hasVisibleList && (showProjectsError || showRootError) && (
+          <button
+            type="button"
+            onClick={() => topicList.reload(null)}
+            className="flex items-center justify-center gap-2 rounded-xl border border-edge bg-surface px-4 py-4 text-[13px] text-muted shadow-elevation-0 transition hover:text-foreground"
+          >
+            <RotateCw className="size-3.5" />
+            {t('projects.loadFailed')}
+          </button>
         )}
+
+        <TopicRowMenu
+          topic={menuState?.topic ?? null}
+          anchorEl={menuState?.anchorEl ?? null}
+          mode={menuState?.mode ?? 'sheet'}
+          projects={topicList.projects ?? []}
+          move={topicList.move}
+          onClose={() => setMenuState(null)}
+          onRenameStart={(topic) => setLocalRenamingId(topic.id)}
+          onOpenSession={handleOpenSession}
+        />
       </div>
     </TopicListHoldProvider>
   );
