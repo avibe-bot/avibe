@@ -4,7 +4,7 @@ import { useApi } from '../context/ApiContext';
 import { parseServerLocalizedRejection } from '../context/apiErrorParse';
 import { useWorkbenchProjectsTree } from '../context/WorkbenchProjectsContext';
 import type { ApiContextType, SessionSpeed, VibeAgentBrief, WorkbenchMessage, WorkbenchProject, WorkbenchSession, WorkbenchSessionCreate } from '../context/ApiContext';
-import { beginLocalStoreRead, readLocalStoreChat, recordLocalStorePage } from './localStore';
+import { beginLocalStoreRead, recordLocalStoreSession, recordLocalStoreStreamRow } from './localStore';
 import { sortProjectsByRecent } from './projectOrder';
 import { agentDisplayLabel, isConfiguredAssistantId } from './agentBackends';
 import { apiFetch } from './apiFetch';
@@ -485,22 +485,12 @@ export function useNewSession({ active = true, initialProjectId = null, loadErro
             ? (sentPayload as WorkbenchMessage)
             : null;
         const { id: sessionId, session: createdSession } = pending;
-        if (sentMessage) {
-          await recordLocalStorePage(
-            beginLocalStoreRead(sessionId),
-            { kind: 'tail' },
-            { messages: [sentMessage], next_before_id: null },
-            createdSession,
-            {
-              agents,
-              default_agent_name: defaultAgentName,
-              can_chat: true,
-              chat_message_font_size: null,
-            },
-          )
-            .then(() => readLocalStoreChat(sessionId))
-            .catch(() => undefined);
-        }
+        // Seed session + first message non-destructively (never declaring an
+        // authoritative tail range, so a concurrent agent reply cannot be removed).
+        await Promise.all([
+          recordLocalStoreSession(beginLocalStoreRead(sessionId), createdSession),
+          sentMessage ? recordLocalStoreStreamRow(sentMessage) : Promise.resolve(),
+        ]).catch(() => undefined);
         if (!currentAttempt()) return null;
         pendingSessionRef.current = null;
         onSentRef.current?.({ sessionId, session: createdSession, message: sentMessage });

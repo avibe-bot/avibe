@@ -8,7 +8,6 @@ import clsx from 'clsx';
 import { Button } from '@/components/ui/button';
 import type { VibeAgentBrief } from '@/context/ApiContext';
 import { useBots } from '@/context/BotsContext';
-import { useDesktopWindowChrome } from '@/context/DesktopWindowChromeContext';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 import { useUnsavedChangesActionGuard } from '@/context/useUnsavedChangesActionGuard';
 import { isSelectableAgent, liveBotAgentNames } from '@/lib/bots';
@@ -59,9 +58,8 @@ const NewTopicPageInner: React.FC = () => {
   const initialProjectId = searchParams.get('project');
   const isDesktop = useIsDesktop();
   const surfaceActive = useRouteSurfaceActive();
-  const windowChrome = useDesktopWindowChrome();
   const { capabilities } = useInstanceAuthorization();
-  const { bots } = useBots();
+  const { bots, listed: botsListed } = useBots();
   const authorizeRouteAction = useUnsavedChangesActionGuard();
   const canCreateProject = canCreateLocalProject(capabilities);
   const composerRef = useRef<ComposerHandle>(null);
@@ -120,7 +118,10 @@ const NewTopicPageInner: React.FC = () => {
     else go();
   }, [navigate, pendingNavigation, surfaceActive]);
 
-  const botAgentNames = useMemo(() => liveBotAgentNames(bots), [bots]);
+  const botAgentNames = useMemo(
+    () => liveBotAgentNames({ bots, listed: botsListed }),
+    [bots, botsListed],
+  );
   const selectableAgents = useMemo(
     () => ns.agents.filter((agent) => isSelectableAgent(agent, botAgentNames)),
     [ns.agents, botAgentNames],
@@ -217,7 +218,8 @@ const NewTopicPageInner: React.FC = () => {
         if (!currentRef.current.mounted) return false;
         if (result) {
           clearNewTopicDraft();
-          const seed = lastSentRef.current?.sessionId === result.sessionId ? lastSentRef.current : null;
+          const latestSent = lastSentRef.current as NewSessionSendResult | null;
+          const seed = latestSent?.sessionId === result.sessionId ? latestSent : null;
           setPendingNavigation({ sessionId: result.sessionId, seed, authorization });
           return true;
         }
@@ -235,7 +237,7 @@ const NewTopicPageInner: React.FC = () => {
   return (
     <div
       data-new-topic-page=""
-      className="-m-4 flex h-[calc(100%+2rem)] min-h-0 flex-col bg-background md:-m-6 md:h-[calc(100%+3rem)]"
+      className="fixed inset-x-0 bottom-0 top-[var(--macos-stale-login-session-notice-h,0px)] z-40 flex flex-col bg-background md:relative md:inset-auto md:z-auto md:-mx-10 md:-my-8 md:h-[var(--app-vvh)] md:bg-transparent"
     >
       {/* Header: Back and 「新话题」 only — nothing to visualize, rename, or archive yet. */}
       <div
@@ -244,15 +246,11 @@ const NewTopicPageInner: React.FC = () => {
         className={clsx(
           'h-[calc(2.75rem+env(safe-area-inset-top))] shrink-0 border-b border-border bg-background/92 px-4 pt-[env(safe-area-inset-top)] backdrop-blur',
           'md:h-auto md:bg-surface/70 md:px-8 md:py-2.5 md:pt-2.5',
-          windowChrome && 'md:h-full',
         )}
       >
         <div
           data-tauri-drag-region={desktopDragRegion()}
-          className={clsx(
-            'mx-auto flex h-full w-full max-w-[1080px] items-center gap-3 md:h-auto',
-            windowChrome && 'md:h-full',
-          )}
+          className="mx-auto flex h-full w-full max-w-[1080px] items-center gap-3 md:h-auto"
         >
           <Button
             type="button"

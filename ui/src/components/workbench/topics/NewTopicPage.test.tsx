@@ -20,6 +20,8 @@ const mocks = vi.hoisted(() => ({
   createSessionForProject: vi.fn(),
   apiFetch: vi.fn(),
   uploadWorkbenchAttachment: vi.fn(),
+  recordLocalStoreSession: vi.fn(async () => undefined),
+  recordLocalStoreStreamRow: vi.fn(async () => undefined),
   lastRoutePickerProps: null as Record<string, unknown> | null,
   lastComposerProps: null as Record<string, unknown> | null,
   composerAttachments: [] as ComposerAttachment[],
@@ -40,6 +42,7 @@ vi.mock('@/context/InstanceAuthorizationContext', () => ({
 
 vi.mock('@/context/BotsContext', () => ({
   useBots: () => ({
+    listed: true,
     bots: [
       {
         handle: 'helper',
@@ -49,10 +52,6 @@ vi.mock('@/context/BotsContext', () => ({
       },
     ],
   }),
-}));
-
-vi.mock('@/context/DesktopWindowChromeContext', () => ({
-  useDesktopWindowChrome: () => false,
 }));
 
 vi.mock('@/context/useUnsavedChangesActionGuard', () => ({
@@ -99,8 +98,8 @@ vi.mock('@/lib/workbenchUpload', () => ({
 
 vi.mock('@/lib/localStore', () => ({
   beginLocalStoreRead: () => ({ sessionId: 'ses_new', observedAt: Date.now(), streamToken: 0 }),
-  recordLocalStorePage: vi.fn(async () => undefined),
-  readLocalStoreChat: vi.fn(async () => null),
+  recordLocalStoreSession: (...args: unknown[]) => mocks.recordLocalStoreSession(...args),
+  recordLocalStoreStreamRow: (...args: unknown[]) => mocks.recordLocalStoreStreamRow(...args),
 }));
 
 vi.mock('@/lib/routeSurfaceActivity', () => ({
@@ -382,10 +381,15 @@ describe('NewTopicPage', () => {
     expect(mocks.createSessionForProject).toHaveBeenCalledWith('proj_recent', expect.any(Object));
     expect(mocks.apiFetch).toHaveBeenCalledTimes(1);
 
-    // ChatPage receives the seeded first message immediately (no empty flash).
+    // ChatPage receives the seeded first message immediately (no empty flash)
+    // and localStore receives only non-destructive session + row writes.
     const chatEl = screen.getByTestId('chat-route');
     expect(chatEl.getAttribute('data-session-id')).toBe('ses_created_1');
     expect(chatEl.getAttribute('data-seeded-text')).toBe('Kick off review');
+    expect(mocks.recordLocalStoreSession).toHaveBeenCalledTimes(1);
+    expect(mocks.recordLocalStoreStreamRow).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'msg_first_1', text: 'Kick off review' }),
+    );
     // Draft is cleared after successful send.
     expect(readNewTopicDraft()).toBe('');
   });
