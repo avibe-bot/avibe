@@ -180,4 +180,17 @@ describe('TopicRow (phone)', () => {
     expect(onRenameDone).toHaveBeenCalledTimes(1);
     expect(renameSession).toHaveBeenCalledWith('proj_maple', 'ses_maple', 'Updated spring notes');
   });
+
+  it('draws a still red dot on the face for a failed topic (no ping, no second dot)', () => {
+    renderRow({
+      topic: makeTopic({ agent_status: 'failed' }),
+      unread: 0,
+    });
+
+    const link = screen.getByRole('link');
+    const failedMark = link.querySelector('[data-topic-failed]');
+    expect(failedMark).toBeTruthy();
+    expect(link.querySelector('[data-topic-running]')).toBeNull();
+    expect(failedMark?.querySelector('.animate-ping')).toBeNull();
+  });
 });

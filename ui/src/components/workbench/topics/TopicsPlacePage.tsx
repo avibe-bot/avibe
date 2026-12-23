@@ -4,7 +4,15 @@ import { useTranslation } from 'react-i18next';
 import { ChevronDown, ChevronLeft, RotateCw } from 'lucide-react';
 
 import { FlipList } from '@/components/ui/flip-list';
-import { appShellScrollElement } from '@/lib/mobileProjectsListMemory';
+import {
+  appShellScrollElement,
+  holdTopicsPlaceForChatReturn,
+  markTopicsPlaceRestored,
+  readAppShellScrollTop,
+  readTopicsPlaceScroll,
+  rememberTopicsPlaceScroll,
+  writeAppShellScrollTop,
+} from '@/lib/mobileProjectsListMemory';
 import {
   TopicListHoldProvider,
   useHeldTopicRows,
@@ -44,6 +52,29 @@ function TopicsPlaceContent({
     externalHold: menuOpen,
     getScrollElement: appShellScrollElement,
   });
+
+  const placeKey = place ?? 'root';
+
+  // Restore this place's scroll position when returning from a chat, and keep it
+  // updated while the reader scrolls (separate from `/projects`'s own scroll memory).
+  useEffect(() => {
+    const top = readTopicsPlaceScroll(placeKey);
+    const restore = () => writeAppShellScrollTop(appShellScrollElement(), top);
+    restore();
+    const frame = requestAnimationFrame(restore);
+    markTopicsPlaceRestored();
+    const scrollEl = appShellScrollElement();
+    const onScroll = () => rememberTopicsPlaceScroll(placeKey, readAppShellScrollTop(scrollEl));
+    scrollEl?.addEventListener?.('scroll', onScroll, { passive: true });
+    return () => {
+      cancelAnimationFrame(frame);
+      scrollEl?.removeEventListener?.('scroll', onScroll);
+    };
+  }, [placeKey]);
+
+  const capturePlaceForChatReturn = useCallback(() => {
+    holdTopicsPlaceForChatReturn(placeKey, readAppShellScrollTop(appShellScrollElement()));
+  }, [placeKey]);
 
   const liveGroup = topicList.group(place);
   const held = useHeldTopicRows(hold, place, {
@@ -149,6 +180,7 @@ function TopicsPlaceContent({
                     topic={topic}
                     unread={unread.of(topic.id)}
                     onMenu={onTopicMenu}
+                    onOpen={capturePlaceForChatReturn}
                     renaming={renamingSessionId === topic.id}
                     onRenameDone={onRenameDone}
                   />

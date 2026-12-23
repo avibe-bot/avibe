@@ -59,7 +59,7 @@ export interface TopicsHomeProps {
 }
 
 /**
- * The 「话题」 section on the phone's Workbench tab (ui/design: topics/held/phone-workbench).
+ * The 「话题」 section on the phone's Workbench tab (ui/design: topics/one-list/phone-project-open).
  * Stands in place of 项目 only when `useTopicListEnabled()` is on.
  */
 export function TopicsHome({

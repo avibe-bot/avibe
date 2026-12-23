@@ -1,6 +1,7 @@
 import { memo, useEffect, useRef, useState, type MouseEvent, type PointerEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
+import clsx from 'clsx';
 
 import { Input } from '@/components/ui/input';
 import { Presence } from '@/components/ui/presence';
@@ -9,9 +10,8 @@ import { useBots } from '@/context/BotsContext';
 import { useWorkbenchProjectsActions } from '@/context/WorkbenchProjectsContext';
 import { agentDisplayLabel, backendDisplayLabel } from '@/lib/agentBackends';
 import { formatRelativeTime } from '@/lib/relativeTime';
-import { useCommitOwnTopicAction } from '@/lib/topicList/heldOrder';
+import { useCommitOwnTopicAction, useHoldTopicList } from '@/lib/topicList/heldOrder';
 import type { TopicRowData } from '@/lib/topicList/types';
-import { cn } from '@/lib/utils';
 
 import { TextLine } from '../mobileProjectCardsSkeleton';
 import { SessionPinIndicator } from '../SessionPinIndicator';
@@ -53,6 +53,7 @@ function TopicRowRenameEditor({
   const { t } = useTranslation();
   const { renameSession } = useWorkbenchProjectsActions();
   const commitOwnAction = useCommitOwnTopicAction();
+  useHoldTopicList(true);
   const [draft, setDraft] = useState(topic.title ?? '');
   const inputRef = useRef<HTMLInputElement | null>(null);
   const handledRef = useRef(false);
@@ -69,7 +70,7 @@ function TopicRowRenameEditor({
     if (trimmed === (topic.title ?? '').trim()) return;
     try {
       commitOwnAction();
-      await renameSession(topic.project_id ?? '', topic.id, trimmed);
+      await renameSession(topic.project_id, topic.id, trimmed);
       commitOwnAction();
     } catch {
       // apiFetch already surfaced the error toast.
@@ -101,7 +102,7 @@ function TopicRowRenameEditor({
 }
 
 /**
- * A topic row on a phone (ui/design: topics/held/phone-workbench).
+ * A topic row on a phone (ui/design: topics/one-list/phone-project-open).
  * Fixed 2-line height (`min-h-[3.375rem]`) with or without a sentence; face 24px
  * carrying the running dot; no standing ⋯ (opened by long press via `onMenu`).
  * For screen readers, the entire row is one link announcing title, responder, unread, and time.
@@ -226,20 +227,20 @@ export const TopicRow = memo(function TopicRow({
       onPointerCancel={cancelLongPress}
       onClick={handleClick}
       onContextMenu={handleContextMenu}
-      className={cn(
+      className={clsx(
         'press press-surface flex min-h-[3.375rem] min-w-0 select-none items-center gap-2.5 rounded-lg px-3 py-2 text-left [-webkit-touch-callout:none] hover:bg-wash active:bg-wash-press',
       )}
     >
       <TopicFace topic={topic} size={24} />
       <span className="flex min-w-0 flex-1 flex-col gap-0.5">
         <span className="flex items-center gap-2">
-          <span className="min-w-0 flex-1 truncate text-[13px] font-medium leading-5 text-foreground">
+          <span className="min-w-0 flex-1 truncate text-scope-row font-medium leading-5 text-foreground">
             {displayTitle}
           </span>
           {topic.context_edited === true && (
             <span
               data-session-context-edited=""
-              className="shrink-0 rounded border border-gold/35 bg-gold/10 px-1.5 py-0.5 text-[10px] font-medium leading-none text-gold-ink"
+              className="shrink-0 rounded border border-gold/35 bg-gold/10 px-1.5 py-0.5 text-scope-badge font-medium leading-none text-gold-ink"
             >
               {t('chat.contextEditedShortBadge')}
             </span>
@@ -248,14 +249,14 @@ export const TopicRow = memo(function TopicRow({
           <TopicCount count={unread} />
           <Presence show={unread === 0} kind="fade">
             {() => (
-              <span className="shrink-0 text-[10.5px] leading-4 text-muted">
+              <span className="shrink-0 text-scope-meta leading-4 text-muted">
                 {relativeTime}
               </span>
             )}
           </Presence>
         </span>
         {sentence ? (
-          <span className="truncate text-[12px] leading-4 text-muted">{sentence}</span>
+          <span className="truncate text-scope-body leading-4 text-muted">{sentence}</span>
         ) : null}
       </span>
     </Link>
@@ -273,14 +274,14 @@ export function TopicRowsSkeleton({ rows }: { rows: number }) {
           <div className="flex min-w-0 flex-1 flex-col gap-0.5">
             <div className="flex items-center gap-2">
               <TextLine
-                textClass="flex-1 text-[13px] leading-5"
-                barClass={cn('h-2.5', TITLE_WIDTHS[index % TITLE_WIDTHS.length])}
+                textClass="flex-1 text-scope-row leading-5"
+                barClass={clsx('h-2.5', TITLE_WIDTHS[index % TITLE_WIDTHS.length])}
               />
-              <TextLine textClass="text-[10.5px] leading-4" barClass="h-2 w-7" />
+              <TextLine textClass="text-scope-meta leading-4" barClass="h-2 w-7" />
             </div>
             <TextLine
-              textClass="text-[12px] leading-4"
-              barClass={cn('h-2', SENTENCE_WIDTHS[index % SENTENCE_WIDTHS.length])}
+              textClass="text-scope-body leading-4"
+              barClass={clsx('h-2', SENTENCE_WIDTHS[index % SENTENCE_WIDTHS.length])}
             />
           </div>
         </div>

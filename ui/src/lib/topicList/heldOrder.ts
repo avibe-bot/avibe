@@ -58,8 +58,8 @@ export interface TopicListHoldController {
   >;
   /** Attach a scroll listener to an external scroll container (e.g. AppShell's scroller). */
   attachScrollElement(element: ScrollListenable | null): () => void;
-  /** Clean up window listeners and timers (used internally by `useTopicListHoldController`). */
-  dispose(): void;
+  /** Attach window-level press-release listeners; replay-safe for React StrictMode. */
+  attachWindowListeners(): () => void;
 }
 
 function placeKey(place: TopicPlace): string {
@@ -134,12 +134,20 @@ function createTopicListHoldController(): TopicListHoldController {
     endPress('touch');
   };
 
-  if (typeof window !== 'undefined') {
+  const attachWindowListeners = () => {
+    if (typeof window === 'undefined') return () => {};
     window.addEventListener('pointerup', onWindowPointerEnd, { passive: true });
     window.addEventListener('pointercancel', onWindowPointerEnd, { passive: true });
     window.addEventListener('touchend', onWindowTouchEnd, { passive: true });
     window.addEventListener('touchcancel', onWindowTouchEnd, { passive: true });
-  }
+    return () => {
+      clearTimer();
+      window.removeEventListener('pointerup', onWindowPointerEnd);
+      window.removeEventListener('pointercancel', onWindowPointerEnd);
+      window.removeEventListener('touchend', onWindowTouchEnd);
+      window.removeEventListener('touchcancel', onWindowTouchEnd);
+    };
+  };
 
   const acquireExternalHold = () => {
     let released = false;
@@ -163,10 +171,10 @@ function createTopicListHoldController(): TopicListHoldController {
 
   const commitLoadMore = (place: TopicPlace) => {
     pendingExpand.add(placeKey(place));
-    syncVersion += 1;
-    emitSnapshot();
+    // Do NOT bump syncVersion: existing frozen rows above must keep their order
+    // while newly fetched rows append at the bottom.
     if (!held) return;
-    for (const listener of listeners) listener.onSync();
+    emitSnapshot();
   };
 
   const attachScrollElement = (element: ScrollListenable | null) => {
@@ -236,15 +244,7 @@ function createTopicListHoldController(): TopicListHoldController {
     commitLoadMore,
     bind,
     attachScrollElement,
-    dispose: () => {
-      clearTimer();
-      if (typeof window !== 'undefined') {
-        window.removeEventListener('pointerup', onWindowPointerEnd);
-        window.removeEventListener('pointercancel', onWindowPointerEnd);
-        window.removeEventListener('touchend', onWindowTouchEnd);
-        window.removeEventListener('touchcancel', onWindowTouchEnd);
-      }
-    },
+    attachWindowListeners,
   };
 }
 
@@ -263,7 +263,7 @@ export function useTopicListHoldController(options?: {
 }): TopicListHoldController {
   const [controller] = useState(createTopicListHoldController);
 
-  useEffect(() => () => controller.dispose(), [controller]);
+  useEffect(() => controller.attachWindowListeners(), [controller]);
 
   const scrollElementRef = options?.scrollElementRef;
   const getScrollElement = options?.getScrollElement;

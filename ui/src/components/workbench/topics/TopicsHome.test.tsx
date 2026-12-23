@@ -16,6 +16,7 @@ import {
   clearMobileProjectsListSnapshot,
   forgetMobileProjectsListUnlessPreserved,
   readMobileProjectsListSnapshot,
+  readTopicsPlaceScroll,
 } from '@/lib/mobileProjectsListMemory';
 import { OWNER_INSTANCE_CAPABILITIES } from '@/lib/sessionInfo';
 import { TopicListContext, type TopicListStore } from '@/lib/topicList/useTopicList';
@@ -257,6 +258,7 @@ describe('TopicsHome, TopicGroup, and TopicsPlacePage', () => {
                   <Routes>
                     <Route path="/projects" element={<ProjectsPage />} />
                     <Route path="/topics/:place" element={<TopicsPlacePage />} />
+                    <Route path="/chat/:sessionId" element={<div data-testid="chat-view" />} />
                   </Routes>
                 </MemoryRouter>
               </TopicUnreadContext.Provider>
@@ -302,6 +304,15 @@ describe('TopicsHome, TopicGroup, and TopicsPlacePage', () => {
       expect(loadMoreBtn.querySelector('[data-unread-count]')?.textContent).toBe('3');
       fireEvent.click(loadMoreBtn);
       expect(loadMore).toHaveBeenCalledWith(PROJ_A.id);
+
+      // Scrolling on `/topics/:place` and opening a topic saves its own scroll position separately from `/projects`.
+      scroller.scrollTop = 510;
+      fireEvent.scroll(scroller);
+      const firstPlaceRow = page.querySelector('[data-topic="cedar_0"]') as HTMLAnchorElement;
+      fireEvent.click(firstPlaceRow);
+      forgetMobileProjectsListUnlessPreserved('/chat/cedar_0');
+      expect(readTopicsPlaceScroll(PROJ_A.id)).toBe(510);
+      expect(readMobileProjectsListSnapshot().scrollTop).toBe(240);
     } finally {
       scroller.remove();
     }

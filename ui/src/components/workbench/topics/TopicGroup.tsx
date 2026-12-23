@@ -80,7 +80,7 @@ export interface TopicGroupProps {
 }
 
 /**
- * A Project card on the phone's Workbench tab (ui/design: topics/held/phone-project-open).
+ * A Project card on the phone's Workbench tab (ui/design: topics/one-list/phone-project-open).
  * Keeps today's folder, name, ⋯ menu, ＋ button, and drag-by-header.
  * Unread rule (through `useTopicUnread` only):
  * - Closed: header carries `unread.total(project.id)`; nothing stands below it.

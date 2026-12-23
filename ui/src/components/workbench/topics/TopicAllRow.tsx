@@ -1,3 +1,4 @@
+import clsx from 'clsx';
 import { ChevronRight } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
@@ -26,7 +27,9 @@ export function TopicAllRow({
       data-topics-all=""
       data-flip-id={flipId}
       onClick={onOpen}
-      className="relative flex items-center justify-center gap-1 rounded-lg px-3 py-2.5 text-[12px] font-medium text-cyan-ink transition-colors hover:bg-cyan/5"
+      className={clsx(
+        'relative flex items-center justify-center gap-1 rounded-lg px-3 py-2.5 text-scope-body font-medium text-cyan-ink transition-colors hover:bg-cyan/5',
+      )}
     >
       <span>{t('topics.all', { count: total })}</span>
       <ChevronRight className="size-3.5 shrink-0" aria-hidden="true" />

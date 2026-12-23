@@ -1,6 +1,6 @@
 /* @vitest-environment jsdom */
 
-import { useState } from 'react';
+import { StrictMode, useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 
@@ -296,8 +296,46 @@ describe('heldOrder (the list stands still under his finger)', () => {
     view.rerender(
       <PagingHarness rows={[makeTopic('r2'), makeTopic('r1'), makeTopic('r3'), makeTopic('r4')]} hasMore={false} />,
     );
-    // Own load-more appended r3, r4 immediately (and synced via commitLoadMore).
-    expect(screen.getByTestId('ids').textContent).toContain('r3');
-    expect(screen.getByTestId('ids').textContent).toContain('r4');
+    // Own load-more appended r3, r4 immediately WITHOUT reordering frozen r1, r2 above them.
+    expect(screen.getByTestId('ids').textContent).toBe('r1,r2,r3,r4');
+  });
+
+  it('releases mouse-button hold properly after React StrictMode effect replay', () => {
+    function MouseHarness({ rows }: { rows: TopicRowData[] }) {
+      const hold = useTopicListHoldController();
+      const held = useHeldTopicRows(hold, 'proj_alpha', {
+        rows,
+        total: rows.length,
+        hasMore: false,
+        showAll: false,
+      });
+      return (
+        <div data-testid="strict-list" {...hold.bind}>
+          {(held.rows ?? []).map((r) => r.id).join(',')}
+        </div>
+      );
+    }
+
+    const view = render(
+      <StrictMode>
+        <MouseHarness rows={[makeTopic('a'), makeTopic('b')]} />
+      </StrictMode>,
+    );
+
+    const list = screen.getByTestId('strict-list');
+    fireEvent.pointerDown(list, { pointerType: 'mouse', button: 0 });
+    view.rerender(
+      <StrictMode>
+        <MouseHarness rows={[makeTopic('b'), makeTopic('a')]} />
+      </StrictMode>,
+    );
+    expect(list.textContent).toBe('a,b');
+
+    // Release outside the list on window -> must release after 1s even under StrictMode.
+    fireEvent.pointerUp(window, { pointerType: 'mouse', button: 0 });
+    act(() => {
+      vi.advanceTimersByTime(HOLD_RELEASE_DELAY_MS);
+    });
+    expect(list.textContent).toBe('b,a');
   });
 });
