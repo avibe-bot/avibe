@@ -520,6 +520,112 @@ test.describe('revise-latest motion, working dots, and quick-reply touch guard',
     expect(scrolledState.text).toContain('上翻状态下改写');
   });
 
+  test('A: widening with an unchanged code block clips the code frame at the travelling right edge and leaves no inline transform behind', async ({
+    page,
+  }) => {
+    await openFixture(page, 'reviseLatest=1');
+
+    const codeId = await page.evaluate(() => {
+      const row = window.__scrollLab.arrive({
+        author: 'agent',
+        type: 'result',
+        source: 'agent',
+        text: '简短说明。\n\n```js\nconst ok = 1;\n```',
+        revision: 1,
+      });
+      return row.id;
+    });
+    await page.evaluate(() =>
+      Promise.all(
+        document
+          .getAnimations()
+          .filter((a) => a.effect?.getComputedTiming().iterations !== Infinity)
+          .map((a) => a.finished.catch(() => {})),
+      ),
+    );
+
+    const beforeCodeRight = await page.evaluate((id) => {
+      const row = document.querySelector<HTMLElement>(`[data-message-id="${id}"]`)!;
+      const md = row.querySelector<HTMLElement>('.vr-markdown')!;
+      const codeBlock = md.querySelector<HTMLElement>('.vr-code-block')!;
+      (window as unknown as { __keptCodeBlock?: Element }).__keptCodeBlock = codeBlock;
+      return row.querySelector<HTMLElement>('[data-message-bubble]')!.getBoundingClientRect().right;
+    }, codeId);
+
+    // Widen the bubble by >80 px with a longer first paragraph while the code block stays unchanged.
+    await triggerAndFreezeAnimations(
+      page,
+      (id: string) => {
+        window.__scrollLab.updateRow(id, {
+          text: '这一段改写后明显变宽了很多，用来确认未改动的代码块边框绝不会伸出展开中的气泡右边缘。\n\n```js\nconst ok = 1;\n```',
+          revision: 2,
+          revised_at: new Date().toISOString(),
+        });
+      },
+      codeId,
+    );
+
+    for (const t of [45, 150, 220, 310]) {
+      await seekFrozenAnimations(page, t);
+      const st = await page.evaluate((id) => {
+        const row = document.querySelector<HTMLElement>(`[data-message-id="${id}"]`)!;
+        const bubble = row.querySelector<HTMLElement>('[data-message-bubble]')!;
+        const codeBlock = row.querySelector<HTMLElement>('.vr-code-block')!;
+        const shellBox = document.querySelector<HTMLElement>(
+          `[data-rewrite-shell="${id}"] [data-rewrite-shell-box]`,
+        )!;
+        const r = codeBlock.getBoundingClientRect();
+        const m = /^inset\(([^)]+)\)/.exec(getComputedStyle(codeBlock).clipPath);
+        let visRight = r.right;
+        if (m) {
+          const parts = m[1].trim().split(/\s+/).map((v) => parseFloat(v));
+          const rightInset = parts.length === 1 ? parts[0] : parts[1];
+          if (Number.isFinite(rightInset)) visRight = r.right - rightInset;
+        }
+        return {
+          sameCodeNode: codeBlock === (window as unknown as { __keptCodeBlock?: Element }).__keptCodeBlock,
+          afterBubbleRight: bubble.getBoundingClientRect().right,
+          shellRight: shellBox.getBoundingClientRect().right,
+          codeVisRight: visRight,
+        };
+      }, codeId);
+      expect(st.sameCodeNode).toBe(true);
+      expect(st.afterBubbleRight).toBeGreaterThan(beforeCodeRight + 40);
+      expect(st.codeVisRight).toBeLessThanOrEqual(st.shellRight + 1);
+    }
+
+    // Play to completion and verify zero inline `style.transform` left on column, kept code block, or footer.
+    await page.evaluate(() => {
+      for (const anim of (window as unknown as { __frozenAnims?: Animation[] }).__frozenAnims ?? []) {
+        anim.play();
+      }
+    });
+    await page.evaluate(() =>
+      Promise.all(
+        document
+          .getAnimations()
+          .filter((a) => a.effect?.getComputedTiming().iterations !== Infinity)
+          .map((a) => a.finished.catch(() => {})),
+      ),
+    );
+    const leftover = await page.evaluate((id) => {
+      const row = document.querySelector<HTMLElement>(`[data-message-id="${id}"]`)!;
+      const column = row.parentElement!;
+      const codeBlock = row.querySelector<HTMLElement>('.vr-code-block')!;
+      const timeEl = row.querySelector<HTMLElement>('[data-message-time]');
+      return {
+        columnTransform: column.style.transform,
+        codeTransform: codeBlock.style.transform,
+        timeTransform: timeEl?.style.transform ?? '',
+        shellRemaining: document.querySelector(`[data-rewrite-shell="${id}"]`) !== null,
+      };
+    }, codeId);
+    expect(leftover.columnTransform).toBe('');
+    expect(leftover.codeTransform).toBe('');
+    expect(leftover.timeTransform).toBe('');
+    expect(leftover.shellRemaining).toBe(false);
+  });
+
   test('A: shrink WITH unchanged last paragraph keeps it inside the travelling lower cap; grow WITH file attachment keeps attachment inside bubble; second rewrite mid-swap keeps bubble outline opaque', async ({
     page,
   }) => {

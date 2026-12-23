@@ -202,27 +202,68 @@ function glideOffset(column: HTMLElement): number {
   return transform && transform !== 'none' ? new DOMMatrixReadOnly(transform).m42 : 0;
 }
 
+/** Registered CSS `<length>` custom property (src/index.css) used ONLY for live rewrite swaps
+ *  (`transform: translateY(var(--transcript-rewrite-y, 0px))`) so vertical travel stays on the
+ *  same main-thread frame clock as the empty outline box's width/height without interfering with
+ *  `--transcript-disclose-y` (which uses `translate`). */
+const REWRITE_Y_VAR = '--transcript-rewrite-y';
+const rewriteYAnimOf = new WeakMap<HTMLElement, Animation>();
+
+function animateRewriteY(
+  el: HTMLElement,
+  fromPx: number,
+  options: KeyframeAnimationOptions,
+  cleanups?: Array<() => void>,
+): Animation {
+  const prev = rewriteYAnimOf.get(el);
+  el.style.transform = `translateY(var(${REWRITE_Y_VAR}, 0px))`;
+  const anim = el.animate(
+    [{ [REWRITE_Y_VAR]: `${fromPx}px` }, { [REWRITE_Y_VAR]: '0px' }],
+    options,
+  );
+  rewriteYAnimOf.set(el, anim);
+  prev?.cancel();
+  const clear = () => {
+    if (rewriteYAnimOf.get(el) !== anim) return;
+    rewriteYAnimOf.delete(el);
+    el.style.transform = '';
+  };
+  cleanups?.push(clear);
+  void anim.finished.then(clear, clear);
+  return anim;
+}
+
 /** The column glides from `dy` px off its place back to it; one already gliding goes on from where it is. */
 function glide(
   column: HTMLElement,
   dy: number,
   tokens: Tokens,
-  options?: { timing?: MotionTiming; delay?: number },
+  options?: { timing?: MotionTiming; delay?: number; syncClock?: boolean },
 ): Animation | null {
   const running = column.getAnimations().find((animation) => animation.id === GLIDE);
   const from = dy + (running ? glideOffset(column) : 0);
   running?.cancel();
+  if (running && rewriteYAnimOf.get(column) === running) {
+    rewriteYAnimOf.delete(column);
+    column.style.transform = '';
+  }
   if (Math.abs(from) < 0.5) return null;
   const timing = options?.timing ?? (from < 0 ? tokens.glideDown : tokens.glideUp);
   const delay = options?.delay ?? 0;
-  column.style.willChange = 'transform';
-  const animation = column.animate(
-    [{ transform: `translateY(${from}px)` }, { transform: 'translateY(0px)' }],
-    { ...timing, delay, fill: delay > 0 ? 'backwards' : 'none' },
-  );
+  const animOpts: KeyframeAnimationOptions = { ...timing, delay, fill: delay > 0 ? 'backwards' : 'none' };
+  const animation = options?.syncClock
+    ? animateRewriteY(column, from, animOpts)
+    : (() => {
+        column.style.willChange = 'transform';
+        const anim = column.animate(
+          [{ transform: `translateY(${from}px)` }, { transform: 'translateY(0px)' }],
+          animOpts,
+        );
+        void anim.finished.then(() => { column.style.willChange = ''; }, () => {});
+        return anim;
+      })();
   animation.id = GLIDE;
   trackActiveMotion(column, animation);
-  void animation.finished.then(() => { column.style.willChange = ''; }, () => {});
   return animation;
 }
 
@@ -1564,20 +1605,6 @@ export function useTranscriptMotion({
         const sinceEl = rowEl.querySelector<HTMLElement>('[data-since-line]');
         const timeEl = rowEl.querySelector<HTMLElement>('[data-message-time]');
         const attachmentsEl = rowEl.querySelector<HTMLElement>('[data-message-attachments]');
-        const capturedBubble = bubbleEl ? captureBox(column, colLeft, bubbleEl) : null;
-        if (capturedBubble) {
-          // If a previous swap's travelling outline is mid-flight, start from where its edges ARE.
-          const activeShellBox = column.querySelector<HTMLElement>(
-            `[${REWRITE_SHELL_ATTRIBUTE}="${CSS.escape(id)}"] [data-rewrite-shell-box]`,
-          );
-          if (activeShellBox) {
-            const liveRect = activeShellBox.getBoundingClientRect();
-            if (liveRect.width > 0 && liveRect.height > 0) {
-              capturedBubble.width = liveRect.width;
-              capturedBubble.bottom = capturedBubble.top + liveRect.height;
-            }
-          }
-        }
         beforeRevisions.current.set(id, {
           id,
           revision: prevRev,
@@ -1586,7 +1613,7 @@ export function useTranscriptMotion({
           pinned: pinnedRef.current === true,
           rowTop: rowSpan.top,
           rowBottom: rowSpan.bottom,
-          bubble: capturedBubble,
+          bubble: bubbleEl ? captureBox(column, colLeft, bubbleEl) : null,
           blocks,
           buttons: buttonsEl ? captureBox(column, colLeft, buttonsEl) : null,
           headStampText: rowEl.querySelector('[data-head-stamp]')?.textContent ?? null,
@@ -1848,7 +1875,12 @@ export function useTranscriptMotion({
             shellLayer.setAttribute(REWRITE_SHELL_ATTRIBUTE, id);
             shellLayer.setAttribute('aria-hidden', 'true');
             shellLayer.inert = true;
-            Object.assign(shellLayer.style, { position: 'absolute', inset: '0', pointerEvents: 'none' });
+            Object.assign(shellLayer.style, {
+              position: 'absolute',
+              inset: '0',
+              contain: 'size layout style',
+              pointerEvents: 'none',
+            });
 
             const shell = createEmptyBubbleShell(afterBubbleBox.clone, afterBubbleBox);
             shellLayer.append(shell);
@@ -1995,7 +2027,10 @@ export function useTranscriptMotion({
             }
           }
 
-          // Unchanged end paragraphs (and row footer lines) compensate the glide so they never jump.
+          // Unchanged end paragraphs (and row footer lines) compensate the glide on the same
+          // custom-property clock as the outline box; any kept block (e.g. a full-width code
+          // block) reaching past `rightEdge0` also clips at the travelling right edge when widening.
+          const swapYOpts: KeyframeAnimationOptions = { ...glideTiming, delay: clearAt, fill: 'backwards' };
           for (const keptEl of keptBlocks) {
             const prevBlock = beforeByKey.get(keptEl.dataset.revBlockKey!);
             if (!prevBlock || !canAnimate(keptEl)) continue;
@@ -2003,67 +2038,51 @@ export function useTranscriptMotion({
             const afterRel = layoutBox(column, keptEl).top - afterRowBox.top;
             const dy = beforeRel - afterRel;
             if (Math.abs(dy) >= 0.5) {
-              const anim = keptEl.animate(
-                [{ transform: `translateY(${dy}px)` }, { transform: 'translateY(0px)' }],
-                { ...glideTiming, delay: clearAt, fill: 'backwards' },
-              );
+              const anim = animateRewriteY(keptEl, dy, swapYOpts, cleanups);
+              trackActiveMotion(column, anim);
+              swapAnims.push(anim);
+            }
+            if (rightEdge0 !== null && rightEdge1 !== null) {
+              const kbRight = keptEl.getBoundingClientRect().right - colLeft;
+              if (kbRight > rightEdge0) {
+                swapAnims.push(
+                  keptEl.animate(
+                    [
+                      { clipPath: `inset(-4px ${kbRight - rightEdge0}px -4px -8px)` },
+                      { clipPath: `inset(-4px ${kbRight - rightEdge1}px -4px -8px)` },
+                    ],
+                    swapYOpts,
+                  ),
+                );
+              }
+            }
+          }
+          for (const [node, prevTop] of [
+            [rowEl.querySelector<HTMLElement>('[data-since-line]'), snap.sinceTop],
+            [rowEl.querySelector<HTMLElement>('[data-message-attachments]'), snap.attachmentsTop],
+            [rowEl.querySelector<HTMLElement>('[data-message-time]'), snap.timeTop],
+          ] as const) {
+            if (!node || prevTop === null || !canAnimate(node)) continue;
+            const dy = (prevTop - snap.rowTop) - (layoutBox(column, node).top - afterRowBox.top);
+            if (Math.abs(dy) >= 0.5) {
+              const anim = animateRewriteY(node, dy, swapYOpts, cleanups);
               trackActiveMotion(column, anim);
               swapAnims.push(anim);
             }
           }
-          const sinceEl = rowEl.querySelector<HTMLElement>('[data-since-line]');
-          if (sinceEl && snap.sinceTop !== null && canAnimate(sinceEl)) {
-            const dy = (snap.sinceTop - snap.rowTop) - (layoutBox(column, sinceEl).top - afterRowBox.top);
-            if (Math.abs(dy) >= 0.5) {
-              swapAnims.push(
-                sinceEl.animate(
-                  [{ transform: `translateY(${dy}px)` }, { transform: 'translateY(0px)' }],
-                  { ...glideTiming, delay: clearAt, fill: 'backwards' },
-                ),
-              );
-            }
-          }
-          const attachmentsEl = rowEl.querySelector<HTMLElement>('[data-message-attachments]');
-          if (attachmentsEl && snap.attachmentsTop !== null && canAnimate(attachmentsEl)) {
-            const dy = (snap.attachmentsTop - snap.rowTop) - (layoutBox(column, attachmentsEl).top - afterRowBox.top);
-            if (Math.abs(dy) >= 0.5) {
-              swapAnims.push(
-                attachmentsEl.animate(
-                  [{ transform: `translateY(${dy}px)` }, { transform: 'translateY(0px)' }],
-                  { ...glideTiming, delay: clearAt, fill: 'backwards' },
-                ),
-              );
-            }
-          }
-          const timeEl = rowEl.querySelector<HTMLElement>('[data-message-time]');
-          if (timeEl && snap.timeTop !== null && canAnimate(timeEl)) {
-            const dy = (snap.timeTop - snap.rowTop) - (layoutBox(column, timeEl).top - afterRowBox.top);
-            if (Math.abs(dy) >= 0.5) {
-              swapAnims.push(
-                timeEl.animate(
-                  [{ transform: `translateY(${dy}px)` }, { transform: 'translateY(0px)' }],
-                  { ...glideTiming, delay: clearAt, fill: 'backwards' },
-                ),
-              );
-            }
-          }
 
-          // Conversation glide (440 open, 350 close, move) starting at ~90 ms.
-          // Intentionally not stored in `swapAnims`: a newer glide (e.g. dots leaving or a
-          // new message arriving mid-swap) takes over smoothly from `glideOffset(column)`
-          // without cancelling the rest of the swap or its wash.
+          // Conversation glide (440 open, 350 close, move) starting at ~90 ms on the same
+          // custom-property clock (`syncClock: true`). Intentionally not stored in `swapAnims`
+          // so a newer glide takes over smoothly from `glideOffset(column)` without cancelling the swap.
           if (moved !== 0 && Math.abs(moved) <= el.clientHeight) {
             glides.current.push(now);
             liveRewriteHandledGlide = true;
-            glide(column, moved, tokens, { timing: glideTiming, delay: clearAt });
+            glide(column, moved, tokens, { timing: glideTiming, delay: clearAt, syncClock: true });
           }
           if (Math.abs(deltaRow) >= 0.5) {
             for (const below of itemsBelow(rowEl, viewportBottom(), Math.abs(deltaRow))) {
               if (!canAnimate(below)) continue;
-              const anim = below.animate(
-                [{ transform: `translateY(${-deltaRow}px)` }, { transform: 'translateY(0px)' }],
-                { ...glideTiming, delay: clearAt, fill: 'backwards' },
-              );
+              const anim = animateRewriteY(below, -deltaRow, swapYOpts, cleanups);
               trackActiveMotion(column, anim);
               swapAnims.push(anim);
             }
