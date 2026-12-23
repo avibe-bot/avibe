@@ -118,7 +118,7 @@ async def test_an_8k_route_compacts_instead_of_exhausting(engine, session, tmp_p
     harness.controller.hub_limits = {"context_window": 8_000, "max_output_tokens": None}
     # The first Turn must fit alongside the checkpoint instructions and reserved output;
     # the later Turns supply the pressure. Equal large Turns exercise the drop fallback instead.
-    for size in (650, 1_050, 1_050):
+    for size in (700, 1_150, 1_150):
         await _turn(harness, tokens(size))
     compactions = [row for row in await harness.context_rows() if row.kind == "compaction"]
     assert [row.payload["mode"] for row in compactions] == ["rolling"]
@@ -330,7 +330,7 @@ async def test_refused_checkpoints_are_silent_and_a_context_that_then_cannot_fit
     # Cross the threshold twice while leaving room for each full checkpoint's
     # framing and the real system prompt; the final read must exceed the hard limit.
     # Leave the checkpoint's 3% safety margin on both attempts as well.
-    sizes = iter((9_600, 350, 5_000))
+    sizes = iter((9_960, 350, 5_000))
 
     async def read(arguments, ctx):
         return ToolResult((text(tokens(next(sizes))),))
@@ -574,7 +574,7 @@ async def test_a_threshold_checkpoint_and_an_overflow_roll_through_the_real_loop
     async with httpx.AsyncClient(transport=httpx.MockTransport(gateway)) as client:
         harness = _Harness(engine, tmp_path, "avibe", [], providers=registry_providers(media_loader=None, client=client))
         harness.controller.hub_source_id = "src_threshold01"
-        for turn, body in ((1, tokens(11_000)), (2, tokens(10_700)), (3, "and now?")):
+        for turn, body in ((1, tokens(11_000)), (2, tokens(11_100)), (3, "and now?")):
             phase["turn"] = turn
             await _turn(harness, body)
 

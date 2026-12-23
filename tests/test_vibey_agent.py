@@ -3611,9 +3611,9 @@ def test_on_windows_the_command_tool_is_powershell_with_its_own_rule(finds_rg) -
 
     text = coding_prompt(["read", "powershell", "edit", "write"], builtin_agent=True, rg=finds_rg)
 
-    assert "- powershell: Execute PowerShell commands (Get-ChildItem, Select-String, etc.)" in text
-    assert ("Use powershell for file operations like Get-ChildItem, rg" in text) is finds_rg
-    assert ("Use powershell for file operations like Get-ChildItem, Select-String" in text) is not finds_rg
+    assert "Available tools:" not in text
+    assert ("Use powershell for commands and searches (Get-ChildItem, rg)." in text) is finds_rg
+    assert ("Use powershell for commands and searches (Get-ChildItem, Select-String)." in text) is not finds_rg
     assert text.count(RG_HINT) == int(finds_rg)
     assert "bash" not in text
 
@@ -3638,11 +3638,15 @@ async def test_the_system_prompt_lists_every_tool_the_run_offers(engine, session
 
     await harness.agent.handle_message(harness.request("hi"))
 
-    system = harness.provider.requests[0].system
-    assert all(f"- {name}: " in system for name in ("read", "bash", "edit", "write"))
-    assert "Use edit for precise changes" in system
+    sent = harness.provider.requests[0]
+    system = sent.system
+    # Tools are declared structurally on the request rather than duplicated as a prose bullet list.
+    assert [tool.name for tool in sent.tools] == ["read", "bash", "edit", "write"]
+    assert "Available tools:" not in system
+    assert "Use read to inspect files instead of cat or sed." in system
+    assert "Use write only for new files or complete rewrites." in system
     # Short text between tool calls may never reach the user's transcript (the shared interim threshold).
-    assert "- Only your final reply is reliably shown to the user; put anything the user must see in it" in system
+    assert "- Only your final reply is reliably shown to the user; put anything the user must see in it." in system
     # Response verbosity follows user preference and context, not a hardcoded coding-CLI default.
     assert "Be concise in your responses" not in system
 
@@ -3678,8 +3682,8 @@ async def test_the_bash_rule_names_rg_only_when_the_turns_commands_find_it(
     await harness.agent.handle_message(harness.request("find the TODOs"))
 
     system = harness.provider.requests[0].system
-    assert ("- Use bash for file operations like ls, rg, find" in system) is finds_rg
-    assert ("- Use bash for file operations like ls, grep, find" in system) is not finds_rg
+    assert ("- Use bash for commands and searches (ls, rg, find)." in system) is finds_rg
+    assert ("- Use bash for commands and searches (ls, grep, find)." in system) is not finds_rg
     assert system.count(RG_HINT) == int(finds_rg)
 
 
@@ -3715,9 +3719,8 @@ async def test_the_built_in_agent_knows_it_is_vibey_on_every_turn(engine, sessio
     await harness.agent.handle_message(_as_agent(harness.request("and now?"), vibey))
 
     first, second = (request.system for request in harness.provider.requests)
-    head = first.split("\n\nAvailable tools:", 1)[0]
-    # The owner's wording, stated here rather than read from the constant it checks.
-    assert head.startswith("You are Vibey, the official agent of Avibe, a local-first Agent OS")
+    head = first.split("\n\nGuidelines:", 1)[0]
+    assert head == "You are Vibey, the built-in AI partner of Avibe, a local-first Agent OS on the user's machine."
     assert "expert coding assistant" not in first and f"- {CONCURRENT_CALLS_RULE}" in first
     assert second == first
 
@@ -3737,7 +3740,7 @@ async def test_another_agent_on_the_backend_is_not_told_it_is_vibey(engine, sess
     await harness.agent.handle_message(_as_agent(harness.request("who are you?"), reviewer))
 
     system = harness.provider.requests[0].system
-    head = system.split("\n\nAvailable tools:", 1)[0]
+    head = system.split("\n\nGuidelines:", 1)[0]
     assert head == "You are an agent running inside Avibe, a local-first Agent OS on the user's machine."
     assert "You are Vibey" not in system and "expert coding assistant" not in system
     assert "You are Rex, a careful code reviewer." in system and f"- {CONCURRENT_CALLS_RULE}" in system
@@ -3749,7 +3752,7 @@ async def test_the_instruction_files_enter_between_the_head_and_avibes_sections_
     # C-7: global edits refresh immediately; project edits are read every Turn but
     # stay pending while the conversation cache is warm.
     from config import paths
-    from modules.agents.vibey.prompt import FINAL_REPLY_RULE
+    from modules.agents.vibey.prompt import INSTRUCTIONS_RELOAD_HINT
 
     # The Avibe home holds the state database too, so only the global file's path moves.
     global_path = tmp_path / "avibe-home/AGENTS.md"
@@ -3782,16 +3785,22 @@ async def test_the_instruction_files_enter_between_the_head_and_avibes_sections_
         f'<project_instructions path="{tmp_path / "AGENTS.md"}">\nRun tests under the sandbox.\n'
         "</project_instructions>\n</project_context>"
     )
-    # With no file, the section holds only the rule to look below the cwd.
-    head_end = without.index(FINAL_REPLY_RULE) + len(FINAL_REPLY_RULE)
+    # Product-static Avibe principles precede <project_context> for stronger attention and cross-project caching.
+    principles = prompt_text("agent-working-principles").strip()
+    principles_end = without.index(principles) + len(principles)
     empty = f"\n\n<project_context>\n{subtree}\n</project_context>"
-    assert without[head_end:].startswith(empty)
-    assert first == f"{without[:head_end]}\n\n{section}{without[head_end + len(empty):]}"
+    assert without[principles_end:].startswith(empty)
+    assert first == f"{without[:principles_end]}\n\n{section}{without[principles_end + len(empty):]}"
+    assert first.index(principles) < first.index("<project_context>") < first.index("Avibe is the local-first Agent OS:")
     assert again == first
     assert edited == first and "Never push to master." not in edited
+    assert INSTRUCTIONS_RELOAD_HINT not in first
     rows = await harness.context_rows()
-    last_input = [row.message for row in rows if row.kind == "input"][-1]
+    inputs = [row.message for row in rows if row.kind == "input"]
+    assert all("<instructions_notice>" not in block.text for block in inputs[0].content if block.text)
+    last_input = inputs[-1]
     assert f"instructions: pending {tmp_path / 'AGENTS.md'}@" in last_input.content[0].text
+    assert INSTRUCTIONS_RELOAD_HINT in last_input.content[1].text
     # Diagnostics belong to actual snapshot transitions, not every warm no-op Turn.
     with engine.connect() as conn:
         events = conn.execute(select(agent_events.c.event_type, agent_events.c.content_json).where(
