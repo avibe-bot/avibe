@@ -2615,7 +2615,8 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "With --coalesce-success --actionable-only, keep reporting PR head pushes for "
-            "followers; pass on both --seed-state and the armed waiter so cursor identity matches"
+            "followers; pass on both --seed-state and the armed waiter or the Watch refuses "
+            "the state file"
         ),
     )
     parser.add_argument(

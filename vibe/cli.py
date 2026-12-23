@@ -2465,7 +2465,7 @@ def _watch_add_examples_text() -> str:
           {DEFAULT_RETRY_EXIT_CODE}     waiting (--retry-exit-code): rerun after --retry-delay
           {NO_EVENT_EXIT_CODE}     + stderr '{NO_EVENT_MARKER}': quiet cycle, no turn
           {DONE_EXIT_CODE}     + stderr '{DONE_MARKER}': end --forever (stdout = last report)
-          other  failure (124 = timeout): stop once; retry with backoff in --forever
+          other  failure (124 = timeout): once notifies, stops; --forever retries
         Once ends on 0 or marked {NO_EVENT_EXIT_CODE}; --forever re-arms until marked {DONE_EXIT_CODE}.
         Bare {NO_EVENT_EXIT_CODE}/{DONE_EXIT_CODE} fail; pipes can drop exit/marker. Rapid 0s pause.
 

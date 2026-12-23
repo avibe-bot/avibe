@@ -208,8 +208,8 @@ opts into retrying that code. Exit code `64` + `avibe-watch: no-event` means a q
 **A waiter detects reportable change; the follow-up Agent Run makes the decision.**
 `--coalesce-success` defers known half-successes, while findings, errors, unfamiliar
 reviews, and lifecycle or new/reopened thread changes still reach the Agent (paired
-with `--actionable-only`, pushes and unresolved→resolved threads stay quiet unless
-`--notify-head` is set). The Agent fetches live state and applies exact-head review,
+with `--actionable-only`, pushes and unresolved→resolved threads stay quiet;
+`--notify-head` brings back pushes only). The Agent fetches live state and applies exact-head review,
 CI, and thread gates; a "Completed" row or `Reviewed commit` line alone is not a pass.
 
 Both Actions waiters accept an exact workflow name or `--workflow id:<workflow-id>`.
@@ -312,9 +312,8 @@ an unmerged close reports first and retires once the next quiet poll confirms
 closure, and an unclaimed open head wakes once after 45 minutes if no check or
 review starts (or no Codex review on a PR Codex has reviewed). Followers waiting
 on another writer's push pass `--notify-head` on **both** `--seed-state` and the
-armed waiter (`--coalesce-success --actionable-only --notify-head`), because
-reporting flags belong to cursor ownership and mismatched flags create a
-different cursor. Do not change them on an armed Watch or reseed between rounds;
+armed waiter (`--coalesce-success --actionable-only --notify-head`): if their
+reporting flags differ, the Watch refuses the state file and exits `1`. Do not change them on an armed Watch or reseed between rounds;
 malformed deferred history fails rather than discarding evidence.
 
 The durable Actions snapshot is the notification baseline, not the latest poll.
@@ -523,9 +522,9 @@ winner's claim and stops. Ownership is re-checked before every replacement as we
 because the loser of a microsecond-wide race has already passed the startup check.
 Identity is the repo, the PR, and the options that decide what the watch reports
 (`--actionable-only`, `--coalesce-success`, `--notify-head` in combined quiet mode,
-`--ignore-author`, `--ignore-comment-pattern`, `--include-self-comments`,
-`--new-prs`) — pass the same flags on both `--seed-state` and the armed waiter so
-cursor identity matches. Pacing options such as `--interval` and `--settle`
+`--ignore-author`, `--ignore-comment-pattern`, `--include-self-comments`, `--new-prs`,
+`--workflow`, `--branch`, `--success-conclusion`, `--max-pages`, a non-default
+`--review-stall-minutes`); pass the same ones to `--seed-state` and the armed waiter. Pacing options such as `--interval` and `--settle`
 are not part of it. When `vibe watch` runs the cycle it also names the watch in
 `AVIBE_WATCH_ID`, and the waiter records it as the owner, so even two watches
 configured identically down to the last filter are kept apart; a manual run has no

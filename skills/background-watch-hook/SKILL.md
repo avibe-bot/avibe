@@ -21,13 +21,13 @@ acts. A success candidate is not merge authorization.
 | `65` + `avibe-watch: done` on stderr | End `--forever` cleanly; nonblank stdout is the last report |
 | `124` / other error | `once`/job: notify & stop. `--forever`: retry with 30–300s backoff; notice at 3 failures |
 
-Bare `64`/`65`, missing cwd, and launch errors fail; `0`, marked `64`, or a retry
-code (incl. `124`) resets the streak. A custom `--forever` waiter ends itself with
-`echo 'avibe-watch: done' >&2; exit 65` (stdout holds the final report; avoid piping
-it or merging stderr, which can drop the exit code or marker). Keep logs on stderr
-and cursors on `--forever` waiters; Avibe serializes turns, pauses bursts, and
-bounds cycles with `--timeout` (default 6h; `0` for PR loops) and
-`--lifetime-timeout`. Inspect with `vibe watch <list|show|update|pause|resume|remove>`,
+Bare `64`/`65`, any `65` in `once`, missing cwd, and launch errors fail; `0`, marked
+`64`, or a retry code (incl. `124`) resets the streak. A custom `--forever` waiter
+ends itself with `echo 'Deploy done'; echo 'avibe-watch: done' >&2; exit 65`. Never
+pipe a waiter (`| tee log` makes every exit `0`, a new event) or add `2>&1` (hides the
+marker). Logs go to stderr. `--forever` waiters need a cursor: six events in 60s pause
+the Watch. `--timeout` bounds a cycle (default 6h; `0` for PR loops),
+`--lifetime-timeout` the Watch. Inspect with `vibe watch <list|show|update|pause|resume|remove>`,
 read `vibe watch add --help`, and avoid detached shells.
 
 ## Session targeting
@@ -46,8 +46,8 @@ arm before the watched push/review trigger (for a new PR, right after creating
 it) and keep the same Watch and cursor across rounds.
 
 - `--workflow <exact-name>` (or `id:<workflow-id>` for duplicates) adds
-  exact-head CI from the repo workflow list; repeat per required workflow. Omit
-  `--sha` to follow pushes.
+  exact-head CI; repeat per required workflow. Verify the names: one that matches
+  no workflow stays silent, it is never green. Omit `--sha` to follow pushes.
 - Authenticated watches report merge-queue `ENQUEUED`, `DEQUEUED` (with reason),
   and `MERGED` (with merge commit/ref) across filters and coalescing. Keep the
   Watch through queue checks; only live `MERGED` readback closes out.
@@ -55,12 +55,13 @@ it) and keep the same Watch and cursor across rounds.
   empty envelopes, pushes, and unresolved→resolved threads quiet, while reporting
   findings, CI failures, new/reopened threads, and one same-head success
   candidate. On merge it reports once and retires (`65`); an unmerged close
-  reports first and retires once the next quiet poll confirms closure. If a quiet
-  push goes 45 minutes with no check or review (or no Codex review where Codex
-  wrote before), it wakes once per SHA. Followers awaiting another writer's push
-  pass `--notify-head` on **both** `--seed-state` and the armed waiter
-  (`--coalesce-success --actionable-only --notify-head`), because mismatched
-  flags mean a different cursor identity.
+  reports first and retires once the next quiet poll confirms closure (reopened
+  later: `vibe watch resume <id>`). Without `--notify-head`, an open head with no
+  check or review after 45 minutes (or no Codex review where Codex wrote before)
+  wakes you once per SHA. To hear another writer's pushes, add
+  `--notify-head`. Give the seed and the Watch the same reporting flags
+  (`--coalesce-success --actionable-only --notify-head` on **both**); if they
+  differ, the Watch refuses the state file and fails.
 - `--settle 20` batches review bursts (new CI failures bypass it). A running
   Codex review stuck for `--review-stall-minutes` (default 30, `0` disables)
   reports `Codex review stalled` each window; final gates belong to
@@ -93,8 +94,10 @@ PR #151 has an event. Follow pr-delivery-loop; verify live gates, handle finding
 MSG_END
 ```
 
-After confirming the seeded Watch is live, push or trigger review. Check exactly
-one live Watch per owner/PR/concern at each round's end. The state file stages
+After confirming the seeded Watch is live, push or trigger review. While the
+PR is open, end each round with exactly one live Watch per owner/PR/concern. After
+merge or close do not re-arm; `vibe watch remove <id>` a CI-only, PR-only or custom
+Watch, which may not end itself. The state file stages
 reports until delivery acknowledgement, so an undelivered report may replay;
 never discard it merely to avoid a duplicate.
 
