@@ -891,6 +891,10 @@ export const VersionBadge: React.FC<{
         const fresh = await readCoalescedVersion();
         if (stopped) return;
         lastReadAtRef.current = Date.now();
+        if (cutFollowRef.current && normalizeVersion(fresh.current) !== normalizeVersion(cutFollowRef.current.from)) {
+          cutFollowRef.current = null;
+          setCutConfirming(false);
+        }
         receiveVersion(fresh);
         if (!stopped && cutFollowRef.current) {
           if (Date.now() >= deadline) settleFailed();

@@ -2249,10 +2249,11 @@ describe('Windows pip self-update block contract', () => {
 
       // Subcase 2: a single clear read shared by focus + follow poll (coalesced) counts once,
       // and when the next read reports the new version it reloads cleanly without false-failing.
+      let resolveCoalesced!: (value: typeof base) => void;
       api.getVersion
         .mockResolvedValueOnce({ ...base })
         .mockResolvedValueOnce({ ...running })
-        .mockResolvedValueOnce({ ...base })
+        .mockImplementationOnce(() => new Promise((resolve) => { resolveCoalesced = resolve; }))
         .mockResolvedValueOnce({ ...base, current: '3.2.13', has_update: false, install: null });
       api.doUpgrade.mockRejectedValueOnce(new TypeError('Failed to fetch'));
 
@@ -2261,9 +2262,11 @@ describe('Windows pip self-update block contract', () => {
       fireEvent.click(screen.getByTitle('v3.2.12'));
       fireEvent.click(screen.getByRole('button', { name: i18n.t('update.action.update') }));
       await act(async () => { await Promise.resolve(); });
-      // Focus event right as the follow poll fires coalesces onto the same response object.
-      fireEvent(window, new Event('focus'));
+      // Advance 3 s to start useFollowInstall's poll, then fire focus while that request
+      // is still in flight so both coalesce onto the exact same VersionInfo response object.
       await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
+      fireEvent(window, new Event('focus'));
+      await act(async () => { resolveCoalesced({ ...base }); await Promise.resolve(); });
       expect(screen.getByText(i18n.t('update.status.installing'))).toBeTruthy();
       expect(screen.queryByText(i18n.t('update.failure.install.title'))).toBeNull();
       await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
