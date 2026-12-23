@@ -7842,11 +7842,17 @@ def _topic_list_copy_enabled_sync(*, conn=None, engine=None) -> bool:
         return False
 
 
-async def _topic_list_copy_enabled(*, engine=None) -> bool:
-    """Read the topic-list switch off the event loop for async Web error responses."""
+async def _topic_list_copy_enabled(*, engine=None, session_id: str | None = None) -> bool:
+    """Read the topic-list switch off the event loop for async Web error responses.
+
+    When ``session_id`` is given, Bot sessions (including ones whose Agent was
+    deleted) always stay on shipped copy because a partner's chat is not a topic.
+    """
     from storage import topic_list_setting
 
     try:
+        if session_id is not None and await asyncio.to_thread(_is_bot_session, session_id):
+            return False
         scope = (lambda: _projects_engine().connect()) if engine is None else engine.connect
         return await _session_db(scope, topic_list_setting.enabled)
     except Exception:
@@ -12582,11 +12588,7 @@ def sessions_main():
     except BotError:
         return _main_bot_conflict("builtin_agent_unavailable")
     except (VibeAgentAccessError, workbench_sessions_service.ProjectAccessDeniedError):
-        return _coded_error_response(
-            "project_access_denied",
-            _topic_list_web_t("error.projectAccessDenied", lang, topic_list=_topic_list_copy_enabled_sync()),
-            403,
-        )
+        return _coded_error_response("project_access_denied", t("error.projectAccessDenied", lang), 403)
     except (MainSessionArchivedError, MainSessionInvariantError) as exc:
         return _main_bot_conflict(exc.code)
     return jsonify(
@@ -13441,7 +13443,7 @@ async def sessions_update(session_id: str):
     # ``False``, so the 404s below are unchanged, and every non-archived PATCH pays
     # only one indexed read and keeps its existing preflight ordering.
     if await _session_db(engine.connect, workbench_sessions_service.is_session_archived, session_id):
-        return _session_archived_response(topic_list=await _topic_list_copy_enabled(engine=engine))
+        return _session_archived_response(topic_list=await _topic_list_copy_enabled(engine=engine, session_id=session_id))
     should_check_backend_lock = "agent_backend" in updatable
     requested_backend = updatable.get("agent_backend")
     identity_requested = "agent_id" in updatable or "agent_name" in updatable
@@ -13519,7 +13521,7 @@ async def sessions_update(session_id: str):
         # short-circuit above already answers the common case; this catches a
         # session archived BETWEEN that read and this write, and keeps the service
         # guard authoritative rather than trusting the route's preflight.
-        return _session_archived_response(topic_list=await _topic_list_copy_enabled(engine=engine))
+        return _session_archived_response(topic_list=await _topic_list_copy_enabled(engine=engine, session_id=session_id))
     except workbench_sessions_service.ReservedSessionError as err:
         # The reserved workspace-notifications session refuses modification the
         # same way it refuses archive: a flipped visibility or title would
@@ -13820,14 +13822,14 @@ async def sessions_archive(session_id: str):
             internal_client.InternalServerUnavailable,
             internal_client.InternalServerTimeout,
         ):
-            return _session_archive_unavailable_response(topic_list=await _topic_list_copy_enabled())
+            return _session_archive_unavailable_response(topic_list=await _topic_list_copy_enabled(session_id=session_id))
         except Exception:
             logger.debug(
                 "archive: controller lifecycle failed for %s",
                 session_id,
                 exc_info=True,
             )
-            return _session_archive_unavailable_response(topic_list=await _topic_list_copy_enabled())
+            return _session_archive_unavailable_response(topic_list=await _topic_list_copy_enabled(session_id=session_id))
 
         status_code = archive_result.get("status_code")
         body = archive_result.get("body")
@@ -13849,7 +13851,7 @@ async def sessions_archive(session_id: str):
             or candidate.get("id") != session_id
             or candidate.get("status") != "archived"
         ):
-            return _session_archive_unavailable_response(topic_list=await _topic_list_copy_enabled())
+            return _session_archive_unavailable_response(topic_list=await _topic_list_copy_enabled(session_id=session_id))
         session = candidate
 
     revoked_vault_scopes = session.pop("revoked_vault_grant_scopes", [])
@@ -14922,7 +14924,7 @@ async def sessions_messages_create(session_id: str):
     if session.get("status") == "archived":
         if native_answer:
             return jsonify({"answer": answer.receipt("stale")}), 409
-        return _session_archived_response(topic_list=await _topic_list_copy_enabled(engine=engine))
+        return _session_archived_response(topic_list=await _topic_list_copy_enabled(engine=engine, session_id=session_id))
     if session_is_runtime_owned(session_id=session_id, visibility=session.get("visibility")):
         return _reserved_session_response(RESERVED_SESSION_READ_ONLY_I18N_KEY)
 
@@ -15239,7 +15241,7 @@ async def sessions_messages_create(session_id: str):
     except RetryUnavailable as error:
         return _coded_error_response(error.code, error.code, 409)
     except workbench_sessions_service.SessionArchivedError:
-        return _session_archived_response(topic_list=await _topic_list_copy_enabled(engine=engine))
+        return _session_archived_response(topic_list=await _topic_list_copy_enabled(engine=engine, session_id=session_id))
     except workbench_sessions_service.SessionBackendLockedError as err:
         return _backend_locked_response(err)
     except (ValueError, LookupError) as err:
@@ -15267,7 +15269,7 @@ async def sessions_messages_create(session_id: str):
         # Archived between the pre-flight check and the reservation — stay terminal.
         if native_answer:
             return jsonify({"answer": answer.receipt("stale")}), 409
-        return _session_archived_response(topic_list=await _topic_list_copy_enabled(engine=engine))
+        return _session_archived_response(topic_list=await _topic_list_copy_enabled(engine=engine, session_id=session_id))
     if switched.get("session") is not None:
         from vibe.sse_broker import broker
 
@@ -15536,7 +15538,7 @@ async def sessions_reset(session_id: str):
     except PermissionError as err:
         return _coded_error_response("agent_access_forbidden", str(err), 403)
     if session.get("status") == "archived":
-        return _session_archived_response(topic_list=await _topic_list_copy_enabled())
+        return _session_archived_response(topic_list=await _topic_list_copy_enabled(session_id=session_id))
     try:
         result = await internal_client.reset_bot_conversation(session_id, language=_request_ui_language())
     except internal_client.InternalServerUnavailable:

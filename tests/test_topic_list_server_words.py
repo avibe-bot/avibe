@@ -154,9 +154,22 @@ def test_web_routes_switch_all_seven_server_errors(management_http, monkeypatch,
     def _expect(key: str, *, enabled: bool, **kwargs: str) -> str:
         return i18n_t(f"topicList.{key}" if enabled else key, lang, **kwargs)
 
+    def _coded_body(code: str, message: str, **extra) -> dict:
+        return {
+            "ok": False,
+            "error": {"code": code, "message": message},
+            "code": code,
+            "message": message,
+            **extra,
+        }
+
     # Stub only the external boundaries needed to trigger fork / busy / archive-unavailable / continue-unavailable.
     def _fail_fork(*_args, **_kwargs):
-        raise SessionForkError("source agent unavailable", code=SESSION_AGENT_UNAVAILABLE_CODE)
+        raise SessionForkError(
+            "source agent unavailable",
+            code=SESSION_AGENT_UNAVAILABLE_CODE,
+            details={"source_session_id": live_chat["id"]},
+        )
 
     async def _idle_fork_turn(_sid: str):
         return {"trim_latest_running_turn": False, "native_turn_started": False}
@@ -192,8 +205,11 @@ def test_web_routes_switch_all_seven_server_errors(management_http, monkeypatch,
             payload={"project_id": active_project["id"], "agent_backend": "claude"},
         )
         monkeypatch.setattr(core_sessions, "create_session", real_create)
-        assert res.status_code == 403, res.get_json()
-        assert res.get_json()["message"] == _expect("error.projectAccessDenied", enabled=enabled)
+        assert res.status_code == 403
+        assert res.get_json() == _coded_body(
+            "project_access_denied",
+            _expect("error.projectAccessDenied", enabled=enabled),
+        )
 
         # 2. error.projectArchived
         res = owner(
@@ -201,34 +217,51 @@ def test_web_routes_switch_all_seven_server_errors(management_http, monkeypatch,
             "/api/sessions",
             payload={"project_id": archived_project["id"], "agent_backend": "claude"},
         )
-        assert res.status_code == 409, res.get_json()
-        assert res.get_json()["message"] == _expect("error.projectArchived", enabled=enabled)
+        assert res.status_code == 409
+        assert res.get_json() == _coded_body(
+            "project_archived",
+            _expect("error.projectArchived", enabled=enabled),
+        )
 
         # 3. error.sessionArchived
         res = owner("PATCH", f"/api/sessions/{archived_chat['id']}", payload={"title": "Renamed"})
         assert res.status_code == 409
-        assert res.get_json()["message"] == _expect("error.sessionArchived", enabled=enabled)
-
-        # 4. error.sessionFork.agentUnavailable.message
-        res = owner("POST", f"/api/sessions/{live_chat['id']}/fork", payload={})
-        assert res.status_code == 409
-        assert res.get_json()["message"] == _expect(
-            "error.sessionFork.agentUnavailable.message", enabled=enabled
+        assert res.get_json() == _coded_body(
+            "session_archived",
+            _expect("error.sessionArchived", enabled=enabled),
         )
 
-        # 5. errors.sessionBackendBusy
+        # 4. error.sessionFork.agentUnavailable.message (preserves hint & details)
+        res = owner("POST", f"/api/sessions/{live_chat['id']}/fork", payload={})
+        assert res.status_code == 409
+        assert res.get_json() == _coded_body(
+            SESSION_AGENT_UNAVAILABLE_CODE,
+            _expect("error.sessionFork.agentUnavailable.message", enabled=enabled),
+            hint=i18n_t(f"{SESSION_AGENT_UNAVAILABLE_I18N_KEY}.hint", lang),
+            source_session_id=live_chat["id"],
+        )
+
+        # 5. errors.sessionBackendBusy (preserves current_backend & requested_backend)
         res = owner(
             "PATCH",
             f"/api/sessions/{live_chat['id']}",
             payload={"agent_backend": "codex"},
         )
         assert res.status_code == 409
-        assert res.get_json()["message"] == _expect("errors.sessionBackendBusy", enabled=enabled)
+        assert res.get_json() == _coded_body(
+            "backend_busy",
+            _expect("errors.sessionBackendBusy", enabled=enabled),
+            current_backend="claude",
+            requested_backend="codex",
+        )
 
         # 6. error.sessionArchiveUnavailable
         res = owner("DELETE", f"/api/sessions/{live_chat['id']}")
         assert res.status_code == 503
-        assert res.get_json()["message"] == _expect("error.sessionArchiveUnavailable", enabled=enabled)
+        assert res.get_json() == _coded_body(
+            "session_archive_unavailable",
+            _expect("error.sessionArchiveUnavailable", enabled=enabled),
+        )
 
         # 7. errors.sessionContinueAgentUnavailable
         res = owner(
@@ -236,7 +269,112 @@ def test_web_routes_switch_all_seven_server_errors(management_http, monkeypatch,
             f"/api/sessions/{live_chat['id']}/messages",
             payload={"retry_for": "msg_1", "continue_on_backend": "vibey"},
         )
-        assert res.status_code == 409, res.get_json()
-        assert res.get_json()["message"] == _expect(
-            "errors.sessionContinueAgentUnavailable", enabled=enabled, backend="Vibey"
+        assert res.status_code == 409
+        assert res.get_json() == _coded_body(
+            "continue_agent_unavailable",
+            _expect("errors.sessionContinueAgentUnavailable", enabled=enabled, backend="Vibey"),
         )
+
+
+def test_route_falls_back_to_shipped_copy_when_switch_read_raises(management_http, monkeypatch, tmp_path) -> None:
+    _set_configured_language("zh")
+    monkeypatch.setattr(ui_server, "_request_ui_language", lambda: "zh")
+    owner = management_http("owner")
+
+    active_dir = tmp_path / "active"
+    archived_dir = tmp_path / "archived"
+    active_dir.mkdir()
+    archived_dir.mkdir()
+
+    with get_cached_sqlite_engine().begin() as conn:
+        active_project = projects_service.create_project(conn, str(active_dir))
+        archived_project = projects_service.create_project(conn, str(archived_dir))
+        projects_service.archive_project(conn, archived_project["id"])
+        archived_chat = sessions.create_session(conn, scope_id=active_project["scope_id"], agent_backend="claude")
+        sessions.archive_session(conn, archived_chat["id"])
+
+    def _boom(_conn) -> bool:
+        raise RuntimeError("state_meta unreadable")
+
+    monkeypatch.setattr(topic_list_setting, "enabled", _boom)
+
+    # Async route refusal (PATCH archived session)
+    res_patch = owner("PATCH", f"/api/sessions/{archived_chat['id']}", payload={"title": "Renamed"})
+    assert res_patch.status_code == 409
+    assert res_patch.get_json()["message"] == i18n_t("error.sessionArchived", "zh")
+
+    # Sync route refusal (POST session in archived project)
+    res_post = owner(
+        "POST",
+        "/api/sessions",
+        payload={"project_id": archived_project["id"], "agent_backend": "claude"},
+    )
+    assert res_post.status_code == 409
+    assert res_post.get_json()["message"] == i18n_t("error.projectArchived", "zh")
+
+
+def test_bot_sessions_and_main_bot_keep_shipped_copy_when_switch_is_on(management_http, monkeypatch, tmp_path) -> None:
+    from core.bots import BotService
+    from storage.models import agents
+    from vibe import internal_client
+
+    _set_configured_language("zh")
+    monkeypatch.setattr(ui_server, "_request_ui_language", lambda: "zh")
+    _set_switch(True)
+    owner = management_http("owner")
+
+    active_dir = tmp_path / "active"
+    active_dir.mkdir()
+    with get_cached_sqlite_engine().begin() as conn:
+        active_project = projects_service.create_project(conn, str(active_dir))
+        # A partner whose Agent was deleted: is_bot_session is True, is_reserved_bot_session is False.
+        conn.execute(
+            agents.insert().values(
+                id="agt_deleted_bot",
+                name="bot-helper",
+                normalized_name="bot-helper",
+                backend="vibey",
+                enabled=0,
+                source="user",
+                archived_at="2026-12-23T00:00:00Z",
+                metadata_json=json.dumps({"bot": {"handle": "helper"}}),
+                created_at="2026-12-23T00:00:00Z",
+                updated_at="2026-12-23T00:00:00Z",
+            )
+        )
+        bot_chat = sessions.create_session(
+            conn,
+            scope_id=active_project["scope_id"],
+            agent_backend="vibey",
+            session_id="ses_helper",
+        )
+
+    async def _controller_down(_sid: str):
+        raise internal_client.InternalServerUnavailable("controller down")
+
+    monkeypatch.setattr(internal_client, "archive_session", _controller_down)
+
+    # DELETE on a partner's chat when controller is unavailable keeps shipped copy (never 话题).
+    res_delete = owner("DELETE", f"/api/sessions/{bot_chat['id']}")
+    assert res_delete.status_code == 503
+    assert res_delete.get_json()["message"] == i18n_t("error.sessionArchiveUnavailable", "zh")
+
+    # PATCH on an archived partner's chat keeps shipped copy (never 话题).
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.execute(
+            agent_sessions.update()
+            .where(agent_sessions.c.id == bot_chat["id"])
+            .values(status="archived")
+        )
+    res_patch = owner("PATCH", f"/api/sessions/{bot_chat['id']}", payload={"model": "claude-opus-5-6"})
+    assert res_patch.status_code == 409
+    assert res_patch.get_json()["message"] == i18n_t("error.sessionArchived", "zh")
+
+    # GET /api/sessions/main denial keeps shipped copy (plain t("error.projectAccessDenied", lang)).
+    def _deny_main(*_args, **_kwargs):
+        raise core_sessions.ProjectAccessDeniedError()
+
+    monkeypatch.setattr(BotService, "ensure_main_bot", _deny_main)
+    res_main = owner("GET", "/api/sessions/main")
+    assert res_main.status_code == 403
+    assert res_main.get_json()["message"] == i18n_t("error.projectAccessDenied", "zh")
