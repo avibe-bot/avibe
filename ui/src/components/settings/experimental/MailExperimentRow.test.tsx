@@ -189,10 +189,14 @@ describe('isLoopbackPageHost', () => {
 
 describe('MailExperimentRow — owner-only visibility', () => {
   it.each([
-    { label: 'admin (can_manage_instance=true, is_instance_owner=false)', role: 'admin' as const, provisional: false },
-    { label: 'member', role: 'member' as const, provisional: false },
+    { label: 'non-owner manager/member (can_manage_instance=true, is_instance_owner=false)', role: 'member' as const, provisional: false },
+    { label: 'viewer', role: 'viewer' as const, provisional: false },
     { label: 'provisional owner', role: 'owner' as const, provisional: true },
   ])('hides the row and makes zero mailbox calls for $label', async ({ role, provisional }) => {
+    if (role === 'member') {
+      expect(capabilitiesFor('member').can_manage_instance).toBe(true);
+      expect(capabilitiesFor('member').is_instance_owner).toBe(false);
+    }
     stubSiblingRoutes(() => json(makeState({ enabled: true, line: 'pair' })));
     const { container } = await renderExperimental({ role, remote: true, provisional });
     await screen.findByText('Information cocoon');
@@ -474,8 +478,12 @@ describe('MailExperimentRow — Make a new key', () => {
 
     // Immediate follow-up GET with result: null (even if seen/line changes) retains `unchanged`
     // until the owner acts or leaves the page, keeping backend GET one-shot.
+    const callsBeforeFollowUp = apiFetch.mock.calls.filter(([p]) => p === MAILBOX_PATH).length;
     mailbox = makeState({ enabled: true, line: 'key_gone', seen: 'seen-hash-B', working: false, result: null });
     emitMailStateUpdated();
+    await waitFor(() =>
+      expect(apiFetch.mock.calls.filter(([p]) => p === MAILBOX_PATH).length).toBeGreaterThan(callsBeforeFollowUp),
+    );
     expect(screen.getAllByText('Nothing was changed. Try again later.')).toHaveLength(1);
 
     // Clicking "Make a new key" (owner acts) clears the previous unchanged notice.
