@@ -199,7 +199,7 @@
         "limit": "This conversation has 20 restore points and all are manual. Delete one you don't need, then save again.",
         "busy": "This conversation is busy. Wait for the current turn or operation to finish and try again.",
         "stale_head": "This conversation just changed. Refresh the list and try again.",
-        "archived": "Archived conversations are read-only and can't save, edit, or return to restore points. Restore it from the archive, or start a new conversation.",
+        "archived": "Archived conversations are read-only and can't save, edit, or return to restore points. Start a new topic.",
         "not_vibey": "Restore points are available only for Vibey conversations. Switch to Vibey first."
       }
     },
