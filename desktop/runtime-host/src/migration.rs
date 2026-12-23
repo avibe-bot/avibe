@@ -2528,14 +2528,29 @@ impl TakeoverOps for HostTakeoverOps {
     }
 
     async fn start_script(&self, launcher: &Path, checked_home: &Path) -> ExternalVerbOutcome {
-        run_external_cli_verb(
+        let outcome = run_external_cli_verb(
             launcher.to_path_buf(),
             checked_home.to_path_buf(),
             &["start", "--no-open-browser"],
             true,
             self.external_verb_timeout,
         )
-        .await
+        .await;
+        if outcome == ExternalVerbOutcome::ExitedNonZero {
+            // An older generation deliberately started with `--allow-downgrade`
+            // refuses plain `vibe start` with exit 1; retry once with
+            // `--allow-downgrade` so rollback and journal recovery restore the
+            // exact verified generation that was running before take-over.
+            return run_external_cli_verb(
+                launcher.to_path_buf(),
+                checked_home.to_path_buf(),
+                &["start", "--no-open-browser", "--allow-downgrade"],
+                true,
+                self.external_verb_timeout,
+            )
+            .await;
+        }
+        outcome
     }
 
     async fn service_lock_state(&self, checked_home: &Path) -> LockState {
@@ -4224,7 +4239,8 @@ fn entry_points_declares_vibe_cli(text: &str) -> bool {
             continue;
         }
         if let Some((lhs, rhs)) = trimmed.split_once('=') {
-            if lhs.trim() == "vibe" && rhs.trim().starts_with("vibe.cli:") {
+            let target = rhs.trim();
+            if lhs.trim() == "vibe" && (target.starts_with("vibe.cli:") || target.starts_with("vibe._fast_cli:")) {
                 return true;
             }
         }
@@ -4233,8 +4249,12 @@ fn entry_points_declares_vibe_cli(text: &str) -> bool {
 }
 
 fn script_invokes_vibe_cli(script: &Path) -> bool {
-    read_bounded_utf8(script, MAX_SHEBANG_BYTES)
-        .is_some_and(|text| text.contains("from vibe.cli import") || text.contains("vibe.cli"))
+    read_bounded_utf8(script, MAX_SHEBANG_BYTES).is_some_and(|text| {
+        text.contains("from vibe.cli import")
+            || text.contains("vibe.cli")
+            || text.contains("from vibe._fast_cli import")
+            || text.contains("vibe._fast_cli")
+    })
 }
 
 /// Locates the virtualenv root using the LOGICAL interpreter path (without
@@ -4301,8 +4321,12 @@ fn parse_sh_trampoline(line: &str) -> Option<String> {
 }
 
 fn script_looks_like_avibe(path: &Path) -> bool {
-    read_bounded_utf8(path, MAX_SHEBANG_BYTES)
-        .is_some_and(|text| text.contains("vibe.cli") || text.contains("avibe-os") || text.contains("avibe_os"))
+    read_bounded_utf8(path, MAX_SHEBANG_BYTES).is_some_and(|text| {
+        text.contains("vibe.cli")
+            || text.contains("vibe._fast_cli")
+            || text.contains("avibe-os")
+            || text.contains("avibe_os")
+    })
 }
 
 /// Strictly matches a launcher to one verified generation's exact exported bin
@@ -7850,7 +7874,7 @@ mod tests {
         fs::write(
             &space_vibe,
             format!(
-                "#!/bin/sh\n'''exec' '{}' \"$0\" \"$@\"\nfrom vibe.cli import main\nmain()\n",
+                "#!/bin/sh\n'''exec' '{}' \"$0\" \"$@\"\nfrom vibe._fast_cli import main\nmain()\n",
                 space_py.display()
             ),
         )
@@ -7915,6 +7939,44 @@ mod tests {
         assert_eq!(
             discover_verified_takeover_launcher(&ctx, Some(&record), Some(framework_private_cmd)),
             Err(LauncherVerificationError::LauncherUnverified)
+        );
+
+        // Relative symlink target in `backup.json` resolves against `original_path.parent()`.
+        let rel_backup = root.path().join("rel-backup");
+        fs::create_dir_all(&rel_backup).unwrap();
+        let rel_target = Path::new("../.avibe/runtime/install-generations/gen1/bin/vibe");
+        fs::write(
+            rel_backup.join("backup.json"),
+            serde_json::json!({
+                "schema_version": 1,
+                "original_path": stable_vibe,
+                "installed_trampoline_path": stable_vibe,
+                "is_windows": false,
+                "kind": "symlink",
+                "target": rel_target,
+                "trampoline_sha256": null,
+                "backed_up_at": "2026-12-23T00:00:00Z",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let rel_resolved = crate::trampoline::read_backup_generation_launcher(
+            &rel_backup,
+            &avibe_home.join("runtime/install-generations"),
+            false,
+        )
+        .expect("relative symlink backup target resolves");
+        assert_eq!(fs::canonicalize(&rel_resolved).unwrap(), canonical_gen_vibe);
+        let rel_record = HomeMigrationRecord {
+            launcher_backup_path: Some(rel_backup),
+            ..record.clone()
+        };
+        assert_eq!(
+            discover_verified_takeover_launcher(&ctx, Some(&rel_record), None),
+            Ok(ResolvedTakeoverLauncher::KeepInstalledTrampoline {
+                script_launcher: canonical_gen_vibe.clone(),
+                trampoline_path: stable_vibe.clone(),
+            })
         );
 
         // Windows `\\?\` verbatim canonical prefix and BOM-prefixed absolute generation marker.
@@ -8195,5 +8257,43 @@ mod tests {
         let rec_after_c = store.load_for_home(&home).unwrap();
         assert!(rec_after_c.reoffer_dismissed);
         assert_eq!(rec_after_c.launcher_backup_path, Some(orig_backup));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn start_script_retries_with_allow_downgrade_when_plain_start_refuses() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join(".avibe");
+        fs::create_dir_all(&home).unwrap();
+        let calls_log = root.path().join("calls.log");
+        let stub = root.path().join("vibe");
+        fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \" $* \" in\n  *\" --allow-downgrade \"*) exit 0 ;;\n  *) exit 1 ;;\nesac\n",
+                calls_log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let host = Arc::new(
+            crate::bundled_runtime_host(
+                root.path().join("bundle"),
+                root.path().join("runtime"),
+                root.path().join("backends"),
+                BootstrapLog::disabled(),
+            )
+            .unwrap(),
+        );
+        let ops = HostTakeoverOps::new(host, test_origin(), Some(home.clone())).unwrap();
+        assert_eq!(ops.start_script(&stub, &home).await, ExternalVerbOutcome::Ok);
+        let calls = fs::read_to_string(&calls_log).unwrap();
+        assert_eq!(
+            calls.lines().collect::<Vec<_>>(),
+            vec!["start --no-open-browser", "start --no-open-browser --allow-downgrade"]
+        );
     }
 }

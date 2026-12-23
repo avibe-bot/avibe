@@ -1059,7 +1059,13 @@ pub fn read_backup_generation_launcher(
 ) -> Option<PathBuf> {
     let meta = read_backup_metadata(backup_dir)?;
     match meta.kind {
-        BackupLauncherKind::Symlink { target } => Some(target),
+        BackupLauncherKind::Symlink { target } => {
+            if target.is_absolute() {
+                Some(target)
+            } else {
+                meta.original_path.parent().map(|parent| parent.join(&target))
+            }
+        }
         BackupLauncherKind::File { .. } => {
             let raw = meta
                 .generation_marker_content
