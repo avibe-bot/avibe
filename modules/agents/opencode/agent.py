@@ -3981,6 +3981,12 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         sid = poll_info.opencode_session_id
         try:
             if retry:
+                # Admission holds the Session lock, but a request already
+                # registered can still publish a new poll outside that lock.
+                active = self._active_requests.get(poll_info.base_session_id)
+                if active is not None and not active.done():
+                    self._polls_awaiting_restore.add(sid)
+                    return
                 current = await asyncio.to_thread(self.sessions.get_active_poll, sid)
                 self._pending_poll_deletes.pop(sid, None)
                 if current is None:

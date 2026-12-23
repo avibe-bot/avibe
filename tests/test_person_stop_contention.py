@@ -14,7 +14,7 @@ from core.native_dispatch_phase import mark_backend_dispatch_attempted
 from core.session_turns import DeliveryRequest, Turn
 from modules.agents.service import AgentService
 from storage import message_deliveries as store, quota_continuations as quota
-from storage.models import state_meta
+from storage.models import agent_sessions, state_meta
 from tests.test_im_stop_response import invoke_im_stop
 from tests.test_quota_continuation import SID, _claim, _cut, _observe, _web_stop
 from tests.test_session_delivery_fsm import _activate, _context, _fsm_schema_template, managers  # noqa: F401
@@ -472,6 +472,54 @@ async def test_early_replacement_fault_cannot_roll_back_terminal(managers, monke
     result = await manager._terminalize_durable_turn_async(tid, "canceled", settled_by="stopped")
     assert result["changed"] and result["successor_turn_id"] == before["control_successor_turn_id"]
     assert caplog.messages.count(f"Could not apply early Stop control for Turn={tid}") == 1
+
+
+@pytest.mark.parametrize("held", [False, True])
+@pytest.mark.parametrize("successor", [False, True])
+async def test_quota_cut_during_probe_still_retires_its_wait(managers, monkeypatch, held, successor):
+    manager, _, engine, other, _ = managers
+    tid, _ = await _activate(manager)
+    wait = next_tid = None
+    probe = manager._probe_stop_writer
+    with other.connect() as lock:
+        async def handoff():
+            nonlocal wait, next_tid
+            _cut(manager, tid)
+            wait = _observe(manager)
+            if successor:
+                next_tid, _ = await _activate(manager, text="successor")
+            if held:
+                lock.exec_driver_sql("BEGIN IMMEDIATE")
+                asyncio.get_running_loop().call_later(0.25, lock.rollback)
+            await probe()
+
+        monkeypatch.setattr(manager, "_probe_stop_writer", handoff)
+        result = await asyncio.wait_for(manager.cancel(SID, person_stop=True), 2)
+    assert result["status"] == ("stale_released" if successor else "canceled")
+    with engine.connect() as conn:
+        assert store.get_delivery(conn, wait.delivery_id)["state"] == "retired"
+        if successor:
+            assert store.active_turn(conn, SID)["id"] == next_tid
+            assert not store.get_turn(conn, next_tid)["control_mode"]
+    assert not _claim(manager, wait)
+    manager.controller.command_handler.handle_stop.assert_not_awaited()
+
+
+async def test_idle_after_probe_repairs_running_projection_and_answers_not_in_flight(managers, monkeypatch):
+    manager, _, engine, _, _ = managers
+    tid, _ = await _activate(manager)
+
+    async def finish():
+        await manager._terminalize_durable_turn_async(tid, "completed")
+        with engine.begin() as conn:
+            conn.execute(agent_sessions.update().where(agent_sessions.c.id == SID).values(agent_status="running"))
+
+    monkeypatch.setattr(manager, "_probe_stop_writer", finish)
+    result = await manager.cancel(SID, person_stop=True)
+    assert result == {"ok": False, "code": "not_in_flight", "session_id": SID, "recovered_agent_status": True}
+    with engine.connect() as conn:
+        assert not manager._projected_running(conn, SID)
+    manager.controller.command_handler.handle_stop.assert_not_awaited()
 
 
 async def test_changed_owner_during_probe_does_not_wait_or_signal(managers, monkeypatch):

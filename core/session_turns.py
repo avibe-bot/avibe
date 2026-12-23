@@ -14847,14 +14847,22 @@ class SessionTurnManager:
                 return None  # a failed probe isn't evidence of contention
             with self._sqlite_engine().connect() as conn:
                 owner = delivery_store.active_turn(conn, session_id)
-                if not owner or owner["id"] != tid or owner["start_attempt_id"] != original["start_attempt_id"]:
-                    return "stale_released"
-                if free or owner["control_state"] in {"interrupting", "waiting_terminal", "reconciling"}:
+                if not owner:
+                    return None  # ordinary idle Stop retires any wait and repairs stale running status
+                changed = owner["id"] != tid or owner["start_attempt_id"] != original["start_attempt_id"]
+                if not changed and (
+                    free or owner["control_state"] in {"interrupting", "waiting_terminal", "reconciling"}
+                ):
                     return None
                 try:
                     wait = quota.pending(conn, session_id)
                 except Exception:
                     return None  # ordinary cancellation handles an unknown wait
+            wait_id = wait["id"] if wait and wait["state"] == "queued" else None
+            target = _EarlyStop(tid, original["start_attempt_id"], wait_id)
+            if changed:
+                # Retire only this wait. Never signal the new owner.
+                return target if target.wait_id else "stale_released"
             turn, context, _ = self._interrupt_target(session_id, tid)
             if context is None or (turn and (turn.finishing or backend_dispatch_attempted(context) is not True)):
                 return None
@@ -14864,7 +14872,6 @@ class SessionTurnManager:
             if key and token and callable(getattr(service, "runtime_turn_is_current", None)):
                 if (turn or service.runtime_turn_active(key)) and not service.runtime_turn_is_current(key, token):
                     return None
-            target = _EarlyStop(tid, owner["start_attempt_id"], wait["id"] if wait and wait["state"] == "queued" else None)
             stopped, _ = await self._signal_interrupt(session_id, turn, context)
             if not stopped:
                 # The ordinary call needs fresh evidence, never an earlier
@@ -14875,7 +14882,9 @@ class SessionTurnManager:
                 if target.wait_id:
                     self._early_stop_waits[target.wait_id] = tid
                 target.task = asyncio.create_task(self._record_early_stop(session_id, target), name=f"stop:{tid}")
-            return target
+        if not stopped:
+            await self._wait_for_stop_writer(target, accepted=False)
+        return target
 
     async def cancel(
         self,
@@ -14899,11 +14908,8 @@ class SessionTurnManager:
             if target == "stale_released":
                 return {"ok": True, "session_id": session_id, "status": target}
             _pinned = target
-            if _pinned:
-                if not _pinned.task:
-                    await self._wait_for_stop_writer(_pinned, accepted=False)
-                if _pinned.task or _pinned.turn_id in self._early_stops:
-                    return {"ok": True, "session_id": session_id, "status": "cancel_requested", "interrupt_accepted": True}
+            if _pinned and (_pinned.task or _pinned.turn_id in self._early_stops):
+                return {"ok": True, "session_id": session_id, "status": "cancel_requested", "interrupt_accepted": True}
         await self._join_session_delivery_admission(session_id)
         await self._join_session_native_start(session_id)
         await self._join_session_terminal(session_id)
