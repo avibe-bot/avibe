@@ -53,7 +53,8 @@ export const InstanceAuthorizationProvider = ({
           const nextOwner = !next.remote
             ? (next.capabilities ?? OWNER_INSTANCE_CAPABILITIES).is_instance_owner === true
             : next.authenticated && next.authorization_state === 'current' && next.capabilities.is_instance_owner === true;
-          setMailboxOverride({ forSession: session, value: nextOwner && next.mailbox === true });
+          const nextMailbox = 'mailbox' in next && next.mailbox === true;
+          setMailboxOverride({ forSession: session, value: nextOwner && nextMailbox });
         },
         () => undefined,
       );
@@ -67,9 +68,10 @@ export const InstanceAuthorizationProvider = ({
     };
   }, [api, isOwner, provisional, session]);
 
+  const sessionMailbox = 'mailbox' in session && session.mailbox === true;
   const effectiveMailbox = mailboxOverride?.forSession === session
     ? mailboxOverride.value
-    : (session.mailbox === true && isOwner);
+    : (sessionMailbox && isOwner);
 
   const value = useMemo<InstanceAuthorizationValue>(() => {
     if (!session.remote) {

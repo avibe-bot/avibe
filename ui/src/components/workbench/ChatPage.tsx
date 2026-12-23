@@ -4630,10 +4630,6 @@ export const ChatPage: React.FC = () => {
       : EMPTY_MAIL_CHECKS),
     [allMailChecks, mailChecksEnabled, readOnly, sessionId],
   );
-  const openSessionMailChecks = useMemo<MailCheckCard[]>(
-    () => (sessionMailChecks.length === 0 ? EMPTY_MAIL_CHECKS : sessionMailChecks.filter((card) => card.state === 'open')),
-    [sessionMailChecks],
-  );
   const focusMailCheck = useCallback((check: MailCheckCard): boolean => {
     const root = transcriptScrollRef.current;
     if (!root) return false;
