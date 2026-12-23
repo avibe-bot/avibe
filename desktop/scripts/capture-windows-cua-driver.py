@@ -227,8 +227,10 @@ def main() -> None:
             if not isinstance(actual_tools, list):
                 raise RuntimeError("desktop-control mcp-wire did not return a tools array")
             by_name = {tool["name"]: tool for tool in actual_tools if isinstance(tool, dict) and "name" in tool}
-            if len(by_name) != len(actual_tools) or any(
-                by_name.get(tool["name"]) != tool for tool in expected_tools
+            if (
+                len(by_name) != len(actual_tools)
+                or len(by_name) != len(expected_tools)
+                or any(by_name.get(tool["name"]) != tool for tool in expected_tools)
             ):
                 raise RuntimeError(
                     "Windows desktop-control mcp-wire metadata does not match the pinned snapshot"

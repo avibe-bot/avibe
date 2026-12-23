@@ -64,6 +64,7 @@ $tests = @(
     @{ Package = 'platform-windows'; Selector = 'tools::desktop_admission::tests::pixel_mapping_handles_negative_origins_and_mixed_dpi_scales' },
     @{ Package = 'platform-windows'; Selector = 'tools::desktop_admission::tests::z_order_attribution_returns_topmost_window_and_detects_drift' },
     @{ Package = 'platform-windows'; Selector = 'tools::desktop_admission::tests::avibe_window_and_page_blanking_distinguish_avibe_from_ordinary_apps' },
+    @{ Package = 'platform-windows'; Selector = 'tools::desktop_admission::tests::uia8_supports_bounded_connection_and_transaction_timeouts' },
     @{ Package = 'platform-windows'; Selector = 'tools::desktop_frame::tests::desktop_capture_blanks_avibe_windows_and_preserves_negative_controls' },
     @{ Package = 'platform-windows'; Selector = 'tools::desktop_control::tests::policy_file_enforces_owner_dacl_revision_and_config_stamp' },
     @{ Package = 'platform-windows'; Selector = 'tools::desktop_control::tests::drag_guard_always_releases_mouse_button_on_normal_interrupted_error_and_panic' },

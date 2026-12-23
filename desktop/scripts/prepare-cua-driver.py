@@ -548,7 +548,11 @@ def verify_windows_desktop_control_contract(binary: Path) -> None:
                 WINDOWS_DESKTOP_CONTROL_SNAPSHOT.read_text(encoding="utf-8")
             )["tools"]
             by_name = {tool["name"]: tool for tool in actual}
-            if len(by_name) != len(actual) or any(by_name.get(tool["name"]) != tool for tool in expected):
+            if (
+                len(by_name) != len(actual)
+                or len(by_name) != len(expected)
+                or any(by_name.get(tool["name"]) != tool for tool in expected)
+            ):
                 raise ValueError("tool definitions differ")
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
             raise ValueError(

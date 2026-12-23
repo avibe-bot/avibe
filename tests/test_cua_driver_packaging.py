@@ -431,6 +431,11 @@ def test_windows_desktop_control_contract_checks_hosted_metadata_without_running
 
     monkeypatch.setattr(_SCRIPT["subprocess"], "check_output", output)
     _SCRIPT["verify_windows_desktop_control_contract"](tmp_path / "cua-driver.exe")
+    # Extra unapproved tools advertised on the wire must fail closed.
+    snapshot["tools"].append({"name": "unexpected_extra_tool"})
+    with pytest.raises(ValueError, match="Windows desktop control profile"):
+        _SCRIPT["verify_windows_desktop_control_contract"](tmp_path / "cua-driver.exe")
+    snapshot["tools"].pop()
     snapshot["tools"][-1]["capabilities"].remove("input.pointer.drag")
     with pytest.raises(ValueError, match="Windows desktop control profile"):
         _SCRIPT["verify_windows_desktop_control_contract"](tmp_path / "cua-driver.exe")

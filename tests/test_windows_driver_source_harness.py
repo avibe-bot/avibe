@@ -174,7 +174,7 @@ def test_driver_workflow_receives_actionlint_validation():
 
 @pytest.mark.parametrize('fault', [None, 'missing-leg', 'sha', 'run', 'attempt', 'source', 'duplicate', 'missing-case',
                                    'missing-refusal', 'missing-verdict', 'failed-refusal', 'exe', 'capture', 'changed-receipt',
-                                   'dc-patch', 'dc-unverified', 'dc-policy', 'dc-snapshot', 'dc-wire'])
+                                   'dc-patch', 'dc-missing', 'dc-unverified', 'dc-policy', 'dc-snapshot', 'dc-wire'])
 def test_receipt_index_binds_candidate_binary_and_native_results(tmp_path, fault):
     binder = runpy.run_path(str(ROOT / 'desktop/scripts/windows_driver_evidence.py'))
     sha = 'b' * 40
@@ -199,9 +199,10 @@ def test_receipt_index_binds_candidate_binary_and_native_results(tmp_path, fault
     }
     common = dict(schema_version=1, avibe_head=sha, source_commit='upstream', source_archive='source.tgz',
                   source_archive_sha256='archive hash', patch_0001={}, patch_0002={},
-                  patch_0007={'sha256': '7' * 64}, desktop_control_profile=dc_profile, ordinary_profile={})
+                  patch_0007={} if fault == 'dc-missing' else {'sha256': '7' * 64},
+                  desktop_control_profile=dc_profile, ordinary_profile={})
     verdict = {'binary_sha256': digest, 'verdict': 'FAIL' if fault == 'failed-refusal' else 'PASS'}
-    dp = dict(common, expected_test_count=25, test_binaries=['core', 'platform'])
+    dp = dict(common, expected_test_count=26, test_binaries=['core', 'platform'])
     rp = dict(common, expected_test_count=0, test_binaries=[], production_binary_sha256=digest,
               production_capture={}, native_refusal_transport=verdict)
     write = binder['write']
@@ -211,7 +212,7 @@ def test_receipt_index_binds_candidate_binary_and_native_results(tmp_path, fault
     (release / 'production/cua-driver.exe.sha256').write_text(digest)
     write(release / 'production/capture.json', {
         'binary_sha256': 'wrong' if fault == 'capture' else digest,
-        'patch_0007_sha256': 'wrong' if fault == 'dc-patch' else '7' * 64,
+        **({} if fault == 'dc-missing' else {'patch_0007_sha256': 'wrong' if fault == 'dc-patch' else '7' * 64}),
         'desktop_control_wire_verified': False if fault == 'dc-unverified' else True,
         'desktop_control_policy_sha256': 'wrong' if fault == 'dc-policy' else '1' * 64,
         'desktop_control_snapshot_sha256': 'wrong' if fault == 'dc-snapshot' else '2' * 64,
@@ -225,7 +226,7 @@ def test_receipt_index_binds_candidate_binary_and_native_results(tmp_path, fault
 
     if fault != 'missing-refusal':
         junit(transport / 'junit.xml', 'protected-window-daemon-core-sdk-and-positive-readback')
-    for i in range(24 if fault == 'missing-case' else 25):
+    for i in range(25 if fault == 'missing-case' else 26):
         junit(debug / f'junit-case{i}.xml', f'case{0 if fault == "duplicate" else i}')
     junit(debug / binder['GUARD'], 'expected-test-count-and-no-skip-guard')
     receipts = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in debug.glob('junit-*.xml')}
@@ -245,7 +246,8 @@ def test_receipt_index_binds_candidate_binary_and_native_results(tmp_path, fault
             'missing-case': 'Missing or extra native receipts', 'missing-refusal': 'junit.xml',
             'missing-verdict': 'verdict.json', 'failed-refusal': 'source refusal verdict',
             'exe': 'Production binary digest', 'capture': 'Production binary digest', 'changed-receipt': 'file hash',
-            'dc-patch': 'desktop-control capture profile', 'dc-unverified': 'desktop-control capture profile',
+            'dc-patch': 'desktop-control capture profile', 'dc-missing': 'desktop-control capture profile',
+            'dc-unverified': 'desktop-control capture profile',
             'dc-policy': 'desktop-control capture profile', 'dc-snapshot': 'desktop-control capture profile',
             'dc-wire': 'desktop-control capture profile',
         }
@@ -260,7 +262,7 @@ def test_receipt_index_binds_candidate_binary_and_native_results(tmp_path, fault
             'candidate_sha': sha, 'production_binary_sha256': digest, 'junit_sha256': receipts,
         }
         assert json.loads((out / 'provenance.json').read_text()) == {
-            **rp, 'expected_test_count': 25, 'test_binaries': dp['test_binaries'],
+            **rp, 'expected_test_count': 26, 'test_binaries': dp['test_binaries'],
         }
         assert (out / 'production/cua-driver.exe').read_bytes() == binary and not (out / 'leg.json').exists()
 

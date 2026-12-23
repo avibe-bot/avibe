@@ -252,9 +252,9 @@ adjacent `desktop-input-audit.jsonl` files are opened with
 current-user SID ownership, and a non-null owner-only DACL.
 
 Hosted `windows-driver` CI compiles and runs all 13 existing ordinary-user
-security tests plus 12 Windows desktop-control native tests (25 total) under
-the disposable ordinary-user account and verifies the hosted `mcp-wire` tool
-contract against `desktop-control/tools-windows-v0.31.0.json`. Interactive
+security tests plus 13 Windows desktop-control native tests (26 total) under
+the disposable ordinary-user account and verifies the hosted `mcp-wire` exact
+tool contract against `desktop-control/tools-windows-v0.31.0.json`. Interactive
 multi-monitor capture, live browser UIA URL reading, and live drag delivery
 remain Phase 2 interactive GUI acceptance items.
 

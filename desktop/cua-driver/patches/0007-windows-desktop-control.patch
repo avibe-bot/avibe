@@ -251,10 +251,10 @@ index d1f2a44..0f87877 100644
      // for A-Z and 0-9. Resolve the documented alphanumeric vocabulary
 diff --git a/libs/cua-driver/rust/crates/platform-windows/src/tools/desktop_admission.rs b/libs/cua-driver/rust/crates/platform-windows/src/tools/desktop_admission.rs
 new file mode 100644
-index 0000000..ebd9ae1
+index 0000000..48c7919
 --- /dev/null
 +++ b/libs/cua-driver/rust/crates/platform-windows/src/tools/desktop_admission.rs
-@@ -0,0 +1,677 @@
+@@ -0,0 +1,717 @@
 +//! Capture-side admission and target attribution for Windows desktop control.
 +//!
 +//! This module creates no input events. Capture blanks Avibe's own native
@@ -659,7 +659,7 @@ index 0000000..ebd9ae1
 +        COINIT_MULTITHREADED,
 +    };
 +    use windows::Win32::UI::Accessibility::{
-+        CUIAutomation, IUIAutomation, IUIAutomation2, IUIAutomationValuePattern,
++        CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationValuePattern,
 +        TreeScope_Descendants, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId,
 +        UIA_ValuePatternId,
 +    };
@@ -682,14 +682,23 @@ index 0000000..ebd9ae1
 +    }
 +    let _com_guard = ComGuard(com_initialized);
 +
-+    let Ok(uia): Result<IUIAutomation, _> = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
-+    else {
-+        return Vec::new();
-+    };
-+    if let Ok(uia2) = uia.cast::<IUIAutomation2>() {
-+        let _ = uia2.SetConnectionTimeout(timeout_ms);
-+        let _ = uia2.SetTransactionTimeout(timeout_ms);
-+    }
++    // Only CUIAutomation8 implements IUIAutomation2 (CUIAutomation is the legacy
++    // Windows 7 class and returns E_NOINTERFACE for IUIAutomation2).
++    let uia: IUIAutomation =
++        match CoCreateInstance::<_, IUIAutomation2>(&CUIAutomation8, None, CLSCTX_INPROC_SERVER) {
++            Ok(uia2) => {
++                let _ = uia2.SetConnectionTimeout(timeout_ms);
++                let _ = uia2.SetTransactionTimeout(timeout_ms);
++                match uia2.cast::<IUIAutomation>() {
++                    Ok(base) => base,
++                    Err(_) => return Vec::new(),
++                }
++            }
++            Err(_) => match CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) {
++                Ok(legacy) => legacy,
++                Err(_) => return Vec::new(),
++            },
++        };
 +    let Ok(root) = uia.ElementFromHandle(HWND(hwnd as *mut _)) else {
 +        return Vec::new();
 +    };
@@ -931,13 +940,44 @@ index 0000000..ebd9ae1
 +        ));
 +        assert!(!any_avibe_page(&[], &[5123], &[]));
 +    }
++
++    #[test]
++    fn uia8_supports_bounded_connection_and_transaction_timeouts() {
++        use windows::Win32::System::Com::{
++            CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
++            COINIT_MULTITHREADED,
++        };
++        use windows::Win32::UI::Accessibility::{CUIAutomation8, IUIAutomation2};
++
++        unsafe {
++            let com_initialized = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
++            struct ComGuard(bool);
++            impl Drop for ComGuard {
++                fn drop(&mut self) {
++                    if self.0 {
++                        unsafe { CoUninitialize() };
++                    }
++                }
++            }
++            let _guard = ComGuard(com_initialized);
++            let uia2: IUIAutomation2 =
++                CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
++                    .expect("CUIAutomation8 must implement IUIAutomation2");
++            uia2.SetConnectionTimeout(250)
++                .expect("SetConnectionTimeout should succeed on IUIAutomation2");
++            uia2.SetTransactionTimeout(250)
++                .expect("SetTransactionTimeout should succeed on IUIAutomation2");
++            assert_eq!(uia2.ConnectionTimeout().unwrap(), 250);
++            assert_eq!(uia2.TransactionTimeout().unwrap(), 250);
++        }
++    }
 +}
 diff --git a/libs/cua-driver/rust/crates/platform-windows/src/tools/desktop_control.rs b/libs/cua-driver/rust/crates/platform-windows/src/tools/desktop_control.rs
 new file mode 100644
-index 0000000..cbe810f
+index 0000000..41b0d78
 --- /dev/null
 +++ b/libs/cua-driver/rust/crates/platform-windows/src/tools/desktop_control.rs
-@@ -0,0 +1,1765 @@
+@@ -0,0 +1,1875 @@
 +//! Guarded Windows full-desktop observation and input tools for Avibe.
 +//!
 +//! Registration is gated on embedded mode, a managed policy ceiling listing
@@ -981,10 +1021,8 @@ index 0000000..cbe810f
 +struct DesktopPolicy {
 +    enabled: bool,
 +    revision: String,
-+    #[serde(default)]
-+    configuration_path: Option<PathBuf>,
-+    #[serde(default)]
-+    configuration_stamp: Option<ConfigStamp>,
++    configuration_path: PathBuf,
++    configuration_stamp: ConfigStamp,
 +    protected_local_ports: Vec<u16>,
 +    protected_origins: Vec<String>,
 +}
@@ -1306,6 +1344,9 @@ index 0000000..cbe810f
 +        }
 +        let policy: Self = serde_json::from_slice(&data).map_err(|_| Refusal::DesktopDisabled)?;
 +        if !policy.enabled
++            || !policy.configuration_path.is_absolute()
++            || windows_config_stamp(&policy.configuration_path).map_err(disabled)?
++                != policy.configuration_stamp
 +            || policy.revision.is_empty()
 +            || policy.revision.len() > 128
 +            || policy.protected_local_ports.is_empty()
@@ -1318,17 +1359,6 @@ index 0000000..cbe810f
 +            })
 +        {
 +            return Err(Refusal::DesktopDisabled);
-+        }
-+        match (&policy.configuration_path, policy.configuration_stamp) {
-+            (None, None) => {}
-+            (Some(cfg_path), Some(expected)) => {
-+                if !cfg_path.is_absolute()
-+                    || windows_config_stamp(cfg_path).map_err(disabled)? != expected
-+                {
-+                    return Err(Refusal::DesktopDisabled);
-+                }
-+            }
-+            _ => return Err(Refusal::DesktopDisabled),
 +        }
 +        Ok(policy)
 +    }
@@ -1654,6 +1684,18 @@ index 0000000..cbe810f
 +        let Some((id, action)) = input else {
 +            return Self::observe(&mut frames, &session, policy_path);
 +        };
++        // Fail closed on runtime token, desktop availability, and disabled
++        // policy before consulting stored frames so missing/expired frames
++        // never mask those terminal refusals as `desktop_target_changed`.
++        if let Err(err) = crate::security::ensure_driver_token_allowed() {
++            return refusal(admission::map_security_error(&err));
++        }
++        if !crate::diagnostics::desktop_state().action_desktop_is_available() {
++            return refusal(Refusal::DesktopUnavailable);
++        }
++        if let Err(reason) = DesktopPolicy::read(policy_path) {
++            return refusal(reason);
++        }
 +        let status = match frames.remove(&session) {
 +            Some(frame) if frame.id == id && frame.expires > Instant::now() => {
 +                dispatch(&session, &frame, action, policy_path)
@@ -1678,6 +1720,26 @@ index 0000000..cbe810f
 +                            "dispatched": if interrupted { None } else { Some(false) },
 +                        });
 +                    }
++                    return fresh;
++                }
++                // Preserve terminal runtime/desktop/policy refusals rather
++                // than masking them as `desktop_target_changed` when no input
++                // was dispatched.
++                if !interrupted
++                    && fresh
++                        .structured_content
++                        .as_ref()
++                        .and_then(|v| v.get("code"))
++                        .and_then(Value::as_str)
++                        .is_some_and(|code| {
++                            matches!(
++                                code,
++                                "administrator_runtime_refused"
++                                    | "desktop_unavailable"
++                                    | "desktop_mode_disabled"
++                            )
++                        })
++                {
 +                    return fresh;
 +                }
 +                refusal_with_dispatch(
@@ -1755,6 +1817,41 @@ index 0000000..cbe810f
 +            )
 +        })
 +        .collect()
++}
++
++/// Focused-window revalidation for subsequent characters of an in-flight
++/// `type` action. Tolerates expected in-place document title changes (such as
++/// unsaved-document markers like `*Untitled - Notepad`) while strictly
++/// enforcing display layout, window handle/PID/layer/process identity, and
++/// live focus.
++fn checked_typing_continuation<'a>(seen: &Scene, live: &'a Scene) -> Result<&'a Window, Refusal> {
++    if seen.displays != live.displays {
++        return Err(Refusal::TargetChanged);
++    }
++    match (seen.focused(), live.focused()) {
++        (Some(observed), Some(current))
++            if observed.pid == current.pid
++                && observed.window_id == current.window_id
++                && observed.layer == current.layer
++                && observed.app_name == current.app_name
++                && observed.process_image == current.process_image =>
++        {
++            Ok(current)
++        }
++        (None, None) => Err(Refusal::TargetUnverified),
++        _ => Err(Refusal::TargetChanged),
++    }
++}
++
++fn verify_live_typing_continuation(frame: &Frame, policy_path: &Path) -> Result<(), Refusal> {
++    verify_policy_and_runtime(frame, policy_path)?;
++    let live = Scene::read().map_err(|_| Refusal::DesktopSceneUnavailable)?;
++    let target = checked_typing_continuation(&frame.scene, &live)?;
++    if let Err(err) = crate::security::ensure_window_target_allowed(target.window_id) {
++        return Err(admission::map_security_error(&err));
++    }
++    verify_policy_and_runtime(frame, policy_path)?;
++    Ok(())
 +}
 +
 +fn verify_policy_and_runtime(frame: &Frame, policy_path: &Path) -> Result<(), Refusal> {
@@ -2032,13 +2129,14 @@ index 0000000..cbe810f
 +                    prev_was_cr = false;
 +                    continue;
 +                }
-+                verify_live_targets(frame, &points, policy_path).map_err(|reason| {
-+                    if index == 0 {
-+                        DispatchError::Refused(reason)
-+                    } else {
-+                        DispatchError::Interrupted(reason)
-+                    }
-+                })?;
++                if index == 0 {
++                    verify_live_targets(frame, &points, policy_path)
++                        .map(|_| ())
++                        .map_err(DispatchError::Refused)?;
++                } else {
++                    verify_live_typing_continuation(frame, policy_path)
++                        .map_err(DispatchError::Interrupted)?;
++                }
 +                if matches!(ch, '\n' | '\r') {
 +                    prev_was_cr = ch == '\r';
 +                    let events = [
@@ -2408,6 +2506,19 @@ index 0000000..cbe810f
 +        write_owner_private_file(&policy_path, revised.to_string().as_bytes());
 +        assert!(DesktopPolicy::read(&policy_path).is_ok());
 +
++        // Omitting configuration_path or configuration_stamp must fail closed.
++        let unbound = json!({
++            "enabled": true,
++            "revision": "rev-unbound",
++            "protected_local_ports": [5123],
++            "protected_origins": [],
++        });
++        write_owner_private_file(&policy_path, unbound.to_string().as_bytes());
++        assert_eq!(
++            DesktopPolicy::read(&policy_path),
++            Err(Refusal::DesktopDisabled)
++        );
++
 +        // A file readable by Everyone MUST fail closed.
 +        let world_policy = dir.path().join("world-policy.json");
 +        write_world_readable_file(&world_policy, revised.to_string().as_bytes());
@@ -2607,6 +2718,25 @@ index 0000000..cbe810f
 +            checked_targets(&scene, &shifted, &[]),
 +            Err(Refusal::TargetChanged)
 +        );
++        assert_eq!(
++            checked_typing_continuation(&scene, &shifted),
++            Err(Refusal::TargetChanged)
++        );
++        // In-place document title update (e.g. unsaved marker) is tolerated
++        // during multi-char typing continuation when HWND/PID/focus match,
++        // while pre-dispatch checked_targets still detects title drift.
++        let mut edited_title = scene.clone();
++        edited_title.windows[0].title = "*Fixture".into();
++        assert_eq!(
++            checked_targets(&scene, &edited_title, &[]),
++            Err(Refusal::TargetChanged)
++        );
++        assert_eq!(
++            checked_typing_continuation(&scene, &edited_title)
++                .unwrap()
++                .window_id,
++            0x100
++        );
 +        // Cross-display drag targets both verify cleanly when unchanged.
 +        let both = checked_targets(&scene, &scene, &[(-50.0, 50.0), (50.0, 50.0)]).unwrap();
 +        assert_eq!(both.len(), 2);
@@ -2622,8 +2752,8 @@ index 0000000..cbe810f
 +                policy: DesktopPolicy {
 +                    enabled: true,
 +                    revision: "rev".into(),
-+                    configuration_path: None,
-+                    configuration_stamp: None,
++                    configuration_path: PathBuf::from(r"C:\instance-owned-placeholder"),
++                    configuration_stamp: (0, 0, 0, 0, 0, 0, 0),
 +                    protected_local_ports: vec![5123],
 +                    protected_origins: vec![],
 +                },
@@ -2648,12 +2778,14 @@ index 0000000..cbe810f
 +
 +        let dir = tempfile::tempdir().unwrap();
 +        let path = dir.path().join("missing-policy.json");
++        let control = Arc::new(DesktopControl::default());
 +        let mut registry = ToolRegistry::new();
 +        registry.register(Box::new(DesktopTool::new(
-+            Arc::new(DesktopControl::default()),
++            control.clone(),
 +            false,
-+            path,
++            path.clone(),
 +        )));
++        registry.register(Box::new(DesktopTool::new(control, true, path)));
 +        let ceiling = SessionModeCeiling::for_trusted_sessions(
 +            [PermissionMode::Standard],
 +            false,
@@ -2668,13 +2800,31 @@ index 0000000..cbe810f
 +            .invoke_with_context(
 +                OBSERVE_TOOL,
 +                json!({"session": "desktop-disabled-fixture"}),
-+                context,
++                context.clone(),
 +            )
 +            .await;
 +        assert_eq!(result.is_error, Some(true), "{result:?}");
 +        let data = result.structured_content.unwrap();
 +        assert_eq!(data["code"], "desktop_mode_disabled", "{data}");
 +        assert_eq!(data["dispatched"], false);
++
++        // Input while disabled (even with an unknown frame_id) must report
++        // `desktop_mode_disabled`, never mask it as `desktop_target_changed`.
++        let input_result = registry
++            .invoke_with_context(
++                INPUT_TOOL,
++                json!({
++                    "session": "desktop-disabled-fixture",
++                    "frame_id": "unknown-frame",
++                    "action": {"kind": "move", "point": {"display_id": 1, "x": 10, "y": 10}},
++                }),
++                context,
++            )
++            .await;
++        assert_eq!(input_result.is_error, Some(true), "{input_result:?}");
++        let input_data = input_result.structured_content.unwrap();
++        assert_eq!(input_data["code"], "desktop_mode_disabled", "{input_data}");
++        assert_eq!(input_data["dispatched"], false);
 +
 +        // Verify structured security refusal mapping preserves 0002 semantics.
 +        assert_eq!(
@@ -2705,10 +2855,10 @@ index 0000000..cbe810f
 +}
 diff --git a/libs/cua-driver/rust/crates/platform-windows/src/tools/desktop_frame.rs b/libs/cua-driver/rust/crates/platform-windows/src/tools/desktop_frame.rs
 new file mode 100644
-index 0000000..bd4abd7
+index 0000000..61d3ced
 --- /dev/null
 +++ b/libs/cua-driver/rust/crates/platform-windows/src/tools/desktop_frame.rs
-@@ -0,0 +1,688 @@
+@@ -0,0 +1,708 @@
 +//! Multi-monitor Windows display capture, Z-order window enumeration, and
 +//! capture-side blanking of Avibe surfaces.
 +
@@ -2818,6 +2968,15 @@ index 0000000..bd4abd7
 +    capture_selection(scene, own_pid, host_pid, |window| {
 +        admission::browser_capture_document(window, local_ports, protected_origins, deadline)
 +    })
++}
++
++/// GDI `BI_RGB` 32-bit DIBs leave the unused high byte as 0, while
++/// `encode_bgra_to_png` preserves byte 3 as PNG alpha. Force every captured
++/// pixel opaque before PNG encoding so ordinary desktop content is visible.
++pub(super) fn force_opaque_bgra(bgra: &mut [u8]) {
++    for pixel in bgra.chunks_exact_mut(4) {
++        pixel[3] = 255;
++    }
 +}
 +
 +/// Paint opaque black rectangles over every excluded window rect intersecting
@@ -3112,6 +3271,9 @@ index 0000000..bd4abd7
 +            dc: mem_dc.0,
 +            old: SelectObject(mem_dc.0, bitmap.0),
 +        };
++        if selected.old.is_invalid() || selected.old.0 == (-1isize) as *mut _ {
++            bail!("SelectObject failed for display capture bitmap");
++        }
 +        BitBlt(mem_dc.0, 0, 0, w, h, screen_dc.0, src_x, src_y, SRCCOPY)?;
 +        // Per Win32 GetDIBits contract, the bitmap must NOT be selected into a
 +        // device context when GetDIBits reads its pixels.
@@ -3139,9 +3301,10 @@ index 0000000..bd4abd7
 +            &mut bmi,
 +            DIB_RGB_COLORS,
 +        );
-+        if lines == 0 {
-+            bail!("GetDIBits returned 0");
++        if lines != h {
++            bail!("GetDIBits returned {lines} of {h} scanlines");
 +        }
++        force_opaque_bgra(&mut pixels);
 +        Ok(pixels)
 +    }
 +}
@@ -3374,8 +3537,15 @@ index 0000000..bd4abd7
 +        // Excluded windows retain their exact bounds so occlusion stays truthful.
 +        assert_eq!(public[1].bounds, scene.windows[1].bounds);
 +
-+        // Verify pixel blanking on a negative-origin display bitmap.
-+        let mut bgra = vec![200u8; 20 * 20 * 4];
++        // Verify GDI BI_RGB zero alpha bytes are forced opaque AND excluded rects are blanked.
++        let mut bgra = vec![0u8; 20 * 20 * 4];
++        for px in bgra.chunks_exact_mut(4) {
++            px[0] = 200;
++            px[1] = 200;
++            px[2] = 200;
++            px[3] = 0; // GDI BI_RGB leaves high byte zero
++        }
++        force_opaque_bgra(&mut bgra);
 +        let excluded: Vec<WindowBounds> = scene
 +            .windows
 +            .iter()
@@ -3391,10 +3561,10 @@ index 0000000..bd4abd7
 +        // Window 2 spans [-4, 0) in [-10, 10) -> pixels [6, 10).
 +        assert_eq!(pixel(6, 6), [0, 0, 0, 255]);
 +        assert_eq!(pixel(9, 9), [0, 0, 0, 255]);
-+        // Negative control: Window 1 spans [-8, -4) -> pixels [2, 6), untouched.
-+        assert_eq!(pixel(3, 3), [200, 200, 200, 200]);
-+        // Negative control: pixel (19, 19) is outside all excluded rects.
-+        assert_eq!(pixel(19, 19), [200, 200, 200, 200]);
++        // Negative control: Window 1 spans [-8, -4) -> pixels [2, 6), opaque and untouched.
++        assert_eq!(pixel(3, 3), [200, 200, 200, 255]);
++        // Negative control: pixel (19, 19) is outside all excluded rects and opaque.
++        assert_eq!(pixel(19, 19), [200, 200, 200, 255]);
 +    }
 +}
 diff --git a/libs/cua-driver/rust/crates/platform-windows/src/tools/impl_.rs b/libs/cua-driver/rust/crates/platform-windows/src/tools/impl_.rs
