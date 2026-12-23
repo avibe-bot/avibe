@@ -307,6 +307,10 @@ async def test_im_stop_reaches_the_backend_once_or_reports_failure(managers, fau
         if fault == "receipt":
             with engine.connect() as conn:
                 assert store.get_turn(conn, turn)["control_state"] == "interrupting"
+        elif fault == "busy":
+            assert accepted[0] is not incoming  # early call on the restored runtime, no room fallback
+            if note := gate._early_stops.get(turn):
+                await note.task
         else:
             assert accepted[0] is incoming
 
@@ -397,6 +401,9 @@ async def test_wait_stop_retries_one_real_writer_timeout(managers, persistent):
         @event.listens_for(engine, "handle_error")
         def release(error):
             if error.statement == "BEGIN IMMEDIATE" and "locked" in str(error.original_exception):
+                # The zero-timeout Stop probe isn't a retirement attempt.
+                if error.connection.connection.driver_connection.execute("PRAGMA busy_timeout").fetchone()[0] == 0:
+                    return
                 busy.append(error.statement)
                 if not persistent:
                     lock.rollback()
@@ -551,7 +558,7 @@ async def test_web_stop_preserves_failed_wait_when_active_owner_writer_also_fail
 
     @event.listens_for(engine, "before_cursor_execute")
     def fail_writers(conn, cursor, sql, params, *rest):
-        if sql == "BEGIN IMMEDIATE":
+        if sql == "BEGIN IMMEDIATE" and cursor.connection.execute("PRAGMA busy_timeout").fetchone()[0] != 0:
             attempts.append(sql)
             raise RuntimeError("writer fault")
 

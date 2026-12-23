@@ -568,6 +568,19 @@ _RUN_CANCEL_JOIN_WAIT_SECONDS = 10.0
 _RUN_CANCEL_JOIN_POLL_SECONDS = 0.05
 
 @dataclass
+class _EarlyStop:
+    """One exact target. Only an accepted interrupt enters the manager's map."""
+
+    turn_id: str
+    start_attempt: str | None
+    wait_id: str | None
+    task: asyncio.Task[None] | None = None
+
+    def matches(self, owner: dict[str, Any] | None) -> bool:
+        return bool(owner and owner["id"] == self.turn_id and owner["start_attempt_id"] == self.start_attempt)
+
+
+@dataclass
 class Turn:
     """The one active turn for an avibe session — the EXECUTION half of the FSM
     state, keyed by ``session_id`` in ``SessionTurnManager.in_flight``.
@@ -901,6 +914,8 @@ class SessionTurnManager:
         self._queued_outage_probes: dict[tuple[asyncio.AbstractEventLoop, str, str], asyncio.Task[bool]] = {}
         self._inflight_outage_probes: set[asyncio.Task[bool]] = set()
         self.in_flight: dict[str, Turn] = {}
+        self._early_stops: dict[str, _EarlyStop] = {}
+        self._stop_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
         self._pending_terminals: dict[str, _PendingDurableTerminal] = {}
         self._inflight_terminals: dict[str, _InFlightTerminalize] = {}
         self._inflight_admissions: dict[str, _InFlightAdmission] = {}
@@ -6181,6 +6196,33 @@ class SessionTurnManager:
             str((saved or {}).get("current_target_turn_id") or "") or None,
         )
 
+    def _supersede_replacement(self, conn: Connection, current: dict[str, Any]) -> dict[str, Any] | None:
+        successor = delivery_store.get_turn(conn, current["control_successor_turn_id"])
+        delivery = delivery_store.get_delivery(conn, current["control_successor_delivery_id"])
+        if not successor or successor["state"] != "waiting" or not delivery or delivery["state"] != "interrupt_waiting":
+            return None
+        terminalized = self._write_terminal_snapshot(
+            conn, successor["id"], outcome="not_written", settled_by="explicit_stop",
+            evidence_kind="replacement_superseded_by_stop",
+        )
+        preserve = delivery_store.person_input(conn, delivery)
+        released = self._record_definitive_delivery_attempt(
+            conn, delivery["id"], expected_version=delivery["version"], expected_states=("interrupt_waiting",),
+            outcome="not_written", next_state="queued" if preserve else "retired",
+            next_priority="p1" if preserve else None, user_canceled=not preserve,
+            receipt={"kind": "replacement_superseded_by_stop"},
+        )
+        if not terminalized.get("changed") or released is None:
+            raise RuntimeError("replacement supersession lost")
+        superseded = delivery_store.cas_turn(
+            conn, current["id"], expected_version=current["version"], expected_states=(current["state"],),
+            values={"control_mode": "stop_only", "control_successor_delivery_id": None,
+                    "control_successor_turn_id": None},
+        )
+        if superseded is None:
+            raise RuntimeError("replacement control supersession lost")
+        return superseded
+
     async def _admit_p0(
         self,
         request: DeliveryRequest,
@@ -6345,7 +6387,8 @@ class SessionTurnManager:
                             current_id,
                             cancellation,
                         )
-                control_in_progress = current.get("control_state") in {
+                early = self._early_stops.get(current_id)
+                control_in_progress = (early is not None and not request.person_stop) or current.get("control_state") in {
                     "pending",
                     "interrupting",
                     "waiting_terminal",
@@ -6369,64 +6412,8 @@ class SessionTurnManager:
                 if control_in_progress:
                     joined = True
                     if request.content is None and current.get("control_mode") == "replace":
-                        successor_turn_id = str(
-                            current.get("control_successor_turn_id") or ""
-                        )
-                        successor_delivery_id = str(
-                            current.get("control_successor_delivery_id") or ""
-                        )
-                        successor = delivery_store.get_turn(conn, successor_turn_id)
-                        successor_delivery = delivery_store.get_delivery(
-                            conn,
-                            successor_delivery_id,
-                        )
-                        if (
-                            successor is None
-                            or successor["state"] != "waiting"
-                            or successor_delivery is None
-                            or successor_delivery["state"] != "interrupt_waiting"
-                        ):
-                            return DeliveryResult(
-                                None,
-                                None,
-                                "refused",
-                                current_id,
-                                "replacement_supersede_lost",
-                            )
-                        terminalized = self._write_terminal_snapshot(
-                            conn,
-                            successor_turn_id,
-                            outcome="not_written",
-                            settled_by="explicit_stop",
-                            evidence_kind="replacement_superseded_by_stop",
-                        )
-                        preserve = delivery_store.person_input(conn, successor_delivery)
-                        released = self._record_definitive_delivery_attempt(
-                            conn,
-                            successor_delivery_id,
-                            expected_version=int(successor_delivery["version"]),
-                            expected_states=("interrupt_waiting",),
-                            outcome="not_written",
-                            next_state="queued" if preserve else "retired",
-                            next_priority="p1" if preserve else None,
-                            user_canceled=not preserve,
-                            receipt={"kind": "replacement_superseded_by_stop"},
-                        )
-                        if not terminalized.get("changed") or released is None:
-                            raise RuntimeError("replacement supersession lost")
-                        superseded = delivery_store.cas_turn(
-                            conn,
-                            current_id,
-                            expected_version=int(current["version"]),
-                            expected_states=(str(current["state"]),),
-                            values={
-                                "control_mode": "stop_only",
-                                "control_successor_delivery_id": None,
-                                "control_successor_turn_id": None,
-                            },
-                        )
-                        if superseded is None:
-                            raise RuntimeError("replacement control supersession lost")
+                        if self._supersede_replacement(conn, current) is None:
+                            return DeliveryResult(None, None, "refused", current_id, "replacement_supersede_lost")
                     if delivery is not None:
                         # Only the control-slot winner may replace the active Turn.
                         # A content loser remains one FIFO submission and never calls Stop.
@@ -6476,6 +6463,7 @@ class SessionTurnManager:
                         )
                         if claimed_delivery is None:
                             raise RuntimeError("P0 successor reservation claim lost")
+                    should_interrupt = current["state"] == "active" or early is not None
                     attempt_id = delivery_store.new_attempt_id()
                     claimed_control = delivery_store.cas_turn(
                         conn,
@@ -6484,7 +6472,7 @@ class SessionTurnManager:
                         expected_states=(str(current["state"]),),
                         values={
                             "control_state": (
-                                "interrupting" if current["state"] == "active" else "pending"
+                                "interrupting" if should_interrupt else "pending"
                             ),
                             "control_mode": "replace" if delivery_id else "stop_only",
                             "control_attempt_id": attempt_id,
@@ -6499,7 +6487,6 @@ class SessionTurnManager:
                     )
                     if claimed_control is None:
                         raise RuntimeError("P0 control-slot claim lost")
-                    should_interrupt = current["state"] == "active"
                     projected = self.in_flight.get(request.session_id)
                     should_cancel_prewrite = bool(
                         current["state"] == "starting"
@@ -6639,14 +6626,9 @@ class SessionTurnManager:
             return {"state": "claimed", "reason": "prewrite_canceled"}
         return {"state": "settled", "reason": "prewrite_canceled"}
 
-    async def _interrupt_durable_turn(
-        self,
-        session_id: str,
-        logical_turn_id: str | None,
-        *,
-        conversation_reset: bool = False,
-        person_stop: bool = False,
-    ) -> dict[str, Any]:
+    def _interrupt_target(
+        self, session_id: str, logical_turn_id: str | None,
+    ) -> tuple[Turn | None, MessageContext | None, str]:
         turn = self.in_flight.get(session_id)
         runtime_turn = turn
         if (
@@ -6656,8 +6638,6 @@ class SessionTurnManager:
             or turn.task.done()
         ):
             runtime_turn = None
-        if runtime_turn is not None:
-            self._close_turn_computer_use_admission(runtime_turn)
         stop_context = runtime_turn.context if runtime_turn is not None else None
         unavailable_reason = "runtime_owner_unavailable"
         if stop_context is None and logical_turn_id:
@@ -6706,7 +6686,34 @@ class SessionTurnManager:
                             ),
                         }
                     )
-        if stop_context is None:
+        return runtime_turn, stop_context, unavailable_reason
+
+    async def _signal_interrupt(
+        self, session_id: str, runtime_turn: Turn | None, stop_context: MessageContext,
+    ) -> tuple[bool, bool]:
+        if stop_context.platform_specific is None:
+            stop_context.platform_specific = {}
+        stop_context.platform_specific["suppress_stop_no_active_notice"] = True
+        if runtime_turn is not None:
+            self._close_turn_computer_use_admission(runtime_turn)
+            runtime_turn.cancel_settled_by = SETTLED_BY_STOPPED
+        stop_error = False
+        try:
+            stopped = bool(await self.controller.command_handler.handle_stop(stop_context))
+        except Exception:
+            logger.exception("durable P0 interrupt failed for Session=%s", session_id)
+            stopped, stop_error = False, True
+        if not stopped and runtime_turn is not None:
+            runtime_turn.cancel_settled_by = None
+        return stopped, stop_error
+
+    async def _interrupt_durable_turn(
+        self, session_id: str, logical_turn_id: str | None, *,
+        conversation_reset: bool = False, person_stop: bool = False,
+    ) -> dict[str, Any]:
+        early = logical_turn_id in self._early_stops
+        runtime_turn, stop_context, unavailable_reason = self._interrupt_target(session_id, logical_turn_id)
+        if stop_context is None and not early:
             with self._sqlite_engine().begin() as conn:
                 reserve_write_lock(conn)
                 durable_turn = delivery_store.get_turn(conn, str(logical_turn_id or ""))
@@ -6730,23 +6737,11 @@ class SessionTurnManager:
                     if saved is None:
                         return {"state": "reconciling", "reason": "receipt_cas_lost"}
                 return {"state": "reconciling", "reason": unavailable_reason}
-        if stop_context.platform_specific is None:
-            stop_context.platform_specific = {}
-        stop_context.platform_specific["suppress_stop_no_active_notice"] = True
-        if runtime_turn is not None:
-            runtime_turn.cancel_settled_by = SETTLED_BY_STOPPED
-        stop_error = False
-        try:
-            stopped = bool(
-                await self.controller.command_handler.handle_stop(stop_context)
-            )
-        except Exception:
-            logger.exception("durable P0 interrupt failed for Session=%s", session_id)
-            stopped = False
-            stop_error = True
-        if not stopped and runtime_turn is not None:
-            runtime_turn.cancel_settled_by = None
-        if stopped and conversation_reset and logical_turn_id:
+        if early:
+            stopped, stop_error = True, False
+        else:
+            stopped, stop_error = await self._signal_interrupt(session_id, runtime_turn, stop_context)
+        if stopped and conversation_reset and logical_turn_id and not early:
             # Only the P0 control-slot winner reaches the backend. An existing
             # Stop, a natural completion, or stale-owner cleanup cannot grant replay.
             self._reset_stopped_turns[session_id] = logical_turn_id
@@ -6899,7 +6894,8 @@ class SessionTurnManager:
                 projected.cancel_settled_by = "adapter_not_active"
                 projected.task.cancel()
                 await asyncio.gather(projected.task, return_exceptions=True)
-            if self.in_flight.get(session_id) is projected and projected is not None:
+            if (projected is not None and projected.logical_turn_id == logical_turn_id
+                    and self.in_flight.get(session_id) is projected):
                 self.in_flight.pop(session_id, None)
                 from core.inbox_events import bus
 
@@ -8600,6 +8596,8 @@ class SessionTurnManager:
         if materialized_id:
             self._publish_materialized_delivery(materialized_id, *successors)
         if result.get("changed"):
+            if (note := self._early_stops.get(turn_id)) and note.task and note.task.done():
+                self._early_stops.pop(turn_id, None)
             if result.get("retired_quota_owner"):
                 quota_notices.publish(self._sqlite_engine(), result["retired_quota_owner"])
             if result.get("quota_owner"):
@@ -8726,6 +8724,40 @@ class SessionTurnManager:
                 if outcome not in {"completed", "failed", "canceled", "not_written"}:
                     raise ValueError(f"invalid semantic Turn outcome: {outcome}")
                 session_id = str(turn["session_id"])
+                # The terminal writer can beat the ordinary P0 writer. Apply
+                # the exact accepted note, preserving any earlier origin.
+                note = self._early_stops.get(turn_id)
+                if note and note.matches(turn):
+                    from storage.quota_callers import PERSON
+
+                    if evidence and "quota_cut" in evidence:
+                        evidence = {k: v for k, v in evidence.items() if k != "quota_cut"}
+                    if turn["control_mode"] == "replace":
+                        turn = self._supersede_replacement(conn, turn) or turn
+                    elif not turn["control_mode"]:
+                        try:
+                            with conn.begin_nested():
+                                turn = delivery_store.cas_turn(
+                                    conn, turn_id, expected_version=turn["version"], expected_states=(turn["state"],),
+                                    values={"control_mode": "stop_only", "control_state": "waiting_terminal",
+                                            "control_attempt_id": delivery_store.new_attempt_id(),
+                                            "control_receipt_outcome": "accepted",
+                                            "control_receipt_json": '{"origin":"person_stop"}'},
+                                ) or turn
+                        except Exception:
+                            logger.warning("Could not attribute early Stop for Turn=%s", turn_id)
+                    if note.wait_id:
+                        try:
+                            with conn.begin_nested():
+                                wait = quota.pending(conn, session_id)
+                                if (wait and wait["id"] == note.wait_id and wait["state"] == "queued"
+                                        and delivery_store.retire_not_written(
+                                            conn, session_id, wait["id"], reason="quota_continuation_stopped",
+                                            stopped_by=PERSON,
+                                        )):
+                                    retired_quota_owner = wait["id"]
+                        except Exception:
+                            logger.warning("Could not retire early Stop wait for Turn=%s", turn_id)
                 session_status = conn.execute(
                     select(agent_sessions.c.status).where(agent_sessions.c.id == session_id)
                 ).scalar_one_or_none()
@@ -10439,10 +10471,12 @@ class SessionTurnManager:
         expected_successor_delivery_id: str | None = None,
         expected_successor_turn_id: str | None = None,
     ) -> bool:
+        if (note := self._early_stops.get(logical_turn_id)) and note.task and not note.task.done():
+            return False
         with self._sqlite_engine().begin() as conn:
             reserve_write_lock(conn)
             pending = delivery_store.pending_control_for_turn(conn, logical_turn_id)
-            if pending is None:
+            if pending is None or (logical_turn_id in self._early_stops and pending["control_state"] != "pending"):
                 return False
             if (
                 str(pending.get("session_id") or "") != session_id
@@ -11734,6 +11768,8 @@ class SessionTurnManager:
             if generation != delivery_store.outage_hold_generation(conn, route):
                 return None
             if delivery_store.active_turn(conn, session_id) is not None:
+                return None
+            if any(note.wait_id == observation.delivery_id for note in tuple(self._early_stops.values())):
                 return None
             head = delivery_store.get_delivery(conn, str(observation.delivery_id))
             if (head is None or head["state"] != "queued" or head["version"] != observation.delivery_version
@@ -14251,6 +14287,12 @@ class SessionTurnManager:
         """
 
         self._shutting_down = True
+        waiting = [note.task for note in self._early_stops.values() if note.task and not note.task.done()]
+        for task in waiting:
+            task.cancel()
+        if waiting:
+            await asyncio.gather(*waiting, return_exceptions=True)
+        self._early_stops.clear()
         if not self._durable_schema_available():
             return 0
         await self._join_all_delivery_admissions(fence_shutdown=True)
@@ -14733,10 +14775,92 @@ class SessionTurnManager:
 
         return await self._run_off_loop(check)
 
+    def _stop_writer_available(self) -> bool:
+        # Probe only; the context rolls the reservation back immediately.
+        with self._sqlite_engine().connect() as conn:
+            return _try_reserve_write_lock(conn)
+
+    async def _wait_for_stop_writer(self, target: _EarlyStop, *, accepted: bool) -> None:
+        from storage.db import SQLITE_BUSY_TIMEOUT_MS
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + SQLITE_BUSY_TIMEOUT_MS / 1000
+        delay = 0.025
+        while not self._shutting_down:
+            if not accepted and (target.turn_id in self._early_stops or loop.time() >= deadline):
+                return
+            if await asyncio.to_thread(self._stop_writer_available):
+                return
+            await asyncio.sleep(delay if accepted else min(delay, max(0, deadline - loop.time())))
+            delay = min(0.5, delay * 2)
+
+    async def _record_early_stop(self, session_id: str, note: _EarlyStop) -> None:
+        try:
+            await self._wait_for_stop_writer(note, accepted=True)
+            if not self._shutting_down:
+                await self.cancel(session_id, person_stop=True, _pinned=note)
+        except Exception:
+            logger.exception("Could not record early Stop for Turn=%s", note.turn_id)
+        finally:
+            # Keep acceptance through a late native bind/recovery re-drive.
+            # Terminal publication drops the note if we finished first.
+            if not self._shutting_down:
+                with self._sqlite_engine().connect() as conn:
+                    if not note.matches(delivery_store.active_turn(conn, session_id)):
+                        self._early_stops.pop(note.turn_id, None)
+
+    async def _early_person_stop(self, session_id: str) -> _EarlyStop | None:
+        with self._sqlite_engine().connect() as conn:
+            original = delivery_store.active_turn(conn, session_id)
+        if not original:
+            return None
+        tid = original["id"]
+        # Serialize only the probe and signal, never the wait for persistence.
+        async with self._stop_locks.setdefault(tid, asyncio.Lock()):
+            if tid in self._early_stops:
+                return self._early_stops[tid]
+            try:
+                if await asyncio.wait_for(asyncio.to_thread(self._stop_writer_available), 0.15):
+                    return None
+            except asyncio.TimeoutError:
+                pass
+            except Exception:
+                return None  # a failed probe isn't evidence of contention
+            with self._sqlite_engine().connect() as conn:
+                owner = delivery_store.active_turn(conn, session_id)
+                if not owner or owner["id"] != tid or owner["start_attempt_id"] != original["start_attempt_id"]:
+                    return _EarlyStop(tid, original["start_attempt_id"], None)
+                if owner["control_state"] in {"interrupting", "waiting_terminal", "reconciling"}:
+                    return None
+                try:
+                    wait = quota.pending(conn, session_id)
+                except Exception:
+                    return None  # ordinary cancellation handles an unknown wait
+            turn, context, _ = self._interrupt_target(session_id, tid)
+            if context is None or (turn and (turn.finishing or backend_dispatch_attempted(context) is not True)):
+                return None
+            payload = context.platform_specific or {}
+            key, token = payload.get("agent_runtime_turn_key"), payload.get("agent_runtime_turn_token")
+            service = self.controller.agent_service
+            if key and token and callable(getattr(service, "runtime_turn_is_current", None)):
+                if (turn or service.runtime_turn_active(key)) and not service.runtime_turn_is_current(key, token):
+                    return None
+            target = _EarlyStop(tid, owner["start_attempt_id"], wait["id"] if wait and wait["state"] == "queued" else None)
+            stopped, _ = await self._signal_interrupt(session_id, turn, context)
+            if not stopped:
+                # The ordinary call needs fresh evidence, never an earlier
+                # not_active result on the same projected context.
+                (context.platform_specific or {}).pop("stop_failure_reason", None)
+            elif not self._shutting_down:
+                self._early_stops[tid] = target
+                target.task = asyncio.create_task(self._record_early_stop(session_id, target), name=f"stop:{tid}")
+            return target
+
     async def cancel(
         self,
         session_id: str,
         *,
+        _pinned: _EarlyStop | None = None,
         agent_run_id: str | None = None,
         suppress_callback: bool = False,
         reset_turn_id: str | None = None,
@@ -14748,9 +14872,21 @@ class SessionTurnManager:
         A Run whose input may have reached the live Turn stops that whole Turn,
         exactly like Session Stop; a Run still outside it is canceled alone.
         """
+        if (_pinned is None and person_stop and agent_run_id is None and reset_turn_id is None
+                and not self._shutting_down and self._durable_schema_available()):
+            _pinned = await self._early_person_stop(session_id)
+            if _pinned:
+                if not _pinned.task:
+                    await self._wait_for_stop_writer(_pinned, accepted=False)
+                if _pinned.task or _pinned.turn_id in self._early_stops:
+                    return {"ok": True, "session_id": session_id, "status": "cancel_requested", "interrupt_accepted": True}
         await self._join_session_delivery_admission(session_id)
         await self._join_session_native_start(session_id)
         await self._join_session_terminal(session_id)
+        if _pinned:
+            with self._sqlite_engine().connect() as conn:
+                if not _pinned.matches(delivery_store.active_turn(conn, session_id)):
+                    return {"ok": True, "session_id": session_id, "status": "stale_released"}
         normalized_agent_run_id = (
             str(agent_run_id).strip() if agent_run_id is not None else None
         )
@@ -14773,12 +14909,13 @@ class SessionTurnManager:
             return await self._cancel_legacy_turn(session_id, turn)
         canceled_wait = False
         wait_failure = None
-        if not agent_run_id and reset_turn_id is None:
+        if not agent_run_id and reset_turn_id is None and (not _pinned or _pinned.wait_id):
             try:
                 from storage.quota_callers import PERSON
 
                 canceled_wait = await self._run_off_loop(partial(
                     quota.cancel_queued, self._sqlite_engine(), session_id, stopped_by=PERSON if person_stop else None,
+                    **({"delivery_id": _pinned.wait_id} if _pinned else {}),
                 ))
             except Exception:
                 logger.warning("Quota wait cancellation failed")
@@ -14790,7 +14927,7 @@ class SessionTurnManager:
             result = await self._cancel_durable_owner(
                 session_id, turn, canceled_wait=canceled_wait, wait_failed=wait_failure is not None,
                 normalized_agent_run_id=normalized_agent_run_id, suppress_callback=suppress_callback,
-                reset_turn_id=reset_turn_id, person_stop=person_stop, stopped_by=stopped_by,
+                reset_turn_id=reset_turn_id, person_stop=person_stop, stopped_by=stopped_by, pinned=_pinned,
             )
         except _AcceptedInterruptError:
             # Never replay a confirmed interrupt against a possible successor.
@@ -14808,10 +14945,12 @@ class SessionTurnManager:
     async def _cancel_durable_owner(
         self, session_id: str, turn: Turn | None, *, canceled_wait: bool, wait_failed: bool,
         normalized_agent_run_id: str | None, suppress_callback: bool,
-        reset_turn_id: str | None, person_stop: bool, stopped_by: str | None,
+        reset_turn_id: str | None, person_stop: bool, stopped_by: str | None, pinned: _EarlyStop | None = None,
     ) -> dict:
         with self._sqlite_engine().connect() as conn:
             owner = delivery_store.active_turn(conn, session_id)
+        if pinned and not pinned.matches(owner):
+            return {"ok": True, "session_id": session_id, "status": "stale_released"}
         if wait_failed and owner is None:
             return {"ok": False, "code": "stop_failed", "session_id": session_id}
         # The claim may exist before there is a runtime to interrupt. Compete
