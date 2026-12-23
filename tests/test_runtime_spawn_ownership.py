@@ -292,6 +292,7 @@ def test_aborting_parked_service_reaps_the_child_and_releases_both_sinks(spawned
     # spawning a parked child and abandoning it after a failed stop.
     launcher = _marked_service(tmp_path, monkeypatch)
     monkeypatch.setattr(runtime, 'current_service_launcher', lambda: launcher)
+    monkeypatch.setattr(runtime, 'systemd_scope_possible', lambda: False)
     parked = runtime.ServicePrewarm()
     try:
         parked.start()

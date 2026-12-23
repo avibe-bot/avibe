@@ -3109,6 +3109,25 @@ def _systemd_run_self_test_ok(timeout: float = 5.0) -> bool:
     return result.returncode == 0
 
 
+def systemd_scope_possible() -> bool:
+    """Read-only prerequisites shared by stop-window prewarm and launch.
+
+    A possible scope is enough to skip prewarm. Only the actual launch may
+    load governance configuration, change linger or run a user-manager probe.
+    """
+    if not sys.platform.startswith("linux") or shutil.which("systemd-run") is None:
+        return False
+    getuid = getattr(os, "getuid", None)
+    if getuid is None or not Path(f"/run/user/{getuid()}/systemd/private").is_socket():
+        return False
+    try:
+        from core.resource_governance import detect_cgroup_root
+
+        return detect_cgroup_root() is not None
+    except Exception:
+        return False
+
+
 def maybe_systemd_scope_prefix() -> list[str]:
     """Return the ``systemd-run --user --scope`` argv prefix to launch the
     service inside a delegated user cgroup, or ``[]`` to start unwrapped.
@@ -3120,21 +3139,7 @@ def maybe_systemd_scope_prefix() -> list[str]:
     ``vibe restart`` — landing the restarted service inside the old
     memory-capped, ``oom.group`` agent cgroup.
     """
-    if not sys.platform.startswith("linux"):
-        return []
-    if shutil.which("systemd-run") is None:
-        return []
-    getuid = getattr(os, "getuid", None)
-    if getuid is None:
-        return []
-    if not Path(f"/run/user/{getuid()}/systemd/private").is_socket():
-        return []
-    try:
-        from core.resource_governance import detect_cgroup_root
-
-        if detect_cgroup_root() is None:
-            return []
-    except Exception:
+    if not systemd_scope_possible():
         return []
     governance_mode = _resource_governance_mode()
     if governance_mode == "disabled":

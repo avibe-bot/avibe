@@ -18,6 +18,49 @@ from vibe import desktop_backends, install_generations, restart_supervisor as su
 pytestmark = pytest.mark.skipif(os.name != 'posix', reason='service prewarm uses POSIX pipes')
 
 
+def test_possible_systemd_scope_skips_prewarm_without_running_launch_probes(monkeypatch):
+    # The supervisor tests stub scope selection. Exercise the real read-only
+    # gate here: running the full probe after SIGTERM could block or enable linger.
+    from core import resource_governance
+
+    monkeypatch.setattr(runtime, 'sys', SimpleNamespace(platform='linux'))
+    monkeypatch.setattr(runtime.shutil, 'which', lambda name: '/bin/systemd-run' if name == 'systemd-run' else None)
+    monkeypatch.setattr(runtime.Path, 'is_socket', lambda path: str(path) == f'/run/user/{os.getuid()}/systemd/private')
+    cgroup = Mock(return_value=resource_governance.CGROUP_ROOT)
+    monkeypatch.setattr(resource_governance, 'detect_cgroup_root', cgroup)
+    forbidden = Mock(side_effect=AssertionError('launch work during stop'))
+    monkeypatch.setattr(runtime, 'maybe_systemd_scope_prefix', forbidden)
+    monkeypatch.setattr(runtime.V2Config, 'load', forbidden)
+    monkeypatch.setattr(runtime.subprocess, 'run', forbidden)
+    monkeypatch.setattr(runtime.subprocess, 'Popen', forbidden)
+    monkeypatch.setattr(runtime, '_spawn_owned_process', forbidden)
+
+    prewarm = runtime.ServicePrewarm()
+    prewarm.start()
+    cgroup.assert_called_once_with()
+    forbidden.assert_not_called()  # start() deliberately catches ordinary spawn failures.
+    assert prewarm.process is prewarm.go is prewarm.ack is None
+
+
+def test_failed_withdrawal_cannot_replace_the_adoption_error(monkeypatch):
+    # A failing reservation and failing rollback can share the same full disk.
+    # The supervisor needs the original failure, not the secondary cleanup error.
+    prewarm = runtime.ServicePrewarm()
+    child = prewarm.process = Mock(pid=fake_pid())
+    child.poll.return_value = None
+    monkeypatch.setattr(prewarm, '_transfer', lambda env: True)
+    original = OSError('reservation failed')
+    withdraw = Mock(side_effect=OSError('withdraw failed'))
+
+    with pytest.raises(OSError) as failure:
+        prewarm.adopt({}, Mock(side_effect=original), withdraw)
+    assert failure.value is original
+    child.kill.assert_called_once_with()
+    child.wait.assert_called_once_with()
+    withdraw.assert_called_once_with(child.pid)
+    assert prewarm.process is None
+
+
 @pytest.mark.parametrize('case', [
     'adopt', 'refusal', 'survivor', 'installer', 'lock', 'claim', 'scope', 'windows', 'spawn_error',
     'dead', 'broken', 'ack_eof', 'timeout', 'publication', 'post_ack_exit',
@@ -39,6 +82,7 @@ def test_restart_owns_one_service_across_the_stop_and_publication_gates(monkeypa
     monkeypatch.setattr(supervisor.time, 'sleep', lambda delay: events.append('delay'))
     if case == 'windows':
         monkeypatch.setattr(supervisor, 'os', SimpleNamespace(name='nt', getpid=os.getpid, environ=os.environ))
+    monkeypatch.setattr(runtime, 'systemd_scope_possible', lambda: case == 'scope')
     monkeypatch.setattr(runtime, 'maybe_systemd_scope_prefix', lambda: ['scope'] if case == 'scope' else [])
     monkeypatch.setattr(runtime, '_start_scoped_service_result', lambda pid, **kw: pid)
     monkeypatch.setattr(runtime, '_service_stop_namespace_agrees', lambda: True)

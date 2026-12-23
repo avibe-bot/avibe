@@ -113,7 +113,7 @@ class ServicePrewarm:
         from vibe import runtime
 
         try:
-            if runtime.maybe_systemd_scope_prefix():
+            if runtime.systemd_scope_possible():
                 return
             launcher = runtime.current_service_launcher()
             # independent_process_env at the owned spawn strips caller context
@@ -193,8 +193,10 @@ class ServicePrewarm:
             try:
                 hand_over(process)
             except BaseException:
+                from vibe import runtime
+
                 self.abort()
-                withdraw(process.pid)
+                runtime._withdraw_quietly(withdraw, process.pid)
                 raise
             self.process = None
             return process
