@@ -601,7 +601,8 @@ export function SidebarTopics({
     topicList.projects !== null &&
     heldProjects.length === 0 &&
     rootRows.length === 0 &&
-    !topicList.projectsError;
+    !topicList.projectsError &&
+    !liveRoot.error;
 
   return (
     <TopicListHoldProvider controller={hold}>
@@ -662,6 +663,16 @@ export function SidebarTopics({
                 >
                   <RotateCw className="size-3 shrink-0" />
                   {t('workbench.projectsLoadError')}
+                </button>
+              )}
+              {liveRoot.error && rootRows.length === 0 && !topicList.projectsError && (
+                <button
+                  type="button"
+                  onClick={() => topicList.reload(null)}
+                  className="flex items-center gap-1.5 rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-left text-[11px] text-destructive-ink transition hover:bg-destructive/[0.1]"
+                >
+                  <RotateCw className="size-3 shrink-0" />
+                  {t('projects.loadFailed')}
                 </button>
               )}
               {showEmpty && (
