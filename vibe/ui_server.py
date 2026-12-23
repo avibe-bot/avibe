@@ -354,12 +354,29 @@ app = _UIApp(title="avibe UI", docs_url=None, redoc_url=None, openapi_url=None)
 if device_channel_release.SHIPS_V1:
     from vibe.ui_device_channel_routes import register_device_channel_routes
     register_device_channel_routes(app)
-    if device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+
+
+def _register_browser_routes(ui_app):
+    if not device_channel_release.SHIPS_V1:
+        return
+    routes = ui_app.router.routes
+    start = len(routes)
+    if device_channel_release.browser_account_channel_enabled():
         from vibe.ui_browser_account_channel import register_browser_account_channel
-        register_browser_account_channel(app)
+
+        register_browser_account_channel(ui_app)
     elif device_channel_release.SHIPS_BROWSER_CONNECTION:
         from vibe.ui_browser_channel_routes import register_browser_channel_routes
-        register_browser_channel_routes(app)
+
+        register_browser_channel_routes(ui_app)
+    # These routes are selected at process start, after module import and the
+    # SPA fallback registration. Put them ahead of that catch-all.
+    fallback = next((i for i, route in enumerate(routes[:start]) if getattr(route, "path", None) == "/{path:path}"), start)
+    browser_routes = routes[start:]
+    del routes[start:]
+    routes[fallback:fallback] = browser_routes
+
+
 register_mobile_routes(app)
 register_connection_routes(app)
 register_assistant_routes(app)
@@ -2864,13 +2881,13 @@ def enforce_remote_access_cookie():
         from vibe.ui_device_channel_routes import CHANNEL_NATIVE_ROUTES
         from vibe.ui_browser_channel_routes import TICKET_ROUTE
         route = (request.method, request.path)
-        if device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+        if device_channel_release.browser_account_channel_enabled():
             from vibe.ui_browser_account_channel import CONNECTION_METHODS, CONNECTION_PATH
 
             browser_account_route = request.path == CONNECTION_PATH and request.method in CONNECTION_METHODS
         channel_route = browser_account_route or route in CHANNEL_NATIVE_ROUTES or (
             device_channel_release.SHIPS_BROWSER_CONNECTION
-            and not device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL
+            and not device_channel_release.browser_account_channel_enabled()
             and route == TICKET_ROUTE
         )
     if channel_route or is_device_route(request.method, request.path):
@@ -5909,6 +5926,8 @@ def _config_payload_for_context(config: Any, authorization_context: Any) -> dict
 def _filter_client_config(result, authorization_context):
     from vibe import api
 
+    if authorization_context is None or not authorization_context.can_change_owner_machine_settings:
+        result.get("runtime", {}).pop("browser_account_channel_enabled", None)
     if authorization_context is None or authorization_context.can_manage_instance:
         if authorization_context is None or not authorization_context.is_instance_owner:
             for key in ("direct", "public_relay_trial"):
@@ -5944,6 +5963,10 @@ def _config_api_payload_for_context(config: Any, authorization_context: Any) -> 
     payload = _config_payload_for_context(config, authorization_context)
     payload["capabilities"] = {
         "model_hub": {"enabled": is_model_hub_enabled()},
+        "browser_channel_settings": bool(
+            device_channel_release.SHIPS_V1 and authorization_context
+            and authorization_context.can_change_owner_machine_settings
+        ),
         "browser_lan": bool(config.remote_access.vibe_cloud.instance_id and local_browser_channel_enabled()),
     }
     # Read-only, like ``capabilities``: why the Model Hub leaves a backend no model to run on.
@@ -5964,6 +5987,7 @@ _WHITEBOARD_SETTING = "/api/settings/experimental/session-whiteboard"
 _EDIT_SETTING = "/api/settings/experimental/context-rewrite"
 _EDITOR = "/api/sessions/{session_id}/context-rewrite"
 _DESKTOP_CONTROL_SETTING = "/api/settings/computer-use/full-desktop"
+_BROWSER_EXTENSION_SETTING = "/api/settings/browser-extension"
 
 
 @app.get(_DESKTOP_CONTROL_SETTING, include_in_schema=False)
@@ -6009,6 +6033,35 @@ async def desktop_control_setting(starlette_request: FastAPIRequest):
             **availability,
             "enabled": config.runtime.computer_use_desktop_enabled,
         })
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
+@app.get(_BROWSER_EXTENSION_SETTING, include_in_schema=False)
+@app.put(_BROWSER_EXTENSION_SETTING, include_in_schema=False)
+async def browser_extension_setting(starlette_request: FastAPIRequest):
+    async def handler():
+        from vibe import api
+
+        authority = getattr(g, "authorization_context", None)
+        if not authority or not authority.can_change_owner_machine_settings:
+            return jsonify({"ok": False, "code": "not_owner"}), 403
+        if request.method == "GET":
+            enabled = await asyncio.to_thread(device_channel_release.configured_browser_account_channel)
+            return jsonify({"enabled": enabled})
+        body = request.json
+        if not isinstance(body, dict) or set(body) != {"enabled"} or type(body["enabled"]) is not bool:
+            return jsonify({"ok": False, "code": "invalid_payload"}), 400
+        try:
+            config = await asyncio.to_thread(
+                api.save_config,
+                {"runtime": {"browser_account_channel_enabled": body["enabled"]}},
+                user_context=authority,
+                browser_channel_choice=True,
+            )
+        except (ValueError, OSError):
+            return jsonify({"ok": False, "code": "browser_channel_save_failed"}), 409
+        return jsonify({"enabled": config.runtime.browser_account_channel_enabled})
 
     return await _dispatch_native_ui_request(starlette_request, handler)
 
@@ -10626,7 +10679,7 @@ async def device_list():
         host.update(await asyncio.to_thread(_host_network_fields, ui_network_access.active_listeners(_server)))
     groups = {'mine': [host] if owner else [], 'others': [], 'unattributed': []}
     for row in rows.values():
-        if device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL and row['kind'] == 'browser_extension':
+        if device_channel_release.browser_account_channel_enabled() and row['kind'] == 'browser_extension':
             name = row['display_name']
             if name in {None, '', 'Browser extension'}:
                 name = t('remote_access.browser_extension_device_name', _request_ui_language())
@@ -15304,7 +15357,7 @@ async def sessions_browser_handovers(session_id: str, hold_id: str | None = None
     from vibe import internal_client
 
     authority = _request_authorization_context()
-    if not device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+    if not device_channel_release.browser_account_channel_enabled():
         return jsonify({"code": "not_found"}), 404
     if authority is None or not authority.can_chat:
         return jsonify({"code": "forbidden"}), 403
@@ -20933,6 +20986,8 @@ def run_ui_server(host: str, port: int) -> None:
     except Exception as exc:
         config_load_error = exc
 
+    device_channel_release.configure_browser_channel_at_startup()
+    _register_browser_routes(app)
     _configure_ui_logging(getattr(getattr(config, "runtime", None), "log_level", "INFO"))
     monitors_started = time.monotonic()
     try:

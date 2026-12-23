@@ -1023,8 +1023,11 @@ def add_device_parser(subparsers) -> None:
     )
     from core import device_channel_release
 
+    account_browser = (device_channel_release.browser_account_channel_enabled()
+                       or device_channel_release.configured_browser_account_channel())
+    browser = device_channel_release.SHIPS_BROWSER_CONNECTION or account_browser
     names = ("list", *(capability.name for capability in CAPABILITIES), "request")
-    if device_channel_release.browser_channel_enabled():
+    if browser:
         names += ("tab",)
     commands = root.add_subparsers(dest="device_command", metavar="{" + ",".join(names) + "}")
     commands.required = True
@@ -1052,7 +1055,7 @@ def add_device_parser(subparsers) -> None:
         verbs.required = True
         capability.add_verbs(verbs)
 
-    if device_channel_release.browser_channel_enabled():
+    if browser:
         tab = commands.add_parser("tab", help="Request or manage a browser tab handover")
         actions = tab.add_subparsers(dest="device_verb", required=True)
         for verb, target, help_text in (
@@ -1062,7 +1065,7 @@ def add_device_parser(subparsers) -> None:
             ("wait-for-user", "HOLD_ID", "Keep the handover while waiting for a chat reply"),
         ):
             actions.add_parser(verb, help=help_text).add_argument("target", metavar=target)
-        if device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+        if account_browser:
             actions.add_parser("snapshot", help="Read the handed-over tab as text").add_argument(
                 "target", metavar="HOLD_ID",
             )

@@ -65,7 +65,7 @@ def refresh_browser_account(
 def install_browser_link(
     registration: RegisteredBrowserIdentity, assertion: str, challenge: str, digest: str,
 ) -> None:
-    if not device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+    if not device_channel_release.browser_account_channel_enabled():
         raise MobileError("not_found", 404)
     proof = verify_browser_link_assertion(
         registration, assertion, challenge=challenge, digest=digest,
@@ -86,7 +86,7 @@ def install_browser_link(
 
 
 def authenticate_browser_link(registration: RegisteredBrowserIdentity, digest: str) -> BrowserAccountAdmission:
-    if not device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+    if not device_channel_release.browser_account_channel_enabled():
         raise MobileError("not_found", 404)
     require_current_registration(registration)
     observation = devices._live_observation()

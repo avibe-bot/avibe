@@ -26,6 +26,7 @@ from fastapi import Request, Response
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 from config.v2_config import V2Config
+from core import device_channel_release
 from core.mobile_health_contract import MobileError
 from storage.device_channel_registry import settings_writer
 from storage import projects_service, workbench_sessions_service
@@ -61,6 +62,16 @@ def encode(value):
 def test_extension_with_instance(account_socket, monkeypatch, tmp_path, build_mode):
     assert os.environ.get("AVIBE_HOME") == str(tmp_path)
     staging = build_mode == "staging"
+    if staging:
+        # Exercise the persisted opt-in with the product release defaults, not
+        # the synthetic account fixture's switch override.
+        config = V2Config.load()
+        config.runtime.browser_account_channel_enabled = True
+        config.save()
+        monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_ACCOUNT_CHANNEL", False)
+        monkeypatch.setattr(device_channel_release, "_browser_account_opt_in", False)
+        device_channel_release.configure_browser_channel_at_startup()
+        assert device_channel_release.browser_account_channel_enabled()
     lan_fixture = staging and os.environ.get("AVIBE_LINK_FIXTURE_LAN") == "1"
     lan_exec = os.environ.get("AVIBE_LINK_FIXTURE_LAN_EXEC") if lan_fixture else None
     if lan_fixture:

@@ -117,6 +117,8 @@ _RETAINED_OWNER_ROUTES = {
     ("PUT", "/api/settings/experimental/session-whiteboard"),
     ("GET", "/api/settings/experimental/context-rewrite"),
     ("PUT", "/api/settings/experimental/context-rewrite"),
+    ("GET", "/api/settings/browser-extension"),
+    ("PUT", "/api/settings/browser-extension"),
     ("GET", "/api/settings/computer-use/full-desktop"),
     ("PUT", "/api/settings/computer-use/full-desktop"),
     ("POST", "/api/sessions/{session_id}/context-rewrite/list"),
@@ -325,6 +327,45 @@ def test_remote_desktop_setting_requires_owner_and_csrf(management_http, monkeyp
     assert writes == ([{"runtime": {"computer_use_desktop_enabled": True}}] if expected == 200 else [])
 
 
+@pytest.mark.parametrize(
+    ("role", "access_source", "csrf", "expected"),
+    [
+        ("owner", "owner", True, 200),
+        ("owner", "owner", False, 403),
+        ("owner", "organization_group", True, 403),
+        ("member", "organization_group", True, 403),
+        ("member", "email", True, 403),
+        ("viewer", "organization_group", True, 403),
+        ("viewer", "email", True, 403),
+    ],
+)
+def test_remote_browser_extension_setting_preserves_owner_boundary(management_http, role, access_source, csrf, expected):
+    request = management_http(role, access_source=access_source)
+    route = "/api/settings/browser-extension"
+    before = paths.get_config_path().read_bytes()
+    response = request("GET", route)
+    assert response.status_code == (200 if access_source == "owner" else 403)
+    if response.status_code == 200:
+        assert response.get_json() == {"enabled": False}
+    response = request("PUT", route, payload={"enabled": True}, csrf=csrf)
+    assert response.status_code == expected, response.get_json()
+    if expected == 200:
+        assert request("GET", route).get_json() == {"enabled": True}
+        assert V2Config.load().runtime.browser_account_channel_enabled is True
+    else:
+        assert paths.get_config_path().read_bytes() == before
+
+
+@pytest.mark.parametrize("role", ["member", "owner"])
+def test_generic_config_cannot_change_browser_channel_choice(management_http, role):
+    request = management_http(role)
+    before = paths.get_config_path().read_bytes()
+    response = request("POST", "/api/config", payload={"runtime": {"browser_account_channel_enabled": True}})
+    assert response.status_code == 403
+    assert response.get_json()["error"] == "browser_channel_change_requires_owner_setting"
+    assert paths.get_config_path().read_bytes() == before
+
+
 def test_retired_bot_reply_setting_has_no_route():
     assert not any(getattr(route, "path", None) == "/api/settings/experimental/bot-replies" for route in ui_server.app.routes)
 
@@ -410,9 +451,10 @@ def test_complete_registered_api_management_inventory():
     # + 1 read-attribution snapshot (Owner, with an additional direct-loopback CLI token guard).
     # + 2 Owner-only Session whiteboard setting methods.
     # + 2 Owner-only desktop control setting methods.
+    # + 2 Owner-only browser extension setting methods.
     # + 7 direct Owner topic methods.
     # + 2 Owner-only revise-latest setting methods.
-    assert len(endpoints) == 493
+    assert len(endpoints) == 495
     assert ("GET", "/api/sessions/{session_id}/browser-handovers") in endpoints
     assert ("POST", "/api/sessions/{session_id}/browser-handovers/{hold_id}/take-back") in endpoints
     assert http_authorization_policy("GET", "/api/sessions/ses_test/browser-handovers").minimum_role == "member"

@@ -175,6 +175,38 @@ describe('the console server address for someone who is not the owner', () => {
   });
 });
 
+describe('browser extension access', () => {
+  it('shows the saved default and restart instruction, then reflects the owner PUT response', async () => {
+    api.getConfig.mockResolvedValue({ ui: {}, capabilities: { browser_channel_settings: true } });
+    apiFetch.mockResolvedValueOnce(new Response(JSON.stringify({ enabled: false })))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ enabled: true })));
+    renderPage();
+
+    const toggle = await screen.findByRole('switch', { name: en.settings.browserExtensionTitle });
+    expect(toggle.getAttribute('aria-checked')).toBe('false');
+    expect(screen.getByText(`${en.settings.browserExtensionHint} ${en.settings.browserExtensionRestart}`).id)
+      .toBe(toggle.getAttribute('aria-describedby'));
+    await waitFor(() => expect((toggle as HTMLButtonElement).disabled).toBe(false));
+    await userEvent.click(toggle);
+    await waitFor(() => expect(toggle.getAttribute('aria-checked')).toBe('true'));
+    expect(apiFetch.mock.calls[1][0]).toBe('/api/settings/browser-extension');
+    expect(apiFetch.mock.calls[1][1].method).toBe('PUT');
+    expect(JSON.parse(apiFetch.mock.calls[1][1].body)).toEqual({ enabled: true });
+    expect(statusContext.control).not.toHaveBeenCalled();
+  });
+
+  it('shows an unchecked, disabled control if the setting cannot be read', async () => {
+    api.getConfig.mockResolvedValue({ ui: {}, capabilities: { browser_channel_settings: true } });
+    apiFetch.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    renderPage();
+
+    const toggle = await screen.findByRole('switch', { name: en.settings.browserExtensionTitle });
+    expect((await screen.findByRole('alert')).textContent).toBe(en.settings.browserExtensionLoadFailed);
+    expect(toggle.getAttribute('aria-checked')).toBe('false');
+    expect((toggle as HTMLButtonElement).disabled).toBe(true);
+  });
+});
+
 describe('browser LAN consent', () => {
   it('shows the disclosure before saving only the owner’s LAN preference', async () => {
     api.getConfig.mockResolvedValue({ ui: {}, capabilities: { browser_lan: true } });

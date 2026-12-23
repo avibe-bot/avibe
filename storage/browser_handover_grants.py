@@ -259,9 +259,9 @@ def _reconciliation_query(definition_id, device_id):
 
 def reconcile_successors(conn, now, *, definition_id=None, device_id=None):
     """Retire invalidated registrations after a committed Harness decision."""
-    from core.device_channel_release import SHIPS_BROWSER_ACCOUNT_CHANNEL
+    from core.device_channel_release import browser_account_channel_enabled
 
-    if not SHIPS_BROWSER_ACCOUNT_CHANNEL:
+    if not browser_account_channel_enabled():
         return
     for grant in conn.execute(_reconciliation_query(definition_id, device_id)).mappings().all():
         refs = _refs(conn, grant["id"])

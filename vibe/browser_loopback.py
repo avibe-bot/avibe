@@ -148,7 +148,7 @@ async def _serve(stopped: asyncio.Event):
 def local_browser_channel_enabled() -> bool:
     return bool(
         device_channel_release.SHIPS_V1
-        and device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL
+        and device_channel_release.browser_account_channel_enabled()
         and os.environ.get(EXTENSION_ORIGINS_ENV, "").strip()
     )
 

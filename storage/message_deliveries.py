@@ -2574,7 +2574,7 @@ def terminalize_turn(
                 logging.getLogger(__name__).warning("Stop projection failed for Turn=%s", turn_id)
         if outcome == "failed" and facts:
             quota_owner = _reserve_quota_at_end(conn, turn, settled, accepted_inputs, facts)
-        if device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+        if device_channel_release.browser_account_channel_enabled():
             from core.restart_resume import stop_requested
             from storage.browser_handover_grants import settle_turn
 

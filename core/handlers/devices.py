@@ -285,7 +285,7 @@ def redeem_link(data, prior, *, open_source=None):
         object_fields(data, {'code', 'device_kind', 'credential_digest'})
         if data['device_kind'] != BROWSER_DEVICE_KIND:
             raise MobileError('invalid_payload')
-        if not device_channel_release.SHIPS_BROWSER_CONNECTION or device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+        if not device_channel_release.SHIPS_BROWSER_CONNECTION or device_channel_release.browser_account_channel_enabled():
             raise MobileError('not_found', 404)
         options = {'device_kind': BROWSER_DEVICE_KIND, 'digest_only': True}
         with _preflight_read() as db:

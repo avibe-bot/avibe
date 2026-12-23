@@ -220,7 +220,7 @@ def register_browser_identity(
     *, loopback_port: int | None = None, lan_candidates: list[LanCandidate] | None = None,
 ) -> RegisteredBrowserIdentity:
     """Serialize both publisher entry points without holding the config lock over the PUT."""
-    if not device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+    if not device_channel_release.browser_account_channel_enabled():
         raise MobileError("not_found", 404)
     lock = MigrationFileLock(get_state_dir() / "browser-channel-registration.lock", timeout_seconds=10)
     try:

@@ -752,7 +752,7 @@ class BrowserChannel:
     async def wait_for_user(self, caller: CallerContext, hold_id: str) -> None:
         async with self._lock:
             chain = _chain(caller)
-            if device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+            if device_channel_release.browser_account_channel_enabled():
                 row = await _write(_park_grant, caller, hold_id)
                 connection = self._by_device.get(row["device_id"])
                 if connection is not None and connection.verified_hold_id == hold_id:
@@ -780,7 +780,7 @@ class BrowserChannel:
     ) -> None:
         if not delivery_ids:
             return
-        if device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+        if device_channel_release.browser_account_channel_enabled():
             async with self._lock:
                 if self._receiving_turn_live(session_id, turn_id):
                     resumed = await _write(_resume_grants, session_id, turn_id, role, delivery_ids)
@@ -833,7 +833,7 @@ class BrowserChannel:
         async with self._lock:
             chain = _chain(caller)
             key = (caller.session_id, chain)
-            if device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+            if device_channel_release.browser_account_channel_enabled():
                 for row in await _write(_finish_grants, caller.session_id, chain):
                     connection = self._by_device.get(row["device_id"])
                     if connection is not None:

@@ -1233,6 +1233,7 @@ def save_config(
     generic_remote_access: bool = False,
     direct_origin_writer: bool = False,
     desktop_control_choice: bool = False,
+    browser_channel_choice: bool = False,
     user_context: Any = None,
 ) -> V2Config:
     """Save general settings while discarding removed optional-feature sections."""
@@ -1350,6 +1351,11 @@ def save_config(
         ):
             if not desktop_control_choice or not context.can_change_desktop_control:
                 raise ValueError("Desktop control can only be changed by the instance owner in Computer Use settings")
+        if config.runtime.browser_account_channel_enabled != bool(
+            base_config and base_config.runtime.browser_account_channel_enabled
+        ):
+            if not browser_channel_choice or not context.can_change_owner_machine_settings:
+                raise NetworkSettingsForbidden("browser_channel_change_requires_owner_setting")
         # Validate explicit clears against the new value, not the old sidecar.
         # No unsupported binary may overwrite an existing reference with a
         # plaintext replacement. Deletions need no custody binary.

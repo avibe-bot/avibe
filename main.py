@@ -345,6 +345,7 @@ def main():
             note_service_home()
             clear_service_start_failure()
             config = load_config()
+            device_channel_release.configure_browser_channel_at_startup()
             setup_logging(config.runtime.log_level)
             logger = logging.getLogger(__name__)
 

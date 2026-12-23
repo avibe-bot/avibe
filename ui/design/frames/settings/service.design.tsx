@@ -24,6 +24,21 @@ const browserLanConfig = {
   capabilities: { ...boundConfig.capabilities, browser_lan: true },
 };
 
+const browserExtensionSetting = settingsFixtures({
+  '/api/config': {
+    ...boundConfig,
+    capabilities: { ...boundConfig.capabilities, browser_channel_settings: true, browser_lan: false },
+  },
+  '/api/settings/browser-extension': { enabled: false },
+});
+const browserLanSettings = settingsFixtures({
+  '/api/config': {
+    ...browserLanConfig,
+    capabilities: { ...browserLanConfig.capabilities, browser_channel_settings: true },
+  },
+  '/api/settings/browser-extension': { enabled: true },
+});
+
 const diskSpaceRefusal = {
   kind: 'insufficient_disk_space' as const,
   need_bytes: 2_100_000_001,
@@ -83,13 +98,33 @@ const designFrames = frames([
     render: page,
   },
   {
+    name: 'browser-extension',
+    title: 'Settings · Service · Browser extension access',
+    width: 1440,
+    height: 900,
+    status: 'shipped',
+    route,
+    fixtures: browserExtensionSetting,
+    render: page,
+  },
+  {
+    name: 'browser-extension-phone',
+    title: 'Settings · Service · Browser extension access · Phone',
+    width: 390,
+    height: 844,
+    status: 'shipped',
+    route,
+    fixtures: browserExtensionSetting,
+    render: page,
+  },
+  {
     name: 'browser-lan',
     title: 'Settings · Service · Browser LAN consent',
     width: 1440,
     height: 900,
     status: 'shipped',
     route,
-    fixtures: settingsFixtures({ '/api/config': browserLanConfig }),
+    fixtures: browserLanSettings,
     render: page,
   },
   {
@@ -99,7 +134,7 @@ const designFrames = frames([
     height: 844,
     status: 'shipped',
     route,
-    fixtures: settingsFixtures({ '/api/config': browserLanConfig }),
+    fixtures: browserLanSettings,
     render: page,
   },
   {

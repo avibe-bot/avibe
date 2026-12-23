@@ -3318,9 +3318,9 @@ def _report_runtime_status_async(config: V2Config | None = None, event: str = "h
             except Exception:
                 logger.debug("Tunnel runtime status report failed", exc_info=True)
             if pending_event in {"heartbeat", "pair", "start"}:
-                from core.device_channel_release import SHIPS_BROWSER_ACCOUNT_CHANNEL
+                from core.device_channel_release import browser_account_channel_enabled
 
-                if SHIPS_BROWSER_ACCOUNT_CHANNEL:
+                if browser_account_channel_enabled():
                     from core.mobile_health_contract import MobileError
                     from vibe.browser_channel_identity import register_browser_identity
 

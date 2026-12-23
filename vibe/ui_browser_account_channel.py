@@ -480,7 +480,7 @@ def register_browser_account_channel(
     attempts = _LanAttempts()
 
     async def connect(request: Request):
-        if not device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+        if not device_channel_release.browser_account_channel_enabled():
             return Response(status_code=404)
         endpoint = None
         peer = None

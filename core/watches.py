@@ -1278,7 +1278,7 @@ class ManagedWatchStore:
                     candidate.metadata[DELIVERY_ACK_METADATA_KEY] = (
                         _delivered_reports(candidate) + 1
                     )
-            if device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL and candidate.last_started_at:
+            if device_channel_release.browser_account_channel_enabled() and candidate.last_started_at:
                 from storage.browser_handover_grants import WATCH_SETTLED_CYCLE_KEY
 
                 candidate.metadata = {**candidate.metadata, WATCH_SETTLED_CYCLE_KEY: candidate.last_started_at}
@@ -1292,7 +1292,7 @@ class ManagedWatchStore:
                 candidate, expect, queued_run=queued_run, require_activation=require_activation,
                 bookkeeping=(
                     not (disable or pause or event_detected or queued_run is not None)
-                    and not device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL
+                    and not device_channel_release.browser_account_channel_enabled()
                     and not (set(metadata_updates or ()) - {RETRYING_SINCE_METADATA_KEY, WATCH_FAILURE_BACKOFF})
                     and candidate.retired_at == watch.retired_at
                 ),
@@ -3262,7 +3262,7 @@ class ManagedWatchService:
                     WATCH_HOOK_OUTCOME_METADATA_KEY
                 ),
             }
-            if device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+            if device_channel_release.browser_account_channel_enabled():
                 from storage.browser_handover_grants import WATCH_CYCLE_KEY
 
                 request.metadata[WATCH_CYCLE_KEY] = watch.last_started_at

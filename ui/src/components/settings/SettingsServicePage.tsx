@@ -9,6 +9,7 @@ import { useApi } from '@/context/ApiContext';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 import { apiFetch } from '@/lib/apiFetch';
 import { SettingsPageShell } from './SettingsPageShell';
+import { BrowserExtensionSettingRow } from './BrowserExtensionSettingRow';
 import { CompactField, SettingsPanel, SettingsRow } from './SettingsPrimitives';
 import { ServiceStartButton } from '@/components/ServiceStartButton';
 import { Button } from '@/components/ui/button';
@@ -366,6 +367,8 @@ export const SettingsServicePage: React.FC = () => {
             </div>
           )}
         />
+        {/* ui/design: settings/service/browser-extension */}
+        {config?.capabilities?.browser_channel_settings === true && <BrowserExtensionSettingRow />}
         {/* ui/design: settings/service/browser-lan */}
         {canChangeListener && config?.capabilities?.browser_lan === true && (
           <SettingsRow

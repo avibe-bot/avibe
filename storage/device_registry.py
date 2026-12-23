@@ -565,7 +565,7 @@ def list_devices(binding, subject, *, owner, caller, now, paths=None, conn=None)
         for linked in channel.read_links(conn, predicate, now):
             if linked['link_state'] != 'usable':
                 continue
-            if (device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL
+            if (device_channel_release.browser_account_channel_enabled()
                     and channel._link_kind(conn, linked) == 'browser_extension'):
                 kind, display_name = 'browser_extension', linked['display_name']
             else:

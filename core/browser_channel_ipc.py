@@ -95,7 +95,7 @@ def register_browser_channel_ipc(app, manager, read_body):
                 object_fields(data, {"ticket"})
                 return StreamingResponse(_events(service, data["ticket"]), media_type="application/x-ndjson")
             if operation == "ticket":
-                if device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+                if device_channel_release.browser_account_channel_enabled():
                     raise MobileError("not_found", 404)
                 object_fields(data, {"credential"})
                 return {"ticket": await service.issue_ticket(data["credential"])}
@@ -103,7 +103,7 @@ def register_browser_channel_ipc(app, manager, read_body):
                 "account-install", "account-recipient", "account-ticket", "account-revoke", "take-back",
                 "snapshot-result", "hold-recover",
             }:
-                if not device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+                if not device_channel_release.browser_account_channel_enabled():
                     raise MobileError("not_found", 404)
                 if operation == "account-revoke":
                     object_fields(data, {"connection_id"})
@@ -141,7 +141,7 @@ def register_browser_channel_ipc(app, manager, read_body):
                 connection_id = data.pop("connection_id")
                 click = Click.from_frame(_frame({"type": "handover.click", **data}))
                 return await service.click(connection_id, click)
-            if operation == "chat" and device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+            if operation == "chat" and device_channel_release.browser_account_channel_enabled():
                 local = data.get("local_owner") is True
                 fields = {"local_owner"} if local else {"subject", "instance_id"}
                 object_fields(data, {"session_id"} | fields, {"hold_id"})
@@ -174,7 +174,7 @@ def register_browser_channel_ipc(app, manager, read_body):
                 if verb == "wait-for-user":
                     await service.wait_for_user(caller, target)
                     return {"hold_id": target, "code": "waiting_for_user"}
-                if verb == "continue-with" and device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+                if verb == "continue-with" and device_channel_release.browser_account_channel_enabled():
                     occurrence = data.get("occurrence_id")
                     if not isinstance(occurrence, str) or not 0 < len(occurrence) <= 256:
                         raise MobileError("invalid_payload")
@@ -182,7 +182,7 @@ def register_browser_channel_ipc(app, manager, read_body):
                     return {"hold_id": target, "code": "continuation_registered"}
                 if verb == "status":
                     return await service.status(caller, target)
-                if verb == "snapshot" and device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+                if verb == "snapshot" and device_channel_release.browser_account_channel_enabled():
                     return JSONResponse(await service.snapshot(caller, target), headers={"Cache-Control": "no-store"})
             raise MobileError("not_found", 404)
         except MobileError as error:
