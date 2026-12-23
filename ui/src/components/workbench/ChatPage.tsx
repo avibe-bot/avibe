@@ -4492,7 +4492,8 @@ export const ChatPage: React.FC = () => {
   }, [setSearchParams]);
   // Harness input waiting for its Turn is hidden with the delivered Harness rows;
   // what the user sent, and anything else, stays in the strip. Only the rows drawn
-  // change: Send now still acts on the real queue head.
+  // change: Send now still acts on the real queue head, and a hidden row that is held
+  // still makes the strip say why (QueueStrip).
   const shownQueueRows = useMemo(() => {
     if (stripRows.length === 0) return EMPTY_QUEUE_ROWS;
     // A Retry input stays out of the strip unless it is held, when it carries the hold's reason.

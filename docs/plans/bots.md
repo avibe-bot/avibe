@@ -326,7 +326,10 @@ Owner decisions 2026-11-01, from the mockups in this Session's Show Page
   running card included), Harness messages (rows and groups), and the
   background-task banner, and queued Harness input in the queue strip (the
   user's own waiting messages stay); while the Bot works it shows the thinking
-  bubble. Off, Harness messages, queued or not, and the banner show, and the
+  bubble. A hidden input that is held for an explicit retry (no model, a failed
+  start) keeps its text hidden, but the strip still shows its reason, Send now
+  and Open Models when nothing else is drawn there or the user's message waits
+  behind it (owner decision, 2026-12-23): it is stuck, not busy. Off, Harness messages, queued or not, and the banner show, and the
   execution process shows when the Settings switch "Show Agent Activity" is also
   on. The Bot's own replies always
   show, including its answers to hidden Harness input: a Bot reporting a Watch
