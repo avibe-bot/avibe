@@ -48,6 +48,16 @@ vi.mock('../ProjectAgentsMdDialog', () => ({ ProjectAgentsMdDialog: () => null }
 vi.mock('../ProjectSettingsDialog', () => ({ ProjectSettingsDialog: () => null }));
 vi.mock('../useChatPrefetch', () => ({ useChatPrefetch: () => {} }));
 vi.mock('@/apps/useAppLaunch', () => ({ useAppLaunch: () => vi.fn() }));
+vi.mock('../useSessionActions', () => ({
+  useSessionActions: () => ({
+    actions: [
+      { id: 'rename', label: 'Rename', icon: () => null, onSelect: vi.fn() },
+      { id: 'pin', label: 'Pin', icon: () => null, onSelect: vi.fn() },
+      { id: 'archive', label: 'Archive', icon: () => null, onSelect: vi.fn() },
+    ],
+    archiveDialog: null,
+  }),
+}));
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -389,7 +399,7 @@ describe('SidebarTopics (desktop sidebar)', () => {
     fireEvent.click(within(row).getByRole('button', { name: 'workbench.sessionPin' }));
     expect(actions.setSessionPinned).toHaveBeenCalledWith(null, 'root_1', true);
 
-    // Touch long-press (iPad / no-hover) opens sheet menu.
+    // Touch long-press (iPad / no-hover) opens sheet menu; a trailing contextmenu must NOT open a second popover.
     const rowButton = row.querySelector('button') as HTMLButtonElement;
     fireEvent.pointerDown(rowButton, { pointerType: 'touch', clientX: 20, clientY: 20 });
     act(() => {
@@ -397,6 +407,88 @@ describe('SidebarTopics (desktop sidebar)', () => {
     });
     expect(onTopicMenu).toHaveBeenCalledTimes(3);
     expect(onTopicMenu).toHaveBeenLastCalledWith(topic, row, 'sheet');
+
+    fireEvent.contextMenu(row);
+    expect(onTopicMenu).toHaveBeenCalledTimes(3);
+  });
+
+  it('wires TopicRowMenu, TopicPlusMenu, and per-Project + -> /topics/new inside WorkbenchSidebar, and places error below loaded list', () => {
+    const actions = makeActions();
+    const legacyTree = makeLegacyTree(actions);
+    const oakRows = [makeTopic('oak_0', PROJ_OAK.id, 0)];
+
+    const topicStore: TopicListStore = {
+      projects: [PROJ_OAK, PROJ_PINE],
+      projectsLoaded: false,
+      projectsError: 'refresh failed',
+      group: (place) => {
+        if (place === PROJ_OAK.id) {
+          return { rows: oakRows, total: 1, hasMore: false, loading: false, loadingMore: false, error: false };
+        }
+        if (place === PROJ_PINE.id) {
+          return { rows: null, total: 5, hasMore: false, loading: false, loadingMore: false, error: true };
+        }
+        return { rows: [], total: 0, hasMore: false, loading: false, loadingMore: false, error: false };
+      },
+      isOpen: () => true,
+      toggle: vi.fn(),
+      loadMore: vi.fn(),
+      reload: vi.fn(),
+      move: vi.fn().mockResolvedValue('moved'),
+      activate: vi.fn(() => () => {}),
+    };
+
+    const unread = makeUnread({ byPlace: { [PROJ_PINE.id]: 5 } });
+
+    render(
+      <UnsavedChangesContext.Provider value={UNSAVED_CHANGES_OK}>
+        <InstanceAuthorizationContext.Provider
+          value={{
+            remote: false,
+            instanceKind: null,
+            instanceRole: 'owner',
+            capabilities: OWNER_INSTANCE_CAPABILITIES,
+            topicList: true,
+          }}
+        >
+          <WorkbenchProjectsContext.Provider value={legacyTree}>
+            <WorkbenchProjectsActionsContext.Provider value={actions}>
+              <TopicListContext.Provider value={topicStore}>
+                <TopicUnreadContext.Provider value={unread}>
+                  <MemoryRouter initialEntries={['/']}>
+                    <Routes>
+                      <Route path="/" element={<WorkbenchSidebar />} />
+                      <Route path="/topics/new" element={<div data-testid="new-topic-page">new-topic</div>} />
+                    </Routes>
+                  </MemoryRouter>
+                </TopicUnreadContext.Provider>
+              </TopicListContext.Provider>
+            </WorkbenchProjectsActionsContext.Provider>
+          </WorkbenchProjectsContext.Provider>
+        </InstanceAuthorizationContext.Provider>
+      </UnsavedChangesContext.Provider>,
+    );
+
+    const section = document.querySelector('[data-sidebar-topics]') as HTMLElement;
+
+    // 1. Open Project Pine whose read failed (rows: null, error: true) keeps its unread total (5) on header.
+    const pineGroup = section.querySelector(`[data-topic-group="${PROJ_PINE.id}"]`) as HTMLElement;
+    expect(pineGroup.querySelector('[data-unread-count]')?.textContent).toBe('5');
+
+    // 2. Refresh error stands BELOW the Project groups (never above loaded rows).
+    const oakGroup = section.querySelector(`[data-topic-group="${PROJ_OAK.id}"]`) as HTMLElement;
+    const errorBtn = within(section).getByRole('button', { name: 'workbench.projectsLoadError' });
+    expect(oakGroup.compareDocumentPosition(errorBtn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    // 3. Wired TopicRowMenu: clicking ⋯ on oak_0 opens the popover menu with Move to…
+    const row = section.querySelector('[data-topic="oak_0"]') as HTMLElement;
+    fireEvent.click(within(row).getByRole('button', { name: 'workbench.sessionActions' }));
+    expect(screen.getByText('topics.menu.move')).toBeTruthy();
+
+    // 4. Wired TopicPlusMenu in heading + per-Project + navigates to /topics/new.
+    expect(section.querySelector('[data-topics-plus]')).toBeTruthy();
+    fireEvent.click(within(oakGroup).getByRole('button', { name: 'workbench.addSession' }));
+    expect(screen.getByTestId('new-topic-page')).toBeTruthy();
   });
 
   it('draws running (mint ping) and failed (still red) state dots on the face in the sidebar', () => {

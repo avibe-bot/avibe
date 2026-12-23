@@ -20,6 +20,8 @@ import {
 } from '../sessionRowLayout';
 import { TopicCount } from './TopicCount';
 import { TopicFace } from './TopicFace';
+import { swallowClickAfterLongPress } from './longPressGuard';
+import { hasTopicRowMenuActions } from './topicMenuPolicy';
 import { TOPIC_LONG_PRESS_MS, type TopicMenuHandler } from './topicMenuTypes';
 
 const LONG_PRESS_MOVE_TOLERANCE_PX = 8;
@@ -131,6 +133,7 @@ export const SidebarTopicRow = memo(function SidebarTopicRow({
   const startRef = useRef<{ x: number; y: number } | null>(null);
   const longPressFiredRef = useRef(false);
   const scrollCleanupRef = useRef<(() => void) | null>(null);
+  const clickSwallowCleanupRef = useRef<(() => void) | null>(null);
 
   const cancelLongPress = useCallback(() => {
     if (timerRef.current !== null) {
@@ -142,15 +145,21 @@ export const SidebarTopicRow = memo(function SidebarTopicRow({
     scrollCleanupRef.current = null;
   }, []);
 
-  useEffect(() => cancelLongPress, [cancelLongPress]);
+  useEffect(
+    () => () => {
+      cancelLongPress();
+      clickSwallowCleanupRef.current?.();
+      clickSwallowCleanupRef.current = null;
+    },
+    [cancelLongPress],
+  );
 
   const handleTogglePin = useCallback(async () => {
     if (pinning) return;
     setPinning(true);
     try {
-      commitOwnAction();
       await setSessionPinned(topic.project_id, topic.id, !topic.pinned);
-      commitOwnAction();
+      commitOwnAction({ topic: topic.id });
     } catch {
       // apiFetch already surfaced the error toast.
     } finally {
@@ -165,7 +174,7 @@ export const SidebarTopicRow = memo(function SidebarTopicRow({
   const displayName = topic.title?.trim() || t('workbench.untitledSession');
   const editable = canManageMetadata && topic.capabilities.can_edit;
   const showPinAction = editable && !isSessionReadOnly(topic);
-  const showMenuControls = canManageMetadata && Boolean(onMenu);
+  const showMenuControls = canManageMetadata && Boolean(onMenu) && hasTopicRowMenuActions(topic);
   const statusLabel =
     topic.agent_status === 'running' || topic.agent_status === 'failed'
       ? t(`workbench.sessionStatus.${topic.agent_status}`)
@@ -193,6 +202,8 @@ export const SidebarTopicRow = memo(function SidebarTopicRow({
       scrollCleanupRef.current?.();
       scrollCleanupRef.current = null;
       longPressFiredRef.current = true;
+      clickSwallowCleanupRef.current?.();
+      clickSwallowCleanupRef.current = swallowClickAfterLongPress();
       try {
         window.getSelection?.()?.removeAllRanges?.();
       } catch {
@@ -229,6 +240,9 @@ export const SidebarTopicRow = memo(function SidebarTopicRow({
       onContextMenu={(event) => {
         if (!showMenuControls || !onMenu) return;
         event.preventDefault();
+        // A touch long press that also synthesizes `contextmenu` already opens the sheet;
+        // do not open a second popover on top of it.
+        if (longPressFiredRef.current || timerRef.current !== null) return;
         onMenu(topic, triggerRef.current ?? rowRef.current, 'popover');
       }}
       className={clsx(

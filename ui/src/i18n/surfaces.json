@@ -1968,7 +1968,6 @@
     "projects.reorderPosition",
     "projects.reorderDropped",
     "projects.reorderCancelled",
-    "projects.loadFailed",
     "workbench.projectActions",
     "workbench.projectRename",
     "workbench.projectSettings",
