@@ -473,9 +473,11 @@ Session reports it complete only after all of these hold:
 - Core and both PyPI packages (Stage 1) and the complete signed Desktop set
   (Stage 2) have published from the same stable tag. The mirror index lists
   the release with all its assets, and the `latest/` installer links point at it.
-- **The iPhone App ships in the same step, when Product has named the build.**
-  The iOS coordinator moves that TestFlight build to the public group when the
-  stable is published. A build held back does not hold the stable.
+- **The iPhone App ships in the same step.** The iOS coordinator moves the
+  latest TestFlight build to the public group when the stable is published,
+  with no waiting day. Only a build that Product has held back by its number is
+  left out; the public group then gets the newest build that is not held. The
+  stable does not wait for either.
 
 ## Workflow ownership and artifacts
 
