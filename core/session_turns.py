@@ -14780,6 +14780,23 @@ class SessionTurnManager:
 
         return await self._run_off_loop(check)
 
+    async def can_continue_after_stop(self, session_id: str) -> bool:
+        """Include accepted Stops that SQLite cannot yet see. Let the caller handle read failures."""
+        from core.restart_resume import stop_requested
+
+        def check() -> bool:
+            with self._sqlite_engine().connect() as conn:
+                wait = quota.pending(conn, session_id)
+                if wait and wait["state"] == "queued" and wait["id"] not in self._early_stop_waits:
+                    return True
+                turn = delivery_store.active_turn(conn, session_id)
+                if not turn or not turn["initial_delivery_id"].startswith("~quota_") or stop_requested(conn, turn):
+                    return False
+                note = self._early_stops.get(turn["id"])
+                return not (note and note.matches(turn))
+
+        return await self._run_off_loop(check)
+
     def _stop_writer_available(self) -> bool:
         # Probe only; the context rolls the reservation back immediately.
         with self._sqlite_engine().connect() as conn:

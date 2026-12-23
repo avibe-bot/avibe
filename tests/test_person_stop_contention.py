@@ -572,3 +572,40 @@ async def test_shutdown_retires_the_waiter_while_the_writer_is_held(managers):
         await asyncio.wait_for(manager.release_for_service_shutdown(), 1)
         assert task.done() and not manager._early_stops
     manager.controller.command_handler.handle_stop.assert_awaited_once()
+
+
+@pytest.mark.parametrize("running", [False, True], ids=["beside_turn", "running_continuation"])
+async def test_can_continue_after_stop_includes_uncommitted_acceptance(managers, running):
+    """A wait row can outlive acceptance, and a live continuation can outlive its wait row."""
+    manager, reader, engine, other, _ = managers
+    source, _ = await _activate(manager)
+    _cut(manager, source)
+    if running:
+        tid = _claim(manager, _observe(manager))
+        assert tid
+        with engine.begin() as conn:
+            assert store.bind_native_start(
+                conn, tid, expected_version=store.get_turn(conn, tid)["version"],
+                runtime_key="runtime", runtime_turn_id="active", native_turn_id=f"native-{tid}",
+            )
+            store.materialize_start_acceptance(conn, turn_id=tid, evidence={"kind": "fixture"})
+    else:
+        tid, _ = await _activate(manager, text="separate")
+    with other.connect() as lock:
+        lock.exec_driver_sql("BEGIN IMMEDIATE")
+        assert await manager.can_continue_after_stop(SID)
+        assert (await manager.cancel(SID, person_stop=True))["interrupt_accepted"]
+        assert await manager.has_quota_wait(SID) is not running
+        assert not await manager.can_continue_after_stop(SID)
+    await _recorded(manager, tid)
+    assert not await manager.can_continue_after_stop(SID)
+    assert not await reader.can_continue_after_stop(SID)  # durable evidence alone
+
+
+async def test_continuation_check_does_not_treat_a_failed_read_as_stopped(managers, monkeypatch):
+    def unavailable(*_):
+        raise RuntimeError("unreadable wait")
+
+    monkeypatch.setattr(quota, "pending", unavailable)
+    with pytest.raises(RuntimeError, match="unreadable wait"):
+        await managers[0].can_continue_after_stop(SID)
