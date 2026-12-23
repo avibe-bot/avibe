@@ -6,9 +6,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   BeforeCommit,
+  HEAD_ATTRIBUTE,
   ITEM_KEY_ATTRIBUTE,
   REVEAL_ATTRIBUTE,
   SUMMARY_ATTRIBUTE,
+  WORKING_ATTRIBUTE,
   useTranscriptMotion,
 } from './transcriptMotion';
 
@@ -486,5 +488,115 @@ describe('transcriptMotion clip-path disclosures', () => {
     expect(container.querySelector('[data-transcript-curtain]')).toBeNull();
     // Opacity fade still runs under reduced motion.
     expect(records.some((record) => record.target === panel && record.keyframes.some((frame) => 'opacity' in frame))).toBe(true);
+  });
+
+  it('fades working bubble in place (fast, exit) before gliding (350ms, move) when leaving alone, also with switch off', () => {
+    function WorkingLeaveHarness({
+      working,
+      replyIds = [],
+      rowTop,
+    }: {
+      working: boolean;
+      replyIds?: string[];
+      rowTop: number;
+    }) {
+      const scrollRef = useRef<HTMLDivElement>(null);
+      const columnRef = useRef<HTMLDivElement>(null);
+      const pinnedRef = useRef(true);
+      const workingRef = useRef<HTMLDivElement>(null);
+      const motion = useTranscriptMotion({
+        scrollRef,
+        columnRef,
+        pinnedRef,
+        sessionId: 's-dots',
+        reviseLatestEnabled: false,
+      });
+      useLayoutEffect(() => {
+        const node = workingRef.current;
+        if (!working || !node) return undefined;
+        return () => motion.depart(node, 'working');
+      }, [working, motion]);
+      useLayoutEffect(() => {
+        const scroller = scrollRef.current;
+        const column = columnRef.current;
+        if (!scroller || !column) return;
+        Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 600 });
+        scroller.getBoundingClientRect = () => rect(0, 600);
+        column.getBoundingClientRect = () => rect(0, 600);
+        const rows = column.querySelectorAll<HTMLElement>('[data-message-id]');
+        rows.forEach((row, index) => {
+          row.getBoundingClientRect = () => rect(rowTop + index * 80, 80);
+        });
+        motion.afterCommit(() => true, false);
+      });
+      return (
+        <div ref={scrollRef}>
+          <div ref={columnRef}>
+            <BeforeCommit onBefore={motion.capture} />
+            <div data-message-id="m0">Previous reply</div>
+            {replyIds.map((id) => (
+              <div key={id} data-message-id={id}>
+                <div {...{ [HEAD_ATTRIBUTE]: '' }}>Bot</div>
+                <div>New reply {id}</div>
+              </div>
+            ))}
+            {working ? (
+              <div ref={workingRef} {...{ [WORKING_ATTRIBUTE]: '' }}>
+                <div {...{ [HEAD_ATTRIBUTE]: '' }}>Bot</div>
+                <div>...</div>
+              </div>
+            ) : null}
+          </div>
+        </div>
+      );
+    }
+
+    const { rerender } = render(<WorkingLeaveHarness working rowTop={400} />);
+    records.length = 0;
+
+    // 1. Working bubble leaves alone (e.g. after Stop or silent Turn end): row shifts down by 56px.
+    rerender(<WorkingLeaveHarness working={false} rowTop={456} />);
+
+    const fadeRec = records.find((r) => r.keyframes.some((k) => 'opacity' in k) && r.options.duration === 160);
+    expect(fadeRec).toBeDefined();
+    expect(fadeRec!.options.easing).toBe('cubic-bezier(0.4, 0, 1, 1)');
+
+    const glideRec = records.find((r) => r.animation.id === 'transcript-glide');
+    expect(glideRec).toBeDefined();
+    expect(glideRec!.options.duration).toBe(350);
+    expect(glideRec!.options.easing).toBe('cubic-bezier(0.32, 0.72, 0, 1)');
+    expect(glideRec!.options.fill).toBe('backwards');
+    // Glide waits until the fade is down to 10% (about 145 ms into 160 ms exit curve).
+    const clearAt = Number(glideRec!.options.delay ?? 0);
+    expect(clearAt).toBeGreaterThan(130);
+    expect(clearAt).toBeLessThan(160);
+
+    // 2. A reply arrives in between (at 60 ms into the fade): cancels delayed glide, takes over from remaining fade.
+    fadeRec!.animation.currentTime = 60;
+    records.length = 0;
+    rerender(<WorkingLeaveHarness working={false} replyIds={['m1']} rowTop={336} />);
+
+    expect(glideRec!.animation.playState).toBe('idle');
+    const takeoverGlide = records.find((r) => r.animation.id === 'transcript-glide');
+    expect(takeoverGlide).toBeDefined();
+    expect(Number(takeoverGlide!.options.delay ?? 0)).toBe(0);
+
+    const replyFade = records.find(
+      (r) => r.target.getAttribute('data-message-id') === 'm1' && r.keyframes.some((k) => 'opacity' in k),
+    );
+    expect(replyFade).toBeDefined();
+    expect(Number(replyFade!.options.delay ?? 0)).toBeCloseTo(clearAt - 60, 1);
+
+    // 3. When a reply takes the working bubble's place in the SAME commit: unchanged (100 ms instant fade, 0 glide delay).
+    nowMs = 2000;
+    rerender(<WorkingLeaveHarness working replyIds={['m1']} rowTop={280} />);
+    nowMs = 3000;
+    records.length = 0;
+    rerender(<WorkingLeaveHarness working={false} replyIds={['m1', 'm2']} rowTop={220} />);
+    const sameCommitFade = records.find((r) => r.keyframes.some((k) => 'opacity' in k) && r.options.duration === 100);
+    expect(sameCommitFade).toBeDefined();
+    const sameCommitGlide = records.find((r) => r.animation.id === 'transcript-glide');
+    expect(sameCommitGlide).toBeDefined();
+    expect(Number(sameCommitGlide!.options.delay ?? 0)).toBe(0);
   });
 });

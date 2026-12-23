@@ -1326,14 +1326,21 @@ function placeGhostPart(container: HTMLElement, node: HTMLElement, box: { top: n
 
 /** `bodyOnly`: the working bubble hands its head to the reply that takes its place; only its body leaves. */
 /** The copy's fade. */
-function leave(column: HTMLElement, departure: Departure, reduced: boolean, tokens: Tokens, bodyOnly = false): Animation {
+function leave(
+  column: HTMLElement,
+  departure: Departure,
+  reduced: boolean,
+  tokens: Tokens,
+  bodyOnly = false,
+  workingTiming?: MotionTiming,
+): Animation {
   const ghost = ghostOf(column, bodyOnly && departure.body ? departure.body : departure);
   let animation: Animation;
   // Held at its last frame until the copy is gone, so it can never show again for a frame.
   if (reduced) {
     animation = ghost.animate([{ opacity: 1 }, { opacity: 0 }], { ...tokens.fadeOutFast, fill: 'forwards' });
   } else if (departure.kind === 'working') {
-    animation = ghost.animate([{ opacity: 1 }, { opacity: 0 }], { ...tokens.fadeOutInstant, fill: 'forwards' });
+    animation = ghost.animate([{ opacity: 1 }, { opacity: 0 }], { ...(workingTiming ?? tokens.fadeOutInstant), fill: 'forwards' });
   } else {
     // The way it came: back down under the composer, shrinking to where it grew from, fading.
     ghost.style.transformOrigin = 'bottom right';
@@ -2008,9 +2015,28 @@ export function useTranscriptMotion({
     }
     // Everything this commit's motion reads, before it writes anything.
     const tokens = readTokens();
+    // When the working bubble or running card leaves and NOTHING takes its place
+    // (such as a Turn ending without a new message or after Stop, with or without
+    // `revise_latest`), fade its copy in place (`fast, exit`) first and only glide
+    // the conversation into the room (`350 ms, move`) once it is down to 10%.
+    const workingLeavingAlone =
+      leaving.length > 0 &&
+      leaving.every((departure) => departure.kind === 'working') &&
+      arrived.length === 0 &&
+      !liveRewriteHandledGlide;
+    const workingLeaveClearAt = workingLeavingAlone
+      ? timeToProgress(tokens.fadeOutFast, HANDOFF_PROGRESS)
+      : 0;
     if (shouldGlide) {
       glides.current.push(now);
-      glide(column, moved, tokens);
+      glide(
+        column,
+        moved,
+        tokens,
+        workingLeavingAlone
+          ? { timing: tokens.discloseClose, delay: workingLeaveClearAt }
+          : undefined,
+      );
     }
 
     // A reply in the working bubble's place: the head they share stays where it is.
@@ -2018,9 +2044,13 @@ export function useTranscriptMotion({
     const reply = bubble && entering.find((item) => !isWorking(item) && !onRight(item) && bodyOf(item).length > 0);
     for (const departure of leaving) {
       const bodyOnly = reply !== undefined && departure === bubble;
-      const fade = leave(column, departure, reduced, tokens, bodyOnly);
+      const workingFade =
+        departure.kind === 'working' && (reduced || workingLeavingAlone)
+          ? tokens.fadeOutFast
+          : tokens.fadeOutInstant;
+      const fade = leave(column, departure, reduced, tokens, bodyOnly, workingFade);
       if (departure.kind === 'working' && !bodyOnly) {
-        fading.current.push({ fade, clearAt: timeToProgress(reduced ? tokens.fadeOutFast : tokens.fadeOutInstant, HANDOFF_PROGRESS) });
+        fading.current.push({ fade, clearAt: timeToProgress(workingFade, HANDOFF_PROGRESS) });
       }
     }
     // The turn at work leaving whole (the working bubble for the running card, the card for the reply and

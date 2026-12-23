@@ -334,7 +334,12 @@ reduced-motion form.
     message that started it by one `--motion-beat`.
   - The running card takes the working bubble's place as the reply does: the
     bubble fades, the card grows in. When the turn ends the card fades
-    (`instant`) and the reply and its chip grow in.
+    (`instant`) and the reply and its chip grow in. When the working bubble or
+    running card leaves and nothing takes its place (such as after Stop or a
+    turn ending without a new message, with or without `revise_latest`), it
+    fades in place (`fast`, exit) first, and only once it is down to 10% does
+    the conversation glide into the room (`350 ms`, `move`); if a message
+    arrives in between, it takes over from the remaining fade as below.
   - **One after the other.** What takes the place of the turn at work (the
     card for the bubble; the reply and the chip for the card, together or a
     moment apart) starts once the copy of what held it has faded to 10%
