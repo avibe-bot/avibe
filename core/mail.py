@@ -459,7 +459,11 @@ class MailStore:
                 mail_failures.forget(conn, bot, observed=observed, listed=listed, stale=stale)
 
         try:
-            retry_sqlite_write(acknowledge)
+            if listed:
+                retry_sqlite_write(acknowledge)
+            else:
+                # A send can hold the pairing lock: never sleep and retry here.
+                acknowledge()
         except OperationalError as exc:
             if not _is_sqlite_busy(exc) and str(exc.orig) != "attempt to write a readonly database":
                 raise

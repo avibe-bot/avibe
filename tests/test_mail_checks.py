@@ -159,10 +159,13 @@ def test_counts_distinguish_dropped_superseded_and_newly_released(client, monkey
     assert _receive(client, NEXT).action == "dropped"
     assert _cards(client)[0].letters == 100
     outgoing = client.queue("ses_bob", NEXT, "carol", "", "")
+    for _ in range(2):
+        client.queue("ses_bob", NEXT, "carol", "", "")
     card, = _cards(client)
     assert card.letters == 101 and card.state == "open"
     result = _answer(client, card, NEXT if answer == "yes" else None, answer)
-    assert result.status == 200 and result.card.letters == 100
+    assert result.status == 200 and result.card.letters == (102 if answer == "yes" else 100)
+    assert _cards(client)[0].letters == result.card.letters
     if answer == "yes":
         assert len(client.ready_holds()) == 99 and client.status(outgoing.letter_id).state == "waiting"
     else:
@@ -306,6 +309,8 @@ async def test_answer_fences_changes_after_lookup_started(homes, monkeypatch, ra
         assert status == 409
         if race == "another_no":
             assert result["card"]["state"] == "blocked"
+        elif race in ("new_pairing", "off_on"):
+            assert result["card"] == asdict(before) and result["card"]["state"] == "open"
         elif race == "twice":
             assert result["card"]["key_id"] == NEXT.key_id and result["card"]["state"] == "open"
         else:
@@ -392,6 +397,7 @@ async def test_local_no_without_relay_secret_never_hides_a_live_question(homes, 
     result = await web.request_checks(store.store.engine, instance_owner_context(), request)
     if binding_locked:
         assert result == ({"error": "later"}, 503)
+        assert await web.request_checks(store.store.engine, instance_owner_context(), None) == ({"error": "later"}, 503)
         assert _cards(store) == [card]
     else:
         assert result[1] == 200 and result[0]["card"]["state"] == "blocked"
