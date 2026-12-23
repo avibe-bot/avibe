@@ -2683,7 +2683,8 @@ class Controller:
 
         exchange = getattr(self, "mail_exchange", None)
         if exchange is not None:
-            exchange.stop()
+            # Relay stops can take a guard and interrupt a live socket.
+            await asyncio.to_thread(exchange.stop)
         supervisor = getattr(self, "runtime_work_supervisor", None)
         quiesce = getattr(supervisor, "quiesce", None)
         if callable(quiesce):

@@ -310,6 +310,20 @@ def _other_work(client, excluded):
         )]
 
 
+def _stale(client, question, peer):
+    # A different correspondent can claim the label between letters. The
+    # directory key alone no longer determines whether approval may proceed.
+    if question.key_id != peer.key_id:
+        return True
+    with client.store.engine.connect() as conn:
+        owner = conn.scalar(select(models.mail_addresses.c.instance_id).filter_by(
+            backend_origin=BINDING.backend_origin, local_instance_id=BINDING.local_instance_id, label=peer.label))
+    claimed = owner not in (None, peer.instance_id)
+    if peer.label != question.change.current.label:
+        return claimed  # a free rename is harmless
+    return claimed != question.change.moved
+
+
 def _check_transitions(client, directory, opened, scratch):
     # Branch both ways from the same committed state, without changing the
     # generated history. Every branch uses the real store and transactions.
@@ -344,10 +358,12 @@ def _check_transitions(client, directory, opened, scratch):
         yes = branch()
         peer = directory[instance_id]
         owner = _owner(yes)
-        if peer.key_id != q.key_id:
+        if _stale(yes, q, peer):
             with pytest.raises(MailError, match="stale_change"):
                 owner.approve(instance_id, q.key_id, q.change.current.label, peer)
-            q = next(x for x in owner.questions() if x.instance_id == instance_id)
+            refreshed = next(x for x in owner.questions() if x.instance_id == instance_id)
+            assert refreshed.change != q.change and not _stale(yes, refreshed, peer)
+            q = refreshed
         owner.approve(instance_id, q.key_id, q.change.current.label, peer)
         assert not any(x.instance_id == instance_id for x in owner.questions())
         with scratch.connect() as conn:
@@ -392,7 +408,7 @@ def test_generated_correspondence_remains_answerable_after_each_restart(client, 
                 else:
                     answer = owner.approve if action == "yes" else owner.unblock
                     record = peer if action == "yes" or rng.randrange(2) else None
-                    if record and q.key_id != record.key_id:
+                    if record and _stale(client, q, record):
                         with pytest.raises(MailError, match="stale_change"):
                             answer(q.instance_id, q.key_id, q.change.current.label, record)
                     else:

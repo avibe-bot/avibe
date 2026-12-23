@@ -79,3 +79,4 @@ class ExchangeWork:
         service = self.service
         if service:
             service.stop.set()
+            service.lookup_stop.set()

@@ -12,6 +12,7 @@ from core import mail, mail_checks
 from core.mail_checks import Answer, Result, Shown
 from core.mail_holds import MailOwner
 from core.mail_pins import Binding, Peer, validate_peer
+from storage.db import _is_sqlite_busy, retry_sqlite_write
 from storage.device_registry import pairing_retired
 from storage.models import state_meta
 from vibe import internal_client
@@ -49,6 +50,23 @@ def parse_answer(body: object) -> Answer:
 
 def _step(engine: Engine, context: AuthorizationContext, answer: Answer | None,
           expected: _Admission | None = None, directory: Peer | None = None) -> list[mail_checks.Card] | Result | _Admission:
+    if answer is None:
+        return _attempt(engine, context, None, None, None)
+    # Retry the entire transaction, including config admission and all decision
+    # reads. Neither the directory lookup nor the after-commit event is retried.
+    try:
+        result = retry_sqlite_write(lambda: _attempt(engine, context, answer, expected, directory))
+    except Exception as exc:
+        if not _is_sqlite_busy(exc):
+            raise
+        return Result(503)
+    if isinstance(result, Result) and result.changed:
+        broker.publish(mail_checks.UPDATED, {})
+    return result
+
+
+def _attempt(engine: Engine, context: AuthorizationContext, answer: Answer | None,
+             expected: _Admission | None, directory: Peer | None) -> list[mail_checks.Card] | Result | _Admission:
     """Config publication and reset seal first take this lock; then reserve SQLite, in that order."""
     require_room_owner(context)
     gone = [] if answer is None else Result(409)
@@ -61,13 +79,17 @@ def _step(engine: Engine, context: AuthorizationContext, answer: Answer | None,
         with config_file_lock():
             config = V2Config.load(recover=False)
             cloud = config.remote_access.vibe_cloud
-            binding = Binding(cloud.backend_url.rstrip("/"), cloud.instance_id)
+            credentials = cloud.runtime_credentials()
+            if not credentials:
+                return gone
+            origin, instance, _ = credentials
+            if cloud.backend_url not in (origin, origin + "/") or instance != cloud.instance_id:
+                return gone
+            binding = Binding(origin, instance)
             if context.is_remote and context.instance_id != binding.local_instance_id:
                 if expected:
                     return gone  # pairing changed during a permitted request
                 raise InstanceAuthorizationError("owner")
-            if not binding.local_instance_id or not binding.backend_origin:
-                return gone
             owner = MailOwner(store, binding, mail.instance_label(config), authority=context, session_id="")
             with store._connection(write=answer is not None and not preview) as conn:
                 version = conn.scalar(select(state_meta.c.updated_at).filter_by(key="experimental.mailbox"))
@@ -82,18 +104,13 @@ def _step(engine: Engine, context: AuthorizationContext, answer: Answer | None,
                         validate_peer(directory, binding, owner.local_label)
                     except mail.MailError:
                         directory = None
-                result = owner.answer(conn, answer, directory, preview=preview)
-                if result is None:
-                    return live
+                return owner.answer(conn, answer, directory, preview=preview) or live
     except mail.MailError as exc:
         if exc.code == "owner_only":
             raise InstanceAuthorizationError("owner") from None
         if exc.code == "mailbox_disabled":
             return gone
         raise
-    if result.changed:
-        broker.publish(mail_checks.UPDATED, {})
-    return result
 
 
 async def request_checks(engine: Engine, context: AuthorizationContext, answer: Answer | None) -> tuple[dict, int]:

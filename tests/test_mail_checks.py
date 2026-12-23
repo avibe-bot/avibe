@@ -14,7 +14,9 @@ import pytest
 from sqlalchemy import event, select
 
 from config.v2_config import V2Config
-from core import internal_server, mail, mail_peer
+from core import internal_server, mail, mail_peer, mail_relay
+from core.mail_exchange import State
+from core.mail_exchange_work import ExchangeWork
 from core.bots import BotService
 from core.inbox_events import bus
 from core.mail import MailError
@@ -57,6 +59,10 @@ def test_next_changed_letter_places_a_predecessor_question_without_backfilling_h
     card, = _cards(client)
     assert (card.placed_at, card.letters) == (NOW.isoformat(), 2)
     assert _answer(client, card, ROTATED).card.letters == 2
+    # A predecessor reopening a kept row updates only the original fields.
+    with client.store.engine.begin() as conn:
+        conn.execute(models.mail_changes.update().values(state="pending"))
+    assert _cards(client)[0].answered_at is None
 
 
 def test_question_chat_and_order_are_frozen_until_answer_and_refusal_moves_at_most_hourly(client, monkeypatch):
@@ -78,8 +84,11 @@ def test_question_chat_and_order_are_frozen_until_answer_and_refusal_moves_at_mo
     try:
         for minutes, sender in [(4, "dave"), (63, "alice")]:
             _at(monkeypatch, minutes=minutes)
-            with pytest.raises(MailError, match="blocked"):
-                client.queue("ses_" + sender, ROTATED, "alice", "", "")
+            with monkeypatch.context() as patch:
+                if minutes == 63:
+                    patch.setattr(mail, "reserve_write_lock", lambda *args: pytest.fail("reminder took writer twice"))
+                with pytest.raises(MailError, match="blocked"):
+                    client.queue("ses_" + sender, ROTATED, "alice", "", "")
         moved, = _cards(client)
         assert moved.bot.handle == "dave" and moved.placed_at == (NOW + timedelta(minutes=4)).isoformat()
         assert events == [("mail.checks.updated", {}, [moved])]
@@ -181,6 +190,18 @@ def test_an_earlier_release_cannot_be_counted_again_or_reopened_after_block(clie
     blocked = _answer(client, _cards(client)[0], None, "no")
     assert blocked.card.letters == 2 and client.release(second, _frame(HEADER), sealed=b"opaque") is None
     assert _cards(client) == [blocked.card]
+
+
+def test_no_does_not_recount_or_extend_previous_refusals(client, monkeypatch):
+    _receive(client)
+    _receive(client, ROTATED)
+    first = _answer(client, _cards(client)[0], None, "no")
+    _answer(client, first.card, None, "allow_again")
+    _at(monkeypatch, days=2)
+    _receive(client, NEXT)
+    assert _answer(client, _cards(client)[0], None, "no").card.letters == 1
+    _at(monkeypatch, days=14)
+    assert client.expire_holds() == 1
 
 
 ROOT = "/api/mail/checks"
@@ -324,6 +345,75 @@ def test_http_authority_session_flags_and_switch(endpoint, management_http, monk
     assert call("POST", POST, payload=body).status_code == 409
     assert not any("mail_changes" in sql for sql in statements)
     lookup.assert_not_awaited()
+
+
+@pytest.mark.parametrize("release", [True, False])
+async def test_busy_no_retries_the_writer_or_returns_later_without_mutation(homes, monkeypatch, release):
+    # Real SQLite contention; shorten only the busy timeout, not the number of attempts.
+    store = _hold_after_rotation(homes)
+    db = store.store.engine
+    card, = _cards(store)
+    request = web.parse_answer(_request(asdict(card), "no"))
+    lookup = AsyncMock()
+    monkeypatch.setattr(internal_client, "mail_lookup", lookup)
+    busy = []
+    with db.connect() as holder:
+        holder.exec_driver_sql("BEGIN IMMEDIATE")
+
+        @event.listens_for(db, "checkout")
+        def shorten(raw, *args):
+            raw.execute("PRAGMA busy_timeout=10")
+
+        @event.listens_for(db, "handle_error")
+        def contention(context):
+            busy.append(context.original_exception)
+            if release:
+                holder.rollback()
+
+        result, code = await web.request_checks(db, instance_owner_context(), request)
+    assert len(busy) == (1 if release else 3)
+    lookup.assert_not_awaited()
+    if release:
+        assert code == 200 and result["card"]["state"] == "blocked"
+    else:
+        assert (code, result) == (503, {"error": "later"}) and _cards(store) == [card]
+
+
+async def test_missing_device_secret_refuses_even_offline_answers(homes):
+    store = _hold_after_rotation(homes)
+    card, = _cards(store)
+    cfg = V2Config.load()
+    cfg.remote_access.vibe_cloud.instance_secret = ""
+    cfg.save()
+    request = web.parse_answer(_request(asdict(card), "no"))
+    assert await web.request_checks(store.store.engine, instance_owner_context(), request) == ({"card": None}, 409)
+    assert _cards(store) == [card]
+
+
+async def test_retrying_exchange_waits_for_connect_slot_and_stops_a_stalled_lookup(homes, monkeypatch):
+    store = _hold_after_rotation(homes)
+    work = ExchangeWork(store.store.engine, None)
+    work.service = service = homes.use("Two")
+    service.state = State.RETRY
+    entered, waiting = threading.Event(), threading.Event()
+    original = mail_relay._CONNECTING.acquire
+
+    def observe(*args, **kwargs):
+        waiting.set()
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(mail_relay._CONNECTING, "acquire", observe)
+    homes.relay.stall = True
+    homes.relay.after["lookup"] = entered.set
+    assert original(timeout=1)
+    try:
+        lookup = asyncio.create_task(asyncio.to_thread(service.lookup, "One", time.monotonic() + 20))
+        assert await asyncio.to_thread(waiting.wait, 2)
+    finally:
+        mail_relay._CONNECTING.release()
+    assert await asyncio.to_thread(entered.wait, 2)
+    await asyncio.to_thread(work.stop)
+    assert await asyncio.wait_for(lookup, 1) is None and homes.relay.interrupted
 
 
 async def test_internal_lookup_slot_outlives_request_deadline(monkeypatch):

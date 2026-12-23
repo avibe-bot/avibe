@@ -437,7 +437,6 @@ mail_outbox = Table(
     Column("state", String, nullable=False),
     Column("reason", String),
     Index("ix_mail_outbox_state", "state", "backend_origin", "local_instance_id", "row_id"),
-    Index("ix_mail_outbox_target", "backend_origin", "local_instance_id", "target_id", "state"),
     Index("ix_mail_outbox_recent", "backend_origin", "local_instance_id", "target_id", "state", "queued_at", "row_id"),
     Index("ix_mail_outbox_accepted", "backend_origin", "local_instance_id", "state", "accepted_at"),
 )

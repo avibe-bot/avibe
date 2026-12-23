@@ -311,9 +311,18 @@ class PeerMailStore:
             if address is None:
                 raise MailError("not_found")
             self._draft(conn, session_id, address, subject, body, reply_to, author)
-            if not author or not blocked(conn, self.binding, author):
+            if not author or not self._needs_reminder(conn, author):
                 return address, author
         self._refused(session_id, author)
+
+    def _needs_reminder(self, conn: Connection, target_id: str) -> bool:
+        row = conn.execute(select(changes.c.reminded_at).filter_by(
+            **asdict(self.binding), instance_id=target_id, state=mail_holds.BLOCKED)).first()
+        if not row:
+            return False
+        if row.reminded_at and row.reminded_at > (mail._now() - timedelta(hours=1)).isoformat():
+            raise MailError(mail_holds.BLOCKED)
+        return True
 
     def _refused(self, session_id: str, target_id: str) -> None:
         # Never roll back the reminder by raising inside the transaction. A racing
@@ -378,6 +387,11 @@ class PeerMailStore:
     def queue(self, session_id: str, peer: Peer, to_bot: str, subject: str, body: str,
               *, reply_to: str | None = None) -> Queued:
         """Queue against a fresh, validated directory result. This is not the CLI send path."""
+        with self.store._connection() as conn:
+            validate_peer(peer, self.binding, self.local_label)
+            remind = self._needs_reminder(conn, peer.instance_id)
+        if remind:
+            self._refused(session_id, peer.instance_id)
         try:
             queued = self._queue(session_id, peer, to_bot, subject, body, reply_to=reply_to)
         except MailError as exc:

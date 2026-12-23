@@ -208,7 +208,8 @@ class _Round:
         self.marker, self.stale_marker = _Marker.read(self.engine, self.binding)
         self.network_failed = False
         # A lookup may overlap the long pull. Share its rate limits, never its abort callback.
-        self.relay = Relay(credentials, self.check, limits=exchange.limits, stop=None if independent else exchange.stop)
+        stop = exchange.lookup_stop if independent else exchange.stop
+        self.relay = Relay(credentials, self.check, limits=exchange.limits, stop=stop)
         self.relay.deadline = deadline
         self.state = State.READY
         self.attested = False
@@ -771,6 +772,7 @@ class MailExchange:
     def __init__(self, engine: Engine):
         self.engine = engine
         self.stop = RelayStop()
+        self.lookup_stop = RelayStop()
         self.submitting = threading.Event()
         self._submit_lock = threading.Lock()
         self._submitters = 0
@@ -792,7 +794,7 @@ class MailExchange:
         """Directory validation only. No exchange lane lock, registration or change to a pin."""
         try:
             custody.validate_instance_id(instance_id)
-            if self.stop.is_set() or self.state != State.READY or not self.active:
+            if self.stop.is_set() or self.state not in (State.READY, State.RETRY) or not self.active:
                 return None
             with self.engine.connect() as conn:
                 if not mail.mailbox_enabled(conn):
@@ -807,7 +809,7 @@ class MailExchange:
             mail_pins.validate_peer(peer, current.binding, current.label)
             current.validate_keys(peer)
             current.check()
-            if self.state == State.READY and self.active == current.snapshot.revision:
+            if self.state in (State.READY, State.RETRY) and self.active == current.snapshot.revision:
                 return peer
         except (_Pause, MailError, RelayError, identity.MailIdentityUnavailableError, custody.MailCustodyError):
             pass

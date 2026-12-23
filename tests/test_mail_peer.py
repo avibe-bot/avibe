@@ -430,6 +430,13 @@ def test_migration_is_additive_private_and_reversible_with_mail_present(tmp_path
     with sqlite3.connect(path) as db:
         db.execute(old_write, ("two", "msg-2"))
         db.execute("UPDATE mail_changes SET state='kept',letters=2,placed_at='now'")
+        indexes = {r[1] for r in db.execute("PRAGMA index_list(mail_outbox)")}
+        assert "ix_mail_outbox_recent" in indexes and "ix_mail_outbox_target" not in indexes
+        # The predecessor's target predicate still seeks the same four leading keys.
+        query = ("SELECT row_id FROM mail_outbox WHERE backend_origin=? AND local_instance_id=? "
+                 "AND target_id=? AND state=?")
+        plan = db.execute("EXPLAIN QUERY PLAN " + query, ("backend", "here", "one", "held")).fetchone()[3]
+        assert "SEARCH" in plan and "ix_mail_outbox_recent" in plan and "target_id=? AND state=?" in plan
         # Downgrade is selecting the old binary on the expanded schema, not removing the columns.
         state, raw = db.execute("SELECT state,change_json FROM mail_changes").fetchone()
         assert state == "kept" and PinChange.decode(raw).current == ROTATED

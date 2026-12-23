@@ -27,6 +27,8 @@ def upgrade() -> None:
                     ["backend_origin", "local_instance_id", "peer_instance_id", "row_id"], if_not_exists=True)
     op.create_index("ix_mail_outbox_recent", "mail_outbox",
                     ["backend_origin", "local_instance_id", "target_id", "state", "queued_at", "row_id"], if_not_exists=True)
+    # Exact left prefix of the new index; the predecessor never uses INDEXED BY here.
+    op.drop_index("ix_mail_outbox_target", table_name="mail_outbox", if_exists=True)
 
 
 def downgrade() -> None:

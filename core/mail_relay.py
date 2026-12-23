@@ -266,7 +266,16 @@ def _dial(origin: str, deadline: float, handoff: Future):
 
 
 def _connection(origin: str, deadline: float, stop: RelayStop):
-    if not _CONNECTING.acquire(blocking=False):
+    # Only DNS/connect uses this slot, not a live pull. Allow an overlapping
+    # lookup or send to finish connecting, but still bound a stuck resolver.
+    until = min(deadline, time.monotonic() + 5)
+    while not stop.is_set():
+        remaining = until - time.monotonic()
+        if remaining <= 0:
+            raise RelayError(Failure.NETWORK)
+        if _CONNECTING.acquire(timeout=min(.05, remaining)):
+            break
+    else:
         raise RelayError(Failure.NETWORK)
     handoff = Future()
     stop.on_stop(handoff.cancel)

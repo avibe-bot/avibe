@@ -148,7 +148,8 @@ class MailOwner:
         scope = asdict(self.binding)
         now = mail._now()
         expire(conn, self.binding, now, instance_id)
-        kept = conn.execute(held.update().filter_by(**scope, sender_id=instance_id).values(
+        # Superseded keys and earlier refusals already have their own deadline.
+        kept = conn.execute(held.update().filter_by(**scope, sender_id=instance_id).where(held.c.state != "aging").values(
             state="aging", expires_at=(now + RETENTION).isoformat())).rowcount
         changed = conn.execute(changes.update().filter_by(**scope, instance_id=instance_id, state="pending").values(
             state=BLOCKED, overflow=0, letters=kept, answered_at=now.isoformat(), answer_json=answer_json))

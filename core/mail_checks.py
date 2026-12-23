@@ -83,5 +83,6 @@ def cards(conn: Connection, binding: Binding, instance_id: str | None = None) ->
         change = PinChange.decode(row.change_json)
         result.append(Card(**asdict(Shown.of(change)), can_confirm=not change.retired_key,
                            state="open" if row.state == "pending" else row.state, letters=min(101, row.total or 0),
-                           placed_at=row.placed_at, answered_at=row.answered_at, bot=bots.get(row.bot_handle, main)))
+                           placed_at=row.placed_at, answered_at=None if row.state == "pending" else row.answered_at,
+                           bot=bots.get(row.bot_handle, main)))
     return result
