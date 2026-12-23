@@ -593,7 +593,7 @@ fn install_native_tray(app: &AppHandle) -> tauri::Result<()> {
     let login_state = app
         .autolaunch()
         .is_enabled()
-        .map(|enabled| login_launch::effective_start_at_login(&app.package_info().name, enabled).is_enabled());
+        .map(|enabled| login_launch::effective_start_at_login(&app.package_info().name, enabled));
     let login_unavailable = login_state.is_err();
     let login = CheckMenuItem::with_id(
         app,
@@ -1423,19 +1423,12 @@ fn stop_runtime(app: AppHandle, quit: bool) {
 }
 
 fn toggle_start_at_login(app: &AppHandle) {
-    let effective = app
-        .autolaunch()
-        .is_enabled()
-        .map(|enabled| login_launch::effective_start_at_login(&app.package_info().name, enabled))
-        .map_err(|error| error.to_string());
-    if matches!(effective, Ok(login_launch::EffectiveStartAtLogin::DisabledByOsSettings)) {
-        let _ = migration::clear_pending_desktop_autostart_for_current_home(app);
-        render_saved_checkmarks(app);
-        login_launch::open_os_login_items_settings();
-        return;
-    }
-    let requested = migration::clear_pending_desktop_autostart_for_current_home(app)
-        .and_then(|()| effective.map(|state| !state.is_enabled()));
+    let requested = migration::clear_pending_desktop_autostart_for_current_home(app).and_then(|()| {
+        app.autolaunch()
+            .is_enabled()
+            .map(|enabled| !login_launch::effective_start_at_login(&app.package_info().name, enabled))
+            .map_err(|error| error.to_string())
+    });
     set_start_at_login(app, requested);
 }
 
@@ -1464,7 +1457,10 @@ fn apply_start_at_login(app: &AppHandle, requested: Result<bool, String>, show_f
         },
         || {
             let enabled = manager.is_enabled().map_err(|error| error.to_string())?;
-            Ok(login_launch::effective_start_at_login(&app.package_info().name, enabled).is_enabled())
+            Ok(login_launch::effective_start_at_login(
+                &app.package_info().name,
+                enabled,
+            ))
         },
         |checked| {
             if let Some(menus) = app.try_state::<NativeMenus>() {
@@ -3365,14 +3361,12 @@ fn render_saved_checkmarks(app: &AppHandle) {
                     &app.package_info().name,
                     app.autolaunch().is_enabled().unwrap_or(false),
                 )
-                .is_enabled()
             });
         #[cfg(not(all(target_os = "macos", feature = "app-lock-e2e")))]
         let login = login_launch::effective_start_at_login(
             &app.package_info().name,
             app.autolaunch().is_enabled().unwrap_or(false),
-        )
-        .is_enabled();
+        );
         let _ = menus.login.set_checked(login);
         if let Some(notifications) = app.try_state::<notifications::Notifications>() {
             notifications::sync_native_menu(app, notifications.enabled());
