@@ -788,6 +788,18 @@ describe('unread messages are counted once', () => {
     expect(placesOf(page)).toEqual([0, 0, 4]);
   });
 
+  it('are not taken off the rest for a row that is still drawn where its chat stood', async () => {
+    const { server, page } = await openedPage((put) => {
+      many(put, 12, 'a');
+      put.chats.get('a012')!.unread = 3;
+      put.chats.get('a001')!.unread = 3;
+    });
+    const drawn = ids(page, 'a')!;
+    act(server.movedElsewhere('a012', 'b'));
+    expect(placesOf(page)).toEqual([0, 3, 3]);
+    expect(page.unread.beyond('a', drawn)).toBe(3);
+  });
+
   it('nowhere while its place is not known', async () => {
     const { page, server } = await openedPage((put) => { many(put, 1, 'a'); });
     act(() => server.tell((to) => to.onInboxUnreadChanged?.({ unread_counts: {}, unread_by_session: { 'partner-main': 2, a001: 1 } })));
