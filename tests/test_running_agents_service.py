@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import types
+from contextlib import nullcontext
 
 import pytest
 
@@ -36,7 +37,8 @@ def _stop_manager(**kwargs):
 
     ensure_sqlite_state()
     engine = get_cached_sqlite_engine()
-    return types.SimpleNamespace(can_continue_after_stop=_AsyncFlag(ret=False), _sqlite_engine=lambda: engine, **kwargs)
+    return types.SimpleNamespace(can_continue_after_stop=_AsyncFlag(ret=False), defer_room_during_stop=nullcontext,
+                                 _sqlite_engine=lambda: engine, **kwargs)
 
 
 class _FakeClaudeClient:

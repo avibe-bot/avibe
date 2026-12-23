@@ -258,6 +258,27 @@ async def test_slack_only_reopens_an_unthreaded_dm_for_the_same_person(room, kin
 
 
 @pytest.mark.asyncio
+async def test_slack_dm_receipt_never_silences_a_different_thread_or_person(room):
+    _bind_direct(room, "slack", "U1", "D1")
+    await room.person("go")
+    await room.cut()
+    for chat, thread in [("D1", THREAD), ("D2", THREAD), ("D2", None)]:
+        with room.engine.begin() as conn:
+            conn.execute(scope_settings.update().where(scope_settings.c.scope_id == room.scope).values(
+                settings_json=json.dumps({"dm_chat_id": chat})))
+            conn.execute(agent_sessions.update().where(agent_sessions.c.id == SID).values(
+                session_anchor="slack_" + thread if thread else SID))
+        await room.trial()
+        await room.cut()
+    _bind_direct(room, "slack", "U2", "D3")
+    await room.trial()
+    await room.cut()
+    assert [(chat, thread) for chat, thread, _ in room.sends] == [
+        ("D1", None), ("D1", THREAD), ("D2", THREAD), ("D2", None), ("D3", None),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_stop_deferral_cannot_overwrite_a_resumed_turns_replacement(room, monkeypatch):
     from storage import quota_episode
     from storage.agent_session_rows import try_reserve_write_lock
@@ -503,6 +524,39 @@ async def test_room_authorization_and_ack_never_cross_threads(room):
     await room.trial()
     await room.cut()
     assert room.sends[-1][1] == THREAD and "continues by itself" in room.sends[-1][2]
+
+
+@pytest.mark.asyncio
+async def test_workbench_stop_defers_room_line_after_the_turn_has_ended(room, monkeypatch):
+    from core.services.running_agents import _stop_active_agent
+
+    await room.person("go")
+    await room.cut(flush=False)
+    with room.engine.connect() as conn:
+        assert not store.active_turn(conn, SID) and quota.pending(conn, SID)
+    during_stop = []
+
+    async def interrupt(ctx):
+        await room.flush()
+        during_stop.extend(room.sends)
+        return True
+
+    retire = quota.cancel_queued
+    loop = asyncio.get_running_loop()
+
+    def retire_after_drain(*args, **kwargs):
+        asyncio.run_coroutine_threadsafe(room.drain(), loop).result(3)
+        during_stop.extend(room.sends)
+        return retire(*args, **kwargs)
+
+    monkeypatch.setattr(quota, "cancel_queued", retire_after_drain)
+    room.controller.command_handler = SimpleNamespace(handle_stop=AsyncMock(side_effect=interrupt))
+    result = await _stop_active_agent(room.controller, backend="codex", session_id=SID,
+                                      composite_key=None, base_session_id=SID)
+    room.controller.command_handler.handle_stop.assert_awaited_once()
+    assert result["ok"] and not during_stop
+    await room.drain()
+    assert room.sends == [("C1", THREAD, "Fixture quota used up.")]
 
 
 @pytest.mark.asyncio

@@ -373,6 +373,31 @@ async def test_owner_read_failure_does_not_block_idle_teardown(managers, monkeyp
     assert _state(engine, wait) == 'queued'
 
 
+async def test_active_adapter_after_cut_interrupts_before_the_writer_is_free(managers, monkeypatch):
+    gate, _, engine, other, _ = managers
+    wait = _waiting(gate, 'codex')
+    row = _row(gate, 'codex', SID, monkeypatch)
+    with engine.connect() as conn:
+        assert store.active_turn(conn, SID) is None
+    interrupted = asyncio.Event()
+
+    async def interrupt(ctx):
+        interrupted.set()
+        return True
+
+    gate.controller.command_handler.handle_stop.side_effect = interrupt
+    with other.connect() as writer:
+        writer.exec_driver_sql('BEGIN IMMEDIATE')
+        press = asyncio.create_task(_press(gate, row))
+        try:
+            await asyncio.wait_for(interrupted.wait(), 2)
+            assert _state(engine, wait) == 'queued'
+        finally:
+            writer.rollback()
+            result = await asyncio.wait_for(press, 3)
+    assert result['ok'] and _state(engine, wait) == 'retired'
+
+
 @pytest.mark.parametrize('backend', BACKENDS)
 @pytest.mark.parametrize('fault', [False, True])
 async def test_active_adapter_after_cut_retires_only_the_wait(managers, monkeypatch, backend, fault):

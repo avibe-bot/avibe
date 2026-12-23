@@ -31,6 +31,7 @@ import asyncio
 import logging
 import os
 import time
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, Optional
 
 from core.read_attribution import track_read_op
@@ -1128,11 +1129,14 @@ async def _stop_active_agent(
             settled["backend"] = backend
         return settled
 
-    # A busy retirement writer must not hold up the runtime interrupt.
-    result = await _stop_runtime_agent(
-        controller, backend=backend, session_id=session_id, composite_key=composite_key, base_session_id=base_session_id,
-    )
-    if session_id and getattr(controller, "session_turns", None) is not None:
+    manager = getattr(controller, "session_turns", None) if session_id else None
+    with manager.defer_room_during_stop(session_id) if manager is not None else nullcontext():
+        # A busy retirement writer must not hold up the runtime interrupt.
+        result = await _stop_runtime_agent(
+            controller, backend=backend, session_id=session_id, composite_key=composite_key, base_session_id=base_session_id,
+        )
+        if manager is None:
+            return result
         # The adapter can outlive its Turn. Retire only a queued wait here:
         # manager.cancel could interrupt a different runtime under this Session.
         from storage import quota_continuations
@@ -1140,7 +1144,7 @@ async def _stop_active_agent(
 
         try:
             await asyncio.to_thread(
-                quota_continuations.cancel_queued, controller.session_turns._sqlite_engine(), session_id,
+                quota_continuations.cancel_queued, manager._sqlite_engine(), session_id,
                 stopped_by=PERSON,
             )
         except Exception:

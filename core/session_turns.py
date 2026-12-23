@@ -15126,21 +15126,26 @@ class SessionTurnManager:
             await self._wait_for_stop_writer(target, accepted=False)
         return target
 
-    async def cancel(
-        self, session_id: str, *, _pinned: _EarlyStop | None = None, agent_run_id: str | None = None,
-        suppress_callback: bool = False, reset_turn_id: str | None = None, person_stop: bool = False,
-        stopped_by: str | None = None,
-    ) -> dict:
+    @contextmanager
+    def defer_room_during_stop(self, session_id: str) -> Iterator[None]:
         # An IM line cannot be corrected after delivery. Defer only the send,
         # never the interrupt, including overlapping presses and exceptions.
         press = object()
         self._room_stops[press] = session_id, time.monotonic() + 60
         try:
+            yield
+        finally:
+            self._room_stops.pop(press, None)
+
+    async def cancel(
+        self, session_id: str, *, _pinned: _EarlyStop | None = None, agent_run_id: str | None = None,
+        suppress_callback: bool = False, reset_turn_id: str | None = None, person_stop: bool = False,
+        stopped_by: str | None = None,
+    ) -> dict:
+        with self.defer_room_during_stop(session_id):
             return await self._cancel(session_id, _pinned=_pinned, agent_run_id=agent_run_id,
                                       suppress_callback=suppress_callback, reset_turn_id=reset_turn_id,
                                       person_stop=person_stop, stopped_by=stopped_by)
-        finally:
-            self._room_stops.pop(press, None)
 
     async def _cancel(
         self,
