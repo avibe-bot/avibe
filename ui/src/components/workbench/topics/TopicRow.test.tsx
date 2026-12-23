@@ -6,6 +6,7 @@ import { MemoryRouter, Route, Routes, useParams } from 'react-router-dom';
 
 import { WorkbenchProjectsActionsContext, type WorkbenchProjectsActions } from '@/context/WorkbenchProjectsContext';
 import type { TopicRowData } from '@/lib/topicList/types';
+import { LONG_PRESS_CLICK_GRACE_MS } from './longPressGuard';
 import { TOPIC_LONG_PRESS_MS, TopicRow } from './TopicRow';
 
 vi.mock('react-i18next', () => ({
@@ -253,6 +254,54 @@ describe('TopicRow (phone)', () => {
     // A deliberate second press + click succeeds.
     fireEvent.pointerDown(pinBtn, { button: 0 });
     fireEvent.click(pinBtn);
+    expect(onPin).toHaveBeenCalledTimes(1);
+  });
+
+  it('disarms the long-press click guard 100ms after lift so a screen-reader click without pointerdown works on first try', () => {
+    const onPin = vi.fn();
+    let sheetOpen = false;
+    const onMenu = vi.fn(() => {
+      sheetOpen = true;
+    });
+    const actions = { renameSession: vi.fn() } as unknown as WorkbenchProjectsActions;
+    const renderWithSheet = () => (
+      <WorkbenchProjectsActionsContext.Provider value={actions}>
+        <MemoryRouter initialEntries={['/projects']}>
+          <Routes>
+            <Route
+              path="/projects"
+              element={
+                <>
+                  <TopicRow topic={makeTopic()} unread={0} onMenu={onMenu} />
+                  {sheetOpen && (
+                    <button type="button" data-testid="sheet-pin" onClick={onPin}>
+                      Pin
+                    </button>
+                  )}
+                </>
+              }
+            />
+          </Routes>
+        </MemoryRouter>
+      </WorkbenchProjectsActionsContext.Provider>
+    );
+
+    const view = render(renderWithSheet());
+    const link = screen.getByRole('link');
+    fireEvent.pointerDown(link, { button: 0, clientX: 20, clientY: 20 });
+    act(() => {
+      vi.advanceTimersByTime(TOPIC_LONG_PRESS_MS);
+    });
+    view.rerender(renderWithSheet());
+
+    // User lifts finger (no stray click emitted by engine); 100ms later guard disarms.
+    fireEvent.pointerUp(window);
+    act(() => {
+      vi.advanceTimersByTime(LONG_PRESS_CLICK_GRACE_MS);
+    });
+
+    // Screen reader activates Pin directly via click() with no preceding pointerdown -> works on first try!
+    fireEvent.click(screen.getByTestId('sheet-pin'));
     expect(onPin).toHaveBeenCalledTimes(1);
   });
 });
