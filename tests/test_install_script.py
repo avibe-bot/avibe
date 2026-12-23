@@ -1922,3 +1922,132 @@ def test_install_script_ignores_arch_tokens_in_uv_path_prefix(tmp_path):
     assert install_result.returncode == 0, install_result.stdout + install_result.stderr
     assert "Found x86_64 uv on Apple Silicon" in install_result.stdout
     _assert_staged_uv_bin(uv_log, home_dir)
+
+
+def test_install_script_heartbeat_slow_notice_and_ctrlc_silence(tmp_path):
+    """Verify 30s heartbeat, 5-min notice, finish banner, and silence after Ctrl+C."""
+    import signal
+    import time
+
+    home_dir = tmp_path / "home"
+    home_dir.mkdir()
+    path_dir = tmp_path / "path-bin"
+    path_dir.mkdir()
+    uv_log = tmp_path / "uv.log"
+    _write_fake_uname(path_dir / "uname")
+    _write_fake_sysctl(path_dir / "sysctl", arm64=True)
+    _write_executable(
+        path_dir / "node",
+        """\
+        #!/usr/bin/env bash
+        echo "v22.23.4"
+        """,
+    )
+    # Part 1: slow-but-succeeding install emits exact banners, heartbeat, one-time
+    # slow notice + network advice, and "Finishing the installation...".
+    _write_executable(
+        path_dir / "uv",
+        f"""\
+        #!/usr/bin/env bash
+        if [ "${{1:-}}" = "--version" ]; then echo "uv 0.10.12"; exit 0; fi
+        if [ "${{1:-}}" = "tool" ] && [ "${{2:-}}" = "install" ]; then
+            for arg in "$@"; do
+                if [ "$arg" = "--show-settings" ]; then exit 0; fi
+            done
+            sleep 2.4
+            mkdir -p "$UV_TOOL_BIN_DIR" "$UV_TOOL_DIR/avibe-os"
+            cat > "$UV_TOOL_BIN_DIR/vibe" <<'VIBE'
+#!/usr/bin/env bash
+if [ "${{1:-}}" = "__activate-install" ] && [ "${{2:-}}" = "--protocol-version" ]; then echo "0"; exit 0; fi
+if [ "${{1:-}}" = "--help" ]; then echo "usage: vibe"; exit 0; fi
+exit 0
+VIBE
+            chmod +x "$UV_TOOL_BIN_DIR/vibe"
+            echo "$UV_TOOL_BIN_DIR" >> "{uv_log}"
+            exit 0
+        fi
+        exit 0
+        """,
+    )
+    # Also check exact elapsed formatting for 30 s, 1 min, 1 min 30 s.
+    fmt_out = subprocess.check_output(
+        [
+            "bash", "-c",
+            'eval "$(sed -n "/^format_install_elapsed()/,/^}/p" "$1")"; '
+            'printf "%s|%s|%s" "$(format_install_elapsed 30)" "$(format_install_elapsed 60)" "$(format_install_elapsed 90)"',
+            "_", str(INSTALL_SCRIPT),
+        ],
+        text=True,
+    )
+    assert fmt_out == "30 s|1 min|1 min 30 s"
+
+    env = os.environ.copy()
+    env.update({
+        "HOME": str(home_dir),
+        "AVIBE_HOME": str(home_dir / ".avibe"),
+        "PATH": os.pathsep.join([str(path_dir), "/usr/bin", "/bin"]),
+        "VIBE_INSTALL_SKIP_SHOW_RUNTIME": "1",
+        "AVIBE_INSTALL_PACKAGE_SPEC": "git+https://example.invalid/avibe.git",
+        "AVIBE_INSTALL_HEARTBEAT_SECONDS": "1",
+        "AVIBE_INSTALL_SLOW_NOTICE_SECONDS": "2",
+    })
+    res = _install(env, cwd=tmp_path)
+    out = res.stdout + res.stderr
+    assert res.returncode == 0, out
+    start_msg = "Downloading and installing Avibe. This can take a few minutes."
+    slow_msg = (
+        "This is taking longer than usual. If your network is slow or blocked, "
+        "you can keep waiting, or press Ctrl+C and run the installer again."
+    )
+    finish_msg = "Finishing the installation..."
+    assert start_msg in out
+    assert "Still installing... (1 s)" in out
+    assert out.count(slow_msg) == 1
+    assert "export HTTPS_PROXY=" in out and "export UV_DEFAULT_INDEX=" in out
+    assert finish_msg in out
+    assert out.index(start_msg) < out.index("Still installing... (1 s)") < out.index(slow_msg) < out.index(finish_msg)
+
+    # Part 2: Ctrl+C stops heartbeat cleanly — zero further "Still installing" lines.
+    _write_executable(
+        path_dir / "uv",
+        """\
+        #!/usr/bin/env bash
+        if [ "${1:-}" = "--version" ]; then echo "uv 0.10.12"; exit 0; fi
+        if [ "${1:-}" = "tool" ] && [ "${2:-}" = "install" ]; then
+            for arg in "$@"; do
+                if [ "$arg" = "--show-settings" ]; then exit 0; fi
+            done
+            exec sleep 30
+        fi
+        exit 0
+        """,
+    )
+    out_file = tmp_path / "ctrlc.out"
+    env["AVIBE_INSTALL_SLOW_NOTICE_SECONDS"] = "60"
+    with out_file.open("wb") as fh:
+        proc = subprocess.Popen(
+            ["bash", str(INSTALL_SCRIPT)],
+            cwd=tmp_path,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=fh,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        try:
+            deadline = time.monotonic() + 20.0
+            while time.monotonic() < deadline and proc.poll() is None:
+                if "Still installing..." in out_file.read_text(encoding="utf-8", errors="replace"):
+                    break
+                time.sleep(0.1)
+            assert "Still installing..." in out_file.read_text(encoding="utf-8", errors="replace")
+            os.killpg(proc.pid, signal.SIGINT)
+            proc.wait(timeout=15)
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=5)
+    count_at_exit = out_file.read_text(encoding="utf-8", errors="replace").count("Still installing...")
+    time.sleep(2.4)
+    count_later = out_file.read_text(encoding="utf-8", errors="replace").count("Still installing...")
+    assert count_later == count_at_exit, out_file.read_text(encoding="utf-8", errors="replace")

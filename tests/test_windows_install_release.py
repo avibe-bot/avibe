@@ -67,7 +67,7 @@ function Get-UvPythonInstallMirror {
     return $null
 }
 function Invoke-NativeCommand {
-    param([string]$FilePath, [string[]]$Arguments)
+    param([string]$FilePath, [string[]]$Arguments, [switch]$Heartbeat)
     $record = @{ file = $FilePath; arguments = @($Arguments); mirror = $env:UV_PYTHON_INSTALL_MIRROR; cwd = $PWD.Path }
     if ($FilePath -eq "uv" -and $Arguments[0] -eq "tool") {
         $constraintAt = [array]::IndexOf($Arguments, "--constraints")
@@ -159,3 +159,119 @@ Install-Vibe
         assert not preparation[1]["mirror"]
     assert not any(item["arguments"][0] in {"stop", "restart", "start"} for item in commands)
     assert not any("--candidate" in item["arguments"] for item in commands)
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+def test_powershell_heartbeat_slow_notice_redacts_password_and_stops_on_ctrlc(tmp_path, shell):
+    """Verify Windows heartbeat, 5-min notice, password hiding, and silence after Ctrl+C."""
+    import time
+
+    if shell is None or os.name != "nt":
+        pytest.skip("Windows PowerShell is required for Windows heartbeat coverage")
+
+    source = (ROOT / "install.ps1").read_text(encoding="utf-8").split("\n# Each option means one thing", 1)[0]
+    stub_py = tmp_path / "slow_uv_stub.py"
+    stub_py.write_text(
+        "import sys, time\n"
+        "sys.stdout.write('https://secret-user:secret-password@proxy.example\\n'); sys.stdout.flush()\n"
+        "sys.stderr.write('https://secret-user:secret-password@index.example\\n'); sys.stderr.flush()\n"
+        "time.sleep(float(sys.argv[1]))\n"
+        "sys.exit(int(sys.argv[2]))\n",
+        encoding="utf-8",
+    )
+
+    # Part 1: elapsed formatting, banners, 30s heartbeat, one-time 5-min notice,
+    # existing network advice, and zero secret stdout/stderr leakage on both ok and failure.
+    script = tmp_path / "heartbeat-test.ps1"
+    script.write_text(
+        source + r'''
+Write-Host ("FMT=" + (Format-InstallElapsed 30) + "|" + (Format-InstallElapsed 60) + "|" + (Format-InstallElapsed 90))
+$r = Invoke-NativeCommand -FilePath $env:TEST_PYTHON -Arguments @($env:TEST_STUB, "2.6", "0") -Heartbeat
+if (-not $r.Success -or $r.Output -or $r.Stdout -or $r.Stderr) { throw "unexpected heartbeat success result" }
+$f = Invoke-NativeCommand -FilePath $env:TEST_PYTHON -Arguments @($env:TEST_STUB, "0.2", "1") -Heartbeat
+if ($f.Success -or $f.ExitCode -ne 1 -or $f.Output -or $f.Stdout -or $f.Stderr) { throw "unexpected heartbeat failure result" }
+''',
+        encoding="utf-8-sig",
+    )
+    env = {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
+    env.update({
+        "TEST_PYTHON": sys.executable,
+        "TEST_STUB": str(stub_py),
+        "AVIBE_INSTALL_HEARTBEAT_SECONDS": "1",
+        "AVIBE_INSTALL_SLOW_NOTICE_SECONDS": "2",
+    })
+    res = subprocess.run(
+        [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)],
+        env=env, cwd=tmp_path, capture_output=True, text=True, timeout=60,
+    )
+    out = res.stdout + res.stderr
+    assert res.returncode == 0, out
+    assert "FMT=30 s|1 min|1 min 30 s" in out
+    assert "Still installing... (" in out
+    slow_msg = (
+        "This is taking longer than usual. If your network is slow or blocked, "
+        "you can keep waiting, or press Ctrl+C and run the installer again."
+    )
+    assert out.count(slow_msg) == 1
+    assert '$env:HTTPS_PROXY="http://127.0.0.1:7890"' in out
+    assert '$env:UV_DEFAULT_INDEX="https://your-trusted-index.example/simple"' in out
+    assert "secret-user" not in out and "secret-password" not in out
+    assert "Downloading and installing Avibe. This can take a few minutes." in source
+    assert "Finishing the installation..." in source
+
+    # Part 2: real CTRL_C_EVENT stops the heartbeat immediately; no later lines.
+    ctrlc_ps1 = tmp_path / "heartbeat-ctrlc.ps1"
+    ctrlc_ps1.write_text(
+        source + '\n$null = Invoke-NativeCommand -FilePath $env:TEST_PYTHON -Arguments @($env:TEST_STUB, "30", "0") -Heartbeat\n',
+        encoding="utf-8-sig",
+    )
+    driver = tmp_path / "win_ctrlc.py"
+    driver.write_text(
+        "import ctypes, json, subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        "spec = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))\n"
+        "k32 = ctypes.windll.kernel32\n"
+        "out = Path(spec['out'])\n"
+        "with out.open('wb') as fh:\n"
+        "    p = subprocess.Popen(spec['cmd'], env=spec['env'], stdin=subprocess.DEVNULL, stdout=fh, stderr=subprocess.STDOUT)\n"
+        "    ht = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_uint)\n"
+        "    ref = ht(lambda t: t == 0)\n"
+        "    k32.SetConsoleCtrlHandler(ref, True)\n"
+        "    end = time.monotonic() + 20.0\n"
+        "    seen = False\n"
+        "    while time.monotonic() < end and p.poll() is None:\n"
+        "        if 'Still installing...' in out.read_text(encoding='utf-8', errors='replace'):\n"
+        "            seen = True; break\n"
+        "        time.sleep(0.1)\n"
+        "    ok = bool(k32.GenerateConsoleCtrlEvent(0, 0)) if seen and p.poll() is None else False\n"
+        "    try: p.wait(timeout=15)\n"
+        "    except subprocess.TimeoutExpired: p.kill(); p.wait(timeout=5)\n"
+        "    k32.SetConsoleCtrlHandler(ref, False)\n"
+        "Path(spec['res']).write_text(json.dumps({'seen': seen, 'ok': ok}), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    ctrlc_out = tmp_path / "ctrlc.out"
+    ctrlc_res = tmp_path / "ctrlc.res.json"
+    ctrlc_spec = tmp_path / "ctrlc.spec.json"
+    env["AVIBE_INSTALL_SLOW_NOTICE_SECONDS"] = "60"
+    ctrlc_spec.write_text(
+        json.dumps({
+            "cmd": [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(ctrlc_ps1)],
+            "env": env,
+            "out": str(ctrlc_out),
+            "res": str(ctrlc_res),
+        }),
+        encoding="utf-8",
+    )
+    subprocess.run(
+        [sys.executable, "-I", str(driver), str(ctrlc_spec)],
+        creationflags=subprocess.CREATE_NEW_CONSOLE,
+        timeout=60,
+        check=True,
+    )
+    info = json.loads(ctrlc_res.read_text(encoding="utf-8"))
+    assert info["seen"] and info["ok"], info
+    count_at_exit = ctrlc_out.read_text(encoding="utf-8", errors="replace").count("Still installing...")
+    time.sleep(2.4)
+    count_later = ctrlc_out.read_text(encoding="utf-8", errors="replace").count("Still installing...")
+    assert count_later == count_at_exit, ctrlc_out.read_text(encoding="utf-8", errors="replace")

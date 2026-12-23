@@ -335,11 +335,73 @@ function Get-UvPythonInstallMirror {
     return $ASTRAL_PYTHON_INSTALL_MIRROR
 }
 
+function Format-InstallElapsed {
+    param([int]$TotalSeconds)
+    $mins = [int][Math]::Floor($TotalSeconds / 60)
+    $secs = $TotalSeconds % 60
+    if ($mins -eq 0) { return "$secs s" }
+    if ($secs -eq 0) { return "$mins min" }
+    return "$mins min $secs s"
+}
+
+function Format-NativeArgument {
+    param([string]$Value)
+    if ($null -eq $Value -or $Value -eq "") { return '""' }
+    if ($Value -notmatch '[\s"]') { return $Value }
+    return '"' + ([regex]::Replace($Value, '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1') + '"'
+}
+
 function Invoke-NativeCommand {
     param(
         [string]$FilePath,
-        [string[]]$Arguments
+        [string[]]$Arguments,
+        [switch]$Heartbeat
     )
+
+    if ($Heartbeat) {
+        $interval = if ($env:AVIBE_INSTALL_HEARTBEAT_SECONDS -match '^[1-9][0-9]*$') { [int]$env:AVIBE_INSTALL_HEARTBEAT_SECONDS } else { 30 }
+        $slowAfter = if ($env:AVIBE_INSTALL_SLOW_NOTICE_SECONDS -match '^[1-9][0-9]*$') { [int]$env:AVIBE_INSTALL_SLOW_NOTICE_SECONDS } else { 300 }
+        $resolved = (Get-Command $FilePath -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+        $psi = [System.Diagnostics.ProcessStartInfo]::new()
+        $psi.WorkingDirectory = $PWD.ProviderPath
+        $argString = (($Arguments | ForEach-Object { Format-NativeArgument $_ }) -join " ")
+        if ($resolved -match '\.(cmd|bat)$') {
+            $psi.FileName = if ($env:ComSpec) { $env:ComSpec } else { "cmd.exe" }
+            $psi.Arguments = "/d /c " + (Format-NativeArgument $resolved) + $(if ($argString) { " $argString" } else { "" })
+        } else {
+            $psi.FileName = $resolved
+            $psi.Arguments = $argString
+        }
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        try {
+            $drainOut = $proc.StandardOutput.BaseStream.CopyToAsync([System.IO.Stream]::Null)
+            $drainErr = $proc.StandardError.BaseStream.CopyToAsync([System.IO.Stream]::Null)
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            $nextTick = $interval
+            $noticed = $false
+            while (-not $proc.WaitForExit(1000)) {
+                $elapsed = [int][Math]::Floor($sw.Elapsed.TotalSeconds)
+                if ($elapsed -ge $nextTick) {
+                    Write-Info "Still installing... ($(Format-InstallElapsed $elapsed))"
+                    while ($nextTick -le $elapsed) { $nextTick += $interval }
+                }
+                if (-not $noticed -and $elapsed -ge $slowAfter) {
+                    $noticed = $true
+                    Write-Warning "This is taking longer than usual. If your network is slow or blocked, you can keep waiting, or press Ctrl+C and run the installer again."
+                    Write-InstallNetworkAdvice
+                }
+            }
+            $proc.WaitForExit()
+            $null = $drainOut.Wait(2000)
+            $null = $drainErr.Wait(2000)
+            return @{ Success = ($proc.ExitCode -eq 0); ExitCode = $proc.ExitCode; Stdout = ""; Stderr = ""; Output = "" }
+        } finally {
+            $proc.Dispose()
+        }
+    }
 
     $stdoutPath = [System.IO.Path]::GetTempFileName()
     $stderrPath = [System.IO.Path]::GetTempFileName()
@@ -545,8 +607,9 @@ function Invoke-UvToolInstallAttempt {
         if (Test-WindowsOnArm) {
             $pythonArguments = @("--python", "cpython-3.12-windows-x86_64-none")
         }
+        Write-Info "Downloading and installing Avibe. This can take a few minutes."
         try {
-            $result = Invoke-NativeCommand -FilePath "uv" -Arguments (@("tool", "install") + $pythonArguments + $Arguments)
+            $result = Invoke-NativeCommand -FilePath "uv" -Arguments (@("tool", "install") + $pythonArguments + $Arguments) -Heartbeat
         } finally {
             # Only an unset variable is ever given the mirror, so unset restores it.
             if ($PythonInstallMirror) { Remove-Item Env:UV_PYTHON_INSTALL_MIRROR -ErrorAction SilentlyContinue }
@@ -556,6 +619,7 @@ function Invoke-UvToolInstallAttempt {
             return $result
         }
 
+        Write-Info "Finishing the installation..."
         $candidate = Join-Path $generationBin "vibe.exe"
         if (-not (Test-Path $candidate)) {
             Remove-Item -LiteralPath $generationRoot -Recurse -Force -ErrorAction SilentlyContinue

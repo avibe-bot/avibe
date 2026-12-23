@@ -533,6 +533,48 @@ install_node_optional() {
     return 0
 }
 
+AVIBE_HEARTBEAT_PID=""
+
+format_install_elapsed() {
+    local mins=$(( $1 / 60 )) secs=$(( $1 % 60 ))
+    if [ "$mins" -eq 0 ]; then printf '%d s' "$secs"
+    elif [ "$secs" -eq 0 ]; then printf '%d min' "$mins"
+    else printf '%d min %d s' "$mins" "$secs"; fi
+}
+
+start_install_heartbeat() {
+    local parent_pid="${BASHPID:-$$}" interval=30 slow_after=300
+    case "${AVIBE_INSTALL_HEARTBEAT_SECONDS:-}" in ''|*[!0-9]*|0) ;; *) interval="$AVIBE_INSTALL_HEARTBEAT_SECONDS" ;; esac
+    case "${AVIBE_INSTALL_SLOW_NOTICE_SECONDS:-}" in ''|*[!0-9]*|0) ;; *) slow_after="$AVIBE_INSTALL_SLOW_NOTICE_SECONDS" ;; esac
+    (
+        local elapsed=0 noticed=0
+        while kill -0 "$parent_pid" 2>/dev/null; do
+            sleep 1 </dev/null >/dev/null 2>&1 || true
+            kill -0 "$parent_pid" 2>/dev/null || exit 0
+            elapsed=$((elapsed + 1))
+            if [ $((elapsed % interval)) -eq 0 ]; then
+                info "Still installing... ($(format_install_elapsed "$elapsed"))"
+            fi
+            if [ "$noticed" -eq 0 ] && [ "$elapsed" -ge "$slow_after" ]; then
+                noticed=1
+                warn "This is taking longer than usual. If your network is slow or blocked, you can keep waiting, or press Ctrl+C and run the installer again."
+                warn "If PyPI or its dependency downloads are unreachable (including in mainland China), set HTTPS_PROXY to your HTTPS proxy before retrying."
+                warn "Example (replace the address with your proxy): export HTTPS_PROXY=http://127.0.0.1:7890"
+                warn "Or explicitly choose an index you trust: export UV_DEFAULT_INDEX=https://your-trusted-index.example/simple"
+                warn "Then rerun this installer. The index receives your trust; exact version pins do not authenticate dependency bytes."
+            fi
+        done
+    ) </dev/null &
+    AVIBE_HEARTBEAT_PID="$!"
+}
+
+stop_install_heartbeat() {
+    [ -n "${AVIBE_HEARTBEAT_PID:-}" ] || return 0
+    kill "$AVIBE_HEARTBEAT_PID" 2>/dev/null || true
+    wait "$AVIBE_HEARTBEAT_PID" 2>/dev/null || true
+    AVIBE_HEARTBEAT_PID=""
+}
+
 uv_tool_install() {
     # uv writes a tool environment in place.  Give every attempt its own
     # durable generation and activate its launcher only after uv exits
@@ -595,8 +637,18 @@ uv_tool_install() {
     fi
 
     # Suppress package-manager progress only, not activation/retention diagnostics.
+    info "Downloading and installing Avibe. This can take a few minutes."
+    start_install_heartbeat
+    local uv_status=0
     if env ${UV_INSTALL_PYTHON_MIRROR:+"UV_PYTHON_INSTALL_MIRROR=$UV_INSTALL_PYTHON_MIRROR"} \
         UV_TOOL_DIR="$generation_tools" UV_TOOL_BIN_DIR="$generation_bin" uv tool install "$@" --python '>=3.10' --quiet; then
+        uv_status=0
+    else
+        uv_status=$?
+    fi
+    stop_install_heartbeat
+    if [ "$uv_status" -eq 0 ]; then
+        info "Finishing the installation..."
         VIBE_CANDIDATE_BIN_PATH="$generation_bin/vibe"
         if [ ! -x "$VIBE_CANDIDATE_BIN_PATH" ]; then
             warn "uv completed but the candidate vibe launcher was not created"
