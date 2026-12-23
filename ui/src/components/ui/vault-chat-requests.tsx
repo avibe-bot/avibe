@@ -119,9 +119,6 @@ export const VaultApprovalFloat: React.FC<{
     () => (dialogMailInstanceId ? pendingMailChecks.find((c) => c.instance_id === dialogMailInstanceId) ?? null : null),
     [dialogMailInstanceId, pendingMailChecks],
   );
-  useEffect(() => {
-    if (dialogMailInstanceId && !dialogMailCheck) setDialogMailInstanceId(null);
-  }, [dialogMailCheck, dialogMailInstanceId]);
 
   useEffect(() => {
     if (offscreen.length > 0) void LazyVaultApprovalDialog.preload().catch(() => undefined);

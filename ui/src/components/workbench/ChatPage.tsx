@@ -33,7 +33,6 @@ import { dismissSoftKeyboard } from '../../lib/softKeyboard';
 import { isProxyMediaUrl } from '../../lib/mediaProxy';
 import { readMessageAttachments } from '../../lib/messageAttachments';
 import { isVaultApprovalRequest, placeVaultProvisionRequests } from '../../lib/vaultRequestPlacement';
-import { placeMailChecks } from '../../lib/mailCheckPlacement';
 import { editorPath, type ShowPageLinkInfo } from '../../lib/showPageLinks';
 import { showPageHeaderAccess, showPageRestoreAccessDecision, type ShowPageAccessProbe } from '../../lib/showPageAccess';
 import { showPageEmbeddedPath, showPagePrivatePath } from '../../apps/showPageAvatar';
@@ -619,10 +618,19 @@ export const ChatPage: React.FC = () => {
   );
   const [offscreenApprovals, setOffscreenApprovals] = useState<VaultRequest[]>([]);
   const { enabled: mailChecksEnabled, checks: allMailChecks } = useMailChecks();
-  const [offscreenMailChecks, setOffscreenMailChecks] = useState<MailCheckCard[]>(EMPTY_MAIL_CHECKS);
-  useEffect(() => {
-    setOffscreenMailChecks(EMPTY_MAIL_CHECKS);
-  }, [sessionId, mailChecksEnabled]);
+  const [offscreenMailState, setOffscreenMailState] = useState<{
+    sessionId: string | undefined;
+    checks: MailCheckCard[];
+  }>({ sessionId: undefined, checks: EMPTY_MAIL_CHECKS });
+  const offscreenMailChecks = mailChecksEnabled && offscreenMailState.sessionId === sessionId
+    ? offscreenMailState.checks
+    : EMPTY_MAIL_CHECKS;
+  const handleOffscreenMailChecksChange = useCallback(
+    (checks: MailCheckCard[]) => {
+      setOffscreenMailState({ sessionId, checks });
+    },
+    [sessionId],
+  );
 
   // Back returns to the page the user came from, not a hardcoded inbox. The
   // history index is the source of truth: replaceState can assign a non-default
@@ -4626,10 +4634,6 @@ export const ChatPage: React.FC = () => {
     () => (sessionMailChecks.length === 0 ? EMPTY_MAIL_CHECKS : sessionMailChecks.filter((card) => card.state === 'open')),
     [sessionMailChecks],
   );
-  const mailCheckPlacement = useMemo(
-    () => placeMailChecks(messages, sessionMailChecks, { hasOlder }),
-    [hasOlder, messages, sessionMailChecks],
-  );
   const focusMailCheck = useCallback((check: MailCheckCard): boolean => {
     const root = transcriptScrollRef.current;
     if (!root) return false;
@@ -5046,8 +5050,8 @@ export const ChatPage: React.FC = () => {
           showHarnessMessages={details.harnessMessages}
             activity={transcriptActivity}
             footer={transcriptFooter}
-            mailChecks={mailCheckPlacement}
-            onOffscreenOpenMailChecksChange={mailChecksEnabled ? setOffscreenMailChecks : undefined}
+            mailChecks={sessionMailChecks}
+            onOffscreenOpenMailChecksChange={mailChecksEnabled ? handleOffscreenMailChecksChange : undefined}
             visitRevisions={visitRevisions}
             onRevisionShown={handleRevisionShown}
             surfaceVisible={!reviseLatestEnabled || chatSurfaceVisible}

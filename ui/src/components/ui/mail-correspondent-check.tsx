@@ -89,10 +89,12 @@ export function MailCorrespondentCheckView({
       ? t('mailCheck.blocked', { count: check.letters })
       : t('mailCheck.blockedZero');
 
+    const settledSummary = check.state === 'kept' ? keptText : blockedText;
+
     return (
       <div
         role="region"
-        aria-label={`${check.address} — ${check.state === 'kept' ? keptText : blockedText}`}
+        aria-label={t('mailCheck.settledAria', { address: check.address, summary: settledSummary })}
         data-mail-check-state={check.state}
         className={cn(frame, 'flex flex-col gap-1 sm:flex-row sm:items-center sm:gap-3')}
       >

@@ -1,6 +1,6 @@
 /* @vitest-environment jsdom */
 
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import i18next from 'i18next';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
 import { MemoryRouter } from 'react-router-dom';
@@ -215,8 +215,9 @@ describe('MailCorrespondentCheckView', () => {
     );
     fireEvent.click(screen.getByRole('button', { name: /1 correspondent check waiting for you/ }));
     expect(onFocusMailCheck).toHaveBeenCalledWith(check);
-    expect(screen.getByRole('dialog')).toBeTruthy();
-    expect(screen.getByText('Is this still the same correspondent?')).toBeTruthy();
+    const dialog = screen.getByRole('dialog');
+    expect(dialog).toBeTruthy();
+    expect(within(dialog).getByRole('region', { name: 'Is this still the same correspondent?' })).toBeTruthy();
   });
 
   it('uses shared MailChecksContext state so chat and inbox cards stay in sync', () => {

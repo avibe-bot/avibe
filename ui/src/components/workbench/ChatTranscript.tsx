@@ -8,7 +8,7 @@ import clsx from 'clsx';
 import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
 import { useBots } from '../../context/BotsContext';
 import type { MailCheckCard, SessionRuntimeState, VaultRequest, VibeAgentBrief, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
-import type { MailCheckPlacement } from '../../lib/mailCheckPlacement';
+import { placeMailChecks } from '../../lib/mailCheckPlacement';
 import { MailCorrespondentCheck } from '../ui/mail-correspondent-check';
 import { isNotifyMessageType, isRetriedFailureNotice, isRetryableFailureNotice, isTerminalAgentMessage } from '../../lib/chatMessageTypes';
 import { chatRowKind } from '../../lib/chatRowKind';
@@ -309,8 +309,8 @@ interface TranscriptProps {
   onRevisionShown?: (messageId: string, revision: number) => void;
   /** True while this chat surface is actively presented and unobstructed to the reader. */
   surfaceVisible?: boolean;
-  /** Mail correspondent check cards placed at `placed_at` in this Bot's chat. */
-  mailChecks?: MailCheckPlacement;
+  /** Mail correspondent check cards for this Bot's chat (placed at `placed_at` against visible anchors). */
+  mailChecks?: MailCheckCard[];
   /** Reports open mail check cards currently off-screen (plus any above the loaded window). */
   onOffscreenOpenMailChecksChange?: (offscreen: MailCheckCard[]) => void;
 }
@@ -936,17 +936,27 @@ export const Transcript = memo(function Transcript({
   const mailCheckRefs = useRef<Map<string, HTMLElement>>(new Map());
   const offscreenMailIds = useRef<Set<string>>(new Set());
   const reportedMailOffscreenRef = useRef<string>('');
+  const visibleMailAnchorMessages = useMemo(
+    () =>
+      transcriptItems.map((item) =>
+        item.kind === 'message' ? item.message : item.members[item.members.length - 1].message,
+      ),
+    [transcriptItems],
+  );
+  const mailCheckPlacement = useMemo(
+    () => placeMailChecks(visibleMailAnchorMessages, mailChecks ?? NO_MAIL_CHECKS, { hasOlder }),
+    [hasOlder, mailChecks, visibleMailAnchorMessages],
+  );
   const openRenderedMailChecks = useMemo<MailCheckCard[]>(() => {
-    if (!mailChecks) return NO_MAIL_CHECKS;
     const out: MailCheckCard[] = [];
-    for (const card of mailChecks.beforeFirst) if (card.state === 'open') out.push(card);
-    for (const bucket of mailChecks.afterMessageId.values()) {
+    for (const card of mailCheckPlacement.beforeFirst) if (card.state === 'open') out.push(card);
+    for (const bucket of mailCheckPlacement.afterMessageId.values()) {
       for (const card of bucket) if (card.state === 'open') out.push(card);
     }
-    for (const card of mailChecks.atEnd) if (card.state === 'open') out.push(card);
+    for (const card of mailCheckPlacement.atEnd) if (card.state === 'open') out.push(card);
     return out.length === 0 ? NO_MAIL_CHECKS : out;
-  }, [mailChecks]);
-  const aboveWindowOpenMailChecks = mailChecks?.aboveWindowOpen ?? NO_MAIL_CHECKS;
+  }, [mailCheckPlacement]);
+  const aboveWindowOpenMailChecks = mailCheckPlacement.aboveWindowOpen;
 
   const reportOffscreenMailChecks = useCallback(() => {
     if (!onOffscreenOpenMailChecksChange) return;
@@ -1074,7 +1084,6 @@ export const Transcript = memo(function Transcript({
           answeredByLaterUser={(revisionOf(message) ?? 0) > 1 && index < lastUserMessageIndex}
         />
         {after?.map((group) => renderActivityChip(group))}
-        {mailChecks?.afterMessageId.get(message.id)?.map(renderMailCheck)}
       </>
     );
   };
@@ -2141,9 +2150,9 @@ export const Transcript = memo(function Transcript({
           className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4 py-5 [overflow-anchor:none] md:px-8"
         >
           {emptyBody}
-          {mailChecks?.atEnd.length ? (
+          {mailCheckPlacement.atEnd.length ? (
             <div className="mx-auto mt-3 flex w-full max-w-[1080px] shrink-0 flex-col gap-2">
-              {mailChecks.atEnd.map(renderMailCheck)}
+              {mailCheckPlacement.atEnd.map(renderMailCheck)}
             </div>
           ) : null}
           {footer ? <div className="mx-auto mt-3 w-full max-w-[1080px] shrink-0">{footer}</div> : null}
@@ -2300,7 +2309,7 @@ export const Transcript = memo(function Transcript({
           {skeleton && <TranscriptSkeleton older={transcriptItems.length > 0} />}
           {/* Degenerate null-anchor groups render at the TOP (never the tail). */}
           {activity?.enabled && activity.topGroups.map((group) => renderActivityChip(group))}
-          {mailChecks?.beforeFirst.map(renderMailCheck)}
+          {mailCheckPlacement.beforeFirst.map(renderMailCheck)}
           {(() => {
             const rendered: React.ReactNode[] = [];
             for (const item of transcriptItems) {
@@ -2329,6 +2338,9 @@ export const Transcript = memo(function Transcript({
                     onToggle={toggle}
                     renderRow={(msg, idx) => renderTranscriptRow(msg, idx, { disableOffload: true })}
                   />,
+                  ...(mailCheckPlacement.afterMessageId
+                    .get(item.members[item.members.length - 1].message.id)
+                    ?.map(renderMailCheck) ?? []),
                 );
                 continue;
               }
@@ -2375,6 +2387,7 @@ export const Transcript = memo(function Transcript({
                   <Fragment key={transcriptRowKey(latest.message)}>
                     {renderTranscriptRow(latest.message, latest.index)}
                   </Fragment>,
+                  ...(mailCheckPlacement.afterMessageId.get(latest.message.id)?.map(renderMailCheck) ?? []),
                 );
                 continue;
               }
@@ -2383,6 +2396,7 @@ export const Transcript = memo(function Transcript({
                 <Fragment key={transcriptRowKey(item.message)}>
                   {renderTranscriptRow(item.message, item.index)}
                 </Fragment>,
+                ...(mailCheckPlacement.afterMessageId.get(item.message.id)?.map(renderMailCheck) ?? []),
               );
             }
             return rendered;
@@ -2412,7 +2426,7 @@ export const Transcript = memo(function Transcript({
               onDepart={motion.depart}
             />
           ) : null}
-          {mailChecks?.atEnd.map(renderMailCheck)}
+          {mailCheckPlacement.atEnd.map(renderMailCheck)}
           {footer}
         </div>
         </div>

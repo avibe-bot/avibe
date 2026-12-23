@@ -207,4 +207,47 @@ describe('useMailChecksSource', () => {
     });
     expect(result.current.checks).toEqual([]);
   });
+
+  it('reloads checks when an answer supersedes an in-flight event-triggered GET for another correspondent', async () => {
+    const first = sampleCard({ instance_id: 'inst-a', address: 'a.avibe.email' });
+    const second = sampleCard({ instance_id: 'inst-b', address: 'b.avibe.email', placed_at: '2026-12-23T06:05:00Z' });
+    api.getMailChecks.mockResolvedValueOnce({ checks: [first] });
+
+    const { result } = renderHook(() => useMailChecksSource());
+    await waitFor(() => expect(result.current.checks).toEqual([first]));
+
+    let resolveAnswer!: (value: MailCheckAnswerResponse) => void;
+    api.answerMailCheck.mockImplementationOnce(
+      () => new Promise<MailCheckAnswerResponse>((resolve) => { resolveAnswer = resolve; }),
+    );
+    let resolveMidGet!: (value: { checks: MailCheckCard[] }) => void;
+    api.getMailChecks.mockImplementationOnce(
+      () => new Promise<{ checks: MailCheckCard[] }>((resolve) => { resolveMidGet = resolve; }),
+    );
+
+    let answerPromise!: Promise<void>;
+    act(() => {
+      answerPromise = result.current.answer(
+        { instance_id: first.instance_id, key_id: first.key_id, address: first.address, cause: first.cause },
+        'yes',
+      );
+    });
+    // Event arrives while answer is in flight and starts a GET that will be superseded.
+    act(() => handlers?.onMailChecksUpdated?.());
+
+    const keptFirst = { ...first, state: 'kept' as const, answered_at: '2026-12-23T06:10:00Z' };
+    // Replacement GET scheduled after superseding the active read brings both correspondents up to date.
+    api.getMailChecks.mockResolvedValueOnce({ checks: [second, keptFirst] });
+
+    await act(async () => {
+      resolveAnswer({ status: 200, card: keptFirst });
+      await answerPromise;
+    });
+    // Late resolution of the superseded GET must be ignored while replacement GET lands `second`.
+    await act(async () => {
+      resolveMidGet({ checks: [first, second] });
+    });
+    await waitFor(() => expect(result.current.checks).toEqual([second, keptFirst]));
+    expect(result.current.openChecks).toEqual([second]);
+  });
 });

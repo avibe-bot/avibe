@@ -7,6 +7,7 @@ import {
   type MailCheckCard,
 } from './ApiContext';
 import { useInstanceAuthorization } from './InstanceAuthorizationContext';
+import { useLatestRef } from '../lib/useLatestRef';
 
 export type MailCheckNoticeKind = 'changed' | 'later';
 
@@ -91,9 +92,9 @@ export function useMailChecksSource(): MailChecksState {
   const [pendingByInstance, setPendingByInstance] = useState<Record<string, MailCheckAnswer>>({});
   const [storedNotices, setStoredNotices] = useState<Record<string, StoredNotice>>({});
   const seq = useRef(0);
+  const readingCountRef = useRef(0);
   const inFlightRef = useRef<Set<string>>(new Set());
-  const checksRef = useRef<MailCheckCard[]>(checks);
-  checksRef.current = checks;
+  const checksRef = useLatestRef(checks);
 
   const pruneNoticesFor = useCallback((nextChecks: MailCheckCard[]) => {
     setStoredNotices((prev) => {
@@ -118,6 +119,7 @@ export function useMailChecksSource(): MailChecksState {
   const read = useCallback(() => {
     if (typeof api.getMailChecks !== 'function') return Promise.resolve(null);
     const mine = (seq.current += 1);
+    readingCountRef.current += 1;
     return api.getMailChecks({ handleError: false }).then(
       (res) => {
         if (mine !== seq.current) return null;
@@ -125,7 +127,9 @@ export function useMailChecksSource(): MailChecksState {
       },
       // Keep last known cards on transient read error.
       () => null,
-    );
+    ).finally(() => {
+      readingCountRef.current = Math.max(0, readingCountRef.current - 1);
+    });
   }, [api]);
 
   const load = useCallback(() => {
@@ -141,9 +145,6 @@ export function useMailChecksSource(): MailChecksState {
     if (!enabled) {
       seq.current += 1;
       inFlightRef.current.clear();
-      setChecks((prev) => (prev.length === 0 ? prev : []));
-      setPendingByInstance((prev) => (Object.keys(prev).length === 0 ? prev : {}));
-      setStoredNotices((prev) => (Object.keys(prev).length === 0 ? prev : {}));
       return undefined;
     }
     load();
@@ -185,7 +186,10 @@ export function useMailChecksSource(): MailChecksState {
 
       try {
         const res = await api.answerMailCheck(payload);
-        // Supersede any in-flight GET started before this answer landed.
+        // Supersede any in-flight GET started before this answer landed. If one was active
+        // (for instance, from an unrelated `mail.checks.updated`), schedule a replacement read
+        // after applying this card so other correspondents' updates are never lost.
+        const supersededActiveRead = readingCountRef.current > 0;
         seq.current += 1;
         if (res.status === 200) {
           if (res.card === null) {
@@ -236,6 +240,9 @@ export function useMailChecksSource(): MailChecksState {
             }));
           }
         }
+        if (supersededActiveRead) {
+          load();
+        }
       } catch {
         // Failed call leaves the card exactly as it was.
       } finally {
@@ -248,7 +255,7 @@ export function useMailChecksSource(): MailChecksState {
         });
       }
     },
-    [api, enabled],
+    [api, checksRef, enabled, load],
   );
 
   const visibleChecks = enabled ? checks : EMPTY_CHECKS;
