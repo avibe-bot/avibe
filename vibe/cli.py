@@ -19418,7 +19418,8 @@ def main():
             from core.device_channel_release import configured_browser_account_channel
 
             account_browser = configured_browser_account_channel()
-        parser = build_parser(account_browser=account_browser)
+        # Ordinary invocations keep the static parser and its call contract.
+        parser = build_parser(account_browser=True) if account_browser else build_parser()
         args = parser.parse_args()
         if args.command == "version":
             sys.exit(cmd_version(args))

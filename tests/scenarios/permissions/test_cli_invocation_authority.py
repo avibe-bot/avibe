@@ -471,10 +471,16 @@ def test_permissions_026_kindless_organization_owner_without_binding_cannot_eras
 
 def test_permissions_026_every_cli_command_declares_a_role_floor():
     """PERMISSIONS-026: no command can be added without being classified."""
-    paths = list(_parser_paths(cli.build_parser()))
+    default_paths = dict(_parser_paths(cli.build_parser()))
+    paths = list(_parser_paths(cli.build_parser(account_browser=True)))
     commands = {path for path, terminal in paths if terminal}
     reachable = {path for path, _ in paths}
 
+    assert {path for path, terminal in default_paths.items() if terminal} <= commands
+    optional_paths = reachable - default_paths.keys()
+    assert optional_paths and all(path[:2] == ("device", "tab") for path in optional_paths)
+    assert not any(path[:2] == ("device", "tab") for path in default_paths)
+    assert all(cli._CLI_COMMAND_FLOORS.get(path) == "member" for path in optional_paths & commands)
     assert commands - set(cli._CLI_COMMAND_FLOORS) == set()
     # And nothing is classified that the parser cannot reach, so a renamed
     # command cannot leave a floor behind that silently guards nothing.
@@ -482,6 +488,29 @@ def test_permissions_026_every_cli_command_declares_a_role_floor():
     # These namespaces are themselves runnable without selecting a leaf. `device` is one: its own words are the
     # phone-device leaves, and the Owner floor on the bare path is the optional LAN voice device's.
     assert set(cli._CLI_COMMAND_FLOORS) & (reachable - commands) == {(), ("device",), ("remote",), ("who",)}
+
+
+@pytest.mark.parametrize("role", ["member", "viewer"])
+def test_permissions_026_browser_tab_command_keeps_member_floor(role, invoke, monkeypatch, capsys):
+    from config.v2_config import V2Config
+    from vibe import cli_device_channel
+
+    config = V2Config.load()
+    config.runtime.browser_account_channel_enabled = True
+    config.save()
+    calls = []
+
+    def run_tab(args, _write):
+        calls.append((args.device_verb, args.target))
+        return 0
+
+    monkeypatch.setattr(cli_device_channel, "_execute_tab", run_tab)
+    status = invoke(["device", "tab", "snapshot", "hold_test"], caller=_caller_env(role))
+    if role == "member":
+        assert status == 0 and calls == [("snapshot", "hold_test")]
+    else:
+        assert status == 1 and not calls
+        assert _refusal(capsys)["details"]["minimum_role"] == "member"
 
 
 @pytest.mark.parametrize(

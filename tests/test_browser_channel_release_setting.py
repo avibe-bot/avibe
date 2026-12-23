@@ -84,7 +84,15 @@ def test_legacy_config_default_and_local_owner_restart_boundary():
 
 def test_tab_help_follows_the_saved_owner_setting(monkeypatch, capsys):
     config = V2Config.default()
+    build_parser = cli.build_parser
+    calls = []
+
+    def build(**options):
+        calls.append(options)
+        return build_parser(**options)
+
     monkeypatch.setattr(cli, "cache_running_vibe_path", lambda: None)
+    monkeypatch.setattr(cli, "build_parser", build)
     monkeypatch.setattr(sys, "argv", ["vibe", "device", "tab", "--help"])
     for enabled in (False, True):
         config.runtime.browser_account_channel_enabled = enabled
@@ -94,6 +102,7 @@ def test_tab_help_follows_the_saved_owner_setting(monkeypatch, capsys):
         output = capsys.readouterr()
         assert result.value.code == (0 if enabled else 2)
         assert ("snapshot" in output.out) == enabled
+    assert calls == [{}, {"account_browser": True}]
 
 
 @pytest.mark.parametrize("bad_input", ["missing", "malformed_json", "invalid_type", "unreadable"])
@@ -118,3 +127,11 @@ def test_config_read_failure_fails_closed(bad_input, monkeypatch):
     assert device_channel_release.configured_browser_account_channel() is False
     device_channel_release.configure_browser_channel_at_startup()
     assert not device_channel_release.browser_account_channel_enabled()
+
+    default_parser = cli.build_parser()
+    monkeypatch.setattr(cli, "cache_running_vibe_path", lambda: None)
+    monkeypatch.setattr(cli, "build_parser", lambda: default_parser)
+    monkeypatch.setattr(sys, "argv", ["vibe", "device", "tab", "--help"])
+    with pytest.raises(SystemExit) as result:
+        cli.main()
+    assert result.value.code == 2

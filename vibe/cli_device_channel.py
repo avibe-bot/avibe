@@ -1356,10 +1356,10 @@ def present_devices(body: dict) -> dict:
 
 
 def leaf_paths(parser_class) -> list[tuple[str, ...]]:
-    """Every ``vibe device`` command path, for the CLI's role-floor table."""
+    """Every ``vibe device`` command path, including those hidden until opt-in."""
 
     root = parser_class(add_help=False)
-    add_device_parser(root.add_subparsers())
+    add_device_parser(root.add_subparsers(), account_browser=True)
     paths = []
 
     def walk(parser, path):
