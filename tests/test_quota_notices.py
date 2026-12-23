@@ -13,8 +13,8 @@ from sqlalchemy import event, select
 from core import inbox_events, internal_server, message_mirror
 from storage import message_deliveries as store
 from storage import messages_service, quota_continuations as quota
-from storage.models import messages, state_meta
-from tests.test_quota_continuation import SID, _claim, _cut, _evidence, _observe, enabled_for_test  # noqa: F401
+from storage.models import messages
+from tests.test_quota_continuation import SID, _claim, _cut, _evidence, _observe
 from tests.test_session_delivery_fsm import _activate, _context, _fsm_schema_template, managers  # noqa: F401
 from tests.ui_server_test_helpers import csrf_headers
 from vibe import internal_client
@@ -140,7 +140,7 @@ def test_late_notice_join_and_consumption_move_one_action(managers, updates, mon
     assert not quota.cancel_queued(engine, SID, owner)
 
 
-def test_exact_cancel_over_web_and_controller_repeat_stale_and_disabled(managers, updates, monkeypatch):
+def test_exact_cancel_over_web_and_controller_repeat_stale_and_unavailable(managers, updates, monkeypatch):
     from core.control_ipc import ControlIpcClientEndpoint
     from tests.test_internal_server import _build_controller_double
     from vibe import ui_server
@@ -164,16 +164,6 @@ def test_exact_cancel_over_web_and_controller_repeat_stale_and_disabled(managers
     notice = _notice(engine, turn)
     _cut(gate, turn)
     owner = _observe(gate).delivery_id
-    with engine.begin() as conn:
-        conn.execute(state_meta.delete().where(state_meta.c.key == "experimental.quota_auto_continue"))
-    assert post(owner).status_code == 404
-    assert _read(other, notice)["text"] == notice["text"] and "quota_continuation" not in _read(other, notice)["content"]
-    with other.connect() as conn:
-        assert messages_service.get_inbox_session(conn, SID)["preview_text"] == notice["text"]
-        assert messages_service.find_in_session(conn, session_id=SID, query=notice["text"])["total"] == 1
-    with engine.begin() as conn:
-        conn.execute(state_meta.insert().values(key="experimental.quota_auto_continue", value_json='{"enabled":true}',
-                                                updated_at=store.turn_now_iso()))
     with monkeypatch.context() as unavailable:
         unavailable.setattr(internal_client, "cancel_quota_continuation", AsyncMock(side_effect=internal_client.InternalServerUnavailable))
         assert post(owner).status_code == 503
@@ -250,6 +240,21 @@ def test_pending_text_is_searchable_and_is_the_inbox_preview_until_stop(managers
                 assert messages_service.find_in_session(conn, session_id=SID, query=query)["total"] == count
             assert messages_service.get_inbox_session(conn, SID)["preview_text"] == expected
         assert ("quota_continuation" in _read(other, original)["content"]) is pending
+
+
+def test_failed_wait_lookup_keeps_the_stored_notice_and_preview(managers, updates, monkeypatch, caplog):
+    gate, _, engine, other, _ = managers
+    turn, _ = asyncio.run(_activate(gate))
+    original = _notice(engine, turn)
+    _cut(gate, turn)
+    assert _read(other, original)["content"]["quota_continuation"]
+    monkeypatch.setattr(quota, "pending", Mock(side_effect=RuntimeError("private fault")))
+    current = _read(other, original)
+    assert current["text"] == original["text"] and "quota_continuation" not in current["content"]
+    with other.connect() as conn:
+        assert messages_service.get_inbox_session(conn, SID)["preview_text"] == original["text"]
+        assert messages_service.find_in_session(conn, session_id=SID, query=original["text"])["total"] == 1
+    assert "private fault" not in caplog.text
 
 
 def test_only_the_linked_failure_is_projected_and_lookups_are_by_turn(managers, updates):

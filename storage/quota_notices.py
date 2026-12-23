@@ -12,7 +12,6 @@ from sqlalchemy.engine import Connection, Engine
 from storage import message_deliveries as deliveries
 from storage import quota_continuations as quota
 from storage.models import MESSAGE_TURN_ID_SQL, messages
-from storage.state_switches import quota_auto_continue_enabled
 from vibe.i18n import t
 
 logger = logging.getLogger(__name__)
@@ -103,8 +102,6 @@ def refresh_new(engine: Engine, row: Row) -> Row:
 
     try:
         with engine.connect() as conn:
-            if not quota_auto_continue_enabled(conn):
-                return row
             sid = row["session_id"]
             current = messages_service.get_message(conn, row["id"], session_id=sid, include_local_error_detail=True)
             if not current:
@@ -129,8 +126,6 @@ def publish(engine: Engine, delivery_id: str, *, joined: bool = False, retired_o
 
     try:
         with engine.connect() as conn:
-            if not quota_auto_continue_enabled(conn):
-                return
             owner = deliveries.get_delivery(conn, delivery_id)
             if not owner or (retired_only and owner["state"] != "retired"):
                 return

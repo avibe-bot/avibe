@@ -1990,13 +1990,7 @@ class MessageHandler(BaseHandler):
                     )
                     session_id = str((existing or {}).get("id") or "").strip()
             if session_id and callable(cancel):
-                from storage.state_switches import quota_auto_continue_enabled
-
-                engine = getattr(manager, "_sqlite_engine", None)
-                if callable(engine) and quota_auto_continue_enabled(engine()):
-                    result = await cancel(session_id, person_stop=True)
-                else:
-                    result = await cancel(session_id)
+                result = await cancel(session_id, person_stop=True)
                 handled = bool(isinstance(result, dict) and result.get("ok"))
                 if handled:
                     if (

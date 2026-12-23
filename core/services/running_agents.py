@@ -868,20 +868,12 @@ def _adapter_session_id(
     return None
 
 
-def _quota_stop_enabled(manager: Any) -> bool:
-    from storage.state_switches import quota_auto_continue_enabled
-
-    get_engine = getattr(manager, "_sqlite_engine", None)
-    return callable(get_engine) and quota_auto_continue_enabled(get_engine())
-
-
 async def _settle_workbench_turn(
     controller: "Controller",
     session_id: Optional[str],
     *,
     backend: Optional[str] = None,
     base_session_id: Optional[str] = None,
-    quota_enabled: bool | None = None,
 ) -> Optional[dict[str, Any]]:
     """If a Workbench/chat turn still owns this End/Stop row, stop it through
     ``SessionTurnManager.cancel`` so the turn FSM settles: it interrupts the
@@ -902,12 +894,7 @@ async def _settle_workbench_turn(
     if not _workbench_turn_matches_row(controller, session_id, backend, base_session_id):
         return None
     try:
-        if quota_enabled is None:
-            quota_enabled = _quota_stop_enabled(manager)
-        if quota_enabled:
-            result = await manager.cancel(session_id, person_stop=True)
-        else:
-            result = await manager.cancel(session_id)
+        result = await manager.cancel(session_id, person_stop=True)
         if isinstance(result, dict) and result.get("ok"):
             return {
                 "ok": True,
@@ -1129,21 +1116,19 @@ async def _stop_active_agent(
     session_id: Optional[str],
     composite_key: Optional[str],
     base_session_id: Optional[str],
-    quota_enabled: bool | None = None,
 ) -> dict[str, Any]:
     settled = await _settle_workbench_turn(
         controller,
         session_id,
         backend=backend,
         base_session_id=base_session_id,
-        quota_enabled=quota_enabled,
     )
     if settled is not None:
         if settled.get("backend") is None and backend:
             settled["backend"] = backend
         return settled
 
-    if session_id and quota_enabled:
+    if session_id and getattr(controller, "session_turns", None) is not None:
         # The adapter can outlive its Turn. Retire only a queued wait here:
         # manager.cancel could interrupt a different runtime under this Session.
         from storage import quota_continuations
@@ -1522,22 +1507,11 @@ async def end_running_agent(
             end_session = _end_antigravity
 
         manager = getattr(controller, "session_turns", None)
-        quota_enabled = None
-        # Share the Workbench switch decision with teardown. Do not issue a
-        # second switch query or probe waits when the experiment is disabled.
-        if session_id and manager is not None:
-            try:
-                quota_enabled = _quota_stop_enabled(manager)
-            except Exception:
-                logger.warning("end: could not determine quota Stop policy")
-        # With the switch off, keep the normal second owner lookup, as before.
-        if quota_enabled is False:
-            owner_unknown = False
         if not owner_unknown:
             try:
                 stop_result = await _stop_active_agent(
                     controller, backend=backend, session_id=session_id, composite_key=composite_key,
-                    base_session_id=base, quota_enabled=quota_enabled,
+                    base_session_id=base,
                 )
             except _OwnerReadFailed:
                 owner_unknown = True
@@ -1561,7 +1535,7 @@ async def end_running_agent(
             if teardown.get("process_killed"):
                 stop_result["process_killed"] = True
         elif not stop_ok:
-            if owner_unknown and quota_enabled is not False:
+            if owner_unknown:
                 return {**stop_result, "error": "stop_failed"}
             return stop_result
         elif backend == "opencode":
@@ -1584,7 +1558,7 @@ async def end_running_agent(
                 logger.debug("end: claude reap after stop failed for %s", claude_pid, exc_info=True)
         # Neither a successful interrupt nor a freed process proves that a
         # Session's queued work is gone. Check after the last teardown await.
-        if session_id and manager is not None and quota_enabled is not False:
+        if session_id and manager is not None:
             cleared = await _continuation_cleared(manager, session_id)
             if clicked_session_id and clicked_session_id != session_id:
                 # A stale row never grants permission to cancel its old wait.

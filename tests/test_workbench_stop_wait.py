@@ -16,7 +16,6 @@ from core.session_turns import DeliveryRequest, Turn
 from storage import message_deliveries as store, quota_continuations as quota
 from storage.models import agent_sessions
 from tests.backend_failure_retry_helpers import seed_failed_notice
-from tests.test_person_stop import _enable
 from tests.test_quota_continuation import SID, _claim, _evidence, _observe
 from tests.test_session_delivery_fsm import _context, _fsm_schema_template, _seed_session, managers  # noqa: F401
 
@@ -29,7 +28,6 @@ SUB = f'{ANCHOR}:review:worker'
 
 def _waiting(gate, backend, anchor=SID):
     engine = gate._sqlite_engine()
-    _enable(engine)
     with engine.begin() as conn:
         conn.execute(agent_sessions.update().where(agent_sessions.c.id == SID).values(
             agent_backend=backend, session_anchor=anchor, title='Original Session'))
@@ -118,7 +116,6 @@ async def test_active_end_never_hides_an_unretired_wait(managers, monkeypatch, b
 @pytest.mark.parametrize('unreadable', [False, True])
 async def test_failed_stop_allows_stale_teardown_only_with_known_absence(managers, monkeypatch, backend, unreadable):
     gate, _, engine, _, _ = managers
-    _enable(engine)
     end = await _active(gate, backend)
     monkeypatch.setattr(gate, 'cancel', AsyncMock(side_effect=RuntimeError('stale')))
     caller = threading.get_ident()
@@ -145,8 +142,7 @@ async def test_failed_stop_allows_stale_teardown_only_with_known_absence(manager
 @pytest.mark.parametrize('backend', ['codex', 'antigravity'])
 @pytest.mark.parametrize('missing', ['turn', 'session_id', 'manager'])
 async def test_stale_active_row_still_clears(managers, backend, missing):
-    gate, _, engine, _, _ = managers
-    _enable(engine)
+    gate, _, _, _, _ = managers
     controller = gate.controller
     controller.session_turns = None if missing == 'manager' else gate
     controller.command_handler = None
@@ -156,27 +152,6 @@ async def test_stale_active_row_still_clears(managers, backend, missing):
                                      session_id=None if missing == 'session_id' else SID)
     end.assert_awaited_once_with(SID)
     assert result == {'ok': True, 'action': 'ended', 'backend': backend}
-
-
-@pytest.mark.parametrize('backend', ['codex', 'antigravity'])
-async def test_disabled_end_reuses_stop_decision_without_reading_wait(managers, monkeypatch, backend):
-    gate, _, engine, _, _ = managers
-    end = await _active(gate, backend)
-    cancel = AsyncMock(return_value={'ok': False, 'code': 'not_in_flight'})
-    monkeypatch.setattr(gate, 'cancel', cancel)
-    reads = []
-
-    @event.listens_for(engine, 'before_cursor_execute')
-    def record(conn, cursor, sql, args, *rest):
-        if sql.startswith('SELECT'):
-            reads.extend(key for key in args if key in ('experimental.quota_auto_continue', f'quota:{SID}'))
-
-    result = await end_running_agent(gate.controller, backend=backend, state='active', session_id=SID,
-                                     base_session_id=SID)
-    cancel.assert_awaited_once_with(SID)
-    end.assert_awaited_once_with(SID)
-    assert result['ok'] and result['action'] == 'ended'
-    assert reads == ['experimental.quota_auto_continue']
 
 
 def _row(gate, backend, base, monkeypatch, *, native_owner=SID, request=None):
@@ -316,7 +291,6 @@ def test_adapter_row_missing_from_storage_is_unlinked_only_after_a_successful_re
 @pytest.mark.parametrize('backend', BACKENDS)
 async def test_successful_interrupt_cannot_mask_an_unreadable_wait_after_stop(managers, monkeypatch, backend):
     gate, _, engine, _, _ = managers
-    _enable(engine)
     await _active(gate, backend)
     row = _row(gate, backend, SID, monkeypatch)
     interrupt = gate.controller.command_handler.handle_stop
@@ -365,12 +339,9 @@ async def test_unknown_durable_owner_still_interrupts_but_never_reports_success(
 
 
 @pytest.mark.parametrize('state', ['idle', None], ids=['disconnect', 'close-after'])
-@pytest.mark.parametrize('enabled', [False, True])
-async def test_owner_read_failure_does_not_block_idle_teardown(managers, monkeypatch, state, enabled):
+async def test_owner_read_failure_does_not_block_idle_teardown(managers, monkeypatch, state):
     gate, _, engine, _, _ = managers
-    gate.controller.session_turns = gate
-    if enabled:
-        wait = _waiting(gate, 'codex')
+    wait = _waiting(gate, 'codex')
     _row(gate, 'codex', SID, monkeypatch)
     adapter = gate.controller.agent_service.agents['codex']
     adapter._turn_registry.get_active_turn = lambda base: None
@@ -380,20 +351,7 @@ async def test_owner_read_failure_does_not_block_idle_teardown(managers, monkeyp
     assert result['ok'] and result['action'] == 'ended'
     adapter.end_session.assert_awaited_once_with(SID)
     gate.controller.command_handler.handle_stop.assert_not_awaited()
-    if enabled:
-        assert _state(engine, wait) == 'queued'
-
-
-@pytest.mark.parametrize('backend', BACKENDS)
-async def test_disabled_owner_read_failure_keeps_runtime_stop(managers, monkeypatch, backend):
-    gate, _, _, _, _ = managers
-    gate.controller.session_turns = gate
-    row = _row(gate, backend, SID, monkeypatch)
-    monkeypatch.setattr(store, 'active_turn', Mock(side_effect=RuntimeError('owner unavailable')))
-    result = await _press(gate, row)
-    store.active_turn.assert_called()
-    assert result['ok'] and result['action'] == 'stopped'
-    gate.controller.command_handler.handle_stop.assert_awaited_once()
+    assert _state(engine, wait) == 'queued'
 
 
 @pytest.mark.parametrize('backend', BACKENDS)
@@ -424,7 +382,6 @@ async def test_active_adapter_after_cut_retires_only_the_wait(managers, monkeypa
 @pytest.mark.parametrize('live', [False, True])
 async def test_neighbor_cannot_stop_main_or_subagent_turn(managers, monkeypatch, backend, turn_base, other_base, live):
     gate, _, engine, _, _ = managers
-    _enable(engine)
     with engine.begin() as conn:
         conn.execute(agent_sessions.update().where(agent_sessions.c.id == SID).values(session_anchor=ANCHOR))
     context = _context()
