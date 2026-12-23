@@ -19,11 +19,25 @@ param(
 $ErrorActionPreference = "Stop"
 $script:IsFileInvocation = $false
 try {
-    foreach ($cmdArg in [System.Environment]::GetCommandLineArgs()) {
-        if ($cmdArg -ieq "-File" -or $cmdArg -ieq "-f") {
-            $script:IsFileInvocation = $true
+    $hostArgs = [System.Environment]::GetCommandLineArgs()
+    $sawNoExit = $false
+    $sawFile = $false
+    for ($idx = 1; $idx -lt $hostArgs.Length; $idx++) {
+        $arg = $hostArgs[$idx]
+        if ($arg -match '^(?i)-noe(x(i(t)?)?)?$') {
+            $sawNoExit = $true
+            continue
+        }
+        if ($arg -ieq "-File" -or $arg -ieq "-f") {
+            $sawFile = $true
             break
         }
+        if ($arg -ieq "-Command" -or $arg -ieq "-c" -or $arg -ieq "-EncodedCommand" -or $arg -ieq "-e" -or $arg -ieq "-ec") {
+            break
+        }
+    }
+    if ($sawFile -and -not $sawNoExit) {
+        $script:IsFileInvocation = $true
     }
 } catch {}
 $script:UvWatchCacheResolved = $false
@@ -568,6 +582,62 @@ function Test-UvNoCache {
     return ($env:UV_NO_CACHE -match '^(?i)(1|true|yes|on)$')
 }
 
+function Invoke-UvPathQuery {
+    param([string[]]$Arguments)
+
+    try {
+        $cmdInfo = Get-Command -Name "uv" -CommandType Application -ErrorAction Stop | Select-Object -First 1
+        if (-not $cmdInfo -or -not $cmdInfo.Source) {
+            return $null
+        }
+        $resolvedPath = $cmdInfo.Source
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $ext = [System.IO.Path]::GetExtension($resolvedPath).ToLowerInvariant()
+        if ($ext -eq ".cmd" -or $ext -eq ".bat") {
+            $psi.FileName = if ($env:ComSpec) { $env:ComSpec } else { "cmd.exe" }
+            $cmdLine = (Format-NativeArgument -Value $resolvedPath) + " " + (Format-NativeArgumentList -Arguments $Arguments)
+            $psi.Arguments = "/d /s /c `"$cmdLine`""
+        } else {
+            $psi.FileName = $resolvedPath
+            if ($psi.PSObject.Properties["ArgumentList"]) {
+                foreach ($arg in $Arguments) { $null = $psi.ArgumentList.Add($arg) }
+            } else {
+                $psi.Arguments = Format-NativeArgumentList -Arguments $Arguments
+            }
+        }
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        # uv writes UTF-8 to pipes regardless of the Windows console code page (e.g. CP936).
+        $psi.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        if ($null -eq $proc) {
+            return $null
+        }
+        try {
+            $outTask = $proc.StandardOutput.ReadToEndAsync()
+            $errTask = $proc.StandardError.ReadToEndAsync()
+            if (-not $proc.WaitForExit(5000)) {
+                try { $proc.Kill() } catch {}
+                return $null
+            }
+            if ($proc.ExitCode -ne 0) {
+                return $null
+            }
+            $text = if ($outTask.Wait(2000)) { $outTask.Result } else { "" }
+            $null = $errTask.Wait(500)
+            $lines = @($text -split "`r?`n")
+            if ($lines.Count -gt 0 -and "$($lines[0])".Trim()) {
+                return "$($lines[0])".Trim()
+            }
+        } finally {
+            try { $proc.Dispose() } catch {}
+        }
+    } catch {}
+    return $null
+}
+
 function Get-UvProgressWatchPaths {
     if ($script:UvWatchCacheResolved) {
         return $script:UvWatchCachePaths
@@ -578,15 +648,8 @@ function Get-UvProgressWatchPaths {
         $script:UvWatchCacheDisabled = $true
         return $script:UvWatchCachePaths
     }
-    $cacheDir = try {
-        $lines = @(& uv cache dir 2>$null)
-        if ($LASTEXITCODE -eq 0 -and $lines.Count -gt 0 -and "$($lines[0])".Trim()) {
-            "$($lines[0])".Trim()
-        } else {
-            $null
-        }
-    } catch { $null }
-    if (-not $cacheDir) {
+    $cacheDir = Invoke-UvPathQuery -Arguments @("--color", "never", "cache", "dir")
+    if (-not $cacheDir -or -not [System.IO.Directory]::Exists($cacheDir)) {
         $cacheDir = if ($env:UV_CACHE_DIR) {
             $env:UV_CACHE_DIR
         } elseif ($env:LOCALAPPDATA) {
@@ -595,15 +658,8 @@ function Get-UvProgressWatchPaths {
             $null
         }
     }
-    $pythonDir = try {
-        $lines = @(& uv python dir 2>$null)
-        if ($LASTEXITCODE -eq 0 -and $lines.Count -gt 0 -and "$($lines[0])".Trim()) {
-            "$($lines[0])".Trim()
-        } else {
-            $null
-        }
-    } catch { $null }
-    if (-not $pythonDir) {
+    $pythonDir = Invoke-UvPathQuery -Arguments @("--color", "never", "python", "dir")
+    if (-not $pythonDir -or -not [System.IO.Directory]::Exists($pythonDir)) {
         $pythonDir = if ($env:UV_PYTHON_INSTALL_DIR) {
             $env:UV_PYTHON_INSTALL_DIR
         } elseif ($env:APPDATA) {
@@ -829,10 +885,13 @@ function Invoke-MonitoredNativeCommand {
             if (($nowSec - $lastPollSec) -ge $nextPollDelaySec) {
                 $passStart = $stopwatch.Elapsed.TotalSeconds
                 $ownedRes = Measure-DirectoryBytes -Paths $OwnedWatchPaths -BudgetMs 5000
-                if ($ownedRes.Bytes -gt $prevOwnedBytes) {
-                    $progressBytes += ($ownedRes.Bytes - $prevOwnedBytes)
+                $ownedTimedOut = $ownedRes.TimedOut
+                if (-not $ownedTimedOut) {
+                    if ($ownedRes.Bytes -gt $prevOwnedBytes) {
+                        $progressBytes += ($ownedRes.Bytes - $prevOwnedBytes)
+                    }
+                    $prevOwnedBytes = $ownedRes.Bytes
                 }
-                $prevOwnedBytes = $ownedRes.Bytes
 
                 if ($WatchUvCache -and -not $script:UvWatchCacheDisabled -and $cachePaths.Count -gt 0) {
                     $cacheRes = Measure-DirectoryBytes -Paths $cachePaths -BudgetMs 5000
@@ -864,7 +923,7 @@ function Invoke-MonitoredNativeCommand {
                     $lastPrintSec = $endSec
                 }
 
-                if ($StallNoticeSeconds -gt 0 -and -not $script:UvWatchCacheDisabled -and -not $StallNotified.Value -and
+                if ($StallNoticeSeconds -gt 0 -and -not $ownedTimedOut -and -not $script:UvWatchCacheDisabled -and -not $StallNotified.Value -and
                     ($endSec - $lastProgressSec) -ge $StallNoticeSeconds) {
                     $StallNotified.Value = $true
                     Write-Warning "No progress for 3 minutes. The network may be slow or blocked. You can keep waiting, or press Ctrl+C and run the installer again."
@@ -1190,6 +1249,7 @@ function Invoke-UvToolInstallAttempt {
             } catch {}
         } elseif ([System.IO.Directory]::Exists($generationRoot)) {
             $committedByLauncher = $false
+            $committedUnknown = $false
             if ($activationStarted -and [System.IO.File]::Exists($stableLauncher) -and [System.IO.File]::Exists($candidate)) {
                 try {
                     $fi = [System.IO.FileInfo]::new($stableLauncher)
@@ -1218,15 +1278,20 @@ function Invoke-UvToolInstallAttempt {
                         }
                     } catch {
                         # Fail closed: if the launcher or candidate cannot be read
-                        # (AV lock / sharing violation), keep the generation intact.
-                        $committedByLauncher = $true
+                        # (AV lock / sharing violation), keep the generation intact
+                        # and report that the installer could not confirm the state.
+                        $committedUnknown = $true
                     }
                 }
             }
-            if ($committedByLauncher -and $null -ne $InterruptState) {
-                $InterruptState.Committed = $true
+            if ($null -ne $InterruptState) {
+                if ($committedByLauncher) {
+                    $InterruptState.Committed = $true
+                } elseif ($committedUnknown) {
+                    $InterruptState.CommittedUnknown = $true
+                }
             }
-            if (-not $committedByLauncher) {
+            if (-not $committedByLauncher -and -not $committedUnknown) {
                 for ($attempt = 0; $attempt -lt 20; $attempt++) {
                     if (-not [System.IO.Directory]::Exists($generationRoot)) {
                         break
@@ -1618,6 +1683,7 @@ function Install-VibeFromSources {
     $interruptState = @{
         HadExisting = [System.IO.File]::Exists($stableLauncherPath)
         Committed = $false
+        CommittedUnknown = $false
     }
     $completed = $false
     try {
@@ -1692,6 +1758,8 @@ function Install-VibeFromSources {
         if (-not $completed) {
             $stoppedMsg = if ($interruptState.Committed) {
                 "[INFO] Stopped. The new version is already installed."
+            } elseif ($interruptState.CommittedUnknown) {
+                "[INFO] Avibe couldn't check whether the new version is installed. Run the installer again to be sure."
             } elseif ($interruptState.HadExisting) {
                 "[INFO] Stopped. Your installed version is unchanged."
             } else {

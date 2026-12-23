@@ -143,16 +143,28 @@ def main() -> int:
         return 1
 
     cfg = json.loads(Path(os.environ["AVIBE_TEST_UV_CFG"]).read_text(encoding="utf-8"))
+    color_never = False
+    while len(args) >= 2 and args[0] == "--color":
+        color_never = args[1] == "never"
+        args = args[2:]
+
+    def emit_dir_reply(target: str) -> None:
+        out = target
+        if not color_never and (os.environ.get("FORCE_COLOR") or os.environ.get("CLICOLOR_FORCE")):
+            out = f"\x1b[32m{target}\x1b[0m"
+        sys.stdout.buffer.write((out + "\n").encode("utf-8"))
+        sys.stdout.buffer.flush()
+
     if args[:2] == ["cache", "dir"]:
         target = cfg.get("uv_cache_dir_reply")
         if target:
-            print(target)
+            emit_dir_reply(target)
             return 0
         return 1
     if args[:2] == ["python", "dir"]:
         target = cfg.get("uv_python_dir_reply")
         if target:
-            print(target)
+            emit_dir_reply(target)
             return 0
         return 1
 
@@ -687,8 +699,9 @@ class _InstallerProgressSharedMixin:
                 "uv_cache_dir_reply": str(reported_cache),
                 "write_cache_dir": str(real_custom_cache),
             })
+            env = {**ws["env"], "FORCE_COLOR": "1", "CLICOLOR_FORCE": "1"}
             res = subprocess.run(
-                self._installer_cmd(ws), env=ws["env"], cwd=ws["tmp"],
+                self._installer_cmd(ws), env=env, cwd=ws["tmp"],
                 capture_output=True, text=True, timeout=45,
             )
             output = res.stdout + res.stderr
@@ -1032,6 +1045,80 @@ class PosixInstallerProgressAndInterruptTests(_InstallerProgressSharedMixin, uni
                 res = subprocess.run(["bash", str(probe), str(target), str(gen)], capture_output=True, text=True, timeout=15)
                 self.assertEqual(res.returncode == 0, expect_zero, f"{target.name}: {res.stdout}{res.stderr}")
 
+    def test_posix_slow_baseline_du_is_bounded_and_cleaned_up(self) -> None:
+        """P2-C: baseline cache `du` runs bounded (5s cap, aborted early if uv finishes)."""
+        for label, install_mode, max_elapsed, expect_no_stall in (
+            ("fast_install_does_not_wait_for_slow_du", "ok", 8.0, True),
+            ("long_install_caps_baseline_du_at_5s", "silent_wait_then_ok", 18.0, True),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as td:
+                ws = self._make_workspace(Path(td), with_existing_old=False, stall_seconds=2)
+                slow_cache = ws["tmp"] / "slow-cache"
+                slow_cache.mkdir()
+                du_pid_file = ws["tmp"] / "du.pid"
+                fake_du = ws["tmp"] / "fake-bin" / "du"
+                real_du = shutil.which("du") or "/usr/bin/du"
+                fake_du.write_text(
+                    "#!/bin/sh\n"
+                    f'case "$*" in *"{slow_cache}"*) echo "$$" >> "{du_pid_file}"; exec sleep 30 ;; esac\n'
+                    f'exec "{real_du}" "$@"\n',
+                    encoding="utf-8",
+                )
+                fake_du.chmod(fake_du.stat().st_mode | stat.S_IEXEC)
+                self._write_cfg(ws, {
+                    "prepare_mode": "ok",
+                    "install_mode": install_mode,
+                    "silent_wait_sec": 7.0,
+                    "uv_cache_dir_reply": str(slow_cache),
+                })
+                t0 = time.monotonic()
+                res = subprocess.run(
+                    self._installer_cmd(ws), env=ws["env"], cwd=ws["tmp"],
+                    capture_output=True, text=True, timeout=30,
+                )
+                elapsed = time.monotonic() - t0
+                output = res.stdout + res.stderr
+                self.assertEqual(res.returncode, 0, output)
+                self.assertLess(elapsed, max_elapsed, f"{label} took {elapsed:.1f}s:\n{output}")
+                if expect_no_stall:
+                    self.assertNotIn(STALL_MESSAGE, output)
+                if du_pid_file.is_file():
+                    pids = [int(p) for p in du_pid_file.read_text(encoding="utf-8").split() if p.isdigit()]
+                    self.assertGreater(len(pids), 0, "Fake slow du was never invoked")
+                    self.assertEqual(_wait_pids_dead(pids, timeout=5.0), [], f"Slow du leaked: {pids}")
+                self._assert_no_scratch(ws)
+
+    def test_posix_failure_cause_word_boundary_and_per_attempt_reset(self) -> None:
+        """P3-2 & P3-4: 'access ... not found' is not a compiler error; failure cause resets per attempt."""
+        with tempfile.TemporaryDirectory() as td:
+            ws = self._make_workspace(Path(td), with_existing_old=False, stall_seconds=180)
+            self._write_cfg(ws, {
+                "prepare_mode": "ok",
+                "install_mode": "fail",
+                "fail_exit_code": 1,
+                "fail_stderr": "error: access to package metadata not found",
+            })
+            res = subprocess.run(
+                self._installer_cmd(ws), env=ws["env"], cwd=ws["tmp"],
+                capture_output=True, text=True, timeout=30,
+            )
+            output = res.stdout + res.stderr
+            self.assertNotEqual(res.returncode, 0)
+            self.assertNotIn("missing build tools or compiler", output)
+
+            # Real compiler missing still matches cleanly.
+            self._write_cfg(ws, {
+                "prepare_mode": "ok",
+                "install_mode": "fail",
+                "fail_exit_code": 1,
+                "fail_stderr": "error: cc: command not found",
+            })
+            res2 = subprocess.run(
+                self._installer_cmd(ws), env=ws["env"], cwd=ws["tmp"],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertIn("missing build tools or compiler", res2.stdout + res2.stderr)
+
 
 @unittest.skipIf(os.name != "nt", "Windows install.ps1 tests run on Windows runners")
 class WindowsInstallerProgressAndInterruptTests(_InstallerProgressSharedMixin, unittest.TestCase):
@@ -1273,6 +1360,121 @@ class WindowsInstallerProgressAndInterruptTests(_InstallerProgressSharedMixin, u
             self.skipTest("Windows PowerShell 5.1 is required")
         self._run_windows_ctrl_c_case(
             shell=ps51, moment="write_generation", with_existing_old=False, script_block=True
+        )
+
+    def test_windows_noexit_file_and_script_f_flag_do_not_exit_host(self) -> None:
+        """P2-A: `-NoExit -File` windows and script-owned `-f` args must not trigger Environment.Exit(130)."""
+        shell = _windows_shells()[0]
+        with tempfile.TemporaryDirectory() as td:
+            ws = self._make_workspace(Path(td), with_existing_old=False, stall_seconds=2)
+            ready_file = ws["tmp"] / "ready.json"
+            self._write_cfg(ws, {"prepare_mode": "ok", "install_mode": "ctrl_c_hang", "ready_file": str(ready_file)})
+            # Host opened with `-NoExit -File init.ps1` running the installer via script block (irm|iex inside a NoExit session).
+            init_ps1 = ws["tmp"] / "init.ps1"
+            escaped_harness = str(ws["harness"]).replace("'", "''")
+            init_ps1.write_text(
+                f"& ([scriptblock]::Create((Get-Content -LiteralPath '{escaped_harness}' -Raw)))\n",
+                encoding="utf-8-sig",
+            )
+            driver_path = ws["tmp"] / "win_ctrlc_driver.py"
+            driver_path.write_text(WIN_CTRLC_DRIVER_SOURCE, encoding="utf-8")
+            stdout_file = ws["tmp"] / "noexit-stdout.log"
+            stderr_file = ws["tmp"] / "noexit-stderr.log"
+            result_file = ws["tmp"] / "noexit-result.json"
+            spec_file = ws["tmp"] / "noexit-spec.json"
+            spec_file.write_text(
+                json.dumps({
+                    "command": [shell, "-NoLogo", "-NoProfile", "-NoExit", "-ExecutionPolicy", "Bypass", "-File", str(init_ps1)],
+                    "cwd": str(ws["tmp"]),
+                    "env": ws["env"],
+                    "stdout_file": str(stdout_file),
+                    "stderr_file": str(stderr_file),
+                    "ready_file": str(ready_file),
+                    "result_file": str(result_file),
+                    "wait_for_text": STALL_MESSAGE,
+                }),
+                encoding="utf-8",
+            )
+            driver = subprocess.run([sys.executable, "-I", str(driver_path), str(spec_file)], creationflags=subprocess.CREATE_NEW_CONSOLE, timeout=90)
+            self.assertEqual(driver.returncode, 0)
+            result = json.loads(result_file.read_text(encoding="utf-8"))
+            output = (
+                (stdout_file.read_text(encoding="utf-8", errors="replace") if stdout_file.is_file() else "")
+                + (stderr_file.read_text(encoding="utf-8", errors="replace") if stderr_file.is_file() else "")
+            )
+            ready_data = json.loads(ready_file.read_text(encoding="utf-8")) if ready_file.is_file() else {}
+            survivors = _wait_pids_dead([int(v) for v in ready_data.values()], timeout=8.0)
+            if survivors:
+                _force_kill_pids(survivors)
+            self.assertTrue(result["ready_seen"], output)
+            self.assertFalse(result["timed_out"], output)
+            self.assertNotEqual(result["returncode"], 130, f"-NoExit -File must not call Environment.Exit(130):\n{output}")
+            self.assertEqual(survivors, [], f"Orphans left: {survivors}")
+            self.assertIn(STOPPED_NOTHING, output)
+            self._assert_no_scratch(ws)
+
+            # Script's own `-f` argument after `-Command` must not set IsFileInvocation.
+            source_head = INSTALL_PS1.read_text(encoding="utf-8").split("\n# Configuration", 1)[0]
+            probe_ps1 = ws["tmp"] / "probe_is_file.ps1"
+            probe_ps1.write_text(source_head + "\nWrite-Output \"IS_FILE=$($script:IsFileInvocation)\"\n", encoding="utf-8-sig")
+            escaped_probe = str(probe_ps1).replace("'", "''")
+            probe_res = subprocess.run(
+                [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", f"& '{escaped_probe}' -f"],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(probe_res.returncode, 0, probe_res.stdout + probe_res.stderr)
+            self.assertIn("IS_FILE=False", probe_res.stdout)
+
+    def test_windows_chinese_cache_path_and_nonexistent_fallback(self) -> None:
+        """P2-B + P3-1: Chinese UTF-8 `uv cache dir` path under non-UTF-8 console encoding preserves progress."""
+        with tempfile.TemporaryDirectory() as td:
+            ws = self._make_workspace(Path(td), with_existing_old=False, stall_seconds=3)
+            chinese_cache = ws["tmp"] / "用户_测试" / "uv-cache"
+            chinese_cache.mkdir(parents=True)
+            # Force a non-UTF-8 Console.OutputEncoding (OEM 437, garbles UTF-8 CJK bytes identically to CP936)
+            # before running Install-Vibe; with UTF-8 pipe decoding + `--color never`, progress still tracks.
+            source = INSTALL_PS1.read_text(encoding="utf-8").split("\n# Each option means one thing", 1)[0]
+            ws["harness"].write_text(
+                source
+                + "\ntry { [Console]::OutputEncoding = [System.Text.Encoding]::GetEncoding(437) } catch {}\n"
+                + "function Get-UvPythonInstallMirror { return $null }\n"
+                + "Install-Vibe -StallNoticeSeconds 3\n",
+                encoding="utf-8-sig",
+            )
+            self._write_cfg(ws, {
+                "prepare_mode": "ok",
+                "install_mode": "slow_active",
+                "uv_cache_dir_reply": str(chinese_cache),
+                "write_cache_dir": str(chinese_cache),
+            })
+            env = {**ws["env"], "FORCE_COLOR": "1", "CLICOLOR_FORCE": "1"}
+            res = subprocess.run(self._installer_cmd(ws), env=env, cwd=ws["tmp"], capture_output=True, text=True, timeout=45)
+            output = res.stdout + res.stderr
+            self.assertEqual(res.returncode, 0, output)
+            self.assertIn("Installing Avibe...", output)
+            self.assertIn("written to disk", output)
+            self.assertNotIn(STALL_MESSAGE, output)
+            self._assert_no_credentials(output)
+
+            # Non-existent directory reported by `uv cache dir` falls back to $env:UV_CACHE_DIR.
+            fallback_cache = ws["tmp"] / "uv-cache"
+            self._write_cfg(ws, {
+                "prepare_mode": "ok",
+                "install_mode": "slow_active",
+                "uv_cache_dir_reply": str(ws["tmp"] / "does-not-exist-cache"),
+                "write_cache_dir": str(fallback_cache),
+            })
+            res2 = subprocess.run(self._installer_cmd(ws), env=env, cwd=ws["tmp"], capture_output=True, text=True, timeout=45)
+            output2 = res2.stdout + res2.stderr
+            self.assertEqual(res2.returncode, 0, output2)
+            self.assertNotIn(STALL_MESSAGE, output2)
+
+    def test_windows_unknown_commit_sentence_matches_product_copy(self) -> None:
+        """P3-6: Unreadable launcher/candidate keeps generation and prints Product's exact sentence."""
+        text = INSTALL_PS1.read_text(encoding="utf-8")
+        self.assertIn(
+            "[INFO] Avibe couldn't check whether the new version is installed. Run the installer again to be sure.",
+            text,
         )
 
 

@@ -72,6 +72,8 @@ ACTIVE_INSTALL_ACTIVATION_STARTED="0"
 ACTIVE_INSTALL_COMMITTED="0"
 ACTIVE_INSTALL_CHILD_PID=""
 ACTIVE_INSTALL_SLEEP_PID=""
+ACTIVE_INSTALL_DU_PID=""
+ACTIVE_INSTALL_DU_FILE=""
 ACTIVE_INSTALL_INTERRUPTED="0"
 INSTALL_STALL_SECONDS=180
 INSTALL_STALL_NOTIFIED="0"
@@ -562,7 +564,7 @@ pid_ppid_table() {
         local f line rest state ppid _
         for f in /proc/[0-9]*/stat; do
             [ -r "$f" ] || continue
-            IFS= read -r line < "$f" 2>/dev/null || continue
+            IFS= read -r line 2>/dev/null < "$f" || continue
             rest="${line##*) }"
             read -r state ppid _ <<< "$rest" 2>/dev/null || continue
             case "$ppid" in
@@ -712,10 +714,23 @@ cleanup_interrupted_install() {
         wait "$ACTIVE_INSTALL_SLEEP_PID" 2>/dev/null || true
         ACTIVE_INSTALL_SLEEP_PID=""
     fi
+    if [ -n "$ACTIVE_INSTALL_DU_PID" ]; then
+        terminate_process_tree "$ACTIVE_INSTALL_DU_PID"
+        ACTIVE_INSTALL_DU_PID=""
+    fi
+    if [ -n "$ACTIVE_INSTALL_DU_FILE" ]; then
+        rm -f -- "$ACTIVE_INSTALL_DU_FILE" 2>/dev/null || true
+        ACTIVE_INSTALL_DU_FILE=""
+    fi
     if [ -n "$ACTIVE_INSTALL_CHILD_PID" ]; then
         terminate_process_tree "$ACTIVE_INSTALL_CHILD_PID"
         ACTIVE_INSTALL_CHILD_PID=""
     fi
+    # Close the microsecond window between `&` and storing ACTIVE_INSTALL_CHILD_PID.
+    local job_pid
+    for job_pid in $(jobs -p 2>/dev/null); do
+        terminate_process_tree "$job_pid"
+    done
     local committed="$ACTIVE_INSTALL_COMMITTED"
     if [ -n "$ACTIVE_INSTALL_GENERATION" ] && [ -d "$ACTIVE_INSTALL_GENERATION" ]; then
         if [ "$committed" != "1" ] &&
@@ -760,13 +775,13 @@ resolve_uv_watch_cache_dirs() {
         return 0
     fi
     local cache_dir="" python_dir=""
-    cache_dir="$(uv cache dir 2>/dev/null | head -n 1 || true)"
+    cache_dir="$(uv --color never cache dir 2>/dev/null | head -n 1 || true)"
     local cache_from_uv=1
     if [ -z "$cache_dir" ]; then
         cache_from_uv=0
         cache_dir="${UV_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/uv}"
     fi
-    python_dir="$(uv python dir 2>/dev/null | head -n 1 || true)"
+    python_dir="$(uv --color never python dir 2>/dev/null | head -n 1 || true)"
     if [ -z "$python_dir" ]; then
         python_dir="${UV_PYTHON_INSTALL_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/uv/python}"
     fi
@@ -814,6 +829,73 @@ measure_uv_cache_dirs_kb() {
     printf '%s\n' "$total"
 }
 
+# Run measure_uv_cache_dirs_kb in the background with a real wall-clock budget
+# (default 5s) and abort immediately if the monitored uv child already exited.
+# Sets BOUNDED_CACHE_KB on success; sets UV_WATCH_CACHE_DISABLED=1 on timeout.
+measure_uv_cache_dirs_kb_bounded() {
+    local watch_child_pid="$1"
+    local max_sec="${2:-5}"
+    BOUNDED_CACHE_KB=""
+    local out_file=""
+    if [ -n "${ACTIVE_INSTALL_SCRATCH:-}" ] && [ -d "$ACTIVE_INSTALL_SCRATCH" ]; then
+        out_file="$ACTIVE_INSTALL_SCRATCH/.du-cache-$$"
+        (umask 077 && : > "$out_file") 2>/dev/null || out_file=""
+    fi
+    if [ -z "$out_file" ]; then
+        out_file="$(mktemp 2>/dev/null || true)"
+    fi
+    if [ -z "$out_file" ]; then
+        UV_WATCH_CACHE_DISABLED="1"
+        return 1
+    fi
+    ACTIVE_INSTALL_DU_FILE="$out_file"
+    (
+        measure_uv_cache_dirs_kb > "$out_file"
+    ) &
+    local du_pid="$!"
+    ACTIVE_INSTALL_DU_PID="$du_pid"
+    local start_sec="$SECONDS"
+    local timed_out=0
+    local child_exited=0
+    while kill -0 "$du_pid" 2>/dev/null; do
+        if [ -n "$watch_child_pid" ] && ! kill -0 "$watch_child_pid" 2>/dev/null; then
+            child_exited=1
+            break
+        fi
+        if [ $((SECONDS - start_sec)) -ge "$max_sec" ]; then
+            timed_out=1
+            break
+        fi
+        (sleep 0.2 2>/dev/null || sleep 1) &
+        ACTIVE_INSTALL_SLEEP_PID="$!"
+        wait "$ACTIVE_INSTALL_SLEEP_PID" 2>/dev/null || true
+        ACTIVE_INSTALL_SLEEP_PID=""
+    done
+    if [ "$timed_out" -eq 1 ] || [ "$child_exited" -eq 1 ]; then
+        terminate_process_tree "$du_pid"
+        ACTIVE_INSTALL_DU_PID=""
+        rm -f -- "$out_file" 2>/dev/null || true
+        ACTIVE_INSTALL_DU_FILE=""
+        if [ "$timed_out" -eq 1 ]; then
+            UV_WATCH_CACHE_DISABLED="1"
+        fi
+        return 1
+    fi
+    wait "$du_pid" 2>/dev/null || true
+    ACTIVE_INSTALL_DU_PID=""
+    BOUNDED_CACHE_KB="$(tr -d '[:space:]' < "$out_file" 2>/dev/null || true)"
+    rm -f -- "$out_file" 2>/dev/null || true
+    ACTIVE_INSTALL_DU_FILE=""
+    case "$BOUNDED_CACHE_KB" in
+        ''|*[!0-9]*) BOUNDED_CACHE_KB="0" ;;
+    esac
+    if [ $((SECONDS - start_sec)) -gt "$max_sec" ]; then
+        UV_WATCH_CACHE_DISABLED="1"
+        return 1
+    fi
+    return 0
+}
+
 format_progress_kb() {
     local kb="$1"
     if [ "$kb" -ge 1024 ]; then
@@ -833,7 +915,7 @@ classify_install_failure_file() {
         INSTALL_LAST_FAILURE_CAUSE="Not enough free disk space to complete the installation."
     elif LC_ALL=C grep -qiE 'sha-256 mismatch|hash mismatch|digest mismatch' "$stderr_file" 2>/dev/null; then
         INSTALL_LAST_FAILURE_CAUSE="The downloaded Avibe package failed its integrity check."
-    elif LC_ALL=C grep -qiE 'c compiler|failed to build|gcc.*not found|clang.*not found|cc.*not found' "$stderr_file" 2>/dev/null; then
+    elif LC_ALL=C grep -qiE 'c compiler|failed to build|(^|[^[:alnum:]_])(gcc|clang|cc)([^[:alnum:]_]|$).*not found' "$stderr_file" 2>/dev/null; then
         INSTALL_LAST_FAILURE_CAUSE="A dependency could not be built on this machine (missing build tools or compiler)."
     fi
 }
@@ -879,10 +961,8 @@ run_monitored_install_command() {
     resolve_uv_watch_cache_dirs
     local pass_start="$SECONDS"
     if [ "$UV_WATCH_CACHE_DISABLED" != "1" ]; then
-        local cache_start="$SECONDS"
-        prev_cache_kb="$(measure_uv_cache_dirs_kb)"
-        if [ $((SECONDS - cache_start)) -gt 5 ]; then
-            UV_WATCH_CACHE_DISABLED="1"
+        if measure_uv_cache_dirs_kb_bounded "$child_pid" 5; then
+            prev_cache_kb="$BOUNDED_CACHE_KB"
         fi
     fi
     local pass_elapsed=$((SECONDS - pass_start))
@@ -918,11 +998,8 @@ run_monitored_install_command() {
             prev_owned_kb="$cur_owned_kb"
 
             if [ "$UV_WATCH_CACHE_DISABLED" != "1" ]; then
-                local cache_t0="$SECONDS"
-                cur_cache_kb="$(measure_uv_cache_dirs_kb)"
-                if [ $((SECONDS - cache_t0)) -gt 5 ]; then
-                    UV_WATCH_CACHE_DISABLED="1"
-                else
+                if measure_uv_cache_dirs_kb_bounded "$child_pid" 5; then
+                    cur_cache_kb="$BOUNDED_CACHE_KB"
                     if [ "$cur_cache_kb" -gt "$prev_cache_kb" ]; then
                         progress_kb=$((progress_kb + cur_cache_kb - prev_cache_kb))
                     fi
@@ -1494,6 +1571,10 @@ AVIBE_RELEASE_DEPENDENCIES
 install_package_candidate() {
     local package_spec="$1"
     shift
+    # Reset per-attempt failure diagnostics so a CDN retry never surfaces a stale cause.
+    INSTALL_LAST_FAILURE_STAGE=""
+    INSTALL_LAST_FAILURE_CODE=0
+    INSTALL_LAST_FAILURE_CAUSE=""
     local scratch
     scratch="$(mktemp -d)" || return 1
     ACTIVE_INSTALL_SCRATCH="$scratch"
