@@ -76,7 +76,7 @@ function isNewKeyLine(line: MailOwnStateLine | null): line is NewKeyLine {
   return line === 'key_gone' || line === 'letters_left';
 }
 
-function avaultFailureKey(reason: string | null): string {
+function avaultFailureKey(reason: string | null) {
   switch (reason) {
     case 'not_completed':
       return 'vaults.avaultAuthorization.failed.not_completed';
@@ -93,7 +93,7 @@ function avaultFailureKey(reason: string | null): string {
   }
 }
 
-function lineTextKey(line: MailOwnStateLine, allowRunning: boolean): string {
+function lineTextKey(line: MailOwnStateLine, allowRunning: boolean) {
   switch (line) {
     case 'pair':
       return 'settings.experimental.mail.line.pair';
