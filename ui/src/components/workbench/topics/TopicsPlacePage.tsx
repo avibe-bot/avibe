@@ -44,7 +44,7 @@ function TopicsPlaceContent({
 }: TopicsPlacePageProps & { place: TopicPlace }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
-  const topicList = useTopicList();
+  const topicList = useTopicList({ place });
   const unread = useTopicUnread();
   const sentinelRef = useRef<HTMLDivElement | null>(null);
 
@@ -86,25 +86,9 @@ function TopicsPlaceContent({
   });
 
   const project = place === null ? null : (topicList.projects ?? []).find((p) => p.id === place) ?? null;
-  const placeReady = place === null || project !== null;
   const projectMissing = place !== null && topicList.projectsLoaded && project === null;
   const treeError = place !== null && !project && Boolean(topicList.projectsError);
   const hasError = liveGroup.error || treeError;
-
-  // Load initial rows once the place exists in the project tree (e.g. direct navigation
-  // to `/topics/:projectId` for a closed Project in a fresh document).
-  const initialRequestedRef = useRef(false);
-  useEffect(() => {
-    initialRequestedRef.current = false;
-  }, [place]);
-
-  useEffect(() => {
-    if (!placeReady) return;
-    if (liveGroup.rows === null && !liveGroup.loading && !liveGroup.error && !initialRequestedRef.current) {
-      initialRequestedRef.current = true;
-      topicList.reload(place);
-    }
-  }, [liveGroup.error, liveGroup.loading, liveGroup.rows, place, placeReady, topicList]);
 
   const autoPagingRef = useRef({ inFlight: false, rowCount: 0, paused: false });
   const prevLoadingMoreRef = useRef(liveGroup.loadingMore);
