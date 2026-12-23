@@ -2417,7 +2417,7 @@ def create_app(
         if not lane:
             return JSONResponse(status_code=503, content={"error": "later"})
         if payload:
-            await asyncio.to_thread(lane.recheck)
+            lane.recheck()
         return lane.snapshot()
 
     @app.post("/internal/mail/lookup")

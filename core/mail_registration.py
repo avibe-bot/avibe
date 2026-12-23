@@ -89,7 +89,12 @@ class Registration:
     def _publish(self, phase, current, candidate):
         """Journal the only acceptable postimage before file publication."""
         after = identity.revision(self.scope, identity._encode(self.scope, current, candidate))
-        self._move(phase, revision=self.revision, after=after)
+        # A predecessor can register and install a staged first pair before
+        # this build reaches dispatch. Remember only the exact postimage.
+        installed = self.decision.installed
+        if phase == "stage":
+            installed = self._installed_digest(candidate) if candidate else ""
+        self._move(phase, revision=self.revision, after=after, installed=installed)
         with identity._registration_lock(), config_file_lock():
             self.lane.check()
             saved = identity._publish(self.scope, self.raw, current, candidate)
@@ -216,13 +221,16 @@ class Registration:
         self._publish("install", self.candidate, None)
         self._installed()
 
+    def _installed_digest(self, slot):
+        return hashlib.sha256(identity._encode(self.scope, slot, None)).hexdigest()
+
     def _installed(self):
         self._reconcile_holds()
         self._finish()
 
     def _reconcile_holds(self):
-        # Recover independently of the journal. A predecessor may already
-        # have installed the key, or a new pairing may have replaced the job.
+        # Only a confirmed cutover authorizes this. A working file restored
+        # during ordinary registration proves nothing about older holds.
         keep = tuple(slot.key_id for slot in (self.current, self.candidate) if slot)
         with self.lane.engine.connect() as conn:
             obsolete = conn.scalar(self._held(self.lane.binding, keep=keep))
@@ -256,7 +264,7 @@ class Registration:
         # slot check, even on recovery of an already staged candidate.
         self._settle()
         self._move("dispatch", revision=self.revision, after="",
-                   installed=hashlib.sha256(identity._encode(self.scope, self.candidate, None)).hexdigest())
+                   installed=self._installed_digest(self.candidate))
         self.lane._remember(withdraw=True)
         proof = self._attest("candidate")
         try:
@@ -271,8 +279,6 @@ class Registration:
                 raise
             elif self.decision.discarded and exc.code == Failure.REPLACE:
                 self._publish("stage", None, None)
-            elif self.decision.discarded and exc.code in (Failure.ABSENT, Failure.REBIND, Failure.UNAUTHORIZED):
-                raise
             else:
                 self._reject(retired=exc.code == Failure.REPLACE, unchanged=not exc.record)
             raise
@@ -315,7 +321,7 @@ class Registration:
 
     def _resume(self, retired):
         job = self.decision
-        if (job.phase in ("dispatch", "install") and job.installed and self.current
+        if (job.phase in ("stage", "dispatch", "install") and job.installed and self.current
                 and self.record.key_id == self.current.key_id and hashlib.sha256(self.raw).hexdigest() == job.installed):
             # A same-instance repair changed the pairing, or a predecessor
             # finished promotion. This is the exact committed postimage, not
@@ -349,7 +355,12 @@ class Registration:
     def _unreadable(self, *, replaceable=True):
         self.service.active = None  # Do not skip proving use once the file is readable again.
         marker = self.lane.marker
-        slot = hashlib.sha256(self.raw).hexdigest() if self.raw is not None else ""
+        # Staging another pair beside the same key is not a successful use.
+        key = self.current or self.candidate
+        if key:
+            slot = digest(key.key_id)
+        else:
+            slot = hashlib.sha256(self.raw).hexdigest() if self.raw is not None else ""
         if not marker.unavailable_since or marker.unavailable_slot != slot:
             marker.unavailable_since, marker.unavailable_slot = _now(), slot
             self.lane.commit(marker.save, self.lane.engine)
@@ -404,8 +415,6 @@ class Registration:
         self.lane.check()
         if not self.current:
             self._install()
-        else:
-            self._reconcile_holds()
         self._active()
 
     def _replace_unpublished(self, *, retired=False):

@@ -246,9 +246,9 @@ class PeerMailStore:
             return bool(conn.scalar(select(held.c.letter_id).filter_by(**asdict(self.binding),
                                      recipient_key_id=recipient_key_id).limit(1)))
 
-    def ready_holds(self, sender_id: str | None = None) -> list[mail_holds.Hold]:
+    def ready_holds(self, sender_id: str | None = None, *, recipient: str | None = None) -> list[mail_holds.Hold]:
         with self.store._connection() as conn:
-            return mail_holds.ready(conn, self.binding, sender_id)
+            return mail_holds.ready(conn, self.binding, sender_id, recipient=recipient)
 
     def _end_hold(self, conn: Connection, hold: mail_holds.Hold, result: Decision) -> None:
         conn.execute(held.delete().filter_by(sequence=hold.sequence))
