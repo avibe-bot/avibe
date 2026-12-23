@@ -2,7 +2,7 @@ import * as React from 'react';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { Link, Navigate, useNavigate, useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { ArrowLeft, MessageSquare } from 'lucide-react';
+import { ArrowLeft, Loader2, MessageSquare, X } from 'lucide-react';
 import clsx from 'clsx';
 
 import { Button } from '@/components/ui/button';
@@ -12,6 +12,7 @@ import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext
 import { useUnsavedChangesActionGuard } from '@/context/useUnsavedChangesActionGuard';
 import { isSelectableAgent, liveBotAgentNames } from '@/lib/bots';
 import { desktopDragRegion } from '@/lib/desktopShell';
+import { getLocalSnapshotPrincipal } from '@/lib/localSnapshots';
 import { useRouteSurfaceActive } from '@/lib/routeSurfaceActivity';
 import { canCreateLocalProject } from '@/lib/sessionInfo';
 import { useTopicListEnabled } from '@/lib/topicList/useTopicListEnabled';
@@ -27,12 +28,17 @@ import {
   beginNewTopicSend,
   clearNewTopicDraft,
   isNewTopicSendInFlight,
+  isSameNewTopicReader,
   readNewTopicDraft,
+  readNewTopicDraftResetVersion,
+  readNewTopicSignOutVersion,
   readNewTopicUncertain,
   subscribeNewTopicDraftState,
   writeNewTopicDraft,
   writeNewTopicUncertain,
 } from './newTopicDraft';
+
+const NEW_TOPIC_POST_TIMEOUT_MS = 60_000;
 
 const preloadNewProjectDialog = () => {
   void LazyNewProjectDialog.preload().catch(() => {});
@@ -87,6 +93,11 @@ const NewTopicPageInner: React.FC = () => {
     readNewTopicUncertain,
     () => null,
   );
+  const draftResetVersion = useSyncExternalStore(
+    subscribeNewTopicDraftState,
+    readNewTopicDraftResetVersion,
+    () => 0,
+  );
 
   const handleUncertain = useCallback((sessionId: string, errorMessage: string) => {
     writeNewTopicUncertain({ sessionId, error: errorMessage });
@@ -96,6 +107,7 @@ const NewTopicPageInner: React.FC = () => {
     active: capabilities.can_chat,
     initialProjectId,
     continueAfterUnmount: true,
+    postTimeoutMs: NEW_TOPIC_POST_TIMEOUT_MS,
     loadErrorText: t('newSession.loadError'),
     createFailedText: t('newSession.createFailed'),
     errorText: t,
@@ -127,7 +139,14 @@ const NewTopicPageInner: React.FC = () => {
   const pinnedProjectMissing = ns.loaded && pinnedProjectId !== null && pinnedProject === null;
   const activeProject = pinnedProjectMissing ? null : (pinnedProject ?? ns.target);
 
-  const [initialDraft] = useState<string>(() => readNewTopicDraft());
+  const [draftSeed, setDraftSeed] = useState<{ version: number; text: string }>(() => ({
+    version: draftResetVersion,
+    text: readNewTopicDraft(),
+  }));
+  if (draftSeed.version !== draftResetVersion) {
+    setDraftSeed({ version: draftResetVersion, text: readNewTopicDraft() });
+  }
+  const initialDraft = draftSeed.text;
   const [newProjectOpen, setNewProjectOpen] = useState(false);
   const [pendingNavigation, setPendingNavigation] = useState<PendingNavigation | null>(null);
   const sendingGuardRef = useRef(false);
@@ -293,9 +312,16 @@ const NewTopicPageInner: React.FC = () => {
       if (authorization === null) return false;
 
       sendingGuardRef.current = true;
+      const startSignOut = readNewTopicSignOutVersion();
+      const startPrincipal = getLocalSnapshotPrincipal();
+      const sameReader = () => isSameNewTopicReader(startPrincipal, startSignOut);
       const endSend = beginNewTopicSend();
       try {
         const result = await ns.send(text, attachments, metadata);
+        // Never mutate draft/uncertain storage after sign-out or an account switch;
+        // return `true` so Composer does not restore the prior reader's text or
+        // call onDraftChange into the new reader's storage.
+        if (!sameReader()) return true;
         if (result) {
           // Clear draft unconditionally on success — even if the user left this
           // page while the send was in flight — so reopening never offers a duplicate.
@@ -324,6 +350,11 @@ const NewTopicPageInner: React.FC = () => {
       pinnedProjectMissing,
     ],
   );
+
+  const handleDismissUncertain = useCallback(() => {
+    writeNewTopicUncertain(null);
+    ns.clearUncertain();
+  }, [ns]);
 
   const fallbackAgentLabel =
     ns.effectiveDefaultAgentName || t('newSession.defaultAgent');
@@ -375,21 +406,46 @@ const NewTopicPageInner: React.FC = () => {
         style={{ background: 'linear-gradient(to top, var(--background) 65%, transparent)' }}
       >
         <div className="mx-auto flex w-full max-w-[780px] flex-col gap-2">
+          {!visibleError && sendInFlight && !ns.sending ? (
+            <div
+              role="status"
+              data-new-topic-sending=""
+              className="flex items-center gap-2 rounded-md border border-edge bg-surface px-3 py-2 text-[12px] text-muted"
+            >
+              <Loader2 className="size-3.5 shrink-0 animate-spin" aria-hidden="true" />
+              <span>{t('chat.compose.sending')}</span>
+            </div>
+          ) : null}
+
           {visibleError ? (
             <div
               role="alert"
-              className="break-words rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink"
+              className="flex items-start gap-2 break-words rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink"
             >
-              {visibleError}
+              <div className="min-w-0 flex-1">
+                {visibleError}
+                {activeUncertain ? (
+                  <Link
+                    className="ml-2 underline underline-offset-2"
+                    to={`/chat/${encodeURIComponent(activeUncertain.sessionId)}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    {t('newSession.inspectSession')}
+                  </Link>
+                ) : null}
+              </div>
               {activeUncertain ? (
-                <Link
-                  className="ml-2 underline underline-offset-2"
-                  to={`/chat/${encodeURIComponent(activeUncertain.sessionId)}`}
-                  target="_blank"
-                  rel="noopener noreferrer"
+                <button
+                  type="button"
+                  data-dismiss-uncertain=""
+                  onClick={handleDismissUncertain}
+                  aria-label={t('common.close')}
+                  title={t('common.close')}
+                  className="-mr-1 -mt-0.5 shrink-0 rounded p-1 text-destructive-ink/70 transition hover:bg-destructive/10 hover:text-destructive-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
-                  {t('newSession.inspectSession')}
-                </Link>
+                  <X className="size-3.5" aria-hidden="true" />
+                </button>
               ) : null}
             </div>
           ) : null}
@@ -409,6 +465,7 @@ const NewTopicPageInner: React.FC = () => {
           />
 
           <Composer
+            key={draftResetVersion}
             ref={composerRef}
             stageMedia
             layout="stacked"

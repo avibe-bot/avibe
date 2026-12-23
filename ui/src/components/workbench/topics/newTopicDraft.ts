@@ -16,6 +16,8 @@ const memoryDrafts = new Map<string, string>();
 const memoryUncertain = new Map<string, NewTopicUncertainState>();
 let lastKnownPrincipal: string | null = getLocalSnapshotPrincipal();
 let inFlightSends = 0;
+let draftResetVersion = 0;
+let signOutVersion = 0;
 const stateListeners = new Set<() => void>();
 
 function notify(): void {
@@ -58,6 +60,7 @@ function clearAllScopes(): void {
   if (lastKnownPrincipal) {
     clearScope(lastKnownPrincipal);
   }
+  draftResetVersion += 1;
   notify();
 }
 
@@ -68,12 +71,14 @@ subscribeLocalSnapshotPrincipal((next) => {
   if (next === null) return;
   if (lastKnownPrincipal !== null && next !== lastKnownPrincipal) {
     clearScope(lastKnownPrincipal);
+    draftResetVersion += 1;
     notify();
   }
   lastKnownPrincipal = next;
 });
 
 subscribeLocalSnapshotForget(() => {
+  signOutVersion += 1;
   clearAllScopes();
   lastKnownPrincipal = getLocalSnapshotPrincipal();
 });
@@ -87,6 +92,30 @@ export function subscribeNewTopicDraftState(listener: () => void): () => void {
 
 export function isNewTopicSendInFlight(): boolean {
   return inFlightSends > 0;
+}
+
+export function readNewTopicDraftResetVersion(): number {
+  return draftResetVersion;
+}
+
+export function readNewTopicSignOutVersion(): number {
+  return signOutVersion;
+}
+
+/**
+ * True while the current reader is still the same account that started an attempt:
+ * same-reader authorization/epoch refreshes and transient `null` principals stay
+ * true; only an explicit sign-out (`forgetLocalSnapshots`) or a different non-null
+ * principal ends the attempt silently.
+ */
+export function isSameNewTopicReader(
+  startPrincipal: string | null,
+  startSignOutVersion: number,
+): boolean {
+  if (signOutVersion !== startSignOutVersion) return false;
+  const current = getLocalSnapshotPrincipal();
+  if (current !== null && startPrincipal !== null && current !== startPrincipal) return false;
+  return true;
 }
 
 export function beginNewTopicSend(): () => void {
@@ -182,5 +211,6 @@ export function writeNewTopicUncertain(state: NewTopicUncertainState | null): vo
 export function clearNewTopicDraft(): void {
   const scope = scopeKey();
   clearScope(scope);
+  draftResetVersion += 1;
   notify();
 }

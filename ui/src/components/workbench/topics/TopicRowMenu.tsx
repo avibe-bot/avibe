@@ -422,7 +422,7 @@ const TopicRowMenuSession: React.FC<TopicRowMenuProps & { topic: TopicRowData }>
             side="right"
             sideOffset={8}
             data-settings-interaction-owner="true"
-            className="w-44 p-1"
+            className="max-h-[45vh] w-44 overflow-y-auto p-1"
             onCloseAutoFocus={(event) => {
               event.preventDefault();
               restoreFocusToRow();
