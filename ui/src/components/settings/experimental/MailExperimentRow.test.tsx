@@ -213,27 +213,27 @@ describe('MailExperimentRow — owner-only visibility', () => {
     expect(rows[rows.length - 1]).toBe('mail');
   });
 
-  it('hides the row with no message and no further calls when the first GET returns 403 (admin with owner role)', async () => {
+  it('hides the row with no message and no further calls when the first GET returns 403 instance_access_forbidden (admin with owner role)', async () => {
     (stubApi.connectWorkbenchEvents as ReturnType<typeof vi.fn>).mockClear();
     let mailboxCalls = 0;
     stubSiblingRoutes((path) => {
       if (path === MAILBOX_PATH) {
         mailboxCalls += 1;
-        return json({ error: 'owner_required' }, 403);
+        return json({ error: 'instance_access_forbidden' }, 403);
       }
       return json({}, 404);
     });
     const { container } = await renderExperimental({ role: 'owner', remote: true, lng: 'en' });
     await screen.findByText('Information cocoon');
     await waitFor(() => expect(mailboxCalls).toBe(1));
-    // Wait past the retry delay to confirm 403 does NOT retry or show the row or any alert.
+    // Wait past the retry delay to confirm instance_access_forbidden does NOT retry, show the row, or keep listening.
     await new Promise((r) => setTimeout(r, 350));
     expect(mailboxCalls).toBe(1);
     expect(container.querySelector('[data-experiment="mail"]')).toBeNull();
     expect(container.querySelector('[data-mail-feedback]')).toBeNull();
     expect(screen.queryByText('Letters between Bots')).toBeNull();
-    expect(screen.queryByText("Couldn't load the mail setting. Try again.")).toBeNull();
-    expect(stubApi.connectWorkbenchEvents).not.toHaveBeenCalled();
+    expect(screen.queryByText("Couldn't load the mail setting.")).toBeNull();
+    expect(eventHandlers).toHaveLength(0);
   });
 
   it('retries once after a non-403 first-GET failure and renders cleanly if the retry succeeds', async () => {
@@ -257,22 +257,39 @@ describe('MailExperimentRow — owner-only visibility', () => {
     expect(container.querySelector('[data-mail-feedback]')).toBeNull();
   });
 
-  it('retries once on persistent non-403 first-GET failure and then shows the row with the load error', async () => {
+  it('retries once on persistent non-403 first-GET failure, renders row WITHOUT a switch, and polls every 5s while visible until recovered', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
     let mailboxCalls = 0;
+    let shouldFail = true;
     stubSiblingRoutes((path) => {
       if (path === MAILBOX_PATH) {
         mailboxCalls += 1;
-        return json({ error: 'down' }, 500);
+        return shouldFail
+          ? json({ error: 'down' }, 500)
+          : json(makeState({ enabled: true, line: null }));
       }
       return json({}, 404);
     });
     const { container } = await renderExperimental({ role: 'owner', lng: 'en' });
-    await screen.findByText("Couldn't load the mail setting. Try again.");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    await screen.findByText("Couldn't load the mail setting.");
     expect(mailboxCalls).toBe(2);
     const row = container.querySelector('[data-experiment="mail"]') as HTMLElement;
     expect(row).toBeTruthy();
-    const toggle = within(row).getByRole('switch', { name: 'Letters between Bots' }) as HTMLButtonElement;
-    expect(toggle.disabled).toBe(true);
+    // While state is unknown, NO switch is drawn (never falsely drawn at "off").
+    expect(within(row).queryByRole('switch')).toBeNull();
+
+    // 5s automatic poll recovers while visible, mounts the switch at true, and clears the error.
+    shouldFail = false;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5100);
+    });
+    vi.useRealTimers();
+    const toggle = (await within(row).findByRole('switch', { name: 'Letters between Bots' })) as HTMLButtonElement;
+    expect(toggle.getAttribute('aria-checked')).toBe('true');
+    expect(container.querySelector('[data-mail-feedback]')).toBeNull();
   });
 });
 
@@ -305,6 +322,22 @@ describe('MailExperimentRow — switch behavior', () => {
     expect(screen.queryByRole('dialog')).toBeNull();
     await waitFor(() => expect(toggle.getAttribute('aria-checked')).toBe('false'));
     expect(screen.queryByText('Pair this Avibe to exchange letters with other Avibes.')).toBeNull();
+  });
+
+  it.each([
+    { label: 'no connection', answer: () => Promise.reject(new TypeError('offline')), text: "Avibe didn't answer. Look here again in a moment." },
+    { label: 'a gateway page', answer: () => new Response('<html>', { status: 504 }), text: "Avibe didn't answer. Look here again in a moment." },
+    { label: "a 403 that is not Avibe's answer", answer: () => new Response('<html>', { status: 403 }), text: "Couldn't save the mail setting. Try again." },
+  ])('says that switching OFF failed while mail works and there is no line ($label)', async ({ answer, text }) => {
+    stubSiblingRoutes((_path, init) => (init?.method === 'PUT' ? answer() : json(makeState({ enabled: true }))));
+    const { container } = await renderExperimental({ lng: 'en' });
+    const toggle = (await screen.findByRole('switch', { name: 'Letters between Bots' })) as HTMLButtonElement;
+    fireEvent.click(toggle);
+    await waitFor(() => expect(toggle.disabled).toBe(true));
+    await waitFor(() => expect(toggle.disabled).toBe(false));
+    await act(async () => { await new Promise((r) => setTimeout(r, 50)); });
+    expect(container.querySelector('[data-mail-feedback]')?.textContent).toBe(text);
+    expect(toggle.getAttribute('aria-checked')).toBe('true');
   });
 
   it('never silences PUT failure when toggling', async () => {
@@ -690,16 +723,16 @@ describe('MailExperimentRow — Make a new key', () => {
     expect(screen.queryByRole('dialog')).toBeNull();
   });
 
-  it('rejects a foreign 200 HTML/JSON page on GET without showing the switch as settled off', async () => {
+  it('rejects a foreign 200 HTML/JSON page on GET without showing a switch at all', async () => {
     stubSiblingRoutes((path) => {
       if (path === MAILBOX_PATH) return new Response('<html><body>Sign in</body></html>', { status: 200 });
       return json({}, 404);
     });
-    await renderExperimental({ lng: 'en' });
-    await screen.findByText("Couldn't load the mail setting. Try again.");
-    const toggle = screen.getByRole('switch', { name: 'Letters between Bots' }) as HTMLButtonElement;
-    // Switch remains disabled (unloaded) rather than presenting an interactive "off" state.
-    expect(toggle.disabled).toBe(true);
+    const { container } = await renderExperimental({ lng: 'en' });
+    await screen.findByText("Couldn't load the mail setting.");
+    const row = container.querySelector('[data-experiment="mail"]') as HTMLElement;
+    expect(row).toBeTruthy();
+    expect(within(row).queryByRole('switch')).toBeNull();
   });
 
   it('preserves enabled state when a later GET returns a foreign 200 page', async () => {
@@ -722,5 +755,96 @@ describe('MailExperimentRow — Make a new key', () => {
     // Must not flip to off on a foreign 200 page.
     expect(toggle.getAttribute('aria-checked')).toBe('true');
     expect(screen.getByText('Pair this Avibe to exchange letters with other Avibes.')).toBeTruthy();
+  });
+
+  it('captures one-shot unchanged even when an older GET finishes after a newer GET started (P3-3)', async () => {
+    const firstGet = deferred<Response>();
+    const secondGet = deferred<Response>();
+    let call = 0;
+    stubSiblingRoutes((path) => {
+      if (path === MAILBOX_PATH) {
+        call += 1;
+        if (call === 1) return json(makeState({ enabled: true, line: 'key_gone', seen: 's1', working: true }));
+        if (call === 2) return firstGet.promise;
+        return secondGet.promise;
+      }
+      return json({}, 404);
+    });
+    await renderExperimental({ lng: 'en' });
+    await screen.findByRole('button', { name: 'Make a new key' });
+
+    // Two overlapping reads: older carries one-shot `unchanged`, newer arrives with `result: null`.
+    emitMailStateUpdated();
+    emitMailStateUpdated();
+    secondGet.resolve(json(makeState({ enabled: true, line: 'key_gone', seen: 's1', working: false, result: null })));
+    firstGet.resolve(json(makeState({ enabled: true, line: 'key_gone', seen: 's1', working: false, result: 'unchanged' })));
+    await screen.findByText('Nothing was changed. Try again later.');
+  });
+
+  it('guards touch clicks whose press began elsewhere on Make a new key, red confirm button, Allow, and the switch', async () => {
+    let allowCalls = 0;
+    let putCalls = 0;
+    let newKeyCalls = 0;
+    stubSiblingRoutes((path, init) => {
+      if (path === MAILBOX_PATH && init?.method === 'PUT') {
+        putCalls += 1;
+        return json(makeState({ enabled: false }));
+      }
+      if (path === MAILBOX_PATH) return json(makeState({ enabled: true, line: 'key_gone', seen: 's1' }));
+      if (path === NEW_KEY_PATH && init?.method === 'POST') {
+        newKeyCalls += 1;
+        return json({}, 202);
+      }
+      if (path === AVAULT_PATH && init?.method === 'POST') {
+        allowCalls += 1;
+        return json({ required: true, attempt: { state: 'running' } });
+      }
+      return json({ required: true, attempt: null });
+    });
+
+    const { container } = await renderExperimental({ lng: 'en' });
+    const row = (await screen.findByRole('switch', { name: 'Letters between Bots' })).closest('[data-experiment="mail"]') as HTMLElement;
+    const toggle = within(row).getByRole('switch', { name: 'Letters between Bots' }) as HTMLButtonElement;
+    const newKeyBtn = await within(row).findByRole('button', { name: 'Make a new key' });
+
+    // Finger down on row body, lifted over switch -> ignored.
+    fireEvent.pointerDown(row);
+    fireEvent.click(toggle, { detail: 1 });
+    expect(putCalls).toBe(0);
+
+    // Finger down on switch, lifted over Make a new key -> ignored.
+    fireEvent.pointerDown(toggle);
+    fireEvent.click(newKeyBtn, { detail: 1 });
+    expect(screen.queryByRole('dialog')).toBeNull();
+
+    // Open confirm dialog via normal tap; finger down on Cancel, lifted over red Confirm -> ignored.
+    fireEvent.pointerDown(newKeyBtn);
+    fireEvent.click(newKeyBtn, { detail: 1 });
+    const dialog = await screen.findByRole('dialog');
+    const cancelBtn = within(dialog).getByRole('button', { name: 'Cancel' });
+    const confirmBtn = within(dialog).getByRole('button', { name: 'Make a new key' });
+    fireEvent.pointerDown(cancelBtn);
+    fireEvent.click(confirmBtn, { detail: 1 });
+    expect(newKeyCalls).toBe(0);
+    // Normal tap on red Confirm counts.
+    fireEvent.pointerDown(confirmBtn);
+    fireEvent.click(confirmBtn, { detail: 1 });
+    await waitFor(() => expect(newKeyCalls).toBe(1));
+
+    // Allow button touch guard.
+    cleanup();
+    stubSiblingRoutes((path, init) => {
+      if (path === MAILBOX_PATH) return json(makeState({ enabled: true, line: 'allow' }));
+      if (path === AVAULT_PATH && init?.method === 'POST') {
+        allowCalls += 1;
+        return json({ required: true, attempt: { state: 'running' } });
+      }
+      return json({ required: true, attempt: null });
+    });
+    const second = await renderExperimental({ lng: 'en' });
+    const allowBtn = await screen.findByRole('button', { name: 'Allow' });
+    fireEvent.pointerDown(second.container.querySelector('[data-experiment="mail"]')!);
+    fireEvent.click(allowBtn, { detail: 1 });
+    expect(allowCalls).toBe(0);
   });
 });

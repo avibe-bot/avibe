@@ -6,6 +6,7 @@ import { Loader2, Mail } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
+import { pressBeganElsewhere } from '@/lib/pointerPressGuard';
 import { ToggleSwitch } from '../SettingsPrimitives';
 import type { MailOwnStateLine } from './mailOwnStateApi';
 import {
@@ -46,6 +47,7 @@ export const MailExperimentRow: React.FC<{ controller: MailOwnStateController }>
     allowBusy,
     newKeyBusy,
     activeConfirm,
+    confirmDialogLine,
     onToggle,
     onPair,
     onPairAgain,
@@ -61,6 +63,10 @@ export const MailExperimentRow: React.FC<{ controller: MailOwnStateController }>
   // Key the action block on line + seen so if the cause or `seen` changes while a pointer
   // or keyboard press is held down, the old button unmounts and cannot activate the next state.
   const actionBlockKey = activeLine ? `${activeLine}:${state?.seen ?? ''}` : '';
+  const switchGuard = state !== null ? `mail-own:switch:${state.enabled ? 'on' : 'off'}` : '';
+  const allowGuard = 'mail-own:allow';
+  const newKeyGuard = activeLine ? `mail-own:new-key:${activeLine}:${state?.seen ?? ''}` : '';
+  const confirmGuard = activeConfirm ? `mail-own:confirm:${activeConfirm.line}:${activeConfirm.seen}` : undefined;
 
   let actionButton: React.ReactNode = null;
   if (activeLine === 'pair') {
@@ -93,10 +99,14 @@ export const MailExperimentRow: React.FC<{ controller: MailOwnStateController }>
         type="button"
         variant="secondary"
         size="xs"
+        data-press-guard={allowGuard}
         className="shrink-0 self-start md:self-center"
         disabled={allowBusy}
         aria-busy={allowBusy}
-        onClick={onAllow}
+        onClick={(event) => {
+          if (pressBeganElsewhere(event, allowGuard)) return;
+          onAllow();
+        }}
       >
         {allowBusy ? <Loader2 className="size-3.5 animate-spin" aria-hidden="true" /> : null}
         {atTheMac
@@ -110,10 +120,14 @@ export const MailExperimentRow: React.FC<{ controller: MailOwnStateController }>
         type="button"
         variant="secondary"
         size="xs"
+        data-press-guard={newKeyGuard}
         className="shrink-0 self-start md:self-center"
         disabled={newKeyBusy || !state?.seen}
         aria-busy={newKeyBusy}
-        onClick={onOpenNewKeyConfirm}
+        onClick={(event) => {
+          if (pressBeganElsewhere(event, newKeyGuard)) return;
+          onOpenNewKeyConfirm();
+        }}
       >
         {newKeyBusy ? <Loader2 className="size-3.5 animate-spin" aria-hidden="true" /> : null}
         {t('settings.experimental.mail.action.newKey')}
@@ -131,12 +145,26 @@ export const MailExperimentRow: React.FC<{ controller: MailOwnStateController }>
           <span className="text-[14px] font-semibold text-foreground">{t('settings.experimental.mail.title')}</span>
           <span className="text-[12px] leading-relaxed text-muted">{t('settings.experimental.mail.description')}</span>
         </span>
-        <ToggleSwitch
-          enabled={state?.enabled ?? false}
-          disabled={state === null || toggling}
-          onClick={onToggle}
-          label={t('settings.experimental.mail.title')}
-        />
+        {/* While the state is unknown (initial load failed), omit the switch rather than drawing it "off". */}
+        {state !== null ? (
+          <span
+            data-press-guard={switchGuard}
+            className="inline-flex shrink-0"
+            onClickCapture={(event) => {
+              if (pressBeganElsewhere(event, switchGuard)) {
+                event.preventDefault();
+                event.stopPropagation();
+              }
+            }}
+          >
+            <ToggleSwitch
+              enabled={state.enabled}
+              disabled={toggling}
+              onClick={onToggle}
+              label={t('settings.experimental.mail.title')}
+            />
+          </span>
+        ) : null}
       </div>
       {activeLine ? (
         <div
@@ -155,11 +183,12 @@ export const MailExperimentRow: React.FC<{ controller: MailOwnStateController }>
         onOpenChange={(open) => {
           if (!open) onCloseConfirm();
         }}
+        confirmPressGuard={confirmGuard}
         onConfirm={onConfirmNewKey}
         destructive
         title={t('settings.experimental.mail.confirmNewKey.title')}
         description={
-          activeConfirm?.line === 'letters_left'
+          (activeConfirm?.line ?? confirmDialogLine) === 'letters_left'
             ? t('settings.experimental.mail.confirmNewKey.descriptionLettersLeft')
             : t('settings.experimental.mail.confirmNewKey.descriptionKeyGone')
         }

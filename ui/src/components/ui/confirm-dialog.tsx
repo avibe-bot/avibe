@@ -2,6 +2,7 @@ import * as React from 'react';
 import { Loader2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
+import { pressBeganElsewhere } from '@/lib/pointerPressGuard';
 import { Button } from './button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from './dialog';
 
@@ -25,6 +26,8 @@ export interface ConfirmDialogProps {
   /** External gate: keep the confirm button disabled while true (independent of the hold
    *  countdown) — e.g. while a required unlock ceremony is still pending. */
   confirmDisabled?: boolean;
+  /** Optional press-guard id so a touch click whose press began elsewhere cannot activate Confirm. */
+  confirmPressGuard?: string;
   /** Runs on confirm; while it's pending a spinner shows and the dialog can't be dismissed. */
   onConfirm: () => void | Promise<void>;
   /**
@@ -57,6 +60,7 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
   destructive = false,
   holdSeconds = 0,
   confirmDisabled = false,
+  confirmPressGuard,
   onConfirm,
   dataTheme,
   windowOwnerId,
@@ -87,8 +91,9 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
   const displayRemaining = counting ? remaining : holdSeconds;
   const confirmText = confirmLabel ?? t('common.confirm');
 
-  const handleConfirm = async () => {
+  const handleConfirm = async (event: React.MouseEvent<HTMLButtonElement>) => {
     if (locked || busy || confirmDisabled) return;
+    if (confirmPressGuard && pressBeganElsewhere(event, confirmPressGuard)) return;
     setBusy(true);
     try {
       await onConfirm();
@@ -117,6 +122,7 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
           </Button>
           <Button
             variant={destructive ? 'destructive' : 'default'}
+            data-press-guard={confirmPressGuard}
             onClick={handleConfirm}
             disabled={locked || busy || confirmDisabled}
           >

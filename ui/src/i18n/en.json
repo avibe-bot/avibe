@@ -3814,7 +3814,7 @@
           "cancel": "Cancel"
         },
         "errors": {
-          "loadFailed": "Couldn't load the mail setting. Try again.",
+          "loadFailed": "Couldn't load the mail setting.",
           "saveFailed": "Couldn't save the mail setting. Try again.",
           "unchanged": "Nothing was changed. Try again later.",
           "newKeyConflict": "It has changed in the meantime. This is how it stands now.",
