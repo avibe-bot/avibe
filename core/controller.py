@@ -2687,9 +2687,10 @@ class Controller:
             quiesce()
         exchange = getattr(self, "mail_exchange", None)
         if exchange is not None:
-            # Close admission before waiting for a worker. Interrupt the relay
-            # off-loop, before joining any lane that may be waiting on it.
-            await asyncio.to_thread(exchange.stop)
+            # A lookup may itself occupy the last pool worker. RelayStop
+            # guards only a few assignments; the interrupt runs outside the
+            # lock and socket shutdown does not wait for the peer.
+            exchange.stop()
 
         # Controller-generation lanes can still be finishing work after
         # quiesce. Join them before ScheduledTaskService releases durable Turn
