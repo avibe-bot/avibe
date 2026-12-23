@@ -4495,7 +4495,10 @@ export const ChatPage: React.FC = () => {
   // change: Send now still acts on the real queue head.
   const shownQueueRows = useMemo(() => {
     if (stripRows.length === 0) return EMPTY_QUEUE_ROWS;
-    const strip = stripRows.filter((row) => !isSendingRow(row) && !isRetryInput(row));
+    // A Retry input stays out of the strip unless it is held, when it carries the hold's reason.
+    const strip = stripRows.filter(
+      (row) => !isSendingRow(row) && !(isRetryInput(row) && row.requires_explicit_retry !== true),
+    );
     const visible = details.harnessMessages
       ? strip
       : strip.filter((row) => chatRowKind(row).kind !== 'harness');

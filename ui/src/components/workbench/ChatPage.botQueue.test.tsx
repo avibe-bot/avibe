@@ -331,3 +331,33 @@ describe("a Bot's queue strip", () => {
     expect((screen.getByRole('button', { name: /chat\.queue\.sendingNow/ }) as HTMLButtonElement).disabled).toBe(true);
   });
 });
+
+// A Retry press's input draws no row: the notice's button says "Retried". In the strip it is drawn
+// only while held, when it is what carries the hold's reason and the way out. Hide details is off,
+// so every other Harness input is drawn here.
+describe('a Retry input in the queue strip', () => {
+  beforeEach(() => {
+    mocks.bot = bot(false);
+  });
+
+  const retryInput = (held: boolean) => ({
+    ...queued('q3', 'harness', 'Retried'),
+    author_name: 'retry',
+    ...(held ? { requires_explicit_retry: true, retry_reason: 'model_supply_refusal' } : {}),
+  } as WorkbenchMessage);
+
+  it('is not drawn while it simply waits for its Turn', async () => {
+    mount([retryInput(false), mine]);
+
+    await screen.findByText('my next step');
+    expect(screen.queryByText('Retried')).toBeNull();
+  });
+
+  it('is drawn while held, and the strip says what it waits for', async () => {
+    mount([retryInput(true), mine]);
+
+    await screen.findByText('my next step');
+    expect(screen.getByText('Retried')).toBeTruthy();
+    expect(screen.getByText(/chat\.queue\.waitingForModel/)).toBeTruthy();
+  });
+});
