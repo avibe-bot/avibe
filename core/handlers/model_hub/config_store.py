@@ -104,6 +104,13 @@ def _file_identity(path: Path) -> tuple | None:
     return (str(path), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
 
 
+@dataclass(frozen=True)
+class _ConfigSnapshot:
+    identity: tuple | None
+    model_hub: ModelHubConfig
+    writable: bool
+
+
 class V2ModelHubConfigStore:
     """Model Hub's config, read from the shared config file and served from a snapshot (#2568).
 
@@ -126,7 +133,7 @@ class V2ModelHubConfigStore:
 
     def __init__(self) -> None:
         self._snapshot_lock = threading.Lock()
-        self._snapshot: tuple[tuple, ModelHubConfig] | None = None
+        self._snapshot: _ConfigSnapshot | None = None
 
     def native_auth_snapshot(self, backends: tuple[str, ...]) -> dict[str, dict]:
         try:
@@ -165,38 +172,43 @@ class V2ModelHubConfigStore:
                     for name, value in values.items():
                         setattr(target, name, value)
                 config.model_hub = ModelHubConfig.from_payload(model_hub.to_payload())
-            self._seed(path, config.model_hub)
+            self._seed(path, config)
 
     def load(self) -> ModelHubConfig:
+        snapshot = self._current_snapshot()
+        return freeze_model_hub(default_config().model_hub) if snapshot is None else snapshot.model_hub
+
+    def _current_snapshot(self) -> _ConfigSnapshot | None:
         path = paths.get_config_path()
         identity = _file_identity(path)
         with self._snapshot_lock:
             snapshot = self._snapshot
-        if snapshot is not None and identity is not None and snapshot[0] == identity:
-            return snapshot[1]
-        fresh = self._read(path)
-        return freeze_model_hub(default_config().model_hub) if fresh is None else fresh[1]
+        if snapshot is not None and identity is not None and snapshot.identity == identity:
+            return snapshot
+        return self._read(path)
 
-    def _read(self, path: Path) -> tuple[tuple, ModelHubConfig] | None:
+    def _read(self, path: Path) -> _ConfigSnapshot | None:
         """Parse the file and keep the parse, when the file did not change while it was read."""
 
         before = _file_identity(path)
         try:
-            model_hub = freeze_model_hub(V2Config.load().model_hub)
-        except FileNotFoundError:
-            return None
-        if before is not None and _file_identity(path) == before:
-            with self._snapshot_lock:
-                self._snapshot = (before, model_hub)
-        return (before or (), model_hub)
-
-    def ensure_writable(self) -> None:
-        try:
             config = V2Config.load()
         except FileNotFoundError:
-            return
+            return None
+        snapshot = _ConfigSnapshot(before, freeze_model_hub(config.model_hub), self._writable(config))
+        if before is not None and _file_identity(path) == before:
+            with self._snapshot_lock:
+                self._snapshot = snapshot
+        return snapshot
+
+    @staticmethod
+    def _writable(config: V2Config) -> bool:
         # Hub writes also move Agent backend settings (native migration).
-        if config_recovery_refusal(config, *AGENT_CREDENTIAL_SECTIONS) is not None:
+        return config_recovery_refusal(config, *AGENT_CREDENTIAL_SECTIONS) is None
+
+    def ensure_writable(self) -> None:
+        snapshot = self._current_snapshot()
+        if snapshot is not None and not snapshot.writable:
             raise ModelHubError("config_recovery", status=409)
 
     def save(self, model_hub: ModelHubConfig) -> None:
@@ -207,7 +219,7 @@ class V2ModelHubConfigStore:
         path = paths.get_config_path()
         with config_file_lock(path):
             committed = update_config_fields(lambda cfg: setattr(cfg, "model_hub", model_hub), config_path=path)
-            self._seed(path, committed.model_hub)
+            self._seed(path, committed)
 
     def mutate(self, mutator: Callable[[ModelHubConfig], bool]) -> None:
         from config.v2_config import config_file_lock
@@ -217,9 +229,9 @@ class V2ModelHubConfigStore:
             config = V2Config.load()
             if mutator(config.model_hub):
                 config.save()
-                self._seed(path, config.model_hub)
+                self._seed(path, config)
 
-    def _seed(self, path: Path, model_hub: ModelHubConfig) -> None:
+    def _seed(self, path: Path, config: V2Config) -> None:
         """Keep what a write just committed as the snapshot, without reading the file back.
 
         Called inside the write's config lock, so no other writer can have
@@ -229,9 +241,9 @@ class V2ModelHubConfigStore:
 
         identity = _file_identity(path)
         if identity is not None:
-            settled = freeze_model_hub(ModelHubConfig.from_payload(model_hub.to_payload(), repairing=True))
+            settled = freeze_model_hub(ModelHubConfig.from_payload(config.model_hub.to_payload(), repairing=True))
             with self._snapshot_lock:
-                self._snapshot = (identity, settled)
+                self._snapshot = _ConfigSnapshot(identity, settled, self._writable(config))
 
 class UnavailableEngineAdapter:
     """Explicit fail-closed adapter for isolated callers and tests."""

@@ -13,7 +13,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from sqlalchemy import Connection, func, select
 
@@ -287,7 +287,7 @@ def ensure_sqlite_state(
     *,
     db_path: Path | None = None,
     state_dir: Path | None = None,
-    primary_platform: str | None = None,
+    primary_platform: str | Callable[[], str | None] | None = None,
 ) -> MigrationImportReport:
     """Prove current state read-only, or run the conservative repair path once.
 
@@ -321,6 +321,12 @@ def ensure_sqlite_state(
         with _ensured_lock:
             _remember_ensure(ensured_key, report)
         return report
+    # Only a legacy import can need the platform. Don't parse config.json on
+    # either a process memo hit or a successful read-only database probe.
+    if primary_platform is None:
+        primary_platform = resolve_primary_platform_from_config(target_state_dir)
+    elif callable(primary_platform):
+        primary_platform = primary_platform()
     token = _ordinary_miss.set((target_db, identity))
     try:
         return repair_sqlite_state(db_path=db_path, state_dir=state_dir, primary_platform=primary_platform)

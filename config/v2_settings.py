@@ -557,14 +557,10 @@ class SettingsStore:
         self._generation = 0
         self._observed_revision: str | None = None
         self._reload_count = 0
-        from storage.importer import ensure_sqlite_state, resolve_primary_platform_from_config
+        from storage.importer import ensure_sqlite_state
         from storage.settings_service import SQLiteSettingsService
 
-        ensure_sqlite_state(
-            db_path=self.db_path,
-            state_dir=self.settings_path.parent,
-            primary_platform=resolve_primary_platform_from_config(self.settings_path.parent),
-        )
+        ensure_sqlite_state(db_path=self.db_path, state_dir=self.settings_path.parent)
         self._service = SQLiteSettingsService(self.db_path)
         self._load_with_revision()
 

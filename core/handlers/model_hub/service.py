@@ -1013,8 +1013,6 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         self.price_table: Callable[[], PriceTable] = price_table or (
             lambda: load_price_table(paths.get_state_dir())
         )
-        # Built here, at controller startup before the loop serves, so the writer's
-        # first price-table read never runs on the loop and every call is tiered.
         self.usage_writer = UsageWriter(self.usage, price_table=self.price_table)
         self.native_oauth_adapter = native_oauth_adapter or UnavailableNativeOAuthAdapter()
         self.oauth_flows = oauth_flows or OAuthFlowRegistry(
@@ -1037,15 +1035,11 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         # provenance and capability evidence, this registry never touches disk.
         self.opaque_provenance = opaque_provenance or OpaqueProvenanceRegistry()
         # Execution identity comes from the adapter/producing admission, never
-        # a packaged stamp. The static overlays below are still startup-cached.
+        # a packaged stamp.
         self.engine_stamp = UNKNOWN_ENGINE_RELEASE
         from vibe import __version__ as avibe_release
 
         self.avibe_release = avibe_release
-        bundled_provider_overlay()
-        bundled_client_presets_once()
-        # A custom Source's priors read its vendors' catalog protocols (``prior_vendors``).
-        api_key_vendor_catalog()
         self.migration_blocked_backends: set[str] = set()
         self.migration_guard = migration_guard or self._unavailable_migration_guard
         self.migration_reconcile_auth = migration_reconcile_auth
@@ -1092,13 +1086,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         # Settings › Experimental › Source filter: the owner's hook scripts around web_search and web_fetch.
         self._source_filter_hooks = SourceFilterHooks()
         set_rewrite_log_sink(SQLiteRewriteLogSink())
-        # Exa's anonymous endpoint is per-IP limited; cap active MCP calls
-        # without serializing a turn or the session's independent JSON-RPC ids.
-        self._keyless_exa_call_semaphore = asyncio.Semaphore(
-            search_service("exa-mcp", "search")["limits"]["max_concurrent"]
-        )
-        # Exa search/fetch share the existing IP budget; unrelated MCP hosts do not.
-        self._keyless_call_semaphores = {KEYLESS_EXA_SERVICE_ID: self._keyless_exa_call_semaphore}
+        # Exa search/fetch share the same per-IP budget, whichever runs first.
+        self._keyless_call_semaphores: dict[str, asyncio.Semaphore] = {}
         self._jina_fetch_sent_at: deque[datetime] = deque()
         self._local_fetch_engine = None
         self._next_settlement_generation = PRE_ATTEMPT_SETTLEMENT_GENERATION
@@ -1152,6 +1141,23 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         self.models_dev_catalog: Callable[[], Mapping[str, Any]] = models_dev_catalog or (
             lambda: _cached_models_dev_catalog()
         )
+
+    @property
+    def _keyless_exa_call_semaphore(self) -> asyncio.Semaphore:
+        # Reading the limit loads the vendor catalog. Like search, fetch creates
+        # the shared semaphore on the owning loop only if it isn't there yet.
+        if KEYLESS_EXA_SERVICE_ID not in self._keyless_call_semaphores:
+            limit = search_service("exa-mcp", "search")["limits"]["max_concurrent"]
+            self._keyless_call_semaphores[KEYLESS_EXA_SERVICE_ID] = asyncio.Semaphore(limit)
+        return self._keyless_call_semaphores[KEYLESS_EXA_SERVICE_ID]
+
+    def warm_startup_caches(self) -> None:
+        """Prime lazy readers off-loop before reconciliation and turn admission."""
+        self.usage_writer.warm_startup_caches()
+        bundled_provider_overlay()
+        bundled_client_presets_once()
+        api_key_vendor_catalog()
+        self.store.load()
 
     @staticmethod
     @asynccontextmanager

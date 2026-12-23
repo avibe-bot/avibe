@@ -53,6 +53,10 @@ def test_controller_builds_one_model_hub_aggregate_by_default_or_explicit_enable
     from vibe import api, backend_model_catalog, models_dev_catalog
 
     repairs = []
+    worker_threads = []
+
+    def warm():
+        worker_threads.append(threading.get_ident())
 
     async def repair(step):
         repairs.append((step, asyncio.get_running_loop()))
@@ -64,6 +68,7 @@ def test_controller_builds_one_model_hub_aggregate_by_default_or_explicit_enable
         return await repair("builtins")
 
     service = SimpleNamespace(
+        warm_startup_caches=Mock(side_effect=warm),
         repair_google_model_prefixes=lambda: repair("addresses"),
         reconcile_builtin_models=AsyncMock(side_effect=builtins),
         reconcile_source_reasoning_tiers=lambda: repair("tiers"),
@@ -96,6 +101,7 @@ def test_controller_builds_one_model_hub_aggregate_by_default_or_explicit_enable
 
     def create_service(**kwargs):
         captured.update(kwargs)
+        service.refresh_cli_presence = kwargs["cli_presence_refresh"]
         return service
 
     monkeypatch.setattr(model_hub, "create_default_service", create_service)
@@ -126,6 +132,7 @@ def test_controller_builds_one_model_hub_aggregate_by_default_or_explicit_enable
     full_probe_release = threading.Event()
 
     def resolve_cli_paths(binaries, *, include_npm_global=True):
+        worker_threads.append(threading.get_ident())
         presence_probes.append((binaries, include_npm_global))
         if probe_failure[0]:
             raise OSError("CLI inventory unavailable")
@@ -157,8 +164,22 @@ def test_controller_builds_one_model_hub_aggregate_by_default_or_explicit_enable
         )
     )
 
-    controller._init_model_hub()
+    with monkeypatch.context() as patch:
+        run = Mock(wraps=asyncio.run)
+        patch.setattr(asyncio, "run", run)
+        controller._init_model_hub()
+        run.assert_not_called()
+    assert not presence_probes and not repairs
+    service.warm_startup_caches.assert_not_called()
 
+    async def reconcile():
+        loop = asyncio.get_running_loop()
+        await controller._reconcile_model_hub_startup()
+        assert all(owner is loop for _, owner in repairs)
+        assert len(worker_threads) == 2 and threading.get_ident() not in worker_threads
+
+    asyncio.run(reconcile())
+    service.warm_startup_caches.assert_called_once_with()
     assert controller.model_hub_service is service
     assert controller.model_hub_turn_gateway.service is service
     assert controller.model_hub_runtime.service is service
@@ -175,7 +196,6 @@ def test_controller_builds_one_model_hub_aggregate_by_default_or_explicit_enable
     assert captured["backend_enabled_override"]("opencode") is False
     service.reconcile_builtin_models.assert_awaited_once_with(notify=False)
     assert [step for step, _ in repairs] == ["addresses", "builtins", "tiers"]
-    assert len({loop for _, loop in repairs}) == 1 and repairs[0][1].is_closed()
     assert refresh_callbacks == [controller._model_hub_snapshot_refresh_completed]
     # MH-LIMITS-001: a models.dev copy landing takes the same refresh path.
     assert arrival_callbacks == [controller._model_hub_snapshot_refresh_completed]
@@ -249,8 +269,15 @@ def test_controller_builds_one_model_hub_aggregate_by_default_or_explicit_enable
 
     async def drain_refresh() -> None:
         controller._loop = asyncio.get_running_loop()
+        controller._delivery_recovery_complete = asyncio.Event()
         controller._schedule_model_hub_snapshot_reconcile()
-        await controller._model_hub_snapshot_reconcile_task
+        assert controller._model_hub_snapshot_reconcile_task is None
+        controller._delivery_recovery_complete.set()
+        controller._start_model_hub_snapshot_reconcile_loop()
+        try:
+            await controller._model_hub_snapshot_reconcile_task
+        finally:
+            await controller._stop_model_hub_snapshot_reconciliation()
 
     asyncio.run(drain_refresh())
     assert service.reconcile_builtin_models.await_count == 2
@@ -272,6 +299,59 @@ def test_controller_builds_one_model_hub_aggregate_by_default_or_explicit_enable
     controller.backend_restart_coordinator.request_restart.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("last", ["engine", "hub", "vibey"])
+async def test_owner_recovery_joins_all_three_branches_before_admission(last):
+    controller = Controller.__new__(Controller)
+    entered = {name: asyncio.Event() for name in ("engine", "hub", "vibey")}
+    release = asyncio.Event()
+    others_done = asyncio.Event()
+    finished = set()
+    order = []
+
+    async def recover(name):
+        entered[name].set()
+        await asyncio.gather(*(event.wait() for event in entered.values()))
+        if name == last:
+            await release.wait()
+        finished.add(name)
+        if len(finished) == 2:
+            others_done.set()
+
+    def record(name):
+        order.append((name, finished.copy()))
+        return []
+
+    controller.model_hub_engine_adapter = SimpleNamespace(
+        recover_lifecycle=lambda: recover("engine"), start_lifecycle_scheduler=lambda: record("schedule"),
+    )
+    controller.model_hub_service = SimpleNamespace(
+        refresh_cli_presence=Mock(), warm_startup_caches=Mock(), repair_google_model_prefixes=AsyncMock(),
+        reconcile_builtin_models=AsyncMock(), reconcile_source_reasoning_tiers=lambda: recover("hub"),
+        recover_runtime_intent=AsyncMock(side_effect=lambda: record("intent")),
+    )
+    controller.vibey_recovery = SimpleNamespace(start=lambda: recover("vibey"))
+    controller.backend_restart_coordinator = SimpleNamespace(restore_migration_blocks=lambda: record("blocks"))
+    controller.session_turns = SimpleNamespace(
+        recover_durable_delivery_state=AsyncMock(side_effect=lambda **kw: record("delivery")),
+        recover_persisted_agent_run_queue=AsyncMock(side_effect=lambda: record("queue")),
+    )
+    controller.scheduled_task_service = SimpleNamespace(recover_processing_requests=lambda: record("requests"))
+    controller.runtime_work_supervisor = SimpleNamespace(activate=AsyncMock(side_effect=lambda: record("activate")))
+    controller._delivery_recovery_complete = asyncio.Event()
+    task = asyncio.create_task(controller._recover_runtime_owners())
+    try:
+        await asyncio.wait_for(others_done.wait(), 3)
+        assert not order and not controller._delivery_recovery_complete.is_set()
+    finally:
+        release.set()
+        await asyncio.wait_for(task, 3)
+    assert order == [(step, set(entered)) for step in (
+        "schedule", "intent", "blocks", "delivery", "queue", "requests", "activate",
+    )]
+    assert controller._delivery_recovery_complete.is_set()
+
+
 def test_hub_catalog_survives_disabled_and_deleted_configured_default(tmp_path, monkeypatch, request):
     from core.handlers.model_hub import service as hub_service
     from core.handlers.model_hub.events import BoundedEventLog
@@ -284,9 +364,11 @@ def test_hub_catalog_survives_disabled_and_deleted_configured_default(tmp_path, 
     # Use the controller's real callbacks and the real Hub catalog builder. Only
     # external engine, catalog storage and host discovery are test-owned.
     adapter, catalog = FakeAdapter(), MemoryStore()
+    prices = Mock()
+
     def build_service(**kwargs):
         return hub_service.ModelHubService(store=catalog, events=BoundedEventLog(tmp_path / "events.json"),
-                                           models_dev_catalog=lambda: {}, **kwargs)
+                                           models_dev_catalog=lambda: {}, price_table=prices, **kwargs)
 
     monkeypatch.setenv("VIBE_MODEL_HUB_ENABLED", "1")
     monkeypatch.setattr("core.handlers.model_hub.create_default_service", build_service)
@@ -303,6 +385,9 @@ def test_hub_catalog_survives_disabled_and_deleted_configured_default(tmp_path, 
     ctl.sqlite_engine = store.engine
     store.ensure_default_agent(backend="claude")
     ctl._init_model_hub()
+    prices.assert_not_called()
+    asyncio.run(ctl._reconcile_model_hub_startup())
+    prices.assert_called_once_with()
 
     def claude_catalog():
         return [model["id"] for model in ctl.model_hub_service.get_agent_sources("claude")["catalog_models"]]

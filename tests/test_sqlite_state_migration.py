@@ -6498,6 +6498,31 @@ def test_ensure_sqlite_state_imports_json_once(tmp_path: Path) -> None:
     }
 
 
+def test_ensure_sqlite_state_only_resolves_platform_on_repair(monkeypatch, tmp_path: Path) -> None:
+    from core import device_channel_release
+
+    monkeypatch.setattr(device_channel_release, "SHIPS_V1", False)
+    state = tmp_path / "state"
+    state.mkdir()
+    db = state / "vibe.sqlite"
+    db.touch()
+    reads = []
+    repairs = []
+    monkeypatch.setattr(importer, "resolve_primary_platform_from_config", lambda path: reads.append(path) or "slack")
+    monkeypatch.setattr(importer, "repair_sqlite_state", lambda **kw: repairs.append(kw["primary_platform"]))
+    monkeypatch.setattr(importer, "probe_current_sqlite_state", lambda path: False)
+    ensure_sqlite_state(db_path=db, state_dir=state)
+    ensure_sqlite_state(db_path=db, state_dir=state, primary_platform=lambda: "discord")
+    assert repairs == ["slack", "discord"]
+    assert reads == [state.resolve()]
+
+    monkeypatch.setattr(importer, "probe_current_sqlite_state", lambda path: True)
+    report = ensure_sqlite_state(db_path=db, state_dir=state)
+    assert ensure_sqlite_state(db_path=db, state_dir=state, primary_platform=lambda: pytest.fail("memo read")) is report
+    assert reads == [state.resolve()]
+    assert repairs == ["slack", "discord"]
+
+
 def test_ensure_sqlite_state_short_circuits_after_first_success(
     tmp_path: Path, monkeypatch, hold_migration_lock_elsewhere
 ) -> None:

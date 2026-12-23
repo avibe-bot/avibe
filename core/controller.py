@@ -522,6 +522,7 @@ class Controller:
         self._last_sqlite_wal_checkpoint_at: Optional[float] = None
         self._last_agent_core_disk_retention_at: Optional[float] = None
         self._agent_core_disk_retention_has_more: bool = False
+        self.codex_hub_prepare_task: Optional[asyncio.Task] = None
         self.vibey_model_supply_task: Optional[asyncio.Task] = None
         from modules.agents.vibey.recovery import VibeyRecovery
 
@@ -1009,6 +1010,9 @@ class Controller:
     def _migrate_language_from_settings(self) -> None:
         """Persist legacy per-channel language into global config if missing."""
         try:
+            settings_path = paths.get_settings_path()
+            if not settings_path.exists():
+                return
             config_path = paths.get_config_path()
             if not config_path.exists():
                 return
@@ -1016,9 +1020,6 @@ class Controller:
             if isinstance(config_payload, dict) and "language" in config_payload:
                 return
 
-            settings_path = paths.get_settings_path()
-            if not settings_path.exists():
-                return
             settings_payload = json.loads(settings_path.read_text(encoding="utf-8"))
             channels = settings_payload.get("channels") if isinstance(settings_payload, dict) else None
             if not isinstance(channels, dict):
@@ -1511,15 +1512,6 @@ class Controller:
             raise
         self._log_startup_phase("runtime_owner_recovery", recovery_started_at)
 
-        agent_service = getattr(self, "agent_service", None)
-        codex_agent = getattr(agent_service, "agents", {}).get("codex")
-        prepare_codex_hub = getattr(codex_agent, "prepare_model_hub_runtime", None)
-        if callable(prepare_codex_hub):
-            try:
-                await prepare_codex_hub()
-            except Exception as exc:  # noqa: BLE001 - direct Codex remains usable
-                logger.warning("Codex Hub model catalog preparation failed: %s", exc)
-
         # --- everything above must have succeeded for the service to be up ---
         # A no-op in any process that does not hold the service lock, so the
         # embedded and test paths that run a controller are unaffected.
@@ -1551,6 +1543,23 @@ class Controller:
                 return
         except Exception:
             logger.exception("Failed to yield to internal health probes")
+        agent_service = getattr(self, "agent_service", None)
+        try:
+            # Codex turns also prepare on demand under the agent's catalog lock.
+            codex_agent = getattr(agent_service, "agents", {}).get("codex")
+            prepare = getattr(codex_agent, "prepare_model_hub_runtime", None)
+            if callable(prepare) and getattr(self, "codex_hub_prepare_task", None) is None:
+                async def prepare_codex_hub() -> None:
+                    if self.shutdown_requested or getattr(self, "_cleanup_owns_loop", False):
+                        return
+                    try:
+                        await prepare()
+                    except Exception as exc:  # noqa: BLE001 - direct Codex remains usable
+                        logger.warning("Codex Hub model catalog preparation failed: %s", exc)
+
+                self.codex_hub_prepare_task = asyncio.create_task(prepare_codex_hub())
+        except Exception:
+            logger.exception("Failed to schedule Codex Hub model catalog preparation")
         try:
             self._schedule_bot_session_maintenance()
         except Exception as exc:
@@ -1698,15 +1707,32 @@ class Controller:
 
         adapter = getattr(self, "model_hub_engine_adapter", None)
         recover_engine = getattr(adapter, "recover_lifecycle", None)
-        if callable(recover_engine):
+
+        async def recover_lifecycle() -> None:
+            if callable(recover_engine):
+                try:
+                    await recover_engine()
+                except Exception:
+                    logger.exception("Model Hub engine journal recovery failed; starts stay fenced")
+
+        async def recover_vibey() -> None:
+            # Best effort: Vibey's single owner retries what it could not settle.
+            vibey_started_at = time.monotonic()
             try:
-                await recover_engine()
+                await self._recover_vibey_agent_runtime_state()
             except Exception:
-                logger.exception("Model Hub engine journal recovery failed; starts stay fenced")
+                logger.exception("Failed to recover Vibey's runtime state")
             finally:
-                schedule_engine = getattr(adapter, "start_lifecycle_scheduler", None)
-                if callable(schedule_engine):
-                    schedule_engine()
+                self._log_startup_phase("recover_vibey_runtime", vibey_started_at)
+
+        # Runtime intent requires both journal recovery and reconciled models.
+        # Join Vibey here too: T2 must settle interrupted commands before T4
+        # recovers deliveries and names any Watches in its notices (recovery.md).
+        await asyncio.gather(recover_lifecycle(), self._reconcile_model_hub_startup(), recover_vibey())
+        if callable(recover_engine):
+            schedule_engine = getattr(adapter, "start_lifecycle_scheduler", None)
+            if callable(schedule_engine):
+                schedule_engine()
 
         model_hub_service = getattr(self, "model_hub_service", None)
         recover_model_hub = getattr(
@@ -1727,19 +1753,6 @@ class Controller:
                 if coordinator is not None:
                     coordinator.restore_migration_blocks()
                 self._log_startup_phase("recover_model_hub", model_hub_started_at)
-
-        # recovery.md: T2 before T4. Vibey settles what a restart left open first; a
-        # command still running for a Turn not yet settled is left to the Turn owner
-        # below, which continues the Turn (its own T2 waits for the command) or has the
-        # command handed to a Watch before its notice names it. Best effort: its single
-        # owner retries what it could not settle.
-        try:
-            vibey_started_at = time.monotonic()
-            await self._recover_vibey_agent_runtime_state()
-        except Exception:
-            logger.exception("Failed to recover Vibey's runtime state")
-        finally:
-            self._log_startup_phase("recover_vibey_runtime", vibey_started_at)
 
         recover_deliveries = getattr(
             self.session_turns,
@@ -2816,7 +2829,6 @@ class Controller:
             # Names whatever blocks this loop while it blocks; see core/loop_watchdog.py.
             self._loop_watchdog = EventLoopWatchdog(self._loop)
             self._loop_watchdog.start()
-            self._schedule_model_hub_snapshot_reconcile()
             self.show_git_checkpoint_service.start()
             # Internal control-IPC ASGI server for the Web UI / future
             # ``vibe agent run --sync`` cross-process callers. Lives on
@@ -2899,6 +2911,7 @@ class Controller:
             "im_client", "im_clients", "_removed_im_clients", "_im_run_exception",
             "agent_service", "agent_auth_service", "backend_restart_coordinator", "vibey_recovery",
             "scheduled_task_service", "watch_service", "runtime_command_watcher", "native_inventory_refresh",
+            "codex_hub_prepare_task", "vibey_model_supply_task", "mcp_discovery_task",
             "model_hub_service", "model_hub_engine_adapter", "update_checker", "_loop_watchdog",
             "mcp_runtime", "live_activity_service", "show_git_checkpoint_service", "skill_observability",
             "_shutdown_task", "_runtime_work_shutdown_task", "_pending_session_binds",
@@ -3609,25 +3622,15 @@ class Controller:
                     pass
             self.cleanup_task = None
 
-        async def _cancel_vibey_model_supply_task() -> None:
-            task = getattr(self, "vibey_model_supply_task", None)
+        async def _cancel_startup_task(name: str) -> None:
+            task = getattr(self, name, None)
             if task is not None and not task.done():
                 task.cancel()
                 try:
                     await task
                 except asyncio.CancelledError:
                     pass
-            self.vibey_model_supply_task = None
-
-        async def _cancel_mcp_discovery_task() -> None:
-            task = getattr(self, "mcp_discovery_task", None)
-            if task is not None and not task.done():
-                task.cancel()
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
-            self.mcp_discovery_task = None
+            setattr(self, name, None)
 
         async def _cancel_web_ui_watchdog_task() -> None:
             task = self.web_ui_watchdog_task
@@ -3695,8 +3698,9 @@ class Controller:
             ("Internal dispatch server", _cancel_internal_server_task, 5),
             ("Computer Use server", _close_computer_use_server, 5),
             ("Idle cleanup task", _cancel_cleanup_task, 5),
-            ("Vibey model supply seed", _cancel_vibey_model_supply_task, 5),
-            ("MCP Hub discovery", _cancel_mcp_discovery_task, 5),
+            ("Codex Hub catalog", lambda: _cancel_startup_task("codex_hub_prepare_task"), 5),
+            ("Vibey model supply seed", lambda: _cancel_startup_task("vibey_model_supply_task"), 5),
+            ("MCP Hub discovery", lambda: _cancel_startup_task("mcp_discovery_task"), 5),
             ("Web UI watchdog task", _cancel_web_ui_watchdog_task, 5),
             # Retention cancellation is cooperative at a delete-batch boundary;
             # wait for that bounded join instead of abandoning the worker after
@@ -3860,6 +3864,11 @@ class Controller:
             False,
         ):
             return
+        # A models.dev copy can arrive during cache warmup. Keep the refresh
+        # pending rather than racing the ordered startup repairs with a notifying sync.
+        recovery = getattr(self, "_delivery_recovery_complete", None)
+        if recovery is not None and not recovery.is_set():
+            return
         pending = getattr(self, "_model_hub_snapshot_refresh_pending", None)
         service = getattr(self, "model_hub_service", None)
         if pending is None or not pending.is_set() or service is None:
@@ -3969,6 +3978,7 @@ class Controller:
         task = getattr(self, "_model_hub_snapshot_reconcile_loop_task", None)
         if task is not None and not task.done():
             return
+        self._schedule_model_hub_snapshot_reconcile()
         self._model_hub_snapshot_reconcile_loop_task = asyncio.create_task(
             self._model_hub_snapshot_reconcile_loop(),
             name="model-hub-snapshot-reconcile-loop",
@@ -4002,6 +4012,35 @@ class Controller:
         self._model_hub_snapshot_reconcile_task = None
         if pending is not None:
             pending.clear()
+
+    async def _reconcile_model_hub_startup(self) -> None:
+        """Seed filesystem/PATH facts and caches before the ordered startup repairs."""
+        service = getattr(self, "model_hub_service", None)
+        if service is None:
+            return
+        # npm-only installs are discovered by the page's explicit post-paint refresh.
+        try:
+            await asyncio.to_thread(service.refresh_cli_presence, include_npm_global=False, backends=None)
+        except Exception:
+            logger.warning("Model Hub CLI presence refresh failed", exc_info=True)
+        try:
+            await asyncio.to_thread(service.warm_startup_caches)
+        except Exception:
+            logger.warning("Model Hub startup cache warmup failed", exc_info=True)
+
+        # Each repair reads the state left by the preceding one, even after a failure.
+        try:
+            await service.repair_google_model_prefixes()
+        except Exception:
+            logger.warning("Model Hub could not repair Google model ids during startup", exc_info=True)
+        try:
+            await service.reconcile_builtin_models(notify=False)
+        except Exception:
+            logger.warning("Model Hub built-in reconciliation failed during startup", exc_info=True)
+        try:
+            await service.reconcile_source_reasoning_tiers()
+        except Exception:
+            logger.warning("Model Hub could not derive saved Source tiers again during startup", exc_info=True)
 
     def _init_model_hub(self) -> None:
         """Own the CPA dependency and the default-on Model Hub aggregate."""
@@ -4113,11 +4152,6 @@ class Controller:
                     },
                 }
 
-        # Seed only filesystem and PATH facts before the internal RPC surface
-        # exists. The page publishes npm-only installs through an explicit
-        # post-paint refresh, so controller readiness never waits on npm.
-        refresh_cli_presence(False, None)
-
         async def repair_model_selections(addresses: frozenset[str]) -> int:
             # A Vibe Agent's model, a channel's routing override, and a
             # session's pin are each a copy of an id the Model Hub menu once
@@ -4156,28 +4190,6 @@ class Controller:
         # was cached take their limits from it (backfill_models_dev_limits).
         set_models_dev_copy_arrived(self._model_hub_snapshot_refresh_completed)
 
-        async def reconcile_startup() -> None:
-            # One temporary loop, still three ordered, independently fallible
-            # operations. Each reads the state left by the preceding repair.
-            try:
-                await self.model_hub_service.repair_google_model_prefixes()
-            except Exception:
-                logger.warning("Model Hub could not repair Google model ids during startup", exc_info=True)
-            try:
-                await self.model_hub_service.reconcile_builtin_models(notify=False)
-            except Exception:
-                logger.warning("Model Hub built-in reconciliation failed during startup", exc_info=True)
-            try:
-                await self.model_hub_service.reconcile_source_reasoning_tiers()
-            except Exception:
-                logger.warning("Model Hub could not derive saved Source tiers again during startup", exc_info=True)
-
-        try:
-            asyncio.run(reconcile_startup())
-        except Exception:
-            # As with the individual repairs, failure to start or close the
-            # temporary loop must not prevent backend registration.
-            logger.warning("Model Hub startup reconciliation loop failed", exc_info=True)
         self.model_hub_turn_gateway = ModelHubTurnGateway(
             self.model_hub_service,
             language_provider=lambda: self.config.language,

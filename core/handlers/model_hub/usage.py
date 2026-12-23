@@ -2814,8 +2814,8 @@ class UsageWriter:
     on a disk that is already failing.
 
     A call's context tier is part of its row, so the writer decides it before the
-    call folds, from the price table it holds: read when the writer is built, at
-    controller startup, and refreshed on its own thread.
+    call folds, from the price table it holds: warmed before controller admission
+    (or loaded on first use by standalone callers) and refreshed on its own thread.
     """
 
     def __init__(
@@ -2835,11 +2835,7 @@ class UsageWriter:
         # table last read from it with the monotonic instant it was read.
         self._price_table = price_table
         self._prices: Optional[tuple[PriceTable, float]] = None
-        if price_table is not None:
-            # Read here, once: the writer is built with Model Hub's service at
-            # controller startup, before anything is metered or served, so every
-            # call finds a table and is tiered when it is recorded.
-            self._read_prices()
+        self._initial_prices_read = price_table is None
         # The batch on its way to disk, kept visible so a drain that times out
         # can count it: in the executor is not the same as persisted.
         self._writing: tuple[_QueuedRow, ...] = ()
@@ -2852,10 +2848,16 @@ class UsageWriter:
         # starts and ends rather than once per failed write.
         self._dropping = False
 
+    def warm_startup_caches(self) -> None:
+        """Read once before admission. After a failed read only the flush worker retries."""
+        if not self._initial_prices_read:
+            self._read_prices()
+
     @property
     def held_prices(self) -> Optional[PriceTable]:
-        """The price table this writer last read, without any I/O; None before its first read."""
+        """The last table, loading it on first use outside controller startup."""
 
+        self.warm_startup_caches()
         held = self._prices
         return held[0] if held is not None else None
 
@@ -3071,10 +3073,10 @@ class UsageWriter:
         row is valued at; where the table lists no fast rates, by the standard ones.
         """
 
-        held = self._prices
-        if usage is None or held is None:
+        prices = self.held_prices
+        if usage is None or prices is None:
             return 0
-        price = held[0].price(model_id)
+        price = prices.price(model_id)
         if speed == FAST_SPEED and price is not None and price.fast is not None:
             price = price.fast
         return context_tier_size(price, usage.input_tokens)
@@ -3090,9 +3092,8 @@ class UsageWriter:
     def _read_prices(self) -> None:
         """Read the price table; one that cannot be read leaves the held one (or none).
 
-        Never on the controller loop: at construction, before anything is served,
-        and afterwards on the writer's thread. A valuation must never cost a
-        metered call.
+        The controller warms it off-loop before serving; refreshes run on the
+        writer's thread. A valuation must never cost a metered call.
         """
 
         if self._price_table is None:
@@ -3101,6 +3102,8 @@ class UsageWriter:
             self._prices = (self._price_table(), monotonic())
         except Exception:  # noqa: BLE001 - valuation is optional; metering is not
             logger.warning("Model Hub usage metering could not read the price table", exc_info=True)
+        finally:
+            self._initial_prices_read = True
 
     def _report_dropped(self, batch: Sequence[_QueuedRow], exc: BaseException) -> None:
         """Report that metering stopped, once per outage rather than per flush.

@@ -396,6 +396,7 @@ def test_the_store_parses_the_config_once_until_the_file_changes(monkeypatch):
     first = store.load()
     for _ in range(5):
         assert store.load() is first
+        store.ensure_writable()
     assert len(parses) == 1
 
     # Readers share a deeply read-only snapshot, including the first cold read.
@@ -427,5 +428,17 @@ def test_the_store_parses_the_config_once_until_the_file_changes(monkeypatch):
     with pytest.raises(FrozenInstanceError):
         store.load().sources[0].state.status = "active"
     assert store.load().sources[0].display_name == "改过两次的名字"
+    store.ensure_writable()
     assert len(parses) == after_writes
     assert V2ModelHubConfigStore().load().sources[0].display_name == "改过两次的名字"
+
+    # Even an external edit confined to Agent credentials invalidates writability.
+    good = path.read_bytes()
+    broken = json.loads(good)
+    broken["agents"]["codex"] = "broken"
+    path.write_text(json.dumps(broken), encoding="utf-8")
+    for _ in range(2):
+        with pytest.raises(ModelHubError, match="config_recovery"):
+            store.ensure_writable()
+    path.write_bytes(good)
+    store.ensure_writable()

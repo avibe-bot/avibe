@@ -35,8 +35,9 @@ from storage.db import (
     create_sqlite_engine,
     get_cached_sqlite_engine,
     is_migration_lock_held_by_current_thread,
+    sqlite_engine_scope,
 )
-from storage.importer import ensure_sqlite_state, resolve_primary_platform_from_config
+from storage.importer import ensure_sqlite_state
 from storage.migrations import guard_source_checkout_default_state_migration, run_migrations
 from storage.models import (
     agent_runs,
@@ -770,7 +771,7 @@ class VibeAgentStore:
             guard_source_checkout_default_state_migration(self.db_path)
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
             if db_path is None:
-                ensure_sqlite_state(primary_platform=resolve_primary_platform_from_config(paths.get_state_dir()))
+                ensure_sqlite_state()
             else:
                 run_migrations(self.db_path)
         self._owns_engine = is_migration_lock_held_by_current_thread(self.db_path)
@@ -1907,13 +1908,44 @@ class VibeAgentStore:
         if not is_builtin_default_agent(agent):
             return agent
 
-        backend_enabled = bool(backend_enabled) or is_always_enabled_agent(agent)
-        previous_backend_enabled = agent.metadata.get(BUILTIN_BACKEND_ENABLED_META_KEY)
-        metadata = {**agent.metadata, BUILTIN_BACKEND_ENABLED_META_KEY: backend_enabled}
-        should_enable = backend_enabled and previous_backend_enabled is not True
-        should_disable = not backend_enabled and agent.enabled
-        enabled: Any = True if should_enable else False if should_disable else _UNSET
+        metadata, enabled = _builtin_state(agent, backend_enabled)
         return self._write_builtin_state(agent, metadata=metadata, enabled=enabled)
+
+    def _current_builtin_defaults(self, backends: list[str]) -> list[VibeAgent] | None:
+        """Return the ordered built-ins only if a full sync would change nothing."""
+        with sqlite_engine_scope(self.db_path, read_only=True) as engine, engine.connect() as conn:
+            # Both reads must describe one catalog, including its recorded default.
+            conn.exec_driver_sql("BEGIN")
+            default_name = self._default_agent_name(conn)
+            rows = conn.execute(select(agents).order_by(agents.c.created_at, agents.c.id)).mappings().all()
+        if not default_name:
+            return None
+        normalized = normalize_agent_name(default_name)
+        default = main = None
+        builtins: dict[str, VibeAgent] = {}
+        for agent in map(self._from_row, rows):
+            if agent.normalized_name == normalized:
+                default = agent
+            if agent.archived_at is not None:
+                continue
+            if main is None and is_main_bot_agent(agent):
+                main = agent
+            if not is_builtin_default_agent(agent):
+                continue
+            # As in get_builtin_default_agent_for_backend, the oldest row owns
+            # an enabled backend. Disabled backends sync every built-in row.
+            active = agent.backend in backends
+            if active and agent.backend in builtins:
+                continue
+            metadata, enabled = _builtin_state(agent, active)
+            if agent.metadata != metadata or agent.enabled != enabled:
+                return None
+            builtins[agent.backend] = agent
+        if main is None or not main.enabled or main.metadata.get(BOT_METADATA_KEY) != _restored_main_bot_record(main):
+            return None
+        if not _keep_default_agent(default_name, default) or any(backend not in builtins for backend in backends):
+            return None
+        return [builtins[backend] for backend in backends]
 
     def ensure_builtin_default_agents(
         self,
@@ -1926,6 +1958,9 @@ class VibeAgentStore:
             normalized_backend = validate_agent_backend(backend)
             if normalized_backend not in enabled_backends:
                 enabled_backends.append(normalized_backend)
+        current = self._current_builtin_defaults(enabled_backends)
+        if current is not None:
+            return current
         enabled_backend_set = set(enabled_backends)
         for backend in enabled_backends:
             try:
@@ -1945,8 +1980,6 @@ class VibeAgentStore:
             self.ensure_main_bot_agent()
         except ValueError as exc:
             logger.warning("Skipping the main Bot's Agent: %s", exc)
-        from storage.configured_assistants import configured_id
-
         default_name = self.get_default_agent_name()
         default_agent = self.get(default_name) if default_name else None
         enabled_ensured = [agent for agent in ensured if agent.enabled]
@@ -1954,15 +1987,10 @@ class VibeAgentStore:
         # recorded is kept; only one that can no longer be used is replaced, by the replacement rank.
         if default_name is None:
             chosen = _first_default(enabled_ensured)
-        elif (default_agent is not None and default_agent.source == "configured" and default_agent.id == default_name
-              and configured_id(default_name) and default_agent.archived_at is None):
-            # Settings owns this choice even while disabled. Neither listing
-            # Agents nor starting the controller may rewrite it.
+        elif _keep_default_agent(default_name, default_agent):
             chosen = None
-        elif default_agent is None or not default_agent.enabled:
-            chosen = _implicit_default(enabled_ensured)
         else:
-            chosen = None
+            chosen = _implicit_default(enabled_ensured)
         if chosen is not None:
             self.set_default_agent_name(chosen.name, user_context=instance_owner_context())
         return ensured
@@ -1986,9 +2014,7 @@ class VibeAgentStore:
         """
         current = self.get_main_bot_agent()
         if current is not None:
-            record = current.metadata.get(BOT_METADATA_KEY)
-            record = dict(record) if isinstance(record, dict) else {}
-            restored = {**_main_bot_record(), **{key: record[key] for key in MAIN_BOT_USER_FIELDS if key in record}}
+            restored = _restored_main_bot_record(current)
             desired_metadata = {**current.metadata, BOT_METADATA_KEY: restored}
             if current.enabled and current.archived_at is None and current.metadata == desired_metadata:
                 return current
@@ -2204,6 +2230,34 @@ MAIN_BOT_USER_FIELDS = ("display_name", "avatar", "hide_details")
 
 def _main_bot_record() -> dict[str, Any]:
     return {"handle": MAIN_BOT_HANDLE, "display_name": "", "avatar": None}
+
+
+def _restored_main_bot_record(agent: VibeAgent) -> dict[str, Any]:
+    record = agent.metadata.get(BOT_METADATA_KEY)
+    record = record if isinstance(record, dict) else {}
+    return {**_main_bot_record(), **{key: record[key] for key in MAIN_BOT_USER_FIELDS if key in record}}
+
+
+def _builtin_state(agent: VibeAgent, backend_enabled: bool) -> tuple[dict[str, Any], bool]:
+    always = is_always_enabled_agent(agent)
+    active = bool(backend_enabled) or always
+    metadata = {
+        **agent.metadata, **BUILTIN_DEFAULT_AGENT_METADATA,
+        "backend": agent.backend, BUILTIN_BACKEND_ENABLED_META_KEY: active,
+    }
+    # Preserve a user's disabled native Agent until its backend is switched back on.
+    newly_enabled = agent.metadata.get(BUILTIN_BACKEND_ENABLED_META_KEY) is not True
+    enabled = always or (active and (agent.enabled or newly_enabled))
+    return metadata, enabled
+
+
+def _keep_default_agent(name: str, agent: VibeAgent | None) -> bool:
+    from storage.configured_assistants import configured_id
+
+    # Settings owns a configured choice even while disabled.
+    return agent is not None and agent.archived_at is None and (
+        agent.enabled or (agent.source == "configured" and agent.id == name and configured_id(name))
+    )
 
 
 def _agent_metadata(agent: Any) -> Mapping[str, Any]:

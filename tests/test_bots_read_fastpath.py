@@ -15,11 +15,11 @@ from sqlalchemy import event, select
 
 from config import paths
 from core.bots import BotService
-from core.vibe_agents import BOT_METADATA_KEY, RECOMMENDED_AGENT_MODELS, VibeAgentStore
+from core.vibe_agents import BOT_METADATA_KEY, DEFAULT_AGENT_META_KEY, RECOMMENDED_AGENT_MODELS, VibeAgentStore
 from storage import db as sqlite_db
 from storage import workbench_sessions_service as sessions
 from storage.importer import ensure_sqlite_state
-from storage.models import agent_sessions, agents, scopes
+from storage.models import agent_sessions, agents, scopes, state_meta
 from vibe.authorization import AuthorizationContext
 from vibe.ui_server import app
 
@@ -292,6 +292,71 @@ def test_ensure_home_fast_path_uses_injected_custom_db_store(monkeypatch, tmp_pa
     # Default DB remained untouched and has no ses_main row.
     with sqlite_db.get_cached_sqlite_engine(paths.get_sqlite_state_path(), read_only=True).connect() as conn:
         assert conn.scalar(select(agent_sessions.c.id).where(agent_sessions.c.id == "ses_main")) is None
+
+
+def test_builtin_sync_reads_one_snapshot_without_writes(tmp_path: Path) -> None:
+    store = VibeAgentStore(tmp_path / "agents.sqlite", track_changes=False)
+    try:
+        # Identity is not a reserved name; keep a user's namesakes untouched.
+        store.create(name="vibey", backend="claude")
+        store.create(name="main", backend="claude")
+        expected = store.ensure_builtin_default_agents(["claude", "codex"])
+        reader = sqlite_db.get_cached_sqlite_engine(store.db_path, read_only=True)
+        checkouts = []
+
+        def checkout(conn):
+            checkouts.append(conn.engine)
+
+        for engine in (reader, store.engine):
+            event.listen(engine, "engine_connect", checkout)
+        try:
+            with _capture_write_sql(reader, store.engine) as writes:
+                actual = store.ensure_builtin_default_agents(["claude", "codex", "claude"])
+            assert checkouts == [reader]
+            assert not writes
+            assert actual == expected
+        finally:
+            for engine in (reader, store.engine):
+                event.remove(engine, "engine_connect", checkout)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("damage", ["missing-agent", "stale-agent", "missing-main", "stale-main", "missing-default", "stale-default"])
+def test_builtin_sync_repairs_an_incomplete_snapshot(tmp_path: Path, damage: str) -> None:
+    store = VibeAgentStore(tmp_path / "agents.sqlite", track_changes=False)
+    try:
+        store.ensure_builtin_default_agents(["codex"])
+        with store.engine.begin() as conn:
+            if damage == "missing-agent":
+                conn.execute(agents.delete().where(agents.c.name == "codex"))
+            elif damage == "stale-agent":
+                conn.execute(agents.update().where(agents.c.name == "codex").values(
+                    enabled=0, metadata_json=json.dumps({"builtin_default": True, "backend_enabled": False}),
+                ))
+            elif damage == "missing-main":
+                conn.execute(agents.delete().where(agents.c.name == "main"))
+            elif damage == "stale-main":
+                conn.execute(agents.update().where(agents.c.name == "main").values(
+                    enabled=0, metadata_json=json.dumps({"builtin_bot": "main", "bot": {"display_name": "Kept"}}),
+                ))
+            elif damage == "missing-default":
+                conn.execute(state_meta.delete().where(state_meta.c.key == DEFAULT_AGENT_META_KEY))
+            else:
+                conn.execute(state_meta.update().where(state_meta.c.key == DEFAULT_AGENT_META_KEY).values(
+                    value_json=json.dumps("unknown"),
+                ))
+        ensured = store.ensure_builtin_default_agents(["codex"])
+        assert [a.backend for a in ensured] == ["codex", "vibey"]
+        codex = store.get_builtin_default_agent_for_backend("codex")
+        assert codex.enabled and codex.metadata["backend_enabled"] and codex.metadata["lock_delete"]
+        main = store.get_main_bot_agent()
+        assert main.enabled and main.metadata[BOT_METADATA_KEY]["handle"] == "main"
+        if damage == "stale-main":
+            assert main.metadata[BOT_METADATA_KEY]["display_name"] == "Kept"
+        assert store.get_default_agent_name() in {"codex", "vibey"}
+    finally:
+        store.close()
 
 
 def test_prefill_missing_models_skips_writes_when_clean_and_repairs_when_missing(tmp_path: Path) -> None:

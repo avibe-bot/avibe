@@ -16,6 +16,17 @@ def test_runtime_services_start_when_post_update_notification_fails(monkeypatch)
     codex_agent = SimpleNamespace(prepare_model_hub_runtime=AsyncMock())
     vibey_agent = SimpleNamespace()
     events = []
+    preparing, finish = asyncio.Event(), asyncio.Event()
+    prepare_loops = []
+
+    async def prepare_catalog():
+        prepare_loops.append(asyncio.get_running_loop())
+        preparing.set()
+        await finish.wait()
+        events.append("catalog")
+        raise OSError("catalog unavailable")
+
+    codex_agent.prepare_model_hub_runtime.side_effect = prepare_catalog
 
     def schedule_post_readiness_maintenance():
         assert events == ["ready"]
@@ -82,13 +93,19 @@ def test_runtime_services_start_when_post_update_notification_fails(monkeypatch)
     async def start_up():
         try:
             await asyncio.wait_for(controller._on_runtime_ready(), timeout=5)
+            await asyncio.wait_for(preparing.wait(), timeout=2)
+            assert prepare_loops == [asyncio.get_running_loop()]
+            assert events == ["ready", "maintenance"]
+            assert not controller.codex_hub_prepare_task.done()
+            finish.set()
+            await controller.codex_hub_prepare_task  # preparation failures stay best effort
             assert await asyncio.to_thread(scanning.wait, 5)
         finally:
             release.set()
 
     asyncio.run(start_up())
     assert seed_started == [True]
-    assert events == ["ready", "maintenance"]
+    assert events == ["ready", "maintenance", "catalog"]
 
     opencode_agent.restore_active_polls.assert_awaited_once_with({"avibe"})
     codex_agent.prepare_model_hub_runtime.assert_awaited_once_with()
@@ -107,6 +124,48 @@ def test_runtime_services_start_when_post_update_notification_fails(monkeypatch)
     controller.runtime_work_supervisor.activate.assert_awaited_once_with()
     controller.model_hub_service.recover_runtime_intent.assert_awaited_once_with()
     assert controller._delivery_recovery_complete.is_set()
+
+
+def test_cleanup_cancels_and_joins_pending_codex_hub_prepare() -> None:
+    controller = Controller.__new__(Controller)
+    loop = controller._loop = asyncio.new_event_loop()
+    controller._shutdown_requested = True
+    controller.update_checker = SimpleNamespace(stop=lambda: None)
+    controller.runtime_command_watcher = SimpleNamespace(stop=AsyncMock())
+    controller.cleanup_task = controller.trace_retention_task = controller.web_ui_watchdog_task = None
+    controller.receiver_tasks = {}
+    controller.im_client = controller._im_thread = None
+    started = asyncio.Event()
+    errors = []
+    loop.set_exception_handler(lambda _loop, context: errors.append(context))
+
+    async def prepare():
+        started.set()
+        await asyncio.Event().wait()
+
+    task = controller.codex_hub_prepare_task = loop.create_task(prepare())
+    try:
+        loop.run_until_complete(started.wait())
+        controller.cleanup_sync()
+        assert task.cancelled()
+        assert controller.codex_hub_prepare_task is None
+        assert not errors
+    finally:
+        loop.close()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_at_readiness_skips_codex_hub_prepare() -> None:
+    controller = Controller.__new__(Controller)
+    controller.primary_platform = "avibe"
+    prepare = AsyncMock()
+    controller.agent_service = SimpleNamespace(agents={"codex": SimpleNamespace(prepare_model_hub_runtime=prepare)})
+    controller._restore_active_polls = AsyncMock()
+    controller._recover_runtime_owners = AsyncMock()
+    controller._publish_readiness_unless_im_runtime_failed = lambda: setattr(controller, "_shutdown_requested", True)
+    await controller._on_runtime_ready()
+    assert getattr(controller, "codex_hub_prepare_task", None) is None
+    prepare.assert_not_awaited()
 
 
 def test_transport_ready_restores_only_its_state() -> None:

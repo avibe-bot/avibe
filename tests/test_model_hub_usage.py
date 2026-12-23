@@ -753,16 +753,11 @@ def test_usage_writer_preserves_daily_owners_inside_one_utc_hour(
         time.tzset()
 
 
+@pytest.mark.parametrize("warm", [True, False])
 def test_the_writer_reads_the_price_table_before_serving_and_tiers_every_call_at_record(
-    tmp_path: Path,
+    tmp_path: Path, warm: bool,
 ) -> None:
-    """MH-USAGE-BACKEND-010: the writer reads the price table once when built, before the loop serves.
-
-    A price table parses the whole models.dev copy, so it is read when Model Hub's
-    service is built at controller startup, never on the loop and never per call.
-    Every call is then tiered when it is recorded, the first one included, and
-    calls of one tier fold together.
-    """
+    """MH-USAGE-BACKEND-010: controller warmup avoids loop reads; standalone calls still get tiers."""
 
     catalog = {"openai": {"models": {"gpt-6-astra": {"cost": {
         "input": 10, "output": 50,
@@ -780,9 +775,12 @@ def test_the_writer_reads_the_price_table_before_serving_and_tiers_every_call_at
         return PriceTable(catalog=catalog, vendor_map=vendor_map, overrides={}, price_table_date="2026-10-13")
 
     writer = UsageWriter(_ledger(tmp_path), price_table=price_table)
-    assert reads == [False]
+    assert not reads
 
     async def exercise() -> None:
+        if warm:
+            await asyncio.to_thread(writer.warm_startup_caches)
+            assert reads == [False]
         for input_tokens in (100_000, 300_000, 100_000, 300_000, 300_000):
             writer.record(
                 source_id="src_a", model_id="gpt-6-astra", usage=ProtocolUsageReport(input_tokens=input_tokens), at=NOW,
@@ -791,7 +789,7 @@ def test_the_writer_reads_the_price_table_before_serving_and_tiers_every_call_at
         assert await writer.drain(timeout=5) == 0
 
     asyncio.run(exercise())
-    assert reads == [False]
+    assert reads == [not warm]
     rows = json.loads(_ledger(tmp_path).path.read_text(encoding="utf-8"))
     assert [(row.get("context_tier", 0), row["requests"]) for row in rows] == [(0, 2), (272_000, 3)]
 
@@ -4662,6 +4660,7 @@ def test_price_refresh_failure_does_not_leave_buffered_usage_uncommitted(
 
     prices = PriceTable(catalog={}, vendor_map={}, overrides={}, price_table_date="2026-01-01")
     writer = UsageWriter(_ledger(tmp_path), price_table=lambda: prices)
+    assert writer.held_prices is prices
 
     def fail_prices():
         raise OSError("catalog unavailable")
