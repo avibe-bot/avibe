@@ -76,7 +76,6 @@ _READERS = {
 # Modules only the native backends' prompts render; a Vibey prefix never holds them.
 _NATIVE_ONLY = {
     "runtime-snapshot-open", "runtime-snapshot-close", "session-start-prompt", "forked-session-prompt",
-    "codex-skill-reuse", "codex-generated-images",
 }
 
 
