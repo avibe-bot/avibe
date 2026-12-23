@@ -32,13 +32,13 @@ import { settingsFixtures } from '../settings/fixtures';
 const isEn = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('lang') === 'en';
 const pick = <T,>(zh: T, en: T): T => (isEn ? en : zh);
 
-// ----- The words (Product's and the Mailbox lead's; the three marked "draft" are the designer's) -----
+// ----- The words (Product's, the Mailbox lead's and the designer's, as Product accepted them) -----
 
 const row = {
   title: pick('伙伴之间写信', 'Letters between Bots'),
   description: pick(
-    '打开后，你的伙伴可以互相写信，也可以和别的 Avibe 上的伙伴通信。寄往别的 Avibe 的信在你的电脑上封好，只有收信的 Avibe 能打开。',
-    'Your Bots can write to each other and to Bots on other Avibes, and those can write to yours. A letter to another Avibe is sealed on your computer; only the receiving Avibe can open it.',
+    '你的伙伴可以互相写信，也可以和别的 Avibe 上的伙伴通信。寄给别的 Avibe 的信，只有对方能打开。',
+    'Your Bots can write to each other and to Bots on other Avibes. A letter to another Avibe can be opened only there.',
   ),
 };
 const unpaired: MailBlock = {
@@ -57,11 +57,12 @@ const repair: MailBlock = {
 };
 const lockedLine = pick('系统还没有允许使用邮件钥匙，信先等着。', "The system hasn't allowed the mail key yet. Letters are waiting.");
 const locked: MailBlock = { line: lockedLine, action: pick('允许', 'Allow') };
-// Draft: away from the Mac the button says where the system's window will open.
+// "At the Mac" is a page loaded from this very computer (the desktop app or a browser there). Anywhere
+// else the button says where the system's window will open.
 const lockedAway: MailBlock = { line: lockedLine, action: pick('在 Mac 上允许', 'Allow on the Mac') };
-// Draft: once pressed, the line says where to look.
+// Once pressed, the line says where to look.
 const lockedAsked: MailBlock = {
-  line: pick('系统的窗口已经在 Mac 上打开，在那里点允许。信先等着。', "The system's window is open on the Mac. Allow it there. Letters are waiting."),
+  line: pick('允许的窗口已经在 Mac 上打开，去那里点一下。信先等着。', "The system's window is open on the Mac. Allow it there. Letters are waiting."),
   action: lockedAway.action,
 };
 const lost: MailBlock = {
@@ -71,7 +72,6 @@ const lost: MailBlock = {
   ),
   action: pick('换新钥匙', 'Make a new key'),
 };
-// Draft.
 const confirmNewKey: MailNewKeyConfirm = {
   title: pick('换新的邮件钥匙？', 'Make a new mail key?'),
   description: pick(
