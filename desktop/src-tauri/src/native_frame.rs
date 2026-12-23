@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -73,6 +73,54 @@ pub fn clamp<R: Runtime>(window: &Window<R>) -> tauri::Result<()> {
     Ok(())
 }
 
+/// Controls whether the first creation of `main` (and any background startup
+/// remote-instance restoration before the user opens the window) reveals the
+/// physical window on screen.
+///
+/// Login launches suppress the initial show and keep `is_background_startup()`
+/// true until the user explicitly opens the window or a terminal startup error
+/// reveals it.
+#[derive(Clone, Default)]
+pub struct InitialMainWindowGate {
+    suppress_initial_show: Arc<AtomicBool>,
+    stay_hidden_until_revealed: Arc<AtomicBool>,
+}
+
+impl InitialMainWindowGate {
+    /// Creates the startup window gate once at the top of `run()`, before any
+    /// early open/deep-link event can arrive.
+    pub fn new(start_hidden: bool) -> Self {
+        Self {
+            suppress_initial_show: Arc::new(AtomicBool::new(start_hidden)),
+            stay_hidden_until_revealed: Arc::new(AtomicBool::new(start_hidden)),
+        }
+    }
+
+    /// Consumes the one-shot initial-hide flag and returns whether `main`
+    /// should be shown on `on_window_ready`.
+    pub fn should_show_on_ready(&self) -> bool {
+        let show = !self.suppress_initial_show.swap(false, Ordering::SeqCst);
+        if show {
+            self.stay_hidden_until_revealed.store(false, Ordering::SeqCst);
+        }
+        show
+    }
+
+    /// Whether Desktop started hidden at login and has not yet been revealed by
+    /// the user or a terminal error.
+    pub fn is_background_startup(&self) -> bool {
+        self.stay_hidden_until_revealed.load(Ordering::SeqCst)
+    }
+
+    /// Marks the main window as revealed so later transitions (such as
+    /// remote-instance switches or late `on_window_ready` after an early open)
+    /// show and focus normally.
+    pub fn mark_revealed(&self) {
+        self.suppress_initial_show.store(false, Ordering::SeqCst);
+        self.stay_hidden_until_revealed.store(false, Ordering::SeqCst);
+    }
+}
+
 pub fn init<R: Runtime>() -> TauriPlugin<R> {
     Builder::new("native-frame")
         .on_window_ready(|window| {
@@ -80,7 +128,12 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
                 return;
             }
             let _ = clamp(&window);
-            let _ = window.show();
+            let show = window
+                .try_state::<InitialMainWindowGate>()
+                .is_none_or(|gate| gate.should_show_on_ready());
+            if show {
+                let _ = window.show();
+            }
             let generation = Arc::new(AtomicU64::new(0));
             let app = window.app_handle().clone();
             window.on_window_event(move |event| {
@@ -105,4 +158,32 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             });
         })
         .build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initial_main_window_gate_hides_only_the_first_ready_on_login_launch() {
+        let login_gate = InitialMainWindowGate::new(true);
+        assert!(login_gate.is_background_startup());
+        assert!(!login_gate.should_show_on_ready());
+        // Remains in background startup for automatic instance restore until revealed.
+        assert!(login_gate.is_background_startup());
+        login_gate.mark_revealed();
+        assert!(!login_gate.is_background_startup());
+        assert!(login_gate.should_show_on_ready());
+
+        // An early user open arriving before `on_window_ready` clears the initial hide.
+        let early_open_gate = InitialMainWindowGate::new(true);
+        early_open_gate.mark_revealed();
+        assert!(!early_open_gate.is_background_startup());
+        assert!(early_open_gate.should_show_on_ready());
+
+        let manual_gate = InitialMainWindowGate::new(false);
+        assert!(!manual_gate.is_background_startup());
+        assert!(manual_gate.should_show_on_ready());
+        assert!(!manual_gate.is_background_startup());
+    }
 }
