@@ -6,6 +6,7 @@ import pytest
 from sqlalchemy import select
 
 from config.v2_config import config_file_lock
+from core import mail_failures
 from core.bots import ensure_bot_directory, list_bots_in
 from core.mail import MailStore
 from core.mail_peer import PeerMailStore
@@ -69,6 +70,8 @@ def test_reset_retires_mail_key_and_decisions_together_but_keeps_local_history(p
     for key in (by_block, held, by_change, by_expiry):
         assert client.status(key).reason == "not_confirmed"
     with engine.connect() as conn:
+        # Owner block, another pairing, deadline and failure note all use the same unseen set.
+        assert mail_failures.count(conn, "main") == 6
         for table in PRIVATE:
             assert conn.execute(select(table)).first(), table.name
     slot = mail_key_path()
@@ -97,6 +100,7 @@ def test_reset_retires_mail_key_and_decisions_together_but_keeps_local_history(p
     assert reset.resume() == {"state": "unpaired"}
     assert not slot.exists()
     with engine.connect() as conn:
+        assert mail_failures.count(conn, "main") == 8  # Two more by reset; replay adds none.
         assert not conn.execute(select(state_meta).filter_by(key="mail.exchange")).first()
         assert not conn.execute(select(state_meta).filter_by(key="mail.replacement")).first()
         assert not conn.execute(select(mail_decisions)).first()

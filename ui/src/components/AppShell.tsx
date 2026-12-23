@@ -24,6 +24,7 @@ import { useStatus } from '../context/StatusContext';
 import { useWorkbenchInbox } from '../context/WorkbenchInboxContext';
 import { PendingVaultRequestsContext, usePendingVaultRequestsSource } from '../context/PendingVaultRequestsContext';
 import { PendingDeviceRequestsContext, usePendingDeviceRequestsSource } from '../context/PendingDeviceRequestsContext';
+import { MailChecksContext, useMailChecksSource } from '../context/MailChecksContext';
 import { useInstanceAuthorization } from '../context/InstanceAuthorizationContext';
 import { useOptionalDock } from '../context/DockContext';
 import { dockIdToSession } from '../context/dockDoc';
@@ -493,6 +494,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
   // unread (ui/design: inbox/approvals/desktop, inbox/approvals/phone). One read for the whole shell.
   const pendingVaultRequests = usePendingVaultRequestsSource();
   const pendingDeviceRequests = usePendingDeviceRequestsSource();
+  const mailChecks = useMailChecksSource();
   // The sidebar's own <aside> is hidden below md by CSS, which hides it without
   // unmounting it — so its inbox-feed and project-tree consumers would still
   // fetch on a phone. A demand gate keyed on mounting is only honest if mounting
@@ -764,7 +766,12 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
   // (WorkbenchMobileTabBar). Capabilities routes to Agents and stays active
   // across the four capability pages.
   const workbenchTabs: ShellNavItem[] = [
-    { to: '/inbox', label: t('nav.inbox'), icon: Inbox, badge: totalUnread + pendingVaultRequests.requests.length + pendingDeviceRequests.requests.length },
+    {
+      to: '/inbox',
+      label: t('nav.inbox'),
+      icon: Inbox,
+      badge: totalUnread + pendingVaultRequests.requests.length + pendingDeviceRequests.requests.length + mailChecks.openChecks.length,
+    },
     { to: '/projects', label: t('nav.workbench'), icon: FolderTree },
     ...(capabilities.can_use_agents || capabilities.can_use_skills || capabilities.can_use_vault_secrets ? [{
       to: capabilities.can_use_agents ? '/agents' : capabilities.can_use_skills ? '/skills' : '/vaults',
@@ -823,6 +830,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
     // Desktop: normal document flow.
     <PendingVaultRequestsContext.Provider value={pendingVaultRequests}>
     <PendingDeviceRequestsContext.Provider value={pendingDeviceRequests}>
+    <MailChecksContext.Provider value={mailChecks}>
     <ShellSidebarContext.Provider value={shellDrawsSidebar}>
     <NewSessionSheetContext.Provider value={capabilities.can_chat ? openNewSessionSheet : null}>
     <WebPushReconciler />
@@ -1172,6 +1180,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
     </SettingsOverlayNavigationBoundary>
     </NewSessionSheetContext.Provider>
     </ShellSidebarContext.Provider>
+    </MailChecksContext.Provider>
     </PendingDeviceRequestsContext.Provider>
     </PendingVaultRequestsContext.Provider>
   );

@@ -218,4 +218,43 @@ describe('normalizeSessionInfo', () => {
     });
     expect('session_whiteboard' in remote).toBe(false);
   });
+
+  it('keeps mailbox: true only for local and authorized owner remote sessions', () => {
+    const localOn = normalizeSessionInfo({ remote: false, mailbox: true });
+    expect(localOn.remote === false && localOn.mailbox).toBe(true);
+
+    const localOff = normalizeSessionInfo({ remote: false });
+    expect('mailbox' in localOff).toBe(false);
+
+    const remoteOwner = normalizeSessionInfo({
+      remote: true,
+      authenticated: true,
+      email: 'owner@example.com',
+      authorization_state: 'current',
+      instance_role: 'owner',
+      capabilities: OWNER_INSTANCE_CAPABILITIES,
+      mailbox: true,
+    });
+    expect(remoteOwner.remote && remoteOwner.authenticated && remoteOwner.authorization_state === 'current' && remoteOwner.mailbox).toBe(true);
+
+    const remoteMember = normalizeSessionInfo({
+      remote: true,
+      authenticated: true,
+      email: 'member@example.com',
+      authorization_state: 'current',
+      instance_role: 'member',
+      capabilities: { ...OWNER_INSTANCE_CAPABILITIES, is_instance_owner: false },
+      mailbox: true,
+    });
+    expect('mailbox' in remoteMember).toBe(false);
+
+    const remoteRevoked = normalizeSessionInfo({
+      remote: true,
+      authenticated: true,
+      email: 'owner@example.com',
+      authorization_state: 'revoked',
+      mailbox: true,
+    });
+    expect('mailbox' in remoteRevoked).toBe(false);
+  });
 });

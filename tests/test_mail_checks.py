@@ -379,15 +379,22 @@ async def test_busy_no_retries_the_writer_or_returns_later_without_mutation(home
         assert (code, result) == (503, {"error": "later"}) and _cards(store) == [card]
 
 
-async def test_missing_device_secret_refuses_even_offline_answers(homes):
+@pytest.mark.parametrize("binding_locked", [False, True])
+async def test_local_no_without_relay_secret_never_hides_a_live_question(homes, binding_locked):
     store = _hold_after_rotation(homes)
     card, = _cards(store)
     cfg = V2Config.load()
     cfg.remote_access.vibe_cloud.instance_secret = ""
+    if binding_locked:
+        cfg.remote_access.vibe_cloud.session_secret = ""
     cfg.save()
     request = web.parse_answer(_request(asdict(card), "no"))
-    assert await web.request_checks(store.store.engine, instance_owner_context(), request) == ({"card": None}, 409)
-    assert _cards(store) == [card]
+    result = await web.request_checks(store.store.engine, instance_owner_context(), request)
+    if binding_locked:
+        assert result == ({"error": "later"}, 503)
+        assert _cards(store) == [card]
+    else:
+        assert result[1] == 200 and result[0]["card"]["state"] == "blocked"
 
 
 async def test_retrying_exchange_waits_for_connect_slot_and_stops_a_stalled_lookup(homes, monkeypatch):

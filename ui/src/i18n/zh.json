@@ -8151,7 +8151,7 @@
     },
     "requests": {
       "title": "待处理请求",
-      "subtitle": "Agent 在等你批准。",
+      "subtitle": "在等你。",
       "expand_one": "展开 {{count}} 个待处理请求",
       "expand_other": "展开 {{count}} 个待处理请求",
       "collapse_one": "收起 {{count}} 个待处理请求",
@@ -10348,5 +10348,33 @@
       "instance-ended": "实例结束了这次交接。",
       "connection-lost": "连接断开，交接已结束。"
     }
+  },
+  "mailCheck": {
+    "title": "还是原来的对方吗？",
+    "bodyKey": "{{address}} 的邮件钥匙换了。对方换了电脑、换了主人，或者有人冒充，都会这样，Avibe 分不出来。",
+    "bodyMoved": "{{address}} 现在指向另一台 Avibe。对方换了电脑、换了主人，或者有人冒充，都会这样，Avibe 分不出来。",
+    "bodyReusedKey": "{{address}} 又用回了已经换掉的邮件钥匙，这种情况没法确认。",
+    "waiting_one": "1 封信在等你。",
+    "waiting_other": "{{count}} 封信在等你。",
+    "waitingOver100": "100 多封信在等你。",
+    "yes": "是，继续收发",
+    "no": "不是，拦下",
+    "keptZero": "已确认。",
+    "kept_one": "已确认，1 封信已放行。",
+    "kept_other": "已确认，{{count}} 封信已放行。",
+    "blockedZero": "已拦下，对方不会收到通知。",
+    "blocked_one": "已拦下，对方不会收到通知。1 封信先留着，14 天后删除。",
+    "blocked_other": "已拦下，对方不会收到通知。{{count}} 封信先留着，14 天后删除。",
+    "allowAgain": "改回继续收发",
+    "changedNotice": "显示之后又变了，请再看一次。",
+    "laterNotice": "现在没法确认，请稍后再试。",
+    "floatPendingOne": "有一处邮件往来等你确认",
+    "floatPendingMany": "{{count}} 处邮件往来等你确认",
+    "floatView": "查看",
+    "yesAria": "是，继续收发（{{address}}）",
+    "noAria": "不是，拦下（{{address}}）",
+    "allowAgainAria": "改回继续收发（{{address}}）",
+    "settledAria": "{{address}}，{{summary}}",
+    "answerFailed": "Avibe 没能完成这一步，请重试。"
   }
 }

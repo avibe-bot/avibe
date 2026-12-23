@@ -13,7 +13,7 @@ import pytest
 from sqlalchemy import event, select
 
 from config.v2_config import V2Config
-from core import mail, mail_notice, mail_peer
+from core import mail, mail_failures, mail_notice, mail_peer
 from core.mail import MailError, MailStore
 from core.mail_peer import Decision, Opened, PeerMailStore, Wait
 from core.mail_holds import MailOwner
@@ -212,6 +212,32 @@ def test_failed_decision_write_rolls_back_pin_letter_notice_and_hold(client):
                     assert not conn.execute(select(table)).first()
         if peer == BOB:
             assert _receive(client).action == "stored"
+
+
+def test_outbox_failure_and_sender_notice_are_one_commit(client):
+    engine = client.store.engine
+    key = client.queue("ses_alice", BOB, "bob", "", "").letter_id
+    client.finish(key)
+
+    def interrupt(conn, cursor, stmt, *args):
+        if stmt.startswith("UPDATE mail_outbox"):
+            raise RuntimeError("interrupted")
+
+    event.listen(engine, "before_cursor_execute", interrupt)
+    try:
+        with pytest.raises(RuntimeError, match="interrupted"):
+            client.finish(key, reason="expired")
+    finally:
+        event.remove(engine, "before_cursor_execute", interrupt)
+    assert client.status(key).state == "accepted"
+    with engine.connect() as conn:
+        assert not mail_failures.count(conn, "alice")
+        assert not mail_notice._owed(conn, "alice", failed=True)
+    client.finish(key, reason="expired")
+    client.finish(key, reason="expired")
+    with engine.connect() as conn:
+        assert mail_failures.count(conn, "alice") == 1
+        assert mail_notice._owed(conn, "alice", failed=True)
 
 
 def test_receipt_belongs_to_sender_even_without_original_pairing(client):

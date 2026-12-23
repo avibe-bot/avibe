@@ -17,6 +17,7 @@ import { useLatestRef } from '../../lib/useLatestRef';
 import { InboxCard } from './InboxCard';
 import { usePendingVaultRequestsList } from '../../context/PendingVaultRequestsContext';
 import { livePendingDeviceRequests, usePendingDeviceRequestsList } from '../../context/PendingDeviceRequestsContext';
+import { useMailChecks } from '../../context/MailChecksContext';
 import { liveVaultRequests } from '../../lib/vaultPendingRequests';
 import { VaultPendingRequests } from '../ui/vault-pending-requests';
 import { useMinute } from '../../lib/useMinute';
@@ -388,6 +389,7 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
     refresh: refreshPendingDeviceRequests,
     forget: forgetPendingDeviceRequest,
   } = usePendingDeviceRequestsList();
+  const { openChecks: pendingMailChecks, refresh: refreshMailChecks } = useMailChecks();
   const waitingRequests = useMemo(
     () => (pendingRequests.length === 0 ? EMPTY_VAULT_REQUESTS : liveVaultRequests(pendingRequests, minute * 60_000)),
     [pendingRequests, minute],
@@ -399,7 +401,8 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
   useEffect(() => {
     refreshPendingRequests();
     refreshPendingDeviceRequests();
-  }, [location.key, refreshPendingRequests, refreshPendingDeviceRequests]);
+    refreshMailChecks();
+  }, [location.key, refreshPendingRequests, refreshPendingDeviceRequests, refreshMailChecks]);
   const onRequestSettled = useCallback((requestId: string) => {
     forgetPendingRequest(requestId);
     refreshPendingRequests();
@@ -513,6 +516,7 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
         surface="inbox"
         requests={waitingRequests}
         deviceRequests={waitingDeviceRequests}
+        mailChecks={pendingMailChecks}
         currentDeviceId={linkedDeviceId}
         onSettled={onRequestSettled}
         onDeviceRequestOpened={refreshPendingDeviceRequests}

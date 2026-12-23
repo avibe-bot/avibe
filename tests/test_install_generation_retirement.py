@@ -7,6 +7,7 @@ import vibe.upgrade
 
 import asyncio
 import json
+import logging
 import os
 from pathlib import Path
 import shutil
@@ -1842,3 +1843,40 @@ def test_real_uv_installations_are_identified_and_retired(installation, tmp_path
         result = subprocess.run([str(launcher)], env=env, capture_output=True, text=True, timeout=10)
         assert result.returncode == 0, result.stderr
         assert result.stdout.strip() == "isolated current install"
+
+
+def test_windows_skips_install_generation_collection_without_lock_or_scan(
+    installation, monkeypatch, caplog,
+):
+    root, launcher = installation
+    first = candidate(root, "old-one")
+    second = candidate(root, "old-two")
+    current = candidate(root, "current")
+    launcher.symlink_to(current)
+
+    class WindowsOsProxy:
+        name = "nt"
+
+        def __getattr__(self, name):
+            return getattr(os, name)
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("Windows collection must not acquire the lock or scan processes")
+
+    monkeypatch.setattr(retention, "os", WindowsOsProxy())
+    monkeypatch.setattr(upgrade, "atomic_upgrade_lock", forbidden)
+    monkeypatch.setattr(retention.psutil, "pids", forbidden)
+    monkeypatch.setattr(retention.psutil, "Process", forbidden)
+
+    with caplog.at_level(logging.DEBUG, logger=retention.logger.name):
+        assert retention.collect_install_generations(launcher) == []
+
+    assert first.parent.parent.is_dir()
+    assert second.parent.parent.is_dir()
+    assert current.parent.parent.is_dir()
+    records = [record for record in caplog.records if record.name == retention.logger.name]
+    assert any(
+        record.levelno == logging.DEBUG and "skipped on Windows" in record.getMessage()
+        for record in records
+    )
+    assert all(record.levelno == logging.DEBUG for record in records)

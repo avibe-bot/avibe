@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useMemo, useState } from 'react';
 import { AlarmClock, CheckSquare, ChevronDown, Clock, ExternalLink, Inbox, KeyRound, Trash2, Wallet } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
-import { useApi, type PendingDeviceRequest, type VaultRequest } from '@/context/ApiContext';
+import { useApi, type MailCheckCard, type PendingDeviceRequest, type VaultRequest } from '@/context/ApiContext';
 import { useToast } from '@/context/ToastContext';
 import { isChunkLoadError } from '@/lib/chunkLoadError';
 import { hasNativeCapability, nativeDeviceOpenRequest } from '@/lib/native';
@@ -21,6 +21,7 @@ import { isTemporaryVaultRequest, temporaryVaultRequestMinutes } from '@/lib/vau
 import { Badge } from './badge';
 import { Button } from './button';
 import { LazyDialog } from './lazy-dialog';
+import { MailCorrespondentCheck } from './mail-correspondent-check';
 import type { ApprovalOutcome } from './vault-approval-card';
 import { LazyVaultApprovalDialog, VaultApprovalDialogHost } from './vault-approval-dialog-lazy';
 import { vaultRequestSessionDisplay } from './vault-request-session';
@@ -242,6 +243,7 @@ type PendingRequestsProps = {
   surface: VaultPendingRequestsSurface;
   requests: VaultRequest[];
   deviceRequests?: PendingDeviceRequest[];
+  mailChecks?: MailCheckCard[];
   /** Linked device_id of the current iPhone; native open button is shown only for matching requests. */
   currentDeviceId?: string | null;
   onSettled: (requestId: string) => void;
@@ -272,17 +274,30 @@ export const VaultPendingRequests: React.FC<PendingRequestsProps> = (props) => {
   const [provisioning, setProvisioning] = useState<VaultRequest | null>(null);
   const [provisionStartsProtected, setProvisionStartsProtected] = useState(false);
   const deviceRequests = props.deviceRequests ?? [];
+  const mailChecks = props.mailChecks ?? [];
   const allRequestKeys = useMemo(
-    () => [...deviceRequests, ...props.requests],
-    [deviceRequests, props.requests],
+    () => [
+      ...deviceRequests,
+      ...props.requests,
+      ...mailChecks.map((check) => ({ id: `mail:${check.instance_id}` })),
+    ],
+    [deviceRequests, mailChecks, props.requests],
   );
   const [expanded, toggleExpanded] = useVaultPendingRequestsOpen(props.surface, allRequestKeys);
   // Nothing listed, open or to open: no section.
-  if (props.requests.length === 0 && deviceRequests.length === 0 && !reviewing && !provisioning && !props.focusRequestId) return null;
+  if (
+    props.requests.length === 0
+    && deviceRequests.length === 0
+    && mailChecks.length === 0
+    && !reviewing
+    && !provisioning
+    && !props.focusRequestId
+  ) return null;
   return (
     <PendingRequestsBody
       {...props}
       deviceRequests={deviceRequests}
+      mailChecks={mailChecks}
       expanded={expanded}
       onToggleExpanded={toggleExpanded}
       open={{ reviewing, setReviewing, provisioning, setProvisioning, provisionStartsProtected, setProvisionStartsProtected }}
@@ -292,11 +307,12 @@ export const VaultPendingRequests: React.FC<PendingRequestsProps> = (props) => {
 
 const PendingRequestsBody: React.FC<PendingRequestsProps & {
   deviceRequests: PendingDeviceRequest[];
+  mailChecks: MailCheckCard[];
   expanded: boolean;
   onToggleExpanded: () => void;
   open: OpenDialogs;
 }> = ({
-  requests, deviceRequests, currentDeviceId = null, onSettled, onDeviceRequestOpened, onDeviceRequestNotPending, focusRequestId, focusStartProtected = false, onFocusRequestOpened, className, expanded, onToggleExpanded, open,
+  requests, deviceRequests, mailChecks, currentDeviceId = null, onSettled, onDeviceRequestOpened, onDeviceRequestNotPending, focusRequestId, focusStartProtected = false, onFocusRequestOpened, className, expanded, onToggleExpanded, open,
 }) => {
   const { t } = useTranslation();
   const api = useApi();
@@ -396,7 +412,7 @@ const PendingRequestsBody: React.FC<PendingRequestsProps & {
     [api, setProvisioning, showToast, t, onSettled],
   );
 
-  const totalCount = deviceRequests.length + requests.length;
+  const totalCount = deviceRequests.length + requests.length + mailChecks.length;
 
   return (
     <div className={cn('flex flex-col gap-2', className)}>
@@ -435,6 +451,9 @@ const PendingRequestsBody: React.FC<PendingRequestsProps & {
           ))}
           {requests.map((r) => (
             <RequestRow key={r.id} request={r} onReview={(request) => openRequest(request)} />
+          ))}
+          {mailChecks.map((check) => (
+            <MailCorrespondentCheck key={check.instance_id} check={check} surface="inbox" />
           ))}
         </div>
       ) : null}

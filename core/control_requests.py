@@ -59,6 +59,8 @@ OPERATION_WAIT_SECONDS: dict[str, float | None] = {
     "runs.cancel": LIVE_OWNER_SECONDS,
     "session.send-now": LIVE_OWNER_SECONDS,
     "session.reset": LIVE_OWNER_SECONDS,
+    "mail.send": 90.0,
+    "mail.reply": 90.0,
 }
 #: Response allowance for an admitted operation's own store work.
 EXECUTION_SECONDS = 30.0
