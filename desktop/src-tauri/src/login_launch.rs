@@ -187,15 +187,58 @@ pub(crate) fn is_login_launch(
     }
 }
 
-/// Decides whether this process started from OS Start at Login and should stay
-/// in the menu bar / tray without opening the main window.
-pub(crate) fn should_start_hidden_now(expected_agent_label: &str, args: &[String]) -> bool {
-    #[cfg(target_os = "macos")]
-    let xpc = std::env::var(XPC_SERVICE_NAME_ENV).ok();
-    #[cfg(not(target_os = "macos"))]
-    let xpc: Option<String> = None;
+/// Pure helper for [`take_login_launch_at_startup`]: reads the macOS
+/// LaunchAgent environment variable once and invokes `clear_xpc_env` so no
+/// child process or fallback update relaunch can inherit it.
+fn classify_and_consume_login_env(
+    is_macos: bool,
+    expected_agent_label: &str,
+    args: &[String],
+    read_xpc_env: impl FnOnce() -> Option<String>,
+    clear_xpc_env: impl FnOnce(),
+) -> bool {
+    let xpc = if is_macos {
+        let value = read_xpc_env();
+        if value.is_some() {
+            clear_xpc_env();
+        }
+        value
+    } else {
+        None
+    };
+    is_login_launch(is_macos, xpc.as_deref(), expected_agent_label, args)
+}
 
-    is_login_launch(cfg!(target_os = "macos"), xpc.as_deref(), expected_agent_label, args)
+/// Decides at the very start of `run()` (single-threaded, before Tauri builds
+/// any threads) whether this process started from OS Start at Login and should
+/// stay in the menu bar / tray without opening the main window.
+///
+/// On macOS, removes `XPC_SERVICE_NAME` from this process's environment after
+/// reading it so neither the spawned Runtime nor a fallback `app.restart()`
+/// relaunch can inherit `"Avibe"`.
+pub(crate) fn take_login_launch_at_startup(expected_agent_label: &str, args: &[String]) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        classify_and_consume_login_env(
+            true,
+            expected_agent_label,
+            args,
+            || std::env::var(XPC_SERVICE_NAME_ENV).ok(),
+            || std::env::remove_var(XPC_SERVICE_NAME_ENV),
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        classify_and_consume_login_env(false, expected_agent_label, args, || None, || {})
+    }
+}
+
+/// Whether macOS should activate the app ignoring other apps at launch.
+/// Hidden login launches keep focus with the user's active app and avoid
+/// triggering an unprompted App Lock Touch ID sheet with no window behind it.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const fn should_activate_ignoring_other_apps(start_hidden: bool) -> bool {
+    !start_hidden
 }
 
 /// Filters arguments forwarded by `tauri-plugin-single-instance` from a second
@@ -472,6 +515,36 @@ mod tests {
     }
 
     #[test]
+    fn startup_env_consumption_clears_macos_xpc_so_fallback_relaunch_opens_window() {
+        let env_value = std::cell::RefCell::new(Some("Avibe".to_owned()));
+        let first_hidden = classify_and_consume_login_env(
+            true,
+            "Avibe",
+            &[],
+            || env_value.borrow().clone(),
+            || {
+                *env_value.borrow_mut() = None;
+            },
+        );
+        assert!(first_hidden);
+        assert_eq!(*env_value.borrow(), None);
+        // Any child process or fallback update relaunch sees no XPC_SERVICE_NAME -> opens window.
+        let relaunch_hidden = classify_and_consume_login_env(
+            true,
+            "Avibe",
+            &[],
+            || env_value.borrow().clone(),
+            || {
+                *env_value.borrow_mut() = None;
+            },
+        );
+        assert!(!relaunch_hidden);
+        // Hidden login launch must not steal activation from other apps; manual launch does.
+        assert!(!should_activate_ignoring_other_apps(first_hidden));
+        assert!(should_activate_ignoring_other_apps(relaunch_hidden));
+    }
+
+    #[test]
     fn login_launch_detection_distinguishes_login_from_manual_and_deep_link_starts() {
         // macOS: LaunchAgent sets XPC_SERVICE_NAME to the agent label ("Avibe").
         assert!(is_login_launch(true, Some("Avibe"), "Avibe", &[]));
@@ -658,6 +731,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let agent_out = dir.path().join("agent-xpc.txt");
         let hand_out = dir.path().join("hand-xpc.txt");
+        let relaunch_out = dir.path().join("relaunch-xpc.txt");
         let direct_out = dir.path().join("direct-xpc.txt");
 
         // Build one real Mach-O binary so LaunchServices (`/usr/bin/open`) and
@@ -769,7 +843,32 @@ mod tests {
         assert_ne!(hand_xpc, "Avibe");
         assert!(!is_login_launch(true, Some(hand_xpc.as_str()), "Avibe", &[]));
 
-        // 3. Control: direct spawn.
+        // 3. Control: updater relaunch (`/usr/bin/open -n -g`, matching Tauri's
+        //    `restart_macos_app`) invoked from an older process that STILL has
+        //    `XPC_SERVICE_NAME=Avibe` in its environment (e.g. rc13 -> rc14 update).
+        compile_probe(&relaunch_out, &hand_probe);
+        let relaunch_status = Command::new("/usr/bin/open")
+            .env("XPC_SERVICE_NAME", "Avibe")
+            .args(["-n", "-g", "-W", app_dir.to_str().expect("app path")])
+            .status()
+            .expect("open relaunch control app");
+        assert!(relaunch_status.success(), "/usr/bin/open -n -g control failed");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !relaunch_out.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let relaunch_xpc = std::fs::read_to_string(&relaunch_out).expect("relaunch control probe output");
+        assert_ne!(
+            relaunch_xpc, "Avibe",
+            "/usr/bin/open -n -g must not pass XPC_SERVICE_NAME=Avibe to the relaunched app"
+        );
+        assert!(
+            relaunch_xpc.starts_with("application.bot.avibe.desktop.xpc-control"),
+            "expected LaunchServices application XPC_SERVICE_NAME, got {relaunch_xpc:?}"
+        );
+        assert!(!is_login_launch(true, Some(relaunch_xpc.as_str()), "Avibe", &[]));
+
+        // 4. Control: direct spawn.
         let direct_probe = dir.path().join("xpc_probe_direct");
         compile_probe(&direct_out, &direct_probe);
         let direct_status = Command::new(&direct_probe)

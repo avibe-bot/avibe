@@ -1903,6 +1903,13 @@ fn spawn_bootstrap(app: AppHandle, trigger: BootstrapTrigger) -> bool {
     true
 }
 
+/// Reveals the hidden main window on a terminal bootstrap failure ONLY when
+/// Desktop started hidden at login and has not yet been revealed. Manual
+/// sessions that were closed to the tray stay in the tray on recovery failure.
+fn should_reveal_on_bootstrap_failure(gate: &native_frame::InitialMainWindowGate, phase: BootstrapPhase) -> bool {
+    phase == BootstrapPhase::Failed && gate.is_background_startup()
+}
+
 /// Runs bootstrap after the caller has atomically acquired bootstrap activity.
 ///
 /// Only the app-launch run and the user's Try again may hand over from a
@@ -1941,7 +1948,10 @@ fn spawn_owned_bootstrap(app: AppHandle, trigger: BootstrapTrigger) {
             if let (true, Some(origin), Some(observed_generation)) = (released, watcher_origin, observed_generation) {
                 start_external_reconnect_watcher(app.clone(), origin, activity, observed_generation);
             }
-            if status.phase == BootstrapPhase::Failed {
+            if app
+                .try_state::<native_frame::InitialMainWindowGate>()
+                .is_some_and(|gate| should_reveal_on_bootstrap_failure(&gate, status.phase))
+            {
                 focus_or_restore_main_window(&app);
             }
         }
@@ -2634,7 +2644,12 @@ fn start_bootstrap_when_shell_url_ready(
                                     Ordering::SeqCst,
                                 );
                                 refresh_latest_tray(&app);
-                                focus_or_restore_main_window(&app);
+                                if app
+                                    .try_state::<native_frame::InitialMainWindowGate>()
+                                    .is_some_and(|gate| gate.is_background_startup())
+                                {
+                                    focus_or_restore_main_window(&app);
+                                }
                             }
                             migration::StartupRecoveryResult::NonePending
                             | migration::StartupRecoveryResult::Recovered => {
@@ -2890,6 +2905,9 @@ fn receive_native_deep_link(app: &AppHandle, arguments: impl IntoIterator<Item =
     }
     // Result pages only restore the existing account surface; they cannot navigate it.
     if arguments.iter().all(|argument| argument == "avibe://open") && !arguments.is_empty() {
+        if let Some(gate) = app.try_state::<native_frame::InitialMainWindowGate>() {
+            gate.mark_revealed();
+        }
         if app.try_state::<Shell>().is_some() {
             focus_or_restore_main_window(app);
         }
@@ -2925,6 +2943,9 @@ fn receive_native_deep_link(app: &AppHandle, arguments: impl IntoIterator<Item =
     }
     if let Ok(mut links) = app.state::<Mutex<DeepLinks>>().lock() {
         links.receive_owned(workbench_arguments, instance_client::presentation_owner(app));
+    }
+    if let Some(gate) = app.try_state::<native_frame::InitialMainWindowGate>() {
+        gate.mark_revealed();
     }
     if app.try_state::<Shell>().is_none() {
         return;
@@ -3457,6 +3478,12 @@ fn desktop_context() -> tauri::Context<tauri::Wry> {
 }
 
 pub fn run() {
+    let context = desktop_context();
+    let startup_args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .filter_map(|a| a.into_string().ok())
+        .collect();
+    let start_hidden = login_launch::take_login_launch_at_startup(&context.package_info().name, &startup_args);
     #[cfg(windows)]
     let autostart_plugin = tauri_plugin_autostart::Builder::new()
         .arg(login_launch::LOGIN_ARG)
@@ -3467,13 +3494,15 @@ pub fn run() {
         .manage(Mutex::new(DeepLinks::default()))
         .manage(show_entry::Entries::default())
         .manage(PendingDesktopUpdateOpen::default())
-        .manage(native_frame::InitialMainWindowGate::default())
+        .manage(native_frame::InitialMainWindowGate::new(start_hidden))
         // Registered first, as the plugin documents: a second launch is handed to
         // the running shell instead of starting a competing Runtime.
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             receive_native_deep_link(app, argv.iter().skip(1));
         }))
         .plugin(tauri_plugin_deep_link::init());
+    #[cfg(target_os = "macos")]
+    let builder = builder.activate_ignoring_other_apps(login_launch::should_activate_ignoring_other_apps(start_hidden));
     #[cfg(target_os = "macos")]
     let builder = builder.plugin(macos_deep_link::init());
     #[cfg(target_os = "macos")]
@@ -3704,9 +3733,9 @@ pub fn run() {
             let arguments: Vec<String> = std::env::args_os().skip(1).filter_map(|a| a.into_string().ok()).collect();
             #[cfg(target_os = "macos")]
             let arguments = startup_arguments(arguments, computer_use::take_setup_resume(app.handle()));
-            let start_hidden = login_launch::should_start_hidden_now(&app.package_info().name, &arguments);
-            app.state::<native_frame::InitialMainWindowGate>()
-                .set_start_hidden(start_hidden);
+            if login_launch::has_interactive_startup_arg(&arguments) {
+                app.state::<native_frame::InitialMainWindowGate>().mark_revealed();
+            }
             #[cfg(windows)]
             login_launch::upgrade_legacy_windows_run_entry(&app.package_info().name);
             let arguments: Vec<String> = arguments
@@ -3739,7 +3768,7 @@ pub fn run() {
             start_bootstrap_when_shell_url_ready(app.handle().clone(), window);
             Ok(())
         })
-        .run(desktop_context())
+        .run(context)
         .expect("failed to start the Avibe desktop shell");
 }
 
@@ -4693,6 +4722,31 @@ mod tests {
             settle_login(Err("state unavailable".to_owned()), Ok(()), Ok(true)),
             (false, vec![LoginEffect::Render(true), LoginEffect::ReportFailure]),
         );
+    }
+
+    #[test]
+    fn terminal_failure_reveals_only_hidden_login_startup_once() {
+        // Manual launch (closed to tray): a failed recovery opens NOTHING.
+        let manual = native_frame::InitialMainWindowGate::new(false);
+        assert!(!should_reveal_on_bootstrap_failure(&manual, BootstrapPhase::Failed));
+        assert!(!should_reveal_on_bootstrap_failure(&manual, BootstrapPhase::Ready));
+
+        // Hidden login launch: reveals on terminal failure once, then stays quiet if closed again.
+        let login = native_frame::InitialMainWindowGate::new(true);
+        assert!(!login.should_show_on_ready());
+        assert!(!should_reveal_on_bootstrap_failure(&login, BootstrapPhase::Ready));
+        assert!(should_reveal_on_bootstrap_failure(&login, BootstrapPhase::Failed));
+        login.mark_revealed();
+        assert!(!should_reveal_on_bootstrap_failure(&login, BootstrapPhase::Failed));
+
+        // Hidden login launch already opened by the user and later closed to tray: opens NOTHING.
+        let opened_then_closed = native_frame::InitialMainWindowGate::new(true);
+        assert!(!opened_then_closed.should_show_on_ready());
+        opened_then_closed.mark_revealed();
+        assert!(!should_reveal_on_bootstrap_failure(
+            &opened_then_closed,
+            BootstrapPhase::Failed
+        ));
     }
 
     #[derive(Debug, PartialEq, Eq)]

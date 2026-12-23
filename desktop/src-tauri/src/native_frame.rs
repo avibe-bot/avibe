@@ -87,9 +87,13 @@ pub struct InitialMainWindowGate {
 }
 
 impl InitialMainWindowGate {
-    pub fn set_start_hidden(&self, start_hidden: bool) {
-        self.suppress_initial_show.store(start_hidden, Ordering::SeqCst);
-        self.stay_hidden_until_revealed.store(start_hidden, Ordering::SeqCst);
+    /// Creates the startup window gate once at the top of `run()`, before any
+    /// early open/deep-link event can arrive.
+    pub fn new(start_hidden: bool) -> Self {
+        Self {
+            suppress_initial_show: Arc::new(AtomicBool::new(start_hidden)),
+            stay_hidden_until_revealed: Arc::new(AtomicBool::new(start_hidden)),
+        }
     }
 
     /// Consumes the one-shot initial-hide flag and returns whether `main`
@@ -109,7 +113,8 @@ impl InitialMainWindowGate {
     }
 
     /// Marks the main window as revealed so later transitions (such as
-    /// remote-instance switches) show and focus normally.
+    /// remote-instance switches or late `on_window_ready` after an early open)
+    /// show and focus normally.
     pub fn mark_revealed(&self) {
         self.suppress_initial_show.store(false, Ordering::SeqCst);
         self.stay_hidden_until_revealed.store(false, Ordering::SeqCst);
@@ -161,8 +166,7 @@ mod tests {
 
     #[test]
     fn initial_main_window_gate_hides_only_the_first_ready_on_login_launch() {
-        let login_gate = InitialMainWindowGate::default();
-        login_gate.set_start_hidden(true);
+        let login_gate = InitialMainWindowGate::new(true);
         assert!(login_gate.is_background_startup());
         assert!(!login_gate.should_show_on_ready());
         // Remains in background startup for automatic instance restore until revealed.
@@ -171,7 +175,13 @@ mod tests {
         assert!(!login_gate.is_background_startup());
         assert!(login_gate.should_show_on_ready());
 
-        let manual_gate = InitialMainWindowGate::default();
+        // An early user open arriving before `on_window_ready` clears the initial hide.
+        let early_open_gate = InitialMainWindowGate::new(true);
+        early_open_gate.mark_revealed();
+        assert!(!early_open_gate.is_background_startup());
+        assert!(early_open_gate.should_show_on_ready());
+
+        let manual_gate = InitialMainWindowGate::new(false);
         assert!(!manual_gate.is_background_startup());
         assert!(manual_gate.should_show_on_ready());
         assert!(!manual_gate.is_background_startup());
