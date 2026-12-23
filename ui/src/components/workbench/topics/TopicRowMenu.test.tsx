@@ -6,6 +6,7 @@ import { MemoryRouter } from 'react-router-dom';
 import '@/i18n';
 import i18n from '@/i18n';
 import type { WorkbenchProject } from '@/context/ApiContext';
+import { TopicListHoldProvider, type TopicListHoldController } from '@/lib/topicList/heldOrder';
 import type { MoveResult, TopicList, TopicRowData } from '@/lib/topicList/types';
 import { TopicRowMenu, type TopicRowMenuProps } from './TopicRowMenu';
 
@@ -364,5 +365,71 @@ describe('TopicRowMenu', () => {
     // Closing topic clears heldOrder.
     rerenderMenu({ topic: null });
     expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it('acquires TopicListHoldProvider external hold while open and commits own actions immediately', async () => {
+    const releaseHold = vi.fn();
+    const acquireExternalHold = vi.fn(() => releaseHold);
+    const commitOwnAction = vi.fn();
+    const fakeController = {
+      acquireExternalHold,
+      commitOwnAction,
+      commitLoadMore: vi.fn(),
+      bind: {},
+      subscribe: vi.fn(() => () => undefined),
+      getSnapshot: vi.fn(() => ({
+        held: false,
+        ownActionSeq: 0,
+        loadMoreSeq: 0,
+        loadMorePlace: null,
+      })),
+    } as unknown as TopicListHoldController;
+
+    const anchorEl = document.createElement('button');
+    document.body.appendChild(anchorEl);
+    const move = vi.fn<TopicList['move']>(async () => 'moved');
+    const onClose = vi.fn();
+
+    const { rerender } = render(
+      <MemoryRouter>
+        <TopicListHoldProvider controller={fakeController}>
+          <TopicRowMenu
+            topic={makeTopic()}
+            anchorEl={anchorEl}
+            mode="sheet"
+            projects={PROJECTS}
+            move={move}
+            onClose={onClose}
+            onOpenSession={vi.fn()}
+          />
+        </TopicListHoldProvider>
+      </MemoryRouter>,
+    );
+
+    expect(acquireExternalHold).toHaveBeenCalledTimes(1);
+
+    // Move commits own action immediately so it is never held back.
+    fireEvent.click(screen.getByRole('button', { name: 'Move to…' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Beta Lab' }));
+    await waitFor(() => expect(move).toHaveBeenCalledWith('ses_demo_1', 'proj_beta'));
+    expect(commitOwnAction).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <MemoryRouter>
+        <TopicListHoldProvider controller={fakeController}>
+          <TopicRowMenu
+            topic={null}
+            anchorEl={null}
+            mode="sheet"
+            projects={PROJECTS}
+            move={move}
+            onClose={onClose}
+            onOpenSession={vi.fn()}
+          />
+        </TopicListHoldProvider>
+      </MemoryRouter>,
+    );
+
+    expect(releaseHold).toHaveBeenCalledTimes(1);
   });
 });

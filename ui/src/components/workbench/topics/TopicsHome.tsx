@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useState, type ReactNode } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { FolderPlus, RotateCw } from 'lucide-react';
+import { RotateCw } from 'lucide-react';
 
-import { Button } from '@/components/ui/button';
 import { FlipList } from '@/components/ui/flip-list';
 import { useSkeletonHandover } from '@/components/ui/skeleton-handover';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
@@ -20,24 +20,25 @@ import {
   rememberMobileProjectsListScroll,
   writeAppShellScrollTop,
 } from '@/lib/mobileProjectsListMemory';
-import { canCreateLocalProject } from '@/lib/sessionInfo';
 import {
   TopicListHoldProvider,
   useHeldTopicTree,
   useTopicListHoldController,
 } from '@/lib/topicList/heldOrder';
+import type { TopicRowData } from '@/lib/topicList/types';
 import { useTopicList } from '@/lib/topicList/useTopicList';
 import { useTopicUnread } from '@/lib/topicList/useTopicUnread';
 
 import { BotStrip } from '../bots/BotStrip';
-import { NewProjectDialog } from '../NewProjectDialog';
 import { PageSectionTitle } from '../PageSectionTitle';
 import { SortableProjectList } from '../SortableProjectList';
 import { MobileProjectCardsSkeleton } from '../listSkeletons';
 import { TopicAllRow } from './TopicAllRow';
 import { PHONE_PROJECT_PREVIEW_LIMIT, TopicGroup } from './TopicGroup';
+import { TopicPlusMenu } from './TopicPlusMenu';
 import { TopicRow } from './TopicRow';
-import type { TopicMenuHandler } from './topicMenuTypes';
+import { TopicRowMenu } from './TopicRowMenu';
+import type { TopicMenuHandler, TopicMenuMode } from './topicMenuTypes';
 import { topicsTreeMotion } from './topicsTreeMotion';
 
 /** How many root topics stand on the phone before 「全部 N 个 ›」. */
@@ -71,15 +72,36 @@ export function TopicsHome({
   onNewTopicInProject,
 }: TopicsHomeProps) {
   const { t } = useTranslation();
+  const navigate = useNavigate();
   const { capabilities } = useInstanceAuthorization();
-  const canCreateProject = canCreateLocalProject(capabilities);
   const topicList = useTopicList();
   const unread = useTopicUnread();
   const { reorderProjects, isReorderingProjects } = useWorkbenchProjectsActions();
-  const [showNewProject, setShowNewProject] = useState(false);
+  const [menuState, setMenuState] = useState<{
+    topic: TopicRowData;
+    anchorEl: HTMLElement | null;
+    mode: TopicMenuMode;
+  } | null>(null);
+  const [localRenamingId, setLocalRenamingId] = useState<string | null>(null);
+
+  const effectiveOnTopicMenu = useCallback<TopicMenuHandler>(
+    (topic, anchorEl, mode) => {
+      if (onTopicMenu) {
+        onTopicMenu(topic, anchorEl, mode);
+        return;
+      }
+      setMenuState({ topic, anchorEl, mode: mode ?? 'sheet' });
+    },
+    [onTopicMenu],
+  );
+  const effectiveRenamingId = renamingSessionId !== undefined ? renamingSessionId : localRenamingId;
+  const effectiveOnRenameDone = useCallback(() => {
+    if (onRenameDone) onRenameDone();
+    else setLocalRenamingId(null);
+  }, [onRenameDone]);
 
   const hold = useTopicListHoldController({
-    externalHold: menuOpen,
+    externalHold: menuOpen || menuState !== null,
     getScrollElement: appShellScrollElement,
   });
 
@@ -220,19 +242,15 @@ export function TopicsHome({
     },
   );
 
-  const defaultPlus = canCreateProject ? (
-    <Button
-      type="button"
-      variant="ghost"
-      size="icon"
-      onClick={() => setShowNewProject(true)}
-      aria-label={t('projects.newProject')}
-      title={t('projects.newProject')}
-      className="size-8 text-muted hover:text-foreground"
-    >
-      <FolderPlus className="size-[18px]" />
-    </Button>
-  ) : null;
+  const defaultPlus = <TopicPlusMenu variant="phone" />;
+
+  const handleOpenSession = useCallback(
+    (sessionId: string) => {
+      captureListForReturn();
+      navigate(`/chat/${encodeURIComponent(sessionId)}`);
+    },
+    [captureListForReturn, navigate],
+  );
 
   const showEmpty =
     topicList.projects !== null &&
@@ -290,10 +308,10 @@ export function TopicsHome({
                       key={topic.id}
                       topic={topic}
                       unread={unread.of(topic.id)}
-                      onMenu={onTopicMenu}
+                      onMenu={effectiveOnTopicMenu}
                       onOpen={captureListForReturn}
-                      renaming={renamingSessionId === topic.id}
-                      onRenameDone={onRenameDone}
+                      renaming={effectiveRenamingId === topic.id}
+                      onRenameDone={effectiveOnRenameDone}
                     />
                   ))}
                   {held.root.showAll && (
@@ -335,9 +353,9 @@ export function TopicsHome({
                       onReload={topicList.reload}
                       onLeaveToChat={captureListForReturn}
                       onOpenAll={captureListForReturn}
-                      onTopicMenu={onTopicMenu}
-                      renamingSessionId={renamingSessionId}
-                      onRenameDone={onRenameDone}
+                      onTopicMenu={effectiveOnTopicMenu}
+                      renamingSessionId={effectiveRenamingId}
+                      onRenameDone={effectiveOnRenameDone}
                       onNewTopicInProject={onNewTopicInProject}
                     />
                   );
@@ -347,12 +365,16 @@ export function TopicsHome({
           </FlipList>
         )}
 
-        {showNewProject && canCreateProject && (
-          <NewProjectDialog
-            onClose={() => setShowNewProject(false)}
-            onCreated={() => setShowNewProject(false)}
-          />
-        )}
+        <TopicRowMenu
+          topic={menuState?.topic ?? null}
+          anchorEl={menuState?.anchorEl ?? null}
+          mode={menuState?.mode ?? 'sheet'}
+          projects={topicList.projects ?? []}
+          move={topicList.move}
+          onClose={() => setMenuState(null)}
+          onRenameStart={(topic) => setLocalRenamingId(topic.id)}
+          onOpenSession={handleOpenSession}
+        />
       </div>
     </TopicListHoldProvider>
   );

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Navigate, useNavigate, useParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { ChevronDown, ChevronLeft, RotateCw } from 'lucide-react';
@@ -18,7 +18,7 @@ import {
   useHeldTopicRows,
   useTopicListHoldController,
 } from '@/lib/topicList/heldOrder';
-import type { TopicPlace } from '@/lib/topicList/types';
+import type { TopicPlace, TopicRowData } from '@/lib/topicList/types';
 import { useTopicList } from '@/lib/topicList/useTopicList';
 import { useTopicListEnabled } from '@/lib/topicList/useTopicListEnabled';
 import { useTopicUnread } from '@/lib/topicList/useTopicUnread';
@@ -26,7 +26,8 @@ import { useTopicUnread } from '@/lib/topicList/useTopicUnread';
 import { SkeletonHandoverRows } from '../listSkeletons';
 import { TopicCount } from './TopicCount';
 import { TopicRow, TopicRowsSkeleton } from './TopicRow';
-import type { TopicMenuHandler } from './topicMenuTypes';
+import { TopicRowMenu } from './TopicRowMenu';
+import type { TopicMenuHandler, TopicMenuMode } from './topicMenuTypes';
 
 export interface TopicsPlacePageProps {
   onTopicMenu?: TopicMenuHandler;
@@ -47,9 +48,31 @@ function TopicsPlaceContent({
   const topicList = useTopicList();
   const unread = useTopicUnread();
   const sentinelRef = useRef<HTMLDivElement | null>(null);
+  const [menuState, setMenuState] = useState<{
+    topic: TopicRowData;
+    anchorEl: HTMLElement | null;
+    mode: TopicMenuMode;
+  } | null>(null);
+  const [localRenamingId, setLocalRenamingId] = useState<string | null>(null);
+
+  const effectiveOnTopicMenu = useCallback<TopicMenuHandler>(
+    (topic, anchorEl, mode) => {
+      if (onTopicMenu) {
+        onTopicMenu(topic, anchorEl, mode);
+        return;
+      }
+      setMenuState({ topic, anchorEl, mode: mode ?? 'sheet' });
+    },
+    [onTopicMenu],
+  );
+  const effectiveRenamingId = renamingSessionId !== undefined ? renamingSessionId : localRenamingId;
+  const effectiveOnRenameDone = useCallback(() => {
+    if (onRenameDone) onRenameDone();
+    else setLocalRenamingId(null);
+  }, [onRenameDone]);
 
   const hold = useTopicListHoldController({
-    externalHold: menuOpen,
+    externalHold: menuOpen || menuState !== null,
     getScrollElement: appShellScrollElement,
   });
 
@@ -209,10 +232,10 @@ function TopicsPlaceContent({
                     key={topic.id}
                     topic={topic}
                     unread={unread.of(topic.id)}
-                    onMenu={onTopicMenu}
+                    onMenu={effectiveOnTopicMenu}
                     onOpen={capturePlaceForChatReturn}
-                    renaming={renamingSessionId === topic.id}
-                    onRenameDone={onRenameDone}
+                    renaming={effectiveRenamingId === topic.id}
+                    onRenameDone={effectiveOnRenameDone}
                   />
                 ))}
               </SkeletonHandoverRows>
@@ -237,6 +260,16 @@ function TopicsPlaceContent({
             )}
           </div>
         </div>
+        <TopicRowMenu
+          topic={menuState?.topic ?? null}
+          anchorEl={menuState?.anchorEl ?? null}
+          mode={menuState?.mode ?? 'sheet'}
+          projects={topicList.projects ?? []}
+          move={topicList.move}
+          onClose={() => setMenuState(null)}
+          onRenameStart={(topic) => setLocalRenamingId(topic.id)}
+          onOpenSession={(sessionId) => navigate(`/chat/${encodeURIComponent(sessionId)}`)}
+        />
       </div>
     </TopicListHoldProvider>
   );
