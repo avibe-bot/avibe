@@ -159,10 +159,13 @@ def test_counts_distinguish_dropped_superseded_and_newly_released(client, monkey
     assert _receive(client, NEXT).action == "dropped"
     assert _cards(client)[0].letters == 100
     outgoing = client.queue("ses_bob", NEXT, "carol", "", "")
+    for _ in range(2):
+        client.queue("ses_bob", NEXT, "carol", "", "")
     card, = _cards(client)
     assert card.letters == 101 and card.state == "open"
     result = _answer(client, card, NEXT if answer == "yes" else None, answer)
-    assert result.status == 200 and result.card.letters == 100
+    assert result.status == 200 and result.card.letters == (102 if answer == "yes" else 100)
+    assert _cards(client)[0].letters == result.card.letters
     if answer == "yes":
         assert len(client.ready_holds()) == 99 and client.status(outgoing.letter_id).state == "waiting"
     else:
