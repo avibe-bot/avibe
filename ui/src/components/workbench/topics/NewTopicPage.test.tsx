@@ -7,9 +7,10 @@ import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import '@/i18n';
 import i18n from '@/i18n';
 import type { VibeAgentBrief, WorkbenchMessage, WorkbenchProject, WorkbenchSession } from '@/context/ApiContext';
+import { setLocalSnapshotPrincipal } from '@/lib/localSnapshots';
 import type { ComposerAttachment } from '../Composer';
 import { clearNewTopicDraft, readNewTopicDraft, writeNewTopicDraft } from './newTopicDraft';
-import { readNewTopicRouteSeed } from './topicSeed';
+import { clearNewTopicRouteSeeds, readNewTopicRouteSeed } from './topicSeed';
 import { NewTopicPage } from './NewTopicPage';
 
 const mocks = vi.hoisted(() => ({
@@ -248,9 +249,14 @@ function makeSession(id: string, projectId: string): WorkbenchSession {
 function ChatRouteSpy() {
   const location = useLocation();
   const id = location.pathname.replace('/chat/', '');
-  const seed = readNewTopicRouteSeed(location.state, id);
+  const seed = readNewTopicRouteSeed(id);
   return (
-    <div data-testid="chat-route" data-session-id={id} data-seeded-text={seed?.message?.text ?? ''}>
+    <div
+      data-testid="chat-route"
+      data-session-id={id}
+      data-seeded-text={seed?.message?.text ?? ''}
+      data-has-history-state={String(location.state != null)}
+    >
       Chat: {id}
     </div>
   );
@@ -273,6 +279,8 @@ describe('NewTopicPage', () => {
   beforeEach(async () => {
     vi.clearAllMocks();
     clearNewTopicDraft();
+    clearNewTopicRouteSeeds();
+    setLocalSnapshotPrincipal('reader-a');
     mocks.topicList = true;
     mocks.composerAttachments = [];
     mocks.projects = [
@@ -323,6 +331,7 @@ describe('NewTopicPage', () => {
   afterEach(() => {
     cleanup();
     clearNewTopicDraft();
+    clearNewTopicRouteSeeds();
   });
 
   it('switch off: redirects away from /topics/new and creates nothing', () => {
@@ -384,17 +393,23 @@ describe('NewTopicPage', () => {
     expect(mocks.createSessionForProject).toHaveBeenCalledWith('proj_recent', expect.any(Object));
     expect(mocks.apiFetch).toHaveBeenCalledTimes(1);
 
-    // ChatPage receives the seeded first message immediately (no empty flash)
-    // and localStore receives only non-destructive session + row writes.
+    // ChatPage receives the reader-scoped seeded first message immediately
+    // (nothing sensitive stored in router history state), and switching reader
+    // invalidates it immediately.
     const chatEl = screen.getByTestId('chat-route');
     expect(chatEl.getAttribute('data-session-id')).toBe('ses_created_1');
     expect(chatEl.getAttribute('data-seeded-text')).toBe('Kick off review');
+    expect(chatEl.getAttribute('data-has-history-state')).toBe('false');
     expect(mocks.recordLocalStoreSession).toHaveBeenCalledTimes(1);
     expect(mocks.recordLocalStoreStreamRow).toHaveBeenCalledWith(
       expect.objectContaining({ id: 'msg_first_1', text: 'Kick off review' }),
     );
     // Draft is cleared after successful send.
     expect(readNewTopicDraft()).toBe('');
+
+    // Switching to another signed-in reader invalidates the route seed immediately.
+    setLocalSnapshotPrincipal('reader-b');
+    expect(readNewTopicRouteSeed('ses_created_1')).toBeNull();
   });
 
   it('keeps words and staged files on failed send, and surfaces uncertain result without duplicating chat on double tap', async () => {

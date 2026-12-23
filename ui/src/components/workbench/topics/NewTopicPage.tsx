@@ -24,6 +24,7 @@ import { Composer, type ComposerAttachment, type ComposerHandle } from '../Compo
 import { LazyNewProjectDialog } from '../LazyNewProjectDialog';
 import { NewTopicChips } from './NewTopicChips';
 import { clearNewTopicDraft, readNewTopicDraft, writeNewTopicDraft } from './newTopicDraft';
+import { setNewTopicRouteSeed } from './topicSeed';
 
 const preloadNewProjectDialog = () => {
   void LazyNewProjectDialog.preload().catch(() => {});
@@ -105,18 +106,15 @@ const NewTopicPageInner: React.FC = () => {
     }
     navigationClaimRef.current = pendingNavigation;
     const { sessionId, seed, authorization } = pendingNavigation;
-    const go = () =>
-      navigate(`/chat/${encodeURIComponent(sessionId)}`, {
-        replace: true,
-        state: seed
-          ? {
-              topicSeed: {
-                session: seed.session,
-                message: seed.message,
-              },
-            }
-          : undefined,
-      });
+    const go = () => {
+      if (seed) {
+        setNewTopicRouteSeed(sessionId, {
+          session: seed.session,
+          message: seed.message,
+        });
+      }
+      navigate(`/chat/${encodeURIComponent(sessionId)}`, { replace: true });
+    };
     if (authorization) authorization.runNavigation(go);
     else go();
   }, [navigate, pendingNavigation, surfaceActive]);

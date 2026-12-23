@@ -307,7 +307,6 @@ export const ChatPage: React.FC = () => {
   const navigate = useNavigate();
   const { showToast } = useToast();
   const location = useLocation();
-  const locationStateRef = useLatestRef(location.state);
   // Deep-link target: the search palette routes to /chat/<session>?msg=<message>
   // (P3 contract). When set, the jump effect below scrolls to + briefly
   // highlights that message, fetching a centered window around it if it isn't
@@ -1342,7 +1341,7 @@ export const ChatPage: React.FC = () => {
   // cached copy as recent: its row from the Projects tree, else from its Inbox
   // row and its Bot, and from the Inbox row its newest message.
   const knownFromLists = useCallback((id: string): ChatListSeed | null => {
-    const routeSeed = readNewTopicRouteSeed(locationStateRef.current, id);
+    const routeSeed = readNewTopicRouteSeed(id);
     if (routeSeed) {
       return { session: routeSeed.session, latest: routeSeed.message };
     }
@@ -1352,7 +1351,7 @@ export const ChatPage: React.FC = () => {
       ?? (inboxRow || bot ? sessionFromList(id, inboxRow, bot?.agent_name || null) : null);
     if (!session) return null;
     return { session, latest: inboxRow ? latestFromInboxRow(inboxRow) : null };
-  }, [locationStateRef, inboxRef, getProjectsTree, botForSession]);
+  }, [inboxRef, getProjectsTree, botForSession]);
   const unpaintChatSnapshot = useCallback((rows: ReadonlySet<WorkbenchMessage>) => {
     setMessages((prev) => prev.filter((row) => !rows.has(row)));
     setOlderCursor(null);
