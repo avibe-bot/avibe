@@ -21,14 +21,16 @@ export const ChatTopicMoveHost: React.FC<ChatTopicMoveHostProps> = ({
   onClose,
   onMoved,
 }) => {
-  const { projects, move } = useTopicList({ active: true });
+  const { projects, projectsError, reload, move } = useTopicList({ active: true });
 
   return (
     <TopicMoveDialog
       open
       sessionId={session.id}
       currentPlace={session.project_id}
-      projects={projects ?? []}
+      projects={projects}
+      projectsError={projectsError}
+      onReloadProjects={() => reload(null)}
       move={move}
       onClose={onClose}
       onMoved={onMoved}

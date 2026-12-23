@@ -606,4 +606,107 @@ describe('TopicsHome, TopicGroup, and TopicsPlacePage', () => {
     fireEvent.click(screen.getByRole('button', { name: 'projects.loadFailed' }));
     expect(reload).toHaveBeenCalledWith(null);
   });
+
+  it('places refresh error below a cached list, keeps header unread when an open Project fails/loads, and avoids premature empty state', () => {
+    const actions = makeActions();
+    const reload = vi.fn();
+    const unread = makeUnread({ byPlace: { [PROJ_A.id]: 7, [PROJ_B.id]: 0 } });
+
+    const view = render(
+      <InstanceAuthorizationContext.Provider
+        value={{
+          remote: false,
+          instanceKind: null,
+          instanceRole: 'owner',
+          capabilities: OWNER_INSTANCE_CAPABILITIES,
+          topicList: true,
+        }}
+      >
+        <WorkbenchProjectsActionsContext.Provider value={actions}>
+          <TopicListContext.Provider
+            value={{
+              projects: [PROJ_A, PROJ_B],
+              projectsLoaded: false,
+              projectsError: 'refresh failed',
+              group: (place) => {
+                if (place === PROJ_A.id) {
+                  return { rows: null, total: 7, hasMore: false, loading: false, loadingMore: false, error: true };
+                }
+                if (place === PROJ_B.id) {
+                  return { rows: null, total: 0, hasMore: false, loading: false, loadingMore: false, error: false };
+                }
+                return { rows: [], total: 0, hasMore: false, loading: false, loadingMore: false, error: false };
+              },
+              isOpen: () => true,
+              toggle: vi.fn(),
+              loadMore: vi.fn(),
+              reload,
+              move: vi.fn().mockResolvedValue('moved'),
+            }}
+          >
+            <TopicUnreadContext.Provider value={unread}>
+              <MemoryRouter initialEntries={['/projects']}>
+                <Routes>
+                  <Route path="/projects" element={<ProjectsPage />} />
+                </Routes>
+              </MemoryRouter>
+            </TopicUnreadContext.Provider>
+          </TopicListContext.Provider>
+        </WorkbenchProjectsActionsContext.Provider>
+      </InstanceAuthorizationContext.Provider>,
+    );
+
+    // 1. Open Project Cedar whose read failed (rows: null, error: true) STILL carries its total unread (7) on header!
+    const cedarCard = document.querySelector(`[data-topic-group="${PROJ_A.id}"]`) as HTMLElement;
+    const cedarHeader = within(cedarCard).getByRole('button', { name: /Cedar/, expanded: true });
+    expect(cedarHeader.querySelector('[data-unread-count]')?.textContent).toBe('7');
+
+    // 2. Open Project Birch with rows: null, loading: false, error: false draws a skeleton (not blank).
+    const birchCard = document.querySelector(`[data-topic-group="${PROJ_B.id}"]`) as HTMLElement;
+    expect(birchCard.querySelector('[role="status"]')).toBeTruthy();
+
+    // 3. Cached-list refresh error sits AFTER the Project cards (never above the rows!).
+    const home = document.querySelector('[data-topics-home]') as HTMLElement;
+    const retryButtons = within(home).getAllByRole('button', { name: 'projects.loadFailed' });
+    const listErrorBtn = retryButtons[retryButtons.length - 1];
+    expect(cedarCard.compareDocumentPosition(listErrorBtn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    // 4. With projects: [] and root still loading (rows: null), do NOT render projects.empty prematurely!
+    view.rerender(
+      <InstanceAuthorizationContext.Provider
+        value={{
+          remote: false,
+          instanceKind: null,
+          instanceRole: 'owner',
+          capabilities: OWNER_INSTANCE_CAPABILITIES,
+          topicList: true,
+        }}
+      >
+        <WorkbenchProjectsActionsContext.Provider value={actions}>
+          <TopicListContext.Provider
+            value={{
+              projects: [],
+              projectsLoaded: true,
+              projectsError: null,
+              group: () => ({ rows: null, total: 0, hasMore: false, loading: true, loadingMore: false, error: false }),
+              isOpen: () => false,
+              toggle: vi.fn(),
+              loadMore: vi.fn(),
+              reload,
+              move: vi.fn().mockResolvedValue('moved'),
+            }}
+          >
+            <TopicUnreadContext.Provider value={unread}>
+              <MemoryRouter initialEntries={['/projects']}>
+                <Routes>
+                  <Route path="/projects" element={<ProjectsPage />} />
+                </Routes>
+              </MemoryRouter>
+            </TopicUnreadContext.Provider>
+          </TopicListContext.Provider>
+        </WorkbenchProjectsActionsContext.Provider>
+      </InstanceAuthorizationContext.Provider>,
+    );
+    expect(screen.queryByText('projects.empty')).toBeNull();
+  });
 });

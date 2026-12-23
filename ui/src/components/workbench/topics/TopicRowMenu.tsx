@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { isValidElement, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { isValidElement, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ChevronLeft, ChevronRight, FolderInput, Loader2 } from 'lucide-react';
 import clsx from 'clsx';
@@ -13,12 +13,20 @@ import { useLatestRef } from '@/lib/useLatestRef';
 import type { SessionActionDescriptor } from '../sessionActions';
 import { isSessionReadOnly } from '../sessionArchived';
 import { useSessionActions } from '../useSessionActions';
+import { swallowClickAfterLongPress } from './longPressGuard';
 import { MovePlacesList } from './MovePlacesList';
 import { MoveSharedConfirmDialog } from './MoveSharedConfirmDialog';
 import { TopicFace } from './TopicFace';
 import { hasTopicRowMenuActions } from './topicMenuPolicy';
 import type { TopicMenuHandler, TopicMenuMode } from './topicMenuTypes';
 import { useSheetBackClose } from './useSheetBackClose';
+
+function escapeTopicSelector(id: string): string {
+  if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+    return CSS.escape(id);
+  }
+  return id.replace(/["\\]/g, '\\$&');
+}
 
 export type { TopicMenuHandler, TopicMenuMode };
 
@@ -45,8 +53,8 @@ export interface TopicRowMenuProps {
   onMoved?: (sessionId: string, to: TopicPlace) => void;
   /** Reports whether any menu/move/confirm overlay is open (feeds heldOrder). */
   onOpenChange?: (open: boolean) => void;
-  /** Fires when the user performs an own action (move / pin / archive) so heldOrder never holds it back. */
-  onOwnAction?: () => void;
+  /** Fires after the user's own write commits (move / pin / archive) so heldOrder re-places only that topic. */
+  onOwnAction?: (topicId: string) => void;
 }
 
 type MenuStep = 'actions' | 'move' | 'shared' | 'archive';
@@ -85,10 +93,13 @@ export const TopicRowMenu: React.FC<TopicRowMenuProps> = (props) => {
     onOpenChange?.(false);
   }, [onOpenChange]);
 
-  const handleOwnAction = useCallback(() => {
-    commitOwnAction();
-    onOwnAction?.();
-  }, [commitOwnAction, onOwnAction]);
+  const handleOwnAction = useCallback(
+    (topicId: string) => {
+      commitOwnAction({ topic: topicId });
+      onOwnAction?.(topicId);
+    },
+    [commitOwnAction, onOwnAction],
+  );
 
   if (!topic || !canOpen) return null;
   return <TopicRowMenuSession key={topic.id} {...props} topic={topic} onOwnAction={handleOwnAction} />;
@@ -125,25 +136,36 @@ const TopicRowMenuSession: React.FC<TopicRowMenuProps & { topic: TopicRowData }>
     };
   }, []);
 
+  // Swallow a stray synthetic click fired right after a long-press lifts onto the
+  // newly opened sheet (phone / iPad touch-hold). Disarms on the first real
+  // pointerdown, touchstart, or keydown so intentional taps and keys never drop.
+  useLayoutEffect(() => {
+    if (mode !== 'sheet') return;
+    return swallowClickAfterLongPress();
+  }, [mode]);
+
   const restoreFocusToRow = useCallback(() => {
     if (suppressFocusReturnRef.current) {
       suppressFocusReturnRef.current = false;
       return;
     }
-    const target = anchorRef.current;
-    if (!target?.isConnected) return;
+    const topicId = topic.id;
     queueMicrotask(() => {
       const focusedDialog =
         document.activeElement instanceof HTMLElement
           ? document.activeElement.closest('[role="dialog"][data-state="open"]')
           : null;
-      if (!focusedDialog && target.isConnected) target.focus();
+      if (focusedDialog) return;
+      const target = anchorRef.current?.isConnected
+        ? anchorRef.current
+        : document.querySelector<HTMLElement>(`[data-topic="${escapeTopicSelector(topicId)}"]`);
+      if (target?.isConnected) target.focus();
     });
-  }, [anchorRef]);
+  }, [anchorRef, topic.id]);
 
   const closeMenu = useCallback(
-    (options?: { suppressFocusReturn?: boolean }) => {
-      if (movingRef.current) return;
+    (options?: { suppressFocusReturn?: boolean }): boolean => {
+      if (movingRef.current) return false;
       if (options?.suppressFocusReturn) {
         suppressFocusReturnRef.current = true;
       }
@@ -152,6 +174,7 @@ const TopicRowMenuSession: React.FC<TopicRowMenuProps & { topic: TopicRowData }>
       if (!options?.suppressFocusReturn) {
         restoreFocusToRow();
       }
+      return true;
     },
     [onClose, restoreFocusToRow],
   );
@@ -163,16 +186,19 @@ const TopicRowMenuSession: React.FC<TopicRowMenuProps & { topic: TopicRowData }>
 
   const handleArchived = useCallback(() => {
     suppressFocusReturnRef.current = true;
-    onOwnAction?.();
+    onOwnAction?.(topic.id);
     onArchived?.(topic);
     onClose();
   }, [onArchived, onClose, onOwnAction, topic]);
 
-  const handleSessionPatched = useCallback(() => {
-    // Re-sync held order after async writes (e.g. setSessionPinned) commit,
-    // even if the menu closed before the network call finished.
-    onOwnActionRef.current?.();
-  }, [onOwnActionRef]);
+  const handleSessionPatched = useCallback(
+    (_changes: unknown, patchedSessionId: string) => {
+      // Re-sync held order for ONLY this topic after async writes (e.g. setSessionPinned) commit,
+      // even if the menu closed before the network call finished.
+      onOwnActionRef.current?.(patchedSessionId);
+    },
+    [onOwnActionRef],
+  );
 
   const { actions: sessionActions, archiveDialog } = useSessionActions({
     session: topic,
@@ -239,7 +265,6 @@ const TopicRowMenuSession: React.FC<TopicRowMenuProps & { topic: TopicRowData }>
         return;
       }
       if (entry.id === 'pin') {
-        onOwnAction?.();
         entry.onSelect();
         closeMenu();
         return;
@@ -251,7 +276,7 @@ const TopicRowMenuSession: React.FC<TopicRowMenuProps & { topic: TopicRowData }>
       }
       entry.onSelect();
     },
-    [closeMenu, onClose, onOwnAction],
+    [closeMenu, onClose],
   );
 
   const hasVisibleSheet = step === 'move' || step === 'shared' || (step === 'actions' && orderedEntries.length > 0);
@@ -270,7 +295,6 @@ const TopicRowMenuSession: React.FC<TopicRowMenuProps & { topic: TopicRowData }>
       if (movingRef.current || place === topic.project_id) return;
       movingRef.current = true;
       setMoving(true);
-      onOwnAction?.();
       try {
         const result = await move(topic.id, place);
         if (!mountedRef.current) return;
@@ -284,7 +308,7 @@ const TopicRowMenuSession: React.FC<TopicRowMenuProps & { topic: TopicRowData }>
           return;
         }
         if (result === 'moved') {
-          onOwnAction?.();
+          onOwnAction?.(topic.id);
           onMoved?.(topic.id, place);
         }
         setPendingShared(null);
@@ -305,12 +329,11 @@ const TopicRowMenuSession: React.FC<TopicRowMenuProps & { topic: TopicRowData }>
     movingRef.current = true;
     setMoving(true);
     const { projectId } = pendingShared;
-    onOwnAction?.();
     try {
       const result = await move(topic.id, projectId, { confirmShared: true });
       if (!mountedRef.current) return;
       if (result === 'moved') {
-        onOwnAction?.();
+        onOwnAction?.(topic.id);
         onMoved?.(topic.id, projectId);
       }
       setPendingShared(null);

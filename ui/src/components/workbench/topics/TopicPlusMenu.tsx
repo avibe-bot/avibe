@@ -11,6 +11,7 @@ import type { WorkbenchProject } from '@/context/ApiContext';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 import { useOpenNewSessionSheet } from '@/context/NewSessionSheetContext';
 import { canCreateLocalProject } from '@/lib/sessionInfo';
+import { useCommitOwnTopicAction } from '@/lib/topicList/heldOrder';
 import { useTopicListEnabled } from '@/lib/topicList/useTopicListEnabled';
 import { LazyNewProjectDialog } from '../LazyNewProjectDialog';
 
@@ -41,6 +42,7 @@ export const TopicPlusMenu: React.FC<TopicPlusMenuProps> = ({
   const topicListEnabled = useTopicListEnabled();
   const { capabilities } = useInstanceAuthorization();
   const openNewSessionSheet = useOpenNewSessionSheet();
+  const commitOwnAction = useCommitOwnTopicAction();
   const [open, setOpen] = useState(false);
   const [newProjectOpen, setNewProjectOpen] = useState(false);
   const itemsRef = useRef<Array<HTMLButtonElement | null>>([]);
@@ -173,6 +175,7 @@ export const TopicPlusMenu: React.FC<TopicPlusMenuProps> = ({
           onClose={() => setNewProjectOpen(false)}
           onCreated={(project) => {
             setNewProjectOpen(false);
+            commitOwnAction({ project: project.id });
             onProjectCreated?.(project);
           }}
         />
