@@ -23,11 +23,14 @@ export const QuickReplies: React.FC<{
   // another message is the same non-interactive state, so it reuses it instead
   // of hiding the group and losing part of the transcript.
   readOnly?: boolean;
+  /** Safety hold after a live rewrite: keeps the buttons' layout box, hides them,
+   *  and blocks pointer, mouse, touch, and keyboard activation until the hold ends. */
+  held?: boolean;
   onChoose: (choice: string) => boolean | void | Promise<boolean | void>;
-}> = ({ options, chosen, readOnly = false, onChoose }) => {
+}> = ({ options, chosen, readOnly = false, held = false, onChoose }) => {
   const [clicked, setClicked] = React.useState<string | null>(null);
   const selected = clicked ?? chosen ?? null;
-  const locked = readOnly || selected !== null;
+  const locked = readOnly || held || selected !== null;
 
   // Once the authoritative answer arrives (``chosen`` loaded from the agent
   // message), drop the optimistic lock and let ``chosen`` own the displayed state
@@ -37,7 +40,13 @@ export const QuickReplies: React.FC<{
   }, [chosen]);
 
   return (
-    <div className="mt-2 flex flex-wrap gap-2">
+    <div
+      data-quick-replies=""
+      data-quick-replies-held={held ? '' : undefined}
+      aria-hidden={held || undefined}
+      inert={held || undefined}
+      className={clsx('mt-2 flex flex-wrap gap-2', held && 'pointer-events-none opacity-0')}
+    >
       {options.map((opt, i) => {
         const isChosen = locked && opt === selected;
         return (
@@ -50,10 +59,12 @@ export const QuickReplies: React.FC<{
             aria-pressed={isChosen}
             onClick={() => {
               if (locked) return;
+              const result = onChoose(opt);
+              if (result === false) return;
               setClicked(opt); // optimistic lock
               // …but if the send never started (network/403), unlock so the user
               // can retry — there's no other retry path until reload.
-              void Promise.resolve(onChoose(opt)).then((ok) => {
+              void Promise.resolve(result).then((ok) => {
                 if (ok === false) setClicked(null);
               });
             }}

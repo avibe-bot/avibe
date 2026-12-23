@@ -32,10 +32,13 @@
 // it (`overflow-y: clip`), so its offset never adds to what the transcript can scroll, and the reader's
 // anchor and follow-tail (Transcript) see the layout they would see without any motion. Reduced motion
 // fades what enters and what leaves, in place, and nothing glides.
-import { Component, useCallback, useRef } from 'react';
+import { Component, useCallback, useEffect, useRef } from 'react';
+import { flushSync } from 'react-dom';
 
 import { atOneMoment, hasActiveMotion, layoutBoxIn, noteShift, setActiveDiscloseMotion, trackActiveMotion } from './layoutBox';
+import { isElementPartlyInScrollViewport } from './messageRevision';
 import { canAnimate, curveOf, motionTiming, prefersReducedMotion, readMotionMs, readMotionNumber, springTiming, timeToProgress, type MotionTiming } from './motion';
+import { useLatestRef } from './useLatestRef';
 
 /** How a departing element leaves. */
 export type DepartureKind = 'withdrawn' | 'working';
@@ -60,6 +63,20 @@ export const SIDE_ATTRIBUTE = 'data-transcript-side';
 /** Marks what a disclosure opens (a chip's panel, a Harness row's body, the running card's full view, a
  *  Harness group's opened member and collapse bar): it shows itself when the reader opens it. */
 export const REVEAL_ATTRIBUTE = 'data-transcript-reveal';
+/** Current numeric revision on a revise-latest-eligible Bot message row. */
+export const REVISION_ATTRIBUTE = 'data-message-revision';
+/** Marks a message row's quick-replies block (faded out and safety-held on live rewrites). */
+export const QUICK_REPLIES_ATTRIBUTE = 'data-quick-replies';
+/** Stable key stamped on top-level Markdown blocks of a revise-latest Bot row. */
+export const REV_BLOCK_KEY_ATTRIBUTE = 'data-rev-block-key';
+/** Marks the pale mint wash behind newly rewritten paragraphs. */
+export const REWRITE_WASH_ATTRIBUTE = 'data-rewrite-wash';
+/** Marks the inert ghost container of a live rewrite or withdrawal swap. */
+export const REWRITE_GHOST_ATTRIBUTE = 'data-rewrite-ghost';
+/** Fallback button safety-hold duration (ms) when CSS motion tokens are absent (jsdom). */
+export const REWRITE_BUTTON_HOLD_FALLBACK_MS = 530;
+/** Duration (ms) of the pale mint wash behind newly rewritten paragraphs (matches `.msg-highlight`). */
+export const REWRITE_WASH_MS = 3000;
 
 /** Mounted `[data-transcript-reveal]` elements registered by ref so `capture` /
  *  `afterCommit` avoid walking the entire transcript DOM via `querySelectorAll`
@@ -170,17 +187,27 @@ function glideOffset(column: HTMLElement): number {
 }
 
 /** The column glides from `dy` px off its place back to it; one already gliding goes on from where it is. */
-function glide(column: HTMLElement, dy: number, tokens: Tokens) {
+function glide(
+  column: HTMLElement,
+  dy: number,
+  tokens: Tokens,
+  options?: { timing?: MotionTiming; delay?: number },
+): Animation | null {
   const running = column.getAnimations().find((animation) => animation.id === GLIDE);
   const from = dy + (running ? glideOffset(column) : 0);
   running?.cancel();
-  if (Math.abs(from) < 0.5) return;
-  const timing = from < 0 ? tokens.glideDown : tokens.glideUp;
+  if (Math.abs(from) < 0.5) return null;
+  const timing = options?.timing ?? (from < 0 ? tokens.glideDown : tokens.glideUp);
+  const delay = options?.delay ?? 0;
   column.style.willChange = 'transform';
-  const animation = column.animate([{ transform: `translateY(${from}px)` }, { transform: 'translateY(0px)' }], timing);
+  const animation = column.animate(
+    [{ transform: `translateY(${from}px)` }, { transform: 'translateY(0px)' }],
+    { ...timing, delay, fill: delay > 0 ? 'backwards' : 'none' },
+  );
   animation.id = GLIDE;
   trackActiveMotion(column, animation);
   void animation.finished.then(() => { column.style.willChange = ''; }, () => {});
+  return animation;
 }
 
 /** One element's entrance: a transform on the content spring and a fade, optionally a beat late. */
@@ -1120,16 +1147,43 @@ function bodyOf(row: HTMLElement): HTMLElement[] {
   return body;
 }
 
+const GHOST_STRIP_MARKS = [
+  'data-message-id',
+  'data-transcript-row',
+  'data-harness-group',
+  'data-harness-members',
+  WORKING_ATTRIBUTE,
+  HEAD_ATTRIBUTE,
+  ITEM_KEY_ATTRIBUTE,
+  ITEM_FOR_ATTRIBUTE,
+  SIDE_ATTRIBUTE,
+  REVISION_ATTRIBUTE,
+  QUICK_REPLIES_ATTRIBUTE,
+  'data-quick-replies-held',
+  REV_BLOCK_KEY_ATTRIBUTE,
+  'data-message-bubble',
+  'data-message-withdrawn',
+  'data-since-line',
+  'data-head-stamp',
+  'data-revision-end-sentinel',
+  REWRITE_WASH_ATTRIBUTE,
+  'id',
+];
+
+function stripGhostMarks(root: HTMLElement): void {
+  const selector = GHOST_STRIP_MARKS.map((mark) => `[${mark}]`).join(', ');
+  for (const el of [root, ...root.querySelectorAll<HTMLElement>(selector)]) {
+    for (const mark of GHOST_STRIP_MARKS) el.removeAttribute(mark);
+  }
+  root.setAttribute('aria-hidden', 'true');
+  root.inert = true;
+}
+
 /** A copy of what left, where it was, for the moment it takes to leave. */
 function ghostOf(column: HTMLElement, departure: Placed): HTMLElement {
   const ghost = departure.node.cloneNode(true) as HTMLElement;
   // A copy is nothing the transcript or its scroller may take for an item.
-  const marks = ['data-message-id', 'data-transcript-row', 'data-harness-group', 'data-harness-members', WORKING_ATTRIBUTE, HEAD_ATTRIBUTE, ITEM_KEY_ATTRIBUTE, ITEM_FOR_ATTRIBUTE, SIDE_ATTRIBUTE, 'id'];
-  for (const el of [ghost, ...ghost.querySelectorAll<HTMLElement>(marks.map((mark) => `[${mark}]`).join(', '))]) {
-    for (const mark of marks) el.removeAttribute(mark);
-  }
-  ghost.setAttribute('aria-hidden', 'true');
-  ghost.inert = true;
+  stripGhostMarks(ghost);
   Object.assign(ghost.style, {
     position: 'absolute',
     top: `${departure.top}px`,
@@ -1140,6 +1194,134 @@ function ghostOf(column: HTMLElement, departure: Placed): HTMLElement {
   });
   column.append(ghost);
   return ghost;
+}
+
+/**
+ * Pale mint wash behind newly rewritten paragraphs (3 s, ease-out, opacity only,
+ * matching `.msg-highlight`). Kept in one place for both normal and reduced motion
+ * so striking its call removes the wash everywhere.
+ */
+function applyRewriteWash(
+  block: HTMLElement,
+  delay: number,
+  animations: Animation[],
+  cleanups: Array<() => void>,
+): void {
+  if (block.tagName === 'HR') return;
+  const prevPos = block.style.position;
+  const prevIso = block.style.isolation;
+  block.style.position = 'relative';
+  block.style.isolation = 'isolate';
+  const wash = document.createElement('span');
+  wash.setAttribute(REWRITE_WASH_ATTRIBUTE, '');
+  wash.setAttribute('aria-hidden', 'true');
+  wash.className = 'pointer-events-none absolute -inset-x-1.5 -inset-y-0.5 -z-10 rounded-md bg-mint-soft';
+  block.prepend(wash);
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    wash.remove();
+    block.style.position = prevPos;
+    block.style.isolation = prevIso;
+  };
+  if (!canAnimate(wash)) {
+    const timer = window.setTimeout(cleanup, delay + REWRITE_WASH_MS);
+    cleanups.push(() => {
+      clearTimeout(timer);
+      cleanup();
+    });
+    return;
+  }
+  const anim = wash.animate(
+    [{ opacity: 1 }, { opacity: 0 }],
+    { duration: REWRITE_WASH_MS, easing: 'ease-out', delay, fill: 'both' },
+  );
+  animations.push(anim);
+  cleanups.push(cleanup);
+  void anim.finished.then(cleanup, cleanup);
+}
+
+type CapturedBlock = {
+  key: string;
+  top: number;
+  bottom: number;
+  left: number;
+  width: number;
+  clone: HTMLElement;
+};
+
+type CapturedBox = {
+  top: number;
+  bottom: number;
+  left: number;
+  width: number;
+  fontSize?: string;
+  clone: HTMLElement;
+};
+
+type RewriteBeforeSnapshot = {
+  id: string;
+  revision: number;
+  withdrawn: boolean;
+  onScreen: boolean;
+  pinned: boolean;
+  rowTop: number;
+  rowBottom: number;
+  bubble: CapturedBox | null;
+  blocks: CapturedBlock[];
+  buttons: CapturedBox | null;
+  headStampText: string | null;
+  sinceTop: number | null;
+  timeTop: number | null;
+};
+
+type ActiveRewriteSwap = {
+  gen: number;
+  ghost: HTMLElement | null;
+  swapAnims: Animation[];
+  washAnims: Animation[];
+  cleanups: Array<() => void>;
+};
+
+type ActiveButtonHold = {
+  gen: number;
+  timer: number;
+  animateIn: boolean;
+};
+
+function isRowOnScreen(rowEl: Element, scrollEl: Element): boolean {
+  const view = scrollEl.getBoundingClientRect();
+  const box = rowEl.getBoundingClientRect();
+  // In jsdom without mocked layout geometry, both rects are 0x0; treat mounted non-offloaded rows as on screen.
+  if (view.height === 0 && view.width === 0 && box.height === 0 && box.width === 0) return true;
+  return isElementPartlyInScrollViewport(rowEl, scrollEl);
+}
+
+function captureBox(column: HTMLElement, colLeft: number, el: HTMLElement): CapturedBox {
+  const span = layoutBox(column, el);
+  const rect = el.getBoundingClientRect();
+  return {
+    top: span.top,
+    bottom: span.bottom,
+    left: rect.left - colLeft,
+    width: rect.width,
+    fontSize: el.style.fontSize || undefined,
+    clone: el.cloneNode(true) as HTMLElement,
+  };
+}
+
+function placeGhostPart(container: HTMLElement, node: HTMLElement, box: { top: number; left: number; width: number }) {
+  stripGhostMarks(node);
+  Object.assign(node.style, {
+    position: 'absolute',
+    top: `${box.top}px`,
+    left: `${box.left}px`,
+    width: `${box.width}px`,
+    margin: '0',
+    pointerEvents: 'none',
+  });
+  container.append(node);
 }
 
 /** `bodyOnly`: the working bubble hands its head to the reply that takes its place; only its body leaves. */
@@ -1176,11 +1358,19 @@ export function useTranscriptMotion({
   columnRef,
   pinnedRef,
   sessionId,
+  reviseLatestEnabled = false,
+  surfaceVisible = true,
+  getPendingLiveRevisions,
+  onButtonsHoldChange,
 }: {
   scrollRef: React.RefObject<HTMLElement | null>;
   columnRef: React.RefObject<HTMLElement | null>;
   pinnedRef: React.RefObject<boolean>;
   sessionId: string;
+  reviseLatestEnabled?: boolean;
+  surfaceVisible?: boolean;
+  getPendingLiveRevisions?: () => ReadonlyMap<string, number>;
+  onButtonsHoldChange?: (messageId: string, held: boolean) => void;
 }) {
   // While the reader followed the tail: the last settled row, and where it was on screen just before
   // this commit changed the document (a running glide included, which a new one continues from).
@@ -1203,6 +1393,88 @@ export function useTranscriptMotion({
   const opening = useRef<Opening | null>(null);
   const shownClosing = useRef(new Set<Element>());
   const loading = useRef(new Map<HTMLElement, number>());
+  // Live-revision swap state (revise_latest).
+  const beforeRevisions = useRef<Map<string, RewriteBeforeSnapshot>>(new Map());
+  const activeSwaps = useRef<Map<string, ActiveRewriteSwap>>(new Map());
+  const activeButtonHolds = useRef<Map<string, ActiveButtonHold>>(new Map());
+  const swapGenRef = useRef(0);
+  const surfaceVisibleRef = useLatestRef(surfaceVisible);
+  const onButtonsHoldChangeRef = useLatestRef(onButtonsHoldChange);
+
+  const cancelSwapVisuals = useCallback((id: string) => {
+    const swap = activeSwaps.current.get(id);
+    if (!swap) return;
+    activeSwaps.current.delete(id);
+    for (const anim of swap.swapAnims) anim.cancel();
+    for (const anim of swap.washAnims) anim.cancel();
+    swap.ghost?.remove();
+    for (const fn of swap.cleanups) fn();
+  }, []);
+
+  const releaseButtonHold = useCallback(
+    (id: string, options?: { sync?: boolean; animateIn?: boolean }) => {
+      const hold = activeButtonHolds.current.get(id);
+      if (!hold) return;
+      activeButtonHolds.current.delete(id);
+      clearTimeout(hold.timer);
+      const notify = () => onButtonsHoldChangeRef.current?.(id, false);
+      if (options?.sync) {
+        flushSync(notify);
+      } else {
+        notify();
+      }
+      if (options?.animateIn && hold.animateIn) {
+        const column = columnRef.current;
+        const qr = column?.querySelector<HTMLElement>(
+          `[data-message-id="${CSS.escape(id)}"] [${QUICK_REPLIES_ATTRIBUTE}]`,
+        );
+        if (qr && canAnimate(qr)) {
+          const tokens = readTokens();
+          qr.animate([{ opacity: 0 }, { opacity: 1 }], { ...tokens.fadeInFast, fill: 'backwards' });
+        }
+      }
+    },
+    [columnRef],
+  );
+
+  const releaseAllRewriteState = useCallback(
+    (sync = false) => {
+      for (const id of [...activeSwaps.current.keys()]) cancelSwapVisuals(id);
+      for (const id of [...activeButtonHolds.current.keys()]) {
+        releaseButtonHold(id, { sync, animateIn: false });
+      }
+    },
+    [cancelSwapVisuals, releaseButtonHold],
+  );
+
+  const isButtonsHeld = useCallback((messageId: string): boolean => activeButtonHolds.current.has(messageId), []);
+
+  // Release all holds & swaps when the session changes, the surface hides, or the page becomes hidden.
+  useEffect(() => {
+    return () => {
+      for (const id of [...activeSwaps.current.keys()]) cancelSwapVisuals(id);
+      for (const [id, hold] of [...activeButtonHolds.current.entries()]) {
+        activeButtonHolds.current.delete(id);
+        clearTimeout(hold.timer);
+      }
+    };
+  }, [sessionId, cancelSwapVisuals]);
+
+  useEffect(() => {
+    if (!surfaceVisible) releaseAllRewriteState(false);
+  }, [surfaceVisible, releaseAllRewriteState]);
+
+  useEffect(() => {
+    if (!reviseLatestEnabled) {
+      releaseAllRewriteState(false);
+      return undefined;
+    }
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') releaseAllRewriteState(true);
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, [reviseLatestEnabled, releaseAllRewriteState]);
 
   /** Call with the target of every click in the transcript: a tap that opens a disclosure control
    *  (anything with `aria-expanded="false"`) inside an item marks what the next commit opens there as
@@ -1250,7 +1522,50 @@ export function useTranscriptMotion({
         }
       }
     }
-  }, [scrollRef, columnRef, pinnedRef, sessionId]);
+    // Live-revision pre-commit snapshots (zero work when no live revision is pending).
+    beforeRevisions.current = new Map();
+    const pendingLiveRevs = reviseLatestEnabled ? getPendingLiveRevisions?.() : undefined;
+    if (el && column && pendingLiveRevs && pendingLiveRevs.size > 0) {
+      const colLeft = column.getBoundingClientRect().left;
+      for (const [id, nextRev] of pendingLiveRevs) {
+        const rowEl = column.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(id)}"]`);
+        if (!rowEl || rowEl.querySelector('[data-offloaded-body]')) continue;
+        const prevRev = Number(rowEl.dataset.messageRevision);
+        if (!Number.isFinite(prevRev) || nextRev <= prevRev) continue;
+        const rowSpan = layoutBox(column, rowEl);
+        const bubbleEl = rowEl.querySelector<HTMLElement>('[data-message-bubble]');
+        const mdEl = bubbleEl?.querySelector<HTMLElement>('.vr-markdown') ?? null;
+        const blocks: CapturedBlock[] = [];
+        if (mdEl) {
+          for (const child of Array.from(mdEl.children)) {
+            if (!(child instanceof HTMLElement)) continue;
+            const key = child.dataset.revBlockKey;
+            if (!key) continue;
+            const box = captureBox(column, colLeft, child);
+            blocks.push({ key, top: box.top, bottom: box.bottom, left: box.left, width: box.width, clone: box.clone });
+          }
+        }
+        const buttonsEl = rowEl.querySelector<HTMLElement>(`[${QUICK_REPLIES_ATTRIBUTE}]`);
+        const sinceEl = rowEl.querySelector<HTMLElement>('[data-since-line]');
+        const timeEl = rowEl.querySelector<HTMLElement>('[data-message-time]');
+        beforeRevisions.current.set(id, {
+          id,
+          revision: prevRev,
+          withdrawn: rowEl.querySelector('[data-message-withdrawn]') !== null,
+          onScreen: isRowOnScreen(rowEl, el),
+          pinned: pinnedRef.current === true,
+          rowTop: rowSpan.top,
+          rowBottom: rowSpan.bottom,
+          bubble: bubbleEl ? captureBox(column, colLeft, bubbleEl) : null,
+          blocks,
+          buttons: buttonsEl ? captureBox(column, colLeft, buttonsEl) : null,
+          headStampText: rowEl.querySelector('[data-head-stamp]')?.textContent ?? null,
+          sinceTop: sinceEl ? layoutBox(column, sinceEl).top : null,
+          timeTop: timeEl ? layoutBox(column, timeEl).top : null,
+        });
+      }
+    }
+  }, [scrollRef, columnRef, pinnedRef, sessionId, reviseLatestEnabled, getPendingLiveRevisions]);
 
   const depart = useCallback((node: HTMLElement, kind: DepartureKind) => {
     // The body's offsets are in the same box as the row's (the column) only if nothing between is positioned.
@@ -1261,12 +1576,15 @@ export function useTranscriptMotion({
     departures.current.push({ node, kind, top: node.offsetTop, left: node.offsetLeft, width: node.offsetWidth, body });
   }, []);
 
-  const afterCommit = useCallback((isLive: (id: string) => boolean, still: boolean) => {
+  const afterCommit = useCallback(
+    (isLive: (id: string) => boolean, still: boolean, isLiveRevision?: (id: string, revision: number) => boolean) => {
     const el = scrollRef.current;
     const column = columnRef.current;
     const items = column ? Array.from(column.children).filter(isItem) : [];
     const previous = seen.current;
     seen.current = { session: sessionId, rows: new Set(items) };
+    const capturedRevisions = beforeRevisions.current;
+    beforeRevisions.current = new Map();
     // What a disclosure opens that the transcript had not shown before this commit.
     // Collect active `[data-transcript-reveal]` nodes from our lightweight ref
     // registry, previously seen reveals, direct column items (Harness collapse
@@ -1327,7 +1645,320 @@ export function useTranscriptMotion({
     const snapshot = before.current;
     before.current = null;
     // A new session, the first commit, or nothing to move in.
-    if (!el || !column || !previous || previous.session !== sessionId || still || !canAnimate(column)) return;
+    if (!el || !column || !previous || previous.session !== sessionId || still) return;
+
+    const reduced = prefersReducedMotion();
+    const now = performance.now();
+    const moved = snapshot && snapshot.session === sessionId && snapshot.row.parentElement === column
+      ? snapshot.top - snapshot.row.getBoundingClientRect().top
+      : 0;
+    glides.current = glides.current.filter((at) => now - at < BURST_WINDOW_MS);
+    const burst = glides.current.length >= BURST_GLIDES;
+    const viewportBottom = () => el.getBoundingClientRect().bottom;
+
+    // ----- Live-revision swap & button safety hold (revise_latest) -----
+    // Runs before `!canAnimate(column)` so the safety button hold still engages in
+    // environments without Web Animations (e.g. jsdom unit tests).
+    let liveRewriteHandledGlide = false;
+    if (reviseLatestEnabled && capturedRevisions.size > 0 && isLiveRevision) {
+      const pageVisible =
+        surfaceVisibleRef.current &&
+        (typeof document === 'undefined' || document.visibilityState !== 'hidden');
+      const tokens = readTokens();
+      const clearAt =
+        tokens.fadeOutInstant.duration > 0
+          ? timeToProgress(tokens.fadeOutInstant, HANDOFF_PROGRESS)
+          : 90;
+      const holdMs =
+        tokens.discloseOpen.duration > 0
+          ? clearAt + tokens.discloseOpen.duration
+          : REWRITE_BUTTON_HOLD_FALLBACK_MS;
+
+      for (const [id, snap] of capturedRevisions) {
+        const rowEl = column.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(id)}"]`);
+        if (!rowEl || rowEl.querySelector('[data-offloaded-body]')) continue;
+        const afterRev = Number(rowEl.dataset.messageRevision);
+        if (!Number.isFinite(afterRev) || afterRev <= snap.revision) continue;
+        if (!isLiveRevision(id, afterRev)) continue;
+
+        // Second rewrite during a swap: cancel previous visuals/ghost (one copy at most) and restart hold.
+        cancelSwapVisuals(id);
+        const prevHold = activeButtonHolds.current.get(id);
+        if (prevHold) {
+          activeButtonHolds.current.delete(id);
+          clearTimeout(prevHold.timer);
+        }
+
+        // Hidden page or row off screen: hold nothing and animate nothing.
+        if (!pageVisible || !snap.onScreen) {
+          if (prevHold) onButtonsHoldChangeRef.current?.(id, false);
+          continue;
+        }
+
+        const gen = ++swapGenRef.current;
+        const afterWithdrawn = rowEl.querySelector('[data-message-withdrawn]') !== null;
+        const afterBubbleEl = rowEl.querySelector<HTMLElement>('[data-message-bubble]');
+        const afterButtonsEl = rowEl.querySelector<HTMLElement>(`[${QUICK_REPLIES_ATTRIBUTE}]`);
+        const fullMotion = !reduced && snap.pinned && !burst && canAnimate(column);
+        const reducedMotionPinned = reduced && snap.pinned;
+
+        // 1) Withdrawal
+        if (afterWithdrawn) {
+          if (prevHold) onButtonsHoldChangeRef.current?.(id, false);
+          if (!fullMotion) continue;
+
+          const swapAnims: Animation[] = [];
+          const cleanups: Array<() => void> = [];
+          let ghost: HTMLElement | null = null;
+          if (snap.bubble || snap.buttons) {
+            ghost = document.createElement('div');
+            ghost.setAttribute(REWRITE_GHOST_ATTRIBUTE, id);
+            ghost.setAttribute('aria-hidden', 'true');
+            ghost.inert = true;
+            Object.assign(ghost.style, { position: 'absolute', inset: '0', pointerEvents: 'none' });
+            if (snap.bubble) placeGhostPart(ghost, snap.bubble.clone, snap.bubble);
+            if (snap.buttons) placeGhostPart(ghost, snap.buttons.clone, snap.buttons);
+            column.append(ghost);
+            const fadeOut = ghost.animate([{ opacity: 1 }, { opacity: 0 }], {
+              ...tokens.fadeOutInstant,
+              fill: 'forwards',
+            });
+            swapAnims.push(fadeOut);
+            const g = ghost;
+            void fadeOut.finished.then(() => g.remove(), () => g.remove());
+          }
+          const stampEl = rowEl.querySelector<HTMLElement>('[data-head-stamp]');
+          if (stampEl && canAnimate(stampEl) && stampEl.textContent !== snap.headStampText) {
+            swapAnims.push(
+              stampEl.animate([{ opacity: 0 }, { opacity: 1 }], { ...tokens.fadeInFast, fill: 'backwards' }),
+            );
+          }
+          const afterRowBox = layoutBox(column, rowEl);
+          const deltaRow = (afterRowBox.bottom - afterRowBox.top) - (snap.rowBottom - snap.rowTop);
+          if (moved !== 0 && Math.abs(moved) <= el.clientHeight) {
+            glides.current.push(now);
+            liveRewriteHandledGlide = true;
+            const gAnim = glide(column, moved, tokens, { timing: tokens.discloseClose, delay: clearAt });
+            if (gAnim) swapAnims.push(gAnim);
+          }
+          if (Math.abs(deltaRow) >= 0.5) {
+            for (const below of itemsBelow(rowEl, viewportBottom(), Math.abs(deltaRow))) {
+              if (!canAnimate(below)) continue;
+              const anim = below.animate(
+                [{ transform: `translateY(${-deltaRow}px)` }, { transform: 'translateY(0px)' }],
+                { ...tokens.discloseClose, delay: clearAt, fill: 'backwards' },
+              );
+              trackActiveMotion(column, anim);
+              swapAnims.push(anim);
+            }
+          }
+          activeSwaps.current.set(id, { gen, ghost, swapAnims, washAnims: [], cleanups });
+          continue;
+        }
+
+        // 2) Rewrite with content: button safety hold in every on-screen form (motion, reduced, scrolled up).
+        if (afterButtonsEl) {
+          const timer = window.setTimeout(() => {
+            const currentHold = activeButtonHolds.current.get(id);
+            if (!currentHold || currentHold.gen !== gen) return;
+            releaseButtonHold(id, { sync: true, animateIn: fullMotion });
+          }, holdMs);
+          activeButtonHolds.current.set(id, { gen, timer, animateIn: fullMotion });
+          onButtonsHoldChangeRef.current?.(id, true);
+        } else if (prevHold) {
+          onButtonsHoldChangeRef.current?.(id, false);
+        }
+
+        // Collect block diff (unchanged start/end vs removed old vs added new).
+        const afterMdEl = afterBubbleEl?.querySelector<HTMLElement>('.vr-markdown') ?? null;
+        const afterBlocks: HTMLElement[] = [];
+        if (afterMdEl) {
+          for (const child of Array.from(afterMdEl.children)) {
+            if (child instanceof HTMLElement && child.dataset.revBlockKey) afterBlocks.push(child);
+          }
+        }
+        const beforeKeySet = new Set(snap.blocks.map((b) => b.key));
+        const afterKeySet = new Set(afterBlocks.map((b) => b.dataset.revBlockKey!));
+        const removedOldBlocks = snap.blocks.filter((b) => !afterKeySet.has(b.key));
+        const addedNewBlocks = afterBlocks.filter((b) => !beforeKeySet.has(b.dataset.revBlockKey!));
+        const keptBlocks = afterBlocks.filter((b) => beforeKeySet.has(b.dataset.revBlockKey!));
+
+        // Scrolled up (not pinned): words change in place, no motion, no wash; button hold already armed above.
+        if (!fullMotion && !reducedMotionPinned) continue;
+
+        const swapAnims: Animation[] = [];
+        const washAnims: Animation[] = [];
+        const cleanups: Array<() => void> = [];
+        let ghost: HTMLElement | null = null;
+
+        // Pale mint wash behind changed/new paragraphs (both full motion at `clearAt` and reduced motion at `0`).
+        // Single place so striking this loop removes the wash everywhere.
+        const washDelay = fullMotion ? clearAt : 0;
+        for (const newBlock of addedNewBlocks) {
+          applyRewriteWash(newBlock, washDelay, washAnims, cleanups);
+        }
+
+        if (fullMotion) {
+          const afterRowBox = layoutBox(column, rowEl);
+          const deltaRow = (afterRowBox.bottom - afterRowBox.top) - (snap.rowBottom - snap.rowTop);
+          const glideTiming = deltaRow >= 0 ? tokens.discloseOpen : tokens.discloseClose;
+          const afterBubbleBox = afterBubbleEl ? layoutBox(column, afterBubbleEl) : null;
+          const afterBubbleH = afterBubbleBox ? afterBubbleBox.bottom - afterBubbleBox.top : 0;
+          const beforeBubbleH = snap.bubble ? snap.bubble.bottom - snap.bubble.top : 0;
+
+          // Ghost container for fading old changed paragraphs + old buttons (0 to ~90 ms, instant exit).
+          if (removedOldBlocks.length > 0 || snap.buttons) {
+            ghost = document.createElement('div');
+            ghost.setAttribute(REWRITE_GHOST_ATTRIBUTE, id);
+            ghost.setAttribute('aria-hidden', 'true');
+            ghost.inert = true;
+            Object.assign(ghost.style, { position: 'absolute', inset: '0', pointerEvents: 'none' });
+
+            // When shrinking, show only the shrunk-away lower overhang of the old bubble shell
+            // behind fading old words so fading text never floats outside the smaller bubble
+            // without covering unchanged paragraphs still visible inside `afterBubbleEl`.
+            if (snap.bubble && afterBubbleH < beforeBubbleH - 0.5) {
+              const shell = snap.bubble.clone.cloneNode(true) as HTMLElement;
+              for (const child of Array.from(shell.children)) {
+                if (child instanceof HTMLElement) child.style.visibility = 'hidden';
+              }
+              shell.style.clipPath = `inset(${Math.max(0, afterBubbleH - 2)}px -2px -2px -2px)`;
+              placeGhostPart(ghost, shell, snap.bubble);
+            }
+
+            for (const oldBlock of removedOldBlocks) {
+              const wrap = document.createElement('div');
+              wrap.className = 'vr-markdown vr-markdown--inherit-size';
+              if (snap.bubble?.fontSize) wrap.style.fontSize = snap.bubble.fontSize;
+              oldBlock.clone.style.margin = '0';
+              wrap.append(oldBlock.clone);
+              placeGhostPart(ghost, wrap, oldBlock);
+            }
+            if (snap.buttons) {
+              placeGhostPart(ghost, snap.buttons.clone, snap.buttons);
+            }
+            column.append(ghost);
+            const fadeOut = ghost.animate([{ opacity: 1 }, { opacity: 0 }], {
+              ...tokens.fadeOutInstant,
+              fill: 'forwards',
+            });
+            swapAnims.push(fadeOut);
+            const g = ghost;
+            void fadeOut.finished.then(() => g.remove(), () => g.remove());
+          }
+
+          // Head stamp update (fast, enter).
+          const stampEl = rowEl.querySelector<HTMLElement>('[data-head-stamp]');
+          if (stampEl && canAnimate(stampEl) && stampEl.textContent !== snap.headStampText) {
+            swapAnims.push(
+              stampEl.animate([{ opacity: 0 }, { opacity: 1 }], { ...tokens.fadeInFast, fill: 'backwards' }),
+            );
+          }
+
+          // New changed paragraphs fade in from ~90 ms (base, enter), never overlapping old words.
+          for (const newBlock of addedNewBlocks) {
+            if (!canAnimate(newBlock)) continue;
+            swapAnims.push(
+              newBlock.animate([{ opacity: 0 }, { opacity: 1 }], {
+                ...tokens.fadeInBase,
+                delay: clearAt,
+                fill: 'backwards',
+              }),
+            );
+          }
+
+          // Bubble growth reveal via existing `clip-path: inset(...)` (never animating height).
+          if (afterBubbleEl && canAnimate(afterBubbleEl) && afterBubbleH > beforeBubbleH + 0.5) {
+            const clipFrom = clampBottomInset(afterBubbleH - beforeBubbleH, afterBubbleH);
+            const clipTo = clampBottomInset(-EDGE_PAD, afterBubbleH);
+            const clipAnim = afterBubbleEl.animate(
+              [{ clipPath: clipInset(clipFrom) }, { clipPath: clipInset(clipTo) }],
+              { ...tokens.discloseOpen, delay: clearAt, fill: 'backwards' },
+            );
+            swapAnims.push(clipAnim);
+          }
+
+          // Unchanged end paragraphs (and row footer lines) compensate the glide so they never jump.
+          const beforeByKey = new Map(snap.blocks.map((b) => [b.key, b]));
+          for (const keptEl of keptBlocks) {
+            const prevBlock = beforeByKey.get(keptEl.dataset.revBlockKey!);
+            if (!prevBlock || !canAnimate(keptEl)) continue;
+            const beforeRel = prevBlock.top - snap.rowTop;
+            const afterRel = layoutBox(column, keptEl).top - afterRowBox.top;
+            const dy = beforeRel - afterRel;
+            if (Math.abs(dy) >= 0.5) {
+              const anim = keptEl.animate(
+                [{ transform: `translateY(${dy}px)` }, { transform: 'translateY(0px)' }],
+                { ...glideTiming, delay: clearAt, fill: 'backwards' },
+              );
+              trackActiveMotion(column, anim);
+              swapAnims.push(anim);
+            }
+          }
+          const sinceEl = rowEl.querySelector<HTMLElement>('[data-since-line]');
+          if (sinceEl && snap.sinceTop !== null && canAnimate(sinceEl)) {
+            const dy = (snap.sinceTop - snap.rowTop) - (layoutBox(column, sinceEl).top - afterRowBox.top);
+            if (Math.abs(dy) >= 0.5) {
+              swapAnims.push(
+                sinceEl.animate(
+                  [{ transform: `translateY(${dy}px)` }, { transform: 'translateY(0px)' }],
+                  { ...glideTiming, delay: clearAt, fill: 'backwards' },
+                ),
+              );
+            }
+          }
+          const timeEl = rowEl.querySelector<HTMLElement>('[data-message-time]');
+          if (timeEl && snap.timeTop !== null && canAnimate(timeEl)) {
+            const dy = (snap.timeTop - snap.rowTop) - (layoutBox(column, timeEl).top - afterRowBox.top);
+            if (Math.abs(dy) >= 0.5) {
+              swapAnims.push(
+                timeEl.animate(
+                  [{ transform: `translateY(${dy}px)` }, { transform: 'translateY(0px)' }],
+                  { ...glideTiming, delay: clearAt, fill: 'backwards' },
+                ),
+              );
+            }
+          }
+
+          // Conversation glide (440 open, 350 close, move) starting at ~90 ms.
+          if (moved !== 0 && Math.abs(moved) <= el.clientHeight) {
+            glides.current.push(now);
+            liveRewriteHandledGlide = true;
+            const gAnim = glide(column, moved, tokens, { timing: glideTiming, delay: clearAt });
+            if (gAnim) swapAnims.push(gAnim);
+          }
+          if (Math.abs(deltaRow) >= 0.5) {
+            for (const below of itemsBelow(rowEl, viewportBottom(), Math.abs(deltaRow))) {
+              if (!canAnimate(below)) continue;
+              const anim = below.animate(
+                [{ transform: `translateY(${-deltaRow}px)` }, { transform: 'translateY(0px)' }],
+                { ...glideTiming, delay: clearAt, fill: 'backwards' },
+              );
+              trackActiveMotion(column, anim);
+              swapAnims.push(anim);
+            }
+          }
+
+          // Safety: if any swap animation is cancelled early, immediately clean up and release the button hold.
+          for (const anim of swapAnims) {
+            void anim.finished.catch(() => {
+              if (activeSwaps.current.get(id)?.gen !== gen) return;
+              cancelSwapVisuals(id);
+              const currentHold = activeButtonHolds.current.get(id);
+              if (currentHold && currentHold.gen === gen) {
+                releaseButtonHold(id, { sync: true, animateIn: false });
+              }
+            });
+          }
+        }
+
+        if (swapAnims.length > 0 || washAnims.length > 0 || ghost) {
+          activeSwaps.current.set(id, { gen, ghost, swapAnims, washAnims, cleanups });
+        }
+      }
+    }
+
+    if (!canAnimate(column)) return;
 
     // New in this commit: what came in live enters; what a read brought lands still, and so does the
     // conversation around it.
@@ -1335,17 +1966,20 @@ export function useTranscriptMotion({
     const live = (item: HTMLElement) => isWorking(item) || messageIdsOf(item).some(isLive);
     const entering = arrived.filter(live);
     const read = entering.length < arrived.length;
-    const reduced = prefersReducedMotion();
     const handover = entering.filter((item) => !isWorking(item)).length > MAX_ENTERING;
 
-    // The glide: how far the item the reader saw last moved up on screen, while they followed the tail.
-    const moved = snapshot && snapshot.session === sessionId && snapshot.row.parentElement === column
-      ? snapshot.top - snapshot.row.getBoundingClientRect().top
-      : 0;
-    const now = performance.now();
-    glides.current = glides.current.filter((at) => now - at < BURST_WINDOW_MS);
-    const burst = glides.current.length >= BURST_GLIDES;
-    const shouldGlide = !reduced && !handover && !burst && !read && moved !== 0 && Math.abs(moved) <= el.clientHeight;
+    // Only glide when a live tail item entered or left (a read modifying an existing row's height
+    // lands still; a live rewrite already started its own delayed glide above).
+    const hasLiveTailChange = entering.length > 0 || leaving.length > 0;
+    const shouldGlide =
+      !liveRewriteHandledGlide &&
+      hasLiveTailChange &&
+      !reduced &&
+      !handover &&
+      !burst &&
+      !read &&
+      moved !== 0 &&
+      Math.abs(moved) <= el.clientHeight;
     // What the reader just opened: new content inside the item they tapped, and the items it laid out right
     // under it (a Harness group's members and collapse bar). The layout changed at once and the scroller
     // holds the tapped item where it was; the content unfolds and the rows below make room by transform, so
@@ -1396,7 +2030,6 @@ export function useTranscriptMotion({
     fading.current = fading.current.filter(({ fade }) => fade.playState !== 'finished' && fade.playState !== 'idle');
     const handoff = Math.max(0, ...fading.current.map(({ fade, clearAt }) => clearAt - Number(fade.currentTime ?? 0)));
 
-    const viewportBottom = () => el.getBoundingClientRect().bottom;
     // Runs of nodes one disclosure lays out together (a group's members and collapse bar), or one panel.
     const runsOf = (nodes: HTMLElement[]) => {
       const runs: HTMLElement[][] = [];
@@ -1453,7 +2086,15 @@ export function useTranscriptMotion({
         });
       }
     }
-  }, [columnRef, scrollRef, sessionId]);
+  }, [columnRef, scrollRef, sessionId, reviseLatestEnabled, cancelSwapVisuals, releaseButtonHold]);
 
-  return { capture, depart, afterCommit, noteDisclosure };
+  const releaseButtonsHold = useCallback(
+    (messageId: string) => {
+      cancelSwapVisuals(messageId);
+      releaseButtonHold(messageId, { sync: false, animateIn: false });
+    },
+    [cancelSwapVisuals, releaseButtonHold],
+  );
+
+  return { capture, depart, afterCommit, noteDisclosure, isButtonsHeld, releaseButtonsHold };
 }

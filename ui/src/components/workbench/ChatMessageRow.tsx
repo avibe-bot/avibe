@@ -1,6 +1,6 @@
 import { HealthRequestCard } from '../health/HealthRequest';
 import { readHealthRequest } from '../../lib/healthRequests';
-import { Fragment, memo, useLayoutEffect, useMemo, useRef, type RefObject } from 'react';
+import { Fragment, memo, useEffect, useLayoutEffect, useMemo, useRef, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, useNavigate } from 'react-router-dom';
 import { ArrowLeft, ArrowUpRight, Bell, ChevronDown, Clock, GitFork, Info } from 'lucide-react';
@@ -32,7 +32,7 @@ import { AGENT_BUBBLE, SYSTEM_BUBBLE, USER_BUBBLE } from './chatBubble';
 import { RoleAvatar } from './RoleAvatar';
 import { HARNESS_GROUP_RAIL, HarnessGroup, HarnessGroupCollapse } from './HarnessGroup';
 import { SenderHead } from './SenderHead';
-import { HEAD_ATTRIBUTE, ITEM_KEY_ATTRIBUTE, registerRevealNode, REVEAL_ATTRIBUTE, SIDE_ATTRIBUTE, WORKING_ATTRIBUTE, type DepartureKind } from '../../lib/transcriptMotion';
+import { HEAD_ATTRIBUTE, ITEM_KEY_ATTRIBUTE, registerRevealNode, REVEAL_ATTRIBUTE, REVISION_ATTRIBUTE, SIDE_ATTRIBUTE, WORKING_ATTRIBUTE, type DepartureKind } from '../../lib/transcriptMotion';
 import { useDisclosure } from '../../lib/motion';
 import { CHAT_FIND_ACTIVE_MARK_CLASS, CHAT_FIND_PASSIVE_MARK_CLASS, splitTextForFind } from '../../lib/chatFind';
 import { Button } from '../ui/button';
@@ -265,6 +265,12 @@ export type MessageRowProps = {
   surfaceVisible?: boolean;
   /** True when a user message (kind `'user'`) stands below this row in the loaded transcript; suppresses the since-line while still reporting shown revisions. */
   answeredByLaterUser?: boolean;
+  /** True during the post-rewrite button safety hold (~530 ms) so buttons keep their place and cannot be pressed. */
+  buttonsHeld?: boolean;
+  /** Synchronous check for an active post-rewrite button safety hold (guards against same-tick clicks/Enter). */
+  isButtonsHeld?: (messageId: string) => boolean;
+  /** Cleanup invoked when this row's body unmounts or offloads so an active button hold always ends. */
+  onButtonsHoldUnmount?: (messageId: string) => void;
 };
 
 // Memoized row wrapper that keeps the outer `[data-message-id]` DOM node
@@ -291,6 +297,9 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
   }, [pending, onDepart]);
 
   const row = chatRowKind(message);
+  const reviseLatestEnabled = useReviseLatestEnabled();
+  const rowRevisionAttr =
+    reviseLatestEnabled && row.kind === 'agent' ? revisionOf(message) ?? undefined : undefined;
   const rowClass = (extra: string) => clsx('flex w-full', extra, highlighted && 'msg-highlight', enterClassName);
 
   if (row.kind === 'user') {
@@ -318,7 +327,11 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
 
   if (row.kind !== 'annotation' && row.kind !== 'notify' && row.kind !== 'harness') {
     return (
-      <div data-message-id={message.id} className={rowClass('justify-start')}>
+      <div
+        data-message-id={message.id}
+        {...(rowRevisionAttr !== undefined ? { [REVISION_ATTRIBUTE]: rowRevisionAttr } : {})}
+        className={rowClass('justify-start')}
+      >
         {offloadedHeight != null ? (
           <div
             data-offloaded-body=""
@@ -370,10 +383,20 @@ const MessageRowInner = memo(function MessageRowInner({
   transcriptHydrated = true,
   surfaceVisible = true,
   answeredByLaterUser = false,
+  buttonsHeld = false,
+  isButtonsHeld,
+  onButtonsHoldUnmount,
   omitOuterWrapper,
 }: MessageRowProps & { omitOuterWrapper: boolean }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
+  // Always release any active post-rewrite button hold if this row's body unmounts or offloads.
+  useEffect(() => {
+    const id = message.id;
+    return () => {
+      onButtonsHoldUnmount?.(id);
+    };
+  }, [message.id, onButtonsHoldUnmount]);
   // Read here rather than threaded down as a prop: context reaches through the
   // row's memo, so a personal↔organization change repaints the transcript
   // without the page having to re-create every row's props.
@@ -509,11 +532,13 @@ const MessageRowInner = memo(function MessageRowInner({
         // Archived: keep the record (which options were offered, which was
         // chosen) but lock the group so no click can start a rejected send.
         readOnly={readOnly}
-        onChoose={(choice) =>
-          isAgentRevisionEligible
+        held={buttonsHeld}
+        onChoose={(choice) => {
+          if (buttonsHeld || isButtonsHeld?.(message.id)) return false;
+          return isAgentRevisionEligible
             ? onQuickReply(message.id, choice, revisionOf(message))
-            : onQuickReply(message.id, choice)
-        }
+            : onQuickReply(message.id, choice);
+        }}
       />
     ) : null;
   // Unlike a `$<NAME>` marker in the reply text, attached requests are live
@@ -561,6 +586,7 @@ const MessageRowInner = memo(function MessageRowInner({
       readOnly={readOnly}
       findQuery={findQuery}
       findActiveOccurrence={findActiveOccurrence}
+      stableBlocks={isAgentRevisionEligible}
       className="vr-markdown--inherit-size"
     />
   ) : !resultPresentation.footer && drawsEmptyBodyPlaceholder(row, messageAttachments.length > 0) ? (
@@ -577,6 +603,7 @@ const MessageRowInner = memo(function MessageRowInner({
   // and an opacity transition would keep restyling and painting after each crossing.
   const time = (
     <span
+      data-message-time={isAgentRevisionEligible ? '' : undefined}
       aria-hidden={isWithdrawn || undefined}
       className={clsx(
         'inline-flex max-w-full flex-wrap items-center gap-x-1.5 gap-y-0.5 px-1 font-mono text-[10px] text-muted',

@@ -50,6 +50,7 @@ import { ActivityCard, ActivityChip } from './AgentActivityGroup';
 import { shouldShowRunningCard, type ActivityGroup, type ActivityRow } from '../../lib/agentActivity';
 import { messageAuthorAgent } from './sessionAgentName';
 import { revisionOf, type VisitRevisionTracker } from '../../lib/messageRevision';
+import { useReviseLatestEnabled } from '../../lib/useReviseLatestEnabled';
 import { useModelHubRecovery } from '../../lib/modelHubRecovery';
 import { BotConversationEmpty } from './ChatHeaderAndCompose';
 import { ForkSourceBanner, HarnessGroupItem, MessageRow, ThinkingBubble } from './ChatMessageRow';
@@ -248,6 +249,10 @@ interface TranscriptProps {
   // it here): only such rows enter with motion (lib/transcriptMotion). Without
   // it, every row new to the transcript counts as live.
   isLiveMessage?: (id: string) => boolean;
+  /** True when `(id, revision)` was raised by a live `message.updated` event (never a read). */
+  isLiveRevision?: (id: string, revision: number) => boolean;
+  /** Snapshot of pending live `(messageId -> revision)` raises for pre-commit motion capture. */
+  getPendingLiveRevisions?: () => ReadonlyMap<string, number>;
   // The transcript is known only in part (a chat opened on what its lists say):
   // the rest of it is a skeleton until the live window lands, and the rows that
   // replace it fade in where it was.
@@ -348,6 +353,8 @@ export const Transcript = memo(function Transcript({
   pendingIds = NO_PENDING_ROWS,
   sentRowFollow = 0,
   isLiveMessage = EVERY_ROW_LIVE,
+  isLiveRevision,
+  getPendingLiveRevisions,
   skeleton = false,
   activity: activityProp,
   footer,
@@ -367,6 +374,26 @@ export const Transcript = memo(function Transcript({
 }: TranscriptProps) {
   const { t, i18n } = useTranslation();
   const { instanceKind } = useInstanceAuthorization();
+  const reviseLatestEnabled = useReviseLatestEnabled();
+  const [heldButtons, setHeldButtons] = useState<{ sessionId: string; ids: ReadonlySet<string> }>(() => ({
+    sessionId: session.id,
+    ids: new Set(),
+  }));
+  const heldButtonIds = heldButtons.sessionId === session.id ? heldButtons.ids : NO_PENDING_ROWS;
+  const handleButtonsHoldChange = useCallback(
+    (messageId: string, held: boolean) => {
+      setHeldButtons((prev) => {
+        const base = prev.sessionId === session.id ? prev.ids : NO_PENDING_ROWS;
+        const has = base.has(messageId);
+        if (held === has && prev.sessionId === session.id) return prev;
+        const next = new Set(base);
+        if (held) next.add(messageId);
+        else next.delete(messageId);
+        return { sessionId: session.id, ids: next };
+      });
+    },
+    [session.id],
+  );
   const recovery = useModelHubRecovery(modelRecovery, working);
   // A Bot's empty conversation shows who it is (docs/plans/bots.md D5).
   const { botForSession, displayName: botDisplayName } = useBots();
@@ -578,7 +605,16 @@ export const Transcript = memo(function Transcript({
   // where the conversation was on screen before a commit (BeforeCommit,
   // rendered below), and moves what the commit brought in or took away after the
   // restore, without touching either.
-  const motion = useTranscriptMotion({ scrollRef, columnRef: contentRef, pinnedRef, sessionId: session.id });
+  const motion = useTranscriptMotion({
+    scrollRef,
+    columnRef: contentRef,
+    pinnedRef,
+    sessionId: session.id,
+    reviseLatestEnabled,
+    surfaceVisible,
+    getPendingLiveRevisions,
+    onButtonsHoldChange: handleButtonsHoldChange,
+  });
   const loadOlderRef = useRef(onLoadOlder);
   const reloadLatestRef = useRef(onReloadLatest);
   // Read by the glide to the latest message as it lands: rows that came in
@@ -991,6 +1027,9 @@ export const Transcript = memo(function Transcript({
           transcriptHydrated={unreadHydrated}
           surfaceVisible={(revisionOf(message) ?? 0) > 1 ? surfaceVisible : true}
           answeredByLaterUser={(revisionOf(message) ?? 0) > 1 && index < lastUserMessageIndex}
+          buttonsHeld={heldButtonIds.has(message.id)}
+          isButtonsHeld={reviseLatestEnabled ? motion.isButtonsHeld : undefined}
+          onButtonsHoldUnmount={reviseLatestEnabled ? motion.releaseButtonsHold : undefined}
         />
         {after?.map((group) => renderActivityChip(group))}
       </>
@@ -1983,8 +2022,8 @@ export const Transcript = memo(function Transcript({
   const { afterCommit } = motion;
   const motionStill = Boolean(jumpTarget) || Boolean(unreadJumpTarget) || skeleton || rowHandover !== undefined;
   useLayoutEffect(() => {
-    afterCommit(isLiveMessage, motionStill);
-  }, [contentCommitToken, afterCommit, isLiveMessage, motionStill]);
+    afterCommit(isLiveMessage, motionStill, isLiveRevision);
+  }, [contentCommitToken, afterCommit, isLiveMessage, motionStill, isLiveRevision]);
 
   useLayoutEffect(() => {
     if (!pinnedRef.current) restoreScrollPosition();

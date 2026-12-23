@@ -349,6 +349,21 @@ reduced-motion form.
     live one replaces, an older page. The first row the stream delivers after
     a reconnect is live again. A row is live only while it is shown: one the
     retained window dropped, read back with an older page, lands still.
+  - **Rewriting or withdrawing the latest Bot message** (`revise_latest`): when
+    a live event raises a visible on-screen row's revision while the reader
+    follows the tail, changed paragraphs and the old button block fade out
+    (`instant`, exit, 0–~90 ms); from ~90 ms new paragraphs fade in (`base`,
+    enter) over a 3 s pale mint wash (ease-out, opacity only) as the
+    conversation glides as for a disclosure (`440 ms` open / `350 ms` close,
+    `move`, using `clip-path` and `transform`, never `height`), while unchanged
+    start/end paragraphs keep their DOM nodes and compensate the glide. On
+    withdrawal, words and buttons fade out together and the room closes
+    (`350 ms`, `move`), leaving the head. Any quick-reply buttons on the
+    rewritten row are held non-interactive (place kept) for ~530 ms in every
+    on-screen form (full motion, reduced motion, and scrolled up), then fade in
+    (`fast`, enter) under full motion. Reduced motion swaps words at once with
+    no fade or glide, keeps the 3 s wash on changed paragraphs, and keeps the
+    same ~530 ms button hold; scrolled up neither moves, fades, nor washes.
 - **Opening and closing** what the transcript folds (an execution-process
   chip, a Harness group, a Harness row's body, the running card's full view;
   owner, 2026-11-08, variant D of the disclosure lab at 0.5×): the layout
