@@ -1747,7 +1747,7 @@ jobs:
         shell: pwsh
         run: |
           $env:Path = [System.Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [System.Environment]::GetEnvironmentVariable('Path', 'User')
-          uv run --no-project --python 3.12 --with pytest python -m pytest -v -s tests/test_windows_install_release.py
+          uv run --no-project --python 3.12 --with pytest python -m pytest --noconftest -v -s tests/test_windows_install_release.py
           if ($LASTEXITCODE -ne 0) { throw "Windows installer tests failed" }
 
       # Windows on Arm deliberately remains on its x64 3.12 runtime policy.
