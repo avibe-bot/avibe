@@ -802,7 +802,7 @@ describe('MailExperimentRow — Make a new key', () => {
       return json({ required: true, attempt: null });
     });
 
-    const { container } = await renderExperimental({ lng: 'en' });
+    await renderExperimental({ lng: 'en' });
     const row = (await screen.findByRole('switch', { name: 'Letters between Bots' })).closest('[data-experiment="mail"]') as HTMLElement;
     const toggle = within(row).getByRole('switch', { name: 'Letters between Bots' }) as HTMLButtonElement;
     const newKeyBtn = await within(row).findByRole('button', { name: 'Make a new key' });
