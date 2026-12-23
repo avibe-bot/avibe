@@ -5,14 +5,12 @@
     "sessions": "{{count}} topics"
   },
   "newSession": {
-    "sendUncertain": "The send result is unknown. Your draft is kept here. Open the topic to check before sending again.",
-    "inspectSession": "Open topic",
     "title": "New topic",
     "createFailed": "Couldn't start the topic. Please try again."
   },
   "settings": {
     "notifications": {
-      "sessionsHint": "Replies and failure notices from topics. Turn this off when you only follow your Bots: topics keep working and keep arriving in the Inbox, just quietly."
+      "sessionsHint": "Replies and failure notices from topics. Turn this off when you only follow your Bots: topics keep running and keep arriving in the Inbox, just quietly."
     },
     "shortcuts": {
       "builtIn": {
@@ -203,6 +201,10 @@
         "archived": "Archived conversations are read-only and can't save, edit, or return to restore points. Restore it from the archive, or start a new conversation.",
         "not_vibey": "Restore points are available only for Vibey conversations. Switch to Vibey first."
       }
+    },
+    "find": {
+      "menuAction": "Find in conversation",
+      "placeholder": "Find in conversation"
     }
   },
   "voice": {
@@ -219,25 +221,6 @@
       "unrecoveredDesktopWindows": "The last switch did not finish and could not be undone by itself. Your data and conversations are still here. Quit Avibe from its icon in the system tray and open it again.",
       "unrecoveredReinstall": "The last switch did not finish and could not be undone by itself. Your data and conversations are still here. In a terminal, run the Avibe install script again, then run vibe start, then quit Avibe Desktop and open it again.",
       "unrecoveredReinstallWindows": "The last switch did not finish and could not be undone by itself. Your data and conversations are still here. In PowerShell, run the Avibe install script again, then run vibe start, then quit Avibe from its icon in the system tray and open it again."
-    }
-  },
-  "desktopBootstrap": {
-    "notices": {
-      "takeover_unrecovered_cli": {
-        "why": "The last switch did not finish and could not be undone by itself. Your data and conversations are still here."
-      },
-      "takeover_unrecovered_desktop": {
-        "why": "The last switch did not finish and could not be undone by itself. Your data and conversations are still here."
-      },
-      "takeover_unrecovered_reinstall": {
-        "why": "The last switch did not finish and could not be undone by itself. Your data and conversations are still here."
-      }
-    },
-    "uninstall": {
-      "confirmMessage": "This removes Avibe's private Runtime and privately installed agent backends, then quits the desktop app. External tools and your projects, conversations, and settings under ~/.avibe are preserved."
-    },
-    "updater": {
-      "confirm": "An update is available. Download and install it now? Avibe will restart. Your conversations and settings will be kept."
     }
   },
   "showPages": {
@@ -297,7 +280,8 @@
     },
     "createDialog": {
       "open": "Open a conversation and walk me through",
-      "opening": "Creating conversation…"
+      "opening": "Creating conversation…",
+      "body": "Scheduled tasks and watches come from a conversation with an agent. The agent turns your intent into vibe task add / vibe watch add arguments, so you never have to remember cron syntax."
     },
     "taskPauseReason": {
       "ownerSessionUnavailable": "The conversation that managed this Task is no longer available. Create a replacement Task from an available conversation."

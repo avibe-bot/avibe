@@ -20,6 +20,9 @@ import { DESKTOP_OPEN_SETTINGS_EVENT } from './lib/desktopShell';
 import { DesktopSettingsCommand } from './components/DesktopSettingsCommand';
 import { SettingsOverlayNavigationBoundary } from './components/settings/SettingsOverlayNavigationBoundary';
 import { BOOT_SESSION_MAX_AGE_MS, readBootSession, recordBootSession } from './lib/bootSession';
+import i18n from 'i18next';
+import zhCatalog from './i18n/zh.json';
+import topicListZhCatalog from './i18n/topicList/zh.json';
 import * as topicListCopy from './i18n/topicList';
 
 vi.hoisted(() => {
@@ -1301,18 +1304,20 @@ describe('AuthGuard topicList copy readiness', () => {
     applySpy.mockRestore();
   });
 
-  it('flips list and words together in both directions on live experiments.changed without remounting', async () => {
+  it('keeps a replayed shell provisional until the topicList overlay preload settles', async () => {
     const ownerSession = {
       remote: false as const,
       instance_kind: 'personal' as const,
       instance_role: 'owner' as const,
       capabilities: OWNER_INSTANCE_CAPABILITIES,
     };
-    let mounts = 0;
-    const LiveProbe = () => {
+    // Boot record predates topic_list being enabled.
+    recordBootSession(ownerSession);
+
+    const ProvisionalProbe = () => {
+      const { provisional } = useInstanceAuthorization();
       const on = useTopicListEnabled();
-      useEffect(() => { mounts += 1; }, []);
-      return <div data-testid="live-topic-list">{on ? 'on' : 'off'}</div>;
+      return <div data-testid="replay-probe">{`${provisional ? 'provisional' : 'confirmed'}:${on ? 'on' : 'off'}`}</div>;
     };
 
     let finishPreload!: (ok: boolean) => void;
@@ -1320,6 +1325,68 @@ describe('AuthGuard topicList copy readiness', () => {
       () => new Promise<boolean>((resolve) => { finishPreload = resolve; }),
     );
     const applySpy = vi.spyOn(topicListCopy, 'applyTopicListCopySync').mockImplementation(() => undefined);
+
+    api.getAuthSession.mockResolvedValue({ ...ownerSession, topic_list: true });
+    api.getConfig.mockResolvedValue({ mode: 'v2', setup_state: { needs_setup: false } });
+
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <AuthGuard>
+          <ProvisionalProbe />
+        </AuthGuard>
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => expect(preloadSpy).toHaveBeenCalledTimes(1));
+    // While the overlay preload is pending, the replayed shell must stay provisional
+    // rather than declaring old replayed capabilities confirmed prematurely.
+    expect(screen.getByTestId('replay-probe').textContent).toBe('provisional:off');
+    expect(applySpy).not.toHaveBeenCalled();
+
+    await act(async () => { finishPreload(true); });
+    await waitFor(() => expect(screen.getByTestId('replay-probe').textContent).toBe('confirmed:on'));
+    expect(applySpy).toHaveBeenCalledWith(true);
+
+    preloadSpy.mockRestore();
+    applySpy.mockRestore();
+  });
+
+  it('flips list and words together in one commit in both directions on live experiments.changed without remounting', async () => {
+    const ownerSession = {
+      remote: false as const,
+      instance_kind: 'personal' as const,
+      instance_role: 'owner' as const,
+      capabilities: OWNER_INSTANCE_CAPABILITIES,
+    };
+    if (!i18n.isInitialized) {
+      await i18n.init({
+        lng: 'zh',
+        fallbackLng: false,
+        resources: { zh: { translation: zhCatalog } },
+      });
+    } else {
+      i18n.addResourceBundle('zh', 'translation', zhCatalog, true, true);
+      await i18n.changeLanguage('zh');
+    }
+    topicListCopy.applyTopicListCopySync(false);
+
+    let mounts = 0;
+    const commits: Array<[boolean, string]> = [];
+    const LiveProbe = () => {
+      const on = useTopicListEnabled();
+      const word = i18n.t('workbench.nav.newChat');
+      commits.push([on, word]);
+      useEffect(() => { mounts += 1; }, []);
+      return <div data-testid="live-topic-list">{`${on ? 'on' : 'off'}:${word}`}</div>;
+    };
+
+    let releasePreload!: () => void;
+    const realPreload = topicListCopy.preloadTopicListCopy;
+    const preloadSpy = vi.spyOn(topicListCopy, 'preloadTopicListCopy').mockImplementation(
+      () => new Promise<boolean>((resolve) => {
+        releasePreload = () => { void realPreload().then(resolve); };
+      }),
+    );
 
     api.getAuthSession.mockResolvedValue(ownerSession);
     api.getConfig.mockResolvedValue({ mode: 'v2', setup_state: { needs_setup: false } });
@@ -1332,34 +1399,34 @@ describe('AuthGuard topicList copy readiness', () => {
       </MemoryRouter>,
     );
 
-    expect((await screen.findByTestId('live-topic-list')).textContent).toBe('off');
+    expect((await screen.findByTestId('live-topic-list')).textContent).toBe(`off:${zhCatalog.workbench.nav.newChat}`);
     expect(mounts).toBe(1);
     expect(preloadSpy).not.toHaveBeenCalled();
 
-    // Turn on live: stays 'off' until overlay finishes preloading, then flips together.
-    applySpy.mockClear();
+    // Turn on live: stays off + old word while overlay preloads, then flips both in one commit.
     api.getAuthSession.mockResolvedValue({ ...ownerSession, topic_list: true });
     act(() => { announceExperimentsChanged(); });
 
     await waitFor(() => expect(preloadSpy).toHaveBeenCalledTimes(1));
-    expect(screen.getByTestId('live-topic-list').textContent).toBe('off');
-    expect(applySpy).not.toHaveBeenCalled();
+    expect(screen.getByTestId('live-topic-list').textContent).toBe(`off:${zhCatalog.workbench.nav.newChat}`);
 
-    await act(async () => { finishPreload(true); });
-    await waitFor(() => expect(screen.getByTestId('live-topic-list').textContent).toBe('on'));
-    expect(applySpy).toHaveBeenCalledWith(true);
+    await act(async () => { releasePreload(); });
+    await waitFor(() => expect(screen.getByTestId('live-topic-list').textContent).toBe(`on:${topicListZhCatalog.workbench.nav.newChat}`));
     expect(mounts).toBe(1);
 
-    // Turn back off live: flips back to 'off' together without remounting.
-    applySpy.mockClear();
+    // Turn back off live: flips both off in one commit without remounting.
     api.getAuthSession.mockResolvedValue({ ...ownerSession, topic_list: false });
     act(() => { announceExperimentsChanged(); });
 
-    await waitFor(() => expect(screen.getByTestId('live-topic-list').textContent).toBe('off'));
-    expect(applySpy).toHaveBeenCalledWith(false);
+    await waitFor(() => expect(screen.getByTestId('live-topic-list').textContent).toBe(`off:${zhCatalog.workbench.nav.newChat}`));
     expect(mounts).toBe(1);
 
+    // Zero render commits may ever hold a mixed pair (list on with old word, or list off with new word).
+    for (const [on, word] of commits) {
+      expect(word).toBe(on ? topicListZhCatalog.workbench.nav.newChat : zhCatalog.workbench.nav.newChat);
+    }
+
+    topicListCopy.applyTopicListCopySync(false);
     preloadSpy.mockRestore();
-    applySpy.mockRestore();
   });
 });

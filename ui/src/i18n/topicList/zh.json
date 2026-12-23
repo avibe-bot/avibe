@@ -5,14 +5,14 @@
     "sessions": "{{count}} 个话题"
   },
   "newSession": {
-    "sendUncertain": "发送结果暂时无法确认，草稿已保留。请先打开话题查看，避免重复发送。",
-    "inspectSession": "查看话题",
+    "sendUncertain": "发送结果暂时无法确认，草稿已保留。请先打开对话查看，避免重复发送。",
+    "inspectSession": "查看对话",
     "title": "新建话题",
     "createFailed": "话题创建失败，请重试。"
   },
   "settings": {
     "notifications": {
-      "sessionsHint": "话题的回复和失败提醒。只关心伙伴时把它关掉：话题照常工作、照常进收件箱，只是安静。"
+      "sessionsHint": "话题的回复和失败提醒。只关心伙伴时把它关掉：话题照常进行、照常进收件箱，只是安静。"
     },
     "shortcuts": {
       "builtIn": {
@@ -65,7 +65,7 @@
     "retry_pending_input": "对话已有待处理输入，请先等待处理，避免重复或打乱顺序。",
     "session_send_forbidden": "你没有权限在这个对话里发送消息。",
     "reserved_session": "该对话由 Avibe 管理，只接收工作区通知。",
-    "task_owner_session_unavailable": "这个 Task 的管理对话已不可用。请从可用的对话创建替代 Task。",
+    "task_owner_session_unavailable": "管理这个 Task 的对话已不可用。请在其他对话里重新创建这个 Task。",
     "not_in_list": "这个对话不能移动。",
     "move_project_archived": "这个项目已归档，不能移进去。",
     "move_failed": "没能移过去，请检查网络后再试。"
@@ -128,8 +128,8 @@
     },
     "runDialog": {
       "title": "用此 Agent 开一个话题",
-      "description": "选个项目，在下面新建话题并直接打开。",
-      "open": "开始话题",
+      "description": "选个项目，话题会建在里面并直接打开。",
+      "open": "新建话题",
       "opening": "创建话题中…"
     },
     "graph": {
@@ -238,32 +238,6 @@
       "unrecoveredReinstallWindows": "上次切换没有完成，也没能自动恢复。数据和对话都还在。在 PowerShell 里重新运行 Avibe 安装脚本，再运行 vibe start，然后从系统托盘的 Avibe 图标退出 Avibe，再重新打开。"
     }
   },
-  "desktopBootstrap": {
-    "notices": {
-      "takeover_unrecovered_cli": {
-        "why": "上次切换没有完成，也没能自动恢复。数据和对话都还在。"
-      },
-      "takeover_unrecovered_desktop": {
-        "why": "上次切换没有完成，也没能自动恢复。数据和对话都还在。"
-      },
-      "takeover_unrecovered_reinstall": {
-        "why": "上次切换没有完成，也没能自动恢复。数据和对话都还在。"
-      }
-    },
-    "notifications": {
-      "answer": {
-        "placeholder": "回复这个对话",
-        "stale": "对话已经有了新进展。打开看看再回复。",
-        "gone": "这个对话已经打不开了。"
-      }
-    },
-    "uninstall": {
-      "confirmMessage": "此操作会移除 Avibe 的私有 Runtime 和私有安装的 Agent 后端，然后退出桌面应用。外部工具以及 ~/.avibe 下的项目、对话和设置将被保留。"
-    },
-    "updater": {
-      "confirm": "发现新版本。现在下载并安装吗？应用将重新启动，会保留对话和设置。"
-    }
-  },
   "showPages": {
     "searchPlaceholder": "按标题或对话搜索…",
     "col": {
@@ -307,10 +281,6 @@
       "notificationsPush": "伙伴和话题的消息会推送到这台设备。"
     }
   },
-  "browserExtensionPopup": {
-    "intro": "Agent 在对话里请求，你在要交出的标签页上点一下，它才开始用这个浏览器。",
-    "requestWait": "Agent 在对话里请求后，请在要交出的标签页上打开 Avibe。"
-  },
   "globalPrompts": {
     "tipEffect": "会加在 {{backend}} 所有 agent 系统提示词的最前面，新对话自动生效。"
   },
@@ -341,7 +311,7 @@
       "opening": "创建对话中…"
     },
     "taskPauseReason": {
-      "ownerSessionUnavailable": "管理这个 Task 的对话已不可用。请从可用的对话创建替代 Task。"
+      "ownerSessionUnavailable": "管理这个 Task 的对话已不可用。请在其他对话里重新创建这个 Task。"
     }
   },
   "vaults": {

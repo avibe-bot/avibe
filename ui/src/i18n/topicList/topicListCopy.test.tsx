@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { act, cleanup, render, screen } from '@testing-library/react';
-import { createInstance } from 'i18next';
-import { I18nextProvider, useTranslation } from 'react-i18next';
+import { createInstance, type BackendModule } from 'i18next';
+import { useState } from 'react';
+import { I18nextProvider, initReactI18next, useTranslation } from 'react-i18next';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import en from '../en.json';
@@ -12,6 +13,7 @@ import topicListEn from './en.json';
 import topicListZh from './zh.json';
 import {
   applyTopicListCopySync,
+  isTopicListCopyEnabled,
   preloadTopicListCopy,
   setTopicListCopyEnabled,
   TOPIC_LIST_NS,
@@ -101,9 +103,161 @@ describe('topicList second catalog on the Web UI', () => {
     expect(i18n.exists('errors.not_in_list')).toBe(false);
   });
 
-  it('re-renders mounted React consumers in both directions on live toggle', async () => {
+  it('retries cleanly after a failed overlay read instead of trusting i18next state -1', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    let overlayAttempts = 0;
+    const reads: string[] = [];
+    const backend: BackendModule = {
+      type: 'backend',
+      init() {},
+      read(lng, ns, callback) {
+        reads.push(`${lng}|${ns}`);
+        if (ns === 'translation') {
+          callback(null, lng === 'zh' ? zh : en);
+          return;
+        }
+        if (ns === TOPIC_LIST_NS) {
+          overlayAttempts += 1;
+          if (overlayAttempts === 1) {
+            callback(new Error('transient chunk error'), false);
+            return;
+          }
+          callback(null, lng === 'zh' ? topicListZh : topicListEn);
+          return;
+        }
+        callback(null, {});
+      },
+    };
+
+    const instance = createInstance();
+    await instance.use(backend).init({
+      lng: 'zh',
+      ns: ['translation'],
+      defaultNS: 'translation',
+      fallbackLng: { zh: [], default: ['en'] },
+    });
+
+    // First attempt fails: returns false, stays disabled, shipped words remain.
+    expect(await preloadTopicListCopy(instance)).toBe(false);
+    expect(isTopicListCopyEnabled(instance)).toBe(false);
+    expect(instance.hasResourceBundle('zh', TOPIC_LIST_NS)).toBe(false);
+    expect(instance.t('chat.untitled')).toBe(zh.chat.untitled);
+
+    // Second attempt must force a real retry via reloadResources and succeed.
+    expect(await preloadTopicListCopy(instance)).toBe(true);
+    expect(overlayAttempts).toBe(2);
+    expect(instance.hasResourceBundle('zh', TOPIC_LIST_NS)).toBe(true);
+    applyTopicListCopySync(true, instance);
+    expect(isTopicListCopyEnabled(instance)).toBe(true);
+    expect(instance.t('chat.untitled')).toBe(topicListZh.chat.untitled);
+    warnSpy.mockRestore();
+  });
+
+  it('drops topicList from options.ns on an abandoned preload so later language switches fetch nothing', async () => {
+    const reads: string[] = [];
+    const backend: BackendModule = {
+      type: 'backend',
+      init() {},
+      read(lng, ns, callback) {
+        reads.push(`${lng}|${ns}`);
+        if (ns === 'translation') callback(null, lng === 'zh' ? zh : en);
+        else if (ns === TOPIC_LIST_NS) callback(null, lng === 'zh' ? topicListZh : topicListEn);
+        else callback(null, {});
+      },
+    };
+
+    const instance = createInstance();
+    await instance.use(backend).init({
+      lng: 'zh',
+      ns: ['translation'],
+      defaultNS: 'translation',
+      fallbackLng: { zh: [], default: ['en'] },
+    });
+
+    expect(await preloadTopicListCopy(instance)).toBe(true);
+    // Abandon before activating.
+    applyTopicListCopySync(false, instance);
+    expect(isTopicListCopyEnabled(instance)).toBe(false);
+
+    await instance.changeLanguage('en');
+    expect(reads).not.toContain('en|topicList');
+    expect(instance.t('chat.untitled')).toBe(en.chat.untitled);
+  });
+
+  it('cancels a pending activation when disabled mid-load and handles language switch mid-preload', async () => {
+    let releaseZhOverlay!: () => void;
+    let releaseEnOverlay!: () => void;
+    const backend: BackendModule = {
+      type: 'backend',
+      init() {},
+      read(lng, ns, callback) {
+        if (ns === 'translation') {
+          callback(null, lng === 'zh' ? zh : en);
+          return;
+        }
+        if (ns === TOPIC_LIST_NS) {
+          if (lng === 'zh') {
+            releaseZhOverlay = () => callback(null, topicListZh);
+            return;
+          }
+          releaseEnOverlay = () => callback(null, topicListEn);
+          return;
+        }
+        callback(null, {});
+      },
+    };
+
+    const instance = createInstance();
+    await instance.use(backend).init({
+      lng: 'zh',
+      ns: ['translation'],
+      defaultNS: 'translation',
+      fallbackLng: { zh: [], default: ['en'] },
+    });
+
+    // 1. Disabled while setTopicListCopyEnabled(true) is still awaiting chunk.
+    const enabling = setTopicListCopyEnabled(true, instance);
+    applyTopicListCopySync(false, instance);
+    releaseZhOverlay();
+    await enabling;
+    expect(isTopicListCopyEnabled(instance)).toBe(false);
+    expect(instance.t('chat.untitled')).toBe(zh.chat.untitled);
+
+    // 2. Language switch while enabling: both locales load and the switched locale lands overlaid.
+    const enablingAgain = setTopicListCopyEnabled(true, instance);
+    const switching = instance.changeLanguage('en');
+    releaseEnOverlay();
+    await Promise.all([enablingAgain, switching]);
+    expect(isTopicListCopyEnabled(instance)).toBe(true);
+    expect(instance.language).toBe('en');
+    expect(instance.t('chat.untitled')).toBe(topicListEn.chat.untitled);
+  });
+
+  it('keeps English-only overrides from bleeding into Chinese on static two-language instances (fallbackLng: en)', async () => {
     const instance = createInstance();
     await instance.init({
+      lng: 'zh',
+      fallbackLng: 'en',
+      resources: {
+        en: { translation: en },
+        zh: { translation: zh },
+      },
+    });
+
+    await setTopicListCopyEnabled(true, instance);
+    expect(instance.t('pet.stack.expand', { count: 3, displayCount: '3' })).toBe('展开 3 张卡片');
+    expect(instance.t('settings.backends.testConnectionSubtitle')).toBe(zh.settings.backends.testConnectionSubtitle);
+    expect(instance.t('chat.find.menuAction')).toBe(zh.chat.find.menuAction);
+    expect(instance.t('harness.createDialog.body')).toBe(zh.harness.createDialog.body);
+
+    await instance.changeLanguage('en');
+    expect(instance.t('pet.stack.expand', { count: 3, displayCount: '3' })).toBe('Expand 3 conversation cards');
+    expect(instance.t('chat.find.menuAction')).toBe('Find in conversation');
+  });
+
+  it('flips React list state and words together in one commit with zero mixed renders', async () => {
+    const instance = createInstance();
+    await instance.use(initReactI18next).init({
       lng: 'zh',
       fallbackLng: false,
       resources: {
@@ -112,11 +266,19 @@ describe('topicList second catalog on the Web UI', () => {
       },
     });
 
+    const commits: Array<[boolean, string]> = [];
+    let setEnabled!: (next: boolean) => void;
+
     const Probe = () => {
+      const [on, setOn] = useState(false);
+      setEnabled = setOn;
       const { t } = useTranslation();
+      const label = t('workbench.nav.newChat');
+      commits.push([on, label]);
       return (
         <div>
-          <span data-testid="new-chat">{t('workbench.nav.newChat')}</span>
+          <span data-testid="state">{on ? 'on' : 'off'}</span>
+          <span data-testid="new-chat">{label}</span>
           <span data-testid="vault">{t('vaults.approval.thisSessionOnly')}</span>
         </div>
       );
@@ -132,26 +294,39 @@ describe('topicList second catalog on the Web UI', () => {
     expect(screen.getByTestId('vault').textContent).toBe(zh.vaults.approval.thisSessionOnly);
 
     await preloadTopicListCopy(instance);
-    // Still old words until atomic apply.
     expect(screen.getByTestId('new-chat').textContent).toBe(zh.workbench.nav.newChat);
 
     act(() => {
       applyTopicListCopySync(true, instance);
+      setEnabled(true);
     });
+    expect(screen.getByTestId('state').textContent).toBe('on');
     expect(screen.getByTestId('new-chat').textContent).toBe(topicListZh.workbench.nav.newChat);
     expect(screen.getByTestId('vault').textContent).toBe(topicListZh.vaults.approval.thisSessionOnly);
 
     act(() => {
       applyTopicListCopySync(false, instance);
+      setEnabled(false);
     });
+    expect(screen.getByTestId('state').textContent).toBe('off');
     expect(screen.getByTestId('new-chat').textContent).toBe(zh.workbench.nav.newChat);
     expect(screen.getByTestId('vault').textContent).toBe(zh.vaults.approval.thisSessionOnly);
+
+    // Every committed render must hold a matching pair (never list-on with old words or vice versa).
+    for (const [on, label] of commits) {
+      expect(label).toBe(on ? topicListZh.workbench.nav.newChat : zh.workbench.nav.newChat);
+    }
   });
 });
 
-// First-version catalog audit: with the topicList switch on, no page of the
-// first version may still say 会话 or Session, except the short allowlist below.
-const DEFERRED_PREFIXES = ['settings.experimental.', 'mobileApp.', 'signIn.'] as const;
+// First-version Web UI catalog audit: with the topicList switch on, no page of
+// the first version may still say 会话 or Session, except the short allowlist
+// below and the three explicitly out-of-scope prefixes.
+const OUT_OF_SCOPE_PREFIXES: Record<string, string> = {
+  'settings.experimental.': 'deferred experimental pages (0 refs outside components/settings/experimental/)',
+  'desktopBootstrap.': 'standalone desktop bootstrap bundles shipped copy directly and does not read the Web UI overlay',
+  'browserExtensionPopup.': 'standalone browser extension popup bundles shipped copy directly and does not read the Web UI overlay',
+};
 
 const ALLOWED_SESSION_WORDING: Record<string, string> = {
   // macOS / Windows OS login & desktop GUI sessions (not Avibe chats)
@@ -200,10 +375,11 @@ const flattenLeaves = (node: Record<string, unknown>, prefix = ''): [string, str
     return typeof value === 'string' ? [[path, value]] : [];
   });
 
-const isDeferredKey = (key: string): boolean => DEFERRED_PREFIXES.some((prefix) => key.startsWith(prefix));
+const isOutOfScopeKey = (key: string): boolean =>
+  Object.keys(OUT_OF_SCOPE_PREFIXES).some((prefix) => key.startsWith(prefix));
 
 describe('first-version catalog has no leftover 会话 / Session when the switch is on', () => {
-  it('clears 会话 and Session across every non-deferred key in both zh and en except ALLOWED_SESSION_WORDING', async () => {
+  it('clears 会话 and Session across every non-deferred Web UI key in both zh and en except ALLOWED_SESSION_WORDING', async () => {
     const instance = createInstance();
     await instance.init({
       lng: 'zh',
@@ -224,7 +400,7 @@ describe('first-version catalog has no leftover 会话 / Session when the switch
     ] as const) {
       await instance.changeLanguage(lng);
       for (const [key] of flattenLeaves(base)) {
-        if (isDeferredKey(key)) continue;
+        if (isOutOfScopeKey(key)) continue;
         const resolved = instance.t(key, {
           count: key.endsWith('_one') ? 1 : 2,
           defaultValue: '',
