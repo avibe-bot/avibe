@@ -215,6 +215,8 @@ def reserve(conn: Connection, turn: Row, inputs: list[Row], cut: Row) -> str | N
                               dedupe_key=f"quota:{sid}", history=event)
     quota_callers.transfer(conn, owner, runs, cut)
     store.park_outage_action_delivery(conn, owner["id"], route, state=owner["state"])
+    store.record_quota_distance(conn, route, cut, trial=store.is_outage_trial(accepted[0], turn["id"]),
+                                person=any(p["author"] == "user" for p in payloads))
     return owner["id"]
 
 

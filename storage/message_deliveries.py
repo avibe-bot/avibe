@@ -2972,6 +2972,7 @@ def record_outage_route_success(conn: Connection, route: tuple[str, str], observ
     if pending is None:
         return False
     value_json, info = pending
+    info.pop("quota_pace", None)
     written = conn.execute(update(state_meta).where(
         state_meta.c.key == key, state_meta.c.value_json == value_json,
     ).values(value_json=_canonical_json({**info, "verified": True}), updated_at=observed_at))
@@ -2984,11 +2985,62 @@ def mark_outage_route_waiting(conn: Connection, route: tuple[str, str]) -> str:
     prior = outage_route_state(conn, route)
     episode = str((prior.get("episode") if not prior.get("closed") else None) or uuid.uuid4().hex)
     retained = prior.get("retained") if prior.get("episode") == episode else None
-    values = {"value_json": _canonical_json({"generation": uuid.uuid4().hex, "episode": episode, "retained": retained or {}}),
-              "updated_at": turn_now_iso()}
+    state = {"generation": uuid.uuid4().hex, "episode": episode, "retained": retained or {}}
+    if "quota_pace" in prior and not prior.get("verified"):
+        state["quota_pace"] = prior["quota_pace"]
+    values = {"value_json": _canonical_json(state), "updated_at": turn_now_iso()}
     statement = sqlite_insert(state_meta).values(key=_outage_success_key(route), **values)
     conn.execute(statement.on_conflict_do_update(index_elements=[state_meta.c.key], set_=values))
     return episode
+
+
+def _quota_distance(state: dict[str, Any], now: datetime) -> tuple[int, float]:
+    pace = state.get("quota_pace")
+    if state.get("verified") or not isinstance(pace, dict):
+        return 0, 0.0
+    try:
+        minutes = pace["minutes"]
+        remaining = (_utc_instant(pace["next"]) - now).total_seconds()
+        if type(minutes) is int and minutes in (5, 10, 20, 30) and remaining <= 1800:
+            return minutes, remaining
+    except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
+        pass
+    return 0, 0.0
+
+
+def quota_trial_deferred(conn: Connection, route: tuple[str, str]) -> bool:
+    """Optional extra gate on a quota trial only. Never change Hub/source admission."""
+    from storage.message_revisions import rollback_guard
+
+    lost_write = rollback_guard(conn)
+    try:
+        return _quota_distance(outage_route_state(conn, route), _utc_instant(turn_now_iso()))[1] > 0
+    except Exception:
+        if lost_write():
+            raise
+        logging.getLogger(__name__).warning("Quota trial distance unavailable")
+        return False
+
+
+def record_quota_distance(conn: Connection, route: tuple[str, str], cut: dict[str, Any], *, trial: bool,
+                          person: bool) -> None:
+    """One streak per backend/model. Joining a queue is not a provider attempt."""
+    try:
+        with optional_step(conn):
+            state = outage_route_state(conn, route)
+            now = _utc_instant(cut["at"])
+            prior, _ = _quota_distance(state, now)
+            if cut.get("reset_at"):
+                state.pop("quota_pace", None)
+            elif trial or person or not prior:
+                minutes = min(30, 2 * prior) if trial and prior and not person else 5
+                state["quota_pace"] = {"minutes": minutes, "next": (now + timedelta(minutes=minutes)).isoformat()}
+            else:
+                return
+            conn.execute(update(state_meta).where(state_meta.c.key == _outage_success_key(route)).values(
+                value_json=_canonical_json(state)))
+    except StepFailed:
+        logging.getLogger(__name__).warning("Quota trial distance not recorded for Turn=%s", cut["turn_id"])
 
 
 def record_outage_retained_runs(conn: Connection, route: tuple[str, str], episode: str, by_caller: dict[str, list[str]]) -> None:

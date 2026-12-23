@@ -11750,6 +11750,8 @@ class SessionTurnManager:
                 or delivery_store.outage_route(conn, head) != route):
                 return None
             verified = delivery_store.has_verified_outage_recovery(conn, head, route)
+            if not verified and delivery_store.is_quota_row(head) and delivery_store.quota_trial_deferred(conn, route):
+                return None
             if delivery_store.outage_trial_slots(conn, route, verified=verified):
                 return None
             if delivery_store.requires_explicit_start_retry(head) or not delivery_store.is_session_outage_head(conn, head):
@@ -11830,6 +11832,15 @@ class SessionTurnManager:
         if not await hub.route_eligible_for_held_trial(*route):
             return False
         generation, candidates = await self._run_off_loop(partial(self._outage_candidates, route))
+        # The shared FIFO still chooses the trial. Never sleep on the writer or
+        # make a person (or another class of outage) wait for quota spacing.
+        if candidates and delivery_store.is_quota_row(candidates[0]):
+            def deferred():
+                with self._sqlite_engine().connect() as conn:
+                    return delivery_store.quota_trial_deferred(conn, route)
+
+            if await self._run_off_loop(deferred):
+                return False
         binding_cache = {observation.session_id: True}
         for candidate in candidates:
             sid = str(candidate["session_id"])

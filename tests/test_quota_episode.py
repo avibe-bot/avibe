@@ -11,6 +11,7 @@ from core import message_mirror, web_push_notifications as push
 from core.backend_failure import emit_backend_failure
 from core.bots import BotService
 from core.handlers.model_hub.provenance import QuotaCutFacts
+from core.agent_core.messages import TextBlock, UserMessage
 from core.session_turns import DeliveryRequest, SessionTurnManager
 from storage.agent_transcript import SQLiteTranscriptStore
 from storage import message_deliveries as store, messages_service, quota_continuations as quota
@@ -250,3 +251,26 @@ async def test_settlement_before_mirror_joins_the_same_receipt(episode):
             assert rows[-1]["content"]["quota_continuation"]["cut_turn_id"] == tid
             assert messages_service.session_unread_summary(conn, sid)["unread_count"] == 1
     assert [p["message_id"] for p in asks] == [rows[-1]["id"]]
+
+
+@pytest.mark.asyncio
+async def test_vibey_reloads_only_newest_continuation_without_rewriting_inputs(episode):
+    engine, _ = episode
+    sid = "ses_main"
+    gate = _manager(engine)
+    for step in range(6):
+        context, tid = await _accept(gate, sid, "real request" if not step else None)
+        with engine.connect() as conn:
+            turn = store.get_turn(conn, tid)
+            body = turn["dispatch_text"]
+        transcript = SQLiteTranscriptStore(engine)
+        await transcript.consume_input(sid, turn["initial_delivery_id"], UserMessage((TextBlock(body),)))
+        loaded = await transcript.load_for_run(sid)
+        active = [entry.message.content[0].text for entry in loaded.entries if entry.kind == "input"]
+        assert active == (["real request", body] if step else ["real request"])
+        if step:
+            assert f"Fixture{step - 1}" in body
+        await _fail(gate, context, step, wrote=step == 3)
+    with engine.connect() as conn:
+        assert len(conn.execute(select(messages.c.id).where(messages.c.session_id == sid,
+                                                          messages.c.context_seq.is_not(None))).all()) == 6

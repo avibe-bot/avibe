@@ -3,7 +3,7 @@
 import asyncio
 import json
 
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from sqlalchemy import event
@@ -60,7 +60,10 @@ def _observe(gate):
 
 def _claim(gate, observation):
     generation, _ = gate._outage_candidates(observation.outage_route)
-    return gate._claim_outage_head(observation, generation)
+    # These ownership tests start at an eligible instant. The route-clock
+    # suite exercises the real gate, including its locked recheck.
+    with patch.object(store, "quota_trial_deferred", return_value=False):
+        return gate._claim_outage_head(observation, generation)
 
 
 def test_claim_never_admits_a_transcript_resume_or_a_downgraded_empty_marker(managers):
@@ -888,7 +891,8 @@ def test_retry_and_queue_controls_cannot_bypass_recovery(managers):
         assert not store.claimable_fifo_head(conn, SID)
 
 
-def test_thirty_sessions_share_one_trial_until_verified(managers):
+def test_thirty_sessions_share_one_trial_until_verified(managers, monkeypatch):
+    monkeypatch.setattr(store, "quota_trial_deferred", lambda *args: False)
     gate, other, engine, _, _ = managers
     for number in range(30):
         sid = f"held-{number:02d}"

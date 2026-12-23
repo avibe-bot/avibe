@@ -11,7 +11,7 @@ from tests.test_quota_episode import _accept, _manager, episode  # noqa: F401
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("action", ["ROLLBACK", "ABORT"])
-@pytest.mark.parametrize("step", ["mirror", "promotion", "receipt", "reservation"])
+@pytest.mark.parametrize("step", ["mirror", "promotion", "receipt", "reservation", "distance"])
 async def test_transaction_loss_is_not_an_ordinary_optional_error(episode, monkeypatch, caplog, action, step):
     engine, asks = episode
     sid = "ses_project"
@@ -22,6 +22,8 @@ async def test_transaction_loss_is_not_an_ordinary_optional_error(episode, monke
         "promotion": ("UPDATE OF type ON messages WHEN NEW.type='notify'", "Could not promote quota notice"),
         "receipt": ("INSERT ON state_meta WHEN NEW.key GLOB 'quota_alert:*'", "Quota alert unavailable"),
         "reservation": ("INSERT ON message_deliveries WHEN NEW.id GLOB '~quota_*'", "Quota continuation reservation failed"),
+        "distance": ("UPDATE ON state_meta WHEN NEW.key GLOB 'harness_outage_success:*' "
+                     "AND json_extract(NEW.value_json,'$.quota_pace.minutes')=5", "Quota trial distance not recorded"),
     }[step]
     with engine.begin() as conn:
         conn.exec_driver_sql(f"CREATE TRIGGER fail_step BEFORE {target} BEGIN SELECT RAISE({action}, 'lost'); END")
