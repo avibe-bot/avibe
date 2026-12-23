@@ -165,14 +165,10 @@ test.describe('revise-latest motion, working dots, and quick-reply touch guard',
         };
         const new1Box = visibleBottomOf(md.children[1] as HTMLElement);
         const new2Box = visibleBottomOf(md.children[2] as HTMLElement);
-        const shellLayer = document.querySelector<HTMLElement>(`[data-rewrite-shell="${id}"]`);
-        const oldShell = shellLayer?.querySelector<HTMLElement>('[data-rewrite-shell-old]') ?? null;
-        const newShellGroup = shellLayer?.querySelector<HTMLElement>('[data-rewrite-shell-new]') ?? null;
-        const capShell = shellLayer?.querySelector<HTMLElement>('[data-rewrite-shell-cap]') ?? null;
-        const oldShellOpacity = oldShell ? parseFloat(getComputedStyle(oldShell).opacity) : 0;
-        const newShellOpacity = newShellGroup ? parseFloat(getComputedStyle(newShellGroup).opacity) : 0;
-        const activeLowerBorderEl =
-          oldShellOpacity > 0.5 ? oldShell : newShellOpacity > 0.5 ? capShell : bubble;
+        const shellBox = document.querySelector<HTMLElement>(
+          `[data-rewrite-shell="${id}"] [data-rewrite-shell-box]`,
+        );
+        const activeLowerBorderEl = shellBox ?? bubble;
         const lowerStyle = activeLowerBorderEl ? getComputedStyle(activeLowerBorderEl) : null;
         return {
           childCount: md.children.length,
@@ -324,8 +320,9 @@ test.describe('revise-latest motion, working dots, and quick-reply touch guard',
       const bubble = row.querySelector<HTMLElement>('[data-message-bubble]')!;
       const md = bubble.querySelector<HTMLElement>('.vr-markdown')!;
       const ghost = document.querySelector<HTMLElement>(`[data-rewrite-ghost="${id}"]`);
-      const oldShell = document.querySelector<HTMLElement>(`[data-rewrite-shell="${id}"] [data-rewrite-shell-old]`);
-      const newShell = document.querySelector<HTMLElement>(`[data-rewrite-shell="${id}"] [data-rewrite-shell-new]`);
+      const shellBox = document.querySelector<HTMLElement>(
+        `[data-rewrite-shell="${id}"] [data-rewrite-shell-box]`,
+      );
       const ghostWordMaxRight = ghost
         ? Math.max(
             0,
@@ -337,10 +334,11 @@ test.describe('revise-latest motion, working dots, and quick-reply touch guard',
       return {
         afterWidth: bubble.getBoundingClientRect().width,
         afterHeight: bubble.getBoundingClientRect().height,
+        afterRight: bubble.getBoundingClientRect().right,
         nativeBorderColor: getComputedStyle(bubble).borderColor,
-        oldShellOpacity: oldShell ? parseFloat(getComputedStyle(oldShell).opacity) : 0,
-        oldShellRight: oldShell ? oldShell.getBoundingClientRect().right : 0,
-        newShellOpacity: newShell ? parseFloat(getComputedStyle(newShell).opacity) : 0,
+        shellOpacity: shellBox ? parseFloat(getComputedStyle(shellBox).opacity) : 0,
+        shellRight: shellBox ? shellBox.getBoundingClientRect().right : 0,
+        shellWidth: shellBox ? shellBox.getBoundingClientRect().width : 0,
         ghostWordMaxRight,
         startOpacity: parseFloat(getComputedStyle(md.children[0]).opacity),
         newOpacity: parseFloat(getComputedStyle(md.children[1]).opacity),
@@ -351,29 +349,41 @@ test.describe('revise-latest motion, working dots, and quick-reply touch guard',
     }, msgId);
     expect(shrink45.afterHeight).toBeLessThan(beforeBubbleRect.height - 10);
     expect(shrink45.afterWidth).toBeLessThan(beforeBubbleRect.width - 10);
-    // MUST 6: first 90 ms shows WHOLE old outline, native border transparent (no L-shape), no word sticks outside!
+    // First ~90 ms holds WHOLE old outline, native border transparent (no L-shape), no word sticks outside!
     expect(shrink45.nativeBorderColor).toBe('rgba(0, 0, 0, 0)');
-    expect(shrink45.oldShellOpacity).toBeGreaterThan(0.95);
-    expect(shrink45.newShellOpacity).toBe(0);
-    expect(shrink45.ghostWordMaxRight).toBeLessThanOrEqual(shrink45.oldShellRight + 1);
+    expect(shrink45.shellOpacity).toBeGreaterThan(0.95);
+    expect(Math.abs(shrink45.shellWidth - beforeBubbleRect.width)).toBeLessThan(1.5);
+    expect(shrink45.ghostWordMaxRight).toBeLessThanOrEqual(shrink45.shellRight + 1);
     expect(shrink45.startOpacity).toBe(1);
     expect(shrink45.newOpacity).toBe(0);
     expect(shrink45.ghostOpacity).toBeGreaterThan(0.1);
     expect(shrink45.qrHeld).toBe(true);
     expect(shrink45.btnCount).toBe(1);
 
-    // At 120 ms (past clearAt): old outline gone, new outline visible!
-    await seekFrozenAnimations(page, 120);
-    const shrink120 = await page.evaluate((id) => {
-      const oldShell = document.querySelector<HTMLElement>(`[data-rewrite-shell="${id}"] [data-rewrite-shell-old]`);
-      const newShell = document.querySelector<HTMLElement>(`[data-rewrite-shell="${id}"] [data-rewrite-shell-new]`);
-      return {
-        oldShellOpacity: oldShell ? parseFloat(getComputedStyle(oldShell).opacity) : 0,
-        newShellOpacity: newShell ? parseFloat(getComputedStyle(newShell).opacity) : 0,
-      };
-    }, msgId);
-    expect(shrink120.oldShellOpacity).toBe(0);
-    expect(shrink120.newShellOpacity).toBeGreaterThan(0.95);
+    // Narrower: at three fixed times (150, 220, 310 ms) the right edge travels smoothly strictly between
+    // oldRight and newRight, and no visible word stands outside the travelling outline!
+    let prevNarrowRight = beforeBubbleRect.right;
+    for (const t of [150, 220, 310]) {
+      await seekFrozenAnimations(page, t);
+      const st = await page.evaluate((id) => {
+        const row = document.querySelector<HTMLElement>(`[data-message-id="${id}"]`)!;
+        const md = row.querySelector<HTMLElement>('.vr-markdown')!;
+        const shellBox = document.querySelector<HTMLElement>(
+          `[data-rewrite-shell="${id}"] [data-rewrite-shell-box]`,
+        )!;
+        const maxVisRight = Math.max(
+          0,
+          ...Array.from(md.children)
+            .filter((el): el is HTMLElement => el instanceof HTMLElement && parseFloat(getComputedStyle(el).opacity) > 0.1)
+            .map((el) => el.getBoundingClientRect().right),
+        );
+        return { shellRight: shellBox.getBoundingClientRect().right, maxVisRight };
+      }, msgId);
+      expect(st.shellRight).toBeLessThan(prevNarrowRight - 0.5);
+      expect(st.shellRight).toBeGreaterThan(shrink45.afterRight + 0.5);
+      expect(st.maxVisRight).toBeLessThanOrEqual(st.shellRight + 1);
+      prevNarrowRight = st.shellRight;
+    }
 
     // Resume animations and let them finish.
     await page.evaluate(() => {
@@ -385,12 +395,21 @@ test.describe('revise-latest motion, working dots, and quick-reply touch guard',
       timeout: 2000,
     });
 
-    // Also test WIDENING (narrow -> wide): at t = 45 ms old narrow outline stays whole while old words fade!
+    const narrowRestRect = await page
+      .locator(`[data-message-id="${msgId}"] [data-message-bubble]`)
+      .evaluate((el) => {
+        const r = el.getBoundingClientRect();
+        return { width: r.width, right: r.right };
+      });
+
+    // Also test WIDENING (narrow -> wide): at t = 45 ms old narrow outline stays whole; at three fixed
+    // times (150, 240, 340 ms) the right edge travels smoothly between oldRight and newRight, and new
+    // words are clipped at the travelling right edge so no word sticks outside!
     await triggerAndFreezeAnimations(
       page,
       (id: string) => {
         window.__scrollLab.updateRow(id, {
-          text: '开头段保持不变。\n\n变宽后的长句子：这一段比之前宽很多，确认前 90 毫秒仍然保持旧轮廓完整不跳宽。',
+          text: '开头段保持不变。\n\n变宽后的长句子：这一段比之前宽很多，确认右边缘平滑展开且新字绝不伸出气泡轮廓外。',
           revision: 3,
           revised_at: new Date().toISOString(),
           content: { quick_replies: ['仅剩一项'] },
@@ -401,17 +420,52 @@ test.describe('revise-latest motion, working dots, and quick-reply touch guard',
     await seekFrozenAnimations(page, 45);
     const widen45 = await page.evaluate((id) => {
       const bubble = document.querySelector<HTMLElement>(`[data-message-id="${id}"] [data-message-bubble]`)!;
-      const oldShell = document.querySelector<HTMLElement>(`[data-rewrite-shell="${id}"] [data-rewrite-shell-old]`);
+      const shellBox = document.querySelector<HTMLElement>(
+        `[data-rewrite-shell="${id}"] [data-rewrite-shell-box]`,
+      );
       return {
         afterWidth: bubble.getBoundingClientRect().width,
-        oldShellOpacity: oldShell ? parseFloat(getComputedStyle(oldShell).opacity) : 0,
-        oldShellWidth: oldShell ? oldShell.getBoundingClientRect().width : 0,
+        afterRight: bubble.getBoundingClientRect().right,
+        shellOpacity: shellBox ? parseFloat(getComputedStyle(shellBox).opacity) : 0,
+        shellWidth: shellBox ? shellBox.getBoundingClientRect().width : 0,
         nativeBorderColor: getComputedStyle(bubble).borderColor,
       };
     }, msgId);
-    expect(widen45.afterWidth).toBeGreaterThan(widen45.oldShellWidth + 10);
-    expect(widen45.oldShellOpacity).toBeGreaterThan(0.95);
+    expect(widen45.afterWidth).toBeGreaterThan(narrowRestRect.width + 10);
+    expect(Math.abs(widen45.shellWidth - narrowRestRect.width)).toBeLessThan(1.5);
+    expect(widen45.shellOpacity).toBeGreaterThan(0.95);
     expect(widen45.nativeBorderColor).toBe('rgba(0, 0, 0, 0)');
+
+    let prevWideRight = narrowRestRect.right;
+    for (const t of [150, 240, 340]) {
+      await seekFrozenAnimations(page, t);
+      const st = await page.evaluate((id) => {
+        const row = document.querySelector<HTMLElement>(`[data-message-id="${id}"]`)!;
+        const md = row.querySelector<HTMLElement>('.vr-markdown')!;
+        const shellBox = document.querySelector<HTMLElement>(
+          `[data-rewrite-shell="${id}"] [data-rewrite-shell-box]`,
+        )!;
+        let maxVisRight = 0;
+        for (const child of Array.from(md.children)) {
+          if (!(child instanceof HTMLElement)) continue;
+          if (parseFloat(getComputedStyle(child).opacity) <= 0.1) continue;
+          const r = child.getBoundingClientRect();
+          const m = /^inset\(([^)]+)\)/.exec(getComputedStyle(child).clipPath);
+          let visRight = r.right;
+          if (m) {
+            const parts = m[1].trim().split(/\s+/).map((v) => parseFloat(v));
+            const rightInset = parts.length === 1 ? parts[0] : parts[1];
+            if (Number.isFinite(rightInset)) visRight = r.right - rightInset;
+          }
+          if (visRight > r.left + 0.5) maxVisRight = Math.max(maxVisRight, visRight);
+        }
+        return { shellRight: shellBox.getBoundingClientRect().right, maxVisRight };
+      }, msgId);
+      expect(st.shellRight).toBeGreaterThan(prevWideRight + 0.5);
+      expect(st.shellRight).toBeLessThan(widen45.afterRight - 0.5);
+      expect(st.maxVisRight).toBeLessThanOrEqual(st.shellRight + 1);
+      prevWideRight = st.shellRight;
+    }
 
     await page.evaluate(() => {
       for (const anim of (window as unknown as { __frozenAnims?: Animation[] }).__frozenAnims ?? []) {
@@ -504,14 +558,12 @@ test.describe('revise-latest motion, working dots, and quick-reply touch guard',
         const row = document.querySelector<HTMLElement>(`[data-message-id="${id}"]`)!;
         const md = row.querySelector<HTMLElement>('.vr-markdown')!;
         const lastP = md.children[md.children.length - 1] as HTMLElement;
-        const shellLayer = document.querySelector<HTMLElement>(`[data-rewrite-shell="${id}"]`);
-        const oldShell = shellLayer?.querySelector<HTMLElement>('[data-rewrite-shell-old]') ?? null;
-        const capShell = shellLayer?.querySelector<HTMLElement>('[data-rewrite-shell-cap]') ?? null;
-        const oldOpacity = oldShell ? parseFloat(getComputedStyle(oldShell).opacity) : 0;
-        const activeShell = oldOpacity > 0.5 ? oldShell : capShell;
+        const shellBox = document.querySelector<HTMLElement>(
+          `[data-rewrite-shell="${id}"] [data-rewrite-shell-box]`,
+        );
         return {
           lastBottom: lastP.getBoundingClientRect().bottom,
-          shellBottom: activeShell ? activeShell.getBoundingClientRect().bottom : 0,
+          shellBottom: shellBox ? shellBox.getBoundingClientRect().bottom : 0,
         };
       }, shrinkId);
       expect(st.shellBottom).toBeGreaterThan(0);
@@ -592,11 +644,9 @@ test.describe('revise-latest motion, working dots, and quick-reply touch guard',
         const row = document.querySelector<HTMLElement>(`[data-message-id="${id}"]`)!;
         const att = row.querySelector<HTMLElement>('[data-message-attachments]')!;
         const md = row.querySelector<HTMLElement>('.vr-markdown')!;
-        const shellLayer = document.querySelector<HTMLElement>(`[data-rewrite-shell="${id}"]`);
-        const oldShell = shellLayer?.querySelector<HTMLElement>('[data-rewrite-shell-old]') ?? null;
-        const capShell = shellLayer?.querySelector<HTMLElement>('[data-rewrite-shell-cap]') ?? null;
-        const oldOpacity = oldShell ? parseFloat(getComputedStyle(oldShell).opacity) : 0;
-        const activeShell = oldOpacity > 0.5 ? oldShell : capShell;
+        const shellBox = document.querySelector<HTMLElement>(
+          `[data-rewrite-shell="${id}"] [data-rewrite-shell-box]`,
+        );
         let maxVisTextBottom = 0;
         for (const child of Array.from(md.children)) {
           if (!(child instanceof HTMLElement)) continue;
@@ -614,7 +664,7 @@ test.describe('revise-latest motion, working dots, and quick-reply touch guard',
         return {
           attTop: att.getBoundingClientRect().top,
           attBottom: att.getBoundingClientRect().bottom,
-          shellBottom: activeShell ? activeShell.getBoundingClientRect().bottom : 0,
+          shellBottom: shellBox ? shellBox.getBoundingClientRect().bottom : 0,
           maxVisTextBottom,
         };
       }, fileId);
@@ -625,7 +675,7 @@ test.describe('revise-latest motion, working dots, and quick-reply touch guard',
     }
 
     // 3. Second rewrite mid-swap (while first swap is still paused & bubble is transparent):
-    //    new oldShell MUST still have non-transparent fill and border at t = 45 ms!
+    //    new travelling shell MUST still have non-transparent fill and border at t = 45 ms!
     await triggerAndFreezeAnimations(
       page,
       (id: string) => {
@@ -640,8 +690,10 @@ test.describe('revise-latest motion, working dots, and quick-reply touch guard',
     );
     await seekFrozenAnimations(page, 45);
     const midSecond = await page.evaluate((id) => {
-      const oldShell = document.querySelector<HTMLElement>(`[data-rewrite-shell="${id}"] [data-rewrite-shell-old]`);
-      const s = oldShell ? getComputedStyle(oldShell) : null;
+      const shellBox = document.querySelector<HTMLElement>(
+        `[data-rewrite-shell="${id}"] [data-rewrite-shell-box]`,
+      );
+      const s = shellBox ? getComputedStyle(shellBox) : null;
       return {
         bg: s?.backgroundColor ?? 'rgba(0, 0, 0, 0)',
         border: s?.borderColor ?? 'rgba(0, 0, 0, 0)',

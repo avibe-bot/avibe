@@ -1339,17 +1339,16 @@ function captureBox(column: HTMLElement, colLeft: number, el: HTMLElement): Capt
   };
 }
 
-function createBubbleShellClone(
+function createEmptyBubbleShell(
   source: HTMLElement,
   box: { top: number; bottom: number; left: number; width: number },
 ): HTMLElement {
-  const shell = source.cloneNode(true) as HTMLElement;
+  // Shallow clone with zero children: keeps the bubble's exact border, corners, and fill
+  // inside a contained empty box so resizing it never lays out anything after it.
+  const shell = source.cloneNode(false) as HTMLElement;
   stripGhostMarks(shell);
   shell.removeAttribute('data-message-bubble');
-  for (const wash of shell.querySelectorAll(`[${REWRITE_WASH_ATTRIBUTE}]`)) wash.remove();
-  for (const child of Array.from(shell.children)) {
-    if (child instanceof HTMLElement) child.style.visibility = 'hidden';
-  }
+  shell.setAttribute('data-rewrite-shell-box', '');
   Object.assign(shell.style, {
     backgroundColor: '',
     borderColor: '',
@@ -1358,8 +1357,12 @@ function createBubbleShellClone(
     left: `${box.left}px`,
     width: `${box.width}px`,
     height: `${Math.max(0, box.bottom - box.top)}px`,
+    minWidth: '0',
+    maxWidth: 'none',
+    padding: '0',
     boxSizing: 'border-box',
     margin: '0',
+    contain: 'layout style paint',
     pointerEvents: 'none',
   });
   return shell;
@@ -1569,6 +1572,20 @@ export function useTranscriptMotion({
         const sinceEl = rowEl.querySelector<HTMLElement>('[data-since-line]');
         const timeEl = rowEl.querySelector<HTMLElement>('[data-message-time]');
         const attachmentsEl = rowEl.querySelector<HTMLElement>('[data-message-attachments]');
+        const capturedBubble = bubbleEl ? captureBox(column, colLeft, bubbleEl) : null;
+        if (capturedBubble) {
+          // If a previous swap's travelling outline is mid-flight, start from where its edges ARE.
+          const activeShellBox = column.querySelector<HTMLElement>(
+            `[${REWRITE_SHELL_ATTRIBUTE}="${CSS.escape(id)}"] [data-rewrite-shell-box]`,
+          );
+          if (activeShellBox) {
+            const liveRect = activeShellBox.getBoundingClientRect();
+            if (liveRect.width > 0 && liveRect.height > 0) {
+              capturedBubble.width = liveRect.width;
+              capturedBubble.bottom = capturedBubble.top + liveRect.height;
+            }
+          }
+        }
         beforeRevisions.current.set(id, {
           id,
           revision: prevRev,
@@ -1577,7 +1594,7 @@ export function useTranscriptMotion({
           pinned: pinnedRef.current === true,
           rowTop: rowSpan.top,
           rowBottom: rowSpan.bottom,
-          bubble: bubbleEl ? captureBox(column, colLeft, bubbleEl) : null,
+          bubble: capturedBubble,
           blocks,
           buttons: buttonsEl ? captureBox(column, colLeft, buttonsEl) : null,
           headStampText: rowEl.querySelector('[data-head-stamp]')?.textContent ?? null,
@@ -1819,23 +1836,21 @@ export function useTranscriptMotion({
           const colLeft = column.getBoundingClientRect().left;
           const afterRowBox = layoutBox(column, rowEl);
           const deltaRow = (afterRowBox.bottom - afterRowBox.top) - (snap.rowBottom - snap.rowTop);
-          const glideTiming = deltaRow >= 0 ? tokens.discloseOpen : tokens.discloseClose;
           const afterBubbleBox = afterBubbleEl ? captureBox(column, colLeft, afterBubbleEl) : null;
           const afterBubbleH = afterBubbleBox ? afterBubbleBox.bottom - afterBubbleBox.top : 0;
           const beforeBubbleH = snap.bubble ? snap.bubble.bottom - snap.bubble.top : 0;
           const afterBubbleW = afterBubbleBox ? afterBubbleBox.width : 0;
           const beforeBubbleW = snap.bubble ? snap.bubble.width : 0;
+          const growing = deltaRow > 0.5 || (Math.abs(deltaRow) <= 0.5 && afterBubbleW > beforeBubbleW + 0.5);
+          const glideTiming = growing ? tokens.discloseOpen : tokens.discloseClose;
           const bubbleHeightChanged = Math.abs(afterBubbleH - beforeBubbleH) >= 0.5;
           const bubbleWidthChanged = Math.abs(afterBubbleW - beforeBubbleW) >= 0.5;
           const bubbleResized = Boolean(snap.bubble && afterBubbleEl && afterBubbleBox && (bubbleHeightChanged || bubbleWidthChanged));
 
-          // Whole-bubble outline layer painted BEHIND `rowEl` whenever the bubble changes
-          // width or height:
-          // - 0 .. `clearAt` (~90 ms): shows the WHOLE old outline (`beforeBubbleW x beforeBubbleH`)
-          //   so shrinking/widening never draws an L-shape and old words never stick outside it.
-          // - `clearAt` .. end: hands off to the new outline; when growing taller, splits into
-          //   clipped upper body + translating lower cap so bottom border and rounded corners
-          //   stay whole on every single frame (no height animation).
+          // Single empty, contained bubble-outline box painted BEHIND `rowEl` whenever the bubble
+          // changes width or height: holds the old dimensions from 0 .. `clearAt` (~90 ms) while
+          // old words fade, then travels smoothly to the new width and height on `glideTiming` so
+          // both the right edge and lower edge move together with zero seams.
           if (bubbleResized && snap.bubble && afterBubbleEl && afterBubbleBox) {
             const shellLayer = document.createElement('div');
             shellLayer.setAttribute(REWRITE_SHELL_ATTRIBUTE, id);
@@ -1843,35 +1858,8 @@ export function useTranscriptMotion({
             shellLayer.inert = true;
             Object.assign(shellLayer.style, { position: 'absolute', inset: '0', pointerEvents: 'none' });
 
-            const oldShell = createBubbleShellClone(snap.bubble.clone, snap.bubble);
-            oldShell.setAttribute('data-rewrite-shell-old', '');
-            shellLayer.append(oldShell);
-
-            const newShellGroup = document.createElement('div');
-            newShellGroup.setAttribute('data-rewrite-shell-new', '');
-            Object.assign(newShellGroup.style, { position: 'absolute', inset: '0', pointerEvents: 'none' });
-
-            const capH = Math.min(22, Math.max(8, Math.floor(Math.min(beforeBubbleH, afterBubbleH) / 2)));
-            const maxH = Math.max(beforeBubbleH, afterBubbleH);
-            const bodyShell = createBubbleShellClone(afterBubbleBox.clone, {
-              ...afterBubbleBox,
-              bottom: afterBubbleBox.top + maxH,
-            });
-            bodyShell.setAttribute('data-rewrite-shell-body', '');
-            const bodyClip = (height: number) => `inset(-2px -2px ${maxH - height + capH}px -2px)`;
-            bodyShell.style.clipPath = bodyClip(afterBubbleH);
-            const capShell = createBubbleShellClone(afterBubbleBox.clone, afterBubbleBox);
-            capShell.setAttribute('data-rewrite-shell-cap', '');
-            capShell.style.clipPath = `inset(${Math.max(0, afterBubbleH - capH)}px -2px -2px -2px)`;
-            newShellGroup.append(bodyShell, capShell);
-            if (bubbleHeightChanged) {
-              const travel = { ...glideTiming, delay: clearAt, fill: 'backwards' as const };
-              swapAnims.push(
-                bodyShell.animate([{ clipPath: bodyClip(beforeBubbleH) }, { clipPath: bodyClip(afterBubbleH) }], travel),
-                capShell.animate([{ transform: `translateY(${beforeBubbleH - afterBubbleH}px)` }, { transform: 'translateY(0px)' }], travel),
-              );
-            }
-            shellLayer.append(newShellGroup);
+            const shell = createEmptyBubbleShell(afterBubbleBox.clone, afterBubbleBox);
+            shellLayer.append(shell);
 
             const prevBg = afterBubbleEl.style.backgroundColor;
             const prevBorder = afterBubbleEl.style.borderColor;
@@ -1894,19 +1882,12 @@ export function useTranscriptMotion({
             cleanups.push(cleanupShell);
 
             swapAnims.push(
-              oldShell.animate(
+              shell.animate(
                 [
-                  { offset: 0, opacity: 1 },
-                  { offset: 0.999, opacity: 1 },
-                  { offset: 1, opacity: 0 },
+                  { width: `${beforeBubbleW}px`, height: `${beforeBubbleH}px` },
+                  { width: `${afterBubbleW}px`, height: `${afterBubbleH}px` },
                 ],
-                { duration: Math.max(1, clearAt), fill: 'forwards' },
-              ),
-            );
-            swapAnims.push(
-              newShellGroup.animate(
-                [{ opacity: 0 }, { opacity: 1 }],
-                { duration: 1, delay: clearAt, fill: 'both' },
+                { ...glideTiming, delay: clearAt, fill: 'both' },
               ),
             );
           }
@@ -1979,8 +1960,17 @@ export function useTranscriptMotion({
             revealClip1 = (cutAtFiles ? layoutBox(column, files!).top - 4 : afterBubbleBox.bottom - padBottom) - afterRowBox.top;
           }
 
-          // New changed paragraphs fade in from ~90 ms (base, enter), never overlapping old words
-          // or unchanged end paragraphs.
+          // New changed paragraphs fade in from ~90 ms (base, enter), clipped at the travelling
+          // lower edge (unchanged end / attachments / bubble bottom) and, when widening, at the
+          // travelling right edge so words never overlap or extend past the bubble outline.
+          const rightEdge0 =
+            snap.bubble && afterBubbleW > beforeBubbleW + 0.5
+              ? snap.bubble.left + beforeBubbleW - 4
+              : null;
+          const rightEdge1 =
+            afterBubbleBox && afterBubbleW > beforeBubbleW + 0.5
+              ? afterBubbleBox.left + afterBubbleW - 4
+              : null;
           for (const newBlock of addedNewBlocks) {
             if (!canAnimate(newBlock)) continue;
             swapAnims.push(
@@ -1990,21 +1980,26 @@ export function useTranscriptMotion({
                 fill: 'backwards',
               }),
             );
-            if (revealClip0 !== null && revealClip1 !== null && revealClip1 > revealClip0 + 0.5) {
-              const nbBottom = layoutBox(column, newBlock).bottom - afterRowBox.top;
-              if (nbBottom > revealClip0) {
-                const cut0 = nbBottom - revealClip0;
-                const cut1 = nbBottom - revealClip1;
-                swapAnims.push(
-                  newBlock.animate(
-                    [
-                      { clipPath: `inset(-4px -8px ${cut0}px -8px)` },
-                      { clipPath: `inset(-4px -8px ${cut1}px -8px)` },
-                    ],
-                    { ...tokens.discloseOpen, delay: clearAt, fill: 'backwards' },
-                  ),
-                );
-              }
+            const nbBottom = layoutBox(column, newBlock).bottom - afterRowBox.top;
+            const nbRight = newBlock.getBoundingClientRect().right - colLeft;
+            const needBottom =
+              revealClip0 !== null && revealClip1 !== null && revealClip1 > revealClip0 + 0.5 && nbBottom > revealClip0;
+            const needRight =
+              rightEdge0 !== null && rightEdge1 !== null && nbRight > rightEdge0;
+            if (needBottom || needRight) {
+              const r0 = needRight ? nbRight - rightEdge0! : -8;
+              const r1 = needRight ? nbRight - rightEdge1! : -8;
+              const b0 = needBottom ? nbBottom - revealClip0! : -4;
+              const b1 = needBottom ? nbBottom - revealClip1! : -4;
+              swapAnims.push(
+                newBlock.animate(
+                  [
+                    { clipPath: `inset(-4px ${r0}px ${b0}px -8px)` },
+                    { clipPath: `inset(-4px ${r1}px ${b1}px -8px)` },
+                  ],
+                  { ...glideTiming, delay: clearAt, fill: 'backwards' },
+                ),
+              );
             }
           }
 

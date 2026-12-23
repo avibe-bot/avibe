@@ -360,9 +360,12 @@ reduced-motion form.
     (`instant`, exit, 0–~90 ms); from ~90 ms new paragraphs fade in (`base`,
     enter) over a 3 s pale mint wash (ease-out, opacity only) as the
     conversation glides as for a disclosure (`440 ms` open / `350 ms` close,
-    `move`, using `clip-path` and `transform`, never `height`), while unchanged
-    start/end paragraphs keep their DOM nodes and compensate the glide. On
-    withdrawal, words and buttons fade out together and the room closes
+    `move`), while unchanged start/end paragraphs keep their DOM nodes and
+    compensate the glide. The bubble, words, and rows animate only `opacity`,
+    `transform`, and `clip-path`; as one allowed exception, an empty, contained,
+    `aria-hidden` outline box behind the row animates its own `width` and
+    `height` on the same curve so the right and lower edges travel together
+    without laying out anything after it. On withdrawal, words and buttons fade out together and the room closes
     (`350 ms`, `move`), leaving the head. Any quick-reply buttons on the
     rewritten row are held non-interactive (place kept) for ~530 ms in every
     on-screen form (full motion, reduced motion, and scrolled up), then fade in
