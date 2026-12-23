@@ -220,7 +220,7 @@ export const VersionBadge: React.FC<{
 
   const lastReadAtRef = React.useRef(0);
   const resetOutageRef = React.useRef(() => {});
-  const cutFollowRef = React.useRef<{ from: string; clearReads: number } | null>(null);
+  const cutFollowRef = React.useRef<{ from: string; clearReads: number; lastInfo?: VersionInfo } | null>(null);
   const probeOwner = React.useRef<{
     active: boolean; local: boolean; admitted: boolean; desktopManaged: boolean | null;
     sequence: number; pending: Promise<DesktopUpdateState | null> | null; followup: boolean;
@@ -257,7 +257,8 @@ export const VersionBadge: React.FC<{
     setVersionLoadFailed(false);
     reconcileInstall(info);
     const cut = cutFollowRef.current;
-    if (cut) {
+    if (cut && cut.lastInfo !== info) {
+      cut.lastInfo = info;
       if (installRunning(info)) {
         cut.clearReads = 0;
         setCutConfirming(false);

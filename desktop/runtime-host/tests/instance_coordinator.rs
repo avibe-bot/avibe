@@ -2780,13 +2780,28 @@ async fn a_cut_upgrade_request_follows_running_install_or_reports_new_version() 
     f.client.poll_instance_update(false).await;
     assert_eq!(update(&f)["request"]["following"], true);
     assert!(update(&f)["snapshot"]["install"].is_object());
-    // 2nd consecutive clear read on old version -> settles immediately as ended on old version (failed).
+    // 2nd consecutive clear read on old version -> latches terminal Phase::Failed immediately.
     update_reads(&f, true, offer());
     f.client.poll_instance_update(false).await;
     let st2 = update(&f);
+    assert_eq!(st2["request"]["phase"], "failed");
+    assert_eq!(st2["request"]["error_code"], "install_failed");
     assert_eq!(st2["request"]["following"], false);
     assert!(st2["snapshot"]["install"].is_null());
     assert_eq!(st2["snapshot"]["current"], "3.2.7rc1");
+    // A subsequent unreachable read + good clear read never revives following or shows "updated".
+    f.http
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(("/api/session", Reply::Failure));
+    f.client.poll_instance_update(true).await;
+    assert_eq!(update(&f)["request"]["phase"], "failed");
+    assert_eq!(update(&f)["request"]["following"], false);
+    update_reads(&f, true, offer());
+    f.client.poll_instance_update(true).await;
+    assert_eq!(update(&f)["request"]["phase"], "failed");
+    assert_eq!(update(&f)["request"]["following"], false);
 }
 
 // Desktop lists the current remote, then instances this account opened as the

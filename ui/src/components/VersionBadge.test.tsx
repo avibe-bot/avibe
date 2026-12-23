@@ -2247,7 +2247,8 @@ describe('Windows pip self-update block contract', () => {
       expect(screen.getByRole('button', { name: i18n.t('update.action.retry') })).toBeTruthy();
       failedView.unmount();
 
-      // Subcase 2: 1 clear read (brief handoff gap) followed by new version -> reloads cleanly, never fails.
+      // Subcase 2: a single clear read shared by focus + follow poll (coalesced) counts once,
+      // and when the next read reports the new version it reloads cleanly without false-failing.
       api.getVersion
         .mockResolvedValueOnce(base)
         .mockResolvedValueOnce(running)
@@ -2260,8 +2261,11 @@ describe('Windows pip self-update block contract', () => {
       fireEvent.click(screen.getByTitle('v3.2.12'));
       fireEvent.click(screen.getByRole('button', { name: i18n.t('update.action.update') }));
       await act(async () => { await Promise.resolve(); });
+      // Focus event right as the follow poll fires coalesces onto the same response object.
+      fireEvent(window, new Event('focus'));
       await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
       expect(screen.getByText(i18n.t('update.status.installing'))).toBeTruthy();
+      expect(screen.queryByText(i18n.t('update.failure.install.title'))).toBeNull();
       await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
       expect(reload).toHaveBeenCalledTimes(1);
     } finally {

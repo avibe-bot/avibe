@@ -340,10 +340,26 @@ impl Coordinator {
                             update.recovered_clear_reads = 0;
                         } else if snapshot["current"].as_str() == from {
                             update.recovered_clear_reads = update.recovered_clear_reads.saturating_add(1);
-                            // Wait for two consecutive good clear reads before settling failed;
-                            // keep the prior installing snapshot on the first clear read so the
-                            // panel never flashes "updated / restarting" before confirmation.
-                            hold_snapshot = update.recovered_clear_reads < 2;
+                            if update.recovered_clear_reads < 2 {
+                                // Wait for two consecutive good clear reads before latching failure;
+                                // keep the prior installing snapshot on the first clear read so the
+                                // panel never flashes "updated / restarting" before confirmation.
+                                hold_snapshot = true;
+                            } else {
+                                // Confirmed failure is terminal: latch Phase::Failed so a later
+                                // unreachable read can never resurrect following or show "updated".
+                                update.recovered_install = false;
+                                update.recovered_clear_reads = 0;
+                                if let Some(receipt) = update
+                                    .request
+                                    .as_mut()
+                                    .filter(|r| r.action == Action::Install && r.phase == Phase::Accepted)
+                                {
+                                    receipt.phase = Phase::Failed;
+                                    receipt.error_code = Some("install_failed".to_owned());
+                                    receipt.updated_at = instance_update::now();
+                                }
+                            }
                         } else {
                             update.recovered_install = false;
                             update.recovered_clear_reads = 0;

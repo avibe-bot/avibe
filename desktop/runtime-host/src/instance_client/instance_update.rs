@@ -169,17 +169,12 @@ impl InstanceUpdate {
         let refused = self.install_ref.is_some()
             && remote["request_id"].as_str() == self.install_ref.as_deref()
             && matches!(remote["phase"].as_str(), Some("failed" | "declined" | "expired"));
-        // A standalone Runtime whose install was followed after a cut request
-        // and is no longer reported across two consecutive good reads on the
-        // old version has failed (never show "updated" / "restarting").
-        let recovered_failed =
-            self.recovered_install && snapshot["managed_by"].is_null() && self.recovered_clear_reads >= 2;
         // A standalone Runtime still on the old version after its answer was
         // read, with no install of its own reported, did not take this one.
         let not_taken = snapshot["managed_by"].is_null()
             && self.request_seen
             && now.signed_duration_since(accepted) >= STANDALONE_RESTART;
-        refused || recovered_failed || not_taken || snapshot["current"].as_str() != from
+        refused || not_taken || snapshot["current"].as_str() != from
     }
 
     /// A receipt left `sending` by a reply that could not be published (its
