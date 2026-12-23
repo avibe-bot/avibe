@@ -69,6 +69,31 @@ async def test_promotion_failure_does_not_lose_progress(episode, kind):
 
 
 @pytest.mark.asyncio
+async def test_many_saved_steps_reserve_one_progress_writer(episode, monkeypatch):
+    from storage import agent_session_rows
+
+    engine, _ = episode
+    gate = _manager(engine)
+    context, _ = await _accept(gate, SID, "begin")
+    await _fail(gate, context, 0)
+    context, tid = await _accept(gate, SID)
+    attempts = []
+    reserve = agent_session_rows.try_reserve_write_lock
+
+    def counted(conn):
+        attempts.append(True)
+        return reserve(conn)
+
+    monkeypatch.setattr(agent_session_rows, "try_reserve_write_lock", counted)
+    for step in range(12):
+        await message_mirror.persist_agent_message_async(
+            context, "tool_call" if step % 2 else "output", f"step {step}", metadata={"turn_id": tid},
+        )
+    assert len(attempts) == 1
+    assert sum(r["type"] == "harness" for r in _rows(engine, SID)) == 1
+
+
+@pytest.mark.asyncio
 async def test_no_progress_end_refreshes_the_live_sentence(episode, monkeypatch):
     engine, asks = episode
     gate = _manager(engine)

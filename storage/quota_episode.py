@@ -170,6 +170,15 @@ def saved_progress(engine: Engine, spec: Row, sid: str) -> None:
     if spec.get("task_trigger_kind") != "quota_continuation" or not spec.get("turn_token"):
         return
     try:
+        # Most outputs follow an already recorded step. Only a positive match
+        # skips the writer; the locked check still arbitrates concurrent firsts.
+        with engine.connect() as reader:
+            if reader.scalar(text("""
+                SELECT 1 FROM state_meta AS r JOIN session_turns AS t
+                  ON t.initial_delivery_id=json_extract(r.value_json, '$.progress')
+                WHERE r.key=:key AND t.id=:tid AND t.session_id=:sid
+            """), {"key": _key(sid), "tid": spec["turn_token"], "sid": sid}):
+                return
         with engine.begin() as conn:
             if not try_reserve_write_lock(conn):
                 return
