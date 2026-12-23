@@ -13,6 +13,12 @@ const EMPTY_SNAPSHOT: MobileProjectsListSnapshot = { visibleCounts: {}, scrollTo
 let snapshot: MobileProjectsListSnapshot = EMPTY_SNAPSHOT;
 let heldForChatReturn = false;
 
+// Per-place scroll memory for `/topics/:place`, kept separate from the `/projects`
+// preview list's own position so returning from chat restores the all-topics page
+// without disturbing the Workbench tab's saved offset.
+const placeScrollTops = new Map<string, number>();
+let heldPlaceForChatReturn = false;
+
 // The scroll position also outlives the document, in this tab only
 // (sessionStorage), because the list can come back in a new one: a tab the
 // browser discarded in the background reloads the conversation, and going back
@@ -73,6 +79,10 @@ export function isChatRoutePath(pathname: string): boolean {
 
 export function isProjectsRoutePath(pathname: string): boolean {
   return pathname === '/projects';
+}
+
+export function isTopicsPlaceRoutePath(pathname: string): boolean {
+  return pathname.startsWith('/topics/');
 }
 
 export function visibleSessionCountFor(
@@ -143,10 +153,32 @@ export function rememberMobileProjectsListCounts(visibleCounts: MobileProjectsVi
   };
 }
 
+export function readTopicsPlaceScroll(placeKey: string): number {
+  return placeScrollTops.get(placeKey) ?? 0;
+}
+
+export function rememberTopicsPlaceScroll(placeKey: string, scrollTop: number): void {
+  if (heldPlaceForChatReturn) return;
+  placeScrollTops.set(placeKey, Number.isFinite(scrollTop) ? Math.max(0, scrollTop) : 0);
+}
+
+export function holdTopicsPlaceForChatReturn(placeKey: string, scrollTop: number): void {
+  placeScrollTops.set(placeKey, Number.isFinite(scrollTop) ? Math.max(0, scrollTop) : 0);
+  heldPlaceForChatReturn = true;
+}
+
+export function markTopicsPlaceRestored(): void {
+  heldPlaceForChatReturn = false;
+}
+
 export function forgetMobileProjectsListUnlessPreserved(pathname: string): void {
-  // Chat is a detail of this list: keep the revealed window. Any other route
-  // is a real departure, even if the user reached it through chat.
-  if (isProjectsRoutePath(pathname) || isChatRoutePath(pathname)) return;
+  // Chat and a place's full topic list are details of this list: keep the
+  // revealed window and scroll position. Any other route is a real departure.
+  if (!isTopicsPlaceRoutePath(pathname) && !isChatRoutePath(pathname)) {
+    placeScrollTops.clear();
+    heldPlaceForChatReturn = false;
+  }
+  if (isProjectsRoutePath(pathname) || isChatRoutePath(pathname) || isTopicsPlaceRoutePath(pathname)) return;
   snapshot = EMPTY_SNAPSHOT;
   heldForChatReturn = false;
   forgetStoredScrollTop();
@@ -159,6 +191,8 @@ export function isMobileProjectsListHeldForChatReturn(): boolean {
 export function clearMobileProjectsListSnapshot(): void {
   snapshot = EMPTY_SNAPSHOT;
   heldForChatReturn = false;
+  placeScrollTops.clear();
+  heldPlaceForChatReturn = false;
   forgetStoredScrollTop();
 }
 

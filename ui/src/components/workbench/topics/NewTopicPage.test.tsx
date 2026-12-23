@@ -1,0 +1,687 @@
+// @vitest-environment jsdom
+import * as React from 'react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
+
+import '@/i18n';
+import i18n from '@/i18n';
+import type { VibeAgentBrief, WorkbenchProject, WorkbenchSession } from '@/context/ApiContext';
+import { forgetLocalSnapshots, setLocalSnapshotPrincipal } from '@/lib/localSnapshots';
+import type { ComposerAttachment } from '../Composer';
+import {
+  clearNewTopicDraft,
+  readNewTopicDraft,
+  readNewTopicUncertain,
+  writeNewTopicDraft,
+} from './newTopicDraft';
+import { NewTopicPage } from './NewTopicPage';
+
+const mocks = vi.hoisted(() => ({
+  topicList: true,
+  canChat: true,
+  projects: [] as WorkbenchProject[],
+  agents: [] as VibeAgentBrief[],
+  defaultAgentName: 'vibey' as string | null,
+  createSessionForProject: vi.fn(),
+  apiFetch: vi.fn(),
+  uploadWorkbenchAttachment: vi.fn(),
+  useIosKeyboardInset: vi.fn(),
+  composerAttachments: [] as ComposerAttachment[],
+  onAuthorizationChanged: null as (() => void) | null,
+}));
+
+vi.mock('@/context/InstanceAuthorizationContext', () => ({
+  useInstanceAuthorization: () => ({
+    topicList: mocks.topicList,
+    capabilities: {
+      can_chat: mocks.canChat,
+      can_manage_projects: true,
+      can_use_files: true,
+      can_manage_instance: true,
+      can_manage_workspace: true,
+    },
+  }),
+}));
+
+vi.mock('@/context/BotsContext', () => ({
+  useBots: () => ({
+    listed: true,
+    bots: [
+      {
+        handle: 'helper',
+        display_name: 'Helper Partner',
+        agent_name: 'bot_helper',
+        builtin: false,
+      },
+    ],
+  }),
+}));
+
+vi.mock('@/context/useUnsavedChangesActionGuard', () => ({
+  useUnsavedChangesActionGuard: () => () => ({
+    runNavigation: (fn: () => void) => fn(),
+  }),
+}));
+
+const stableApi = {
+  listVibeAgents: vi.fn(async () => ({
+    agents: mocks.agents,
+    default_agent_name: mocks.defaultAgentName,
+  })),
+  connectWorkbenchEvents: vi.fn((handlers?: { onAuthorizationChanged?: () => void }) => {
+    mocks.onAuthorizationChanged = handlers?.onAuthorizationChanged ?? null;
+    return () => {
+      if (mocks.onAuthorizationChanged === handlers?.onAuthorizationChanged) {
+        mocks.onAuthorizationChanged = null;
+      }
+    };
+  }),
+  getWorkbenchPrefs: vi.fn(async () => ({ fast_mode_default: false })),
+  setFastModeDefault: vi.fn(async () => undefined),
+};
+
+vi.mock('@/context/ApiContext', () => ({
+  useApi: () => stableApi,
+}));
+
+vi.mock('@/context/WorkbenchProjectsContext', () => ({
+  useWorkbenchProjectsTree: () => ({
+    projects: mocks.projects,
+    projectsLoaded: true,
+    projectsError: null,
+    createSessionForProject: mocks.createSessionForProject,
+  }),
+}));
+
+vi.mock('@/lib/apiFetch', () => ({
+  apiFetch: (...args: unknown[]) => mocks.apiFetch(...args),
+}));
+
+vi.mock('@/lib/workbenchUpload', () => ({
+  uploadWorkbenchAttachment: (...args: unknown[]) => mocks.uploadWorkbenchAttachment(...args),
+  WorkbenchUploadError: class WorkbenchUploadError extends Error {
+    code?: string;
+    status?: number;
+  },
+  workbenchUploadErrorTranslationKey: () => 'newSession.createFailed',
+}));
+
+vi.mock('@/lib/routeSurfaceActivity', () => ({
+  useRouteSurfaceActive: () => true,
+}));
+
+vi.mock('@/lib/useIsDesktop', () => ({
+  useIsDesktop: () => false,
+}));
+
+vi.mock('@/lib/useIosKeyboardInset', () => ({
+  useIosKeyboardInset: (ref: React.RefObject<HTMLDivElement | null>) => mocks.useIosKeyboardInset(ref),
+}));
+
+vi.mock('../AgentRoutePicker', () => ({
+  AgentRoutePicker: (props: Record<string, unknown>) => {
+    const value = props.value as { model?: string | null };
+    return (
+      <button type="button" data-testid="mock-route-picker" data-agent-locked={String(Boolean(props.agentLocked))}>
+        {value?.model ?? 'model'}
+      </button>
+    );
+  },
+}));
+
+vi.mock('../Composer', () => ({
+  Composer: React.forwardRef(function MockComposer(props: Record<string, unknown>, _ref) {
+    const [text, setText] = React.useState((props.initialDraft as string | null) ?? '');
+    const [attachments, setAttachments] = React.useState<ComposerAttachment[]>(() => mocks.composerAttachments);
+    const onSend = props.onSend as (
+      t: string,
+      files: ComposerAttachment[],
+      refs?: unknown,
+      metadata?: Record<string, unknown>,
+    ) => Promise<boolean>;
+    const onDraftChange = props.onDraftChange as ((t: string) => void) | undefined;
+    const disabled = Boolean(props.disabled);
+    const sendDisabled = Boolean(props.sendDisabled);
+
+    const submit = async () => {
+      const sentText = text;
+      const sentFiles = attachments;
+      setText('');
+      setAttachments([]);
+      onDraftChange?.('');
+      const ok = await onSend(sentText, sentFiles);
+      if (ok === false) {
+        setText(sentText);
+        setAttachments(sentFiles);
+        onDraftChange?.(sentText);
+      }
+    };
+
+    return (
+      <div data-testid="mock-composer" data-stage-media={String(Boolean(props.stageMedia))}>
+        {props.actions as React.ReactNode}
+        <textarea
+          aria-label="message-input"
+          value={text}
+          disabled={disabled}
+          onChange={(e) => {
+            setText(e.target.value);
+            onDraftChange?.(e.target.value);
+          }}
+        />
+        <span data-testid="staged-files-count">{attachments.length}</span>
+        <button
+          type="button"
+          data-testid="send-btn"
+          disabled={disabled || sendDisabled}
+          onClick={() => void submit()}
+        >
+          Send
+        </button>
+      </div>
+    );
+  }),
+}));
+
+vi.mock('../LazyNewProjectDialog', () => {
+  const Dialog = ({ onClose }: { onClose: () => void }) => (
+    <div role="dialog" aria-label="new-project-dialog">
+      <button type="button" onClick={onClose}>
+        Close
+      </button>
+    </div>
+  );
+  return {
+    LazyNewProjectDialog: Object.assign(Dialog, { preload: vi.fn(async () => undefined) }),
+  };
+});
+
+function makeProject(
+  id: string,
+  displayName: string,
+  lastActiveAt: string,
+  defaultAgent?: WorkbenchProject['default_agent'],
+): WorkbenchProject {
+  return {
+    id,
+    scope_id: `avibe::project::${id}`,
+    display_name: displayName,
+    folder_path: `/tmp/${id}`,
+    created_at: '2026-12-20T00:00:00Z',
+    last_active_at: lastActiveAt,
+    archived: false,
+    default_agent: defaultAgent ?? null,
+    capabilities: { can_chat: true, has_folder: true },
+  };
+}
+
+function makeAgent(
+  name: string,
+  backend: string,
+  model: string,
+  bot?: { handle: string; display_name: string; builtin: boolean },
+): VibeAgentBrief {
+  return {
+    id: `agent_${name}`,
+    name,
+    display_name: name,
+    backend,
+    enabled: true,
+    archived: false,
+    source: 'builtin',
+    model,
+    reasoning_effort: 'medium',
+    description: '',
+    bot: bot ?? null,
+  } as VibeAgentBrief;
+}
+
+function makeSession(id: string, projectId: string): WorkbenchSession {
+  return {
+    id,
+    scope_id: `avibe::project::${projectId}`,
+    project_id: projectId,
+    title: null,
+    agent_id: 'agent_vibey',
+    agent_name: 'vibey',
+    agent_backend: 'vibey',
+    agent_variant: 'vibey',
+    model: 'model-alpha',
+    reasoning_effort: 'medium',
+    status: 'active',
+    visibility: 'foreground',
+    pinned: false,
+    agent_status: 'idle',
+    workdir: `/tmp/${projectId}`,
+    native_session_id: null,
+    created_at: '2026-12-23T00:00:00Z',
+    updated_at: '2026-12-23T00:00:00Z',
+    last_active_at: '2026-12-23T00:00:00Z',
+    metadata: {},
+  };
+}
+
+function ChatRouteSpy() {
+  const location = useLocation();
+  const id = location.pathname.replace('/chat/', '');
+  return (
+    <div data-testid="chat-route" data-session-id={id}>
+      Chat: {id}
+    </div>
+  );
+}
+
+function renderNewTopic(initialEntries: string[] = ['/projects', '/topics/new']) {
+  return render(
+    <MemoryRouter initialEntries={initialEntries} initialIndex={initialEntries.length - 1}>
+      <Routes>
+        <Route path="/" element={<div data-testid="home-route" />} />
+        <Route path="/projects" element={<div data-testid="projects-route" />} />
+        <Route path="/topics/new" element={<NewTopicPage />} />
+        <Route path="/chat/:sessionId" element={<ChatRouteSpy />} />
+      </Routes>
+    </MemoryRouter>,
+  );
+}
+
+describe('NewTopicPage', () => {
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    setLocalSnapshotPrincipal('reader-a');
+    clearNewTopicDraft();
+    mocks.topicList = true;
+    mocks.canChat = true;
+    mocks.composerAttachments = [];
+    mocks.projects = [
+      makeProject('proj_older', 'Older Studio', '2026-12-21T00:00:00Z'),
+      makeProject('proj_recent', 'Recent Studio', '2026-12-23T12:00:00Z'),
+    ];
+    mocks.agents = [
+      makeAgent('vibey', 'vibey', 'model-alpha'),
+      makeAgent('codex', 'codex', 'model-beta'),
+      makeAgent('bot_helper', 'vibey', 'model-alpha', {
+        handle: 'helper',
+        display_name: 'Helper Partner',
+        builtin: false,
+      }),
+    ];
+    mocks.defaultAgentName = 'vibey';
+    mocks.createSessionForProject.mockImplementation(async (projectId: string) =>
+      makeSession('ses_created_1', projectId),
+    );
+    mocks.apiFetch.mockResolvedValue({
+      ok: true,
+      status: 200,
+    });
+    mocks.uploadWorkbenchAttachment.mockResolvedValue({
+      token: 'tok_1',
+      name: 'notes.txt',
+      mime: 'text/plain',
+      size: 12,
+    });
+    await i18n.changeLanguage('en');
+  });
+
+  afterEach(() => {
+    cleanup();
+    clearNewTopicDraft();
+  });
+
+  it('switch off or without can_chat: redirects away from /topics/new and creates nothing', () => {
+    mocks.topicList = false;
+    const first = renderNewTopic(['/topics/new']);
+    expect(screen.getByTestId('home-route')).toBeTruthy();
+    expect(mocks.createSessionForProject).not.toHaveBeenCalled();
+    first.unmount();
+
+    mocks.topicList = true;
+    mocks.canChat = false;
+    renderNewTopic(['/topics/new']);
+    expect(screen.getByTestId('home-route')).toBeTruthy();
+    expect(mocks.createSessionForProject).not.toHaveBeenCalled();
+  });
+
+  it('renders header with only Back and New topic, creates no session on open, binds keyboard inset, and locks picker', async () => {
+    renderNewTopic();
+
+    await waitFor(() => expect(screen.getByTestId('mock-route-picker')).toBeTruthy());
+    expect(screen.getByRole('heading', { name: 'New topic' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Back' })).toBeTruthy();
+    const header = document.querySelector('[data-chat-header]')!;
+    expect(header.querySelectorAll('button')).toHaveLength(1);
+    expect(mocks.useIosKeyboardInset).toHaveBeenCalled();
+    const surfaceRefArg = mocks.useIosKeyboardInset.mock.calls[0]?.[0] as React.RefObject<HTMLDivElement | null>;
+    expect(surfaceRefArg?.current).toBe(document.querySelector('[data-new-topic-page]'));
+
+    expect(mocks.createSessionForProject).not.toHaveBeenCalled();
+    expect(screen.getByTestId('mock-route-picker').getAttribute('data-agent-locked')).toBe('true');
+    expect(document.querySelector('[data-new-topic-project-chip]')?.textContent).toContain('Recent Studio');
+
+    fireEvent.click(document.querySelector('[data-new-topic-agent-chip]')!);
+    expect(document.querySelector('[data-new-topic-agent-option="vibey"]')).toBeTruthy();
+    expect(document.querySelector('[data-new-topic-agent-option="codex"]')).toBeTruthy();
+    expect(document.querySelector('[data-new-topic-agent-option="bot_helper"]')).toBeNull();
+  });
+
+  it('honors ?project= pre-selection, creates chat ONLY on send under final Project, and clears draft', async () => {
+    renderNewTopic(['/projects', '/topics/new?project=proj_older']);
+
+    await waitFor(() =>
+      expect(document.querySelector('[data-new-topic-project-chip]')?.textContent).toContain('Older Studio'),
+    );
+
+    fireEvent.click(document.querySelector('[data-new-topic-project-chip]')!);
+    fireEvent.click(document.querySelector('[data-new-topic-project-option="proj_recent"]')!);
+    expect(document.querySelector('[data-new-topic-project-chip]')?.textContent).toContain('Recent Studio');
+    expect(mocks.createSessionForProject).not.toHaveBeenCalled();
+
+    fireEvent.change(screen.getByLabelText('message-input'), { target: { value: 'Kick off review' } });
+    fireEvent.click(screen.getByTestId('send-btn'));
+
+    await waitFor(() => expect(screen.getByTestId('chat-route')).toBeTruthy());
+    expect(mocks.createSessionForProject).toHaveBeenCalledTimes(1);
+    expect(mocks.createSessionForProject).toHaveBeenCalledWith('proj_recent', expect.any(Object));
+    expect(mocks.apiFetch).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId('chat-route').getAttribute('data-session-id')).toBe('ses_created_1');
+    expect(readNewTopicDraft()).toBe('');
+  });
+
+  it('finishes an already-begun send after leaving the page (clearing draft on success, keeping words on failure)', async () => {
+    let resolveCreate!: (session: WorkbenchSession) => void;
+    mocks.createSessionForProject.mockImplementationOnce(
+      () => new Promise<WorkbenchSession>((resolve) => { resolveCreate = resolve; }),
+    );
+
+    const view1 = renderNewTopic();
+    await waitFor(() => expect((screen.getByLabelText('message-input') as HTMLTextAreaElement).disabled).toBe(false));
+
+    fireEvent.change(screen.getByLabelText('message-input'), { target: { value: 'Send then leave' } });
+    fireEvent.click(screen.getByTestId('send-btn'));
+
+    // Leave the page immediately while createSession is still in flight, then
+    // reopen /topics/new BEFORE the background send finishes.
+    view1.unmount();
+    const viewReopened = renderNewTopic();
+    await waitFor(() =>
+      expect((screen.getByLabelText('message-input') as HTMLTextAreaElement).value).toBe('Send then leave'),
+    );
+    expect(screen.getByRole('status').textContent).toContain('Sending…');
+    expect((screen.getByTestId('send-btn') as HTMLButtonElement).disabled).toBe(true);
+
+    await act(async () => {
+      resolveCreate(makeSession('ses_left_ok', 'proj_recent'));
+    });
+
+    await waitFor(() => expect(mocks.apiFetch).toHaveBeenCalledTimes(1));
+    expect(mocks.createSessionForProject).toHaveBeenCalledTimes(1);
+    expect(readNewTopicDraft()).toBe('');
+    // The reopened composer clears its text once the background send succeeds so it cannot resend.
+    await waitFor(() =>
+      expect((screen.getByLabelText('message-input') as HTMLTextAreaElement).value).toBe(''),
+    );
+    viewReopened.unmount();
+
+    // Now test failure after leaving: draft keeps the words when the user returns.
+    let resolveFailPost!: (res: unknown) => void;
+    mocks.apiFetch.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveFailPost = resolve; }),
+    );
+    const view2 = renderNewTopic();
+    await waitFor(() => expect((screen.getByLabelText('message-input') as HTMLTextAreaElement).disabled).toBe(false));
+
+    fireEvent.change(screen.getByLabelText('message-input'), { target: { value: 'Fail after leave' } });
+    fireEvent.click(screen.getByTestId('send-btn'));
+    await waitFor(() => expect(mocks.apiFetch).toHaveBeenCalledTimes(2));
+
+    view2.unmount();
+    await act(async () => {
+      resolveFailPost({ ok: false, status: 400, json: async () => ({ error: 'rejected' }) });
+    });
+
+    expect(readNewTopicDraft()).toBe('Fail after leave');
+  });
+
+  it('persists uncertain send warning + inspect link across leaving and returning', async () => {
+    mocks.apiFetch.mockRejectedValueOnce(new Error('network lost'));
+    const view = renderNewTopic();
+    await waitFor(() => expect((screen.getByLabelText('message-input') as HTMLTextAreaElement).disabled).toBe(false));
+
+    fireEvent.change(screen.getByLabelText('message-input'), { target: { value: 'Uncertain draft' } });
+    fireEvent.click(screen.getByTestId('send-btn'));
+
+    await waitFor(() => expect(screen.getByRole('link')).toBeTruthy());
+    expect(screen.getByRole('link').getAttribute('href')).toBe('/chat/ses_created_1');
+    expect(readNewTopicUncertain()?.sessionId).toBe('ses_created_1');
+
+    // Leave and come back: warning, inspect link, words, and disabled Send remain.
+    view.unmount();
+    renderNewTopic();
+    await waitFor(() => expect(screen.getByRole('link')).toBeTruthy());
+    expect(screen.getByRole('link').getAttribute('href')).toBe('/chat/ses_created_1');
+    expect((screen.getByLabelText('message-input') as HTMLTextAreaElement).value).toBe('Uncertain draft');
+    expect((screen.getByTestId('send-btn') as HTMLButtonElement).disabled).toBe(true);
+
+    // Explicitly dismissing the warning clears uncertain state and re-enables Send without auto-resubmitting.
+    fireEvent.click(document.querySelector('[data-dismiss-uncertain]')!);
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(readNewTopicUncertain()).toBeNull();
+    expect((screen.getByTestId('send-btn') as HTMLButtonElement).disabled).toBe(false);
+    expect(mocks.apiFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not write the old reader’s draft after sign-out or account switch while send is pending', async () => {
+    let resolveCreate!: (session: WorkbenchSession) => void;
+    mocks.createSessionForProject.mockImplementationOnce(
+      () => new Promise<WorkbenchSession>((resolve) => { resolveCreate = resolve; }),
+    );
+
+    renderNewTopic();
+    await waitFor(() => expect((screen.getByLabelText('message-input') as HTMLTextAreaElement).disabled).toBe(false));
+
+    fireEvent.change(screen.getByLabelText('message-input'), { target: { value: 'Secret reader A text' } });
+    fireEvent.click(screen.getByTestId('send-btn'));
+
+    // Another account signs in while the request is in flight.
+    act(() => {
+      forgetLocalSnapshots();
+      setLocalSnapshotPrincipal('reader-b');
+    });
+
+    await act(async () => {
+      resolveCreate(makeSession('ses_stale_reader', 'proj_recent'));
+    });
+
+    // Reader B's draft must remain completely untouched.
+    expect(readNewTopicDraft()).toBe('');
+  });
+
+  it('completes normally on a same-reader authorization refresh during send', async () => {
+    let resolveCreate!: (session: WorkbenchSession) => void;
+    mocks.createSessionForProject.mockImplementationOnce(
+      () => new Promise<WorkbenchSession>((resolve) => { resolveCreate = resolve; }),
+    );
+
+    renderNewTopic();
+    await waitFor(() => expect((screen.getByLabelText('message-input') as HTMLTextAreaElement).disabled).toBe(false));
+
+    fireEvent.change(screen.getByLabelText('message-input'), { target: { value: 'Same reader refresh' } });
+    fireEvent.click(screen.getByTestId('send-btn'));
+
+    // Same reader gets an authorization refresh mid-send.
+    act(() => {
+      mocks.onAuthorizationChanged?.();
+    });
+
+    await act(async () => {
+      resolveCreate(makeSession('ses_same_reader', 'proj_recent'));
+    });
+
+    await waitFor(() => expect(screen.getByTestId('chat-route')).toBeTruthy());
+    expect(mocks.apiFetch).toHaveBeenCalledTimes(1);
+    expect(readNewTopicDraft()).toBe('');
+  });
+
+  it('aborts a hung message POST after 60 s and transitions to the uncertain warning with inspect link', async () => {
+    vi.useFakeTimers();
+    try {
+      mocks.apiFetch.mockImplementationOnce(
+        (_url: string, init?: { signal?: AbortSignal }) =>
+          new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+          }),
+      );
+
+      renderNewTopic();
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      fireEvent.change(screen.getByLabelText('message-input'), { target: { value: 'Hung post' } });
+      fireEvent.click(screen.getByTestId('send-btn'));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      await act(async () => {
+        vi.advanceTimersByTime(60_000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(screen.getByRole('link').getAttribute('href')).toBe('/chat/ses_created_1');
+      expect(readNewTopicUncertain()?.sessionId).toBe('ses_created_1');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('pins the initial Project against activity elsewhere and holds Send if the pinned Project disappears', async () => {
+    const view = renderNewTopic();
+    await waitFor(() =>
+      expect(document.querySelector('[data-new-topic-project-chip]')?.textContent).toContain('Recent Studio'),
+    );
+
+    // Activity in Older Studio makes it the most recent Project -> pinned chip stays on Recent Studio.
+    mocks.projects = [
+      makeProject('proj_older', 'Older Studio', '2026-12-23T20:00:00Z'),
+      makeProject('proj_recent', 'Recent Studio', '2026-12-23T12:00:00Z'),
+    ];
+    view.rerender(
+      <MemoryRouter initialEntries={['/projects', '/topics/new']} initialIndex={1}>
+        <Routes>
+          <Route path="/topics/new" element={<NewTopicPage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+    expect(document.querySelector('[data-new-topic-project-chip]')?.textContent).toContain('Recent Studio');
+
+    // Pinned Project disappears (archived) -> chip prompts "Choose project" and Send is held.
+    mocks.projects = [makeProject('proj_older', 'Older Studio', '2026-12-23T20:00:00Z')];
+    view.rerender(
+      <MemoryRouter initialEntries={['/projects', '/topics/new']} initialIndex={1}>
+        <Routes>
+          <Route path="/topics/new" element={<NewTopicPage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+    expect(document.querySelector('[data-new-topic-project-chip]')?.textContent).toContain('Choose project');
+    expect((screen.getByTestId('send-btn') as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('keeps chip and create payload aligned when a Project default is a Bot Agent or global default is unset', async () => {
+    mocks.defaultAgentName = null;
+    mocks.projects = [
+      makeProject('proj_bot_def', 'Bot Default Project', '2026-12-23T12:00:00Z', {
+        agent_backend: 'vibey',
+        agent_id: 'agent_bot_helper',
+        agent_name: 'bot_helper',
+        agent_variant: 'vibey',
+        model: 'model-alpha',
+        reasoning_effort: 'medium',
+      }),
+    ];
+
+    renderNewTopic();
+    await waitFor(() => expect((screen.getByLabelText('message-input') as HTMLTextAreaElement).disabled).toBe(false));
+    expect(document.querySelector('[data-new-topic-agent-chip]')?.textContent).toContain('vibey');
+
+    fireEvent.change(screen.getByLabelText('message-input'), { target: { value: 'Check agent' } });
+    fireEvent.click(screen.getByTestId('send-btn'));
+
+    await waitFor(() => expect(mocks.createSessionForProject).toHaveBeenCalledTimes(1));
+    expect(mocks.createSessionForProject).toHaveBeenCalledWith(
+      'proj_bot_def',
+      expect.objectContaining({ agent_name: 'vibey' }),
+    );
+  });
+
+  it('keeps draft across transient null principal and clears on real sign-out or another reader', () => {
+    writeNewTopicDraft('Keep across outage');
+    setLocalSnapshotPrincipal(null);
+    expect(readNewTopicDraft()).toBe('Keep across outage');
+
+    setLocalSnapshotPrincipal('reader-b');
+    expect(readNewTopicDraft()).toBe('');
+
+    writeNewTopicDraft('Reader B draft');
+    forgetLocalSnapshots();
+    expect(readNewTopicDraft()).toBe('');
+  });
+
+  it('double tap during in-flight send creates only one chat and failed send keeps words and staged files', async () => {
+    mocks.composerAttachments = [
+      {
+        localId: 'att_1',
+        name: 'notes.txt',
+        mime: 'text/plain',
+        size: 12,
+        status: 'ready',
+        file: new File(['hello'], 'notes.txt', { type: 'text/plain' }),
+      } as ComposerAttachment,
+    ];
+    mocks.apiFetch.mockResolvedValueOnce({
+      ok: false,
+      status: 400,
+      json: async () => ({ error: 'bad request' }),
+    });
+
+    const view = renderNewTopic();
+    await waitFor(() => expect((screen.getByLabelText('message-input') as HTMLTextAreaElement).disabled).toBe(false));
+
+    fireEvent.change(screen.getByLabelText('message-input'), { target: { value: 'Keep my draft' } });
+    fireEvent.click(screen.getByTestId('send-btn'));
+
+    await waitFor(() => expect(screen.getByRole('alert')).toBeTruthy());
+    expect((screen.getByLabelText('message-input') as HTMLTextAreaElement).value).toBe('Keep my draft');
+    expect(screen.getByTestId('staged-files-count').textContent).toBe('1');
+    view.unmount();
+
+    // Double tap during in-flight create spawns only one chat.
+    clearNewTopicDraft();
+    mocks.composerAttachments = [];
+    let resolveCreate!: (session: WorkbenchSession) => void;
+    mocks.createSessionForProject.mockClear();
+    mocks.apiFetch.mockClear();
+    mocks.createSessionForProject.mockImplementationOnce(
+      () => new Promise<WorkbenchSession>((resolve) => { resolveCreate = resolve; }),
+    );
+
+    renderNewTopic();
+    await waitFor(() => expect((screen.getByLabelText('message-input') as HTMLTextAreaElement).disabled).toBe(false));
+
+    fireEvent.change(screen.getByLabelText('message-input'), { target: { value: 'Hello once' } });
+    fireEvent.click(screen.getByTestId('send-btn'));
+    fireEvent.click(screen.getByTestId('send-btn'));
+
+    await act(async () => {
+      resolveCreate(makeSession('ses_once', 'proj_recent'));
+    });
+
+    await waitFor(() => expect(screen.getByTestId('chat-route')).toBeTruthy());
+    expect(mocks.createSessionForProject).toHaveBeenCalledTimes(1);
+    expect(mocks.apiFetch).toHaveBeenCalledTimes(1);
+  });
+});
