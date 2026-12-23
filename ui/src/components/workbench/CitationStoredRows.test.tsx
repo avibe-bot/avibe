@@ -49,7 +49,7 @@ import en from '../../i18n/en.json';
 import { ApiProvider } from '../../context/ApiContext';
 import type { WorkbenchMessage } from '../../context/ApiContext';
 import { ToastProvider } from '../../context/ToastProvider';
-import { activityRowFromMessage } from '../../lib/agentActivity';
+import { activityRowFromMessage, createLiveActivityStore } from '../../lib/agentActivity';
 import type { CitationSource } from '../../lib/citations';
 import { ActivityCard, ActivityChip } from './AgentActivityGroup';
 import { MessageRow } from './ChatPage';
@@ -226,10 +226,11 @@ describe('a stored narration row', () => {
 
   it.each(['live', 'history'])('badges the same link on the %s activity surface', (surface) => {
     const rows = [activityRowFromMessage(message(entry))];
+    const liveStore = createLiveActivityStore();
+    liveStore.update(rows, Date.parse('2026-09-21T12:00:00Z'));
     const { container } = mount(surface === 'live' ? (
       <ActivityCard
-        rows={rows}
-        startedAtMs={Date.parse('2026-09-21T12:00:00Z')}
+        liveStore={liveStore}
         expanded
         onToggleExpanded={vi.fn()}
         showToolCalls

@@ -10,7 +10,13 @@ vi.mock('react-i18next', () => ({
 }));
 
 import { ActivityCard, ActivityChip } from './AgentActivityGroup';
-import { createLiveActivityStore } from '../../lib/agentActivity';
+import { createLiveActivityStore, type ActivityRow } from '../../lib/agentActivity';
+
+const makeLiveStore = (rows: ActivityRow[], startedAt: number | null = Date.now()) => {
+  const store = createLiveActivityStore();
+  store.update(rows, startedAt);
+  return store;
+};
 
 afterEach(() => {
   cleanup();
@@ -28,8 +34,7 @@ describe('shell tool-call display', () => {
     }];
     render(surface === 'live' ? (
       <ActivityCard
-        rows={rows}
-        startedAtMs={Date.now()}
+        liveStore={makeLiveStore(rows)}
         expanded
         onToggleExpanded={vi.fn()}
         showToolCalls
@@ -81,8 +86,7 @@ describe('narration citations', () => {
     ];
     const { container } = render(surface === 'live' ? (
       <ActivityCard
-        rows={rows}
-        startedAtMs={Date.now()}
+        liveStore={makeLiveStore(rows)}
         expanded
         onToggleExpanded={vi.fn()}
         showToolCalls
@@ -120,8 +124,7 @@ describe('ActivityCard display shortcut', () => {
 
     render(
       <ActivityCard
-        rows={[]}
-        startedAtMs={Date.now() - elapsedMs}
+        liveStore={makeLiveStore([], Date.now() - elapsedMs)}
         expanded
         onToggleExpanded={vi.fn()}
         showToolCalls
@@ -136,8 +139,7 @@ describe('ActivityCard display shortcut', () => {
     const onDisableActivity = vi.fn();
     render(
       <ActivityCard
-        rows={[]}
-        startedAtMs={Date.now()}
+        liveStore={makeLiveStore([])}
         expanded
         onToggleExpanded={vi.fn()}
         showToolCalls
@@ -250,8 +252,7 @@ describe('ActivityCard compact top fade mask', () => {
 
     const utils = render(
       <ActivityCard
-        rows={sampleRows}
-        startedAtMs={Date.now()}
+        liveStore={makeLiveStore(sampleRows)}
         expanded={false}
         onToggleExpanded={vi.fn()}
         showToolCalls
@@ -336,11 +337,10 @@ describe('ActivityCard compact top fade mask', () => {
         created_at: `2026-11-30T00:00:${String(i).padStart(2, '0')}Z`,
       }));
 
-    const rows20 = makeRows(20);
+    const liveStore = makeLiveStore(makeRows(20));
     const { rerender } = render(
       <ActivityCard
-        rows={rows20}
-        startedAtMs={Date.now()}
+        liveStore={liveStore}
         expanded={false}
         onToggleExpanded={vi.fn()}
         showToolCalls
@@ -352,18 +352,10 @@ describe('ActivityCard compact top fade mask', () => {
     expect(screen.queryByText('step-marker-0')).toBeNull();
     expect(screen.getByText('step-marker-19')).toBeTruthy();
 
-    // Appending a new live row must NOT tear down & recreate ResizeObserver.
-    const rows21 = makeRows(21);
-    rerender(
-      <ActivityCard
-        rows={rows21}
-        startedAtMs={Date.now()}
-        expanded={false}
-        onToggleExpanded={vi.fn()}
-        showToolCalls
-        onToggleTools={vi.fn()}
-      />,
-    );
+    // Appending a new live row via the store must NOT tear down & recreate ResizeObserver.
+    act(() => {
+      liveStore.update(makeRows(21), Date.now());
+    });
     expect(observerConstructions).toBe(1);
     expect(screen.getAllByText(/^step-marker-\d+$/)).toHaveLength(12);
     expect(screen.getByText('step-marker-20')).toBeTruthy();
@@ -371,8 +363,7 @@ describe('ActivityCard compact top fade mask', () => {
     // Expanding mounts all 21 rows in the scrollable panel.
     rerender(
       <ActivityCard
-        rows={rows21}
-        startedAtMs={Date.now()}
+        liveStore={liveStore}
         expanded
         onToggleExpanded={vi.fn()}
         showToolCalls
@@ -393,8 +384,7 @@ describe('ActivityCard compact top fade mask', () => {
 
     render(
       <ActivityCard
-        rows={rows120}
-        startedAtMs={Date.now()}
+        liveStore={makeLiveStore(rows120)}
         expanded
         onToggleExpanded={vi.fn()}
         showToolCalls

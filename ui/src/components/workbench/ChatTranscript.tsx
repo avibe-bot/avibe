@@ -48,7 +48,7 @@ import {
 } from '../../lib/chatOpenRecord';
 import { useFileViewer } from '../ui/file-viewer-context';
 import { ActivityCard, ActivityChip } from './AgentActivityGroup';
-import { shouldShowRunningCard, type ActivityGroup, type ActivityRow, type LiveActivityStore } from '../../lib/agentActivity';
+import { shouldShowRunningCard, type ActivityGroup, type LiveActivityStore } from '../../lib/agentActivity';
 import { messageAuthorAgent } from './sessionAgentName';
 import { revisionOf, type VisitRevisionTracker } from '../../lib/messageRevision';
 import { useModelHubRecovery } from '../../lib/modelHubRecovery';
@@ -261,12 +261,9 @@ interface TranscriptProps {
     afterAnchor: Map<string, ActivityGroup[]>;
     topGroups: ActivityGroup[];
     /** Isolated live-activity store so per-row updates re-render only ActivityCard. */
-    liveStore?: LiveActivityStore;
+    liveStore: LiveActivityStore;
     /** Presence flag paired with `liveStore` (flips only on 0 <-> >0). */
-    hasLiveRows?: boolean;
-    /** Direct live-buffer snapshot props (kept for isolated unit tests). */
-    liveRows?: ActivityRow[];
-    liveStartedAt?: number | null;
+    hasLiveRows: boolean;
     cardExpanded: boolean;
     onToggleCard: () => void;
     onEnable?: () => void;
@@ -697,9 +694,7 @@ export const Transcript = memo(function Transcript({
   // turn is in flight (``working``) AND the live buffer is non-empty and current-gen
   // (round-4 clause). Gating on ``working`` makes a stale buffer — e.g. one left by
   // a dropped turn.end that the idle poll recovered — invisible by construction.
-  const liveRowCount = activity?.hasLiveRows !== undefined
-    ? (activity.hasLiveRows ? 1 : 0)
-    : (activity?.liveRows?.length ?? 0);
+  const liveRowCount = activity?.hasLiveRows ? 1 : 0;
   const liveActive = !!activity?.enabled && liveRowCount > 0;
   const showActivityCard = shouldShowRunningCard(!!activity?.enabled, working, liveRowCount);
   const showThinking = working && (!lastIsAgentTerminal || recovery.active) && !liveActive;
@@ -2340,8 +2335,6 @@ export const Transcript = memo(function Transcript({
               onBeforeLiveRowsCommit={handleBeforeLiveActivityCommit}
               onAfterLiveRowsCommit={handleAfterLiveActivityCommit}
               liveStore={activity.liveStore}
-              rows={activity.liveRows}
-              startedAtMs={activity.liveStartedAt}
               expanded={activity.cardExpanded}
               onToggleExpanded={activity.onToggleCard}
               showToolCalls={activity.showToolCalls}

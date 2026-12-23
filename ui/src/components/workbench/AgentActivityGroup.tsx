@@ -50,7 +50,6 @@ import {
   type ActivityRow,
   type ActivityStatus,
   type FileOp,
-  type LiveActivitySnapshot,
   type LiveActivityStore,
   type ParsedToolCall,
   type ToolIconKind,
@@ -481,15 +480,8 @@ function DisableActivityButton({ onClick }: { onClick: () => void }) {
   );
 }
 
-const EMPTY_ACTIVITY_ROWS: ActivityRow[] = [];
-const NOOP_LIVE_SUBSCRIBE = () => () => {};
-const EMPTY_LIVE_SNAPSHOT_FALLBACK: LiveActivitySnapshot = { rows: EMPTY_ACTIVITY_ROWS, startedAt: null };
-const GET_EMPTY_LIVE_SNAPSHOT = () => EMPTY_LIVE_SNAPSHOT_FALLBACK;
-
 export const ActivityCard = memo(function ActivityCard({
   liveStore,
-  rows: rowsProp,
-  startedAtMs: startedAtMsProp = null,
   expanded,
   onToggleExpanded,
   showToolCalls,
@@ -500,9 +492,7 @@ export const ActivityCard = memo(function ActivityCard({
   onBeforeLiveRowsCommit,
   onAfterLiveRowsCommit,
 }: {
-  liveStore?: LiveActivityStore;
-  rows?: ActivityRow[];
-  startedAtMs?: number | null;
+  liveStore: LiveActivityStore;
   expanded: boolean;
   onToggleExpanded: () => void;
   showToolCalls: boolean;
@@ -517,13 +507,11 @@ export const ActivityCard = memo(function ActivityCard({
   onAfterLiveRowsCommit?: () => void;
 }) {
   const { t } = useTranslation();
-  const storeSnapshot = useSyncExternalStore(
-    liveStore ? liveStore.subscribe : NOOP_LIVE_SUBSCRIBE,
-    liveStore ? liveStore.getSnapshot : GET_EMPTY_LIVE_SNAPSHOT,
-    liveStore ? liveStore.getSnapshot : GET_EMPTY_LIVE_SNAPSHOT,
+  const { rows, startedAt: startedAtMs } = useSyncExternalStore(
+    liveStore.subscribe,
+    liveStore.getSnapshot,
+    liveStore.getSnapshot,
   );
-  const rows = liveStore ? storeSnapshot.rows : (rowsProp ?? EMPTY_ACTIVITY_ROWS);
-  const startedAtMs = liveStore ? storeSnapshot.startedAt : startedAtMsProp;
   // The full view while it is open, and for the moment it takes to leave once closed.
   const full = useDisclosure(expanded);
   // The turn at work, at the transcript's tail: it enters as the working bubble
@@ -619,7 +607,7 @@ export const ActivityCard = memo(function ActivityCard({
       {...{ [ITEM_KEY_ATTRIBUTE]: 'activity-live', [WORKING_ATTRIBUTE]: '' }}
       className="flex w-full justify-start"
     >
-      {liveStore && onBeforeLiveRowsCommit && (
+      {onBeforeLiveRowsCommit && (
         <BeforeCommit onBefore={handleBeforeLiveRowsCommit} token={rows} />
       )}
       <div className="flex w-full max-w-[min(92%,860px)] flex-col overflow-hidden rounded-2xl rounded-tl-md border border-mint/25 bg-background">

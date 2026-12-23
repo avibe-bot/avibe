@@ -26,7 +26,7 @@ vi.mock('./Composer', () => ({ Composer: () => null }));
 
 import { Transcript } from './ChatPage';
 import type { WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
-import type { ActivityGroup } from '../../lib/agentActivity';
+import { createLiveActivityStore, type ActivityGroup } from '../../lib/agentActivity';
 
 type Props = ComponentProps<typeof Transcript>;
 
@@ -363,8 +363,8 @@ describe('transcript consecutive notice folding', () => {
         beforeAnchor,
         afterAnchor: new Map(),
         topGroups: [],
-        liveRows: [],
-        liveStartedAt: null,
+        liveStore: createLiveActivityStore(),
+        hasLiveRows: false,
         cardExpanded: false,
         onToggleCard: vi.fn(),
         expanded: {},

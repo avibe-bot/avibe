@@ -5,7 +5,7 @@
 // Every request shown names the instance, Session, and Agent it came from (`TabRequest`), so a view
 // never shows one request's identity for another. Contract: docs/plans/device-browser-extension.md.
 // Every name, address, and site here is made up (example.test, sample instances).
-import { useState, type ReactNode } from 'react';
+import { useLayoutEffect, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   AppWindow,
@@ -46,7 +46,7 @@ import { Checkbox } from '@/components/ui/checkbox';
 import { ContextMenuItem } from '@/components/ui/context-menu';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { ActivityCard, ActivityChip } from '@/components/workbench/AgentActivityGroup';
-import type { ActivityRow } from '@/lib/agentActivity';
+import { createLiveActivityStore, type ActivityRow } from '@/lib/agentActivity';
 import { cn } from '@/lib/utils';
 
 import {
@@ -967,9 +967,17 @@ export function BrowserStepsRecord({ variant = 'steps', count, direct = false, l
       ? [row(steps.length + 1, 'assistant', t('付款是你自己完成的，Agent 没有提交。扣款以商家和银行的记录为准。', 'You made the payment yourself; the Agent submitted nothing. The merchant’s and bank’s records decide whether it was charged.'))]
       : []),
   ];
+  const [liveStore] = useState(() => {
+    const store = createLiveActivityStore();
+    store.update(rows, null);
+    return store;
+  });
+  useLayoutEffect(() => {
+    liveStore.update(rows, null);
+  }, [liveStore, rows]);
   const counted = shown.filter((step) => step.tool).length;
   if (live) {
-    return <ActivityCard rows={rows} startedAtMs={null} expanded={expanded} onToggleExpanded={() => setExpanded((open) => !open)} showToolCalls={tools} onToggleTools={() => setTools((on) => !on)} onDisableActivity={disableActivity} />;
+    return <ActivityCard liveStore={liveStore} expanded={expanded} onToggleExpanded={() => setExpanded((open) => !open)} showToolCalls={tools} onToggleTools={() => setTools((on) => !on)} onDisableActivity={disableActivity} />;
   }
   return (
     <ActivityChip
