@@ -68,6 +68,7 @@ function createLazyDomainErrorOptions(
 }
 
 export { ApiError, INBOX_READ_CACHE_TTL_MS } from '../lib/apiClient/transport';
+export { MailCheckLostAnswerError } from '../lib/apiClient/types';
 export type * from '../lib/apiClient/types';
 
 export type ApiContextType =

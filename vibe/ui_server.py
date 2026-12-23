@@ -11211,8 +11211,7 @@ def instance_address_change():
 
 
 def _session_experiments(context) -> dict[str, bool]:
-    from core.mail import mailbox_enabled
-    from storage import message_revisions
+    from storage import message_revisions, state_switches
     from vibe.authorization import InstanceAuthorizationError
 
     flags = {'revise_latest': False}
@@ -11221,7 +11220,7 @@ def _session_experiments(context) -> dict[str, bool]:
     try:
         with _projects_engine().connect() as conn:
             flags['revise_latest'] = message_revisions.enabled(conn)
-            enabled = context.is_instance_owner and mailbox_enabled(conn)
+            enabled = context.is_instance_owner and state_switches.enabled_switches(conn, {'experimental.mailbox'})
         if enabled:
             _mail_checks_owner(context)
             flags['mailbox'] = True

@@ -4630,10 +4630,6 @@ export const ChatPage: React.FC = () => {
       : EMPTY_MAIL_CHECKS),
     [allMailChecks, mailChecksEnabled, readOnly, sessionId],
   );
-  const openSessionMailChecks = useMemo<MailCheckCard[]>(
-    () => (sessionMailChecks.length === 0 ? EMPTY_MAIL_CHECKS : sessionMailChecks.filter((card) => card.state === 'open')),
-    [sessionMailChecks],
-  );
   const focusMailCheck = useCallback((check: MailCheckCard): boolean => {
     const root = transcriptScrollRef.current;
     if (!root) return false;
@@ -5084,7 +5080,7 @@ export const ChatPage: React.FC = () => {
         )}
         {sessionId && !readOnly && (
           (capabilities.can_use_vault_secrets && pendingApprovals.length > 0)
-          || (mailChecksEnabled && openSessionMailChecks.length > 0)
+          || (mailChecksEnabled && sessionMailChecks.length > 0)
         ) ? (
           <VaultApprovalFloat
             offscreen={capabilities.can_use_vault_secrets ? offscreenApprovals : EMPTY_VAULT_REQUESTS}

@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 
 import {
   ApiError,
+  MailCheckLostAnswerError,
   useApi,
   type MailCheckAnswer,
   type MailCheckAnswerRequest,
@@ -98,8 +99,16 @@ export function useMailChecksSource(): MailChecksState {
   const [storedNotices, setStoredNotices] = useState<Record<string, StoredNotice>>({});
   const seq = useRef(0);
   const readingCountRef = useRef(0);
+  const retryTimerRef = useRef<number | null>(null);
   const inFlightRef = useRef<Set<string>>(new Set());
   const checksRef = useLatestRef(checks);
+
+  const clearRetryTimer = useCallback(() => {
+    if (retryTimerRef.current !== null) {
+      window.clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
+  }, []);
 
   const pruneNoticesFor = useCallback((nextChecks: MailCheckCard[]) => {
     setStoredNotices((prev) => {
@@ -122,49 +131,85 @@ export function useMailChecksSource(): MailChecksState {
   }, []);
 
   const read = useCallback(() => {
-    if (typeof api.getMailChecks !== 'function') return Promise.resolve(null);
+    if (typeof api.getMailChecks !== 'function') {
+      return Promise.resolve<{ kind: 'ok'; checks: MailCheckCard[] } | { kind: 'forbidden' } | { kind: 'failed' } | { kind: 'stale' }>({
+        kind: 'stale',
+      });
+    }
     const mine = (seq.current += 1);
     readingCountRef.current += 1;
     return api.getMailChecks({ handleError: false }).then(
       (res) => {
-        if (mine !== seq.current) return null;
-        return Array.isArray(res?.checks) ? sortChecksNewestFirst(res.checks) : null;
+        if (mine !== seq.current) return { kind: 'stale' as const };
+        if (Array.isArray(res?.checks)) {
+          return { kind: 'ok' as const, checks: sortChecksNewestFirst(res.checks) };
+        }
+        return { kind: 'failed' as const };
       },
-      // Keep last known cards on transient read error.
-      () => null,
+      (err: unknown) => {
+        if (mine !== seq.current) return { kind: 'stale' as const };
+        if (err instanceof ApiError && err.status === 403) {
+          return { kind: 'forbidden' as const };
+        }
+        return { kind: 'failed' as const };
+      },
     ).finally(() => {
       readingCountRef.current = Math.max(0, readingCountRef.current - 1);
     });
   }, [api]);
 
-  const load = useCallback(() => {
-    if (!enabled) return;
-    void read().then((next) => {
-      if (!next) return;
-      setChecks((prev) => (sameChecks(prev, next) ? prev : next));
-      pruneNoticesFor(next);
-    });
-  }, [enabled, pruneNoticesFor, read]);
+  const load = useCallback((allowRetry = true) => {
+    const run = (retry: boolean) => {
+      if (!enabled) return;
+      clearRetryTimer();
+      void read().then((outcome) => {
+        if (outcome.kind === 'stale') return;
+        if (outcome.kind === 'ok') {
+          setChecks((prev) => (sameChecks(prev, outcome.checks) ? prev : outcome.checks));
+          pruneNoticesFor(outcome.checks);
+          return;
+        }
+        if (outcome.kind === 'forbidden') {
+          setChecks([]);
+          setStoredNotices({});
+          return;
+        }
+        // Keep last known cards on transient read error, and retry once so a failed initial
+        // or event-triggered read recovers without waiting for another event.
+        if (retry && retryTimerRef.current === null) {
+          retryTimerRef.current = window.setTimeout(() => {
+            retryTimerRef.current = null;
+            run(false);
+          }, 3000);
+        }
+      });
+    };
+    run(allowRetry);
+  }, [clearRetryTimer, enabled, pruneNoticesFor, read]);
 
   useEffect(() => {
     if (!enabled) {
+      clearRetryTimer();
       seq.current += 1;
       inFlightRef.current.clear();
       return undefined;
     }
     load();
-    if (typeof api.connectWorkbenchEvents !== 'function') return undefined;
-    return api.connectWorkbenchEvents({
-      onConnected: load,
-      onMailChecksUpdated: load,
-      onAuthorizationChanged: () => {
-        seq.current += 1;
-        setChecks([]);
-        setStoredNotices({});
-        load();
-      },
+    if (typeof api.connectWorkbenchEvents !== 'function') {
+      return () => clearRetryTimer();
+    }
+    const unsubscribe = api.connectWorkbenchEvents({
+      onConnected: () => load(),
+      onMailChecksUpdated: () => load(),
+      // Keep existing cards until the new read answers (or rights disappear via `enabled`),
+      // rather than blanking them ahead of a potentially failing read.
+      onAuthorizationChanged: () => load(),
     });
-  }, [api, enabled, load]);
+    return () => {
+      clearRetryTimer();
+      unsubscribe();
+    };
+  }, [api, clearRetryTimer, enabled, load]);
 
   const answer = useCallback(
     async (snapshot: MailCheckAnswerSnapshot, choice: MailCheckAnswer): Promise<void> => {
@@ -189,12 +234,15 @@ export function useMailChecksSource(): MailChecksState {
         answer: choice,
       };
 
+      const startSeq = seq.current;
       try {
         const res = await api.answerMailCheck(payload);
-        // Supersede any in-flight GET started before this answer landed. If one was active
-        // (for instance, from an unrelated `mail.checks.updated`), schedule a replacement read
-        // after applying this card so other correspondents' updates are never lost.
-        const supersededActiveRead = readingCountRef.current > 0;
+        // Supersede any in-flight GET started before this answer landed. If ANY read was
+        // active OR completed while the POST was in flight (`seq.current !== startSeq`),
+        // schedule a replacement read after applying this card so neither an in-flight
+        // event for another correspondent nor a newer question installed by a completed
+        // event read can be lost or overwritten by a delayed POST response.
+        const hadInterveningRead = readingCountRef.current > 0 || seq.current !== startSeq;
         seq.current += 1;
         if (res.status === 200) {
           if (res.card === null) {
@@ -252,25 +300,25 @@ export function useMailChecksSource(): MailChecksState {
             });
           }
         }
-        if (supersededActiveRead) {
+        if (hadInterveningRead) {
           load();
         }
       } catch (err: unknown) {
-        // An HTTP error response (500, etc.) proves the answer was not saved; a lost connection
-        // (no HTTP response) may still have delivered the click, so say Avibe didn't answer and re-read.
-        const isConflict = err instanceof ApiError && err.status === 409;
-        const receivedHttpError = err instanceof ApiError && err.status > 0;
-        if (!isConflict) {
-          if (receivedHttpError) {
-            toast?.showToast(t('mailCheck.answerFailed'), 'error', undefined, {
-              replaceKey: `mail-check-error:${instance_id}`,
-            });
-          } else {
-            toast?.showToast(t('mailCheck.answerNoResponse'), 'error', undefined, {
-              replaceKey: `mail-check-error:${instance_id}`,
-            });
-            load();
-          }
+        // An instance HTTP error response (500, 403, etc.) proves the answer was not saved;
+        // a lost connection, gateway error (502-504/520-530 without instance error), or
+        // unreadable/foreign response body may still have delivered the click, so say
+        // Avibe didn't answer and re-read.
+        const isLostAnswer =
+          err instanceof MailCheckLostAnswerError || !(err instanceof ApiError) || err.status <= 0;
+        if (isLostAnswer) {
+          toast?.showToast(t('mailCheck.answerNoResponse'), 'error', undefined, {
+            replaceKey: `mail-check-error:${instance_id}`,
+          });
+          load();
+        } else if (err.status !== 409) {
+          toast?.showToast(t('mailCheck.answerFailed'), 'error', undefined, {
+            replaceKey: `mail-check-error:${instance_id}`,
+          });
         }
       } finally {
         inFlightRef.current.delete(instance_id);
