@@ -1420,8 +1420,8 @@ def _resolve_live_state(
 
 
 async def _quota_wait_remains(controller: "Controller", session_id: Optional[str]) -> bool:
-    """Report whether an active, non-superseded Model Hub quota continuation stays
-    behind after an idle Disconnect and can still continue on its managed route."""
+    """Report whether an active, non-superseded Model Hub quota wait stays behind
+    after an idle Disconnect and can still continue on its managed route."""
     if not session_id:
         return False
     manager = getattr(controller, "session_turns", None)
@@ -1429,17 +1429,12 @@ async def _quota_wait_remains(controller: "Controller", session_id: Optional[str
     get_engine = getattr(manager, "_sqlite_engine", None)
     if manager is None or not callable(can_continue) or not callable(get_engine):
         return False
-    from core.restart_resume import stop_requested
-    from storage import message_deliveries as delivery_store
     from storage import quota_continuations as quota
 
     def _ending_still_live() -> bool:
         with get_engine().connect() as conn:
             owner = quota.pending(conn, session_id)
-            if owner is not None:
-                return quota.current_ending(conn, owner, for_notice=True) is not None
-            turn = delivery_store.active_turn(conn, session_id)
-            return bool(turn and turn["initial_delivery_id"].startswith("~quota_") and not stop_requested(conn, turn))
+            return owner is not None and quota.current_ending(conn, owner, for_notice=True) is not None
 
     run_off_loop = getattr(manager, "_run_off_loop", None)
     try:

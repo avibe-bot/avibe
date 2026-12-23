@@ -704,7 +704,7 @@ async def test_idle_disconnect_while_wait_is_being_claimed_reports_wait_remains(
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
-async def test_idle_disconnect_with_running_continuation_reports_wait_remains(
+async def test_idle_disconnect_with_running_continuation_omits_field(
     managers, tmp_path, monkeypatch, backend
 ):
     gate, _, engine, _, _ = managers
@@ -732,8 +732,69 @@ async def test_idle_disconnect_with_running_continuation_reports_wait_remains(
 
     assert result["ok"] is True
     assert result["action"] == "ended"
-    assert result["quota_wait_remains"] is True
+    assert "quota_wait_remains" not in result
     assert _full_wait_row(engine, wait["id"]) == before
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+async def test_idle_disconnect_when_wait_accepted_during_teardown_omits_field(
+    managers, tmp_path, monkeypatch, backend
+):
+    gate, _, engine, _, _ = managers
+    _wire_hub(gate, tmp_path, monkeypatch, backend=backend, mode="hub")
+    wait = _seed_wait(gate, backend)
+    observed = _observe(gate)
+    assert observed.delivery_id == wait["id"]
+    target = _setup_idle_backend(gate, backend)
+
+    def accept_during_teardown():
+        trial = _claim(gate, observed)
+        assert trial
+        with engine.begin() as conn:
+            assert store.bind_native_start(
+                conn,
+                trial,
+                expected_version=store.get_turn(conn, trial)["version"],
+                runtime_key="runtime",
+                runtime_turn_id="active",
+                native_turn_id=f"native-{trial}",
+            )
+            store.materialize_start_acceptance(conn, turn_id=trial, evidence={"kind": "fixture"})
+
+    if backend == "claude":
+        agent = gate.controller.agent_service.agents["claude"]
+        orig = agent.end_runtime_session.side_effect
+
+        async def wrapped(ck):
+            accept_during_teardown()
+            return await orig(ck)
+
+        agent.end_runtime_session = AsyncMock(side_effect=wrapped)
+    elif backend in ("codex", "antigravity"):
+        agent = gate.controller.agent_service.agents[backend]
+        orig = agent.end_session.side_effect
+
+        async def wrapped(b):
+            accept_during_teardown()
+            return await orig(b)
+
+        agent.end_session = AsyncMock(side_effect=wrapped)
+    else:
+        agent = gate.controller.agent_service.agents["opencode"]
+        orig = agent.retire_current_generation.side_effect
+
+        async def wrapped():
+            accept_during_teardown()
+            return await orig()
+
+        agent.retire_current_generation = AsyncMock(side_effect=wrapped)
+
+    result = await end_running_agent(gate.controller, state="idle", session_id=SID, **target)
+
+    assert result["ok"] is True
+    assert result["action"] == "ended"
+    assert "quota_wait_remains" not in result
+    assert _full_wait_row(engine, wait["id"])["state"] == "accepted"
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
