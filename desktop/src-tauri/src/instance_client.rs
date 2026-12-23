@@ -200,6 +200,19 @@ impl PresentationQueue {
             self.workbench_undelivered = None;
         }
     }
+    /// Drops a held `File > avibe.bot` (`account`) click when the user closes
+    /// the main window before delivery, so the next "Open Avibe" lands on the
+    /// Workbench rather than a stale Account page.
+    fn retire_pending_account(&mut self) {
+        if let Some(intent) = self.pending.filter(|intent| {
+            intent.view == "account"
+                && intent.guarded
+                && intent.show_entry.is_none()
+                && self.approval.as_ref().is_none_or(|a| a.intent != *intent)
+        }) {
+            self.complete(intent.id);
+        }
+    }
     fn begin_guard(&mut self, intent: PresentationIntent, receiver: String, account: bool) -> Option<GuardAttempt> {
         if self.pending != Some(intent) || self.guard.is_some() {
             return None;
@@ -1774,6 +1787,16 @@ pub(crate) fn retire_claim_presentation(app: &AppHandle) {
             role.claim_visibility += 1;
             role.claim.take();
         }
+    }
+}
+
+pub(crate) fn retire_pending_account_presentation(app: &AppHandle) {
+    if let Some(client) = app.try_state::<Client>() {
+        client
+            .presentations
+            .lock()
+            .expect("presentation intent")
+            .retire_pending_account();
     }
 }
 
@@ -4832,6 +4855,55 @@ mod tests {
         assert!(!queue.resume_ready_workbench());
         assert!(queue.pending.is_none());
         assert!(queue.workbench_ready.is_none());
+    }
+
+    #[test]
+    fn closing_main_window_drops_held_account_click_before_delivery() {
+        // Case 1: held on the bootstrap card (before any guard starts).
+        let mut queue = PresentationQueue::default();
+        queue.window_created();
+        queue.enqueue("account", 4, true, None);
+        queue.retire_pending_account();
+        assert!(queue.pending.is_none());
+
+        // Case 2: held after Workbench returned "unconsumed"; closing drops it so
+        // a later workbenchPresentationReady() does not open Account unseen.
+        let mut queue = PresentationQueue::default();
+        let window = queue.window_created();
+        let receiver: Url = "http://127.0.0.1:5123/".parse().unwrap();
+        queue.document_started(window, &receiver);
+        queue.enqueue("account", 4, true, None);
+        let intent = queue.pending.unwrap();
+        let attempt = queue.begin_guard(intent, receiver.to_string(), false).unwrap();
+        assert!(!queue.guard_result(&attempt, "\"unconsumed\""));
+        assert!(queue.workbench_undelivered.is_some());
+        queue.retire_pending_account();
+        assert!(queue.pending.is_none());
+        assert!(queue.guard.is_none());
+        assert!(queue.workbench_undelivered.is_none());
+        queue.workbench_listener_ready(PresentationSource {
+            window,
+            document: queue.document,
+            label: MAIN_WINDOW.into(),
+            url: receiver.to_string(),
+        });
+        assert!(!queue.resume_ready_workbench());
+
+        // Case 3: already-approved account click and Show-entry intents are left intact.
+        let mut queue = PresentationQueue::default();
+        let window = queue.window_created();
+        let receiver: Url = "http://127.0.0.1:5123/".parse().unwrap();
+        queue.document_started(window, &receiver);
+        queue.enqueue("account", 4, true, None);
+        let intent = queue.pending.unwrap();
+        let attempt = queue.begin_guard(intent, receiver.to_string(), false).unwrap();
+        assert!(!queue.guard_result(&attempt, "\"dispatched\""));
+        queue.retire_pending_account();
+        assert_eq!(queue.pending, Some(intent));
+        let (mut show_queue, _, _, _) = show_guard_fixture();
+        let show_intent = show_queue.pending;
+        show_queue.retire_pending_account();
+        assert_eq!(show_queue.pending, show_intent);
     }
 
     #[test]
