@@ -652,6 +652,9 @@ describe('ChatPage cross-session & streaming re-render isolation', () => {
   });
 
   it('isolates live ActivityCard ticks from ChatPage/Transcript commits and keeps sibling ActivityChip memos stable across toggles', async () => {
+    // Use an ordinary (non-`ses_*` Bot) session id so Bot "hide details" gating
+    // does not suppress Agent Activity in this conversation.
+    const activitySessionId = 'session-activity';
     const groupA: TurnActivityGroupWire = {
       id: 'grp-a',
       anchor_message_id: 'm1',
@@ -671,16 +674,16 @@ describe('ChatPage cross-session & streaming re-render isolation', () => {
       duration_ms: 2400,
     };
     mocks.api.getSessionBootstrap.mockResolvedValue({
-      session: makeSession('ses_active'),
+      session: makeSession(activitySessionId),
       capabilities: { can_chat: true },
       agents: [],
       default_agent_name: null,
       config: { ui: { show_agent_activity: true } },
       messages: [
-        makeMessage('ses_active', 'm0', 'First question', 0),
-        makeMessage('ses_active', 'm1', 'First reply', 1),
-        makeMessage('ses_active', 'm2', 'Second question', 2),
-        makeMessage('ses_active', 'm3', 'Second reply', 3),
+        makeMessage(activitySessionId, 'm0', 'First question', 0),
+        makeMessage(activitySessionId, 'm1', 'First reply', 1),
+        makeMessage(activitySessionId, 'm2', 'Second question', 2),
+        makeMessage(activitySessionId, 'm3', 'Second reply', 3),
       ],
       next_before_id: null,
       turn_state: idleTurnState,
@@ -708,7 +711,7 @@ describe('ChatPage cross-session & streaming re-render isolation', () => {
             <BotRosterContext.Provider value={botRosterValue}>
               <WorkbenchInboxProvider>
                 <WorkbenchProjectsProvider>
-                  <MemoryRouter initialEntries={['/chat/ses_active']}>
+                  <MemoryRouter initialEntries={[`/chat/${activitySessionId}`]}>
                     <Routes>
                       <Route
                         path="/chat/:sessionId"
@@ -733,7 +736,7 @@ describe('ChatPage cross-session & streaming re-render isolation', () => {
       </UnsavedChangesContext.Provider>,
     );
 
-    await waitFor(() => expect(screen.getAllByRole('button', { name: /chat\.agentActivity\.label/ })).toHaveLength(2));
+    await waitFor(() => expect(screen.getAllByTitle('chat.agentActivity.expand')).toHaveLength(2));
     await settle();
 
     // 1. Expanding & lazy-loading chip A must keep sibling chip B at 0 extra renders
@@ -741,7 +744,7 @@ describe('ChatPage cross-session & streaming re-render isolation', () => {
     const chipBRendersBefore = renderCounts.activityChipsById['grp-b'] ?? 0;
     expect(chipBRendersBefore).toBeGreaterThan(0);
 
-    const chips = screen.getAllByRole('button', { name: /chat\.agentActivity\.label/ });
+    const chips = screen.getAllByTitle('chat.agentActivity.expand');
     fireEvent.click(chips[0]);
     await waitFor(() => expect(screen.getByText('Chip A step detail')).toBeTruthy());
     await settle();
@@ -751,9 +754,9 @@ describe('ChatPage cross-session & streaming re-render isolation', () => {
     //    0 Transcript commits while updating ActivityCard live via its store.
     act(() => {
       for (const h of apiEventSubscribers) {
-        h.onTurnStart?.({ session_id: 'ses_active' });
+        h.onTurnStart?.({ session_id: activitySessionId });
         h.onMessageNew?.({
-          ...makeMessage('ses_active', 'live-act-1', 'Live step 1', 10),
+          ...makeMessage(activitySessionId, 'live-act-1', 'Live step 1', 10),
           author: 'agent',
           type: 'assistant',
           source: 'agent',
@@ -770,7 +773,7 @@ describe('ChatPage cross-session & streaming re-render isolation', () => {
       act(() => {
         for (const h of apiEventSubscribers) {
           h.onMessageNew?.({
-            ...makeMessage('ses_active', `live-act-${i}`, `Live step ${i}`, 10 + i),
+            ...makeMessage(activitySessionId, `live-act-${i}`, `Live step ${i}`, 10 + i),
             author: 'agent',
             type: 'assistant',
             source: 'agent',

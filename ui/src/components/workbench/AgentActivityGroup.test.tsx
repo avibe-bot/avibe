@@ -383,7 +383,7 @@ describe('ActivityCard compact top fade mask', () => {
     expect(screen.getByText('step-marker-0')).toBeTruthy();
   });
 
-  it('bounds expanded ActivityCard panel DOM to the trailing 80 rows initially and reveals earlier rows on upward scroll', () => {
+  it('retains all rows in expanded panels without truncating settled or running history', () => {
     const rows120 = Array.from({ length: 120 }, (_, i) => ({
       id: `panel-row-${i}`,
       kind: 'assistant' as const,
@@ -391,7 +391,7 @@ describe('ActivityCard compact top fade mask', () => {
       created_at: `2026-11-30T00:${String(Math.floor(i / 60)).padStart(2, '0')}:${String(i % 60).padStart(2, '0')}Z`,
     }));
 
-    const { container } = render(
+    render(
       <ActivityCard
         rows={rows120}
         startedAtMs={Date.now()}
@@ -402,20 +402,9 @@ describe('ActivityCard compact top fade mask', () => {
       />,
     );
 
-    expect(screen.getAllByText(/^panel-marker-\d+$/)).toHaveLength(80);
-    expect(screen.queryByText('panel-marker-0')).toBeNull();
-    expect(screen.getByText('panel-marker-40')).toBeTruthy();
-    expect(screen.getByText('panel-marker-119')).toBeTruthy();
-
-    // Scrolling near the top progressively reveals the remaining earlier rows.
-    const scroller = container.querySelector<HTMLElement>('.overflow-y-auto')!;
-    Object.defineProperty(scroller, 'scrollTop', { configurable: true, writable: true, value: 40 });
-    Object.defineProperty(scroller, 'scrollHeight', { configurable: true, value: 2400 });
-    Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 300 });
-    fireEvent.scroll(scroller);
-
     expect(screen.getAllByText(/^panel-marker-\d+$/)).toHaveLength(120);
     expect(screen.getByText('panel-marker-0')).toBeTruthy();
+    expect(screen.getByText('panel-marker-119')).toBeTruthy();
   });
 
   it('updates live from an external LiveActivityStore without requiring parent prop updates', () => {
