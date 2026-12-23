@@ -358,7 +358,7 @@ describe('TopicRowMenu', () => {
     // Pin calls setSessionPinned and commits own action ONLY after the async write settles.
     tap(screen.getByRole('button', { name: /Pin/i }));
     expect(mocks.setSessionPinned).toHaveBeenCalledWith('proj_alpha', 'ses_demo_1', true);
-    await waitFor(() => expect(onOwnAction).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(onOwnAction).toHaveBeenCalledWith('ses_demo_1'));
     expect(onClose).toHaveBeenCalled();
 
     // Reopen and test Rename.
@@ -421,11 +421,12 @@ describe('TopicRowMenu', () => {
 
     expect(acquireExternalHold).toHaveBeenCalledTimes(1);
 
-    // Move commits own action ONLY after the async move succeeds.
+    // Move commits own action ONLY after the async move succeeds, with the surgical topic id.
     tap(screen.getByRole('button', { name: 'Move to…' }));
     tap(screen.getByRole('button', { name: 'Beta Lab' }));
     await waitFor(() => expect(move).toHaveBeenCalledWith('ses_demo_1', 'proj_beta'));
     expect(commitOwnAction).toHaveBeenCalledTimes(1);
+    expect(commitOwnAction).toHaveBeenCalledWith({ topic: 'ses_demo_1' });
 
     rerender(
       <MemoryRouter>
@@ -595,6 +596,7 @@ describe('TopicRowMenu', () => {
       resolvePin();
     });
     expect(commitOwnAction).toHaveBeenCalledTimes(1);
+    expect(commitOwnAction).toHaveBeenCalledWith({ topic: 'ses_demo_1' });
   });
 
   it('swallows a stray post-long-press click on lift until the next pointerdown', async () => {

@@ -180,7 +180,11 @@ describe('heldOrder (the list stands still under his finger)', () => {
       useHoldTopicList(open);
       const commitOwn = useCommitOwnTopicAction();
       return (
-        <button type="button" data-testid="commit-own" onClick={commitOwn}>
+        <button
+          type="button"
+          data-testid="commit-own"
+          onClick={() => commitOwn({ topic: 'root_new' })}
+        >
           commit
         </button>
       );
@@ -530,5 +534,135 @@ describe('heldOrder (the list stands still under his finger)', () => {
     // Preview membership stays [p1, p2], AND p2 refreshes live to idle + new sentence!
     expect(screen.getByTestId('item-p2').textContent).toBe('idle:Finished while displaced');
     expect(screen.queryByTestId('item-p_new')).toBeNull();
+  });
+
+  it('re-places only the acted-on topic on commitOwnAction({ topic }) without moving waiting rows', () => {
+    function PinHarness({ rows }: { rows: TopicRowData[] }) {
+      const hold = useTopicListHoldController();
+      const held = useHeldTopicRows(hold, 'proj_alpha', {
+        rows,
+        total: rows.length,
+        hasMore: false,
+        showAll: false,
+      });
+      return (
+        <div data-testid="pin-list" {...hold.bind}>
+          <div data-testid="order">{(held.rows ?? []).map((r) => r.id).join(',')}</div>
+          <button
+            type="button"
+            data-testid="pin-b"
+            onClick={() => hold.commitOwnAction({ topic: 'b' })}
+          >
+            pin b
+          </button>
+        </div>
+      );
+    }
+
+    const view = render(
+      <PinHarness rows={[makeTopic('a'), makeTopic('b'), makeTopic('c'), makeTopic('d')]} />,
+    );
+    fireEvent.touchStart(screen.getByTestId('pin-list'), { touches: [{ clientX: 10, clientY: 10 }] });
+
+    // Background activity reverses live order to d,c,b,a -> held order stays a,b,c,d.
+    view.rerender(
+      <PinHarness rows={[makeTopic('d'), makeTopic('c'), makeTopic('b'), makeTopic('a')]} />,
+    );
+    expect(screen.getByTestId('order').textContent).toBe('a,b,c,d');
+
+    // Pin write settles: live order is now b,d,c,a; commitOwnAction({ topic: 'b' }) moves ONLY b!
+    view.rerender(
+      <PinHarness rows={[makeTopic('b', { pinned: true }), makeTopic('d'), makeTopic('c'), makeTopic('a')]} />,
+    );
+    fireEvent.click(screen.getByTestId('pin-b'));
+    expect(screen.getByTestId('order').textContent).toBe('b,a,c,d');
+  });
+
+  it('releases touch hold when the touched child unmounts before touchend, and on visibilitychange hidden', () => {
+    function DetachHarness({ rows, showTime }: { rows: TopicRowData[]; showTime: boolean }) {
+      const hold = useTopicListHoldController();
+      const held = useHeldTopicRows(hold, 'proj_alpha', {
+        rows,
+        total: rows.length,
+        hasMore: false,
+        showAll: false,
+      });
+      return (
+        <div data-testid="detach-list" {...hold.bind}>
+          <div data-testid="order">{(held.rows ?? []).map((r) => r.id).join(',')}</div>
+          {showTime ? <span data-testid="time-chip">1m</span> : <span data-testid="unread-chip">1</span>}
+        </div>
+      );
+    }
+
+    const view = render(<DetachHarness rows={[makeTopic('x'), makeTopic('y')]} showTime />);
+    const timeChip = screen.getByTestId('time-chip');
+    fireEvent.touchStart(timeChip, { touches: [{ clientX: 10, clientY: 10 }] });
+
+    // Timestamp unmounts (replaced by unread pill) while finger is down, and live order flips.
+    view.rerender(<DetachHarness rows={[makeTopic('y'), makeTopic('x')]} showTime={false} />);
+    expect(screen.getByTestId('order').textContent).toBe('x,y');
+
+    // touchend fires on the detached node (does NOT bubble to window) -> must still release after 1s!
+    const touchEnd = new Event('touchend', { bubbles: true });
+    Object.defineProperty(touchEnd, 'touches', { value: [] });
+    act(() => {
+      timeChip.dispatchEvent(touchEnd);
+      vi.advanceTimersByTime(HOLD_RELEASE_DELAY_MS);
+    });
+    expect(screen.getByTestId('order').textContent).toBe('y,x');
+
+    // Also verify visibilitychange -> hidden releases an active touch immediately.
+    fireEvent.touchStart(screen.getByTestId('detach-list'), { touches: [{ clientX: 10, clientY: 10 }] });
+    view.rerender(<DetachHarness rows={[makeTopic('x'), makeTopic('y')]} showTime={false} />);
+    expect(screen.getByTestId('order').textContent).toBe('y,x');
+
+    const origVis = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+    try {
+      act(() => {
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      expect(screen.getByTestId('order').textContent).toBe('x,y');
+    } finally {
+      if (origVis) Object.defineProperty(document, 'visibilityState', origVis);
+    }
+  });
+
+  it('continues holding after an auth changed event with unchanged Projects, and ignores mouse right-click down', () => {
+    function StableAuthTree({ rows }: { rows: TopicRowData[] }) {
+      const hold = useTopicListHoldController();
+      const held = useHeldTopicTree(hold, {
+        root: { rows: [], total: 0, hasMore: false, showAll: false },
+        projects: [
+          {
+            project: PROJECT_ALPHA,
+            open: true,
+            slice: { rows, total: rows.length, hasMore: false, showAll: false },
+          },
+        ],
+      });
+      return (
+        <div data-testid="stable-tree" {...hold.bind}>
+          {(held.projects?.[0]?.slice.rows ?? []).map((r) => r.id).join(',')}
+        </div>
+      );
+    }
+
+    const view = render(<StableAuthTree rows={[makeTopic('m1'), makeTopic('m2')]} />);
+
+    // Right mouse button down must NOT engage activeMouseButton.
+    fireEvent.pointerDown(screen.getByTestId('stable-tree'), { pointerType: 'mouse', button: 2 });
+    view.rerender(<StableAuthTree rows={[makeTopic('m2'), makeTopic('m1')]} />);
+    expect(screen.getByTestId('stable-tree').textContent).toBe('m2,m1');
+
+    // Auth changed event arrives while unheld with the same Projects.
+    act(() => {
+      window.dispatchEvent(new CustomEvent(REMOTE_AUTH_STATE_EVENT, { detail: { state: 'changed' } }));
+    });
+    // Subsequent touch MUST still hold normally!
+    fireEvent.touchStart(screen.getByTestId('stable-tree'), { touches: [{ clientX: 10, clientY: 10 }] });
+    view.rerender(<StableAuthTree rows={[makeTopic('m1'), makeTopic('m2')]} />);
+    expect(screen.getByTestId('stable-tree').textContent).toBe('m2,m1');
   });
 });
