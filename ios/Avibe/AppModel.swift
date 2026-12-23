@@ -1282,7 +1282,7 @@ final class AppModel: ObservableObject {
             // Asked again when the claim is back, right before the handler gets it.
             _ = await self.deviceRequests.claimExact(
                 requestID: notice.requestID, instanceID: notice.instanceID, operation: notice.operation,
-                target: (notice.accountID, notice.instanceOrigin), stillWanted: current
+                target: (notice.accountID, notice.instanceOrigin), stillWanted: current, userInitiated: true
             )
         }
     }
