@@ -36,6 +36,7 @@ import { useAcceptedInstall } from './update/useAcceptedInstall';
 import {
   FOLLOW_LIMIT_MS,
   REFRESH_MIN_INTERVAL_MS,
+  SILENCE_LIMIT_MS,
   useCoalescedVersionRead,
   useFollowInstall,
   useManagedIdlePoll,
@@ -122,6 +123,7 @@ export const VersionBadge: React.FC<{
   const [checking, setChecking] = React.useState(false);
   const [upgrading, setUpgrading] = React.useState(false);
   const [installClickedAt, setInstallClickedAt] = React.useState<string | null>(null);
+  const [cutStoppedId, setCutStoppedId] = React.useState<string | null>(null);
   const [restarting, setRestarting] = React.useState(false);
   const [restartRefused, setRestartRefused] = React.useState(false);
   const [upgradeResult, setUpgradeResult] = React.useState<UpgradeResult | null>(null);
@@ -257,6 +259,9 @@ export const VersionBadge: React.FC<{
       setDesktopActions(null);
       setDesktopUpdateState(null);
       setDesktopUpdaterStatus('unavailable');
+      setRemoteDisconnected(false);
+      setCutStoppedId((prev) => (prev === 'outage' || !installRunning(info)
+        || (prev && prev !== (info.install?.started_at ?? 'install')) ? null : prev));
     }
     setVersionInfo(info);
     setVersionLoadFailed(false);
@@ -638,6 +643,8 @@ export const VersionBadge: React.FC<{
       if (upgrading) return;
       setUpgrading(true);
       setInstallClickedAt(new Date().toISOString());
+      setCutStoppedId(null);
+      setRemoteDisconnected(false);
       setUpgradeResult(null);
       const startedFrom = versionInfo.current;
       const target = versionInfo?.latest ?? undefined;
@@ -681,12 +688,15 @@ export const VersionBadge: React.FC<{
           || (error.code === null && error.status >= 500);
         if (withoutAnswer) {
           const deadline = Date.now() + FOLLOW_LIMIT_MS;
+          let lastAnswerAt = Date.now();
+          let lastInstallId = 'install';
           let sawInstall = false;
           let clearReads = 0;
           while (!unmountedRef.current) {
             try {
               const fresh = await api.getVersion({ cache: false, background: true });
               if (unmountedRef.current) return;
+              lastAnswerAt = Date.now();
               applyVersionRead(fresh);
               if (normalizeVersion(fresh.current) !== normalizeVersion(startedFrom)) {
                 setUpgradeTarget(fresh.current);
@@ -699,6 +709,7 @@ export const VersionBadge: React.FC<{
                 || fresh.upgrade_result?.state === 'installed_restart_blocked') return;
               if (installRunning(fresh)) {
                 sawInstall = true;
+                lastInstallId = fresh.install?.started_at ?? 'install';
                 clearReads = 0;
               } else {
                 clearReads += 1;
@@ -707,9 +718,11 @@ export const VersionBadge: React.FC<{
             } catch {
               if (unmountedRef.current) return;
               if (!sawInstall) break;
+              setRemoteDisconnected(true);
               clearReads = 0;
+              if (Date.now() - lastAnswerAt >= SILENCE_LIMIT_MS) { setCutStoppedId('outage'); return; }
             }
-            if (Date.now() >= deadline) return;
+            if (Date.now() >= deadline) { setCutStoppedId(lastInstallId); return; }
             await new Promise((resolve) => window.setTimeout(resolve, 3000));
           }
           if (unmountedRef.current) return;
@@ -853,7 +866,7 @@ export const VersionBadge: React.FC<{
 
   // An install this page did not start (standalone CLI/web/auto-update, or a desktop-managed host's
   // own local/auto install): shown as running and followed to its end, without duplicating remote-receipt polling.
-  const followEnabled = (standalone && !upgrading && !restarting)
+  const followEnabled = (standalone && !upgrading && !restarting && !cutStoppedId)
     || (managedObserver && !remoteRequestId && Boolean(hostInstall));
   const {
     running: followingInstall,
@@ -1034,7 +1047,7 @@ export const VersionBadge: React.FC<{
           installing: upgrading,
           restarting,
           migrating: serviceMigrating,
-          disconnected: followDisconnected || followTimedOut,
+          disconnected: remoteDisconnected || followDisconnected || followTimedOut || Boolean(cutStoppedId),
           installStartedAt: installClickedAt,
           result: upgradeResult && {
             ok: upgradeResult.ok,
