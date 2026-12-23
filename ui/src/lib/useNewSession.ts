@@ -26,6 +26,8 @@ interface UseNewSessionOptions {
   initialProjectId?: string | null;
   /** Let an already-begun Send finish even after the page unmounts (NewTopicPage). Default false. */
   continueAfterUnmount?: boolean;
+  /** Optional timeout (ms) applied ONLY to creating the session (ends as failed). */
+  createTimeoutMs?: number;
   /** Optional timeout (ms) applied ONLY to the message POST (uploads have no limit); abort ends as uncertain. */
   postTimeoutMs?: number;
   /** Pre-translated copy: the hook stays i18n-free, callers pass t(...) strings. */
@@ -35,6 +37,8 @@ interface UseNewSessionOptions {
   errorText?: (key: TranslationKey) => string;
   /** Optional callback fired when a send enters the uncertain state (survives unmount when continueAfterUnmount is true). */
   onUncertain?: (sessionId: string, errorMessage: string) => void;
+  /** Optional callback fired when a send fails/is refused (survives unmount when continueAfterUnmount is true). */
+  onFailed?: (errorMessage: string) => void;
 }
 
 // The agent/model/effort selection (agent route). Empty = the server default
@@ -158,15 +162,18 @@ export function useNewSession({
   active = true,
   initialProjectId = null,
   continueAfterUnmount = false,
+  createTimeoutMs,
   postTimeoutMs,
   loadErrorText,
   createFailedText,
   errorText,
   onUncertain,
+  onFailed,
 }: UseNewSessionOptions): NewSessionState {
   const api = useApi();
   const surfaceActive = useRouteSurfaceActive();
   const onUncertainRef = useLatestRef(onUncertain);
+  const onFailedRef = useLatestRef(onFailed);
   // `active` already gates the agent projection below; pass it to the tree too.
   // NewSessionSheet is mounted shell-wide, so an unconditional read would make
   // the tree bootstrap on every route again — exactly what activation prevents.
@@ -437,7 +444,21 @@ export function useNewSession({
       try {
         let pending = pendingSessionRef.current;
         if (!pending || pending.selection !== selection) {
-          const session = await createSessionForProject(target.id, overrides);
+          let createTimer: ReturnType<typeof setTimeout> | null = null;
+          let session: Awaited<ReturnType<typeof createSessionForProject>>;
+          try {
+            const createPromise = createSessionForProject(target.id, overrides);
+            session = createTimeoutMs && createTimeoutMs > 0
+              ? await Promise.race([
+                  createPromise,
+                  new Promise<never>((_resolve, reject) => {
+                    createTimer = setTimeout(() => reject(new Error(createFailedText)), createTimeoutMs);
+                  }),
+                ])
+              : await createPromise;
+          } finally {
+            if (createTimer !== null) clearTimeout(createTimer);
+          }
           if (!currentAttempt()) return null;
           if (!session) throw new Error(createFailedText);
           pending = { selection, id: session.id, uploads: new Map() };
@@ -506,6 +527,7 @@ export function useNewSession({
           if ([403, 404, 409].includes(response.status)) pendingSessionRef.current = null;
           const localized = parseServerLocalizedRejection(body);
           if (localized) {
+            onFailedRef.current?.(localized.message);
             if (mountedAttempt()) setError(localized.message);
             return null;
           }
@@ -515,15 +537,17 @@ export function useNewSession({
         pendingSessionRef.current = null;
         return { sessionId };
       } catch (error) {
-        if (!mountedAttempt()) return null;
+        if (!currentAttempt()) return null;
         // Retryable failures retain successful upload progress. A terminal
         // session boundary requires a new scope while the caller keeps Files.
         if (error instanceof WorkbenchUploadError && (
           error.code === 'session_not_found' || [403, 404, 409].includes(error.status ?? 0)
         )) pendingSessionRef.current = null;
-        setError(error instanceof WorkbenchUploadError && errorText
+        const message = error instanceof WorkbenchUploadError && errorText
           ? errorText(workbenchUploadErrorTranslationKey(error))
-          : createFailedText);
+          : createFailedText;
+        onFailedRef.current?.(message);
+        if (mountedAttempt()) setError(message);
         return null;
       } finally {
         if (mountedAttempt()) {
@@ -532,7 +556,7 @@ export function useNewSession({
         }
       }
     },
-    [loaded, target, routeForCreate, speed, agents, createSessionForProject, createFailedText, errorText, continueAfterUnmount, postTimeoutMs, onUncertainRef],
+    [loaded, target, routeForCreate, speed, agents, createSessionForProject, createFailedText, errorText, continueAfterUnmount, createTimeoutMs, postTimeoutMs, onUncertainRef, onFailedRef],
   );
 
   const clearUncertain = useCallback(() => {

@@ -31,10 +31,12 @@ import {
   isSameNewTopicReader,
   readNewTopicDraft,
   readNewTopicDraftResetVersion,
+  readNewTopicFailedError,
   readNewTopicSignOutVersion,
   readNewTopicUncertain,
   subscribeNewTopicDraftState,
   writeNewTopicDraft,
+  writeNewTopicFailedError,
   writeNewTopicUncertain,
 } from './newTopicDraft';
 
@@ -93,6 +95,11 @@ const NewTopicPageInner: React.FC = () => {
     readNewTopicUncertain,
     () => null,
   );
+  const storedFailedError = useSyncExternalStore(
+    subscribeNewTopicDraftState,
+    readNewTopicFailedError,
+    () => null,
+  );
   const draftResetVersion = useSyncExternalStore(
     subscribeNewTopicDraftState,
     readNewTopicDraftResetVersion,
@@ -100,18 +107,25 @@ const NewTopicPageInner: React.FC = () => {
   );
 
   const handleUncertain = useCallback((sessionId: string, errorMessage: string) => {
+    writeNewTopicFailedError(null);
     writeNewTopicUncertain({ sessionId, error: errorMessage });
+  }, []);
+
+  const handleFailed = useCallback((errorMessage: string) => {
+    writeNewTopicFailedError(errorMessage);
   }, []);
 
   const ns = useNewSession({
     active: capabilities.can_chat,
     initialProjectId,
     continueAfterUnmount: true,
+    createTimeoutMs: NEW_TOPIC_POST_TIMEOUT_MS,
     postTimeoutMs: NEW_TOPIC_POST_TIMEOUT_MS,
     loadErrorText: t('newSession.loadError'),
     createFailedText: t('newSession.createFailed'),
     errorText: t,
     onUncertain: handleUncertain,
+    onFailed: handleFailed,
   });
 
   // Pin the target Project once Projects load so activity in another Project never
@@ -261,6 +275,9 @@ const NewTopicPageInner: React.FC = () => {
   }, [isDesktop, navigate]);
 
   const handleDraftChange = useCallback((text: string) => {
+    if (text !== readNewTopicDraft()) {
+      writeNewTopicFailedError(null);
+    }
     writeNewTopicDraft(text);
   }, []);
 
@@ -271,7 +288,7 @@ const NewTopicPageInner: React.FC = () => {
         : storedUncertain,
     [ns.error, ns.uncertainSessionId, storedUncertain, t],
   );
-  const visibleError = activeUncertain?.error ?? ns.error;
+  const visibleError = activeUncertain?.error ?? ns.error ?? storedFailedError;
   const busySending = ns.sending || sendInFlight || pendingNavigation !== null;
 
   const handleSend = useCallback(
@@ -312,6 +329,7 @@ const NewTopicPageInner: React.FC = () => {
       if (authorization === null) return false;
 
       sendingGuardRef.current = true;
+      writeNewTopicFailedError(null);
       const startSignOut = readNewTopicSignOutVersion();
       const startPrincipal = getLocalSnapshotPrincipal();
       const sameReader = () => isSameNewTopicReader(startPrincipal, startSignOut);

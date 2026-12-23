@@ -422,7 +422,7 @@ describe('NewTopicPage', () => {
     );
     viewReopened.unmount();
 
-    // Now test failure after leaving: draft keeps the words when the user returns.
+    // Now test failure after leaving: draft keeps the words and error shows on the second visit.
     let resolveFailPost!: (res: unknown) => void;
     mocks.apiFetch.mockImplementationOnce(
       () => new Promise((resolve) => { resolveFailPost = resolve; }),
@@ -435,11 +435,14 @@ describe('NewTopicPage', () => {
     await waitFor(() => expect(mocks.apiFetch).toHaveBeenCalledTimes(2));
 
     view2.unmount();
+    const viewSecondVisit = renderNewTopic();
     await act(async () => {
       resolveFailPost({ ok: false, status: 400, json: async () => ({ error: 'rejected' }) });
     });
 
     expect(readNewTopicDraft()).toBe('Fail after leave');
+    await waitFor(() => expect(screen.getByRole('alert')).toBeTruthy());
+    viewSecondVisit.unmount();
   });
 
   it('persists uncertain send warning + inspect link across leaving and returning', async () => {
@@ -553,6 +556,38 @@ describe('NewTopicPage', () => {
 
       expect(screen.getByRole('link').getAttribute('href')).toBe('/chat/ses_created_1');
       expect(readNewTopicUncertain()?.sessionId).toBe('ses_created_1');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('times out a hung session create after 60 s and ends as failed while keeping the draft', async () => {
+    vi.useFakeTimers();
+    try {
+      mocks.createSessionForProject.mockImplementationOnce(() => new Promise(() => {}));
+
+      renderNewTopic();
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      fireEvent.change(screen.getByLabelText('message-input'), { target: { value: 'Hung create' } });
+      fireEvent.click(screen.getByTestId('send-btn'));
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      await act(async () => {
+        vi.advanceTimersByTime(60_000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(screen.getByRole('alert')).toBeTruthy();
+      expect(readNewTopicUncertain()).toBeNull();
+      expect((screen.getByLabelText('message-input') as HTMLTextAreaElement).value).toBe('Hung create');
+      expect((screen.getByTestId('send-btn') as HTMLButtonElement).disabled).toBe(false);
     } finally {
       vi.useRealTimers();
     }
