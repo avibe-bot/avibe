@@ -1,5 +1,6 @@
 import type { TopicPlace } from '../../topicList/types';
 import type { TopicListAnswer, TopicPageAnswer, TopicWireRow } from '../../topicList/wire';
+import { selectApiErrorFields } from '../../../context/apiErrorParse';
 import { apiFetch } from '../../apiFetch';
 import { ApiError, type ApiTransport } from '../transport';
 
@@ -7,14 +8,18 @@ import { ApiError, type ApiTransport } from '../transport';
 export const TOPIC_LIST_DISABLED = 'topic_list_disabled';
 /** Others can read the target Project; the reader is asked before anything moves. */
 export const PROJECT_SHARED = 'project_shared';
-const PROJECT_ARCHIVED = 'project_archived';
+/** Why a chat was not moved, in words about a move: the codes are also other
+ *  requests' and say something else there, or nothing. */
+const MOVE_REFUSALS: Record<string, string | undefined> = {
+  project_archived: 'move_project_archived',
+  not_in_list: 'not_in_list',
+};
 
 const placeParam = (place: TopicPlace): string => place ?? 'root';
 
 // The reads and the move of the one list of topics, all of them behind its switch.
 export function createTopicListApi(transport: ApiTransport) {
-  const { getJson, patchJson, showToast, tRef } = transport;
-  const moveError = (code: string, fallback: string) => showToast(tRef.current(`errors.${code}`, { defaultValue: fallback }), 'error');
+  const { getJson, requestJson, showToast, tRef } = transport;
 
   return {
     /** The whole list, with the rows of each place in ``open`` at that length. */
@@ -49,19 +54,26 @@ export function createTopicListApi(transport: ApiTransport) {
       place: TopicPlace,
       { confirmShared = false }: { confirmShared?: boolean } = {},
     ): Promise<TopicWireRow> => {
+      const path = `/api/sessions/${encodeURIComponent(sessionId)}`;
+      let failure: ApiError;
       try {
-        const { row } = await patchJson<{ row: TopicWireRow }>(
-          `/api/sessions/${encodeURIComponent(sessionId)}`,
-          { project_id: place, ...(confirmShared ? { confirm_shared: true } : {}) },
-          { expectedCodes: [PROJECT_SHARED, PROJECT_ARCHIVED] },
-        );
-        return row;
+        const { res, payloadJson } = await requestJson<{ row: TopicWireRow } & { code?: unknown }>(path, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ project_id: place, ...(confirmShared ? { confirm_shared: true } : {}) }),
+        }, path, { handleError: false });
+        if (res.ok) return payloadJson.row;
+        const code = selectApiErrorFields(payloadJson, '')?.code ?? null;
+        failure = new ApiError(code ?? `Request failed: ${path} (${res.status})`, res.status, code);
       } catch (error) {
-        if (!(error instanceof ApiError)) moveError('move_failed', error instanceof Error ? error.message : String(error));
-        // The shared words for this code speak of a new session.
-        else if (error.code === PROJECT_ARCHIVED) moveError('move_project_archived', error.message);
-        throw error;
+        failure = new ApiError(error instanceof Error ? error.message : String(error), 0, null);
       }
+      if (failure.code !== PROJECT_SHARED) {
+        const words = MOVE_REFUSALS[failure.code ?? '']
+          ?? (failure.status === 403 || failure.status === 404 ? 'move_refused' : 'move_failed');
+        showToast(tRef.current(`errors.${words}`, { defaultValue: failure.message }), 'error');
+      }
+      throw failure;
     },
   };
 }

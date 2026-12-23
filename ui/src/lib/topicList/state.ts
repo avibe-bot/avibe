@@ -35,8 +35,11 @@ export type TopicState = {
   readUnread: Record<string, number>;
   /** The last place of chats that are not among the rows held. */
   elsewhere: Record<string, string>;
-  /** The last answer withdrawn from each held chat, and its last revision. */
-  withdrawn: Record<string, Withdrawn>;
+  /** New chats whose row is still to be read, with the place they were told in, if any:
+   *  no total has them yet, even if an unread message has told where they stand. */
+  arriving: Record<string, string | null>;
+  /** The last answers withdrawn from each held chat, with their last revision. */
+  withdrawn: Record<string, Withdrawn[]>;
   /** An answer of the server has landed; false on what the device painted. */
   live: boolean;
 };
@@ -48,9 +51,14 @@ export const EMPTY_TOPIC_STATE: TopicState = {
   unreadPlaces: {},
   readUnread: {},
   elsewhere: {},
+  arriving: {},
   withdrawn: {},
   live: false,
 };
+
+/** Withdrawn answers remembered per chat: enough for a run of them, never a list
+ *  that grows with an open page. */
+const WITHDRAWN_KEPT = 8;
 
 const EMPTY_GROUP: TopicGroupState = {
   sessions: null,
@@ -116,6 +124,14 @@ export function placeOf(state: TopicState, id: string): TopicPlace | undefined {
   return id in state.unreadPlaces ? state.unreadPlaces[id] : undefined;
 }
 
+/** The place whose total has this chat in it; undefined: none that the page knows. */
+const countedAt = (state: TopicState, id: string): string | undefined => {
+  const held = heldRow(state, id);
+  if (held) return held.key;
+  const place = id in state.arriving ? undefined : placeOf(state, id);
+  return place === undefined ? undefined : keyOf(place);
+};
+
 // ── Pieces of a change ────────────────────────────────────────────────────────
 
 const omit = <T,>(record: Record<string, T>, id: string): Record<string, T> => {
@@ -135,6 +151,13 @@ const counted = (state: TopicState, key: string, by: number): TopicState => {
   if (total === undefined) return state;
   return withGroup(state, key, (group) => ({ ...group, total: Math.max(0, total + by) }));
 };
+
+/** The same for the answer's unread messages, which stand in until the page has its
+ *  own map; ``by`` is what one chat has. */
+const countedUnread = (state: TopicState, key: string, by: number): TopicState =>
+  by === 0 || !(key in state.readUnread)
+    ? state
+    : { ...state, readUnread: { ...state.readUnread, [key]: Math.max(0, state.readUnread[key] + by) } };
 
 const without = (state: TopicState, key: string, id: string): TopicState =>
   withGroup(state, key, (group) => {
@@ -197,17 +220,23 @@ export const patchTopic = (id: string, patch: (row: TopicRowData) => TopicRowDat
   return next;
 };
 
-/** The server's own row for a chat. ``arrived``: it is new in its place, which
- *  therefore counts one more, unless the page has counted it already. */
+/** The server's own row for a chat. One that was expected (``expectTopic``), or
+ *  ``arrived`` with this very answer, is new in its place, which counts one more. */
 export const putTopic = (row: TopicRowData, { arrived = false }: { arrived?: boolean } = {}): TopicChange => (state) => {
   const to = keyOf(row.project_id);
-  const known = placeOf(state, row.id);
-  let next = state;
-  for (const key of holdersOf(state, row.id)) {
+  const known = countedAt(state, row.id);
+  const isNew = known === undefined && (arrived || row.id in state.arriving);
+  const holders = holdersOf(state, row.id);
+  let next = row.id in state.arriving ? { ...state, arriving: omit(state.arriving, row.id) } : state;
+  for (const key of holders) {
     if (key !== to) next = counted(without(next, key, row.id), key, -1);
   }
-  const wasThere = known !== undefined && keyOf(known) === to;
-  if (!wasThere && (arrived || known !== undefined)) next = counted(next, to, 1);
+  // Known in another place without its row held there: it is counted off all the same.
+  if (holders.length === 0 && known !== undefined && known !== to) next = counted(next, known, -1);
+  const unread = (row as { unread?: number }).unread ?? heldRow(state, row.id)?.row.unread ?? 0;
+  if (known !== undefined) next = countedUnread(next, known, -(heldRow(state, row.id)?.row.unread ?? unread));
+  if (known !== undefined || isNew) next = countedUnread(next, to, unread);
+  if (known !== to && (isNew || known !== undefined)) next = counted(next, to, 1);
   next = put(next, to, row);
   return row.id in next.unreadPlaces && next.unreadPlaces[row.id] !== row.project_id
     ? { ...next, unreadPlaces: { ...next.unreadPlaces, [row.id]: row.project_id } }
@@ -217,13 +246,25 @@ export const putTopic = (row: TopicRowData, { arrived = false }: { arrived?: boo
 /** A chat left the list: archived, hidden, or gone where this reader cannot see. */
 export const dropTopic = (id: string): TopicChange => (state) => {
   let next = state;
+  const known = countedAt(state, id);
   const holders = holdersOf(state, id);
   for (const key of holders) next = counted(without(next, key, id), key, -1);
-  if (holders.length === 0 && id in state.elsewhere) next = counted(next, state.elsewhere[id], -1);
-  const elsewhere = omit(next.elsewhere, id);
-  const unreadPlaces = omit(next.unreadPlaces, id);
-  return elsewhere === next.elsewhere && unreadPlaces === next.unreadPlaces ? next : { ...next, elsewhere, unreadPlaces };
+  if (holders.length === 0 && known !== undefined) next = counted(next, known, -1);
+  if (known !== undefined) next = countedUnread(next, known, -(heldRow(state, id)?.row.unread ?? 0));
+  if (!(id in next.elsewhere || id in next.unreadPlaces || id in next.arriving)) return next;
+  return {
+    ...next,
+    elsewhere: omit(next.elsewhere, id),
+    unreadPlaces: omit(next.unreadPlaces, id),
+    arriving: omit(next.arriving, id),
+  };
 };
+
+/** A new chat was told of, and its row is yet to be read. */
+export const expectTopic = (id: string, place?: TopicPlace): TopicChange => (state) =>
+  heldRow(state, id) || id in state.elsewhere || id in state.arriving
+    ? state
+    : { ...state, arriving: { ...state.arriving, [id]: place === undefined ? null : keyOf(place) } };
 
 /** A chat stands in another place. It keeps its time and its words. */
 export const moveTopic = (
@@ -237,8 +278,11 @@ export const moveTopic = (
     if (row.project_id === to && holdersOf(state, id).join() === target) return state;
     return putTopic({ ...row, project_id: to, scope_id: scopeId })(state);
   }
-  const known = placeOf(state, id);
-  const left = known !== undefined ? keyOf(known) : from !== undefined ? keyOf(from) : null;
+  if (id in state.arriving) {
+    // Its row is being read and says where it stands; only its unread place is known.
+    return id in state.unreadPlaces ? { ...state, unreadPlaces: { ...state.unreadPlaces, [id]: to } } : state;
+  }
+  const left = countedAt(state, id) ?? (from !== undefined ? keyOf(from) : null);
   let next = state;
   if (left !== target) {
     if (left !== null) next = counted(next, left, -1);
@@ -268,14 +312,15 @@ function sentenceAfter(
   row: TopicRowData,
   incoming: TopicSentence | null,
   sortedAt: string | undefined,
-  withdrawn: Withdrawn | undefined,
+  withdrawn: readonly Withdrawn[],
 ): { sentence: TopicSentence | null; withdrew?: TopicSentence } {
   const shown = row.sentence;
   const late = sortedAt !== undefined && compareTimes(sortedAt, row.sorted_at) < 0;
-  if (incoming && incoming.message_id === withdrawn?.message_id && revisionOf(incoming) <= withdrawn.revision) {
+  if (incoming && withdrawn.some((gone) => gone.message_id === incoming.message_id && revisionOf(incoming) <= gone.revision)) {
     return { sentence: shown };
   }
-  if (!shown) return { sentence: late ? shown : incoming };
+  // Nothing is shown, so nothing newer can be lost to it.
+  if (!shown) return { sentence: incoming };
   if (incoming?.message_id === shown.message_id) {
     return { sentence: revisionOf(incoming) >= revisionOf(shown) ? incoming : shown };
   }
@@ -293,14 +338,16 @@ export const answerTopic = (
   if (!held) return state;
   const spoken = sentence === undefined
     ? { sentence: held.row.sentence }
-    : sentenceAfter(held.row, sentence, sortedAt, state.withdrawn[id]);
+    : sentenceAfter(held.row, sentence, sortedAt, state.withdrawn[id] ?? []);
   const next = patchTopic(id, (row) => {
     const later = sortedAt !== undefined && compareTimes(sortedAt, row.sorted_at) > 0;
     if (!later && spoken.sentence === row.sentence) return row;
     return { ...row, sentence: spoken.sentence, sorted_at: later ? sortedAt : row.sorted_at };
   })(state);
   if (!spoken.withdrew) return next;
-  const withdrawn: Withdrawn = { message_id: spoken.withdrew.message_id, revision: revisionOf(spoken.withdrew) };
+  const { message_id } = spoken.withdrew;
+  const others = (next.withdrawn[id] ?? []).filter((gone) => gone.message_id !== message_id);
+  const withdrawn = [...others, { message_id, revision: revisionOf(spoken.withdrew) }].slice(-WITHDRAWN_KEPT);
   return { ...next, withdrawn: { ...next.withdrawn, [id]: withdrawn } };
 };
 
@@ -357,7 +404,7 @@ export const applyTopicList = (answer: TopicListAnswer, keep: ReadonlySet<string
     } else {
       // Rows of a closed Project were not read with the others: shown at once when
       // it opens again, and read again then.
-      groups[key] = { ...EMPTY_GROUP, ...held, total, ...(held?.sessions && !page ? { stale: true } : {}) };
+      groups[key] = { ...EMPTY_GROUP, ...held, total, ...(held?.sessions && !page && !keep.has(key) ? { stale: true } : {}) };
     }
   };
   place(ROOT, answer.root.total, answer.root);
@@ -372,6 +419,7 @@ export const applyTopicList = (answer: TopicListAnswer, keep: ReadonlySet<string
     unreadPlaces: answer.unread_projects,
     readUnread,
     elsewhere: {},
+    arriving: {},
     withdrawn: Object.fromEntries(Object.entries(state.withdrawn).filter(([id]) => held.has(id))),
     live: true,
   };
@@ -388,24 +436,31 @@ export const applyTopicPage = (key: string, answer: TopicPageAnswer, after: stri
     ...state,
     groups: claimed({ ...state.groups, [key]: { ...fresh, edge, sessions: rows } }, { [key]: answer.rows }),
     readUnread: { ...state.readUnread, [key]: answer.unread },
+    // Its total has whatever was new here.
+    arriving: Object.fromEntries(Object.entries(state.arriving).filter(([, place]) => place !== key)),
     elsewhere: Object.fromEntries(Object.entries(state.elsewhere).filter(([id]) => !rows.some((row) => row.id === id))),
   };
 };
 
 /** A place as the device last stored it, until the server answers for it. Its
  *  cursor only says that there is more: a painted place is never paged on from. */
-export const paintTopicPage = (key: string, page: StoredTopicPage): TopicChange => (state) =>
-  state.groups[key]?.sessions
-    ? state
-    : withGroup(state, key, (group) => ({
-        ...group,
-        sessions: page.rows,
-        cursor: page.more ? 'stored' : null,
-        painted: true,
-        edge: page.rows.length > 0 ? keyOfRow(page.rows[page.rows.length - 1]) : null,
-        total: group.total ?? page.total,
-        error: false,
-      }));
+export const paintTopicPage = (key: string, page: StoredTopicPage): TopicChange => (state) => {
+  if (state.groups[key]?.sessions) return state;
+  // A chat that is known to stand elsewhere by now is not drawn here as well.
+  const rows = page.rows.filter((row) => {
+    const known = placeOf(state, row.id);
+    return known === undefined || keyOf(known) === key;
+  });
+  return withGroup(state, key, (group) => ({
+    ...group,
+    sessions: rows,
+    cursor: page.more ? 'stored' : null,
+    painted: true,
+    edge: rows.length > 0 ? keyOfRow(rows[rows.length - 1]) : null,
+    total: group.total ?? page.total,
+    error: false,
+  }));
+};
 
 /** Projects that left the list take their rows and their numbers with them. */
 export const keepProjects = (projects: readonly Pick<WorkbenchProject, 'id'>[]): TopicChange => (state) => {

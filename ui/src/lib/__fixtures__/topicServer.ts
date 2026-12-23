@@ -19,6 +19,8 @@ export type Chat = {
   sentence: TopicSentence | null;
   unread: number;
   agent_status: 'idle' | 'running' | 'failed';
+  /** The Agent's own conversation, once its first turn has bound one. */
+  native: string | null;
 };
 
 type Page = { rows: TopicWireRow[]; next: string | null; unread_rest: number };
@@ -55,7 +57,7 @@ export const sessionOf = (chat: Chat): WorkbenchSession => ({
   pinned: chat.pinned,
   agent_status: chat.agent_status,
   workdir: null,
-  native_session_id: `native-${chat.id}`,
+  native_session_id: chat.native,
   created_at: at(0),
   updated_at: at(0),
   // Not the time the list sorts by: a page that used it would show another order.
@@ -152,7 +154,7 @@ export function topicServer({ projects }: { projects: string[] }) {
     /** The requests so far, as `what detail`. */
     asked: () => requests.map(({ what, detail }) => `${what} ${detail}`),
     put(id: string, chat: Partial<Omit<Chat, 'id'>> = {}): Chat {
-      const made: Chat = { id, title: `Topic ${id}`, place: null, pinned: false, at: at(0), sentence: null, unread: 0, agent_status: 'idle', ...chat };
+      const made: Chat = { id, title: `Topic ${id}`, place: null, pinned: false, at: at(0), sentence: null, unread: 0, agent_status: 'idle', native: `native-${id}`, ...chat };
       chats.set(id, made);
       return made;
     },

@@ -259,6 +259,9 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
   const [topicsOn, setTopicsOn] = useState(isTopicListOn);
   if (!topicsOn) sessionsRef.current = sessions;
   const { source: topics, shown: shownTopics, draw: drawTopics } = useTopicListStore();
+  // Projects whose topics are on screen by themselves, whether or not they are open in
+  // the list (``useTopicList({ place })``), by how many surfaces show them.
+  const placesOnScreenRef = useRef(new Map<string, number>());
   const expandedRef = useRef<Set<string>>(new Set());
   expandedRef.current = expanded;
   // Projects with an in-flight session fetch — serialises first-page / load-more /
@@ -455,7 +458,7 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
     const owed = [...restoredUnloadedRef.current];
     restoredUnloadedRef.current.clear();
     for (const projectId of owed) {
-      if (expandedRef.current.has(projectId)) fetchSessionsRunnerRef.current(projectId);
+      if (expandedRef.current.has(projectId) || placesOnScreenRef.current.has(projectId)) fetchSessionsRunnerRef.current(projectId);
     }
   }, []);
 
@@ -1166,9 +1169,9 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
     openProjects: async () => {
       // The first list waits for the projects the reader left open, as the bootstrap does.
       const stored = await (pendingExpansion() ?? []);
-      return [...new Set([...expandedRef.current, ...stored])];
+      return [...new Set([...expandedRef.current, ...placesOnScreenRef.current.keys(), ...stored])];
     },
-    isOpen: (projectId) => expandedRef.current.has(projectId),
+    isOpen: (projectId) => expandedRef.current.has(projectId) || placesOnScreenRef.current.has(projectId),
     inTree: projectIsInTree,
     projects: {
       begin: () => readOwnershipRef.current.beginRead('projects'),
@@ -1391,7 +1394,8 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
       if (isTopicListOn()) {
         topics.change(patchTopic(sessionId, (row) => {
           const patched = patch(row);
-          return patched === row ? row : topicRowFrom(patched, row);
+          // Where it stands is the move's to say: this answer can be from before one.
+          return patched === row ? row : topicRowFrom({ ...patched, project_id: row.project_id, scope_id: row.scope_id }, row);
         }));
         return;
       }
@@ -1420,10 +1424,11 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
         if (!canIssueRead('revalidation', projectId)) return;
         const resource = `project-session:${sessionId}`;
         const read = readOwnershipRef.current.beginRead(resource);
+        const asked = topics.now();
         let stale = false;
         try {
           const updated = await api.getSession(sessionId, { cache: false });
-          stale = !readOwnershipRef.current.isCurrent(read, resource);
+          stale = !readOwnershipRef.current.isCurrent(read, resource) || topics.hasNewer(sessionId, asked);
           if (!stale) {
             sessionProjectRef.current.set(updated.id, projectId);
             patchSession(sessionId, () => updated);
@@ -1442,7 +1447,7 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
         queueMicrotask(() => void refreshCachedSessionRow(sessionId));
       }
     }
-  }, [api, canIssueRead, patchSession]);
+  }, [api, canIssueRead, patchSession, topics]);
 
   // Load the first page (append=false) or the next page (append=true) of a
   // project's sessions, with dedupe + per-project serialisation.
@@ -1573,6 +1578,7 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
       // read's own rule now (``reconcileSessions``), so this handler — like every
       // other trigger below — states the intent and lets the read decide.
       onConnected: () => {
+        topics.reconnected();
         void reconcileProjectTree();
       },
       onProjectsChanged: () => {
@@ -1595,7 +1601,12 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
         if (isActive()) readTreeForActiveConsumer();
       },
       onSessionActivity: (data) => {
-        if (isTopicListOn()) return topics.onActivity(data);
+        if (isTopicListOn()) {
+          // A row read on its own (``refreshCachedSessionRow``) is from before this.
+          acceptSessionMutation(null, data.session_id);
+          topics.onActivity(data);
+          return;
+        }
         const projectId =
           projectsRef.current?.find((project) => project.scope_id === data.scope_id)?.id ??
           projectIdForSession(data.session_id);
@@ -1715,6 +1726,24 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
     },
     [fetchSessions, paintCachedWindow],
   );
+
+  const showPlace = useCallback((projectId: string) => {
+    const onScreen = placesOnScreenRef.current;
+    const state = sessionsRef.current[projectId];
+    const current = onScreen.has(projectId) || expandedRef.current.has(projectId);
+    onScreen.set(projectId, (onScreen.get(projectId) ?? 0) + 1);
+    if (!current || !state?.sessions) {
+      if (!state?.sessions) drawOpenedRows([projectId]);
+      // Before the list is there this is refused, and the list brings the rows or, if
+      // it was asked for already, has them read when it lands (``listRead``).
+      if (!state?.sessions || state.error || state.stale) void fetchSessions(projectId);
+    }
+    return () => {
+      const left = (onScreen.get(projectId) ?? 1) - 1;
+      if (left > 0) onScreen.set(projectId, left);
+      else onScreen.delete(projectId);
+    };
+  }, [drawOpenedRows, fetchSessions]);
 
   // ── A project the server no longer has leaves the tree at once ─────────────
   // Archiving it here, or learning from a refused write that it was archived or
@@ -2036,7 +2065,9 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
       acceptSessionMutation(projectId, sessionId);
       // Session-keyed: patches whatever project holds the row (none, for a
       // standalone session). Only the pinned-first re-order needs a project.
-      patchSession(sessionId, () => updated, true);
+      // A row of the topic list takes the pin alone: the rest of this answer can be older
+      // than what the stream has told meanwhile.
+      patchSession(sessionId, (s) => (isTopicListOn() ? { ...s, pinned: updated.pinned } : updated), true);
       if (projectId == null) return;
       const loaded = sessionsRef.current[projectId]?.sessions?.length ?? 0;
       void reconcileSessions(projectId, { minCount: loaded });
@@ -2252,8 +2283,9 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
       reload: (place) => void (place === null ? topics.readList() : topics.readPlace(place)),
       move: topics.move,
       activate,
+      show: showPlace,
     };
-  }, [activate, isExpanded, projects, projectsError, projectsLoaded, shownTopics, toggleExpanded, topics, topicsOn]);
+  }, [activate, isExpanded, projects, projectsError, projectsLoaded, showPlace, shownTopics, toggleExpanded, topics, topicsOn]);
 
   const valueRef = useLatestRef(value);
   useLayoutEffect(() => {

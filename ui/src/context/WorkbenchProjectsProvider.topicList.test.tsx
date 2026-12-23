@@ -29,7 +29,7 @@ vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => k
 type Server = ReturnType<typeof topicServer>;
 
 /** The page: the Inbox and the list, for a reader whose session says ``on``. */
-function open(server: Server, { on = true, more = {} }: { on?: boolean; more?: Record<string, unknown> } = {}) {
+function open(server: Server, { on = true, place, more = {} }: { on?: boolean; place?: TopicPlace; more?: Record<string, unknown> } = {}) {
   const inbox = () => Object.fromEntries([...server.chats.values()].filter((chat) => chat.unread > 0).map((chat) => [chat.id, chat.unread]));
   apiRef.current = {
     ...server.api,
@@ -42,25 +42,29 @@ function open(server: Server, { on = true, more = {} }: { on?: boolean; more?: R
   const page = {
     list: null as unknown as TopicList, unread: null as unknown as TopicUnread, tree: null as unknown as WorkbenchProjectsTree, inboxTotal: 0,
   };
-  const Probe = () => {
-    const list = useTopicList();
+  const Probe = ({ place: shown }: { place?: TopicPlace }) => {
+    const list = useTopicList({ place: shown });
     const unread = useTopicUnread();
     const tree = useWorkbenchProjectsTree();
     const { totalUnread } = useWorkbenchInbox({ feed: false });
     useEffect(() => { Object.assign(page, { list, unread, tree, inboxTotal: totalUnread }); });
     return null;
   };
-  const app = (topicList: boolean) => (
+  const app = (topicList: boolean, shown: TopicPlace | undefined) => (
     <WorkbenchInboxProvider>
       <WorkbenchProjectsProvider>
         <InstanceAuthorizationProvider session={{ remote: false, instance_kind: null, topic_list: topicList }}>
-          <Probe />
+          <Probe place={shown} />
         </InstanceAuthorizationProvider>
       </WorkbenchProjectsProvider>
     </WorkbenchInboxProvider>
   );
-  const view = render(app(on));
-  return Object.assign(page, { turn: (next: boolean) => view.rerender(app(next)) });
+  const view = render(app(on, place));
+  return Object.assign(page, {
+    turn: (next: boolean) => view.rerender(app(next, place)),
+    /** Put one place on screen by itself, as the page of all its topics does. */
+    show: (next: TopicPlace) => view.rerender(app(on, next)),
+  });
 }
 
 /** Let everything that is due happen, for this long. */
@@ -165,6 +169,19 @@ describe('what the stream says', () => {
     expect(page.list.group('a').rows).toMatchObject([{ title: 'New title', pinned: true }, { agent_status: 'running' }]);
   });
 
+  it('is read again when more happened than is worth keeping for one answer', async () => {
+    const { server, page } = await openedPage((put) => { many(put, 3, 'a'); });
+    server.server.holding = true;
+    act(() => page.list.reload(null));
+    await pass();
+    for (let round = 0; round < 600; round += 1) act(server.answer('a001', 60 + round, `words ${round}`));
+    server.server.holding = false;
+    act(() => server.requests[0].release());
+    await pass(SETTLED);
+    expect(server.asked()).toEqual(['list root:5 a:8', 'list root:5 a:8']);
+    expect(words(page, 'a', 'a001')).toBe('words 599');
+  });
+
   it('is a hundred things in a second and one read', async () => {
     const { server, page } = await openedPage((put) => { many(put, 30, 'a'); });
     // None of these is among the eight rows held.
@@ -184,6 +201,31 @@ describe('what the stream says', () => {
     expect(server.asked()).toEqual(['row a001']);
     expect(ids(page, 'a')!.slice(0, 2)).toEqual(['a001', 'a012']);
     expect(page.list.group('a').total).toBe(12);
+  });
+
+  it('reads a chat that may be pinned when the pinned ones go on past the rows held', async () => {
+    const { server, page } = await openedPage((put) => {
+      many(put, 12, 'a');
+      for (const chat of put.chats.values()) chat.pinned = chat.id !== 'a001';
+    });
+    act(server.answer('a002', 60, 'pinned, from further down'));
+    await pass(SETTLED);
+    expect(ids(page, 'a')![0]).toBe('a002');
+    act(server.answer('a001', 61, 'not pinned'));
+    await pass(SETTLED);
+    expect(ids(page, 'a')).not.toContain('a001');
+    expect(server.asked()).toEqual(['row a002', 'row a001']);
+  });
+
+  it('counts a chat made in another window once when its first answer comes at once', async () => {
+    const { server, page } = await openedPage((put) => { many(put, 12, 'a'); });
+    server.put('new', { place: 'a', at: at(60) });
+    act(() => server.activity('new', 'created'));
+    act(server.answer('new', 61, 'already', { unread: 1 }));
+    await pass(SETTLED);
+    expect(ids(page, 'a')![0]).toBe('new');
+    expect(page.list.group('a').total).toBe(13);
+    expect(server.asked()).toEqual(['row new']);
   });
 
   it('does not read for a chat of a closed Project, nor for one that is not of this list', async () => {
@@ -223,6 +265,113 @@ describe('what the stream says', () => {
   });
 });
 
+describe('what the reader does to a topic', () => {
+  const session = (server: Server, id: string) => sessionOf(server.chats.get(id)!);
+  const withWrites = async () => {
+    const writes = {
+      createSession: vi.fn(async ({ project_id: place }: { project_id: string }) => {
+        server.put('made', { place, at: at(200), title: 'Made here' });
+        return { ...session(server, 'made'), created_at: at(200) };
+      }),
+      updateSession: vi.fn(async (id: string, fields: { title?: string; pinned?: boolean }) => {
+        Object.assign(server.chats.get(id)!, fields);
+        return session(server, id);
+      }),
+      archiveSession: vi.fn(async (id: string) => { server.chats.delete(id); }),
+      forkSession: vi.fn(async (id: string) => {
+        server.put('fork', { place: server.chats.get(id)!.place, at: at(210), title: 'Fork' });
+        return { ...session(server, 'fork'), created_at: at(210) };
+      }),
+    };
+    const { server, page } = await openedPage((put) => {
+      many(put, 12, 'a');
+      put.answer('a012', 100, 'its words');
+      put.put('r1', { at: at(3) });
+    }, { more: writes });
+    return { server, page };
+  };
+
+  it('rename and pin leave it its words and its time', async () => {
+    const { server, page } = await withWrites();
+    await act(async () => { await page.tree.setSessionPinned('a', 'a009', true); });
+    await act(async () => { await page.tree.setSessionPinned('a', 'a012', true); });
+    await act(async () => { await page.tree.renameSession('a', 'a012', 'Renamed'); });
+    await act(async () => { await page.tree.renameSession(null, 'r1', 'Root, renamed'); });
+    expect(ids(page, 'a')!.slice(0, 3)).toEqual(['a012', 'a009', 'a011']);
+    expect(page.list.group('a').rows![0]).toMatchObject({ title: 'Renamed', sorted_at: at(100), sentence: { text: 'its words' } });
+    expect(page.list.group(null).rows![0].title).toBe('Root, renamed');
+    await pass(SETTLED);
+    expect(server.asked()).toEqual([]);
+  });
+
+  it('a new one and a fork stand on top at once, and are read once for the rest', async () => {
+    const { server, page } = await withWrites();
+    await act(async () => { await page.tree.createSessionForProject('a'); });
+    expect(ids(page, 'a')![0]).toBe('made');
+    expect(page.list.group('a').total).toBe(13);
+    act(() => server.activity('made', 'created'));
+    await pass(SETTLED);
+    expect(server.asked()).toEqual(['row made']);
+    expect(page.list.group('a').rows![0].capabilities.can_move).toBe(true);
+    expect(page.list.group('a').total).toBe(13);
+
+    await act(async () => { await page.tree.forkSession(null, 'r1'); });
+    expect(ids(page, null)).toEqual(['fork', 'r1']);
+  });
+
+  it('archive takes it out once, however often it is told', async () => {
+    const { server, page } = await withWrites();
+    await act(async () => { await page.tree.archiveSession('a', 'a012'); });
+    act(() => server.activity('a012', 'archived', { project_id: 'a' }));
+    expect(ids(page, 'a')).not.toContain('a012');
+    expect(page.list.group('a').total).toBe(11);
+    await pass(SETTLED);
+    // Seven rows of a longer Project are filled up again, in one read.
+    expect(server.asked()).toEqual(['list root:5 a:8']);
+    expect(ids(page, 'a')).toHaveLength(8);
+
+    // With more rows than that held there is nothing left to ask.
+    for (let index = 20; index < 60; index += 1) server.put(`a0${index}`, { place: 'a', at: at(index) });
+    act(() => { page.list.loadMore('a'); page.list.reload(null); });
+    await pass(SETTLED);
+    server.requests.length = 0;
+    const { total } = page.list.group('a');
+    await act(async () => { await page.tree.archiveSession('a', 'a059'); });
+    act(() => server.activity('a059', 'archived', { project_id: 'a' }));
+    await pass(SETTLED);
+    expect(page.list.group('a')).toMatchObject({ total: total - 1, hasMore: true });
+    expect(server.asked()).toEqual([]);
+  });
+
+  it('a row read on its own neither puts it back where it stood nor undoes a rename', async () => {
+    const reads: ((value: unknown) => void)[] = [];
+    const { server, page } = await openedPage((put) => { many(put, 2, 'a'); for (const chat of put.chats.values()) chat.native = null; }, {
+      more: { getSession: vi.fn(() => new Promise((resolve) => { reads.push(resolve); })) },
+    });
+    act(server.answer('a002', 80, 'its words'));
+    const early = sessionOf(server.chats.get('a002')!);
+    act(() => server.tell((to) => to.onTurnEnd?.({ session_id: 'a002' })));
+    act(server.movedElsewhere('a002', null));
+    act(() => server.activity('a002', 'updated', { title: 'Renamed' }));
+    await act(async () => { reads[0](early); });
+    expect(page.list.group(null).rows).toMatchObject([{ id: 'a002', project_id: null, title: 'Renamed' }]);
+    // It is asked again, and even that answer may be from before the move.
+    await act(async () => { reads[1]({ ...early, title: 'Renamed', native_session_id: 'bound' }); });
+    expect(page.list.group(null).rows).toMatchObject([{ id: 'a002', project_id: null, title: 'Renamed', native_session_id: 'bound' }]);
+    // Such a read knows nothing of the row's words and time, and takes none away.
+    expect(page.list.group(null).rows).toMatchObject([{ sentence: { text: 'its words' }, sorted_at: at(80) }]);
+    expect(ids(page, 'a')).toEqual(['a001']);
+
+    // Nor does it bring back what a list read since then has corrected.
+    act(() => server.tell((to) => to.onTurnEnd?.({ session_id: 'a001' })));
+    server.chats.get('a001')!.title = 'Renamed in a gap';
+    act(() => server.tell((to) => to.onConnected?.()));
+    await pass();
+    await act(async () => { reads[2]?.({ ...sessionOf(server.chats.get('a001')!), title: 'Topic a001' }); });
+    expect(page.list.group('a').rows![0].title).toBe('Renamed in a gap');
+  });
+});
+
 describe('the list comes back', () => {
   it('after a gap at the length every open place had, in one read, and closed Projects are read when they open', async () => {
     const { server, page } = await openedPage((put) => { many(put, 50, 'a'); many(put, 9, 'b'); many(put, 9, null); });
@@ -255,6 +404,120 @@ describe('the list comes back', () => {
     act(() => server.tell((to) => to.onConnected?.()));
     await pass(SETTLED);
     expect(ids(page, 'a')).toHaveLength(length);
+  });
+
+  it('is not taken back by a page or a row that was asked for before it and lands after it', async () => {
+    const { server, page } = await openedPage((put) => { many(put, 3, 'b'); many(put, 12, 'a'); });
+    server.server.holding = true;
+    act(() => page.list.toggle('b'));
+    act(server.answer('a001', 60, 'from far down'));
+    await pass(SETTLED);
+    expect(server.asked()).toEqual(['page b:8', 'row a001']);
+    // What happens in a gap is told by nobody; the read after it knows.
+    Object.assign(server.chats.get('b001')!, { title: 'Renamed in the gap', at: at(90) });
+    Object.assign(server.chats.get('a001')!, { title: 'Renamed too' });
+    server.chats.delete('b002');
+    act(() => server.tell((to) => to.onConnected?.()));
+    await pass();
+    act(() => server.requests[2].release());
+    await pass();
+    act(() => { server.requests[0].release(); server.requests[1].release(); });
+    await pass(SETTLED);
+    expect(ids(page, 'b')).toEqual(['b001', 'b003']);
+    expect(page.list.group('b')).toMatchObject({ total: 2, loading: false, rows: [{ title: 'Renamed in the gap' }, {}] });
+    expect(page.list.group('a').rows![0]).toMatchObject({ id: 'a001', title: 'Renamed too' });
+  });
+
+  it('keeps a chat that a page brought back, when an older read of it says there is none', async () => {
+    const { server, page } = await openedPage((put) => { many(put, 2, 'a'); });
+    const back = server.put('back', { place: 'a', at: at(50) });
+    server.chats.delete('back');
+    server.server.holding = true;
+    act(() => server.activity('back', 'created', { project_id: 'a' }));
+    await pass(SETTLED);
+    expect(server.asked()).toEqual(['row back']);
+    server.chats.set('back', back);
+    act(() => page.list.reload('a'));
+    await pass();
+    act(() => server.requests[1].release());
+    await pass();
+    expect(ids(page, 'a')).toEqual(['back', 'a002', 'a001']);
+    act(() => server.requests[0].release());
+    await pass(SETTLED);
+    expect(ids(page, 'a')).toEqual(['back', 'a002', 'a001']);
+    expect(page.list.group('a').total).toBe(3);
+  });
+
+  it('ends right when a Project is opened while the list is being read, and the older answer lands last', async () => {
+    const { server, page } = await openedPage((put) => { many(put, 10, 'b'); });
+    server.server.holding = true;
+    act(() => page.list.reload(null));
+    await pass();
+    // A gap: nothing tells of the new chat.
+    server.put('new', { place: 'b', at: at(60) });
+    act(() => page.list.toggle('b'));
+    await pass();
+    act(() => server.requests[1].release());
+    await pass();
+    expect(page.list.group('b')).toMatchObject({ total: 11 });
+    server.server.holding = false;
+    act(() => server.requests[0].release());
+    await pass(SETTLED);
+    expect(page.list.group('b')).toMatchObject({ total: 11, loading: false });
+    expect(ids(page, 'b')![0]).toBe('new');
+    expect(server.asked()).toEqual(['list root:5 a:8', 'page b:8', 'list root:5 a:8 b:8']);
+  });
+
+  it('ends right when the pages of two Projects cross over a chat that went from one to the other', async () => {
+    const { server, page } = await openedPage((put) => { many(put, 2, 'a'); many(put, 2, 'b'); });
+    server.server.holding = true;
+    act(() => page.list.reload('a'));
+    await pass();
+    server.chats.get('a002')!.place = 'b';
+    act(() => page.list.toggle('b'));
+    await pass();
+    act(() => server.requests[1].release());
+    await pass();
+    server.server.holding = false;
+    act(() => server.requests[0].release());
+    await pass(SETTLED);
+    expect([ids(page, 'a'), ids(page, 'b')]).toEqual([['a001'], ['b002', 'a002', 'b001']]);
+    expect([page.list.group('a').total, page.list.group('b').total]).toEqual([1, 3]);
+  });
+
+  it('has a chat that spoke while the first rows were still being read', async () => {
+    const server = topicServer({ projects: ['a', 'b'] });
+    many(server, 9, null);
+    many(server, 12, 'a');
+    server.server.holding = true;
+    const page = open(server);
+    await pass();
+    act(server.answer('null001', 60, 'at the root'));
+    act(() => server.requests[0].release());
+    server.server.holding = false;
+    await pass(SETTLED);
+    expect(ids(page, null)![0]).toBe('null001');
+
+    server.server.holding = true;
+    act(() => page.list.toggle('a'));
+    await pass();
+    act(server.answer('a001', 70, 'in a'));
+    act(() => server.requests.at(-1)!.release());
+    server.server.holding = false;
+    await pass(SETTLED);
+    expect(ids(page, 'a')![0]).toBe('a001');
+  });
+
+  it('shows a Project that was closed meanwhile as it is, when it opens again', async () => {
+    const { server, page } = await openedPage((put) => { many(put, 12, 'a'); });
+    act(() => page.list.toggle('a'));
+    act(server.answer('a001', 60, 'while it was closed'));
+    await pass(SETTLED);
+    expect(server.asked()).toEqual([]);
+    act(() => page.list.toggle('a'));
+    await pass(SETTLED);
+    expect(ids(page, 'a')![0]).toBe('a001');
+    expect(server.asked()).toEqual(['page a:8']);
   });
 
   it('keeps the page the reader loaded while the read was out', async () => {
@@ -295,6 +558,41 @@ describe('the list comes back', () => {
   });
 });
 
+describe('the page of all topics of one Project', () => {
+  it('keeps them current though the Project is closed in the list, and lets go when it is left', async () => {
+    const { server, page } = await openedPage((put) => { many(put, 12, 'b'); });
+    act(() => page.show('b'));
+    await pass(SETTLED);
+    expect(page.list.isOpen('b')).toBe(false);
+    expect(ids(page, 'b')).toHaveLength(8);
+    // Not held, and it comes into view; then a gap.
+    act(server.answer('b001', 60, 'from far down'));
+    await pass(SETTLED);
+    expect(ids(page, 'b')![0]).toBe('b001');
+    server.chats.get('b003')!.at = at(90);
+    act(() => server.tell((to) => to.onConnected?.()));
+    await pass(SETTLED);
+    expect(ids(page, 'b')![0]).toBe('b003');
+    expect(server.asked()).toEqual(['page b:8', 'row b001', 'list root:5 a:8 b:9']);
+
+    act(() => page.show(null));
+    server.requests.length = 0;
+    act(server.answer('b002', 99, 'nobody looks'));
+    act(() => server.tell((to) => to.onConnected?.()));
+    await pass(SETTLED);
+    expect(server.asked()).toEqual(['list root:5 a:8']);
+  });
+
+  it('opened on its own address, comes with the first read of the list', async () => {
+    const server = topicServer({ projects: ['a', 'b'] });
+    many(server, 12, 'b');
+    const page = open(server, { place: 'b' });
+    await pass(SETTLED);
+    expect(ids(page, 'b')).toHaveLength(8);
+    expect(server.asked()).toEqual(['list root:5 b:8']);
+  });
+});
+
 describe('moving a topic', () => {
   const twoOpen = async (more?: Parameters<typeof open>[1]) => {
     const opened = await openedPage((put) => { many(put, 2, 'a'); put.put('b1', { place: 'b', at: at(1) }); }, more);
@@ -320,6 +618,17 @@ describe('moving a topic', () => {
     // Its own event says it once more.
     act(server.movedElsewhere('a002', 'b'));
     expect([page.list.group('a').total, page.list.group('b').total]).toEqual([1, 2]);
+  });
+
+  it('fills the place it left up again, when there is more of it', async () => {
+    const { server, page } = await openedPage((put) => { many(put, 9, null); });
+    expect(ids(page, null)).toHaveLength(5);
+    act(() => { void page.list.move('null009', 'b'); });
+    await pass(SETTLED);
+    act(server.movedElsewhere('null009', 'b'));
+    await pass(SETTLED);
+    expect(ids(page, null)).toEqual(['null008', 'null007', 'null006', 'null005', 'null004']);
+    expect(server.asked()).toEqual(['move null009 b', 'list root:5 a:8']);
   });
 
   it('takes it back when it failed, to where it stands by then', async () => {
@@ -383,6 +692,17 @@ describe('moving a topic', () => {
     expect(where(page, 'a002')).toEqual(['b']);
   });
 
+  it('outranks an earlier move of another window that is told while it is under way', async () => {
+    const { server, page } = await twoOpen();
+    const earlier = server.movedElsewhere('a002', null);
+    server.server.holding = true;
+    act(() => { void page.list.move('a002', 'b'); });
+    act(earlier);
+    act(() => server.requests[0].release());
+    await pass();
+    expect(where(page, 'a002')).toEqual(['b']);
+  });
+
   it('is not shown at an earlier place again when the stream is behind the answers', async () => {
     const { server, page } = await twoOpen();
     act(() => { void page.list.move('a002', 'b'); });
@@ -392,6 +712,31 @@ describe('moving a topic', () => {
     await pass();
     act(first);
     expect(where(page, 'a002')).toEqual([null]);
+    act(server.movedElsewhere('a002', null));
+    expect(where(page, 'a002')).toEqual([null]);
+  });
+
+  it('goes on with another window after a gap that swallowed the word of its own move', async () => {
+    const { server, page } = await twoOpen();
+    act(() => { void page.list.move('a002', 'b'); });
+    await pass();
+    // The stream broke before it told that move. It is back; the list is being read
+    // when another window moves the chat on.
+    server.server.holding = true;
+    act(() => server.tell((to) => to.onConnected?.()));
+    await pass();
+    act(server.movedElsewhere('a002', null));
+    act(() => server.requests.at(-1)!.release());
+    server.server.holding = false;
+    await pass(SETTLED);
+    expect(where(page, 'a002')).toEqual([null]);
+    expect([page.list.group('b').total, page.list.group(null).total]).toEqual([1, 1]);
+  });
+
+  it('waits for the word of its own move only so long', async () => {
+    const { server, page } = await twoOpen();
+    act(() => { void page.list.move('a002', 'b'); });
+    await pass(60_000);
     act(server.movedElsewhere('a002', null));
     expect(where(page, 'a002')).toEqual([null]);
   });
@@ -459,6 +804,19 @@ describe('unread messages are counted once', () => {
     await pass(SETTLED);
     expect(placesOf(page)).toEqual([1, 0, 5]);
     expect([page.unread.of('r1'), page.unread.all()]).toEqual([1, 6]);
+    // It goes with a chat that moves, and leaves with one that is archived.
+    server.server.holding = true;
+    act(() => { void page.list.move('r1', 'b'); });
+    expect(placesOf(page)).toEqual([0, 0, 6]);
+    act(() => server.requests.at(-1)!.release());
+    await pass();
+    expect(placesOf(page)).toEqual([0, 0, 6]);
+    act(() => page.list.toggle('b'));
+    await pass();
+    act(() => server.requests.at(-1)!.release());
+    await pass();
+    act(() => { server.chats.delete('b1'); server.activity('b1', 'archived', { project_id: 'b' }); });
+    expect(placesOf(page)).toEqual([0, 0, 1]);
   });
 });
 

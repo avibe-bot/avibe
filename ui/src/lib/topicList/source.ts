@@ -11,6 +11,7 @@ import {
   applyTopicPage,
   dropTopic,
   EMPTY_TOPIC_STATE,
+  expectTopic,
   heldRow,
   keyOf,
   moveTopic,
@@ -47,6 +48,8 @@ const MOST_ROWS = 200;
 // asked for it, and never longer than the second number.
 const SETTLE_MS = 450;
 const SETTLE_AT_MOST_MS = 1_500;
+/** How long the stream may be behind what the server has answered this page. */
+const ECHO_WAIT_MS = 10_000;
 /** Changes kept for the answers of reads under way. A read that takes longer than
  *  this many is given up and asked again, so an open page cannot collect them. */
 const KEPT_CHANGES = 500;
@@ -60,7 +63,8 @@ export interface TopicListHost {
   api(): TopicListApi;
   /** Whether anything on this page renders the list. */
   hasReader(): boolean;
-  /** The open Projects, once the ones the reader left open are known. */
+  /** The Projects whose rows are shown: open in the list, or on screen by themselves;
+   *  once the ones the reader left open are known. */
   openProjects(): Promise<string[]>;
   isOpen(projectId: string): boolean;
   inTree(projectId: string): boolean;
@@ -91,22 +95,32 @@ const freshList = () => ({
   reads: new Set<number>(),
   kept: [] as Kept[],
   /** Moves of this page the server has answered and the stream has not told yet. */
-  echoes: new Map<string, TopicPlace>(),
+  echoes: new Map<string, { to: TopicPlace; until: number }>(),
   listRead: null as Promise<void> | null,
   listAgain: false,
   placeReads: new Set<string>(),
   rowReads: new Map<string, Promise<void>>(),
+  /** Chats this page has taken out and counted off, until the next whole answer. */
+  left: new Set<string>(),
   /** Advanced each time the rows of a place are replaced or paged on. */
   windows: new Map<string, number>(),
-  /** What still has to be read. A row is ``new`` when its place counts one more by
-   *  it, and read even if it is held when the page made it up (``provisional``). */
-  due: { list: false, rows: new Map<string, { new: boolean; provisional: boolean }>() },
+  // WHO SPOKE LAST. Reads overtake each other, so every answer is dated by when it
+  // was asked for, and nothing older is taken over something newer: per place, by
+  // the newest read that answered it from its beginning; per chat, by the newest
+  // that had its row or said it has none; and by the newest read of the whole list,
+  // which speaks for every chat, and for the places it brought rows of.
+  placeSaid: new Map<string, number>(),
+  chatSaid: new Map<string, number>(),
+  listSaid: 0,
+  /** What still has to be read. A row that is held is read all the same when the page
+   *  has made it up from a create (``provisional``). */
+  due: { list: false, rows: new Map<string, { provisional: boolean }>() },
   dueSince: null as number | null,
   dueTimer: null as ReturnType<typeof setTimeout> | null,
   storeTimer: null as ReturnType<typeof setTimeout> | null,
   /** For whom the last answer was read, and the Projects as it named them. */
   answered: null as { reader: string; epoch: number; projects: WorkbenchProject[] } | null,
-  /** Whose rows these are; null while there are none. */
+  /** Whose list this is, read or still being read; null until a reader is named. */
   reader: null as string | null,
   /** The pages stored on the device that this document has not opened itself. */
   storedPages: {} as Record<string, StoredTopicPage>,
@@ -135,6 +149,7 @@ export function createTopicListSource() {
    *  their answers may be from before it. ``counts``: it changed how many chats a
    *  place has, which an answer may or may not have in its totals. */
   const change = (what: TopicChange, { counts = false, moved }: Partial<Pick<Kept, 'counts' | 'moved'>> = {}) => {
+    const before = list.state;
     if (list.reads.size > 0) {
       if (list.kept.length >= KEPT_CHANGES) {
         list.kept = [];
@@ -144,6 +159,18 @@ export function createTopicListSource() {
       list.kept.push({ at: list.clock, change: what, counts, moved });
     }
     tell(what);
+    fillUp(before);
+  };
+
+  /** A place that lost rows while it has more of them is filled up again, whoever
+   *  took them: the stream, a move made here, a row that is gone. */
+  const fillUp = (before: TopicState) => {
+    if (before === list.state) return;
+    for (const [key, group] of Object.entries(list.state.groups)) {
+      const had = before.groups[key]?.sessions?.length ?? 0;
+      const has = group.sessions?.length ?? 0;
+      if (shows(key) && group.cursor !== null && !group.painted && has < had && has < firstRows(key)) dueList();
+    }
   };
 
   const beginRead = (): number => {
@@ -162,6 +189,15 @@ export function createTopicListSource() {
   const sinceRead = (read: number, answer: TopicChange, holds: (entry: Kept) => boolean = () => true): TopicChange => {
     const later = list.kept.filter((entry) => entry.at > read && holds(entry));
     return (state) => later.reduce((next, entry) => entry.change(next), answer(state));
+  };
+
+  /** Whether a read asked for later than ``read`` has answered already, for this place
+   *  or this chat: then what ``read`` brings about it is from before that. */
+  const placeOvertaken = (key: string, read: number) => (list.placeSaid.get(key) ?? 0) > read;
+  const chatOvertaken = (id: string, read: number) => Math.max(list.listSaid, list.chatSaid.get(id) ?? 0) > read;
+  const saysOf = (read: number, key: string | null, ids: readonly string[]) => {
+    if (key !== null) list.placeSaid.set(key, Math.max(read, list.placeSaid.get(key) ?? 0));
+    for (const id of ids) list.chatSaid.set(id, Math.max(read, list.chatSaid.get(id) ?? 0));
   };
 
   const countedSince = (read: number) => list.kept.some((entry) => entry.at > read && entry.counts);
@@ -202,8 +238,9 @@ export function createTopicListSource() {
     const windows = new Map(list.windows);
     const reader = getLocalSnapshotPrincipal();
     const epoch = getLocalSnapshotEpoch();
+    // From here on this list is this reader's: what is asked for now is theirs too.
+    list.reader = reader ?? list.reader;
     const stamp = host.projects.begin();
-    const echoes = [...list.echoes.keys()];
     // This read answers whatever was waiting for one.
     clearDue();
     const read = beginRead();
@@ -221,19 +258,23 @@ export function createTopicListSource() {
         list.listAgain = true;
         return;
       }
-      // Rows read or paged on meanwhile stay; the ones this read also asked for are
-      // read once more, at the length they have now.
+      // Places that were read or paged on while this read was out keep their rows, and
+      // the list is read once more, with them, at the length they have now: of two
+      // answers that crossed, neither is right about everything (a total, a chat that
+      // stands in the other one's place).
       const since = [...list.windows].filter(([key, version]) => version !== (windows.get(key) ?? 0)).map(([key]) => key);
-      if (since.some((key) => wanted.has(key))) list.listAgain = true;
+      if (since.length > 0) list.listAgain = true;
       const recount = countedSince(read);
       const next = sinceRead(read, applyTopicList(answer, new Set(since)))(list.state);
-      for (const id of echoes) list.echoes.delete(id);
-      list.reader = reader;
+      list.left.clear();
+      for (const key of wanted.keys()) if (!since.includes(key)) saysOf(read, key, []);
+      list.listSaid = read;
+      list.chatSaid = new Map([...list.chatSaid].filter(([, said]) => said > read));
       list.answered = reader ? { reader, epoch, projects: answer.projects } : null;
       show(next);
       if (!host.projects.accept(stamp, answer.projects)) list.listAgain = true;
       host.listRead(null);
-      if (recount) dueList();
+      if (recount || isStaleOnScreen()) dueList();
     } catch (error) {
       if (mine !== list) return;
       if (isDisabled(error)) {
@@ -289,17 +330,24 @@ export function createTopicListSource() {
       });
       if (!append && length > MOST_ROWS) answer = await lengthen(placeOfKey(key), answer, length);
       if (mine !== list || (key !== ROOT && !host.inTree(key))) return;
-      // The list was read anew meanwhile and this page no longer follows its rows,
-      // or too much happened to answer with it.
-      again = !list.reads.has(read) || (append && list.state.groups[key]?.cursor !== cursor);
-      if (again) {
+      // The list was read anew meanwhile: its rows are newer than these first ones,
+      // and a next page is asked for again, from where they end. Or too much happened
+      // to answer with this.
+      const overtaken = placeOvertaken(key, read) || (append && list.state.groups[key]?.cursor !== cursor);
+      again = !list.reads.has(read) || (overtaken && append);
+      if (again || overtaken) {
         tell(setGroupFlags(key, { loading: false, loadingMore: false }));
         return;
       }
-      const recount = countedSince(read);
+      // A newer answer has one of these chats in another place: this page is right about
+      // neither that chat nor its total.
+      const crossed = answer.rows.some(({ id }) =>
+        (list.chatSaid.get(id) ?? 0) > read && (heldRow(list.state, id)?.key ?? key) !== key);
+      const recount = crossed || countedSince(read);
       windowChanged(key);
+      saysOf(read, append ? null : key, answer.rows.map((row) => row.id));
       show(sinceRead(read, applyTopicPage(key, answer, cursor))(list.state));
-      if (recount) dueList();
+      if (recount || isStaleOnScreen(key)) dueList();
     } catch (error) {
       if (mine !== list) return;
       if (isDisabled(error)) host.refused();
@@ -314,14 +362,19 @@ export function createTopicListSource() {
   };
 
   /** Read one chat's row: it is new here, or it came into view from further down. */
-  const readRow = async (id: string, isNew: boolean) => {
+  const readRow = async (id: string) => {
     const mine = list;
     const read = beginRead();
     try {
       const row = await host.api().readTopicRow(id);
       if (mine !== list) return;
-      if (list.reads.has(read)) change(sinceRead(read, row ? putTopic(row, { arrived: isNew }) : dropTopic(id)), { counts: true });
-      else dueRow(id, { new: isNew });
+      if (!list.reads.has(read)) dueRow(id);
+      // Its place, or a page with the chat in it, has answered since: that is newer,
+      // whether this one has a row or says there is none.
+      else if (!chatOvertaken(id, read) && !(row && placeOvertaken(keyOf(row.project_id), read))) {
+        saysOf(read, null, [id]);
+        change(sinceRead(read, row ? putTopic(row) : dropTopic(id)), { counts: true });
+      }
     } catch {
       // Best effort: the chat's next event, or the next read of the list, brings it.
     } finally {
@@ -354,7 +407,7 @@ export function createTopicListSource() {
     }
     clearDue();
     if (whole) void readList();
-    else for (const [id, row] of rows) list.rowReads.set(id, readRow(id, row.new));
+    else for (const [id] of rows) list.rowReads.set(id, readRow(id));
   };
 
   const settleDue = () => {
@@ -372,22 +425,9 @@ export function createTopicListSource() {
     settleDue();
   };
 
-  const dueRow = (id: string, row: { new?: boolean; provisional?: boolean } = {}) => {
-    const before = list.due.rows.get(id);
-    list.due.rows.set(id, {
-      new: !!row.new || !!before?.new,
-      provisional: !!row.provisional || !!before?.provisional,
-    });
+  const dueRow = (id: string, { provisional = false }: { provisional?: boolean } = {}) => {
+    list.due.rows.set(id, { provisional: provisional || !!list.due.rows.get(id)?.provisional });
     settleDue();
-  };
-
-  /** A place that lost rows while it has more of them is filled up again. */
-  const fillUp = (before: TopicState) => {
-    for (const [key, group] of Object.entries(list.state.groups)) {
-      const had = before.groups[key]?.sessions?.length ?? 0;
-      const has = group.sessions?.length ?? 0;
-      if (shows(key) && group.cursor !== null && !group.painted && has < had && has < firstRows(key)) dueList();
-    }
   };
 
   // ── The stream ──────────────────────────────────────────────────────────────
@@ -395,9 +435,33 @@ export function createTopicListSource() {
   /** A chat spoke. One that is held has moved already; one that is not is read only
    *  if it would now stand among the rows shown. */
   const spoke = (id: string, key: string, sortedAt: string) => {
-    if (heldRow(list.state, id) || !shows(key)) return;
-    if (ranksAmongRows(list.state.groups[key], { id, pinned: false, sorted_at: sortedAt })) dueRow(id);
+    if (heldRow(list.state, id)) return;
+    const group = list.state.groups[key];
+    // The place's first rows are still being read, perhaps from before this: whether
+    // the chat is among them is known when they are there (``readDue``).
+    const isBeingRead = !group?.sessions && (list.listRead !== null || list.placeReads.has(key));
+    // A chat that is not held is pinned only if the pinned ones go on past the rows
+    // held. Then it may be one of them, and its row says so.
+    const pinned = group?.edge?.pinned === true;
+    if (isBeingRead || ranksAmongRows(group, { id, pinned, sorted_at: sortedAt })) isMissing(id, key);
   };
+
+  /** A chat that belongs among the rows held of a place is not there. On screen it is
+   *  read; a place that is not shown is read again when it is. */
+  const isMissing = (id: string, key: string) => {
+    if (shows(key)) dueRow(id);
+    else outdate(key);
+  };
+
+  /** Kept like any change: an answer already under way may be from before it. */
+  const outdate = (key: string) => {
+    if (list.state.groups[key]) change(setGroupFlags(key, { stale: true }));
+  };
+
+  /** Whether a place on screen is known to be behind, after an answer (``answered``:
+   *  for this place), and no read of it is out that would mend it. */
+  const isStaleOnScreen = (answered?: string) => Object.entries(list.state.groups).some(([key, group]) =>
+    group.stale && shows(key) && (key === answered || !list.placeReads.has(key)));
 
   const onActivity = (data: SessionActivity) => {
     const id = data.session_id;
@@ -408,12 +472,14 @@ export function createTopicListSource() {
     const place = data.project_id ?? null;
     const known = placeOf(before, id);
     if (data.event === 'moved') {
-      if (list.echoes.has(id)) {
+      const echo = list.echoes.get(id);
+      if (echo && Date.now() < echo.until) {
         // The stream is still behind what the server answered this page: until it
         // tells that very move, what it says of this chat's place is older.
-        if (listed && list.echoes.get(id) === place) list.echoes.delete(id);
+        if (listed && echo.to === place) list.echoes.delete(id);
         return;
       }
+      list.echoes.delete(id);
       forgetStored(id);
       if (!listed) {
         gone(id, 'previous_project_id' in data ? data.previous_project_id : undefined);
@@ -423,11 +489,7 @@ export function createTopicListSource() {
         counts: true, moved: { id, to: place },
       });
       // It came from where the page holds no rows: read the one that arrived.
-      if (known !== place && !heldRow(list.state, id)) {
-        if (shows(keyOf(place))) dueRow(id);
-        else recount(place);
-      }
-      fillUp(before);
+      if (known !== place && !heldRow(list.state, id)) isMissing(id, keyOf(place));
       return;
     }
     if (sessionActivityInboxAction(data) === 'drop') {
@@ -444,15 +506,16 @@ export function createTopicListSource() {
         return title === row.title && pin === row.pinned ? row : { ...row, title, pinned: pin };
       }));
       // Pinned rows come first, so one that is not held was pinned just now.
-      if (pinned && listed && !heldRow(list.state, id) && shows(keyOf(place))) dueRow(id);
-      fillUp(before);
+      if (pinned && listed && !heldRow(list.state, id)) isMissing(id, keyOf(place));
       return;
     }
     if (data.event === 'created') {
       // ``restored`` is this page's own word for a chat brought back into view.
       if (heldRow(before, id) || !(listed || data.restored)) return;
-      if (data.restored || shows(keyOf(place))) dueRow(id, { new: true });
-      else recount(place);
+      list.left.delete(id);
+      if (!data.restored && !shows(keyOf(place))) return outdate(keyOf(place));
+      change(expectTopic(id, listed ? place : undefined));
+      dueRow(id);
       return;
     }
     // Input, a Show Page event, or output with nobody replying: only the time moved.
@@ -463,21 +526,19 @@ export function createTopicListSource() {
 
   /** A chat left the list, from ``place`` if the page is told. */
   const gone = (id: string, place: TopicPlace | undefined) => {
-    const before = list.state;
-    const counted = heldRow(before, id) !== null || id in before.elsewhere;
+    const counted = placeOf(list.state, id) !== undefined || id in list.state.arriving;
     change(dropTopic(id), { counts: true });
-    if (!counted && place !== undefined) recount(place);
-    fillUp(before);
+    // Told twice, as an archive made here is, it is counted off once.
+    if (counted) list.left.add(id);
+    else if (place !== undefined && !list.left.has(id)) recount(place);
   };
 
   /** How many chats a place has is no longer known. Only a shown place says it, and
    *  only one with more rows than it holds can have lost one it did not hold. */
   const recount = (place: TopicPlace) => {
     const key = keyOf(place);
-    const group = list.state.groups[key];
-    if (!group) return;
-    if (!shows(key)) tell(setGroupFlags(key, { stale: true }));
-    else if (group.cursor !== null) dueList();
+    if (!shows(key)) outdate(key);
+    else if (list.state.groups[key] && list.state.groups[key].cursor !== null) dueList();
   };
 
   /** An answer, a rewrite, a withdrawal, or the reader's own message. */
@@ -513,12 +574,15 @@ export function createTopicListSource() {
         // The stream told of this move already, or it will; whatever it said of the
         // chat's place before that is from before this answer.
         const told = list.kept.filter((entry) => entry.at > read && entry.moved?.id === id && entry.moved.to === move.to).at(-1);
-        if (!told) list.echoes.set(id, move.to);
-        change(sinceRead(read, putTopic(row), (entry) => entry.moved?.id !== id || (!!told && entry.at > told.at)), { counts: true });
+        if (!told) list.echoes.set(id, { to: move.to, until: Date.now() + ECHO_WAIT_MS });
+        // A list read meanwhile may have newer words for it; its place is this answer's.
+        const answer = heldRow(list.state, id) !== null && chatOvertaken(id, read) ? moveTopic(id, { to: row.project_id, scopeId: row.scope_id }) : putTopic(row);
+        change(sinceRead(read, answer, (entry) => entry.moved?.id !== id || (!!told && entry.at > told.at)), { counts: true });
       }
     } catch (error) {
       const code = (error as { code?: unknown } | null)?.code;
       result = code === PROJECT_SHARED ? 'ask-shared' : 'failed';
+      if (mine === list && isDisabled(error)) host.refused();
       // Refused for what the page shows wrongly: a Project or a chat that is gone.
       if (mine === list && result === 'failed' && typeof code === 'string') dueList();
     }
@@ -629,11 +693,7 @@ export function createTopicListSource() {
     },
     state: () => list.state,
     /** Something this page did, once the server has accepted it. */
-    change(what: TopicChange, options?: { counts?: boolean }) {
-      const before = list.state;
-      change(what, options);
-      fillUp(before);
-    },
+    change: (what: TopicChange, options?: { counts?: boolean }) => change(what, options),
     tell,
     readList,
     readPlace,
@@ -649,7 +709,7 @@ export function createTopicListSource() {
       if (list.state.live) return;
       list.reader = reader;
       tell(setUnreadPlaces(stored.unreadPlaces));
-      paintPlace(ROOT);
+      for (const key of Object.keys(stored.pages)) if (shows(key)) paintPlace(key);
     },
 
     /** A chat this page has just created or forked, as the answer gave it. */
@@ -665,15 +725,31 @@ export function createTopicListSource() {
 
     isReading: () => list.listRead !== null,
 
+    /** The stream is new, or back: what it told before is told, and what it did not is
+     *  not coming, the echo of a move included. */
+    reconnected() {
+      list.echoes.clear();
+    },
+
+    /** Now, as reads are dated; and whether an answer asked for since has had this
+     *  chat's row, for a read of the chat that does not go through here. */
+    now: () => {
+      list.clock += 1;
+      return list.clock;
+    },
+    hasNewer: chatOvertaken,
+
     /** Forget this list and everything under way for it: another authorization, a
      *  sign-out, or the other way of reading. */
     discard,
 
-    /** Forget it if it is someone else's than ``reader``. Whether it was. */
+    /** This reader is named now: forget the list if it is someone else's, with the
+     *  reads that are out for them. Whether it was. */
     dropForReader(reader: string): boolean {
-      if (list.reader === null || list.reader === reader) return false;
-      discard();
-      return true;
+      const other = list.reader !== null && list.reader !== reader;
+      if (other) discard();
+      list.reader = reader;
+      return other;
     },
 
     /** The page goes away: nothing may fire after it. */
