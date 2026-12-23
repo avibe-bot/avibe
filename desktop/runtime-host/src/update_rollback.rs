@@ -3,8 +3,9 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::bootstrap::{BootstrapTrigger, RollbackStopOutcome};
@@ -50,14 +51,14 @@ impl UpdateRollbackRecord {
             to_version: to.into(),
             failed_starts: 0,
             from_runtime_id,
-            updated_at: Utc::now().to_rfc3339(),
+            updated_at: DateTime::<Utc>::from(SystemTime::now()).to_rfc3339(),
         }
     }
 
     pub fn transition(&self, state: UpdateRollbackState) -> Self {
         Self {
             state,
-            updated_at: Utc::now().to_rfc3339(),
+            updated_at: DateTime::<Utc>::from(SystemTime::now()).to_rfc3339(),
             ..self.clone()
         }
     }
