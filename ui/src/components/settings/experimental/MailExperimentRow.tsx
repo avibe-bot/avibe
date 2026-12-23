@@ -1,0 +1,527 @@
+// Settings › Experimental › Letters between Bots (ui/design: mail/own-state/*,
+// kit/mail-own-state.tsx, contract-own-state.md draft 3).
+// Owner-only switch; when on and this Avibe itself cannot exchange letters with other
+// Avibes, one quiet line stands under the row with the one thing to do. Switching off
+// is immediate and never asks; making a new key asks once with a destructive dialog
+// pinned to the `seen` that was on screen when the question opened.
+import React, { useCallback, useContext, useEffect, useRef, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { useTranslation } from 'react-i18next';
+import { Loader2, Mail } from 'lucide-react';
+
+import { ApiContext } from '@/context/apiContextInstance';
+import type { AvaultAuthorizationStatus } from '@/context/ApiContext';
+import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
+import { CONNECTION_PATH, CONNECTION_REBIND_HASH, DEVICES_PATH } from '@/components/devices/paths';
+import { Button } from '@/components/ui/button';
+import { ConfirmDialog } from '@/components/ui/confirm-dialog';
+import { onPageReactivated } from '@/lib/pageActivity';
+import { useLatestRef } from '@/lib/useLatestRef';
+import { ToggleSwitch } from '../SettingsPrimitives';
+import {
+  isLoopbackPageHost,
+  mailOwnStateApi,
+  type MailOwnState,
+  type MailOwnStateLine,
+} from './mailOwnStateApi';
+
+const WORKING_POLL_MS = 3000;
+const AVAULT_POLL_MS = 1500;
+
+type NewKeyLine = 'key_gone' | 'letters_left';
+
+interface ConfirmSnapshot {
+  line: NewKeyLine;
+  seen: string;
+}
+
+type FeedbackNotice =
+  | { kind: 'load_failed' }
+  | { kind: 'save_failed' }
+  | { kind: 'unchanged'; line: MailOwnStateLine | null; seen: string | null }
+  | { kind: 'new_key_conflict' }
+  | { kind: 'new_key_later' }
+  | { kind: 'new_key_failed' }
+  | { kind: 'allow_stale_login_session' }
+  | { kind: 'allow_failed'; reason: string | null; detail: string | null };
+
+function isNewKeyLine(line: MailOwnStateLine | null): line is NewKeyLine {
+  return line === 'key_gone' || line === 'letters_left';
+}
+
+function avaultFailureKey(reason: string | null): string {
+  switch (reason) {
+    case 'not_completed':
+      return 'vaults.avaultAuthorization.failed.not_completed';
+    case 'no_gui_session':
+      return 'vaults.avaultAuthorization.failed.no_gui_session';
+    case 'timed_out':
+      return 'vaults.avaultAuthorization.failed.timed_out';
+    case 'avault_missing':
+      return 'vaults.avaultAuthorization.failed.avault_missing';
+    case 'avault_upgrade_required':
+      return 'vaults.avaultAuthorization.failed.avault_upgrade_required';
+    default:
+      return 'vaults.avaultAuthorization.failed.failed';
+  }
+}
+
+function lineTextKey(line: MailOwnStateLine, allowRunning: boolean): string {
+  switch (line) {
+    case 'pair':
+      return 'settings.experimental.mail.line.pair';
+    case 'pair_again':
+      return 'settings.experimental.mail.line.pairAgain';
+    case 'not_offered':
+      return 'settings.experimental.mail.line.notOffered';
+    case 'allow':
+      return allowRunning
+        ? 'settings.experimental.mail.line.allowAsked'
+        : 'settings.experimental.mail.line.allow';
+    case 'unreadable':
+      return 'settings.experimental.mail.line.unreadable';
+    case 'key_gone':
+      return 'settings.experimental.mail.line.keyGone';
+    case 'letters_left':
+      return 'settings.experimental.mail.line.lettersLeft';
+  }
+}
+
+export const MailExperimentRow: React.FC = () => {
+  const { t } = useTranslation();
+  const navigate = useNavigate();
+  const api = useContext(ApiContext);
+  const { capabilities, provisional, remote } = useInstanceAuthorization();
+  const owner = capabilities.is_instance_owner && !provisional;
+
+  const [state, setState] = useState<MailOwnState | null>(null);
+  const [toggling, setToggling] = useState(false);
+  const [confirmSnapshot, setConfirmSnapshot] = useState<ConfirmSnapshot | null>(null);
+  const [newKeySubmitting, setNewKeySubmitting] = useState(false);
+  const [allowSubmitting, setAllowSubmitting] = useState(false);
+  const [avaultStatus, setAvaultStatus] = useState<AvaultAuthorizationStatus | null>(null);
+  const [feedback, setFeedback] = useState<FeedbackNotice | null>(null);
+
+  const liveRef = useRef(true);
+  const readSeqRef = useRef(0);
+  const mutationChainRef = useRef<Promise<void>>(Promise.resolve());
+  const pendingMutationsRef = useRef(0);
+  const newKeySubmittingRef = useRef(false);
+  const allowSubmittingRef = useRef(false);
+  const allowRequestedRef = useRef(false);
+  const stateRef = useLatestRef(state);
+
+  const atTheMac = !remote && isLoopbackPageHost();
+
+  const applyState = useCallback((next: MailOwnState) => {
+    setState(next);
+    // Invariant 2: if the line or `seen` changes (or mail turns off / starts working) while
+    // the new-key question is open, close it immediately without sending anything.
+    setConfirmSnapshot((current) => {
+      if (!current) return null;
+      if (!next.enabled || next.line !== current.line || next.seen !== current.seen || next.working) {
+        return null;
+      }
+      return current;
+    });
+    if (next.line !== 'allow') {
+      allowRequestedRef.current = false;
+      setAvaultStatus(null);
+    }
+    setFeedback((prev) => {
+      if (!next.enabled) {
+        return prev?.kind === 'save_failed' ? prev : null;
+      }
+      if (next.result === 'unchanged') {
+        return { kind: 'unchanged', line: next.line, seen: next.seen };
+      }
+      if (next.line === null) {
+        // Solved: clear stale line/action feedback so the quiet row returns cleanly.
+        return null;
+      }
+      if (prev?.kind === 'unchanged' && (prev.line !== next.line || prev.seen !== next.seen)) {
+        return null;
+      }
+      if ((prev?.kind === 'allow_failed' || prev?.kind === 'allow_stale_login_session') && next.line !== 'allow') {
+        return null;
+      }
+      if (prev?.kind === 'load_failed') {
+        return null;
+      }
+      return prev;
+    });
+  }, []);
+
+  const refresh = useCallback(async (signal?: AbortSignal): Promise<void> => {
+    const seq = ++readSeqRef.current;
+    try {
+      const next = await mailOwnStateApi.get(signal);
+      if (!liveRef.current || signal?.aborted || seq !== readSeqRef.current) return;
+      applyState(next);
+    } catch {
+      if (!liveRef.current || signal?.aborted || seq !== readSeqRef.current) return;
+      if (stateRef.current === null) {
+        setFeedback({ kind: 'load_failed' });
+      }
+    }
+  }, [applyState, stateRef]);
+
+  // Initial load + page reactivation refresh (owner only).
+  useEffect(() => {
+    if (!owner) return;
+    liveRef.current = true;
+    const controller = new AbortController();
+    void refresh(controller.signal);
+    const stopReactivated = onPageReactivated(() => {
+      void refresh();
+    });
+    return () => {
+      liveRef.current = false;
+      controller.abort();
+      stopReactivated();
+    };
+  }, [owner, refresh]);
+
+  // Live SSE updates (`mail.state.updated`, no content) when ApiProvider is mounted.
+  useEffect(() => {
+    if (!owner || !api?.connectWorkbenchEvents) return;
+    return api.connectWorkbenchEvents({
+      onMailStateUpdated: () => {
+        void refresh();
+      },
+    });
+  }, [api, owner, refresh]);
+
+  // While a new-key operation is working, poll gently alongside SSE so completion or
+  // `result: "unchanged"` always lands promptly even across stream reconnects.
+  const isWorking = owner && state?.enabled === true && state.working === true;
+  useEffect(() => {
+    if (!isWorking) return;
+    const timer = window.setInterval(() => {
+      void refresh();
+    }, WORKING_POLL_MS);
+    return () => window.clearInterval(timer);
+  }, [isWorking, refresh]);
+
+  // Sync avault authorization state when the line is `allow` (and poll while running).
+  const applyAvaultStatus = useCallback((next: AvaultAuthorizationStatus, fromClick: boolean) => {
+    setAvaultStatus(next);
+    const attempt = next.attempt ?? null;
+    if (next.login_session_state === 'stale_login_session') {
+      allowRequestedRef.current = false;
+      setFeedback({ kind: 'allow_stale_login_session' });
+      return;
+    }
+    if (attempt?.state === 'running') {
+      if (fromClick) allowRequestedRef.current = true;
+      setFeedback((prev) =>
+        prev?.kind === 'allow_failed' || prev?.kind === 'allow_stale_login_session' ? null : prev,
+      );
+      return;
+    }
+    if (attempt?.state === 'succeeded') {
+      const wasRequested = allowRequestedRef.current || fromClick;
+      allowRequestedRef.current = false;
+      if (wasRequested) {
+        setFeedback((prev) =>
+          prev?.kind === 'allow_failed' || prev?.kind === 'allow_stale_login_session' ? null : prev,
+        );
+        void refresh();
+      }
+      return;
+    }
+    if (attempt?.state === 'failed' && (allowRequestedRef.current || fromClick)) {
+      allowRequestedRef.current = false;
+      setFeedback({
+        kind: 'allow_failed',
+        reason: attempt.reason ?? 'failed',
+        detail: attempt.detail ?? null,
+      });
+    }
+  }, [refresh]);
+
+  const showingAllowLine = owner && state?.enabled === true && state.line === 'allow';
+  useEffect(() => {
+    if (!showingAllowLine) return;
+    const controller = new AbortController();
+    mailOwnStateApi.getAvaultAuthorization(controller.signal).then(
+      (next) => {
+        if (!liveRef.current || controller.signal.aborted) return;
+        applyAvaultStatus(next, false);
+      },
+      () => undefined,
+    );
+    return () => controller.abort();
+  }, [applyAvaultStatus, showingAllowLine]);
+
+  const allowRunning = showingAllowLine && avaultStatus?.attempt?.state === 'running';
+  useEffect(() => {
+    if (!allowRunning) return;
+    const timer = window.setInterval(() => {
+      mailOwnStateApi.getAvaultAuthorization().then(
+        (next) => {
+          if (liveRef.current) applyAvaultStatus(next, false);
+        },
+        () => undefined,
+      );
+    }, AVAULT_POLL_MS);
+    return () => window.clearInterval(timer);
+  }, [allowRunning, applyAvaultStatus]);
+
+  const handleToggle = useCallback(() => {
+    const current = stateRef.current;
+    if (!current || !owner) return;
+    const nextEnabled = !current.enabled;
+    // Switching off does not ask: immediate offline PUT.
+    pendingMutationsRef.current += 1;
+    setToggling(true);
+    setFeedback(null);
+    const task = mutationChainRef.current.then(async () => {
+      readSeqRef.current += 1;
+      try {
+        const next = await mailOwnStateApi.setEnabled(nextEnabled);
+        if (!liveRef.current) return;
+        // Advance the read sequence on commit so any GET that started concurrently with
+        // this PUT cannot overwrite the canonical PUT response.
+        readSeqRef.current += 1;
+        applyState(next);
+      } catch {
+        if (liveRef.current) {
+          setFeedback({ kind: 'save_failed' });
+        }
+      } finally {
+        pendingMutationsRef.current -= 1;
+        if (liveRef.current && pendingMutationsRef.current === 0) {
+          setToggling(false);
+        }
+      }
+    });
+    mutationChainRef.current = task.then(() => undefined, () => undefined);
+  }, [applyState, owner, stateRef]);
+
+  const handleAllow = useCallback(async () => {
+    if (allowSubmittingRef.current || allowRunning) return;
+    allowSubmittingRef.current = true;
+    allowRequestedRef.current = true;
+    setAllowSubmitting(true);
+    setFeedback(null);
+    try {
+      const next = await mailOwnStateApi.authorizeAvault();
+      if (!liveRef.current) return;
+      applyAvaultStatus(next, true);
+    } catch {
+      if (!liveRef.current) return;
+      allowRequestedRef.current = false;
+      setFeedback({ kind: 'allow_failed', reason: 'failed', detail: null });
+    } finally {
+      allowSubmittingRef.current = false;
+      if (liveRef.current) setAllowSubmitting(false);
+    }
+  }, [allowRunning, applyAvaultStatus]);
+
+  const handleOpenNewKeyConfirm = useCallback(() => {
+    const current = stateRef.current;
+    if (!current || !current.enabled || current.working || newKeySubmittingRef.current) return;
+    if (!isNewKeyLine(current.line) || !current.seen) return;
+    setFeedback(null);
+    setConfirmSnapshot({ line: current.line, seen: current.seen });
+  }, [stateRef]);
+
+  const handleConfirmNewKey = useCallback(async () => {
+    if (newKeySubmittingRef.current) return;
+    const snapshot = confirmSnapshot;
+    const current = stateRef.current;
+    if (
+      !snapshot
+      || !current
+      || !current.enabled
+      || current.working
+      || current.line !== snapshot.line
+      || current.seen !== snapshot.seen
+    ) {
+      setConfirmSnapshot(null);
+      return;
+    }
+    newKeySubmittingRef.current = true;
+    setConfirmSnapshot(null);
+    setNewKeySubmitting(true);
+    setFeedback(null);
+    try {
+      const outcome = await mailOwnStateApi.requestNewKey(snapshot.seen);
+      if (!liveRef.current) return;
+      if (outcome.kind === 'accepted') {
+        setState((prev) => (prev ? { ...prev, working: true } : prev));
+        void refresh();
+      } else if (outcome.kind === 'conflict') {
+        setFeedback({ kind: 'new_key_conflict' });
+        void refresh();
+      } else {
+        setFeedback({ kind: 'new_key_later' });
+      }
+    } catch {
+      if (liveRef.current) {
+        setFeedback({ kind: 'new_key_failed' });
+      }
+    } finally {
+      newKeySubmittingRef.current = false;
+      if (liveRef.current) setNewKeySubmitting(false);
+    }
+  }, [confirmSnapshot, refresh, stateRef]);
+
+  if (!owner) return null;
+
+  const activeLine = state?.enabled === true ? state.line : null;
+  const allowBusy = allowSubmitting || allowRunning;
+  const newKeyBusy = newKeySubmitting || state?.working === true;
+
+  // Derived check ensures zero render frame with a stale dialog if line/seen changed.
+  const activeConfirm: ConfirmSnapshot | null =
+    confirmSnapshot
+    && state?.enabled === true
+    && state.line === confirmSnapshot.line
+    && state.seen === confirmSnapshot.seen
+    && !state.working
+      ? confirmSnapshot
+      : null;
+
+  let actionButton: React.ReactNode = null;
+  if (activeLine === 'pair') {
+    actionButton = (
+      <Button
+        type="button"
+        variant="secondary"
+        size="xs"
+        className="shrink-0 self-start md:self-center"
+        onClick={() => navigate(DEVICES_PATH)}
+      >
+        {t('settings.experimental.mail.action.pair')}
+      </Button>
+    );
+  } else if (activeLine === 'pair_again') {
+    actionButton = (
+      <Button
+        type="button"
+        variant="secondary"
+        size="xs"
+        className="shrink-0 self-start md:self-center"
+        onClick={() => navigate(`${CONNECTION_PATH}${CONNECTION_REBIND_HASH}`)}
+      >
+        {t('settings.experimental.mail.action.pairAgain')}
+      </Button>
+    );
+  } else if (activeLine === 'allow') {
+    actionButton = (
+      <Button
+        type="button"
+        variant="secondary"
+        size="xs"
+        className="shrink-0 self-start md:self-center"
+        disabled={allowBusy}
+        aria-busy={allowBusy}
+        onClick={() => void handleAllow()}
+      >
+        {allowBusy ? <Loader2 className="size-3.5 animate-spin" aria-hidden="true" /> : null}
+        {atTheMac
+          ? t('settings.experimental.mail.action.allow')
+          : t('settings.experimental.mail.action.allowOnMac')}
+      </Button>
+    );
+  } else if (isNewKeyLine(activeLine)) {
+    actionButton = (
+      <Button
+        type="button"
+        variant="secondary"
+        size="xs"
+        className="shrink-0 self-start md:self-center"
+        disabled={newKeyBusy || !state?.seen}
+        aria-busy={newKeyBusy}
+        onClick={handleOpenNewKeyConfirm}
+      >
+        {newKeyBusy ? <Loader2 className="size-3.5 animate-spin" aria-hidden="true" /> : null}
+        {t('settings.experimental.mail.action.newKey')}
+      </Button>
+    );
+  }
+
+  let feedbackText: string | null = null;
+  let feedbackDetail: string | null = null;
+  if (feedback) {
+    switch (feedback.kind) {
+      case 'load_failed':
+        feedbackText = t('settings.experimental.mail.errors.loadFailed');
+        break;
+      case 'save_failed':
+        feedbackText = t('settings.experimental.mail.errors.saveFailed');
+        break;
+      case 'unchanged':
+        feedbackText = t('settings.experimental.mail.errors.unchanged');
+        break;
+      case 'new_key_conflict':
+        feedbackText = t('settings.experimental.mail.errors.newKeyConflict');
+        break;
+      case 'new_key_later':
+        feedbackText = t('settings.experimental.mail.errors.later');
+        break;
+      case 'new_key_failed':
+        feedbackText = t('settings.experimental.mail.errors.newKeyFailed');
+        break;
+      case 'allow_stale_login_session':
+        feedbackText = t('errors.stale_login_session');
+        break;
+      case 'allow_failed':
+        feedbackText = t(avaultFailureKey(feedback.reason));
+        feedbackDetail = feedback.detail;
+        break;
+    }
+  }
+
+  return (
+    <div data-experiment="mail" className="flex flex-col gap-2.5 border-t border-border px-4 py-3.5 md:px-5">
+      <div className="flex min-h-9 items-center gap-3">
+        <span className="grid size-9 shrink-0 place-items-center rounded-lg border border-edge bg-field">
+          <Mail aria-hidden="true" className="size-4 text-mint-ink" />
+        </span>
+        <span className="flex min-w-0 flex-1 flex-col gap-1">
+          <span className="text-[14px] font-semibold text-foreground">{t('settings.experimental.mail.title')}</span>
+          <span className="text-[12px] leading-relaxed text-muted">{t('settings.experimental.mail.description')}</span>
+        </span>
+        <ToggleSwitch
+          enabled={state?.enabled ?? false}
+          disabled={state === null || toggling}
+          onClick={handleToggle}
+          label={t('settings.experimental.mail.title')}
+        />
+      </div>
+      {activeLine ? (
+        <div data-mail-block={activeLine} className="flex flex-col gap-2 pl-12 md:flex-row md:items-center md:gap-4">
+          <span className="min-w-0 flex-1 text-xs leading-relaxed text-foreground">
+            {t(lineTextKey(activeLine, allowRunning))}
+          </span>
+          {actionButton}
+        </div>
+      ) : null}
+      {feedbackText ? (
+        <div role="alert" data-mail-feedback={feedback?.kind} className="flex flex-col gap-0.5 pl-12 text-xs leading-relaxed text-destructive">
+          <span>{feedbackText}</span>
+          {feedbackDetail ? <span className="break-words font-mono text-[11px] text-muted">{feedbackDetail}</span> : null}
+        </div>
+      ) : null}
+      <ConfirmDialog
+        open={activeConfirm !== null}
+        onOpenChange={(open) => {
+          if (!open) setConfirmSnapshot(null);
+        }}
+        onConfirm={handleConfirmNewKey}
+        destructive
+        title={t('settings.experimental.mail.confirmNewKey.title')}
+        description={
+          activeConfirm?.line === 'letters_left'
+            ? t('settings.experimental.mail.confirmNewKey.descriptionLettersLeft')
+            : t('settings.experimental.mail.confirmNewKey.descriptionKeyGone')
+        }
+        confirmLabel={t('settings.experimental.mail.confirmNewKey.confirm')}
+        cancelLabel={t('settings.experimental.mail.confirmNewKey.cancel')}
+      />
+    </div>
+  );
+};

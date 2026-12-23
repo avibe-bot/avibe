@@ -120,6 +120,9 @@ describe('Experimental list scope badge (selected vs eligible)', () => {
     apiFetch.mockImplementation(async (path: string) => {
       if (path === '/api/settings/experimental/restore-points') return jsonResponse({ enabled: false });
       if (path === '/api/settings/experimental/context-rewrite') return jsonResponse({ enabled: false });
+      if (path === '/api/settings/experimental/mailbox') {
+        return jsonResponse({ enabled: false, line: null, seen: null, working: false, result: null });
+      }
       return jsonResponse(makeStatus({
         enabled,
         scope,

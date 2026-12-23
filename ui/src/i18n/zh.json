@@ -3786,6 +3786,42 @@
         "loadFailed": "读取存档点设置失败，请重试。",
         "saveFailed": "没能保存存档点设置，请重试。"
       },
+      "mail": {
+        "title": "伙伴之间写信",
+        "description": "你的伙伴可以互相写信，也可以和别的 Avibe 上的伙伴通信。寄给别的 Avibe 的信，只有对方能打开。",
+        "line": {
+          "pair": "和别的 Avibe 通信要先配对。",
+          "pairAgain": "这台 Avibe 要重新配对，才能和别的 Avibe 通信。",
+          "notOffered": "这台 Avibe 暂时还不能和别的 Avibe 通信。",
+          "allow": "系统还没有允许使用邮件钥匙，信先等着。",
+          "allowAsked": "允许的窗口已经在 Mac 上打开，去那里点一下。信先等着。",
+          "unreadable": "邮件钥匙暂时读不出来，Avibe 会继续尝试，信先等着。",
+          "keyGone": "这台 Avibe 的邮件钥匙不在了。有旧电脑的备份就先恢复；换新钥匙的话，还在等你的信会丢失，和你通信的人会被问到还是不是你。",
+          "lettersLeft": "这里还有重新配对之前留下的信。换新钥匙会删除它们。"
+        },
+        "action": {
+          "pair": "配对",
+          "pairAgain": "重新配对",
+          "allow": "允许",
+          "allowOnMac": "在 Mac 上允许",
+          "newKey": "换新钥匙"
+        },
+        "confirmNewKey": {
+          "title": "换新的邮件钥匙？",
+          "descriptionKeyGone": "不能撤销。还在等你的信会丢失，和你通信的人会被问到还是不是你。",
+          "descriptionLettersLeft": "不能撤销。重新配对之前留下的信会被删除，和你通信的人会被问到还是不是你。",
+          "confirm": "换新钥匙",
+          "cancel": "取消"
+        },
+        "errors": {
+          "loadFailed": "读取写信设置失败，请重试。",
+          "saveFailed": "没能保存写信设置，请重试。",
+          "unchanged": "没有换成，什么都没变。请稍后再试。",
+          "newKeyConflict": "情况已经变了，已重新读取。",
+          "later": "Avibe 暂时忙，请稍后再试。",
+          "newKeyFailed": "没能开始换新钥匙，请重试。"
+        }
+      },
       "contextRewrite": {
         "title": "上下文改写",
         "description": "实验中：查看并改写 Vibey 会话的对话上下文（删除、修改、添加消息）；系统提示词只读。",

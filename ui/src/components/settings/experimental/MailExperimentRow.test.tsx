@@ -1,0 +1,531 @@
+/* @vitest-environment jsdom */
+
+// Contract tests for Settings › Experimental › Letters between Bots (C5-2,
+// contract-own-state.md draft 3, ui/design mail/own-state/*):
+// 1. Owner-only row (hidden from admin, member, and provisional sessions; zero reads).
+// 2. Switch on/off (no confirmation when turning off; no line while off; errors never silent).
+// 3. All seven own-Avibe line states in zh and en with exact approved copy.
+// 4. Pairing links (`pair` -> /settings/remote-access, `pair_again` -> /settings/remote-access/connection#rebind).
+// 5. `allow` button word by loopback vs away, "window is open" only while running, Vaults failure reasons.
+// 6. "Make a new key" (`key_gone`, `letters_left`): asks once, sends `seen` from when opened,
+//    closes without acting if the line or `seen` changes while open, busy/double-click guard,
+//    202/409/503/network never silent, `result: "unchanged"` shown once.
+// 7. Solved line (`line: null` via `mail.state.updated`) disappears by itself.
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { createInstance } from 'i18next';
+import { I18nextProvider } from 'react-i18next';
+import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { ApiContext } from '@/context/apiContextInstance';
+import type { ApiContextType, WorkbenchEventHandlers } from '@/context/ApiContext';
+import {
+  InstanceAuthorizationContext,
+  type InstanceAuthorizationValue,
+} from '@/context/InstanceAuthorizationContext';
+import en from '@/i18n/en.json';
+import zh from '@/i18n/zh.json';
+import { DENIED_INSTANCE_CAPABILITIES, type InstanceRole } from '@/lib/sessionInfo';
+import { capabilitiesFor } from '@/lib/testing/instanceRoleCapabilities';
+import { SettingsExperimentalPage } from './SettingsExperimentalPages';
+import { isLoopbackPageHost, type MailOwnState } from './mailOwnStateApi';
+
+const { apiFetch } = vi.hoisted(() => ({ apiFetch: vi.fn() }));
+vi.mock('@/lib/apiFetch', () => ({ apiFetch }));
+// Isolate clipboard paths at the shared entry point.
+vi.mock('@/lib/utils', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/utils')>()),
+  copyTextToClipboard: vi.fn(async () => true),
+}));
+
+const MAILBOX_PATH = '/api/settings/experimental/mailbox';
+const NEW_KEY_PATH = '/api/settings/experimental/mailbox/new-key';
+const AVAULT_PATH = '/api/vault/avault-authorization';
+
+const json = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+
+function makeState(overrides: Partial<MailOwnState> = {}): MailOwnState {
+  return {
+    enabled: false,
+    line: null,
+    seen: null,
+    working: false,
+    result: null,
+    ...overrides,
+  };
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function LocationProbe() {
+  const loc = useLocation();
+  return <div data-testid="location-probe">{`${loc.pathname}${loc.hash}`}</div>;
+}
+
+const eventHandlers: WorkbenchEventHandlers[] = [];
+
+const stubApi = {
+  connectWorkbenchEvents: vi.fn((handlers: WorkbenchEventHandlers) => {
+    eventHandlers.push(handlers);
+    return () => {
+      const idx = eventHandlers.indexOf(handlers);
+      if (idx >= 0) eventHandlers.splice(idx, 1);
+    };
+  }),
+} as unknown as ApiContextType;
+
+function emitMailStateUpdated() {
+  act(() => {
+    for (const h of [...eventHandlers]) h.onMailStateUpdated?.();
+  });
+}
+
+function stubSiblingRoutes(mailboxHandler: (path: string, init?: RequestInit) => Response | Promise<Response>) {
+  apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
+    if (path === MAILBOX_PATH || path === NEW_KEY_PATH || path === AVAULT_PATH) {
+      return mailboxHandler(path, init);
+    }
+    if (path === '/api/settings/experimental/source-filter') {
+      return json({ ok: true, enabled: false, dir: '', hooks: {} });
+    }
+    if (path === '/api/settings/experimental/restore-points') return json({ enabled: false });
+    if (path === '/api/settings/experimental/context-rewrite') return json({ enabled: false });
+    if (path === '/api/settings/experimental/voicebox') {
+      return json({
+        ok: true,
+        installed: false,
+        state_unavailable: false,
+        running: false,
+        paired: false,
+        binding: null,
+        ota_address: null,
+        can_unpair: false,
+        bots: [],
+      });
+    }
+    return json({ error: 'unexpected' }, 404);
+  });
+}
+
+async function renderExperimental(options: {
+  lng?: 'en' | 'zh';
+  role?: InstanceRole | null;
+  remote?: boolean;
+  provisional?: boolean;
+  withApi?: boolean;
+} = {}) {
+  const {
+    lng = 'en',
+    role = 'owner',
+    remote = false,
+    provisional = false,
+    withApi = true,
+  } = options;
+  const i18n = createInstance();
+  await i18n.init({
+    lng,
+    resources: { en: { translation: en }, zh: { translation: zh } },
+    interpolation: { escapeValue: false },
+  });
+  const auth: InstanceAuthorizationValue = {
+    remote,
+    instanceKind: role === 'owner' ? 'personal' : 'organization',
+    instanceRole: role,
+    provisional,
+    capabilities: role ? capabilitiesFor(role) : DENIED_INSTANCE_CAPABILITIES,
+  };
+  const tree = (
+    <I18nextProvider i18n={i18n}>
+      <InstanceAuthorizationContext.Provider value={auth}>
+        <MemoryRouter initialEntries={['/settings/experimental']}>
+          <Routes>
+            <Route path="/settings/experimental" element={<SettingsExperimentalPage />} />
+            <Route path="/settings/remote-access" element={<LocationProbe />} />
+            <Route path="/settings/remote-access/connection" element={<LocationProbe />} />
+          </Routes>
+        </MemoryRouter>
+      </InstanceAuthorizationContext.Provider>
+    </I18nextProvider>
+  );
+  return render(withApi ? <ApiContext.Provider value={stubApi}>{tree}</ApiContext.Provider> : tree);
+}
+
+beforeEach(() => {
+  eventHandlers.length = 0;
+  vi.stubGlobal('location', new URL('http://127.0.0.1:5123/settings/experimental'));
+  Object.defineProperty(navigator, 'clipboard', {
+    configurable: true,
+    value: { writeText: vi.fn().mockResolvedValue(undefined), readText: vi.fn().mockResolvedValue('') },
+  });
+});
+
+afterEach(() => {
+  cleanup();
+  apiFetch.mockReset();
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+describe('isLoopbackPageHost', () => {
+  it('recognizes loopback hosts and rejects remote hosts', () => {
+    expect(isLoopbackPageHost('127.0.0.1')).toBe(true);
+    expect(isLoopbackPageHost('localhost')).toBe(true);
+    expect(isLoopbackPageHost('::1')).toBe(true);
+    expect(isLoopbackPageHost('[::1]')).toBe(true);
+    expect(isLoopbackPageHost('127.0.0.2')).toBe(true);
+    expect(isLoopbackPageHost('harbor.avibe.bot')).toBe(false);
+    expect(isLoopbackPageHost('192.168.1.20')).toBe(false);
+  });
+});
+
+describe('MailExperimentRow — owner-only visibility', () => {
+  it.each([
+    { label: 'admin (can_manage_instance=true, is_instance_owner=false)', role: 'admin' as const, provisional: false },
+    { label: 'member', role: 'member' as const, provisional: false },
+    { label: 'provisional owner', role: 'owner' as const, provisional: true },
+  ])('hides the row and makes zero mailbox calls for $label', async ({ role, provisional }) => {
+    stubSiblingRoutes(() => json(makeState({ enabled: true, line: 'pair' })));
+    const { container } = await renderExperimental({ role, remote: true, provisional });
+    await screen.findByText('Information cocoon');
+    expect(container.querySelector('[data-experiment="mail"]')).toBeNull();
+    expect(screen.queryByText('Letters between Bots')).toBeNull();
+    expect(apiFetch.mock.calls.some(([p]) => p === MAILBOX_PATH)).toBe(false);
+  });
+
+  it('renders as the last row of Settings › Experimental for the owner', async () => {
+    stubSiblingRoutes(() => json(makeState({ enabled: false })));
+    const { container } = await renderExperimental({ role: 'owner', lng: 'en' });
+    await screen.findByText('Letters between Bots');
+    const rows = Array.from(container.querySelectorAll('[data-experiment]')).map((el) => el.getAttribute('data-experiment'));
+    expect(rows[rows.length - 1]).toBe('mail');
+  });
+});
+
+describe('MailExperimentRow — switch behavior', () => {
+  it('toggles on and off without asking, hides any line while off, and reports failures', async () => {
+    let current = makeState({ enabled: false });
+    stubSiblingRoutes((path, init) => {
+      if (path === MAILBOX_PATH && init?.method === 'PUT') {
+        const body = JSON.parse(String(init.body)) as { enabled: boolean };
+        current = body.enabled
+          ? makeState({ enabled: true, line: 'pair' })
+          : makeState({ enabled: false, line: null });
+        return json(current);
+      }
+      return json(current);
+    });
+
+    await renderExperimental({ lng: 'en' });
+    const toggle = screen.getByRole('switch', { name: 'Letters between Bots' }) as HTMLButtonElement;
+    await waitFor(() => expect(toggle.disabled).toBe(false));
+    expect(toggle.getAttribute('aria-checked')).toBe('false');
+    expect(screen.queryByText('Pair this Avibe to exchange letters with other Avibes.')).toBeNull();
+
+    fireEvent.click(toggle);
+    await waitFor(() => expect(toggle.getAttribute('aria-checked')).toBe('true'));
+    await screen.findByText('Pair this Avibe to exchange letters with other Avibes.');
+
+    // Turning off does not open a dialog and immediately clears the line.
+    fireEvent.click(toggle);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    await waitFor(() => expect(toggle.getAttribute('aria-checked')).toBe('false'));
+    expect(screen.queryByText('Pair this Avibe to exchange letters with other Avibes.')).toBeNull();
+  });
+
+  it('never silences PUT failure when toggling', async () => {
+    stubSiblingRoutes((path, init) => {
+      if (path === MAILBOX_PATH && init?.method === 'PUT') return json({ error: 'later' }, 503);
+      return json(makeState({ enabled: false }));
+    });
+    await renderExperimental({ lng: 'zh' });
+    const toggle = screen.getByRole('switch', { name: '伙伴之间写信' }) as HTMLButtonElement;
+    await waitFor(() => expect(toggle.disabled).toBe(false));
+    fireEvent.click(toggle);
+    await screen.findByText('没能保存写信设置，请重试。');
+    expect(toggle.getAttribute('aria-checked')).toBe('false');
+  });
+});
+
+describe.each([
+  {
+    lng: 'en' as const,
+    title: 'Letters between Bots',
+    description: 'Your Bots can write to each other and to Bots on other Avibes. A letter to another Avibe can be opened only there.',
+    lines: {
+      pair: { text: 'Pair this Avibe to exchange letters with other Avibes.', button: 'Pair' },
+      pair_again: { text: 'Pair this Avibe again to exchange letters with other Avibes.', button: 'Pair again' },
+      not_offered: { text: "This Avibe can't exchange letters with other Avibes yet.", button: null },
+      allow: { text: "The system hasn't allowed the mail key yet. Letters are waiting.", button: 'Allow' },
+      unreadable: { text: "The mail key can't be read right now. Avibe keeps trying. Letters are waiting.", button: null },
+      key_gone: {
+        text: "This Avibe's mail key is gone. If you have a backup of the old computer, restore it first. With a new key, letters still waiting for you are lost, and the people you write with will be asked whether it's still you.",
+        button: 'Make a new key',
+      },
+      letters_left: {
+        text: 'Letters from before this Avibe was paired again are still here. A new key deletes them.',
+        button: 'Make a new key',
+      },
+    },
+  },
+  {
+    lng: 'zh' as const,
+    title: '伙伴之间写信',
+    description: '你的伙伴可以互相写信，也可以和别的 Avibe 上的伙伴通信。寄给别的 Avibe 的信，只有对方能打开。',
+    lines: {
+      pair: { text: '和别的 Avibe 通信要先配对。', button: '配对' },
+      pair_again: { text: '这台 Avibe 要重新配对，才能和别的 Avibe 通信。', button: '重新配对' },
+      not_offered: { text: '这台 Avibe 暂时还不能和别的 Avibe 通信。', button: null },
+      allow: { text: '系统还没有允许使用邮件钥匙，信先等着。', button: '允许' },
+      unreadable: { text: '邮件钥匙暂时读不出来，Avibe 会继续尝试，信先等着。', button: null },
+      key_gone: {
+        text: '这台 Avibe 的邮件钥匙不在了。有旧电脑的备份就先恢复；换新钥匙的话，还在等你的信会丢失，和你通信的人会被问到还是不是你。',
+        button: '换新钥匙',
+      },
+      letters_left: {
+        text: '这里还有重新配对之前留下的信。换新钥匙会删除它们。',
+        button: '换新钥匙',
+      },
+    },
+  },
+])('MailExperimentRow — exact copy for all seven lines ($lng)', ({ lng, title, description, lines }) => {
+  it.each(
+    (Object.keys(lines) as Array<keyof typeof lines>).map((line) => ({
+      line,
+      expectedText: lines[line].text,
+      expectedButton: lines[line].button,
+    })),
+  )('renders $line verbatim', async ({ line, expectedText, expectedButton }) => {
+    stubSiblingRoutes((path) => {
+      if (path === AVAULT_PATH) return json({ required: true, attempt: null });
+      return json(makeState({ enabled: true, line, seen: 'seen-token-1' }));
+    });
+    const { container } = await renderExperimental({ lng });
+    const row = container.querySelector('[data-experiment="mail"]') as HTMLElement;
+    expect(within(row).getByText(title)).toBeTruthy();
+    expect(within(row).getByText(description)).toBeTruthy();
+    await within(row).findByText(expectedText);
+    const block = row.querySelector(`[data-mail-block="${line}"]`) as HTMLElement;
+    expect(block).toBeTruthy();
+    if (expectedButton) {
+      expect(within(block).getByRole('button', { name: expectedButton })).toBeTruthy();
+    } else {
+      expect(within(block).queryByRole('button')).toBeNull();
+    }
+  });
+});
+
+describe('MailExperimentRow — pairing navigation & solved disappearance', () => {
+  it('opens /settings/remote-access for pair and /settings/remote-access/connection#rebind for pair_again', async () => {
+    stubSiblingRoutes(() => json(makeState({ enabled: true, line: 'pair' })));
+    await renderExperimental({ lng: 'en' });
+    fireEvent.click(await screen.findByRole('button', { name: 'Pair' }));
+    expect((await screen.findByTestId('location-probe')).textContent).toBe('/settings/remote-access');
+    cleanup();
+
+    stubSiblingRoutes(() => json(makeState({ enabled: true, line: 'pair_again' })));
+    await renderExperimental({ lng: 'en' });
+    fireEvent.click(await screen.findByRole('button', { name: 'Pair again' }));
+    expect((await screen.findByTestId('location-probe')).textContent).toBe('/settings/remote-access/connection#rebind');
+  });
+
+  it('removes a solved line by itself when mail.state.updated arrives', async () => {
+    let current = makeState({ enabled: true, line: 'unreadable' });
+    stubSiblingRoutes(() => json(current));
+    await renderExperimental({ lng: 'en' });
+    await screen.findByText("The mail key can't be read right now. Avibe keeps trying. Letters are waiting.");
+
+    current = makeState({ enabled: true, line: null });
+    emitMailStateUpdated();
+    await waitFor(() =>
+      expect(screen.queryByText("The mail key can't be read right now. Avibe keeps trying. Letters are waiting.")).toBeNull(),
+    );
+  });
+});
+
+describe('MailExperimentRow — Allow (avault authorization)', () => {
+  it('uses "Allow" at the Mac and "Allow on the Mac" away, shows the window-open sentence only while running, and shows Vaults failure reasons', async () => {
+    vi.stubGlobal('location', new URL('https://harbor.avibe.bot/settings/experimental'));
+    let avaultState: Record<string, unknown> = { required: true, attempt: null };
+    let postCount = 0;
+    const postDeferred = deferred<Response>();
+
+    stubSiblingRoutes((path, init) => {
+      if (path === MAILBOX_PATH) return json(makeState({ enabled: true, line: 'allow' }));
+      if (path === AVAULT_PATH && init?.method === 'POST') {
+        postCount += 1;
+        return postDeferred.promise;
+      }
+      if (path === AVAULT_PATH) return json(avaultState);
+      return json({}, 404);
+    });
+
+    await renderExperimental({ lng: 'zh', remote: true });
+    const allowBtn = (await screen.findByRole('button', { name: '在 Mac 上允许' })) as HTMLButtonElement;
+    expect(screen.getByText('系统还没有允许使用邮件钥匙，信先等着。')).toBeTruthy();
+
+    // Double-click sends only once.
+    fireEvent.click(allowBtn);
+    fireEvent.click(allowBtn);
+    expect(postCount).toBe(1);
+    expect(allowBtn.disabled).toBe(true);
+
+    // Enable fake timers BEFORE resolving POST so the polling interval registers on fake timers.
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    avaultState = { required: true, attempt: { state: 'running', started_at: '2026-12-23T01:00:00Z' } };
+    postDeferred.resolve(json(avaultState));
+    await screen.findByText('允许的窗口已经在 Mac 上打开，去那里点一下。信先等着。');
+    expect(allowBtn.disabled).toBe(true);
+
+    // Attempt fails with not_completed: "window is open" sentence disappears and Vaults reason shows.
+    avaultState = { required: true, attempt: { state: 'failed', reason: 'not_completed' } };
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1600);
+    });
+    vi.useRealTimers();
+
+    await screen.findByText('系统还没有允许使用邮件钥匙，信先等着。');
+    expect(screen.queryByText('允许的窗口已经在 Mac 上打开，去那里点一下。信先等着。')).toBeNull();
+    await screen.findByText(zh.vaults.avaultAuthorization.failed.not_completed);
+    expect(allowBtn.disabled).toBe(false);
+  });
+
+  it('shows no_gui_session failure reason and re-reads mailbox state when authorization succeeds', async () => {
+    let mailbox = makeState({ enabled: true, line: 'allow' });
+    let avaultState: Record<string, unknown> = { required: true, attempt: null };
+    stubSiblingRoutes((path, init) => {
+      if (path === MAILBOX_PATH) return json(mailbox);
+      if (path === AVAULT_PATH && init?.method === 'POST') return json(avaultState);
+      if (path === AVAULT_PATH) return json(avaultState);
+      return json({}, 404);
+    });
+
+    await renderExperimental({ lng: 'en', remote: false });
+    const allowBtn = await screen.findByRole('button', { name: 'Allow' });
+
+    avaultState = { required: true, attempt: { state: 'failed', reason: 'no_gui_session' } };
+    fireEvent.click(allowBtn);
+    await screen.findByText(en.vaults.avaultAuthorization.failed.no_gui_session);
+
+    // Next attempt succeeds -> re-reads mailbox and line disappears when solved.
+    avaultState = { required: false, attempt: { state: 'succeeded' } };
+    mailbox = makeState({ enabled: true, line: null });
+    fireEvent.click(allowBtn);
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Allow' })).toBeNull());
+  });
+});
+
+describe('MailExperimentRow — Make a new key', () => {
+  it('asks once with key_gone wording, sends exact seen from when opened, prevents double-click, and shows unchanged once', async () => {
+    let mailbox = makeState({ enabled: true, line: 'key_gone', seen: 'seen-hash-A', working: false });
+    const postedSeen: string[] = [];
+    const postDeferred = deferred<Response>();
+
+    stubSiblingRoutes((path, init) => {
+      if (path === MAILBOX_PATH) return json(mailbox);
+      if (path === NEW_KEY_PATH && init?.method === 'POST') {
+        postedSeen.push((JSON.parse(String(init.body)) as { seen: string }).seen);
+        return postDeferred.promise;
+      }
+      return json({}, 404);
+    });
+
+    await renderExperimental({ lng: 'en' });
+    const rowBtn = (await screen.findByRole('button', { name: 'Make a new key' })) as HTMLButtonElement;
+    fireEvent.click(rowBtn);
+
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText('Make a new mail key?')).toBeTruthy();
+    expect(
+      within(dialog).getByText(
+        "This can't be undone. Letters still waiting for you are lost, and the people you write with will be asked whether it's still you.",
+      ),
+    ).toBeTruthy();
+
+    const confirmBtn = within(dialog).getByRole('button', { name: 'Make a new key' });
+    fireEvent.click(confirmBtn);
+    fireEvent.click(confirmBtn);
+    expect(postedSeen).toEqual(['seen-hash-A']);
+    expect(rowBtn.disabled).toBe(true);
+
+    // 202 accepted -> backend reports working: true, button stays busy.
+    mailbox = makeState({ enabled: true, line: 'key_gone', seen: 'seen-hash-A', working: true });
+    postDeferred.resolve(json({}, 202));
+    await waitFor(() => expect(rowBtn.disabled).toBe(true));
+
+    // Exchange finishes with result: "unchanged" (returned once).
+    mailbox = makeState({ enabled: true, line: 'key_gone', seen: 'seen-hash-A', working: false, result: 'unchanged' });
+    emitMailStateUpdated();
+    await screen.findByText('Nothing was changed. Try again later.');
+    expect(rowBtn.disabled).toBe(false);
+
+    // Subsequent GET has result: null; notice stays rendered once (not duplicated), and clears once solved.
+    mailbox = makeState({ enabled: true, line: 'key_gone', seen: 'seen-hash-A', working: false, result: null });
+    emitMailStateUpdated();
+    expect(screen.getAllByText('Nothing was changed. Try again later.')).toHaveLength(1);
+
+    mailbox = makeState({ enabled: true, line: null, seen: null, working: false, result: null });
+    emitMailStateUpdated();
+    await waitFor(() => expect(screen.queryByText('Nothing was changed. Try again later.')).toBeNull());
+  });
+
+  it('uses letters_left dialog description and closes without sending if the line or seen changes while open', async () => {
+    let mailbox = makeState({ enabled: true, line: 'letters_left', seen: 'seen-1', working: false });
+    let postCount = 0;
+
+    stubSiblingRoutes((path, init) => {
+      if (path === MAILBOX_PATH) return json(mailbox);
+      if (path === NEW_KEY_PATH && init?.method === 'POST') {
+        postCount += 1;
+        return json({}, 202);
+      }
+      return json({}, 404);
+    });
+
+    await renderExperimental({ lng: 'zh' });
+    fireEvent.click(await screen.findByRole('button', { name: '换新钥匙' }));
+    const dialog = await screen.findByRole('dialog');
+    expect(
+      within(dialog).getByText('不能撤销。重新配对之前留下的信会被删除，和你通信的人会被问到还是不是你。'),
+    ).toBeTruthy();
+
+    // While the dialog is open, seen changes (e.g. key file or relay state changed).
+    mailbox = makeState({ enabled: true, line: 'letters_left', seen: 'seen-2', working: false });
+    emitMailStateUpdated();
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(postCount).toBe(0);
+
+    // Reopen on seen-2, then line changes to allow -> closes without sending.
+    fireEvent.click(screen.getByRole('button', { name: '换新钥匙' }));
+    await screen.findByRole('dialog');
+    mailbox = makeState({ enabled: true, line: 'allow', seen: null, working: false });
+    emitMailStateUpdated();
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(postCount).toBe(0);
+  });
+
+  it.each([
+    { label: '409 conflict', response: () => json({}, 409), expected: 'This state has already changed.' },
+    { label: '503 later', response: () => json({ error: 'later' }, 503), expected: 'Avibe is busy right now. Try again later.' },
+    { label: '500 failure', response: () => json({ error: 'boom' }, 500), expected: "Couldn't start making a new key. Try again." },
+  ])('never silences $label from POST /new-key', async ({ response, expected }) => {
+    stubSiblingRoutes((path, init) => {
+      if (path === MAILBOX_PATH) return json(makeState({ enabled: true, line: 'key_gone', seen: 's1' }));
+      if (path === NEW_KEY_PATH && init?.method === 'POST') return response();
+      return json({}, 404);
+    });
+    await renderExperimental({ lng: 'en' });
+    fireEvent.click(await screen.findByRole('button', { name: 'Make a new key' }));
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Make a new key' }));
+    await screen.findByText(expected);
+  });
+});

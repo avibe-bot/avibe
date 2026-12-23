@@ -108,6 +108,9 @@ describe.each([
       if (path === '/api/settings/experimental/voicebox') {
         return answer({ ok: true, installed: false, state_unavailable: false, running: false, paired: false, binding: null, ota_address: null, can_unpair: false, bots: [] });
       }
+      if (path === '/api/settings/experimental/mailbox') {
+        return answer({ enabled: false, line: null, seen: null, working: false, result: null });
+      }
       return answer({ error: 'unexpected' }, 404);
     });
     const { container } = await page(lng);
@@ -149,6 +152,9 @@ describe.each([
       }
       if (path === '/api/settings/experimental/voicebox') {
         return answer({ ok: true, installed: false, state_unavailable: false, running: false, paired: false, binding: null, ota_address: null, can_unpair: false, bots: [] });
+      }
+      if (path === '/api/settings/experimental/mailbox') {
+        return answer({ enabled: false, line: null, seen: null, working: false, result: null });
       }
       return answer({ error: 'unexpected' }, 404);
     });

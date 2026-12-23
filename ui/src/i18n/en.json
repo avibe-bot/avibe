@@ -3786,6 +3786,42 @@
         "loadFailed": "Could not load restore points setting. Try again.",
         "saveFailed": "Couldn't save restore points setting. Try again."
       },
+      "mail": {
+        "title": "Letters between Bots",
+        "description": "Your Bots can write to each other and to Bots on other Avibes. A letter to another Avibe can be opened only there.",
+        "line": {
+          "pair": "Pair this Avibe to exchange letters with other Avibes.",
+          "pairAgain": "Pair this Avibe again to exchange letters with other Avibes.",
+          "notOffered": "This Avibe can't exchange letters with other Avibes yet.",
+          "allow": "The system hasn't allowed the mail key yet. Letters are waiting.",
+          "allowAsked": "The system's window is open on the Mac. Allow it there. Letters are waiting.",
+          "unreadable": "The mail key can't be read right now. Avibe keeps trying. Letters are waiting.",
+          "keyGone": "This Avibe's mail key is gone. If you have a backup of the old computer, restore it first. With a new key, letters still waiting for you are lost, and the people you write with will be asked whether it's still you.",
+          "lettersLeft": "Letters from before this Avibe was paired again are still here. A new key deletes them."
+        },
+        "action": {
+          "pair": "Pair",
+          "pairAgain": "Pair again",
+          "allow": "Allow",
+          "allowOnMac": "Allow on the Mac",
+          "newKey": "Make a new key"
+        },
+        "confirmNewKey": {
+          "title": "Make a new mail key?",
+          "descriptionKeyGone": "This can't be undone. Letters still waiting for you are lost, and the people you write with will be asked whether it's still you.",
+          "descriptionLettersLeft": "This can't be undone. Letters from before the new pairing are deleted, and the people you write with will be asked whether it's still you.",
+          "confirm": "Make a new key",
+          "cancel": "Cancel"
+        },
+        "errors": {
+          "loadFailed": "Couldn't load the mail setting. Try again.",
+          "saveFailed": "Couldn't save the mail setting. Try again.",
+          "unchanged": "Nothing was changed. Try again later.",
+          "newKeyConflict": "This state has already changed.",
+          "later": "Avibe is busy right now. Try again later.",
+          "newKeyFailed": "Couldn't start making a new key. Try again."
+        }
+      },
       "contextRewrite": {
         "title": "Context rewrite",
         "description": "Experimental: inspect and rewrite a Vibey session's conversation context (delete, edit, or insert messages); system prompts stay read-only.",

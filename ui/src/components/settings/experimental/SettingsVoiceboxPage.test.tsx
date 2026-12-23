@@ -69,6 +69,7 @@ function routeApi(handlers: Record<string, (init?: RequestInit) => Response>) {
     if (path === '/api/settings/experimental/source-filter') return answer({ ok: true, enabled: false, dir: '', hooks: {} });
     if (path === '/api/settings/experimental/restore-points') return answer({ enabled: false });
     if (path === '/api/settings/experimental/context-rewrite') return answer({ enabled: false });
+    if (path === '/api/settings/experimental/mailbox') return answer({ enabled: false, line: null, seen: null, working: false, result: null });
     return answer({ ok: false, error: 'unexpected' }, 500);
   });
 }
@@ -137,6 +138,7 @@ describe('voice hardware settings', () => {
       if (path === '/api/settings/experimental/source-filter') return answer({ ok: true, enabled: false, dir: '', hooks: {} });
       if (path === '/api/settings/experimental/restore-points') return answer({ enabled: false });
       if (path === '/api/settings/experimental/context-rewrite') return answer({ enabled: false });
+      if (path === '/api/settings/experimental/mailbox') return answer({ enabled: false, line: null, seen: null, working: false, result: null });
       return answer({ ok: false, error: 'unexpected' }, 500);
     });
     await renderPage('owner', 'en', '/settings/experimental');

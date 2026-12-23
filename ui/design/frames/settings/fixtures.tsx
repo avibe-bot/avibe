@@ -31,6 +31,7 @@ export function settingsFixtures(api: Record<string, unknown> = {}, extra: Workb
       '/api/session': { remote: false },
       '/api/settings/experimental/restore-points': { enabled: false },
       '/api/settings/experimental/context-rewrite': { enabled: false },
+      '/api/settings/experimental/mailbox': { enabled: false, line: null, seen: null, working: false, result: null },
       ...api,
     },
   };
