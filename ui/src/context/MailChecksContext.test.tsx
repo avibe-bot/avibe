@@ -170,15 +170,21 @@ describe('useMailChecksSource', () => {
       replaceKey: 'mail-check-error:inst-harbor',
     });
 
-    // 500 server error: keeps the card unchanged, shows ordinary error toast.
+    // 500 server error (HTTP response received): certain it wasn't saved; shows answerFailed.
     api.answerMailCheck.mockRejectedValueOnce(new ApiError('Request failed: /api/mail/checks/answer (500)', 500, null));
     await act(async () => {
       await result.current.answer(snap, 'no');
     });
     expect(result.current.checks).toEqual([open]);
     expect(showToast).toHaveBeenCalledTimes(2);
+    expect(showToast).toHaveBeenLastCalledWith('mailCheck.answerFailed', 'error', undefined, {
+      replaceKey: 'mail-check-error:inst-harbor',
+    });
 
-    // No connection / network rejection: keeps the card unchanged, shows ordinary error toast.
+    // No connection / network rejection (no HTTP response): click may have arrived;
+    // shows answerNoResponse and triggers a fresh GET of cards.
+    const readsBefore = api.getMailChecks.mock.calls.length;
+    api.getMailChecks.mockResolvedValueOnce({ checks: [open] });
     api.answerMailCheck.mockRejectedValueOnce(new TypeError('Failed to fetch'));
     await act(async () => {
       await result.current.answer(snap, 'yes');
@@ -186,6 +192,10 @@ describe('useMailChecksSource', () => {
     expect(result.current.checks).toEqual([open]);
     expect(result.current.pendingByInstance['inst-harbor']).toBeUndefined();
     expect(showToast).toHaveBeenCalledTimes(3);
+    expect(showToast).toHaveBeenLastCalledWith('mailCheck.answerNoResponse', 'error', undefined, {
+      replaceKey: 'mail-check-error:inst-harbor',
+    });
+    await waitFor(() => expect(api.getMailChecks.mock.calls.length).toBeGreaterThan(readsBefore));
   });
 
   it('handles 409 open, 409 settled, 409 null, 200 null, and 503 later per contract sections 6 and 9', async () => {
