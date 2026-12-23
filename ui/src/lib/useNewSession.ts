@@ -7,17 +7,17 @@ import type { ApiContextType, SessionSpeed, VibeAgentBrief, WorkbenchProject, Wo
 import { getLocalSnapshotPrincipal, subscribeLocalSnapshotForget } from './localSnapshots';
 import { sortProjectsByRecent } from './projectOrder';
 import { useLatestRef } from './useLatestRef';
-
-let signOutGeneration = 0;
-subscribeLocalSnapshotForget(() => {
-  signOutGeneration += 1;
-});
 import { agentDisplayLabel, isConfiguredAssistantId } from './agentBackends';
 import { apiFetch } from './apiFetch';
 import { uploadWorkbenchAttachment, workbenchUploadErrorTranslationKey, WorkbenchUploadError, type WorkbenchUploadResult } from './workbenchUpload';
 import type { ComposerAttachment } from '../components/workbench/Composer';
 import { useRouteSurfaceActive } from './routeSurfaceActivity';
 import type { TranslationKey } from '../i18n/types';
+
+let signOutGeneration = 0;
+subscribeLocalSnapshotForget(() => {
+  signOutGeneration += 1;
+});
 
 interface UseNewSessionOptions {
   /** Re-run the per-open reset on the rising edge — sheets pass their `open`. Default true. */

@@ -65,11 +65,21 @@ function clearAllScopes(): void {
 }
 
 // Ignore transient `null` principal (outage / shell remount / expired session for
-// the same reader) so the user's draft survives. Clear only when another account
-// signs in, or on an explicit local-snapshot forget (real sign-out).
+// the same reader) so the user's draft survives. When the first reader becomes known
+// after a cold reload, bump `draftResetVersion` so a mounted NewTopicPage reseeds from
+// that reader's stored draft/uncertain state without deleting it. Clear only when
+// another account signs in, or on an explicit local-snapshot forget (real sign-out).
 subscribeLocalSnapshotPrincipal((next) => {
   if (next === null) return;
-  if (lastKnownPrincipal !== null && next !== lastKnownPrincipal) {
+  if (lastKnownPrincipal === null) {
+    lastKnownPrincipal = next;
+    if (!memoryDrafts.has('__anon__')) {
+      draftResetVersion += 1;
+      notify();
+    }
+    return;
+  }
+  if (next !== lastKnownPrincipal) {
     clearScope(lastKnownPrincipal);
     draftResetVersion += 1;
     notify();
