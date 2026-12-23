@@ -1,0 +1,246 @@
+"""SQLite may delay one control, not the controller carrying another person's Stop."""
+
+import asyncio
+import threading
+import time
+from contextlib import contextmanager
+from unittest.mock import AsyncMock
+
+import pytest
+
+from core.services.agent_steering import SteerOutcome, result as steer_result
+from core.session_turns import DeliveryRequest
+from storage import message_deliveries as store
+from tests.test_session_delivery_fsm import (  # noqa: F401
+    _activate, _context, _fsm_schema_template, _row, _seed_session, managers,
+)
+
+SID = "ses_fsm"
+OTHER = "ses_neighbor"
+
+
+@contextmanager
+def _writer(engine):
+    """A real WAL writer, independently released even if the controller stalls."""
+    start, ready, release = threading.Event(), threading.Event(), threading.Event()
+
+    def hold():
+        if start.wait(5):
+            with engine.connect() as lock:
+                lock.exec_driver_sql("BEGIN IMMEDIATE")
+                ready.set()
+                release.wait(2)
+            release.set()
+
+    def begin():
+        start.set()
+        assert ready.wait(2)
+
+    watchdog = threading.Thread(target=hold)
+    watchdog.start()
+    try:
+        yield begin, release
+    finally:
+        release.set()
+        start.set()
+        watchdog.join(5)
+        assert not watchdog.is_alive()
+
+
+def _pending(engine, tid):
+    with engine.begin() as conn:
+        turn = store.get_turn(conn, tid)
+        assert store.cas_turn(
+            conn, tid, expected_version=turn["version"], expected_states=("active",),
+            values={"control_state": "pending", "control_mode": "stop_only",
+                    "control_attempt_id": store.new_attempt_id(), "control_expected_native_turn_id": turn["native_turn_id"]},
+        )
+
+
+def _turn(engine, tid):
+    with engine.connect() as conn:
+        return store.get_turn(conn, tid)
+
+
+async def _eventually(check):
+    async with asyncio.timeout(1):
+        while not check():
+            await asyncio.sleep(0.01)
+
+
+@pytest.mark.parametrize("writer", ["receipt", "unavailable", "pending", "steer"])
+async def test_neighbor_stop_during_a_real_control_begin(managers, writer, monkeypatch):
+    manager, _, engine, other, _ = managers
+    _seed_session(engine, OTHER)
+    ctx = _context(OTHER)
+    neighbor = (await manager.deliver(DeliveryRequest(OTHER, "p3", "neighbor"), context=ctx)).turn_id
+    ctx.platform_specific["turn_token"] = neighbor
+    tid, _ = await _activate(manager)
+    await manager.schedule_native_start(ctx, backend="codex", runtime_key="neighbor", runtime_turn_id="neighbor")
+    if writer == "steer":
+        manager._steer = AsyncMock(return_value=steer_result(SteerOutcome.ACCEPTED))
+        queued = await manager.deliver(DeliveryRequest(SID, "p3", "steer me"), context=_context())
+        with engine.begin() as conn:
+            assert store.open_pending_steer_batch(
+                conn, deliveries=[store.get_delivery(conn, queued.delivery_id)],
+                turn_id=tid, attempt_id=store.new_attempt_id(),
+            )
+    else:
+        _pending(engine, tid)
+    calls = []
+
+    async def stop(context):
+        calls.append(context.platform_specific["turn_token"])
+        if writer == "receipt" and calls[-1] == tid:
+            hold()
+        return True
+
+    manager.controller.command_handler.handle_stop = stop
+    with _writer(other) as (hold, released):
+        if writer == "unavailable":
+            target = manager._interrupt_target
+
+            def unavailable(session_id, turn_id):
+                if turn_id == tid:
+                    hold()
+                    return None, None, "runtime_owner_unavailable"
+                return target(session_id, turn_id)
+
+            monkeypatch.setattr(manager, "_interrupt_target", unavailable)
+        elif writer != "receipt":
+            hold()
+        if writer == "steer":
+            action = manager._run_pending_steers(SID, tid, _context())
+        else:
+            action = manager._run_pending_interrupt(SID, tid)
+        began = time.monotonic()
+        foreground = asyncio.create_task(action)
+        await asyncio.sleep(0)
+        returned_inline = foreground.done()
+        answer = await manager.cancel(OTHER, person_stop=True)
+        elapsed = time.monotonic() - began
+        print(f"Neighbor Stop: {writer} {elapsed:.3f} s")
+        assert elapsed < 1 and not released.is_set(), (writer, elapsed)
+        assert returned_inline, "recovery gained a suspension point"
+        assert answer["ok"] and calls.count(neighbor) == 1
+        if writer in {"receipt", "unavailable"}:
+            assert _turn(engine, tid)["control_state"] == "interrupting"
+            assert not await manager._run_pending_interrupt(SID, tid)
+        else:
+            assert tid not in calls
+    await asyncio.wait_for(foreground, 1)
+    if writer == "steer":
+        await _eventually(lambda: _row(engine, queued.delivery_id)["state"] == "accepted")
+        manager._steer.assert_awaited_once()
+        assert manager._steer.await_args.args[1].text == "steer me"
+    else:
+        expected = "unknown" if writer == "unavailable" else "accepted"
+        await _eventually(lambda: _turn(engine, tid)["control_receipt_outcome"] == expected)
+    assert calls.count(tid) == (0 if writer in {"unavailable", "steer"} else 1)
+    await _eventually(lambda: _turn(engine, neighbor)["control_receipt_outcome"] == "accepted")
+
+
+@pytest.mark.parametrize("outcome", ["accepted", "refused", "unknown", "not_active"])
+async def test_receipt_survives_caller_cancellation(managers, outcome):
+    manager, _, engine, other, _ = managers
+    tid, _ = await _activate(manager)
+    signals = []
+
+    async def interrupt(ctx):
+        signals.append(ctx.platform_specific["turn_token"])
+        hold()
+        ctx.platform_specific["stop_failure_reason"] = outcome
+        return outcome == "accepted"
+
+    manager.controller.command_handler.handle_stop = interrupt
+    with _writer(other) as (hold, released):
+        task = asyncio.create_task(manager.deliver(DeliveryRequest(SID, "p0", None), context=_context()))
+        await asyncio.sleep(0)
+        assert not task.done() and not released.is_set()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not await manager._run_pending_interrupt(SID, tid)
+    await _eventually(lambda: _turn(engine, tid)["control_receipt_outcome"] == outcome)
+    if outcome == "not_active":
+        await _eventually(lambda: _turn(engine, tid)["state"] == "terminal")
+    assert signals == [tid]
+
+
+async def test_writable_shutdown_keeps_the_receipt_after_recovery_returns(managers):
+    manager, _, engine, other, _ = managers
+    tid, _ = await _activate(manager)
+    _pending(engine, tid)
+
+    async def refuse(ctx):
+        hold()
+        ctx.platform_specific["stop_failure_reason"] = "refused"
+        return False
+
+    manager.controller.command_handler.handle_stop = AsyncMock(side_effect=refuse)
+    with _writer(other) as (hold, released):
+        assert await manager._run_pending_interrupt(SID, tid)
+        await asyncio.sleep(0)
+        assert not released.is_set() and _turn(engine, tid)["control_state"] == "interrupting"
+    await manager.release_for_service_shutdown()
+    assert _turn(engine, tid)["control_receipt_outcome"] == "refused"
+    manager.controller.command_handler.handle_stop.assert_awaited_once()
+    assert not manager._dispatching_interrupts
+
+
+async def test_recovered_reservation_does_not_wait_for_or_repeat_the_receipt(managers):
+    """A recovery caller can reach the receipt through a normal P0 admission too."""
+    manager, _, engine, other, _ = managers
+    tid, _ = await _activate(manager)
+    with engine.begin() as conn:
+        reserved = manager._insert_delivery(
+            conn, DeliveryRequest(SID, "p0", "replace"), priority="p0", state="reserved",
+        )
+    observations, _ = manager.scan_runtime_delivery_recovery(limit=5, occupied=frozenset())
+    observation = next(item for item in observations if item.delivery_id == reserved["id"])
+
+    async def refuse(ctx):
+        hold()
+        ctx.platform_specific["stop_failure_reason"] = "refused"
+        return False
+
+    manager.controller.command_handler.handle_stop = AsyncMock(side_effect=refuse)
+    with _writer(other) as (hold, released):
+        recovery = asyncio.create_task(manager.recover_runtime_delivery_observation(observation))
+        await asyncio.sleep(0)
+        assert recovery.done() and recovery.result() and not released.is_set()
+        assert _row(engine, reserved["id"])["state"] == "interrupt_waiting"
+    await _eventually(lambda: _turn(engine, tid)["control_receipt_outcome"] == "refused")
+    assert _row(engine, reserved["id"])["state"] == "queued"
+    manager.controller.command_handler.handle_stop.assert_awaited_once()
+
+
+async def test_shutdown_does_not_wait_for_a_pending_adapter(managers):
+    manager, _, engine, other, _ = managers
+    tid, _ = await _activate(manager)
+    _pending(engine, tid)
+    entered, answer = asyncio.Event(), asyncio.Event()
+
+    async def interrupt(_ctx):
+        entered.set()
+        await answer.wait()
+        return True
+
+    manager.controller.command_handler.handle_stop = interrupt
+    with _writer(other) as (hold, released):
+        hold()
+        assert not await manager._run_pending_interrupt(SID, tid) and not released.is_set()
+    await asyncio.wait_for(entered.wait(), 1)
+    try:
+        await asyncio.wait_for(manager.release_for_service_shutdown(), 1)
+    finally:
+        answer.set()
+    await _eventually(lambda: _turn(engine, tid)["control_receipt_outcome"] == "accepted")
+
+
+async def test_quiet_recovery_completes_in_one_loop_step(managers):
+    manager, *_ = managers
+    for scope in (None, SID):
+        recovery = asyncio.create_task(manager.recover_durable_delivery_state(scope, service_restart=True))
+        await asyncio.sleep(0)
+        assert recovery.done() and recovery.result() == []
