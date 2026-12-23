@@ -510,9 +510,11 @@ export const QueueStrip = memo(function QueueStrip({ queue, onRemove, onRecall, 
 }) {
   const { t } = useTranslation();
   if (queue.length === 0) return null;
-  // A hidden row's hold speaks for the strip when the drawn rows wait behind it (it is the
-  // head), or when nothing is drawn. Behind a head that can start, it explains nothing drawn.
-  const held = (rows.length === 0 || isHeld(queue[0]) ? queue : rows).filter(isHeld);
+  // The holds that explain what is drawn: the drawn rows' own, or that of a hidden head they all
+  // wait behind. A hidden hold further back explains nothing drawn. With no row drawn, every hold counts.
+  const head = queue[0];
+  const behindHiddenHold = isHeld(head) && !rows.includes(head);
+  const held = (rows.length === 0 ? queue : behindHiddenHold ? [head] : rows).filter(isHeld);
   const retryRequired = held.length > 0;
   if (rows.length === 0 && !retryRequired) return null;
   // An input held because its Agent cannot run, whose notice offers Continue on Vibey

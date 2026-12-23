@@ -361,6 +361,17 @@ describe('a held Harness input a Bot conversation hides', () => {
     expect(screen.queryByText('[Harness: watch result]')).toBeNull();
   });
 
+  // Its reason must not replace or blur the reason the drawn message itself is held for.
+  it("leaves the drawn message's own hold alone when it is further back", async () => {
+    const mineHeld = { ...mine, requires_explicit_retry: true, retry_reason: 'model_supply_refusal' } as WorkbenchMessage;
+    mount([mineHeld, { ...heldInput, retry_reason: 'no_terminal_result' }]);
+
+    await screen.findByText('my next step');
+    expect(screen.getByText(/chat\.queue\.waitingForModel/)).toBeTruthy();
+    expect(screen.getByText('chat.queue.retryHintNoModel')).toBeTruthy();
+    expect(screen.queryByText(/chat\.queue\.retryRequired/)).toBeNull();
+  });
+
   // The server lists the head first. A person's message ahead of the hold only waits for this Turn.
   it('explains nothing about a message ahead of it', async () => {
     mount([mine, heldInput]);
