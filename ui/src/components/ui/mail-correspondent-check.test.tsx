@@ -213,7 +213,7 @@ describe('MailCorrespondentCheckView', () => {
         { checks: [check], openChecks: [check], answer },
       ),
     );
-    fireEvent.click(screen.getByRole('button', { name: /1 correspondent check waiting for you/ }));
+    fireEvent.click(screen.getByRole('button', { name: /A correspondent needs your confirmation/ }));
     expect(onFocusMailCheck).toHaveBeenCalledWith(check);
     const dialog = screen.getByRole('dialog');
     expect(dialog).toBeTruthy();

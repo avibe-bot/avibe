@@ -429,7 +429,7 @@ describe('ChatPage composer editor stability when mail check data arrive', () =>
     });
 
     await screen.findByText(/harbor\.avibe\.email/);
-    await screen.findByText(/mailCheck\.floatPending/);
+    await screen.findByText(/mailCheck\.floatPendingOne/);
 
     const editorAfter = document.querySelector<HTMLElement>('[contenteditable="true"]');
     expect(editorAfter).toBe(editorEl);

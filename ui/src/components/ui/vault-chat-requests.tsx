@@ -168,8 +168,10 @@ export const VaultApprovalFloat: React.FC<{
               <span className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-gold/15 text-gold-ink">
                 <MailQuestionMark className="size-4" aria-hidden="true" />
               </span>
-              <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium text-foreground">
-                {t('mailCheck.floatPending', { count: offscreenMailChecks.length })}
+              <span className="min-w-0 flex-1 text-[12.5px] font-medium leading-snug text-foreground">
+                {offscreenMailChecks.length === 1
+                  ? t('mailCheck.floatPendingOne')
+                  : t('mailCheck.floatPendingMany', { count: offscreenMailChecks.length })}
               </span>
               <span className={cn(buttonVariants({ size: 'sm' }), 'pointer-events-none shrink-0')} aria-hidden="true">
                 {t('mailCheck.floatView')}
