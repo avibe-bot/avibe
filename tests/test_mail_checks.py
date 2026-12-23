@@ -45,6 +45,20 @@ def _answer(client, shown, directory, answer="yes"):
         return _owner(client).answer(conn, request, directory)
 
 
+def test_next_changed_letter_places_a_predecessor_question_without_backfilling_history(client):
+    # A downgraded test guest may create a hold with only the old fields.
+    # No card on migration; the next ask must not keep a NULL placement.
+    _receive(client)
+    _receive(client, ROTATED)
+    with client.store.engine.begin() as conn:
+        conn.execute(models.mail_changes.update().values(placed_at=None, bot_handle=None))
+    assert not _cards(client)
+    _receive(client, ROTATED)
+    card, = _cards(client)
+    assert (card.placed_at, card.letters) == (NOW.isoformat(), 2)
+    assert _answer(client, card, ROTATED).card.letters == 2
+
+
 def test_question_chat_and_order_are_frozen_until_answer_and_refusal_moves_at_most_hourly(client, monkeypatch):
     original = _receive(client, to_bot="alice")
     _at(monkeypatch, minutes=1)
@@ -310,6 +324,46 @@ def test_http_authority_session_flags_and_switch(endpoint, management_http, monk
     assert call("POST", POST, payload=body).status_code == 409
     assert not any("mail_changes" in sql for sql in statements)
     lookup.assert_not_awaited()
+
+
+async def test_internal_lookup_slot_outlives_request_deadline(monkeypatch):
+    # A request timeout cancels a waiter, not a Python thread. The live-pull
+    # test alone cannot detect pool exhaustion after a string of timeouts.
+    started, release, exited = threading.Event(), threading.Event(), threading.Event()
+    calls = []
+
+    def lookup(peer, deadline):
+        calls.append(peer)
+        started.set()
+        release.wait(5)
+        exited.set()
+        return None
+
+    lane = SimpleNamespace(service=SimpleNamespace(lookup=lookup), stopped=False)
+    app = internal_server.create_app(SimpleNamespace(mail_exchange=lane))
+    monkeypatch.setattr(internal_server, "_MAIL_LOOKUP_TIMEOUT", 0.5)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as sock:
+        def check(peer):
+            return sock.post("/internal/mail/lookup", json={"instance_id": peer})
+
+        first = asyncio.create_task(check("first"))
+        try:
+            assert await asyncio.to_thread(started.wait, 2)
+            assert (await check("busy")).json() == {"peer": None}
+            assert not first.done()
+            assert (await first).json() == {"peer": None}
+            assert (await check("still-busy")).json() == {"peer": None}
+            assert calls == ["first"]
+        finally:
+            release.set()
+            await first
+        assert await asyncio.to_thread(exited.wait, 2)
+        for _ in range(20):
+            await check("next")
+            if len(calls) > 1:
+                break
+            await asyncio.sleep(0.01)
+        assert calls == ["first", "next"]
 
 
 async def test_internal_socket_validates_one_peer_off_loop_while_pull_is_live(homes, monkeypatch):
