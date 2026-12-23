@@ -266,9 +266,6 @@ pub struct RuntimeHost {
     launch_reservation: tokio::sync::Mutex<()>,
 }
 
-/// Stop override supplied by rollback so a broken new CLI is replaced by the old bundle's CLI.
-pub type RollbackStopFn = Box<dyn FnOnce(&str) -> CliOutcome + Send>;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RollbackStopOutcome {
     Clear,
@@ -536,6 +533,17 @@ impl RuntimeHost {
     /// Whether this host retains a launch attempt for launch deduplication.
     pub fn has_launched(&self) -> bool {
         self.launched_runtime().attempt.is_some()
+    }
+
+    pub fn has_uncollected_launch(&self) -> bool {
+        let mut s = self.launched_runtime();
+        if s.attempt
+            .as_ref()
+            .is_some_and(|a| a.watch.failed() && a.watch.receipt_failure_presented())
+        {
+            s.attempt = None;
+        }
+        s.attempt.is_some()
     }
 
     /// Whether the served Controller last carried this shell's Runtime identity.
@@ -1074,14 +1082,11 @@ impl RuntimeHost {
         state.finish_stopping();
     }
 
-    /// Probes before stopping (never stops a ready new Runtime or active
-    /// migration); stops nothing when nothing launched; otherwise stops
-    /// `new_id` via `stop_override` (old bundle's CLI) and re-probes.
     pub async fn stop_new_runtime_for_rollback(
         &self,
         origin: Option<&LoopbackOrigin>,
         allowed_predecessor_runtime_id: Option<&str>,
-        stop_override: Option<RollbackStopFn>,
+        stop: impl FnOnce(&str) -> CliOutcome + Send + 'static,
     ) -> RollbackStopOutcome {
         let launcher = self.launcher.clone();
         let resolved = tokio::task::spawn_blocking(move || launcher.resolve())
@@ -1092,21 +1097,12 @@ impl RuntimeHost {
             .as_ref()
             .and_then(|r| r.expected_runtime_id())
             .map(str::to_owned);
-        let probe_origin = origin.cloned().or_else(|| {
-            self.settings
-                .origin_override
-                .as_deref()
-                .and_then(|o| LoopbackOrigin::parse(o).ok())
-        });
-        let probe_origin = match (probe_origin, &resolved) {
-            (Some(o), _) => Some(o),
-            (None, Some(r)) => {
-                let r = r.clone();
-                tokio::task::spawn_blocking(move || r.fast_origin_hint().or_else(|| r.endpoint().ok()))
-                    .await
-                    .ok()
-                    .flatten()
-            }
+        let probe_origin = match (origin, resolved) {
+            (Some(o), _) => Some(o.clone()),
+            (None, Some(r)) => tokio::task::spawn_blocking(move || r.fast_origin_hint().or_else(|| r.endpoint().ok()))
+                .await
+                .ok()
+                .flatten(),
             (None, None) => None,
         };
         let initial = match probe_origin.as_ref() {
@@ -1137,16 +1133,12 @@ impl RuntimeHost {
                 s.retire_claim();
                 s.stopping = true;
             }
-            let outcome = match (stop_override, resolved) {
-                (Some(stop_fn), _) => run_blocking(move || stop_fn(&id)).await,
-                (None, Some(r)) => run_blocking(move || r.stop(&id)).await,
-                (None, None) => CliOutcome::Unrunnable,
-            };
+            let outcome = run_blocking(move || stop(&id)).await;
             self.apply_stop_outcome(&outcome);
             let refused = match outcome {
                 CliOutcome::Completed => false,
                 CliOutcome::Refused { .. } => true,
-                CliOutcome::Failed { .. } | CliOutcome::Unrunnable => return RollbackStopOutcome::StopFailed,
+                _ => return RollbackStopOutcome::StopFailed,
             };
             let after = match probe_origin.as_ref() {
                 Some(o) => self.probe.presence(o, new_id.as_deref()).await,

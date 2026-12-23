@@ -1,27 +1,27 @@
 //! Replacement is a filesystem transaction; user state is never an input.
-#[cfg(target_os = "macos")]
-use std::path::{Path, PathBuf};
 use tauri::AppHandle;
 
 #[cfg(target_os = "macos")]
-fn current_macos_bundle() -> Result<PathBuf, String> {
-    std::env::current_exe()
-        .map_err(|e| e.to_string())?
-        .parent()
-        .and_then(|p| p.parent())
-        .and_then(|p| p.parent())
-        .filter(|p| p.extension().is_some_and(|e| e == "app"))
-        .map(Path::to_path_buf)
-        .ok_or_else(|| "not running from an application bundle".into())
-}
+use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "macos")]
-const MACOS_ROLLBACK_CODESIGN_REQUIREMENT: &str = concat!(
+const ROLLBACK_CODESIGN_REQ: &str = concat!(
     "=anchor apple generic and identifier \"bot.avibe.desktop\"",
     " and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */",
     " and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */",
     " and certificate leaf[subject.OU] = \"68B2SQ6YK3\"",
 );
+
+#[cfg(target_os = "macos")]
+fn current_macos_bundle() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    exe.parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .filter(|p| p.extension().is_some_and(|e| e == "app"))
+        .map(Path::to_path_buf)
+        .ok_or_else(|| "not running from an application bundle".into())
+}
 
 #[cfg(target_os = "macos")]
 fn verify_macos_bundle(bundle: &Path, version: &str, requirement: Option<&str>) -> Result<(), String> {
@@ -35,24 +35,24 @@ fn verify_macos_bundle(bundle: &Path, version: &str, requirement: Option<&str>) 
         ("CFBundleIdentifier", "bot.avibe.desktop"),
         ("CFBundleShortVersionString", version),
     ] {
-        let output = Command::new("/usr/bin/plutil")
+        let out = Command::new("/usr/bin/plutil")
             .args(["-extract", field, "raw", "-o", "-"])
             .arg(&plist)
             .output()
             .map_err(|e| e.to_string())?;
-        if !output.status.success() || String::from_utf8_lossy(&output.stdout).trim() != expected {
+        if !out.status.success() || String::from_utf8_lossy(&out.stdout).trim() != expected {
             return Err("replacement application identity mismatch".into());
         }
     }
     if !runs_on_this_mac(&bundle.join("Contents/MacOS/avibe-desktop")).map_err(|e| e.to_string())? {
         return Err("replacement architecture mismatch".into());
     }
-    let mut codesign = Command::new("/usr/bin/codesign");
-    codesign.args(["--verify", "--deep", "--strict"]);
+    let mut cmd = Command::new("/usr/bin/codesign");
+    cmd.args(["--verify", "--deep", "--strict"]);
     if let Some(req) = requirement {
-        codesign.args(["-R", req]);
+        cmd.args(["-R", req]);
     }
-    if !codesign.arg(bundle).status().map_err(|e| e.to_string())?.success() {
+    if !cmd.arg(bundle).status().map_err(|e| e.to_string())?.success() {
         return Err("replacement app seal is invalid".into());
     }
     Ok(())
@@ -66,40 +66,58 @@ impl avibe_runtime_host::update_rollback::SwapFs for MacOsSwapFs {
     fn remove_no_follow(&mut self, path: &Path) -> std::io::Result<()> {
         avibe_runtime_host::update_rollback::remove_path_no_follow(path)
     }
-
     fn rename(&mut self, from: &Path, to: &Path) -> std::io::Result<()> {
         std::fs::rename(from, to)
     }
-
     fn atomic_swap(&mut self, a: &Path, b: &Path) -> std::io::Result<()> {
         use std::{ffi::CString, os::unix::ffi::OsStrExt};
-        const RENAME_SWAP: libc::c_uint = 0x0000_0002;
-        let ca = CString::new(a.as_os_str().as_bytes())
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "interior nul"))?;
-        let cb = CString::new(b.as_os_str().as_bytes())
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "interior nul"))?;
-        // SAFETY: `ca` and `cb` are valid NUL-terminated C paths for Darwin `renamex_np`.
-        if unsafe { libc::renamex_np(ca.as_ptr(), cb.as_ptr(), RENAME_SWAP) } == 0 {
+        let ca = CString::new(a.as_os_str().as_bytes()).map_err(|_| std::io::Error::other("nul"))?;
+        let cb = CString::new(b.as_os_str().as_bytes()).map_err(|_| std::io::Error::other("nul"))?;
+        // SAFETY: `ca` and `cb` are valid NUL-terminated C paths for Darwin `renamex_np` (`RENAME_SWAP = 2`).
+        if unsafe { libc::renamex_np(ca.as_ptr(), cb.as_ptr(), 0x0000_0002) } == 0 {
             return Ok(());
         }
         let err = std::io::Error::last_os_error();
-        if matches!(err.raw_os_error(), Some(libc::ENOTSUP | libc::EINVAL)) {
-            return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, err));
+        match err.raw_os_error() {
+            Some(libc::ENOTSUP | libc::EINVAL) => Err(std::io::Error::new(std::io::ErrorKind::Unsupported, err)),
+            _ => Err(err),
         }
-        Err(err)
     }
 }
 
 #[cfg(target_os = "macos")]
-static INSTALL_FS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) fn install_fs_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    &LOCK
+}
 
 #[cfg(target_os = "macos")]
-pub(crate) fn try_lock_install_fs() -> Option<std::sync::MutexGuard<'static, ()>> {
-    match INSTALL_FS_LOCK.try_lock() {
-        Ok(g) => Some(g),
-        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
-        Err(_) => None,
-    }
+pub(crate) fn current_macos_app_parent() -> Option<PathBuf> {
+    current_macos_bundle().ok()?.parent().map(Path::to_path_buf)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn verify_macos_rollback_bundle(backup: &Path, version: &str) -> bool {
+    verify_macos_bundle(backup, version, Some(ROLLBACK_CODESIGN_REQ)).is_ok()
+}
+
+/// Caller holds `install_fs_lock()`.
+#[cfg(target_os = "macos")]
+pub(crate) fn rollback_macos_and_restart(
+    app: &AppHandle,
+    backup: &Path,
+    version: &str,
+    before_restart: impl FnOnce(),
+) -> Result<(), String> {
+    use avibe_runtime_host::update_rollback::SwapFs;
+    let current = current_macos_bundle()?;
+    verify_macos_bundle(backup, version, Some(ROLLBACK_CODESIGN_REQ))?;
+    MacOsSwapFs
+        .atomic_swap(&current, backup)
+        .map_err(|e| format!("rollback swap failed: {e}"))?;
+    before_restart();
+    super::restart_after_computer_use_shutdown(app.clone());
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -110,29 +128,25 @@ pub fn install_with_before_exit(
     before_install: impl FnOnce() -> Result<(), String>,
     before_exit: impl FnOnce(),
 ) -> Result<(), String> {
-    use avibe_runtime_host::update_rollback::{
-        atomic_swap_forward, ForwardSwapOutcome, UpdateRollbackRecord, UpdateRollbackStore, MACOS_ROLLBACK_BACKUP_NAME,
-        UPDATE_ROLLBACK_FILE,
-    };
-    use std::{io::Cursor, time::SystemTime};
+    use avibe_runtime_host::update_rollback::*;
     use tauri::Manager;
-    let _fs_lock = INSTALL_FS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _fs_lock = install_fs_lock().lock().unwrap_or_else(|e| e.into_inner());
     let current = current_macos_bundle()?;
     let parent = current.parent().ok_or("missing application directory")?;
-    // Same filesystem as the installation. Permission/capacity errors occur
-    // before moving the running app. No privileged rm/mv fallback.
     let staging = tempfile::Builder::new()
         .prefix(".avibe-update-")
         .tempdir_in(parent)
         .map_err(|e| e.to_string())?;
-    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(Cursor::new(bytes)));
-    archive.unpack(staging.path()).map_err(|e| e.to_string())?;
+    tar::Archive::new(flate2::read::GzDecoder::new(std::io::Cursor::new(bytes)))
+        .unpack(staging.path())
+        .map_err(|e| e.to_string())?;
     let replacement = staging.path().join("Avibe.app");
     verify_macos_bundle(&replacement, version, None)?;
-    // Keep the previous app beside the new one until the new version reaches Ready.
-    let backup = parent.join(MACOS_ROLLBACK_BACKUP_NAME);
-    let staging_backup = staging.path().join("previous.app");
-    let mut persisted_store = None;
+    let (backup, staging_backup) = (
+        parent.join(MACOS_ROLLBACK_BACKUP_NAME),
+        staging.path().join("previous.app"),
+    );
+    let mut persisted = None;
     let swap = atomic_swap_forward(
         &mut MacOsSwapFs,
         &current,
@@ -141,69 +155,36 @@ pub fn install_with_before_exit(
         &staging_backup,
         || {
             before_install()?;
-            let data_dir = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
-            let store = UpdateRollbackStore::new(data_dir.join(UPDATE_ROLLBACK_FILE));
-            let from_runtime_id = app.try_state::<super::Shell>().and_then(|s| s.host.owned_runtime_id());
-            let record = UpdateRollbackRecord::pending(
-                app.package_info().version.to_string(),
-                version,
-                from_runtime_id,
-                SystemTime::now(),
-            );
+            let dir = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
+            let store = UpdateRollbackStore::new(dir.join(UPDATE_ROLLBACK_FILE));
+            let from_id = app.try_state::<super::Shell>().and_then(|s| s.host.owned_runtime_id());
             store
-                .write(&record)
-                .map_err(|e| format!("rollback state write failed: {e}"))?;
-            persisted_store = Some(store);
+                .write(&UpdateRollbackRecord::pending(
+                    app.package_info().version.to_string(),
+                    version,
+                    from_id,
+                ))
+                .map_err(|e| format!("rollback state write: {e}"))?;
+            persisted = Some(store);
             Ok(())
         },
     );
     match swap {
         Ok(outcome) => {
             if outcome == ForwardSwapOutcome::FallbackWithoutBackup {
-                let _ = persisted_store.map(|s| s.clear());
+                let _ = persisted.map(|s| s.clear());
             }
             before_exit();
             Ok(())
         }
         Err(error) => {
-            let _ = persisted_store.map(|s| s.clear());
+            let _ = persisted.map(|s| s.clear());
             if staging_backup.exists() {
                 let _ = staging.keep();
             }
             Err(error)
         }
     }
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) fn current_macos_app_parent() -> Option<PathBuf> {
-    current_macos_bundle()
-        .ok()
-        .and_then(|bundle| bundle.parent().map(Path::to_path_buf))
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) fn verify_macos_rollback_bundle(backup_path: &Path, expected_version: &str) -> bool {
-    verify_macos_bundle(backup_path, expected_version, Some(MACOS_ROLLBACK_CODESIGN_REQUIREMENT)).is_ok()
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) fn rollback_macos_and_restart(
-    app: &AppHandle,
-    backup_path: &Path,
-    expected_version: &str,
-    before_restart: impl FnOnce(),
-) -> Result<(), String> {
-    use avibe_runtime_host::update_rollback::SwapFs;
-    let _fs_lock = INSTALL_FS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let current = current_macos_bundle()?;
-    verify_macos_bundle(backup_path, expected_version, Some(MACOS_ROLLBACK_CODESIGN_REQUIREMENT))?;
-    MacOsSwapFs
-        .atomic_swap(&current, backup_path)
-        .map_err(|e| format!("rollback swap failed: {e}"))?;
-    before_restart();
-    super::restart_after_computer_use_shutdown(app.clone());
-    Ok(())
 }
 
 /// `<mach/machine.h>` CPU types: the base type with the 64-bit ABI flag.
@@ -594,9 +575,9 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn ready_cleanup_skips_while_install_fs_lock_is_held() {
-        let guard = INSTALL_FS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        assert!(try_lock_install_fs().is_none());
+        let guard = install_fs_lock().lock().unwrap_or_else(|e| e.into_inner());
+        assert!(install_fs_lock().try_lock().is_err());
         drop(guard);
-        assert!(try_lock_install_fs().is_some());
+        assert!(install_fs_lock().try_lock().is_ok());
     }
 }

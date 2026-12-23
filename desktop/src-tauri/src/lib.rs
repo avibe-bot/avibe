@@ -1146,6 +1146,11 @@ fn claim_exit_cleanup_flag(started: &AtomicBool) -> bool {
 }
 
 /// Everything the shell does before it ends, however the end is carried out.
+pub(crate) fn is_exiting(app: &AppHandle) -> bool {
+    app.try_state::<Shell>()
+        .is_some_and(|s| s.exit_authorized.load(Ordering::SeqCst) || s.exit_cleanup_started.load(Ordering::SeqCst))
+}
+
 fn authorize_exit(app: &AppHandle) {
     instance_client::retire_claim_presentation(app);
     notifications::stop(app);
@@ -1907,34 +1912,43 @@ fn spawn_owned_bootstrap(app: AppHandle, trigger: BootstrapTrigger) {
             latest,
         };
         #[cfg(target_os = "macos")]
-        let mut status = host.bootstrap(&sink, trigger).await;
+        let status = {
+            use avibe_runtime_host::update_rollback::RollbackDecision as D;
+            let (mut collected_pending, mut retried) = (false, false);
+            'boot: loop {
+                let status = host.bootstrap(&sink, trigger).await;
+                if status.phase == BootstrapPhase::Ready {
+                    break status;
+                }
+                match updater::handle_launch_failure(&app, &host, trigger, &status).await {
+                    D::RolledBack => return,
+                    D::NewRuntimeReady => break host.bootstrap(&sink, BootstrapTrigger::Recovery).await,
+                    D::WaitPendingLaunch if !collected_pending => collected_pending = true,
+                    D::RetryBeforeRollback if !retried => {
+                        retried = true;
+                        collected_pending = false;
+                        sink.publish(LoopbackOrigin::parse(&status.origin).map_or_else(
+                            |_| BootstrapStatus::preparing(),
+                            |o| BootstrapStatus::starting(&o, status.attempt),
+                        ));
+                        for _ in 0..30 {
+                            if is_exiting(&app) {
+                                break 'boot status;
+                            }
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        }
+                    }
+                    _ => break status,
+                }
+            }
+        };
         #[cfg(not(target_os = "macos"))]
         let status = host.bootstrap(&sink, trigger).await;
-        #[cfg(target_os = "macos")]
-        if status.phase != BootstrapPhase::Ready {
-            let mut action = updater::handle_launch_failure(&app, &host, trigger, &status).await;
-            if matches!(action, updater::RollbackAction::RetryLaunch) {
-                status = host.bootstrap(&sink, trigger).await;
-                if status.phase != BootstrapPhase::Ready {
-                    action = updater::handle_launch_failure(&app, &host, trigger, &status).await;
-                }
-            }
-            match action {
-                updater::RollbackAction::Restarting => return,
-                updater::RollbackAction::AdoptReady if status.phase != BootstrapPhase::Ready => {
-                    status = host.bootstrap(&sink, BootstrapTrigger::Recovery).await;
-                }
-                _ => {}
-            }
-        }
-        #[cfg(not(target_os = "macos"))]
-        if status.phase != BootstrapPhase::Ready {
-            updater::on_bootstrap_failed(&app, &status);
-        }
         if status.phase == BootstrapPhase::Ready {
             updater::on_bootstrap_ready(&app);
             open_workbench(&app, &status, activity);
         } else {
+            updater::on_bootstrap_failed(&app);
             let watcher_origin = (status.notice.code == BootstrapNoticeCode::ExternalServiceUnavailable)
                 .then(|| LoopbackOrigin::parse(&status.origin).ok())
                 .flatten();

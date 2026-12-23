@@ -1,18 +1,17 @@
 //! Post-update rollback engine for Avibe Desktop.
 
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use tempfile::NamedTempFile;
 
 use crate::bootstrap::{BootstrapTrigger, RollbackStopOutcome};
 use crate::migration::DatabaseRevisionCheck;
 pub use crate::private_runtime::remove_path_no_follow;
 use crate::status::{BootstrapNoticeCode, BootstrapPhase, BootstrapStatus};
+use crate::trampoline::atomic_write_bytes;
 
 pub const UPDATE_ROLLBACK_FILE: &str = "update-rollback.json";
 pub const UPDATE_ROLLBACK_SCHEMA_VERSION: u32 = 1;
@@ -43,12 +42,7 @@ pub struct UpdateRollbackRecord {
 }
 
 impl UpdateRollbackRecord {
-    pub fn pending(
-        from: impl Into<String>,
-        to: impl Into<String>,
-        from_runtime_id: Option<String>,
-        now: SystemTime,
-    ) -> Self {
+    pub fn pending(from: impl Into<String>, to: impl Into<String>, from_runtime_id: Option<String>) -> Self {
         Self {
             schema_version: UPDATE_ROLLBACK_SCHEMA_VERSION,
             state: UpdateRollbackState::PendingVerification,
@@ -56,30 +50,17 @@ impl UpdateRollbackRecord {
             to_version: to.into(),
             failed_starts: 0,
             from_runtime_id,
-            updated_at: DateTime::<Utc>::from(now).to_rfc3339(),
+            updated_at: Utc::now().to_rfc3339(),
         }
     }
 
-    pub fn transition(&self, state: UpdateRollbackState, now: SystemTime) -> Self {
+    pub fn transition(&self, state: UpdateRollbackState) -> Self {
         Self {
             state,
-            updated_at: DateTime::<Utc>::from(now).to_rfc3339(),
+            updated_at: Utc::now().to_rfc3339(),
             ..self.clone()
         }
     }
-}
-
-/// Atomically writes bytes via sibling temporary file, fsync, and rename.
-pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing parent"))?;
-    fs::create_dir_all(parent)?;
-    let mut temp = NamedTempFile::new_in(parent)?;
-    temp.write_all(bytes)?;
-    temp.as_file().sync_all()?;
-    temp.persist(path).map_err(|err| err.error)?;
-    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -106,8 +87,11 @@ impl UpdateRollbackStore {
     }
 
     pub fn write(&self, record: &UpdateRollbackRecord) -> io::Result<()> {
+        if let Some(parent) = self.0.parent() {
+            fs::create_dir_all(parent)?;
+        }
         let bytes = serde_json::to_vec_pretty(record).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        atomic_write_bytes(&self.0, &bytes)
+        atomic_write_bytes(&self.0, &bytes, false, None)
     }
 
     pub fn clear(&self) -> io::Result<()> {
@@ -131,10 +115,14 @@ pub fn is_version_failure_eligible_for_rollback(status: &BootstrapStatus) -> boo
 
 pub trait RollbackOps {
     fn is_exiting(&self) -> bool;
+    fn has_uncollected_launch(&self) -> bool;
     fn check_old_bundle_and_db(&self, backup_path: &Path, expected_version: &str) -> Option<DatabaseRevisionCheck>;
     fn stop_new_runtime(&self, allowed_from_runtime_id: Option<&str>, backup_path: &Path) -> RollbackStopOutcome;
     fn persist_skipped_version(&self, bad_version: &str) -> io::Result<()>;
     fn swap_and_launch_old(&self, backup_path: &Path, expected_version: &str) -> Result<(), String>;
+    fn with_swap_lock(&self, f: &mut dyn FnMut() -> RollbackDecision) -> RollbackDecision {
+        f()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,6 +130,7 @@ pub enum RollbackDecision {
     NotPending,
     Exiting,
     NotEligible,
+    WaitPendingLaunch,
     RetryBeforeRollback,
     NewRuntimeReady,
     RefusedOccupied,
@@ -162,71 +151,89 @@ pub fn run_rollback_if_eligible(
     app_parent: Option<&Path>,
     ops: &dyn RollbackOps,
 ) -> RollbackDecision {
+    use {DatabaseRevisionCheck as Db, RollbackDecision as D, RollbackStopOutcome as Stop, UpdateRollbackState as S};
     if !matches!(trigger, BootstrapTrigger::Launch | BootstrapTrigger::Retry) || status.phase != BootstrapPhase::Failed
     {
-        return RollbackDecision::NotPending;
+        return D::NotPending;
     }
     if ops.is_exiting() {
-        return RollbackDecision::Exiting;
+        return D::Exiting;
     }
-    let Some(rec) = store.read().ok().flatten() else {
-        return RollbackDecision::NotPending;
+    let Some(rec) = store
+        .read()
+        .ok()
+        .flatten()
+        .filter(|r| r.state == S::PendingVerification && r.to_version == current_version)
+    else {
+        return D::NotPending;
     };
-    if rec.state != UpdateRollbackState::PendingVerification || rec.to_version != current_version {
-        return RollbackDecision::NotPending;
-    }
     if !is_version_failure_eligible_for_rollback(status) {
-        return RollbackDecision::NotEligible;
+        return D::NotEligible;
+    }
+    if ops.has_uncollected_launch() {
+        return D::WaitPendingLaunch;
     }
     if rec.failed_starts == 0 {
-        let mut next = rec.transition(UpdateRollbackState::PendingVerification, SystemTime::now());
+        let mut next = rec.transition(S::PendingVerification);
         next.failed_starts = 1;
-        let _ = store.write(&next);
-        return RollbackDecision::RetryBeforeRollback;
+        return if store.write(&next).is_ok() {
+            D::RetryBeforeRollback
+        } else {
+            D::FailedSwap
+        };
     }
     let Some(backup) = app_parent.map(|p| p.join(MACOS_ROLLBACK_BACKUP_NAME)) else {
-        return RollbackDecision::RefusedBackupInvalid;
+        return D::RefusedBackupInvalid;
     };
     match ops.check_old_bundle_and_db(&backup, &rec.from_version) {
-        None => return RollbackDecision::RefusedBackupInvalid,
-        Some(DatabaseRevisionCheck::Compatible) => {}
-        Some(DatabaseRevisionCheck::Ahead) => {
-            let _ = store.write(&rec.transition(UpdateRollbackState::RefusedDatabaseIncompatible, SystemTime::now()));
-            return RollbackDecision::RefusedDatabaseIncompatible;
+        None => return D::RefusedBackupInvalid,
+        Some(Db::Compatible) => {}
+        Some(Db::Ahead) => {
+            let _ = store.write(&rec.transition(S::RefusedDatabaseIncompatible));
+            return D::RefusedDatabaseIncompatible;
         }
-        Some(DatabaseRevisionCheck::Unavailable) => return RollbackDecision::RefusedDatabaseUnverifiable,
+        Some(Db::Unavailable) => return D::RefusedDatabaseUnverifiable,
     }
     match ops.stop_new_runtime(rec.from_runtime_id.as_deref(), &backup) {
-        RollbackStopOutcome::Clear => {}
-        RollbackStopOutcome::NewRuntimeReady => return RollbackDecision::NewRuntimeReady,
-        RollbackStopOutcome::Occupied => return RollbackDecision::RefusedOccupied,
-        RollbackStopOutcome::StopFailed => return RollbackDecision::RefusedStopFailed,
+        Stop::Clear => {}
+        Stop::NewRuntimeReady => return D::NewRuntimeReady,
+        Stop::Occupied => return D::RefusedOccupied,
+        Stop::StopFailed => return D::RefusedStopFailed,
     }
-    if ops.is_exiting() {
-        return RollbackDecision::Exiting;
-    }
-    if ops.persist_skipped_version(&rec.to_version).is_err() {
-        return RollbackDecision::FailedSkipPersist;
-    }
-    let swapping = rec.transition(UpdateRollbackState::Swapping, SystemTime::now());
-    if store.write(&swapping).is_err() {
-        return RollbackDecision::FailedSwap;
-    }
-    let (next_state, decision) = if ops.swap_and_launch_old(&backup, &rec.from_version).is_ok() {
-        (UpdateRollbackState::RolledBack, RollbackDecision::RolledBack)
-    } else {
-        (UpdateRollbackState::RollbackFailed, RollbackDecision::FailedSwap)
-    };
-    let _ = store.write(&swapping.transition(next_state, SystemTime::now()));
-    decision
+    ops.with_swap_lock(&mut || {
+        if ops.is_exiting() {
+            return D::Exiting;
+        }
+        let still_current = store.read().ok().flatten().is_some_and(|f| {
+            f.state == S::PendingVerification && f.from_version == rec.from_version && f.to_version == rec.to_version
+        });
+        if !still_current {
+            return D::NotPending;
+        }
+        if ops.persist_skipped_version(&rec.to_version).is_err() {
+            return D::FailedSkipPersist;
+        }
+        let swapping = rec.transition(S::Swapping);
+        if store.write(&swapping).is_err() {
+            return D::FailedSwap;
+        }
+        let (next, decision) = if ops.swap_and_launch_old(&backup, &rec.from_version).is_ok() {
+            (S::RolledBack, D::RolledBack)
+        } else {
+            (S::RollbackFailed, D::FailedSwap)
+        };
+        let _ = store.write(&swapping.transition(next));
+        decision
+    })
 }
 
 pub fn cleanup_on_ready(store: &UpdateRollbackStore, current_version: &str, app_parent_dir: Option<&Path>) {
+    use UpdateRollbackState as S;
     match store.read() {
-        Ok(Some(rec)) if rec.state == UpdateRollbackState::Swapping && rec.from_version == current_version => {
-            let _ = store.write(&rec.transition(UpdateRollbackState::RolledBack, SystemTime::now()));
+        Ok(Some(rec)) if rec.state == S::Swapping && rec.from_version == current_version => {
+            let _ = store.write(&rec.transition(S::RolledBack));
         }
-        Ok(Some(rec)) if rec.state == UpdateRollbackState::RolledBack && rec.from_version == current_version => {}
+        Ok(Some(rec)) if rec.state == S::RolledBack && rec.from_version == current_version => {}
         Ok(None) => {}
         _ => {
             let _ = store.clear();
@@ -314,17 +321,19 @@ mod tests {
     }
 
     fn seed_pending(store: &UpdateRollbackStore, failed_starts: u32) {
-        let mut rec = UpdateRollbackRecord::pending("3.2.15", "3.2.16", Some("rt-old".into()), SystemTime::now());
+        let mut rec = UpdateRollbackRecord::pending("3.2.15", "3.2.16", Some("rt-old".into()));
         rec.failed_starts = failed_starts;
         store.write(&rec).unwrap();
     }
 
     struct FakeRollbackOps {
         exiting: bool,
+        uncollected_launch: bool,
         stop_outcome: RollbackStopOutcome,
         bundle_check: Option<DatabaseRevisionCheck>,
         skip_result: Result<(), io::ErrorKind>,
         swap_result: Result<(), String>,
+        concurrent_overwrite: Option<(UpdateRollbackStore, UpdateRollbackRecord)>,
         events: RefCell<Vec<String>>,
     }
 
@@ -332,10 +341,12 @@ mod tests {
         fn default() -> Self {
             Self {
                 exiting: false,
+                uncollected_launch: false,
                 stop_outcome: RollbackStopOutcome::Clear,
                 bundle_check: Some(DatabaseRevisionCheck::Compatible),
                 skip_result: Ok(()),
                 swap_result: Ok(()),
+                concurrent_overwrite: None,
                 events: RefCell::new(Vec::new()),
             }
         }
@@ -344,6 +355,10 @@ mod tests {
     impl RollbackOps for FakeRollbackOps {
         fn is_exiting(&self) -> bool {
             self.exiting
+        }
+
+        fn has_uncollected_launch(&self) -> bool {
+            self.uncollected_launch
         }
 
         fn check_old_bundle_and_db(
@@ -370,6 +385,13 @@ mod tests {
         fn swap_and_launch_old(&self, _backup_path: &Path, expected_version: &str) -> Result<(), String> {
             self.events.borrow_mut().push(format!("swap:{expected_version}"));
             self.swap_result.clone()
+        }
+
+        fn with_swap_lock(&self, f: &mut dyn FnMut() -> RollbackDecision) -> RollbackDecision {
+            if let Some((store, replacement)) = &self.concurrent_overwrite {
+                store.write(replacement).unwrap();
+            }
+            f()
         }
     }
 
@@ -680,6 +702,38 @@ mod tests {
         assert_eq!(store.read().unwrap().unwrap().failed_starts, 0);
     }
 
+    #[test]
+    fn finding_d_concurrent_manual_install_record_is_not_overwritten_by_rollback() {
+        let root = tempfile::tempdir().unwrap();
+        let app_parent = root.path().join("Applications");
+        fs::create_dir_all(&app_parent).unwrap();
+        let store = UpdateRollbackStore::new(root.path().join(UPDATE_ROLLBACK_FILE));
+        seed_pending(&store, 1);
+
+        let newer = UpdateRollbackRecord::pending("3.2.16", "3.2.17", Some("rt-mid".into()));
+        let ops = FakeRollbackOps {
+            concurrent_overwrite: Some((store.clone(), newer.clone())),
+            ..Default::default()
+        };
+        assert_eq!(
+            run_rollback_if_eligible(
+                &store,
+                "3.2.16",
+                BootstrapTrigger::Launch,
+                &failed_status(BootstrapNoticeCode::RuntimeSpawnFailed),
+                Some(&app_parent),
+                &ops,
+            ),
+            RollbackDecision::NotPending
+        );
+        assert!(!ops
+            .events
+            .borrow()
+            .iter()
+            .any(|e| e.starts_with("skip:") || e.starts_with("swap:")));
+        assert_eq!(store.read().unwrap(), Some(newer));
+    }
+
     struct FaultInjectSwapFs {
         fail_at_step: Option<usize>,
         steps: usize,
@@ -834,8 +888,8 @@ mod tests {
         fs::create_dir_all(&backup).unwrap();
 
         let store = UpdateRollbackStore::new(root.path().join(UPDATE_ROLLBACK_FILE));
-        let swapping = UpdateRollbackRecord::pending("3.2.15", "3.2.16", Some("rt-old".into()), SystemTime::now())
-            .transition(UpdateRollbackState::Swapping, SystemTime::now());
+        let swapping = UpdateRollbackRecord::pending("3.2.15", "3.2.16", Some("rt-old".into()))
+            .transition(UpdateRollbackState::Swapping);
         store.write(&swapping).unwrap();
 
         let ops = FakeRollbackOps::default();
