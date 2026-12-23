@@ -22,10 +22,11 @@ await computer.desktop.input(frame.frame_id, { kind: "click", point: { display_i
   counts, and an input spends it: observe before every action.
   `effect: "unverifiable"` means sent, not done; observe to check.
 - **Actions.** `click`, `double_click`, `right_click`, and `move` take a
-  `point`. `drag` takes `from` and `to` points (cross-window, cross-display, or
-  to bare desktop) plus optional `button` (`"left"` default, `"right"`,
-  `"middle"`), `steps` (1–200, default 20), and `duration_ms` (0–10000, default
-  500). Keys go to the `focus` window, which must still be the observed
+  `point`. `drag` takes two points, each with its own `display_id`:
+  `{ kind: "drag", from: {...}, to: {...} }`, plus optional `button` (`"left"`
+  default, `"right"`, `"middle"`), `steps` (1–200, default 20), and
+  `duration_ms` (0–10000, default 500). Keys go to the `focus` window, which
+  must still be the observed
   one: `{ kind: "key", key: "return" }` (or escape, tab, delete, up, a
   letter), `{ kind: "hotkey", key: "a", modifiers: ["cmd"] }` (1–4 of cmd,
   shift, option, ctrl, fn; not the window tools' `keys`), and
@@ -57,8 +58,8 @@ have been). The CLI exits 1 and, with `--json`, prints no next step:
 - `desktop_target_changed`: decide again from the fresh frame it carries
   (`observation` in JS), or observe again if it has none.
 - `desktop_target_unverified`: malformed action, text too long, point off the
-  image or on bare desktop, or no focused window for keys; fix it and observe
-  again.
+  image or on bare desktop (except a drag `to`), or no focused window for keys;
+  fix it and observe again.
 - `desktop_input_failed`, `desktop_worker_failed`: input may be partly sent;
   observe before anything else.
 - `target_busy` (or `desktop_busy`): another Computer Use call holds the

@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 import hashlib
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -1097,12 +1098,28 @@ def _remove_legacy_lease_files(directory: Path) -> None:
             )
 
 
+def _has_non_finite_number(value: Any) -> bool:
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, float):
+        return not math.isfinite(value)
+    if isinstance(value, Mapping):
+        return any(_has_non_finite_number(item) for item in value.values())
+    if isinstance(value, list):
+        return any(_has_non_finite_number(item) for item in value)
+    return False
+
+
 def _validate_input(tool_name: str, arguments: Mapping[str, Any]) -> None:
     if tool_name in DESKTOP_TOOLS:
         required = {"session", "frame_id", "action"} if tool_name == DESKTOP_INPUT else {"session"}
         if set(arguments) != required or (
             tool_name == DESKTOP_INPUT
-            and (not isinstance(arguments.get("frame_id"), str) or not isinstance(arguments.get("action"), dict))
+            and (
+                not isinstance(arguments.get("frame_id"), str)
+                or not isinstance(arguments.get("action"), dict)
+                or _has_non_finite_number(arguments["action"])
+            )
         ):
             raise ComputerServerError("invalid_arguments", "Desktop input requires an observation frame and a typed action.")
         return

@@ -217,7 +217,7 @@ index 32e1ca6..f38326a 100644
      label: &str,
  ) -> anyhow::Result<Vec<u8>> {
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/input/mouse.rs b/libs/cua-driver/rust/crates/platform-macos/src/input/mouse.rs
-index f79faf9..790bb11 100644
+index f79faf9..ba00c23 100644
 --- a/libs/cua-driver/rust/crates/platform-macos/src/input/mouse.rs
 +++ b/libs/cua-driver/rust/crates/platform-macos/src/input/mouse.rs
 @@ -66,7 +66,7 @@ pub fn click_at_xy(
@@ -238,7 +238,7 @@ index f79faf9..790bb11 100644
  }
  
  /// Global HID modifier click that restores the user's hardware cursor after
-@@ -90,7 +90,184 @@ pub fn click_at_xy_desktop_with_modifiers_preserving_cursor(
+@@ -90,7 +90,203 @@ pub fn click_at_xy_desktop_with_modifiers_preserving_cursor(
      button: &str,
      modifiers: &[&str],
  ) -> anyhow::Result<()> {
@@ -281,8 +281,8 @@ index f79faf9..790bb11 100644
 +    fn release_at(&mut self, point: CGPoint) -> anyhow::Result<()> {
 +        self.last_point = point;
 +        if self.pressed {
-+            self.pressed = false;
 +            (self.post)(DesktopDragEventKind::Up, point)?;
++            self.pressed = false;
 +        }
 +        Ok(())
 +    }
@@ -294,8 +294,9 @@ index f79faf9..790bb11 100644
 +{
 +    fn drop(&mut self) {
 +        if self.pressed {
-+            self.pressed = false;
-+            let _ = (self.post)(DesktopDragEventKind::Up, self.last_point);
++            if (self.post)(DesktopDragEventKind::Up, self.last_point).is_ok() {
++                self.pressed = false;
++            }
 +        }
 +    }
 +}
@@ -395,6 +396,12 @@ index f79faf9..790bb11 100644
 +
 +    let from = CGPoint::new(from_x, from_y);
 +    let to = CGPoint::new(to_x, to_y);
++    // Pre-allocate a release event before warping or posting `mouseDown` so
++    // `mouseUp` cleanup cannot fail on a late `CGEventCreateMouseEvent` error.
++    let mut fallback_up = Some(
++        new_global_mouse_event(up_type, from, cg_button)
++            .map_err(|_| anyhow::anyhow!("desktop drag Up pre-allocation failed"))?,
++    );
 +    let _ = CGDisplay::warp_mouse_cursor_position(from);
 +    unsafe { CGAssociateMouseAndMouseCursorPosition(true) };
 +    std::thread::sleep(std::time::Duration::from_millis(40));
@@ -413,9 +420,21 @@ index f79faf9..790bb11 100644
 +                DesktopDragEventKind::Dragged => dragged_type,
 +                DesktopDragEventKind::Up => up_type,
 +            };
-+            let event = new_global_mouse_event(event_type, point, cg_button).map_err(|_| {
-+                anyhow::anyhow!("desktop drag {kind:?} event creation failed")
-+            })?;
++            let event = match new_global_mouse_event(event_type, point, cg_button) {
++                Ok(event) => event,
++                Err(()) if kind == DesktopDragEventKind::Up => {
++                    let fallback = fallback_up.take().ok_or_else(|| {
++                        anyhow::anyhow!("desktop drag Up fallback already consumed")
++                    })?;
++                    unsafe { CGEventSetLocation(fallback.as_ptr().cast(), point.x, point.y) };
++                    fallback
++                }
++                Err(()) => {
++                    return Err(anyhow::anyhow!(
++                        "desktop drag {kind:?} event creation failed"
++                    ));
++                }
++            };
 +            event.post(CGEventTapLocation::HID);
 +            Ok(())
 +        },
@@ -424,7 +443,7 @@ index f79faf9..790bb11 100644
  }
  
  fn click_at_xy_desktop_inner(
-@@ -100,6 +277,7 @@ fn click_at_xy_desktop_inner(
+@@ -100,6 +296,7 @@ fn click_at_xy_desktop_inner(
      button: &str,
      modifiers: &[&str],
      preserve_cursor: bool,
@@ -432,7 +451,7 @@ index f79faf9..790bb11 100644
  ) -> anyhow::Result<()> {
      use core_graphics::display::CGDisplay;
      use core_graphics::event::CGEventTapLocation;
-@@ -160,6 +338,7 @@ fn click_at_xy_desktop_inner(
+@@ -160,6 +357,7 @@ fn click_at_xy_desktop_inner(
          }
  
          for pair_index in 0..count.max(1) {
@@ -440,7 +459,7 @@ index f79faf9..790bb11 100644
              let down = CGEvent::new_mouse_event(source.clone(), down_ty, point, btn)
                  .map_err(|_| anyhow::anyhow!("CGEvent::new_mouse_event(down) failed"))?;
              down.set_flags(flags);
-@@ -252,7 +431,7 @@ pub fn scroll_wheel_desktop(
+@@ -252,7 +450,7 @@ pub fn scroll_wheel_desktop(
  /// used only by approved, bounded setup flows after an accessibility element
  /// has proven the exact target point and window.
  pub fn click_at_xy_desktop_preserving_cursor(x: f64, y: f64) -> anyhow::Result<()> {
@@ -449,7 +468,7 @@ index f79faf9..790bb11 100644
  }
  
  extern "C" {
-@@ -1850,4 +2029,185 @@ mod tests {
+@@ -1850,4 +2048,234 @@ mod tests {
              );
          }
      }
@@ -633,6 +652,55 @@ index f79faf9..790bb11 100644
 +            posted_down_err,
 +            vec![(DesktopDragEventKind::Move, 10.0, 10.0)]
 +        );
++
++        // Case 5: failure on the final Up in release_at keeps the guard armed
++        // so Drop retries posting Up at `to` instead of leaving the button down.
++        let mut posted_up_retry = Vec::new();
++        let mut up_attempts = 0usize;
++        let err = run_desktop_drag(
++            CGPoint::new(10.0, 20.0),
++            CGPoint::new(90.0, 60.0),
++            20,
++            2,
++            || Ok(()),
++            || Ok(()),
++            |kind, point| {
++                if kind == DesktopDragEventKind::Up {
++                    up_attempts += 1;
++                    if up_attempts == 1 {
++                        anyhow::bail!("transient up failure");
++                    }
++                }
++                posted_up_retry.push((kind, point.x, point.y));
++                Ok(())
++            },
++            |_| {},
++        )
++        .unwrap_err();
++        assert!(err.to_string().contains("transient up failure"));
++        assert_eq!(up_attempts, 2);
++        assert_eq!(
++            posted_up_retry,
++            vec![
++                (DesktopDragEventKind::Move, 10.0, 20.0),
++                (DesktopDragEventKind::Down, 10.0, 20.0),
++                (DesktopDragEventKind::Dragged, 50.0, 40.0),
++                (DesktopDragEventKind::Dragged, 90.0, 60.0),
++                (DesktopDragEventKind::Up, 90.0, 60.0),
++            ]
++        );
++
++        // Case 6: relocating a pre-allocated fallback Up CGEvent updates its
++        // coordinates without posting any event to WindowServer.
++        let fallback = new_global_mouse_event(
++            CGEventType::LeftMouseUp,
++            CGPoint::new(10.0, 20.0),
++            CGMouseButton::Left,
++        )
++        .unwrap();
++        unsafe { CGEventSetLocation(fallback.as_ptr().cast(), -320.0, 48.0) };
++        let relocated = fallback.location();
++        assert_eq!((relocated.x, relocated.y), (-320.0, 48.0));
 +    }
  }
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_admission.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_admission.rs
