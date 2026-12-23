@@ -6,6 +6,7 @@ import { useWorkbenchProjectsTree } from '../context/WorkbenchProjectsContext';
 import type { ApiContextType, SessionSpeed, VibeAgentBrief, WorkbenchMessage, WorkbenchProject, WorkbenchSession, WorkbenchSessionCreate } from '../context/ApiContext';
 import { beginLocalStoreRead, recordLocalStoreSession, recordLocalStoreStreamRow } from './localStore';
 import { sortProjectsByRecent } from './projectOrder';
+import { useLatestRef } from './useLatestRef';
 import { agentDisplayLabel, isConfiguredAssistantId } from './agentBackends';
 import { apiFetch } from './apiFetch';
 import { uploadWorkbenchAttachment, workbenchUploadErrorTranslationKey, WorkbenchUploadError, type WorkbenchUploadResult } from './workbenchUpload';
@@ -151,8 +152,7 @@ export function createLatestAgentProjectionLoader(
 export function useNewSession({ active = true, initialProjectId = null, loadErrorText, createFailedText, errorText, onSent }: UseNewSessionOptions): NewSessionState {
   const api = useApi();
   const surfaceActive = useRouteSurfaceActive();
-  const onSentRef = useRef(onSent);
-  onSentRef.current = onSent;
+  const onSentRef = useLatestRef(onSent);
   // `active` already gates the agent projection below; pass it to the tree too.
   // NewSessionSheet is mounted shell-wide, so an unconditional read would make
   // the tree bootstrap on every route again — exactly what activation prevents.
@@ -513,7 +513,7 @@ export function useNewSession({ active = true, initialProjectId = null, loadErro
         }
       }
     },
-    [loaded, target, routeForCreate, speed, agents, defaultAgentName, createSessionForProject, createFailedText, errorText],
+    [loaded, target, routeForCreate, speed, agents, createSessionForProject, createFailedText, errorText, onSentRef],
   );
 
   // The dialog already committed the row through the provider (fenced against a

@@ -23,8 +23,6 @@ const mocks = vi.hoisted(() => ({
   recordLocalStoreSession: vi.fn(async () => undefined),
   recordLocalStoreStreamRow: vi.fn(async () => undefined),
   useIosKeyboardInset: vi.fn(),
-  lastRoutePickerProps: null as Record<string, unknown> | null,
-  lastComposerProps: null as Record<string, unknown> | null,
   composerAttachments: [] as ComposerAttachment[],
 }));
 
@@ -117,7 +115,6 @@ vi.mock('@/lib/useIosKeyboardInset', () => ({
 
 vi.mock('../AgentRoutePicker', () => ({
   AgentRoutePicker: (props: Record<string, unknown>) => {
-    mocks.lastRoutePickerProps = props;
     const value = props.value as { model?: string | null };
     return (
       <button type="button" data-testid="mock-route-picker" data-agent-locked={String(Boolean(props.agentLocked))}>
@@ -129,7 +126,6 @@ vi.mock('../AgentRoutePicker', () => ({
 
 vi.mock('../Composer', () => ({
   Composer: React.forwardRef(function MockComposer(props: Record<string, unknown>, _ref) {
-    mocks.lastComposerProps = props;
     const [text, setText] = React.useState((props.initialDraft as string | null) ?? '');
     const [attachments, setAttachments] = React.useState<ComposerAttachment[]>(() => mocks.composerAttachments);
     const onSend = props.onSend as (
@@ -279,8 +275,6 @@ describe('NewTopicPage', () => {
     clearNewTopicDraft();
     mocks.topicList = true;
     mocks.composerAttachments = [];
-    mocks.lastRoutePickerProps = null;
-    mocks.lastComposerProps = null;
     mocks.projects = [
       makeProject('proj_older', 'Older Studio', '2026-12-21T00:00:00Z'),
       makeProject('proj_recent', 'Recent Studio', '2026-12-23T12:00:00Z'),
