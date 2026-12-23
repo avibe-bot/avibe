@@ -1,0 +1,303 @@
+/* @vitest-environment jsdom */
+
+import { useState } from 'react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+
+import type { WorkbenchProject } from '@/context/ApiContext';
+import {
+  HOLD_RELEASE_DELAY_MS,
+  TopicListHoldProvider,
+  useCommitOwnTopicAction,
+  useHeldTopicRows,
+  useHeldTopicTree,
+  useHoldTopicList,
+  useTopicListHoldController,
+} from './heldOrder';
+import type { TopicRowData } from './types';
+
+function makeTopic(id: string, overrides: Partial<TopicRowData> = {}): TopicRowData {
+  return {
+    id,
+    scope_id: 'avibe::project::proj_alpha',
+    project_id: 'proj_alpha',
+    title: `Topic ${id}`,
+    agent_id: 'agent_vibey',
+    agent_name: 'vibey',
+    agent_backend: 'vibey',
+    agent_variant: null,
+    model: null,
+    reasoning_effort: null,
+    status: 'active',
+    pinned: false,
+    agent_status: 'idle',
+    workdir: '/workspace/alpha',
+    native_session_id: `native_${id}`,
+    created_at: '2026-12-20T00:00:00Z',
+    updated_at: '2026-12-20T00:00:00Z',
+    last_active_at: '2026-12-20T00:00:00Z',
+    partner: null,
+    sentence: { text: `Sentence for ${id}`, message_id: `msg_${id}`, at: '2026-12-23T08:00:00Z' },
+    sorted_at: '2026-12-23T08:00:00Z',
+    capabilities: { can_chat: true, can_move: true, can_edit: true },
+    ...overrides,
+  };
+}
+
+const PROJECT_ALPHA: WorkbenchProject = {
+  id: 'proj_alpha',
+  scope_id: 'avibe::project::proj_alpha',
+  display_name: 'Alpha Studio',
+  folder_path: '/workspace/alpha',
+  created_at: '2026-12-01T00:00:00Z',
+  last_active_at: '2026-12-23T08:00:00Z',
+  archived: false,
+  capabilities: { can_chat: true, has_folder: true },
+};
+
+describe('heldOrder (the list stands still under his finger)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+  });
+
+  it('keeps row 3 fixed across 20 live events in 2s under a touch, lets the tap open row 3, then reorders once after 1s', () => {
+    const opened: string[] = [];
+    const renderedOrders: string[][] = [];
+
+    function Harness({ rows }: { rows: TopicRowData[] }) {
+      const hold = useTopicListHoldController();
+      const held = useHeldTopicRows(hold, 'proj_alpha', {
+        rows,
+        total: rows.length,
+        hasMore: false,
+        showAll: false,
+      });
+      const shown = held.rows ?? [];
+      renderedOrders.push(shown.map((r) => r.id));
+      return (
+        <div data-testid="list" {...hold.bind}>
+          {shown.map((row) => (
+            <button
+              key={row.id}
+              type="button"
+              data-testid={`row-${row.id}`}
+              onClick={() => opened.push(row.id)}
+            >
+              <span>{row.title}</span>
+              <span data-testid={`sentence-${row.id}`}>{row.sentence?.text}</span>
+              <span data-testid={`status-${row.id}`}>{row.agent_status}</span>
+            </button>
+          ))}
+        </div>
+      );
+    }
+
+    const initial = [
+      makeTopic('r1'),
+      makeTopic('r2'),
+      makeTopic('r3'),
+      makeTopic('r4'),
+      makeTopic('r5'),
+    ];
+    const view = render(<Harness rows={initial} />);
+
+    // Finger goes down on row 3.
+    const row3 = screen.getByTestId('row-r3');
+    fireEvent.pointerDown(row3, { pointerType: 'touch', clientX: 40, clientY: 120 });
+
+    // 20 live events arrive over 2000ms: reshuffling order, inserting new rows, dropping r1,
+    // and updating row 3's sentence + running status in place.
+    for (let i = 1; i <= 20; i += 1) {
+      act(() => {
+        vi.advanceTimersByTime(100);
+      });
+      const latestRows = [
+        makeTopic(`new_${i}`),
+        makeTopic('r5', { sentence: { text: `Update ${i}`, message_id: `m5_${i}`, at: '2026-12-23T09:00:00Z' } }),
+        makeTopic('r4'),
+        makeTopic('r3', {
+          agent_status: 'running',
+          sentence: { text: `Live sentence ${i}`, message_id: `m3_${i}`, at: '2026-12-23T09:00:00Z' },
+        }),
+        makeTopic('r2'),
+      ];
+      view.rerender(<Harness rows={latestRows} />);
+    }
+
+    // Row 3 is STILL in slot index 2; r1 has not left and new_20 has not popped in.
+    const buttonsBeforeRelease = screen.getAllByRole('button');
+    expect(buttonsBeforeRelease.map((btn) => btn.getAttribute('data-testid'))).toEqual([
+      'row-r1',
+      'row-r2',
+      'row-r3',
+      'row-r4',
+      'row-r5',
+    ]);
+    // In-row content kept updating live while frozen.
+    expect(screen.getByTestId('sentence-r3').textContent).toBe('Live sentence 20');
+    expect(screen.getByTestId('status-r3').textContent).toBe('running');
+
+    // Finger lifts and completes the tap on row 3 -> opens row 3.
+    fireEvent.pointerUp(row3, { pointerType: 'touch' });
+    fireEvent.click(row3);
+    expect(opened).toEqual(['r3']);
+
+    // Still held during the 1s cooldown after lift.
+    act(() => {
+      vi.advanceTimersByTime(HOLD_RELEASE_DELAY_MS - 1);
+    });
+    expect(screen.getAllByRole('button').map((btn) => btn.getAttribute('data-testid'))).toEqual([
+      'row-r1',
+      'row-r2',
+      'row-r3',
+      'row-r4',
+      'row-r5',
+    ]);
+
+    // At 1000ms, ONE single release reorders directly to the latest live order.
+    const rendersBeforeRelease = renderedOrders.length;
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(renderedOrders.length - rendersBeforeRelease).toBe(1);
+    expect(screen.getAllByRole('button').map((btn) => btn.getAttribute('data-testid'))).toEqual([
+      'row-new_20',
+      'row-r5',
+      'row-r4',
+      'row-r3',
+      'row-r2',
+    ]);
+  });
+
+  it('holds while mouse moves or external menu is open, and never holds back own actions', () => {
+    function ExternalMenu({ open }: { open: boolean }) {
+      useHoldTopicList(open);
+      const commitOwn = useCommitOwnTopicAction();
+      return (
+        <button type="button" data-testid="commit-own" onClick={commitOwn}>
+          commit
+        </button>
+      );
+    }
+
+    function TreeHarness({
+      rootRows,
+      projectRows,
+      open,
+      menuOpen,
+    }: {
+      rootRows: TopicRowData[];
+      projectRows: TopicRowData[];
+      open: boolean;
+      menuOpen: boolean;
+    }) {
+      const hold = useTopicListHoldController();
+      const held = useHeldTopicTree(hold, {
+        root: { rows: rootRows, total: rootRows.length, hasMore: false, showAll: false },
+        projects: [
+          {
+            project: PROJECT_ALPHA,
+            open,
+            slice: {
+              rows: open ? projectRows : [],
+              total: projectRows.length,
+              hasMore: false,
+              showAll: false,
+            },
+          },
+        ],
+      });
+      return (
+        <TopicListHoldProvider controller={hold}>
+          <div data-testid="tree" {...hold.bind}>
+            <div data-testid="root-count">{held.root.rows?.length ?? 0}</div>
+            <div data-testid="project-open">{String(held.projects?.[0]?.open ?? false)}</div>
+            <div data-testid="project-ids">
+              {(held.projects?.[0]?.slice.rows ?? []).map((r) => r.id).join(',')}
+            </div>
+            <ExternalMenu open={menuOpen} />
+          </div>
+        </TopicListHoldProvider>
+      );
+    }
+
+    const baseRows = [makeTopic('a'), makeTopic('b')];
+    const view = render(
+      <TreeHarness rootRows={[]} projectRows={baseRows} open={false} menuOpen={true} />,
+    );
+
+    // While menu is open: a live root topic arrives -> root stays 0 so nothing above shifts height.
+    view.rerender(
+      <TreeHarness rootRows={[makeTopic('root_new', { project_id: null })]} projectRows={[makeTopic('b'), makeTopic('a')]} open={false} menuOpen={true} />,
+    );
+    expect(screen.getByTestId('root-count').textContent).toBe('0');
+
+    // User opens the Project (own action) while still held -> opens immediately.
+    view.rerender(
+      <TreeHarness rootRows={[makeTopic('root_new', { project_id: null })]} projectRows={[makeTopic('b'), makeTopic('a')]} open={true} menuOpen={true} />,
+    );
+    expect(screen.getByTestId('project-open').textContent).toBe('true');
+    expect(screen.getByTestId('project-ids').textContent).toBe('b,a');
+    // Root above is STILL frozen at 0!
+    expect(screen.getByTestId('root-count').textContent).toBe('0');
+
+    // User commits their own action (e.g., move/pin/archive) -> syncs immediately even while menu hold is still active.
+    fireEvent.click(screen.getByTestId('commit-own'));
+    expect(screen.getByTestId('root-count').textContent).toBe('1');
+
+    // Close menu -> holds for 1s, then releases.
+    view.rerender(
+      <TreeHarness rootRows={[makeTopic('root_new', { project_id: null })]} projectRows={[makeTopic('c'), makeTopic('b')]} open={true} menuOpen={false} />,
+    );
+    expect(screen.getByTestId('project-ids').textContent).toBe('b,a');
+    act(() => {
+      vi.advanceTimersByTime(HOLD_RELEASE_DELAY_MS);
+    });
+    expect(screen.getByTestId('project-ids').textContent).toBe('c,b');
+  });
+
+  it('appends rows immediately on commitLoadMore without reordering existing frozen rows', () => {
+    function PagingHarness({ rows, hasMore }: { rows: TopicRowData[]; hasMore: boolean }) {
+      const hold = useTopicListHoldController();
+      const held = useHeldTopicRows(hold, 'proj_alpha', {
+        rows,
+        total: 10,
+        hasMore,
+        showAll: hasMore,
+      });
+      const [expanded, setExpanded] = useState(false);
+      return (
+        <div data-testid="pager" {...hold.bind}>
+          <div data-testid="ids">{(held.rows ?? []).map((r) => r.id).join(',')}</div>
+          <button
+            type="button"
+            data-testid="load-more"
+            onClick={() => {
+              hold.commitLoadMore('proj_alpha');
+              setExpanded(true);
+            }}
+          >
+            {expanded ? 'loading' : 'more'}
+          </button>
+        </div>
+      );
+    }
+
+    const view = render(<PagingHarness rows={[makeTopic('r1'), makeTopic('r2')]} hasMore />);
+    // Mouse moves over list -> held.
+    fireEvent.pointerMove(screen.getByTestId('pager'), { pointerType: 'mouse' });
+    // User clicks load more; server responds with reordered top + newly appended r3, r4.
+    fireEvent.click(screen.getByTestId('load-more'));
+    view.rerender(
+      <PagingHarness rows={[makeTopic('r2'), makeTopic('r1'), makeTopic('r3'), makeTopic('r4')]} hasMore={false} />,
+    );
+    // Own load-more appended r3, r4 immediately (and synced via commitLoadMore).
+    expect(screen.getByTestId('ids').textContent).toContain('r3');
+    expect(screen.getByTestId('ids').textContent).toContain('r4');
+  });
+});

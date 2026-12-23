@@ -95,6 +95,7 @@ export const APPLICATION_DYNAMIC_ROUTE_PATHS = [
   '/mobile/health/:requestId',
   '/settings/experimental/source-filter/log/:entryId',
   '/settings/experimental/source-filter/context/:sessionId',
+  '/topics/:place',
 ] as const;
 
 const APPLICATION_ROUTES = new Set<string>(APPLICATION_ROUTE_PATHS);

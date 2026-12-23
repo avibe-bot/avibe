@@ -25,6 +25,7 @@ import {
   PermissionsPage,
   preloadInitialRoute,
   ProjectsPage,
+  TopicsPlacePage,
   ConnectionPage,
   DevicesPage,
   SettingsBackendPage,
@@ -1254,6 +1255,7 @@ const WorkbenchRouteSurface = () => {
     <Route path="/harness" element={<HarnessPage />} />
     <Route path="/vaults" element={<VaultsPage />} />
     <Route path="/projects" element={<ProjectsPage />} />
+    <Route path="/topics/:place" element={<TopicsPlacePage />} />
     <Route path="/more" element={<Navigate to="/" replace />} />
 
     <Route path="/apps" element={<Navigate to="/apps/files" replace />} />

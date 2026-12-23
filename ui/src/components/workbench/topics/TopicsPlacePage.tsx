@@ -1,0 +1,196 @@
+import { useCallback, useEffect, useRef } from 'react';
+import { Navigate, useNavigate, useParams } from 'react-router-dom';
+import { useTranslation } from 'react-i18next';
+import { ChevronDown, ChevronLeft, RotateCw } from 'lucide-react';
+
+import { FlipList } from '@/components/ui/flip-list';
+import { appShellScrollElement } from '@/lib/mobileProjectsListMemory';
+import {
+  TopicListHoldProvider,
+  useHeldTopicRows,
+  useTopicListHoldController,
+} from '@/lib/topicList/heldOrder';
+import type { TopicPlace } from '@/lib/topicList/types';
+import { useTopicList } from '@/lib/topicList/useTopicList';
+import { useTopicListEnabled } from '@/lib/topicList/useTopicListEnabled';
+import { useTopicUnread } from '@/lib/topicList/useTopicUnread';
+
+import { SkeletonHandoverRows } from '../listSkeletons';
+import { TopicCount } from './TopicCount';
+import { TopicRow, TopicRowsSkeleton } from './TopicRow';
+import type { TopicMenuHandler } from './topicMenuTypes';
+
+export interface TopicsPlacePageProps {
+  onTopicMenu?: TopicMenuHandler;
+  menuOpen?: boolean;
+  renamingSessionId?: string | null;
+  onRenameDone?: () => void;
+}
+
+function TopicsPlaceContent({
+  place,
+  onTopicMenu,
+  menuOpen = false,
+  renamingSessionId,
+  onRenameDone,
+}: TopicsPlacePageProps & { place: TopicPlace }) {
+  const { t } = useTranslation();
+  const navigate = useNavigate();
+  const topicList = useTopicList();
+  const unread = useTopicUnread();
+  const sentinelRef = useRef<HTMLDivElement | null>(null);
+
+  const hold = useTopicListHoldController({
+    externalHold: menuOpen,
+    getScrollElement: appShellScrollElement,
+  });
+
+  const liveGroup = topicList.group(place);
+  const held = useHeldTopicRows(hold, place, {
+    rows: liveGroup.rows,
+    total: liveGroup.total,
+    hasMore: liveGroup.hasMore,
+    showAll: liveGroup.hasMore,
+  });
+
+  // Load initial rows if this place hasn't been fetched yet (e.g. direct navigation or closed Project).
+  const initialRequestedRef = useRef(false);
+  useEffect(() => {
+    initialRequestedRef.current = false;
+  }, [place]);
+
+  useEffect(() => {
+    if (liveGroup.rows === null && !liveGroup.loading && !liveGroup.error && !initialRequestedRef.current) {
+      initialRequestedRef.current = true;
+      topicList.reload(place);
+    }
+  }, [liveGroup.error, liveGroup.loading, liveGroup.rows, place, topicList]);
+
+  const triggerLoadMore = useCallback(() => {
+    if (!liveGroup.hasMore || liveGroup.loadingMore) return;
+    hold.commitLoadMore(place);
+    topicList.loadMore(place);
+  }, [hold, liveGroup.hasMore, liveGroup.loadingMore, place, topicList]);
+
+  // Auto-page as the reader scrolls near the end of the list.
+  useEffect(() => {
+    const sentinel = sentinelRef.current;
+    if (!sentinel || !liveGroup.hasMore || liveGroup.loadingMore) return;
+    if (typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          triggerLoadMore();
+        }
+      },
+      { root: appShellScrollElement() as Element | null, rootMargin: '200px 0px' },
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [liveGroup.hasMore, liveGroup.loadingMore, triggerLoadMore]);
+
+  const handleBack = () => {
+    const idx = (window.history.state as { idx?: number } | null)?.idx;
+    if (typeof idx === 'number' && idx > 0) {
+      navigate(-1);
+    } else {
+      navigate('/projects');
+    }
+  };
+
+  const project = place === null ? null : (topicList.projects ?? []).find((p) => p.id === place) ?? null;
+  const placeTitle = place === null ? t('topics.title') : (project?.display_name ?? place);
+  const rows = held.rows ?? [];
+  const shownIds = rows.map((row) => row.id);
+  const moreUnread = liveGroup.hasMore ? unread.beyond(place, shownIds) : 0;
+  const rowsLoading = (liveGroup.loading || held.rows === null) && rows.length === 0 && !liveGroup.error;
+  const flipIds = rows.map((row) => row.id);
+  const flipGroup = `${place ?? 'root'}:${rowsLoading ? 'loading' : 'ready'}`;
+
+  return (
+    <TopicListHoldProvider controller={hold}>
+      <div data-topics-page="" className="mx-auto flex max-w-xl flex-col gap-2" {...hold.bind}>
+        <div className="flex h-8 items-center gap-1">
+          <button
+            type="button"
+            onClick={handleBack}
+            aria-label={t('common.back')}
+            className="-ml-1 grid size-8 place-items-center rounded-lg text-muted transition-colors hover:bg-wash hover:text-foreground"
+          >
+            <ChevronLeft className="size-[18px]" />
+          </button>
+          <h2 className="min-w-0 truncate text-[13px] font-semibold text-muted">{placeTitle}</h2>
+        </div>
+
+        <div className="overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0">
+          <div className="flex flex-col gap-0.5 px-2 py-2">
+            {rowsLoading && <TopicRowsSkeleton rows={6} />}
+
+            {liveGroup.error && rows.length === 0 && !rowsLoading && (
+              <button
+                type="button"
+                onClick={() => topicList.reload(place)}
+                className="flex items-center justify-center gap-2 rounded-lg px-3 py-6 text-[13px] text-muted transition hover:text-foreground"
+              >
+                <RotateCw className="size-3.5" />
+                {t('projects.loadFailed')}
+              </button>
+            )}
+
+            {held.rows !== null && rows.length === 0 && !liveGroup.loading && !liveGroup.error && (
+              <div className="px-3 py-6 text-center text-[13px] text-muted">{t('projects.noSessions')}</div>
+            )}
+
+            <FlipList ids={flipIds} group={flipGroup} className="flex flex-col gap-0.5">
+              <SkeletonHandoverRows skeleton={rowsLoading} className="flex flex-col gap-0.5">
+                {rows.map((topic) => (
+                  <TopicRow
+                    key={topic.id}
+                    topic={topic}
+                    unread={unread.of(topic.id)}
+                    onMenu={onTopicMenu}
+                    renaming={renamingSessionId === topic.id}
+                    onRenameDone={onRenameDone}
+                  />
+                ))}
+              </SkeletonHandoverRows>
+            </FlipList>
+
+            {liveGroup.hasMore && liveGroup.loadingMore && <TopicRowsSkeleton rows={2} />}
+
+            {liveGroup.hasMore && !liveGroup.loadingMore && (
+              <div ref={sentinelRef}>
+                <button
+                  type="button"
+                  onClick={triggerLoadMore}
+                  className="relative flex w-full items-center justify-center gap-1.5 rounded-lg px-3 py-2.5 text-[12px] font-medium text-cyan-ink transition hover:bg-cyan/[0.06]"
+                >
+                  <ChevronDown className="size-3.5" />
+                  <span>{t('projects.loadMore')}</span>
+                  <span className="pointer-events-none absolute inset-y-0 right-3 flex items-center">
+                    <TopicCount count={moreUnread} />
+                  </span>
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </TopicListHoldProvider>
+  );
+}
+
+/**
+ * All topics of one place (`/topics/:place`: `root` or a Project id), a page of its own.
+ * When the one-list switch is off, redirects cleanly to `/projects` without reading the topic list.
+ */
+export function TopicsPlacePage(props: TopicsPlacePageProps) {
+  const enabled = useTopicListEnabled();
+  const params = useParams<{ place: string }>();
+  if (!enabled) {
+    return <Navigate to="/projects" replace />;
+  }
+  const rawPlace = params.place ?? 'root';
+  const place: TopicPlace = rawPlace === 'root' ? null : decodeURIComponent(rawPlace);
+  return <TopicsPlaceContent {...props} place={place} />;
+}

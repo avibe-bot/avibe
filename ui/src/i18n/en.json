@@ -10348,5 +10348,10 @@
       "instance-ended": "The instance ended this handover.",
       "connection-lost": "The connection ended this handover."
     }
+  },
+  "topics": {
+    "title": "Topics",
+    "all": "All {{count}}",
+    "unreadCount": "{{count}} unread"
   }
 }

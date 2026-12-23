@@ -75,6 +75,10 @@ export function isProjectsRoutePath(pathname: string): boolean {
   return pathname === '/projects';
 }
 
+export function isTopicsPlaceRoutePath(pathname: string): boolean {
+  return pathname.startsWith('/topics/');
+}
+
 export function visibleSessionCountFor(
   counts: MobileProjectsVisibleCounts,
   projectId: string,
@@ -144,9 +148,9 @@ export function rememberMobileProjectsListCounts(visibleCounts: MobileProjectsVi
 }
 
 export function forgetMobileProjectsListUnlessPreserved(pathname: string): void {
-  // Chat is a detail of this list: keep the revealed window. Any other route
-  // is a real departure, even if the user reached it through chat.
-  if (isProjectsRoutePath(pathname) || isChatRoutePath(pathname)) return;
+  // Chat and a place's full topic list are details of this list: keep the
+  // revealed window and scroll position. Any other route is a real departure.
+  if (isProjectsRoutePath(pathname) || isChatRoutePath(pathname) || isTopicsPlaceRoutePath(pathname)) return;
   snapshot = EMPTY_SNAPSHOT;
   heldForChatReturn = false;
   forgetStoredScrollTop();

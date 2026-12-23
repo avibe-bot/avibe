@@ -1,0 +1,357 @@
+import { useCallback, useEffect, useLayoutEffect, useState, type ReactNode } from 'react';
+import { useTranslation } from 'react-i18next';
+import { FolderPlus, RotateCw } from 'lucide-react';
+
+import { Button } from '@/components/ui/button';
+import { FlipList } from '@/components/ui/flip-list';
+import { useSkeletonHandover } from '@/components/ui/skeleton-handover';
+import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
+import { useWorkbenchInbox } from '@/context/WorkbenchInboxContext';
+import { useWorkbenchProjectsActions } from '@/context/WorkbenchProjectsContext';
+import {
+  appShellScrollElement,
+  consumeInheritedProjectsListScroll,
+  holdMobileProjectsListForChatReturn,
+  inheritedProjectsListScroll,
+  markMobileProjectsListRestored,
+  readAppShellScrollTop,
+  readMobileProjectsListSnapshot,
+  rememberMobileProjectsListOnPageLeave,
+  rememberMobileProjectsListScroll,
+  writeAppShellScrollTop,
+} from '@/lib/mobileProjectsListMemory';
+import { canCreateLocalProject } from '@/lib/sessionInfo';
+import {
+  TopicListHoldProvider,
+  useHeldTopicTree,
+  useTopicListHoldController,
+} from '@/lib/topicList/heldOrder';
+import { useTopicList } from '@/lib/topicList/useTopicList';
+import { useTopicUnread } from '@/lib/topicList/useTopicUnread';
+
+import { BotStrip } from '../bots/BotStrip';
+import { NewProjectDialog } from '../NewProjectDialog';
+import { PageSectionTitle } from '../PageSectionTitle';
+import { SortableProjectList } from '../SortableProjectList';
+import { MobileProjectCardsSkeleton } from '../listSkeletons';
+import { TopicAllRow } from './TopicAllRow';
+import { PHONE_PROJECT_PREVIEW_LIMIT, TopicGroup } from './TopicGroup';
+import { TopicRow } from './TopicRow';
+import type { TopicMenuHandler } from './topicMenuTypes';
+import { topicsTreeMotion } from './topicsTreeMotion';
+
+/** How many root topics stand on the phone before 「全部 N 个 ›」. */
+export const PHONE_ROOT_PREVIEW_LIMIT = 5;
+
+export interface TopicsHomeProps {
+  /** The section's one plus (provided by C1's PlusMenu; falls back to today's New Project button). */
+  plus?: ReactNode;
+  /** Opens a topic's action sheet on long press (provided by C1). */
+  onTopicMenu?: TopicMenuHandler;
+  /** True while a row menu or move sheet is open so the list stays still underneath. */
+  menuOpen?: boolean;
+  /** Session id currently in inline-rename mode. */
+  renamingSessionId?: string | null;
+  /** Called when inline rename finishes or cancels. */
+  onRenameDone?: () => void;
+  /** Override for a Project card's ＋ button (provided by C2). */
+  onNewTopicInProject?: (projectId: string) => void;
+}
+
+/**
+ * The 「话题」 section on the phone's Workbench tab (ui/design: topics/held/phone-workbench).
+ * Stands in place of 项目 only when `useTopicListEnabled()` is on.
+ */
+export function TopicsHome({
+  plus,
+  onTopicMenu,
+  menuOpen = false,
+  renamingSessionId,
+  onRenameDone,
+  onNewTopicInProject,
+}: TopicsHomeProps) {
+  const { t } = useTranslation();
+  const { capabilities } = useInstanceAuthorization();
+  const canCreateProject = canCreateLocalProject(capabilities);
+  const topicList = useTopicList();
+  const unread = useTopicUnread();
+  const { reorderProjects, isReorderingProjects } = useWorkbenchProjectsActions();
+  const [showNewProject, setShowNewProject] = useState(false);
+
+  const hold = useTopicListHoldController({
+    externalHold: menuOpen,
+    getScrollElement: appShellScrollElement,
+  });
+
+  // Scroll restore: same contract as ProjectsPage so Back from a chat or 「全部」
+  // returns to the exact scroll position and open Projects.
+  const [inheritedOnMount] = useState(() => inheritedProjectsListScroll() !== null);
+  useEffect(() => {
+    const inherited = inheritedOnMount;
+    const top = readMobileProjectsListSnapshot().scrollTop;
+    const restore = () => writeAppShellScrollTop(appShellScrollElement(), top);
+    if (!inherited) restore();
+    const frame = inherited ? 0 : requestAnimationFrame(restore);
+    markMobileProjectsListRestored();
+    const scrollEl = appShellScrollElement();
+    const onScroll = () => rememberMobileProjectsListScroll(readAppShellScrollTop(scrollEl));
+    scrollEl?.addEventListener?.('scroll', onScroll, { passive: true });
+    const giveUpRestore = () => consumeInheritedProjectsListScroll();
+    const inputs = ['wheel', 'touchmove', 'keydown'] as const;
+    if (inherited) {
+      for (const type of inputs) window.addEventListener(type, giveUpRestore, { capture: true, passive: true });
+    }
+    return () => {
+      cancelAnimationFrame(frame);
+      scrollEl?.removeEventListener?.('scroll', onScroll);
+      for (const type of inputs) window.removeEventListener(type, giveUpRestore, { capture: true });
+    };
+  }, [inheritedOnMount]);
+
+  const listShown = topicList.projects !== null;
+  const listSettled =
+    listShown &&
+    topicList.projectsLoaded &&
+    !(topicList.projects ?? []).some((project) => {
+      if (!topicList.isOpen(project.id)) return false;
+      const state = topicList.group(project.id);
+      return state.loading && !state.rows?.length;
+    });
+
+  useLayoutEffect(() => {
+    if (!listShown) return;
+    const top = inheritedProjectsListScroll();
+    if (top === null) return;
+    const scroller = appShellScrollElement();
+    const room = (scroller?.scrollHeight ?? 0) - (scroller?.clientHeight ?? 0);
+    if (room < top && !listSettled) return;
+    consumeInheritedProjectsListScroll();
+    writeAppShellScrollTop(scroller, top);
+  });
+
+  useEffect(() => {
+    return () => {
+      rememberMobileProjectsListOnPageLeave({
+        visibleCounts: readMobileProjectsListSnapshot().visibleCounts,
+        scrollTop: readMobileProjectsListSnapshot().scrollTop,
+      });
+    };
+  }, []);
+
+  const captureListForReturn = useCallback(() => {
+    holdMobileProjectsListForChatReturn({
+      visibleCounts: readMobileProjectsListSnapshot().visibleCounts,
+      scrollTop: readAppShellScrollTop(appShellScrollElement()),
+    });
+  }, []);
+
+  const handleToggleProject = useCallback(
+    (projectId: string) => {
+      hold.commitOwnAction();
+      topicList.toggle(projectId);
+    },
+    [hold, topicList],
+  );
+
+  const handleReorderProjects = useCallback(
+    async (order: string[], expectedOrder: string[]) => {
+      hold.commitOwnAction();
+      await reorderProjects(order, expectedOrder);
+      hold.commitOwnAction();
+    },
+    [hold, reorderProjects],
+  );
+
+  const liveRoot = topicList.group(null);
+  const liveRootRows = liveRoot.rows ? liveRoot.rows.slice(0, PHONE_ROOT_PREVIEW_LIMIT) : null;
+  const liveRootShownCount = liveRootRows?.length ?? 0;
+
+  const held = useHeldTopicTree(hold, {
+    root: {
+      rows: liveRootRows,
+      total: liveRoot.total,
+      hasMore: liveRoot.hasMore,
+      showAll: liveRootShownCount > 0 && (liveRoot.total > liveRootShownCount || liveRoot.hasMore),
+    },
+    projects: topicList.projects
+      ? topicList.projects.map((project) => {
+          const open = topicList.isOpen(project.id);
+          const group = topicList.group(project.id);
+          const sliced = open && group.rows ? group.rows.slice(0, PHONE_PROJECT_PREVIEW_LIMIT) : open ? null : [];
+          const shownCount = sliced?.length ?? 0;
+          return {
+            project,
+            open,
+            slice: {
+              rows: sliced,
+              total: group.total,
+              hasMore: group.hasMore,
+              showAll: open && shownCount > 0 && (group.total > shownCount || group.hasMore),
+            },
+          };
+        })
+      : null,
+  });
+
+  const heldProjects = held.projects ?? [];
+  const rootRows = held.root.rows ?? [];
+  const rootShownIds = rootRows.map((row) => row.id);
+  const rootBeyondUnread = held.root.showAll ? unread.beyond(null, rootShownIds) : 0;
+
+  const projectsSkeleton = topicList.projects === null && !topicList.projectsError;
+  const projectsHandover = useSkeletonHandover(projectsSkeleton);
+
+  const heldByProjectId = new Map(heldProjects.map((entry) => [entry.project.id, entry]));
+  const motion = topicsTreeMotion(
+    rootRows,
+    held.root.showAll,
+    held.projects ? heldProjects.map((entry) => entry.project) : null,
+    (projectId) => {
+      const entry = heldByProjectId.get(projectId);
+      const group = topicList.group(projectId);
+      const open = entry?.open ?? false;
+      const rows = entry?.slice.rows ?? null;
+      return {
+        open,
+        rows: open && group.loading && !rows?.length ? null : rows,
+        more: Boolean(entry?.slice.showAll),
+      };
+    },
+  );
+
+  const defaultPlus = canCreateProject ? (
+    <Button
+      type="button"
+      variant="ghost"
+      size="icon"
+      onClick={() => setShowNewProject(true)}
+      aria-label={t('projects.newProject')}
+      title={t('projects.newProject')}
+      className="size-8 text-muted hover:text-foreground"
+    >
+      <FolderPlus className="size-[18px]" />
+    </Button>
+  ) : null;
+
+  const showEmpty =
+    topicList.projects !== null &&
+    heldProjects.length === 0 &&
+    rootRows.length === 0 &&
+    !topicList.projectsError;
+
+  return (
+    <TopicListHoldProvider controller={hold}>
+      <div data-topics-home="" className="flex flex-col gap-2" {...hold.bind}>
+        <PageSectionTitle title={t('topics.title')} action={plus ?? defaultPlus} />
+
+        {projectsSkeleton && <MobileProjectCardsSkeleton rows={4} />}
+
+        {topicList.projectsError && (heldProjects.length === 0 || !topicList.projectsLoaded) && (
+          <button
+            type="button"
+            onClick={() => topicList.reload(null)}
+            className="flex items-center justify-center gap-2 rounded-xl border border-edge bg-surface px-4 py-10 text-sm text-muted shadow-elevation-0 transition hover:text-foreground"
+          >
+            <RotateCw className="size-4" />
+            {t('projects.loadFailed')}
+          </button>
+        )}
+
+        {showEmpty && (
+          <div className="rounded-xl border border-edge bg-surface px-4 py-10 text-center text-sm text-muted shadow-elevation-0">
+            {t('projects.empty')}
+          </div>
+        )}
+
+        {(rootRows.length > 0 || heldProjects.length > 0) && (
+          <FlipList ids={motion.ids} group={motion.group} className="flex flex-col gap-2">
+            {/* Root topics (in no Project): nothing is drawn on first day when there are none. */}
+            {rootRows.length > 0 && (
+              <div
+                data-topic-root=""
+                className="overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0"
+              >
+                <div className="flex flex-col gap-0.5 px-2 py-2">
+                  {rootRows.map((topic) => (
+                    <TopicRow
+                      key={topic.id}
+                      topic={topic}
+                      unread={unread.of(topic.id)}
+                      onMenu={onTopicMenu}
+                      onOpen={captureListForReturn}
+                      renaming={renamingSessionId === topic.id}
+                      onRenameDone={onRenameDone}
+                    />
+                  ))}
+                  {held.root.showAll && (
+                    <TopicAllRow
+                      to="/topics/root"
+                      flipId="more:root"
+                      total={Math.max(held.root.total, rootRows.length)}
+                      unread={rootBeyondUnread}
+                      onOpen={captureListForReturn}
+                    />
+                  )}
+                </div>
+              </div>
+            )}
+
+            {heldProjects.length > 0 && (
+              <SortableProjectList
+                projects={heldProjects.map((entry) => entry.project)}
+                mobile
+                disabled={!capabilities.can_manage_projects || isReorderingProjects}
+                onReorder={handleReorderProjects}
+              >
+                {(project, dragHandle) => {
+                  const entry = heldByProjectId.get(project.id);
+                  const liveGroup = topicList.group(project.id);
+                  return (
+                    <TopicGroup
+                      key={project.id}
+                      className={projectsHandover}
+                      dragHandle={dragHandle}
+                      project={project}
+                      open={entry?.open ?? false}
+                      rows={entry?.slice.rows ?? null}
+                      total={entry?.slice.total ?? liveGroup.total}
+                      loading={liveGroup.loading}
+                      error={liveGroup.error}
+                      showAll={entry?.slice.showAll ?? false}
+                      onToggle={handleToggleProject}
+                      onReload={topicList.reload}
+                      onLeaveToChat={captureListForReturn}
+                      onOpenAll={captureListForReturn}
+                      onTopicMenu={onTopicMenu}
+                      renamingSessionId={renamingSessionId}
+                      onRenameDone={onRenameDone}
+                      onNewTopicInProject={onNewTopicInProject}
+                    />
+                  );
+                }}
+              </SortableProjectList>
+            )}
+          </FlipList>
+        )}
+
+        {showNewProject && canCreateProject && (
+          <NewProjectDialog
+            onClose={() => setShowNewProject(false)}
+            onCreated={() => setShowNewProject(false)}
+          />
+        )}
+      </div>
+    </TopicListHoldProvider>
+  );
+}
+
+/** Full mobile Workbench tab body when the one-list switch is on: BotStrip + TopicsHome. */
+export function TopicsWorkbenchPage(props: TopicsHomeProps) {
+  const { unreadBySession } = useWorkbenchInbox({ feed: false });
+  return (
+    <div className="mx-auto flex max-w-xl flex-col gap-6">
+      <BotStrip unreadBySession={unreadBySession} placement="page" />
+      <TopicsHome {...props} />
+    </div>
+  );
+}
