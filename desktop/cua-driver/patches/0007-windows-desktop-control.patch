@@ -251,10 +251,10 @@ index d1f2a44..0f87877 100644
      // for A-Z and 0-9. Resolve the documented alphanumeric vocabulary
 diff --git a/libs/cua-driver/rust/crates/platform-windows/src/tools/desktop_admission.rs b/libs/cua-driver/rust/crates/platform-windows/src/tools/desktop_admission.rs
 new file mode 100644
-index 0000000..9d04d0d
+index 0000000..ebd9ae1
 --- /dev/null
 +++ b/libs/cua-driver/rust/crates/platform-windows/src/tools/desktop_admission.rs
-@@ -0,0 +1,626 @@
+@@ -0,0 +1,677 @@
 +//! Capture-side admission and target attribution for Windows desktop control.
 +//!
 +//! This module creates no input events. Capture blanks Avibe's own native
@@ -600,10 +600,51 @@ index 0000000..9d04d0d
 +}
 +
 +fn browser_document_urls(window: &Window, deadline: Instant) -> Vec<String> {
-+    if Instant::now() >= deadline {
++    use std::sync::atomic::{AtomicUsize, Ordering};
++    use std::sync::mpsc;
++
++    const MAX_INFLIGHT_UIA_PROBES: usize = 4;
++    static INFLIGHT_UIA_PROBES: AtomicUsize = AtomicUsize::new(0);
++
++    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
++        return Vec::new();
++    };
++    if remaining.is_zero() {
 +        return Vec::new();
 +    }
-+    unsafe { query_browser_document_urls_uia(window.window_id, window.pid, deadline) }
++    // Bound concurrent background UIA probes so a wedged browser provider
++    // cannot accumulate unbounded threads across repeated observations.
++    if INFLIGHT_UIA_PROBES
++        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
++            (current < MAX_INFLIGHT_UIA_PROBES).then_some(current + 1)
++        })
++        .is_err()
++    {
++        return Vec::new();
++    }
++
++    struct ProbeSlotGuard;
++    impl Drop for ProbeSlotGuard {
++        fn drop(&mut self) {
++            INFLIGHT_UIA_PROBES.fetch_sub(1, Ordering::AcqRel);
++        }
++    }
++
++    let hwnd = window.window_id;
++    let pid = window.pid;
++    let (tx, rx) = mpsc::channel();
++    let spawned = std::thread::Builder::new()
++        .name("avibe-uia-url-probe".into())
++        .spawn(move || {
++            let _slot = ProbeSlotGuard;
++            let urls = unsafe { query_browser_document_urls_uia(hwnd, pid, deadline) };
++            let _ = tx.send(urls);
++        });
++    if spawned.is_err() {
++        INFLIGHT_UIA_PROBES.fetch_sub(1, Ordering::AcqRel);
++        return Vec::new();
++    }
++    rx.recv_timeout(remaining).unwrap_or_default()
 +}
 +
 +unsafe fn query_browser_document_urls_uia(
@@ -618,11 +659,17 @@ index 0000000..9d04d0d
 +        COINIT_MULTITHREADED,
 +    };
 +    use windows::Win32::UI::Accessibility::{
-+        CUIAutomation, IUIAutomation, IUIAutomationValuePattern, TreeScope_Descendants,
-+        UIA_ControlTypePropertyId, UIA_DocumentControlTypeId, UIA_ValuePatternId,
++        CUIAutomation, IUIAutomation, IUIAutomation2, IUIAutomationValuePattern,
++        TreeScope_Descendants, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId,
++        UIA_ValuePatternId,
 +    };
 +
 +    const MAX_DOCUMENTS: usize = 32;
++
++    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
++        return Vec::new();
++    };
++    let timeout_ms = u32::try_from(remaining.as_millis()).unwrap_or(900).clamp(50, 900);
 +
 +    let com_initialized = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
 +    struct ComGuard(bool);
@@ -639,6 +686,10 @@ index 0000000..9d04d0d
 +    else {
 +        return Vec::new();
 +    };
++    if let Ok(uia2) = uia.cast::<IUIAutomation2>() {
++        let _ = uia2.SetConnectionTimeout(timeout_ms);
++        let _ = uia2.SetTransactionTimeout(timeout_ms);
++    }
 +    let Ok(root) = uia.ElementFromHandle(HWND(hwnd as *mut _)) else {
 +        return Vec::new();
 +    };
@@ -883,10 +934,10 @@ index 0000000..9d04d0d
 +}
 diff --git a/libs/cua-driver/rust/crates/platform-windows/src/tools/desktop_control.rs b/libs/cua-driver/rust/crates/platform-windows/src/tools/desktop_control.rs
 new file mode 100644
-index 0000000..6239eb1
+index 0000000..cbe810f
 --- /dev/null
 +++ b/libs/cua-driver/rust/crates/platform-windows/src/tools/desktop_control.rs
-@@ -0,0 +1,1760 @@
+@@ -0,0 +1,1765 @@
 +//! Guarded Windows full-desktop observation and input tools for Avibe.
 +//!
 +//! Registration is gated on embedded mode, a managed policy ceiling listing
@@ -2368,35 +2419,38 @@ index 0000000..6239eb1
 +
 +    #[test]
 +    fn drag_guard_always_releases_mouse_button_on_normal_interrupted_error_and_panic() {
++        use std::cell::RefCell;
++
 +        // 1. Normal completion across displays emits exactly one down and one up.
-+        let mut log = Vec::new();
++        let log = RefCell::new(Vec::new());
 +        let res = execute_drag_steps(
 +            (-50, 20),
 +            (50, 80),
 +            4,
 +            0,
 +            |x, y| {
-+                log.push(("move", x, y));
++                log.borrow_mut().push(("move", x, y));
 +                Ok(())
 +            },
 +            |x, y| {
-+                log.push(("down", x, y));
++                log.borrow_mut().push(("down", x, y));
 +                Ok(())
 +            },
 +            |x, y| {
-+                log.push(("up", x, y));
++                log.borrow_mut().push(("up", x, y));
 +                Ok(())
 +            },
 +            || Ok(()),
 +            |_| {},
 +        );
 +        assert_eq!(res, Ok(()));
++        let log = log.into_inner();
 +        assert_eq!(log.iter().filter(|e| e.0 == "down").count(), 1);
 +        assert_eq!(log.iter().filter(|e| e.0 == "up").count(), 1);
 +        assert_eq!(log.last(), Some(&("up", 50, 80)));
 +
 +        // 2. Mid-drag policy revocation interrupts AND guarantees button-up at last pos.
-+        let mut rev_log = Vec::new();
++        let rev_log = RefCell::new(Vec::new());
 +        let mut checks = 0usize;
 +        let res = execute_drag_steps(
 +            (0, 0),
@@ -2404,15 +2458,15 @@ index 0000000..6239eb1
 +            5,
 +            0,
 +            |x, y| {
-+                rev_log.push(("move", x, y));
++                rev_log.borrow_mut().push(("move", x, y));
 +                Ok(())
 +            },
 +            |x, y| {
-+                rev_log.push(("down", x, y));
++                rev_log.borrow_mut().push(("down", x, y));
 +                Ok(())
 +            },
 +            |x, y| {
-+                rev_log.push(("up", x, y));
++                rev_log.borrow_mut().push(("up", x, y));
 +                Ok(())
 +            },
 +            || {
@@ -2426,12 +2480,13 @@ index 0000000..6239eb1
 +            |_| {},
 +        );
 +        assert_eq!(res, Err(DispatchError::Interrupted(Refusal::DesktopDisabled)));
++        let rev_log = rev_log.into_inner();
 +        assert_eq!(rev_log.iter().filter(|e| e.0 == "down").count(), 1);
 +        assert_eq!(rev_log.iter().filter(|e| e.0 == "up").count(), 1);
 +        assert_eq!(rev_log.last().unwrap().0, "up");
 +
 +        // 3. Mid-drag SendInput move failure STILL guarantees button-up cleanup.
-+        let mut err_log = Vec::new();
++        let err_log = RefCell::new(Vec::new());
 +        let mut moves = 0usize;
 +        let res = execute_drag_steps(
 +            (10, 10),
@@ -2443,21 +2498,22 @@ index 0000000..6239eb1
 +                if moves == 3 {
 +                    return Err(DispatchError::Input);
 +                }
-+                err_log.push(("move", x, y));
++                err_log.borrow_mut().push(("move", x, y));
 +                Ok(())
 +            },
 +            |x, y| {
-+                err_log.push(("down", x, y));
++                err_log.borrow_mut().push(("down", x, y));
 +                Ok(())
 +            },
 +            |x, y| {
-+                err_log.push(("up", x, y));
++                err_log.borrow_mut().push(("up", x, y));
 +                Ok(())
 +            },
 +            || Ok(()),
 +            |_| {},
 +        );
 +        assert_eq!(res, Err(DispatchError::Input));
++        let err_log = err_log.into_inner();
 +        assert_eq!(err_log.iter().filter(|e| e.0 == "up").count(), 1);
 +
 +        // 4. Panic while button is down STILL triggers RAII Drop release.
@@ -2649,10 +2705,10 @@ index 0000000..6239eb1
 +}
 diff --git a/libs/cua-driver/rust/crates/platform-windows/src/tools/desktop_frame.rs b/libs/cua-driver/rust/crates/platform-windows/src/tools/desktop_frame.rs
 new file mode 100644
-index 0000000..3751182
+index 0000000..bd4abd7
 --- /dev/null
 +++ b/libs/cua-driver/rust/crates/platform-windows/src/tools/desktop_frame.rs
-@@ -0,0 +1,685 @@
+@@ -0,0 +1,688 @@
 +//! Multi-monitor Windows display capture, Z-order window enumeration, and
 +//! capture-side blanking of Avibe surfaces.
 +
@@ -2841,7 +2897,7 @@ index 0000000..3751182
 +    }
 +
 +    use cursor_overlay::capture_exclusion::{capture_excluding_overlays, ResidualCheck};
-+    let (scene, eligible, images) = capture_excluding_overlays(&crate::overlay::CaptureExcluder, |_| {
++    let (scene, eligible, images) = capture_excluding_overlays(&crate::overlay::CaptureExcluder, |_| -> Result<_> {
 +        let scene = Scene::read()?;
 +        let eligible = capture_eligible_windows(&scene, local_ports, protected_origins);
 +        let excluded_rects: Vec<WindowBounds> = scene
@@ -2869,7 +2925,7 @@ index 0000000..3751182
 +        }
 +        Ok(((scene, eligible, images), ResidualCheck::Clean))
 +    })
-+    .map_err(|_| {
++    .map_err(|_: anyhow::Error| {
 +        if !crate::diagnostics::desktop_state().action_desktop_is_available() {
 +            Refusal::DesktopUnavailable
 +        } else {
@@ -3052,11 +3108,14 @@ index 0000000..3751182
 +        if bitmap.0.is_invalid() {
 +            bail!("CreateCompatibleBitmap failed");
 +        }
-+        let _selected = SelectGuard {
++        let selected = SelectGuard {
 +            dc: mem_dc.0,
 +            old: SelectObject(mem_dc.0, bitmap.0),
 +        };
 +        BitBlt(mem_dc.0, 0, 0, w, h, screen_dc.0, src_x, src_y, SRCCOPY)?;
++        // Per Win32 GetDIBits contract, the bitmap must NOT be selected into a
++        // device context when GetDIBits reads its pixels.
++        drop(selected);
 +        let mut bmi = BITMAPINFO {
 +            bmiHeader: BITMAPINFOHEADER {
 +                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
