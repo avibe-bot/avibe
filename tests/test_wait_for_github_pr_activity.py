@@ -250,7 +250,7 @@ def test_push_does_not_reannounce_moved_inline_finding_but_keeps_a_concurrent_ed
             issue_comment_cursor=0, reaction_cursor=0, pr_status="open", event_limit=8,
             state=_success_state(head=moved["commit_id"], review_comments=[comment]),
             previous_head_sha=before["commit_id"], snapshot=module._normalized_pr_snapshot(baseline),
-            review_comment_fingerprints=dict(fingerprints), coalesce_success=True, actionable_only=True,
+            review_comment_fingerprints=dict(fingerprints), coalesce_success=True,
         )[0]
 
     report = push(moved)
@@ -4201,9 +4201,11 @@ def _run_managed(module, state_file, fetch, *, delivery: str = "", extra_args=()
             ],
         ),
         redirect_stdout(stdout),
-        patch("sys.stderr", io.StringIO()),
+        patch("sys.stderr", io.StringIO()) as stderr,
     ):
         rc = module.main()
+    if rc == 65:
+        assert "avibe-watch: done" in stderr.getvalue().splitlines()
     return rc, stdout.getvalue(), json.loads(state_file.read_text(encoding="utf-8"))
 
 
@@ -4525,6 +4527,32 @@ def test_queue_lifecycle_survives_filters_event_limit_restart_and_ack(tmp_path, 
     assert "ENQUEUED" not in output and "DEQUEUED" not in output
     rc, output, _ = _ci_cycle(module, path, [state], delivery="3", extra_args=options)
     assert rc == 124 and output == ""
+
+
+@pytest.mark.parametrize("terminal", ["closed", "merged"])
+def test_done_replays_terminal_report_until_delivery_then_retires_quietly(tmp_path, terminal):
+    module = _load_module()
+    path = tmp_path / "ci.json"
+    pending = _ci_run(status="in_progress", conclusion=None)
+    _seed_ci_state(module, path, pending)
+    state = _ci_state(pending)
+    state["pull_request"]["state"] = "closed"
+    if terminal == "merged":
+        state["pull_request"]["merged_at"] = "2026-12-23T12:13:07Z"
+        state["merge_queue_events"] = [_queue_event(
+            "MergedEvent", "merge-3", mergeRefName="master", commit={"oid": "b" * 40},
+        )]
+    options = ("--coalesce-success", "--actionable-only")
+    with patch.dict("os.environ", {"AVIBE_WATCH_DONE_EXIT_CODE": "65"}):
+        rc, output, payload = _ci_cycle(module, path, [state], extra_args=options)
+        assert rc == 65 and f"open -> {terminal}" in output
+        if terminal == "merged":
+            assert "MERGED into master" in output and "b" * 40 in output
+        # Crash after waiter exit but before the outbox+retirement transaction.
+        replay = _ci_cycle(module, path, [state], extra_args=options)
+        assert replay == (65, output, payload)
+        # A deliberate resume after delivery must not announce the same merge twice.
+        assert _ci_cycle(module, path, [state], delivery="2", extra_args=options)[:2] == (65, "")
 
 
 def test_fresh_seed_adopts_queue_history_and_missing_token_retains_it(tmp_path):
@@ -4990,6 +5018,50 @@ def test_the_review_summary_state_is_a_pass_only_for_the_head_with_every_review_
     assert ("CI + Codex review success candidate" in output) is passes
     if passes:
         assert rc == 0
+
+
+@pytest.mark.parametrize("notify", [False, True])
+def test_actionable_coalescing_follows_pushes_and_resolutions_without_losing_findings(tmp_path, notify):
+    module = _load_module()
+    path = tmp_path / "ci.json"
+    pending = _ci_run(head=COALESCED_HEAD, status="in_progress", conclusion=None)
+    _seed_ci_state(module, path, pending, head=COALESCED_HEAD)
+    options = ("--coalesce-success", "--actionable-only") + (("--notify-head",) if notify else ())
+
+    def cycle(state, delivery):
+        return _ci_cycle(module, path, [state], delivery=str(delivery), extra_args=options)
+
+    thread = {"id": "T", "isResolved": False}
+    opened = _success_state(pending, review_threads=[thread])
+    assert "absent -> unresolved" in cycle(opened, 1)[1]
+    head = "b" * 40
+    moved = _success_state(_ci_run(head=head, status="in_progress", conclusion=None), head=head,
+                           review_threads=[dict(thread, isResolved=True)])
+    rc, output, cursor = cycle(moved, 2)
+    if notify:
+        assert rc == 0 and "pr_head" in output and "review_thread" not in output
+    else:
+        assert (rc, output) == (124, "")
+        assert cursor["head_sha"] == head and cursor["review_thread_states"] == {"T": True}
+    assert "resolved -> unresolved" in cycle({**moved, "review_threads": [thread]}, 3)[1]
+    assert cycle(moved, 4)[:2] == (124, "")
+    new = _success_state(pending, review_threads=moved["review_threads"], review_comments=[_review_comment(501)])
+    assert "review_comment #501" in cycle(new, 5)[1]
+    if not notify:
+        assert "pr_snapshot changed" in cycle(moved, 6)[1]  # concurrent comment deletion
+
+
+def test_quiet_last_resolution_can_complete_the_success_pair(tmp_path):
+    module = _load_module()
+    path = tmp_path / "ci.json"
+    green = _ci_run(head=COALESCED_HEAD)
+    _seed_ci_state(module, path, green, head=COALESCED_HEAD)
+    options = ("--coalesce-success", "--actionable-only")
+    state = _success_state(green, clean=True, review_threads=[{"id": "T", "isResolved": False}])
+    assert "absent -> unresolved" in _ci_cycle(module, path, [state], extra_args=options)[1]
+    state["review_threads"][0]["isResolved"] = True
+    rc, output, _ = _ci_cycle(module, path, [state], delivery="2", extra_args=options)
+    assert rc == 0 and "success candidate" in output and "review_thread" not in output
 
 
 def test_coalescing_resets_old_head_evidence_without_mixing_ci(tmp_path):

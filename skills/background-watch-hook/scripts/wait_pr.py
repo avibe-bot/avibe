@@ -1331,6 +1331,7 @@ def _render_activity(
     ignored_authors: set[str] | None = None,
     ignore_patterns: list[re.Pattern[str]] | None = None,
     coalesce_success: bool = False,
+    notify_head: bool = False,
 ) -> tuple[str | None, int, int, int, int, str]:
     ignored_authors = ignored_authors or set()
     ignore_patterns = ignore_patterns or []
@@ -1402,6 +1403,20 @@ def _render_activity(
     next_issue_comment_cursor = max(issue_comment_cursor, max_id(state["issue_comments"]))
     next_reaction_cursor = max(reaction_cursor, max_id(state["reactions"]))
     next_pr_status = current_pr_status
+
+    if coalesce_success and actionable_only:
+        # Mask only these deltas in the wake comparison. The caller adopts
+        # the unmodified observation even on quiet polls. Deletions, including
+        # a disappearing thread, must still reach the snapshot fallback.
+        resolved = {key: True for key, old, new in thread_changes if old is False and new is True}
+        thread_changes = [change for change in thread_changes if change[0] not in resolved]
+        if snapshot is not None and resolved:
+            snapshot = {**snapshot, "review_threads": {**snapshot.get("review_threads", {}), **resolved}}
+        if has_head_event and not notify_head:
+            has_head_event = False
+            if snapshot is not None:
+                pr = {**snapshot.get("pull_request", {}), "head_sha": current_head_sha}
+                snapshot = {**snapshot, "pull_request": pr}
 
     if coalesce_success:
         def quiet(item: dict[str, Any]) -> bool:
@@ -1621,6 +1636,8 @@ def _watch_identity(
             material_fields["ci_sha"] = legacy_ci_sha
     if args.coalesce_success:
         material_fields["coalesce_success"] = True
+        if args.actionable_only and args.notify_head:
+            material_fields["notify_head"] = True
     # Only a non-default stall window is material, so watches seeded before the stall
     # report existed keep their identity.
     if getattr(args, "review_stall_minutes", DEFAULT_REVIEW_STALL_MINUTES) != DEFAULT_REVIEW_STALL_MINUTES:
@@ -2583,6 +2600,7 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Include reviews and comments authored by the current authenticated GitHub user",
     )
+    parser.add_argument("--notify-head", action="store_true")
     parser.add_argument(
         "--actionable-only",
         action="store_true",
@@ -2715,6 +2733,19 @@ def main() -> int:
     watch_id = _managed_watch_id()
     delivery_stamp = _last_delivery()
     two_phase = watch_id is not None
+
+    can_retire = (
+        two_phase and args.coalesce_success and args.actionable_only
+        and os.getenv("AVIBE_WATCH_DONE_EXIT_CODE") == "65"
+    )
+
+    def finish(status: str | None) -> int:
+        # Standalone, once and older supervisors retain the event-only protocol.
+        if can_retire and status in ACTIONABLE_PR_STATUSES:
+            print("avibe-watch: done", file=sys.stderr)
+            return 65
+        return 0
+
     if args.seed_state and two_phase:
         print("--seed-state is a pre-watch command and cannot run as a managed watch", file=sys.stderr)
         return 2
@@ -2740,7 +2771,7 @@ def main() -> int:
             file=sys.stderr,
         )
         _deliver(replay_output)
-        return 0
+        return finish(saved[STAGED_KEY]["cursors"].get("pr_status"))
     token = get_token()
     if token is None and not args.allow_unauthenticated:
         print(
@@ -2893,7 +2924,7 @@ def main() -> int:
     )
     if replay_output is not None:
         _deliver(replay_output)
-        return 0
+        return finish(saved[STAGED_KEY]["cursors"].get("pr_status"))
 
     resume_cursors = {key: _saved_int(saved, key) for key in STATE_CURSOR_KEYS}
     resumed = not args.catch_up and all(value is not None for value in resume_cursors.values())
@@ -3197,6 +3228,7 @@ def main() -> int:
                 actionable_only=args.actionable_only,
                 ignored_authors=ignored_authors,
                 ignore_patterns=ignore_patterns,
+                notify_head=args.notify_head,
                 coalesce_success=args.coalesce_success and not (args.catch_up or explicit_replay),
             )
             return PRReport(activity[0], activity[1:], state)
@@ -3610,6 +3642,8 @@ def main() -> int:
             if args.seed_state:
                 print(f"Seeded GitHub PR baseline in {args.state_file}", file=sys.stderr)
                 return 0
+            if done := finish(pr_status):
+                return done
         else:
             _write_cursor_output(
                 args.cursor_output,
@@ -3620,7 +3654,7 @@ def main() -> int:
                 pr_status=pr_status,
             )
             _report_pr(initial_output, pre_event_fields)
-            return 0
+            return finish(pr_status)
     else:
         pr_cursor = since_pr_id if since_pr_id is not None else (0 if args.catch_up else max_id(state["pull_requests"]))
         print(
@@ -3776,6 +3810,8 @@ def main() -> int:
                 # Nothing is being reported, so there is no delivery to wait for.
                 _persist_pr_state()
                 tracked_head_sha = observed_head_sha
+                if done := finish(pr_status):
+                    return done
                 continue
 
             _write_cursor_output(
@@ -3803,7 +3839,7 @@ def main() -> int:
 
         print(cache.summary(), file=sys.stderr)
         report(output)
-        return 0
+        return finish(pr_status) if args.pr is not None else 0
 
 
 def run_cli() -> int:
