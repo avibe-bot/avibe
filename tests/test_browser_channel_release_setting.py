@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+import sys
 from unittest.mock import Mock
 
 from fastapi.testclient import TestClient
@@ -11,7 +12,7 @@ import pytest
 from config import V2Config, paths
 from core import device_channel_release, internal_server
 from tests.ui_server_test_helpers import csrf_headers
-from vibe import ui_server
+from vibe import cli, ui_server
 from vibe.ui_browser_account_channel import CONNECTION_PATH, EXTENSION_ORIGINS_ENV
 from vibe.ui_browser_channel_routes import SOCKET_PATH, TICKET_PATH
 
@@ -51,6 +52,9 @@ def test_legacy_config_default_and_local_owner_restart_boundary():
     assert client.put(SETTING, json={"enabled": True}, headers=csrf).get_json() == {"enabled": True}
     assert V2Config.load().runtime.browser_account_channel_enabled is True
     assert client.get(SETTING).get_json() == {"enabled": True}
+    assert "browser_account_channel_enabled" not in client.get("/api/config").get_json()["runtime"]
+    assert client.post("/api/config", json={"show_duration": False}, headers=csrf).status_code == 200
+    assert V2Config.load().runtime.browser_account_channel_enabled is True
     assert client.get(CONNECTION_PATH).status_code == 404
     assert not device_channel_release.browser_channel_enabled()
 
@@ -76,6 +80,20 @@ def test_legacy_config_default_and_local_owner_restart_boundary():
     assert device_channel_release.browser_account_channel_enabled()
     device_channel_release.configure_browser_channel_at_startup()
     assert not device_channel_release.browser_account_channel_enabled()
+
+
+def test_tab_help_follows_the_saved_owner_setting(monkeypatch, capsys):
+    config = V2Config.default()
+    monkeypatch.setattr(cli, "cache_running_vibe_path", lambda: None)
+    monkeypatch.setattr(sys, "argv", ["vibe", "device", "tab", "--help"])
+    for enabled in (False, True):
+        config.runtime.browser_account_channel_enabled = enabled
+        config.save()
+        with pytest.raises(SystemExit) as result:
+            cli.main()
+        output = capsys.readouterr()
+        assert result.value.code == (0 if enabled else 2)
+        assert ("snapshot" in output.out) == enabled
 
 
 @pytest.mark.parametrize("bad_input", ["missing", "malformed_json", "invalid_type", "unreadable"])

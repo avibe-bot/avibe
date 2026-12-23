@@ -5926,8 +5926,6 @@ def _config_payload_for_context(config: Any, authorization_context: Any) -> dict
 def _filter_client_config(result, authorization_context):
     from vibe import api
 
-    if authorization_context is None or not authorization_context.can_change_owner_machine_settings:
-        result.get("runtime", {}).pop("browser_account_channel_enabled", None)
     if authorization_context is None or authorization_context.can_manage_instance:
         if authorization_context is None or not authorization_context.is_instance_owner:
             for key in ("direct", "public_relay_trial"):

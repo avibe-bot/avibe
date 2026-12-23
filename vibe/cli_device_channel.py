@@ -1012,7 +1012,7 @@ _LIST_EPILOG = _text(
 )
 
 
-def add_device_parser(subparsers) -> None:
+def add_device_parser(subparsers, *, account_browser: bool = False) -> None:
     root = subparsers.add_parser(
         "device",
         help="Linked devices: alarm, reminder, health (voicebox: optional voice hardware)",
@@ -1023,8 +1023,7 @@ def add_device_parser(subparsers) -> None:
     )
     from core import device_channel_release
 
-    account_browser = (device_channel_release.browser_account_channel_enabled()
-                       or device_channel_release.configured_browser_account_channel())
+    account_browser = account_browser or device_channel_release.browser_account_channel_enabled()
     browser = device_channel_release.SHIPS_BROWSER_CONNECTION or account_browser
     names = ("list", *(capability.name for capability in CAPABILITIES), "request")
     if browser:
@@ -1398,10 +1397,11 @@ def route(argv: list[str]) -> str:
 
 
 def print_device_help() -> None:
+    from core.device_channel_release import configured_browser_account_channel
     from vibe.cli import VibeArgumentParser
 
     root = VibeArgumentParser(prog="vibe")
     subparsers = root.add_subparsers(dest="command")
-    add_device_parser(subparsers)
+    add_device_parser(subparsers, account_browser=configured_browser_account_channel())
     subparsers.choices["device"].print_help()
     print("\n" + VOICE_LINE)

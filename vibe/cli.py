@@ -16197,7 +16197,7 @@ def _add_message_args(group, description: str) -> None:
     )
 
 
-def build_parser():
+def build_parser(*, account_browser: bool = False):
     parser = VibeArgumentParser(prog="vibe")
     subparsers = parser.add_subparsers(dest="command")
     from vibe.cli_device_channel import add_device_parser
@@ -16206,7 +16206,7 @@ def build_parser():
     from vibe.topic_cli import add_topic_parser
 
     add_topic_parser(subparsers)
-    add_device_parser(subparsers)
+    add_device_parser(subparsers, account_browser=account_browser)
     add_mail_parser(subparsers)
     add_room_parser(subparsers)
     # ``vibe mcp`` is dispatched from raw argv in ``main`` (server and tool names
@@ -19413,7 +19413,12 @@ def main():
             sys.exit(0)
         voice_device = where == "voice"
     if not (argv and (argv[0] in (*_INTERNAL_ACTIVATION_COMMANDS, "mcp", "mcp-add", "mcp-discover") or voice_device)):
-        parser = build_parser()
+        account_browser = False
+        if argv[:2] == ["device", "tab"]:
+            from core.device_channel_release import configured_browser_account_channel
+
+            account_browser = configured_browser_account_channel()
+        parser = build_parser(account_browser=account_browser)
         args = parser.parse_args()
         if args.command == "version":
             sys.exit(cmd_version(args))
