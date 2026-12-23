@@ -332,6 +332,45 @@ describe("a Bot's queue strip", () => {
   });
 });
 
+// Hide details hides what the Bot was sent, never that it is stuck: a held input waits for a person,
+// and a person's own message sent after it can wait behind it (both are P1, first in, first out).
+describe('a held Harness input a Bot conversation hides', () => {
+  const heldInput = { ...watchResult, requires_explicit_retry: true, retry_reason: 'model_supply_refusal' } as WorkbenchMessage;
+
+  beforeEach(() => {
+    mocks.bot = bot(true);
+  });
+
+  it('still says why it is stuck and offers Send now, without its text', async () => {
+    mount([heldInput]);
+
+    await screen.findByText(/chat\.queue\.waitingForModel/);
+    expect(screen.getByText('chat.queue.retryHintNoModel')).toBeTruthy();
+    expect(screen.queryByText('[Harness: watch result]')).toBeNull();
+    expect(document.querySelector('[data-queue-batch]')).toBeNull();
+    act(() => screen.getByRole('button', { name: 'chat.queue.sendNow' }).click());
+    expect(mocks.api.sendQueuedNow).toHaveBeenCalledWith(SESSION, 'q2');
+  });
+
+  it('is what the message behind it waits for, not a busy Bot', async () => {
+    mount([heldInput, mine]);
+
+    await screen.findByText('my next step');
+    expect(screen.getByText(/chat\.queue\.waitingForModel/)).toBeTruthy();
+    expect(screen.queryByText('bots.conversation.notDeliveredHint')).toBeNull();
+    expect(screen.queryByText('[Harness: watch result]')).toBeNull();
+  });
+
+  // The server lists the head first. A person's message ahead of the hold only waits for this Turn.
+  it('explains nothing about a message ahead of it', async () => {
+    mount([mine, heldInput]);
+
+    await screen.findByText('my next step');
+    expect(screen.getByText('bots.conversation.notDeliveredHint')).toBeTruthy();
+    expect(screen.queryByText(/chat\.queue\.waitingForModel/)).toBeNull();
+  });
+});
+
 // A Retry press's input draws no row: the notice's button says "Retried". In the strip it is drawn
 // only while held, when it is what carries the hold's reason and the way out. Hide details is off,
 // so every other Harness input is drawn here.

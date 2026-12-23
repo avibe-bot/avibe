@@ -98,7 +98,7 @@ message reads derive the same action state from durable storage.
 
 The Web notification renderer uses the existing design-system Button with
 localized labels (`重试` / `Retry`, `已重试` / `Retried`). The input a press admits draws
-no row of its own in the transcript, so that settled button is the only sign of the press. It exposes
+no row of its own in the transcript; the queue strip shows it only while it is held. It exposes
 no action on read-only Sessions and cannot invoke a retry twice while submitting.
 This first change targets the external Web conversation surface. Native backend
 adapters retain the shared admission path and literal `continue` behavior;
