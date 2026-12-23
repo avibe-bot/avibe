@@ -486,8 +486,10 @@ describe('MailExperimentRow — Make a new key', () => {
     );
     expect(screen.getAllByText('Nothing was changed. Try again later.')).toHaveLength(1);
 
-    // Clicking "Make a new key" (owner acts) clears the previous unchanged notice.
-    fireEvent.click(rowBtn);
+    // Clicking the fresh "Make a new key" button (owner acts; old button unmounted on seen change)
+    // clears the previous unchanged notice.
+    expect(rowBtn.isConnected).toBe(false);
+    fireEvent.click(screen.getByRole('button', { name: 'Make a new key' }));
     await waitFor(() => expect(screen.queryByText('Nothing was changed. Try again later.')).toBeNull());
     fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Cancel' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
@@ -571,5 +573,91 @@ describe('MailExperimentRow — Make a new key', () => {
     mailbox = makeState({ enabled: true, line: 'key_gone', seen: 's1', working: true });
     emitMailStateUpdated();
     await waitFor(() => expect(screen.queryByText("Avibe didn't answer. Look here again in a moment.")).toBeNull());
+  });
+
+  it.each([
+    { label: '502 gateway HTML', response: () => new Response('<html>502 Bad Gateway</html>', { status: 502 }) },
+    { label: '504 gateway HTML', response: () => new Response('<html>504 Timeout</html>', { status: 504 }) },
+    { label: '524 Cloudflare timeout', response: () => new Response('<html>524</html>', { status: 524 }) },
+    { label: '530 Cloudflare tunnel error', response: () => new Response('<html>530</html>', { status: 530 }) },
+    { label: '503 gateway without error field', response: () => json({ error_code: 5030 }, 503) },
+    { label: '202 foreign HTML page', response: () => new Response('<html>Login</html>', { status: 202 }) },
+    { label: '409 non-JSON gateway body', response: () => new Response('Conflict', { status: 409 }) },
+  ])('treats $label from POST /new-key as Avibe not answering and re-reads state', async ({ response }) => {
+    stubSiblingRoutes((path, init) => {
+      if (path === MAILBOX_PATH) return json(makeState({ enabled: true, line: 'key_gone', seen: 's1', working: false }));
+      if (path === NEW_KEY_PATH && init?.method === 'POST') return response();
+      return json({}, 404);
+    });
+    await renderExperimental({ lng: 'en' });
+    fireEvent.click(await screen.findByRole('button', { name: 'Make a new key' }));
+    const readsBefore = apiFetch.mock.calls.filter(([p]) => p === MAILBOX_PATH).length;
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Make a new key' }));
+    await screen.findByText("Avibe didn't answer. Look here again in a moment.");
+    await waitFor(() =>
+      expect(apiFetch.mock.calls.filter(([p]) => p === MAILBOX_PATH).length).toBeGreaterThan(readsBefore),
+    );
+  });
+
+  it('unmounts the Make a new key button when the line or seen changes while pressed (mouse, touch, Space)', async () => {
+    let mailbox = makeState({ enabled: true, line: 'key_gone', seen: 'seen-A', working: false });
+    stubSiblingRoutes(() => json(mailbox));
+    await renderExperimental({ lng: 'en' });
+
+    // Mouse / pointer press while on seen-A, then seen changes to seen-B before release.
+    const btn1 = await screen.findByRole('button', { name: 'Make a new key' });
+    fireEvent.mouseDown(btn1);
+    fireEvent.pointerDown(btn1);
+    mailbox = makeState({ enabled: true, line: 'letters_left', seen: 'seen-B', working: false });
+    emitMailStateUpdated();
+    await waitFor(() => expect(btn1.isConnected).toBe(false));
+    fireEvent.mouseUp(btn1);
+    fireEvent.pointerUp(btn1);
+    expect(screen.queryByRole('dialog')).toBeNull();
+
+    // Space key held down while on letters_left/seen-B, then seen changes to seen-C before keyUp.
+    const btn2 = await screen.findByRole('button', { name: 'Make a new key' });
+    btn2.focus();
+    fireEvent.keyDown(btn2, { key: ' ', code: 'Space' });
+    mailbox = makeState({ enabled: true, line: 'key_gone', seen: 'seen-C', working: false });
+    emitMailStateUpdated();
+    await waitFor(() => expect(btn2.isConnected).toBe(false));
+    fireEvent.keyUp(btn2, { key: ' ', code: 'Space' });
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('rejects a foreign 200 HTML/JSON page on GET without showing the switch as settled off', async () => {
+    stubSiblingRoutes((path) => {
+      if (path === MAILBOX_PATH) return new Response('<html><body>Sign in</body></html>', { status: 200 });
+      return json({}, 404);
+    });
+    await renderExperimental({ lng: 'en' });
+    await screen.findByText("Couldn't load the mail setting. Try again.");
+    const toggle = screen.getByRole('switch', { name: 'Letters between Bots' }) as HTMLButtonElement;
+    // Switch remains disabled (unloaded) rather than presenting an interactive "off" state.
+    expect(toggle.disabled).toBe(true);
+  });
+
+  it('preserves enabled state when a later GET returns a foreign 200 page', async () => {
+    let calls = 0;
+    stubSiblingRoutes((path) => {
+      if (path === MAILBOX_PATH) {
+        calls += 1;
+        return calls === 1
+          ? json(makeState({ enabled: true, line: 'pair' }))
+          : new Response('<html><body>Proxy login</body></html>', { status: 200 });
+      }
+      return json({}, 404);
+    });
+    await renderExperimental({ lng: 'en' });
+    const toggle = screen.getByRole('switch', { name: 'Letters between Bots' }) as HTMLButtonElement;
+    await waitFor(() => expect(toggle.getAttribute('aria-checked')).toBe('true'));
+
+    emitMailStateUpdated();
+    await waitFor(() => expect(calls).toBeGreaterThanOrEqual(2));
+    // Must not flip to off on a foreign 200 page.
+    expect(toggle.getAttribute('aria-checked')).toBe('true');
+    expect(screen.getByText('Pair this Avibe to exchange letters with other Avibes.')).toBeTruthy();
   });
 });

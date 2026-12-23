@@ -28,6 +28,18 @@ export type MailNewKeyOutcome =
   | { kind: 'conflict' }
   | { kind: 'later' };
 
+/** A gateway status (Cloudflare edge, reverse proxy) where Avibe itself did not answer. */
+export const isGatewayStatus = (status: number): boolean =>
+  (status >= 502 && status <= 504) || (status >= 520 && status <= 530);
+
+/** Raised when the request left and Avibe itself did not return a valid answer (outcome unknown). */
+export class MailOwnStateLostAnswerError extends Error {
+  constructor() {
+    super('lost_answer');
+    this.name = 'MailOwnStateLostAnswerError';
+  }
+}
+
 export class MailOwnStateApiError extends Error {
   readonly status: number;
   readonly code: string;
@@ -56,15 +68,23 @@ const KNOWN_LINES = new Set<string>([
 
 type RawObject = Record<string, unknown>;
 
-function parseMailOwnState(payload: RawObject | null, status: number): MailOwnState {
-  if (!payload || typeof payload.enabled !== 'boolean') {
-    throw new MailOwnStateApiError('invalid_payload', status);
+function parseMailOwnState(payload: RawObject | null): MailOwnState {
+  // Require our exact contract fields (`enabled`, `line`, `working`) so a foreign 200
+  // (HTML login/proxy page or unrelated JSON object) is never mistaken for switch=off.
+  if (
+    !payload
+    || typeof payload.enabled !== 'boolean'
+    || !('line' in payload)
+    || (payload.line !== null && typeof payload.line !== 'string')
+    || typeof payload.working !== 'boolean'
+  ) {
+    throw new MailOwnStateLostAnswerError();
   }
   const rawLine = payload.line;
   const line: MailOwnStateLine | null =
     typeof rawLine === 'string' && KNOWN_LINES.has(rawLine) ? (rawLine as MailOwnStateLine) : null;
   const seen = typeof payload.seen === 'string' && payload.seen.length > 0 ? payload.seen : null;
-  const working = payload.working === true;
+  const working = payload.working;
   const result: MailOwnStateResult = payload.result === 'unchanged' ? 'unchanged' : null;
   return {
     enabled: payload.enabled,
@@ -77,7 +97,7 @@ function parseMailOwnState(payload: RawObject | null, status: number): MailOwnSt
 
 async function readJson(response: Response): Promise<RawObject | null> {
   const parsed: unknown = await response.json().catch(() => null);
-  return parsed && typeof parsed === 'object' ? (parsed as RawObject) : null;
+  return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as RawObject) : null;
 }
 
 function errorCodeOf(payload: RawObject | null, status: number): string {
@@ -86,6 +106,13 @@ function errorCodeOf(payload: RawObject | null, status: number): string {
   if (status === 403) return 'not_owner';
   if (status === 409) return 'conflict';
   return 'unavailable';
+}
+
+function isGatewayWithoutInstanceError(status: number, payload: RawObject | null): boolean {
+  if (!isGatewayStatus(status)) return false;
+  // Instance refusals carry a string `error` or `code` (e.g. 503 {"error": "later"});
+  // Cloudflare HTML or numeric error_code JSON has neither -> Avibe itself did not answer.
+  return typeof payload?.error !== 'string' && typeof payload?.code !== 'string';
 }
 
 /**
@@ -107,9 +134,12 @@ export const mailOwnStateApi = {
     const response = await apiFetch(MAILBOX_SETTING_PATH, { signal });
     const payload = await readJson(response);
     if (!response.ok) {
+      if (isGatewayWithoutInstanceError(response.status, payload)) {
+        throw new MailOwnStateLostAnswerError();
+      }
       throw new MailOwnStateApiError(errorCodeOf(payload, response.status), response.status);
     }
-    return parseMailOwnState(payload, response.status);
+    return parseMailOwnState(payload);
   },
 
   setEnabled: async (enabled: boolean): Promise<MailOwnState> => {
@@ -120,9 +150,12 @@ export const mailOwnStateApi = {
     });
     const payload = await readJson(response);
     if (!response.ok) {
+      if (isGatewayWithoutInstanceError(response.status, payload)) {
+        throw new MailOwnStateLostAnswerError();
+      }
       throw new MailOwnStateApiError(errorCodeOf(payload, response.status), response.status);
     }
-    return parseMailOwnState(payload, response.status);
+    return parseMailOwnState(payload);
   },
 
   requestNewKey: async (seen: string): Promise<MailNewKeyOutcome> => {
@@ -132,9 +165,20 @@ export const mailOwnStateApi = {
       body: JSON.stringify({ seen }),
     });
     const payload = await readJson(response);
-    if (response.status === 202) return { kind: 'accepted' };
-    if (response.status === 409) return { kind: 'conflict' };
-    if (response.status === 503 && payload?.error === 'later') return { kind: 'later' };
+    if (response.status === 202) {
+      if (!payload) throw new MailOwnStateLostAnswerError();
+      return { kind: 'accepted' };
+    }
+    if (response.status === 409) {
+      if (!payload) throw new MailOwnStateLostAnswerError();
+      return { kind: 'conflict' };
+    }
+    if (response.status === 503 && payload?.error === 'later') {
+      return { kind: 'later' };
+    }
+    if (isGatewayWithoutInstanceError(response.status, payload)) {
+      throw new MailOwnStateLostAnswerError();
+    }
     throw new MailOwnStateApiError(errorCodeOf(payload, response.status), response.status);
   },
 

@@ -23,6 +23,7 @@ import { ToggleSwitch } from '../SettingsPrimitives';
 import {
   isLoopbackPageHost,
   MailOwnStateApiError,
+  MailOwnStateLostAnswerError,
   mailOwnStateApi,
   type MailOwnState,
   type MailOwnStateLine,
@@ -41,6 +42,7 @@ interface ConfirmSnapshot {
 type FeedbackNotice =
   | { kind: 'load_failed' }
   | { kind: 'save_failed' }
+  | { kind: 'save_no_response' }
   | { kind: 'unchanged' }
   | { kind: 'new_key_conflict' }
   | { kind: 'new_key_later' }
@@ -158,7 +160,7 @@ export function useMailOwnState(owner: boolean): MailOwnStateController {
     }
     setFeedback((prev) => {
       if (!next.enabled) {
-        return prev?.kind === 'save_failed' ? prev : null;
+        return prev?.kind === 'save_failed' || prev?.kind === 'save_no_response' ? prev : null;
       }
       if (next.result === 'unchanged') {
         return { kind: 'unchanged' };
@@ -319,9 +321,16 @@ export function useMailOwnState(owner: boolean): MailOwnStateController {
         // this PUT cannot overwrite the canonical PUT response.
         readSeqRef.current += 1;
         applyState(next);
-      } catch {
+      } catch (err: unknown) {
         if (liveRef.current) {
-          setFeedback({ kind: 'save_failed' });
+          const receivedInstanceError =
+            err instanceof MailOwnStateApiError && !(err instanceof MailOwnStateLostAnswerError) && err.status > 0;
+          if (receivedInstanceError) {
+            setFeedback({ kind: 'save_failed' });
+          } else {
+            setFeedback({ kind: 'save_no_response' });
+            void refresh();
+          }
         }
       } finally {
         pendingMutationsRef.current -= 1;
@@ -408,10 +417,12 @@ export function useMailOwnState(owner: boolean): MailOwnStateController {
       }
     } catch (err: unknown) {
       if (liveRef.current) {
-        // An HTTP error response proves the new key was not started; a lost connection
-        // (no HTTP response) may still have delivered the click, so say Avibe didn't answer and re-read.
-        const receivedHttpError = err instanceof MailOwnStateApiError && err.status > 0;
-        if (receivedHttpError) {
+        // An instance HTTP error response proves the new key was not started; a lost connection,
+        // gateway error (502-504/520-530 without instance error), or unreadable body may still
+        // have delivered the click, so say Avibe didn't answer and re-read.
+        const receivedInstanceError =
+          err instanceof MailOwnStateApiError && !(err instanceof MailOwnStateLostAnswerError) && err.status > 0;
+        if (receivedInstanceError) {
           setFeedback({ kind: 'new_key_failed' });
         } else {
           setFeedback({ kind: 'new_key_no_response' });
@@ -443,6 +454,9 @@ export function useMailOwnState(owner: boolean): MailOwnStateController {
         break;
       case 'save_failed':
         resolvedFeedback = { kind: feedback.kind, text: t('settings.experimental.mail.errors.saveFailed'), detail: null };
+        break;
+      case 'save_no_response':
+        resolvedFeedback = { kind: feedback.kind, text: t('settings.experimental.mail.errors.noResponse'), detail: null };
         break;
       case 'unchanged':
         resolvedFeedback = { kind: feedback.kind, text: t('settings.experimental.mail.errors.unchanged'), detail: null };
@@ -511,6 +525,9 @@ export const MailExperimentRow: React.FC<{ controller: MailOwnStateController }>
   if (!owner) return null;
 
   const activeLine = state?.enabled === true ? state.line : null;
+  // Key the action block on line + seen so if the cause or `seen` changes while a pointer
+  // or keyboard press is held down, the old button unmounts and cannot activate the next state.
+  const actionBlockKey = activeLine ? `${activeLine}:${state?.seen ?? ''}` : '';
 
   let actionButton: React.ReactNode = null;
   if (activeLine === 'pair') {
@@ -589,7 +606,11 @@ export const MailExperimentRow: React.FC<{ controller: MailOwnStateController }>
         />
       </div>
       {activeLine ? (
-        <div data-mail-block={activeLine} className="flex flex-col gap-2 pl-12 md:flex-row md:items-center md:gap-4">
+        <div
+          key={actionBlockKey}
+          data-mail-block={activeLine}
+          className="flex flex-col gap-2 pl-12 md:flex-row md:items-center md:gap-4"
+        >
           <span className="min-w-0 flex-1 text-xs leading-relaxed text-foreground">
             {t(lineTextKey(activeLine, allowRunning))}
           </span>
