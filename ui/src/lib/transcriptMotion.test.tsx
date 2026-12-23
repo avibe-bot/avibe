@@ -805,4 +805,113 @@ describe('transcriptMotion clip-path disclosures', () => {
       'translateY(0px)',
     ]);
   });
+
+  it('clears will-change: transform and inline transform on the column when a swap glide takes over an ordinary glide and finishes', async () => {
+    vi.stubGlobal('CSS', { escape: (s: string) => s });
+    try {
+      const pendingLiveRevs = new Map<string, number>();
+
+      function GlideTakeoverHarness({
+        hasReply,
+        replyRev,
+        rowTop,
+        replyHeight,
+      }: {
+        hasReply: boolean;
+        replyRev: number;
+        rowTop: number;
+        replyHeight: number;
+      }) {
+        const scrollRef = useRef<HTMLDivElement>(null);
+        const columnRef = useRef<HTMLDivElement>(null);
+        const pinnedRef = useRef(true);
+        const motion = useTranscriptMotion({
+          scrollRef,
+          columnRef,
+          pinnedRef,
+          sessionId: 's-glide-takeover',
+          reviseLatestEnabled: true,
+          getPendingLiveRevisions: () => pendingLiveRevs,
+        });
+        useLayoutEffect(() => {
+          const scroller = scrollRef.current;
+          const column = columnRef.current;
+          if (!scroller || !column) return;
+          Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 600 });
+          scroller.getBoundingClientRect = () => rect(0, 600);
+          column.getBoundingClientRect = () => rect(0, 600);
+          const m0 = column.querySelector<HTMLElement>('[data-message-id="m0"]');
+          if (m0) m0.getBoundingClientRect = () => rect(rowTop, 80);
+          const m1 = column.querySelector<HTMLElement>('[data-message-id="m1"]');
+          if (m1) {
+            m1.getBoundingClientRect = () => rect(rowTop + 90, replyHeight);
+            const bubble = m1.querySelector<HTMLElement>('[data-message-bubble]');
+            if (bubble) bubble.getBoundingClientRect = () => rect(rowTop + 90, replyHeight, 300);
+            const block = m1.querySelector<HTMLElement>('[data-rev-block-key]');
+            if (block) block.getBoundingClientRect = () => rect(rowTop + 100, replyHeight - 20, 280);
+          }
+          motion.afterCommit(
+            () => true,
+            false,
+            (id, rev) => pendingLiveRevs.get(id) === rev,
+          );
+        });
+        return (
+          <div ref={scrollRef}>
+            <div ref={columnRef} data-testid="col">
+              <BeforeCommit onBefore={motion.capture} />
+              <div data-message-id="m0">Previous</div>
+              {hasReply ? (
+                <div data-message-id="m1" data-message-revision={replyRev}>
+                  <div data-message-bubble="">
+                    <div className="vr-markdown">
+                      <p data-rev-block-key={replyRev === 1 ? 'rb-0' : 'rb-1'}>
+                        {replyRev === 1 ? 'v1' : 'v2 taller'}
+                      </p>
+                    </div>
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          </div>
+        );
+      }
+
+      const { container, rerender } = render(
+        <GlideTakeoverHarness hasReply={false} replyRev={1} rowTop={420} replyHeight={80} />,
+      );
+      const column = container.querySelector<HTMLElement>('[data-testid="col"]')!;
+      records.length = 0;
+
+      // 1. Live reply arrives -> starts an ordinary glide setting `will-change: transform`.
+      rerender(<GlideTakeoverHarness hasReply replyRev={1} rowTop={330} replyHeight={80} />);
+      const ordinaryGlide = records.find((r) => r.animation.id === 'transcript-glide');
+      expect(ordinaryGlide).toBeDefined();
+      expect(column.style.willChange).toBe('transform');
+
+      // 2. While that ordinary glide is still running, a live rewrite swap takes over the column glide.
+      records.length = 0;
+      pendingLiveRevs.set('m1', 2);
+      rerender(<GlideTakeoverHarness hasReply replyRev={2} rowTop={270} replyHeight={140} />);
+      pendingLiveRevs.clear();
+
+      expect(ordinaryGlide!.animation.playState).toBe('idle');
+      expect(column.style.willChange).toBe('');
+      const swapGlide = records.find((r) => r.animation.id === 'transcript-glide');
+      expect(swapGlide).toBeDefined();
+      expect(swapGlide!.keyframes.some((frame) => '--transcript-rewrite-y' in frame)).toBe(true);
+      expect(column.style.transform).toBe('translateY(var(--transcript-rewrite-y, 0px))');
+
+      // 3. Swap glide finishes -> nothing left on the column (`will-change` and `transform` both empty).
+      swapGlide!.animation.finish();
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(column.style.willChange).toBe('');
+      expect(column.style.transform).toBe('');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

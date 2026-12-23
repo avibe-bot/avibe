@@ -243,6 +243,7 @@ function glide(
   const running = column.getAnimations().find((animation) => animation.id === GLIDE);
   const from = dy + (running ? glideOffset(column) : 0);
   running?.cancel();
+  if (running) column.style.willChange = '';
   if (running && rewriteYAnimOf.get(column) === running) {
     rewriteYAnimOf.delete(column);
     column.style.transform = '';
