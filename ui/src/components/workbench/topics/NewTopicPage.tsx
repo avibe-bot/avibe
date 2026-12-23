@@ -2,7 +2,7 @@ import * as React from 'react';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { Link, Navigate, useNavigate, useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { ArrowLeft, MessageSquare, X } from 'lucide-react';
+import { ArrowLeft, Loader2, MessageSquare, X } from 'lucide-react';
 import clsx from 'clsx';
 
 import { Button } from '@/components/ui/button';
@@ -12,7 +12,7 @@ import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext
 import { useUnsavedChangesActionGuard } from '@/context/useUnsavedChangesActionGuard';
 import { isSelectableAgent, liveBotAgentNames } from '@/lib/bots';
 import { desktopDragRegion } from '@/lib/desktopShell';
-import { getLocalSnapshotEpoch, getLocalSnapshotPrincipal } from '@/lib/localSnapshots';
+import { getLocalSnapshotPrincipal } from '@/lib/localSnapshots';
 import { useRouteSurfaceActive } from '@/lib/routeSurfaceActivity';
 import { canCreateLocalProject } from '@/lib/sessionInfo';
 import { useTopicListEnabled } from '@/lib/topicList/useTopicListEnabled';
@@ -28,13 +28,17 @@ import {
   beginNewTopicSend,
   clearNewTopicDraft,
   isNewTopicSendInFlight,
+  isSameNewTopicReader,
   readNewTopicDraft,
   readNewTopicDraftResetVersion,
+  readNewTopicSignOutVersion,
   readNewTopicUncertain,
   subscribeNewTopicDraftState,
   writeNewTopicDraft,
   writeNewTopicUncertain,
 } from './newTopicDraft';
+
+const NEW_TOPIC_POST_TIMEOUT_MS = 60_000;
 
 const preloadNewProjectDialog = () => {
   void LazyNewProjectDialog.preload().catch(() => {});
@@ -103,6 +107,7 @@ const NewTopicPageInner: React.FC = () => {
     active: capabilities.can_chat,
     initialProjectId,
     continueAfterUnmount: true,
+    postTimeoutMs: NEW_TOPIC_POST_TIMEOUT_MS,
     loadErrorText: t('newSession.loadError'),
     createFailedText: t('newSession.createFailed'),
     errorText: t,
@@ -307,10 +312,9 @@ const NewTopicPageInner: React.FC = () => {
       if (authorization === null) return false;
 
       sendingGuardRef.current = true;
-      const startEpoch = getLocalSnapshotEpoch();
+      const startSignOut = readNewTopicSignOutVersion();
       const startPrincipal = getLocalSnapshotPrincipal();
-      const sameReader = () =>
-        getLocalSnapshotEpoch() === startEpoch && getLocalSnapshotPrincipal() === startPrincipal;
+      const sameReader = () => isSameNewTopicReader(startPrincipal, startSignOut);
       const endSend = beginNewTopicSend();
       try {
         const result = await ns.send(text, attachments, metadata);
@@ -402,6 +406,17 @@ const NewTopicPageInner: React.FC = () => {
         style={{ background: 'linear-gradient(to top, var(--background) 65%, transparent)' }}
       >
         <div className="mx-auto flex w-full max-w-[780px] flex-col gap-2">
+          {!visibleError && sendInFlight && !ns.sending ? (
+            <div
+              role="status"
+              data-new-topic-sending=""
+              className="flex items-center gap-2 rounded-md border border-edge bg-surface px-3 py-2 text-[12px] text-muted"
+            >
+              <Loader2 className="size-3.5 shrink-0 animate-spin" aria-hidden="true" />
+              <span>{t('chat.compose.sending')}</span>
+            </div>
+          ) : null}
+
           {visibleError ? (
             <div
               role="alert"

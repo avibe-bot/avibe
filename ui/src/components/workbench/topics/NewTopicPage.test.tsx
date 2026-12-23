@@ -28,6 +28,7 @@ const mocks = vi.hoisted(() => ({
   uploadWorkbenchAttachment: vi.fn(),
   useIosKeyboardInset: vi.fn(),
   composerAttachments: [] as ComposerAttachment[],
+  onAuthorizationChanged: null as (() => void) | null,
 }));
 
 vi.mock('@/context/InstanceAuthorizationContext', () => ({
@@ -68,7 +69,14 @@ const stableApi = {
     agents: mocks.agents,
     default_agent_name: mocks.defaultAgentName,
   })),
-  connectWorkbenchEvents: vi.fn(() => () => undefined),
+  connectWorkbenchEvents: vi.fn((handlers?: { onAuthorizationChanged?: () => void }) => {
+    mocks.onAuthorizationChanged = handlers?.onAuthorizationChanged ?? null;
+    return () => {
+      if (mocks.onAuthorizationChanged === handlers?.onAuthorizationChanged) {
+        mocks.onAuthorizationChanged = null;
+      }
+    };
+  }),
   getWorkbenchPrefs: vi.fn(async () => ({ fast_mode_default: false })),
   setFastModeDefault: vi.fn(async () => undefined),
 };
@@ -398,6 +406,7 @@ describe('NewTopicPage', () => {
     await waitFor(() =>
       expect((screen.getByLabelText('message-input') as HTMLTextAreaElement).value).toBe('Send then leave'),
     );
+    expect(screen.getByRole('status').textContent).toContain('Sending…');
     expect((screen.getByTestId('send-btn') as HTMLButtonElement).disabled).toBe(true);
 
     await act(async () => {
@@ -485,6 +494,68 @@ describe('NewTopicPage', () => {
 
     // Reader B's draft must remain completely untouched.
     expect(readNewTopicDraft()).toBe('');
+  });
+
+  it('completes normally on a same-reader authorization refresh during send', async () => {
+    let resolveCreate!: (session: WorkbenchSession) => void;
+    mocks.createSessionForProject.mockImplementationOnce(
+      () => new Promise<WorkbenchSession>((resolve) => { resolveCreate = resolve; }),
+    );
+
+    renderNewTopic();
+    await waitFor(() => expect((screen.getByLabelText('message-input') as HTMLTextAreaElement).disabled).toBe(false));
+
+    fireEvent.change(screen.getByLabelText('message-input'), { target: { value: 'Same reader refresh' } });
+    fireEvent.click(screen.getByTestId('send-btn'));
+
+    // Same reader gets an authorization refresh mid-send.
+    act(() => {
+      mocks.onAuthorizationChanged?.();
+    });
+
+    await act(async () => {
+      resolveCreate(makeSession('ses_same_reader', 'proj_recent'));
+    });
+
+    await waitFor(() => expect(screen.getByTestId('chat-route')).toBeTruthy());
+    expect(mocks.apiFetch).toHaveBeenCalledTimes(1);
+    expect(readNewTopicDraft()).toBe('');
+  });
+
+  it('aborts a hung message POST after 60 s and transitions to the uncertain warning with inspect link', async () => {
+    vi.useFakeTimers();
+    try {
+      mocks.apiFetch.mockImplementationOnce(
+        (_url: string, init?: { signal?: AbortSignal }) =>
+          new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+          }),
+      );
+
+      renderNewTopic();
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      fireEvent.change(screen.getByLabelText('message-input'), { target: { value: 'Hung post' } });
+      fireEvent.click(screen.getByTestId('send-btn'));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      await act(async () => {
+        vi.advanceTimersByTime(60_000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(screen.getByRole('link').getAttribute('href')).toBe('/chat/ses_created_1');
+      expect(readNewTopicUncertain()?.sessionId).toBe('ses_created_1');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('pins the initial Project against activity elsewhere and holds Send if the pinned Project disappears', async () => {

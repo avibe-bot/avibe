@@ -17,6 +17,7 @@ const memoryUncertain = new Map<string, NewTopicUncertainState>();
 let lastKnownPrincipal: string | null = getLocalSnapshotPrincipal();
 let inFlightSends = 0;
 let draftResetVersion = 0;
+let signOutVersion = 0;
 const stateListeners = new Set<() => void>();
 
 function notify(): void {
@@ -77,6 +78,7 @@ subscribeLocalSnapshotPrincipal((next) => {
 });
 
 subscribeLocalSnapshotForget(() => {
+  signOutVersion += 1;
   clearAllScopes();
   lastKnownPrincipal = getLocalSnapshotPrincipal();
 });
@@ -94,6 +96,26 @@ export function isNewTopicSendInFlight(): boolean {
 
 export function readNewTopicDraftResetVersion(): number {
   return draftResetVersion;
+}
+
+export function readNewTopicSignOutVersion(): number {
+  return signOutVersion;
+}
+
+/**
+ * True while the current reader is still the same account that started an attempt:
+ * same-reader authorization/epoch refreshes and transient `null` principals stay
+ * true; only an explicit sign-out (`forgetLocalSnapshots`) or a different non-null
+ * principal ends the attempt silently.
+ */
+export function isSameNewTopicReader(
+  startPrincipal: string | null,
+  startSignOutVersion: number,
+): boolean {
+  if (signOutVersion !== startSignOutVersion) return false;
+  const current = getLocalSnapshotPrincipal();
+  if (current !== null && startPrincipal !== null && current !== startPrincipal) return false;
+  return true;
 }
 
 export function beginNewTopicSend(): () => void {
