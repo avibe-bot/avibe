@@ -1262,3 +1262,21 @@ def test_unexpected_failure_reports_only_type_and_place(homes, monkeypatch, capl
     assert homes.tick("One") == State.RETRY
     assert "holds: TypeError" in caplog.text and "do not log" not in caplog.text
     assert homes.relay.calls["pull"] == 3
+
+
+def test_relay_sends_mail_client_version_2(homes, monkeypatch):
+    from core import mail_relay
+    from tests.mail_relay_double import Connection
+
+    assert mail_relay.MAIL_CLIENT_VERSION == "2"
+    seen: list[str] = []
+    orig = Connection.request
+
+    def spy(self, method, path, data, headers):
+        seen.append(headers["X-Avibe-Mail-Client"])
+        return orig(self, method, path, data, headers)
+
+    monkeypatch.setattr(Connection, "request", spy)
+    homes.start()
+    assert seen and all(v == "2" for v in seen)
+

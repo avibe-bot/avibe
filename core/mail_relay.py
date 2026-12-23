@@ -19,7 +19,7 @@ from core.mail_pins import Peer
 from vibe import mail_custody as custody, remote_access
 
 PULL_BYTES = 1_572_864
-MAIL_CLIENT_VERSION = "1"  # Exchange only. Version 2 also presents owner checks.
+MAIL_CLIENT_VERSION = "2"  # Presents owner correspondent checks.
 BATCH = 64
 _DEADLINE = 20
 _PULL_DEADLINE = 100
