@@ -153,6 +153,120 @@ describe('topicList second catalog on the Web UI', () => {
     warnSpy.mockRestore();
   });
 
+  it('recovers when the other language overlay fails during a language switch and a later check repairs an open page', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    let enOverlayAttempts = 0;
+    const backend: BackendModule = {
+      type: 'backend',
+      init() {},
+      read(lng, ns, callback) {
+        if (ns === 'translation') {
+          callback(null, lng === 'zh' ? zh : en);
+          return;
+        }
+        if (ns === TOPIC_LIST_NS) {
+          if (lng === 'en') {
+            enOverlayAttempts += 1;
+            if (enOverlayAttempts === 1) {
+              callback(new Error('en overlay network error'), false);
+              return;
+            }
+          }
+          callback(null, lng === 'zh' ? topicListZh : topicListEn);
+          return;
+        }
+        callback(null, {});
+      },
+    };
+
+    const instance = createInstance();
+    await instance.use(backend).use(initReactI18next).init({
+      lng: 'zh',
+      ns: ['translation'],
+      defaultNS: 'translation',
+      fallbackLng: { zh: [], default: ['en'] },
+    });
+
+    await setTopicListCopyEnabled(true, instance);
+
+    const OpenPage = () => {
+      const { t } = useTranslation();
+      return <span data-testid="page-title">{t('chat.untitled')}</span>;
+    };
+
+    render(
+      <I18nextProvider i18n={instance}>
+        <OpenPage />
+      </I18nextProvider>,
+    );
+    expect(screen.getByTestId('page-title').textContent).toBe(topicListZh.chat.untitled);
+
+    // Language switch to English where en|topicList fails: old English word shows
+    // and isTopicListCopyEnabled reports false so the next session check will repair it.
+    await act(async () => {
+      await instance.changeLanguage('en');
+    });
+    expect(screen.getByTestId('page-title').textContent).toBe(en.chat.untitled);
+    expect(isTopicListCopyEnabled(instance)).toBe(false);
+
+    // Later session check runs the exact AuthGuard flow (preload + apply):
+    // fetches en|topicList and emits languageChanged so the open page updates.
+    expect(await preloadTopicListCopy(instance)).toBe(true);
+    act(() => {
+      applyTopicListCopySync(true, instance);
+    });
+    expect(enOverlayAttempts).toBe(2);
+    expect(isTopicListCopyEnabled(instance)).toBe(true);
+    expect(screen.getByTestId('page-title').textContent).toBe(topicListEn.chat.untitled);
+    warnSpy.mockRestore();
+  });
+
+  it('succeeds when an unrelated namespace fails concurrently during preload', async () => {
+    let releaseOther!: () => void;
+    let releaseOverlay!: () => void;
+    const backend: BackendModule = {
+      type: 'backend',
+      init() {},
+      read(lng, ns, callback) {
+        if (ns === 'translation') {
+          callback(null, lng === 'zh' ? zh : en);
+          return;
+        }
+        if (ns === 'vaults') {
+          releaseOther = () => callback(new Error('unrelated surface failed'), false);
+          return;
+        }
+        if (ns === TOPIC_LIST_NS) {
+          releaseOverlay = () => callback(null, lng === 'zh' ? topicListZh : topicListEn);
+          return;
+        }
+        callback(null, {});
+      },
+    };
+
+    const instance = createInstance();
+    await instance.use(backend).init({
+      lng: 'zh',
+      ns: ['translation'],
+      defaultNS: 'translation',
+      fallbackLng: { zh: [], default: ['en'] },
+    });
+
+    // Both namespaces load at once; the unrelated 'vaults' read fails while topicList succeeds.
+    const unrelated = new Promise<void>((resolve) => {
+      void instance.loadNamespaces('vaults', () => resolve());
+    });
+    const preloading = preloadTopicListCopy(instance);
+    releaseOther();
+    releaseOverlay();
+    await unrelated;
+
+    expect(await preloading).toBe(true);
+    expect(instance.hasResourceBundle('zh', TOPIC_LIST_NS)).toBe(true);
+    applyTopicListCopySync(true, instance);
+    expect(instance.t('chat.untitled')).toBe(topicListZh.chat.untitled);
+  });
+
   it('drops topicList from options.ns on an abandoned preload so later language switches fetch nothing', async () => {
     const reads: string[] = [];
     const backend: BackendModule = {
