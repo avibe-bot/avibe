@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { at, projectOf, topicServer } from '../__fixtures__/topicServer';
-import { answerTopic, applyTopicList, EMPTY_TOPIC_STATE, heldRow, moveTopic, putTopic, type TopicChange, type TopicState } from './state';
+import { answerTopic, applyTopicList, dropTopic, EMPTY_TOPIC_STATE, heldRow, moveTopic, putTopic, type TopicChange, type TopicState } from './state';
 import type { TopicSentence } from './types';
 import type { TopicListAnswer } from './wire';
 
@@ -91,6 +91,22 @@ describe('how many topics a place has', () => {
     const once = after(list, move, far);
     expect(after(once, move, far).groups.b.total).toBe(once.groups.b.total);
     expect(once.groups.b.total).toBe(2);
+  });
+
+  it('goes down where a chat was known to stand, though its row was not held there', async () => {
+    const server = topicServer({ projects: ['a', 'b'] });
+    const chat = server.put('x', { place: null, at: at(10) });
+    const rowIn = async (place: string | null) => {
+      chat.place = place;
+      return (await server.api.readTopicRow('x'))!;
+    };
+    // Nothing of b is held: it is closed. There, and back again.
+    const list = applyTopicList(await server.api.readTopicList([{ place: null, length: 5 }]))(EMPTY_TOPIC_STATE);
+    const there = after(list, putTopic(await rowIn('b')));
+    expect([there.groups.root.total, there.groups.b.total]).toEqual([0, 1]);
+    const back = after(there, putTopic(await rowIn(null)));
+    expect([back.groups.root.total, back.groups.b.total]).toEqual([1, 0]);
+    expect(after(there, dropTopic('x')).groups.b.total).toBe(0);
   });
 
   it('counts a new chat once, whether its row or its event comes first', async () => {

@@ -202,10 +202,13 @@ export const patchTopic = (id: string, patch: (row: TopicRowData) => TopicRowDat
 export const putTopic = (row: TopicRowData, { arrived = false }: { arrived?: boolean } = {}): TopicChange => (state) => {
   const to = keyOf(row.project_id);
   const known = placeOf(state, row.id);
+  const holders = holdersOf(state, row.id);
   let next = state;
-  for (const key of holdersOf(state, row.id)) {
+  for (const key of holders) {
     if (key !== to) next = counted(without(next, key, row.id), key, -1);
   }
+  // Known in another place without its row held there: it is counted off all the same.
+  if (holders.length === 0 && known !== undefined && keyOf(known) !== to) next = counted(next, keyOf(known), -1);
   const wasThere = known !== undefined && keyOf(known) === to;
   if (!wasThere && (arrived || known !== undefined)) next = counted(next, to, 1);
   next = put(next, to, row);
@@ -217,9 +220,10 @@ export const putTopic = (row: TopicRowData, { arrived = false }: { arrived?: boo
 /** A chat left the list: archived, hidden, or gone where this reader cannot see. */
 export const dropTopic = (id: string): TopicChange => (state) => {
   let next = state;
+  const known = placeOf(state, id);
   const holders = holdersOf(state, id);
   for (const key of holders) next = counted(without(next, key, id), key, -1);
-  if (holders.length === 0 && id in state.elsewhere) next = counted(next, state.elsewhere[id], -1);
+  if (holders.length === 0 && known !== undefined) next = counted(next, keyOf(known), -1);
   const elsewhere = omit(next.elsewhere, id);
   const unreadPlaces = omit(next.unreadPlaces, id);
   return elsewhere === next.elsewhere && unreadPlaces === next.unreadPlaces ? next : { ...next, elsewhere, unreadPlaces };

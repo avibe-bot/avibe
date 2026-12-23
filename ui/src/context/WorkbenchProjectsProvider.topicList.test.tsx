@@ -366,6 +366,28 @@ describe('the list comes back', () => {
     expect(ids(page, 'a')).toHaveLength(length);
   });
 
+  it('is not taken back by a page or a row that was asked for before it and lands after it', async () => {
+    const { server, page } = await openedPage((put) => { many(put, 3, 'b'); many(put, 12, 'a'); });
+    server.server.holding = true;
+    act(() => page.list.toggle('b'));
+    act(server.answer('a001', 60, 'from far down'));
+    await pass(SETTLED);
+    expect(server.asked()).toEqual(['page b:8', 'row a001']);
+    // What happens in a gap is told by nobody; the read after it knows.
+    Object.assign(server.chats.get('b001')!, { title: 'Renamed in the gap', at: at(90) });
+    Object.assign(server.chats.get('a001')!, { title: 'Renamed too' });
+    server.chats.delete('b002');
+    act(() => server.tell((to) => to.onConnected?.()));
+    await pass();
+    act(() => server.requests[2].release());
+    await pass();
+    act(() => { server.requests[0].release(); server.requests[1].release(); });
+    await pass(SETTLED);
+    expect(ids(page, 'b')).toEqual(['b001', 'b003']);
+    expect(page.list.group('b')).toMatchObject({ total: 2, loading: false, rows: [{ title: 'Renamed in the gap' }, {}] });
+    expect(page.list.group('a').rows![0]).toMatchObject({ id: 'a001', title: 'Renamed too' });
+  });
+
   it('keeps the page the reader loaded while the read was out', async () => {
     const { server, page } = await openedPage((put) => { many(put, 60, 'a'); });
     server.server.holding = true;
@@ -429,6 +451,17 @@ describe('moving a topic', () => {
     // Its own event says it once more.
     act(server.movedElsewhere('a002', 'b'));
     expect([page.list.group('a').total, page.list.group('b').total]).toEqual([1, 2]);
+  });
+
+  it('fills the place it left up again, when there is more of it', async () => {
+    const { server, page } = await openedPage((put) => { many(put, 9, null); });
+    expect(ids(page, null)).toHaveLength(5);
+    act(() => { void page.list.move('null009', 'b'); });
+    await pass(SETTLED);
+    act(server.movedElsewhere('null009', 'b'));
+    await pass(SETTLED);
+    expect(ids(page, null)).toEqual(['null008', 'null007', 'null006', 'null005', 'null004']);
+    expect(server.asked()).toEqual(['move null009 b', 'list root:5 a:8']);
   });
 
   it('takes it back when it failed, to where it stands by then', async () => {
