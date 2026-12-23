@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from sqlalchemy import select, text, update
@@ -55,7 +56,9 @@ def _read(conn: Connection, sid: str, *, current: str = "") -> Row:
 
 def _save(conn: Connection, sid: str, receipt: Row) -> None:
     values = {"value_json": store._canonical_json(receipt), "updated_at": store.turn_now_iso()}
-    conn.execute(insert(state_meta).values(key=_key(sid), **values).on_conflict_do_update(index_elements=["key"], set_=values))
+    if conn.execute(insert(state_meta).values(key=_key(sid), **values)
+                    .on_conflict_do_update(index_elements=["key"], set_=values)).rowcount != 1:
+        raise RuntimeError("missing quota alert")
 
 
 def try_stage(conn: Connection, row: Row) -> Row | None:
@@ -89,12 +92,22 @@ def stage(conn: Connection, row: Row) -> Row | None:
                 or quota_notices._notice_ids(conn, turn)[:1] != [row["id"]]):
             return None
         inputs = store.deliveries_for_turn(conn, turn["id"])
-        return {**_bind(conn, turn, inputs, row["id"], staged=True), "joined": owner["id"]}
-    if turn["state"] != "active" or "quota_notice" in evidence:
+        effect = _bind(conn, turn, inputs, row["id"], staged=True)
+        effect.pop("evidence")
+        effect["joined"] = owner["id"]
+        return _record_effect(conn, turn, effect) if effect.get("owed") else effect
+    if turn["state"] != "active":
         return None
+    if previous := evidence.get("quota_notice"):
+        # A resumed Vibey attempt supersedes its uncommitted failure.
+        conn.execute(update(messages).where(messages.c.id == previous, messages.c.session_id == row["session_id"],
+                                            messages.c.type == "quota_pending").values(type="quota_diagnostic"))
+    _put_due(conn, turn["id"], {"sid": row["session_id"], "mid": row["id"], "text": row["text"],
+                                "scope": row.get("scope_id"), "failure": meta["failure_id"]})
     evidence["quota_notice"] = row["id"]
     store.save_quota_notice_evidence(conn, turn, evidence)
-    conn.execute(update(messages).where(messages.c.id == row["id"]).values(type="quota_pending"))
+    if conn.execute(update(messages).where(messages.c.id == row["id"]).values(type="quota_pending")).rowcount != 1:
+        raise RuntimeError("missing quota notice")
     return {}
 
 
@@ -105,11 +118,12 @@ def _progress(conn: Connection, turn: Row, cut: Row) -> bool:
 
 
 def _promote(conn: Connection, mid: str) -> str | None:
-    body = conn.scalar(select(messages.c.content_json).where(messages.c.id == mid, messages.c.type == "agent_initiated"))
+    body = conn.scalar(select(messages.c.content_json).where(messages.c.id == mid, messages.c.type == "quota_trial"))
     if not body or not (label := json.loads(body).get("text")):
         return None
-    conn.execute(update(messages).where(messages.c.id == mid).values(type="harness", content_text=label))
-    return mid
+    promoted = conn.execute(update(messages).where(messages.c.id == mid, messages.c.type == "quota_trial")
+                            .values(type="harness", content_text=label))
+    return mid if promoted.rowcount == 1 else None
 
 
 def _bind(conn: Connection, turn: Row, inputs: list[Row], mid: str, *, staged: bool) -> Row:
@@ -138,7 +152,8 @@ def _bind(conn: Connection, turn: Row, inputs: list[Row], mid: str, *, staged: b
              and all(row.get("turn_role") == "initial" for row in inputs)
              and not store.turn_has_unresolved_steer(conn, turn["id"]))
     if quiet:
-        conn.execute(update(messages).where(messages.c.id == mid).values(type="quota_diagnostic"))
+        if conn.execute(update(messages).where(messages.c.id == mid).values(type="quota_diagnostic")).rowcount != 1:
+            raise RuntimeError("missing diagnostic")
     else:
         receipt["anchor"] = mid
         if staged:
@@ -174,20 +189,47 @@ def _held_bot_notice(conn: Connection, turn: Row) -> str | None:
     return row["id"]
 
 
-def _release(conn: Connection, sid: str, mid: str) -> str:
+def _put_due(conn: Connection, tid: str, data: Row) -> None:
+    values = {"value_json": store._canonical_json(data), "updated_at": store.turn_now_iso()}
+    saved = conn.execute(insert(state_meta).values(key=f"quota_due:{tid}", **values)
+                         .on_conflict_do_update(index_elements=["key"], set_=values))
+    if saved.rowcount != 1:
+        raise RuntimeError("missing quota hand-over")
+
+
+def _due(conn: Connection, tid: str) -> Row:
+    return store._json_object(conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == f"quota_due:{tid}")))
+
+
+def _forget(conn: Connection, tid: str, mid: str) -> None:
+    conn.execute(text("DELETE FROM state_meta WHERE key=:key AND json_extract(value_json,'$.mid')=:mid"),
+                 {"key": f"quota_due:{tid}", "mid": mid})
+
+
+def _release(conn: Connection, sid: str, mid: str, tid: str) -> str:
     """Only a proven pending row may be replaced after a failed promotion."""
     from storage import messages_service
 
     pending = (messages.c.id == mid, messages.c.session_id == sid, messages.c.type == "quota_pending")
     try:
         with optional_step(conn):
-            conn.execute(update(messages).where(*pending).values(type="notify"))
+            if conn.execute(update(messages).where(*pending).values(type="notify")).rowcount != 1:
+                raise RuntimeError("pending notice disappeared")
         return mid
     except StepFailed:
         logger.warning("Could not promote quota notice for Message=%s", mid)
     # The original is still private. Fall back to the ordinary append, never
     # acknowledge a missing notice as a successful coalescing decision.
-    row = conn.execute(select(messages).where(*pending)).mappings().one()
+    row = conn.execute(select(messages).where(*pending)).mappings().first()
+    if not row:
+        copy = _due(conn, tid)
+        if copy.get("sid") != sid or copy.get("mid") != mid:
+            raise RuntimeError("missing original notice")
+        return messages_service.append(
+            conn, session_id=sid, scope_id=copy["scope"], platform="avibe", author="agent", source="agent",
+            message_type="notify", text=copy["text"], metadata={"event": "backend_failure", "failure_id": copy["failure"],
+                                                             "turn_id": tid, "detached": True},
+        )["id"]
     return messages_service.append(
         conn, session_id=sid, scope_id=row["scope_id"], platform="avibe", author="agent", source="agent",
         message_type="notify", text=row["content_text"], content=json.loads(row["content_json"]),
@@ -200,18 +242,39 @@ def finish(conn: Connection, before: Row, turn: Row, inputs: list[Row], owner: s
     from storage import quota_notices
 
     staged = store._json_object(before["terminal_evidence_json"]).get("quota_notice")
-    sid = turn["session_id"]
+    sid, tid = turn["session_id"], turn["id"]
+    initial = turn.get("initial_delivery_id") or ""
+    trial = initial.startswith("~quota_")
+    completed = turn["terminal_outcome"] == "completed"
+    if completed and not trial and not staged:
+        # Most normal completions have no episode. A failed cleanup read
+        # cannot invalidate completion; _read checks for it independently.
+        from storage.message_revisions import rollback_guard
+
+        lost = rollback_guard(conn)
+        try:
+            if not conn.scalar(select(state_meta.c.key).where(state_meta.c.key == _key(sid))):
+                return {}
+        except Exception:
+            if lost():
+                raise
+            logger.warning("Quota cleanup unavailable for Turn=%s", tid)
+            return {}
     result = {}
     if staged:
-        released = _release(conn, sid, staged)
-        result = {"notice": released, "push": True}
-        if released != staged:
-            return result
+        if completed:
+            conn.execute(update(messages).where(messages.c.id == staged, messages.c.session_id == sid,
+                                                messages.c.type == "quota_pending").values(type="quota_diagnostic"))
+            _forget(conn, tid, staged)
+        else:
+            released = _release(conn, sid, staged, tid)
+            result = {"notice": released, "push": True}
+            if released != staged:
+                return _record_effect(conn, turn, result)
     try:
         with optional_step(conn):
-            if turn["terminal_outcome"] == "completed":
-                initial = turn["initial_delivery_id"]
-                if initial and initial.startswith("~quota_") and not _read(conn, sid, current=turn["id"]).get("label"):
+            if completed:
+                if trial and not _read(conn, sid, current=tid).get("label"):
                     result["label"] = _promote(conn, initial)
                 clear(conn, sid)
             elif owner:
@@ -220,17 +283,84 @@ def finish(conn: Connection, before: Row, turn: Row, inputs: list[Row], owner: s
                     staged = _held_bot_notice(conn, turn)
                     if staged:
                         ids = [staged]
-                if not ids or (staged and staged != ids[0]):
-                    return result
-                bound = _bind(conn, turn, inputs, ids[0], staged=bool(staged))
-            else:
-                return result
-        if turn["terminal_outcome"] != "completed":
+                if ids and (not staged or staged == ids[0]):
+                    bound = _bind(conn, turn, inputs, ids[0], staged=bool(staged))
+                else:
+                    bound = None
+            elif trial and _progress(conn, turn, {}):
+                receipt = _read(conn, sid)
+                if receipt and not receipt.get("label"):
+                    receipt["label"] = result["label"] = _promote(conn, initial)
+                    _save(conn, sid, receipt)
+        if owner and not completed and bound:
             turn["terminal_evidence_json"] = bound.pop("evidence")
-            return bound
+            result = bound
     except StepFailed:
-        logger.warning("Quota alert unavailable for Turn=%s", turn["id"])
+        logger.warning("Quota alert unavailable for Turn=%s", tid)
+    if trial and not owner and turn["start_receipt_outcome"] == "accepted":
+        result["consumed"] = initial
+    if staged and not completed:
+        if result.get("push") or result.get("owed"):
+            return _record_effect(conn, turn, result)
+        _forget(conn, tid, staged)
     return result
+
+
+def _record_effect(conn: Connection, turn: Row, effect: Row) -> Row:
+    mid = effect.get("owed") or effect["notice"]
+    effect.update(due=turn["id"], mid=mid)
+    _put_due(conn, turn["id"], {"sid": turn["session_id"], "mid": mid, "effect": effect})
+    return effect
+
+
+def recover(engine: Engine, tid: str, *, observed: str | None = None) -> None:
+    """One post-failure attempt. Never replay the terminal write or wait for a busy writer."""
+    from storage.agent_session_rows import try_reserve_write_lock
+
+    try:
+        with engine.begin() as conn:
+            if not try_reserve_write_lock(conn):
+                return
+            key = f"quota_due:{tid}"
+            if observed and observed != conn.scalar(select(state_meta.c.updated_at).where(state_meta.c.key == key)):
+                return
+            due = _due(conn, tid)
+            if not due:
+                return
+            sid, mid = due["sid"], due["mid"]
+            effect = due.get("effect")
+            if not effect:
+                turn = store.get_turn(conn, tid)
+                if not turn or turn["session_id"] != sid:
+                    return
+                evidence = store._json_object(turn["terminal_evidence_json"])
+                if evidence.pop("quota_notice", None) != mid:
+                    return
+                store.save_quota_notice_evidence(conn, turn, evidence)
+                released = _release(conn, sid, mid, tid)
+                effect = _record_effect(conn, turn, {"notice": released, "push": True})
+            else:
+                conn.execute(update(state_meta).where(state_meta.c.key == key).values(updated_at=store.turn_now_iso()))
+        publish(engine, sid, effect)
+    except Exception:
+        logger.warning("Quota notice still owed for Turn=%s", tid)
+
+
+def drain(engine: Engine, cursor: str, grace: float) -> str:
+    """Bound each existing Session recovery sweep, including Sessions still active."""
+    try:
+        cutoff = (datetime.now(timezone.utc) - timedelta(seconds=grace)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        with engine.connect() as conn:
+            page = conn.execute(select(state_meta.c.key, state_meta.c.updated_at).where(
+                state_meta.c.key > (cursor or "quota_due:"), state_meta.c.key < "quota_due;",
+            ).order_by(state_meta.c.key).limit(16)).all()
+        for key, observed in page:
+            if observed <= cutoff:
+                recover(engine, key.split(":", 1)[1], observed=observed)
+        return page[-1].key if len(page) == 16 else ""
+    except Exception:
+        logger.warning("Could not scan pending quota notices")
+        return cursor
 
 
 def publish(engine: Engine, sid: str, effect: Row) -> None:
@@ -238,6 +368,8 @@ def publish(engine: Engine, sid: str, effect: Row) -> None:
     from core.web_push_notifications import maybe_notify_inbox_message
     from storage import messages_service, quota_notices
 
+    if effect.get("consumed"):
+        quota_notices.publish(engine, effect["consumed"])
     if effect.get("joined"):
         quota_notices.publish(engine, effect["joined"], joined=True)
     if effect.get("owed") or effect.get("push"):
@@ -245,20 +377,21 @@ def publish(engine: Engine, sid: str, effect: Row) -> None:
             owed = effect.get("owed")
             mid = owed or effect["notice"]
             with engine.connect() as conn:
-                if owed:
-                    receipt = _read(conn, sid)
-                    if receipt.get("first") != owed or receipt.get("push") == "told":
-                        return
+                receipt = _read(conn, sid) if owed else {}
+                stale = owed and (receipt.get("first") != owed or receipt.get("push") == "told")
                 row = messages_service.get_message(conn, mid, session_id=sid, include_local_error_detail=True)
                 inbox = messages_service.get_inbox_session(conn, sid)
-            if maybe_notify_inbox_message(row, inbox) and owed:
+            if stale or maybe_notify_inbox_message(row, inbox):
                 # A later cut may have moved the anchor or started another episode.
                 # Only the exact first Message can acknowledge this hand-over.
                 with engine.begin() as conn:
-                    conn.execute(text("""
-                        UPDATE state_meta SET value_json=json_set(value_json, '$.push', 'told'), updated_at=:now
-                        WHERE key=:key AND json_extract(value_json, '$.first')=:mid
-                    """), {"key": _key(sid), "mid": mid, "now": store.turn_now_iso()})
+                    if owed and not stale:
+                        conn.execute(text("""
+                            UPDATE state_meta SET value_json=json_set(value_json, '$.push', 'told'), updated_at=:now
+                            WHERE key=:key AND json_extract(value_json, '$.first')=:mid
+                        """), {"key": _key(sid), "mid": mid, "now": store.turn_now_iso()})
+                    if effect.get("due"):
+                        _forget(conn, effect["due"], mid)
         except Exception:
             logger.warning("Could not hand over quota alert for Session=%s", sid)
     with engine.connect() as conn:

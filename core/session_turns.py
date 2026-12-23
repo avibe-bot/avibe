@@ -7874,6 +7874,7 @@ class SessionTurnManager:
                         remaining = deadline - loop.time()
                         if remaining <= 0:
                             logger.error("durable terminal writer remains busy for Turn=%s", pending.turn_id)
+                            await self._release_pending_quota(pending)
                             return {"defer_queue_resume": True}
                         await asyncio.sleep(min(self.TERMINAL_WRITE_RETRY_DELAY, remaining))
                         continue
@@ -7887,7 +7888,14 @@ class SessionTurnManager:
             return pending.result or {"changed": False, "defer_queue_resume": False}
         except Exception:
             logger.exception("durable terminal completion deferred for Turn=%s", pending.turn_id)
+            await self._release_pending_quota(pending)
             return {"defer_queue_resume": True}
+
+    async def _release_pending_quota(self, pending: _PendingDurableTerminal) -> None:
+        from storage import quota_episode
+
+        if pending.is_delivered_outcome and pending.result is None:
+            await self._run_off_loop(lambda: quota_episode.recover(self._sqlite_engine(), pending.turn_id))
 
     def _flush_late_carry_notices(self, conn: Connection, session_id: str) -> bool:
         """What a receipt accepted after its Turn ended owes, in the same transaction.
@@ -11217,6 +11225,12 @@ class SessionTurnManager:
     ) -> tuple[list[RuntimeDeliveryObservation], bool]:
         """Return a bounded keyset page of exact Session recovery owners."""
 
+        if not cursor:
+            from storage import quota_episode
+
+            self._quota_due_cursor = quota_episode.drain(
+                self._sqlite_engine(), getattr(self, "_quota_due_cursor", ""), self.TERMINAL_WRITE_RETRY_SECONDS + 1,
+            )
         page_limit = max(1, int(limit))
         with self._sqlite_engine().connect() as conn:
             # Probe owners and FIFO heads only for sessions with queued work.

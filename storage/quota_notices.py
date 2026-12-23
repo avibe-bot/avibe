@@ -51,7 +51,9 @@ def project(conn: Connection, row: Row, metadata: Row, content: Row) -> str | No
     message_id, text, field = projected
     if row["id"] != message_id:
         return None
-    content.update(quota_continuation=field, text=text)
+    content["text"] = text
+    if field:
+        content["quota_continuation"] = field
     return text
 
 
@@ -75,7 +77,18 @@ def future_reset(cut: Row, now: datetime | None = None) -> datetime | None:
 
 def _projection(conn: Connection, sid: str) -> tuple[str, str, Row] | None:
     owner = quota.pending(conn, sid)
-    linked = quota.current_ending(conn, owner, for_notice=True) if owner else None
+    running = False
+    if not owner:
+        live = deliveries.active_turn(conn, sid)
+        initial = (live or {}).get("initial_delivery_id") or ""
+        if not initial.startswith("~quota_"):
+            return None
+        owner = deliveries.get_delivery(conn, initial)
+        if (not owner or owner["session_id"] != sid or owner["turn_id"] != live["id"]
+                or owner["state"] != "accepted" or not quota.cuts(owner)):
+            return None
+        running = True
+    linked = quota.current_ending(conn, owner, for_notice=True)
     if not linked:
         return None
     turn, cut = linked
@@ -92,7 +105,7 @@ def _projection(conn: Connection, sid: str) -> tuple[str, str, Row] | None:
                  month=local.month if language == "zh" else local.strftime("%b"), day=local.day, time=local.strftime("%H:%M"))
     else:
         text = t("modelHub.recovery.quota_continue", language, source=field["source"])
-    return ids[0], text, field
+    return ids[0], text, {} if running else field
 
 
 def refresh_new(engine: Engine, row: Row) -> Row:

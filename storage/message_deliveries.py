@@ -1938,7 +1938,8 @@ def _insert_message(
     # A continuation needs a real accepted input for execution, but it isn't
     # visible progress. Keep the display translation separate from model text.
     if message_id.startswith("~quota_") and is_quota_row(members[0]):
-        values.update(type="agent_initiated", content_text=None)
+        # Private until progress: agent_initiated is indexed as Inbox activity.
+        values.update(type="quota_trial", content_text=None)
     if existing is None:
         conn.execute(messages.insert().values(**values))
         stamp_message(conn, snapshot["session_id"], message_id)
@@ -2599,7 +2600,8 @@ def terminalize_turn(
                 restart_cut=restart_cut, cancelled=cancelled,
             )
         carried = carry_accepted_inputs(conn, settled, accepted_inputs, quota_owned=bool(quota_owner))
-        if quota_owner or outcome == "completed" or "quota_notice" in (turn.get("terminal_evidence_json") or ""):
+        if (quota_owner or outcome == "completed" or "quota_notice" in (turn.get("terminal_evidence_json") or "")
+                or (turn.get("initial_delivery_id") or "").startswith("~quota_")):
             from storage import quota_episode
 
             effect = quota_episode.finish(conn, turn, settled, accepted_inputs, quota_owner)

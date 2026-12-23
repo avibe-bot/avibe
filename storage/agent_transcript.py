@@ -119,7 +119,7 @@ from storage.models import (
 from storage.payload_blobs import hydrate_event_rows, hydrate_tool_result
 from storage.vibey_recovery import VIBEY_RECOVERY_INPUT_PREDICATE
 
-INPUT_TYPES = ("user", "harness", "agent_initiated", "annotation")
+INPUT_TYPES = ("user", "harness", "agent_initiated", "annotation", "quota_trial")
 # A final response is ``result``, or ``error`` when ``final_outcome`` says it failed:
 # the row carries its outcome, as the other backends' terminal rows do. A final with
 # nothing to show (a silent reply) is the hidden response type ``assistant``: context,
