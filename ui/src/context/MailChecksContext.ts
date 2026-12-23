@@ -256,12 +256,21 @@ export function useMailChecksSource(): MailChecksState {
           load();
         }
       } catch (err: unknown) {
-        // Failed call (500, network loss, etc.) leaves the card as it was and announces the failure.
+        // An HTTP error response (500, etc.) proves the answer was not saved; a lost connection
+        // (no HTTP response) may still have delivered the click, so say Avibe didn't answer and re-read.
         const isConflict = err instanceof ApiError && err.status === 409;
+        const receivedHttpError = err instanceof ApiError && err.status > 0;
         if (!isConflict) {
-          toast?.showToast(t('mailCheck.answerFailed'), 'error', undefined, {
-            replaceKey: `mail-check-error:${instance_id}`,
-          });
+          if (receivedHttpError) {
+            toast?.showToast(t('mailCheck.answerFailed'), 'error', undefined, {
+              replaceKey: `mail-check-error:${instance_id}`,
+            });
+          } else {
+            toast?.showToast(t('mailCheck.answerNoResponse'), 'error', undefined, {
+              replaceKey: `mail-check-error:${instance_id}`,
+            });
+            load();
+          }
         }
       } finally {
         inFlightRef.current.delete(instance_id);

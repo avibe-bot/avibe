@@ -10375,6 +10375,7 @@
     "noAria": "不是，拦下（{{address}}）",
     "allowAgainAria": "改回继续收发（{{address}}）",
     "settledAria": "{{address}}，{{summary}}",
-    "answerFailed": "Avibe 没能完成这一步，请重试。"
+    "answerFailed": "你的回答没有保存，请再试一次。",
+    "answerNoResponse": "Avibe 没有回应，请过一会儿再看这里。"
   }
 }
