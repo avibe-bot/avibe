@@ -35,7 +35,7 @@ from core.read_attribution import track_read_op
 from core.agent_input import HARNESS_SOURCE_FIELDS, RETRY_HARNESS_SOURCE, is_voice_input
 from core.input_source import source_label
 from core.delivery_target import normalize_message_kind
-from storage import revision_replies
+from storage import message_revisions, revision_replies
 from storage.delivery_states import (
     CLAIMABLE_QUEUE_STATES,
     FENCE_STATES,
@@ -2467,6 +2467,7 @@ def _reserve_quota_at_end(
     conn: Connection, turn: dict[str, Any], settled: dict[str, Any], inputs: list[dict[str, Any]], facts: dict[str, Any],
 ) -> str | None:
     """The normal terminal CAS already won. Only optional work belongs in the savepoint."""
+    lost_write = message_revisions.rollback_guard(conn)
     try:
         from storage import quota_continuations as quota
 
@@ -2481,6 +2482,8 @@ def _reserve_quota_at_end(
             saved = _canonical_json({**evidence, "ending": cut})
             conn.execute(update(session_turns).where(session_turns.c.id == turn["id"]).values(terminal_evidence_json=saved))
     except Exception:
+        if lost_write():
+            raise
         logging.getLogger(__name__).warning("Quota continuation reservation failed for Turn=%s", turn["id"])
         return None
     settled["terminal_evidence_json"] = saved
@@ -2558,12 +2561,15 @@ def terminalize_turn(
     if settled is not None:
         accepted_inputs = deliveries_for_turn(conn, turn_id)
         if stopped:
+            lost_write = message_revisions.rollback_guard(conn)
             try:
                 from storage.person_stop import record
 
                 with conn.begin_nested():
                     record(conn, settled)
             except Exception:
+                if lost_write():
+                    raise
                 # The authoritative ending and ordinary carry must survive a
                 # failure of the optional model projection.
                 logging.getLogger(__name__).warning("Stop projection failed for Turn=%s", turn_id)

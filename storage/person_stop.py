@@ -13,7 +13,7 @@ from sqlalchemy.engine import Connection, Engine
 
 from core.agent_input import format_harness_time
 from core.input_admission import HarnessFact
-from storage import message_deliveries as store
+from storage import message_deliveries as store, message_revisions
 from storage.agent_session_rows import reserve_write_lock
 from storage.context_boundary import latest as latest_return
 from storage.models import session_turns, state_meta
@@ -99,6 +99,7 @@ def finish_vibey(engine: Engine, session_id: str, *, starting: bool) -> None:
         pending = _pending(conn, session_id)
         if pending.get("backend") != "vibey":
             return
+        lost_write = message_revisions.rollback_guard(conn)
         try:
             with conn.begin_nested():
                 turn = _source(conn, session_id, pending)
@@ -109,6 +110,8 @@ def finish_vibey(engine: Engine, session_id: str, *, starting: bool) -> None:
                         return
                     logging.getLogger(__name__).warning("Stop context still outstanding for Turn=%s", turn["id"])
         except Exception:
+            if lost_write():
+                raise
             logging.getLogger(__name__).warning("Could not project pending Stop for Session=%s", session_id)
         clear(conn, session_id)
 
@@ -143,6 +146,7 @@ def native_context(engine: Engine, session_id: str, turn_id: str, backend: str) 
 
 
 def accepted(conn: Connection, turn: Row) -> None:
+    lost_write = message_revisions.rollback_guard(conn)
     try:
         pending = _pending(conn, turn["session_id"])
         if pending.get("successor") == turn["id"] and pending.get("attempt") == turn["start_attempt_id"]:
@@ -150,4 +154,6 @@ def accepted(conn: Connection, turn: Row) -> None:
             with conn.begin_nested():
                 clear(conn, turn["session_id"])
     except Exception:
+        if lost_write():
+            raise
         logging.getLogger(__name__).warning("Could not clear Stop context for Turn=%s", turn["id"])
