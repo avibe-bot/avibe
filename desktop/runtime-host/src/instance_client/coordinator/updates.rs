@@ -131,6 +131,11 @@ impl CommittedUpdate {
             return Ok(Outcome::Unauthorized);
         }
         if !response.success() {
+            // A non-JSON error (e.g. proxy 502/504/524 HTML) ended without an
+            // answer from Avibe rather than an explicit refusal.
+            if body.is_null() {
+                return Err(ClientError::new("instance_unreachable"));
+            }
             let code = body.get("error").or_else(|| body.get("code")).and_then(Value::as_str);
             return Ok(Outcome::Refused(instance_update::error_code(code)));
         }
@@ -311,15 +316,37 @@ impl Coordinator {
             // Observed in the same critical section as the receipt: an action
             // publishes `sending` only while it holds this lock.
             let in_flight = session.sending.try_lock().is_err();
+            // Only reads started after this settled receipt was published may count.
+            let same =
+                |a: &Receipt, b: &Receipt| (a.action, a.phase, &a.updated_at) == (b.action, b.phase, &b.updated_at);
+            let after_settled = matches!(
+                (update.request.as_ref(), before.as_ref()),
+                (Some(now), Some(then)) if same(now, then) && then.phase != Phase::Sending
+            );
             match &result {
                 Ok((snapshot, can_manage)) => {
                     update.status = Status::Ready;
-                    update.snapshot = Some(instance_update::keep_checked_offer(
-                        snapshot.clone(),
-                        update.checked.as_ref(),
-                    ));
                     update.can_manage = *can_manage;
                     update.fetched_at = Some(instance_update::now());
+                    let mut hold_snapshot = false;
+                    if let Some(clear) = update
+                        .recovered_clear_reads
+                        .as_mut()
+                        .filter(|n| after_settled && **n < 2)
+                    {
+                        let from = update.request.as_ref().and_then(|r| r.installed_from.as_deref());
+                        let old_idle = snapshot["managed_by"].is_null()
+                            && !instance_update::running(snapshot, Action::Install)
+                            && snapshot["current"].as_str() == from;
+                        *clear = if old_idle { *clear + 1 } else { 0 };
+                        hold_snapshot = *clear == 1;
+                    }
+                    if !hold_snapshot {
+                        update.snapshot = Some(instance_update::keep_checked_offer(
+                            snapshot.clone(),
+                            update.checked.as_ref(),
+                        ));
+                    }
                 }
                 // An instance that is restarting keeps its last answer on
                 // display; one that refuses this account shows nothing.
@@ -328,18 +355,15 @@ impl Coordinator {
                     update.snapshot = None;
                     update.can_manage = false;
                 }
-                Err(status) => update.status = *status,
+                Err(status) => {
+                    update.status = *status;
+                    if update.recovered_clear_reads == Some(1) {
+                        update.recovered_clear_reads = Some(0);
+                    }
+                }
             }
             update.reconcile(in_flight);
-            // The same settled receipt as when this read started (`following`
-            // may have been republished meanwhile; it is derived, not the receipt).
-            let same =
-                |a: &Receipt, b: &Receipt| (a.action, a.phase, &a.updated_at) == (b.action, b.phase, &b.updated_at);
-            update.request_seen = result.is_ok()
-                && match (update.request.as_ref(), before.as_ref()) {
-                    (Some(now), Some(then)) => same(now, then) && then.phase != Phase::Sending,
-                    _ => false,
-                };
+            update.request_seen = result.is_ok() && after_settled;
             Ok(())
         })
     }
@@ -370,6 +394,7 @@ impl Coordinator {
             _ => return Err(ClientError::new("invalid_action")),
         };
         let now = instance_update::utc_now();
+        let mut installed_from: Option<String> = None;
         self.publish_instance(admitted, |update| {
             if update.status != Status::Ready || !update.can_manage {
                 return Err(ClientError::new("instance_unauthorized"));
@@ -398,7 +423,7 @@ impl Coordinator {
             if !snapshot["install"].is_null() || update.following(now) {
                 return Err(ClientError::new("update_in_progress"));
             }
-            let installed_from = (kind == Action::Install)
+            installed_from = (kind == Action::Install)
                 .then(|| snapshot["current"].as_str().map(str::to_owned))
                 .flatten();
             if let Some(target) = &target {
@@ -416,6 +441,7 @@ impl Coordinator {
             }
             update.request_seen = false;
             update.install_ref = None;
+            update.recovered_clear_reads = None;
             update.request = Some(Receipt {
                 action: kind,
                 phase: Phase::Sending,
@@ -423,7 +449,7 @@ impl Coordinator {
                 error_code: None,
                 updated_at: instance_update::now(),
                 following: true,
-                installed_from,
+                installed_from: installed_from.clone(),
             });
             Ok(())
         })?;
@@ -437,7 +463,30 @@ impl Coordinator {
                 Err(_) => admitted.epoch.check()?,
             }
         };
+        // Cut `/api/upgrade` without an answer from Avibe: read once to follow a running install or new version.
+        let mut recovered_read: Option<(Value, bool)> = None;
+        if kind == Action::Install
+            && path == "/api/upgrade"
+            && matches!(&outcome, Err(error) if error.code != "stale_generation")
+        {
+            match session
+                .read(&admitted.epoch, &admitted.account_id, &admitted.instance_id)
+                .await
+            {
+                Err(error) if error.code == "stale_generation" => return Err(error),
+                Ok(Ok((snapshot, can_manage)))
+                    if instance_update::running(&snapshot, Action::Install)
+                        || installed_from
+                            .as_deref()
+                            .is_some_and(|from| snapshot["current"].as_str().is_some_and(|cur| cur != from)) =>
+                {
+                    recovered_read = Some((snapshot, can_manage));
+                }
+                _ => {}
+            }
+        }
         let failure = match &outcome {
+            _ if recovered_read.is_some() => None,
             Err(error) if error.code == "stale_generation" => return Err(error.clone()),
             Err(error) => Some(error.code.clone()),
             Ok(Outcome::Unauthorized) => Some("instance_unauthorized".to_owned()),
@@ -466,7 +515,16 @@ impl Coordinator {
             };
             receipt.error_code = failure.clone();
             receipt.updated_at = instance_update::now();
-            if let Ok(Outcome::Ok(reply)) = &outcome {
+            if let Some((snapshot, can_manage)) = &recovered_read {
+                update.status = Status::Ready;
+                update.snapshot = Some(instance_update::keep_checked_offer(
+                    snapshot.clone(),
+                    update.checked.as_ref(),
+                ));
+                update.can_manage = *can_manage;
+                update.fetched_at = Some(instance_update::now());
+                update.recovered_clear_reads = Some(0);
+            } else if let Ok(Outcome::Ok(reply)) = &outcome {
                 update.install_ref = reply["request_id"].as_str().map(str::to_owned);
                 // A standalone Runtime answers a check (or a channel switch) at once.
                 // Its offer may be a silent release that its unprompted version

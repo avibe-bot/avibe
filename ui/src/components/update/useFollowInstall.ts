@@ -13,7 +13,7 @@ export { RECONNECT_LIMIT_MS };
 const FOLLOW_POLL_MS = 3000;
 export const WATCH_POLL_MS = 5000;
 // Both end by themselves: an install the Runtime never finishes reporting, or a panel that never opened.
-const FOLLOW_LIMIT_MS = 30 * 60_000;
+export const FOLLOW_LIMIT_MS = 30 * 60_000;
 export const WATCH_LIMIT_MS = 2 * 60_000;
 /** Modest foreground idle poll for desktop-managed hosts (reads local status file, never POST check). */
 export const MANAGED_IDLE_POLL_MS = 15_000;

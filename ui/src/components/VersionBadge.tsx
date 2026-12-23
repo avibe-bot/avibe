@@ -5,6 +5,7 @@ import {
   type VersionInfo,
   type UpgradeResult,
 } from '../context/ApiContext';
+import { ApiError } from '../lib/apiClient/transport';
 import { StatusContext } from '../context/StatusContext';
 import { AlertCircle, GitCommitHorizontal, RefreshCw } from 'lucide-react';
 import { mobileHeaderPopoverClassName } from './ui/badge-variants';
@@ -33,6 +34,7 @@ import type { UpdatePanelModel } from './update/updatePanelModel';
 import { activeSelfUpdateBlock, installRunning, keepCheckedOffer, normalizeVersion, remoteRequestSettled, selfUpdateBlockFromUpgradeResult } from './update/versions';
 import { useAcceptedInstall } from './update/useAcceptedInstall';
 import {
+  FOLLOW_LIMIT_MS,
   REFRESH_MIN_INTERVAL_MS,
   useCoalescedVersionRead,
   useFollowInstall,
@@ -218,6 +220,11 @@ export const VersionBadge: React.FC<{
 
   const lastReadAtRef = React.useRef(0);
   const resetOutageRef = React.useRef(() => {});
+  const unmountedRef = React.useRef(false);
+  React.useEffect(() => {
+    unmountedRef.current = false;
+    return () => { unmountedRef.current = true; };
+  }, []);
   const probeOwner = React.useRef<{
     active: boolean; local: boolean; admitted: boolean; desktopManaged: boolean | null;
     sequence: number; pending: Promise<DesktopUpdateState | null> | null; followup: boolean;
@@ -630,6 +637,7 @@ export const VersionBadge: React.FC<{
       if (upgrading) return;
       setUpgrading(true);
       setUpgradeResult(null);
+      const startedFrom = versionInfo.current;
       const target = versionInfo?.latest ?? undefined;
       setUpgradeTarget(target ?? null);
       try {
@@ -665,6 +673,45 @@ export const VersionBadge: React.FC<{
           void checkVersion(true);
         }
       } catch (error) {
+        // A cut connection or proxy timeout (e.g. 524/504 HTML) ends the request
+        // without an answer from Avibe while the install may still be running.
+        const withoutAnswer = !(error instanceof ApiError)
+          || (error.code === null && error.status >= 500);
+        if (withoutAnswer) {
+          const deadline = Date.now() + FOLLOW_LIMIT_MS;
+          let sawInstall = false;
+          let clearReads = 0;
+          while (!unmountedRef.current) {
+            try {
+              const fresh = await api.getVersion({ cache: false, background: true });
+              if (unmountedRef.current) return;
+              applyVersionRead(fresh);
+              if (normalizeVersion(fresh.current) !== normalizeVersion(startedFrom)) {
+                setUpgradeTarget(fresh.current);
+                setUpgradeResult({ ok: true, message: '', output: null, restarting: false });
+                reportNativePageReloadReason('upgrade_reload');
+                window.location.reload();
+                return;
+              }
+              if (fresh.install?.phase === 'restarting'
+                || fresh.upgrade_result?.state === 'installed_restart_blocked') return;
+              if (installRunning(fresh)) {
+                sawInstall = true;
+                clearReads = 0;
+              } else {
+                clearReads += 1;
+                if (!sawInstall || clearReads >= 2) break;
+              }
+            } catch {
+              if (unmountedRef.current) return;
+              if (!sawInstall) break;
+              clearReads = 0;
+            }
+            if (Date.now() >= deadline) return;
+            await new Promise((resolve) => window.setTimeout(resolve, 3000));
+          }
+          if (unmountedRef.current) return;
+        }
         setUpgradeResult({ ok: false, message: String(error), output: null, restarting: false });
       } finally {
         setUpgrading(false);
@@ -1016,7 +1063,7 @@ export const VersionBadge: React.FC<{
   const settingsBusy = savingPrereleases || savingAutoUpdate || checking || upgrading || restarting
     || followingInstall || hostInstallActive || Boolean(followedControlId) || serviceMigrating;
   const panelActions: UpdatePanelActions = { close: () => setIsPopupOpen(false), settingsBusy };
-  const checkDisabled = checking || restarting || followingInstall || hostInstallActive || refreshBlockedByRemoteRequest || Boolean(followedControlId) || serviceMigrating;
+  const checkDisabled = checking || upgrading || restarting || followingInstall || hostInstallActive || refreshBlockedByRemoteRequest || Boolean(followedControlId) || serviceMigrating;
   if (nativeState) {
     // The desktop app's own updater, over its IPC.
     const actions = nativeState.hostActions;

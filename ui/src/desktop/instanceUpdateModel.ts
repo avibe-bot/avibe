@@ -51,6 +51,13 @@ export function instanceSection(update: InstanceUpdateState, now: number): Insta
   const accepted = install?.phase === 'accepted';
   // An accepted install the shell still follows: under way, whatever the instance's last answer shows.
   const followed = accepted && following;
+  // A cut install whose single recovery read also failed (e.g. sleeping laptop or
+  // network switch) leaves a failed `instance_unreachable` receipt; once the instance
+  // answers running another version than `installed_from`, count it as done.
+  const unreachableUpgraded = install?.phase === 'failed'
+    && install.error_code === 'instance_unreachable'
+    && install.installed_from !== null
+    && normalizeVersion(snapshot.current) !== normalizeVersion(install.installed_from);
   // Whether the instance now runs another version than when the install was accepted. Where the shell could
   // not say what it ran then, an unchanged offer of the same version stands in for "nothing changed".
   const changed = accepted && (install.installed_from !== null
@@ -91,8 +98,11 @@ export function instanceSection(update: InstanceUpdateState, now: number): Insta
       // No longer followed: it runs another version (the result names that one, since a standalone install
       // is not pinned to the version clicked; a release offered since speaks instead), or nothing changed
       // and it did not finish. The shell takes a retry from then on.
-      result: install?.phase === 'failed' || (accepted && !followed && !changed) ? { ok: false, target: install?.target ?? null }
-        : accepted && !followed && !offered ? { ok: true, target: snapshot.current } : null,
+      result: (install?.phase === 'failed' && !unreachableUpgraded) || (accepted && !followed && !changed)
+        ? { ok: false, target: install?.target ?? null }
+        : ((accepted && !followed) || unreachableUpgraded) && !offered
+          ? { ok: true, target: snapshot.current }
+          : null,
       prereleases: can && typeof snapshot.prereleases === 'boolean' ? snapshot.prereleases : null,
       autoUpdate: can && typeof snapshot.auto_update === 'boolean' ? snapshot.auto_update : null,
       checkedAt: update.fetched_at,
