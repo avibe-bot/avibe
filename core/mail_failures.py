@@ -6,7 +6,7 @@ import hashlib
 from collections import defaultdict
 from collections.abc import Iterable
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, tuple_
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection
 
@@ -38,12 +38,22 @@ def count(conn: Connection, bot: str) -> int:
     return conn.scalar(select(func.count()).select_from(records).filter_by(record_type=_unseen(bot)))
 
 
-def pending(conn: Connection, bot: str, limit: int) -> tuple[list[str], list[str]]:
+Seen = tuple[str, str]  # unseen record ID and time of failure, not the original send time
+
+
+def seen(conn: Connection, bot: str, row_id: str) -> list[Seen]:
+    key = _key(row_id)
+    stamp = conn.scalar(select(records.c.updated_at).filter_by(id=key, record_type=_unseen(bot)))
+    return [(key, stamp)] if stamp is not None else []
+
+
+def pending(conn: Connection, bot: str, limit: int) -> tuple[dict[str, Seen], list[Seen]]:
     """Oldest unseen first. Seek the private sent index only at dates in the notice set."""
-    ids, stale = [], []
+    ids, stale = {}, []
     if limit <= 0:
         return ids, stale
-    query = select(records.c.id, records.c.created_at).filter_by(record_type=_unseen(bot)).order_by(records.c.record_key)
+    query = select(records.c.id, records.c.created_at, records.c.updated_at).filter_by(
+        record_type=_unseen(bot)).order_by(records.c.record_key)
     # A pre-notice binary may have purged some letters. Never tell the caller
     # their identifiers; keep walking until the page is full or the set ends.
     for page in conn.execute(query).partitions(min(limit, 500)):
@@ -53,25 +63,29 @@ def pending(conn: Connection, bot: str, limit: int) -> tuple[list[str], list[str
         by_key = {_key(uid): uid for uid in conn.scalars(candidates)}
         for member in page:
             if member.id in by_key:
-                ids.append(by_key[member.id])
+                ids[by_key[member.id]] = (member.id, member.updated_at)
                 if len(ids) == limit:
                     return ids, stale
             else:
-                stale.append(member.id)
+                stale.append((member.id, member.updated_at))
     return ids, stale
 
 
-def forget(conn: Connection, bot: str, row_ids: Iterable[str], *, listed: bool = False, stale=()) -> None:
-    def remove(keys) -> bool:
+def forget(conn: Connection, bot: str, row_ids: Iterable[str] = (), *, observed: Iterable[Seen] = (), listed=False, stale=()) -> None:
+    # Reconciliation already holds the writer. A page or receipt can only
+    # acknowledge the generation it read, including on a retry after SQLITE_BUSY.
+    def remove(keys, column) -> bool:
         changed = False
-        for start in range(0, len(keys), 500):
+        for start in range(0, len(keys), 400):
             result = conn.execute(records.delete().filter_by(record_type=_unseen(bot)).where(
-                records.c.id.in_(keys[start:start + 500])))
+                column.in_(keys[start:start + 400])))
             changed |= bool(result.rowcount)
         return changed
 
-    changed = remove([_key(row_id) for row_id in row_ids])
-    cleaned = remove(stale)
+    generation = tuple_(records.c.id, records.c.updated_at)
+    changed = remove([_key(row_id) for row_id in row_ids], records.c.id)
+    changed |= remove(list(observed), generation)
+    cleaned = remove(stale, generation)
     if not changed and not cleaned:
         return
     marker = records.delete().filter_by(id=marker_id(bot))
