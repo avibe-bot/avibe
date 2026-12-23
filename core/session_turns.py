@@ -915,6 +915,7 @@ class SessionTurnManager:
         self._inflight_outage_probes: set[asyncio.Task[bool]] = set()
         self.in_flight: dict[str, Turn] = {}
         self._early_stops: dict[str, _EarlyStop] = {}
+        self._early_stop_waits: dict[str, str] = {}  # wait id -> fencing Turn id
         self._stop_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
         self._pending_terminals: dict[str, _PendingDurableTerminal] = {}
         self._inflight_terminals: dict[str, _InFlightTerminalize] = {}
@@ -8597,7 +8598,7 @@ class SessionTurnManager:
             self._publish_materialized_delivery(materialized_id, *successors)
         if result.get("changed"):
             if (note := self._early_stops.get(turn_id)) and note.task and note.task.done():
-                self._early_stops.pop(turn_id, None)
+                self._forget_early_stop(turn_id)
             if result.get("retired_quota_owner"):
                 quota_notices.publish(self._sqlite_engine(), result["retired_quota_owner"])
             if result.get("quota_owner"):
@@ -8724,40 +8725,6 @@ class SessionTurnManager:
                 if outcome not in {"completed", "failed", "canceled", "not_written"}:
                     raise ValueError(f"invalid semantic Turn outcome: {outcome}")
                 session_id = str(turn["session_id"])
-                # The terminal writer can beat the ordinary P0 writer. Apply
-                # the exact accepted note, preserving any earlier origin.
-                note = self._early_stops.get(turn_id)
-                if note and note.matches(turn):
-                    from storage.quota_callers import PERSON
-
-                    if evidence and "quota_cut" in evidence:
-                        evidence = {k: v for k, v in evidence.items() if k != "quota_cut"}
-                    if turn["control_mode"] == "replace":
-                        turn = self._supersede_replacement(conn, turn) or turn
-                    elif not turn["control_mode"]:
-                        try:
-                            with conn.begin_nested():
-                                turn = delivery_store.cas_turn(
-                                    conn, turn_id, expected_version=turn["version"], expected_states=(turn["state"],),
-                                    values={"control_mode": "stop_only", "control_state": "waiting_terminal",
-                                            "control_attempt_id": delivery_store.new_attempt_id(),
-                                            "control_receipt_outcome": "accepted",
-                                            "control_receipt_json": '{"origin":"person_stop"}'},
-                                ) or turn
-                        except Exception:
-                            logger.warning("Could not attribute early Stop for Turn=%s", turn_id)
-                    if note.wait_id:
-                        try:
-                            with conn.begin_nested():
-                                wait = quota.pending(conn, session_id)
-                                if (wait and wait["id"] == note.wait_id and wait["state"] == "queued"
-                                        and delivery_store.retire_not_written(
-                                            conn, session_id, wait["id"], reason="quota_continuation_stopped",
-                                            stopped_by=PERSON,
-                                        )):
-                                    retired_quota_owner = wait["id"]
-                        except Exception:
-                            logger.warning("Could not retire early Stop wait for Turn=%s", turn_id)
                 session_status = conn.execute(
                     select(agent_sessions.c.status).where(agent_sessions.c.id == session_id)
                 ).scalar_one_or_none()
@@ -8827,6 +8794,43 @@ class SessionTurnManager:
                         },
                         start_acceptance_unproven=True,
                     )
+                # Only after the settlement guards: a deferred terminal must
+                # not consume the pinned wait without publishing its notice.
+                note = self._early_stops.get(turn_id)
+                if note and note.matches(turn):
+                    from storage.quota_callers import PERSON
+
+                    if evidence and "quota_cut" in evidence:
+                        evidence = {k: v for k, v in evidence.items() if k != "quota_cut"}
+                    try:
+                        with conn.begin_nested():
+                            updated = None
+                            if turn["control_mode"] == "replace":
+                                updated = self._supersede_replacement(conn, turn)
+                            elif not turn["control_mode"]:
+                                updated = delivery_store.cas_turn(
+                                    conn, turn_id, expected_version=turn["version"], expected_states=(turn["state"],),
+                                    values={"control_mode": "stop_only", "control_state": "waiting_terminal",
+                                            "control_attempt_id": delivery_store.new_attempt_id(),
+                                            "control_receipt_outcome": "accepted",
+                                            "control_receipt_json": '{"origin":"person_stop"}'},
+                                )
+                        turn = updated or turn
+                    except Exception:
+                        logger.warning("Could not apply early Stop control for Turn=%s", turn_id)
+                    if note.wait_id:
+                        try:
+                            with conn.begin_nested():
+                                wait = quota.pending(conn, session_id)
+                                retired = (wait and wait["id"] == note.wait_id and wait["state"] == "queued"
+                                           and delivery_store.retire_not_written(
+                                               conn, session_id, wait["id"], reason="quota_continuation_stopped",
+                                               stopped_by=PERSON,
+                                           ))
+                            if retired:
+                                retired_quota_owner = note.wait_id
+                        except Exception:
+                            logger.warning("Could not retire early Stop wait for Turn=%s", turn_id)
                 if initial_batch and all(row["state"] == "claimed" for row in initial_batch):
                     if abandoned_start:
                         for initial in initial_batch:
@@ -11769,7 +11773,7 @@ class SessionTurnManager:
                 return None
             if delivery_store.active_turn(conn, session_id) is not None:
                 return None
-            if any(note.wait_id == observation.delivery_id for note in tuple(self._early_stops.values())):
+            if observation.delivery_id in self._early_stop_waits:
                 return None
             head = delivery_store.get_delivery(conn, str(observation.delivery_id))
             if (head is None or head["state"] != "queued" or head["version"] != observation.delivery_version
@@ -14293,6 +14297,7 @@ class SessionTurnManager:
         if waiting:
             await asyncio.gather(*waiting, return_exceptions=True)
         self._early_stops.clear()
+        self._early_stop_waits.clear()
         if not self._durable_schema_available():
             return 0
         await self._join_all_delivery_admissions(fence_shutdown=True)
@@ -14794,6 +14799,15 @@ class SessionTurnManager:
             await asyncio.sleep(delay if accepted else min(delay, max(0, deadline - loop.time())))
             delay = min(0.5, delay * 2)
 
+    def _forget_early_stop(self, turn_id: str) -> None:
+        note = self._early_stops.pop(turn_id, None)
+        if note and note.wait_id and self._early_stop_waits.get(note.wait_id) == turn_id:
+            self._early_stop_waits.pop(note.wait_id, None)
+
+    async def _probe_stop_writer(self) -> None:
+        while not await asyncio.to_thread(self._stop_writer_available):
+            await asyncio.sleep(0.01)
+
     async def _record_early_stop(self, session_id: str, note: _EarlyStop) -> None:
         try:
             await self._wait_for_stop_writer(note, accepted=True)
@@ -14805,11 +14819,16 @@ class SessionTurnManager:
             # Keep acceptance through a late native bind/recovery re-drive.
             # Terminal publication drops the note if we finished first.
             if not self._shutting_down:
-                with self._sqlite_engine().connect() as conn:
-                    if not note.matches(delivery_store.active_turn(conn, session_id)):
-                        self._early_stops.pop(note.turn_id, None)
+                try:
+                    with self._sqlite_engine().connect() as conn:
+                        active = note.matches(delivery_store.active_turn(conn, session_id))
+                except Exception:
+                    logger.warning("Dropping early Stop after owner read failed for Turn=%s", note.turn_id)
+                    active = False
+                if not active:
+                    self._forget_early_stop(note.turn_id)
 
-    async def _early_person_stop(self, session_id: str) -> _EarlyStop | None:
+    async def _early_person_stop(self, session_id: str) -> _EarlyStop | Literal["stale_released"] | None:
         with self._sqlite_engine().connect() as conn:
             original = delivery_store.active_turn(conn, session_id)
         if not original:
@@ -14820,17 +14839,17 @@ class SessionTurnManager:
             if tid in self._early_stops:
                 return self._early_stops[tid]
             try:
-                if await asyncio.wait_for(asyncio.to_thread(self._stop_writer_available), 0.15):
-                    return None
+                await asyncio.wait_for(self._probe_stop_writer(), 0.15)
+                free = True
             except asyncio.TimeoutError:
-                pass
+                free = False
             except Exception:
                 return None  # a failed probe isn't evidence of contention
             with self._sqlite_engine().connect() as conn:
                 owner = delivery_store.active_turn(conn, session_id)
                 if not owner or owner["id"] != tid or owner["start_attempt_id"] != original["start_attempt_id"]:
-                    return _EarlyStop(tid, original["start_attempt_id"], None)
-                if owner["control_state"] in {"interrupting", "waiting_terminal", "reconciling"}:
+                    return "stale_released"
+                if free or owner["control_state"] in {"interrupting", "waiting_terminal", "reconciling"}:
                     return None
                 try:
                     wait = quota.pending(conn, session_id)
@@ -14853,6 +14872,8 @@ class SessionTurnManager:
                 (context.platform_specific or {}).pop("stop_failure_reason", None)
             elif not self._shutting_down:
                 self._early_stops[tid] = target
+                if target.wait_id:
+                    self._early_stop_waits[target.wait_id] = tid
                 target.task = asyncio.create_task(self._record_early_stop(session_id, target), name=f"stop:{tid}")
             return target
 
@@ -14874,7 +14895,10 @@ class SessionTurnManager:
         """
         if (_pinned is None and person_stop and agent_run_id is None and reset_turn_id is None
                 and not self._shutting_down and self._durable_schema_available()):
-            _pinned = await self._early_person_stop(session_id)
+            target = await self._early_person_stop(session_id)
+            if target == "stale_released":
+                return {"ok": True, "session_id": session_id, "status": target}
+            _pinned = target
             if _pinned:
                 if not _pinned.task:
                     await self._wait_for_stop_writer(_pinned, accepted=False)
@@ -14883,10 +14907,8 @@ class SessionTurnManager:
         await self._join_session_delivery_admission(session_id)
         await self._join_session_native_start(session_id)
         await self._join_session_terminal(session_id)
-        if _pinned:
-            with self._sqlite_engine().connect() as conn:
-                if not _pinned.matches(delivery_store.active_turn(conn, session_id)):
-                    return {"ok": True, "session_id": session_id, "status": "stale_released"}
+        # The pinned wait outlives its Turn. Retire it before the exact owner
+        # check in _cancel_durable_owner, even if settlement won the race.
         normalized_agent_run_id = (
             str(agent_run_id).strip() if agent_run_id is not None else None
         )
@@ -14915,7 +14937,7 @@ class SessionTurnManager:
 
                 canceled_wait = await self._run_off_loop(partial(
                     quota.cancel_queued, self._sqlite_engine(), session_id, stopped_by=PERSON if person_stop else None,
-                    **({"delivery_id": _pinned.wait_id} if _pinned else {}),
+                    **({"delivery_id": _pinned.wait_id, "session_stop": True} if _pinned else {}),
                 ))
             except Exception:
                 logger.warning("Quota wait cancellation failed")
@@ -14950,6 +14972,8 @@ class SessionTurnManager:
         with self._sqlite_engine().connect() as conn:
             owner = delivery_store.active_turn(conn, session_id)
         if pinned and not pinned.matches(owner):
+            if canceled_wait:
+                quota.try_wake(self.controller)
             return {"ok": True, "session_id": session_id, "status": "stale_released"}
         if wait_failed and owner is None:
             return {"ok": False, "code": "stop_failed", "session_id": session_id}

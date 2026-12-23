@@ -94,8 +94,9 @@ async def test_writer_cannot_delay_live_stop_or_its_answer(managers, surface, ol
         await asyncio.gather(holder, return_exceptions=True)
 
 
-async def test_free_writer_uses_the_ordinary_claim_before_signal(managers):
-    manager, _, engine, _, _ = managers
+@pytest.mark.parametrize("brief_hold", [False, True])
+async def test_free_writer_uses_the_ordinary_claim_before_signal(managers, brief_hold, monkeypatch):
+    manager, _, engine, other, _ = managers
     tid, _ = await _activate(manager)
     claims = []
 
@@ -105,7 +106,26 @@ async def test_free_writer_uses_the_ordinary_claim_before_signal(managers):
         return True
 
     manager.controller.command_handler.handle_stop = interrupt
-    assert await manager.cancel(SID, person_stop=True) == {"ok": True, "session_id": SID, "status": "cancel_requested"}
+    if brief_hold:
+        busy = threading.Event()
+        probe = manager._stop_writer_available
+
+        def observe():
+            free = probe()
+            if not free:
+                busy.set()
+            return free
+
+        monkeypatch.setattr(manager, "_stop_writer_available", observe)
+        with other.connect() as lock:
+            lock.exec_driver_sql("BEGIN IMMEDIATE")
+            request = asyncio.create_task(manager.cancel(SID, person_stop=True))
+            assert await asyncio.to_thread(busy.wait, 1)
+            await asyncio.sleep(0.02)
+        result = await request
+    else:
+        result = await manager.cancel(SID, person_stop=True)
+    assert result == {"ok": True, "session_id": SID, "status": "cancel_requested"}
     assert claims == ["interrupting"] and not manager._early_stops
 
 
@@ -241,6 +261,257 @@ async def test_replay_after_a_handoff_cannot_interrupt_the_successor(managers, m
         assert current["initial_delivery_id"] == competing.delivery_id
         assert starts == [(tid, "primary"), (current["id"], "later")]
     manager.controller.command_handler.handle_stop.assert_awaited_once()
+
+
+@pytest.mark.parametrize("followup", ["sweep", "restart", "message", "short"])
+async def test_opencode_abort_survives_a_busy_poll_delete(managers, monkeypatch, followup):
+    """The remote abort succeeds before cleanup. Its SQLite timeout must not mean retry the abort."""
+    from config.v2_sessions import SessionsStore, SessionState
+    from modules.sessions_facade import SessionsFacade
+    from storage.sessions_service import SQLiteSessionsService
+    from tests.test_opencode_stop_receipt import (
+        _StubOpenCodeServer, _process_message_agent, _process_message_request,
+    )
+
+    manager, _, engine, other, _ = managers
+    tid, _ = await _activate(manager)
+    generation = _StubOpenCodeServer()
+    sessions = SQLiteSessionsService.__new__(SQLiteSessionsService)
+    sessions.engine = engine
+    polls = SessionsStore.__new__(SessionsStore)
+    polls._service = sessions
+    polls.state = SessionState()
+    polls._ensure_service = lambda: None  # the test-owned file engine is already bound
+
+    def make_agent():
+        agent = _process_message_agent(generation)
+        agent.sessions = SessionsFacade(polls)
+        agent._restore_lock = asyncio.Lock()
+        agent.controller.restore_polls_on_ready_transports = agent.restore_active_polls
+        agent._pending_poll_deletes, agent._polls_awaiting_restore = {}, set()
+        return agent
+
+    agent = make_agent()
+    monkeypatch.setattr("modules.agents.opencode.agent.other_runtimes_live_records", lambda: [])
+    aborted = asyncio.Event()
+
+    async def abort(*_):
+        aborted.set()
+        return True
+
+    generation.abort_session = AsyncMock(side_effect=abort)
+    generation.prompt_async = AsyncMock()
+    request = _process_message_request()
+    request.base_session_id = SID
+    request.context.platform_specific.update(agent_session_id=SID, turn_token=tid)
+    task = asyncio.create_task(agent.handle_message(request))
+    emitted = AsyncMock()
+    monkeypatch.setattr("modules.agents.opencode.agent.emit_output", emitted)
+
+    if followup == "short":
+        contended = threading.Event()
+
+        @event.listens_for(engine, "handle_error")
+        def observe_busy(error):
+            if aborted.is_set() and error.statement == "BEGIN IMMEDIATE":
+                contended.set()
+
+    async def interrupt(ctx):
+        stop = _process_message_request()
+        stop.base_session_id, stop.context = SID, ctx
+        return await agent.handle_stop(stop)
+
+    manager.controller.command_handler.handle_stop = interrupt
+    try:
+        await asyncio.wait_for(agent._poll_loop.entered.wait(), 2)
+        agent.controller.session_turns = manager
+        poll = agent.sessions.get_active_poll("oc-session")
+        assert poll.processing_indicator["opencode_native_steering"]["logical_turn_id"] == tid
+        with other.connect() as lock:
+            lock.exec_driver_sql("BEGIN IMMEDIATE")
+            started = time.monotonic()
+            press = asyncio.create_task(manager.cancel(SID, person_stop=True))
+            await asyncio.wait_for(aborted.wait(), 1)
+            if followup == "short":
+                assert await asyncio.to_thread(contended.wait, 1)
+                await asyncio.sleep(0.02)
+                lock.rollback()
+            assert (await asyncio.wait_for(press, 1))["status"] == "cancel_requested"
+            assert time.monotonic() - started < 1
+            if followup == "short":
+                assert not agent._pending_poll_deletes and not sessions.read_active_polls("oc-session")
+            else:
+                assert "oc-session" in agent._pending_poll_deletes and "oc-session" in agent._polls_awaiting_restore
+            emitted.assert_awaited_once()
+            assert emitted.await_args.args[2].outcome.value == "stopped"
+        await task
+        await _recorded(manager, tid)
+        await manager._terminalize_durable_turn_async(tid, "canceled", settled_by="stopped")
+        generation.abort_session.assert_awaited_once()
+        generation.prompt_async.assert_awaited_once()
+        if followup == "short":
+            return
+        assert sessions.read_active_polls("oc-session")
+        # Neither in-memory map survives a restart. The committed logical
+        # Turn, not the surviving poll, decides whether to reattach.
+        if followup == "restart":
+            await asyncio.gather(*agent._lifecycle_tasks)
+            agent = make_agent()
+            agent.controller.session_turns = manager
+        agent._acquire_restored_poll_binding = AsyncMock(side_effect=AssertionError("reattached stopped poll"))
+        if followup == "restart":
+            assert await agent.restore_active_polls() == 0
+        elif followup == "message":
+            assert "oc-session" in agent._pending_poll_deletes
+            next_request = _process_message_request()
+            next_request.base_session_id = SID
+            next_request.context.platform_specific.update(agent_session_id=SID, turn_token="next")
+            agent._poll_loop.entered.clear()
+            task = asyncio.create_task(agent.handle_message(next_request))
+            await asyncio.wait_for(agent._poll_loop.entered.wait(), 2)
+            assert generation.prompt_async.await_count == 2
+            assert "oc-session" not in agent._pending_poll_deletes
+            await agent.reap_runtime_generations()
+            current = agent.sessions.get_active_poll("oc-session")
+            assert current.processing_indicator["opencode_native_steering"]["logical_turn_id"] == "next"
+            generation.abort_session.assert_awaited_once()
+            return
+        else:
+            await agent.reap_runtime_generations()  # controller's idle sweep; no new inbound event
+        agent._acquire_restored_poll_binding.assert_not_awaited()
+        assert not agent._pending_poll_deletes and not sessions.read_active_polls("oc-session")
+        generation.prompt_async.assert_awaited_once()
+        generation.abort_session.assert_awaited_once()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await asyncio.gather(*agent._lifecycle_tasks)
+
+
+async def test_terminal_misses_wait_but_replay_still_retires_it(managers, monkeypatch):
+    """Once terminal commits, replay still owns the old wait, never a successor Turn."""
+    manager, _, engine, other, _ = managers
+    source, _ = await _activate(manager)
+    _cut(manager, source)
+    wait = _observe(manager)
+    tid, _ = await _activate(manager, text="separate")
+    release = asyncio.Event()
+    original = manager._record_early_stop
+
+    async def delayed(*args):
+        await release.wait()
+        await original(*args)
+
+    results = []
+    cancel = manager._cancel_durable_owner
+
+    async def capture(*args, **kwargs):
+        result = await cancel(*args, **kwargs)
+        results.append(result["status"])
+        return result
+
+    monkeypatch.setattr(manager, "_record_early_stop", delayed)
+    monkeypatch.setattr(manager, "_cancel_durable_owner", capture)
+    with other.connect() as lock:
+        lock.exec_driver_sql("BEGIN IMMEDIATE")
+        assert (await manager.cancel(SID, person_stop=True))["interrupt_accepted"]
+    try:
+        with engine.begin() as conn:
+            conn.exec_driver_sql("CREATE TRIGGER fail_retire AFTER UPDATE ON message_deliveries "
+                                 "WHEN NEW.state='retired' BEGIN SELECT RAISE(ABORT, 'transient'); END")
+        result = await manager._terminalize_durable_turn_async(tid, "canceled", settled_by="stopped")
+        assert result["changed"]
+        with engine.begin() as conn:
+            conn.exec_driver_sql("DROP TRIGGER fail_retire")
+            assert quota.pending(conn, SID)["id"] == wait.delivery_id
+        assert not _claim(manager, wait)
+    finally:
+        release.set()
+        await _recorded(manager, tid)
+    with engine.connect() as conn:
+        assert store.get_delivery(conn, wait.delivery_id)["state"] == "retired"
+    assert results == ["stale_released"]
+    assert not _claim(manager, wait)
+    manager.controller.command_handler.handle_stop.assert_awaited_once()
+
+
+async def test_unproven_start_does_not_consume_the_note_or_wait(managers):
+    from core.session_turns import _EarlyStop
+
+    manager, _, engine, _, _ = managers
+    source, _ = await _activate(manager)
+    _cut(manager, source)
+    wait = _observe(manager)
+    tid = (await manager.deliver(DeliveryRequest(SID, "p3", "starting"), context=_context())).turn_id
+    with engine.connect() as conn:
+        row = store.get_turn(conn, tid)
+    manager._early_stops[tid] = _EarlyStop(tid, row["start_attempt_id"], wait.delivery_id)
+    result = await manager._terminalize_durable_turn_async(tid, "canceled", settled_by="stopped")
+    assert not result["changed"] and result["reason"] == "start_acceptance_unproven"
+    with engine.connect() as conn:
+        assert quota.pending(conn, SID)["id"] == wait.delivery_id
+        assert not store.get_turn(conn, tid)["control_mode"]
+
+
+async def test_early_replacement_fault_cannot_roll_back_terminal(managers, monkeypatch, caplog):
+    from core.session_turns import _EarlyStop
+
+    manager, _, engine, _, _ = managers
+    tid, _ = await _activate(manager)
+    await manager.deliver(DeliveryRequest(SID, "p0", "later"), context=_context())
+    with engine.connect() as conn:
+        before = store.get_turn(conn, tid)
+    manager._early_stops[tid] = _EarlyStop(tid, before["start_attempt_id"], None)
+    supersede = manager._supersede_replacement
+
+    def fail_after_write(*args):
+        assert supersede(*args)
+        raise RuntimeError("fault after unlink")
+
+    monkeypatch.setattr(manager, "_supersede_replacement", fail_after_write)
+    result = await manager._terminalize_durable_turn_async(tid, "canceled", settled_by="stopped")
+    assert result["changed"] and result["successor_turn_id"] == before["control_successor_turn_id"]
+    assert caplog.messages.count(f"Could not apply early Stop control for Turn={tid}") == 1
+
+
+async def test_changed_owner_during_probe_does_not_wait_or_signal(managers, monkeypatch):
+    manager, _, _, _, _ = managers
+    tid, _ = await _activate(manager)
+
+    async def handoff():
+        await manager._terminalize_durable_turn_async(tid, "completed")
+        await _activate(manager, text="successor")
+        raise asyncio.TimeoutError
+
+    monkeypatch.setattr(manager, "_probe_stop_writer", handoff)
+    wait = AsyncMock()
+    monkeypatch.setattr(manager, "_wait_for_stop_writer", wait)
+    assert (await manager.cancel(SID, person_stop=True))["status"] == "stale_released"
+    wait.assert_not_awaited()
+    manager.controller.command_handler.handle_stop.assert_not_awaited()
+
+
+async def test_failed_final_read_releases_the_note_and_trial_fence(managers, monkeypatch):
+    manager, _, _, other, _ = managers
+    source, _ = await _activate(manager)
+    _cut(manager, source)
+    tid, _ = await _activate(manager, text="separate")
+    cancel = manager._cancel_durable_owner
+
+    async def fail_final_read(*args, **kwargs):
+        result = await cancel(*args, **kwargs)
+        monkeypatch.setattr(store, "active_turn", unreadable)
+        return result
+
+    def unreadable(*_):
+        raise RuntimeError("owner read failed")
+
+    monkeypatch.setattr(manager, "_cancel_durable_owner", fail_final_read)
+    with other.connect() as lock:
+        lock.exec_driver_sql("BEGIN IMMEDIATE")
+        assert (await manager.cancel(SID, person_stop=True))["interrupt_accepted"]
+    await _recorded(manager, tid)
+    assert not manager._early_stops and not manager._early_stop_waits
 
 
 async def test_shutdown_retires_the_waiter_while_the_writer_is_held(managers):

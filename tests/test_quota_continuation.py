@@ -418,7 +418,7 @@ async def test_wait_stop_retries_one_real_writer_timeout(managers, persistent):
         assert quota.pending(conn, SID) is None
 
 
-@pytest.mark.parametrize("phase", ["exact", "after_write", "after_commit"])
+@pytest.mark.parametrize("phase", ["exact", "pinned_session", "after_write", "after_commit"])
 def test_stop_retries_only_a_rolled_back_session_retirement(managers, phase):
     import sqlite3
 
@@ -440,8 +440,11 @@ def test_stop_retries_only_a_rolled_back_session_retirement(managers, phase):
         if phase == "after_commit" and writes and sql.startswith("SELECT") and f"quota:{SID}" in params:
             pytest.fail("a post-commit fault retried the wait lookup")
 
-    if phase == "after_write":
-        assert quota.cancel_queued(engine, SID)
+    if phase in {"after_write", "pinned_session"}:
+        if phase == "pinned_session":
+            assert quota.cancel_queued(engine, SID, wait, session_stop=True)
+        else:
+            assert quota.cancel_queued(engine, SID)
         assert len(writes) == 2
     elif phase == "exact":
         from sqlalchemy.exc import OperationalError

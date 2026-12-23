@@ -41,6 +41,7 @@ def record_closed(conn: Connection, row: Row, run_ids: list[str], reason: str) -
 
 def cancel_queued(
     engine: Engine, session_id: str, delivery_id: str | None = None, *, stopped_by: str | None = None,
+    session_stop: bool = False,
 ) -> bool:
     from storage.agent_session_rows import reserve_write_lock
 
@@ -70,7 +71,7 @@ def cancel_queued(
                 writing = False
             break
         except Exception as exc:
-            if delivery_id is not None or attempt or not writing or not _is_sqlite_busy(exc):
+            if (delivery_id is not None and not session_stop) or attempt or not writing or not _is_sqlite_busy(exc):
                 raise
             time.sleep(SQLITE_WRITE_RETRY_DELAYS[0])
     if retired:
