@@ -1978,6 +1978,26 @@ const MainDetail: React.FC<MainDetailProps> = (props) => {
     || (seenResult?.epoch === props.epoch && seenResult.key === resultKey));
   usePetMarkRead(props.epoch, props.binding, props.exchange, props.markRead, props.onRead, resultVisible);
   const lastResult = props.exchange.results.at(-1);
+  const lastResultId = lastResult?.id ?? null;
+  const lastResultRev = lastResult ? revisionOf(lastResult) : null;
+  const [seenLastRev, setSeenLastRev] = useState<{ id: string | null; rev: number | null; raised: boolean }>(() => ({
+    id: lastResultId,
+    rev: lastResultRev,
+    raised: false,
+  }));
+  let lastRevisionRaised = seenLastRev.raised;
+  if (seenLastRev.id !== lastResultId) {
+    setSeenLastRev({ id: lastResultId, rev: lastResultRev, raised: false });
+    lastRevisionRaised = false;
+  } else if (seenLastRev.rev !== lastResultRev) {
+    const raised =
+      lastResultId !== null &&
+      lastResultRev !== null &&
+      lastResultRev > 1 &&
+      (seenLastRev.rev === null || lastResultRev > seenLastRev.rev);
+    setSeenLastRev({ id: lastResultId, rev: lastResultRev, raised });
+    lastRevisionRaised = raised;
+  }
   return (
     <div ref={innerRef} className="pet-mini-detail-inner">
       {props.running && <p className="pet-mini-detail-muted">{t('pet.thinking')}</p>}
@@ -1997,7 +2017,18 @@ const MainDetail: React.FC<MainDetailProps> = (props) => {
       {/* The pinned Open in Avibe button is where the rest of the tail lives. */}
       {!props.exchange.unreadComplete && <p className="pet-mini-detail-muted">{t('pet.moreInAvibe')}</p>}
       {props.vaultRequestIds.map((id) => <Button key={id} variant="outline" size="sm" className="h-auto max-w-full justify-start gap-2 whitespace-normal text-left" onClick={() => void petBridge.open(vaultRequestLink(id))}><KeyRound className="size-3.5" />{t('pet.vaultRequest')}</Button>)}
-      {props.canChat && !props.uncertain && props.quickReplies && <QuickReplies key={props.quickReplies.message.id} messageId={props.quickReplies.message.id} revision={revisionOf(props.quickReplies.message)} options={props.quickReplies.options} chosen={null} onChoose={(choice) => props.onChoose(props.quickReplies!.message, choice)} />}
+      {props.canChat && !props.uncertain && props.quickReplies && (
+        <QuickReplies
+          key={props.quickReplies.message.id}
+          messageId={props.quickReplies.message.id}
+          revision={revisionOf(props.quickReplies.message)}
+          surfaceVisible={props.visible}
+          initialHold={lastRevisionRaised && props.quickReplies.message.id === lastResultId}
+          options={props.quickReplies.options}
+          chosen={null}
+          onChoose={(choice) => props.onChoose(props.quickReplies!.message, choice)}
+        />
+      )}
       {props.uncertain && <div className="pet-mini-detail-notice" role="status"><p>{t('newSession.sendUncertain')}</p><Button variant="link" size="sm" className="px-0" onClick={props.onInspect}>{t('pet.openInAvibe')}</Button></div>}
     </div>
   );

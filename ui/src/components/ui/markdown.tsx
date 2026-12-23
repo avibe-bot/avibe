@@ -777,44 +777,43 @@ const STATIC_COMPONENTS: Components = {
 // via `useLayoutEffect` without triggering a full ReactMarkdown AST re-parse.
 const MemoReactMarkdown = React.memo(ReactMarkdown);
 
-type StableBlockKeyEntry = { sig: string; key: string };
-
 /**
- * Assign stable React keys to top-level Markdown blocks across rewrites so
- * unchanged blocks at the START and at the END keep their exact keys and DOM
+ * Assign stable React keys to top-level Markdown blocks across content rewrites
+ * so unchanged blocks at the START and at the END keep their exact keys and DOM
  * nodes (preserving e.g. a typed SecretRequestCard inside an unchanged end
  * paragraph), while changed middle blocks receive fresh keys.
  */
 function reconcileBlockKeys(
-  prev: readonly StableBlockKeyEntry[],
+  prevKeys: readonly string[],
+  prevSigs: readonly string[],
   nextSigs: readonly string[],
   nextIdStart: number,
-): { blocks: StableBlockKeyEntry[]; nextId: number } {
+): { keys: string[]; nextId: number } {
   let prefix = 0;
-  while (prefix < prev.length && prefix < nextSigs.length && prev[prefix].sig === nextSigs[prefix]) {
+  while (prefix < prevSigs.length && prefix < nextSigs.length && prevSigs[prefix] === nextSigs[prefix]) {
     prefix += 1;
   }
   let suffix = 0;
   while (
-    prev.length - 1 - suffix >= prefix &&
+    prevSigs.length - 1 - suffix >= prefix &&
     nextSigs.length - 1 - suffix >= prefix &&
-    prev[prev.length - 1 - suffix].sig === nextSigs[nextSigs.length - 1 - suffix]
+    prevSigs[prevSigs.length - 1 - suffix] === nextSigs[nextSigs.length - 1 - suffix]
   ) {
     suffix += 1;
   }
   let nextId = nextIdStart;
-  const blocks: StableBlockKeyEntry[] = new Array(nextSigs.length);
+  const keys: string[] = new Array(nextSigs.length);
   for (let i = 0; i < prefix; i += 1) {
-    blocks[i] = prev[i];
+    keys[i] = prevKeys[i];
   }
   for (let i = prefix; i < nextSigs.length - suffix; i += 1) {
-    blocks[i] = { sig: nextSigs[i], key: `rb-${nextId}` };
+    keys[i] = `rb-${nextId}`;
     nextId += 1;
   }
   for (let j = 0; j < suffix; j += 1) {
-    blocks[nextSigs.length - 1 - j] = prev[prev.length - 1 - j];
+    keys[nextSigs.length - 1 - j] = prevKeys[prevKeys.length - 1 - j];
   }
-  return { blocks, nextId };
+  return { keys, nextId };
 }
 
 function signatureOfReactNode(node: React.ReactNode): string {
@@ -822,13 +821,18 @@ function signatureOfReactNode(node: React.ReactNode): string {
   if (typeof node === 'string' || typeof node === 'number') return JSON.stringify(String(node));
   if (Array.isArray(node)) return `[${node.map(signatureOfReactNode).join(',')}]`;
   if (React.isValidElement(node)) {
+    const props = node.props as Record<string, unknown>;
+    // Unwrap find-in-chat `<mark>` wrappers transparently so a rewrite during
+    // an active find query still matches unchanged start/end blocks identically.
+    if (node.type === 'mark' && props['data-chat-find-mark'] !== undefined) {
+      return signatureOfReactNode(props.children as React.ReactNode);
+    }
     const typeName =
       typeof node.type === 'string'
         ? node.type
         : (node.type as { displayName?: string; name?: string }).displayName ||
           (node.type as { name?: string }).name ||
           'Component';
-    const props = node.props as Record<string, unknown>;
     const propParts: string[] = [];
     for (const k of Object.keys(props).sort()) {
       if (
@@ -863,14 +867,6 @@ function extractTopLevelElements(rendered: React.ReactNode): React.ReactElement[
   return [rendered];
 }
 
-function sameBlockSigs(blocks: readonly StableBlockKeyEntry[], sigs: readonly string[]): boolean {
-  if (blocks.length !== sigs.length) return false;
-  for (let i = 0; i < blocks.length; i += 1) {
-    if (blocks[i].sig !== sigs[i]) return false;
-  }
-  return true;
-}
-
 const StableBlocksMarkdown = React.memo(function StableBlocksMarkdown({
   text,
   remarkPlugins,
@@ -884,9 +880,9 @@ const StableBlocksMarkdown = React.memo(function StableBlocksMarkdown({
   rehypePlugins: React.ComponentProps<typeof ReactMarkdown>['rehypePlugins'];
   components: Components;
   urlTransform: NonNullable<React.ComponentProps<typeof ReactMarkdown>['urlTransform']>;
-  keysRef: React.MutableRefObject<readonly StableBlockKeyEntry[] | null>;
+  keysRef: React.MutableRefObject<readonly string[] | null>;
 }) {
-  const parsed = React.useMemo(() => {
+  const elements = React.useMemo(() => {
     const rendered = ReactMarkdown({
       remarkPlugins,
       rehypePlugins: plugins,
@@ -894,34 +890,53 @@ const StableBlocksMarkdown = React.memo(function StableBlocksMarkdown({
       urlTransform,
       children: text,
     });
-    const elements = extractTopLevelElements(rendered);
-    const sigs = elements.map(signatureOfReactNode);
-    return { elements, sigs };
+    return extractTopLevelElements(rendered);
   }, [remarkPlugins, plugins, components, urlTransform, text]);
 
+  // First render assigns positional keys with ZERO tree-signature work (most
+  // Bot messages are never rewritten). Signatures are computed lazily ONLY when
+  // `text` itself changes — never when find-in-chat highlights toggle `<mark>`
+  // nodes inside the same content.
   const [blockState, setBlockState] = React.useState<{
-    blocks: StableBlockKeyEntry[];
+    text: string;
+    elements: readonly React.ReactElement[];
+    sigs: readonly string[] | null;
+    keys: readonly string[];
     nextId: number;
-  }>(() => reconcileBlockKeys([], parsed.sigs, 0));
+  }>(() => ({
+    text,
+    elements,
+    sigs: null,
+    keys: elements.map((_, i) => `rb-${i}`),
+    nextId: elements.length,
+  }));
 
-  let activeBlocks = blockState.blocks;
-  if (!sameBlockSigs(blockState.blocks, parsed.sigs)) {
-    const next = reconcileBlockKeys(blockState.blocks, parsed.sigs, blockState.nextId);
-    setBlockState(next);
-    activeBlocks = next.blocks;
+  let activeKeys = blockState.keys;
+  if (blockState.text !== text) {
+    const prevSigs = blockState.sigs ?? blockState.elements.map(signatureOfReactNode);
+    const nextSigs = elements.map(signatureOfReactNode);
+    const next = reconcileBlockKeys(blockState.keys, prevSigs, nextSigs, blockState.nextId);
+    setBlockState({
+      text,
+      elements,
+      sigs: nextSigs,
+      keys: next.keys,
+      nextId: next.nextId,
+    });
+    activeKeys = next.keys;
   }
 
   // Publish active block keys to parent Markdown before its layout effect stamps
-  // `data-rev-block-key` on each direct child of `.vr-markdown` (after `rootElRef`
-  // is attached and before `ChatTranscript`'s `afterCommit` runs).
+  // `data-rev-block-key` on each direct child of `.vr-markdown` (after `sourceRef`
+  // attaches `rootElRef` and before `ChatTranscript`'s `afterCommit` runs).
   React.useLayoutEffect(() => {
-    keysRef.current = activeBlocks;
-  }, [activeBlocks, keysRef]);
+    keysRef.current = activeKeys;
+  }, [activeKeys, keysRef]);
 
   return (
     <>
-      {parsed.elements.map((el, index) =>
-        React.cloneElement(el, { key: activeBlocks[index]?.key ?? `rb-fallback-${index}` }),
+      {elements.map((el, index) =>
+        React.cloneElement(el, { key: activeKeys[index] ?? `rb-fallback-${index}` }),
       )}
     </>
   );
@@ -1033,26 +1048,15 @@ export const Markdown = React.memo(function Markdown({
     return { text, binding, passes };
   }, [content, references, agentMentions, secretRequests, citations]);
   const rootElRef = React.useRef<HTMLDivElement | null>(null);
-  const stableBlockKeysRef = React.useRef<readonly StableBlockKeyEntry[] | null>(null);
+  const stableBlockKeysRef = React.useRef<readonly string[] | null>(null);
   const activeMarksRef = React.useRef<HTMLElement[]>([]);
-
-  React.useLayoutEffect(() => {
-    const root = rootElRef.current;
-    if (!root) return;
-    bindMarkdownSource(root, { content, text: prepared.text, passes: prepared.passes });
-    if (stableBlocks) {
-      const keys = stableBlockKeysRef.current;
-      if (keys) {
-        const children = root.children;
-        for (let i = 0; i < children.length && i < keys.length; i += 1) {
-          const child = children[i];
-          if (child instanceof HTMLElement) {
-            child.dataset.revBlockKey = keys[i].key;
-          }
-        }
-      }
-    }
-  }, [content, prepared, stableBlocks]);
+  const sourceRef = React.useCallback(
+    (root: HTMLDivElement | null) => {
+      rootElRef.current = root;
+      if (root) bindMarkdownSource(root, { content, text: prepared.text, passes: prepared.passes });
+    },
+    [content, prepared],
+  );
 
   // The citation annotation is only ever read back on the surface that renders
   // badges, so the walk that writes it is attached only there — every other
@@ -1124,8 +1128,22 @@ export const Markdown = React.memo(function Markdown({
     activeMarksRef.current = nextActive;
   }, [findActiveOccurrence, trimmedFindQuery, remarkPlugins, effectiveRehypePlugins, urlTransform, prepared.text, renderContextValue]);
 
+  React.useLayoutEffect(() => {
+    if (!stableBlocks) return;
+    const root = rootElRef.current;
+    const keys = stableBlockKeysRef.current;
+    if (!root || !keys) return;
+    const children = root.children;
+    for (let i = 0; i < children.length && i < keys.length; i += 1) {
+      const child = children[i];
+      if (child instanceof HTMLElement) {
+        child.dataset.revBlockKey = keys[i];
+      }
+    }
+  }, [stableBlocks, prepared.text, effectiveRehypePlugins]);
+
   return (
-    <div ref={rootElRef} className={cn('vr-markdown', className)}>
+    <div ref={sourceRef} className={cn('vr-markdown', className)}>
       <MarkdownRenderContext.Provider value={renderContextValue}>
         {stableBlocks ? (
           <StableBlocksMarkdown

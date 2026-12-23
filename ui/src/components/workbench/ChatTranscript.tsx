@@ -375,25 +375,6 @@ export const Transcript = memo(function Transcript({
   const { t, i18n } = useTranslation();
   const { instanceKind } = useInstanceAuthorization();
   const reviseLatestEnabled = useReviseLatestEnabled();
-  const [heldButtons, setHeldButtons] = useState<{ sessionId: string; ids: ReadonlySet<string> }>(() => ({
-    sessionId: session.id,
-    ids: new Set(),
-  }));
-  const heldButtonIds = heldButtons.sessionId === session.id ? heldButtons.ids : NO_PENDING_ROWS;
-  const handleButtonsHoldChange = useCallback(
-    (messageId: string, held: boolean) => {
-      setHeldButtons((prev) => {
-        const base = prev.sessionId === session.id ? prev.ids : NO_PENDING_ROWS;
-        const has = base.has(messageId);
-        if (held === has && prev.sessionId === session.id) return prev;
-        const next = new Set(base);
-        if (held) next.add(messageId);
-        else next.delete(messageId);
-        return { sessionId: session.id, ids: next };
-      });
-    },
-    [session.id],
-  );
   const recovery = useModelHubRecovery(modelRecovery, working);
   // A Bot's empty conversation shows who it is (docs/plans/bots.md D5).
   const { botForSession, displayName: botDisplayName } = useBots();
@@ -613,7 +594,6 @@ export const Transcript = memo(function Transcript({
     reviseLatestEnabled,
     surfaceVisible,
     getPendingLiveRevisions,
-    onButtonsHoldChange: handleButtonsHoldChange,
   });
   const loadOlderRef = useRef(onLoadOlder);
   const reloadLatestRef = useRef(onReloadLatest);
@@ -1027,9 +1007,7 @@ export const Transcript = memo(function Transcript({
           transcriptHydrated={unreadHydrated}
           surfaceVisible={(revisionOf(message) ?? 0) > 1 ? surfaceVisible : true}
           answeredByLaterUser={(revisionOf(message) ?? 0) > 1 && index < lastUserMessageIndex}
-          buttonsHeld={heldButtonIds.has(message.id)}
-          isButtonsHeld={reviseLatestEnabled ? motion.isButtonsHeld : undefined}
-          onButtonsHoldUnmount={reviseLatestEnabled ? motion.releaseButtonsHold : undefined}
+          followingTailRef={pinnedRef}
         />
         {after?.map((group) => renderActivityChip(group))}
       </>

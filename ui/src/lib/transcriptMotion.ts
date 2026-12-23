@@ -33,7 +33,6 @@
 // anchor and follow-tail (Transcript) see the layout they would see without any motion. Reduced motion
 // fades what enters and what leaves, in place, and nothing glides.
 import { Component, useCallback, useEffect, useRef } from 'react';
-import { flushSync } from 'react-dom';
 
 import { atOneMoment, hasActiveMotion, layoutBoxIn, noteShift, setActiveDiscloseMotion, trackActiveMotion } from './layoutBox';
 import { isElementPartlyInScrollViewport } from './messageRevision';
@@ -77,6 +76,20 @@ export const REWRITE_GHOST_ATTRIBUTE = 'data-rewrite-ghost';
 export const REWRITE_BUTTON_HOLD_FALLBACK_MS = 530;
 /** Duration (ms) of the pale mint wash behind newly rewritten paragraphs (matches `.msg-highlight`). */
 export const REWRITE_WASH_MS = 3000;
+
+/** Timing for the quick-reply safety hold after a revision lands (~530 ms, then `fast, enter`). */
+export function readRewriteButtonTiming(): { holdMs: number; fadeInFast: MotionTiming } {
+  const tokens = readTokens();
+  const clearAt =
+    tokens.fadeOutInstant.duration > 0
+      ? timeToProgress(tokens.fadeOutInstant, HANDOFF_PROGRESS)
+      : 90;
+  const holdMs =
+    tokens.discloseOpen.duration > 0
+      ? clearAt + tokens.discloseOpen.duration
+      : REWRITE_BUTTON_HOLD_FALLBACK_MS;
+  return { holdMs, fadeInFast: tokens.fadeInFast };
+}
 
 /** Mounted `[data-transcript-reveal]` elements registered by ref so `capture` /
  *  `afterCommit` avoid walking the entire transcript DOM via `querySelectorAll`
@@ -1284,12 +1297,6 @@ type ActiveRewriteSwap = {
   cleanups: Array<() => void>;
 };
 
-type ActiveButtonHold = {
-  gen: number;
-  timer: number;
-  animateIn: boolean;
-};
-
 function isRowOnScreen(rowEl: Element, scrollEl: Element): boolean {
   const view = scrollEl.getBoundingClientRect();
   const box = rowEl.getBoundingClientRect();
@@ -1368,7 +1375,6 @@ export function useTranscriptMotion({
   reviseLatestEnabled = false,
   surfaceVisible = true,
   getPendingLiveRevisions,
-  onButtonsHoldChange,
 }: {
   scrollRef: React.RefObject<HTMLElement | null>;
   columnRef: React.RefObject<HTMLElement | null>;
@@ -1377,11 +1383,16 @@ export function useTranscriptMotion({
   reviseLatestEnabled?: boolean;
   surfaceVisible?: boolean;
   getPendingLiveRevisions?: () => ReadonlyMap<string, number>;
-  onButtonsHoldChange?: (messageId: string, held: boolean) => void;
 }) {
   // While the reader followed the tail: the last settled row, and where it was on screen just before
   // this commit changed the document (a running glide included, which a new one continues from).
-  const before = useRef<{ session: string; row: HTMLElement; top: number } | null>(null);
+  const before = useRef<{
+    session: string;
+    row: HTMLElement;
+    top: number;
+    id: string | null;
+    revision: number;
+  } | null>(null);
   // The rows the last commit showed, for this session. By element: a sent message keeps its element
   // when the server's row takes its place under a new id, and must not enter twice.
   const seen = useRef<{ session: string; rows: Set<Element> } | null>(null);
@@ -1403,10 +1414,8 @@ export function useTranscriptMotion({
   // Live-revision swap state (revise_latest).
   const beforeRevisions = useRef<Map<string, RewriteBeforeSnapshot>>(new Map());
   const activeSwaps = useRef<Map<string, ActiveRewriteSwap>>(new Map());
-  const activeButtonHolds = useRef<Map<string, ActiveButtonHold>>(new Map());
   const swapGenRef = useRef(0);
   const surfaceVisibleRef = useLatestRef(surfaceVisible);
-  const onButtonsHoldChangeRef = useLatestRef(onButtonsHoldChange);
 
   const cancelSwapVisuals = useCallback((id: string) => {
     const swap = activeSwaps.current.get(id);
@@ -1418,70 +1427,18 @@ export function useTranscriptMotion({
     for (const fn of swap.cleanups) fn();
   }, []);
 
-  const releaseButtonHold = useCallback(
-    (id: string, options?: { sync?: boolean; animateIn?: boolean }) => {
-      const hold = activeButtonHolds.current.get(id);
-      if (!hold) return;
-      activeButtonHolds.current.delete(id);
-      clearTimeout(hold.timer);
-      const notify = () => onButtonsHoldChangeRef.current?.(id, false);
-      if (options?.sync) {
-        flushSync(notify);
-      } else {
-        notify();
-      }
-      if (options?.animateIn && hold.animateIn) {
-        const column = columnRef.current;
-        const qr = column?.querySelector<HTMLElement>(
-          `[data-message-id="${CSS.escape(id)}"] [${QUICK_REPLIES_ATTRIBUTE}]`,
-        );
-        if (qr && canAnimate(qr)) {
-          const tokens = readTokens();
-          qr.animate([{ opacity: 0 }, { opacity: 1 }], { ...tokens.fadeInFast, fill: 'backwards' });
-        }
-      }
-    },
-    [columnRef],
-  );
+  const cancelAllSwaps = useCallback(() => {
+    for (const id of [...activeSwaps.current.keys()]) cancelSwapVisuals(id);
+  }, [cancelSwapVisuals]);
 
-  const releaseAllRewriteState = useCallback(
-    (sync = false) => {
-      for (const id of [...activeSwaps.current.keys()]) cancelSwapVisuals(id);
-      for (const id of [...activeButtonHolds.current.keys()]) {
-        releaseButtonHold(id, { sync, animateIn: false });
-      }
-    },
-    [cancelSwapVisuals, releaseButtonHold],
-  );
-
-  const isButtonsHeld = useCallback((messageId: string): boolean => activeButtonHolds.current.has(messageId), []);
-
-  // Release all holds & swaps when the session changes, the surface hides, or the page becomes hidden.
+  // Clean up active swap ghosts/washes when the session changes, the surface hides, or the switch turns off.
   useEffect(() => {
-    return () => {
-      for (const id of [...activeSwaps.current.keys()]) cancelSwapVisuals(id);
-      for (const [id, hold] of [...activeButtonHolds.current.entries()]) {
-        activeButtonHolds.current.delete(id);
-        clearTimeout(hold.timer);
-      }
-    };
-  }, [sessionId, cancelSwapVisuals]);
+    return cancelAllSwaps;
+  }, [sessionId, cancelAllSwaps]);
 
   useEffect(() => {
-    if (!surfaceVisible) releaseAllRewriteState(false);
-  }, [surfaceVisible, releaseAllRewriteState]);
-
-  useEffect(() => {
-    if (!reviseLatestEnabled) {
-      releaseAllRewriteState(false);
-      return undefined;
-    }
-    const onVisibility = () => {
-      if (document.visibilityState === 'hidden') releaseAllRewriteState(true);
-    };
-    document.addEventListener('visibilitychange', onVisibility);
-    return () => document.removeEventListener('visibilitychange', onVisibility);
-  }, [reviseLatestEnabled, releaseAllRewriteState]);
+    if (!surfaceVisible || !reviseLatestEnabled) cancelAllSwaps();
+  }, [surfaceVisible, reviseLatestEnabled, cancelAllSwaps]);
 
   /** Call with the target of every click in the transcript: a tap that opens a disclosure control
    *  (anything with `aria-expanded="false"`) inside an item marks what the next commit opens there as
@@ -1503,7 +1460,16 @@ export function useTranscriptMotion({
     const el = scrollRef.current;
     const column = columnRef.current;
     const row = el && column && pinnedRef.current === true ? lastSettled(column) : null;
-    before.current = el && row ? { session: sessionId, row, top: row.getBoundingClientRect().top } : null;
+    before.current =
+      el && row
+        ? {
+            session: sessionId,
+            row,
+            top: row.getBoundingClientRect().top,
+            id: reviseLatestEnabled ? row.getAttribute('data-message-id') : null,
+            revision: reviseLatestEnabled ? Number(row.dataset.messageRevision) : Number.NaN,
+          }
+        : null;
     // How far the tapped item's room reaches before what it opens is laid out: the edge moves as far as it grows.
     const pending = disclosure.current;
     opening.current = null;
@@ -1663,9 +1629,9 @@ export function useTranscriptMotion({
     const burst = glides.current.length >= BURST_GLIDES;
     const viewportBottom = () => el.getBoundingClientRect().bottom;
 
-    // ----- Live-revision swap & button safety hold (revise_latest) -----
-    // Runs before `!canAnimate(column)` so the safety button hold still engages in
-    // environments without Web Animations (e.g. jsdom unit tests).
+    // ----- Live-revision swap visuals (revise_latest) -----
+    // Quick-reply safety holds live in `QuickReplies` itself so Chat and Pet share
+    // the exact same timer-owned hold without parent plumbing.
     let liveRewriteHandledGlide = false;
     if (reviseLatestEnabled && capturedRevisions.size > 0 && isLiveRevision) {
       const pageVisible =
@@ -1676,10 +1642,6 @@ export function useTranscriptMotion({
         tokens.fadeOutInstant.duration > 0
           ? timeToProgress(tokens.fadeOutInstant, HANDOFF_PROGRESS)
           : 90;
-      const holdMs =
-        tokens.discloseOpen.duration > 0
-          ? clearAt + tokens.discloseOpen.duration
-          : REWRITE_BUTTON_HOLD_FALLBACK_MS;
 
       for (const [id, snap] of capturedRevisions) {
         const rowEl = column.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(id)}"]`);
@@ -1688,30 +1650,20 @@ export function useTranscriptMotion({
         if (!Number.isFinite(afterRev) || afterRev <= snap.revision) continue;
         if (!isLiveRevision(id, afterRev)) continue;
 
-        // Second rewrite during a swap: cancel previous visuals/ghost (one copy at most) and restart hold.
+        // Second rewrite during a swap: cancel previous swap visuals/ghost (one copy at most).
         cancelSwapVisuals(id);
-        const prevHold = activeButtonHolds.current.get(id);
-        if (prevHold) {
-          activeButtonHolds.current.delete(id);
-          clearTimeout(prevHold.timer);
-        }
 
-        // Hidden page or row off screen: hold nothing and animate nothing.
-        if (!pageVisible || !snap.onScreen) {
-          if (prevHold) onButtonsHoldChangeRef.current?.(id, false);
-          continue;
-        }
+        // Hidden page or row off screen: animate nothing.
+        if (!pageVisible || !snap.onScreen) continue;
 
         const gen = ++swapGenRef.current;
         const afterWithdrawn = rowEl.querySelector('[data-message-withdrawn]') !== null;
         const afterBubbleEl = rowEl.querySelector<HTMLElement>('[data-message-bubble]');
-        const afterButtonsEl = rowEl.querySelector<HTMLElement>(`[${QUICK_REPLIES_ATTRIBUTE}]`);
         const fullMotion = !reduced && snap.pinned && !burst && canAnimate(column);
         const reducedMotionPinned = reduced && snap.pinned;
 
         // 1) Withdrawal
         if (afterWithdrawn) {
-          if (prevHold) onButtonsHoldChangeRef.current?.(id, false);
           if (!fullMotion) continue;
 
           const swapAnims: Animation[] = [];
@@ -1745,8 +1697,7 @@ export function useTranscriptMotion({
           if (moved !== 0 && Math.abs(moved) <= el.clientHeight) {
             glides.current.push(now);
             liveRewriteHandledGlide = true;
-            const gAnim = glide(column, moved, tokens, { timing: tokens.discloseClose, delay: clearAt });
-            if (gAnim) swapAnims.push(gAnim);
+            glide(column, moved, tokens, { timing: tokens.discloseClose, delay: clearAt });
           }
           if (Math.abs(deltaRow) >= 0.5) {
             for (const below of itemsBelow(rowEl, viewportBottom(), Math.abs(deltaRow))) {
@@ -1763,20 +1714,7 @@ export function useTranscriptMotion({
           continue;
         }
 
-        // 2) Rewrite with content: button safety hold in every on-screen form (motion, reduced, scrolled up).
-        if (afterButtonsEl) {
-          const timer = window.setTimeout(() => {
-            const currentHold = activeButtonHolds.current.get(id);
-            if (!currentHold || currentHold.gen !== gen) return;
-            releaseButtonHold(id, { sync: true, animateIn: fullMotion });
-          }, holdMs);
-          activeButtonHolds.current.set(id, { gen, timer, animateIn: fullMotion });
-          onButtonsHoldChangeRef.current?.(id, true);
-        } else if (prevHold) {
-          onButtonsHoldChangeRef.current?.(id, false);
-        }
-
-        // Collect block diff (unchanged start/end vs removed old vs added new).
+        // 2) Rewrite with content: collect block diff (unchanged start/end vs removed old vs added new).
         const afterMdEl = afterBubbleEl?.querySelector<HTMLElement>('.vr-markdown') ?? null;
         const afterBlocks: HTMLElement[] = [];
         if (afterMdEl) {
@@ -1790,7 +1728,7 @@ export function useTranscriptMotion({
         const addedNewBlocks = afterBlocks.filter((b) => !beforeKeySet.has(b.dataset.revBlockKey!));
         const keptBlocks = afterBlocks.filter((b) => beforeKeySet.has(b.dataset.revBlockKey!));
 
-        // Scrolled up (not pinned): words change in place, no motion, no wash; button hold already armed above.
+        // Scrolled up (not pinned): words change in place, no motion, no wash.
         if (!fullMotion && !reducedMotionPinned) continue;
 
         const swapAnims: Animation[] = [];
@@ -1928,11 +1866,13 @@ export function useTranscriptMotion({
           }
 
           // Conversation glide (440 open, 350 close, move) starting at ~90 ms.
+          // Intentionally not stored in `swapAnims`: a newer glide (e.g. dots leaving or a
+          // new message arriving mid-swap) takes over smoothly from `glideOffset(column)`
+          // without cancelling the rest of the swap or its wash.
           if (moved !== 0 && Math.abs(moved) <= el.clientHeight) {
             glides.current.push(now);
             liveRewriteHandledGlide = true;
-            const gAnim = glide(column, moved, tokens, { timing: glideTiming, delay: clearAt });
-            if (gAnim) swapAnims.push(gAnim);
+            glide(column, moved, tokens, { timing: glideTiming, delay: clearAt });
           }
           if (Math.abs(deltaRow) >= 0.5) {
             for (const below of itemsBelow(rowEl, viewportBottom(), Math.abs(deltaRow))) {
@@ -1944,18 +1884,6 @@ export function useTranscriptMotion({
               trackActiveMotion(column, anim);
               swapAnims.push(anim);
             }
-          }
-
-          // Safety: if any swap animation is cancelled early, immediately clean up and release the button hold.
-          for (const anim of swapAnims) {
-            void anim.finished.catch(() => {
-              if (activeSwaps.current.get(id)?.gen !== gen) return;
-              cancelSwapVisuals(id);
-              const currentHold = activeButtonHolds.current.get(id);
-              if (currentHold && currentHold.gen === gen) {
-                releaseButtonHold(id, { sync: true, animateIn: false });
-              }
-            });
           }
         }
 
@@ -1975,12 +1903,27 @@ export function useTranscriptMotion({
     const read = entering.length < arrived.length;
     const handover = entering.filter((item) => !isWorking(item)).length > MAX_ENTERING;
 
-    // Only glide when a live tail item entered or left (a read modifying an existing row's height
-    // lands still; a live rewrite already started its own delayed glide above).
-    const hasLiveTailChange = entering.length > 0 || leaving.length > 0;
+    // Exclude ONLY a revision raised by a READ (bootstrap/reconcile/catch-up) while preserving
+    // pinned glide for streamed row growth and every switch-off case (M3).
+    const readRevisionChanged = Boolean(
+      reviseLatestEnabled &&
+      snapshot &&
+      snapshot.session === sessionId &&
+      snapshot.id !== null &&
+      Number.isFinite(snapshot.revision) &&
+      snapshot.row.parentElement === column &&
+      (() => {
+        const afterRev = Number(snapshot.row.dataset.messageRevision);
+        return (
+          Number.isFinite(afterRev) &&
+          afterRev > snapshot.revision &&
+          !isLiveRevision?.(snapshot.id, afterRev)
+        );
+      })(),
+    );
     const shouldGlide =
       !liveRewriteHandledGlide &&
-      hasLiveTailChange &&
+      !readRevisionChanged &&
       !reduced &&
       !handover &&
       !burst &&
@@ -2116,15 +2059,7 @@ export function useTranscriptMotion({
         });
       }
     }
-  }, [columnRef, scrollRef, sessionId, reviseLatestEnabled, cancelSwapVisuals, releaseButtonHold]);
+  }, [columnRef, scrollRef, sessionId, reviseLatestEnabled, cancelSwapVisuals]);
 
-  const releaseButtonsHold = useCallback(
-    (messageId: string) => {
-      cancelSwapVisuals(messageId);
-      releaseButtonHold(messageId, { sync: false, animateIn: false });
-    },
-    [cancelSwapVisuals, releaseButtonHold],
-  );
-
-  return { capture, depart, afterCommit, noteDisclosure, isButtonsHeld, releaseButtonsHold };
+  return { capture, depart, afterCommit, noteDisclosure };
 }

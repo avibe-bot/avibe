@@ -3,7 +3,14 @@ import { Check } from 'lucide-react';
 import clsx from 'clsx';
 
 import { Button } from '../ui/button';
+import { canAnimate, prefersReducedMotion, type MotionTiming } from '../../lib/motion';
 import { pressBeganElsewhere } from '../../lib/pointerPressGuard';
+import { readRewriteButtonTiming } from '../../lib/transcriptMotion';
+import { useReviseLatestEnabled } from '../../lib/useReviseLatestEnabled';
+
+function isPageVisible(surfaceVisible: boolean): boolean {
+  return surfaceVisible && (typeof document === 'undefined' || document.visibilityState !== 'hidden');
+}
 
 // Quick-reply buttons under an agent message — the workbench counterpart of the
 // IM channels' quick replies (parsed from the same trailing ``---\n[label]…``
@@ -24,18 +31,119 @@ export const QuickReplies: React.FC<{
   // another message is the same non-interactive state, so it reuses it instead
   // of hiding the group and losing part of the transcript.
   readOnly?: boolean;
-  /** Safety hold after a live rewrite: keeps the buttons' layout box, hides them,
-   *  and blocks pointer, mouse, touch, and keyboard activation until the hold ends. */
+  /** External override for tests or callers needing an explicit hold. */
   held?: boolean;
-  /** Message identity for the press-target guard: a pointer/touch click counts only
-   *  if the press began on the same button of the same message at the same revision. */
+  /** Message identity for the press-target guard and revision-raise safety hold. */
   messageId?: string;
   revision?: number | null;
+  /** True while the owning surface (Chat or Pet) is visible to the reader. */
+  surfaceVisible?: boolean;
+  /** True when this group mounts freshly because a rewrite added buttons where
+   *  the previous revision had none (0 -> N buttons). */
+  initialHold?: boolean;
+  /** Optional ref (Chat transcript `followingTailRef`): buttons fade in (`fast, enter`)
+   *  after the hold only while following the tail (and never under reduced motion).
+   *  When omitted (e.g. Pet), fades in unless reduced motion is active. */
+  animateRevealRef?: React.RefObject<boolean>;
   onChoose: (choice: string) => boolean | void | Promise<boolean | void>;
-}> = ({ options, chosen, readOnly = false, held = false, messageId, revision, onChoose }) => {
+}> = ({
+  options,
+  chosen,
+  readOnly = false,
+  held = false,
+  messageId,
+  revision,
+  surfaceVisible = true,
+  initialHold = false,
+  animateRevealRef,
+  onChoose,
+}) => {
+  const reviseLatestEnabled = useReviseLatestEnabled();
   const [clicked, setClicked] = React.useState<string | null>(null);
   const selected = clicked ?? chosen ?? null;
-  const locked = readOnly || held || selected !== null;
+  const containerRef = React.useRef<HTMLDivElement | null>(null);
+  const pendingRevealFadeRef = React.useRef<MotionTiming | null>(null);
+
+  // Self-managed ~530 ms safety hold whenever the same message's revision rises
+  // while mounted and visible (or on mount when buttons first appear on a rewrite).
+  // Owned solely by its timer, unmount/offload, or hidden page — never cut short
+  // by an unrelated animation cancelling (e.g. dots leaving or a new message).
+  const [revState, setRevState] = React.useState<{
+    messageId: string | undefined;
+    revision: number | null | undefined;
+    holdGen: number;
+  }>(() => ({
+    messageId,
+    revision,
+    holdGen:
+      reviseLatestEnabled && initialHold && !readOnly && chosen == null && isPageVisible(surfaceVisible)
+        ? 1
+        : 0,
+  }));
+
+  let activeHoldGen = revState.holdGen;
+  if (revState.messageId !== messageId) {
+    const nextHoldGen =
+      reviseLatestEnabled && initialHold && !readOnly && selected === null && isPageVisible(surfaceVisible)
+        ? 1
+        : 0;
+    setRevState({ messageId, revision, holdGen: nextHoldGen });
+    activeHoldGen = nextHoldGen;
+  } else if (revState.revision !== revision) {
+    const raised =
+      reviseLatestEnabled &&
+      !readOnly &&
+      selected === null &&
+      typeof revision === 'number' &&
+      revision > 1 &&
+      (revState.revision == null || revision > revState.revision) &&
+      isPageVisible(surfaceVisible);
+    const nextHoldGen = raised ? revState.holdGen + 1 : revState.holdGen;
+    setRevState({ messageId, revision, holdGen: nextHoldGen });
+    activeHoldGen = nextHoldGen;
+  } else if (activeHoldGen > 0 && (!surfaceVisible || !reviseLatestEnabled)) {
+    setRevState({ messageId, revision, holdGen: 0 });
+    activeHoldGen = 0;
+  }
+
+  const selfHeld =
+    reviseLatestEnabled && activeHoldGen > 0 && surfaceVisible && !readOnly && selected === null;
+  const isHeld = held || selfHeld;
+  const locked = readOnly || isHeld || selected !== null;
+
+  React.useEffect(() => {
+    if (!selfHeld) return undefined;
+    const { holdMs, fadeInFast } = readRewriteButtonTiming();
+    const shouldFadeIn =
+      !prefersReducedMotion() && (animateRevealRef ? animateRevealRef.current === true : true);
+    const release = (animateIn: boolean) => {
+      pendingRevealFadeRef.current = animateIn ? fadeInFast : null;
+      setRevState((prev) => (prev.holdGen === activeHoldGen ? { ...prev, holdGen: 0 } : prev));
+    };
+    const timer = window.setTimeout(() => release(shouldFadeIn), holdMs);
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        clearTimeout(timer);
+        release(false);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [selfHeld, activeHoldGen, animateRevealRef]);
+
+  React.useLayoutEffect(() => {
+    if (isHeld) return;
+    const timing = pendingRevealFadeRef.current;
+    if (!timing) return;
+    pendingRevealFadeRef.current = null;
+    const el = containerRef.current;
+    if (el && canAnimate(el)) {
+      el.animate([{ opacity: 0 }, { opacity: 1 }], { ...timing, fill: 'backwards' });
+    }
+  }, [isHeld]);
 
   // Once the authoritative answer arrives (``chosen`` loaded from the agent
   // message), drop the optimistic lock and let ``chosen`` own the displayed state
@@ -46,11 +154,12 @@ export const QuickReplies: React.FC<{
 
   return (
     <div
+      ref={containerRef}
       data-quick-replies=""
-      data-quick-replies-held={held ? '' : undefined}
-      aria-hidden={held || undefined}
-      inert={held || undefined}
-      className={clsx('mt-2 flex flex-wrap gap-2', held && 'pointer-events-none opacity-0')}
+      data-quick-replies-held={isHeld ? '' : undefined}
+      aria-hidden={isHeld || undefined}
+      inert={isHeld || undefined}
+      className={clsx('mt-2 flex flex-wrap gap-2', isHeld && 'pointer-events-none opacity-0')}
     >
       {options.map((opt, i) => {
         const isChosen = locked && opt === selected;

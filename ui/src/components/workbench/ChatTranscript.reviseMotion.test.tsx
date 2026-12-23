@@ -19,7 +19,26 @@ import {
   REWRITE_WASH_ATTRIBUTE,
 } from '../../lib/transcriptMotion';
 
-vi.mock('../../context/ApiContext', () => ({ useApi: () => ({}) }));
+vi.mock('../../context/ApiContext', () => ({
+  useApi: () => ({
+    getVaultProvisionRequest: vi.fn().mockResolvedValue({ request: null }),
+    getVaultProvisionRequestById: vi.fn().mockResolvedValue({ request: null }),
+  }),
+}));
+vi.mock('../ui/vault-secret-dialog-lazy', () => {
+  const MockDialog = ({ open }: { open: boolean }) =>
+    open ? (
+      <span data-testid="mock-secret-dialog">
+        <input data-testid="secret-draft-input" defaultValue="" />
+      </span>
+    ) : null;
+  return {
+    LazyVaultSecretDialog: Object.assign(MockDialog, {
+      preload: () => Promise.resolve(),
+      reset: () => undefined,
+    }),
+  };
+});
 vi.mock('../../context/BotsContext', () => ({
   useBots: () => ({ botForSession: () => undefined, displayName: () => '' }),
 }));
@@ -357,7 +376,7 @@ describe('ChatTranscript revise-latest swap motion & button safety hold (Commit 
     expect(view.onQuickReply).toHaveBeenCalledExactlyOnceWith('m1', '用浅色', 2);
   });
 
-  it('(6) hold always ends: animation cancelled, page hidden in between, row unmounted, reduced motion; hidden at arrival holds nothing', () => {
+  it('(6) hold ends only by timer, hidden page/surface, or unmount/offload; animation cancel or dots leaving at 100 ms does NOT shorten it', () => {
     const waapi = installMockWaapi();
     try {
       const v1 = makeMessage('m1', {
@@ -372,85 +391,104 @@ describe('ChatTranscript revise-latest swap motion & button safety hold (Commit 
         content: { quick_replies: ['C', 'D'] },
       });
 
-      // 6a. Animation cancelled -> hold ends immediately.
-      const viewCancel = mountTranscript([v1]);
-      viewCancel.applyLiveRewrite([v2], 'm1', 2);
-      expect(viewCancel.container.querySelector('[data-quick-replies-held]')).not.toBeNull();
+      // 6a. Rewrite while working dots are present; 100 ms later the dots leave (cancelling/replacing
+      // the running glide): buttons MUST still be dead at 400 ms, alive after 530 ms, and wash stays intact.
+      const viewDots = mountTranscript([v1], { working: true });
+      viewDots.applyLiveRewrite([v2], 'm1', 2);
+      expect(viewDots.container.querySelector('[data-quick-replies-held]')).not.toBeNull();
+      expect(viewDots.container.querySelectorAll(`[${REWRITE_WASH_ATTRIBUTE}]`)).toHaveLength(1);
+      act(() => {
+        vi.advanceTimersByTime(100);
+      });
+      // Turn ends -> working dots depart (triggers a new glide, cancelling any earlier glide).
+      act(() => {
+        viewDots.rerenderProps({ working: false });
+      });
+      // Also explicitly cancel any running animations on the transcript: hold must STILL ride its timer.
       act(() => {
         for (const anim of [...waapi.records]) anim.cancel();
       });
-      // Let rejected .finished microtasks settle.
-      return Promise.resolve().then(async () => {
-        await act(async () => {
-          await Promise.resolve();
-          await Promise.resolve();
-        });
-        expect(viewCancel.container.querySelector('[data-quick-replies-held]')).toBeNull();
-        expect(
-          (viewCancel.container.querySelector('[data-quick-replies] button') as HTMLButtonElement)
-            .disabled,
-        ).toBe(false);
-        viewCancel.unmount();
-
-        // 6b. Page hidden in between -> hold ends immediately.
-        const viewHide = mountTranscript([v1]);
-        viewHide.applyLiveRewrite([v2], 'm1', 2);
-        expect(viewHide.container.querySelector('[data-quick-replies-held]')).not.toBeNull();
-        act(() => {
-          Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
-          document.dispatchEvent(new Event('visibilitychange'));
-        });
-        expect(viewHide.container.querySelector('[data-quick-replies-held]')).toBeNull();
-        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
-        viewHide.unmount();
-
-        // 6c. Page hidden WHEN the words land -> holds nothing from frame 0.
-        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
-        const viewHiddenAtLand = mountTranscript([v1]);
-        viewHiddenAtLand.applyLiveRewrite([v2], 'm1', 2);
-        expect(viewHiddenAtLand.container.querySelector('[data-quick-replies-held]')).toBeNull();
-        expect(
-          (viewHiddenAtLand.container.querySelector('[data-quick-replies] button') as HTMLButtonElement)
-            .disabled,
-        ).toBe(false);
-        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
-        viewHiddenAtLand.unmount();
-
-        // 6d. Row unmounted while held -> cleanup releases hold without throwing; remounting is interactive.
-        const viewUnmount = mountTranscript([v1]);
-        viewUnmount.applyLiveRewrite([v2], 'm1', 2);
-        expect(viewUnmount.container.querySelector('[data-quick-replies-held]')).not.toBeNull();
-        viewUnmount.applyReadUpdate([]);
-        viewUnmount.applyReadUpdate([v2]);
-        expect(viewUnmount.container.querySelector('[data-quick-replies-held]')).toBeNull();
-        viewUnmount.unmount();
-
-        // 6d2. Surface hidden in between (e.g. Show Page covers Chat) -> hold ends immediately.
-        const viewSurface = mountTranscript([v1]);
-        viewSurface.applyLiveRewrite([v2], 'm1', 2);
-        expect(viewSurface.container.querySelector('[data-quick-replies-held]')).not.toBeNull();
-        act(() => {
-          viewSurface.rerenderProps({ surfaceVisible: false });
-        });
-        expect(viewSurface.container.querySelector('[data-quick-replies-held]')).toBeNull();
-        viewSurface.unmount();
-
-        // 6e. Reduced motion -> words at once, pale wash present, no fade/glide, buttons back after same hold.
-        waapi.records.length = 0;
-        setReducedMotion(true);
-        const viewReduced = mountTranscript([v1]);
-        viewReduced.applyLiveRewrite([v2], 'm1', 2);
-        expect(viewReduced.container.querySelector(`[${REWRITE_GHOST_ATTRIBUTE}]`)).toBeNull();
-        expect(viewReduced.container.querySelectorAll(`[${REWRITE_WASH_ATTRIBUTE}]`)).toHaveLength(1);
-        expect(viewReduced.container.querySelector('[data-quick-replies-held]')).not.toBeNull();
-        // Only the 3 s wash animated; no transform glide or word opacity fade-in.
-        expect(waapi.records.every((r) => r.target.hasAttribute(REWRITE_WASH_ATTRIBUTE))).toBe(true);
-        act(() => {
-          vi.advanceTimersByTime(REWRITE_BUTTON_HOLD_FALLBACK_MS);
-        });
-        expect(viewReduced.container.querySelector('[data-quick-replies-held]')).toBeNull();
-        viewReduced.unmount();
+      act(() => {
+        vi.advanceTimersByTime(300); // t = 400 ms total (< 530 ms)
       });
+      expect(viewDots.container.querySelector('[data-quick-replies-held]')).not.toBeNull();
+      expect(
+        (viewDots.container.querySelector('[data-quick-replies] button') as HTMLButtonElement)
+          .disabled,
+      ).toBe(true);
+      act(() => {
+        vi.advanceTimersByTime(140); // t = 540 ms total (> 530 ms)
+      });
+      expect(viewDots.container.querySelector('[data-quick-replies-held]')).toBeNull();
+      expect(
+        (viewDots.container.querySelector('[data-quick-replies] button') as HTMLButtonElement)
+          .disabled,
+      ).toBe(false);
+      viewDots.unmount();
+
+      // 6b. Page hidden in between -> hold ends immediately.
+      const viewHide = mountTranscript([v1]);
+      viewHide.applyLiveRewrite([v2], 'm1', 2);
+      expect(viewHide.container.querySelector('[data-quick-replies-held]')).not.toBeNull();
+      act(() => {
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      expect(viewHide.container.querySelector('[data-quick-replies-held]')).toBeNull();
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+      viewHide.unmount();
+
+      // 6c. Page hidden WHEN the words land -> holds nothing from frame 0.
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+      const viewHiddenAtLand = mountTranscript([v1]);
+      viewHiddenAtLand.applyLiveRewrite([v2], 'm1', 2);
+      expect(viewHiddenAtLand.container.querySelector('[data-quick-replies-held]')).toBeNull();
+      expect(
+        (viewHiddenAtLand.container.querySelector('[data-quick-replies] button') as HTMLButtonElement)
+          .disabled,
+      ).toBe(false);
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+      viewHiddenAtLand.unmount();
+
+      // 6d. Row unmounted while held -> cleanup releases hold without throwing; remounting is interactive.
+      const viewUnmount = mountTranscript([v1]);
+      viewUnmount.applyLiveRewrite([v2], 'm1', 2);
+      expect(viewUnmount.container.querySelector('[data-quick-replies-held]')).not.toBeNull();
+      viewUnmount.applyReadUpdate([]);
+      viewUnmount.applyReadUpdate([v2]);
+      expect(viewUnmount.container.querySelector('[data-quick-replies-held]')).toBeNull();
+      viewUnmount.unmount();
+
+      // 6d2. Surface hidden in between (e.g. Show Page covers Chat) -> hold ends immediately, and
+      // returning to the surface does NOT re-hold.
+      const viewSurface = mountTranscript([v1]);
+      viewSurface.applyLiveRewrite([v2], 'm1', 2);
+      expect(viewSurface.container.querySelector('[data-quick-replies-held]')).not.toBeNull();
+      act(() => {
+        viewSurface.rerenderProps({ surfaceVisible: false });
+      });
+      expect(viewSurface.container.querySelector('[data-quick-replies-held]')).toBeNull();
+      act(() => {
+        viewSurface.rerenderProps({ surfaceVisible: true });
+      });
+      expect(viewSurface.container.querySelector('[data-quick-replies-held]')).toBeNull();
+      viewSurface.unmount();
+
+      // 6e. Reduced motion -> words at once, pale wash present, no fade/glide, buttons back after same hold.
+      waapi.records.length = 0;
+      setReducedMotion(true);
+      const viewReduced = mountTranscript([v1]);
+      viewReduced.applyLiveRewrite([v2], 'm1', 2);
+      expect(viewReduced.container.querySelector(`[${REWRITE_GHOST_ATTRIBUTE}]`)).toBeNull();
+      expect(viewReduced.container.querySelectorAll(`[${REWRITE_WASH_ATTRIBUTE}]`)).toHaveLength(1);
+      expect(viewReduced.container.querySelector('[data-quick-replies-held]')).not.toBeNull();
+      // Only the 3 s wash animated; no transform glide or word opacity fade-in.
+      expect(waapi.records.every((r) => r.target.hasAttribute(REWRITE_WASH_ATTRIBUTE))).toBe(true);
+      act(() => {
+        vi.advanceTimersByTime(REWRITE_BUTTON_HOLD_FALLBACK_MS);
+      });
+      expect(viewReduced.container.querySelector('[data-quick-replies-held]')).toBeNull();
+      viewReduced.unmount();
     } finally {
       waapi.restore();
     }
@@ -508,7 +546,7 @@ describe('ChatTranscript revise-latest swap motion & button safety hold (Commit 
     }
   });
 
-  it('(9) scrolled up: nothing moves, nothing fades, no wash; holds buttons when on screen and holds nothing when off screen', () => {
+  it('(9) scrolled up: nothing moves, nothing fades, no wash; holds buttons without reveal fade', () => {
     const waapi = installMockWaapi();
     try {
       const v1 = makeMessage('m1', {
@@ -523,7 +561,7 @@ describe('ChatTranscript revise-latest swap motion & button safety hold (Commit 
         content: { quick_replies: ['确认'] },
       });
 
-      // Scrolled up (`pinned: false`), row STILL visible on screen -> no motion, no wash, YES button hold.
+      // Scrolled up (`pinned: false`), row visible on screen -> no motion, no wash, YES button hold (no fade on reveal).
       const viewOn = mountTranscript([v1], { pinned: false });
       const scrollerOn = viewOn.container.querySelector('[data-testid="chat-transcript"]') as HTMLElement;
       const rowOn = viewOn.container.querySelector('[data-message-id="m1"]') as HTMLElement;
@@ -539,9 +577,11 @@ describe('ChatTranscript revise-latest swap motion & button safety hold (Commit 
         vi.advanceTimersByTime(REWRITE_BUTTON_HOLD_FALLBACK_MS);
       });
       expect(viewOn.container.querySelector('[data-quick-replies-held]')).toBeNull();
+      // Scrolled up: buttons reappear at once with zero fade-in animation.
+      expect(waapi.records).toHaveLength(0);
       viewOn.unmount();
 
-      // Scrolled up far above (`pinned: false`), row OFF screen -> no motion, no wash, NO button hold.
+      // Scrolled up far above (`pinned: false`), row OFF screen -> no motion, no wash, no ghost.
       const viewOff = mountTranscript([v1], { pinned: false });
       const scrollerOff = viewOff.container.querySelector('[data-testid="chat-transcript"]') as HTMLElement;
       const rowOff = viewOff.container.querySelector('[data-message-id="m1"]') as HTMLElement;
@@ -549,7 +589,8 @@ describe('ChatTranscript revise-latest swap motion & button safety hold (Commit 
       rowOff.getBoundingClientRect = () => new DOMRect(0, 900, 350, 120);
 
       viewOff.applyLiveRewrite([v2], 'm1', 2);
-      expect(viewOff.container.querySelector('[data-quick-replies-held]')).toBeNull();
+      expect(viewOff.container.querySelector(`[${REWRITE_GHOST_ATTRIBUTE}]`)).toBeNull();
+      expect(viewOff.container.querySelector(`[${REWRITE_WASH_ATTRIBUTE}]`)).toBeNull();
       expect(waapi.records).toHaveLength(0);
       viewOff.unmount();
     } finally {
@@ -585,7 +626,7 @@ describe('ChatTranscript revise-latest swap motion & button safety hold (Commit 
     }
   });
 
-  it('does not swap or hold on a read update (reconcile/bootstrap) or equal-revision metadata update', () => {
+  it('does not swap on a read update (reconcile/bootstrap) and never holds on an equal-revision metadata update', () => {
     const waapi = installMockWaapi();
     try {
       const v1 = makeMessage('m1', {
@@ -595,7 +636,8 @@ describe('ChatTranscript revise-latest swap motion & button safety hold (Commit 
       });
       const view = mountTranscript([v1]);
 
-      // 1. Read update raising revision (not live) -> no swap, no hold, no wash.
+      // 1. Read update raising revision (not live) -> no swap, no ghost, no wash, no glide
+      // (self-holding QuickReplies still protects visible buttons on a mounted row until timer expires).
       const v2FromRead = makeMessage('m1', {
         text: '读取来的第二版。',
         revision: 2,
@@ -603,12 +645,16 @@ describe('ChatTranscript revise-latest swap motion & button safety hold (Commit 
         content: { quick_replies: ['A', 'B'] },
       });
       view.applyReadUpdate([v2FromRead]);
-      expect(view.container.querySelector('[data-quick-replies-held]')).toBeNull();
       expect(view.container.querySelector(`[${REWRITE_GHOST_ATTRIBUTE}]`)).toBeNull();
       expect(view.container.querySelector(`[${REWRITE_WASH_ATTRIBUTE}]`)).toBeNull();
       expect(waapi.records).toHaveLength(0);
+      act(() => {
+        vi.advanceTimersByTime(REWRITE_BUTTON_HOLD_FALLBACK_MS);
+      });
+      expect(view.container.querySelector('[data-quick-replies-held]')).toBeNull();
 
-      // 2. Equal-revision update (e.g. seen_revision / read_at change) -> no swap, no hold.
+      // 2. Equal-revision update (e.g. seen_revision / read_at change) -> no swap and NO hold.
+      waapi.records.length = 0;
       view.applyLiveRewrite([{ ...v2FromRead, seen_revision: 2 }], 'm1', 2);
       expect(view.container.querySelector('[data-quick-replies-held]')).toBeNull();
       expect(waapi.records).toHaveLength(0);
@@ -699,24 +745,27 @@ describe('ChatTranscript revise-latest swap motion & button safety hold (Commit 
     }
   });
 
-  it('(6) row offload releases an active button hold via onButtonsHoldUnmount, and isButtonsHeld blocks synchronous clicks', () => {
+  it('(6) row offload unmounts an active button hold cleanly, and buttons newly appearing on a rewrite (0 -> N) start held', () => {
     const onQuickReply = vi.fn(() => true);
-    const onButtonsHoldUnmount = vi.fn();
-    let syncHeld = true;
-    const msg = makeMessage('m1', {
-      text: '正文内容。',
+    const v1 = makeMessage('m1', {
+      text: '第一版没有按钮。',
+      revision: 1,
+      content: {},
+    });
+    const v2 = makeMessage('m1', {
+      text: '第二版新增按钮。',
       revision: 2,
       revised_at: '2026-12-23T04:05:00Z',
       content: { quick_replies: ['确定'] },
     });
     const session = normalizeSessionInfo({ remote: false, revise_latest: true });
-    const renderRow = (offloadedHeight: number | null) => (
+    const renderRow = (message: WorkbenchMessage, offloadedHeight: number | null) => (
       <I18nextProvider i18n={i18n}>
         <ToastProvider>
           <MemoryRouter>
             <InstanceAuthorizationProvider session={session}>
               <MessageRow
-                message={msg}
+                message={message}
                 agentDisplayName="小舟"
                 highlighted={false}
                 messageFontSize={13}
@@ -724,9 +773,6 @@ describe('ChatTranscript revise-latest swap motion & button safety hold (Commit 
                 provisionRequests={[]}
                 onVaultRequestResolved={vi.fn()}
                 offloadedHeight={offloadedHeight}
-                buttonsHeld={false}
-                isButtonsHeld={() => syncHeld}
-                onButtonsHoldUnmount={onButtonsHoldUnmount}
               />
             </InstanceAuthorizationProvider>
           </MemoryRouter>
@@ -734,19 +780,68 @@ describe('ChatTranscript revise-latest swap motion & button safety hold (Commit 
       </I18nextProvider>
     );
 
-    const view = render(renderRow(null));
-    // Synchronous guard blocks click even before React re-renders `buttonsHeld=true`.
-    fireEvent.click(screen.getByRole('button', { name: '确定' }));
+    const view = render(renderRow(v1, null));
+    expect(view.container.querySelector('[data-quick-replies]')).toBeNull();
+
+    // 0 -> N buttons on revision raise: buttons mount ALREADY held from frame 0.
+    view.rerender(renderRow(v2, null));
+    expect(view.container.querySelector('[data-quick-replies-held]')).not.toBeNull();
+    fireEvent.click(view.container.querySelector('[data-quick-replies] button') as HTMLButtonElement);
     expect(onQuickReply).not.toHaveBeenCalled();
 
-    // When the hold ends synchronously, click succeeds.
-    syncHeld = false;
+    // Offloading the row while held unmounts QuickReplies; restoring renders it interactive.
+    view.rerender(renderRow(v2, 120));
+    expect(view.container.querySelector('[data-offloaded-body]')).not.toBeNull();
+    view.rerender(renderRow(v2, null));
+    expect(view.container.querySelector('[data-quick-replies-held]')).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: '确定' }));
     expect(onQuickReply).toHaveBeenCalledExactlyOnceWith('m1', '确定', 2);
+  });
 
-    // When the row is offloaded (`offloadedHeight` becomes non-null), inner unmounts and calls release.
-    view.rerender(renderRow(120));
-    expect(view.container.querySelector('[data-offloaded-body]')).not.toBeNull();
-    expect(onButtonsHoldUnmount).toHaveBeenCalledExactlyOnceWith('m1');
+  it('(find) find-in-chat highlighting keeps stable block DOM nodes and preserves a filled SecretRequestCard', () => {
+    const msg = makeMessage('m1', {
+      text: '第一段包含关键词命中。\n\n请填写关键词对应的密钥 $<OPENAI_KEY> 后继续。',
+      revision: 1,
+    });
+    const view = mountTranscript([msg]);
+    const md = view.container.querySelector('[data-message-id="m1"] .vr-markdown') as HTMLElement;
+    const p0Before = md.children[0];
+    const p1Before = md.children[1];
+    const secretBtnBefore = p1Before.querySelector('button') as HTMLButtonElement;
+    expect(secretBtnBefore).not.toBeNull();
+
+    // Open the SecretRequestCard and type a draft secret value into its input.
+    fireEvent.click(secretBtnBefore);
+    const inputBefore = screen.getByTestId('secret-draft-input') as HTMLInputElement;
+    fireEvent.change(inputBefore, { target: { value: 'sk-synthetic-draft-123' } });
+    expect(inputBefore.value).toBe('sk-synthetic-draft-123');
+
+    // Toggle find-in-chat query that inserts <mark> highlights into BOTH paragraphs.
+    act(() => {
+      view.rerenderProps({
+        find: {
+          query: '关键词',
+          activeMatch: { messageId: 'm1', occurrenceInMessage: 0 },
+          matchedMessageIds: new Set(['m1']),
+        },
+      });
+    });
+
+    expect(md.querySelectorAll('mark').length).toBeGreaterThanOrEqual(2);
+    // Exact same DOM nodes, open dialog, and typed secret value (never remounted!).
+    expect(md.children[0]).toBe(p0Before);
+    expect(md.children[1]).toBe(p1Before);
+    expect(md.children[1].querySelector('button')).toBe(secretBtnBefore);
+    const inputAfterFind = screen.getByTestId('secret-draft-input') as HTMLInputElement;
+    expect(inputAfterFind).toBe(inputBefore);
+    expect(inputAfterFind.value).toBe('sk-synthetic-draft-123');
+
+    // Clearing find query also keeps exact DOM nodes and typed value.
+    act(() => {
+      view.rerenderProps({ find: undefined });
+    });
+    expect(md.children[0]).toBe(p0Before);
+    expect(md.children[1]).toBe(p1Before);
+    expect((screen.getByTestId('secret-draft-input') as HTMLInputElement).value).toBe('sk-synthetic-draft-123');
   });
 });

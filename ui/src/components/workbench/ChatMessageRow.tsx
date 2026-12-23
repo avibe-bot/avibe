@@ -1,6 +1,6 @@
 import { HealthRequestCard } from '../health/HealthRequest';
 import { readHealthRequest } from '../../lib/healthRequests';
-import { Fragment, memo, useEffect, useLayoutEffect, useMemo, useRef, type RefObject } from 'react';
+import { Fragment, memo, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, useNavigate } from 'react-router-dom';
 import { ArrowLeft, ArrowUpRight, Bell, ChevronDown, Clock, GitFork, Info } from 'lucide-react';
@@ -265,12 +265,8 @@ export type MessageRowProps = {
   surfaceVisible?: boolean;
   /** True when a user message (kind `'user'`) stands below this row in the loaded transcript; suppresses the since-line while still reporting shown revisions. */
   answeredByLaterUser?: boolean;
-  /** True during the post-rewrite button safety hold (~530 ms) so buttons keep their place and cannot be pressed. */
-  buttonsHeld?: boolean;
-  /** Synchronous check for an active post-rewrite button safety hold (guards against same-tick clicks/Enter). */
-  isButtonsHeld?: (messageId: string) => boolean;
-  /** Cleanup invoked when this row's body unmounts or offloads so an active button hold always ends. */
-  onButtonsHoldUnmount?: (messageId: string) => void;
+  /** Stable ref indicating whether the transcript is pinned to the live tail (gates post-hold button fade-in). */
+  followingTailRef?: RefObject<boolean>;
 };
 
 // Memoized row wrapper that keeps the outer `[data-message-id]` DOM node
@@ -383,20 +379,11 @@ const MessageRowInner = memo(function MessageRowInner({
   transcriptHydrated = true,
   surfaceVisible = true,
   answeredByLaterUser = false,
-  buttonsHeld = false,
-  isButtonsHeld,
-  onButtonsHoldUnmount,
+  followingTailRef,
   omitOuterWrapper,
 }: MessageRowProps & { omitOuterWrapper: boolean }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
-  // Always release any active post-rewrite button hold if this row's body unmounts or offloads.
-  useEffect(() => {
-    const id = message.id;
-    return () => {
-      onButtonsHoldUnmount?.(id);
-    };
-  }, [message.id, onButtonsHoldUnmount]);
   // Read here rather than threaded down as a prop: context reaches through the
   // row's memo, so a personal↔organization change repaints the transcript
   // without the page having to re-create every row's props.
@@ -437,6 +424,28 @@ const MessageRowInner = memo(function MessageRowInner({
     ? qr!.quick_replies.filter((x): x is string => typeof x === 'string' && x.length > 0)
     : [];
   const quickReplyChosen = typeof qr?.quick_reply_chosen === 'string' ? qr.quick_reply_chosen : null;
+
+  // Track whether this mounted row's revision just rose so buttons appearing where
+  // the previous revision had none (0 -> N) start held for the same ~530 ms window.
+  const currentRev = reviseLatestEnabled && row.kind === 'agent' ? revisionOf(message) : null;
+  const [seenRev, setSeenRev] = useState<{ id: string; rev: number | null; raised: boolean }>(() => ({
+    id: message.id,
+    rev: currentRev,
+    raised: false,
+  }));
+  let revisionJustRaised = seenRev.raised;
+  if (seenRev.id !== message.id) {
+    setSeenRev({ id: message.id, rev: currentRev, raised: false });
+    revisionJustRaised = false;
+  } else if (seenRev.rev !== currentRev) {
+    const raised =
+      reviseLatestEnabled &&
+      currentRev !== null &&
+      currentRev > 1 &&
+      (seenRev.rev === null || currentRev > seenRev.rev);
+    setSeenRev({ id: message.id, rev: currentRev, raised });
+    revisionJustRaised = raised;
+  }
 
   const isAgentRevisionEligible = reviseLatestEnabled && row.kind === 'agent';
   const isSuccessor = row.kind === 'agent' && message.revision_successor === true;
@@ -534,13 +543,14 @@ const MessageRowInner = memo(function MessageRowInner({
         // Archived: keep the record (which options were offered, which was
         // chosen) but lock the group so no click can start a rejected send.
         readOnly={readOnly}
-        held={buttonsHeld}
-        onChoose={(choice) => {
-          if (buttonsHeld || isButtonsHeld?.(message.id)) return false;
-          return isAgentRevisionEligible
+        surfaceVisible={surfaceVisible}
+        initialHold={revisionJustRaised}
+        animateRevealRef={followingTailRef}
+        onChoose={(choice) =>
+          isAgentRevisionEligible
             ? onQuickReply(message.id, choice, revisionOf(message))
-            : onQuickReply(message.id, choice);
-        }}
+            : onQuickReply(message.id, choice)
+        }
       />
     ) : null;
   // Unlike a `$<NAME>` marker in the reply text, attached requests are live

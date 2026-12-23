@@ -599,4 +599,74 @@ describe('transcriptMotion clip-path disclosures', () => {
     expect(sameCommitGlide).toBeDefined();
     expect(Number(sameCommitGlide!.options.delay ?? 0)).toBe(0);
   });
+
+  it('keeps pinned glide for a growing row with no new item (streamed growth), while skipping glide for a read-raised revision', () => {
+    function GrowingRowHarness({
+      reviseLatest,
+      rowTop,
+      revision,
+      isLiveRev = false,
+    }: {
+      reviseLatest: boolean;
+      rowTop: number;
+      revision?: number;
+      isLiveRev?: boolean;
+    }) {
+      const scrollRef = useRef<HTMLDivElement>(null);
+      const columnRef = useRef<HTMLDivElement>(null);
+      const pinnedRef = useRef(true);
+      const motion = useTranscriptMotion({
+        scrollRef,
+        columnRef,
+        pinnedRef,
+        sessionId: 's-grow',
+        reviseLatestEnabled: reviseLatest,
+      });
+      useLayoutEffect(() => {
+        const scroller = scrollRef.current;
+        const column = columnRef.current;
+        if (!scroller || !column) return;
+        Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 600 });
+        scroller.getBoundingClientRect = () => rect(0, 600);
+        column.getBoundingClientRect = () => rect(0, 600);
+        const row = column.querySelector<HTMLElement>('[data-message-id="m1"]');
+        if (row) row.getBoundingClientRect = () => rect(rowTop, 100);
+        motion.afterCommit(
+          () => true,
+          false,
+          (_id, rev) => isLiveRev && rev === revision,
+        );
+      });
+      return (
+        <div ref={scrollRef}>
+          <div ref={columnRef}>
+            <BeforeCommit onBefore={motion.capture} />
+            <div data-message-id="m1" data-message-revision={revision}>
+              Streaming or revised row
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    // 1. Switch OFF: existing row grows (no new item arrived) -> MUST still glide (M3).
+    const viewOff = render(<GrowingRowHarness reviseLatest={false} rowTop={400} />);
+    records.length = 0;
+    viewOff.rerender(<GrowingRowHarness reviseLatest={false} rowTop={340} />);
+    expect(records.some((r) => r.animation.id === 'transcript-glide')).toBe(true);
+    viewOff.unmount();
+
+    // 2. Switch ON: same-revision streamed growth (no new item) -> MUST still glide (M3).
+    const viewOn = render(<GrowingRowHarness reviseLatest rowTop={400} revision={1} />);
+    records.length = 0;
+    viewOn.rerender(<GrowingRowHarness reviseLatest rowTop={340} revision={1} />);
+    expect(records.some((r) => r.animation.id === 'transcript-glide')).toBe(true);
+
+    // 3. Switch ON: revision raised by a READ (isLiveRev=false) -> MUST NOT glide.
+    nowMs = 2000;
+    records.length = 0;
+    viewOn.rerender(<GrowingRowHarness reviseLatest rowTop={280} revision={2} isLiveRev={false} />);
+    expect(records.some((r) => r.animation.id === 'transcript-glide')).toBe(false);
+    viewOn.unmount();
+  });
 });
