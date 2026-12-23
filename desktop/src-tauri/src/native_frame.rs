@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -73,6 +73,27 @@ pub fn clamp<R: Runtime>(window: &Window<R>) -> tauri::Result<()> {
     Ok(())
 }
 
+/// Controls whether the first creation of `main` reveals the window on screen.
+///
+/// Login launches suppress only that initial show; later recreations (or
+/// explicit user opens via `focus_or_restore_main_window`) always show.
+#[derive(Clone, Default)]
+pub struct InitialMainWindowGate {
+    suppress_initial_show: Arc<AtomicBool>,
+}
+
+impl InitialMainWindowGate {
+    pub fn set_start_hidden(&self, start_hidden: bool) {
+        self.suppress_initial_show.store(start_hidden, Ordering::SeqCst);
+    }
+
+    /// Consumes the one-shot initial-hide flag and returns whether `main`
+    /// should call `window.show()` on `on_window_ready`.
+    pub fn should_show_on_ready(&self) -> bool {
+        !self.suppress_initial_show.swap(false, Ordering::SeqCst)
+    }
+}
+
 pub fn init<R: Runtime>() -> TauriPlugin<R> {
     Builder::new("native-frame")
         .on_window_ready(|window| {
@@ -80,7 +101,12 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
                 return;
             }
             let _ = clamp(&window);
-            let _ = window.show();
+            let show = window
+                .try_state::<InitialMainWindowGate>()
+                .is_none_or(|gate| gate.should_show_on_ready());
+            if show {
+                let _ = window.show();
+            }
             let generation = Arc::new(AtomicU64::new(0));
             let app = window.app_handle().clone();
             window.on_window_event(move |event| {
@@ -105,4 +131,21 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             });
         })
         .build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initial_main_window_gate_hides_only_the_first_ready_on_login_launch() {
+        let login_gate = InitialMainWindowGate::default();
+        login_gate.set_start_hidden(true);
+        assert!(!login_gate.should_show_on_ready());
+        assert!(login_gate.should_show_on_ready());
+
+        let manual_gate = InitialMainWindowGate::default();
+        assert!(manual_gate.should_show_on_ready());
+        assert!(manual_gate.should_show_on_ready());
+    }
 }

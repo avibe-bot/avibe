@@ -31,6 +31,7 @@ mod instance_credentials;
 mod instance_downloads;
 mod instance_passkeys;
 pub mod instance_store;
+mod login_launch;
 mod mic_authorization;
 mod migration;
 mod native_frame;
@@ -1923,6 +1924,9 @@ fn spawn_owned_bootstrap(app: AppHandle, trigger: BootstrapTrigger) {
             if let (true, Some(origin), Some(observed_generation)) = (released, watcher_origin, observed_generation) {
                 start_external_reconnect_watcher(app.clone(), origin, activity, observed_generation);
             }
+            if status.phase == BootstrapPhase::Failed {
+                focus_or_restore_main_window(&app);
+            }
         }
         refresh_latest_tray(&app);
     });
@@ -2613,6 +2617,7 @@ fn start_bootstrap_when_shell_url_ready(
                                     Ordering::SeqCst,
                                 );
                                 refresh_latest_tray(&app);
+                                focus_or_restore_main_window(&app);
                             }
                             migration::StartupRecoveryResult::NonePending
                             | migration::StartupRecoveryResult::Recovered => {
@@ -3421,14 +3426,24 @@ fn desktop_context() -> tauri::Context<tauri::Wry> {
 }
 
 pub fn run() {
+    #[cfg(windows)]
+    let autostart_plugin = tauri_plugin_autostart::Builder::new()
+        .arg(login_launch::LOGIN_ARG)
+        .build();
+    #[cfg(not(windows))]
+    let autostart_plugin = tauri_plugin_autostart::Builder::new().build();
     let builder = tauri::Builder::default()
         .manage(Mutex::new(DeepLinks::default()))
         .manage(show_entry::Entries::default())
         .manage(PendingDesktopUpdateOpen::default())
+        .manage(native_frame::InitialMainWindowGate::default())
         // Registered first, as the plugin documents: a second launch is handed to
         // the running shell instead of starting a competing Runtime.
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
-            receive_native_deep_link(app, argv.iter().skip(1));
+            let args: Vec<String> = argv.into_iter().skip(1).collect();
+            if let Some(forwarded) = login_launch::single_instance_forward_args(args) {
+                receive_native_deep_link(app, forwarded);
+            }
         }))
         .plugin(tauri_plugin_deep_link::init());
     #[cfg(target_os = "macos")]
@@ -3446,7 +3461,7 @@ pub fn run() {
         )
         .plugin(native_frame::init())
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_autostart::Builder::new().build())
+        .plugin(autostart_plugin)
         .plugin(tauri_plugin_notification::init())
         // Desktop Mini owns two global shortcuts. The native state machine
         // distinguishes voice press/release from the show/hide toggle and
@@ -3661,6 +3676,15 @@ pub fn run() {
             let arguments: Vec<String> = std::env::args_os().skip(1).filter_map(|a| a.into_string().ok()).collect();
             #[cfg(target_os = "macos")]
             let arguments = startup_arguments(arguments, computer_use::take_setup_resume(app.handle()));
+            let start_hidden = login_launch::should_start_hidden_now(&app.package_info().name, &arguments);
+            app.state::<native_frame::InitialMainWindowGate>()
+                .set_start_hidden(start_hidden);
+            #[cfg(windows)]
+            login_launch::upgrade_legacy_windows_run_entry(&app.package_info().name);
+            let arguments: Vec<String> = arguments
+                .into_iter()
+                .filter(|arg| arg != login_launch::LOGIN_ARG)
+                .collect();
             receive_startup_arguments(app.handle(), arguments);
             updater::init(app.handle())?;
             let bundled_origin = if cfg!(windows) {

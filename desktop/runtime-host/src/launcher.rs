@@ -1102,6 +1102,8 @@ impl RuntimeCommand {
     /// built, so that it never has to mutate a variable every other test thread
     /// reads while it spawns.
     fn apply_environment(&self, command: &mut Command, inherited: impl IntoIterator<Item = (OsString, OsString)>) {
+        #[cfg(target_os = "macos")]
+        command.env_remove("XPC_SERVICE_NAME");
         if self.withholds_inherited_python {
             for (name, _) in inherited {
                 if is_python_startup_variable(&name) {
@@ -1147,6 +1149,8 @@ pub(crate) fn apply_clean_external_env(
     command: &mut Command,
     inherited: impl IntoIterator<Item = (OsString, OsString)>,
 ) {
+    #[cfg(target_os = "macos")]
+    command.env_remove("XPC_SERVICE_NAME");
     for (name, _) in inherited {
         if is_desktop_provenance_variable(&name) || is_python_startup_variable(&name) {
             command.env_remove(name);
@@ -4188,6 +4192,32 @@ mod tests {
                 "missing env_remove for {forbidden}: {removed:?}"
             );
         }
+        assert!(!removed.iter().any(|k| k == "HOME"));
+        #[cfg(target_os = "macos")]
+        assert!(
+            removed.iter().any(|k| k == "XPC_SERVICE_NAME"),
+            "macOS LaunchAgent XPC_SERVICE_NAME must not leak into external CLI verbs: {removed:?}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn runtime_launch_plan_strips_macos_xpc_service_name() {
+        let mut command = Command::new("vibe");
+        let plan = RuntimeCommand::installed(PathBuf::from("vibe"));
+        plan.apply_environment(
+            &mut command,
+            vec![
+                (OsString::from("XPC_SERVICE_NAME"), OsString::from("Avibe")),
+                (OsString::from("HOME"), OsString::from("/Users/alice")),
+            ],
+        );
+        let removed: Vec<String> = command
+            .get_envs()
+            .filter(|(_, v)| v.is_none())
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        assert!(removed.iter().any(|k| k == "XPC_SERVICE_NAME"));
         assert!(!removed.iter().any(|k| k == "HOME"));
     }
 
