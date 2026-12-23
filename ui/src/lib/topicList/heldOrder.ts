@@ -352,6 +352,9 @@ export interface LiveTopicGroupSlice {
   total: number;
   hasMore: boolean;
   loadingMore?: boolean;
+  /** Optional preview cap (e.g. 5 for root, 8 for an open Project). Freezing captures
+   *  up to `limit` IDs while keeping the full `rows` available to refresh displaced rows. */
+  limit?: number;
   /** Whether the "All N ›" / "Load more" footer is visible for this slice. */
   showAll: boolean;
 }
@@ -371,13 +374,24 @@ type FrozenRows = {
   showAll: boolean;
 };
 
+function visibleSlice(live: LiveTopicGroupSlice): HeldTopicRowsResult {
+  const rows = live.rows && live.limit !== undefined ? live.rows.slice(0, live.limit) : live.rows;
+  return {
+    rows,
+    total: live.total,
+    hasMore: live.hasMore,
+    showAll: live.showAll,
+  };
+}
+
 function freezeRows(live: LiveTopicGroupSlice): FrozenRows {
   const rowCache = new Map<string, TopicRowData>();
-  if (live.rows) {
-    for (const row of live.rows) rowCache.set(row.id, row);
+  const preview = live.rows && live.limit !== undefined ? live.rows.slice(0, live.limit) : live.rows;
+  if (preview) {
+    for (const row of preview) rowCache.set(row.id, row);
   }
   return {
-    ids: live.rows ? live.rows.map((row) => row.id) : null,
+    ids: preview ? preview.map((row) => row.id) : null,
     rowCache,
     total: live.total,
     hasMore: live.hasMore,
@@ -480,7 +494,7 @@ function createHeldRowsProjector() {
         frozen = null;
         expandBaselineIds = null;
         appliedSync = snapshot.syncVersion;
-        return live;
+        return visibleSlice(live);
       }
       if (frozen === null) {
         frozen = freezeRows(latestLive && latestLive.rows !== null ? latestLive : live);
@@ -641,17 +655,26 @@ function createHeldTreeProjector() {
         const liveIds = live.projects.map((entry) => entry.project.id);
         if (sameIdList(liveIds, invalidatedProjectIds)) {
           appliedSync = snapshot.syncVersion;
-          return live;
+          return {
+            root: visibleSlice(live.root),
+            projects: live.projects.map((entry) => ({ ...entry, slice: visibleSlice(entry.slice) })),
+          };
         }
         invalidatedProjectIds = null;
         frozen = snapshot.held ? freezeTree(live) : null;
         appliedSync = snapshot.syncVersion;
-        return live;
+        return {
+          root: visibleSlice(live.root),
+          projects: live.projects.map((entry) => ({ ...entry, slice: visibleSlice(entry.slice) })),
+        };
       }
       if (!snapshot.held) {
         frozen = null;
         appliedSync = snapshot.syncVersion;
-        return live;
+        return {
+          root: visibleSlice(live.root),
+          projects: live.projects.map((entry) => ({ ...entry, slice: visibleSlice(entry.slice) })),
+        };
       }
 
       if (frozen === null) {

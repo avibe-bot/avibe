@@ -482,4 +482,53 @@ describe('heldOrder (the list stands still under his finger)', () => {
     view.rerender(<AuthTree projects={[projBeta]} rows={[makeTopic('fresh_1', { project_id: 'proj_beta' })]} />);
     expect(screen.getByTestId('row-ids').textContent).toBe('fresh_1');
   });
+
+  it('refreshes live in-row content for a held row displaced past the preview limit', () => {
+    function PreviewTree({ rows }: { rows: TopicRowData[] }) {
+      const hold = useTopicListHoldController();
+      const held = useHeldTopicTree(hold, {
+        root: { rows: [], total: 0, hasMore: false, showAll: false },
+        projects: [
+          {
+            project: PROJECT_ALPHA,
+            open: true,
+            slice: { rows, limit: 2, total: rows.length, hasMore: true, showAll: true },
+          },
+        ],
+      });
+      const shown = held.projects?.[0]?.slice.rows ?? [];
+      return (
+        <div data-testid="preview-tree" {...hold.bind}>
+          {shown.map((row) => (
+            <div key={row.id} data-testid={`item-${row.id}`}>
+              {row.agent_status}:{row.sentence?.text}
+            </div>
+          ))}
+        </div>
+      );
+    }
+
+    const view = render(
+      <PreviewTree rows={[makeTopic('p1'), makeTopic('p2', { agent_status: 'running' })]} />,
+    );
+    fireEvent.touchStart(screen.getByTestId('preview-tree'), { touches: [{ clientX: 10, clientY: 10 }] });
+
+    // Background activity pushes p2 to index 2 (past limit: 2) AND flips p2 from running to idle.
+    view.rerender(
+      <PreviewTree
+        rows={[
+          makeTopic('p_new'),
+          makeTopic('p1'),
+          makeTopic('p2', {
+            agent_status: 'idle',
+            sentence: { text: 'Finished while displaced', message_id: 'm_done', at: '2026-12-23T09:10:00Z' },
+          }),
+        ]}
+      />,
+    );
+
+    // Preview membership stays [p1, p2], AND p2 refreshes live to idle + new sentence!
+    expect(screen.getByTestId('item-p2').textContent).toBe('idle:Finished while displaced');
+    expect(screen.queryByTestId('item-p_new')).toBeNull();
+  });
 });
