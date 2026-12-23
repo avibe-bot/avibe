@@ -1012,6 +1012,12 @@ def create_app(
         payload["supported_offline_actions"] = sorted(restart_supervisor._ALLOWED_OFFLINE_ACTIONS)
         return payload
 
+    @app.post('/internal/restart/readiness')
+    async def _restart_readiness(request: Request) -> dict:
+        generation = (await _safe_json(request)).get('generation')
+        ready = isinstance(generation, str) and await asyncio.to_thread(restart_supervisor.handover_ready, generation)
+        return {'ready': ready}
+
     @app.post("/internal/restart")
     async def _restart(request: Request) -> Any:
         """Schedule this service's restart for a caller outside the desktop session.

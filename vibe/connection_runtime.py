@@ -6,7 +6,7 @@ import logging
 import secrets
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 
 from config import paths
 from config.v2_config import V2Config
@@ -34,7 +34,7 @@ def delegated_direct_change(authority, enabled):
                 or (authority.instance_id and authority.instance_id != config.remote_access.vibe_cloud.instance_id)):
             raise cs.ConnectionError('connection_owner_required', 403)
 
-    with runtime.ui_start_exclusion(timeout_seconds=3), config_file_lock():
+    with config_file_lock(before_lock=lambda: runtime.ui_start_exclusion(timeout_seconds=3)):
         config = V2Config.load()
         admit(config)
         if runtime.recorded_ui_is_gone():
@@ -166,6 +166,18 @@ def _switch_gate(actor, config, key, new):
         raise cs.ConnectionError(reason)
 
 
+def _connection_transaction(lifecycle, *locks):
+    @contextmanager
+    def acquire():
+        with ExitStack() as stack:
+            stack.enter_context(lifecycle())
+            for lock in locks:
+                stack.enter_context(lock)
+            yield
+
+    return config_file_lock(before_lock=acquire)
+
+
 @contextmanager
 def _admission_lane():
     try:
@@ -177,7 +189,7 @@ def _admission_lane():
 
 def prepare(actor, key, new):
     """Reserve before replying. No switch write or connector retirement in this path."""
-    with _admission_lane(), tunnel._RECOVERY_LOCK, tunnel._CONNECTOR_LOCK, config_file_lock():
+    with _connection_transaction(_admission_lane, tunnel._RECOVERY_LOCK, tunnel._CONNECTOR_LOCK):
         config = V2Config.load()
         _bound(actor, config)
         if key == 'relay' and not cs.relay_enrolled(config):
@@ -274,7 +286,7 @@ def apply(actor, reservation):
                 # The ASGI body was sent; give the old direct stream a chance
                 # to carry it before retiring the endpoint. No locks held here.
                 time.sleep(1.0)
-            with tunnel._connector_lifecycle(), tunnel._RECOVERY_LOCK, tunnel._CONNECTOR_LOCK, config_file_lock():
+            with _connection_transaction(tunnel._connector_lifecycle, tunnel._RECOVERY_LOCK, tunnel._CONNECTOR_LOCK):
                 config = V2Config.load()
                 _bound(actor, config)
                 cs.journal.applying(config, op_id)
@@ -313,7 +325,7 @@ def apply(actor, reservation):
             op = cs.journal.owned(cs.journal.load(config), op_id, 'verifying')
             url = tunnel._public_health_url(config)
         ok = result.get('previous_connector_drained') and _sole_generation(op) and _public_check(url)
-        with tunnel._connector_lifecycle(), config_file_lock():
+        with config_file_lock(before_lock=tunnel._connector_lifecycle):
             config = V2Config.load()
             state = cs.journal.load(config)
             op = cs.journal.owned(state, op_id, 'verifying')
@@ -351,7 +363,7 @@ def apply(actor, reservation):
                     cs.journal.restore(state, _failure(op))
         if resume:
             try:
-                with tunnel._connector_lifecycle(timeout=0), config_file_lock():
+                with config_file_lock(before_lock=lambda: tunnel._connector_lifecycle(timeout=0)):
                     config = V2Config.load()
                     _resume_pending_route(config, cs.journal.load(config))
             except tunnel._ConnectorLifecycleBusy:
@@ -469,7 +481,7 @@ def _registered(url):
 def recover(*, startup=False):
     if not cs.journal.path.exists():
         return True
-    with tunnel._connector_lifecycle(timeout=0):
+    with config_file_lock(before_lock=lambda: tunnel._connector_lifecycle(timeout=0), release_config=True):
         with config_file_lock():
             config = V2Config.load()
             state = cs.journal.load(config)
@@ -588,7 +600,7 @@ def observe_pins(window, config, *, active, pid_state, sample, interval_seconds,
     # unobserved interval is a genuine gap, not evidence of continuous loss.
     if not window.observe(identity, disconnected=down, max_gap=2.5 * interval_seconds) or not allow_trial:
         return
-    with tunnel._connector_lifecycle(timeout=0), tunnel._RECOVERY_LOCK, config_file_lock():
+    with _connection_transaction(lambda: tunnel._connector_lifecycle(timeout=0), tunnel._RECOVERY_LOCK):
         live = V2Config.load()
         if (not _requested(live) or cs.relay_pairing(live) != identity[0] or _request_identity() != request
                 or not _match_pins(live, pins) or tunnel._connector_lane_reserved_locked()
@@ -663,7 +675,7 @@ def _pin_leg(attempt, relaxed, protocol, *, anchor=None, promote=None):
     """Borrow the candidate slot. Controls retire by platform policy; they never replace the active replica."""
     pid = None
     try:
-        with tunnel._connector_lifecycle(), tunnel._RECOVERY_LOCK, config_file_lock():
+        with _connection_transaction(tunnel._connector_lifecycle, tunnel._RECOVERY_LOCK):
             config, _ = _pin_live(attempt)
             binary = tunnel._resolve_binary(config)
             if not binary or tunnel._connector_lane_reserved_locked() or (anchor and not _pin_anchor(anchor)):
@@ -675,7 +687,7 @@ def _pin_leg(attempt, relaxed, protocol, *, anchor=None, promote=None):
                 _pin_live(attempt)
             return not anchor or _pin_anchor(anchor)
         ready = _wait_registered(pid, url, while_owned=owned)
-        with tunnel._connector_lifecycle(), tunnel._CONNECTOR_LOCK, config_file_lock():
+        with _connection_transaction(tunnel._connector_lifecycle, tunnel._CONNECTOR_LOCK):
             live, state = _pin_live(attempt)
             if (tunnel._resolve_binary(live) != binary or tunnel._runtime_signature(config, binary) != tunnel._runtime_signature(live, binary)
                     or (anchor and not _pin_anchor(anchor))):
@@ -781,7 +793,7 @@ def _pin_receipt(record):
 def _finish_pin_commit(attempt):
     # The write-ahead record names both endpoints of the settings write and the
     # exact generation allowed to complete it. An I/O error leaves it intact.
-    with tunnel._connector_lifecycle(), tunnel._CONNECTOR_LOCK, config_file_lock():
+    with _connection_transaction(tunnel._connector_lifecycle, tunnel._CONNECTOR_LOCK):
         live = V2Config.load()
         state = cs.journal.load(live)
         record = state.get('pinRoute') or {}
@@ -856,7 +868,7 @@ def _compare_pin_route(attempt, record):
             _pin_pause(attempt, 'combination_unverified')
             return
     if final == working:
-        with tunnel._connector_lifecycle(), config_file_lock():
+        with config_file_lock(before_lock=tunnel._connector_lifecycle):
             _, state = _pin_live(attempt)
             if not _pin_anchor(anchor):
                 _pin_pause(attempt, 'comparison_unavailable')

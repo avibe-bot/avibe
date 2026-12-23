@@ -36,9 +36,9 @@ def paired(custody, monkeypatch):
     config.save()
     original = system._unseal
 
-    def guarded(items):
+    def guarded(items, **kwargs):
         assert not config_file_locked()
-        return original(items)
+        return original(items, **kwargs)
 
     monkeypatch.setattr(system, '_unseal', guarded)
     return config
@@ -242,7 +242,7 @@ def test_restart_rechecks_before_stop_even_with_warm_success(paired, monkeypatch
     system.require_remote_access(config)
     monkeypatch.setattr(supervisor, 'outside_desktop_session', lambda: state == 'outside_gui_session')
     monkeypatch.setattr(api, 'macos_login_session_state', lambda: 'healthy' if state.startswith('keychain') else state)
-    monkeypatch.setattr(system, '_unseal', lambda items: [dict(key=i['key'], ok=False, code=state) for i in items])
+    monkeypatch.setattr(system, '_unseal', lambda items, **kw: [dict(key=i['key'], ok=False, code=state) for i in items])
     monkeypatch.setattr(runtime, 'stop_ui', lambda *a, **kw: pytest.fail('stopped UI'))
     monkeypatch.setattr(runtime, 'stop_service', lambda *a, **kw: pytest.fail('stopped service'))
     monkeypatch.setattr(runtime, 'desktop_provenance_refusal', lambda **kw: None)
@@ -256,11 +256,25 @@ def test_restart_proof_only_for_sealed_successor(paired, custody, monkeypatch):
     seal(paired)
     monkeypatch.setattr(api, 'macos_login_session_state', lambda: 'healthy')
     monkeypatch.setattr(supervisor, 'outside_desktop_session', lambda: False)
-    assert supervisor.remote_restart_refusal() is None and len(custody[1]) == 1
+    opened = []
+    direct = api.avault_system_unseal
+
+    def probe(key, envelope):
+        opened.append(key)
+        return direct(key, envelope)
+
+    monkeypatch.setattr(api, 'avault_system_unseal', probe)
+    with system._opening:
+        assert supervisor.remote_restart_refusal() is None
+    assert set(opened) == {item.key for item in system.REMOTE_FIELDS} and not custody[1]
 
 
-@pytest.mark.parametrize('enabled', [False, True])
-def test_redeem_publish_and_reconcile_without_locked_ipc(custody, monkeypatch, enabled):
+@pytest.mark.parametrize('enabled,suppressed', [(False, False), (True, False), (True, True)])
+def test_redeem_publish_and_reconcile_without_locked_ipc(paired, monkeypatch, enabled, suppressed):
+    if suppressed:
+        seal(paired)
+        prepared = {}
+        monkeypatch.setattr(system.SystemSecretStore, 'prepare_live', lambda *a: prepared)
     from tests.test_remote_access_vibe_cloud import _pair_redeem_response
     monkeypatch.setattr(system, 'REMOTE_ACCESS_SEALING_ENABLED', enabled)
     import ipaddress
@@ -274,9 +288,12 @@ def test_redeem_publish_and_reconcile_without_locked_ipc(custody, monkeypatch, e
     assert result['ok'], result.get('error')
     assert not remote._pending_pairing_path().exists()
     config = V2Config.load()
-    assert config.remote_access.vibe_cloud.has_sealed_credentials() == enabled
+    if suppressed:
+        assert prepared == {}
+    sealed = enabled and not suppressed
+    assert config.remote_access.vibe_cloud.has_sealed_credentials() == sealed
     assert system.require_remote_access(config).instance_secret == 'new-instance-secret'
-    assert ('new-instance-secret' in paths.get_config_path().read_text()) != enabled
+    assert ('new-instance-secret' in paths.get_config_path().read_text()) != sealed
 
 
 @pytest.mark.asyncio
@@ -343,7 +360,8 @@ def test_outside_gui_is_never_reentry_and_remote_priority_is_independent(paired,
                                                           for i in items])
     health = system.remote_health(summary)
     assert health['state'] == health['remote_access'] == 'needs_mac_approval'
-    assert health['affected_platforms'] == ['discord']
+    assert health['affected_platforms'] == []
+    assert health['platform_state'] == 'outside_gui_session' and health['platform_affected'] == ['discord']
 
 
 def test_auto_migration_default_off_atomic_and_fenced(paired, monkeypatch):

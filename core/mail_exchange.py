@@ -20,7 +20,7 @@ from sqlalchemy.engine import Engine
 
 from config.paths import get_state_dir
 from config.v2_config import V2Config
-from vibe.system_secrets import remote_config_lock as config_file_lock, resolve_remote_access
+from vibe.system_secrets import RemoteCredentialUnavailable, remote_config_lock as config_file_lock, resolve_remote_access
 from core import mail, mail_notice, mail_pins
 from core.mail import Address, MailError, MailStore
 from core.mail_exchange_work import read_marker
@@ -186,6 +186,13 @@ class _InHand:
             del self.sealed[next(iter(self.sealed))]
 
 
+def _check_custody(*errors):
+    if 'remote_access_credentials_locked' in errors:
+        raise _Pause(State.KEYCHAIN)
+    if any(errors):
+        raise _Pause(State.CUSTODY)
+
+
 class _Round:
     """One live admission. Never hold a config or database writer lock across network/helper I/O."""
 
@@ -193,7 +200,8 @@ class _Round:
         self.exchange = exchange
         self.engine = exchange.engine
         self.config = V2Config.load(recover=False)
-        cloud = self.config.remote_access.vibe_cloud
+        cloud, status = resolve_remote_access(self.config)
+        _check_custody(status.error)
         credentials = cloud.runtime_credentials()
         if not credentials and cloud.is_runtime_paired():
             raise _Pause(State.AUTH)
@@ -202,7 +210,14 @@ class _Round:
         origin, instance, _ = credentials
         if cloud.backend_url not in (origin, origin + "/") or instance != cloud.instance_id:
             raise _Pause(State.UNPAIRED)
-        self.scope = identity.MailScope(origin, instance, pairing_epoch(self.config), device_binding(self.config))
+        try:
+            epoch = pairing_epoch(self.config)
+            binding = device_binding(self.config)
+        except RemoteCredentialUnavailable as exc:
+            raise _Pause(State.KEYCHAIN if str(exc) == 'remote_access_credentials_locked' else State.CUSTODY) from None
+        if not epoch:
+            raise _Pause(State.CUSTODY)
+        self.scope = identity.MailScope(origin, instance, epoch, binding)
         self.label = mail.instance_label(self.config)
         self.binding = Binding(origin, instance)
         self.store = PeerMailStore(MailStore(self.engine, self.config), self.binding, self.label)
@@ -232,7 +247,8 @@ class _Round:
                 raise _Pause(State.UNPAIRED)
             live, current = resolve_remote_access(V2Config.read_network(recover=False))
             cloud, original = resolve_remote_access(self.config)
-            if (current.error or original.error or live.runtime_credentials() != cloud.runtime_credentials()
+            _check_custody(current.error, original.error)
+            if (live.runtime_credentials() != cloud.runtime_credentials()
                     or live.session_secret != cloud.session_secret
                     or live.public_url != cloud.public_url):
                 raise _Pause(State.UNPAIRED)

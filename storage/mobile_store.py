@@ -177,8 +177,9 @@ def has_synced_health_data() -> bool:
     if opener is not None:
         with get_cached_sqlite_engine().connect() as reg:
             reg.exec_driver_sql('BEGIN')
-            if serving_layout(reg) == 'predecessor' and predecessor_health_absent(reg):
-                return False
+            if serving_layout(reg) == 'predecessor':
+                # No serving-generation reader yet. Never under-warn about legacy history.
+                return not predecessor_health_absent(reg)
             store = opener(reg).existing_store()
             return store is not None and present(store.open_reader(0))
     path = existing_mobile_store_path()

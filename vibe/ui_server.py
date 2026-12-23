@@ -58,7 +58,7 @@ from vibe.ui_compat import (
 from config import paths
 from config.atomic_io import read_snapshot
 from core.services.settings import load_config_or_default as _default_config_reader
-from config.v2_config import CONFIG_LOCK, V2Config
+from config.v2_config import V2Config
 from vibe.system_secrets import resolve_remote_access
 from core.read_attribution import requested_read_stats, track_read_op
 from core.live_database_files import require_non_database_file
@@ -8940,9 +8940,11 @@ def _schedule_service_restart_for_config_fallback() -> dict[str, Any]:
         return _runtime_refusal_payload("restart", refusal)
 
     def _schedule_restart() -> dict[str, Any]:
-        status = runtime.read_status()
-        runtime.write_status("restarting", "restarting", status.get("service_pid"), status.get("ui_pid"))
-        return schedule_restart(delay_seconds=0.0, trigger="web-ui-config", scope="service")
+        restart = schedule_restart(delay_seconds=0.0, trigger="web-ui-config", scope="service")
+        if restart.get('ok') is not False:
+            status = runtime.read_status()
+            runtime.write_status("restarting", "restarting", status.get("service_pid"), status.get("ui_pid"))
+        return restart
 
     with _RESTART_CONTROL_LOCK:
         if _restart_in_flight():
@@ -8961,6 +8963,8 @@ def _schedule_service_restart_for_config_fallback() -> dict[str, Any]:
                 except OSError:
                     logger.debug("Failed to remove stale pending restart marker", exc_info=True)
                 restart = _schedule_restart()
+                if restart.get('ok') is False:
+                    return restart
                 return {
                     "ok": True,
                     "restart": restart,
@@ -8973,7 +8977,7 @@ def _schedule_service_restart_for_config_fallback() -> dict[str, Any]:
                 "code": "restart_pending_after_in_progress",
             }
         restart = _schedule_restart()
-    return {"ok": True, "restart": restart}
+    return restart if restart.get('ok') is False else {"ok": True, "restart": restart}
 
 
 def _save_config_and_runtime_decisions(
@@ -8982,42 +8986,35 @@ def _save_config_and_runtime_decisions(
     from vibe import api
     from vibe import remote_access
 
-    with CONFIG_LOCK:
-        previous_config = _load_remote_access_config()
-        config = api.save_config(payload, generic_remote_access=True, user_context=user_context,
-                                 direct_origin_writer=direct_origin_writer)
-        previous_cloud = previous_config.remote_access.vibe_cloud if previous_config is not None else None
-        current_cloud = config.remote_access.vibe_cloud
-        old_instance_id = str(previous_cloud.instance_id or "") if previous_cloud is not None else ""
-        instance_changed = bool(old_instance_id and old_instance_id != str(current_cloud.instance_id or ""))
-        pairing_disabled = bool(
-            previous_cloud is not None
-            and previous_cloud.enabled
-            and not current_cloud.enabled
-        )
-        if instance_changed or pairing_disabled:
-            try:
-                from storage import remote_access_authorization_service
+    # Compare against the actual writer transaction's base. Both save and
+    # rotation prepare credentials before locking; rotation rechecks the binding.
+    base = []
+    config = api.save_config(payload, generic_remote_access=True, user_context=user_context,
+                             direct_origin_writer=direct_origin_writer, _capture_base=base)
+    previous_config = base[0]
+    previous_cloud = previous_config.remote_access.vibe_cloud if previous_config is not None else None
+    current_cloud = config.remote_access.vibe_cloud
+    old_instance_id = str(previous_cloud.instance_id or "") if previous_cloud is not None else ""
+    instance_changed = bool(old_instance_id and old_instance_id != str(current_cloud.instance_id or ""))
+    pairing_disabled = previous_cloud and previous_cloud.enabled and not current_cloud.enabled
+    if instance_changed or pairing_disabled:
+        try:
+            from storage import remote_access_authorization_service
 
-                remote_access_authorization_service.delete_for_instance(old_instance_id)
-            except Exception:
-                logger.warning("Old remote authorization cleanup failed after config save", exc_info=True)
-        should_reconcile_remote_access = False
-        if _remote_access_settings_changed(previous_config, config, payload):
-            if _should_rotate_remote_session_secret(previous_config, config, payload):
-                remote_access.rotate_session_secret(config)
-                config = V2Config.load()
-            should_reconcile_remote_access = True
-        should_reconcile_platforms = _platform_runtime_fields_changed(previous_config, config, payload)
-        should_reconcile_activity_streaming = _activity_streaming_flag_touched(payload)
-        changed_agent_backends = _changed_agent_backend_runtimes(previous_config, config, payload)
-        return (
-            config,
-            should_reconcile_remote_access,
-            should_reconcile_platforms,
-            should_reconcile_activity_streaming,
-            changed_agent_backends,
-        )
+            remote_access_authorization_service.delete_for_instance(old_instance_id)
+        except Exception:
+            logger.warning("Old remote authorization cleanup failed after config save", exc_info=True)
+    reconcile_remote = _remote_access_settings_changed(previous_config, config, payload)
+    if reconcile_remote and _should_rotate_remote_session_secret(previous_config, config, payload):
+        remote_access.rotate_session_secret(config)
+        config = V2Config.load()
+    return (
+        config,
+        reconcile_remote,
+        _platform_runtime_fields_changed(previous_config, config, payload),
+        _activity_streaming_flag_touched(payload),
+        _changed_agent_backend_runtimes(previous_config, config, payload),
+    )
 
 _DEVICE_LISTENER: str | None = None
 _UI_RUNTIME_ACTIVE = False

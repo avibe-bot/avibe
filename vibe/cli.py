@@ -14656,9 +14656,9 @@ def cmd_remote_direct(args):
             return 1
         enabled = args.trial_state == "on"
         from vibe.connection_settings import ConnectionError, adopt_host_enrollment, enroll_from_host, journal as connection_journal
-        from config.v2_config import config_file_lock
+        from vibe.system_secrets import remote_config_lock
 
-        with config_file_lock():
+        with remote_config_lock():
             # Consume a released true *before* the first explicit off; neither
             # CLI off nor a Web write can revoke or establish enrollment.
             adopt_host_enrollment()
@@ -14691,7 +14691,7 @@ def cmd_remote_direct(args):
 
         from vibe.authorization import current_invocation_authority
         from vibe.connection_settings import ConnectionError, journal as connection_journal
-        from config.v2_config import config_file_lock
+        from vibe.system_secrets import remote_config_lock
 
         authority = current_invocation_authority()
         if authority is not None:
@@ -14709,7 +14709,7 @@ def cmd_remote_direct(args):
             else:
                 print('Direct setting accepted.' if result['accepted'] else 'Direct setting saved.')
             return 0
-        with config_file_lock():
+        with remote_config_lock():
             config = update_config_fields(apply)
             connection_journal.legacy_supersede(config, {"direct"})
         result = remote_access.status(config)
@@ -15281,8 +15281,8 @@ def cmd_upgrade():
     print(f"Using {plan.method}: {' '.join(plan.command)}")
     runtime_was_running = _runtime_process_was_running()
     if runtime_was_running:
-        from vibe.restart_supervisor import remote_restart_refusal
-        if refusal := remote_restart_refusal():
+        from vibe.restart_supervisor import remote_upgrade_refusal
+        if refusal := remote_upgrade_refusal(current_vibe_path):
             print(refusal['message'], file=sys.stderr)
             return 3
 

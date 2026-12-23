@@ -937,7 +937,7 @@ def remote_restart_refusal() -> dict | None:
         return None
     except (OSError, ValueError):
         return refused('remote_access_config_unavailable')
-    if not cloud.has_sealed_credentials():
+    if not cloud.enabled or not cloud.has_sealed_credentials():
         return None
     from vibe import api, system_secrets
 
@@ -949,8 +949,8 @@ def remote_restart_refusal() -> dict | None:
             if outside_desktop_session() or state not in ('healthy', 'not_applicable'):
                 result.append(refused(state if state not in ('healthy', 'not_applicable') else 'outside_gui_session'))
                 return
-            _, status = system_secrets.resolve_remote_access(cloud, fresh=True)
-            if status.error:
+            _, status = system_secrets.resolve_remote_access(cloud, bypass_agent=True)
+            if status.state in ('needs_mac_approval', 'outside_gui_session'):
                 result.append(refused(status.reason, status.error))
             elif V2Config.read_network(recover=False).remote_access.vibe_cloud != cloud:
                 result.append(refused('credential_changed'))
@@ -963,6 +963,30 @@ def remote_restart_refusal() -> dict | None:
     worker.start()
     worker.join(timeout=5)
     return result[0] if result else refused('avault_timeout')
+
+
+def remote_upgrade_refusal(vibe_path: str | None) -> dict | None:
+    """Only upgrade preflight can delegate; actual restart gates always run locally."""
+    refusal = remote_restart_refusal()
+    if not refusal or not outside_desktop_session():
+        return refusal
+    generation = _job_generation(vibe_path, None)
+    identity = internal_client.health_identity_sync() if generation else None
+    if (identity and identity.get('macos_login_session_state') == 'healthy'
+            and identity.get('desktop_runtime_id') is None and identity.get('remote_restart_proof') is True
+            and internal_client.restart_ready_sync(generation)):
+        return None
+    return refusal
+
+
+def handover_ready(generation: str) -> bool:
+    """Read-only preflight in the service session. Never schedule from a probe."""
+    from vibe import api
+
+    launcher = get_running_vibe_path()
+    return bool(launcher and generation and _job_generation(launcher, None) == generation
+                and not is_desktop_managed_runtime() and api.macos_login_session_state() == 'healthy'
+                and remote_restart_refusal() is None)
 
 
 def outside_desktop_session() -> bool:
@@ -1027,7 +1051,8 @@ def _hand_over_to_service(arguments: Mapping[str, object]) -> dict | None:
     if identity.get('remote_restart_proof') is not True:
         from config.v2_config import V2Config
         try:
-            if V2Config.read_network(recover=False).remote_access.vibe_cloud.has_sealed_credentials():
+            cloud = V2Config.read_network(recover=False).remote_access.vibe_cloud
+            if cloud.enabled and cloud.has_sealed_credentials():
                 return None  # Older services cannot prove the successor can open these.
         except FileNotFoundError:
             pass

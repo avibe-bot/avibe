@@ -792,13 +792,13 @@ class RebindClaims(RedirectClaims):
             # The page that confirmed only a local reset predates deleting on avibe.bot first.
             raise ClaimError('reload_required')
         try:
-            with admitted('reset'):
+            with config_file_lock(before_lock=lambda: admitted('reset'), fresh=True, release_config=True):
                 # Serialize superseding start/cancel with the validation + seal, not the cleanup.
                 with self._lock:
                     flow = self._flow
                     if flow is None or not flow.ticket or flow.ticket.id != claim_id:
                         raise ClaimError('reset_not_eligible')
-                    with flow.lock, config_file_lock(fresh=True):
+                    with flow.lock, config_file_lock():
                         now = time.time()
                         if (not flow.returned or flow.accepting or flow.cancelled or origin != flow.origin
                                 or not flow.reset_browser or not _matches(flow.reset_browser, browser)

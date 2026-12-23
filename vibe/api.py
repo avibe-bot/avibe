@@ -1234,6 +1234,7 @@ def save_config(
     direct_origin_writer: bool = False,
     desktop_control_choice: bool = False,
     _pairing_prepared: dict | None = None,
+    _capture_base: list | None = None,
     user_context: Any = None,
 ) -> V2Config:
     """Save general settings while discarding removed optional-feature sections."""
@@ -1275,7 +1276,7 @@ def save_config(
     if _pairing_prepared is not None:
         if set(secret_edits) != remote_keys or (set(_pairing_prepared) - remote_keys):
             raise ValueError('invalid pairing credential set')
-        prepared = _pairing_prepared
+        prepared = dict(_pairing_prepared)
     else:
         prepared = secret_store.prepare_live(secret_edits)
     payload = _mark_explicit_audio_asr_enabled(payload)
@@ -1332,6 +1333,8 @@ def save_config(
                 base_payload.pop("platforms", None)
                 base_payload.pop("platform", None)
 
+        if _capture_base is not None:
+            _capture_base.append(base_config)
         if base_payload:
             merged_payload = _deep_merge_dicts(base_payload, payload)
             if isinstance(raw_list_ops, dict) and raw_list_ops:
@@ -9465,11 +9468,11 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
     if refusal := self_update_refusal():
         return refusal
 
-    if auto_restart:
-        from vibe.restart_supervisor import remote_restart_refusal
-        if refusal := remote_restart_refusal():
-            return {**refusal, 'restarting': False, 'output': None, 'activation_notice': None}
     current_vibe_path = get_running_vibe_path()
+    if auto_restart:
+        from vibe.restart_supervisor import remote_upgrade_refusal
+        if refusal := remote_upgrade_refusal(current_vibe_path):
+            return {**refusal, 'restarting': False, 'output': None, 'activation_notice': None}
     source_build = get_build_identity().kind == "source"
     if target_version is None or source_build:
         version_info = get_version_info()
@@ -13417,6 +13420,44 @@ def avault_supports_system_secrets() -> bool:
     return bool(path and _version_at_least(_probe_avault_version(path), AVAULT_SYSTEM_SECRETS_MIN_VERSION))
 
 
+class AvaultSystemEnvelopeError(AvaultError):
+    def __init__(self, code: str):
+        super().__init__('invalid system credential envelope')
+        self.code = code
+
+
+def _system_unseal_failure(stderr: bytes, env: dict[str, str]) -> str | None:
+    # avault 0.1.21: accept only known diagnostics. Never forward either
+    # stream, and never offer destructive repair on a transport/ACL error.
+    message = stderr.strip().removeprefix(b'avault: ')
+    if (message.startswith((b'master key not found: ', b'TPM master key not found: ',
+                            b'failed to stat master key: ', b'failed to stat master key directory: '))
+            and message.endswith(b'(os error 2)')):
+        return 'envelope_missing'
+    # Windows avault checks the ACL before opening machine.key and loses
+    # the OS error. Only confirmed absence (never access denied) is damage.
+    if platform.system() == 'Windows' and message in (b'failed to read master key ACL',
+                                                      b'failed to read master key directory ACL'):
+        home = env.get('HOME') or env.get('USERPROFILE')
+        root = env.get('AVAULT_HOME') or (Path(home) / '.avibe' / 'state' / 'vault' if home else None)
+        if root and Path(root).is_absolute():
+            try:
+                (Path(root) / 'machine.key').lstat()
+            except FileNotFoundError:
+                return 'envelope_missing'
+            except OSError:
+                pass
+    return {
+        b'master key has invalid length': 'corrupt_envelope',
+        b'master key has invalid length: failed to fill whole buffer': 'corrupt_envelope',
+        b'invalid or unauthenticated system credential envelope': 'corrupt_envelope',
+        b'credential key does not match the envelope': 'key_mismatch',
+        b'not a system credential envelope': 'invalid_domain',
+        b'corrupt_envelope': 'corrupt_envelope', b'envelope_missing': 'envelope_missing',
+        b'key_mismatch': 'key_mismatch', b'invalid_domain': 'invalid_domain',
+    }.get(message)
+
+
 def _system_credential_command(operation: str, key: str, data: bytes) -> bytes:
     from config.credential_fields import validate_system_key
 
@@ -13429,13 +13470,14 @@ def _system_credential_command(operation: str, key: str, data: bytes) -> bytes:
     # Neither stream is diagnostic data: stdout may contain a credential and
     # an incompatible executable could reflect its stdin to stderr.
     try:
+        env = _avault_subprocess_env(launch.exec_path, deliver_run=False)
         proc = subprocess.run(
             [launch.exec_path, *_avault_args(["system", operation, "--key", key])],
             input=data,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE if operation == 'unseal' else subprocess.DEVNULL,
             cwd=launch.exec_dir,
-            env=_avault_subprocess_env(launch.exec_path, deliver_run=False),
+            env=env,
             timeout=_AVAULT_TIMEOUT_SECONDS,
             **isolated_subprocess_kwargs(),
         )
@@ -13444,6 +13486,8 @@ def _system_credential_command(operation: str, key: str, data: bytes) -> bytes:
     if proc.returncode == _AVAULT_EXIT_AUTHORIZATION_REQUIRED:
         raise _avault_authorization_required()
     if proc.returncode:
+        if operation == 'unseal' and (code := _system_unseal_failure(proc.stderr or b'', env)):
+            raise AvaultSystemEnvelopeError(code)
         raise AvaultError("system credential operation failed")
     return proc.stdout
 
@@ -13459,8 +13503,10 @@ def avault_system_seal(key: str, plaintext: bytes) -> dict[str, Any]:
 
 
 def avault_system_unseal(key: str, envelope: dict[str, Any]) -> bytes:
-    if envelope.get("domain") != "system" or envelope.get("key") != key:
-        raise AvaultError("invalid system credential envelope")
+    if envelope.get('domain') != 'system':
+        raise AvaultSystemEnvelopeError('invalid_domain')
+    if envelope.get('key') != key:
+        raise AvaultSystemEnvelopeError('key_mismatch')
     return _system_credential_command("unseal", key, json.dumps(envelope).encode())
 
 

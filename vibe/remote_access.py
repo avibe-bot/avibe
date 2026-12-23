@@ -5328,6 +5328,8 @@ def rotate_session_secret(config: V2Config) -> None:
                 or cloud.session_secret_generation != config.remote_access.vibe_cloud.session_secret_generation
                 or cloud.session_secret != config.remote_access.vibe_cloud.session_secret):
             raise ValueError('local_binding_changed')
+        if cloud.session_secret_ref and store.allow_remote_access_sealing and not prepared.get(key):
+            raise ValueError('Cannot replace a stored credential without a compatible custody provider')
         # Off-release rotation explicitly replaces the old credential. Retire
         # its sidecars and envelope in the same transaction as the new value.
         with store.publishing(cfg, cfg, prepared or {key: None}):
@@ -7438,7 +7440,7 @@ def _persist_pairing_impl(
                     if prepared is not None:
                         options['_pairing_prepared'] = prepared
                     config = api.save_config(payload, **options)
-                    if prepared:
+                    if prepared and all(prepared.values()):
                         from vibe.system_secrets import pin_pairing_publication
                         pin_pairing_publication(config, prepared, record['pairing'])
             except Exception as exc:

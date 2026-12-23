@@ -147,13 +147,13 @@ def _damaged_candidate():
 
 
 def damaged_snapshot():
-    with gate.admitted('reset'), config_file_lock(fresh=True):
+    with config_file_lock(before_lock=lambda: gate.admitted('reset'), fresh=True):
         return _damaged_candidate()[1]
 
 
 def reset_damaged(expected):
-    with gate.admitted('reset'):
-        with remote._connector_lifecycle(timeout=0), config_file_lock(fresh=True):
+    with config_file_lock(before_lock=lambda: gate.admitted('reset'), fresh=True, release_config=True):
+        with remote._connector_lifecycle(timeout=0), config_file_lock():
             config, actual = _damaged_candidate()
             if actual != expected:
                 raise ClaimError('local_binding_changed')
@@ -283,7 +283,11 @@ def _repair_reason(config):
             return 'unbind_requires_attention'
         allowed = ({record['source']} if record['phase'] in ('retire', *_CLOUD_PHASES) else {record['source'], record['target']}
                    if record['phase'] == 'clear' else {record['target']})
-        return 'binding_changed' if _stamp(config.remote_access.vibe_cloud) not in allowed else 'files_changed'
+        try:
+            stamp = _stamp(config.remote_access.vibe_cloud)
+        except ClaimError as exc:
+            return exc.code
+        return 'binding_changed' if stamp not in allowed else 'files_changed'
     return None
 
 

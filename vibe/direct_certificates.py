@@ -35,7 +35,8 @@ from cryptography.hazmat.primitives.asymmetric import ec
 
 from config import paths
 from config.atomic_io import write_atomic
-from config.v2_config import V2Config, config_file_lock
+from config.v2_config import V2Config
+from vibe.system_secrets import remote_config_lock as config_file_lock
 from vibe import remote_access
 from vibe.connection_settings import suspend_elapsed
 from vibe.direct_ingress import _load_certificate_context, normalize_ingress_hostname

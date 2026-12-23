@@ -315,6 +315,7 @@ async def test_platform_fault_isolation_health_and_cross_process_authorization_r
         assert response.status_code == 200
         health = response.json()['system_credentials']
         assert health == {'state': state, 'affected_platforms': affected, 'outside_gui_session': [],
+                          'platform_state': state, 'platform_affected': affected,
                           'remote_access': 'ok', 'remote_access_storage': 'plain', 'remote_access_since': None,
                           'desktop_managed': False}
 
