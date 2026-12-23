@@ -1,5 +1,6 @@
 import * as React from 'react';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { FolderPlus, MessageSquarePlus, Plus } from 'lucide-react';
 import clsx from 'clsx';
@@ -10,6 +11,7 @@ import type { WorkbenchProject } from '@/context/ApiContext';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 import { useOpenNewSessionSheet } from '@/context/NewSessionSheetContext';
 import { canCreateLocalProject } from '@/lib/sessionInfo';
+import { useTopicListEnabled } from '@/lib/topicList/useTopicListEnabled';
 import { LazyNewProjectDialog } from '../LazyNewProjectDialog';
 
 const preloadNewProjectDialog = () => {
@@ -35,13 +37,17 @@ export const TopicPlusMenu: React.FC<TopicPlusMenuProps> = ({
   onProjectCreated,
 }) => {
   const { t } = useTranslation();
+  const navigate = useNavigate();
+  const topicListEnabled = useTopicListEnabled();
   const { capabilities } = useInstanceAuthorization();
   const openNewSessionSheet = useOpenNewSessionSheet();
   const [open, setOpen] = useState(false);
   const [newProjectOpen, setNewProjectOpen] = useState(false);
   const itemsRef = useRef<Array<HTMLButtonElement | null>>([]);
 
-  const canNewTopic = capabilities.can_chat && (onNewTopic !== undefined || openNewSessionSheet !== null);
+  const canNewTopic =
+    capabilities.can_chat
+    && (onNewTopic !== undefined || topicListEnabled || openNewSessionSheet !== null);
   const canNewProject = canCreateLocalProject(capabilities);
 
   useEffect(() => {
@@ -52,10 +58,12 @@ export const TopicPlusMenu: React.FC<TopicPlusMenuProps> = ({
     setOpen(false);
     if (onNewTopic) {
       onNewTopic();
+    } else if (topicListEnabled) {
+      navigate('/topics/new');
     } else {
       openNewSessionSheet?.();
     }
-  }, [onNewTopic, openNewSessionSheet]);
+  }, [navigate, onNewTopic, openNewSessionSheet, topicListEnabled]);
 
   const handleNewProject = useCallback(() => {
     setOpen(false);

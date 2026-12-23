@@ -3,7 +3,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useApi } from '../context/ApiContext';
 import { parseServerLocalizedRejection } from '../context/apiErrorParse';
 import { useWorkbenchProjectsTree } from '../context/WorkbenchProjectsContext';
-import type { ApiContextType, SessionSpeed, VibeAgentBrief, WorkbenchProject, WorkbenchSessionCreate } from '../context/ApiContext';
+import type { ApiContextType, SessionSpeed, VibeAgentBrief, WorkbenchMessage, WorkbenchProject, WorkbenchSession, WorkbenchSessionCreate } from '../context/ApiContext';
+import { beginLocalStoreRead, readLocalStoreChat, recordLocalStorePage } from './localStore';
 import { sortProjectsByRecent } from './projectOrder';
 import { agentDisplayLabel, isConfiguredAssistantId } from './agentBackends';
 import { apiFetch } from './apiFetch';
@@ -15,11 +16,21 @@ import type { TranslationKey } from '../i18n/types';
 interface UseNewSessionOptions {
   /** Re-run the per-open reset on the rising edge — sheets pass their `open`. Default true. */
   active?: boolean;
+  /** Optional Project id to pre-select (e.g. ＋ on a Project row); falls back to most recent. */
+  initialProjectId?: string | null;
   /** Pre-translated copy: the hook stays i18n-free, callers pass t(...) strings. */
   loadErrorText: string;
   createFailedText: string;
   /** Media/send errors use the same localized policy as the chat composer. */
   errorText?: (key: TranslationKey) => string;
+  /** Optional hook notified with the created session + first message right after POST succeeds. */
+  onSent?: (result: NewSessionSendResult) => void;
+}
+
+export interface NewSessionSendResult {
+  sessionId: string;
+  session: WorkbenchSession;
+  message: WorkbenchMessage | null;
 }
 
 // The agent/model/effort selection (agent route). Empty = the server default
@@ -137,9 +148,11 @@ export function createLatestAgentProjectionLoader(
 // selections (project + agent route), the transient sending/error state, and
 // target resolution. Navigation + draft + the sheet's open/close lifecycle stay
 // in the consumer.
-export function useNewSession({ active = true, loadErrorText, createFailedText, errorText }: UseNewSessionOptions): NewSessionState {
+export function useNewSession({ active = true, initialProjectId = null, loadErrorText, createFailedText, errorText, onSent }: UseNewSessionOptions): NewSessionState {
   const api = useApi();
   const surfaceActive = useRouteSurfaceActive();
+  const onSentRef = useRef(onSent);
+  onSentRef.current = onSent;
   // `active` already gates the agent projection below; pass it to the tree too.
   // NewSessionSheet is mounted shell-wide, so an unconditional read would make
   // the tree bootstrap on every route again — exactly what activation prevents.
@@ -149,7 +162,12 @@ export function useNewSession({ active = true, loadErrorText, createFailedText, 
     projectsError,
     createSessionForProject,
   } = useWorkbenchProjectsTree({ active });
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(initialProjectId);
+  const [prevInitialProjectId, setPrevInitialProjectId] = useState<string | null>(initialProjectId);
+  if (prevInitialProjectId !== initialProjectId) {
+    setPrevInitialProjectId(initialProjectId);
+    setSelectedId(initialProjectId);
+  }
   const [error, setError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
   const sendingRef = useRef(false);
@@ -168,6 +186,7 @@ export function useNewSession({ active = true, loadErrorText, createFailedText, 
   const pendingSessionRef = useRef<{
     selection: string;
     id: string;
+    session: WorkbenchSession;
     uploads: Map<string, WorkbenchUploadResult>;
   } | null>(null);
   const [agents, setAgents] = useState<VibeAgentBrief[]>([]);
@@ -397,7 +416,7 @@ export function useNewSession({ active = true, loadErrorText, createFailedText, 
           const session = await createSessionForProject(target.id, overrides);
           if (!currentAttempt()) return null;
           if (!session) throw new Error(createFailedText);
-          pending = { selection, id: session.id, uploads: new Map() };
+          pending = { selection, id: session.id, session, uploads: new Map() };
           pendingSessionRef.current = pending;
         }
         if (!stillAuthorized()) return null;
@@ -457,8 +476,34 @@ export function useNewSession({ active = true, loadErrorText, createFailedText, 
           }
           throw new Error(createFailedText);
         }
-        const sessionId = pending.id;
+        const sentPayload = typeof response.json === 'function'
+          ? await response.json().catch(() => null)
+          : null;
+        if (!currentAttempt()) return null;
+        const sentMessage: WorkbenchMessage | null =
+          sentPayload && typeof sentPayload === 'object' && typeof (sentPayload as { id?: unknown }).id === 'string'
+            ? (sentPayload as WorkbenchMessage)
+            : null;
+        const { id: sessionId, session: createdSession } = pending;
+        if (sentMessage) {
+          await recordLocalStorePage(
+            beginLocalStoreRead(sessionId),
+            { kind: 'tail' },
+            { messages: [sentMessage], next_before_id: null },
+            createdSession,
+            {
+              agents,
+              default_agent_name: defaultAgentName,
+              can_chat: true,
+              chat_message_font_size: null,
+            },
+          )
+            .then(() => readLocalStoreChat(sessionId))
+            .catch(() => undefined);
+        }
+        if (!currentAttempt()) return null;
         pendingSessionRef.current = null;
+        onSentRef.current?.({ sessionId, session: createdSession, message: sentMessage });
         return { sessionId };
       } catch (error) {
         if (!currentAttempt()) return null;
@@ -478,7 +523,7 @@ export function useNewSession({ active = true, loadErrorText, createFailedText, 
         }
       }
     },
-    [loaded, target, routeForCreate, speed, agents, createSessionForProject, createFailedText, errorText],
+    [loaded, target, routeForCreate, speed, agents, defaultAgentName, createSessionForProject, createFailedText, errorText],
   );
 
   // The dialog already committed the row through the provider (fenced against a

@@ -74,6 +74,7 @@ import { useReviseLatestEnabled } from '../../lib/useReviseLatestEnabled';
 import { useTopicListEnabled } from '../../lib/topicList/useTopicListEnabled';
 import type { TopicPlace } from '../../lib/topicList/types';
 import { ChatTopicMoveHost, isMovableTopicSession } from './topics/ChatTopicMoveHost';
+import { readNewTopicRouteSeed } from './topics/topicSeed';
 import { useLatestRef } from '../../lib/useLatestRef';
 import type { MentionSearchResult } from './MentionEditor';
 import { archiveSessionShortcutLabel, isArchiveSessionChord, isArchiveSessionKeydown } from './chatShortcuts';
@@ -305,6 +306,7 @@ export const ChatPage: React.FC = () => {
   const navigate = useNavigate();
   const { showToast } = useToast();
   const location = useLocation();
+  const locationStateRef = useLatestRef(location.state);
   // Deep-link target: the search palette routes to /chat/<session>?msg=<message>
   // (P3 contract). When set, the jump effect below scrolls to + briefly
   // highlights that message, fetching a centered window around it if it isn't
@@ -1339,13 +1341,17 @@ export const ChatPage: React.FC = () => {
   // cached copy as recent: its row from the Projects tree, else from its Inbox
   // row and its Bot, and from the Inbox row its newest message.
   const knownFromLists = useCallback((id: string): ChatListSeed | null => {
+    const routeSeed = readNewTopicRouteSeed(locationStateRef.current, id);
+    if (routeSeed) {
+      return { session: routeSeed.session, latest: routeSeed.message };
+    }
     const inboxRow = inboxRef.current.inboxSessions?.find((row) => row.session_id === id) ?? null;
     const bot = isBotSessionId(id) ? botForSession(id) : undefined;
     const session = listedSession(getProjectsTree(), id, inboxRow?.project_id ?? null)
       ?? (inboxRow || bot ? sessionFromList(id, inboxRow, bot?.agent_name || null) : null);
     if (!session) return null;
     return { session, latest: inboxRow ? latestFromInboxRow(inboxRow) : null };
-  }, [inboxRef, getProjectsTree, botForSession]);
+  }, [locationStateRef, inboxRef, getProjectsTree, botForSession]);
   const unpaintChatSnapshot = useCallback((rows: ReadonlySet<WorkbenchMessage>) => {
     setMessages((prev) => prev.filter((row) => !rows.has(row)));
     setOlderCursor(null);

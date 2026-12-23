@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
 
 import '@/i18n';
 import i18n from '@/i18n';
@@ -9,6 +10,7 @@ import { NewSessionSheetContext } from '@/context/NewSessionSheetContext';
 import { TopicPlusMenu } from './TopicPlusMenu';
 
 const mocks = vi.hoisted(() => ({
+  topicList: false,
   capabilities: {
     can_chat: true,
     can_manage_projects: true,
@@ -21,6 +23,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock('@/context/InstanceAuthorizationContext', () => ({
   useInstanceAuthorization: () => ({
     capabilities: mocks.capabilities,
+    topicList: mocks.topicList,
   }),
 }));
 
@@ -67,6 +70,7 @@ vi.mock('../LazyNewProjectDialog', () => {
 describe('TopicPlusMenu', () => {
   beforeEach(async () => {
     vi.clearAllMocks();
+    mocks.topicList = false;
     mocks.capabilities = {
       can_chat: true,
       can_manage_projects: true,
@@ -85,7 +89,11 @@ describe('TopicPlusMenu', () => {
     const onNewTopic = vi.fn();
     const onProjectCreated = vi.fn();
 
-    render(<TopicPlusMenu variant="phone" onNewTopic={onNewTopic} onProjectCreated={onProjectCreated} />);
+    render(
+      <MemoryRouter>
+        <TopicPlusMenu variant="phone" onNewTopic={onNewTopic} onProjectCreated={onProjectCreated} />
+      </MemoryRouter>,
+    );
 
     fireEvent.click(screen.getByRole('button', { name: 'New' }));
     const items = screen
@@ -107,16 +115,37 @@ describe('TopicPlusMenu', () => {
     expect(onProjectCreated).toHaveBeenCalledWith(expect.objectContaining({ id: 'proj_created' }));
   });
 
-  it('falls back to the shipped new-session sheet when onNewTopic is omitted', () => {
+  it('navigates to /topics/new when the switch is on, and falls back to the shipped sheet when off', () => {
     const openSheet = vi.fn();
-    render(
-      <NewSessionSheetContext.Provider value={openSheet}>
-        <TopicPlusMenu variant="sidebar" />
-      </NewSessionSheetContext.Provider>,
+    mocks.topicList = false;
+    const { unmount } = render(
+      <MemoryRouter initialEntries={['/projects']}>
+        <NewSessionSheetContext.Provider value={openSheet}>
+          <TopicPlusMenu variant="sidebar" />
+        </NewSessionSheetContext.Provider>
+      </MemoryRouter>,
     );
 
     fireEvent.click(screen.getByRole('button', { name: 'New' }));
     fireEvent.click(screen.getByRole('button', { name: 'New topic' }));
+    expect(openSheet).toHaveBeenCalledTimes(1);
+    unmount();
+
+    mocks.topicList = true;
+    render(
+      <MemoryRouter initialEntries={['/projects']}>
+        <NewSessionSheetContext.Provider value={openSheet}>
+          <Routes>
+            <Route path="/projects" element={<TopicPlusMenu variant="sidebar" />} />
+            <Route path="/topics/new" element={<div data-testid="new-topic-route" />} />
+          </Routes>
+        </NewSessionSheetContext.Provider>
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'New' }));
+    fireEvent.click(screen.getByRole('button', { name: 'New topic' }));
+    expect(screen.getByTestId('new-topic-route')).toBeTruthy();
     expect(openSheet).toHaveBeenCalledTimes(1);
   });
 
@@ -128,7 +157,11 @@ describe('TopicPlusMenu', () => {
       can_manage_instance: false,
       can_manage_workspace: false,
     };
-    const { container } = render(<TopicPlusMenu onNewTopic={vi.fn()} />);
+    const { container } = render(
+      <MemoryRouter>
+        <TopicPlusMenu onNewTopic={vi.fn()} />
+      </MemoryRouter>,
+    );
     expect(container.firstChild).toBeNull();
   });
 });

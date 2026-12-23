@@ -10366,6 +10366,11 @@
       "label": "New",
       "newTopic": "New topic",
       "newProject": "New project"
+    },
+    "new": {
+      "title": "New topic",
+      "whoLabel": "Choose agent",
+      "projectLabel": "Choose project"
     }
   }
 }

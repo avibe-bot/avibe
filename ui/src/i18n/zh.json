@@ -10366,6 +10366,11 @@
       "label": "新建",
       "newTopic": "新话题",
       "newProject": "新项目"
+    },
+    "new": {
+      "title": "新话题",
+      "whoLabel": "选择回答的 Agent",
+      "projectLabel": "选择项目"
     }
   }
 }
