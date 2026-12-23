@@ -71,7 +71,7 @@ export interface TopicListHost {
   projects: { begin(): unknown; accept(stamp: unknown, projects: WorkbenchProject[]): boolean };
   /** The last read of the whole list: its error, or null when it answered. */
   listRead(error: string | null): void;
-  /** The server says the switch is off. */
+  /** The server says the switch is off: the page has not heard of it yet. */
   refused(): void;
 }
 

@@ -19,6 +19,7 @@ import { orderProjectSessions } from '../lib/sessionPinning';
 import { orderProjects } from '../lib/projectOrder';
 import { overwritesRefusedFields, useCoalescedWrite } from '../lib/useCoalescedWrite';
 import { errorMessage } from '@/lib/errorMessage';
+import { announceExperimentsChanged } from '@/lib/experimentsChanged';
 import { useConsumerActivation } from '@/lib/useConsumerActivation';
 import {
   createWorkbenchSessionReadOwnership,
@@ -44,7 +45,7 @@ import { readExpandedProjects, rememberExpandedProjects } from '../lib/projectEx
 import { TopicUnreadProvider } from '../lib/topicList/TopicUnreadProvider';
 import { readStoredTopicList } from '../lib/topicList/snapshot';
 import { keepProjects, keyOf, patchTopic, ROOT, setGroupFlags, topicRowFrom } from '../lib/topicList/state';
-import { isTopicListOn, refuseTopicList, subscribeTopicListSwitch } from '../lib/topicList/switchStore';
+import { isTopicListOn, subscribeTopicListSwitch } from '../lib/topicList/switchStore';
 import type { TopicRowData } from '../lib/topicList/types';
 import { NO_TOPIC_LIST, TopicListContext, type TopicListStore } from '../lib/topicList/useTopicList';
 import { useTopicListStore } from '../lib/topicList/useTopicListStore';
@@ -1186,7 +1187,7 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
       }
       loadRestoredWindows();
     },
-    refused: refuseTopicList,
+    refused: announceExperimentsChanged,
     publish: (state, moves) => {
       sessionsRef.current = state.groups;
       drawTopics(state, moves);

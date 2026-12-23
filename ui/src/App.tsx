@@ -92,6 +92,7 @@ import {
     shouldDeferRemoteAuthRedirect,
 } from './lib/remoteAuth';
 import { reportNativePageReloadReason } from './lib/native';
+import { EXPERIMENTS_CHANGED_EVENT } from './lib/experimentsChanged';
 import { invalidateInFlightGets } from './lib/inFlightGets';
 import { useIsDesktop } from './lib/useIsDesktop';
 import { onPageReactivated } from './lib/pageActivity';
@@ -370,7 +371,8 @@ const SIGNAL_RECHECK_WINDOW_MS = 60_000;
 function authorityOf(session: SessionInfo | null): string {
     if (!session) return '';
     return JSON.stringify(session, (key, value: unknown) => {
-        if (key === 'session_expires_at') return undefined;
+        // The topic list turns over in the mounted shell, with what stands in an input.
+        if (key === 'session_expires_at' || key === 'topic_list') return undefined;
         if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
         return Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : 1)));
     });
@@ -550,6 +552,18 @@ export const AuthGuard = ({ children }: { children: ReactNode }) => {
             window.removeEventListener(REMOTE_AUTH_STATE_EVENT, onRemoteAuthorizationState);
         };
     }, [guardStatus]);
+
+    // Which experiments are on is part of the session: read it again, behind the
+    // shell. Two changes in a row are two checks, and only the last one counts.
+    useEffect(() => {
+        const onExperimentsChanged = () => {
+            if (guardStatusRef.current !== 'ready') return;
+            signalRecheckRef.current = true;
+            setAuthCheckVersion((version) => version + 1);
+        };
+        window.addEventListener(EXPERIMENTS_CHANGED_EVENT, onExperimentsChanged);
+        return () => window.removeEventListener(EXPERIMENTS_CHANGED_EVENT, onExperimentsChanged);
+    }, []);
 
     useEffect(() => {
         if (guardStatus !== 'remote-login-required' || !shouldDeferRemoteAuthRedirect()) return;

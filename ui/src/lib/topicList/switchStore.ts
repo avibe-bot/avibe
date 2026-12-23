@@ -4,21 +4,16 @@
 // the list's first read. Components read `useTopicListEnabled`.
 
 let on = false;
-// The server answered 409 `topic_list_disabled`: the switch went off under an open
-// page, whose last `/api/session` still says on. Holds until that answer changes.
-let refused = false;
 let teller = 0;
 const listeners = new Set<() => void>();
 
 const set = (next: boolean) => {
   if (next === on) return;
   on = next;
-  refused = false;
   for (const listener of [...listeners]) listener();
 };
 
-export const isTopicListOn = (): boolean => on && !refused;
-export const isTopicListRefused = (): boolean => refused;
+export const isTopicListOn = (): boolean => on;
 
 /** What the current reader's session says. Undone when the boundary goes away (a
  *  sign-out, a revocation), but not when another one takes its place at once. */
@@ -31,12 +26,6 @@ export function tellTopicListSwitch(next: boolean): () => void {
       if (mine === teller) set(false);
     });
   };
-}
-
-export function refuseTopicList(): void {
-  if (refused || !on) return;
-  refused = true;
-  for (const listener of [...listeners]) listener();
 }
 
 export function subscribeTopicListSwitch(listener: () => void): () => void {

@@ -12,7 +12,9 @@ import { Summary } from './components/steps/Summary';
 import { useInstanceAuthorization } from './context/InstanceAuthorizationContext';
 import { DENIED_INSTANCE_CAPABILITIES, OWNER_INSTANCE_CAPABILITIES } from './lib/sessionInfo';
 import { isOwnerOnlyPath } from './lib/adminNavigation';
+import { announceExperimentsChanged } from './lib/experimentsChanged';
 import { reportRemoteAuthorizationState, REMOTE_AUTH_STATE_EVENT } from './lib/remoteAuth';
+import { useTopicListEnabled } from './lib/topicList/useTopicListEnabled';
 import { apiFetch } from './lib/apiFetch';
 import { DESKTOP_OPEN_SETTINGS_EVENT } from './lib/desktopShell';
 import { DesktopSettingsCommand } from './components/DesktopSettingsCommand';
@@ -529,6 +531,43 @@ describe('AuthGuard checks a signal behind the mounted shell', () => {
     await signal('changed');
     expect(await screen.findByText('remoteAuthorization.revoked.title')).toBeTruthy();
     expect(screen.queryByText('shell with projects')).toBeNull();
+  });
+
+  it('turns an experiment over in the mounted shell, both ways, and the last of two quick turns counts', async () => {
+    const TopicListProbe = () => {
+      useEffect(() => { mounts += 1; }, []);
+      return <label>{useTopicListEnabled() ? 'topics' : 'projects'}<input aria-label="draft" /></label>;
+    };
+    mounts = 0;
+    api.getAuthSession.mockResolvedValueOnce(member);
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <AuthGuard><TopicListProbe /></AuthGuard>
+      </MemoryRouter>,
+    );
+    expect(await screen.findByText('projects')).toBeTruthy();
+    const draft = screen.getByLabelText('draft') as HTMLInputElement;
+    draft.value = 'half a sentence';
+
+    const answers: ((value: unknown) => void)[] = [];
+    api.getAuthSession.mockImplementation(() => new Promise((resolve) => { answers.push(resolve); }));
+    const change = () => act(async () => { announceExperimentsChanged(); });
+    await change();
+    await act(async () => { answers[0]({ ...member, topic_list: true }); });
+    expect(screen.getByText('topics')).toBeTruthy();
+
+    // Off, and on again before the first answer: it lands late and is not taken.
+    await change();
+    await change();
+    await act(async () => { answers[2]({ ...member, topic_list: true }); });
+    await act(async () => { answers[1](member); });
+    expect(screen.getByText('topics')).toBeTruthy();
+    await change();
+    await act(async () => { answers[3](member); });
+    expect(screen.getByText('projects')).toBeTruthy();
+    expect(mounts).toBe(1);
+    expect(screen.getByLabelText('draft')).toBe(draft);
+    expect(draft.value).toBe('half a sentence');
   });
 
   it('AUTH-SETUP-192 starts three checks a minute for signals that keep coming, holds the rest, and follows them once', async () => {
