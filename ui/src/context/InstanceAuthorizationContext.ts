@@ -21,6 +21,8 @@ export interface InstanceAuthorizationValue {
   provisional?: boolean;
   /** True when `/api/session` reports `revise_latest: true` (default false when absent). */
   reviseLatest?: boolean;
+  /** True when `/api/session` reports `topic_list: true` (default false when absent). */
+  topicList?: boolean;
 }
 
 export const InstanceAuthorizationContext = createContext<InstanceAuthorizationValue>({
@@ -29,6 +31,7 @@ export const InstanceAuthorizationContext = createContext<InstanceAuthorizationV
   instanceRole: null,
   capabilities: DENIED_INSTANCE_CAPABILITIES,
   reviseLatest: false,
+  topicList: false,
 });
 
 export const useInstanceAuthorization = () => useContext(InstanceAuthorizationContext);

@@ -30,6 +30,7 @@ export const InstanceAuthorizationProvider = ({
         readerPrincipal: session.author_id ?? null,
         provisional,
         reviseLatest: session.revise_latest === true,
+        topicList: session.topic_list === true,
       };
     }
     if (!session.authenticated || session.authorization_state !== 'current') {
@@ -39,6 +40,7 @@ export const InstanceAuthorizationProvider = ({
         instanceRole: null,
         capabilities: DENIED_INSTANCE_CAPABILITIES,
         reviseLatest: false,
+        topicList: false,
       };
     }
     return {
@@ -49,6 +51,7 @@ export const InstanceAuthorizationProvider = ({
       readerPrincipal: session.author_id ?? null,
       provisional,
       reviseLatest: session.revise_latest === true,
+      topicList: session.topic_list === true,
     };
   }, [provisional, session]);
 
