@@ -22,6 +22,7 @@ export const TOPIC_LIST_BUNDLES: Record<AppLanguage, () => Promise<{ default: ob
 
 type OverlayState = {
   enabled: boolean;
+  pendingNotify: boolean;
   epoch: number;
   baseDefaultNS: string | readonly string[];
   baseFallbackNS: string | readonly string[] | false;
@@ -36,6 +37,7 @@ function getState(instance: I18n): OverlayState {
   const fallbackNS = instance.options.fallbackNS;
   const created: OverlayState = {
     enabled: false,
+    pendingNotify: false,
     epoch: 0,
     baseDefaultNS: Array.isArray(defaultNS)
       ? [...defaultNS]
@@ -46,13 +48,9 @@ function getState(instance: I18n): OverlayState {
   return created;
 }
 
-function settle(load: (done: (errors: unknown) => void) => unknown): Promise<void> {
-  return new Promise<void>((resolve, reject) => {
-    void load((errors) => {
-      const error = Array.isArray(errors) ? errors[0] : errors;
-      if (error) reject(error instanceof Error ? error : new Error(String(error)));
-      else resolve();
-    });
+function settleQuietly(load: (done: (errors?: unknown) => void) => unknown): Promise<void> {
+  return new Promise<void>((resolve) => {
+    void load(() => resolve());
   });
 }
 
@@ -98,23 +96,30 @@ async function ensureTopicListLoaded(instance: I18n): Promise<void> {
   );
   if (hasBackend) {
     const activeLng = appLanguageFor(instance.resolvedLanguage || instance.language || 'en');
+    const hadBefore = instance.hasResourceBundle(activeLng, TOPIC_LIST_NS);
+    const alreadyRequested = Array.isArray(instance.options.ns) && instance.options.ns.includes(TOPIC_LIST_NS);
     const switching = (instance as I18n & { isLanguageChangingTo?: string }).isLanguageChangingTo;
     const switchingLng = switching ? appLanguageFor(switching) : null;
+    // Do not let an unrelated namespace's error decide our load: i18next hands
+    // any concurrent read failure to every waiting loadNamespaces() call.
+    // Decide solely from whether our own bundle actually landed.
+    // When TOPIC_LIST_NS is already in options.ns without a bundle (e.g. an
+    // earlier read or language-switch read failed and i18next cached state -1),
+    // reloadResources() forces a real retry instead of loadNamespaces() skipping it.
     await Promise.all([
-      settle((done) => instance.loadNamespaces(TOPIC_LIST_NS, done)),
-      switchingLng
-        ? settle((done) => instance.reloadResources(switchingLng, TOPIC_LIST_NS, done as () => void))
+      !alreadyRequested
+        ? settleQuietly((done) => instance.loadNamespaces(TOPIC_LIST_NS, done))
+        : !hadBefore
+          ? settleQuietly((done) => instance.reloadResources(activeLng, TOPIC_LIST_NS, done))
+          : undefined,
+      switchingLng && !instance.hasResourceBundle(switchingLng, TOPIC_LIST_NS)
+        ? settleQuietly((done) => instance.reloadResources(switchingLng, TOPIC_LIST_NS, done))
         : undefined,
     ]);
-    // i18next caches a failed backend read as state -1 and later loadNamespaces()
-    // calls skip it without error. If the active language bundle is still absent,
-    // force a reload and verify the bundle actually landed.
-    if (!instance.hasResourceBundle(activeLng, TOPIC_LIST_NS)) {
-      await settle((done) => instance.reloadResources(activeLng, TOPIC_LIST_NS, done as () => void));
-    }
     if (!instance.hasResourceBundle(activeLng, TOPIC_LIST_NS)) {
       throw new Error(`topicList bundle failed to load for ${activeLng}`);
     }
+    if (!hadBefore) getState(instance).pendingNotify = true;
     return;
   }
 
@@ -148,9 +153,12 @@ async function ensureTopicListLoaded(instance: I18n): Promise<void> {
   }
 }
 
-/** Whether the topic-list vocabulary overlay is currently active on `instance`. */
+/** Whether the topic-list vocabulary overlay is currently active and loaded for the active language on `instance`. */
 export function isTopicListCopyEnabled(instance: I18n = i18n): boolean {
-  return states.get(instance)?.enabled === true;
+  if (states.get(instance)?.enabled !== true) return false;
+  if (!instance.isInitialized) return true;
+  const activeLng = appLanguageFor(instance.resolvedLanguage || instance.language || 'en');
+  return instance.hasResourceBundle(activeLng, TOPIC_LIST_NS);
 }
 
 /**
@@ -182,7 +190,10 @@ export function applyTopicListCopySync(enabled: boolean, instance: I18n = i18n):
   if (!instance.isInitialized) return;
   const existing = states.get(instance);
   if (!enabled && !existing?.enabled) {
-    if (existing) existing.epoch += 1;
+    if (existing) {
+      existing.epoch += 1;
+      existing.pendingNotify = false;
+    }
     // Clear an abandoned preload so a later language switch does not download
     // the other locale's overlay while the switch is off.
     if (Array.isArray(instance.options.ns) && instance.options.ns.includes(TOPIC_LIST_NS)) {
@@ -204,6 +215,7 @@ export function applyTopicListCopySync(enabled: boolean, instance: I18n = i18n):
       instance.options.ns = instance.options.ns.filter((ns) => ns !== TOPIC_LIST_NS);
     }
     state.enabled = false;
+    state.pendingNotify = false;
     if (instance.language) instance.emit('languageChanged', instance.language);
     return;
   }
@@ -218,9 +230,11 @@ export function applyTopicListCopySync(enabled: boolean, instance: I18n = i18n):
     (ns) => ns !== TOPIC_LIST_NS,
   );
   instance.setDefaultNamespace(TOPIC_LIST_NS);
-  if (!state.enabled) {
-    state.enabled = true;
-    if (instance.language) instance.emit('languageChanged', instance.language);
+  const shouldNotify = !state.enabled || state.pendingNotify;
+  state.enabled = true;
+  state.pendingNotify = false;
+  if (shouldNotify && instance.language) {
+    instance.emit('languageChanged', instance.language);
   }
 }
 

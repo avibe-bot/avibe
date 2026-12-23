@@ -2,7 +2,7 @@
 
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { useEffect, useLayoutEffect } from 'react';
+import { useEffect, useLayoutEffect, useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 
@@ -1374,6 +1374,12 @@ describe('AuthGuard topicList copy readiness', () => {
     const commits: Array<[boolean, string]> = [];
     const LiveProbe = () => {
       const on = useTopicListEnabled();
+      const [, bump] = useState(0);
+      useEffect(() => {
+        const onLanguageChanged = () => bump((count) => count + 1);
+        i18n.on('languageChanged', onLanguageChanged);
+        return () => { i18n.off('languageChanged', onLanguageChanged); };
+      }, []);
       const word = i18n.t('workbench.nav.newChat');
       commits.push([on, word]);
       useEffect(() => { mounts += 1; }, []);
