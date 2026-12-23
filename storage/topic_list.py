@@ -10,7 +10,7 @@ from sqlalchemy.engine import Connection
 
 from storage import messages_service, project_access_service as access, projects_service, topic_list_setting
 from storage import workbench_sessions_service as sessions
-from storage.agent_session_rows import is_bot_session_id, reserve_write_lock
+from storage.agent_session_rows import WORKSPACE_NOTICE_SESSION_ID, is_bot_session_id, reserve_write_lock
 from storage.models import agent_sessions, messages, remote_access_authorizations, scopes, scope_settings
 from vibe.authorization import AuthorizationContext
 from vibe.message_types import types_with
@@ -75,7 +75,7 @@ def _sentence_query():
     return select(candidates.c.id).where(withdrawn.is_not(1)).limit(1).scalar_subquery()
 
 
-def _sentence(row) -> dict | None:
+def _sentence(row, context: AuthorizationContext) -> dict | None:
     if row["answer_id"] is None:
         return None
     body = messages_service._parse_json_dict(row["content_json"])
@@ -86,7 +86,7 @@ def _sentence(row) -> dict | None:
     for line in plain.splitlines():
         if any(ch.isalnum() for ch in line):
             value = {"text": line.strip()[:120], "message_id": row["answer_id"], "at": row["answer_at"]}
-            if type(body.get("revision")) is int and body["revision"] > 0:
+            if context.has_role("member") and type(body.get("revision")) is int and body["revision"] > 0:
                 value["revision"] = body["revision"]
             return value
     return None
@@ -109,7 +109,7 @@ def _rows(conn: Connection, ids: list[str], counts: dict, context: Authorization
     payloads = sessions._session_payloads(conn, rows, include_local_details=context.has_role("member"), context=context)
     editable = context.has_role("member")
     for payload, row in zip(payloads, rows):
-        payload.update(partner=None, sentence=_sentence(row), sorted_at=row["last_active_at"] or row["created_at"],
+        payload.update(partner=None, sentence=_sentence(row, context), sorted_at=row["last_active_at"] or row["created_at"],
                        unread=counts.get(row["id"], 0),
                        capabilities={"can_chat": editable, "can_move": editable, "can_edit": editable})
     return {p["id"]: p for p in payloads}
@@ -117,7 +117,8 @@ def _rows(conn: Connection, ids: list[str], counts: dict, context: Authorization
 
 def _eligible(conn):
     c = agent_sessions.c
-    return (c.status == "active", c.visibility == "foreground", sessions._not_bot_session(conn))
+    return (c.status == "active", c.visibility == "foreground", c.id != WORKSPACE_NOTICE_SESSION_ID,
+            sessions._not_bot_session(conn))
 
 
 def _places(context, project_ids):
@@ -182,7 +183,7 @@ def _live_placement(*, include_archived=False):
                    scopes.c.native_id).select_from(
         agent_sessions.outerjoin(scopes, scopes.c.id == c.scope_id)
         .outerjoin(scope_settings, scope_settings.c.scope_id == c.scope_id)
-    ).where(c.visibility == "foreground", or_(c.scope_id.is_(None),
+    ).where(c.visibility == "foreground", c.id != WORKSPACE_NOTICE_SESSION_ID, or_(c.scope_id.is_(None),
         (scopes.c.platform == "avibe") & (scopes.c.scope_type == "project") & (func.coalesce(scope_settings.c.enabled, 1) == 1)
     ))
     return query if include_archived else query.where(c.status == "active")
@@ -220,7 +221,7 @@ def activity_fields(conn: Connection, context: AuthorizationContext, sid: str, *
         return {}
     fields = {"project_id": row.native_id, "sorted_at": row.sorted_at}
     if answer:
-        fields["sentence"] = _sentence(row._mapping)
+        fields["sentence"] = _sentence(row._mapping, context)
     return fields
 
 

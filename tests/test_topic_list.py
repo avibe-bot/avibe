@@ -107,9 +107,11 @@ def test_omitted_chats_are_not_addressable_or_movable(isolated_state):
         conn.execute(agent_sessions.update().where(agent_sessions.c.id == im).values(scope_id=room))
         conn.execute(agent_sessions.update().where(agent_sessions.c.id == archived).values(status="archived"))
         projects_service.archive_project(conn, project["id"])
-        bot = "ses_main"
-        conn.execute(agent_sessions.update().where(agent_sessions.c.id == _chat(conn)).values(id=bot, session_anchor=bot))
-        for sid in (im, hidden, archived, closed, bot):
+        bot, system = "ses_main", "ses-workspace-notices"
+        for reserved in (bot, system):
+            conn.execute(agent_sessions.update().where(agent_sessions.c.id == _chat(conn)).values(
+                id=reserved, session_anchor=reserved))
+        for sid in (im, hidden, archived, closed, bot, system):
             _answer(conn, sid, "not here")
             with pytest.raises(topic_list.ListError, match="not_found"):
                 topic_list.read_row(conn, owner, sid)
@@ -232,7 +234,7 @@ def test_moved_discloses_only_the_recipients_side(isolated_state):
         _restrict(conn, old, ["loses", "both"])
         _restrict(conn, new, ["gains", "both"])
         sid = _chat(conn, old)
-        _answer(conn, sid, "answer")
+        _answer(conn, sid, "answer", content={"revision": 2})
         member = AuthorizationContext(instance_role="member")
         _, moved = topic_list.move(conn, member, sid, {"project_id": new["id"]}, (None, BindingState.UNBOUND))
     minimal = {"session_id": sid, "event": "moved"}
@@ -244,7 +246,11 @@ def test_moved_discloses_only_the_recipients_side(isolated_state):
             page = topic_list.snapshot(conn, viewer, opened=[f"{new['id']}:1"])
             assert (sid in page["unread_projects"]) == (name in {"gains", "both"})
             if name in {"gains", "both"}:
-                assert not any(page["open"][new["id"]]["rows"][0]["capabilities"].values())
+                row = page["open"][new["id"]]["rows"][0]
+                assert not any(row["capabilities"].values())
+                assert "revision" not in row["sentence"]
+                event = _event("inbox.session.updated", {"session_id": sid}, viewer)
+                assert event["sentence"] == row["sentence"]
             with pytest.raises(topic_list.ListError, match="forbidden"):
                 topic_list.move(conn, viewer, sid, {"project_id": None}, None)
     for context in (member, instance_owner_context()):
