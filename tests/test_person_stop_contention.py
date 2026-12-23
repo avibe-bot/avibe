@@ -16,7 +16,7 @@ from modules.agents.service import AgentService
 from storage import message_deliveries as store, quota_continuations as quota
 from storage.models import agent_sessions, state_meta
 from tests.test_im_stop_response import invoke_im_stop
-from tests.test_quota_continuation import SID, _claim, _cut, _observe, _web_stop
+from tests.test_quota_continuation import SID, _claim, _cut, _im_stop, _observe, _web_stop
 from tests.test_session_delivery_fsm import _activate, _context, _fsm_schema_template, managers  # noqa: F401
 
 
@@ -147,7 +147,9 @@ async def test_restored_native_owner_needs_no_pre_restart_runtime_gate(managers)
     await _recorded(manager, tid)
     # A fresh press and a late recovery pass after the durable receipt
     # still share the same acceptance, even without a projection.
-    assert (await manager.cancel(SID, person_stop=True))["status"] == "cancel_requested"
+    assert await manager.cancel(SID, person_stop=True) == {
+        "ok": True, "session_id": SID, "status": "cancel_requested",
+    }
     await manager.recover_durable_delivery_state(SID)
     agent.handle_stop.assert_awaited_once()
     payload = agent.handle_stop.await_args.args[0].context.platform_specific
@@ -158,8 +160,8 @@ async def test_restored_native_owner_needs_no_pre_restart_runtime_gate(managers)
         assert store.get_turn(conn, tid)["control_receipt_outcome"] == "accepted"
 
 
-@pytest.mark.parametrize("replacement", [False, True])
-async def test_start_whose_native_bind_timed_out_is_already_running(managers, replacement):
+@pytest.mark.parametrize("replacement,unknown", [(False, False), (True, False), (True, True)])
+async def test_start_whose_native_bind_timed_out_is_already_running(managers, replacement, unknown):
     manager, _, engine, other, _ = managers
     ctx = _context()
     tid = (await manager.deliver(DeliveryRequest(SID, "p3", "start"), context=ctx)).turn_id
@@ -180,7 +182,17 @@ async def test_start_whose_native_bind_timed_out_is_already_running(managers, re
             assert tid not in manager._pending_native_starts
             with engine.connect() as conn:
                 assert store.get_turn(conn, tid)["state"] == "starting"
-            assert (await asyncio.wait_for(manager.cancel(SID, person_stop=True), 1))["ok"]
+            if unknown:
+                async def failed(_):
+                    lock.rollback()
+                    return False
+
+                manager.controller.command_handler.handle_stop.side_effect = failed
+            result = await asyncio.wait_for(manager.cancel(SID, person_stop=True), 1)
+            if unknown:
+                assert result["code"] == "stop_unknown"
+            else:
+                assert result["ok"]
             manager.controller.command_handler.handle_stop.assert_awaited_once_with(ctx)
         await _recorded(manager, tid)
         if replacement:
@@ -189,7 +201,7 @@ async def test_start_whose_native_bind_timed_out_is_already_running(managers, re
             await manager._run_pending_interrupt(SID, tid)
         with engine.connect() as conn:
             saved = store.get_turn(conn, tid)
-            assert saved["control_receipt_outcome"] == "accepted"
+            assert saved["control_receipt_outcome"] == ("unknown" if unknown else "accepted")
             if replacement:
                 assert not store.person_stop_origin(saved) and not saved["control_successor_turn_id"]
                 assert store.get_delivery(conn, prior["control_successor_delivery_id"])["priority"] == "p1"
@@ -199,8 +211,8 @@ async def test_start_whose_native_bind_timed_out_is_already_running(managers, re
         await asyncio.gather(holder, return_exceptions=True)
 
 
-@pytest.mark.parametrize("reason", ["refused", "not_active", "error"])
-async def test_negative_probe_never_blocks_a_fresh_interrupt(managers, reason):
+@pytest.mark.parametrize("reason", ["refused", "not_active"])
+async def test_definitive_negative_allows_a_fresh_interrupt(managers, reason):
     manager, _, engine, other, _ = managers
     tid, _ = await _activate(manager)
     attempted = asyncio.Event()
@@ -210,8 +222,6 @@ async def test_negative_probe_never_blocks_a_fresh_interrupt(managers, reason):
         calls.append(ctx.platform_specific["turn_token"])
         if len(calls) == 1:
             attempted.set()
-            if reason == "error":
-                raise RuntimeError("adapter fault")
             ctx.platform_specific["stop_failure_reason"] = reason
             return False
         return True
@@ -231,6 +241,124 @@ async def test_negative_probe_never_blocks_a_fresh_interrupt(managers, reason):
     assert calls == [tid, tid]
     with engine.connect() as conn:
         assert store.get_turn(conn, tid)["control_receipt_outcome"] == "accepted"
+
+
+@pytest.mark.parametrize("reason", ["exception", "missing"])
+async def test_ambiguous_interrupt_never_uses_a_second_not_active_as_proof(managers, reason):
+    manager, _, engine, other, _ = managers
+    tid, _ = await _activate(manager)
+    with other.connect() as lock:
+        lock.exec_driver_sql("BEGIN IMMEDIATE")
+
+        async def interrupt(ctx):
+            if signal.await_count > 1:
+                ctx.platform_specific["stop_failure_reason"] = "not_active"
+                return False
+            lock.rollback()
+            if reason == "exception":
+                raise RuntimeError("interrupt outcome unknown")
+            return False
+
+        signal = manager.controller.command_handler.handle_stop = AsyncMock(side_effect=interrupt)
+        result = await manager.cancel(SID, person_stop=True)
+    assert result["code"] == "stop_unknown" and not result["ok"]
+    assert (await manager.cancel(SID, person_stop=True))["code"] == "stop_unknown"
+    await manager._run_pending_interrupt(SID, tid)
+    signal.assert_awaited_once()
+    with engine.connect() as conn:
+        assert store.active_turn(conn, SID)["id"] == tid
+        assert store.get_turn(conn, tid)["control_receipt_outcome"] == "unknown"
+
+
+async def _assert_next_stop_fact(manager, engine, tid):
+    from storage import person_stop
+    from tests.test_person_stop import _fact
+
+    with engine.connect() as conn:
+        row = store.get_turn(conn, tid)
+        assert (row["terminal_outcome"], row["settled_by"]) == ("canceled", "stopped")
+        assert json.loads(row["terminal_evidence_json"])["ending"]["cause"] == "person_stop"
+    successor = await manager.deliver(DeliveryRequest(SID, "p3", "next"), context=_context())
+    assert person_stop.native_context(engine, SID, successor.turn_id, row["backend"]) == _fact(row)
+
+
+@pytest.mark.parametrize("case", ["accepted", "unknown", "im_unknown"])
+async def test_claude_stop_during_signal(managers, monkeypatch, case):
+    """Claude emits its stopped end before returning, or quarantines a client after a failed interrupt."""
+    from modules.agents.claude_agent import ClaudeAgent
+    from tests.test_claude_agent_sessions import _StubController
+
+    manager, _, engine, other, _ = managers
+    tid, _ = await _activate(manager)
+    controller = _StubController()
+    agent = ClaudeAgent(controller)
+    ends, calls = [], []
+
+    async def emit(_, ctx, output):
+        if getattr(output, "outcome", None):
+            ends.append((ctx.platform_specific["turn_token"], output.outcome.value))
+            await manager._terminalize_durable_turn_async(tid, "canceled", settled_by="stopped")
+
+    async def stop(_, request):
+        calls.append(request.context)
+        return await agent.handle_stop(request)
+
+    monkeypatch.setattr("modules.agents.claude_agent.emit_output", emit)
+    handler, incoming, send = _im_stop(manager, stop)
+    with other.connect() as lock:
+        lock.exec_driver_sql("BEGIN IMMEDIATE")
+
+        async def interrupt():
+            lock.rollback()
+            if case != "accepted":
+                raise TimeoutError("no acknowledgement")
+
+        client = SimpleNamespace(interrupt=AsyncMock(side_effect=interrupt), disconnect=AsyncMock())
+        controller.claude_sessions[SID] = client
+        if case == "im_unknown":
+            assert await asyncio.wait_for(handler.handle_im_stop(incoming), 2) is False
+            send.assert_awaited_once()
+            assert "error.stopFailed" in send.await_args.args[1]
+            assert len(calls) == 2 and calls[-1] is incoming  # existing direct IM fallback, not P0
+        else:
+            result = await asyncio.wait_for(manager.cancel(SID, person_stop=True), 2)
+            assert len(calls) == 1
+            if case == "accepted":
+                assert result["interrupt_accepted"] and ends == [(tid, "stopped")]
+            else:
+                assert not result["ok"] and result["code"] == "stop_unknown"
+    client.interrupt.assert_awaited_once()
+    await _recorded(manager, tid)
+    if case == "accepted":
+        await _assert_next_stop_fact(manager, engine, tid)
+    else:
+        with engine.connect() as conn:
+            row = store.active_turn(conn, SID)
+            assert row["id"] == tid and row["control_state"] == "reconciling"
+            assert row["control_receipt_outcome"] == "unknown"
+            assert json.loads(row["control_receipt_json"])["reason"] == "interrupt_failed"
+        assert not ends
+
+
+async def test_natural_end_inside_interrupt_gets_no_person_fact(managers):
+    manager, _, engine, other, _ = managers
+    tid, _ = await _activate(manager)
+    with other.connect() as lock:
+        lock.exec_driver_sql("BEGIN IMMEDIATE")
+
+        async def interrupt(_):
+            lock.rollback()
+            await manager._terminalize_durable_turn_async(tid, "completed", settled_by="result")
+            return True
+
+        manager.controller.command_handler.handle_stop = interrupt
+        assert (await asyncio.wait_for(manager.cancel(SID, person_stop=True), 2))["interrupt_accepted"]
+    await _recorded(manager, tid)
+    with engine.connect() as conn:
+        row = store.get_turn(conn, tid)
+        assert row["terminal_outcome"] == "completed" and not row["control_mode"]
+        assert "ending" not in json.loads(row["terminal_evidence_json"])
+        assert not conn.scalar(select(state_meta.c.key).where(state_meta.c.key == f"pending_stop:{SID}"))
 
 
 async def test_replay_after_a_handoff_cannot_interrupt_the_successor(managers, monkeypatch):
@@ -311,6 +439,12 @@ async def test_opencode_abort_survives_a_busy_poll_delete(managers, monkeypatch,
     if followup == "short":
         contended = threading.Event()
 
+        async def settle_before_return(_, ctx, output):
+            if output.outcome.value == "stopped":
+                await manager._terminalize_durable_turn_async(tid, "canceled", settled_by="stopped")
+
+        emitted.side_effect = settle_before_return
+
         @event.listens_for(engine, "handle_error")
         def observe_busy(error):
             if aborted.is_set() and error.statement == "BEGIN IMMEDIATE":
@@ -346,11 +480,12 @@ async def test_opencode_abort_survives_a_busy_poll_delete(managers, monkeypatch,
             assert emitted.await_args.args[2].outcome.value == "stopped"
         await task
         await _recorded(manager, tid)
-        await manager._terminalize_durable_turn_async(tid, "canceled", settled_by="stopped")
         generation.abort_session.assert_awaited_once()
         generation.prompt_async.assert_awaited_once()
         if followup == "short":
+            await _assert_next_stop_fact(manager, engine, tid)
             return
+        await manager._terminalize_durable_turn_async(tid, "canceled", settled_by="stopped")
         assert sessions.read_active_polls("oc-session")
         # Neither in-memory map survives a restart. The committed logical
         # Turn, not the surviving poll, decides whether to reattach.
@@ -433,6 +568,72 @@ async def test_terminal_misses_wait_but_replay_still_retires_it(managers, monkey
     assert results == ["stale_released"]
     assert not _claim(manager, wait)
     manager.controller.command_handler.handle_stop.assert_awaited_once()
+    # A fresh wait in the same Session must not inherit the old fence.
+    later, _ = await _activate(manager, text="later")
+    _cut(manager, later)
+    fresh = _observe(manager)
+    assert fresh.delivery_id != wait.delivery_id and _claim(manager, fresh)
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+@pytest.mark.parametrize("newest", ["pinned", "other"])
+async def test_quota_cut_inside_interrupt_retires_only_the_latest_matching_wait(managers, accepted, newest):
+    manager, _, engine, other, _ = managers
+    tid, _ = await _activate(manager)
+    waits = []
+    with other.connect() as lock:
+        lock.exec_driver_sql("BEGIN IMMEDIATE")
+
+        async def interrupt(ctx):
+            lock.rollback()
+            _cut(manager, tid)
+            waits.append(_observe(manager))
+            if newest == "other":
+                successor, _ = await _activate(manager, text="later work")
+                _cut(manager, successor)
+                waits.append(_observe(manager))
+            ctx.platform_specific["stop_failure_reason"] = "refused"
+            return accepted
+
+        manager.controller.command_handler.handle_stop = AsyncMock(side_effect=interrupt)
+        result = await manager.cancel(SID, person_stop=True)
+        assert result["status"] == ("cancel_requested" if accepted else "stale_released")
+        if accepted and newest == "pinned":
+            assert not _claim(manager, waits[-1])  # before the recorder can run
+    await _recorded(manager, tid)
+    manager.controller.command_handler.handle_stop.assert_awaited_once()
+    with engine.connect() as conn:
+        wait = store.get_delivery(conn, waits[-1].delivery_id)
+        assert waits[0].delivery_id == wait["id"]
+        assert wait["state"] == ("retired" if newest == "pinned" else "queued")
+    assert bool(_claim(manager, waits[-1])) == (newest == "other")
+
+
+@pytest.mark.parametrize("fault", ["read", "retire"])
+async def test_unretired_late_cut_overrides_stale_release(managers, monkeypatch, fault):
+    manager, _, engine, other, _ = managers
+    tid, _ = await _activate(manager)
+    with other.connect() as lock:
+        lock.exec_driver_sql("BEGIN IMMEDIATE")
+
+        async def interrupt(ctx):
+            lock.rollback()
+            _cut(manager, tid)
+            if fault == "read":
+                def broken(*_):
+                    raise RuntimeError("cannot read wait")
+                monkeypatch.setattr(quota, "pending", broken)
+            else:
+                with engine.begin() as conn:
+                    conn.exec_driver_sql("CREATE TRIGGER fail_retire AFTER UPDATE ON message_deliveries "
+                                         "WHEN NEW.state='retired' BEGIN SELECT RAISE(ABORT, 'fault'); END")
+            ctx.platform_specific["stop_failure_reason"] = "refused"
+            return False
+
+        manager.controller.command_handler.handle_stop = interrupt
+        assert await manager.cancel(SID, person_stop=True) == {
+            "ok": False, "session_id": SID, "code": "stop_failed", "reason": "quota_wait_not_canceled",
+        }
 
 
 async def test_unproven_start_does_not_consume_the_note_or_wait(managers):
@@ -491,6 +692,8 @@ async def test_quota_cut_during_probe_still_retires_its_wait(managers, monkeypat
             if held:
                 lock.exec_driver_sql("BEGIN IMMEDIATE")
                 asyncio.get_running_loop().call_later(0.25, lock.rollback)
+            # Only the actual probe is timed. The handoff above must finish
+            # even when CI takes more than 150 ms to admit the successor.
             await probe()
 
         monkeypatch.setattr(manager, "_probe_stop_writer", handoff)
@@ -562,6 +765,43 @@ async def test_failed_final_read_releases_the_note_and_trial_fence(managers, mon
     assert not manager._early_stops and not manager._early_stop_waits
 
 
+async def test_shutdown_flush_keeps_an_accepted_stop_through_terminal_commit(managers, monkeypatch):
+    manager, _, engine, other, _ = managers
+    source, _ = await _activate(manager)
+    _cut(manager, source)
+    wait = _observe(manager)
+    tid, _ = await _activate(manager, text="separate")
+    with other.connect() as lock:
+        lock.exec_driver_sql("BEGIN IMMEDIATE")
+        assert (await manager.cancel(SID, person_stop=True))["interrupt_accepted"]
+        waiter = manager._early_stops[tid].task
+        # Latch the delivered end now and start its write only in the flush.
+        complete = manager._complete_pending_terminal
+        flush = asyncio.Event()
+
+        async def pending(end):
+            await flush.wait()
+            return await complete(end)
+
+        monkeypatch.setattr(manager, "_complete_pending_terminal", pending)
+        terminal = manager._schedule_delivered_terminal_off_loop(
+            session_id=SID, turn_id=tid, outcome="canceled", settled_by="stopped", evidence=None,
+            fallback_agent_status=None,
+        )
+        shutdown = asyncio.create_task(manager.release_for_service_shutdown())
+        await asyncio.wait_for(asyncio.gather(waiter, return_exceptions=True), 1)
+    flush.set()
+    await asyncio.wait_for(shutdown, 2)
+    await terminal
+    assert not manager._early_stops and not manager._early_stop_waits
+    with engine.connect() as conn:
+        row = store.get_turn(conn, tid)
+        assert row["terminal_outcome"] == "canceled" and row["settled_by"] == "stopped"
+        assert json.loads(row["terminal_evidence_json"])["ending"]["cause"] == "person_stop"
+        assert store.get_delivery(conn, wait.delivery_id)["state"] == "retired"
+    assert not _claim(manager, wait)
+
+
 async def test_shutdown_retires_the_waiter_while_the_writer_is_held(managers):
     manager, _, _, other, _ = managers
     tid, _ = await _activate(manager)
@@ -572,40 +812,3 @@ async def test_shutdown_retires_the_waiter_while_the_writer_is_held(managers):
         await asyncio.wait_for(manager.release_for_service_shutdown(), 1)
         assert task.done() and not manager._early_stops
     manager.controller.command_handler.handle_stop.assert_awaited_once()
-
-
-@pytest.mark.parametrize("running", [False, True], ids=["beside_turn", "running_continuation"])
-async def test_can_continue_after_stop_includes_uncommitted_acceptance(managers, running):
-    """A wait row can outlive acceptance, and a live continuation can outlive its wait row."""
-    manager, reader, engine, other, _ = managers
-    source, _ = await _activate(manager)
-    _cut(manager, source)
-    if running:
-        tid = _claim(manager, _observe(manager))
-        assert tid
-        with engine.begin() as conn:
-            assert store.bind_native_start(
-                conn, tid, expected_version=store.get_turn(conn, tid)["version"],
-                runtime_key="runtime", runtime_turn_id="active", native_turn_id=f"native-{tid}",
-            )
-            store.materialize_start_acceptance(conn, turn_id=tid, evidence={"kind": "fixture"})
-    else:
-        tid, _ = await _activate(manager, text="separate")
-    with other.connect() as lock:
-        lock.exec_driver_sql("BEGIN IMMEDIATE")
-        assert await manager.can_continue_after_stop(SID)
-        assert (await manager.cancel(SID, person_stop=True))["interrupt_accepted"]
-        assert await manager.has_quota_wait(SID) is not running
-        assert not await manager.can_continue_after_stop(SID)
-    await _recorded(manager, tid)
-    assert not await manager.can_continue_after_stop(SID)
-    assert not await reader.can_continue_after_stop(SID)  # durable evidence alone
-
-
-async def test_continuation_check_does_not_treat_a_failed_read_as_stopped(managers, monkeypatch):
-    def unavailable(*_):
-        raise RuntimeError("unreadable wait")
-
-    monkeypatch.setattr(quota, "pending", unavailable)
-    with pytest.raises(RuntimeError, match="unreadable wait"):
-        await managers[0].can_continue_after_stop(SID)

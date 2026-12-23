@@ -442,7 +442,7 @@ def test_stop_retries_only_a_rolled_back_session_retirement(managers, phase):
 
     if phase in {"after_write", "pinned_session"}:
         if phase == "pinned_session":
-            assert quota.cancel_queued(engine, SID, wait, session_stop=True)
+            assert quota.cancel_queued(engine, SID, matches=lambda row: row["id"] == wait)
         else:
             assert quota.cancel_queued(engine, SID)
         assert len(writes) == 2

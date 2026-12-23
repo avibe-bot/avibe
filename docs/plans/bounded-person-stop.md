@@ -3,12 +3,16 @@
 A live agent must receive a person's Stop while another SQLite writer is held.
 Keep one durable cancellation path. Retry a zero-wait writer probe off-loop
 for up to 150 ms. If still busy, try the dispatched Turn or restored owner.
-Only acceptance leaves a Turn-local note. The normal P0 path later consumes
-that acceptance, or terminal settlement wins with the same attribution and
-pinned quota wait. Absent or negative evidence never releases a Turn early.
-A failed early attempt permits a fresh exact call, not a cached refusal.
-Retire the pinned wait even if the Turn has ended. Isolate optional writes
-in savepoints after the checks that can defer settlement.
+Only acceptance leaves a Stop note. The normal P0 path later consumes it,
+or terminal settlement wins with the same attribution. While the signal
+is in progress only a canceled, stopped end may use the target. Do not
+wait for the adapter: it can be the caller delivering that very end.
+Only `refused` and `not_active` permit a fresh manager interrupt. An unclear
+result goes through the normal unknown receipt without a second signal.
+Retire the pinned wait even if the Turn ended, including a new wait whose
+latest cut belongs to that Turn. Recheck the cut under the writer lock.
+Isolate optional writes in savepoints after all settlement guards. On
+planned shutdown keep accepted notes until pending ends have flushed.
 
 An accepted OpenCode abort must not fail because its poll deletion failed.
 Give that delete alone 150 ms to acquire the writer, then let the existing
@@ -20,4 +24,5 @@ Verify file-backed writer holds, double presses, refusal, startup and restored
 owners, terminal races, continuation retirement, handoff and shutdown. The
 bound is to the interrupt, not a slow backend acknowledgment or a writer
 arriving after a successful probe. A crash before either control or terminal
-commit may forget the Stop and rerun a stopped Vibey Turn. No separate log.
+commit may forget the Stop and rerun a stopped Vibey Turn. If retirement
+has not committed, a queued wait can also resume on restart. No separate log.
