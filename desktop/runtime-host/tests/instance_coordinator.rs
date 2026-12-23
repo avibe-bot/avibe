@@ -2812,6 +2812,76 @@ async fn a_cut_upgrade_request_follows_running_install_or_reports_new_version() 
     assert_eq!(st3["snapshot"]["current"], "3.2.8-rc.4");
 }
 
+// When POST /api/upgrade answers ok: false with install_locked, restart_pending,
+// or activation_superseded, follow the active update on /api/version; if the
+// recovery read also fails (e.g. mid-restart), preserve the exact code instead
+// of collapsing it to request_failed so the UI settles as updated on the new version.
+#[tokio::test]
+async fn an_in_progress_upgrade_code_follows_active_update_and_preserves_code_on_unreachable_read() {
+    for code in ["install_locked", "restart_pending", "activation_superseded"] {
+        // Case 1: recovery read sees a live install/restart -> accepted + following -> settles cleanly.
+        let f = selected_for_update().await;
+        update_reads(&f, true, offer());
+        assert!(refresh(&f).await.ok);
+        let mut restarting = offer();
+        restarting["install"] =
+            json!({"phase": "restarting", "target": "3.2.8rc4", "started_at": "2026-12-23T00:00:00Z"});
+        f.http
+            .replies
+            .lock()
+            .unwrap()
+            .push_back(("/api/upgrade", ok(json!({"ok": false, "code": code}))));
+        update_reads(&f, true, restarting);
+        let reply = action(
+            &f.client,
+            ClientAction::InstanceUpdateInstall {
+                target_version: "3.2.8rc4".into(),
+            },
+        )
+        .await;
+        assert!(reply.ok, "{code}: {:?}", reply.error);
+        let st = update(&f);
+        assert_eq!(st["request"]["phase"], "accepted", "{code}");
+        assert_eq!(st["request"]["following"], true, "{code}");
+
+        let mut done = offer();
+        done["current"] = json!("3.2.8-rc.4");
+        done["has_update"] = json!(false);
+        update_reads(&f, true, done);
+        f.client.poll_instance_update(false).await;
+        let st = update(&f);
+        assert_eq!(st["request"]["phase"], "accepted", "{code}");
+        assert_eq!(st["request"]["following"], false, "{code}");
+        assert_eq!(st["snapshot"]["current"], "3.2.8-rc.4", "{code}");
+
+        // Case 2: recovery read fails mid-restart -> receipt preserves exact code (never request_failed).
+        let f = selected_for_update().await;
+        update_reads(&f, true, offer());
+        assert!(refresh(&f).await.ok);
+        f.http
+            .replies
+            .lock()
+            .unwrap()
+            .push_back(("/api/upgrade", ok(json!({"ok": false, "code": code}))));
+        f.http
+            .replies
+            .lock()
+            .unwrap()
+            .push_back(("/api/session", Reply::Failure));
+        let reply = action(
+            &f.client,
+            ClientAction::InstanceUpdateInstall {
+                target_version: "3.2.8rc4".into(),
+            },
+        )
+        .await;
+        assert_eq!(reply.error.unwrap().code, code, "{code}");
+        let st = update(&f);
+        assert_eq!(st["request"]["phase"], "failed", "{code}");
+        assert_eq!(st["request"]["error_code"], code, "{code}");
+    }
+}
+
 // Desktop lists the current remote, then instances this account opened as the
 // selected runtime on this device, newest first, then avibe.bot's order. Only
 // a published selection counts: a failed or fenced one leaves order and file.
