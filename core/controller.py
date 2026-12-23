@@ -1543,9 +1543,9 @@ class Controller:
                 return
         except Exception:
             logger.exception("Failed to yield to internal health probes")
-        agent_service = getattr(self, "agent_service", None)
         try:
             # Codex turns also prepare on demand under the agent's catalog lock.
+            agent_service = getattr(self, "agent_service", None)
             codex_agent = getattr(agent_service, "agents", {}).get("codex")
             prepare = getattr(codex_agent, "prepare_model_hub_runtime", None)
             if callable(prepare) and getattr(self, "codex_hub_prepare_task", None) is None:
@@ -1559,12 +1559,13 @@ class Controller:
 
                 self.codex_hub_prepare_task = asyncio.create_task(prepare_codex_hub())
         except Exception:
-            logger.exception("Failed to schedule Codex Hub model catalog preparation")
+            logger.warning("Failed to schedule Codex Hub model catalog preparation", exc_info=True)
         try:
             self._schedule_bot_session_maintenance()
         except Exception as exc:
             logger.warning("Bot Session maintenance not scheduled (%s)", type(exc).__name__)
         try:
+            agent_service = getattr(self, "agent_service", None)
             vibey_agent = getattr(agent_service, "agents", {}).get("vibey")
             schedule_maintenance = getattr(vibey_agent, "schedule_post_readiness_maintenance", None)
             if callable(schedule_maintenance):
@@ -1601,6 +1602,7 @@ class Controller:
         except Exception as e:
             logger.error("Failed to start runtime command watcher: %s", e, exc_info=True)
         try:
+            agent_service = getattr(self, "agent_service", None)
             if "opencode" not in getattr(agent_service, "agents", {}):
                 # OpenCode is disabled, so no agent will adopt the servers a
                 # crashed controller recorded; disabling stops its work. The

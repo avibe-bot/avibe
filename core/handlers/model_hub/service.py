@@ -1040,6 +1040,10 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         from vibe import __version__ as avibe_release
 
         self.avibe_release = avibe_release
+        # Standalone services skip controller warmup. Keep bundled reads off request paths.
+        bundled_provider_overlay()
+        bundled_client_presets_once()
+        api_key_vendor_catalog()
         self.migration_blocked_backends: set[str] = set()
         self.migration_guard = migration_guard or self._unavailable_migration_guard
         self.migration_reconcile_auth = migration_reconcile_auth
@@ -1154,9 +1158,6 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
     def warm_startup_caches(self) -> None:
         """Prime lazy readers off-loop before reconciliation and turn admission."""
         self.usage_writer.warm_startup_caches()
-        bundled_provider_overlay()
-        bundled_client_presets_once()
-        api_key_vendor_catalog()
         self.store.load()
 
     @staticmethod
