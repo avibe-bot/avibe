@@ -10352,6 +10352,20 @@
   "topics": {
     "title": "Topics",
     "all": "All {{count}}",
-    "unreadCount": "{{count}} unread"
+    "unreadCount": "{{count}} unread",
+    "menu": {
+      "move": "Move to…",
+      "moveTitle": "Move to…",
+      "noProject": "No project",
+      "sharedTitle": "Move to {{name}}?",
+      "sharedDescription": "Other members of this project will be able to see this topic, including earlier messages.",
+      "sharedConfirm": "Move",
+      "sharedCancel": "Cancel"
+    },
+    "plus": {
+      "label": "New",
+      "newTopic": "New topic",
+      "newProject": "New project"
+    }
   }
 }

@@ -1,0 +1,185 @@
+import * as React from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { useTranslation } from 'react-i18next';
+
+import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog';
+import type { WorkbenchProject } from '@/context/ApiContext';
+import type { TopicList, TopicPlace } from '@/lib/topicList/types';
+import { MovePlacesList } from './MovePlacesList';
+import { MoveSharedConfirmDialog } from './MoveSharedConfirmDialog';
+import { useSheetBackClose } from './useSheetBackClose';
+
+export interface TopicMoveDialogProps {
+  open: boolean;
+  sessionId: string;
+  currentPlace: TopicPlace;
+  projects: readonly WorkbenchProject[];
+  move: TopicList['move'];
+  onClose: () => void;
+  onMoved?: (sessionId: string, to: TopicPlace) => void;
+  onOwnAction?: () => void;
+  returnFocusEl?: HTMLElement | null;
+}
+
+interface PendingSharedMove {
+  projectId: string;
+  projectName: string;
+}
+
+/**
+ * Standalone "Move to…" sheet/dialog with the shared-Project confirmation step
+ * (ui/design: topics/held P7, P8, D6). Used from the chat header's ⋯ menu.
+ */
+export const TopicMoveDialog: React.FC<TopicMoveDialogProps> = ({
+  open,
+  sessionId,
+  currentPlace,
+  projects,
+  move,
+  onClose,
+  onMoved,
+  onOwnAction,
+  returnFocusEl,
+}) => {
+  const { t } = useTranslation();
+  const [moving, setMoving] = useState(false);
+  const [pendingShared, setPendingShared] = useState<PendingSharedMove | null>(null);
+  const movingRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!open) {
+      setPendingShared(null);
+      setMoving(false);
+      movingRef.current = false;
+    }
+  }, [open, sessionId]);
+
+  const restoreFocus = useCallback(() => {
+    const target = returnFocusEl;
+    if (!target?.isConnected) return;
+    queueMicrotask(() => {
+      const focusedDialog =
+        document.activeElement instanceof HTMLElement
+          ? document.activeElement.closest('[role="dialog"][data-state="open"]')
+          : null;
+      if (!focusedDialog && target.isConnected) target.focus();
+    });
+  }, [returnFocusEl]);
+
+  const closeAll = useCallback(() => {
+    if (movingRef.current) return;
+    setPendingShared(null);
+    onClose();
+    restoreFocus();
+  }, [onClose, restoreFocus]);
+
+  useSheetBackClose(open, closeAll);
+
+  const handleSelectPlace = useCallback(
+    async (place: TopicPlace) => {
+      if (movingRef.current || place === currentPlace) return;
+      movingRef.current = true;
+      setMoving(true);
+      onOwnAction?.();
+      try {
+        const result = await move(sessionId, place);
+        if (!mountedRef.current) return;
+        if (result === 'ask-shared' && place !== null) {
+          const project = projects.find((entry) => entry.id === place);
+          setPendingShared({
+            projectId: place,
+            projectName: project?.display_name ?? place,
+          });
+          return;
+        }
+        if (result === 'moved') {
+          onMoved?.(sessionId, place);
+        }
+        setPendingShared(null);
+        onClose();
+        restoreFocus();
+      } finally {
+        if (mountedRef.current) {
+          movingRef.current = false;
+          setMoving(false);
+        }
+      }
+    },
+    [currentPlace, move, onClose, onMoved, onOwnAction, projects, restoreFocus, sessionId],
+  );
+
+  const handleConfirmShared = useCallback(async () => {
+    if (!pendingShared || movingRef.current) return;
+    movingRef.current = true;
+    setMoving(true);
+    const { projectId } = pendingShared;
+    onOwnAction?.();
+    try {
+      const result = await move(sessionId, projectId, { confirmShared: true });
+      if (!mountedRef.current) return;
+      if (result === 'moved') {
+        onMoved?.(sessionId, projectId);
+      }
+      setPendingShared(null);
+      onClose();
+      restoreFocus();
+    } finally {
+      if (mountedRef.current) {
+        movingRef.current = false;
+        setMoving(false);
+      }
+    }
+  }, [move, onClose, onMoved, onOwnAction, pendingShared, restoreFocus, sessionId]);
+
+  if (!open) return null;
+
+  if (pendingShared) {
+    return (
+      <MoveSharedConfirmDialog
+        open
+        projectName={pendingShared.projectName}
+        onConfirm={handleConfirmShared}
+        onCancel={closeAll}
+      />
+    );
+  }
+
+  return (
+    <Dialog
+      open
+      onOpenChange={(next) => {
+        if (!next) closeAll();
+      }}
+    >
+      <DialogContent
+        className="max-w-sm gap-1 max-md:px-3 max-md:pt-3"
+        aria-describedby={undefined}
+        closeLabel={t('common.close')}
+        onCloseAutoFocus={(event) => {
+          if (!returnFocusEl?.isConnected) return;
+          event.preventDefault();
+          restoreFocus();
+        }}
+      >
+        <DialogTitle className="px-3 pb-1.5 text-[14px] font-semibold">
+          {t('topics.menu.moveTitle')}
+        </DialogTitle>
+        <MovePlacesList
+          projects={projects}
+          currentPlace={currentPlace}
+          busy={moving}
+          variant="sheet"
+          onSelect={(place) => void handleSelectPlace(place)}
+        />
+      </DialogContent>
+    </Dialog>
+  );
+};

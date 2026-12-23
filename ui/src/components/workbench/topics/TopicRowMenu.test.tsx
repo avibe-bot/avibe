@@ -1,0 +1,368 @@
+// @vitest-environment jsdom
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
+
+import '@/i18n';
+import i18n from '@/i18n';
+import type { WorkbenchProject } from '@/context/ApiContext';
+import type { MoveResult, TopicList, TopicRowData } from '@/lib/topicList/types';
+import { TopicRowMenu, type TopicRowMenuProps } from './TopicRowMenu';
+
+const mocks = vi.hoisted(() => ({
+  setSessionPinned: vi.fn(),
+  archiveSession: vi.fn(),
+  forkSession: vi.fn(),
+  showToast: vi.fn(),
+  setSessionVisibility: vi.fn(),
+  useSessionActionsCalls: 0,
+}));
+
+vi.mock('@/context/ApiContext', () => ({
+  useApi: () => ({
+    setSessionVisibility: mocks.setSessionVisibility,
+    getArchivePreview: vi.fn(async () => ({
+      active_tasks: 0,
+      active_watches: 0,
+      active_runs: 0,
+    })),
+  }),
+}));
+
+vi.mock('@/context/ToastContext', () => ({
+  useToast: () => ({
+    showToast: mocks.showToast,
+  }),
+}));
+
+vi.mock('@/context/WorkbenchProjectsContext', () => ({
+  useWorkbenchProjectsActions: () => ({
+    forkSession: mocks.forkSession,
+    setSessionPinned: mocks.setSessionPinned,
+    archiveSession: mocks.archiveSession,
+  }),
+}));
+
+vi.mock('@/context/useUnsavedChangesActionGuard', () => ({
+  useUnsavedChangesActionGuard: () => () => ({
+    runNavigation: (fn: () => void) => fn(),
+  }),
+}));
+
+vi.mock('@/context/ComposerBridgeContext', () => ({
+  useComposerInsertTarget: () => ({
+    sessionId: 'ses_other',
+    insertSessionReference: vi.fn(),
+  }),
+}));
+
+vi.mock('@/lib/routeSurfaceActivity', () => ({
+  useRouteSurfaceActive: () => true,
+}));
+
+vi.mock('@/lib/useIsMobile', () => ({
+  useIsMobile: () => false,
+}));
+
+vi.mock('@/lib/sheetDrag', () => ({
+  useSheetDrag: () => undefined,
+}));
+
+function makeProject(id: string, displayName: string): WorkbenchProject {
+  return {
+    id,
+    scope_id: `avibe::project::${id}`,
+    display_name: displayName,
+    folder_path: `/tmp/${id}`,
+    created_at: '2026-12-20T00:00:00Z',
+    last_active_at: '2026-12-23T00:00:00Z',
+    archived: false,
+    capabilities: { can_chat: true, has_folder: true },
+  };
+}
+
+function makeTopic(overrides: Partial<TopicRowData> = {}): TopicRowData {
+  return {
+    id: 'ses_demo_1',
+    scope_id: 'avibe::project::proj_alpha',
+    project_id: 'proj_alpha',
+    title: 'Weekly design notes',
+    agent_id: 'agent_vibey',
+    agent_name: 'vibey',
+    agent_backend: 'vibey',
+    agent_variant: 'vibey',
+    model: 'gpt-demo',
+    reasoning_effort: 'medium',
+    status: 'active',
+    visibility: 'foreground',
+    pinned: false,
+    agent_status: 'idle',
+    workdir: '/tmp/proj_alpha',
+    native_session_id: 'nat_1',
+    created_at: '2026-12-20T00:00:00Z',
+    updated_at: '2026-12-23T00:00:00Z',
+    last_active_at: '2026-12-23T00:00:00Z',
+    metadata: {},
+    partner: null,
+    sentence: { text: 'Draft summary ready.', message_id: 'msg_1', at: '2026-12-23T00:00:00Z' },
+    sorted_at: '2026-12-23T00:00:00Z',
+    capabilities: { can_chat: true, can_move: true, can_edit: true },
+    ...overrides,
+  };
+}
+
+const PROJECTS: WorkbenchProject[] = [
+  makeProject('proj_alpha', 'Alpha Studio'),
+  makeProject('proj_beta', 'Beta Lab'),
+  makeProject('proj_gamma', 'Gamma Docs'),
+];
+
+function renderMenu(props: Partial<TopicRowMenuProps> = {}) {
+  const anchorEl = document.createElement('button');
+  anchorEl.textContent = 'Row trigger';
+  document.body.appendChild(anchorEl);
+
+  const move = vi.fn<TopicList['move']>(async () => 'moved');
+  const onClose = vi.fn();
+  const onOpenSession = vi.fn();
+  const onRenameStart = vi.fn();
+  const onArchived = vi.fn();
+  const onMoved = vi.fn();
+  const onOpenChange = vi.fn();
+  const onOwnAction = vi.fn();
+
+  const merged: TopicRowMenuProps = {
+    topic: makeTopic(),
+    anchorEl,
+    mode: 'sheet',
+    projects: PROJECTS,
+    move,
+    onClose,
+    onRenameStart,
+    onOpenSession,
+    onArchived,
+    onMoved,
+    onOpenChange,
+    onOwnAction,
+    ...props,
+  };
+
+  const utils = render(
+    <MemoryRouter>
+      <TopicRowMenu {...merged} />
+    </MemoryRouter>,
+  );
+
+  return {
+    ...utils,
+    anchorEl,
+    move,
+    onClose,
+    onRenameStart,
+    onOpenSession,
+    onArchived,
+    onMoved,
+    onOpenChange,
+    onOwnAction,
+    rerenderMenu: (next: Partial<TopicRowMenuProps>) =>
+      utils.rerender(
+        <MemoryRouter>
+          <TopicRowMenu {...merged} {...next} />
+        </MemoryRouter>,
+      ),
+  };
+}
+
+describe('TopicRowMenu', () => {
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    mocks.setSessionPinned.mockResolvedValue(undefined);
+    mocks.archiveSession.mockResolvedValue(undefined);
+    await i18n.changeLanguage('en');
+  });
+
+  afterEach(() => {
+    cleanup();
+    document.body.innerHTML = '';
+  });
+
+  it('renders the exact four entries in order (Move to…, Rename, Pin, Archive) and omits chat-only actions', () => {
+    renderMenu({ mode: 'sheet' });
+
+    const buttons = screen
+      .getAllByRole('button')
+      .filter((el) => el.hasAttribute('data-topic-action'));
+    expect(buttons.map((el) => el.getAttribute('data-topic-action'))).toEqual([
+      'move',
+      'rename',
+      'pin',
+      'archive',
+    ]);
+    // Reference / Fork / Visibility belong under ⋯ inside the chat, not the row menu.
+    expect(screen.queryByText(/reference/i)).toBeNull();
+    expect(screen.queryByText(/fork/i)).toBeNull();
+    expect(screen.queryByText(/background/i)).toBeNull();
+  });
+
+  it('lists "No project" first then Projects in order, with the current place marked and not pressable', async () => {
+    const { move } = renderMenu({
+      mode: 'sheet',
+      topic: makeTopic({ project_id: 'proj_alpha' }),
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Move to…' }));
+
+    const placeButtons = screen
+      .getAllByRole('button')
+      .filter((el) => el.hasAttribute('data-topic-place'));
+    expect(placeButtons.map((el) => el.getAttribute('data-topic-place'))).toEqual([
+      'root',
+      'proj_alpha',
+      'proj_beta',
+      'proj_gamma',
+    ]);
+    expect(placeButtons[0].textContent).toContain('No project');
+    expect(placeButtons[1].textContent).toContain('Alpha Studio');
+    expect((placeButtons[1] as HTMLButtonElement).disabled).toBe(true);
+    expect(placeButtons[1].getAttribute('aria-current')).toBe('true');
+
+    fireEvent.click(placeButtons[1]);
+    expect(move).not.toHaveBeenCalled();
+
+    // Moving out to root ("No project") asks nothing and succeeds directly.
+    fireEvent.click(placeButtons[0]);
+    await waitFor(() => expect(move).toHaveBeenCalledWith('ses_demo_1', null));
+  });
+
+  it('shows Product’s exact shared-Project confirmation on ask-shared (en and zh) and only resends with confirmShared on confirm', async () => {
+    const results: MoveResult[] = ['ask-shared', 'moved'];
+    const move = vi.fn<TopicList['move']>(async () => results.shift() ?? 'moved');
+    const { onMoved, onClose } = renderMenu({
+      mode: 'sheet',
+      topic: makeTopic({ project_id: null }),
+      move,
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Move to…' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Beta Lab' }));
+
+    expect(await screen.findByText('Move to Beta Lab?')).toBeTruthy();
+    expect(
+      screen.getByText(
+        'Other members of this project will be able to see this topic, including earlier messages.',
+      ),
+    ).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Move' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Cancel' })).toBeTruthy();
+    expect(move).toHaveBeenCalledTimes(1);
+    expect(move).toHaveBeenCalledWith('ses_demo_1', 'proj_beta');
+
+    // Confirm sends confirmShared: true
+    fireEvent.click(screen.getByRole('button', { name: 'Move' }));
+    await waitFor(() =>
+      expect(move).toHaveBeenNthCalledWith(2, 'ses_demo_1', 'proj_beta', { confirmShared: true }),
+    );
+    expect(onMoved).toHaveBeenCalledWith('ses_demo_1', 'proj_beta');
+    expect(onClose).toHaveBeenCalled();
+  });
+
+  it('uses Product’s exact Chinese wording on ask-shared and does not resend on Cancel', async () => {
+    await i18n.changeLanguage('zh');
+    const move = vi.fn<TopicList['move']>(async () => 'ask-shared');
+    const { onClose } = renderMenu({
+      mode: 'sheet',
+      topic: makeTopic({ project_id: null }),
+      move,
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '移到…' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Alpha Studio' }));
+
+    expect(await screen.findByText('移到「Alpha Studio」？')).toBeTruthy();
+    expect(
+      screen.getByText('这个项目的其他成员能看到这个话题，包括以前的内容。'),
+    ).toBeTruthy();
+    expect(screen.getByRole('button', { name: '移过去' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '取消' })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: '取消' }));
+    expect(move).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalled();
+  });
+
+  it('transitions in-place inside the desktop popover when Move to… is chosen and supports keyboard back', async () => {
+    const { move } = renderMenu({
+      mode: 'popover',
+      topic: makeTopic({ project_id: 'proj_alpha' }),
+    });
+
+    const moveBtn = screen.getByRole('button', { name: 'Move to…' });
+    fireEvent.click(moveBtn);
+
+    // Submenu shows back button and places list in the same popover.
+    const backBtn = screen.getByRole('button', { name: 'Move to…' });
+    expect(backBtn).toBeTruthy();
+    const betaBtn = screen.getByRole('button', { name: 'Beta Lab' });
+    expect(betaBtn).toBeTruthy();
+
+    // ArrowLeft returns to the 4-entry menu.
+    fireEvent.keyDown(betaBtn, { key: 'ArrowLeft' });
+    expect(screen.getByRole('button', { name: 'Rename' })).toBeTruthy();
+
+    // ArrowRight on Move re-enters places list and picks Gamma Docs.
+    fireEvent.keyDown(screen.getByRole('button', { name: 'Move to…' }), { key: 'ArrowRight' });
+    fireEvent.click(screen.getByRole('button', { name: 'Gamma Docs' }));
+    await waitFor(() => expect(move).toHaveBeenCalledWith('ses_demo_1', 'proj_gamma'));
+  });
+
+  it('closes an open sheet on browser Back without leaving the page and returns focus to the row', async () => {
+    const initialHref = window.location.href;
+    const { anchorEl, onClose, rerenderMenu } = renderMenu({ mode: 'sheet' });
+
+    expect(screen.getByRole('dialog')).toBeTruthy();
+
+    // Simulate browser Back popping the sheet's synthetic history entry.
+    act(() => {
+      window.history.replaceState({ idx: 0 }, '', initialHref);
+      window.dispatchEvent(new PopStateEvent('popstate', { state: { idx: 0 } }));
+    });
+
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(window.location.href).toBe(initialHref);
+
+    rerenderMenu({ topic: null });
+    await waitFor(() => expect(document.activeElement).toBe(anchorEl));
+  });
+
+  it('routes Pin, Rename, and Archive through shipped useSessionActions and signals heldOrder', async () => {
+    const { onRenameStart, onOpenChange, onOwnAction, onClose, rerenderMenu } = renderMenu({
+      mode: 'sheet',
+    });
+
+    expect(onOpenChange).toHaveBeenCalledWith(true);
+
+    // Pin calls setSessionPinned and signals own action.
+    fireEvent.click(screen.getByRole('button', { name: /Pin/i }));
+    expect(onOwnAction).toHaveBeenCalled();
+    expect(mocks.setSessionPinned).toHaveBeenCalledWith('proj_alpha', 'ses_demo_1', true);
+    expect(onClose).toHaveBeenCalled();
+
+    // Reopen and test Rename.
+    onClose.mockClear();
+    rerenderMenu({ topic: makeTopic({ id: 'ses_demo_2' }) });
+    fireEvent.click(screen.getByRole('button', { name: 'Rename' }));
+    expect(onRenameStart).toHaveBeenCalledWith(expect.objectContaining({ id: 'ses_demo_2' }));
+    expect(onClose).toHaveBeenCalled();
+
+    // Reopen and test Archive: opens shipped ArchiveSessionDialog without closing prematurely.
+    onClose.mockClear();
+    rerenderMenu({ topic: makeTopic({ id: 'ses_demo_3', title: 'Draft notes' }) });
+    fireEvent.click(screen.getByRole('button', { name: /Archive/i }));
+    expect(onClose).not.toHaveBeenCalled();
+    expect(await screen.findByRole('dialog')).toBeTruthy();
+
+    // Closing topic clears heldOrder.
+    rerenderMenu({ topic: null });
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+});
