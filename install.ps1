@@ -379,17 +379,17 @@ function Invoke-NativeCommand {
         try {
             $drainOut = $proc.StandardOutput.BaseStream.CopyToAsync([System.IO.Stream]::Null)
             $drainErr = $proc.StandardError.BaseStream.CopyToAsync([System.IO.Stream]::Null)
-            $sw = [System.Diagnostics.Stopwatch]::StartNew()
-            $nextTick = $interval
-            $noticed = $false
+            $sw = if ($script:InstallHeartbeatSw) { $script:InstallHeartbeatSw } else { [System.Diagnostics.Stopwatch]::StartNew() }
+            $nextTick = if ($null -ne $script:InstallHeartbeatNextTick) { $script:InstallHeartbeatNextTick } else { $interval }
             while (-not $proc.WaitForExit(1000)) {
                 $elapsed = [int][Math]::Floor($sw.Elapsed.TotalSeconds)
                 if ($elapsed -ge $nextTick) {
                     Write-Info "Still installing... ($(Format-InstallElapsed $elapsed))"
                     while ($nextTick -le $elapsed) { $nextTick += $interval }
+                    if ($script:InstallHeartbeatSw) { $script:InstallHeartbeatNextTick = $nextTick }
                 }
-                if (-not $noticed -and $elapsed -ge $slowAfter) {
-                    $noticed = $true
+                if (-not $script:SlowNoticeShown -and $elapsed -ge $slowAfter) {
+                    $script:SlowNoticeShown = $true
                     Write-Warning "This is taking longer than usual. If your network is slow or blocked, you can keep waiting, or press Ctrl+C and run the installer again."
                     Write-InstallNetworkAdvice
                 }
@@ -397,8 +397,10 @@ function Invoke-NativeCommand {
             $proc.WaitForExit()
             $null = $drainOut.Wait(2000)
             $null = $drainErr.Wait(2000)
+            $global:LASTEXITCODE = $proc.ExitCode
             return @{ Success = ($proc.ExitCode -eq 0); ExitCode = $proc.ExitCode; Stdout = ""; Stderr = ""; Output = "" }
         } finally {
+            if (-not $proc.HasExited) { try { $proc.Kill() } catch {} }
             $proc.Dispose()
         }
     }
@@ -607,7 +609,6 @@ function Invoke-UvToolInstallAttempt {
         if (Test-WindowsOnArm) {
             $pythonArguments = @("--python", "cpython-3.12-windows-x86_64-none")
         }
-        Write-Info "Downloading and installing Avibe. This can take a few minutes."
         try {
             $result = Invoke-NativeCommand -FilePath "uv" -Arguments (@("tool", "install") + $pythonArguments + $Arguments) -Heartbeat
         } finally {
@@ -980,7 +981,7 @@ if __name__ == "__main__":
         return Invoke-NativeCommand -FilePath "uv" -Arguments @(
             "run", "--no-project", "--isolated", "--python", $python,
             "python", "-I", $helperPath, $PackageSpec, $Destination
-        )
+        ) -Heartbeat
     } finally {
         Pop-Location
         if ($PythonInstallMirror) { Remove-Item Env:UV_PYTHON_INSTALL_MIRROR -ErrorAction SilentlyContinue }
@@ -995,17 +996,26 @@ function Install-Vibe {
         Write-Info "This uv downloads Python from GitHub; using Astral's CDN for any Python download instead"
     }
 
-    $failure = Install-VibeFromSources -PythonInstallMirror $pythonInstallMirror
-    if (-not $failure) {
-        return
-    }
-    # Preserve the older uv Python-CDN retry without changing the package source.
-    if ($pythonInstallMirror) {
-        Write-Info "Retrying without Astral's CDN for the Python download..."
-        $failure = Install-VibeFromSources
+    Write-Info "Downloading and installing Avibe. This can take a few minutes."
+    $script:InstallHeartbeatSw = [System.Diagnostics.Stopwatch]::StartNew()
+    $script:InstallHeartbeatNextTick = $null
+    $script:SlowNoticeShown = $false
+    try {
+        $failure = Install-VibeFromSources -PythonInstallMirror $pythonInstallMirror
         if (-not $failure) {
             return
         }
+        # Preserve the older uv Python-CDN retry without changing the package source.
+        if ($pythonInstallMirror) {
+            Write-Info "Retrying without Astral's CDN for the Python download..."
+            $failure = Install-VibeFromSources
+            if (-not $failure) {
+                return
+            }
+        }
+    } finally {
+        $script:InstallHeartbeatSw = $null
+        $script:InstallHeartbeatNextTick = $null
     }
 
     Write-InstallNetworkAdvice

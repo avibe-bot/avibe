@@ -570,7 +570,7 @@ start_install_heartbeat() {
 
 stop_install_heartbeat() {
     [ -n "${AVIBE_HEARTBEAT_PID:-}" ] || return 0
-    kill "$AVIBE_HEARTBEAT_PID" 2>/dev/null || true
+    kill -9 "$AVIBE_HEARTBEAT_PID" 2>/dev/null || true
     wait "$AVIBE_HEARTBEAT_PID" 2>/dev/null || true
     AVIBE_HEARTBEAT_PID=""
 }
@@ -637,17 +637,9 @@ uv_tool_install() {
     fi
 
     # Suppress package-manager progress only, not activation/retention diagnostics.
-    info "Downloading and installing Avibe. This can take a few minutes."
-    start_install_heartbeat
-    local uv_status=0
     if env ${UV_INSTALL_PYTHON_MIRROR:+"UV_PYTHON_INSTALL_MIRROR=$UV_INSTALL_PYTHON_MIRROR"} \
         UV_TOOL_DIR="$generation_tools" UV_TOOL_BIN_DIR="$generation_bin" uv tool install "$@" --python '>=3.10' --quiet; then
-        uv_status=0
-    else
-        uv_status=$?
-    fi
-    stop_install_heartbeat
-    if [ "$uv_status" -eq 0 ]; then
+        stop_install_heartbeat
         info "Finishing the installation..."
         VIBE_CANDIDATE_BIN_PATH="$generation_bin/vibe"
         if [ ! -x "$VIBE_CANDIDATE_BIN_PATH" ]; then
@@ -1085,7 +1077,11 @@ install_vibe() {
         info "This uv downloads Python from GitHub; using Astral's CDN for any Python download instead"
     fi
 
+    info "Downloading and installing Avibe. This can take a few minutes."
+    if declare -F start_install_heartbeat >/dev/null; then start_install_heartbeat; fi
+
     if install_vibe_from_sources "$install_package_spec"; then
+        if declare -F stop_install_heartbeat >/dev/null; then stop_install_heartbeat; fi
         return 0
     fi
     # The mirror replaces uv's GitHub source instead of adding one, so when no
@@ -1094,10 +1090,12 @@ install_vibe() {
         UV_INSTALL_PYTHON_MIRROR=""
         info "Retrying without Astral's CDN for the Python download..."
         if install_vibe_from_sources "$install_package_spec"; then
+            if declare -F stop_install_heartbeat >/dev/null; then stop_install_heartbeat; fi
             return 0
         fi
     fi
 
+    if declare -F stop_install_heartbeat >/dev/null; then stop_install_heartbeat; fi
     warn "If PyPI or its dependency downloads are unreachable (including in mainland China), set HTTPS_PROXY to your HTTPS proxy before retrying."
     warn "Example (replace the address with your proxy): export HTTPS_PROXY=http://127.0.0.1:7890"
     warn "Or explicitly choose an index you trust: export UV_DEFAULT_INDEX=https://your-trusted-index.example/simple"

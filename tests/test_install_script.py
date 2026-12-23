@@ -1925,7 +1925,7 @@ def test_install_script_ignores_arch_tokens_in_uv_path_prefix(tmp_path):
 
 
 def test_install_script_heartbeat_slow_notice_and_ctrlc_silence(tmp_path):
-    """Verify 30s heartbeat, 5-min notice, finish banner, and silence after Ctrl+C."""
+    """Verify heartbeat across prepare/CDN retry, one-time 5-min notice, finish banner, and Ctrl+C."""
     import signal
     import time
 
@@ -1934,6 +1934,7 @@ def test_install_script_heartbeat_slow_notice_and_ctrlc_silence(tmp_path):
     path_dir = tmp_path / "path-bin"
     path_dir.mkdir()
     uv_log = tmp_path / "uv.log"
+    attempt_file = tmp_path / "attempt.count"
     _write_fake_uname(path_dir / "uname")
     _write_fake_sysctl(path_dir / "sysctl", arm64=True)
     _write_executable(
@@ -1943,18 +1944,34 @@ def test_install_script_heartbeat_slow_notice_and_ctrlc_silence(tmp_path):
         echo "v22.23.4"
         """,
     )
-    # Part 1: slow-but-succeeding install emits exact banners, heartbeat, one-time
-    # slow notice + network advice, and "Finishing the installation...".
+    # Part 1: uv 0.10.7 triggers CDN mirror + retry. First attempt is slow during
+    # prepare (uv run) and fails in uv tool install after the slow notice; retry
+    # succeeds after another slow step without repeating the notice or printing "Killed".
     _write_executable(
         path_dir / "uv",
         f"""\
         #!/usr/bin/env bash
-        if [ "${{1:-}}" = "--version" ]; then echo "uv 0.10.12"; exit 0; fi
+        if [ "${{1:-}}" = "--version" ]; then echo "uv 0.10.7"; exit 0; fi
+        if [ "${{1:-}}" = "run" ]; then
+            sleep 1.2
+            printf '%s\\n' "git+https://example.invalid/avibe.git" > package-spec
+            : > constraints-path
+            echo "run:$PWD" >> "{uv_log}"
+            exit 0
+        fi
         if [ "${{1:-}}" = "tool" ] && [ "${{2:-}}" = "install" ]; then
             for arg in "$@"; do
                 if [ "$arg" = "--show-settings" ]; then exit 0; fi
             done
-            sleep 2.4
+            count=0
+            [ -f "{attempt_file}" ] && count="$(cat "{attempt_file}")"
+            count=$((count + 1))
+            printf '%s' "$count" > "{attempt_file}"
+            sleep 1.4
+            if [ "$count" -eq 1 ]; then
+                echo "simulated transient failure" >&2
+                exit 1
+            fi
             mkdir -p "$UV_TOOL_BIN_DIR" "$UV_TOOL_DIR/avibe-os"
             cat > "$UV_TOOL_BIN_DIR/vibe" <<'VIBE'
 #!/usr/bin/env bash
@@ -1963,7 +1980,7 @@ if [ "${{1:-}}" = "--help" ]; then echo "usage: vibe"; exit 0; fi
 exit 0
 VIBE
             chmod +x "$UV_TOOL_BIN_DIR/vibe"
-            echo "$UV_TOOL_BIN_DIR" >> "{uv_log}"
+            echo "install:$UV_TOOL_BIN_DIR" >> "{uv_log}"
             exit 0
         fi
         exit 0
@@ -2000,11 +2017,13 @@ VIBE
         "you can keep waiting, or press Ctrl+C and run the installer again."
     )
     finish_msg = "Finishing the installation..."
-    assert start_msg in out
+    assert out.count(start_msg) == 1
+    assert "Retrying without Astral's CDN for the Python download..." in out
     assert "Still installing... (1 s)" in out
     assert out.count(slow_msg) == 1
     assert "export HTTPS_PROXY=" in out and "export UV_DEFAULT_INDEX=" in out
     assert finish_msg in out
+    assert "Killed" not in out
     assert out.index(start_msg) < out.index("Still installing... (1 s)") < out.index(slow_msg) < out.index(finish_msg)
 
     # Part 2: Ctrl+C stops heartbeat cleanly — zero further "Still installing" lines.
@@ -2013,10 +2032,7 @@ VIBE
         """\
         #!/usr/bin/env bash
         if [ "${1:-}" = "--version" ]; then echo "uv 0.10.12"; exit 0; fi
-        if [ "${1:-}" = "tool" ] && [ "${2:-}" = "install" ]; then
-            for arg in "$@"; do
-                if [ "$arg" = "--show-settings" ]; then exit 0; fi
-            done
+        if [ "${1:-}" = "run" ]; then
             exec sleep 30
         fi
         exit 0
