@@ -1077,7 +1077,7 @@ export const VersionBadge: React.FC<{
     void checkVersion(true);
   };
   const manager = capabilities.can_manage_instance;
-  const hostInstallActive = Boolean(hostInstall) && !followTimedOut;
+  const hostInstallActive = Boolean(hostInstall) && !followTimedOut && !cutStoppedId;
   const settingsBusy = savingPrereleases || savingAutoUpdate || checking || upgrading || restarting
     || followingInstall || hostInstallActive || Boolean(followedControlId) || serviceMigrating;
   const panelActions: UpdatePanelActions = { close: () => setIsPopupOpen(false), settingsBusy };
