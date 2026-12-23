@@ -79,7 +79,9 @@ const reviseLatest = params.get('reviseLatest') === '1';
 const themeParam = params.get('theme') === 'dark' ? 'dark' : 'light';
 const langParam = params.get('lang');
 const sessionTitleParam = params.get('sessionTitle');
-if (langParam) void i18n.changeLanguage(langParam);
+const botNameParam = params.get('botName');
+const botEmojiParam = params.get('botEmoji') ?? '⛵';
+document.documentElement.dataset.theme = themeParam;
 if (themeParam === 'dark') document.documentElement.classList.add('dark');
 else document.documentElement.classList.remove('dark');
 
@@ -147,28 +149,45 @@ const secondHistory = conversation(Math.min(count, 120)).map((message, index) =>
 }));
 const secondTail = secondHistory.slice(-PAGE);
 const latest = (() => { let i = history.length - 1 - cardLag; while (i > 0 && history[i].author !== 'agent') i -= 1; return history[Math.max(0, i)]; })();
-const fixtures = chatFixtures({
-  session: { id: LAB_SESSION_ID, title: sessionTitleParam ?? 'Scroll lab' },
-  extra: (inbox || entryInbox) ? {
-    projects: demoProjects,
-    inboxSessions: [{
+const labBot = botNameParam
+  ? {
+      handle: 'lab-bot',
+      display_name: botNameParam,
+      role: langParam === 'en' ? 'Release partner' : '发版协作者',
       session_id: LAB_SESSION_ID,
-      scope_id: latest.scope_id,
-      project_id: 'proj_avibe',
-      project_name: 'avibe',
-      title: 'Scroll lab',
-      last_activity_at: latest.created_at,
-      last_message_author: latest.author === 'agent' ? 'agent' : 'user',
-      replied: true,
-      preview_text: latest.text,
-      preview_at: latest.created_at,
-      unread_count: viewerMode ? 0 : initialUnreadCount,
-      unread: !viewerMode && initialUnreadCount > 0,
-    }],
-    unreadBySession: !viewerMode && initialUnreadCount > 0 ? { [LAB_SESSION_ID]: initialUnreadCount } : {},
-  } : (!viewerMode && initialUnreadCount > 0 ? {
-    unreadBySession: { [LAB_SESSION_ID]: initialUnreadCount },
-  } : undefined),
+      builtin: false,
+      avatar: { kind: 'emoji' as const, emoji: botEmojiParam, hue: 165 },
+      agent_name: 'vibey',
+      hide_details: false,
+    }
+  : null;
+const fixtures = chatFixtures({
+  session: { id: LAB_SESSION_ID, title: botNameParam ?? sessionTitleParam ?? 'Scroll lab' },
+  extra: {
+    ...(labBot ? { bots: [labBot] } : {}),
+    ...((inbox || entryInbox)
+      ? {
+          projects: demoProjects,
+          inboxSessions: [{
+            session_id: LAB_SESSION_ID,
+            scope_id: latest.scope_id,
+            project_id: 'proj_avibe',
+            project_name: 'avibe',
+            title: botNameParam ?? sessionTitleParam ?? 'Scroll lab',
+            last_activity_at: latest.created_at,
+            last_message_author: latest.author === 'agent' ? 'agent' : 'user',
+            replied: true,
+            preview_text: latest.text,
+            preview_at: latest.created_at,
+            unread_count: viewerMode ? 0 : initialUnreadCount,
+            unread: !viewerMode && initialUnreadCount > 0,
+          }],
+          unreadBySession: !viewerMode && initialUnreadCount > 0 ? { [LAB_SESSION_ID]: initialUnreadCount } : {},
+        }
+      : (!viewerMode && initialUnreadCount > 0
+          ? { unreadBySession: { [LAB_SESSION_ID]: initialUnreadCount } }
+          : {})),
+  },
   messages: tail,
   unreadCount: viewerMode ? 0 : initialUnreadCount,
   firstUnreadMessageId: viewerMode ? null : initialFirstUnreadId,
@@ -541,18 +560,25 @@ const content = (
     <Phone />
   </LiveInboxBridge>
 );
-createRoot(document.getElementById('root')!).render(
-  <div className="h-dvh">
-    <DesignShell
-      fixtures={fixtures}
-      theme={themeParam}
-      route={entryInbox ? '/inbox' : `/chat/${LAB_SESSION_ID}${routeQuery ? `?${routeQuery}` : ''}`}
-    >
-      {reviseSessionInfo ? (
-        <InstanceAuthorizationProvider session={reviseSessionInfo}>{content}</InstanceAuthorizationProvider>
-      ) : (
-        content
-      )}
-    </DesignShell>
-  </div>,
-);
+const mountApp = () => {
+  createRoot(document.getElementById('root')!).render(
+    <div className="h-dvh">
+      <DesignShell
+        fixtures={fixtures}
+        theme={themeParam}
+        route={entryInbox ? '/inbox' : `/chat/${LAB_SESSION_ID}${routeQuery ? `?${routeQuery}` : ''}`}
+      >
+        {reviseSessionInfo ? (
+          <InstanceAuthorizationProvider session={reviseSessionInfo}>{content}</InstanceAuthorizationProvider>
+        ) : (
+          content
+        )}
+      </DesignShell>
+    </div>,
+  );
+};
+if (langParam) {
+  void i18n.changeLanguage(langParam).then(mountApp);
+} else {
+  mountApp();
+}

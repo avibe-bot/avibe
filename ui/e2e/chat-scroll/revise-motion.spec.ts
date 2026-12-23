@@ -52,8 +52,8 @@ async function triggerAndFreezeAnimations<TArg, TRes>(
   return page.evaluate(
     async ({ fnSource, fnArg }) => {
       const existing = new Set(document.getAnimations());
-      const runner = new Function('arg', `return (${fnSource})(arg);`) as (a: TArg) => TRes;
-      const result = runner(fnArg);
+      const runner = new Function('arg', `return (${fnSource})(arg);`) as (a: unknown) => unknown;
+      const result = runner(fnArg) as TRes;
       const collect = () =>
         document
           .getAnimations()
@@ -151,6 +151,29 @@ test.describe('revise-latest motion, working dots, and quick-reply touch guard',
         const washes = Array.from(md.querySelectorAll<HTMLElement>('[data-rewrite-wash]'));
         const composer = document.querySelector<HTMLElement>('[contenteditable="true"]')!;
         const win = window as unknown as { __revStartNode?: Element; __revEndNode?: Element };
+        const visibleBottomOf = (node: HTMLElement): { bottom: number; visible: boolean } => {
+          const r = node.getBoundingClientRect();
+          const cp = getComputedStyle(node).clipPath;
+          const m = /^inset\(([^)]+)\)/.exec(cp);
+          if (!m) return { bottom: r.bottom, visible: r.height > 0.5 };
+          const parts = m[1].trim().split(/\s+/).map((v) => parseFloat(v));
+          const bottomInset =
+            parts.length === 1 ? parts[0] : parts.length === 2 ? parts[0] : parts[2];
+          if (!Number.isFinite(bottomInset)) return { bottom: r.bottom, visible: r.height > 0.5 };
+          const visBottom = r.bottom - bottomInset;
+          return { bottom: visBottom, visible: visBottom > r.top + 0.5 };
+        };
+        const new1Box = visibleBottomOf(md.children[1] as HTMLElement);
+        const new2Box = visibleBottomOf(md.children[2] as HTMLElement);
+        const shellLayer = document.querySelector<HTMLElement>(`[data-rewrite-shell="${id}"]`);
+        const oldShell = shellLayer?.querySelector<HTMLElement>('[data-rewrite-shell-old]') ?? null;
+        const newShellGroup = shellLayer?.querySelector<HTMLElement>('[data-rewrite-shell-new]') ?? null;
+        const capShell = shellLayer?.querySelector<HTMLElement>('[data-rewrite-shell-cap]') ?? null;
+        const oldShellOpacity = oldShell ? parseFloat(getComputedStyle(oldShell).opacity) : 0;
+        const newShellOpacity = newShellGroup ? parseFloat(getComputedStyle(newShellGroup).opacity) : 0;
+        const activeLowerBorderEl =
+          oldShellOpacity > 0.5 ? oldShell : newShellOpacity > 0.5 ? capShell : bubble;
+        const lowerStyle = activeLowerBorderEl ? getComputedStyle(activeLowerBorderEl) : null;
         return {
           childCount: md.children.length,
           sameStartNode: md.children[0] === win.__revStartNode,
@@ -159,12 +182,18 @@ test.describe('revise-latest motion, working dots, and quick-reply touch guard',
           new1Opacity: parseFloat(getComputedStyle(md.children[1]).opacity),
           new2Opacity: parseFloat(getComputedStyle(md.children[2]).opacity),
           endOpacity: parseFloat(getComputedStyle(md.children[3]).opacity),
+          new1VisBottom: new1Box.bottom,
+          new1Visible: new1Box.visible,
+          new2VisBottom: new2Box.bottom,
+          new2Visible: new2Box.visible,
           endTop: md.children[3].getBoundingClientRect().top,
           ghostPresent: ghost !== null,
           ghostAriaHidden: ghost?.getAttribute('aria-hidden') ?? null,
           ghostInert: ghost?.inert ?? false,
           ghostOpacity: ghost ? parseFloat(getComputedStyle(ghost).opacity) : 0,
-          bubbleClipPath: getComputedStyle(bubble).clipPath,
+          lowerBorderWidth: lowerStyle ? parseFloat(lowerStyle.borderBottomWidth) : 0,
+          lowerBorderColor: lowerStyle ? lowerStyle.borderBottomColor : '',
+          lowerBorderRadius: lowerStyle ? parseFloat(lowerStyle.borderBottomLeftRadius) : 0,
           washCount: washes.length,
           washOpacities: washes.map((w) => parseFloat(getComputedStyle(w).opacity)),
           startHasWash: md.children[0].querySelector('[data-rewrite-wash]') !== null,
@@ -178,7 +207,8 @@ test.describe('revise-latest motion, working dots, and quick-reply touch guard',
       }, msgId);
     };
 
-    // t = 0 ms: ghost full, new words hidden (never overlapping), unchanged start/end kept & at pre-swap position, buttons held with place kept.
+    // t = 0 ms: ghost full, new words hidden (never overlapping), unchanged start/end kept & at pre-swap position,
+    // whole old bubble lower border + rounded corners visible, buttons held with place kept.
     const s0 = await sampleAt(0);
     expect(s0.childCount).toBe(4);
     expect(s0.sameStartNode).toBe(true);
@@ -191,7 +221,9 @@ test.describe('revise-latest motion, working dots, and quick-reply touch guard',
     expect(s0.ghostOpacity).toBeGreaterThan(0.95);
     expect(s0.new1Opacity).toBe(0);
     expect(s0.new2Opacity).toBe(0);
-    expect(s0.bubbleClipPath).toContain('inset(');
+    expect(s0.lowerBorderWidth).toBeGreaterThanOrEqual(1);
+    expect(s0.lowerBorderColor).not.toBe('rgba(0, 0, 0, 0)');
+    expect(s0.lowerBorderRadius).toBeGreaterThanOrEqual(12);
     expect(s0.washCount).toBe(2);
     expect(s0.startHasWash).toBe(false);
     expect(s0.endHasWash).toBe(false);
@@ -202,12 +234,23 @@ test.describe('revise-latest motion, working dots, and quick-reply touch guard',
     expect(s0.composerText).toContain('我的草稿');
     expect(s0.composerFocused).toBe(true);
 
-    // t = 45 ms: old ghost is fading out; new words are STILL 0 (two versions never readable over each other).
+    // t = 45 ms: old ghost is fading out; new words are STILL 0; old lower border still whole.
     const s45 = await sampleAt(45);
     expect(s45.ghostOpacity).toBeGreaterThan(0.1);
     expect(s45.ghostOpacity).toBeLessThan(0.99);
     expect(s45.new1Opacity).toBe(0);
     expect(s45.new2Opacity).toBe(0);
+    expect(s45.lowerBorderWidth).toBeGreaterThanOrEqual(1);
+
+    // Check MUST 4 (no text overlap when opacity > 0.1) & MUST 5 (lower border + rounded corners intact) across 95..350 ms.
+    for (const t of [95, 140, 180, 220, 350]) {
+      const st = await sampleAt(t);
+      if (st.new1Opacity > 0.1 && st.new1Visible) expect(st.new1VisBottom).toBeLessThanOrEqual(st.endTop + 0.5);
+      if (st.new2Opacity > 0.1 && st.new2Visible) expect(st.new2VisBottom).toBeLessThanOrEqual(st.endTop + 0.5);
+      expect(st.lowerBorderWidth).toBeGreaterThanOrEqual(1);
+      expect(st.lowerBorderColor).not.toBe('rgba(0, 0, 0, 0)');
+      expect(st.lowerBorderRadius).toBeGreaterThanOrEqual(12);
+    }
 
     // t = 180 ms: ghost is gone (0), new words are fading in, pale mint wash is visible.
     const s180 = await sampleAt(180);
@@ -228,7 +271,7 @@ test.describe('revise-latest motion, working dots, and quick-reply touch guard',
     expect(s3200.washOpacities[0]).toBe(0);
   });
 
-  test('A: live rewrite shrink keeps unchanged start paragraph uncovered and closes smoothly; scrolled up moves nothing', async ({
+  test('A: live rewrite shrink and widen hold whole old outline for first ~90 ms (no L-shape, no word outside bubble); scrolled up moves nothing', async ({
     page,
   }) => {
     await openFixture(page, 'reviseLatest=1');
@@ -253,16 +296,19 @@ test.describe('revise-latest motion, working dots, and quick-reply touch guard',
       ),
     );
 
-    const beforeHeight = await page
+    const beforeBubbleRect = await page
       .locator(`[data-message-id="${msgId}"] [data-message-bubble]`)
-      .evaluate((el) => el.getBoundingClientRect().height);
+      .evaluate((el) => {
+        const r = el.getBoundingClientRect();
+        return { width: r.width, height: r.height, right: r.right };
+      });
 
-    // Shrink bubble & reduce buttons from 3 -> 1.
+    // Shrink bubble (shorter AND narrower!) & reduce buttons from 3 -> 1.
     const frozen = await triggerAndFreezeAnimations(
       page,
       (id: string) => {
         window.__scrollLab.updateRow(id, {
-          text: '开头段保持不变。\n\n精简后的一句话。',
+          text: '开头段保持不变。\n\n精简后。',
           revision: 2,
           revised_at: new Date().toISOString(),
           content: { quick_replies: ['仅剩一项'] },
@@ -272,14 +318,30 @@ test.describe('revise-latest motion, working dots, and quick-reply touch guard',
     );
     expect(frozen.count).toBeGreaterThan(0);
 
-    await seekFrozenAnimations(page, 0);
-    const shrink0 = await page.evaluate((id) => {
+    await seekFrozenAnimations(page, 45);
+    const shrink45 = await page.evaluate((id) => {
       const row = document.querySelector<HTMLElement>(`[data-message-id="${id}"]`)!;
       const bubble = row.querySelector<HTMLElement>('[data-message-bubble]')!;
       const md = bubble.querySelector<HTMLElement>('.vr-markdown')!;
       const ghost = document.querySelector<HTMLElement>(`[data-rewrite-ghost="${id}"]`);
+      const oldShell = document.querySelector<HTMLElement>(`[data-rewrite-shell="${id}"] [data-rewrite-shell-old]`);
+      const newShell = document.querySelector<HTMLElement>(`[data-rewrite-shell="${id}"] [data-rewrite-shell-new]`);
+      const ghostWordMaxRight = ghost
+        ? Math.max(
+            0,
+            ...Array.from(ghost.querySelectorAll<HTMLElement>('.vr-markdown > *')).map(
+              (el) => el.getBoundingClientRect().right,
+            ),
+          )
+        : 0;
       return {
+        afterWidth: bubble.getBoundingClientRect().width,
         afterHeight: bubble.getBoundingClientRect().height,
+        nativeBorderColor: getComputedStyle(bubble).borderColor,
+        oldShellOpacity: oldShell ? parseFloat(getComputedStyle(oldShell).opacity) : 0,
+        oldShellRight: oldShell ? oldShell.getBoundingClientRect().right : 0,
+        newShellOpacity: newShell ? parseFloat(getComputedStyle(newShell).opacity) : 0,
+        ghostWordMaxRight,
         startOpacity: parseFloat(getComputedStyle(md.children[0]).opacity),
         newOpacity: parseFloat(getComputedStyle(md.children[1]).opacity),
         ghostOpacity: ghost ? parseFloat(getComputedStyle(ghost).opacity) : 0,
@@ -287,14 +349,70 @@ test.describe('revise-latest motion, working dots, and quick-reply touch guard',
         btnCount: row.querySelectorAll('[data-quick-replies] button').length,
       };
     }, msgId);
-    expect(shrink0.afterHeight).toBeLessThan(beforeHeight - 10);
-    expect(shrink0.startOpacity).toBe(1);
-    expect(shrink0.newOpacity).toBe(0);
-    expect(shrink0.ghostOpacity).toBeGreaterThan(0.95);
-    expect(shrink0.qrHeld).toBe(true);
-    expect(shrink0.btnCount).toBe(1);
+    expect(shrink45.afterHeight).toBeLessThan(beforeBubbleRect.height - 10);
+    expect(shrink45.afterWidth).toBeLessThan(beforeBubbleRect.width - 10);
+    // MUST 6: first 90 ms shows WHOLE old outline, native border transparent (no L-shape), no word sticks outside!
+    expect(shrink45.nativeBorderColor).toBe('rgba(0, 0, 0, 0)');
+    expect(shrink45.oldShellOpacity).toBeGreaterThan(0.95);
+    expect(shrink45.newShellOpacity).toBe(0);
+    expect(shrink45.ghostWordMaxRight).toBeLessThanOrEqual(shrink45.oldShellRight + 1);
+    expect(shrink45.startOpacity).toBe(1);
+    expect(shrink45.newOpacity).toBe(0);
+    expect(shrink45.ghostOpacity).toBeGreaterThan(0.1);
+    expect(shrink45.qrHeld).toBe(true);
+    expect(shrink45.btnCount).toBe(1);
 
-    // Resume animations and let them finish, then scroll up so the row is still on screen but NOT pinned to tail.
+    // At 120 ms (past clearAt): old outline gone, new outline visible!
+    await seekFrozenAnimations(page, 120);
+    const shrink120 = await page.evaluate((id) => {
+      const oldShell = document.querySelector<HTMLElement>(`[data-rewrite-shell="${id}"] [data-rewrite-shell-old]`);
+      const newShell = document.querySelector<HTMLElement>(`[data-rewrite-shell="${id}"] [data-rewrite-shell-new]`);
+      return {
+        oldShellOpacity: oldShell ? parseFloat(getComputedStyle(oldShell).opacity) : 0,
+        newShellOpacity: newShell ? parseFloat(getComputedStyle(newShell).opacity) : 0,
+      };
+    }, msgId);
+    expect(shrink120.oldShellOpacity).toBe(0);
+    expect(shrink120.newShellOpacity).toBeGreaterThan(0.95);
+
+    // Resume animations and let them finish.
+    await page.evaluate(() => {
+      for (const anim of (window as unknown as { __frozenAnims?: Animation[] }).__frozenAnims ?? []) {
+        anim.play();
+      }
+    });
+    await expect(page.locator(`[data-message-id="${msgId}"] [data-quick-replies-held]`)).toHaveCount(0, {
+      timeout: 2000,
+    });
+
+    // Also test WIDENING (narrow -> wide): at t = 45 ms old narrow outline stays whole while old words fade!
+    await triggerAndFreezeAnimations(
+      page,
+      (id: string) => {
+        window.__scrollLab.updateRow(id, {
+          text: '开头段保持不变。\n\n变宽后的长句子：这一段比之前宽很多，确认前 90 毫秒仍然保持旧轮廓完整不跳宽。',
+          revision: 3,
+          revised_at: new Date().toISOString(),
+          content: { quick_replies: ['仅剩一项'] },
+        });
+      },
+      msgId,
+    );
+    await seekFrozenAnimations(page, 45);
+    const widen45 = await page.evaluate((id) => {
+      const bubble = document.querySelector<HTMLElement>(`[data-message-id="${id}"] [data-message-bubble]`)!;
+      const oldShell = document.querySelector<HTMLElement>(`[data-rewrite-shell="${id}"] [data-rewrite-shell-old]`);
+      return {
+        afterWidth: bubble.getBoundingClientRect().width,
+        oldShellOpacity: oldShell ? parseFloat(getComputedStyle(oldShell).opacity) : 0,
+        oldShellWidth: oldShell ? oldShell.getBoundingClientRect().width : 0,
+        nativeBorderColor: getComputedStyle(bubble).borderColor,
+      };
+    }, msgId);
+    expect(widen45.afterWidth).toBeGreaterThan(widen45.oldShellWidth + 10);
+    expect(widen45.oldShellOpacity).toBeGreaterThan(0.95);
+    expect(widen45.nativeBorderColor).toBe('rgba(0, 0, 0, 0)');
+
     await page.evaluate(() => {
       for (const anim of (window as unknown as { __frozenAnims?: Animation[] }).__frozenAnims ?? []) {
         anim.play();
@@ -316,7 +434,7 @@ test.describe('revise-latest motion, working dots, and quick-reply touch guard',
     await page.evaluate((id) => {
       window.__scrollLab.updateRow(id, {
         text: '开头段保持不变。\n\n上翻状态下改写，画面不动、不淡入、不染色，仅锁按钮。',
-        revision: 3,
+        revision: 4,
         revised_at: new Date().toISOString(),
         content: { quick_replies: ['仅剩一项'] },
       });
@@ -542,6 +660,74 @@ test.describe('revise-latest motion, working dots, and quick-reply touch guard',
     // t = 520 ms: glide has settled cleanly at 0.
     const d520 = await sampleDots(520);
     expect(Math.abs(d520.columnTy)).toBeLessThan(0.5);
+  });
+
+  test('B+A: glide taken over by dots leaving during a swap does not cancel swap wash/fades or shorten hold', async ({
+    page,
+  }) => {
+    await openFixture(page, 'reviseLatest=1');
+    const msgId = await page.evaluate(() => {
+      const row = window.__scrollLab.arrive({
+        author: 'agent',
+        type: 'result',
+        source: 'agent',
+        text: '旧文案一行。',
+        revision: 1,
+        content: { quick_replies: ['确认', '取消'] },
+      });
+      return row.id;
+    });
+    await page.evaluate(() =>
+      Promise.all(
+        document
+          .getAnimations()
+          .filter((a) => a.effect?.getComputedTiming().iterations !== Infinity)
+          .map((a) => a.finished.catch(() => {})),
+      ),
+    );
+    await page.evaluate(() => window.__scrollLab.turn('start'));
+    await expect(page.locator('[data-transcript-working]')).toBeVisible();
+    await page.evaluate(() =>
+      Promise.all(
+        document
+          .getAnimations()
+          .filter((a) => a.effect?.getComputedTiming().iterations !== Infinity)
+          .map((a) => a.finished.catch(() => {})),
+      ),
+    );
+
+    // Live rewrite grows the bubble (starts column glide + wash + button hold).
+    await page.evaluate((id) => {
+      window.__scrollLab.updateRow(id, {
+        text: '改写后的第一段。\n\n改写后的第二段，让气泡明显变高。',
+        revision: 2,
+        revised_at: new Date().toISOString(),
+        content: { quick_replies: ['确认', '取消'] },
+      });
+    }, msgId);
+    await page.waitForTimeout(100);
+
+    // Dots leave 100 ms into the swap (takes over column glide): wash MUST stay alive,
+    // replacing glide MUST NOT be delayed 150 ms, and buttons MUST still be held!
+    await page.evaluate(() => window.__scrollLab.turn('end'));
+    await page.waitForTimeout(60);
+
+    const midState = await page.evaluate((id) => {
+      const row = document.querySelector<HTMLElement>(`[data-message-id="${id}"]`)!;
+      const column = row.parentElement!;
+      const wash = row.querySelector<HTMLElement>('[data-rewrite-wash]');
+      const glideAnim = column.getAnimations().find((a) => a.id === 'transcript-glide');
+      return {
+        qrHeld: row.querySelector('[data-quick-replies]')!.hasAttribute('data-quick-replies-held'),
+        washPresent: wash !== null,
+        washOpacity: wash ? parseFloat(getComputedStyle(wash).opacity) : 0,
+        glideDelay: glideAnim ? Number(glideAnim.effect?.getTiming().delay ?? 0) : 0,
+      };
+    }, msgId);
+    expect(midState.qrHeld).toBe(true);
+    expect(midState.washPresent).toBe(true);
+    expect(midState.washOpacity).toBeGreaterThan(0.5);
+    expect(midState.glideDelay).toBe(0);
   });
 
   test('C: CDP real touch-lift clicks across revision swap or message shift send nothing and do not lock', async ({

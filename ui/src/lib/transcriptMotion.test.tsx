@@ -669,4 +669,80 @@ describe('transcriptMotion clip-path disclosures', () => {
     expect(records.some((r) => r.animation.id === 'transcript-glide')).toBe(false);
     viewOn.unmount();
   });
+
+  it('(P2-2) does not delay glide when working dots leave while a column glide is already running', () => {
+    function DotsDuringGlideHarness({
+      working,
+      replyIds = [],
+      rowTop,
+    }: {
+      working: boolean;
+      replyIds?: string[];
+      rowTop: number;
+    }) {
+      const scrollRef = useRef<HTMLDivElement>(null);
+      const columnRef = useRef<HTMLDivElement>(null);
+      const pinnedRef = useRef(true);
+      const workingRef = useRef<HTMLDivElement>(null);
+      const motion = useTranscriptMotion({
+        scrollRef,
+        columnRef,
+        pinnedRef,
+        sessionId: 's-dots-mid-glide',
+        reviseLatestEnabled: false,
+      });
+      useLayoutEffect(() => {
+        const node = workingRef.current;
+        if (!working || !node) return undefined;
+        return () => motion.depart(node, 'working');
+      }, [working, motion]);
+      useLayoutEffect(() => {
+        const scroller = scrollRef.current;
+        const column = columnRef.current;
+        if (!scroller || !column) return;
+        Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 600 });
+        scroller.getBoundingClientRect = () => rect(0, 600);
+        column.getBoundingClientRect = () => rect(0, 600);
+        const rows = column.querySelectorAll<HTMLElement>('[data-message-id]');
+        rows.forEach((row, index) => {
+          row.getBoundingClientRect = () => rect(rowTop + index * 80, 80);
+        });
+        motion.afterCommit(() => true, false);
+      });
+      return (
+        <div ref={scrollRef}>
+          <div ref={columnRef}>
+            <BeforeCommit onBefore={motion.capture} />
+            <div data-message-id="m0">Previous</div>
+            {replyIds.map((id) => (
+              <div key={id} data-message-id={id}>Reply {id}</div>
+            ))}
+            {working ? (
+              <div ref={workingRef} {...{ [WORKING_ATTRIBUTE]: '' }}>
+                <div {...{ [HEAD_ATTRIBUTE]: '' }}>Bot</div>
+                <div>...</div>
+              </div>
+            ) : null}
+          </div>
+        </div>
+      );
+    }
+
+    const { rerender } = render(<DotsDuringGlideHarness working rowTop={400} />);
+    records.length = 0;
+
+    // 1. A reply arrives while dots are still shown -> column starts gliding up immediately.
+    rerender(<DotsDuringGlideHarness working replyIds={['m1']} rowTop={320} />);
+    const replyGlide = records.find((r) => r.animation.id === 'transcript-glide');
+    expect(replyGlide).toBeDefined();
+    expect(replyGlide!.animation.playState).toBe('running');
+
+    // 2. Turn ends in the next commit while that glide is STILL running: dots leave alone,
+    //    but MUST NOT pause the running glide for 150 ms -> replacing glide starts with delay 0.
+    records.length = 0;
+    rerender(<DotsDuringGlideHarness working={false} replyIds={['m1']} rowTop={376} />);
+    const replacingGlide = records.find((r) => r.animation.id === 'transcript-glide');
+    expect(replacingGlide).toBeDefined();
+    expect(Number(replacingGlide!.options.delay ?? 0)).toBe(0);
+  });
 });

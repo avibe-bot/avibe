@@ -819,7 +819,38 @@ function reconcileBlockKeys(
 function signatureOfReactNode(node: React.ReactNode): string {
   if (node == null || typeof node === 'boolean') return '';
   if (typeof node === 'string' || typeof node === 'number') return JSON.stringify(String(node));
-  if (Array.isArray(node)) return `[${node.map(signatureOfReactNode).join(',')}]`;
+  if (Array.isArray(node)) {
+    const parts: string[] = [];
+    let text: string | null = null;
+    const flush = () => {
+      if (text !== null) parts.push(JSON.stringify(text));
+      text = null;
+    };
+    const visit = (child: React.ReactNode): void => {
+      if (child == null || typeof child === 'boolean') return;
+      if (typeof child === 'string' || typeof child === 'number') {
+        text = (text ?? '') + String(child);
+        return;
+      }
+      if (Array.isArray(child)) {
+        child.forEach(visit);
+        return;
+      }
+      if (
+        React.isValidElement(child) &&
+        child.type === 'mark' &&
+        (child.props as Record<string, unknown>)['data-chat-find-mark'] !== undefined
+      ) {
+        visit((child.props as { children?: React.ReactNode }).children);
+        return;
+      }
+      flush();
+      parts.push(signatureOfReactNode(child));
+    };
+    node.forEach(visit);
+    flush();
+    return parts.join(',');
+  }
   if (React.isValidElement(node)) {
     const props = node.props as Record<string, unknown>;
     // Unwrap find-in-chat `<mark>` wrappers transparently so a rewrite during
@@ -854,13 +885,14 @@ function signatureOfReactNode(node: React.ReactNode): string {
   return '';
 }
 
-function extractTopLevelElements(rendered: React.ReactNode): React.ReactElement[] {
-  if (!React.isValidElement(rendered)) return [];
+function extractTopLevelNodes(rendered: React.ReactNode): React.ReactNode[] {
+  if (rendered == null || typeof rendered === 'boolean') return [];
+  if (!React.isValidElement(rendered)) return [rendered];
   if (rendered.type === React.Fragment) {
-    const out: React.ReactElement[] = [];
+    const out: React.ReactNode[] = [];
     const children = (rendered.props as { children?: React.ReactNode }).children;
     React.Children.forEach(children, (child) => {
-      if (React.isValidElement(child)) out.push(child);
+      if (child != null && typeof child !== 'boolean') out.push(child);
     });
     return out;
   }
@@ -882,7 +914,7 @@ const StableBlocksMarkdown = React.memo(function StableBlocksMarkdown({
   urlTransform: NonNullable<React.ComponentProps<typeof ReactMarkdown>['urlTransform']>;
   keysRef: React.MutableRefObject<readonly string[] | null>;
 }) {
-  const elements = React.useMemo(() => {
+  const nodes = React.useMemo(() => {
     const rendered = ReactMarkdown({
       remarkPlugins,
       rehypePlugins: plugins,
@@ -890,8 +922,13 @@ const StableBlocksMarkdown = React.memo(function StableBlocksMarkdown({
       urlTransform,
       children: text,
     });
-    return extractTopLevelElements(rendered);
+    return extractTopLevelNodes(rendered);
   }, [remarkPlugins, plugins, components, urlTransform, text]);
+
+  const elements = React.useMemo(
+    () => nodes.filter((node): node is React.ReactElement => React.isValidElement(node)),
+    [nodes],
+  );
 
   // First render assigns positional keys with ZERO tree-signature work (most
   // Bot messages are never rewritten). Signatures are computed lazily ONLY when
@@ -933,13 +970,21 @@ const StableBlocksMarkdown = React.memo(function StableBlocksMarkdown({
     keysRef.current = activeKeys;
   }, [activeKeys, keysRef]);
 
-  return (
-    <>
-      {elements.map((el, index) =>
-        React.cloneElement(el, { key: activeKeys[index] ?? `rb-fallback-${index}` }),
-      )}
-    </>
-  );
+  const keyedNodes: React.ReactNode[] = [];
+  let elementIndex = 0;
+  for (const node of nodes) {
+    if (React.isValidElement(node)) {
+      keyedNodes.push(
+        React.cloneElement(node, {
+          key: activeKeys[elementIndex] ?? `rb-fallback-${elementIndex}`,
+        }),
+      );
+      elementIndex += 1;
+    } else {
+      keyedNodes.push(node);
+    }
+  }
+  return <>{keyedNodes}</>;
 });
 
 export type MarkdownProps = {

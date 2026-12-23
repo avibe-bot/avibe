@@ -844,4 +844,159 @@ describe('ChatTranscript revise-latest swap motion & button safety hold (Commit 
     expect(md.children[1]).toBe(p1Before);
     expect((screen.getByTestId('secret-draft-input') as HTMLInputElement).value).toBe('sk-synthetic-draft-123');
   });
+
+  it('(P2-1) Find open + live rewrite of FIRST paragraph preserves filled SecretRequestCard in unchanged END paragraph', () => {
+    const v1 = makeMessage('m1', {
+      text: '第一段旧文案。\n\n请填写关键词对应的密钥 $<OPENAI_KEY> 后继续。',
+      revision: 1,
+    });
+    const view = mountTranscript([v1]);
+    const md = view.container.querySelector('[data-message-id="m1"] .vr-markdown') as HTMLElement;
+    const endBefore = md.children[1];
+    const secretBtn = endBefore.querySelector('button') as HTMLButtonElement;
+    fireEvent.click(secretBtn);
+    const inputBefore = screen.getByTestId('secret-draft-input') as HTMLInputElement;
+    fireEvent.change(inputBefore, { target: { value: 'sk-keep-across-find-rewrite' } });
+
+    // Open Find matching text inside the unchanged end paragraph.
+    act(() => {
+      view.rerenderProps({
+        find: {
+          query: '关键词',
+          activeMatch: { messageId: 'm1', occurrenceInMessage: 0 },
+          matchedMessageIds: new Set(['m1']),
+        },
+      });
+    });
+    expect(md.children[1].querySelectorAll('mark').length).toBeGreaterThanOrEqual(1);
+
+    // Now live-rewrite the FIRST paragraph while Find is STILL open!
+    const v2 = makeMessage('m1', {
+      text: '第一段全新文案。\n\n中间新增段落。\n\n请填写关键词对应的密钥 $<OPENAI_KEY> 后继续。',
+      revision: 2,
+      revised_at: '2026-12-23T05:00:00Z',
+    });
+    view.applyLiveRewrite([v2], 'm1', 2);
+
+    expect(md.children).toHaveLength(3);
+    // Unchanged END paragraph MUST keep exact DOM node, open dialog, and typed secret value!
+    expect(md.children[2]).toBe(endBefore);
+    const inputAfter = screen.getByTestId('secret-draft-input') as HTMLInputElement;
+    expect(inputAfter).toBe(inputBefore);
+    expect(inputAfter.value).toBe('sk-keep-across-find-rewrite');
+  });
+
+  it('(P1) preserves top-level raw HTML blocks (<details> between paragraphs, and a bare <div> message) with switch on', () => {
+    const detailsMsg = makeMessage('m_html_1', {
+      text: '结论如下。\n\n<details><summary>展开</summary>重要数字 42</details>\n\n完。',
+      revision: 1,
+    });
+    const divOnlyMsg = makeMessage('m_html_2', {
+      text: '<div>仅有一段原始标签内容</div>',
+      revision: 1,
+    });
+
+    const viewOn = mountTranscript([detailsMsg, divOnlyMsg], { reviseLatest: true });
+    const row1On = viewOn.container.querySelector('[data-message-id="m_html_1"] .vr-markdown')!;
+    const row2On = viewOn.container.querySelector('[data-message-id="m_html_2"] .vr-markdown')!;
+    expect(row1On.textContent).toContain('结论如下。');
+    expect(row1On.textContent).toContain('重要数字 42');
+    expect(row1On.textContent).toContain('完。');
+    expect(row2On.textContent).toContain('仅有一段原始标签内容');
+    viewOn.unmount();
+
+    const viewOff = mountTranscript([detailsMsg, divOnlyMsg], { reviseLatest: false });
+    const row1Off = viewOff.container.querySelector('[data-message-id="m_html_1"] .vr-markdown')!;
+    const row2Off = viewOff.container.querySelector('[data-message-id="m_html_2"] .vr-markdown')!;
+    expect(row1On.textContent).toBe(row1Off.textContent);
+    expect(row2On.textContent).toBe(row2Off.textContent);
+    viewOff.unmount();
+  });
+
+  it('(P3-1, P3-3, cleanup) strips wash spans from second-rewrite ghosts, avoids table wash outset, skips hidden/off-screen swaps, and cleans up on surface hide or session change', () => {
+    const waapi = installMockWaapi();
+    try {
+      // 1. P3-1: second rewrite within 3 s must NOT clone a static wash span into the ghost.
+      const v1 = makeMessage('m1', { text: '版本一。', revision: 1 });
+      const v2 = makeMessage('m1', { text: '版本二。', revision: 2, revised_at: '2026-12-23T05:00:00Z' });
+      const v3 = makeMessage('m1', { text: '版本三。', revision: 3, revised_at: '2026-12-23T05:00:01Z' });
+      const view = mountTranscript([v1]);
+      view.applyLiveRewrite([v2], 'm1', 2);
+      expect(view.container.querySelectorAll(`[${REWRITE_WASH_ATTRIBUTE}]`)).toHaveLength(1);
+      view.applyLiveRewrite([v3], 'm1', 3);
+      const ghost = view.container.querySelector(`[${REWRITE_GHOST_ATTRIBUTE}="m1"]`)!;
+      expect(ghost).not.toBeNull();
+      expect(ghost.querySelector(`[${REWRITE_WASH_ATTRIBUTE}]`)).toBeNull();
+
+      // 2. Cleanup when surface hides -> removes active ghost & wash immediately.
+      act(() => {
+        view.rerenderProps({ surfaceVisible: false });
+      });
+      expect(view.container.querySelector(`[${REWRITE_GHOST_ATTRIBUTE}]`)).toBeNull();
+      expect(view.container.querySelector(`[${REWRITE_WASH_ATTRIBUTE}]`)).toBeNull();
+
+      // 3. Cleanup when session changes -> removes active ghost & wash immediately.
+      act(() => {
+        view.rerenderProps({ surfaceVisible: true });
+      });
+      const v4 = makeMessage('m1', { text: '版本四。', revision: 4, revised_at: '2026-12-23T05:00:02Z' });
+      view.applyLiveRewrite([v4], 'm1', 4);
+      expect(view.container.querySelector(`[${REWRITE_GHOST_ATTRIBUTE}]`)).not.toBeNull();
+      act(() => {
+        view.rerenderProps({
+          session: {
+            id: 'ses_other',
+            scope_id: 'scope_1',
+            project_id: null,
+            title: '另一会话',
+            agent_id: null,
+            agent_name: 'codex',
+            agent_backend: 'codex',
+            agent_variant: null,
+            model: null,
+            reasoning_effort: null,
+            status: 'active',
+            pinned: false,
+            agent_status: 'idle',
+            workdir: null,
+            native_session_id: null,
+            created_at: '2026-12-23T04:00:00Z',
+            updated_at: '2026-12-23T04:00:00Z',
+            last_active_at: '2026-12-23T04:00:00Z',
+            metadata: {},
+          } as WorkbenchSession,
+          messages: [],
+        });
+      });
+      expect(view.container.querySelector(`[${REWRITE_GHOST_ATTRIBUTE}]`)).toBeNull();
+      expect(view.container.querySelector(`[${REWRITE_WASH_ATTRIBUTE}]`)).toBeNull();
+      view.unmount();
+
+      // 4. Hidden page when rewrite lands -> no swap ghost, no wash.
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+      const viewHidden = mountTranscript([v1]);
+      viewHidden.applyLiveRewrite([v2], 'm1', 2);
+      expect(viewHidden.container.querySelector(`[${REWRITE_GHOST_ATTRIBUTE}]`)).toBeNull();
+      expect(viewHidden.container.querySelector(`[${REWRITE_WASH_ATTRIBUTE}]`)).toBeNull();
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+      viewHidden.unmount();
+
+      // 5. P3-3: table block wash uses inset-0 (no negative outset causing table scrollbars).
+      const tbl1 = makeMessage('m_tbl', { text: '旧表前文案。', revision: 1 });
+      const tbl2 = makeMessage('m_tbl', {
+        text: '| 列一 | 列二 |\n| --- | --- |\n| 值一 | 值二 |',
+        revision: 2,
+        revised_at: '2026-12-23T05:00:00Z',
+      });
+      const viewTbl = mountTranscript([tbl1]);
+      viewTbl.applyLiveRewrite([tbl2], 'm_tbl', 2);
+      const tblWash = viewTbl.container.querySelector(`.vr-table-scroll [${REWRITE_WASH_ATTRIBUTE}]`) as HTMLElement;
+      expect(tblWash).not.toBeNull();
+      expect(tblWash.className).toContain('inset-0');
+      expect(tblWash.className).not.toContain('-inset-x-1.5');
+      viewTbl.unmount();
+    } finally {
+      waapi.restore();
+    }
+  });
 });
