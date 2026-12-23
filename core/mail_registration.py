@@ -11,7 +11,7 @@ import hashlib
 from dataclasses import asdict, replace
 from pathlib import Path
 
-from sqlalchemy import select, tuple_
+from sqlalchemy import select
 
 from config.v2_config import config_file_lock
 from core import mail, mail_checks, mail_holds, mail_state
@@ -226,20 +226,9 @@ class Registration:
         keep = tuple(slot.key_id for slot in (self.current, self.candidate) if slot)
         with self.lane.engine.connect() as conn:
             obsolete = conn.scalar(self._held(self.lane.binding, keep=keep))
+        # A missing file is not consent to discard another pairing's holds.
         if obsolete is not None:
             self._cleanup(self.lane.binding, keep)
-        # A missing file can hide the prior pairing. Only after a confirmed
-        # installation, prune bindings neither slot can open. Use two indexed
-        # ranges, never a DISTINCT scan over all of this pairing's holds.
-        columns = held.c.backend_origin, held.c.local_instance_id
-        here = self.lane.binding.backend_origin, self.lane.binding.local_instance_id
-        for other in (tuple_(*columns) < here, tuple_(*columns) > here):
-            while True:
-                with self.lane.engine.connect() as conn:
-                    row = conn.execute(select(*columns).where(other).limit(1)).first()
-                if not row:
-                    break
-                self._cleanup(Binding(*row))
 
     def _reject(self, *, retired=False, unchanged=True):
         # A prior timed-out PUT may arrive after a later, definitive failure.

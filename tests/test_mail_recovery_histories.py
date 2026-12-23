@@ -173,12 +173,14 @@ _WRITES = [(Registration, "_save", i) for i in range(1, 6)] + [
 ]
 
 
-@pytest.mark.parametrize("seed", range(2 * len(_WRITES)))
+@pytest.mark.parametrize("seed", range(2 * len(_WRITES) + 2))
 async def test_recovery_converges_across_generated_histories(homes, owner, monkeypatch, seed):
     rng = random.Random(10831 + seed)
     store = _hold_after_rotation(homes)
     keys = homes.relay.keys
     shape = ("older", "whole", "missing", "damaged", "foreign")[seed % 5]
+    if seed >= 2 * len(_WRITES):
+        shape = "stranded"
     approved = bool(seed % 2)
     count = 0
     if approved:
@@ -187,12 +189,20 @@ async def test_recovery_converges_across_generated_histories(homes, owner, monke
         homes.tick("Two")
         count = _approve(homes, store)
         assert count >= 2
+    def sealed():
+        with homes.use("Two").engine.connect() as conn:
+            return {row.letter_id: row for row in conn.execute(select(models.mail_held))}
+
+    initial = remaining = sealed()
+    assert initial
     path = identity.mail_key_path()
     original = path.read_bytes()
     name = "Two"
     if shape == "older":
         _backup_and_change_directory(homes)
-    elif shape == "foreign":
+    elif shape in ("foreign", "stranded"):
+        if shape == "stranded":
+            path.unlink()
         name = "Third"
         _pair(homes, name)
     elif shape == "missing":
@@ -207,6 +217,7 @@ async def test_recovery_converges_across_generated_histories(homes, owner, monke
     # Track externally observable losses independently of the local journal.
     # A stale click may fail; it must not report unchanged after a cutover.
     decision = None
+    confirmed = set()
     actions = ["pair", "previous", "off", "on", "lost", "limit", "click", "second", "restart", "fault"]
     rng.shuffle(actions)
     # Bias toward crossing every cut, not merely exercising the happy path
@@ -215,7 +226,21 @@ async def test_recovery_converges_across_generated_histories(homes, owner, monke
     history = []
 
     async def observe():
-        nonlocal decision
+        nonlocal decision, remaining
+        # A hold may go on an answer, on its own expiry, or by a replacement
+        # decision. An unrelated first registration is none of those things.
+        current = sealed()
+        if decision and keys.get(name) and keys[name] != decision[0]:
+            # The directory committed before the cut. Off hides working but
+            # cannot undo that owner's decision or the subsequent cleanup.
+            confirmed.update(remaining)
+        for letter in remaining.keys() - current.keys():
+            old = remaining[letter]
+            expired = old.state == "aging" and old.expires_at <= homes.relay.now.isoformat()
+            assert decision or letter in confirmed or expired or (approved and old.state == "ready"), history
+        if shape == "stranded":
+            assert current == initial, history
+        remaining = current
         view, status = await owner()
         assert status == 200 and view["enabled"] == enabled, history
         if not enabled:
@@ -293,7 +318,10 @@ async def test_recovery_converges_across_generated_histories(homes, owner, monke
     with homes.use("Two").engine.connect() as conn:
         assert not mail_state.approvals_paused(conn)
         for binding, key in conn.execute(select(models.mail_held.c.local_instance_id, models.mail_held.c.recipient_key_id)):
-            assert (binding, key) == (name, saved.current.key_id), history
+            if shape == "stranded":
+                assert binding == "Two" and name == "Third", history
+            else:
+                assert (binding, key) == (name, saved.current.key_id), history
     if readable:
         assert len(homes.received()) == count + 1, history
     if shape == "whole" and not homes.relay.retired.get(name):

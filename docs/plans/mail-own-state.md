@@ -13,6 +13,8 @@ Mailbox is off by default. The exchange already owns registration and withdrawal
 
 `mail.replacement` is a recovery receipt, not a second source of keys. This release understands schema 1 (also the default when absent). It uses known fields and drops additional fields on the next write. An incompatible schema, unknown phase or cause, or malformed receipt supplies no decision. The switch remains available, the exchange reconciles the file with the directory, and a still-needed replacement requires fresh consent. A later release must change the schema if a new field changes authority or recovery semantics.
 
+If the key file is gone when this Avibe is paired with a different instance, letters from the earlier pairing stay sealed. Ordinary registration is not consent to delete them. No status line or question identifies those letters.
+
 A transient fault affecting only the old key throughout the entire proof (five consecutive helper calls in the observed case), while the new key works on both sides, is indistinguishable from loss and can cost an approved letter.
 
 ## Implementation and validation

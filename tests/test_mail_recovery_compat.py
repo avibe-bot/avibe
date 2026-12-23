@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from sqlalchemy import event
+from sqlalchemy import select
 
 from core import mail_state
 from core.mail_exchange import Address, MigrationLockTimeout, State
@@ -12,7 +12,7 @@ from core.mail_exchange_work import ExchangeWork
 from storage import models
 from tests.test_mail_exchange import _hold_after_rotation, homes as homes
 from tests.test_mail_recovery_histories import _pair
-from tests.test_mail_registration import _ask, _backup_and_change_directory, _held, owner as owner
+from tests.test_mail_registration import _ask, _backup_and_change_directory, owner as owner
 from vibe import mail_custody as custody, mail_identity as identity
 
 
@@ -165,31 +165,24 @@ async def test_submission_first_observes_loss_before_the_ordinary_tick(homes, ow
     assert (await owner())[0]["line"] == "key_gone"
 
 
-def test_repair_after_file_loss_prunes_only_when_an_own_slot_is_installed(homes):
+async def test_first_registration_never_discards_an_earlier_pairings_letters(homes, owner):
     _hold_after_rotation(homes)
+    engine = homes.use("Two").engine
+    with engine.connect() as conn:
+        before = conn.execute(select(models.mail_held)).all()
+    assert len(before) == 1 and before[0].local_instance_id == "Two" and before[0].sealed
     identity.mail_key_path().unlink()
     _pair(homes, "Third")
     homes.relay.losses["put"] = "before"
-    assert homes.tick("Two") == State.RETRY and _held(homes)
+    assert homes.tick("Two") == State.RETRY
     homes.relay.advance(130)
-    engine = homes.use("Two").engine
-    statements = []
-
-    def record(conn, cursor, sql, params, *args):
-        if sql.startswith("SELECT mail_held.backend_origin, mail_held.local_instance_id"):
-            statements.append((sql, params))
-
-    event.listen(engine, "before_cursor_execute", record)
-    try:
-        assert homes.tick("Two") == State.READY
-    finally:
-        event.remove(engine, "before_cursor_execute", record)
+    assert homes.tick("Two") == State.READY
     assert identity.read_snapshot().current.key_id == homes.relay.keys["Third"].key_id
-    assert not _held(homes)
+    assert homes.tick("Two", restart=True) == State.READY
+    view, _ = await owner()
+    assert view["line"] is None and not view["seen"] and not view["working"]
     with engine.connect() as conn:
-        plans = [row[3] for sql, params in statements
-                 for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)]
-    assert len(plans) >= 2 and all("SEARCH mail_held" in plan for plan in plans), plans
+        assert conn.execute(select(models.mail_held)).all() == before
 
 
 async def test_missing_helper_during_replacement_is_visible_while_working(homes, owner, monkeypatch):
