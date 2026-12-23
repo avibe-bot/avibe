@@ -139,6 +139,8 @@ pub struct HomeMigrationRecord {
     pub launcher_backup_path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub autostart_was_on: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub desktop_autostart_pending: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub in_progress: Option<InProgressTakeoverJournal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -311,7 +313,25 @@ impl MigrationStore {
             record.original_launcher = Some(original_launcher);
             record.launcher_backup_path = launcher_backup_path;
             record.autostart_was_on = Some(autostart_was_on);
+            record.desktop_autostart_pending = autostart_was_on;
             record.in_progress = None;
+            true
+        })
+    }
+
+    /// Whether `avibe_home` completed take-over with script autostart on and
+    /// still owes Desktop's one-shot Start at Login handoff.
+    pub fn has_pending_desktop_autostart(&self, avibe_home: &Path) -> bool {
+        self.load_for_home(avibe_home).is_some_and(|record| {
+            record.migrated_at.is_some() && record.in_progress.is_none() && record.desktop_autostart_pending
+        })
+    }
+
+    /// Clears the one-shot Desktop Start at Login handoff flag after the attempt
+    /// settles so a later manual toggle-off is never overruled.
+    pub fn clear_desktop_autostart_pending(&self, avibe_home: &Path) -> bool {
+        self.try_update_home(avibe_home, |record| {
+            record.desktop_autostart_pending = false;
             true
         })
     }
@@ -4189,6 +4209,35 @@ mod tests {
         assert!(rec_b.migrated_at.is_some());
         assert!(rec_b.in_progress.is_none());
         assert_eq!(rec_b.autostart_was_on, Some(true));
+        assert!(rec_b.desktop_autostart_pending);
+        assert!(store.has_pending_desktop_autostart(&home_b));
+        assert!(store.clear_desktop_autostart_pending(&home_b));
+        assert!(!store.has_pending_desktop_autostart(&home_b));
+        assert!(
+            !fs::read_to_string(store.path())
+                .unwrap()
+                .contains("desktop_autostart_pending"),
+            "cleared flag must be omitted on disk to preserve the released v1 JSON shape"
+        );
+
+        // Released v1 record lacking `desktop_autostart_pending` loads as false without rewriting.
+        assert!(store.record_completed(&home_a, PathBuf::from("/usr/local/bin/vibe"), None, false));
+        assert!(!store.has_pending_desktop_autostart(&home_a));
+        let key_a = home_key(&home_a).unwrap();
+        let legacy_json = serde_json::json!({
+            "schema_version": 1,
+            "homes": {
+                key_a: {
+                    "offer_dismissed": true,
+                    "migrated_at": "2026-12-20T00:00:00Z",
+                    "autostart_was_on": true
+                }
+            }
+        })
+        .to_string();
+        fs::write(store.path(), &legacy_json).unwrap();
+        assert!(!store.has_pending_desktop_autostart(&home_a));
+        assert_eq!(fs::read_to_string(store.path()).unwrap(), legacy_json);
 
         // Newer schema file must never be overwritten.
         let newer_json = r#"{"schema_version": 99, "homes": {"/x": {"future": true}}}"#;
@@ -4256,6 +4305,7 @@ mod tests {
         assert!(!ops.fence_restored.load(Ordering::SeqCst));
         assert!(!store.should_prompt_for_home(&home));
         assert!(store.load_pending_journals().is_empty());
+        assert!(store.has_pending_desktop_autostart(&home));
 
         let serialized = serde_json::to_string(&outcome).unwrap();
         assert!(!serialized.contains("/Users/test"));
@@ -4689,6 +4739,7 @@ mod tests {
         );
         assert_eq!(ops_mine.events(), vec!["publish_pointer", "verify_trampoline"]);
         assert!(store.load_for_home(&home).unwrap().migrated_at.is_some());
+        assert!(store.has_pending_desktop_autostart(&home));
 
         // Case (a-mismatch): Journal from a PREVIOUS release (different attempted_runtime_id) -> RollbackIncomplete, NO stop!
         let home2 = root.path().join(".avibe-prev");

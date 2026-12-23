@@ -120,7 +120,7 @@ def test_evaluate_r1a_script_accept_passes_and_fails_closed():
         expected_runtime_id=rid,
         version_payload={"managed_by": "desktop", "current": "3.2.15rc8"},
         expected_version="3.2.15rc8",
-        home_record={"migrated_at": "2026-12-21T00:00:07Z", "in_progress": None},
+        home_record={"migrated_at": "2026-12-21T00:00:07Z", "in_progress": None, "autostart_was_on": True},
         trampoline_version_ok=True,
         trampoline_stop_summary={
             "plain_refused_code": True,
@@ -132,14 +132,39 @@ def test_evaluate_r1a_script_accept_passes_and_fails_closed():
         settings_managed_visible=True,
         settings_offer_action_absent=True,
         relaunch_ask_absent=True,
+        cli_autostart_enabled_before=True,
+        login_agent_state={
+            "old_plist_absent": True,
+            "old_agent_unloaded": True,
+            "desktop_plist_present": True,
+            "desktop_plist_valid": True,
+        },
     )
     ok = rc8.evaluate_r1a_script_accept(**base_kw)
     assert ok["toast_seen"] is True
+    assert ok["autostart_was_on_recorded"] is True
+    assert ok["desktop_autostart_pending_cleared"] is True
     assert ok["failures"] == []
 
-    with pytest.raises(attach.AttachAssertionError) as exc:
-        rc8.evaluate_r1a_script_accept(**{**base_kw, "toast_seen": False})
-    assert exc.value.reason == "r1a_completion_toast_not_observed"
+    for override, expected_reason in (
+        ({"toast_seen": False}, "r1a_completion_toast_not_observed"),
+        ({"cli_autostart_enabled_before": False}, "r1a_cli_autostart_not_enabled_before"),
+        (
+            {"home_record": {"migrated_at": "2026-12-21T00:00:07Z", "in_progress": None, "autostart_was_on": True, "desktop_autostart_pending": True}},
+            "r1a_autostart_handoff_state_invalid",
+        ),
+        (
+            {"login_agent_state": {"old_plist_absent": False, "old_agent_unloaded": True, "desktop_plist_present": True, "desktop_plist_valid": True}},
+            "r1a_old_login_agent_still_present",
+        ),
+        (
+            {"login_agent_state": {"old_plist_absent": True, "old_agent_unloaded": True, "desktop_plist_present": False, "desktop_plist_valid": False}},
+            "r1a_desktop_login_agent_missing_or_invalid",
+        ),
+    ):
+        with pytest.raises(attach.AttachAssertionError) as exc:
+            rc8.evaluate_r1a_script_accept(**{**base_kw, **override})
+        assert exc.value.reason == expected_reason
 
 
 def test_evaluate_r1b_decline_and_settings_passes_and_fails_closed():
@@ -1638,6 +1663,23 @@ def _stub_r1a_runtime(monkeypatch, tmp_path, calls, r7):
         (rc8, "_contains_label", False),
         (rc8, "_wait_bundled_ready", None),
         (rc8, "_wait_for_workbench_ax", None),
+        (rc8, "_bootout_gui_agent", None),
+        (rc8, "_enable_isolated_cli_autostart", True),
+        (
+            rc8,
+            "_inspect_r1a_login_agents",
+            lambda: {
+                "old_plist_absent": True,
+                "old_agent_unloaded": True,
+                "desktop_plist_present": True,
+                "desktop_plist_valid": True,
+            },
+        ),
+        (
+            rc8,
+            "_verify_desktop_login_agent_launch",
+            lambda: {"bootstrapped": True, "app_started": True, "runtime_ready": True},
+        ),
         (rc8, "evaluate_r1a_script_accept", lambda: {"failures": []}),
     ):
         monkeypatch.setattr(module, name, note(name, result))
@@ -1726,6 +1768,72 @@ def test_run_rc8_proof_does_not_run_r7_for_a_pre_fix_tag(monkeypatch, tmp_path):
     assert r7["id"] == "R7" and r7["status"] == "not_run"
     assert evidence.data["verdicts"]["r7_old_install_uninstall_after_takeover"] == "not_run"
     assert "| R7 | NOT_RUN |" in evidence.data["rc8_proof_markdown"]
+
+
+def test_inspect_and_launch_desktop_login_agent_checks_plist_and_cleans_up_gui_job(monkeypatch, tmp_path):
+    import plistlib
+    from types import SimpleNamespace
+
+    home = tmp_path / "h"
+    agents = home / "Library" / "LaunchAgents"
+    agents.mkdir(parents=True)
+    binary = tmp_path / "Avibe.app" / "Contents" / "MacOS" / "avibe-desktop"
+    binary.parent.mkdir(parents=True)
+    binary.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    desktop_plist = agents / "Avibe.plist"
+    with desktop_plist.open("wb") as handle:
+        plistlib.dump(
+            {"Label": "Avibe", "RunAtLoad": True, "ProgramArguments": [str(binary.resolve())]},
+            handle,
+        )
+
+    launchctl_calls: list[list[str]] = []
+
+    def fake_run(cmd, **_kwargs):
+        launchctl_calls.append(list(cmd))
+        if cmd[:2] == ["/bin/launchctl", "print"] and cmd[2].endswith("/bot.avibe.autostart"):
+            return SimpleNamespace(returncode=113, stdout=b"")
+        if cmd[:2] == ["/bin/launchctl", "print"] and cmd[2].endswith("/Avibe"):
+            return SimpleNamespace(returncode=0, stdout=b"gui/501/Avibe = {\n\tpid = 8123\n}\n")
+        return SimpleNamespace(returncode=0, stdout=b"")
+
+    monkeypatch.setattr(rc8.subprocess, "run", fake_run)
+    state = rc8._inspect_r1a_login_agents(home, binary)
+    assert state == {
+        "old_plist_absent": True,
+        "old_agent_unloaded": True,
+        "desktop_plist_present": True,
+        "desktop_plist_valid": True,
+    }
+
+    rid = "c" * 64
+    stopped: list[bool] = []
+    monkeypatch.setattr(rc8, "_probe_ready_status", lambda: (200, {"ready": True, "desktop_runtime_id": rid}))
+    monkeypatch.setattr(rc8.intel_smoke, "stop_bundled_runtime", lambda *_a, **_k: stopped.append(True))
+    monkeypatch.setattr(rc8.intel_smoke, "wait_for", lambda *_a, **_k: None)
+    monkeypatch.setattr(rc8.time, "sleep", lambda _s: None)
+
+    launch = rc8._verify_desktop_login_agent_launch(
+        home=home,
+        manifest={"archive_sha256": rid},
+        desktop_env={"HOME": str(home), "AVIBE_HOME": str(home / ".avibe")},
+        case_root=tmp_path,
+        runtime_id=rid,
+        timeout=5.0,
+    )
+    assert launch == {"bootstrapped": True, "app_started": True, "runtime_ready": True}
+    assert stopped == [True]
+    # Must bootout both before bootstrap and during cleanup so gui/<uid> stays clean.
+    bootouts = [cmd for cmd in launchctl_calls if cmd[:2] == ["/bin/launchctl", "bootout"]]
+    assert len(bootouts) == 2
+    bootstraps = [cmd for cmd in launchctl_calls if cmd[:2] == ["/bin/launchctl", "bootstrap"]]
+    assert len(bootstraps) == 1
+    with Path(bootstraps[0][3]).open("rb") as handle:
+        boot_plist = plistlib.load(handle)
+    assert boot_plist["Label"] == "Avibe"
+    assert boot_plist["ProgramArguments"] == [str(binary.resolve())]
+    assert boot_plist["EnvironmentVariables"]["AVIBE_HOME"] == str(home / ".avibe")
 
 
 def test_r7_expects_the_lines_the_installer_prints():

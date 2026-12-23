@@ -200,6 +200,91 @@ pub(crate) async fn recover_pending_journal_for_current_home(app: &AppHandle) ->
     run_pending_journal_recovery(app, true).await
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartAtLoginHandoffOutcome {
+    Enabled,
+    Refused,
+    SkippedEphemeralPath,
+}
+
+impl StartAtLoginHandoffOutcome {
+    const fn as_code(self) -> &'static str {
+        match self {
+            Self::Enabled => "enabled",
+            Self::Refused => "refused",
+            Self::SkippedEphemeralPath => "skipped_ephemeral_path",
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_ephemeral_macos_app_path(path: &Path) -> bool {
+    path.starts_with("/Volumes")
+        || path
+            .components()
+            .any(|component| component == std::path::Component::Normal(std::ffi::OsStr::new("AppTranslocation")))
+}
+
+fn running_from_ephemeral_macos_path() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(exe) = std::env::current_exe() else {
+            return true;
+        };
+        let resolved = std::fs::canonicalize(&exe).unwrap_or_else(|_| exe.clone());
+        is_ephemeral_macos_app_path(&exe) || is_ephemeral_macos_app_path(&resolved)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// Completes the one-shot Desktop Start at Login handoff for `home` iff `home`
+/// finished take-over with script autostart on and has not yet settled this step.
+fn reconcile_pending_desktop_autostart(
+    store: &MigrationStore,
+    home: &Path,
+    diagnostics: &avibe_runtime_host::BootstrapLog,
+    ephemeral_path: bool,
+    enable_login: impl FnOnce() -> bool,
+) -> Option<StartAtLoginHandoffOutcome> {
+    if !store.has_pending_desktop_autostart(home) {
+        return None;
+    }
+    let (outcome, cleared) = if ephemeral_path {
+        (StartAtLoginHandoffOutcome::SkippedEphemeralPath, false)
+    } else {
+        let outcome = if enable_login() {
+            StartAtLoginHandoffOutcome::Enabled
+        } else {
+            StartAtLoginHandoffOutcome::Refused
+        };
+        (outcome, store.clear_desktop_autostart_pending(home))
+    };
+    diagnostics.record(
+        "migration.start_at_login",
+        &[("outcome", outcome.as_code().into()), ("cleared", cleared.to_string())],
+    );
+    Some(outcome)
+}
+
+fn complete_pending_desktop_autostart(app: &AppHandle, home: &Path) {
+    let Some(controller) = app.try_state::<MigrationController>() else {
+        return;
+    };
+    let Some(shell) = app.try_state::<Shell>() else {
+        return;
+    };
+    reconcile_pending_desktop_autostart(
+        &controller.store,
+        home,
+        &shell.diagnostics,
+        running_from_ephemeral_macos_path(),
+        || crate::enable_start_at_login_for_takeover(app),
+    );
+}
+
 async fn run_pending_journal_recovery(app: &AppHandle, current_home_only: bool) -> StartupRecoveryResult {
     if !is_takeover_supported_platform() {
         return StartupRecoveryResult::NonePending;
@@ -220,6 +305,9 @@ async fn run_pending_journal_recovery(app: &AppHandle, current_home_only: bool) 
         .filter(|(home, _)| !current_home_only || current_home.as_deref() == Some(home.as_path()))
         .collect();
     if pending.is_empty() {
+        if let Some(ref home) = current_home {
+            complete_pending_desktop_autostart(app, home);
+        }
         return StartupRecoveryResult::NonePending;
     }
     let current_home_has_pending = current_home
@@ -279,8 +367,14 @@ async fn run_pending_journal_recovery(app: &AppHandle, current_home_only: bool) 
         // a live service is running. Release any temporary startup-recovery
         // external fence so bootstrap adopts the live service cleanly.
         let _ = host.take_external_fence_for_takeover();
+        if let Some(ref home) = current_home {
+            complete_pending_desktop_autostart(app, home);
+        }
         StartupRecoveryResult::Recovered
     } else {
+        if let Some(ref home) = current_home {
+            complete_pending_desktop_autostart(app, home);
+        }
         StartupRecoveryResult::NonePending
     }
 }
@@ -527,6 +621,11 @@ pub(crate) async fn desktop_migration_start(window: Webview, app: AppHandle) -> 
         .await;
 
     let was_navigated = navigated.load(Ordering::SeqCst);
+    if matches!(outcome, TakeoverOutcome::Succeeded { .. }) {
+        if let Some(ref home) = bound_home {
+            complete_pending_desktop_autostart(&app, home);
+        }
+    }
     // L3: `failed_restored` counts as answered (its copy points to Settings ›
     // General), so mark the first-open offer dismissed and never auto-prompt again.
     if matches!(outcome, TakeoverOutcome::FailedRestored { .. }) {
@@ -875,5 +974,148 @@ mod tests {
                 "presence={presence:?} pointer_valid={pointer_valid}"
             );
         }
+    }
+
+    #[test]
+    fn desktop_autostart_handoff_runs_once_for_completed_autostart_on_and_never_overrules_manual_off() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home_on = dir.path().join("home-on");
+        let home_off = dir.path().join("home-off");
+        let home_rb = dir.path().join("home-rb");
+        let home_none = dir.path().join("home-none");
+        for h in [&home_on, &home_off, &home_rb, &home_none] {
+            std::fs::create_dir_all(h).expect("home dir");
+        }
+        let store_path = dir.path().join("desktop-migration.json");
+        let log_path = dir.path().join("bootstrap.log");
+        let store = MigrationStore::new(store_path.clone());
+        let log = avibe_runtime_host::BootstrapLog::at(log_path.clone());
+        let launcher = dir.path().join("vibe");
+
+        // Fresh home with no state file: no-op and never creates desktop-migration.json.
+        let calls = AtomicUsize::new(0);
+        assert_eq!(
+            reconcile_pending_desktop_autostart(&store, &home_none, &log, false, || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                true
+            }),
+            None
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(!store_path.exists());
+
+        // Rolled-back take-over: untouched.
+        assert!(store.begin_in_progress(&home_rb, launcher.clone(), true, None, None));
+        assert!(store.record_rolled_back(&home_rb));
+        assert_eq!(
+            reconcile_pending_desktop_autostart(&store, &home_rb, &log, false, || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                true
+            }),
+            None
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // Completed take-over with script autostart OFF: stays off.
+        assert!(store.record_completed(&home_off, launcher.clone(), None, false));
+        assert_eq!(
+            reconcile_pending_desktop_autostart(&store, &home_off, &log, false, || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                true
+            }),
+            None
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // Completed take-over with script autostart ON (including crash before this step):
+        // enabled ONCE, flag cleared, diagnostics recorded.
+        assert!(store.record_completed(&home_on, launcher.clone(), None, true));
+        assert!(store.has_pending_desktop_autostart(&home_on));
+        assert_eq!(
+            reconcile_pending_desktop_autostart(&store, &home_on, &log, false, || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                true
+            }),
+            Some(StartAtLoginHandoffOutcome::Enabled)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(!store.has_pending_desktop_autostart(&home_on));
+
+        // User switches Start at Login off by hand later and relaunches: never overruled.
+        assert_eq!(
+            reconcile_pending_desktop_autostart(&store, &home_on, &log, false, || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                true
+            }),
+            None
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let log_text = std::fs::read_to_string(&log_path).expect("bootstrap log");
+        assert!(log_text.contains("migration.start_at_login"));
+        assert!(log_text.contains("outcome=enabled"));
+    }
+
+    #[test]
+    fn desktop_autostart_handoff_records_os_refusal_and_defers_ephemeral_macos_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home_refused = dir.path().join("home-refused");
+        let home_dmg = dir.path().join("home-dmg");
+        std::fs::create_dir_all(&home_refused).expect("home_refused");
+        std::fs::create_dir_all(&home_dmg).expect("home_dmg");
+        let store = MigrationStore::new(dir.path().join("desktop-migration.json"));
+        let log_path = dir.path().join("bootstrap.log");
+        let log = avibe_runtime_host::BootstrapLog::at(log_path.clone());
+        let launcher = dir.path().join("vibe");
+
+        // Ephemeral DMG / AppTranslocation path guard.
+        assert!(is_ephemeral_macos_app_path(Path::new(
+            "/Volumes/Avibe/Avibe.app/Contents/MacOS/avibe-desktop"
+        )));
+        assert!(is_ephemeral_macos_app_path(Path::new(
+            "/private/var/folders/ab/cd/T/AppTranslocation/1234/d/Avibe.app/Contents/MacOS/avibe-desktop"
+        )));
+        assert!(!is_ephemeral_macos_app_path(Path::new(
+            "/Applications/Avibe.app/Contents/MacOS/avibe-desktop"
+        )));
+        assert!(!is_ephemeral_macos_app_path(Path::new(
+            "/Users/alice/Applications/Avibe.app/Contents/MacOS/avibe-desktop"
+        )));
+
+        // Running from a DMG/translocated path skips without writing a dead plist and
+        // preserves pending so launching from /Applications enables it once.
+        assert!(store.record_completed(&home_dmg, launcher.clone(), None, true));
+        let dmg_calls = AtomicUsize::new(0);
+        assert_eq!(
+            reconcile_pending_desktop_autostart(&store, &home_dmg, &log, true, || {
+                dmg_calls.fetch_add(1, Ordering::SeqCst);
+                true
+            }),
+            Some(StartAtLoginHandoffOutcome::SkippedEphemeralPath)
+        );
+        assert_eq!(dmg_calls.load(Ordering::SeqCst), 0);
+        assert!(store.has_pending_desktop_autostart(&home_dmg));
+        assert_eq!(
+            reconcile_pending_desktop_autostart(&store, &home_dmg, &log, false, || {
+                dmg_calls.fetch_add(1, Ordering::SeqCst);
+                true
+            }),
+            Some(StartAtLoginHandoffOutcome::Enabled)
+        );
+        assert_eq!(dmg_calls.load(Ordering::SeqCst), 1);
+        assert!(!store.has_pending_desktop_autostart(&home_dmg));
+
+        // OS refusal keeps take-over completed, clears pending so it never loops, and logs refusal.
+        assert!(store.record_completed(&home_refused, launcher, None, true));
+        assert_eq!(
+            reconcile_pending_desktop_autostart(&store, &home_refused, &log, false, || false),
+            Some(StartAtLoginHandoffOutcome::Refused)
+        );
+        assert!(!store.has_pending_desktop_autostart(&home_refused));
+        assert!(store.load_for_home(&home_refused).unwrap().migrated_at.is_some());
+
+        let log_text = std::fs::read_to_string(&log_path).expect("bootstrap log");
+        assert!(log_text.contains("outcome=skipped_ephemeral_path"));
+        assert!(log_text.contains("outcome=refused"));
     }
 }
