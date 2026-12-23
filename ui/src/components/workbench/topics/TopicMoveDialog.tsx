@@ -169,7 +169,7 @@ export const TopicMoveDialog: React.FC<TopicMoveDialogProps> = ({
           restoreFocus();
         }}
       >
-        <DialogTitle className="px-3 pb-1.5 text-[14px] font-semibold">
+        <DialogTitle className="px-3 pb-1.5 text-sm font-semibold">
           {t('topics.menu.moveTitle')}
         </DialogTitle>
         <MovePlacesList

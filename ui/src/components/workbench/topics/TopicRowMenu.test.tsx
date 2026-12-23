@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import * as React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
@@ -177,6 +178,7 @@ function renderMenu(props: Partial<TopicRowMenuProps> = {}) {
 describe('TopicRowMenu', () => {
   beforeEach(async () => {
     vi.clearAllMocks();
+    window.history.replaceState({}, '', window.location.href);
     mocks.setSessionPinned.mockResolvedValue(undefined);
     mocks.archiveSession.mockResolvedValue(undefined);
     await i18n.changeLanguage('en');
@@ -431,5 +433,88 @@ describe('TopicRowMenu', () => {
     );
 
     expect(releaseHold).toHaveBeenCalledTimes(1);
+  });
+
+  it('stays open under React StrictMode effect replay without self-dismissing on stale history.back()', async () => {
+    const backSpy = vi.spyOn(window.history, 'back');
+    const pushSpy = vi.spyOn(window.history, 'pushState');
+    const anchorEl = document.createElement('button');
+    document.body.appendChild(anchorEl);
+    const onClose = vi.fn();
+
+    render(
+      <React.StrictMode>
+        <MemoryRouter>
+          <TopicRowMenu
+            topic={makeTopic()}
+            anchorEl={anchorEl}
+            mode="sheet"
+            projects={PROJECTS}
+            move={vi.fn<TopicList['move']>(async () => 'moved')}
+            onClose={onClose}
+            onOpenSession={vi.fn()}
+          />
+        </MemoryRouter>
+      </React.StrictMode>,
+    );
+
+    // Let any scheduled macrotask run: StrictMode replay must adopt the single
+    // history entry rather than scheduling a stray history.back().
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(pushSpy).toHaveBeenCalledTimes(1);
+    expect(backSpy).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getByRole('dialog')).toBeTruthy();
+
+    backSpy.mockRestore();
+    pushSpy.mockRestore();
+  });
+
+  it('releases menu state without acquiring hold or pushing history when a topic has no available actions', async () => {
+    const acquireExternalHold = vi.fn(() => vi.fn());
+    const pushSpy = vi.spyOn(window.history, 'pushState');
+    const fakeController = {
+      acquireExternalHold,
+      commitOwnAction: vi.fn(),
+      commitLoadMore: vi.fn(),
+      bind: {},
+      subscribe: vi.fn(() => () => undefined),
+      getSnapshot: vi.fn(() => ({
+        held: false,
+        ownActionSeq: 0,
+        loadMoreSeq: 0,
+        loadMorePlace: null,
+      })),
+    } as unknown as TopicListHoldController;
+
+    const onClose = vi.fn();
+    const onOpenChange = vi.fn();
+
+    render(
+      <MemoryRouter>
+        <TopicListHoldProvider controller={fakeController}>
+          <TopicRowMenu
+            topic={makeTopic({
+              capabilities: { can_chat: false, can_move: false, can_edit: false },
+            })}
+            anchorEl={null}
+            mode="sheet"
+            projects={PROJECTS}
+            move={vi.fn<TopicList['move']>(async () => 'moved')}
+            onClose={onClose}
+            onOpenChange={onOpenChange}
+            onOpenSession={vi.fn()}
+          />
+        </TopicListHoldProvider>
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(acquireExternalHold).not.toHaveBeenCalled();
+    expect(pushSpy).not.toHaveBeenCalled();
+    expect(onOpenChange).not.toHaveBeenCalledWith(true);
+    expect(screen.queryByRole('dialog')).toBeNull();
+
+    pushSpy.mockRestore();
   });
 });

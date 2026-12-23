@@ -2,10 +2,10 @@ import * as React from 'react';
 import { useMemo, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Check, CornerDownRight, Folder } from 'lucide-react';
+import clsx from 'clsx';
 
 import type { WorkbenchProject } from '@/context/ApiContext';
 import type { TopicPlace } from '@/lib/topicList/types';
-import { cn } from '@/lib/utils';
 
 export interface MovePlacesListProps {
   projects: readonly WorkbenchProject[];
@@ -79,16 +79,16 @@ export const MovePlacesList: React.FC<MovePlacesListProps> = ({
 
   const isSheet = variant === 'sheet';
   const rowBaseClass = isSheet
-    ? 'flex w-full items-center gap-3 rounded-lg px-3 py-3 text-left text-[14px]'
-    : 'flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-[12.5px]';
-  const iconClass = isSheet ? 'size-[18px] shrink-0 text-muted' : 'size-3.5 shrink-0 text-muted';
+    ? 'flex w-full items-center gap-3 rounded-lg px-3 py-3 text-left text-sm'
+    : 'flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-scope-sentence';
+  const iconClass = isSheet ? 'size-4.5 shrink-0 text-muted' : 'size-3.5 shrink-0 text-muted';
 
   return (
     <div role="group" aria-label={ariaLabel ?? t('topics.menu.moveTitle')} className="flex flex-col">
       {entries.map((entry, index) => {
         const icon =
           entry.id === null ? (
-            <CornerDownRight className={cn(iconClass, '-scale-x-100')} aria-hidden="true" />
+            <CornerDownRight className={clsx(iconClass, '-scale-x-100')} aria-hidden="true" />
           ) : (
             <Folder className={iconClass} aria-hidden="true" />
           );
@@ -122,7 +122,7 @@ export const MovePlacesList: React.FC<MovePlacesListProps> = ({
                 focusEdge('last');
               }
             }}
-            className={cn(
+            className={clsx(
               rowBaseClass,
               'transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
               entry.current

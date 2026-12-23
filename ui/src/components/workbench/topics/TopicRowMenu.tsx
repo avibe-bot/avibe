@@ -2,13 +2,13 @@ import * as React from 'react';
 import { isValidElement, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ChevronLeft, ChevronRight, FolderInput, Loader2 } from 'lucide-react';
+import clsx from 'clsx';
 
 import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog';
 import { Popover, PopoverAnchor, PopoverContent } from '@/components/ui/popover';
 import type { WorkbenchProject } from '@/context/ApiContext';
 import { useCommitOwnTopicAction, useHoldTopicList } from '@/lib/topicList/heldOrder';
 import type { TopicList, TopicPlace, TopicRowData } from '@/lib/topicList/types';
-import { cn } from '@/lib/utils';
 import type { SessionActionDescriptor } from '../sessionActions';
 import { isSessionReadOnly } from '../sessionArchived';
 import { useSessionActions } from '../useSessionActions';
@@ -19,6 +19,16 @@ import type { TopicMenuHandler, TopicMenuMode } from './topicMenuTypes';
 import { useSheetBackClose } from './useSheetBackClose';
 
 export type { TopicMenuHandler, TopicMenuMode };
+
+/**
+ * Whether opening a row menu for `topic` will have at least one actionable entry.
+ * Callers can check this before opening, and `TopicRowMenu` also enforces it so an
+ * empty menu can never hold the list or push a sheet history entry.
+ */
+export function hasTopicRowMenuActions(topic: TopicRowData | null): boolean {
+  if (!topic || isSessionReadOnly(topic)) return false;
+  return Boolean(topic.capabilities.can_move || topic.capabilities.can_edit);
+}
 
 export interface TopicRowMenuProps {
   /** Active topic whose menu is open, or null when closed. */
@@ -61,14 +71,21 @@ interface PendingSharedMove {
  * rows keep zero hook subscriptions.
  */
 export const TopicRowMenu: React.FC<TopicRowMenuProps> = (props) => {
-  const { topic, onOpenChange, onOwnAction } = props;
+  const { topic, onClose, onOpenChange, onOwnAction } = props;
   const commitOwnAction = useCommitOwnTopicAction();
+  const canOpen = hasTopicRowMenuActions(topic);
 
-  useHoldTopicList(topic !== null);
+  useHoldTopicList(canOpen);
 
   useEffect(() => {
-    onOpenChange?.(topic !== null);
-  }, [topic, onOpenChange]);
+    onOpenChange?.(canOpen);
+  }, [canOpen, onOpenChange]);
+
+  useEffect(() => {
+    if (topic !== null && !canOpen) {
+      onClose();
+    }
+  }, [canOpen, onClose, topic]);
 
   useEffect(() => () => {
     onOpenChange?.(false);
@@ -79,7 +96,7 @@ export const TopicRowMenu: React.FC<TopicRowMenuProps> = (props) => {
     onOwnAction?.();
   }, [commitOwnAction, onOwnAction]);
 
-  if (!topic) return null;
+  if (!topic || !canOpen) return null;
   return <TopicRowMenuSession {...props} topic={topic} onOwnAction={handleOwnAction} />;
 };
 
@@ -194,10 +211,66 @@ const TopicRowMenuSession: React.FC<TopicRowMenuProps & { topic: TopicRowData }>
     }
   }, [archiveDialogOpen, onClose, restoreFocusToRow, step]);
 
+  // Exact four entries in Product's order: 移到…, rename, pin, archive.
+  // Everything else (reference, fork, visibility, ...) stays under ⋯ inside the chat.
+  const orderedEntries = useMemo<SessionActionDescriptor[]>(() => {
+    const entries: SessionActionDescriptor[] = [];
+    if (topic.capabilities.can_move && !isSessionReadOnly(topic)) {
+      entries.push({
+        id: 'move',
+        group: 'organize',
+        icon: FolderInput,
+        label: t('topics.menu.move'),
+        onSelect: () => setStep('move'),
+      });
+    }
+    const byId = new Map(sessionActions.map((action) => [action.id, action]));
+    const rename = byId.get('rename');
+    const pin = byId.get('pin');
+    const archive = byId.get('archive');
+
+    if (rename) {
+      entries.push({
+        ...rename,
+        onSelect: () => {
+          suppressFocusReturnRef.current = true;
+          rename.onSelect();
+          onClose();
+        },
+      });
+    }
+    if (pin) {
+      entries.push({
+        ...pin,
+        onSelect: () => {
+          onOwnAction?.();
+          pin.onSelect();
+          closeMenu();
+        },
+      });
+    }
+    if (archive) {
+      entries.push({
+        ...archive,
+        onSelect: () => {
+          setStep('archive');
+          archive.onSelect();
+        },
+      });
+    }
+    return entries;
+  }, [closeMenu, onClose, onOwnAction, sessionActions, t, topic]);
+
+  const hasVisibleSheet = step === 'move' || step === 'shared' || (step === 'actions' && orderedEntries.length > 0);
   // Browser Back closes an open sheet (actions, move list, or shared confirm) without
   // leaving the page, and returns focus to the triggering row.
-  const sheetBackOpen = mode === 'sheet' && (step === 'actions' || step === 'move' || step === 'shared');
-  useSheetBackClose(sheetBackOpen, () => closeMenu());
+  useSheetBackClose(mode === 'sheet' && hasVisibleSheet, () => closeMenu());
+
+  useEffect(() => {
+    if (step === 'actions' && orderedEntries.length === 0) {
+      onClose();
+    }
+  }, [onClose, orderedEntries.length, step]);
 
   const handleSelectPlace = useCallback(
     async (place: TopicPlace) => {
@@ -256,56 +329,6 @@ const TopicRowMenuSession: React.FC<TopicRowMenuProps & { topic: TopicRowData }>
     }
   }, [move, onClose, onMoved, onOwnAction, pendingShared, restoreFocusToRow, topic.id]);
 
-  // Exact four entries in Product's order: 移到…, rename, pin, archive.
-  // Everything else (reference, fork, visibility, ...) stays under ⋯ inside the chat.
-  const orderedEntries = useMemo<SessionActionDescriptor[]>(() => {
-    const entries: SessionActionDescriptor[] = [];
-    if (topic.capabilities.can_move && !isSessionReadOnly(topic)) {
-      entries.push({
-        id: 'move',
-        group: 'organize',
-        icon: FolderInput,
-        label: t('topics.menu.move'),
-        onSelect: () => setStep('move'),
-      });
-    }
-    const byId = new Map(sessionActions.map((action) => [action.id, action]));
-    const rename = byId.get('rename');
-    const pin = byId.get('pin');
-    const archive = byId.get('archive');
-
-    if (rename) {
-      entries.push({
-        ...rename,
-        onSelect: () => {
-          suppressFocusReturnRef.current = true;
-          rename.onSelect();
-          onClose();
-        },
-      });
-    }
-    if (pin) {
-      entries.push({
-        ...pin,
-        onSelect: () => {
-          onOwnAction?.();
-          pin.onSelect();
-          closeMenu();
-        },
-      });
-    }
-    if (archive) {
-      entries.push({
-        ...archive,
-        onSelect: () => {
-          setStep('archive');
-          archive.onSelect();
-        },
-      });
-    }
-    return entries;
-  }, [closeMenu, onClose, onOwnAction, sessionActions, t, topic]);
-
   const moveActionFocus = (from: number, delta: number) => {
     if (orderedEntries.length === 0) return;
     const next = (from + delta + orderedEntries.length) % orderedEntries.length;
@@ -350,10 +373,10 @@ const TopicRowMenuSession: React.FC<TopicRowMenuProps & { topic: TopicRowData }>
                   setStep('move');
                 }
               }}
-              className={cn(
+              className={clsx(
                 isSheet
-                  ? 'flex w-full items-center gap-3 rounded-lg px-3 py-3 text-left text-[14px]'
-                  : 'flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-[12.5px]',
+                  ? 'flex w-full items-center gap-3 rounded-lg px-3 py-3 text-left text-sm'
+                  : 'flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-scope-sentence',
                 'transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
                 entry.disabled
                   ? 'cursor-not-allowed text-muted'
@@ -364,13 +387,13 @@ const TopicRowMenuSession: React.FC<TopicRowMenuProps & { topic: TopicRowData }>
             >
               {entry.pending ? (
                 <Loader2
-                  className={cn(isSheet ? 'size-[18px]' : 'size-3.5', 'shrink-0 animate-spin text-muted')}
+                  className={clsx(isSheet ? 'size-4.5' : 'size-3.5', 'shrink-0 animate-spin text-muted')}
                   aria-hidden="true"
                 />
               ) : (
                 <Icon
-                  className={cn(
-                    isSheet ? 'size-[18px]' : 'size-3.5',
+                  className={clsx(
+                    isSheet ? 'size-4.5' : 'size-3.5',
                     'shrink-0',
                     entry.danger && !entry.disabled ? '' : 'text-muted',
                   )}
@@ -414,7 +437,7 @@ const TopicRowMenuSession: React.FC<TopicRowMenuProps & { topic: TopicRowData }>
           >
             {step === 'actions' ? (
               <>
-                <DialogTitle className="flex items-center gap-2.5 px-3 pb-1.5 text-[14px] font-semibold">
+                <DialogTitle className="flex items-center gap-2.5 px-3 pb-1.5 text-sm font-semibold">
                   <TopicFace topic={topic} size={24} />
                   <span className="min-w-0 truncate">{displayTitle}</span>
                 </DialogTitle>
@@ -422,7 +445,7 @@ const TopicRowMenuSession: React.FC<TopicRowMenuProps & { topic: TopicRowData }>
               </>
             ) : (
               <>
-                <DialogTitle className="px-3 pb-1.5 text-[14px] font-semibold">
+                <DialogTitle className="px-3 pb-1.5 text-sm font-semibold">
                   {t('topics.menu.moveTitle')}
                 </DialogTitle>
                 <MovePlacesList

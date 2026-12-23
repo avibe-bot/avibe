@@ -37,7 +37,7 @@ import { TopicAllRow } from './TopicAllRow';
 import { PHONE_PROJECT_PREVIEW_LIMIT, TopicGroup } from './TopicGroup';
 import { TopicPlusMenu } from './TopicPlusMenu';
 import { TopicRow } from './TopicRow';
-import { TopicRowMenu } from './TopicRowMenu';
+import { TopicRowMenu, hasTopicRowMenuActions } from './TopicRowMenu';
 import type { TopicMenuHandler, TopicMenuMode } from './topicMenuTypes';
 import { topicsTreeMotion } from './topicsTreeMotion';
 
@@ -90,6 +90,7 @@ export function TopicsHome({
         onTopicMenu(topic, anchorEl, mode);
         return;
       }
+      if (!hasTopicRowMenuActions(topic)) return;
       setMenuState({ topic, anchorEl, mode: mode ?? 'sheet' });
     },
     [onTopicMenu],

@@ -2,6 +2,7 @@ import * as React from 'react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { FolderPlus, MessageSquarePlus, Plus } from 'lucide-react';
+import clsx from 'clsx';
 
 import { Button } from '@/components/ui/button';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
@@ -9,7 +10,6 @@ import type { WorkbenchProject } from '@/context/ApiContext';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 import { useOpenNewSessionSheet } from '@/context/NewSessionSheetContext';
 import { canCreateLocalProject } from '@/lib/sessionInfo';
-import { cn } from '@/lib/utils';
 import { LazyNewProjectDialog } from '../LazyNewProjectDialog';
 
 const preloadNewProjectDialog = () => {
@@ -109,12 +109,12 @@ export const TopicPlusMenu: React.FC<TopicPlusMenuProps> = ({
             title={t('topics.plus.label')}
             onPointerEnter={canNewProject ? preloadNewProjectDialog : undefined}
             onFocus={canNewProject ? preloadNewProjectDialog : undefined}
-            className={cn(
+            className={clsx(
               'shrink-0 text-muted hover:text-foreground',
               variant === 'sidebar' ? 'size-7' : 'size-8',
             )}
           >
-            <Plus className={variant === 'sidebar' ? 'size-4' : 'size-[18px]'} />
+            <Plus className={variant === 'sidebar' ? 'size-4' : 'size-4.5'} />
           </Button>
         </PopoverTrigger>
         <PopoverContent
@@ -149,7 +149,7 @@ export const TopicPlusMenu: React.FC<TopicPlusMenuProps> = ({
                       itemsRef.current[entries.length - 1]?.focus();
                     }
                   }}
-                  className="flex w-full items-center gap-2 rounded px-2 py-2 text-left text-[13px] text-foreground transition hover:bg-wash focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  className="flex w-full items-center gap-2 rounded px-2 py-2 text-left text-scope-row text-foreground transition hover:bg-wash focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
                   <Icon className="size-4 shrink-0 text-muted" aria-hidden />
                   <span className="min-w-0 flex-1 truncate">{entry.label}</span>
