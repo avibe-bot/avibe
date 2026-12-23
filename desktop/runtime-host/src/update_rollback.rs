@@ -44,16 +44,16 @@ pub struct UpdateRollbackRecord {
 
 impl UpdateRollbackRecord {
     pub fn pending(
-        from_version: impl Into<String>,
-        to_version: impl Into<String>,
+        from: impl Into<String>,
+        to: impl Into<String>,
         from_runtime_id: Option<String>,
         now: SystemTime,
     ) -> Self {
         Self {
             schema_version: UPDATE_ROLLBACK_SCHEMA_VERSION,
             state: UpdateRollbackState::PendingVerification,
-            from_version: from_version.into(),
-            to_version: to_version.into(),
+            from_version: from.into(),
+            to_version: to.into(),
             failed_starts: 0,
             from_runtime_id,
             updated_at: DateTime::<Utc>::from(now).to_rfc3339(),
@@ -133,7 +133,7 @@ pub trait RollbackOps {
     fn is_exiting(&self) -> bool;
     fn check_old_bundle_and_db(&self, backup_path: &Path, expected_version: &str) -> Option<DatabaseRevisionCheck>;
     fn stop_new_runtime(&self, allowed_from_runtime_id: Option<&str>, backup_path: &Path) -> RollbackStopOutcome;
-    fn persist_skipped_and_settle(&self, bad_version: &str) -> io::Result<()>;
+    fn persist_skipped_version(&self, bad_version: &str) -> io::Result<()>;
     fn swap_and_launch_old(&self, backup_path: &Path, expected_version: &str) -> Result<(), String>;
 }
 
@@ -205,7 +205,7 @@ pub fn run_rollback_if_eligible(
     if ops.is_exiting() {
         return RollbackDecision::Exiting;
     }
-    if ops.persist_skipped_and_settle(&rec.to_version).is_err() {
+    if ops.persist_skipped_version(&rec.to_version).is_err() {
         return RollbackDecision::FailedSkipPersist;
     }
     let swapping = rec.transition(UpdateRollbackState::Swapping, SystemTime::now());
@@ -362,7 +362,7 @@ mod tests {
             self.stop_outcome
         }
 
-        fn persist_skipped_and_settle(&self, bad_version: &str) -> io::Result<()> {
+        fn persist_skipped_version(&self, bad_version: &str) -> io::Result<()> {
             self.events.borrow_mut().push(format!("skip:{bad_version}"));
             self.skip_result.map_err(io::Error::from)
         }

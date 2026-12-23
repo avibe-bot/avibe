@@ -617,6 +617,9 @@ pub(crate) fn on_bootstrap_ready(app: &AppHandle) {
                 super::update_install::current_macos_app_parent(),
             );
             drop(tokio::task::spawn_blocking(move || {
+                let Some(_fs_lock) = super::update_install::try_lock_install_fs() else {
+                    return;
+                };
                 if !app_is_installing(&app_clone) {
                     cleanup_on_ready(&store, &current, app_parent.as_deref());
                 }
@@ -682,29 +685,27 @@ pub(crate) async fn handle_launch_failure(
             })
         }
         fn stop_new_runtime(&self, allowed: Option<&str>, backup: &Path) -> RollbackStopOutcome {
-            let (old_rt, rt, be) = (
-                backup.join("Contents/Resources/runtime"),
-                self.data_dir.join("runtime"),
-                self.data_dir.join("backends"),
-            );
-            let stop_old = Box::new(move |id: &str| stop_runtime_with_bundle(&old_rt, &rt, &be, id));
+            let (old_rt, data) = (backup.join("Contents/Resources/runtime"), self.data_dir.clone());
+            let stop_old = Box::new(move |id: &str| {
+                stop_runtime_with_bundle(&old_rt, &data.join("runtime"), &data.join("backends"), id)
+            });
             tokio::runtime::Handle::current().block_on(self.host.stop_new_runtime_for_rollback(
                 self.origin.as_ref(),
                 allowed,
                 Some(stop_old),
             ))
         }
-        fn persist_skipped_and_settle(&self, bad_version: &str) -> io::Result<()> {
+        fn persist_skipped_version(&self, bad_version: &str) -> io::Result<()> {
             let path = self
                 .app
                 .try_state::<Updater>()
                 .map_or_else(|| self.data_dir.join("update-skipped.json"), |u| u.skipped_path.clone());
-            persist_skipped_version(&path, bad_version)?;
-            settle_restarting_remote(&self.app, Settlement::Failed("rolled_back"));
-            Ok(())
+            persist_skipped_version(&path, bad_version)
         }
         fn swap_and_launch_old(&self, backup: &Path, version: &str) -> Result<(), String> {
-            super::update_install::rollback_macos_and_restart(&self.app, backup, version)
+            super::update_install::rollback_macos_and_restart(&self.app, backup, version, || {
+                settle_restarting_remote(&self.app, Settlement::Failed("rolled_back"));
+            })
         }
     }
     let Ok(data_dir) = app.path().app_local_data_dir() else {

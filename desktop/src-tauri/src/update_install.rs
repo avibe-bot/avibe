@@ -91,6 +91,18 @@ impl avibe_runtime_host::update_rollback::SwapFs for MacOsSwapFs {
 }
 
 #[cfg(target_os = "macos")]
+static INSTALL_FS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(target_os = "macos")]
+pub(crate) fn try_lock_install_fs() -> Option<std::sync::MutexGuard<'static, ()>> {
+    match INSTALL_FS_LOCK.try_lock() {
+        Ok(g) => Some(g),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(_) => None,
+    }
+}
+
+#[cfg(target_os = "macos")]
 pub fn install_with_before_exit(
     app: &AppHandle,
     bytes: &[u8],
@@ -104,6 +116,7 @@ pub fn install_with_before_exit(
     };
     use std::{io::Cursor, time::SystemTime};
     use tauri::Manager;
+    let _fs_lock = INSTALL_FS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let current = current_macos_bundle()?;
     let parent = current.parent().ok_or("missing application directory")?;
     // Same filesystem as the installation. Permission/capacity errors occur
@@ -179,13 +192,16 @@ pub(crate) fn rollback_macos_and_restart(
     app: &AppHandle,
     backup_path: &Path,
     expected_version: &str,
+    before_restart: impl FnOnce(),
 ) -> Result<(), String> {
     use avibe_runtime_host::update_rollback::SwapFs;
+    let _fs_lock = INSTALL_FS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let current = current_macos_bundle()?;
     verify_macos_bundle(backup_path, expected_version, Some(MACOS_ROLLBACK_CODESIGN_REQUIREMENT))?;
     MacOsSwapFs
         .atomic_swap(&current, backup_path)
         .map_err(|e| format!("rollback swap failed: {e}"))?;
+    before_restart();
     super::restart_after_computer_use_shutdown(app.clone());
     Ok(())
 }
@@ -573,5 +589,14 @@ mod tests {
             !verify_macos_rollback_bundle(&bundle, "3.2.15"),
             "ad-hoc-signed bundle in rollback slot must be refused by Developer ID -R requirement"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ready_cleanup_skips_while_install_fs_lock_is_held() {
+        let guard = INSTALL_FS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(try_lock_install_fs().is_none());
+        drop(guard);
+        assert!(try_lock_install_fs().is_some());
     }
 }

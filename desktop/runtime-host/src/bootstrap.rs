@@ -1131,7 +1131,7 @@ impl RuntimeHost {
             };
             {
                 let mut s = self.launched_runtime();
-                if s.stopping {
+                if s.stopping || s.launch_pending() {
                     return RollbackStopOutcome::StopFailed;
                 }
                 s.retire_claim();

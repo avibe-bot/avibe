@@ -1191,12 +1191,8 @@ pub const ROLLBACK_DB_PREFLIGHT_SCRIPT: &str = concat!(
     "except IncompatibleDatabaseRevisionError:\n    sys.exit(3)\n",
 );
 
-fn prepare_bundle_runtime_command(
-    bundle_runtime_dir: &Path,
-    install_root: &Path,
-    backend_root: &Path,
-) -> Option<RuntimeCommand> {
-    let rt = PrivateRuntimeBundle::new(bundle_runtime_dir.to_path_buf(), install_root.to_path_buf())
+fn prepare_bundle_cmd(bundle_dir: &Path, install_root: &Path, backend_root: &Path) -> Option<RuntimeCommand> {
+    let rt = PrivateRuntimeBundle::new(bundle_dir.to_path_buf(), install_root.to_path_buf())
         .prepare()
         .ok()?;
     Some(RuntimeCommand::private(
@@ -1206,48 +1202,33 @@ fn prepare_bundle_runtime_command(
         rt.npm_cli,
         backend_root.to_path_buf(),
         &rt.runtime_id,
-        Some(bundle_runtime_dir.to_path_buf()),
+        Some(bundle_dir.to_path_buf()),
     ))
 }
 
 pub fn check_bundle_database_compatibility_for_rollback(
-    bundle_runtime_dir: &Path,
+    bundle_dir: &Path,
     install_root: &Path,
     backend_root: &Path,
-    avibe_home: &Path,
+    home: &Path,
 ) -> crate::migration::DatabaseRevisionCheck {
-    prepare_bundle_runtime_command(bundle_runtime_dir, install_root, backend_root).map_or(
-        crate::migration::DatabaseRevisionCheck::Unavailable,
-        |cmd| {
-            run_readonly_database_revision_check_with_script(
-                &cmd,
-                avibe_home,
-                ROLLBACK_DB_PREFLIGHT_SCRIPT,
-                Duration::from_secs(60),
-            )
-        },
-    )
+    let Some(cmd) = prepare_bundle_cmd(bundle_dir, install_root, backend_root) else {
+        return crate::migration::DatabaseRevisionCheck::Unavailable;
+    };
+    run_readonly_database_revision_check_with_script(&cmd, home, ROLLBACK_DB_PREFLIGHT_SCRIPT, Duration::from_secs(60))
 }
 
 pub fn stop_runtime_with_bundle(
-    bundle_runtime_dir: &Path,
+    bundle_dir: &Path,
     install_root: &Path,
     backend_root: &Path,
-    target_runtime_id: &str,
+    target_id: &str,
 ) -> CliOutcome {
-    prepare_bundle_runtime_command(bundle_runtime_dir, install_root, backend_root).map_or(
-        CliOutcome::Unrunnable,
-        |cmd| {
-            run_lifecycle_verb(
-                &cmd,
-                &stop_arguments(target_runtime_id),
-                None,
-                true,
-                &BootstrapLog::disabled(),
-                "runtime.rollback_stop",
-            )
-        },
-    )
+    let Some(cmd) = prepare_bundle_cmd(bundle_dir, install_root, backend_root) else {
+        return CliOutcome::Unrunnable;
+    };
+    let (args, log) = (stop_arguments(target_id), BootstrapLog::disabled());
+    run_lifecycle_verb(&cmd, &args, None, true, &log, "runtime.rollback_stop")
 }
 
 fn run_readonly_database_revision_check(

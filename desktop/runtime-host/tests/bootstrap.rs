@@ -4437,4 +4437,18 @@ async fn stop_new_runtime_for_rollback_covers_broken_cli_ready_slow_runtime_and_
             .await,
         RollbackStopOutcome::StopFailed
     );
+
+    // Launch helper still pending after timeout => StopFailed without issuing stop.
+    let launcher = FakeLauncher::bundled();
+    let host = runtime_host(FakeProbe::serving([Served::Nothing]), launcher.clone(), fast_settings());
+    assert_eq!(boot(&host, Launch).await.phase, BootstrapPhase::Failed);
+    assert_eq!(
+        host.stop_new_runtime_for_rollback(Some(&orig), Some(&predecessor()), None)
+            .await,
+        RollbackStopOutcome::StopFailed
+    );
+    assert!(
+        launcher.stops().is_empty(),
+        "must not stop or accept Clear while a launch helper is still pending"
+    );
 }
