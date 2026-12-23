@@ -66,6 +66,9 @@ async def _active(gate, backend, *, context=None, runtime_key='key', route=None)
 async def test_active_end_never_hides_an_unretired_wait(managers, monkeypatch, backend, fault):
     gate, _, engine, other, _ = managers
     wait = _waiting(gate, backend)
+    if fault == 'locked':
+        observed = _observe(gate)
+        assert observed.delivery_id == wait['id']
     end = await _active(gate, backend)
     reads = []
 
@@ -91,6 +94,9 @@ async def test_active_end_never_hides_an_unretired_wait(managers, monkeypatch, b
         else:
             patch.setattr(gate, 'cancel', AsyncMock(side_effect=RuntimeError('cancel failed')))
         result = await press()
+        if fault == 'locked':
+            note = gate._early_stops[gate._early_stop_waits[wait['id']]]
+            assert gate._stop_fences_wait(wait)
     if fault == 'lookup':
         event.remove(engine, 'before_cursor_execute', fail_read)
         assert reads
@@ -102,6 +108,12 @@ async def test_active_end_never_hides_an_unretired_wait(managers, monkeypatch, b
     if backend in ('codex', 'antigravity'):
         end.assert_awaited_once_with(SID)
         assert result['process_killed'] is True
+    if fault == 'locked':
+        # The writer is free but the recorder has not yet had a chance to run.
+        assert not _claim(gate, observed)
+        await asyncio.wait_for(note.task, 3)
+        assert result['ok'] and _state(engine, wait) == 'retired'
+        return
     assert not result['ok'] and result['error'] == 'stop_failed' and 'action' not in result
     if fault == 'cancel':
         gate.controller.agent_service.handle_stop.assert_not_awaited()
@@ -311,11 +323,15 @@ async def test_successful_interrupt_cannot_mask_an_unreadable_wait_after_stop(ma
     assert reads and threading.get_ident() not in reads and 'private wait error' not in str(result)
 
 
-@pytest.mark.parametrize('backend', BACKENDS)
-@pytest.mark.parametrize('failed_read', [1, 2])
-async def test_unknown_durable_owner_still_interrupts_but_never_reports_success(managers, monkeypatch, backend, failed_read):
+@pytest.mark.parametrize('backend,failed_read,with_wait', [
+    *((backend, n, True) for n in (1, 2) for backend in BACKENDS),
+    pytest.param('codex', 1, False, id='no-wait'),
+])
+async def test_unknown_durable_owner_still_interrupts_but_never_reports_success(
+    managers, monkeypatch, backend, failed_read, with_wait,
+):
     gate, _, engine, _, _ = managers
-    wait = _waiting(gate, backend)
+    wait = _waiting(gate, backend) if with_wait else None
     await _active(gate, backend)
     row = _row(gate, backend, SID, monkeypatch)
     assert SID not in gate.in_flight
@@ -333,9 +349,12 @@ async def test_unknown_durable_owner_still_interrupts_but_never_reports_success(
     finally:
         event.remove(engine, 'before_cursor_execute', fail_once)
     assert len(observed) >= failed_read and not first['ok'] and first['error'] == 'stop_failed'
-    assert _state(engine, wait) == 'queued'
     gate.controller.command_handler.handle_stop.assert_awaited_once()
-    assert (await _press(gate, row))['ok'] and _state(engine, wait) == 'retired'
+    if wait is None:
+        assert not await gate.can_continue_after_stop(SID)
+    else:
+        assert _state(engine, wait) == 'queued'
+        assert (await _press(gate, row))['ok'] and _state(engine, wait) == 'retired'
 
 
 @pytest.mark.parametrize('state', ['idle', None], ids=['disconnect', 'close-after'])
@@ -352,6 +371,31 @@ async def test_owner_read_failure_does_not_block_idle_teardown(managers, monkeyp
     adapter.end_session.assert_awaited_once_with(SID)
     gate.controller.command_handler.handle_stop.assert_not_awaited()
     assert _state(engine, wait) == 'queued'
+
+
+async def test_active_adapter_after_cut_interrupts_before_the_writer_is_free(managers, monkeypatch):
+    gate, _, engine, other, _ = managers
+    wait = _waiting(gate, 'codex')
+    row = _row(gate, 'codex', SID, monkeypatch)
+    with engine.connect() as conn:
+        assert store.active_turn(conn, SID) is None
+    interrupted = asyncio.Event()
+
+    async def interrupt(ctx):
+        interrupted.set()
+        return True
+
+    gate.controller.command_handler.handle_stop.side_effect = interrupt
+    with other.connect() as writer:
+        writer.exec_driver_sql('BEGIN IMMEDIATE')
+        press = asyncio.create_task(_press(gate, row))
+        try:
+            await asyncio.wait_for(interrupted.wait(), 2)
+            assert _state(engine, wait) == 'queued'
+        finally:
+            writer.rollback()
+            result = await asyncio.wait_for(press, 3)
+    assert result['ok'] and _state(engine, wait) == 'retired'
 
 
 @pytest.mark.parametrize('backend', BACKENDS)

@@ -49,9 +49,11 @@ def project(conn: Connection, row: Row, metadata: Row, content: Row) -> str | No
     if not projected:
         return None
     message_id, text, field = projected
-    if field["cut_turn_id"] != turn_id or row["id"] != message_id:
+    if row["id"] != message_id:
         return None
-    content.update(quota_continuation=field, text=text)
+    content["text"] = text
+    if field:
+        content["quota_continuation"] = field
     return text
 
 
@@ -75,24 +77,43 @@ def future_reset(cut: Row, now: datetime | None = None) -> datetime | None:
 
 def _projection(conn: Connection, sid: str) -> tuple[str, str, Row] | None:
     owner = quota.pending(conn, sid)
-    linked = quota.current_ending(conn, owner, for_notice=True) if owner else None
+    running = False
+    if not owner:
+        live = deliveries.active_turn(conn, sid)
+        initial = (live or {}).get("initial_delivery_id") or ""
+        if not initial.startswith("~quota_"):
+            return None
+        owner = deliveries.get_delivery(conn, initial)
+        if (not owner or owner["session_id"] != sid or owner["turn_id"] != live["id"]
+                or owner["state"] != "accepted" or not quota.cuts(owner)):
+            return None
+        from storage import quota_episode
+
+        if quota_episode._read(conn, sid).get("progress") == initial:
+            return None
+        running = True
+    linked = quota.current_ending(conn, owner, for_notice=True)
     if not linked:
         return None
     turn, cut = linked
-    ids = _notice_ids(conn, turn)
+    ids = [cut["notice_id"]] if cut.get("notice_id") else _notice_ids(conn, turn)
     if not ids:
         return None
     field = {"id": owner["id"], "state": "pending", "cut_turn_id": turn["id"],
              "source": cut["source_label"], "since": cut["at"]}
-    language = cut.get("notice_language", "en")
-    if reset := future_reset(cut):
+    reset = future_reset(cut)
+    if reset:
         field["reset_at"] = cut["reset_at"]
+    return ids[0], waiting_text(cut, reset), {} if running else field
+
+
+def waiting_text(cut: Row, reset: datetime | None) -> str:
+    language = cut.get("notice_language", "en")
+    if reset:
         local = reset.astimezone()
-        text = t("modelHub.recovery.quota_continue_reset", language, source=field["source"],
+        return t("modelHub.recovery.quota_continue_reset", language, source=cut["source_label"],
                  month=local.month if language == "zh" else local.strftime("%b"), day=local.day, time=local.strftime("%H:%M"))
-    else:
-        text = t("modelHub.recovery.quota_continue", language, source=field["source"])
-    return ids[0], text, field
+    return t("modelHub.recovery.quota_continue", language, source=cut["source_label"])
 
 
 def refresh_new(engine: Engine, row: Row) -> Row:
@@ -134,7 +155,8 @@ def publish(engine: Engine, delivery_id: str, *, joined: bool = False, retired_o
                 turn = deliveries.get_turn(conn, cut["cut_turn_id"])
                 if not turn or turn["session_id"] != sid:
                     continue
-                ids = _notice_ids(conn, turn)
+                ending = deliveries._json_object(turn["terminal_evidence_json"]).get("ending") or {}
+                ids = [ending["notice_id"]] if ending.get("notice_id") else _notice_ids(conn, turn)
                 if ids and (row := messages_service.get_message(conn, ids[0], session_id=sid)):
                     bus.publish("message.updated", row)
             if not joined and (inbox := messages_service.get_inbox_session(conn, sid)):

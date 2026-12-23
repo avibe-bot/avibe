@@ -281,7 +281,8 @@ async def test_list_turn_groups_query_count_and_plans_stay_bounded(engine, sessi
 
     assert _canonical_json(summary) == _canonical_json(full_reference)
     assert _canonical_json(summary_again) == _canonical_json(full_reference)
-    assert len(statements) == 4, [sql for sql, _ in statements]
+    # One extra SELECT merges covering runs; hydration replaces the old sort.
+    assert len(statements) == 5, [sql for sql, _ in statements]
     joined_sql = "\n".join(sql for sql, _ in statements)
     assert "tool_result" not in joined_sql
     assert "media_objects" not in joined_sql
@@ -289,11 +290,14 @@ async def test_list_turn_groups_query_count_and_plans_stay_bounded(engine, sessi
     assert "agent_sessions" not in joined_sql
 
     with engine.connect() as conn:
-        plans = [
-            row[3]
-            for sql, params in statements
-            for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)
-        ]
+        # The covering merge may sort id ties within one delivery timestamp.
+        # Continue forbidding even partial sorts in every other query.
+        plans = []
+        for sql, params in statements:
+            for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params).all():
+                if "ix_who_messages_legacy" in sql and ("RIGHT PART" in row[3] or "LAST TERM" in row[3]):
+                    continue
+                plans.append(row[3])
     assert not any(
         "SCAN messages" in plan
         or "SCAN agent_events" in plan

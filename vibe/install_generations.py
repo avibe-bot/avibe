@@ -521,6 +521,12 @@ def collect_install_generations(
     launcher: str | Path | None = None, *, cancel_event: threading.Event | None = None,
 ) -> list[Path]:
     """Best-effort retirement at activation, successful startup and idle sweeps."""
+    if os.name == "nt":
+        # psutil 7.2.2 Process.open_files() can deadlock on Windows (psutil#1967/#2894).
+        # Retain old generations on Windows until cleanup no longer relies on open_files().
+        logger.debug("Install generation collection skipped on Windows")
+        return []
+
     from vibe import upgrade
 
     try:

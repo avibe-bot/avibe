@@ -18,38 +18,110 @@ def test_catalog_snapshot_identity_isolation_and_freshness(monkeypatch, tmp_path
     monkeypatch.setattr(models_dev_catalog, "_snapshot", None)
     now = time.time_ns()
     monkeypatch.setattr(time, "time_ns", lambda: now)
-    path.write_text('{"nested": [1]}')
-    read = models_dev_catalog._read_cache
-    assert read()["nested"] == [1]
+    def fixture(value):
+        return json.dumps({"url": models_dev_catalog._models_dev_url(), "catalog": {
+            "openai": {"models": {"x": {"modalities": {"input": [value]}}}},
+        }})
+
+    def read():
+        return models_dev_catalog.cached_models_dev_catalog(projected=True)["openai"]["models"]["x"]["modalities"]
+
+    path.write_text(fixture(1))
+    assert read()["input"] == [1]
     assert models_dev_catalog._snapshot is None
     now += 10_000_000_000
-    read()["nested"].append(2)
+    read()["input"].append(2)
     if os.name == "nt":
         assert models_dev_catalog._snapshot is None
         return
     counters = lambda: read_stats_snapshot()["logical"]["model_catalog_read"]
     before = counters()
     hit = read()
-    assert hit == {"nested": [1]}
+    assert hit == {"input": [1]}
     hit.clear()
-    assert read() == {"nested": [1]}
+    assert read() == {"input": [1]}
     assert counters()["cache_hits"] == before["cache_hits"] + 2
     assert counters()["read_bytes"] == before["read_bytes"]
     other = tmp_path / "new.json"
-    other.write_text('{"nested": [2]}')
+    other.write_text(fixture(2))
     stamp = path.stat().st_mtime_ns
     os.utime(other, ns=(stamp, stamp))
     other.replace(path)
-    assert read()["nested"] == [2]
-    path.write_text('{"nested": [33]}')
+    assert read()["input"] == [2]
+    path.write_text(fixture(33))
     os.utime(path, ns=(stamp, stamp))
-    assert read()["nested"] == [33]
+    assert read()["input"] == [33]
     os.utime(path, ns=(stamp, stamp + 1_000_000_000))
-    assert read()["nested"] == [33]
+    assert read()["input"] == [33]
     assert counters()["cache_misses"] == before["cache_misses"] + 3
     with monkeypatch.context() as patch:
         patch.setattr(os, "name", "nt")
         assert models_dev_catalog._identity(path, path.stat()) is None
+
+
+def test_projected_read_releases_raw_tree_and_preserves_consumers(tmp_path, monkeypatch):
+    """MH-PRICE-014, MH-HOSTED-005, MH-MODALITIES-004: independent views of one revision."""
+    import gc
+    import os
+    import weakref
+    from core.handlers.model_hub.pricing import load_price_table
+    from vibe import backend_model_catalog
+
+    path = tmp_path / "cache.json"
+    monkeypatch.setattr(models_dev_catalog, "_cache_path", lambda: path)
+    monkeypatch.setattr(models_dev_catalog, "_snapshot", None)
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+    refreshes = []
+    monkeypatch.setattr(models_dev_catalog, "_refresh_in_background", lambda: refreshes.append(True))
+    model = {
+        "id": "gpt-9", "name": "Nine", "tool_call": True, "reasoning": True,
+        "release_date": "2026-01-02", "limit": {"context": 64000, "output": 256},
+        "reasoning_options": [{"type": "effort", "values": ["high"]}],
+        "modalities": {"input": ["text"], "output": ["text"]},
+        "cost": {"input": 2, "output": 5}, "experimental": {"modes": {"fast": {"cost": {"input": 4, "output": 9}}}},
+        "description": "kept only by raw reads",
+    }
+    catalog = {"openai": {"models": {"gpt-9": model}}, "relay": {"models": {"alias": {**model, "name": "Relay"}}}}
+    models_dev_catalog._write_cache({"url": models_dev_catalog._models_dev_url(), "fetched_at": now, "catalog": catalog})
+    stamp = path.stat().st_ctime_ns + 10_000_000_000
+    monkeypatch.setattr(time, "time_ns", lambda: stamp)
+    original = json.loads
+    parsed = []
+
+    class Raw(dict):
+        def __deepcopy__(self, memo):
+            pytest.fail("copied the raw model tree")
+
+    def observe(data, *args, **kwargs):
+        value = original(data, *args, **kwargs)
+        if isinstance(value, dict) and "catalog" in value:
+            rows = value["catalog"]["openai"]["models"]
+            rows["gpt-9"] = Raw(rows["gpt-9"])
+            parsed.append(weakref.ref(rows["gpt-9"]))
+        return value
+
+    monkeypatch.setattr(json, "loads", observe)
+    price = load_price_table(tmp_path).price("gpt-9")
+    assert (price.input, price.output, price.fast.input, price.fast.output) == (2, 5, 4, 9)
+    assert backend_model_catalog._search_rows()["gpt-9"]["openai"] == backend_model_catalog.SearchModelInfo(
+        True, True, {"input": 2, "output": 5}, "2026-01-02",
+    )
+    view = models_dev_catalog.cached_models_dev_catalog(projected=True)
+    assert models_dev_catalog.text_only_model_ids("openai", ["gpt-9"], view) == {"gpt-9"}
+    assert models_dev_catalog.search_models_dev("relay/gpt-9")[0]["display_name"] == "Relay"
+    row = models_dev_catalog.exact_models_dev_matches(["gpt-9"], view)["gpt-9"]
+    assert (row["context_window"], row["max_output_tokens"], row["reasoning_efforts"]) == (64000, 256, ["high"])
+    assert refreshes == []
+    now += models_dev_catalog.MODELS_DEV_CACHE_TTL_SECONDS
+    hit, _, _ = models_dev_catalog.load_models_dev_catalog_with_date(projected=True)
+    assert refreshes == [True]
+    gc.collect()
+    assert parsed and all(ref() is None for ref in parsed)
+    if os.name != "nt":
+        assert hit is view and len(parsed) == 1
+    models_dev_catalog.cached_models_dev_catalog()["openai"]["models"].clear()
+    assert models_dev_catalog.cached_models_dev_catalog() == catalog
 
 
 def test_catalog_retries_replacement_during_read(monkeypatch, tmp_path):

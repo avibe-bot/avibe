@@ -1226,10 +1226,10 @@ async def test_opencode_stop_waits_for_in_flight_steering_write() -> None:
     agent = _opencode_agent(primary, gate_task, server)
     controller = _controller_with_active_gate(agent, primary, gate_task)
     controller.emit_agent_message = AsyncMock()
-    removed_polls: list[str] = []
+    removed_polls: list[tuple[str, bool]] = []
     agent.sessions = SimpleNamespace(
-        get_active_poll={"opencode-session": object()}.get,
-        remove_active_poll=removed_polls.append,
+        get_active_poll={"opencode-session": SimpleNamespace(opencode_session_id="opencode-session")}.get,
+        remove_active_poll=lambda sid, *, stopped=False: removed_polls.append((sid, stopped)),
     )
     state = agent._steering_states[primary.base_session_id]
     try:
@@ -1255,7 +1255,7 @@ async def test_opencode_stop_waits_for_in_flight_steering_write() -> None:
         assert server.abort_calls == [("opencode-session", primary.working_path)]
         assert gate_task.cancelled()
         assert server.inactive_runs == ["opencode-session"]
-        assert removed_polls == ["opencode-session"]
+        assert removed_polls == [("opencode-session", True)]
     finally:
         await _cancel_tasks(gate_task)
 

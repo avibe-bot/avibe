@@ -17,6 +17,7 @@ from config.v2_config import V2Config
 from core.vibe_agents import VibeAgentStore
 from storage import agent_session_rows
 from storage.db import get_cached_sqlite_engine
+from tests.test_bot_instance_access import call, installed_state, signed_client  # noqa: F401 -- signed Bot fixture
 from tests.test_ui_project_access import REMOTE_ORIGIN, _save_config, _setup_state
 from vibe import internal_client, ui_compat, ui_server
 
@@ -87,6 +88,160 @@ def test_cookie_guard_reads_current_network_without_copying_config(monkeypatch):
     assert response.status_code == 503 and response.get_json()["error"] == "remote_access_host_mismatch"
 
 
+def test_bootstrap_overlaps_only_after_session_access(monkeypatch, tmp_path):
+    from storage import messages_service
+    from tests.test_ui_project_access import _get, _remote_client
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    config, ids = _setup_state(tmp_path)
+    owner = ui_server.app.test_client()
+    viewer = _remote_client(config, role="viewer", email="alice@example.com")
+    started = threading.Event()
+    calls = []
+
+    async def turn_state(sid):
+        calls.append(sid)
+        started.set()
+        return {"body": {"foreground": "idle"}}
+
+    original = messages_service.list_session_messages
+
+    def read(*args, **kwargs):
+        assert started.wait(3), "message read waited for serial controller dispatch"
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(internal_client, "turn_state", turn_state)
+    monkeypatch.setattr(messages_service, "list_session_messages", read)
+    assert owner.get("/api/sessions/missing/bootstrap", base_url="http://localhost").status_code == 404
+    assert _get(viewer, f"/api/sessions/{ids['session_b']}/bootstrap").status_code in (403, 404)
+    assert not calls
+    assert owner.get(f"/api/sessions/{ids['session_a']}/bootstrap", base_url="http://localhost").status_code == 200
+    assert calls == [ids["session_a"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["read", "ipc", "cancel"])
+async def test_bootstrap_drains_both_operations_before_propagating(monkeypatch, failure):
+    loop = asyncio.get_running_loop()
+    reading = asyncio.Event()
+    release = threading.Event()
+    read_done = threading.Event()
+    ipc_done = asyncio.Event()
+    read_error = sqlite3.OperationalError("read failed")
+    ipc_error = ValueError("malformed reply")
+    turns = []
+
+    def read(*_):
+        loop.call_soon_threadsafe(reading.set)
+        try:
+            assert release.wait(3)
+            if failure == "read":
+                raise read_error
+            return {}, False
+        finally:
+            read_done.set()
+
+    async def turn_state(_):
+        turns.append(asyncio.current_task())
+        try:
+            await reading.wait()
+            if failure == "ipc":
+                raise ipc_error
+            if failure == "read":
+                release.set()
+            await asyncio.Future()
+        finally:
+            await asyncio.sleep(0)  # retirement can itself suspend
+            ipc_done.set()
+
+    monkeypatch.setattr(ui_server, "_bootstrap_session", lambda *_: {})
+    monkeypatch.setattr(ui_server, "_read_session_bootstrap", read)
+    monkeypatch.setattr(internal_client, "turn_state", turn_state)
+    with ui_server.app.test_request_context("/api/sessions/example/bootstrap"):
+        request = asyncio.create_task(ui_server.sessions_bootstrap("example"))
+        try:
+            await asyncio.wait_for(reading.wait(), 3)
+            if failure == "cancel":
+                request.cancel()
+            if failure != "read":
+                await asyncio.wait_for(ipc_done.wait(), 3)
+                # The worker is still blocked. A second disconnect must not detach it.
+                if failure == "cancel":
+                    request.cancel()
+                done, _ = await asyncio.wait({request}, timeout=0.05)
+                assert not done
+                release.set()
+            error = read_error if failure == "read" else ipc_error
+            with pytest.raises(asyncio.CancelledError if failure == "cancel" else type(error)) as caught:
+                await asyncio.wait_for(request, 3)
+            if failure != "cancel":
+                assert caught.value is error
+            assert read_done.is_set() and ipc_done.is_set() and turns[0].done()
+        finally:
+            release.set()
+            for task in [request, *turns]:
+                task.cancel()
+            await asyncio.gather(request, *turns, return_exceptions=True)
+
+
+def test_shared_bot_bootstrap_uses_worker_classification(installed_state, monkeypatch):
+    original = ui_server._is_bot_session
+    on_loop = []
+
+    def check(sid):
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return original(sid)
+        on_loop.append(sid)
+        return True
+
+    monkeypatch.setattr(ui_server, "_is_bot_session", check)
+    monkeypatch.setattr(internal_client, "turn_state", AsyncMock(return_value={"body": {
+        "foreground": "running", "connection": "connected", "pending_activity_output_count": 2,
+        "background_activities": [{"item_kind": "backend_activity"}],
+    }}))
+    response = call(signed_client(installed_state, "member"), "GET", "/api/sessions/ses_visible/bootstrap")
+    assert response.status_code == 200
+    assert response.get_json()["turn_state"] == {
+        "foreground": "running", "connection": "connected", "in_flight": True, "native_turn_started": False,
+        "pending_input_count": 0, "pending_activity_output_count": 0, "background_activities": [],
+    }
+    assert not on_loop
+
+
+def test_bootstrap_config_detaches_before_role_filter_and_tracks_hostname(monkeypatch, tmp_path):
+    from vibe.authorization import AuthorizationContext
+    from vibe import api
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    config = _save_config()
+    owner, member, viewer = [AuthorizationContext(instance_role=role) for role in ("owner", "member", "viewer")]
+    monkeypatch.setattr(api.socket, "gethostname", lambda: "first")
+    expected = [ui_server._config_payload_for_context(V2Config.load(), role) for role in (owner, member, viewer)]
+    copies = []
+    original = copy.deepcopy
+
+    def observe(value, *args, **kwargs):
+        if isinstance(value, V2Config):
+            copies.append(True)
+        return original(value, *args, **kwargs)
+
+    monkeypatch.setattr(copy, "deepcopy", observe)
+    first = ui_server._bootstrap_config(owner)
+    assert first == expected[0]
+    first["ui"].clear()
+    copies.clear()
+    for role, payload in zip((member, viewer, owner), (expected[1], expected[2], expected[0])):
+        assert ui_server._bootstrap_config(role) == payload
+    assert not copies
+    monkeypatch.setattr(api.socket, "gethostname", lambda: "second")
+    assert ui_server._bootstrap_config(owner)["ui"]["system_hostname"] == "second"
+    config.ui.instance_name = "updated"
+    config.save()
+    assert ui_server._bootstrap_config(viewer)["ui"]["instance_name"] == "updated"
+
+
 def test_bootstrap_reuses_only_unchanged_agent_repair(monkeypatch, tmp_path):
     calls = []
     original = VibeAgentStore.ensure_builtin_default_agents
@@ -116,12 +271,20 @@ def test_bootstrap_reuses_only_unchanged_agent_repair(monkeypatch, tmp_path):
     def collect(_conn, _cursor, statement, *_):
         queries.append(statement)
 
+    checkouts = []
+
+    def checkout(*_):
+        checkouts.append(True)
+
     event.listen(engine, "before_cursor_execute", collect)
+    event.listen(engine, "checkout", checkout)
     try:
         calls.clear()
         bootstrap()
         warm = len(queries)
         assert not calls
+        # Access gate, Chat read, repair receipt and catalog plus request hooks.
+        assert 0 < len(checkouts) <= 5
         config.agents.codex.enabled = not config.agents.codex.enabled
         config.save()
         queries.clear()
@@ -129,6 +292,7 @@ def test_bootstrap_reuses_only_unchanged_agent_repair(monkeypatch, tmp_path):
         assert len(queries) > warm and calls == [paths.get_sqlite_state_path()]
     finally:
         event.remove(engine, "before_cursor_execute", collect)
+        event.remove(engine, "checkout", checkout)
 
     bootstrap()
     calls.clear()

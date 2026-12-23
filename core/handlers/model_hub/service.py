@@ -408,7 +408,7 @@ def _storable_backend_model_metadata(
 def _cached_models_dev_catalog() -> Mapping[str, Any]:
     from vibe.models_dev_catalog import load_models_dev_catalog_with_date
 
-    return load_models_dev_catalog_with_date()[0]
+    return load_models_dev_catalog_with_date(projected=True)[0]
 
 
 def _with_text_only_models(
@@ -440,7 +440,7 @@ def _with_text_only_models(
                 model_ids.setdefault(provider, []).extend((*binding.model_ids, *binding.route_model_ids))
         if not model_ids:
             return bindings
-        catalog = cached_models_dev_catalog()
+        catalog = cached_models_dev_catalog(projected=True)
         text_only = {
             provider: text_only_model_ids(provider, ids, catalog) for provider, ids in model_ids.items()
         }
@@ -5759,8 +5759,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         from vibe.models_dev_catalog import cached_models_dev_catalog, models_dev_metadata_matches
 
         try:
-            catalog = self.models_dev_catalog() if fetch_catalog else cached_models_dev_catalog()
-            return models_dev_metadata_matches(model_ids, dict(catalog))
+            catalog = self.models_dev_catalog() if fetch_catalog else cached_models_dev_catalog(projected=True)
+            return models_dev_metadata_matches(model_ids, catalog)
         except Exception as exc:  # noqa: BLE001 - optional metadata never fails a read
             logger.info("Model Hub candidates have no models.dev metadata: %s", type(exc).__name__)
             return {}

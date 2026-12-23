@@ -65,7 +65,7 @@ def test_other_client_sees_install_until_its_restart_finishes(standalone, monkey
     monkeypatch.setattr(restart_supervisor, "subprocess", SimpleNamespace(
         STDOUT=subprocess.STDOUT, Popen=lambda *a, **kw: SimpleNamespace(pid=123),
     ))
-    monkeypatch.setattr(restart_supervisor, "get_restart_invocation_command", lambda **kw: ["test", "restart"])
+    monkeypatch.setattr(restart_supervisor, "get_running_vibe_path", lambda **kw: "test")
     monkeypatch.setattr(restart_supervisor, "get_restart_environment", lambda **kw: {})
 
     def run():

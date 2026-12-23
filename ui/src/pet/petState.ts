@@ -5,6 +5,7 @@ import type {
   WorkbenchSession,
 } from '@/context/ApiContext';
 import { isBackendFailureNotice, isDetachedCompletionMessage, isTerminalAgentMessage, isTranscriptMessage } from '@/lib/chatMessageTypes';
+import { readMessageAttachments } from '@/lib/messageAttachments';
 import { specFor } from '@/lib/messageTypes';
 
 import type { PetPose } from './PetAvatar';
@@ -37,8 +38,35 @@ export const quickReplyChosen = (message: WorkbenchMessage): string | null => {
   return typeof chosen === 'string' ? chosen : null;
 };
 
-const isAgentResult = (message: WorkbenchMessage): boolean =>
+export const isAgentResult = (message: WorkbenchMessage): boolean =>
   message.author === 'agent' && message.type === 'result';
+
+const isRevisionSuccessor = (message: WorkbenchMessage): boolean =>
+  message.author === 'agent'
+  && message.type === 'output'
+  && message.revision_successor === true;
+
+/** A row carrying the Bot's words to the user: an agent `result` or a revision
+ *  successor `output`. Used for what the Pet shows as the latest message and
+ *  open quick replies — never for Turn settlement, failure clearing, unread
+ *  counting, or the linger budget. */
+export const isBotMessage = (message: WorkbenchMessage): boolean =>
+  isAgentResult(message) || isRevisionSuccessor(message);
+
+/** Whether a Bot message was withdrawn and holds no words to show in the Pet.
+ *  With `revise_latest` off, the server omits `withdrawn` and `revised_at` on a
+ *  withdrawn successor, leaving an empty `output` with `revision_successor: true`. */
+const isWithdrawnBotMessage = (message: WorkbenchMessage): boolean => {
+  if (message.withdrawn === true) return true;
+  if (isRevisionSuccessor(message)) {
+    return (
+      !message.text?.trim()
+      && readMessageAttachments(message.content).length === 0
+      && quickReplyOptions(message).length === 0
+    );
+  }
+  return false;
+};
 
 /** A row the user sent the agent as input (the catalog's `inputAuthors`), not
  *  a display-only row such as a Show Page annotation. */
@@ -87,7 +115,8 @@ export const openQuickReplies = (messages: WorkbenchMessage[]): { message: Workb
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index];
     if (isUserInput(message)) return null;
-    if (!isAgentResult(message)) continue;
+    if (!isBotMessage(message)) continue;
+    if (isWithdrawnBotMessage(message)) return null;
     if (quickReplyChosen(message) !== null) return null;
     const options = quickReplyOptions(message);
     return options.length > 0 ? { message, options } : null;
@@ -166,8 +195,12 @@ export const latestExchange = (
       break;
     }
   }
-  const results = transcript.filter(isAgentResult);
-  const unread = results.filter((message) => message.read_at === null);
+  const botMessages = transcript.filter(isBotMessage);
+  const agentResults = transcript.filter(isAgentResult);
+  const unreadResults = agentResults.filter(
+    (message) => message.read_at === null && !isWithdrawnBotMessage(message),
+  );
+  const lastBot = botMessages[botMessages.length - 1] ?? null;
   // Only a promoted result: any other result before the latest input keeps
   // being shown after it, as before.
   const answersEarlierInput = (shown: WorkbenchMessage[]) => {
@@ -176,21 +209,31 @@ export const latestExchange = (
       user && last && last.metadata?.promoted_from && transcript.indexOf(last) < transcript.indexOf(user),
     );
   };
-  if (unread.length === 0) {
-    const last = results[results.length - 1];
-    const shown = last ? [last] : [];
-    // Inbox says something is unread, but the tail has no unread result: those
-    // replies sit past the loaded window. A fully-loaded session treats a
-    // leftover count as stale.
+  // Unread completeness is derived solely from `result` rows (successor `output`
+  // rows are not unread-counted).
+  const unreadComplete = unreadResults.length === 0
+    ? unreadCount <= 0 || !hasOlder
+    : !hasOlder || (agentResults[0].read_at !== null && unreadResults.length >= unreadCount);
+  if (unreadResults.length === 0) {
+    // When nothing is unread and the latest Bot message is withdrawn (plain
+    // `result` or successor), show nothing rather than an empty bubble or an
+    // older superseded reply.
+    if (lastBot && isWithdrawnBotMessage(lastBot)) {
+      return { user, results: [], unreadComplete, answersEarlierInput: false };
+    }
+    const shown = lastBot ? [lastBot] : [];
     return {
       user,
       results: shown,
-      unreadComplete: unreadCount <= 0 || !hasOlder,
+      unreadComplete,
       answersEarlierInput: answersEarlierInput(shown),
     };
   }
-  // Unread rows reach past the tail when the oldest loaded result is itself
-  // unread, or when the inbox count is ahead of the unread results we have.
-  const unreadComplete = !hasOlder || (results[0].read_at !== null && unread.length >= unreadCount);
-  return { user, results: unread, unreadComplete, answersEarlierInput: answersEarlierInput(unread) };
+  // When a non-withdrawn successor is the latest Bot message, append it as the
+  // latest shown message without counting it as unread. A withdrawn successor
+  // is not appended so earlier unread `result` rows remain visible and markable.
+  const shown = lastBot && isRevisionSuccessor(lastBot) && !isWithdrawnBotMessage(lastBot)
+    ? [...unreadResults, lastBot]
+    : unreadResults;
+  return { user, results: shown, unreadComplete, answersEarlierInput: answersEarlierInput(shown) };
 };

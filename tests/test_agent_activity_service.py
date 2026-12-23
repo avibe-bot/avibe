@@ -600,6 +600,19 @@ def test_back_to_back_turns_same_second_keep_done_status(isolated_state):
     assert groups[0]["steps"] == 1  # the Bash tool_call belongs to A, not orphaned to B
 
 
+def test_expansion_retains_legacy_anchor_newer_than_event_timestamp(isolated_state):
+    # An imported trace's embedded clock, not its lexical creation date, places it in the window.
+    sid = "ses_clock"
+    with create_sqlite_engine().begin() as conn:
+        scope = _seed_session(conn, session_id=sid)
+        _msg(conn, scope, sid, mid="msg_00063f0000000000aaaaaaaa", mtype="user", author="user",
+             created_at="2026-06-01T10:00:00Z", text="q", source="user")
+        _evt(conn, scope, sid, eid="old", created_at="2020-01-01T00:00:00Z", text="retained",
+             metadata={"legacy_message_id": "msg_00063f0000000100bbbbbbbb"})
+        detail = agent_activity_service.get_turn_group(conn, session_id=sid, group_id="old")
+        assert detail and detail["rows"][0]["text"] == "retained"
+
+
 def test_events_before_message_window_are_dropped(isolated_state):
     """An event that predates the scanned message window (its turn boundary was not
     fetched) must not be grouped, or it would anchor a bogus interrupted chip to the

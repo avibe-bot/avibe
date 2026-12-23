@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import concurrent.futures
 import functools
 import logging
 import math
@@ -225,6 +226,8 @@ class WarmCliStores:
         self._lock = threading.Lock()
         self._reader: Any = None
         self._runs_reader: Any = None
+        self._mail_send_executor: concurrent.futures.ThreadPoolExecutor | None = None
+        self._closed = False
         self._ensured_db_identity: tuple[Any, ...] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
 
@@ -340,6 +343,24 @@ class WarmCliStores:
     def session_turns(self):
         return getattr(self._controller, "session_turns", None)
 
+    @property
+    def mail_exchange(self):
+        work = getattr(self._controller, "mail_exchange", None)
+        if work is None:
+            return None
+        return work if callable(getattr(work, "send", None)) else getattr(work, "service", None)
+
+    def acquire_mail_send_executor(self) -> concurrent.futures.ThreadPoolExecutor | None:
+        with self._lock:
+            if self._closed:
+                return None
+            if self._mail_send_executor is None:
+                self._mail_send_executor = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=4,
+                    thread_name_prefix="mail-send",
+                )
+            return self._mail_send_executor
+
     def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         """The controller loop, which owns Model Hub's recovery state; set by each request on that loop."""
         self._loop = loop
@@ -364,9 +385,13 @@ class WarmCliStores:
 
     def close(self) -> None:
         with self._lock:
+            self._closed = True
             reader, self._reader = self._reader, None
             runs_reader, self._runs_reader = self._runs_reader, None
+            mail_executor, self._mail_send_executor = self._mail_send_executor, None
             self._ensured_db_identity = None
+        if mail_executor is not None:
+            mail_executor.shutdown(wait=True, cancel_futures=True)
         if reader is not None:
             reader.close()
         if runs_reader is not None:
