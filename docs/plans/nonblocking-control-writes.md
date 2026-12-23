@@ -17,6 +17,10 @@ pass can spend a fresh claim's only replay before its worker returns to launch i
   signal's evidence and control attempt, not a mutable adapter context. A token
   excludes concurrent recovery through the adapter call and receipt. A normal
   caller can wait for the result without owning or cancelling its persistence.
+  Bound that wait by SQLite's busy timeout: an accepted person Stop still gets
+  its acknowledgment and other callers the ordinary busy error. Exercise an
+  unanswered call through the deadline, not just explicit caller cancellation:
+  an unbounded shield would pass cancellation tests while stalling the caller.
 - At shutdown give a delayed receipt one final non-waiting attempt, without
   waiting on an adapter or starting another batch. An unrecorded receipt can
   still be lost on a crash or if SQLite remains busy. A durable interrupt with
@@ -49,3 +53,8 @@ ambiguous launch, terminal Run follow-up and Run settlements, unsolicited status
 and registration, non-durable ends, legacy restore and failed poll registration
 can also block. This does not bound storage I/O, pool waits, remote authorization
 or device writes, IM ingress or backend response time.
+
+If Claude hangs inside `interrupt()` holding its steering lock, a new Stop
+still joins the ordinary interrupt in progress; recovery no longer queues a
+second call behind that lock, and even a terminal commit leaves the token
+until the call unwinds, scoped only to that Turn.

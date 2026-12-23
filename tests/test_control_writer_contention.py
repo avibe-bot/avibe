@@ -7,10 +7,11 @@ from contextlib import contextmanager
 from unittest.mock import AsyncMock
 
 import pytest
+from sqlalchemy.exc import OperationalError
 
 from core.services.agent_steering import SteerOutcome, result as steer_result
 from core.session_turns import DeliveryRequest
-from storage import message_deliveries as store
+from storage import db, message_deliveries as store
 from tests.test_session_delivery_fsm import (  # noqa: F401
     _activate, _context, _fsm_schema_template, _row, _seed_session, managers,
 )
@@ -165,6 +166,38 @@ async def test_receipt_survives_caller_cancellation(managers, outcome):
     if outcome == "not_active":
         await _eventually(lambda: _turn(engine, tid)["state"] == "terminal")
     assert signals == [tid]
+
+
+@pytest.mark.parametrize("person,accepted", [(True, True), (True, False), (False, True)])
+async def test_busy_receipt_bounds_only_the_caller(managers, monkeypatch, person, accepted):
+    manager, _, engine, other, _ = managers
+    tid, _ = await _activate(manager)
+    monkeypatch.setattr(db, "SQLITE_BUSY_TIMEOUT_MS", 80)
+    signals = []
+
+    async def interrupt(ctx):
+        hold()
+        signals.append(time.monotonic())
+        ctx.platform_specific["stop_failure_reason"] = "refused"
+        return accepted
+
+    manager.controller.command_handler.handle_stop = interrupt
+    with _writer(other) as (hold, released):
+        async with asyncio.timeout(1):
+            if person and accepted:
+                result = await manager.cancel(SID, person_stop=True)
+                assert result == {"ok": True, "session_id": SID, "status": "cancel_requested", "interrupt_accepted": True}
+            else:
+                with pytest.raises(OperationalError) as busy:
+                    await manager.cancel(SID, person_stop=person)
+                assert db._is_sqlite_busy(busy.value)
+        assert not released.is_set() and time.monotonic() - signals[0] >= 0.07
+        assert _turn(engine, tid)["control_state"] == "interrupting"
+        assert not await manager._run_pending_interrupt(SID, tid)
+    expected = "accepted" if accepted else "refused"
+    await _eventually(lambda: _turn(engine, tid)["control_receipt_outcome"] == expected
+                      and tid not in manager._dispatching_interrupts)
+    assert len(signals) == 1
 
 
 async def test_writable_shutdown_keeps_the_receipt_after_recovery_returns(managers):

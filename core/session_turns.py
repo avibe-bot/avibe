@@ -20,6 +20,7 @@ import itertools
 import json
 import logging
 import re
+import sqlite3
 import time
 import uuid
 import weakref
@@ -6786,7 +6787,15 @@ class SessionTurnManager:
             task.add_done_callback(release)
             if recovery:
                 return {"state": "interrupt_waiting", "reason": None}
-            return await asyncio.shield(task)
+            from storage.db import SQLITE_BUSY_TIMEOUT_MS
+
+            # Bound only the caller. Neither timeout nor cancellation owns the
+            # receipt task or its dispatch token. Keep the old busy error shape.
+            done, _ = await asyncio.wait({task}, timeout=SQLITE_BUSY_TIMEOUT_MS / 1000)
+            if done:
+                return task.result()
+            with _interrupt_receipt(person_stop and stopped):
+                raise OperationalError("BEGIN IMMEDIATE", (), sqlite3.OperationalError("database is locked"))
         finally:
             if task is None:
                 release()
