@@ -182,6 +182,22 @@ it('of one reader is never drawn for another, nor kept on the page when the read
   expect(page.frames.at(-1)).toMatchObject({ projects: [], root: null, a: null });
 });
 
+it('asked for one reader is not shown to another who is named before it lands', async () => {
+  const server = fullServer();
+  server.server.holding = true;
+  const page = open(server, 'remote:first');
+  await settle();
+  page.as('remote:second');
+  await settle();
+  const [first] = server.requests;
+  act(() => first.release());
+  await settle();
+  expect(page.frames.some(drawn)).toBe(false);
+  act(() => { for (const request of server.requests.slice(1)) request.release(); });
+  await settle();
+  expect(page.frames.at(-1)).toMatchObject({ projects: ['a', 'b'], live: true });
+});
+
 it('is gone after a sign-out, with what was still waiting to be stored', async () => {
   const server = fullServer();
   const page = open(server);

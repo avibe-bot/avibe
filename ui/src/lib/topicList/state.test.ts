@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { at, projectOf, topicServer } from '../__fixtures__/topicServer';
-import { answerTopic, applyTopicList, EMPTY_TOPIC_STATE, heldRow, moveTopic, putTopic, type TopicChange, type TopicState } from './state';
+import { answerTopic, applyTopicList, applyTopicPage, dropTopic, EMPTY_TOPIC_STATE, expectTopic, heldRow, moveTopic, noteUnreadPlace, putTopic, type TopicChange, type TopicState } from './state';
 import type { TopicSentence } from './types';
 import type { TopicListAnswer } from './wire';
 
@@ -30,6 +30,10 @@ describe('the sentence of a topic', () => {
   const rewritten = { sentence: says('m2', 30, 'second, rewritten', 2), sortedAt: at(30) };
   // Taking m2 back leaves m1, and does not move the row.
   const withdrawn = { sentence: says('m1', 10, 'first'), sortedAt: at(20) };
+  // m3 and then m2 are taken back; the row stays at m3's time.
+  const third = { sentence: says('m3', 30, 'third', 1), sortedAt: at(30) };
+  const withdrawnThird = { ...second, sortedAt: at(30) };
+  const withdrawn30 = { ...withdrawn, sortedAt: at(30) };
 
   it.each([
     ['an answer that overtook the one before it', [second, first], 'second'],
@@ -37,6 +41,8 @@ describe('the sentence of a topic', () => {
     ['a rewrite of a message that was written over by a newer one', [rewritten, { sentence: says('m3', 40, 'third'), sortedAt: at(40) }, second], 'third'],
     ['a withdrawal', [first, second, withdrawn], 'first'],
     ['an answer that arrives after its own withdrawal', [first, second, withdrawn, second], 'first'],
+    ['the first answer, told after the reader has written again', [{ sortedAt: at(40) }, first], 'first'],
+    ['two withdrawals in a row, and the late event of the first one', [first, second, third, withdrawnThird, withdrawn30, third], 'first'],
     ['the withdrawal of the only answer', [first, { sentence: null, sortedAt: at(10) }], null],
     ['a late "there is none" from before the answer', [second, { sentence: null, sortedAt: at(5) }], 'second'],
     ['an event that does not speak of it', [first, { sortedAt: at(50) }], 'first'],
@@ -93,6 +99,22 @@ describe('how many topics a place has', () => {
     expect(once.groups.b.total).toBe(2);
   });
 
+  it('goes down where a chat was known to stand, though its row was not held there', async () => {
+    const server = topicServer({ projects: ['a', 'b'] });
+    const chat = server.put('x', { place: null, at: at(10) });
+    const rowIn = async (place: string | null) => {
+      chat.place = place;
+      return (await server.api.readTopicRow('x'))!;
+    };
+    // Nothing of b is held: it is closed. There, and back again.
+    const list = applyTopicList(await server.api.readTopicList([{ place: null, length: 5 }]))(EMPTY_TOPIC_STATE);
+    const there = after(list, putTopic(await rowIn('b')));
+    expect([there.groups.root.total, there.groups.b.total]).toEqual([0, 1]);
+    const back = after(there, putTopic(await rowIn(null)));
+    expect([back.groups.root.total, back.groups.b.total]).toEqual([1, 0]);
+    expect(after(there, dropTopic('x')).groups.b.total).toBe(0);
+  });
+
   it('counts a new chat once, whether its row or its event comes first', async () => {
     const server = topicServer({ projects: ['a', 'b'] });
     server.put('new', { place: 'a', at: at(70) });
@@ -101,6 +123,20 @@ describe('how many topics a place has', () => {
     const once = after(list, putTopic(row, { arrived: true }));
     expect(once.groups.a.total).toBe(2);
     expect(after(once, putTopic(row, { arrived: true })).groups.a.total).toBe(2);
+  });
+
+  it('counts a new chat whose first answer is told before its row is read, and one that is gone by then not at all', async () => {
+    const server = topicServer({ projects: ['a', 'b'] });
+    server.put('new', { place: 'a', at: at(70), unread: 1 });
+    const row = (await server.api.readTopicRow('new'))!;
+    const list = await listOf(...[5, 4, 3, 2].map((seconds): [string, object] => [`a${seconds}`, { place: 'a', at: at(seconds) }]));
+    const told = after(list, expectTopic('new', 'a'), noteUnreadPlace('new', 'a'));
+    expect(told.groups.a.total).toBe(4);
+    expect(after(told, putTopic(row)).groups.a.total).toBe(5);
+    expect(after(told, dropTopic('new')).groups.a.total).toBe(4);
+    // A page read after it was made has it in its total already.
+    const page = await server.api.readTopicPage({ place: 'a', limit: 8 });
+    expect(after(told, applyTopicPage('a', page), putTopic(row)).groups.a.total).toBe(1);
   });
 });
 

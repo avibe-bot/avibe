@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState, type MouseEvent, type PointerEvent } from 'react';
+import { memo, useEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type PointerEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
 import clsx from 'clsx';
@@ -209,8 +209,19 @@ export const TopicRow = memo(function TopicRow({
   };
 
   const handleContextMenu = (event: MouseEvent<HTMLAnchorElement>) => {
-    if (onMenu) {
+    if (!onMenu) return;
+    event.preventDefault();
+    // Touch long press already opened the sheet via our timer; allow mouse/keyboard context menu
+    // without double-firing when the long press just fired.
+    if (longPressFiredRef.current || timerRef.current !== null) return;
+    onMenu(topic, linkRef.current, 'sheet');
+  };
+
+  const handleKeyDown = (event: KeyboardEvent<HTMLAnchorElement>) => {
+    if (!onMenu) return;
+    if (event.key === 'ContextMenu' || (event.key === 'F10' && event.shiftKey)) {
       event.preventDefault();
+      onMenu(topic, linkRef.current, 'sheet');
     }
   };
 
@@ -228,6 +239,7 @@ export const TopicRow = memo(function TopicRow({
       onPointerCancel={cancelLongPress}
       onClick={handleClick}
       onContextMenu={handleContextMenu}
+      onKeyDown={handleKeyDown}
       className={clsx(
         'press press-surface flex min-h-[3.375rem] min-w-0 select-none items-center gap-2.5 rounded-lg px-3 py-2 text-left [-webkit-touch-callout:none] hover:bg-wash active:bg-wash-press',
       )}
