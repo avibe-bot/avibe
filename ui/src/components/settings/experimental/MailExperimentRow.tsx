@@ -22,6 +22,7 @@ import { useLatestRef } from '@/lib/useLatestRef';
 import { ToggleSwitch } from '../SettingsPrimitives';
 import {
   isLoopbackPageHost,
+  MailOwnStateApiError,
   mailOwnStateApi,
   type MailOwnState,
   type MailOwnStateLine,
@@ -44,6 +45,7 @@ type FeedbackNotice =
   | { kind: 'new_key_conflict' }
   | { kind: 'new_key_later' }
   | { kind: 'new_key_failed' }
+  | { kind: 'new_key_no_response' }
   | { kind: 'allow_stale_login_session' }
   | { kind: 'allow_failed'; reason: string | null; detail: string | null };
 
@@ -168,6 +170,10 @@ export function useMailOwnState(owner: boolean): MailOwnStateController {
       }
       if (next.line === null) {
         // Solved: clear stale line/action feedback so the quiet row returns cleanly.
+        return null;
+      }
+      if (prev?.kind === 'new_key_no_response' && next.working) {
+        // Re-read confirmed the click landed and the exchange is working on it.
         return null;
       }
       if ((prev?.kind === 'allow_failed' || prev?.kind === 'allow_stale_login_session') && next.line !== 'allow') {
@@ -400,9 +406,17 @@ export function useMailOwnState(owner: boolean): MailOwnStateController {
       } else {
         setFeedback({ kind: 'new_key_later' });
       }
-    } catch {
+    } catch (err: unknown) {
       if (liveRef.current) {
-        setFeedback({ kind: 'new_key_failed' });
+        // An HTTP error response proves the new key was not started; a lost connection
+        // (no HTTP response) may still have delivered the click, so say Avibe didn't answer and re-read.
+        const receivedHttpError = err instanceof MailOwnStateApiError && err.status > 0;
+        if (receivedHttpError) {
+          setFeedback({ kind: 'new_key_failed' });
+        } else {
+          setFeedback({ kind: 'new_key_no_response' });
+          void refresh();
+        }
       }
     } finally {
       newKeySubmittingRef.current = false;
@@ -441,6 +455,9 @@ export function useMailOwnState(owner: boolean): MailOwnStateController {
         break;
       case 'new_key_failed':
         resolvedFeedback = { kind: feedback.kind, text: t('settings.experimental.mail.errors.newKeyFailed'), detail: null };
+        break;
+      case 'new_key_no_response':
+        resolvedFeedback = { kind: feedback.kind, text: t('settings.experimental.mail.errors.noResponse'), detail: null };
         break;
       case 'allow_stale_login_session':
         resolvedFeedback = { kind: feedback.kind, text: t('errors.stale_login_session'), detail: null };

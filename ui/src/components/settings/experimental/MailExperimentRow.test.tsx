@@ -535,9 +535,9 @@ describe('MailExperimentRow — Make a new key', () => {
   });
 
   it.each([
-    { label: '409 conflict', response: () => json({}, 409), expected: 'This state has already changed.' },
+    { label: '409 conflict', response: () => json({}, 409), expected: 'It has changed in the meantime. This is how it stands now.' },
     { label: '503 later', response: () => json({ error: 'later' }, 503), expected: 'Avibe is busy right now. Try again later.' },
-    { label: '500 failure', response: () => json({ error: 'boom' }, 500), expected: "Couldn't start making a new key. Try again." },
+    { label: '500 failure', response: () => json({ error: 'boom' }, 500), expected: "The new key wasn't started. Try again." },
   ])('never silences $label from POST /new-key', async ({ response, expected }) => {
     stubSiblingRoutes((path, init) => {
       if (path === MAILBOX_PATH) return json(makeState({ enabled: true, line: 'key_gone', seen: 's1' }));
@@ -549,5 +549,27 @@ describe('MailExperimentRow — Make a new key', () => {
     const dialog = await screen.findByRole('dialog');
     fireEvent.click(within(dialog).getByRole('button', { name: 'Make a new key' }));
     await screen.findByText(expected);
+  });
+
+  it('says Avibe did not answer and re-reads state when POST /new-key fails with no connection', async () => {
+    let mailbox = makeState({ enabled: true, line: 'key_gone', seen: 's1', working: false });
+    stubSiblingRoutes((path, init) => {
+      if (path === MAILBOX_PATH) return json(mailbox);
+      if (path === NEW_KEY_PATH && init?.method === 'POST') return Promise.reject(new TypeError('Failed to fetch'));
+      return json({}, 404);
+    });
+    await renderExperimental({ lng: 'en' });
+    fireEvent.click(await screen.findByRole('button', { name: 'Make a new key' }));
+    const readsBefore = apiFetch.mock.calls.filter(([p]) => p === MAILBOX_PATH).length;
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Make a new key' }));
+    await screen.findByText("Avibe didn't answer. Look here again in a moment.");
+    await waitFor(() =>
+      expect(apiFetch.mock.calls.filter(([p]) => p === MAILBOX_PATH).length).toBeGreaterThan(readsBefore),
+    );
+    // If a subsequent refresh reveals working: true (the click did land), the alert clears.
+    mailbox = makeState({ enabled: true, line: 'key_gone', seen: 's1', working: true });
+    emitMailStateUpdated();
+    await waitFor(() => expect(screen.queryByText("Avibe didn't answer. Look here again in a moment.")).toBeNull());
   });
 });

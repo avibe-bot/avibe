@@ -3817,9 +3817,10 @@
           "loadFailed": "读取写信设置失败，请重试。",
           "saveFailed": "没能保存写信设置，请重试。",
           "unchanged": "没有换成，什么都没变。请稍后再试。",
-          "newKeyConflict": "情况已经变了，已重新读取。",
+          "newKeyConflict": "情况已经变了，这里显示的是最新的。",
           "later": "Avibe 暂时忙，请稍后再试。",
-          "newKeyFailed": "没能开始换新钥匙，请重试。"
+          "newKeyFailed": "没有开始换新钥匙，请再试一次。",
+          "noResponse": "Avibe 没有回应，请过一会儿再看这里。"
         }
       },
       "contextRewrite": {

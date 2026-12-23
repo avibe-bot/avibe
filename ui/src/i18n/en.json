@@ -3817,9 +3817,10 @@
           "loadFailed": "Couldn't load the mail setting. Try again.",
           "saveFailed": "Couldn't save the mail setting. Try again.",
           "unchanged": "Nothing was changed. Try again later.",
-          "newKeyConflict": "This state has already changed.",
+          "newKeyConflict": "It has changed in the meantime. This is how it stands now.",
           "later": "Avibe is busy right now. Try again later.",
-          "newKeyFailed": "Couldn't start making a new key. Try again."
+          "newKeyFailed": "The new key wasn't started. Try again.",
+          "noResponse": "Avibe didn't answer. Look here again in a moment."
         }
       },
       "contextRewrite": {
