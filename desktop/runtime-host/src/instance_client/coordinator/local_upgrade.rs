@@ -116,7 +116,9 @@ impl Coordinator {
                 // Non-JSON error: request ended without an answer from Avibe.
                 match self.local_version(&mut session()).await {
                     Some(v) if v["current"].as_str().is_some_and(|c| c != before) => upgraded = true,
-                    Some(v) if !v["install"].is_null() => saw_install = true,
+                    Some(v) if v.get("install").is_some_and(|install| !install.is_null()) => saw_install = true,
+                    // Older Runtimes omit `install`; keep the bounded compatibility wait.
+                    Some(v) if v.get("install").is_none() => {}
                     _ => return Err(failed()),
                 }
             }
@@ -124,7 +126,9 @@ impl Coordinator {
                 // Request cut (15-min limit or reply lost to restart): read version once.
                 match self.local_version(&mut session()).await {
                     Some(v) if v["current"].as_str().is_some_and(|c| c != before) => upgraded = true,
-                    Some(v) if !v["install"].is_null() => saw_install = true,
+                    Some(v) if v.get("install").is_some_and(|install| !install.is_null()) => saw_install = true,
+                    // Older Runtimes omit `install`, or the Runtime may already be restarting.
+                    Some(v) if v.get("install").is_none() => {}
                     None => {}
                     Some(_) => return Err(failed()),
                 }

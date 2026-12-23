@@ -2156,17 +2156,25 @@ describe('Windows pip self-update block contract', () => {
     };
     api.getConfig.mockResolvedValue({ update: { auto_update: true, prereleases: false } });
 
-    // Case 1: cut request, single version read sees the new version already running -> done.
-    api.getVersion
-      .mockResolvedValueOnce(base)
-      .mockResolvedValueOnce({ ...base, current: '3.2.13', has_update: false, install: null });
-    api.doUpgrade.mockRejectedValueOnce(new ApiError('Upgrade request failed', 524, null));
-    const first = render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
-    fireEvent.click(await screen.findByTitle('v3.2.12'));
-    fireEvent.click(await screen.findByRole('button', { name: i18n.t('update.action.update') }));
-    expect(await screen.findByText(i18n.t('update.status.updatedTo', { version: '3.2.13' }))).toBeTruthy();
-    expect(screen.queryByText(i18n.t('update.failure.install.title'))).toBeNull();
-    first.unmount();
+    // Case 1: cut request, single version read sees the new version already running -> done & reload.
+    const reload = vi.fn();
+    const origLocation = window.location;
+    Object.defineProperty(window, 'location', { configurable: true, value: { ...origLocation, reload } });
+    try {
+      api.getVersion
+        .mockResolvedValueOnce(base)
+        .mockResolvedValueOnce({ ...base, current: '3.2.13', has_update: false, install: null });
+      api.doUpgrade.mockRejectedValueOnce(new ApiError('Upgrade request failed', 524, null));
+      const first = render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
+      fireEvent.click(await screen.findByTitle('v3.2.12'));
+      fireEvent.click(await screen.findByRole('button', { name: i18n.t('update.action.update') }));
+      expect(await screen.findByText(i18n.t('update.status.updatedTo', { version: '3.2.13' }))).toBeTruthy();
+      expect(screen.queryByText(i18n.t('update.failure.install.title'))).toBeNull();
+      expect(reload).toHaveBeenCalledTimes(1);
+      first.unmount();
+    } finally {
+      Object.defineProperty(window, 'location', { configurable: true, value: origLocation });
+    }
 
     // Case 2: Avibe explicitly answers ok: false -> stays failed without calling /api/version.
     api.getVersion.mockClear();

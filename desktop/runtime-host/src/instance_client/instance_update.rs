@@ -288,7 +288,7 @@ mod checked_offer_tests {
 }
 
 /// The instance reports the accepted action still running.
-fn running(snapshot: &Value, action: Action) -> bool {
+pub(crate) fn running(snapshot: &Value, action: Action) -> bool {
     match action {
         Action::Install => {
             let remote = &snapshot["remote_request"];

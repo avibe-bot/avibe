@@ -36,6 +36,8 @@ struct Runtime {
     upgrade_refused: bool,
     /// Cut `POST /api/upgrade` without an answer from Avibe (`network_unavailable`).
     cut_upgrade_request: bool,
+    /// Omit the `/api/version.install` key (older Runtime without install progress).
+    omit_install_field: bool,
     /// How many `/api/version` polls after a cut `/api/upgrade` still report `install` running.
     install_polls_after_cut: StdMutex<usize>,
     /// After `install_polls_after_cut` runs out, report `install_failed` instead of upgrading.
@@ -84,15 +86,22 @@ impl Transport for Runtime {
                     failed_after = true;
                 }
             }
-            json!({
+            let mut payload = json!({
                 "current": if upgraded { "3.2.9rc1" } else { "3.2.7" },
                 "latest": "3.2.9rc1",
                 "has_update": offered && (checked || !self.silent),
                 "prereleases": prereleases,
                 "managed_by": if self.managed { json!("desktop") } else { Value::Null },
-                "install": if installing { json!({"phase": "installing", "target": "3.2.9rc1", "started_at": "2026-12-23T00:00:00Z"}) } else { Value::Null },
                 "upgrade_result": if failed_after { json!({"state": "install_failed"}) } else { Value::Null },
-            })
+            });
+            if !self.omit_install_field {
+                payload["install"] = if installing {
+                    json!({"phase": "installing", "target": "3.2.9rc1", "started_at": "2026-12-23T00:00:00Z"})
+                } else {
+                    Value::Null
+                };
+            }
+            payload
         };
         let (status, body) = match (r.method.as_str(), path.as_str()) {
             ("GET", "/api/version") => {
@@ -664,4 +673,16 @@ async fn a_cut_local_upgrade_follows_a_long_running_install_past_upgrade_wait() 
         "local_runtime_upgrade_failed"
     );
     assert!(started.elapsed() < Duration::from_secs(15));
+
+    // Older Runtime omitting `/api/version.install` keeps the bounded compatibility wait after a cut.
+    let runtime = Runtime {
+        describes: true,
+        stable_update: true,
+        cut_upgrade_request: true,
+        omit_install_field: true,
+        install_polls_after_cut: StdMutex::new(3),
+        ..Default::default()
+    };
+    let (c, _runtime, host, _root) = setup(runtime, "3.2.9").await;
+    assert_eq!(state(c.upgrade_local_runtime(&host).await), "upgraded");
 }

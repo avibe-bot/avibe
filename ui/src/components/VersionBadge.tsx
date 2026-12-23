@@ -681,6 +681,8 @@ export const VersionBadge: React.FC<{
             if (normalizeVersion(fresh.current) !== normalizeVersion(startedFrom)) {
               setUpgradeTarget(fresh.current);
               setUpgradeResult({ ok: true, message: '', output: null, restarting: false });
+              reportNativePageReloadReason('upgrade_reload');
+              window.location.reload();
               return;
             }
           } catch {
