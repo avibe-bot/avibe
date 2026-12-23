@@ -83,7 +83,7 @@ const stale: MailBlock = {
   action: lost.action,
 };
 const failed = pick('没有换成，什么都没变。请稍后再试。', 'Nothing was changed. Try again later.');
-const notRead = pick('读取写信设置失败。', "Couldn't load the mail setting.");
+const notRead = pick('没能读取写信设置。', "Couldn't load the mail setting.");
 const confirmNewKey: MailNewKeyConfirm = {
   title: pick('换新的邮件钥匙？', 'Make a new mail key?'),
   description: pick(
