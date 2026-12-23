@@ -361,12 +361,13 @@ def _apply_live_facts(steps: list[dict], live_facts: dict[str, Any] | None) -> l
     return overlaid
 
 
-def _saved_progress(engine, context: MessageContext, session_id: str | None) -> None:
+def _saved_progress(engine, context: MessageContext, session_id: str | None) -> bool:
     spec = context.platform_specific or {}
     if session_id and spec.get("task_trigger_kind") == "quota_continuation":
         from storage import quota_episode
 
-        quota_episode.saved_progress(engine, spec, session_id)
+        return quota_episode.saved_progress(engine, spec, session_id)
+    return False
 
 
 async def publish_tool_projection(
@@ -1095,7 +1096,15 @@ def _persist_agent_message_attempt(
                     conn, row_session_id
                 )
         if tool_event_row is not None or (appended_row and message_type in ("output", "result", "interim", "assistant")):
-            _saved_progress(engine, context, row_session_id)
+            if _saved_progress(engine, context, row_session_id) and inbox_row is not None:
+                # The first saved step retired the waiting preview after the
+                # mirror commit. Never republish the earlier snapshot.
+                try:
+                    with engine.connect() as conn:
+                        inbox_row = messages_service.get_inbox_session(conn, row_session_id)
+                except Exception:
+                    inbox_row = None
+                    logger.warning("Could not refresh quota preview for Session=%s", row_session_id)
         # Only return publication work after commit; no subscriber runs in a retry.
         def publish() -> None:
             # Rank changes carry no message content and also announce hidden

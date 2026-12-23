@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from datetime import datetime, timedelta, timezone
@@ -163,12 +164,12 @@ def _first(conn: Connection, sid: str, mid: str, cut: str) -> Row:
     return {"first": mid, "anchor": mid, "push": "owed", "cut": cut}
 
 
-def saved_progress(engine: Engine, spec: Row, sid: str) -> None:
-    """After a successful mirror commit, before publishing the saved output or tool."""
+def saved_progress(engine: Engine, spec: Row, sid: str) -> bool:
+    """Return whether the mirror's pre-commit Inbox snapshot is now stale."""
     from storage.agent_session_rows import try_reserve_write_lock
 
     if spec.get("task_trigger_kind") != "quota_continuation" or not spec.get("turn_token"):
-        return
+        return False
     try:
         # Most outputs follow an already recorded step. Only a positive match
         # skips the writer; the locked check still arbitrates concurrent firsts.
@@ -178,27 +179,29 @@ def saved_progress(engine: Engine, spec: Row, sid: str) -> None:
                   ON t.initial_delivery_id=json_extract(r.value_json, '$.progress')
                 WHERE r.key=:key AND t.id=:tid AND t.session_id=:sid
             """), {"key": _key(sid), "tid": spec["turn_token"], "sid": sid}):
-                return
+                return False
         with engine.begin() as conn:
             if not try_reserve_write_lock(conn):
-                return
+                return False
             with optional_step(conn):
                 turn = store.get_turn(conn, spec["turn_token"])
                 initial = (turn or {}).get("initial_delivery_id") or ""
                 if not initial.startswith("~quota_") or turn["session_id"] != sid or turn["state"] != "active":
-                    return
+                    return False
                 receipt = _read(conn, sid)
                 if not receipt or receipt.get("progress") == initial:
-                    return
+                    return False
                 effect = {"consumed": initial}
                 if not receipt.get("label"):
                     receipt["label"] = effect["label"] = _promote(conn, initial)
                 receipt["progress"] = initial
                 _save(conn, sid, receipt)
         publish(engine, sid, effect)
+        return True
     except Exception:
         # The output already committed. Never retry it or suppress its publication.
         logger.warning("Could not project quota progress for Session=%s", sid)
+        return False
 
 
 def _bind(conn: Connection, turn: Row, inputs: list[Row], mid: str, *, staged: bool) -> Row:
@@ -467,13 +470,18 @@ def publish(engine: Engine, sid: str, effect: Row) -> None:
                 inbox = messages_service.get_inbox_session(conn, sid)
             # False is definitive ineligibility, never an acknowledgement.
             scheduled = not stale and maybe_notify_inbox_message(row, inbox)
-            from storage.agent_session_rows import try_reserve_write_lock
+            from storage.agent_session_rows import reserve_write_lock, try_reserve_write_lock
 
             with engine.begin() as conn:
-                # Restart settlement may publish synchronously on the controller
-                # loop. On contention leave the durable debt to the next scan.
-                if not try_reserve_write_lock(conn):
-                    raise RuntimeError("quota push receipt writer busy")
+                # Normal workers wait out short writes rather than replaying a
+                # delivered push. Restart settlement can run on the loop.
+                try:
+                    asyncio.get_running_loop()
+                except RuntimeError:
+                    reserve_write_lock(conn)
+                else:
+                    if not try_reserve_write_lock(conn):
+                        raise RuntimeError("quota push receipt writer busy")
                 if owed and not stale:
                     conn.execute(text("""
                         UPDATE state_meta SET value_json=json_set(value_json, '$.push', :status), updated_at=:now

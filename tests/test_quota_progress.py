@@ -46,7 +46,55 @@ async def test_first_saved_progress_changes_live_anchor_and_reload_before_end(ep
     # Even when the provider has no output evidence, the trial was productive.
     await _fail(gate, context, 1)
     assert len(_notices(engine, sid)) == 2
-    assert sum(r["type"] == "harness" for r in _rows(engine, sid)) == 1
+    context, tid = await _accept(gate, sid)
+    await message_mirror.persist_agent_message_async(context, kind, "another attempt", metadata={"turn_id": tid})
+    assert [r["id"] for r in _rows(engine, sid) if r["type"] == "harness"] == [live[0]]
+    assert [r["id"] for name, r in events if name == "message.new" and r["type"] == "harness"] == [live[0]]
+
+
+@pytest.mark.asyncio
+async def test_first_interim_does_not_restore_the_waiting_preview(episode, monkeypatch):
+    engine, _ = episode
+    gate = _manager(engine)
+    context, _ = await _accept(gate, SID, "begin")
+    await _fail(gate, context, 0)
+    context, tid = await _accept(gate, SID)
+    events = []
+    monkeypatch.setattr(inbox_events.bus, "publish", lambda topic, row: events.append((topic, row)))
+    await message_mirror.persist_agent_message_async(context, "interim", "checking", metadata={"turn_id": tid})
+    with engine.connect() as conn:
+        current = messages_service.get_inbox_session(conn, SID)["preview_text"]
+    previews = [r["preview_text"] for name, r in events if name == "inbox.session.updated"]
+    assert "continues by itself" not in current and previews and set(previews) == {current}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("project", [True, False])
+async def test_vibey_tool_without_a_duplicate_trace_promotes_before_end(episode, project):
+    from core.agent_core.messages import ToolCallBlock
+    from tests.test_quota_episode_recovery import _consume
+    from tests.agent_core.fakes import assistant
+    from tests.test_tool_activity_projection import _mark
+
+    sid = "ses_main"  # The Bot and its accepted trial share the unscoped tool projection.
+    engine, _ = episode
+    gate = _manager(engine)
+    context, _ = await _accept(gate, sid, "begin")
+    await _fail(gate, context, 0)
+    context, tid = await _accept(gate, sid)
+    transcript = await _consume(engine, sid, tid)
+    response = await transcript.append_response(
+        sid, assistant("", calls=(ToolCallBlock("call", "read", {}),)), final=False, metadata=_mark(), turn_id=tid,
+    )
+    assert not any(r["type"] == "harness" for r in _rows(engine, sid))
+    if project:
+        await message_mirror.publish_tool_projection(context, response.row_id)
+    else:
+        source = {"version": 1, "response_id": response.row_id, "call_id": "call"}
+        await message_mirror.persist_agent_message_async(context, "tool_call", "read", metadata={"tool_call_source": source})
+    with engine.connect() as conn:
+        assert not conn.scalar(select(agent_events.c.id).where(agent_events.c.turn_id == tid, agent_events.c.event_type == "tool_call"))
+    assert [r["text"] for r in _rows(engine, sid) if r["type"] == "harness"] == ["Continued by itself"]
 
 
 @pytest.mark.asyncio
@@ -128,6 +176,33 @@ async def test_drain_waits_then_remembers_alert_across_late_terminal(episode, si
     assert [p["message_id"] for p in asks] == [mid]
     with engine.connect() as conn:
         assert not messages_service.session_unread_summary(conn, sid)["unread_count"]
+
+
+@pytest.mark.asyncio
+async def test_worker_waits_out_a_short_write_after_scheduling_push(episode, monkeypatch):
+    engine, _ = episode
+    gate = _manager(engine)
+    context, tid = await _accept(gate, SID, "begin")
+    mid = await _stage(context, tid)
+    scheduled = []
+    loop = asyncio.get_running_loop()
+    locked = asyncio.Event()
+    with engine.connect() as blocker:
+        def schedule(row, inbox):
+            scheduled.append(row["id"])
+            if len(scheduled) == 1:
+                blocker.exec_driver_sql("BEGIN IMMEDIATE")
+                loop.call_soon_threadsafe(locked.set)
+            return True
+
+        monkeypatch.setattr(push, "maybe_notify_inbox_message", schedule)
+        ending = asyncio.create_task(asyncio.to_thread(_end, gate, tid, evidence=_evidence(backend="vibey")))
+        await asyncio.wait_for(locked.wait(), 3)
+        await asyncio.sleep(0.04)
+        blocker.rollback()
+        assert (await ending)["changed"]
+    await asyncio.to_thread(quota_episode.drain, engine, "", 0)
+    assert scheduled == [mid]
 
 
 @pytest.mark.asyncio

@@ -106,4 +106,6 @@ async def test_push_debt_has_a_final_outcome(episode, monkeypatch, mode):
     with engine.connect() as conn:
         remains = conn.scalar(select(state_meta.c.key).where(state_meta.c.key == key))
         assert bool(remains) == (mode == "transient")
+        if mode == "ineligible":
+            assert quota_episode._read(conn, SID)["push"] == "ineligible"
     assert len(asks) == int(mode in ("overnight", "ordinary_recent"))
