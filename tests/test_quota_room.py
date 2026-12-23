@@ -281,7 +281,7 @@ async def test_room_recovers_at_most_one_unknown_send(room, mode, monkeypatch):
             assert not room.sends
     elif mode == "lost_mark":
         with monkeypatch.context() as patch:
-            patch.setattr(quota_episode, "finish_room", lambda *args: None)
+            patch.setattr(quota_episode, "finish_room", lambda *args, **kwargs: None)
             await room.flush()
     elif mode != "lost_callback":
         room.outcomes = [RuntimeError("no acknowledgement")] + ([None] if mode == "two_unknowns" else [])
@@ -363,7 +363,180 @@ async def test_room_authorization_and_ack_never_cross_threads(room):
         conn.execute(agent_sessions.update().where(agent_sessions.c.id == SID).values(session_anchor="slack_" + THREAD))
     await room.flush()
     await room.drain()
-    assert [s[1] for s in room.sends] == [THREAD, other]
+    assert room.sends[2:] == [("C1", other, "Fixture quota used up.")]
+    await room.trial()
+    await room.cut()
+    assert room.sends[-1][1] == THREAD and "continues by itself" in room.sends[-1][2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["web", "slash"])
+async def test_room_defers_cut_during_busy_stop(room, entry, monkeypatch):
+    from tests.test_quota_continuation import _im_stop, _web_stop
+
+    await room.person("go")
+    gate = room.gate
+    tid = room.current.platform_specific["turn_token"]
+    handler, _, _ = _im_stop(gate, AsyncMock())
+    handler.controller.session_handler.get_session_info = lambda _: (SID, "/", SID)
+    gate._interrupt_target = lambda *_: (None, room.current, None)
+    before_release = []
+
+    async def interrupt(ctx):
+        blocker.rollback()
+        await room.cut()
+        with room.engine.connect() as conn:
+            before_release.append((bool(quota.pending(conn, SID)), list(room.sends)))
+        return True
+
+    handler.handle_stop = interrupt
+    with room.engine.connect() as blocker:
+        blocker.exec_driver_sql("BEGIN IMMEDIATE")
+        if entry == "web":
+            response, status = await _web_stop(gate, room.engine, monkeypatch)(SID)
+            assert status == 200 and json.loads(response.body)["ok"]
+        else:
+            assert await handler.handle_im_stop(_build_session_context(SID, user_id="U1"))
+    if note := gate._early_stops.get(tid):
+        await asyncio.wait_for(note.task, 3)
+    assert before_release == [(True, [])]
+    with room.engine.connect() as conn:
+        assert not quota.pending(conn, SID)
+    await room.drain()
+    assert room.sends == [("C1", THREAD, "Fixture quota used up.")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("archived", [True, False])
+async def test_moved_channel_only_gets_plain_original_unless_archived(room, archived):
+    await room.person("go")
+    await room.cut(flush=False)
+    with room.engine.begin() as conn:
+        scope = upsert_scope(conn, "slack", "channel", "C2", now=store.turn_now_iso())
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id == SID).values(
+            scope_id=scope, status="archived" if archived else "active"))
+    await room.flush()
+    await room.drain()
+    assert room.sends == ([] if archived else [("C1", THREAD, "Fixture quota used up.")])
+
+
+@pytest.mark.asyncio
+async def test_abandoned_press_expires_without_holding_up_stop_or_delivery(room, monkeypatch):
+    from core import session_turns
+
+    await room.person("go")
+    await room.cut(flush=False)
+    pressed, release = asyncio.Event(), asyncio.Event()
+    clock = SimpleNamespace(monotonic=lambda: 1.0)
+    monkeypatch.setattr(session_turns, "time", clock)
+
+    async def stall(_):
+        pressed.set()
+        await release.wait()
+        return "stale_released"
+
+    monkeypatch.setattr(room.gate, "_early_person_stop", stall)
+    task = asyncio.create_task(room.gate.cancel(SID, person_stop=True))
+    try:
+        await asyncio.wait_for(pressed.wait(), 1)
+        await room.flush()
+        assert not room.sends
+        clock.monotonic = lambda: 121.0
+        await room.drain()
+        assert len(room.sends) == 1
+    finally:
+        release.set()
+        await task
+
+
+@pytest.mark.asyncio
+async def test_failed_stop_does_not_silence_room(room, monkeypatch):
+    await room.person("go")
+    with monkeypatch.context() as patch:
+        patch.setattr(room.gate, "_early_person_stop", AsyncMock(side_effect=RuntimeError("stop failed")))
+        with pytest.raises(RuntimeError, match="stop failed"):
+            await room.gate.cancel(SID, person_stop=True)
+    await room.cut()
+    assert len(room.sends) == 1
+
+
+@pytest.mark.asyncio
+async def test_acknowledged_send_retries_only_its_mark_and_keeps_plain_history(room):
+    await room.person("go")
+    with room.engine.begin() as conn:
+        conn.exec_driver_sql("CREATE TRIGGER deny_mark BEFORE UPDATE OF type ON messages WHEN NEW.type='notify' "
+                             "BEGIN SELECT RAISE(ABORT, 'no mark'); END")
+    await room.cut()
+    with room.engine.begin() as conn:
+        conn.exec_driver_sql("DROP TRIGGER deny_mark")
+    assert quota.cancel_queued(room.engine, SID)
+    await room.drain()
+    assert len(room.sends) == 1 and "continues by itself" in room.sends[0][2]
+    with room.engine.connect() as conn:
+        row = conn.execute(select(messages).where(messages.c.session_id == SID, messages.c.type == "notify")).one()
+        assert row.native_message_id == "m1" and row.content_text == "Fixture quota used up."
+        assert json.loads(row.metadata_json)["room_sent_text"] == room.sends[0][2]
+
+
+@pytest.mark.asyncio
+async def test_missing_platform_never_sends_through_the_default(room):
+    await room.person("go")
+    room.controller.im_clients = {"telegram": room}
+    await room.cut()
+    await room.drain()
+    assert not room.sends
+
+
+@pytest.mark.asyncio
+async def test_recovery_does_not_overtake_slow_send(room):
+    await room.person("go")
+    await room.cut(flush=False)
+    started, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def slow(*args, **kwargs):
+        calls.append(True)
+        started.set()
+        if len(calls) == 1:
+            await release.wait()
+        return "slow"
+
+    room.send_message = slow
+    sending = asyncio.create_task(room.flush())
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        await room.drain()
+    finally:
+        release.set()
+        await sending
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_late_handover_does_not_borrow_a_successors_wait(room):
+    await room.person("go")
+    await room.cut(flush=False)
+    first = room.calls.pop()
+    await room.person("again")
+    await room.cut()
+    room.calls.append(first)
+    await room.flush()
+    assert len(room.sends) == 2 and room.sends[1][2] == "Fixture quota used up."
+
+
+@pytest.mark.asyncio
+async def test_crash_after_each_claim_cannot_send_a_third_time(room, monkeypatch):
+    from storage import quota_episode
+
+    await room.person("go")
+    monkeypatch.setattr(quota_episode, "finish_room", lambda *args, **kwargs: None)
+    tid = await room.cut()
+    for _ in range(3):
+        room.start()
+        await room.drain()
+    assert len(room.sends) == 2
+    with room.engine.connect() as conn:
+        assert not quota_episode._due(conn, tid) and not quota_episode._read(conn, SID)
 
 
 @pytest.mark.asyncio

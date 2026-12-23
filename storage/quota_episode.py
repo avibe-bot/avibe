@@ -8,7 +8,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import select, text, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection, Engine
 
@@ -71,20 +71,21 @@ def try_stage(conn: Connection, row: Row) -> Row | None:
         return None
 
 
-def matches_room(conn: Connection, sid: str, room: list[str]) -> bool:
+def matches_room(conn: Connection, sid: str, room: list[str]) -> bool | None:
+    """False means a moved public room; None forbids even the original address."""
     from core.scheduled_tasks_models import resolve_session_id_target, UnresolvableSessionTarget
 
     try:
         target = resolve_session_id_target(sid, _serving_conn=conn)
     except UnresolvableSessionTarget:
-        return False
+        return None
     key = target.session_key
-    if target.visibility != "foreground" or [key.platform, key.thread_id or ""] != [room[0], room[2]]:
-        return False
-    if key.scope_type == "channel":
-        return len(room) == 3 and key.scope_id == room[1]
-    if key.scope_type != "user" or len(room) != 4 or key.scope_id != room[3]:
-        return False
+    if target.visibility != "foreground" or key.platform != room[0]:
+        return None
+    if key.scope_type == "channel" and len(room) == 3:
+        return [key.scope_id, key.thread_id or ""] == room[1:]
+    if key.scope_type != "user" or len(room) != 4 or key.scope_id != room[3] or (key.thread_id or "") != room[2]:
+        return None
     # Like _build_session_context, resolve the bound chat rather than using
     # the user ID as a Slack channel. Only the original address is eligible.
     from storage.models import scope_settings
@@ -92,9 +93,9 @@ def matches_room(conn: Connection, sid: str, room: list[str]) -> bool:
     settings = conn.execute(select(scope_settings.c.enabled, scope_settings.c.settings_json)
                             .where(scope_settings.c.scope_id == target.scope_id)).first()
     if not settings or not settings.enabled:
-        return False
+        return None
     bound = str(json.loads(settings.settings_json).get("dm_chat_id") or "").strip()
-    return (bound or key.scope_id) == room[1]
+    return True if (bound or key.scope_id) == room[1] else None
 
 
 def stage(conn: Connection, row: Row, *, room: list[str] | None = None) -> Row | None:
@@ -461,9 +462,10 @@ def claim_room(engine: Engine, sid: str, effect: Row) -> str | None:
             _forget(conn, tid, mid)
             return None
         attempts = due.get("attempts", 0)
-        discard = attempts >= 2 or turn["terminal_outcome"] == "completed" or not matches_room(conn, sid, room)
+        same = matches_room(conn, sid, room)
+        discard = same is None or attempts >= (2 if same else 1) or turn["terminal_outcome"] == "completed"
         body = row["content_text"]
-        if not discard:
+        if same and not discard:
             try:
                 with optional_step(conn):
                     owner = quota.pending(conn, sid)
@@ -486,26 +488,30 @@ def claim_room(engine: Engine, sid: str, effect: Row) -> str | None:
             conn.execute(update(messages).where(messages.c.id == mid).values(type="quota_diagnostic"))
             _forget(conn, tid, mid)
             return None
-        _put_due(conn, tid, {**due, "attempts": attempts + 1})
+        _put_due(conn, tid, {**due, "attempts": attempts + 1, "moved": not same})
         return body
 
 
-def finish_room(engine: Engine, sid: str, effect: Row, body: str, native_id: str | None, *, refused: bool = False) -> None:
+def finish_room(engine: Engine, sid: str, effect: Row, body: str, native_id: str | None, *,
+                refused: bool = False, deferred: bool = False) -> None:
     """Only a returned platform ID can turn this pending line into proof."""
     tid, mid = effect["due"], effect["mid"]
     with engine.begin() as conn:
         due = _due(conn, tid)
         if due.get("sid") != sid or due.get("effect") != effect:
             return
-        if not native_id and not refused and due["attempts"] < 2:
+        if deferred:
+            return _put_due(conn, tid, {**due, "attempts": due["attempts"] - 1})
+        if not native_id and not refused and not due.get("moved") and due["attempts"] < 2:
             return
         values = {"type": "quota_diagnostic"}
         if native_id:
-            values.update(type="notify", native_message_id=str(native_id), content_text=body)
+            values.update(type="notify", native_message_id=str(native_id),
+                          metadata_json=func.json_set(messages.c.metadata_json, "$.room_sent_text", body))
         changed = conn.execute(update(messages).where(messages.c.id == mid, messages.c.session_id == sid,
                                                        messages.c.type == "quota_pending").values(**values))
         _forget(conn, tid, mid)
-        if native_id and changed.rowcount:
+        if native_id and changed.rowcount and not due.get("moved"):
             turn = store.get_turn(conn, tid)
             stamp = turn["terminal_at"] or turn["created_at"]
             if not conn.scalar(text(_COMPLETED_SINCE), {"sid": sid, "cut": stamp, "current": tid}):
