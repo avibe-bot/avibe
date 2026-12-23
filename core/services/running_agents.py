@@ -327,7 +327,8 @@ def _collect_vibey(controller: "Controller") -> list[dict[str, Any]]:
 
 def _antigravity_session_id(session: Any) -> Optional[str]:
     # On a subagent's first Turn, the process is bound to a separate native
-    # Session. Only the request knows the person's pinned Stop target.
+    # Session. Keep the person's pinned Session across turn completion so both
+    # active Stop and idle Disconnect target where the quota wait lives.
     turn = session.active_turn
     if turn is not None and not turn.settled:
         from core.agent_session_context import resolve_context_agent_session_target
@@ -336,7 +337,7 @@ def _antigravity_session_id(session: Any) -> Optional[str]:
         target = resolve_context_agent_session_target(context)
         if target and target.get("id"):
             return target["id"]
-    return getattr(session, "agent_session_id", None) or None
+    return getattr(session, "pinned_agent_session_id", None) or getattr(session, "agent_session_id", None) or None
 
 
 def _collect_antigravity(controller: "Controller", now: float) -> list[dict[str, Any]]:

@@ -278,3 +278,130 @@ async def test_idle_disconnect_without_session_id_omits_field_and_skips_wait_rea
     assert "quota_wait_remains" not in result
     spy.assert_not_awaited()
     assert _full_wait_row(engine, wait["id"]) == before
+
+
+async def test_antigravity_idle_disconnect_after_first_subagent_turn_uses_pinned_session(managers, monkeypatch):
+    from contextlib import closing
+    from pathlib import Path
+
+    from modules.agents.antigravity import agent as agy_mod
+    from modules.agents.antigravity.agent import AntigravityAgent, AntigravityLaunchSpec
+    from modules.agents.base import AgentRequest
+    from storage.sessions_service import SQLiteSessionsService
+    from tests.test_session_delivery_fsm import _context
+    from tests.test_workbench_stop_wait import ANCHOR, SUB
+
+    gate, _, engine, _, _ = managers
+    wait = _waiting(gate, "antigravity", ANCHOR)
+    before = _full_wait_row(engine, wait["id"])
+
+    context = _context()
+    context.platform_specific["agent_session_target"].update(agent_backend="antigravity", session_anchor=ANCHOR)
+    request = AgentRequest(
+        context=context,
+        message="hello",
+        user_message="hello",
+        working_path="/tmp",
+        base_session_id=SUB,
+        composite_session_id=f"{SUB}:/tmp",
+        session_key="avibe::project::p1",
+        subagent_name="review:worker",
+    )
+
+    class _FakeAcpClient:
+        is_alive = True
+        pid = 456
+        supports_additional_directories = True
+        supports_resume = True
+        supports_fork = False
+        agent_info: dict = {}
+
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def on_notification(self, _cb):
+            pass
+
+        def on_server_request(self, _cb):
+            pass
+
+        async def start(self):
+            pass
+
+        async def initialize(self, **_kwargs):
+            pass
+
+        async def session_new(self, *_args, **_kwargs):
+            return {"sessionId": "native-reviewer", "configOptions": []}
+
+        async def close(self):
+            self.is_alive = False
+
+    monkeypatch.setattr(agy_mod, "AcpClient", _FakeAcpClient)
+    monkeypatch.setattr(agy_mod, "authenticate_antigravity_client", AsyncMock())
+    monkeypatch.setattr(agy_mod, "record_antigravity_live_models", Mock())
+
+    adapter = object.__new__(AntigravityAgent)
+    adapter._sessions = {}
+    adapter._session_locks = {}
+    adapter._selection_states = {}
+    adapter.antigravity_config = SimpleNamespace(auth_mode="oauth-personal")
+    adapter.controller = gate.controller
+    spec = AntigravityLaunchSpec(
+        command=("agy",),
+        cwd="/tmp",
+        auth_fingerprint="fp",
+        caller_env=(),
+        managed_skills_env=(),
+        managed_path="",
+        rules_dirs=(),
+        rules_digest="",
+        renewal_epoch=0,
+    )
+
+    with closing(SQLiteSessionsService(Path(engine.url.database))) as service:
+        def bind(key, backend, anchor, native, **kwargs):
+            return service.bind_agent_session(
+                scope_key=key, agent_name=backend, session_anchor=anchor, native_session_id=native, **kwargs
+            )
+
+        adapter.sessions = SimpleNamespace(
+            bind_agent_session=bind,
+            get_agent_session_id=lambda *_a, **_kw: None,
+            get_native_session_id=lambda *_a, **_kw: None,
+        )
+        runtime = await adapter._get_or_create_session(
+            request,
+            runtime_key=request.composite_session_id,
+            agent_session_id=SID,
+            spec=spec,
+            launch_env={},
+        )
+        hidden = runtime.agent_session_id
+        assert hidden and hidden != SID
+        assert runtime.pinned_agent_session_id == SID
+        assert runtime.active_turn is None
+
+    # After the turn ends on quota (active_turn=None), the runtime stays idle
+    # with agent_session_id=hidden while pinned_agent_session_id retains SID.
+    async def end_session(_base):
+        runtime.retired = True
+        return {"interrupted": False, "process_killed": True}
+
+    adapter._sessions[runtime.runtime_key] = runtime
+    adapter.end_session = AsyncMock(side_effect=end_session)
+    gate.controller.agent_service.agents["antigravity"] = adapter
+
+    result = await end_running_agent(
+        gate.controller,
+        backend="antigravity",
+        state="idle",
+        session_id=SID,
+        base_session_id=SUB,
+        composite_key=runtime.runtime_key,
+    )
+
+    assert result["ok"] is True
+    assert result["action"] == "ended"
+    assert result["quota_wait_remains"] is True
+    assert _full_wait_row(engine, wait["id"]) == before
