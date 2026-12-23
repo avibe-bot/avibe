@@ -1456,7 +1456,6 @@
     "projects.empty",
     "projects.newSessionIn",
     "projects.noSessions",
-    "projects.loadFailed",
     "workbench.sessionPinned"
   ],
   "sidebar": [
