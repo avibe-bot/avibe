@@ -159,8 +159,12 @@ async function renderExperimental(options: {
   return render(withApi ? <ApiContext.Provider value={stubApi}>{tree}</ApiContext.Provider> : tree);
 }
 
+let clockMs = 1_700_000_000_000;
+
 beforeEach(() => {
   eventHandlers.length = 0;
+  clockMs = 1_700_000_000_000;
+  vi.spyOn(Date, 'now').mockImplementation(() => clockMs);
   vi.stubGlobal('location', new URL('http://127.0.0.1:5123/settings/experimental'));
   Object.defineProperty(navigator, 'clipboard', {
     configurable: true,
@@ -171,6 +175,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   apiFetch.mockReset();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.useRealTimers();
 });
@@ -338,6 +343,19 @@ describe('MailExperimentRow — switch behavior', () => {
     await act(async () => { await new Promise((r) => setTimeout(r, 50)); });
     expect(container.querySelector('[data-mail-feedback]')?.textContent).toBe(text);
     expect(toggle.getAttribute('aria-checked')).toBe('true');
+  });
+
+  it('drops "couldn\'t save" once a read shows that it was saved after all', async () => {
+    // The server answers 503 `later` if the database is busy after the switch was already stored.
+    let stored = true;
+    stubSiblingRoutes((_path, init) => (init?.method === 'PUT' ? json({ error: 'later' }, 503) : json(makeState({ enabled: stored }))));
+    const { container } = await renderExperimental({ lng: 'en' });
+    fireEvent.click(await screen.findByRole('switch', { name: 'Letters between Bots' }));
+    await screen.findByText("Couldn't save the mail setting. Try again.");
+    stored = false;
+    emitMailStateUpdated();
+    await waitFor(() => expect(screen.getByRole('switch', { name: 'Letters between Bots' }).getAttribute('aria-checked')).toBe('false'));
+    expect(container.querySelector('[data-mail-feedback]')).toBeNull();
   });
 
   it('never silences PUT failure when toggling', async () => {
@@ -550,6 +568,7 @@ describe('MailExperimentRow — Make a new key', () => {
       ),
     ).toBeTruthy();
 
+    clockMs += 900;
     const confirmBtn = within(dialog).getByRole('button', { name: 'Make a new key' });
     fireEvent.click(confirmBtn);
     fireEvent.click(confirmBtn);
@@ -645,6 +664,7 @@ describe('MailExperimentRow — Make a new key', () => {
     await renderExperimental({ lng: 'en' });
     fireEvent.click(await screen.findByRole('button', { name: 'Make a new key' }));
     const dialog = await screen.findByRole('dialog');
+    clockMs += 900;
     fireEvent.click(within(dialog).getByRole('button', { name: 'Make a new key' }));
     await screen.findByText(expected);
   });
@@ -660,6 +680,7 @@ describe('MailExperimentRow — Make a new key', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Make a new key' }));
     const readsBefore = apiFetch.mock.calls.filter(([p]) => p === MAILBOX_PATH).length;
     const dialog = await screen.findByRole('dialog');
+    clockMs += 900;
     fireEvent.click(within(dialog).getByRole('button', { name: 'Make a new key' }));
     await screen.findByText("Avibe didn't answer. Look here again in a moment.");
     await waitFor(() =>
@@ -689,6 +710,7 @@ describe('MailExperimentRow — Make a new key', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Make a new key' }));
     const readsBefore = apiFetch.mock.calls.filter(([p]) => p === MAILBOX_PATH).length;
     const dialog = await screen.findByRole('dialog');
+    clockMs += 900;
     fireEvent.click(within(dialog).getByRole('button', { name: 'Make a new key' }));
     await screen.findByText("Avibe didn't answer. Look here again in a moment.");
     await waitFor(() =>
@@ -821,6 +843,7 @@ describe('MailExperimentRow — Make a new key', () => {
     fireEvent.pointerDown(newKeyBtn);
     fireEvent.click(newKeyBtn, { detail: 1 });
     const dialog = await screen.findByRole('dialog');
+    clockMs += 900;
     const cancelBtn = within(dialog).getByRole('button', { name: 'Cancel' });
     const confirmBtn = within(dialog).getByRole('button', { name: 'Make a new key' });
     fireEvent.pointerDown(cancelBtn);
@@ -846,5 +869,42 @@ describe('MailExperimentRow — Make a new key', () => {
     fireEvent.pointerDown(second.container.querySelector('[data-experiment="mail"]')!);
     fireEvent.click(allowBtn, { detail: 1 });
     expect(allowCalls).toBe(0);
+  });
+
+  it('ignores confirmation within 800ms of opening (at 400ms nothing goes out and dialog stays) and allows it at 900ms', async () => {
+    let postCount = 0;
+    stubSiblingRoutes((path, init) => {
+      if (path === MAILBOX_PATH) return json(makeState({ enabled: true, line: 'key_gone', seen: 's1' }));
+      if (path === NEW_KEY_PATH && init?.method === 'POST') {
+        postCount += 1;
+        return json({}, 202);
+      }
+      return json({}, 404);
+    });
+    await renderExperimental({ lng: 'en' });
+    fireEvent.click(await screen.findByRole('button', { name: 'Make a new key' }));
+    const dialog = await screen.findByRole('dialog');
+    const confirmBtn = within(dialog).getByRole('button', { name: 'Make a new key' });
+
+    // At 400ms after opening: mouse/touch and keyboard confirmations do nothing and dialog stays open.
+    clockMs += 400;
+    await act(async () => {
+      fireEvent.pointerDown(confirmBtn);
+      fireEvent.click(confirmBtn, { detail: 1 });
+    });
+    await act(async () => {
+      fireEvent.click(confirmBtn, { detail: 0 });
+    });
+    expect(postCount).toBe(0);
+    expect(screen.getByRole('dialog')).toBe(dialog);
+
+    // At 900ms after opening: confirmation goes out cleanly.
+    clockMs += 500;
+    await act(async () => {
+      fireEvent.pointerDown(confirmBtn);
+      fireEvent.click(confirmBtn, { detail: 1 });
+    });
+    await waitFor(() => expect(postCount).toBe(1));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
   });
 });

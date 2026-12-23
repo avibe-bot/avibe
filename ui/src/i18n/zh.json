@@ -3814,7 +3814,7 @@
           "cancel": "取消"
         },
         "errors": {
-          "loadFailed": "读取写信设置失败。",
+          "loadFailed": "没能读取写信设置。",
           "saveFailed": "没能保存写信设置，请重试。",
           "unchanged": "没有换成，什么都没变。请稍后再试。",
           "newKeyConflict": "情况已经变了，这里显示的是最新的。",

@@ -279,7 +279,7 @@ export function attachWorkbenchDomainEventListeners(deps: WorkbenchEventListener
   source.addEventListener('mail.state.updated', (e: MessageEvent) => {
     const envelope = parseEnvelope<Record<string, unknown>>(e.data);
     if (!envelope) return;
-    transport.clearReadCacheMatching((path) => path === '/api/session');
+    transport.clearReadCacheMatching((path) => path === '/api/session' || path === '/api/settings/experimental/mailbox');
     dispatch((handlers) => {
       handlers.onAny?.(envelope);
       handlers.onMailStateUpdated?.();

@@ -23,19 +23,21 @@ const WORKING_POLL_MS = 3000;
 const AVAULT_POLL_MS = 1500;
 const INITIAL_RETRY_DELAY_MS = 250;
 const LOAD_FAILED_POLL_MS = 5000;
+const NEW_KEY_CONFIRM_MIN_OPEN_MS = 800;
 
 export type NewKeyLine = 'key_gone' | 'letters_left';
 
 export interface ConfirmSnapshot {
   line: NewKeyLine;
   seen: string;
+  openedAt: number;
 }
 
 type LoadPhase = 'loading' | 'ready' | 'forbidden' | 'failed';
 
 type FeedbackNotice =
   | { kind: 'load_failed' }
-  | { kind: 'save_failed' }
+  | { kind: 'save_failed'; wanted: boolean }
   | { kind: 'save_no_response'; wanted: boolean }
   | { kind: 'unchanged' }
   | { kind: 'new_key_conflict' }
@@ -155,8 +157,9 @@ export function useMailOwnState(owner: boolean): MailOwnStateController {
     }
     setFeedback((prev) => {
       // What he asked for did not happen: say so until he acts or a read shows it did happen.
-      if (prev?.kind === 'save_failed') return prev;
-      if (prev?.kind === 'save_no_response') return next.enabled === prev.wanted ? null : prev;
+      if (prev?.kind === 'save_failed' || prev?.kind === 'save_no_response') {
+        return next.enabled === prev.wanted ? null : prev;
+      }
       if (!next.enabled) return null;
       if (next.result === 'unchanged') {
         return { kind: 'unchanged' };
@@ -399,7 +402,7 @@ export function useMailOwnState(owner: boolean): MailOwnStateController {
         const receivedInstanceError =
           err instanceof MailOwnStateApiError && !(err instanceof MailOwnStateLostAnswerError) && err.status > 0;
         if (receivedInstanceError) {
-          setFeedback({ kind: 'save_failed' });
+          setFeedback({ kind: 'save_failed', wanted: nextEnabled });
         } else {
           setFeedback({ kind: 'save_no_response', wanted: nextEnabled });
           refresh();
@@ -450,7 +453,7 @@ export function useMailOwnState(owner: boolean): MailOwnStateController {
     if (!isNewKeyLine(current.line) || !current.seen) return;
     setFeedback(null);
     setConfirmDialogLine(current.line);
-    setConfirmSnapshot({ line: current.line, seen: current.seen });
+    setConfirmSnapshot({ line: current.line, seen: current.seen, openedAt: Date.now() });
   }, [stateRef]);
 
   const onCloseConfirm = useCallback(() => {
@@ -470,6 +473,11 @@ export function useMailOwnState(owner: boolean): MailOwnStateController {
       || current.seen !== snapshot.seen
     ) {
       setConfirmSnapshot(null);
+      return;
+    }
+    // Quiet anti-double-tap guard: ignore confirmation within 800ms of opening (mouse, touch, or key)
+    // while keeping the question open so two rapid taps cannot confirm unread.
+    if (Date.now() - snapshot.openedAt < NEW_KEY_CONFIRM_MIN_OPEN_MS) {
       return;
     }
     newKeySubmittingRef.current = true;
