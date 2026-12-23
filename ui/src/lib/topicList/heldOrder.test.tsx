@@ -665,4 +665,44 @@ describe('heldOrder (the list stands still under his finger)', () => {
     view.rerender(<StableAuthTree rows={[makeTopic('m1'), makeTopic('m2')]} />);
     expect(screen.getByTestId('stable-tree').textContent).toBe('m2,m1');
   });
+
+  it('trims another row (never the moved topic) when moving into a full held preview', () => {
+    function FullPreview({ rows }: { rows: TopicRowData[] }) {
+      const hold = useTopicListHoldController();
+      const held = useHeldTopicTree(hold, {
+        root: { rows: [], total: 0, hasMore: false, showAll: false },
+        projects: [
+          {
+            project: PROJECT_ALPHA,
+            open: true,
+            slice: { rows, limit: 2, total: rows.length, hasMore: rows.length > 2, showAll: rows.length > 2 },
+          },
+        ],
+      });
+      return (
+        <div data-testid="full-preview" {...hold.bind}>
+          <div data-testid="ids">{(held.projects?.[0]?.slice.rows ?? []).map((r) => r.id).join(',')}</div>
+          <button
+            type="button"
+            data-testid="commit-moved"
+            onClick={() => hold.commitOwnAction({ topic: 'moved_in' })}
+          >
+            commit
+          </button>
+        </div>
+      );
+    }
+
+    const view = render(<FullPreview rows={[makeTopic('p1'), makeTopic('p2')]} />);
+    fireEvent.touchStart(screen.getByTestId('full-preview'), { touches: [{ clientX: 10, clientY: 10 }] });
+
+    // Live has waiting order [p2, moved_in, p1] (moved_in is at liveIdx 1 < limit 2, behind p2).
+    // Relative to frozen [p1, p2], moved_in inserts after p2 at index 2 -> [p1, p2, moved_in];
+    // trimming must drop p2, NOT moved_in!
+    view.rerender(
+      <FullPreview rows={[makeTopic('p2'), makeTopic('moved_in'), makeTopic('p1')]} />,
+    );
+    fireEvent.click(screen.getByTestId('commit-moved'));
+    expect(screen.getByTestId('ids').textContent).toBe('p1,moved_in');
+  });
 });

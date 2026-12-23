@@ -549,7 +549,12 @@ function applyTopicActionToFrozenRows(
       liveRows.map((row) => row.id),
     );
     if (live.limit !== undefined && frozen.ids.length > live.limit) {
-      frozen.ids.length = live.limit;
+      // Trim another row from the tail, never the topic the user just moved/acted on.
+      for (let i = frozen.ids.length - 1; i >= 0 && frozen.ids.length > live.limit; i -= 1) {
+        if (frozen.ids[i] !== topicId) {
+          frozen.ids.splice(i, 1);
+        }
+      }
     }
     frozen.total = live.total;
     frozen.hasMore = live.hasMore;
