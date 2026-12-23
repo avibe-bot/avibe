@@ -55,7 +55,8 @@
       "tool_snapshot_sha256": "06d543552434ea8791790aca4cdacc4e9d6d63af976621006c4d8ea6a242c6d7",
       "patch_order": [
         "patches/0001-macos-raw-single-click.patch",
-        "patches/0002-windows-security-boundary.patch"
+        "patches/0002-windows-security-boundary.patch",
+        "patches/0007-windows-desktop-control.patch"
       ],
       "patch": {
         "variant": "avibe-windows-security-boundary-v1",
@@ -71,8 +72,18 @@
         {
           "file": "patches/0002-windows-security-boundary.patch",
           "sha256": "4a069466f84c2e10178a9f4d4e76dde97301dfaefd81275db0811c7eabcf1896"
+        },
+        {
+          "file": "patches/0007-windows-desktop-control.patch",
+          "sha256": "69c11ee19d202c11eb0dc88c66d563059db92f47e72c67a088d5a753475e4875"
         }
-      ]
+      ],
+      "desktop_control_profile": {
+        "policy": "desktop-control/policy-windows.yaml",
+        "policy_sha256": "113a1996592166b82a0a99c7fde5a38d8373784a5a4e81fec8beea828ad51fb6",
+        "tool_snapshot": "desktop-control/tools-windows-v0.31.0.json",
+        "tool_snapshot_sha256": "7cf9ea69d36b3a84bac83d903e0451e87076bcf9f99c7b3b53fcf0073f5b521f"
+      }
     },
     "source": {
       "archive": "cua-5272e492d61b96caf08e3bf434d91126c1f3dccc.tar.gz",

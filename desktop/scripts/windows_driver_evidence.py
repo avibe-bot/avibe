@@ -76,9 +76,9 @@ def bind(incoming: Path, dest: Path, identity: dict) -> None:
 
     tests, production = [read(r / 'provenance.json') for r in roots]
     shared = ('schema_version', 'avibe_head', 'source_commit', 'source_archive', 'source_archive_sha256',
-              'patch_0001', 'patch_0002', 'ordinary_profile')
+              'patch_0001', 'patch_0002', 'patch_0007', 'ordinary_profile')
     require(all(tests[k] == production[k] for k in shared), 'Native source or ordinary-user profile differs')
-    require(tests['expected_test_count'] == 13 and production['expected_test_count'] == 0
+    require(tests['expected_test_count'] == 25 and production['expected_test_count'] == 0
             and production['test_binaries'] == [] and len(tests['test_binaries']) == 2, 'Invalid native test counts')
     require(not list(release.glob('junit-*.xml')) and not (debug / 'production').exists()
             and not (debug / 'logs/refusal-transport').exists(), 'Evidence supplied by the wrong leg')

@@ -28,6 +28,9 @@ $prepare = Join-Path $desktop 'scripts\prepare-cua-driver.py'
 $manifestPath = Join-Path $desktop 'cua-driver\sources.json'
 $patch1 = Join-Path $desktop 'cua-driver\patches\0001-macos-raw-single-click.patch'
 $patch2 = Join-Path $desktop 'cua-driver\patches\0002-windows-security-boundary.patch'
+$patch7 = Join-Path $desktop 'cua-driver\patches\0007-windows-desktop-control.patch'
+$desktopControlPolicy = Join-Path $desktop 'cua-driver\desktop-control\policy-windows.yaml'
+$desktopControlSnapshot = Join-Path $desktop 'cua-driver\desktop-control\tools-windows-v0.31.0.json'
 $artifactRoot = Join-Path $env:RUNNER_TEMP ('avibe-windows-driver-security-' + [guid]::NewGuid().ToString('N'))
 $logs = Join-Path $artifactRoot 'logs'
 $sourceWork = Join-Path $artifactRoot 'source-work'
@@ -55,7 +58,19 @@ $tests = @(
     @{ Package = 'platform-windows'; Selector = 'literal_launch::native::tests::literal_native_profile_environment_and_job_survival' },
     @{ Package = 'platform-windows'; Selector = 'tools::impl_::literal_launch_callsite_tests::unsupported_routes_refuse_at_actual_launch_tool_before_native_effects' },
     @{ Package = 'platform-windows'; Selector = 'tools::impl_::literal_launch_callsite_tests::literal_creation_is_not_advertised_as_idempotent' },
-    @{ Package = 'platform-windows'; Selector = 'tools::impl_::literal_launch_callsite_tests::owner_only_termination_matches_creation_time' }
+    @{ Package = 'platform-windows'; Selector = 'tools::impl_::literal_launch_callsite_tests::owner_only_termination_matches_creation_time' },
+    @{ Package = 'cua-driver-core'; Selector = 'authorization::tests::native_menu_adds_only_macos_desktop_input_membership' },
+    @{ Package = 'cua-driver-core'; Selector = 'tool::runtime_isolation_tests::windows_desktop_control_tools_have_r3_risk_and_drag_capability' },
+    @{ Package = 'platform-windows'; Selector = 'tools::desktop_admission::tests::pixel_mapping_handles_negative_origins_and_mixed_dpi_scales' },
+    @{ Package = 'platform-windows'; Selector = 'tools::desktop_admission::tests::z_order_attribution_returns_topmost_window_and_detects_drift' },
+    @{ Package = 'platform-windows'; Selector = 'tools::desktop_admission::tests::avibe_window_and_page_blanking_distinguish_avibe_from_ordinary_apps' },
+    @{ Package = 'platform-windows'; Selector = 'tools::desktop_frame::tests::desktop_capture_blanks_avibe_windows_and_preserves_negative_controls' },
+    @{ Package = 'platform-windows'; Selector = 'tools::desktop_control::tests::policy_file_enforces_owner_dacl_revision_and_config_stamp' },
+    @{ Package = 'platform-windows'; Selector = 'tools::desktop_control::tests::drag_guard_always_releases_mouse_button_on_normal_interrupted_error_and_panic' },
+    @{ Package = 'platform-windows'; Selector = 'tools::desktop_control::tests::drag_validation_rejects_invalid_steps_and_duration_before_dispatch' },
+    @{ Package = 'platform-windows'; Selector = 'tools::desktop_control::tests::audit_log_is_owner_private_durable_and_refuses_permissive_file' },
+    @{ Package = 'platform-windows'; Selector = 'tools::desktop_control::tests::frame_is_single_use_session_owned_and_detects_focus_and_expiry' },
+    @{ Package = 'platform-windows'; Selector = 'tools::desktop_control::tests::registry_exposes_typed_refusal_and_ordinary_user_boundary_is_intact' }
 )
 
 $packages = @('cua-driver-core', 'platform-windows')
@@ -78,6 +93,7 @@ $provenance = [ordered]@{
     source_archive_sha256 = $null
     patch_0001 = [ordered]@{ path = 'desktop/cua-driver/patches/0001-macos-raw-single-click.patch'; sha256 = $null }
     patch_0002 = [ordered]@{ path = 'desktop/cua-driver/patches/0002-windows-security-boundary.patch'; sha256 = $null }
+    patch_0007 = [ordered]@{ path = 'desktop/cua-driver/patches/0007-windows-desktop-control.patch'; sha256 = $null }
     test_binaries = @()
     expected_test_count = $tests.Count
     ordinary_profile = [ordered]@{
@@ -247,7 +263,7 @@ from __future__ import annotations
 import copy, hashlib, json, runpy, sys
 from pathlib import Path
 
-prepare_path, manifest_path, patch1_path, patch2_path, archive_path, source_destination = map(Path, sys.argv[1:])
+prepare_path, manifest_path, patch1_path, patch2_path, patch7_path, archive_path, source_destination = map(Path, sys.argv[1:])
 module = runpy.run_path(str(prepare_path))
 def digest(path: Path) -> str:
     h = hashlib.sha256()
@@ -267,20 +283,31 @@ if source.get('url') != ('https://codeload.github.com/trycua/cua/tar.gz/' + expe
     raise ValueError('unexpected pinned source archive URL')
 if digest(patch1_path) != driver.get('patch', {}).get('sha256'):
     raise ValueError('unchanged 0001 patch hash does not match sources.json')
+windows_patches = {entry.get('file'): entry.get('sha256') for entry in driver.get('windows', {}).get('patches', []) if isinstance(entry, dict)}
+if digest(patch2_path) != windows_patches.get('patches/0002-windows-security-boundary.patch'):
+    raise ValueError('0002 patch hash does not match sources.json')
+if digest(patch7_path) != windows_patches.get('patches/0007-windows-desktop-control.patch'):
+    raise ValueError('0007 patch hash does not match sources.json')
 module['download'](source['url'], archive_path)
 if digest(archive_path) != source.get('sha256'):
     raise ValueError('downloaded source archive hash does not match sources.json')
-custom = copy.deepcopy(manifest)
-custom['driver']['patch'] = copy.deepcopy(custom['driver']['patch'])
-custom['driver']['patch']['file'] = 'patches/0002-windows-security-boundary.patch'
-custom['driver']['patch']['sha256'] = digest(patch2_path)
+custom2 = copy.deepcopy(manifest)
+custom2['driver']['patch'] = copy.deepcopy(custom2['driver']['patch'])
+custom2['driver']['patch']['file'] = 'patches/0002-windows-security-boundary.patch'
+custom2['driver']['patch']['sha256'] = digest(patch2_path)
+custom7 = copy.deepcopy(manifest)
+custom7['driver']['patch'] = copy.deepcopy(custom7['driver']['patch'])
+custom7['driver']['patch']['file'] = 'patches/0007-windows-desktop-control.patch'
+custom7['driver']['patch']['sha256'] = digest(patch7_path)
 source_root = module['extract_driver_source'](manifest, archive_path, source_destination)
 module['apply_driver_patch'](manifest, source_root)
-module['apply_driver_patch'](custom, source_root)
+module['apply_driver_patch'](custom2, source_root)
+module['apply_driver_patch'](custom7, source_root)
 print(json.dumps({
     'source_archive_sha256': digest(archive_path),
     'patch_0001_sha256': digest(patch1_path),
     'patch_0002_sha256': digest(patch2_path),
+    'patch_0007_sha256': digest(patch7_path),
     'source_root': str(source_root),
 }, separators=(',', ':')))
 '@
@@ -289,11 +316,12 @@ try {
     $provenance.avibe_head = (& git -C $repo rev-parse HEAD).Trim()
     $provenance.patch_0001.sha256 = Sha256 $patch1
     $provenance.patch_0002.sha256 = Sha256 $patch2
+    $provenance.patch_0007.sha256 = Sha256 $patch7
     $provenance | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $provenancePath -Encoding UTF8
     Set-Content -LiteralPath $helperPath -Value $pythonHelper -Encoding UTF8
     $archivePath = Join-Path $sourceWork 'cua-driver-source.tar.gz'
     $sourceDestination = Join-Path $sourceWork 'source'
-    $prepOutput = & python $helperPath $prepare $manifestPath $patch1 $patch2 $archivePath $sourceDestination 2>&1
+    $prepOutput = & python $helperPath $prepare $manifestPath $patch1 $patch2 $patch7 $archivePath $sourceDestination 2>&1
     if ($LASTEXITCODE -ne 0) { throw "Pinned source preparation failed: $($prepOutput -join ' ')" }
     $prepRecord = ($prepOutput | Select-Object -Last 1) | ConvertFrom-Json
     $provenance.source_archive = 'cua-driver-source.tar.gz'
@@ -470,13 +498,20 @@ try {
         foreach ($entry in $environment.GetEnumerator()) { $capturePsi.Environment[$entry.Key] = [string]$entry.Value }
         $capturePsi.Environment['PYTHONIOENCODING'] = 'utf-8'
         $capturePsi.Environment['PYTHONUTF8'] = '1'
+        $capturePolicy = Join-Path $bin 'desktop-control-policy-windows.yaml'
+        $captureSnapshot = Join-Path $bin 'desktop-control-tools-windows.json'
+        Copy-Item -LiteralPath $desktopControlPolicy -Destination $capturePolicy -Force
+        Copy-Item -LiteralPath $desktopControlSnapshot -Destination $captureSnapshot -Force
         foreach ($argument in @(
             $captureScript,
             '--binary', $captureBinary,
             '--output-dir', $productionWork,
             '--source-commit', $provenance.source_commit,
             '--patch-0001-sha256', $provenance.patch_0001.sha256,
-            '--patch-0002-sha256', $provenance.patch_0002.sha256
+            '--patch-0002-sha256', $provenance.patch_0002.sha256,
+            '--patch-0007-sha256', $provenance.patch_0007.sha256,
+            '--desktop-control-policy', $capturePolicy,
+            '--desktop-control-snapshot', $captureSnapshot
         )) { $capturePsi.ArgumentList.Add([string]$argument) }
         $captureProcess = [Diagnostics.Process]::new()
         $captureProcess.StartInfo = $capturePsi

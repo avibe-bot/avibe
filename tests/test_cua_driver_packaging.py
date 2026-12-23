@@ -62,16 +62,22 @@ def test_windows_driver_requires_an_amd64_pe_executable(tmp_path: Path, case: st
             desktop_release.verify_windows_driver_pe(binary)
 
 
-@pytest.mark.parametrize("asset", ["windows_snapshot", "desktop_policy", "desktop_snapshot"])
+@pytest.mark.parametrize(
+    "asset",
+    ["windows_snapshot", "desktop_policy", "desktop_snapshot", "windows_desktop_policy", "windows_desktop_snapshot"],
+)
 def test_pinned_asset_hash_survives_git_autocrlf_checkout(tmp_path: Path, asset: str) -> None:
     """Git's Windows checkout filter must preserve the bytes pinned by the manifest."""
     root = Path(__file__).parents[1]
     manifest = _SCRIPT["load_manifest"]()
     profile = manifest["driver"]["macos"]["desktop_control_profile"]
+    win_profile = manifest["driver"]["windows"]["desktop_control_profile"]
     filename, expected_digest = {
         "windows_snapshot": ("tools-windows-v0.31.0.json", manifest["driver"]["windows"]["tool_snapshot_sha256"]),
         "desktop_policy": (profile["policy"], profile["policy_sha256"]),
         "desktop_snapshot": (profile["tool_snapshot"], profile["tool_snapshot_sha256"]),
+        "windows_desktop_policy": (win_profile["policy"], win_profile["policy_sha256"]),
+        "windows_desktop_snapshot": (win_profile["tool_snapshot"], win_profile["tool_snapshot_sha256"]),
     }[asset]
     relative = Path("desktop/cua-driver") / filename
     snapshot = tmp_path / relative
@@ -224,12 +230,19 @@ def test_windows_preparation_uses_full_patch_without_macos_signing(
     monkeypatch.setitem(script, "apply_driver_patch", apply)
     monkeypatch.setitem(script, "build_driver", build)
     monkeypatch.setitem(script, "verify_windows_built_contract", lambda _: events.append("windows-contract"))
+    monkeypatch.setitem(
+        script,
+        "verify_windows_desktop_control_contract",
+        lambda _: events.append("windows-desktop-contract"),
+    )
     monkeypatch.setitem(script, "sign_adhoc", lambda _: pytest.fail("Windows must not be signed"))
     monkeypatch.setitem(script, "verify_code_signature", lambda _: pytest.fail("Windows must not use codesign"))
     monkeypatch.setitem(script, "verify_built_contract", lambda _: pytest.fail("Windows must not use macOS schemas"))
     output = _SCRIPT["prepare"](target, source_archive=tmp_path / "source.tar.gz", output_dir=tmp_path / "binaries")
     assert output.name == "cua-driver-x86_64-pc-windows-msvc.exe"
-    assert events == ["full-patch", "full-patch", "build", "windows-contract"]
+    assert events == [
+        "full-patch", "full-patch", "full-patch", "build", "windows-contract", "windows-desktop-contract",
+    ]
     provenance_path = output.with_name(output.name + ".provenance.json")
     provenance = desktop_release.driver_provenance(target, output, provenance_path, packaged_driver=output)
     assert provenance["schema_version"] == 2
@@ -246,15 +259,15 @@ def test_windows_preparation_uses_full_patch_without_macos_signing(
         verify_windows_contract=False,
     )
     assert deferred.name == "cua-driver-x86_64-pc-windows-msvc.exe"
-    assert events[-3:] == ["full-patch", "full-patch", "build"]
+    assert events[-4:] == ["full-patch", "full-patch", "full-patch", "build"]
     assert _SCRIPT["prepare"](target, output_dir=output.parent, reuse=True) == output
     assert events == [
-        "full-patch", "full-patch", "build", "windows-contract",
-        "full-patch", "full-patch", "build", "windows-contract",
+        "full-patch", "full-patch", "full-patch", "build", "windows-contract", "windows-desktop-contract",
+        "full-patch", "full-patch", "full-patch", "build", "windows-contract", "windows-desktop-contract",
     ]
     output.write_bytes(b"wrong executable")
     _SCRIPT["prepare"](target, source_archive=tmp_path / "source.tar.gz", output_dir=output.parent, reuse=True)
-    assert events[-3:] == ["full-patch", "build", "windows-contract"]
+    assert events[-4:] == ["full-patch", "build", "windows-contract", "windows-desktop-contract"]
 
 
 @pytest.mark.parametrize("target", ["aarch64-pc-windows-msvc", "x86_64-unknown-linux-gnu"])
@@ -381,6 +394,46 @@ def test_desktop_control_uses_a_separate_macos_profile_and_patch_chain() -> None
     assert {entry["name"] for entry in desktop["tools"][-2:]} == {
         "get_avibe_desktop_state", "avibe_desktop_input",
     }
+
+    win_desktop_patch = "patches/0007-windows-desktop-control.patch"
+    assert [entry["file"] for entry in windows_chain] == [
+        driver["patch"]["file"],
+        driver["windows"]["patch"]["file"],
+        win_desktop_patch,
+    ]
+    assert win_desktop_patch not in {entry["file"] for entry in macos_chain}
+    win_snapshot = json.loads((base / driver["windows"]["tool_snapshot"]).read_text())
+    assert {"get_avibe_desktop_state", "avibe_desktop_input"}.isdisjoint(
+        entry["name"] for entry in win_snapshot["tools"]
+    )
+    win_desktop = json.loads(
+        (base / driver["windows"]["desktop_control_profile"]["tool_snapshot"]).read_text()
+    )
+    assert win_desktop["tools"][:-2] == win_snapshot["tools"]
+    assert [entry["name"] for entry in win_desktop["tools"][-2:]] == [
+        "get_avibe_desktop_state", "avibe_desktop_input",
+    ]
+    assert "invoke_menu" not in {entry["name"] for entry in win_desktop["tools"]}
+    assert "input.pointer.drag" in win_desktop["tools"][-1]["capabilities"]
+
+
+def test_windows_desktop_control_contract_checks_hosted_metadata_without_running_a_tool(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    snapshot = json.loads(_SCRIPT["WINDOWS_DESKTOP_CONTROL_SNAPSHOT"].read_text())
+
+    def output(command, *, env, **_):
+        assert command[1:] == ["dump-docs", "--type", "mcp-wire"]
+        assert env["CUA_DRIVER_EMBEDDED"] == "1"
+        assert Path(env["HOME"]).is_dir()
+        assert not Path(env["AVIBE_WINDOWS_DESKTOP_CONTROL_POLICY"]).exists()
+        return json.dumps(snapshot)
+
+    monkeypatch.setattr(_SCRIPT["subprocess"], "check_output", output)
+    _SCRIPT["verify_windows_desktop_control_contract"](tmp_path / "cua-driver.exe")
+    snapshot["tools"][-1]["capabilities"].remove("input.pointer.drag")
+    with pytest.raises(ValueError, match="Windows desktop control profile"):
+        _SCRIPT["verify_windows_desktop_control_contract"](tmp_path / "cua-driver.exe")
  
 def test_desktop_control_contract_checks_hosted_metadata_without_running_a_tool(monkeypatch, tmp_path):
     snapshot = json.loads(_SCRIPT["DESKTOP_CONTROL_SNAPSHOT"].read_text())
@@ -690,6 +743,7 @@ def test_restored_windows_helper_reuses_verified_and_fails_closed(
 
     script = _SCRIPT["prepare"].__globals__
     monkeypatch.setitem(script, "verify_windows_built_contract", check_windows_contract)
+    monkeypatch.setitem(script, "verify_windows_desktop_control_contract", lambda _: None)
     monkeypatch.setitem(script, "sign_adhoc", lambda _: pytest.fail("Windows must not be signed"))
     monkeypatch.setitem(script, "verify_code_signature", lambda _: pytest.fail("Windows must not use codesign"))
     monkeypatch.setitem(script, "verify_built_contract", lambda _: pytest.fail("Windows must not use macOS schemas"))
@@ -888,7 +942,14 @@ def test_runtime_verified_pairs_are_checked_out_byte_exact_on_every_platform() -
     root = _SCRIPT["ROOT"]
     paths = [
         root / "cua-driver" / name
-        for name in ("policy.yaml", "policy-macos.yaml", "tools-v0.31.0.json", "tools-windows-v0.31.0.json")
+        for name in (
+            "policy.yaml",
+            "policy-macos.yaml",
+            "tools-v0.31.0.json",
+            "tools-windows-v0.31.0.json",
+            "desktop-control/policy-windows.yaml",
+            "desktop-control/tools-windows-v0.31.0.json",
+        )
     ]
     for policy, _policy_digest, snapshot, _snapshot_digest in _SCRIPT["RELEASED_PROFILE_ASSETS"]:
         paths.extend((policy, snapshot))
