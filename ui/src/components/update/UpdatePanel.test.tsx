@@ -444,11 +444,11 @@ it('shows neutral starting state and the exact shared database_migrating sentenc
   }
 });
 
-it('shows the exact slow-install line under the spinner after 5 minutes in en and zh, including across reload', async () => {
+it('shows the exact slow-install line under the spinner after 5 minutes in en and zh, clamps clock skew, and hides it when disconnected or for Desktop own updater', async () => {
   vi.useFakeTimers();
   vi.setSystemTime(new Date('2026-12-23T04:00:00Z'));
   const enSlow = 'This is taking longer than usual. The network may be slow or blocked. Avibe keeps trying, and your current version keeps working.';
-  const zhSlow = '比平时久一些，可能是网络慢或不通。Avibe 会继续尝试，现在的版本照常可用。';
+  const zhSlow = '比平时久一些，可能是网络慢或不通。Avibe 会继续尝试，当前版本照常可用。';
   try {
     const view = render(<I18nextProvider i18n={i18n}>
       <UpdatePanel model={instance({}, { installing: true })} actions={{}} />
@@ -462,10 +462,46 @@ it('shows the exact slow-install line under the spinner after 5 minutes in en an
     await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
     expect(screen.getByText(enSlow)).toBeTruthy();
 
+    // Disconnected hides the slow-network line even if installStartedAt is absent.
+    view.rerender(<I18nextProvider i18n={i18n}>
+      <UpdatePanel model={instance({}, { installing: true, disconnected: true })} actions={{}} />
+    </I18nextProvider>);
+    expect(screen.queryByText(enSlow)).toBeNull();
+    await act(async () => { await vi.advanceTimersByTimeAsync(10 * 60_000); });
+    expect(screen.queryByText(enSlow)).toBeNull();
+
     // Leaving installing clears the notice immediately.
     view.rerender(<I18nextProvider i18n={i18n}>
       <UpdatePanel model={instance({}, { restarting: true })} actions={{}} />
     </I18nextProvider>);
+    expect(screen.queryByText(enSlow)).toBeNull();
+    cleanup();
+
+    // Server clock ahead by 15 minutes still clamps the wait to 5 minutes.
+    const futureStart = new Date(Date.now() + 15 * 60_000).toISOString();
+    render(<I18nextProvider i18n={i18n}>
+      <UpdatePanel
+        model={instance({ install: { phase: 'installing', target: '3.2.8rc4', started_at: futureStart } }, {})}
+        actions={{}}
+      />
+    </I18nextProvider>);
+    await act(async () => { await vi.advanceTimersByTimeAsync(5 * 60_000 - 1000); });
+    expect(screen.queryByText(enSlow)).toBeNull();
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(screen.getByText(enSlow)).toBeTruthy();
+    cleanup();
+
+    // Desktop's own updater (post-download installing) never shows the slow-network line.
+    render(<I18nextProvider i18n={i18n}>
+      <UpdatePanel
+        model={modelFromDesktopState({
+          phase: 'installing', latest: '3.2.9', channel: 'stable', skippedVersion: null, interactive: true,
+        }, { current: '3.2.8', checkedAt: null, installFailed: false, hidden: false })}
+        actions={{}}
+      />
+    </I18nextProvider>);
+    await act(async () => { await vi.advanceTimersByTimeAsync(10 * 60_000); });
+    expect(screen.getByText(en.update.status.installing)).toBeTruthy();
     expect(screen.queryByText(enSlow)).toBeNull();
     cleanup();
 

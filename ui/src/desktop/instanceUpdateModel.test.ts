@@ -93,7 +93,20 @@ describe('a standalone instance', () => {
     expect(shown.model?.status).toEqual({ kind: 'installing' });
     expect(shown).toMatchObject({ canUpdate: false, busy: true });
     expect(instanceSection(state({ status: 'unreachable', snapshot: elsewhere }), NOW).model?.status).toMatchObject({ kind: 'updated', restarting: true });
-    // It never came back: a lost connection once that report is half an hour old.
+    // An install running 40 minutes that was still answering 1 minute ago stays active during restart;
+    // OWN_INSTALL_MS counts from fetched_at (last answer), not started_at.
+    const fortyMinStart = new Date(Date.parse(AT) - 40 * 60_000).toISOString();
+    const longElsewhere = { ...OLD, install: { phase: 'restarting' as const, target: '3.2.8rc4', started_at: fortyMinStart } };
+    const longRestarting = instanceSection(state({ status: 'unreachable', fetched_at: AT, snapshot: longElsewhere }), NOW);
+    expect(longRestarting.model?.status).toMatchObject({ kind: 'updated', restarting: true });
+    // Suppresses slow-network notice when unreachable.
+    const unreachableInstalling = instanceSection(state({
+      status: 'unreachable',
+      fetched_at: AT,
+      snapshot: { ...OLD, install: { phase: 'installing', target: '3.2.8rc4', started_at: fortyMinStart } },
+    }), NOW);
+    expect(unreachableInstalling.model?.suppressSlowInstallNotice).toBe(true);
+    // It never came back: a lost connection once the last answer (fetched_at) is half an hour old.
     expect(instanceSection(state({ status: 'unreachable', snapshot: elsewhere }), Date.parse(AT) + 31 * 60_000)).toMatchObject({ model: null, busy: false });
   });
 

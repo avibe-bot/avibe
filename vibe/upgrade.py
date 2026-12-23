@@ -69,6 +69,9 @@ UV_FALLBACK_BIN_DIRS = (".local/bin", ".cargo/bin")
 # names; it never scans the filesystem.
 INSTALLER_LAUNCHER_DIRS = ("~/.local/bin", "~/bin", "/usr/local/bin", "/opt/homebrew/bin")
 UPGRADE_INSTALL_TIMEOUT_SECONDS = 2 * 60 * 60
+# Lock waiters (restart, a second upgrade, install.sh activation) keep the
+# shorter 30-minute bound so they do not wait silently for 2 hours behind a hung install.
+UPGRADE_LOCK_WAIT_SECONDS = 30 * 60
 # A slow interpreter download may finish; a hung one must not take the whole
 # install bound from the Avibe install that follows it.
 PYTHON_PATCH_UPGRADE_TIMEOUT_SECONDS = 10 * 60
@@ -463,7 +466,7 @@ def _install_lock_path() -> Path:
 
 
 @contextlib.contextmanager
-def atomic_upgrade_lock(*, timeout_seconds: float = UPGRADE_INSTALL_TIMEOUT_SECONDS):
+def atomic_upgrade_lock(*, timeout_seconds: float = UPGRADE_LOCK_WAIT_SECONDS):
     """Serialize staged installation, launcher activation, and pruning."""
 
     with MigrationFileLock(_install_lock_path(), timeout_seconds=timeout_seconds):

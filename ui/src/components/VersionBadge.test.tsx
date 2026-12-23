@@ -2276,4 +2276,43 @@ describe('Windows pip self-update block contract', () => {
       vi.useRealTimers();
     }
   });
+
+  it('remembers the Update click time across closing and reopening the panel so the slow notice shows right away', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-23T04:00:00Z'));
+    try {
+      api.getVersion.mockResolvedValueOnce({
+        current: '3.2.12',
+        latest: '3.2.13',
+        has_update: true,
+        error: null,
+        prereleases: false,
+        auto_update: true,
+        host_actions: ['check', 'prereleases', 'auto_update', 'install'],
+        build: { kind: 'package' },
+        install: null,
+      });
+      api.getConfig.mockResolvedValueOnce({ update: { auto_update: true, prereleases: false } });
+      api.doUpgrade.mockImplementationOnce(() => new Promise(() => {}));
+
+      render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+
+      const badge = screen.getByTitle('v3.2.12');
+      fireEvent.click(badge);
+      fireEvent.click(screen.getByRole('button', { name: i18n.t('update.action.update') }));
+      expect(screen.getByText(i18n.t('update.status.installing'))).toBeTruthy();
+      expect(screen.queryByText(i18n.t('update.status.installingSlow'))).toBeNull();
+
+      // Close the panel while the upgrade runs, wait 6 minutes, then reopen it.
+      fireEvent.click(badge);
+      await act(async () => { await vi.advanceTimersByTimeAsync(6 * 60_000); });
+      fireEvent.click(badge);
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      expect(screen.getByText(i18n.t('update.status.installing'))).toBeTruthy();
+      expect(screen.getByText(i18n.t('update.status.installingSlow'))).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

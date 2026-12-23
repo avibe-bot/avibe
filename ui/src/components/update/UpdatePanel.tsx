@@ -64,10 +64,10 @@ type Named = { kind: 'instance' | 'app'; name: string; other: string };
 
 const INSTALLING_SLOW_MS = 5 * 60_000;
 
-function useSlowInstallNotice(installing: boolean, startedAt?: string | null): boolean {
+function useSlowInstallNotice(enabled: boolean, startedAt?: string | null): boolean {
   const [slow, setSlow] = useState(false);
   const [prevKey, setPrevKey] = useState<string | null>(null);
-  const activeKey = installing ? (startedAt ?? 'local') : null;
+  const activeKey = enabled ? (startedAt ?? 'local') : null;
   if (activeKey !== prevKey) {
     setPrevKey(activeKey);
     if (slow) setSlow(false);
@@ -75,18 +75,30 @@ function useSlowInstallNotice(installing: boolean, startedAt?: string | null): b
   useEffect(() => {
     if (!activeKey) return;
     const parsed = startedAt ? Date.parse(startedAt) : Number.NaN;
+    // Clamp against a server clock running ahead of the browser clock.
     const remaining = Number.isFinite(parsed)
-      ? Math.max(0, parsed + INSTALLING_SLOW_MS - Date.now())
+      ? Math.min(INSTALLING_SLOW_MS, Math.max(0, parsed + INSTALLING_SLOW_MS - Date.now()))
       : INSTALLING_SLOW_MS;
     const timer = window.setTimeout(() => setSlow(true), remaining);
     return () => window.clearTimeout(timer);
   }, [activeKey, startedAt]);
-  return installing && slow;
+  return enabled && slow;
 }
 
-function useStatusCopy(status: UpdatePanelStatus | null, subject: UpdateSubject, named?: Named, installStartedAt?: string | null): Copy | null {
+function useStatusCopy(
+  status: UpdatePanelStatus | null,
+  subject: UpdateSubject,
+  named?: Named,
+  installStartedAt?: string | null,
+  suppressSlowNotice?: boolean,
+): Copy | null {
   const { t } = useTranslation();
-  const slowInstall = useSlowInstallNotice(status?.kind === 'installing', installStartedAt);
+  // Show the slow-network line only for a standalone Runtime while it answers
+  // (never for Desktop's own post-download installer or an unreachable host).
+  const slowInstall = useSlowInstallNotice(
+    status?.kind === 'installing' && subject === 'runtime' && !suppressSlowNotice,
+    installStartedAt,
+  );
   const host = subject === 'host-desktop';
   if (!status) return null;
   switch (status.kind) {
@@ -381,7 +393,7 @@ export function UpdatePanel({ model, actions, extra, title }: {
   const { t } = useTranslation();
   const { subject } = model;
   const status = effectiveStatus(model);
-  const copy = useStatusCopy(status, subject, undefined, model.installStartedAt);
+  const copy = useStatusCopy(status, subject, undefined, model.installStartedAt, model.suppressSlowInstallNotice);
   // A desktop app too old to take these from here gets one line; its container offers only what it accepts.
   const legacy = Boolean(model.legacyHost);
   // A source build has no release to check; the button reads its build again.
@@ -477,7 +489,7 @@ function SubjectSection({ named, section, first }: { named: Named; section: Upda
   const { model, actions } = section;
   const check = actions.check;
   const status = effectiveStatus(model);
-  const copy = useStatusCopy(status, model?.subject ?? 'runtime', named, model?.installStartedAt);
+  const copy = useStatusCopy(status, model?.subject ?? 'runtime', named, model?.installStartedAt, model?.suppressSlowInstallNotice);
   // Two buttons in one panel each say what they update.
   const updateLabel = named.kind === 'instance' ? t('update.action.updateNamed', { name: named.name }) : t('update.action.updateApp');
   const lead = status?.kind === 'restart-blocked'

@@ -121,6 +121,7 @@ export const VersionBadge: React.FC<{
   const [isPopupOpen, setIsPopupOpen] = React.useState(false);
   const [checking, setChecking] = React.useState(false);
   const [upgrading, setUpgrading] = React.useState(false);
+  const [installClickedAt, setInstallClickedAt] = React.useState<string | null>(null);
   const [restarting, setRestarting] = React.useState(false);
   const [restartRefused, setRestartRefused] = React.useState(false);
   const [upgradeResult, setUpgradeResult] = React.useState<UpgradeResult | null>(null);
@@ -636,6 +637,7 @@ export const VersionBadge: React.FC<{
     if (!isDesktopManaged) {
       if (upgrading) return;
       setUpgrading(true);
+      setInstallClickedAt(new Date().toISOString());
       setUpgradeResult(null);
       const startedFrom = versionInfo.current;
       const target = versionInfo?.latest ?? undefined;
@@ -715,6 +717,7 @@ export const VersionBadge: React.FC<{
         setUpgradeResult({ ok: false, message: String(error), output: null, restarting: false });
       } finally {
         setUpgrading(false);
+        setInstallClickedAt(null);
       }
       return;
     }
@@ -1031,6 +1034,8 @@ export const VersionBadge: React.FC<{
           installing: upgrading,
           restarting,
           migrating: serviceMigrating,
+          disconnected: followDisconnected || followTimedOut,
+          installStartedAt: installClickedAt,
           result: upgradeResult && {
             ok: upgradeResult.ok,
             target: upgradeTarget,

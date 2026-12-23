@@ -67,7 +67,8 @@ export function instanceSection(update: InstanceUpdateState, now: number): Insta
   // desktop install), or a desktop-managed host's unsettled `remote_request`. While it does not answer, that
   // last report stands for an install this shell follows, or for a host/Runtime `install` for a bounded time
   // (desktop-managed host installs share the 120 s reconnect cap with the chip before showing timeout).
-  const ownInstall = snapshot.install ? now - Date.parse(snapshot.install.started_at) < OWN_INSTALL_MS : false;
+  const ownInstallBase = update.fetched_at ?? snapshot.install?.started_at ?? null;
+  const ownInstall = snapshot.install && ownInstallBase !== null ? now - Date.parse(ownInstallBase) < OWN_INSTALL_MS : false;
   const outageBase = update.fetched_at ?? snapshot.install?.started_at ?? null;
   const managedOutageTimedOut = managed && Boolean(snapshot.install) && !reachable && !followed && ownInstall
     && outageBase !== null && now - Date.parse(outageBase) >= RECONNECT_LIMIT_MS;
@@ -93,6 +94,8 @@ export function instanceSection(update: InstanceUpdateState, now: number): Insta
     : modelFromRuntime(snapshot, {
       checking: sending === 'check',
       installing: sending === 'install',
+      disconnected: !reachable,
+      installStartedAt: sending === 'install' ? (install?.updated_at ?? null) : null,
       // Followed, and the Runtime has not reported an install of its own: it is restarting into it.
       restarting: followed && !snapshot.install,
       // No longer followed: it runs another version (the result names that one, since a standalone install
