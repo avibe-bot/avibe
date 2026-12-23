@@ -1415,15 +1415,31 @@ def _resolve_live_state(
     return None
 
 
-async def _quota_wait_remains(manager: Any, session_id: Optional[str]) -> bool:
-    """Report whether a queued quota wait stays behind after an idle Disconnect."""
-    if not session_id or manager is None:
+async def _quota_wait_remains(controller: "Controller", session_id: Optional[str]) -> bool:
+    """Report whether an active, non-superseded Model Hub quota wait stays behind
+    after an idle Disconnect and can still continue on its managed route."""
+    if not session_id:
         return False
-    has_wait = getattr(manager, "has_quota_wait", None)
-    if not callable(has_wait):
+    manager = getattr(controller, "session_turns", None)
+    get_engine = getattr(manager, "_sqlite_engine", None)
+    if manager is None or not callable(get_engine):
         return False
+    from storage import quota_continuations as quota
+
+    def _has_live_ending() -> bool:
+        with get_engine().connect() as conn:
+            owner = quota.pending(conn, session_id)
+            return bool(owner and quota.current_ending(conn, owner, for_notice=True))
+
+    run_off_loop = getattr(manager, "_run_off_loop", None)
     try:
-        return await has_wait(session_id) is True
+        if callable(run_off_loop):
+            has_wait = await run_off_loop(_has_live_ending)
+        else:
+            has_wait = await asyncio.to_thread(_has_live_ending)
+        if not has_wait:
+            return False
+        return await quota.selected_route(controller, session_id) is not None
     except Exception:  # noqa: BLE001
         logger.warning("end: quota wait could not be verified after Disconnect")
         return False
@@ -1603,11 +1619,12 @@ async def end_running_agent(
     else:
         return {"ok": False, "error": "unknown_target"}
 
+    wait_session_id = clicked_session_id or session_id
     if (
         isinstance(result, dict)
         and result.get("ok")
         and result.get("action") == "ended"
-        and await _quota_wait_remains(getattr(controller, "session_turns", None), session_id)
+        and await _quota_wait_remains(controller, wait_session_id)
     ):
         result["quota_wait_remains"] = True
     return result

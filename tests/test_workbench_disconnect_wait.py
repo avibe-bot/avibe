@@ -2,17 +2,125 @@
 
 import logging
 import threading
+from contextlib import closing
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 from sqlalchemy import event
 
+from core.scheduled_tasks import ScheduledTaskService
 from core.services.running_agents import end_running_agent
 from storage import message_deliveries as store
-from tests.test_quota_continuation import SID
-from tests.test_session_delivery_fsm import _fsm_schema_template, managers  # noqa: F401
-from tests.test_workbench_stop_wait import BACKENDS, _waiting
+from storage import quota_continuations as quota
+from storage.models import agent_sessions, session_turns
+from tests.backend_failure_retry_helpers import seed_failed_notice
+from tests.test_model_hub_l3 import _service as _model_hub_service
+from tests.test_quota_continuation import SID, _evidence
+from tests.test_session_delivery_fsm import _context, _fsm_schema_template, _seed_session, managers  # noqa: F401
+from tests.test_workbench_stop_wait import ANCHOR, BACKENDS, SUB
+
+
+def _hub_backend(backend: str) -> str:
+    # Antigravity is direct-only (outside MODEL_HUB_BACKENDS); an idle Antigravity
+    # runtime under a Session with a Model Hub wait belongs to a managed backend.
+    return "codex" if backend == "antigravity" else backend
+
+
+def _wire_hub(gate, tmp_path, monkeypatch, *, backend, mode="hub"):
+    hub_backend = _hub_backend(backend)
+    db_path = Path(gate._sqlite_engine().url.database)
+    monkeypatch.setattr("config.paths.get_sqlite_state_path", lambda: db_path)
+    service = _model_hub_service(tmp_path, sources=[])
+    service.store.config.agents[hub_backend].mode = mode
+    scheduler = object.__new__(ScheduledTaskService)
+    scheduler.controller = gate.controller
+    gate.controller.model_hub_service = service
+    gate.controller.scheduled_task_service = scheduler
+    return service
+
+
+def _seed_wait(gate, backend, *, session_id=SID, anchor=None, cut_created_at=None):
+    hub_backend = _hub_backend(backend)
+    anchor = anchor or session_id
+    engine = gate._sqlite_engine()
+    with engine.begin() as conn:
+        conn.execute(
+            agent_sessions.update()
+            .where(agent_sessions.c.id == session_id)
+            .values(
+                agent_backend=hub_backend,
+                model="fixture-model",
+                session_anchor=anchor,
+                title="Original Session",
+            )
+        )
+        _, cut_turn, _ = seed_failed_notice(
+            conn,
+            session_id=session_id,
+            backend=hub_backend,
+            evidence=_evidence(backend=hub_backend),
+        )
+        if cut_created_at is not None:
+            conn.execute(
+                session_turns.update()
+                .where(session_turns.c.id == cut_turn["id"])
+                .values(created_at=cut_created_at)
+            )
+        wait = quota.pending(conn, session_id)
+        assert wait and wait["state"] == "queued"
+    gate.controller.session_turns = gate
+    return wait
+
+
+def _seed_intervening_turn(engine, *, session_id, backend, outcome, created_at):
+    hub_backend = _hub_backend(backend)
+    with engine.begin() as conn:
+        row = store.insert_delivery(
+            conn,
+            delivery_id=store.new_delivery_id(),
+            session_id=session_id,
+            priority="p3",
+            state="queued",
+            snapshot=store.message_snapshot(
+                scope_id=None,
+                session_id=session_id,
+                platform="avibe",
+                author="user",
+                source="user",
+                text="follow-up message",
+                message_kind="original",
+            ),
+            dispatch_text="follow-up message",
+        )
+        turn_id = store.new_turn_id()
+        store.claim_start_batch(
+            conn,
+            turn_id=turn_id,
+            session_id=session_id,
+            backend=hub_backend,
+            deliveries=[row],
+            dispatch_text="follow-up message",
+        )
+        turn = store.get_turn(conn, turn_id)
+        store.bind_native_start(
+            conn,
+            turn_id,
+            expected_version=turn["version"],
+            runtime_key="test-runtime",
+            runtime_turn_id="test-native-turn",
+            native_turn_id="test-native-turn",
+        )
+        store.materialize_start_acceptance(conn, turn_id=turn_id, evidence={"kind": "test_acceptance"})
+        store.terminalize_turn(
+            conn,
+            turn_id,
+            outcome=outcome,
+            settled_by="terminal_result",
+            evidence_kind="terminal_result",
+        )
+        conn.execute(session_turns.update().where(session_turns.c.id == turn_id).values(created_at=created_at))
 
 
 def _setup_idle_backend(gate, backend, *, session_id=SID, base=SID, active=False, events=None):
@@ -39,7 +147,9 @@ def _setup_idle_backend(gate, backend, *, session_id=SID, base=SID, active=False
             claude_sessions=controller.claude_sessions,
             cleanup_session=AsyncMock(),
         )
-        controller.agent_service.agents["claude"] = SimpleNamespace(end_runtime_session=AsyncMock(side_effect=end_runtime))
+        controller.agent_service.agents["claude"] = SimpleNamespace(
+            end_runtime_session=AsyncMock(side_effect=end_runtime)
+        )
         return {"backend": "claude", "base_session_id": base, "composite_key": key}
 
     if backend == "codex":
@@ -124,10 +234,11 @@ def _full_wait_row(engine, delivery_id):
 @pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize("button_state", ["idle", "active"], ids=["disconnect-button", "stale-stop-button"])
 async def test_idle_disconnect_with_quota_wait_sets_field_off_loop_and_leaves_wait_unchanged(
-    managers, backend, button_state
+    managers, tmp_path, monkeypatch, backend, button_state
 ):
     gate, _, engine, _, _ = managers
-    wait = _waiting(gate, backend)
+    _wire_hub(gate, tmp_path, monkeypatch, backend=backend, mode="hub")
+    wait = _seed_wait(gate, backend)
     before = _full_wait_row(engine, wait["id"])
     target = _setup_idle_backend(gate, backend)
 
@@ -152,8 +263,9 @@ async def test_idle_disconnect_with_quota_wait_sets_field_off_loop_and_leaves_wa
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
-async def test_idle_disconnect_without_quota_wait_omits_field(managers, backend):
+async def test_idle_disconnect_without_quota_wait_omits_field(managers, tmp_path, monkeypatch, backend):
     gate, _, _, _, _ = managers
+    _wire_hub(gate, tmp_path, monkeypatch, backend=backend, mode="hub")
     target = _setup_idle_backend(gate, backend)
 
     result = await end_running_agent(gate.controller, state="idle", session_id=SID, **target)
@@ -165,10 +277,11 @@ async def test_idle_disconnect_without_quota_wait_omits_field(managers, backend)
 
 @pytest.mark.parametrize("backend", BACKENDS)
 async def test_idle_disconnect_when_wait_read_raises_omits_field_logs_once_and_keeps_ok(
-    managers, caplog, backend
+    managers, tmp_path, monkeypatch, caplog, backend
 ):
     gate, _, engine, _, _ = managers
-    wait = _waiting(gate, backend)
+    _wire_hub(gate, tmp_path, monkeypatch, backend=backend, mode="hub")
+    wait = _seed_wait(gate, backend)
     before = _full_wait_row(engine, wait["id"])
     events = []
     target = _setup_idle_backend(gate, backend, events=events)
@@ -196,21 +309,143 @@ async def test_idle_disconnect_when_wait_read_raises_omits_field_logs_once_and_k
     assert "private wait read error" not in str(result)
     assert len(readers) == 1 and caller_thread not in readers
     assert events.index("teardown") < events.index("wait_read")
-    warn_records = [r for r in caplog.records if r.name == "core.services.running_agents" and r.levelno == logging.WARNING]
+    warn_records = [
+        r for r in caplog.records if r.name == "core.services.running_agents" and r.levelno == logging.WARNING
+    ]
     assert len(warn_records) == 1
     assert _full_wait_row(engine, wait["id"]) == before
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
-async def test_second_press_after_failed_stop_landing_in_idle_path_reports_wait_remains(managers, backend):
+@pytest.mark.parametrize("intervening_outcome", ["completed", "failed"], ids=["answered", "failed"])
+async def test_idle_disconnect_after_intervening_turn_omits_field(
+    managers, tmp_path, monkeypatch, backend, intervening_outcome
+):
     gate, _, engine, _, _ = managers
-    wait = _waiting(gate, backend)
+    _wire_hub(gate, tmp_path, monkeypatch, backend=backend, mode="hub")
+    wait = _seed_wait(gate, backend, cut_created_at="2026-12-23T01:00:00Z")
+    _seed_intervening_turn(
+        engine,
+        session_id=SID,
+        backend=backend,
+        outcome=intervening_outcome,
+        created_at="2026-12-23T01:01:00Z",
+    )
+    before = _full_wait_row(engine, wait["id"])
+    assert before["state"] == "queued"
+    target = _setup_idle_backend(gate, backend)
+
+    result = await end_running_agent(gate.controller, state="idle", session_id=SID, **target)
+
+    assert result["ok"] is True
+    assert result["action"] == "ended"
+    assert "quota_wait_remains" not in result
+    assert _full_wait_row(engine, wait["id"]) == before
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+async def test_idle_disconnect_after_second_cut_shows_field_again(managers, tmp_path, monkeypatch, backend):
+    gate, _, engine, _, _ = managers
+    _wire_hub(gate, tmp_path, monkeypatch, backend=backend, mode="hub")
+    _seed_wait(gate, backend, cut_created_at="2026-12-23T01:00:00Z")
+    _seed_intervening_turn(
+        engine,
+        session_id=SID,
+        backend=backend,
+        outcome="completed",
+        created_at="2026-12-23T01:01:00Z",
+    )
+    wait2 = _seed_wait(gate, backend, cut_created_at="2026-12-23T01:02:00Z")
+    assert len(quota.cuts(wait2)) == 2
+    before = _full_wait_row(engine, wait2["id"])
+    target = _setup_idle_backend(gate, backend)
+
+    result = await end_running_agent(gate.controller, state="idle", session_id=SID, **target)
+
+    assert result["ok"] is True
+    assert result["action"] == "ended"
+    assert result["quota_wait_remains"] is True
+    assert _full_wait_row(engine, wait2["id"]) == before
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+async def test_idle_disconnect_on_direct_account_omits_field(managers, tmp_path, monkeypatch, backend):
+    gate, _, engine, _, _ = managers
+    _wire_hub(gate, tmp_path, monkeypatch, backend=backend, mode="direct")
+    wait = _seed_wait(gate, backend)
+    before = _full_wait_row(engine, wait["id"])
+    target = _setup_idle_backend(gate, backend)
+
+    result = await end_running_agent(gate.controller, state="idle", session_id=SID, **target)
+
+    assert result["ok"] is True
+    assert result["action"] == "ended"
+    assert "quota_wait_remains" not in result
+    assert _full_wait_row(engine, wait["id"]) == before
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize(
+    "clicked_has_wait",
+    [True, False],
+    ids=["clicked-waits-adapter-does-not", "clicked-does-not-wait-adapter-waits"],
+)
+async def test_stale_click_checks_clicked_session_not_rebound_adapter(
+    managers, tmp_path, monkeypatch, backend, clicked_has_wait
+):
+    gate, _, engine, _, _ = managers
+    _wire_hub(gate, tmp_path, monkeypatch, backend=backend, mode="hub")
+    other_sid = "ses_other"
+    _seed_session(engine, other_sid)
+    waiting_sid = SID if clicked_has_wait else other_sid
+    clicked_sid = SID
+    adapter_sid = other_sid
+    wait = _seed_wait(gate, backend, session_id=waiting_sid)
+    before = _full_wait_row(engine, wait["id"])
+    target = _setup_idle_backend(gate, backend, session_id=adapter_sid, base="shared-base")
+
+    result = await end_running_agent(gate.controller, state="idle", session_id=clicked_sid, **target)
+
+    assert result["ok"] is True
+    assert result["action"] == "ended"
+    if clicked_has_wait:
+        assert result["quota_wait_remains"] is True
+    else:
+        assert "quota_wait_remains" not in result
+    assert _full_wait_row(engine, wait["id"]) == before
+
+
+@pytest.mark.parametrize("backend", ["codex", "claude", "antigravity"])
+async def test_unlinked_click_without_session_id_falls_back_to_adapter_session(
+    managers, tmp_path, monkeypatch, backend
+):
+    gate, _, engine, _, _ = managers
+    _wire_hub(gate, tmp_path, monkeypatch, backend=backend, mode="hub")
+    wait = _seed_wait(gate, backend, session_id=SID)
+    before = _full_wait_row(engine, wait["id"])
+    target = _setup_idle_backend(gate, backend, session_id=SID, base="shared-base")
+
+    result = await end_running_agent(gate.controller, state="idle", session_id=None, **target)
+
+    assert result["ok"] is True
+    assert result["action"] == "ended"
+    assert result["quota_wait_remains"] is True
+    assert _full_wait_row(engine, wait["id"]) == before
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+async def test_second_press_after_failed_stop_and_failed_first_teardown_reports_wait_remains(
+    managers, tmp_path, monkeypatch, backend
+):
+    gate, _, engine, _, _ = managers
+    _wire_hub(gate, tmp_path, monkeypatch, backend=backend, mode="hub")
+    wait = _seed_wait(gate, backend)
     before = _full_wait_row(engine, wait["id"])
     target = _setup_idle_backend(gate, backend, active=True)
 
     # First press (Stop): the active turn stops on the adapter (leaving it idle),
-    # while the wait cannot be retired (and for codex/antigravity the first
-    # teardown also fails so the idle runtime stays alive for the second press).
+    # while retiring the wait fails — and on codex/antigravity the first teardown
+    # also fails so the idle runtime stays alive for the second press.
     async def stop_leaves_idle(_ctx):
         if backend == "claude":
             gate.controller.claude_active_sessions.clear()
@@ -263,36 +498,45 @@ async def test_second_press_after_failed_stop_landing_in_idle_path_reports_wait_
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
-async def test_idle_disconnect_without_session_id_omits_field_and_skips_wait_read(managers, monkeypatch, backend):
+async def test_idle_disconnect_without_session_id_omits_field_and_skips_wait_read(
+    managers, tmp_path, monkeypatch, backend
+):
     gate, _, engine, _, _ = managers
-    wait = _waiting(gate, backend)
+    _wire_hub(gate, tmp_path, monkeypatch, backend=backend, mode="hub")
+    wait = _seed_wait(gate, backend)
     before = _full_wait_row(engine, wait["id"])
     target = _setup_idle_backend(gate, backend, session_id=None, base="unlinked-base")
-    spy = AsyncMock(wraps=gate.has_quota_wait)
-    monkeypatch.setattr(gate, "has_quota_wait", spy)
 
-    result = await end_running_agent(gate.controller, state="idle", session_id=None, **target)
+    reads = []
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def track_read(conn, cursor, sql, args, *rest):
+        if sql.startswith("SELECT") and any(isinstance(a, str) and a.startswith("quota:") for a in args):
+            reads.append(sql)
+
+    try:
+        result = await end_running_agent(gate.controller, state="idle", session_id=None, **target)
+    finally:
+        event.remove(engine, "before_cursor_execute", track_read)
 
     assert result["ok"] is True
     assert result["action"] == "ended"
     assert "quota_wait_remains" not in result
-    spy.assert_not_awaited()
+    assert reads == []
     assert _full_wait_row(engine, wait["id"]) == before
 
 
-async def test_antigravity_idle_disconnect_after_first_subagent_turn_uses_pinned_session(managers, monkeypatch):
-    from contextlib import closing
-    from pathlib import Path
-
+async def test_antigravity_idle_disconnect_after_first_subagent_turn_keeps_pinned_id_across_reuse_and_refresh(
+    managers, tmp_path, monkeypatch
+):
     from modules.agents.antigravity import agent as agy_mod
     from modules.agents.antigravity.agent import AntigravityAgent, AntigravityLaunchSpec
     from modules.agents.base import AgentRequest
     from storage.sessions_service import SQLiteSessionsService
-    from tests.test_session_delivery_fsm import _context
-    from tests.test_workbench_stop_wait import ANCHOR, SUB
 
     gate, _, engine, _, _ = managers
-    wait = _waiting(gate, "antigravity", ANCHOR)
+    _wire_hub(gate, tmp_path, monkeypatch, backend="antigravity", mode="hub")
+    wait = _seed_wait(gate, "antigravity", anchor=ANCHOR)
     before = _full_wait_row(engine, wait["id"])
 
     context = _context()
@@ -333,6 +577,9 @@ async def test_antigravity_idle_disconnect_after_first_subagent_turn_uses_pinned
 
         async def session_new(self, *_args, **_kwargs):
             return {"sessionId": "native-reviewer", "configOptions": []}
+
+        async def session_resume(self, native_id, *_args, **_kwargs):
+            return {"sessionId": native_id, "configOptions": []}
 
         async def close(self):
             self.is_alive = False
@@ -382,23 +629,48 @@ async def test_antigravity_idle_disconnect_after_first_subagent_turn_uses_pinned
         assert runtime.pinned_agent_session_id == SID
         assert runtime.active_turn is None
 
-    # After the turn ends on quota (active_turn=None), the runtime stays idle
-    # with agent_session_id=hidden while pinned_agent_session_id retains SID.
+        # Pin 1: kept on reuse of the live session.
+        reused = await adapter._get_or_create_session(
+            request,
+            runtime_key=request.composite_session_id,
+            agent_session_id=hidden,
+            spec=spec,
+            launch_env={},
+        )
+        assert reused is runtime
+        assert reused.pinned_agent_session_id == SID
+        assert reused.agent_session_id == hidden
+
+        # Pin 2: kept on a catalog refresh replacing the transport.
+        refreshed = await adapter._get_or_create_session(
+            request,
+            runtime_key=request.composite_session_id,
+            agent_session_id=hidden,
+            spec=spec,
+            launch_env={},
+            refresh=reused,
+        )
+        assert refreshed is not reused
+        assert refreshed.pinned_agent_session_id == SID
+        assert refreshed.agent_session_id == hidden
+
     async def end_session(_base):
-        runtime.retired = True
+        refreshed.retired = True
         return {"interrupted": False, "process_killed": True}
 
-    adapter._sessions[runtime.runtime_key] = runtime
+    adapter._sessions[refreshed.runtime_key] = refreshed
     adapter.end_session = AsyncMock(side_effect=end_session)
     gate.controller.agent_service.agents["antigravity"] = adapter
 
+    # Without a clicked Session id (orphan strip / close-after), idle Disconnect
+    # falls back to the adapter's preserved pinned Session id instead of hidden.
     result = await end_running_agent(
         gate.controller,
         backend="antigravity",
         state="idle",
-        session_id=SID,
+        session_id=None,
         base_session_id=SUB,
-        composite_key=runtime.runtime_key,
+        composite_key=refreshed.runtime_key,
     )
 
     assert result["ok"] is True
