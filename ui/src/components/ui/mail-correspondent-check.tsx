@@ -152,7 +152,7 @@ export function MailCorrespondentCheckView({
       className={cn(frame, 'flex flex-col gap-2.5')}
     >
       {notice === 'changed' ? (
-        <p role="status" aria-live="polite" className="text-xs font-medium text-gold-ink">
+        <p role="alert" className="text-xs font-medium text-gold-ink">
           {t('mailCheck.changedNotice')}
         </p>
       ) : null}
@@ -231,8 +231,12 @@ export function MailCorrespondentCheck({
   nowMs?: number;
 }) {
   const { pendingByInstance, noticeByInstance, answer } = useMailChecks();
+  // Key on key_id + address + cause so if the question changes while a pointer or key is
+  // held down on a button, the old button unmounts and cannot submit an answer for the next question.
+  const questionKey = `${check.key_id}\0${check.address}\0${check.cause}`;
   return (
     <MailCorrespondentCheckView
+      key={questionKey}
       check={check}
       surface={surface}
       busyAnswer={pendingByInstance[check.instance_id] ?? null}

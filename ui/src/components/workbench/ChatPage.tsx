@@ -5084,7 +5084,7 @@ export const ChatPage: React.FC = () => {
         )}
         {sessionId && !readOnly && (
           (capabilities.can_use_vault_secrets && pendingApprovals.length > 0)
-          || (mailChecksEnabled && openSessionMailChecks.length > 0)
+          || (mailChecksEnabled && sessionMailChecks.length > 0)
         ) ? (
           <VaultApprovalFloat
             offscreen={capabilities.can_use_vault_secrets ? offscreenApprovals : EMPTY_VAULT_REQUESTS}

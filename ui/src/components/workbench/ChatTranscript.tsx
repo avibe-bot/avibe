@@ -320,6 +320,7 @@ interface TranscriptProps {
 // the whole ChatPage would prove it only for one wiring of the props.
 const NO_PENDING_ROWS: ReadonlySet<string> = new Set();
 const NO_MAIL_CHECKS: MailCheckCard[] = [];
+const NO_ANCHOR_MESSAGES: WorkbenchMessage[] = [];
 const EVERY_ROW_LIVE = () => true;
 
 export const Transcript = memo(function Transcript({
@@ -938,10 +939,12 @@ export const Transcript = memo(function Transcript({
   const reportedMailOffscreenRef = useRef<string>('');
   const visibleMailAnchorMessages = useMemo(
     () =>
-      transcriptItems.map((item) =>
-        item.kind === 'message' ? item.message : item.members[item.members.length - 1].message,
-      ),
-    [transcriptItems],
+      !mailChecks || mailChecks.length === 0
+        ? NO_ANCHOR_MESSAGES
+        : transcriptItems.map((item) =>
+            item.kind === 'message' ? item.message : item.members[item.members.length - 1].message,
+          ),
+    [mailChecks, transcriptItems],
   );
   const mailCheckPlacement = useMemo(
     () => placeMailChecks(visibleMailAnchorMessages, mailChecks ?? NO_MAIL_CHECKS, { hasOlder }),

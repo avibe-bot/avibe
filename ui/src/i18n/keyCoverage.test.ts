@@ -895,6 +895,7 @@ const NON_KEY_LITERALS = [
   'inbox.session.updated',
   'inbox.unread.changed',
   'mail.checks.updated',
+  'mail.state.updated',
   'message.new',
   'message.updated',
   'notifications.preferences.updated',

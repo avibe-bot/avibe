@@ -169,7 +169,7 @@ describe('MailCorrespondentCheckView', () => {
     const { rerender } = render(
       wrap(<MailCorrespondentCheckView check={check} busyAnswer="yes" notice="changed" />),
     );
-    expect(screen.getByRole('status').textContent).toBe('It has changed since this was shown. Please look once more.');
+    expect(screen.getByRole('alert').textContent).toBe('It has changed since this was shown. Please look once more.');
     const yesBtn = screen.getByRole('button', { name: /Yes, keep writing/ });
     const noBtn = screen.getByRole('button', { name: /No, block/ });
     expect((yesBtn as HTMLButtonElement).disabled).toBe(true);
@@ -242,5 +242,50 @@ describe('MailCorrespondentCheckView', () => {
     for (const btn of buttons) {
       expect((btn as HTMLButtonElement).disabled).toBe(true);
     }
+  });
+
+  it('unmounts the answer buttons when key_id, address, or cause changes mid-press (mouse, touch, Space)', () => {
+    const k2 = makeCheck({ key_id: 'key-2', address: 'harbor.avibe.email', cause: 'key' });
+    const k3 = makeCheck({ key_id: 'key-3', address: 'harbor.avibe.email', cause: 'moved' });
+    const k4 = makeCheck({ key_id: 'key-3', address: 'other.avibe.email', cause: 'moved' });
+    const answer = vi.fn().mockResolvedValue(undefined);
+
+    const { rerender } = render(wrap(<MailCorrespondentCheck check={k2} surface="chat" />, { checks: [k2], openChecks: [k2], answer }));
+    const mouseBtn = screen.getByRole('button', { name: /Yes, keep writing/ });
+    fireEvent.mouseDown(mouseBtn);
+    rerender(wrap(<MailCorrespondentCheck check={k3} surface="chat" />, { checks: [k3], openChecks: [k3], answer }));
+    expect(mouseBtn.isConnected).toBe(false);
+    fireEvent.mouseUp(mouseBtn);
+    expect(answer).not.toHaveBeenCalled();
+
+    // Touch / pointer press while on k3, then address changes to k4 before release.
+    const touchBtn = screen.getByRole('button', { name: /Yes, keep writing/ });
+    fireEvent.pointerDown(touchBtn);
+    fireEvent.touchStart(touchBtn);
+    rerender(wrap(<MailCorrespondentCheck check={k4} surface="chat" />, { checks: [k4], openChecks: [k4], answer }));
+    expect(touchBtn.isConnected).toBe(false);
+    fireEvent.pointerUp(touchBtn);
+    fireEvent.touchEnd(touchBtn);
+    expect(answer).not.toHaveBeenCalled();
+
+    // Keyboard Space held down while on k4, then cause changes back before keyUp.
+    const spaceBtn = screen.getByRole('button', { name: /Yes, keep writing/ });
+    spaceBtn.focus();
+    fireEvent.keyDown(spaceBtn, { key: ' ', code: 'Space' });
+    rerender(wrap(<MailCorrespondentCheck check={k2} surface="chat" />, { checks: [k2], openChecks: [k2], answer }));
+    expect(spaceBtn.isConnected).toBe(false);
+    fireEvent.keyUp(spaceBtn, { key: ' ', code: 'Space' });
+    expect(answer).not.toHaveBeenCalled();
+  });
+
+  it('uses role="alert" for both 409 changed and 503 later notices', () => {
+    const check = makeCheck();
+    const { rerender } = render(
+      wrap(<MailCorrespondentCheckView check={check} notice="changed" onAnswer={vi.fn()} />),
+    );
+    expect(screen.getByRole('alert').textContent).toBe('It has changed since this was shown. Please look once more.');
+
+    rerender(wrap(<MailCorrespondentCheckView check={check} notice="later" onAnswer={vi.fn()} />));
+    expect(screen.getByRole('alert').textContent).toBe("This can't be confirmed right now. Try again later.");
   });
 });
