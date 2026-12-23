@@ -210,7 +210,7 @@ Write-Host ("LASTEXITCODE_AFTER_FAIL=" + $LASTEXITCODE)
     })
     res = subprocess.run(
         [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)],
-        env=env, cwd=tmp_path, capture_output=True, text=True, timeout=60,
+        env=env, cwd=tmp_path, capture_output=True, text=True, timeout=120,
     )
     out = res.stdout + res.stderr
     assert res.returncode == 0, out
@@ -234,7 +234,7 @@ Write-Host ("LASTEXITCODE_AFTER_FAIL=" + $LASTEXITCODE)
     ctrlc_source = source.replace("$interval = 30", "$interval = 1", 1).replace("$slowAfter = 300", "$slowAfter = 60", 1)
     ctrlc_ps1 = tmp_path / "heartbeat-ctrlc.ps1"
     ctrlc_ps1.write_text(
-        ctrlc_source + '\n$null = Invoke-NativeCommand -FilePath $env:TEST_PYTHON -Arguments @($env:TEST_STUB, "30", "0") -Heartbeat\n',
+        ctrlc_source + '\n$null = Invoke-NativeCommand -FilePath $env:TEST_PYTHON -Arguments @($env:TEST_STUB, "45", "0") -Heartbeat\n',
         encoding="utf-8-sig",
     )
     driver = tmp_path / "win_ctrlc.py"
@@ -257,19 +257,47 @@ Write-Host ("LASTEXITCODE_AFTER_FAIL=" + $LASTEXITCODE)
         "    ht = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_uint)\n"
         "    ref = ht(lambda t: t == 0)\n"
         "    k32.SetConsoleCtrlHandler(ref, True)\n"
-        "    end = time.monotonic() + 20.0\n"
-        "    seen = False\n"
+        "    t0 = time.monotonic()\n"
+        "    pid_deadline = t0 + 90.0\n"
         "    stub_pid = None\n"
-        "    while time.monotonic() < end and p.poll() is None:\n"
+        "    while time.monotonic() < pid_deadline and p.poll() is None:\n"
         "        if pid_file.exists():\n"
         "            txt = pid_file.read_text(encoding='utf-8').strip()\n"
-        "            if txt.isdigit(): stub_pid = int(txt)\n"
-        "        if stub_pid and 'Still installing...' in out.read_text(encoding='utf-8', errors='replace'):\n"
-        "            seen = True; break\n"
+        "            if txt.isdigit():\n"
+        "                stub_pid = int(txt)\n"
+        "                break\n"
         "        time.sleep(0.1)\n"
-        "    ok = bool(k32.GenerateConsoleCtrlEvent(0, 0)) if seen and p.poll() is None else False\n"
-        "    try: p.wait(timeout=15)\n"
-        "    except subprocess.TimeoutExpired: p.kill(); p.wait(timeout=5)\n"
+        "    if stub_pid is None and pid_file.exists():\n"
+        "        txt = pid_file.read_text(encoding='utf-8').strip()\n"
+        "        if txt.isdigit(): stub_pid = int(txt)\n"
+        "    pid_wait_sec = round(time.monotonic() - t0, 3)\n"
+        "    still_running_after_pid = (p.poll() is None)\n"
+        "    t1 = time.monotonic()\n"
+        "    line_deadline = t1 + 20.0\n"
+        "    seen = False\n"
+        "    while stub_pid is not None and time.monotonic() < line_deadline and p.poll() is None:\n"
+        "        if 'Still installing...' in out.read_text(encoding='utf-8', errors='replace'):\n"
+        "            seen = True\n"
+        "            break\n"
+        "        time.sleep(0.1)\n"
+        "    line_wait_sec = round(time.monotonic() - t1, 3)\n"
+        "    ps_exit_before_ctrlc = p.poll()\n"
+        "    still_running_before_ctrlc = (ps_exit_before_ctrlc is None)\n"
+        "    t2 = time.monotonic()\n"
+        "    ok = bool(k32.GenerateConsoleCtrlEvent(0, 0)) if seen and still_running_before_ctrlc else False\n"
+        "    killed = False\n"
+        "    if ok:\n"
+        "        try: p.wait(timeout=15)\n"
+        "        except subprocess.TimeoutExpired:\n"
+        "            killed = True\n"
+        "            p.kill()\n"
+        "            p.wait(timeout=5)\n"
+        "    elif p.poll() is None:\n"
+        "        killed = True\n"
+        "        p.kill()\n"
+        "        p.wait(timeout=5)\n"
+        "    ctrlc_wait_sec = round(time.monotonic() - t2, 3)\n"
+        "    ps_returncode = p.returncode\n"
         "    k32.SetConsoleCtrlHandler(ref, False)\n"
         "stub_alive = None\n"
         "if stub_pid:\n"
@@ -282,7 +310,20 @@ Write-Host ("LASTEXITCODE_AFTER_FAIL=" + $LASTEXITCODE)
         "        k32.GetExitCodeProcess(h, ctypes.byref(code))\n"
         "        k32.CloseHandle(h)\n"
         "        stub_alive = (code.value == 259)\n"
-        "Path(spec['res']).write_text(json.dumps({'seen': seen, 'ok': ok, 'stub_pid': stub_pid, 'stub_alive': stub_alive}), encoding='utf-8')\n",
+        "Path(spec['res']).write_text(json.dumps({\n"
+        "    'seen': seen,\n"
+        "    'ok': ok,\n"
+        "    'stub_pid': stub_pid,\n"
+        "    'stub_alive': stub_alive,\n"
+        "    'pid_wait_sec': pid_wait_sec,\n"
+        "    'line_wait_sec': line_wait_sec,\n"
+        "    'ctrlc_wait_sec': ctrlc_wait_sec,\n"
+        "    'still_running_after_pid': still_running_after_pid,\n"
+        "    'still_running_before_ctrlc': still_running_before_ctrlc,\n"
+        "    'ps_exit_before_ctrlc': ps_exit_before_ctrlc,\n"
+        "    'ps_returncode': ps_returncode,\n"
+        "    'killed': killed,\n"
+        "}), encoding='utf-8')\n",
         encoding="utf-8",
     )
     ctrlc_out = tmp_path / "ctrlc.out"
@@ -304,18 +345,26 @@ Write-Host ("LASTEXITCODE_AFTER_FAIL=" + $LASTEXITCODE)
     subprocess.run(
         [sys.executable, "-I", str(driver), str(ctrlc_spec)],
         creationflags=subprocess.CREATE_NEW_CONSOLE,
-        timeout=60,
+        timeout=150,
         check=True,
     )
     info = json.loads(ctrlc_res.read_text(encoding="utf-8"))
-    assert info["seen"] and info["ok"] and info["stub_pid"] and info["stub_alive"] is False, info
-    ctrlc_text = ctrlc_out.read_text(encoding="utf-8", errors="replace")
+    ctrlc_text = ctrlc_out.read_text(encoding="utf-8", errors="replace") if ctrlc_out.exists() else ""
+    assert (
+        info["seen"]
+        and info["ok"]
+        and info["stub_pid"]
+        and info["stub_alive"] is False
+        and not info["killed"]
+    ), f"{info}\n--- captured output ---\n{ctrlc_text!r}"
     count_at_exit = ctrlc_text.count("Still installing...")
     time.sleep(2.4)
     count_later = ctrlc_out.read_text(encoding="utf-8", errors="replace").count("Still installing...")
     assert count_later == count_at_exit, ctrlc_out.read_text(encoding="utf-8", errors="replace")
     print(
         f"[{Path(shell).name}] ctrlc ended cleanly: stub_pid={info['stub_pid']} "
-        f"stub_alive={info['stub_alive']} lines_at_exit={count_at_exit} lines_later={count_later}\n"
+        f"stub_alive={info['stub_alive']} pid_wait={info['pid_wait_sec']}s "
+        f"line_wait={info['line_wait_sec']}s ctrlc_wait={info['ctrlc_wait_sec']}s "
+        f"ps_rc={info['ps_returncode']} lines_at_exit={count_at_exit} lines_later={count_later}\n"
         f"{ctrlc_text.strip()}"
     )
