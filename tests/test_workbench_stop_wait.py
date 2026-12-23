@@ -1,53 +1,71 @@
 """An active Workbench End can free a runtime without retiring its quota wait."""
 
+import asyncio
 import threading
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from sqlalchemy import event
 
+from core.services import running_agents
 from core.services.running_agents import end_running_agent
-from core.session_turns import DeliveryRequest
+from core.session_turns import DeliveryRequest, Turn
 from storage import message_deliveries as store, quota_continuations as quota
 from storage.models import agent_sessions
 from tests.backend_failure_retry_helpers import seed_failed_notice
 from tests.test_person_stop import _enable
-from tests.test_quota_continuation import SID, _evidence
+from tests.test_quota_continuation import SID, _claim, _evidence, _observe
 from tests.test_session_delivery_fsm import _context, _fsm_schema_template, managers  # noqa: F401
 
 
-async def _active(gate, backend):
+BACKENDS = ['codex', 'antigravity', 'claude', 'opencode']
+NAMESPACED = ['claude', 'codex', 'antigravity']
+ANCHOR = 'project:one'
+SUB = f'{ANCHOR}:review:worker'
+
+
+def _waiting(gate, backend, anchor=SID):
+    engine = gate._sqlite_engine()
+    _enable(engine)
+    with engine.begin() as conn:
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id == SID).values(
+            agent_backend=backend, session_anchor=anchor, title='Original Session'))
+        seed_failed_notice(conn, session_id=SID, backend=backend, evidence=_evidence(backend=backend))
+        wait = quota.pending(conn, SID)
+        assert wait and wait['state'] == 'queued'
+    gate.controller.session_turns = gate
+    return wait
+
+
+async def _active(gate, backend, *, context=None, runtime_key='key', route=None):
     with gate._sqlite_engine().begin() as conn:
         conn.execute(agent_sessions.update().where(agent_sessions.c.id == SID).values(agent_backend=backend))
-    context = _context()
+    context = context or _context()
     context.platform_specific['agent_session_target']['agent_backend'] = backend
     gate.controller.session_turns = gate
     gate.controller.resolve_agent_for_context = lambda ctx: backend
     gate.controller.agent_service.handle_stop = AsyncMock(return_value=True)
     end = AsyncMock(return_value={'process_killed': True})
     gate.controller.agent_service.agents[backend] = SimpleNamespace(end_session=end)
-    request = DeliveryRequest(session_id=SID, priority='p3', content='another input')
+    request = DeliveryRequest(session_id=SID, priority='p3', content='another input',
+                              admission_context={'message_handler_route': route} if route else None)
     turn = (await gate.deliver(request, context=context)).turn_id
     assert turn
     context.platform_specific.update(turn_token=turn, agent_runtime_turn_token='runtime')
     gate._active_identity = lambda *args: (turn, 'native')
-    await gate.schedule_native_start(context, backend=backend, runtime_key='key', runtime_turn_id='runtime')
+    await gate.schedule_native_start(context, backend=backend, runtime_key=runtime_key, runtime_turn_id='runtime')
     with gate._sqlite_engine().connect() as conn:
         owner = store.active_turn(conn, SID)
         assert (owner['id'], owner['state'], owner['backend']) == (turn, 'active', backend)
     return end
 
 
-@pytest.mark.parametrize('backend', ['codex', 'antigravity', 'claude', 'opencode'])
+@pytest.mark.parametrize('backend', BACKENDS)
 @pytest.mark.parametrize('fault', ['lookup', 'retire', 'locked', 'cancel'])
 async def test_active_end_never_hides_an_unretired_wait(managers, monkeypatch, backend, fault):
     gate, _, engine, other, _ = managers
-    _enable(engine)
-    with engine.begin() as conn:
-        seed_failed_notice(conn, session_id=SID, backend=backend, evidence=_evidence(backend=backend))
-        wait = quota.pending(conn, SID)
-        assert wait and wait['state'] == 'queued'
+    wait = _waiting(gate, backend)
     end = await _active(gate, backend)
     reads = []
 
@@ -157,3 +175,226 @@ async def test_disabled_end_reuses_stop_decision_without_reading_wait(managers, 
     end.assert_awaited_once_with(SID)
     assert result['ok'] and result['action'] == 'ended'
     assert reads == ['experimental.quota_auto_continue']
+
+
+def _row(gate, backend, base, monkeypatch):
+    """Expose a live adapter registry entry, not a pre-enriched button payload."""
+    controller = gate.controller
+    key = f'{base}:/tmp'
+    agent = controller.agent_service.agents.setdefault(backend, SimpleNamespace(end_session=AsyncMock(return_value={})))
+    if backend == 'claude':
+        controller.claude_sessions = {key: SimpleNamespace(_vibe_agent_session_id=SID)}
+        controller.claude_active_sessions = {key}
+        rows = running_agents._collect_claude(controller, 1, {}, set())
+    elif backend == 'codex':
+        agent._session_mgr = SimpleNamespace(all_base_sessions=lambda: [base], get_cwd=lambda _: '/tmp',
+                                             get_agent_session_id=lambda b: SID if b == base else None)
+        agent._turn_registry = SimpleNamespace(get_active_turn=lambda b: b == base)
+        agent.transport_for_session = lambda _: None
+        rows = running_agents._collect_codex(controller)
+    elif backend == 'antigravity':
+        agent._sessions = {key: SimpleNamespace(
+            base_session_id=base, agent_session_id=SID, workdir='/tmp', client=SimpleNamespace(is_alive=True, pid=None),
+            active_turn=SimpleNamespace(settled=False), retired=False, native_session_id=None, current_model=None,
+            turn_started_at=0, last_activity=0)}
+        rows = running_agents._collect_antigravity(controller, 1)
+    else:
+        agent._active_requests = {base: SimpleNamespace(done=lambda: False, cancel=Mock())}
+        rows = running_agents._collect_opencode(controller)
+    monkeypatch.setattr('storage.db.get_cached_sqlite_engine', gate._sqlite_engine)
+    running_agents._enrich_from_db(rows)
+    row, = rows
+    assert row['state'] == 'active' and row['base_session_id'] == base
+    return row
+
+
+async def _press(gate, row, *, omit_session=False):
+    return await end_running_agent(gate.controller, state=row['state'], backend=row['backend'],
+                                   base_session_id=row['base_session_id'], composite_key=row['composite_key'],
+                                   session_id=None if omit_session else row['session_id'])
+
+
+def _state(engine, wait):
+    with engine.connect() as conn:
+        return store.get_delivery(conn, wait['id'])['state']
+
+
+@pytest.mark.parametrize('backend', NAMESPACED)
+@pytest.mark.parametrize('omit_session', [False, True])
+async def test_subagent_row_recovers_session_and_stops_its_turn(managers, monkeypatch, backend, omit_session):
+    gate, _, engine, _, _ = managers
+    wait = _waiting(gate, backend, ANCHOR)
+    await _active(gate, backend, route={'base_session_id': SUB})
+    row = _row(gate, backend, SUB, monkeypatch)
+    result = await _press(gate, row, omit_session=omit_session)
+    assert result['ok'] and result['turn_settled'] and _state(engine, wait) == 'retired'
+    assert row['session_id'] == SID and row['title'] == 'Original Session'
+
+
+@pytest.mark.parametrize('backend', BACKENDS)
+async def test_successful_interrupt_cannot_mask_an_unreadable_wait_after_stop(managers, monkeypatch, backend):
+    gate, _, engine, _, _ = managers
+    _enable(engine)
+    await _active(gate, backend)
+    row = _row(gate, backend, SID, monkeypatch)
+    interrupt = gate.controller.command_handler.handle_stop
+    reads = []
+
+    def fail_after_stop(conn, cursor, sql, args, *rest):
+        if interrupt.await_count and sql.startswith('SELECT') and f'quota:{SID}' in args:
+            reads.append(threading.get_ident())
+            raise RuntimeError('private wait error')
+
+    event.listen(engine, 'before_cursor_execute', fail_after_stop)
+    try:
+        result = await _press(gate, row)
+    finally:
+        event.remove(engine, 'before_cursor_execute', fail_after_stop)
+    interrupt.assert_awaited_once()
+    assert not result['ok'] and result['error'] == 'stop_failed' and 'action' not in result
+    assert reads and threading.get_ident() not in reads and 'private wait error' not in str(result)
+
+
+@pytest.mark.parametrize('backend', BACKENDS)
+async def test_unknown_durable_owner_does_not_fall_back_to_a_successful_stop(managers, monkeypatch, backend):
+    gate, _, engine, _, _ = managers
+    wait = _waiting(gate, backend)
+    await _active(gate, backend)
+    row = _row(gate, backend, SID, monkeypatch)
+    assert SID not in gate.in_flight
+    observed = []
+
+    def fail_once(conn, cursor, sql, args, *rest):
+        if not observed and 'FROM session_turns' in sql and SID in args:
+            observed.append(sql)
+            raise RuntimeError('private owner read failure')
+
+    event.listen(engine, 'before_cursor_execute', fail_once)
+    try:
+        first = await _press(gate, row)
+    finally:
+        event.remove(engine, 'before_cursor_execute', fail_once)
+    assert observed and not first['ok'] and first['error'] == 'stop_failed'
+    assert _state(engine, wait) == 'queued'
+    gate.controller.command_handler.handle_stop.assert_not_awaited()
+    assert (await _press(gate, row))['ok'] and _state(engine, wait) == 'retired'
+
+
+@pytest.mark.parametrize('backend', BACKENDS)
+@pytest.mark.parametrize('fault', [False, True])
+async def test_active_adapter_after_cut_retires_only_the_wait(managers, monkeypatch, backend, fault):
+    gate, _, engine, _, _ = managers
+    wait = _waiting(gate, backend)
+    row = _row(gate, backend, SID, monkeypatch)
+    assert row['session_id'] == SID
+    with engine.connect() as conn:
+        assert store.active_turn(conn, SID) is None
+    if fault:
+        with engine.begin() as conn:
+            conn.exec_driver_sql("CREATE TRIGGER refuse BEFORE UPDATE ON message_deliveries "
+                                 "WHEN NEW.state='retired' BEGIN SELECT RAISE(ABORT, 'retire'); END")
+        first = await _press(gate, row)
+        assert not first['ok'] and first['error'] == 'stop_failed' and 'action' not in first
+        assert _state(engine, wait) == 'queued'
+        with engine.begin() as conn:
+            conn.exec_driver_sql('DROP TRIGGER refuse')
+    result = await _press(gate, row)
+    assert result['ok'] and _state(engine, wait) == 'retired'
+    gate.controller.command_handler.handle_stop.assert_awaited()
+
+
+@pytest.mark.parametrize('backend', NAMESPACED)
+@pytest.mark.parametrize('turn_base, other_base', [(ANCHOR, SUB), (SUB, ANCHOR)])
+@pytest.mark.parametrize('live', [False, True])
+async def test_neighbor_cannot_stop_main_or_subagent_turn(managers, monkeypatch, backend, turn_base, other_base, live):
+    gate, _, engine, _, _ = managers
+    _enable(engine)
+    with engine.begin() as conn:
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id == SID).values(session_anchor=ANCHOR))
+    context = _context()
+    context.platform_specific['agent_session_target']['session_anchor'] = ANCHOR
+    context.platform_specific['backend_base_session_id'] = turn_base
+    await _active(gate, backend, context=context, runtime_key='key' if live else f'{turn_base}:/tmp')
+    with engine.connect() as conn:
+        owner = store.active_turn(conn, SID)
+    if live:
+        gate.in_flight[SID] = Turn(task=asyncio.get_running_loop().create_future(), context=context,
+                                   logical_turn_id=owner['id'])
+    cancel = AsyncMock(wraps=gate.cancel)
+    monkeypatch.setattr(gate, 'cancel', cancel)
+    other = _row(gate, backend, other_base, monkeypatch)
+    other['session_id'] = SID  # Even a client that knows the Session must not cancel the other base.
+    assert (await _press(gate, other))['ok']
+    cancel.assert_not_awaited()
+    with engine.connect() as conn:
+        assert store.active_turn(conn, SID) == owner
+    own = _row(gate, backend, turn_base, monkeypatch)
+    assert (await _press(gate, own))['ok']
+    cancel.assert_awaited_once_with(SID, person_stop=True)
+
+
+async def test_message_handler_subagent_runtime_to_stop(managers, monkeypatch):
+    from core.handlers.command_handlers import CommandHandlers
+    from core.handlers.message_handler import MessageHandler
+    from tests.test_message_handler_typing import _StubController, _StubSessionHandler
+
+    gate, _, engine, _, _ = managers
+    wait = _waiting(gate, 'claude', 'base-session')
+    controller = _StubController(platform='avibe', ack_mode='reaction', typing_result=True)
+    controller.session_handler = _StubSessionHandler()
+    handler = MessageHandler(controller)
+    handler.set_session_handler(controller.session_handler)
+    context = _context()
+    context.message_id = 'subagent-message'
+    target = dict(session_anchor='base-session', agent_name='reviewer-agent', agent_backend='claude',
+                  agent_variant='reviewer')
+    context.platform_specific.update(
+        agent_session_target=dict(target, id=SID),
+        agent_run_target=dict(target, platform='avibe', settings_key=SID, session_key=f'avibe::{SID}', workdir='/tmp',
+                              source='human', scope_id='avibe::project::proj', scope_type='project', agent_session_id=SID),
+    )
+    gate.controller.resolve_agent_for_context = lambda ctx: 'claude'
+    admission = await gate.deliver(DeliveryRequest(session_id=SID, priority='p3', content='hello'), context=_context())
+    assert admission.turn_id
+    context.platform_specific.update(turn_token=admission.turn_id, agent_runtime_turn_token='runtime')
+    gate.in_flight[SID] = Turn(task=asyncio.get_running_loop().create_future(), context=context,
+                               logical_turn_id=admission.turn_id)
+    await handler.handle_user_message(context, 'hello')
+    (backend, request), = controller.agent_service.requests
+    assert request.base_session_id == 'base-session:reviewer'
+    gate._active_identity = lambda *args: (admission.turn_id, 'native')
+    await gate.schedule_native_start(context, backend=backend, runtime_key=request.composite_session_id,
+                                     runtime_turn_id='runtime')
+    gate.controller.command_handler = CommandHandlers(controller)
+    row = _row(gate, backend, request.base_session_id, monkeypatch)
+    result = await _press(gate, row)
+    assert result['ok'] and result['turn_settled'] and _state(engine, wait) == 'retired'
+    (stopped_backend, stopped), = controller.agent_service.stop_requests
+    assert (stopped_backend, stopped.base_session_id) == (backend, request.base_session_id)
+
+
+async def test_accepted_continuation_during_teardown_is_not_an_ended_session(managers, monkeypatch):
+    gate, other, engine, _, _ = managers
+    wait = _waiting(gate, 'codex')
+    row = _row(gate, 'codex', SID, monkeypatch)
+    gate.controller.command_handler.handle_stop.return_value = False
+    observed = _observe(other)
+    assert observed.delivery_id == wait['id']
+
+    async def accept(base):
+        trial = _claim(other, observed)
+        with engine.begin() as conn:
+            assert store.bind_native_start(conn, trial, expected_version=store.get_turn(conn, trial)['version'],
+                                           runtime_key='key', runtime_turn_id='runtime', native_turn_id='native')
+            store.materialize_start_acceptance(conn, turn_id=trial, evidence={'kind': 'fixture'})
+            assert not quota.pending(conn, SID) and store.active_turn(conn, SID)['id'] == trial
+        return {'process_killed': True}
+
+    # Model failure of queued retirement, not failure of the final wait lookup.
+    with monkeypatch.context() as patch:
+        patch.setattr(quota, 'cancel_queued', Mock(side_effect=RuntimeError('writer busy')))
+        patch.setattr(gate.controller.agent_service.agents['codex'], 'end_session', accept)
+        result = await _press(gate, row)
+    assert _state(engine, wait) == 'accepted'
+    assert not result['ok'] and result['error'] == 'stop_failed' and result['process_killed']
+    assert (await _press(gate, row))['ok']
