@@ -10,7 +10,11 @@
 //   moved     the other cause, one sentence differs: the address now leads to another Avibe
 //   inbox     the same question as a pending request in the Inbox, with the Bot it belongs to
 //   variants  one letter, none, and the two records when no letter waited
-// The Inbox's own count of pending requests is the shipped component's and does not count the proposed row.
+//   bar       later messages have moved the open card out of sight: one bar above the composer leads to it
+//   edges     the rare ends: a correspondent back on a key it had replaced (only the no), an answer that
+//             was not taken (the question changed, or try later), more than 100 letters, the bar's plural
+// The Inbox's own count of pending requests is the shipped component's and does not count the proposed row;
+// its line under the heading is proposed copy, because the section no longer holds only Agents' requests.
 import type { ReactNode } from 'react';
 import { Route, Routes } from 'react-router-dom';
 
@@ -20,7 +24,7 @@ import type { VaultRequest, WorkbenchMessage } from '@/context/ApiContext';
 import { VAULT_PENDING_REQUESTS_FOLD_STORAGE_KEYS } from '@/lib/vaultPendingRequests';
 
 import { frames, type FrameSpec } from '../../frame';
-import { type CheckCopy, type CheckState, MailCorrespondentCheck } from '../../kit/mail-correspondent-check';
+import { type CheckCopy, type CheckNotice, type CheckState, MailCheckBar, MailCorrespondentCheck } from '../../kit/mail-correspondent-check';
 import { DesktopScreen } from '../../shell/DesktopScreen';
 import { bot, botConversationApi, inboxRow, mainBot, message } from '../../shell/fixtures';
 import { type Patch, PatchedScreen } from '../../shell/PatchedScreen';
@@ -57,18 +61,27 @@ const transcript: WorkbenchMessage[] = [
 
 // ----- The words (Product's; the kit reads them from here) -----
 
-type Cause = 'key' | 'moved';
+type Cause = 'key' | 'moved' | 'reused';
 const cannotTell = pick(
   '对方换了电脑、换了主人，或者有人冒充，都会这样，Avibe 分不出来。',
   "A new computer, a new owner or an impostor would all look like this; Avibe can't tell which.",
 );
+const waitingOf = (letters: number) => {
+  if (!letters) return undefined;
+  if (letters > 100) return pick('100 多封信在等你。', 'More than 100 letters are waiting.');
+  return pick(`${letters} 封信在等你。`, letters === 1 ? '1 letter is waiting.' : `${letters} letters are waiting.`);
+};
+const bodies: Record<Cause, (address: ReactNode) => ReactNode> = {
+  key: (address) => pick(<>{address} 的邮件钥匙换了。{cannotTell}</>, <>The mail key of {address} has changed. {cannotTell}</>),
+  moved: (address) => pick(<>{address} 现在指向另一台 Avibe。{cannotTell}</>, <>{address} now leads to another Avibe. {cannotTell}</>),
+  // Back on a key it had already replaced: nothing can vouch for that, so there is no yes.
+  reused: (address) =>
+    pick(<>{address} 又用回了已经换掉的邮件钥匙，这种情况没法确认。</>, <>{address} uses a mail key again that it had already replaced. That can't be confirmed.</>),
+};
 const copyOf = (cause: Cause, letters: number): CheckCopy => ({
   title: pick('还是原来的对方吗？', 'Is this still the same correspondent?'),
-  body: (address: ReactNode) =>
-    cause === 'key'
-      ? pick(<>{address} 的邮件钥匙换了。{cannotTell}</>, <>The mail key of {address} has changed. {cannotTell}</>)
-      : pick(<>{address} 现在指向另一台 Avibe。{cannotTell}</>, <>{address} now leads to another Avibe. {cannotTell}</>),
-  waiting: letters ? pick(`${letters} 封信在等你。`, letters === 1 ? '1 letter is waiting.' : `${letters} letters are waiting.`) : undefined,
+  body: bodies[cause],
+  waiting: waitingOf(letters),
   yes: pick('是，继续收发', 'Yes, keep writing'),
   no: pick('不是，拦下', 'No, block'),
   kept: letters
@@ -83,16 +96,24 @@ const copyOf = (cause: Cause, letters: number): CheckCopy => ({
   allowAgain: pick('改回继续收发', 'Allow again'),
 });
 
-const card = (state: CheckState, cause: Cause = 'key', letters = 2) => (
-  <MailCorrespondentCheck state={state} address={ADDRESS} copy={copyOf(cause, letters)} />
+const changed: CheckNotice = { kind: 'changed', text: pick('显示之后又变了，请再看一次。', 'It has changed since this was shown. Please look once more.') };
+const later: CheckNotice = { kind: 'later', text: pick('现在没法确认，请稍后再试。', "This can't be confirmed right now. Try again later.") };
+const barWords = (correspondents: number) => ({
+  text:
+    correspondents === 1
+      ? pick('有一处邮件往来等你确认', 'A correspondent needs your confirmation')
+      : pick(`${correspondents} 处邮件往来等你确认`, `${correspondents} correspondents need your confirmation`),
+  view: pick('查看', 'View'),
+});
+
+const card = (state: CheckState, cause: Cause = 'key', letters = 2, notice?: CheckNotice) => (
+  <MailCorrespondentCheck state={state} address={ADDRESS} copy={copyOf(cause, letters)} canConfirm={cause !== 'reused'} notice={notice} />
 );
 
 // ----- In the Bot's chat: the card follows the transcript's last row, where a Vault request card stands -----
 
-const chatFixtures = (() => {
-  const api = botConversationApi(release, bots, transcript);
-  return { ...teamFixtures, bots, api: { ...agentsApi, ...api } };
-})();
+const chatWith = (rows: WorkbenchMessage[]) => ({ ...teamFixtures, bots, api: { ...agentsApi, ...botConversationApi(release, bots, rows) } });
+const chatFixtures = chatWith(transcript);
 const atEnd = (node: ReactNode): Patch[] => [
   { key: 'check', find: (root) => root.querySelector('[data-message-id="m3"]'), place: 'after', className: 'flex w-full pt-2', node },
 ];
@@ -121,6 +142,52 @@ const inChat = scenes.flatMap((scene): FrameSpec[] => {
     { ...shared, name: `${scene.name}-desktop`, title: `${scene.title} · 桌面`, width: 1192, height: 760, render: onDesktop(atEnd(scene.node)) },
   ];
 });
+
+// ----- The bar: the chat went on, the card stays where it was asked and is out of sight -----
+
+const notesZh = [
+  '这一版的更新说明：',
+  '**新增**\n- 会话可以设置存档点，随时回到之前的状态。\n- 收件箱可以按伙伴筛选。\n- 桌面端可以在几台 Avibe 之间切换。',
+  '**改进**\n- 长对话打开更快，滚动不再跳动。\n- 语音输入在网络不好时自动重试。\n- 设置里的搜索能找到实验功能。',
+  '**修复**\n- 附件偶尔上传两次。\n- 深色模式下代码块看不清。\n- Windows 安装后第一次启动白屏。',
+  '中英文两份都写好了，版本号定下来我就发。',
+].join('\n\n');
+const notesEn = [
+  'The release notes of this version:',
+  '**New**\n- A Session can set restore points and go back to an earlier state.\n- The Inbox can be filtered by Bot.\n- The desktop app switches between several Avibes.',
+  '**Better**\n- Long conversations open faster and no longer jump while scrolling.\n- Voice input tries again by itself on a weak network.\n- The search in Settings finds experimental features.',
+  '**Fixed**\n- An attachment was sometimes uploaded twice.\n- Code blocks were hard to read in dark mode.\n- A white window at the first start after installing on Windows.',
+  'Both languages are written; they go out once the version is set.',
+].join('\n\n');
+const wentOn: WorkbenchMessage[] = [
+  ...transcript,
+  says('m4', 'user', '这个我等下看。先把这一版的更新说明给我过一遍。', "I'll look at that in a moment. First take me through this version's release notes.", 9),
+  says('m5', 'agent', notesZh, notesEn, 8),
+  says('m6', 'user', 'Windows 那一条写清楚是哪一版带进来的。', 'Say in the Windows line which version brought it in.', 5),
+  says(
+    'm7',
+    'agent',
+    '改好了：「修复了上一版带进来的问题：Windows 安装后第一次启动白屏。」英文那份也一起改了。',
+    'Changed: "Fixed a fault the previous version brought in: a white window at the first start after installing on Windows." The English notes are changed too.',
+    4,
+  ),
+];
+const barFixtures = chatWith(wentOn);
+const withBar: Patch[] = [
+  ...atEnd(card('open')),
+  {
+    key: 'bar',
+    // The composer's own block in the chat column; the Vault approval bar stands in the same place.
+    find: (root) => root.querySelector('[data-composer-root]')?.closest('div.relative.shrink-0') ?? null,
+    place: 'before',
+    className: 'mx-3 mb-1',
+    node: <MailCheckBar {...barWords(1)} />,
+  },
+];
+const bar: FrameSpec[] = [
+  { name: 'bar-phone', title: '还是原来的对方吗 · 卡片已经不在眼前，输入框上方一条 · 手机', width: 390, height: 844, status: 'proposed', route: `/chat/${ID}`, fixtures: barFixtures, render: onPhone(withBar) },
+  { name: 'bar-desktop', title: '还是原来的对方吗 · 卡片已经不在眼前，输入框上方一条 · 桌面', width: 1192, height: 760, status: 'proposed', route: `/chat/${ID}`, fixtures: barFixtures, render: onDesktop(withBar) },
+];
 
 // ----- In the Inbox: a row of the pending requests, after the Vault request that waits there -----
 
@@ -153,6 +220,8 @@ const inboxFixtures = vaultFixtures(
     bots,
     inboxSessions: inboxRows,
     unreadBySession: { [ID]: 1, ses_signing: 1 },
+    // The section now also holds a question no Agent asked, so its line no longer names Agents.
+    copy: { 'vaults.requests.subtitle': { zh: '在等你。', en: 'Waiting for you.' } },
     storage: { [VAULT_PENDING_REQUESTS_FOLD_STORAGE_KEYS.inbox]: JSON.stringify({ state: 'open' }) },
   },
 );
@@ -217,6 +286,22 @@ const variants: FrameSpec[] = [
   { name: 'variants-phone', title: '还是原来的对方吗 · 1 封信、没有信在等 · 手机', width: 390, height: 780, status: 'proposed', fixtures: chatFixtures, render: column },
 ];
 
-const designFrames = frames([...inChat, ...inbox, ...variants]);
+// ----- The rare ends -----
+
+const ends = () => (
+  <div className="mx-auto flex w-full max-w-3xl flex-col gap-3 p-6">
+    {card('open', 'reused')}
+    {card('open', 'key', 2, changed)}
+    {card('open', 'key', 2, later)}
+    {card('open', 'key', 101)}
+    <MailCheckBar {...barWords(3)} />
+  </div>
+);
+const edges: FrameSpec[] = [
+  { name: 'edges', title: '还是原来的对方吗 · 不常见的几种：换回旧钥匙、回答没被接受、100 多封信、不止一处', width: 808, height: 880, status: 'proposed', fixtures: chatFixtures, render: ends },
+  { name: 'edges-phone', title: '还是原来的对方吗 · 不常见的几种 · 手机', width: 390, height: 1180, status: 'proposed', fixtures: chatFixtures, render: ends },
+];
+
+const designFrames = frames([...inChat, ...bar, ...inbox, ...variants, ...edges]);
 
 export default designFrames;

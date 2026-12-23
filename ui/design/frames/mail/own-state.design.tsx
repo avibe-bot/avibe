@@ -16,8 +16,10 @@
 //                  so where it says that a switch could not be saved
 //   not-offered    avibe.bot does not offer letters to this Avibe yet: nothing he can do, so no button
 //   unreadable     the key is there but could not be read for more than ten minutes: Avibe keeps trying
+//   unknown        the setting itself could not be read: no switch (it would claim "off") and no line; the
+//                  page says so where it says that a switch could not be saved
 // At most one line shows, the first cause that applies, in this order: unpaired, repair, not-offered,
-// locked, unreadable, lost.
+// locked, unreadable, lost, stale.
 // The same frames read in English with `--lang en`.
 import type { ReactNode } from 'react';
 import { Route, Routes } from 'react-router-dom';
@@ -28,7 +30,7 @@ import { EXPERIMENTAL_PATH } from '@/components/settings/experimental/SettingsVo
 import { SOURCE_FILTER_HOOKS } from '@/components/settings/experimental/sourceFilterApi';
 
 import { frames, type FrameSpec } from '../../frame';
-import { type MailBlock, MailExperimentRow, type MailNewKeyConfirm, MailNewKeyFailed } from '../../kit/mail-own-state';
+import { type MailBlock, MailExperimentRow, type MailNewKeyConfirm, MailRowAlert } from '../../kit/mail-own-state';
 import { IPHONE_17_PRO } from '../../shell/fixtures';
 import { type Patch, PatchedScreen } from '../../shell/PatchedScreen';
 import { settingsFixtures } from '../settings/fixtures';
@@ -81,6 +83,7 @@ const stale: MailBlock = {
   action: lost.action,
 };
 const failed = pick('没有换成，什么都没变。请稍后再试。', 'Nothing was changed. Try again later.');
+const notRead = pick('读取写信设置失败。', "Couldn't load the mail setting.");
 const confirmNewKey: MailNewKeyConfirm = {
   title: pick('换新的邮件钥匙？', 'Make a new mail key?'),
   description: pick(
@@ -137,11 +140,13 @@ const page = (
 const list = (root: HTMLElement) => root.querySelector('[data-experiment="source-filter"]')?.parentElement ?? null;
 const lastRow = (node: ReactNode, alert?: string): Patch[] => [
   { key: 'mail', find: list, place: 'append', node },
-  ...(alert ? [{ key: 'failed', find: list, place: 'after' as const, node: <MailNewKeyFailed>{alert}</MailNewKeyFailed> }] : []),
+  ...(alert ? [{ key: 'failed', find: list, place: 'after' as const, node: <MailRowAlert>{alert}</MailRowAlert> }] : []),
 ];
 const withRow = (block?: MailBlock, confirm?: MailNewKeyConfirm, alert?: string) => () => (
   <PatchedScreen patches={lastRow(<MailExperimentRow {...row} enabled block={block} confirm={confirm} />, alert)}>{page}</PatchedScreen>
 );
+// The setting could not be read: the row without its switch, and the page's sentence under the list.
+const unknown = () => <PatchedScreen patches={lastRow(<MailExperimentRow {...row} />, notRead)}>{page}</PatchedScreen>;
 
 const DESKTOP = { width: 1440, height: 800 };
 // Taller than a phone: a frame cannot scroll, and the row is the page's last.
@@ -179,6 +184,8 @@ const designFrames = frames([
   frame('stale-confirm-phone', '重新配对之前的信：换新钥匙之前问一次 · 手机', IPHONE_17_PRO, stale, confirmStale),
   frame('failed-desktop', '确认了，但没有换成 · 桌面', DESKTOP, lost, undefined, failed),
   frame('failed-phone', '确认了，但没有换成 · 手机', PHONE, lost, undefined, failed),
+  { ...frame('unknown-desktop', '写信设置读不出来：没有开关 · 桌面', DESKTOP), render: unknown },
+  { ...frame('unknown-phone', '写信设置读不出来：没有开关 · 手机', PHONE), render: unknown },
 ]);
 
 export default designFrames;
