@@ -205,6 +205,10 @@ def test_only_current_result_and_only_list_chats_gain_live_fields(isolated_state
     assert row["sentence"]["text"] == "Useful answer" and row["sentence"]["revision"] == 2
     assert _event("inbox.session.updated", data)["sentence"] == row["sentence"]
     assert _event("inbox.session.updated", {"session_id": hidden}) == {"session_id": hidden}
+    for name in ("created", "updated", "archived"):
+        for sid in (hidden, "ses_main"):
+            event = _event("session.activity", {"event": name, "session_id": sid})
+            assert not event or "project_id" not in event
     unread = _event("inbox.unread.changed", {"session_id": chat})
     assert unread["unread_projects"] == {chat: p["id"]}
     for name in ("created", "updated", "user_message", "agent_activity", "show_event"):
