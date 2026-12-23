@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { isValidElement, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { isValidElement, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ChevronLeft, ChevronRight, FolderInput, Loader2 } from 'lucide-react';
 import clsx from 'clsx';
@@ -13,7 +13,6 @@ import { useLatestRef } from '@/lib/useLatestRef';
 import type { SessionActionDescriptor } from '../sessionActions';
 import { isSessionReadOnly } from '../sessionArchived';
 import { useSessionActions } from '../useSessionActions';
-import { swallowClickAfterLongPress } from './longPressGuard';
 import { MovePlacesList } from './MovePlacesList';
 import { MoveSharedConfirmDialog } from './MoveSharedConfirmDialog';
 import { TopicFace } from './TopicFace';
@@ -135,14 +134,6 @@ const TopicRowMenuSession: React.FC<TopicRowMenuProps & { topic: TopicRowData }>
       mountedRef.current = false;
     };
   }, []);
-
-  // Swallow a stray synthetic click fired right after a long-press lifts onto the
-  // newly opened sheet (phone / iPad touch-hold). Disarms on the first real
-  // pointerdown, touchstart, or keydown so intentional taps and keys never drop.
-  useLayoutEffect(() => {
-    if (mode !== 'sheet') return;
-    return swallowClickAfterLongPress();
-  }, [mode]);
 
   const restoreFocusToRow = useCallback(() => {
     if (suppressFocusReturnRef.current) {
