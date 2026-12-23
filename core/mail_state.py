@@ -8,9 +8,11 @@ from uuid import uuid4
 
 from sqlalchemy import select
 from sqlalchemy.dialects.sqlite import insert
-from sqlalchemy.engine import Connection
+from sqlalchemy.engine import Connection, Engine
 
 from core import mail
+from core.inbox_events import bus
+from storage.agent_session_rows import reserve_write_lock
 from storage.models import state_meta
 
 UPDATED = "mail.state.updated"
@@ -61,6 +63,8 @@ class Decision:
     version: str = ""
     after: str = ""
     checked: int = 0  # last failed approved open, only while old custody is still lost
+    installed: str = ""  # exact promoted postimage, independent of the pairing epoch
+    discarded: bool = False
 
     @classmethod
     def ask(cls, view: Observation) -> Decision:
@@ -73,7 +77,7 @@ class Decision:
 
     @property
     def line(self) -> str:
-        return "letters_left" if self.cause in ("foreign", "retired", "orphan") else "key_gone"
+        return "letters_left" if self.cause in ("foreign", "retired") else "key_gone"
 
     def save(self, conn: Connection) -> None:
         save(conn, JOURNAL, asdict(self))
@@ -87,6 +91,20 @@ def read(conn: Connection) -> Decision | None:
     if decision.phase not in {"asked", "drain", "foreign", "stage", "dispatch", "install", "reject", "done", "unchanged"}:
         raise ValueError("Unknown mail recovery state")
     return decision
+
+
+def expire_request(engine: Engine) -> None:
+    """An unstarted decision expires even while credentials, custody or relay are down."""
+    with engine.connect() as conn:
+        job = read(conn)
+    if not job or job.phase != "asked" or 0 <= mail._now().timestamp() - job.started_at < 600:
+        return
+    with engine.begin() as conn:
+        reserve_write_lock(conn)
+        if read(conn) != job:
+            return
+        replace(job, phase="unchanged").save(conn)
+    bus.publish(UPDATED, {})
 
 
 def approvals_paused(conn: Connection) -> bool:

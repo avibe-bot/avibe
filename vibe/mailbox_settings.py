@@ -41,8 +41,13 @@ def _switch(engine, context, enabled):
         # A unique generation also fences Off/On in the same clock tick.
         mail_state.save(conn, mail_state.SWITCH, {"enabled": enabled, "generation": uuid4().hex})
         if not enabled:
-            job = mail_state.read(conn)
-            if job and (not job.working or job.phase == "asked"):
+            try:
+                job = mail_state.read(conn)
+            except (TypeError, ValueError, RecursionError):
+                # Off must still be available after a downgrade or a damaged
+                # journal. Directory reconciliation does not need a decision.
+                job = None
+            if not job or not job.working or job.phase == "asked":
                 conn.execute(state_meta.delete().filter_by(key=mail_state.JOURNAL))
         return enabled, True
 
@@ -63,7 +68,10 @@ def _resolve(engine, context, view, seen, *, consume):
             return _LATER, False
         managed = cloud.instance_kind == "organization"
         paired = cloud.is_runtime_paired()
-        scope = identity._scope(config) if cloud.runtime_credentials() else None
+        try:
+            scope = identity._scope(config) if cloud.runtime_credentials() else None
+        except (ValueError, identity.MailIdentityUnavailableError):
+            scope = None
         pairing = digest(asdict(scope)) if scope else None
         with engine.begin() as conn:
             if post:
@@ -84,7 +92,11 @@ def _resolve(engine, context, view, seen, *, consume):
             if post and job and job.seen == seen:
                 return ({}, 202), False
             if view is None:
-                return (_LATER if post else _answer(True)), False
+                if post:
+                    return _LATER, False
+                if job and job.working and job.seen:
+                    return _answer(True, job.line, working=True), False
+                return _answer(True), False
             if view.pairing != pairing or view.version != digest(tuple(row)):
                 view = Observation()
             if view.seen:
@@ -100,8 +112,11 @@ def _resolve(engine, context, view, seen, *, consume):
                     return ({}, 409), False
                 Decision.ask(view).save(conn)
                 return ({}, 202), True
+            line = "not_offered" if managed and view.line == "pair_again" else view.line
             if job and job.working and job.seen:
-                return _answer(True, "allow" if view.line == "allow" else job.line, working=True), False
+                if line not in ("allow", "pair_again", "not_offered"):
+                    line = job.line
+                return _answer(True, line, working=True), False
             result = None
             if job and consume and job.phase == "unchanged":
                 reserve_write_lock(conn)
@@ -109,8 +124,7 @@ def _resolve(engine, context, view, seen, *, consume):
                     replace(job, phase="done").save(conn)
                     result = "unchanged"
             if job and job.seen and view.seen == job.seen:
-                view = Observation()
-            line = "not_offered" if managed and view.line == "pair_again" else view.line
+                line, view = None, Observation()
             return _answer(True, line, seen=view.seen, result=result), False
 
 

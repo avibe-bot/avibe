@@ -241,7 +241,7 @@ async def test_one_click_under_generated_orders_of_restores_windows_repairs_and_
     prior = None
     order = ["restore", "pair", "off", "on", "loss", "click", "click", "click", "tick", "tick", "tick", "restart"]
     random.Random(seed).shuffle(order)
-    for action in order:
+    for index, action in enumerate(order):
         if action == "restore":
             invalidated = True
             identity.mail_key_path().write_bytes(good)
@@ -273,7 +273,14 @@ async def test_one_click_under_generated_orders_of_restores_windows_repairs_and_
             if enabled:
                 assert len(homes.received()) == 2, order
         elif enabled:
-            assert len(homes.received()) + len(store.ready_holds()) == 2, order
+            # Restoring the other installation's working file removes the
+            # only old slot. Ordinary registration then removes its stranded
+            # holds. Until that restore, every approved letter must survive.
+            total = len(homes.received()) + len(store.ready_holds())
+            if "restore" not in order[:index + 1]:
+                assert total == 2, order
+            elif total != 2:
+                assert identity.mail_key_path().read_bytes() == good and not _held(homes), order
         homes.relay.advance(10)
     # Return to the readable old backup if nothing was published. Never
     # simulate recovery by accepting another destructive decision.
@@ -367,10 +374,13 @@ async def test_unreadable_requires_continuity_and_proved_new_custody(homes, owne
     assert homes.tick("Two", restart=True) == State.CUSTODY
     assert (await owner())[0]["line"] is None
     homes.relay.advance(601)
-    homes.tick("Two")
+    homes.relay.override["get"] = 503, {"error": "unavailable"}
+    assert homes.tick("Two", restart=True) == State.RETRY
+    del homes.relay.override["get"]
+    homes.tick("Two", restart=True)
     assert (await owner())[0]["line"] == "unreadable"
     homes.relay.advance(86400)
-    homes.tick("Two")
+    homes.tick("Two", restart=True)
     await _ask(owner)
     homes.pipes.locked = True
     assert homes.tick("Two") == State.KEYCHAIN
@@ -455,6 +465,76 @@ async def test_two_second_snapshot_deadline_never_writes_consent(homes, owner, m
         assert not mail_state.approvals_paused(conn)
 
 
+@pytest.mark.parametrize("problem", ["missing_helper", "unsafe_file"])
+async def test_unsafe_inputs_start_a_durable_clock_but_never_supply_consent(homes, owner, monkeypatch, problem):
+    homes.start()
+    homes.use("Two")
+    if problem == "unsafe_file":
+        path = identity.mail_key_path()
+        path.rename(path.with_suffix(".away"))
+        path.symlink_to(path.with_suffix(".away"))
+    else:
+        def missing(*args, **kwargs):
+            raise custody.MailCustodyError()
+        monkeypatch.setattr(custody, "attest", missing)
+    assert homes.tick("Two", restart=True) == State.CUSTODY
+    homes.relay.advance(86401)
+    assert homes.tick("Two", restart=True) == State.CUSTODY
+    view, _ = await owner()
+    assert view["line"] == "unreadable" and not view["seen"]
+
+
+async def test_unstarted_consent_expires_even_during_an_hour_without_a_relay(homes, owner, monkeypatch):
+    store = _hold_after_rotation(homes)
+    _backup_and_change_directory(homes)
+    await _ask(owner)
+    with monkeypatch.context() as patch:
+        patch.setattr(internal_client, "mail_state", AsyncMock(side_effect=OSError))
+        assert (await owner())[0]["working"]
+    homes.relay.override["get"] = 404, b"missing"
+    assert homes.tick("Two") == State.ABSENT
+    before = homes.relay.calls.copy()
+    homes.relay.advance(600)
+    homes.tick("Two")
+    view, _ = await owner()
+    assert not view["working"] and view["line"] == "not_offered" and view["result"] == "unchanged"
+    assert homes.relay.calls == before
+    assert _answer(store, _cards(store)[0], homes.relay.keys["One"]).status == 200
+
+
+async def test_keychain_prompt_during_pull_stays_visible_across_paused_ticks(homes, owner):
+    homes.start()
+    homes.pipes.locked = True
+    for _ in range(10):
+        homes.relay.advance(30)
+        assert homes.tick("Two") == State.KEYCHAIN
+        assert (await owner())[0]["line"] == "allow"
+
+
+async def test_limit_and_repair_keep_the_only_pair_a_delayed_put_may_name(homes, owner):
+    _hold_after_rotation(homes)
+    _backup_and_change_directory(homes)
+    await _ask(owner)
+    homes.relay.losses["put"] = "before"
+    assert homes.tick("Two") == State.RETRY
+    candidate = identity.read_snapshot().candidate
+    homes.relay.override["put"] = 429, {"error": "rate_limited"}
+    homes.relay.advance(120)
+    assert homes.tick("Two", restart=True) == State.RETRY
+    assert (await owner())[0]["working"] and identity.read_snapshot().candidate == candidate
+    del homes.relay.override["put"]
+    homes.relay.advance(120)
+    homes.relay.losses["put"] = "after"
+    homes.tick("Two", restart=True)
+    identity.install_candidate(identity.read_snapshot())  # a predecessor did only step 5
+    config = V2Config.load()
+    config.remote_access.vibe_cloud.instance_secret = homes.relay.devices["Two"] = uid()
+    config.save()
+    assert homes.tick("Two", restart=True) == State.READY
+    assert not _held(homes) and (await owner())[0]["result"] is None
+    assert identity.read_snapshot().current == candidate
+
+
 async def test_socket_only_offers_cached_state_and_worker_wake(homes, owner):
     _hold_after_rotation(homes)
     _backup_and_change_directory(homes)
@@ -516,9 +596,11 @@ def test_owner_only_switch_offline_no_session_no_untrusted_verb(endpoint, manage
         assert other("GET", ROOT).status_code == 403
         assert other("PUT", ROOT, payload={"enabled": False}).status_code == 403
         assert other("POST", POST, payload={"seen": "stale"}).status_code == 403
+    call = management_http("owner")
     assert call("GET", ROOT + "?session_id=ses_main").status_code == 403
     assert call("POST", POST, payload={"session_id": "ses_main", "seen": "stale"}).status_code == 403
-    assert call("PUT", ROOT, payload={"enabled": 1}).status_code == 400
+    invalid = call("PUT", ROOT, payload={"enabled": 1})
+    assert invalid.status_code == 400, invalid.get_json()
     assert call("PUT", ROOT, payload={"enabled": False}, csrf=False).status_code == 403
     assert call("PUT", ROOT, payload={"enabled": False}).get_json() == {
         "enabled": False, "line": None, "result": None, "seen": None, "working": False}

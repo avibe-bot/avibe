@@ -132,6 +132,7 @@ class _Marker:
     deleting: str = ""
     collecting: bool = False
     paused_pairing: str = ""
+    unavailable_since: float = 0
 
     @classmethod
     def read(cls, engine, binding):
@@ -147,6 +148,9 @@ class _Marker:
                 value = data.get(attr)
                 if isinstance(value, str) and len(value) == 64:
                     setattr(saved, attr, value)
+            since = data.get("unavailable_since")
+            if type(since) in (int, float) and 0 < since <= _now():
+                saved.unavailable_since = since
             stamp = data.get("absent_until")
             if type(stamp) in (int, float) and _now() < stamp <= _now() + 3600:
                 saved.absent_until = stamp
@@ -154,7 +158,7 @@ class _Marker:
 
     def save(self, engine):
         with engine.begin() as conn:
-            if not self.withdraw and not self.rejected and self.absent_until <= _now():
+            if not self.withdraw and not self.rejected and not self.unavailable_since and self.absent_until <= _now():
                 conn.execute(state_meta.delete().filter_by(key=_MARKER))
                 return
             values = dict(value_json=json.dumps(vars(self)), updated_at=mail._now().isoformat())
@@ -244,7 +248,11 @@ class _Round:
             if self.switch != conn.execute(_SWITCH_ROW).first():
                 raise _Pause(State.RETRY)
             if self.file_revision:
-                if identity.revision(self.scope, identity._read_file(damaged_ok=True)) != self.file_revision:
+                try:
+                    actual = identity.revision(self.scope, identity._read_file(damaged_ok=True))
+                except OSError:
+                    raise identity.MailIdentityUnavailableError() from None
+                if actual != self.file_revision:
                     raise _Pause(State.RETRY)
             elif self.snapshot:
                 # We already checked the live pairing and epoch under the same
@@ -286,7 +294,7 @@ class _Round:
                 self.exchange.active = None
             retry = exc.retry_after
         except custody.MailCustodyError as exc:
-            if isinstance(exc, custody.SlotUnavailable):
+            if exc.authorization_required or isinstance(exc, custody.SlotUnavailable):
                 self.exchange.active = None
             state = State.KEYCHAIN if exc.authorization_required else State.CUSTODY
         except MailError as exc:
@@ -745,7 +753,6 @@ class MailExchange:
         self.cleanup_at = self.notes_at = 0.0
         self._scope = None
         self.observation = mail_state.Observation()
-        self.unreadable: tuple[str, float] | None = None
         self._last_request = None
 
     def _observe(self, view: mail_state.Observation) -> None:
@@ -788,6 +795,7 @@ class MailExchange:
             self.active = None
 
     def _cycle(self, submit=None, *, wake=False, deadline=None, recheck=False) -> Result | None:
+        mail_state.expire_request(self.engine)
         round_ = _Round(self, deadline)
         job = round_.decision
         requested = job and job.phase == "asked" and job.seen != self._last_request
@@ -810,7 +818,6 @@ class MailExchange:
             self.delays.clear()
             self.limits.clear()
             self.misses.clear()
-            self.unreadable = None
         if round_.enabled and not submit:
             # The outbox clock runs even when the directory or helper is down.
             round_.work("expiry", round_.expire)
@@ -865,9 +872,8 @@ class MailExchange:
                 view = replace(view, line="not_offered")
             elif self.state == State.KEYCHAIN:
                 view = replace(view, line="allow")
-            if self.state not in (State.CUSTODY, State.OWNER):
-                self.unreadable = None
-            self._observe(view)
+            if not submit:
+                self._observe(view)
         return round_.submission or (round_.unqueued(Outcome.UNAVAILABLE) if submit else None)
 
     def tick(self, *, wake: bool = False, recheck: bool = False) -> float:
