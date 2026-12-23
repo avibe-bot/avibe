@@ -2198,6 +2198,107 @@ describe('Windows pip self-update block contract', () => {
     expect(api.getVersion).toHaveBeenCalledTimes(2);
   });
 
+  describe('repeated or unanswered update request recovery', () => {
+    const base = {
+      current: '3.2.12', latest: '3.2.13', has_update: true, error: null, prereleases: false, auto_update: true,
+      host_actions: ['check', 'prereleases', 'auto_update', 'install'], build: { kind: 'package' as const }, install: null,
+    };
+    const restartingInfo = { ...base, install: { phase: 'restarting' as const, target: '3.2.13', started_at: '2026-12-23T00:00:00Z' } };
+    const running = { ...base, install: { phase: 'installing' as const, target: '3.2.13', started_at: '2026-12-23T00:00:00Z' } };
+    const done = { ...base, current: '3.2.13', has_update: false, install: null };
+    const failed = () => screen.queryByText(i18n.t('update.failure.install.title'));
+    async function press(
+      reads: Array<() => Promise<unknown>>,
+      answer: () => Promise<UpgradeResult>,
+      defaultRead: unknown = done,
+    ) {
+      await import('./update/UpdatePanel');
+      vi.useFakeTimers();
+      const reload = vi.fn();
+      const origLocation = window.location;
+      Object.defineProperty(window, 'location', { configurable: true, value: { ...origLocation, reload } });
+      try {
+        api.getConfig.mockResolvedValue({ update: { auto_update: true, prereleases: false } });
+        api.getVersion.mockReset().mockResolvedValue(defaultRead as never);
+        for (const read of [() => Promise.resolve(base), ...reads]) api.getVersion.mockImplementationOnce(read as never);
+        api.doUpgrade.mockImplementationOnce(answer);
+        render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
+        await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+        fireEvent.click(screen.getByTitle('v3.2.12'));
+        await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+        fireEvent.click(screen.getByRole('button', { name: i18n.t('update.action.update') }));
+        const seen: boolean[] = [];
+        for (let i = 0; i < 12; i += 1) {
+          await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
+          seen.push(failed() !== null);
+        }
+        return { seenFailed: seen.some(Boolean), stillFailed: failed() !== null, reloaded: reload.mock.calls.length > 0 };
+      } finally {
+        Object.defineProperty(window, 'location', { configurable: true, value: origLocation });
+        vi.useRealTimers();
+      }
+    }
+    const down = () => Promise.reject(new TypeError('Failed to fetch'));
+
+    it.each(['restart_pending', 'activation_superseded', 'install_locked'])('follows the active update when a repeated request answers %s', async (code) => {
+      const result = await press(
+        [() => Promise.resolve(restartingInfo), down, down],
+        async () => ({ ok: false, code, message: 'x', output: null, restarting: false }),
+      );
+      expect(result).toEqual({ seenFailed: false, stillFailed: false, reloaded: true });
+    });
+
+    it('survives immediate restart outage after restart_pending and reloads when the new version answers', async () => {
+      const result = await press(
+        [down, down, down],
+        async () => ({ ok: false, code: 'restart_pending', message: 'x', output: null, restarting: false }),
+      );
+      expect(result).toEqual({ seenFailed: false, stillFailed: false, reloaded: true });
+    });
+
+    it('falls back to failed after two clear reads on the old version when restart_pending ends without updating', async () => {
+      const result = await press(
+        [() => Promise.resolve(base), () => Promise.resolve(base)],
+        async () => ({ ok: false, code: 'restart_pending', message: 'x', output: null, restarting: false }),
+        base,
+      );
+      expect(result).toEqual({ seenFailed: true, stillFailed: true, reloaded: false });
+    });
+
+    it('keeps following when the first read after a cut fails too, while the install runs', async () => {
+      const result = await press([down, () => Promise.resolve(running), () => Promise.resolve(running)], down as never);
+      expect(result).toEqual({ seenFailed: false, stillFailed: false, reloaded: true });
+    });
+
+    it('control: follows when the first read after the cut answers immediately', async () => {
+      const result = await press([() => Promise.resolve(running), down], down as never);
+      expect(result).toEqual({ seenFailed: false, stillFailed: false, reloaded: true });
+    });
+
+    it('shows Installing for up to 60 seconds when pressed without any connection, then reports failed', async () => {
+      await import('./update/UpdatePanel');
+      vi.useFakeTimers();
+      try {
+        api.getConfig.mockResolvedValue({ update: { auto_update: true, prereleases: false } });
+        api.getVersion.mockReset().mockResolvedValueOnce(base).mockRejectedValue(new TypeError('Failed to fetch'));
+        api.doUpgrade.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+        render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
+        await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+        fireEvent.click(screen.getByTitle('v3.2.12'));
+        await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+        fireEvent.click(screen.getByRole('button', { name: i18n.t('update.action.update') }));
+        await act(async () => { await vi.advanceTimersByTimeAsync(57_000); });
+        expect(screen.getByText(i18n.t('update.status.installing'))).toBeTruthy();
+        expect(failed()).toBeNull();
+        await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
+        expect(failed()).toBeTruthy();
+        expect(screen.getByRole('button', { name: i18n.t('update.action.retry') })).toBeTruthy();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
   it('marks a cut-recovered install failed after two consecutive clear reads on the old version, and survives a single gap read', async () => {
     vi.useFakeTimers();
     const reload = vi.fn();

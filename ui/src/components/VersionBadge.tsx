@@ -64,6 +64,8 @@ function shortenVersion(value: string, tail = 4): string {
 const REMOTE_RECONNECT_POLL_MS = 2000;
 const REMOTE_RECONNECT_TIMEOUT_MS = 120_000;
 const REMOTE_REQUEST_TIMEOUT_MS = 35 * 60_000;
+// How long a cut `/api/upgrade` keeps retrying `/api/version` before any install has been seen.
+const CUT_RECONNECT_MS = 60_000;
 const TERMINAL_REMOTE_PHASES = ['completed', 'failed', 'declined', 'expired'];
 // A check or setting change the host has not answered by then is reported from its receipt as it stands.
 const CONTROL_REQUEST_TIMEOUT_MS = 2 * 60_000;
@@ -649,6 +651,7 @@ export const VersionBadge: React.FC<{
       const startedFrom = versionInfo.current;
       const target = versionInfo?.latest ?? undefined;
       setUpgradeTarget(target ?? null);
+      let onItsWay = false;
       try {
         // Exactly the version on screen: the Runtime refuses one that is not a newer published release.
         const result = await api.doUpgrade({ ...options, targetVersion: target });
@@ -665,6 +668,12 @@ export const VersionBadge: React.FC<{
               : {}),
           }));
           return;
+        }
+        // A repeated request finds the first one's install or restart: an update is on its way.
+        if (!result.ok && 'code' in result
+          && (result.code === 'install_locked' || result.code === 'restart_pending' || result.code === 'activation_superseded')) {
+          onItsWay = true;
+          throw new TypeError(result.message);
         }
         setUpgradeResult(result);
         if (result.ok && result.restarting) {
@@ -690,7 +699,7 @@ export const VersionBadge: React.FC<{
           const deadline = Date.now() + FOLLOW_LIMIT_MS;
           let lastAnswerAt = Date.now();
           let lastInstallId = 'install';
-          let sawInstall = false;
+          let sawInstall = onItsWay;
           let clearReads = 0;
           while (!unmountedRef.current) {
             try {
@@ -717,7 +726,8 @@ export const VersionBadge: React.FC<{
               }
             } catch {
               if (unmountedRef.current) return;
-              if (!sawInstall) break;
+              // The cut can outlast the first read: wait up to 60 s for a tunnel or network to return.
+              if (!sawInstall && Date.now() - lastAnswerAt >= CUT_RECONNECT_MS) break;
               setRemoteDisconnected(true);
               clearReads = 0;
               if (Date.now() - lastAnswerAt >= SILENCE_LIMIT_MS) { setCutStoppedId('outage'); return; }
