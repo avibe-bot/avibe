@@ -13,6 +13,7 @@ import {
 } from 'react';
 
 import type { WorkbenchProject } from '@/context/ApiContext';
+import { REMOTE_AUTH_REQUIRED_EVENT, REMOTE_AUTH_STATE_EVENT } from '@/lib/remoteAuth';
 
 import type { TopicPlace, TopicRowData } from './types';
 
@@ -34,6 +35,8 @@ type HoldListener = {
   onFreeze: () => void;
   /** Called when the hold releases or an own action commits so the consumer re-renders once. */
   onSync: () => void;
+  /** Called when authorization changes/invalidates the list so cached rows are dropped immediately. */
+  onInvalidate: () => void;
 };
 
 export interface TopicListHoldController {
@@ -140,6 +143,18 @@ function createTopicListHoldController(): TopicListHoldController {
       endPress('touch');
     }
   };
+  const invalidateOnAuthChange = () => {
+    pendingExpand.clear();
+    syncVersion += 1;
+    for (const listener of listeners) listener.onInvalidate();
+    emitSnapshot();
+  };
+  const onAuthStateEvent = (event: Event) => {
+    const state = (event as CustomEvent<{ state?: string }>).detail?.state;
+    if (state === 'revoked' || state === 'changed') {
+      invalidateOnAuthChange();
+    }
+  };
 
   const attachWindowListeners = () => {
     if (typeof window === 'undefined') return () => {};
@@ -147,12 +162,16 @@ function createTopicListHoldController(): TopicListHoldController {
     window.addEventListener('pointercancel', onWindowPointerEnd, { passive: true });
     window.addEventListener('touchend', onWindowTouchEnd, { passive: true });
     window.addEventListener('touchcancel', onWindowTouchEnd, { passive: true });
+    window.addEventListener(REMOTE_AUTH_REQUIRED_EVENT, invalidateOnAuthChange);
+    window.addEventListener(REMOTE_AUTH_STATE_EVENT, onAuthStateEvent);
     return () => {
       clearTimer();
       window.removeEventListener('pointerup', onWindowPointerEnd);
       window.removeEventListener('pointercancel', onWindowPointerEnd);
       window.removeEventListener('touchend', onWindowTouchEnd);
       window.removeEventListener('touchcancel', onWindowTouchEnd);
+      window.removeEventListener(REMOTE_AUTH_REQUIRED_EVENT, invalidateOnAuthChange);
+      window.removeEventListener(REMOTE_AUTH_STATE_EVENT, onAuthStateEvent);
     };
   };
 
@@ -332,6 +351,7 @@ export interface LiveTopicGroupSlice {
   rows: TopicRowData[] | null;
   total: number;
   hasMore: boolean;
+  loadingMore?: boolean;
   /** Whether the "All N ›" / "Load more" footer is visible for this slice. */
   showAll: boolean;
 }
@@ -397,23 +417,38 @@ function projectFrozenRows(frozen: FrozenRows, live: LiveTopicGroupSlice): HeldT
   };
 }
 
+function sameIdList(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((id, index) => id === b[index]);
+}
+
 function createHeldRowsProjector() {
   let latestLive: LiveTopicGroupSlice | null = null;
   let frozen: FrozenRows | null = null;
   let appliedSync = 0;
+  let invalidatedRowIds: string[] | null = null;
+  let expandBaselineIds: Set<string> | null = null;
 
   return {
     captureLive(live: LiveTopicGroupSlice) {
       latestLive = live;
     },
     onFreeze(syncVersion: number) {
-      if (frozen === null && latestLive !== null) {
+      if (frozen === null && latestLive !== null && latestLive.rows !== null) {
         frozen = freezeRows(latestLive);
         appliedSync = syncVersion;
       }
     },
     onSync(held: boolean) {
-      if (!held) frozen = null;
+      if (!held) {
+        frozen = null;
+        expandBaselineIds = null;
+      }
+    },
+    onInvalidate() {
+      invalidatedRowIds = latestLive?.rows ? latestLive.rows.map((row) => row.id) : null;
+      frozen = null;
+      latestLive = null;
+      expandBaselineIds = null;
     },
     project(
       controller: TopicListHoldController,
@@ -421,35 +456,67 @@ function createHeldRowsProjector() {
       place: TopicPlace,
       live: LiveTopicGroupSlice,
     ): HeldTopicRowsResult {
+      // Discarded store (e.g. authorization change cleared rows to null): never retain stale cached rows.
+      if (live.rows === null) {
+        frozen = null;
+        latestLive = null;
+        invalidatedRowIds = null;
+        expandBaselineIds = null;
+        appliedSync = snapshot.syncVersion;
+        return live;
+      }
+      if (invalidatedRowIds !== null) {
+        const liveIds = live.rows.map((row) => row.id);
+        if (sameIdList(liveIds, invalidatedRowIds)) {
+          appliedSync = snapshot.syncVersion;
+          return live;
+        }
+        invalidatedRowIds = null;
+        frozen = snapshot.held ? freezeRows(live) : null;
+        appliedSync = snapshot.syncVersion;
+        return live;
+      }
       if (!snapshot.held) {
         frozen = null;
+        expandBaselineIds = null;
         appliedSync = snapshot.syncVersion;
         return live;
       }
       if (frozen === null) {
-        frozen = freezeRows(latestLive ?? live);
+        frozen = freezeRows(latestLive && latestLive.rows !== null ? latestLive : live);
         appliedSync = snapshot.syncVersion;
       } else if (appliedSync !== snapshot.syncVersion) {
         frozen = freezeRows(live);
+        expandBaselineIds = null;
         appliedSync = snapshot.syncVersion;
       } else if (frozen.ids === null && live.rows !== null) {
         frozen = freezeRows(live);
       } else if (controller.hasPendingExpand(place) && live.rows && frozen.ids) {
-        const existing = new Set(frozen.ids);
-        let appended = false;
-        for (const row of live.rows) {
-          if (!existing.has(row.id)) {
-            frozen.ids.push(row.id);
-            frozen.rowCache.set(row.id, row);
-            appended = true;
+        // Record IDs already held in live before pagination finishes so background arrivals
+        // never prematurely consume the pending page expansion while loadingMore is in flight.
+        if (expandBaselineIds === null) {
+          expandBaselineIds = new Set((latestLive?.rows ?? []).map((row) => row.id));
+        }
+        if (!live.loadingMore) {
+          const existing = new Set(frozen.ids);
+          let appended = false;
+          for (const row of live.rows) {
+            if (!existing.has(row.id) && !expandBaselineIds.has(row.id)) {
+              frozen.ids.push(row.id);
+              frozen.rowCache.set(row.id, row);
+              appended = true;
+            }
+          }
+          if (appended || !live.hasMore) {
+            frozen.total = live.total;
+            frozen.hasMore = live.hasMore;
+            frozen.showAll = live.showAll;
+            expandBaselineIds = null;
+            controller.clearPendingExpand(place);
           }
         }
-        if (appended || !live.hasMore) {
-          frozen.total = live.total;
-          frozen.hasMore = live.hasMore;
-          frozen.showAll = live.showAll;
-          controller.clearPendingExpand(place);
-        }
+      } else {
+        expandBaselineIds = null;
       }
       return projectFrozenRows(frozen, live);
     },
@@ -483,6 +550,9 @@ export function useHeldTopicRows(
       },
       onSync: () => {
         projector.onSync(controller.isHeld());
+      },
+      onInvalidate: () => {
+        projector.onInvalidate();
       },
     });
   }, [controller, projector]);
@@ -534,13 +604,14 @@ function createHeldTreeProjector() {
   let latestLive: LiveTopicTreeSnapshot | null = null;
   let frozen: FrozenTree | null = null;
   let appliedSync = 0;
+  let invalidatedProjectIds: string[] | null = null;
 
   return {
     captureLive(live: LiveTopicTreeSnapshot) {
       latestLive = live;
     },
     onFreeze(syncVersion: number) {
-      if (frozen === null && latestLive !== null) {
+      if (frozen === null && latestLive !== null && latestLive.projects !== null) {
         frozen = freezeTree(latestLive);
         appliedSync = syncVersion;
       }
@@ -548,11 +619,35 @@ function createHeldTreeProjector() {
     onSync(held: boolean) {
       if (!held) frozen = null;
     },
+    onInvalidate() {
+      invalidatedProjectIds = latestLive?.projects ? latestLive.projects.map((entry) => entry.project.id) : null;
+      frozen = null;
+      latestLive = null;
+    },
     project(
       controller: TopicListHoldController,
       snapshot: HoldControllerSnapshot,
       live: LiveTopicTreeSnapshot,
     ): HeldTopicTreeResult {
+      // Discarded store (e.g. authorization change cleared projects to null): never retain stale cached data.
+      if (live.projects === null) {
+        frozen = null;
+        latestLive = null;
+        invalidatedProjectIds = null;
+        appliedSync = snapshot.syncVersion;
+        return live;
+      }
+      if (invalidatedProjectIds !== null) {
+        const liveIds = live.projects.map((entry) => entry.project.id);
+        if (sameIdList(liveIds, invalidatedProjectIds)) {
+          appliedSync = snapshot.syncVersion;
+          return live;
+        }
+        invalidatedProjectIds = null;
+        frozen = snapshot.held ? freezeTree(live) : null;
+        appliedSync = snapshot.syncVersion;
+        return live;
+      }
       if (!snapshot.held) {
         frozen = null;
         appliedSync = snapshot.syncVersion;
@@ -560,7 +655,7 @@ function createHeldTreeProjector() {
       }
 
       if (frozen === null) {
-        frozen = freezeTree(latestLive ?? live);
+        frozen = freezeTree(latestLive && latestLive.projects !== null ? latestLive : live);
         appliedSync = snapshot.syncVersion;
       } else if (appliedSync !== snapshot.syncVersion) {
         frozen = freezeTree(live);
@@ -600,7 +695,7 @@ function createHeldTreeProjector() {
           frozenGroup.rows = freezeRows(liveEntry.slice);
         } else if (liveEntry && frozenGroup.open && frozenGroup.rows.ids === null && liveEntry.slice.rows !== null) {
           frozenGroup.rows = freezeRows(liveEntry.slice);
-        } else if (liveEntry && controller.hasPendingExpand(projectId) && liveEntry.slice.rows && frozenGroup.rows.ids) {
+        } else if (liveEntry && !liveEntry.slice.loadingMore && controller.hasPendingExpand(projectId) && liveEntry.slice.rows && frozenGroup.rows.ids) {
           const existing = new Set(frozenGroup.rows.ids);
           let appended = false;
           for (const row of liveEntry.slice.rows) {
@@ -668,6 +763,9 @@ export function useHeldTopicTree(
       },
       onSync: () => {
         projector.onSync(controller.isHeld());
+      },
+      onInvalidate: () => {
+        projector.onInvalidate();
       },
     });
   }, [controller, projector]);

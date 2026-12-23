@@ -567,4 +567,45 @@ describe('TopicsHome, TopicGroup, and TopicsPlacePage', () => {
       window.IntersectionObserver = OrigIO;
     }
   });
+
+  it('surfaces projectsError with a whole-list reload(null) retry on /topics/:projectId', () => {
+    const actions = makeActions();
+    const reload = vi.fn();
+    render(
+      <InstanceAuthorizationContext.Provider
+        value={{
+          remote: false,
+          instanceKind: null,
+          instanceRole: 'owner',
+          capabilities: OWNER_INSTANCE_CAPABILITIES,
+          topicList: true,
+        }}
+      >
+        <WorkbenchProjectsActionsContext.Provider value={actions}>
+          <TopicListContext.Provider
+            value={{
+              projects: null,
+              projectsLoaded: false,
+              projectsError: 'network down',
+              group: () => ({ rows: null, total: 0, hasMore: false, loading: false, loadingMore: false, error: false }),
+              isOpen: () => false,
+              toggle: vi.fn(),
+              loadMore: vi.fn(),
+              reload,
+              move: vi.fn().mockResolvedValue('moved'),
+            }}
+          >
+            <MemoryRouter initialEntries={[`/topics/${PROJ_A.id}`]}>
+              <Routes>
+                <Route path="/topics/:place" element={<TopicsPlacePage />} />
+              </Routes>
+            </MemoryRouter>
+          </TopicListContext.Provider>
+        </WorkbenchProjectsActionsContext.Provider>
+      </InstanceAuthorizationContext.Provider>,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'projects.loadFailed' }));
+    expect(reload).toHaveBeenCalledWith(null);
+  });
 });
