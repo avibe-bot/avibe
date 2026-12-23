@@ -1245,6 +1245,8 @@ fn run_readonly_database_revision_check(
 ///    `::`; `0.0.0.0` never matches `::1`; an unparseable or unattributed
 ///    socket on the port fails closed). Requires EVERY effective listener PID
 ///    to belong to this home's lock holder / recorded UI PID lineage.
+///    On macOS require a unique kernel listener plus a live accepted socket
+///    on the lock holder or the verified UI rather than a global process scan.
 ///
 /// Exits 0 iff proved; exits non-zero on any mismatch, missing proof, or error.
 pub(crate) const VERIFY_ORIGIN_OWNER_SCRIPT: &str = concat!(
@@ -1268,6 +1270,11 @@ pub(crate) const VERIFY_ORIGIN_OWNER_SCRIPT: &str = concat!(
     "    sys.exit(2)\n",
     "if runtime._process_home_matches_current(lock_proc, require_marker=False) is not True:\n",
     "    sys.exit(2)\n",
+    "if sys.platform == 'darwin':\n",
+    "    try:\n",
+    "        sys.exit(0 if runtime._macos_origin_owned(lock_proc, target_ip, port) else 4)\n",
+    "    except Exception:\n",
+    "        sys.exit(4)\n",
     "allowed_pids = {lock_pid}\n",
     "ui_pid = runtime._read_pid_file(paths.get_runtime_ui_pid_path())\n",
     "if ui_pid and runtime.pid_alive(ui_pid):\n",
@@ -4277,7 +4284,9 @@ mod tests {
         std::fs::write(
             root.join("psutil.py"),
             concat!(
-                "import json, os\n",
+                // Exercise the scan on every host. test_desktop_origin_owner.py covers Darwin.
+                "import json, os, sys\n",
+                "sys.platform = 'linux'\n",
                 "CONN_LISTEN = 'LISTEN'\n",
                 "class Error(Exception): pass\n",
                 "class AccessDenied(Error): pass\n",

@@ -21,6 +21,8 @@ real `vibe`, and real signed/notarized `Avibe.app` binaries with zero screenshot
   AX click "Not now" -> dialog closes, `offer_dismissed=true`, relaunch shows 0 ask ->
   Settings > General shows take-over row -> AX click Settings row re-opens Ask dialog ->
   dismissing leaves script service untouched.
+- R1c (`r1c_network_access_takeover`): Repeat R1a on a separate home with network access
+  enabled, verifying the script UI's wildcard TCP listener before launching Desktop.
 - R2 (`r2_desktop_only_home`): Fresh Desktop-only home starts cleanly -> Workbench +
   Settings > General + Desktop-shell settings hydrated -> 0 ask, 0 take-over row, and
   0 `desktop-migration.json` created.
@@ -214,7 +216,7 @@ def _send_cmd_comma() -> None:
         time.sleep(0.08)
 
 
-def _seed_workbench_config(avibe_home: Path) -> None:
+def _seed_workbench_config(avibe_home: Path, *, network_access: bool = False) -> None:
     cfg_dir = avibe_home / "config"
     cfg_dir.mkdir(parents=True, exist_ok=True)
     cfg_path = cfg_dir / "config.json"
@@ -223,7 +225,10 @@ def _seed_workbench_config(avibe_home: Path) -> None:
     data.setdefault("platforms", {"enabled": [], "primary": "avibe"})
     ui = data.setdefault("ui", {})
     if isinstance(ui, dict):
-        ui.setdefault("setup_host", "127.0.0.1")
+        if network_access:
+            ui["setup_host"] = "0.0.0.0"
+        else:
+            ui.setdefault("setup_host", "127.0.0.1")
         ui["setup_port"] = base.PORT
     cfg_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
@@ -1493,6 +1498,17 @@ def _r7_not_run(release_tag: str) -> dict[str, Any]:
     }
 
 
+def _require_wildcard_ui(avibe_home: Path) -> None:
+    pid = base.read_pid_file(avibe_home / "runtime/vibe-ui.pid")
+    result = subprocess.run(
+        ["/usr/sbin/lsof", "-nP", "-a", "-p", str(pid), f"-i4TCP:{base.PORT}", "-sTCP:LISTEN", "-Fn"],
+        capture_output=True, text=True, timeout=10, check=False,
+    )
+    fields = [line for line in result.stdout.splitlines() if line.startswith(("p", "n"))]
+    if result.returncode or fields != [f"p{pid}", f"n*:{base.PORT}"]:
+        raise base.AttachAssertionError("script_ui_wildcard_unproved")
+
+
 def _run_r1a(
     *,
     main_bundle: matrix.VerifiedReleaseBundle,
@@ -1501,6 +1517,7 @@ def _run_r1a(
     uv_python: Path,
     copy: dict[str, Any],
     r7_sink: dict[str, Any] | None = None,
+    network_access: bool = False,
 ) -> dict[str, Any]:
     intel_smoke.require(not intel_smoke.occupied())
     home, avibe_home, bin_dir, _la, service_env, desktop_env = base._isolated_envs(
@@ -1508,7 +1525,7 @@ def _run_r1a(
     )
     case_d._seed_disable_auto_update(home)
     vibe_bin = case_d._install_cli_wheel(main_bundle.wheel, case_root, avibe_home, bin_dir, service_env)
-    _seed_workbench_config(avibe_home)
+    _seed_workbench_config(avibe_home, network_access=network_access)
     runtime_id = str(main_bundle.manifest["archive_sha256"])
 
     app_proc: subprocess.Popen[bytes] | None = None
@@ -1518,6 +1535,8 @@ def _run_r1a(
     try:
         case_d._start_cli_service(vibe_bin, case_root, service_env)
         service_started = True
+        if network_access:
+            _require_wildcard_ui(avibe_home)
         app_proc, app_pgid, app_known = matrix._launch_desktop(main_bundle.binary, desktop_env, case_root)
         bootstrap_log = home / base.BOOTSTRAP_LOG_REL
         pre_bootstrap = matrix._wait_desktop_attach(app_proc, bootstrap_log)
@@ -1653,8 +1672,10 @@ def _run_r1a(
         app_proc, app_pgid, app_known = None, None, {}
         intel_smoke.stop_bundled_runtime(home, main_bundle.manifest, desktop_env)
         intel_smoke.wait_for(lambda: not intel_smoke.occupied(), 30)
+        if network_access:
+            details["script_listener"] = f"*:{base.PORT}"
         return {
-            "id": "R1a",
+            "id": "R1c" if network_access else "R1a",
             "status": "pass",
             "what_a_user_gets": (
                 f"Script home showed Ask once; AX click ({accept_res.get('method')}) ran all 3 steps "
@@ -2743,6 +2764,7 @@ def run_rc8_proof(
         ("r1a_script_home_accept", "R1a", lambda: _run_r1a(main_bundle=main_bundle, case_root=root / "rc8-r1a", uv_cache=uv_cache, uv_python=uv_python, copy=copy, r7_sink=r7_sink if r7_runs else None)),
         ("r7_old_install_uninstall_after_takeover", "R7", lambda: _r7_from_r1a(r7_sink) if r7_runs else _r7_not_run(main_bundle.tag)),
         ("r1b_script_home_decline_and_settings", "R1b", lambda: _run_r1b(main_bundle=main_bundle, case_root=root / "rc8-r1b", uv_cache=uv_cache, uv_python=uv_python, copy=copy)),
+        ("r1c_network_access_takeover", "R1c", lambda: _run_r1a(main_bundle=main_bundle, case_root=root / "rc8-r1c", uv_cache=uv_cache, uv_python=uv_python, copy=copy, network_access=True)),
         ("r2_desktop_only_home", "R2", lambda: _run_r2(main_bundle=main_bundle, case_root=root / "rc8-r2", uv_cache=uv_cache, uv_python=uv_python, copy=copy)),
         ("r3_unrecovered_fault_and_literal_recovery", "R3", lambda: _run_r3(main_bundle=main_bundle, case_root=root / "rc8-r3", uv_cache=uv_cache, uv_python=uv_python, copy=copy)),
         ("r5_desktop_upgrade_from_prev", "R5", lambda: _run_r5(prev_bundle=peer_bundle, main_bundle=main_bundle, case_root=root / "rc8-r5", uv_cache=uv_cache, uv_python=uv_python, copy=copy)),

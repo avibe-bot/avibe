@@ -1508,6 +1508,10 @@ def test_r7_row_fails_unless_r1a_produced_a_passing_r7():
 def _stub_rows(monkeypatch, order, *, r1a_gives_r7):
     def row(row_id):
         def run(**kwargs):
+            if row_id == "R1a" and kwargs.get("network_access"):
+                assert kwargs["case_root"].name == "rc8-r1c" and not kwargs.get("r7_sink")
+                order.append("R1c")
+                return {"id": "R1c", "status": "pass", "details": {}}
             order.append(row_id)
             if row_id == "R1a":
                 sink = kwargs["r7_sink"]
@@ -1554,8 +1558,9 @@ def test_run_rc8_proof_reports_r7_from_r1a_right_after_it(monkeypatch, tmp_path)
         include_case_d=False,
     )
 
-    assert [rec["id"] for rec in records] == ["R1a", "R7", "R1b", "R2", "R3", "R5", "R6"]
-    assert order == ["R1a", "sink", "R1b", "R2", "R3", "R5", "R6"]
+    assert [rec["id"] for rec in records] == ["R1a", "R7", "R1b", "R1c", "R2", "R3", "R5", "R6"]
+    assert order == ["R1a", "sink", "R1b", "R1c", "R2", "R3", "R5", "R6"]
+    assert evidence.data["verdicts"]["r1c_network_access_takeover"] == "pass"
     assert records[1] == {"id": "R7", "status": "pass", "what_a_user_gets": "kept", "details": {}}
     assert evidence.data["verdicts"]["r7_old_install_uninstall_after_takeover"] == "pass"
 
@@ -1702,6 +1707,36 @@ def test_run_r1a_runs_r7_on_its_take_over_before_tearing_the_desktop_down(monkey
         assert exc.value is failure
     else:
         assert rc8._r7_from_r1a(sink)["id"] == "R7"
+
+
+@pytest.mark.parametrize("listener", ["*", "127.0.0.1"])
+def test_r1c_requires_a_real_wildcard_before_takeover(monkeypatch, tmp_path, listener):
+    from types import SimpleNamespace
+
+    calls = []
+    seed = rc8._seed_workbench_config
+    bundle = _stub_r1a_runtime(monkeypatch, tmp_path, calls, None)
+    monkeypatch.setattr(rc8, "_seed_workbench_config", seed)
+    config = tmp_path / "h/.avibe/config/config.json"
+
+    def lsof(argv, **kwargs):
+        assert "_start_cli_service" in calls and "_launch_desktop" not in calls
+        assert json.loads(config.read_text())["ui"]["setup_host"] == "0.0.0.0"
+        assert argv[0] == "/usr/sbin/lsof" and "-a" in argv and argv[argv.index("-p") + 1] == "1"
+        assert f"-i4TCP:{attach.PORT}" in argv and "-sTCP:LISTEN" in argv
+        return SimpleNamespace(returncode=0, stdout=f"p1\nf3\nn{listener}:{attach.PORT}\n")
+
+    monkeypatch.setattr(rc8.subprocess, "run", lsof)
+    kwargs = dict(main_bundle=bundle, case_root=tmp_path, uv_cache=tmp_path, uv_python=tmp_path,
+                  copy=rc8.load_rc8_i18n_contract(rc8.REPO_ROOT), network_access=True)
+    if listener == "*":
+        row = rc8._run_r1a(**kwargs)
+        assert row["id"] == "R1c" and row["details"]["script_listener"] == f"*:{attach.PORT}"
+        assert "evaluate_r1a_script_accept" in calls
+    else:
+        with pytest.raises(attach.AttachAssertionError, match="wildcard"):
+            rc8._run_r1a(**kwargs)
+        assert "_launch_desktop" not in calls
 
 
 def test_run_rc8_proof_does_not_run_r7_for_a_pre_fix_tag(monkeypatch, tmp_path):

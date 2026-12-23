@@ -3726,6 +3726,69 @@ def wait_for_desktop_startup_ready(
     return asyncio.run(wait(first_tick, first_tick < deadline and migrating()))
 
 
+def _macos_origin_owned(holder, target, port):
+    """Prove a direct accept AND exclude competing binds without inspecting other processes."""
+    def address(raw):
+        ip = ipaddress.ip_address(raw)
+        return getattr(ip, 'ipv4_mapped', None) or ip
+
+    def endpoint(pair):
+        return address(pair[0]), pair[1]
+
+    def bindings(proc):
+        rows = proc.net_connections(kind='tcp')
+        if not any(c.status == psutil.CONN_ESTABLISHED and endpoint(c.laddr) == server
+                   and endpoint(c.raddr) == peer for c in rows):
+            return []
+        return [address(c.laddr.ip) for c in rows if c.status == psutil.CONN_LISTEN and c.laddr.port == port]
+
+    path = paths.get_runtime_ui_pid_path()
+    record = _RuntimePidRecord.read(path)
+    owners = [holder]
+    if record and record.pid != holder.pid:
+        owners.append(_runtime_stop_target(record.pid, 'ui', record))  # birth token or legacy UI argv + home
+    if not all(p.uids().effective == os.geteuid() for p in owners):
+        return False
+    with socket.create_connection((str(target), port), timeout=1) as client:
+        server, peer = (target, port), endpoint(client.getsockname())
+        if endpoint(client.getpeername()) != server:
+            return False
+        for _ in range(20):  # connect can precede accept
+            owner = next((p for p in owners if bindings(p)), None)
+            if owner:
+                break
+            time.sleep(0.025)
+        else:
+            return False
+        # An accept alone can win a SO_REUSEPORT lottery. Count kernel LISTEN rows,
+        # not PIDs. Refuse malformed output, including a changed-table warning.
+        table = subprocess.run(['/usr/sbin/netstat', '-anW', '-p', 'tcp'], capture_output=True,
+                               text=True, check=True, timeout=2)
+        title, header, *lines = table.stdout.splitlines()
+        if table.stderr or title != 'Active Internet connections (including servers)':
+            return False
+        if ' '.join(header.split()) != 'Proto Recv-Q Send-Q Local Address Foreign Address (state)':
+            return False
+        listeners = []
+        for line in lines:
+            proto, recv, send, local, foreign, state = line.split()
+            if proto not in ('tcp4', 'tcp6', 'tcp46') or not recv.isdecimal() or not send.isdecimal():
+                return False
+            host, number = local.rsplit('.', 1)
+            if int(number) != port:
+                continue
+            if (state == 'LISTEN') != (foreign == '*.*'):
+                return False
+            if state == 'LISTEN':
+                wildcard = '0.0.0.0' if proto == 'tcp4' else '::'
+                ip = address(wildcard if host == '*' else host)
+                if ip == target or (ip.is_unspecified and (ip.version == 6 or target.version == 4)):
+                    listeners.append(ip)
+        return (len(listeners) == 1 and listeners[0] in bindings(owner) and _RuntimePidRecord.read(path) == record
+                and service_instance_lock_available() == (False, holder.pid) and service_instance_running(holder.pid)
+                and all(p.is_running() and _process_home_matches_current(p, require_marker=False) is True for p in owners))
+
+
 def _is_ui_server_command(command: str) -> bool:
     return "vibe.ui_server" in command and "run_ui_server" in command
 
