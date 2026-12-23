@@ -188,7 +188,7 @@ class _InHand:
 class _Round:
     """One live admission. Never hold a config or database writer lock across network/helper I/O."""
 
-    def __init__(self, exchange: MailExchange, deadline: float | None = None):
+    def __init__(self, exchange: MailExchange, deadline: float | None = None, *, independent: bool = False):
         self.exchange = exchange
         self.engine = exchange.engine
         self.config = V2Config.load(recover=False)
@@ -207,7 +207,8 @@ class _Round:
         self.store = PeerMailStore(MailStore(self.engine, self.config), self.binding, self.label)
         self.marker, self.stale_marker = _Marker.read(self.engine, self.binding)
         self.network_failed = False
-        self.relay = Relay(credentials, self.check, limits=exchange.limits, stop=exchange.stop)
+        # A lookup may overlap the long pull. Share its rate limits, never its abort callback.
+        self.relay = Relay(credentials, self.check, limits=exchange.limits, stop=None if independent else exchange.stop)
         self.relay.deadline = deadline
         self.state = State.READY
         self.attested = False
@@ -537,11 +538,13 @@ class _Round:
                 return  # The store owns the terminal block decision.
             previous = mail_pins.snapshot(conn, self.binding, peer).previous
         if not previous or previous.keys() != peer.keys():
-            # queue can establish a first pin. Only avault validates both
-            # points. Use a disposable, never transmitted seal before pinning.
-            self.check()
-            identity.seal_letter(self.snapshot, recipient=self._recipient(peer), letter_id=str(uuid4()),
-                                 content=b"\0", config=self.config)
+            self.validate_keys(peer)
+
+    def validate_keys(self, peer: Peer) -> None:
+        # Only avault validates both points. Never send this disposable seal.
+        self.check()
+        identity.seal_letter(self.snapshot, recipient=self._recipient(peer), letter_id=str(uuid4()),
+                             content=b"\0", config=self.config)
 
     def preflight(self, session_id, address, subject, body, reply_to) -> None:
         self.target, self.author = self.commit(
@@ -784,6 +787,33 @@ class MailExchange:
         self.misses: dict[str, list[float]] = {}
         self.cleanup_at = self.notes_at = 0.0
         self._scope = None
+
+    def lookup(self, instance_id: str, deadline: float) -> Peer | None:
+        """Directory validation only. No exchange lane lock, registration or change to a pin."""
+        try:
+            custody.validate_instance_id(instance_id)
+            if self.stop.is_set() or self.state != State.READY or not self.active:
+                return None
+            with self.engine.connect() as conn:
+                if not mail.mailbox_enabled(conn):
+                    return None
+            current = _Round(self, deadline, independent=True)
+            if not current.enabled or self._scope != (current.scope, current.switch, current.label):
+                return None
+            current.snapshot = identity.read_snapshot(config=current.config)
+            if not current.snapshot.current or self.active != current.snapshot.revision:
+                return None
+            peer = current.relay.lookup(instance_id=instance_id)
+            mail_pins.validate_peer(peer, current.binding, current.label)
+            current.validate_keys(peer)
+            current.check()
+            if self.state == State.READY and self.active == current.snapshot.revision:
+                return peer
+        except (_Pause, MailError, RelayError, identity.MailIdentityUnavailableError, custody.MailCustodyError):
+            pass
+        except Exception as exc:
+            _unexpected("lookup", exc)
+        return None
 
     def _pause(self, state: State, retry: float = 0) -> None:
         self.state = state

@@ -407,7 +407,7 @@ def test_outbox_changes_on_retry_and_late_failure_do_not_requeue(client):
 
 def test_migration_is_additive_private_and_reversible_with_mail_present(tmp_path):
     path = tmp_path / "mail.sqlite"
-    parent, revision = "20261222_0137", "20261223_0138"
+    parent, revision = "20261222_0137", "20261223_0139"
     source = (Path(__file__).parents[1] / "storage/alembic/versions/20261223_0138_mail_peers.py").read_text()
     assert classify_migration_source(source).permitted == "additive" and startup_migration_problem(source) is None
     migrations.run_migrations(path, revision=parent)
@@ -417,9 +417,25 @@ def test_migration_is_additive_private_and_reversible_with_mail_present(tmp_path
         VALUES (?, ?, 'root','a','b','alice','bob','subject','t',0,2,'text/plain','ok','{}','local','instance','t')"""
     with sqlite3.connect(path) as db:
         db.execute(old_write, ("one", "msg-1"))
+    source = (Path(__file__).parents[1] / "storage/alembic/versions/20261223_0139_mail_checks.py").read_text()
+    assert classify_migration_source(source).permitted == "additive" and startup_migration_problem(source) is None
+    migrations.run_migrations(path, revision="20261223_0138")
+    old_question = """INSERT INTO mail_changes
+        (backend_origin,local_instance_id,instance_id,key_id,overflow,state,change_json)
+        VALUES ('backend','here',?,'key',0,'pending',?) ON CONFLICT DO UPDATE SET state='pending'"""
+    evidence = PinChange(BINDING, ROTATED, BOB, None).encode()
+    with sqlite3.connect(path) as db:
+        db.execute(old_question, ("one", evidence))
     migrations.run_migrations(path, revision=revision)
     with sqlite3.connect(path) as db:
         db.execute(old_write, ("two", "msg-2"))
+        db.execute("UPDATE mail_changes SET state='kept',letters=2,placed_at='now'")
+        # Downgrade is selecting the old binary on the expanded schema, not removing the columns.
+        state, raw = db.execute("SELECT state,change_json FROM mail_changes").fetchone()
+        assert state == "kept" and PinChange.decode(raw).current == ROTATED
+        db.execute(old_question, ("two", evidence))
+        db.execute(old_question, ("one", evidence))
+        assert db.execute("SELECT count(*) FROM mail_changes WHERE state='pending'").fetchone() == (2,)
     command.stamp(config, parent)
     migrations.run_migrations(path, revision=revision)
     with sqlite3.connect(path) as db:

@@ -399,6 +399,7 @@ mail_peer_refs = Table(
     Column("peer_instance_id", String, nullable=False),
     Column("wire_id", String, nullable=False),
     Index("ix_mail_peer_refs_wire", "backend_origin", "local_instance_id", "peer_instance_id", "wire_id"),
+    Index("ix_mail_peer_refs_recent", "backend_origin", "local_instance_id", "peer_instance_id", "row_id"),
 )
 
 mail_changes = Table(
@@ -410,6 +411,12 @@ mail_changes = Table(
     Column("overflow", Integer, nullable=False),
     Column("state", String, nullable=False),
     Column("change_json", Text, nullable=False),
+    Column("bot_handle", String),
+    Column("placed_at", String),
+    Column("reminded_at", String),
+    Column("answered_at", String),
+    Column("answer_json", Text),
+    Column("letters", Integer),
 )
 
 mail_outbox = Table(
@@ -431,6 +438,7 @@ mail_outbox = Table(
     Column("reason", String),
     Index("ix_mail_outbox_state", "state", "backend_origin", "local_instance_id", "row_id"),
     Index("ix_mail_outbox_target", "backend_origin", "local_instance_id", "target_id", "state"),
+    Index("ix_mail_outbox_recent", "backend_origin", "local_instance_id", "target_id", "state", "queued_at", "row_id"),
     Index("ix_mail_outbox_accepted", "backend_origin", "local_instance_id", "state", "accepted_at"),
 )
 

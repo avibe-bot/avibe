@@ -2400,6 +2400,32 @@ def create_app(
         bus.publish(event_type, data)
         return {"ok": True}
 
+    @app.post("/internal/mail/lookup")
+    async def _mail_lookup(request: Request) -> Any:
+        # The socket knows nothing about questions or answers. Even the lazy
+        # imports and the service/lease checks belong on the worker thread.
+        deadline = time.monotonic() + 20
+        try:
+            payload = await _bounded_json_object(request, limit=512)
+        except _RequestBodyTooLarge:
+            payload = {}
+        if set(payload) != {"instance_id"} or not isinstance(payload["instance_id"], str):
+            return JSONResponse(status_code=400, content={"error": "invalid_request"})
+
+        def lookup():
+            from dataclasses import asdict
+
+            lane = getattr(controller, "mail_exchange", None)
+            service = lane.service if lane and not lane.stopped else None
+            peer = service.lookup(payload["instance_id"], deadline) if service else None
+            return asdict(peer) if peer and not lane.stopped and service is lane.service else None
+
+        try:
+            peer = await asyncio.wait_for(asyncio.to_thread(lookup), timeout=max(0, deadline - time.monotonic()))
+        except asyncio.TimeoutError:
+            peer = None
+        return {"peer": peer}
+
     @app.post("/internal/vault/request-created")
     async def _vault_request_created(request: Request) -> Any:
         """Notify the originating IM session that a Vault request needs web review."""

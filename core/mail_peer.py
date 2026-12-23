@@ -17,13 +17,14 @@ from sqlalchemy import case, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection
 
-from core import mail, mail_holds
+from core import mail, mail_checks, mail_holds
+from core.inbox_events import bus
 from core.mail import Address, Envelope, MailError, MailStore, Outgoing
 from core.mail_content import Content, build_content, parse_content
 from core.mail_pins import Binding, Peer, blocked, check_pin, remember_local, validate_peer
 from core.ulid import ulid
 from storage.models import (
-    mail_decisions as decisions, mail_held as held, mail_letters as letters, mail_open_limits as limits,
+    mail_changes as changes, mail_decisions as decisions, mail_held as held, mail_letters as letters, mail_open_limits as limits,
     mail_outbox as outbox, mail_peer_refs as refs,
 )
 
@@ -189,7 +190,9 @@ class PeerMailStore:
                          action=result.action, reason=result.reason,
                          row_id=result.row_id, local_instance_id=self.binding.local_instance_id, charged_at=charged_at,
                          rejected_at=now.isoformat() if result.action == "refused" else None))
-            return result
+        if result.action in ("held", "dropped"):
+            bus.publish(mail_checks.UPDATED, {})
+        return result
 
     def _admit(self, conn: Connection, opened: Opened, peer: Peer, content: bytes, sealed: bytes, now: datetime) -> Decision:
         try:
@@ -308,9 +311,23 @@ class PeerMailStore:
             if address is None:
                 raise MailError("not_found")
             self._draft(conn, session_id, address, subject, body, reply_to, author)
-            if author and blocked(conn, self.binding, author):
-                raise MailError(mail_holds.BLOCKED)
-            return address, author
+            if not author or not blocked(conn, self.binding, author):
+                return address, author
+        self._refused(session_id, author)
+
+    def _refused(self, session_id: str, target_id: str) -> None:
+        # Never roll back the reminder by raising inside the transaction. A racing
+        # undo may already have removed this block, in which case there is no move.
+        with self.store._connection(write=True) as conn:
+            now = mail._now()
+            last = changes.c.reminded_at
+            moved = conn.execute(changes.update().filter_by(
+                **asdict(self.binding), instance_id=target_id, state=mail_holds.BLOCKED,
+            ).where(last.is_(None) | (last <= (now - timedelta(hours=1)).isoformat())).values(
+                bot_handle=mail._sender(conn, session_id), placed_at=now.isoformat(), reminded_at=now.isoformat()))
+        if moved.rowcount:
+            bus.publish(mail_checks.UPDATED, {})
+        raise MailError(mail_holds.BLOCKED)
 
     def _draft(self, conn: Connection, session_id: str, target: Address, subject: str, body: str,
                reply_to: str | None, instance_id: str | None) -> tuple[Envelope, str, str | None, str | None]:
@@ -361,6 +378,18 @@ class PeerMailStore:
     def queue(self, session_id: str, peer: Peer, to_bot: str, subject: str, body: str,
               *, reply_to: str | None = None) -> Queued:
         """Queue against a fresh, validated directory result. This is not the CLI send path."""
+        try:
+            queued = self._queue(session_id, peer, to_bot, subject, body, reply_to=reply_to)
+        except MailError as exc:
+            if exc.code == mail_holds.BLOCKED:
+                self._refused(session_id, peer.instance_id)
+            raise
+        if queued.state == "held":
+            bus.publish(mail_checks.UPDATED, {})
+        return queued
+
+    def _queue(self, session_id: str, peer: Peer, to_bot: str, subject: str, body: str,
+               *, reply_to: str | None) -> Queued:
         with self.store._connection(write=True) as conn:
             validate_peer(peer, self.binding, self.local_label)
             if blocked(conn, self.binding, peer.instance_id):
@@ -370,7 +399,7 @@ class PeerMailStore:
             )
             uid = envelope.id
             # Freeze wire references so purging the parent cannot change a retry.
-            change = check_pin(conn, self.binding, self.local_label, peer)
+            change = check_pin(conn, self.binding, self.local_label, peer, sender=envelope.from_bot)
             state = "held" if change else "waiting"
             status = Outgoing(state, None, envelope.date, uid, waiting_since=envelope.date)
             view = mail.OutgoingEnvelope(**asdict(envelope), outgoing=status)
@@ -458,15 +487,16 @@ class PeerMailStore:
                 return None
             if check_pin(conn, self.binding, self.local_label, directory):
                 conn.execute(update.values(state="held"))
-                return None
-            # A relay may accept a send whose response is lost. A reply can
-            # arrive before finish(), so install the mapping before the attempt.
-            conn.execute(insert(refs).values(**_ref_scope(self.binding, directory.instance_id),
-                         row_id=row.row_id, wire_id=letter.message_id).on_conflict_do_nothing())
-            return build_content(Content(
-                letter.from_bot, letter.to_bot.partition("@")[0], letter.subject, letter.date, letter.hops,
-                letter.message_id, row.wire_parent, row.wire_thread, letter.body,
-            ))
+            else:
+                # A reply can arrive before finish(), so map before the attempt.
+                conn.execute(insert(refs).values(**_ref_scope(self.binding, directory.instance_id),
+                             row_id=row.row_id, wire_id=letter.message_id).on_conflict_do_nothing())
+                return build_content(Content(
+                    letter.from_bot, letter.to_bot.partition("@")[0], letter.subject, letter.date, letter.hops,
+                    letter.message_id, row.wire_parent, row.wire_thread, letter.body,
+                ))
+        bus.publish(mail_checks.UPDATED, {})
+        return None
 
     def attempting(self, letter_id: str, *, waiting_since: str | None = None) -> Dispatch | None:
         """Reserve uncertainty under the writer at the last boundary before sending."""
