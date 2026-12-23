@@ -27,6 +27,7 @@ import { clearLocalSnapshots, setLocalSnapshotPrincipal } from '../../lib/localS
 import type { TurnActivityGroupWire } from '../../lib/agentActivity';
 
 const renderCounts = vi.hoisted(() => ({
+  chatPage: 0,
   headerBar: 0,
   activityStrip: 0,
   queueStrip: 0,
@@ -118,11 +119,34 @@ vi.mock('./ChatQueueAndActivity', async (importOriginal) => {
   };
 });
 
+function instrumentMemoRender<P extends object>(
+  component: React.ComponentType<P>,
+  onRender: () => void,
+): React.ComponentType<P> {
+  const maybeMemo = component as unknown as {
+    $$typeof?: symbol;
+    type?: React.ComponentType<P>;
+    compare?: ((prev: Readonly<P>, next: Readonly<P>) => boolean) | null;
+  };
+  if (maybeMemo && maybeMemo.$$typeof === Symbol.for('react.memo') && typeof maybeMemo.type === 'function') {
+    const Inner = maybeMemo.type;
+    const Tracked = (props: P) => {
+      onRender();
+      return React.createElement(Inner, props);
+    };
+    return React.memo(Tracked, maybeMemo.compare ?? undefined);
+  }
+  return (props: P) => {
+    onRender();
+    return React.createElement(component, props);
+  };
+}
+
 vi.mock('./ChatTranscript', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./ChatTranscript')>();
   return {
     ...actual,
-    Transcript: instrumentMemoComponent('Transcript', actual.Transcript, () => {
+    Transcript: instrumentMemoRender(actual.Transcript, () => {
       renderCounts.transcript += 1;
     }),
   };
@@ -237,7 +261,9 @@ vi.mock('../../lib/useIsDesktop', () => ({
 }));
 
 vi.mock('../../lib/useIosKeyboardInset', () => ({
-  useIosKeyboardInset: vi.fn(),
+  useIosKeyboardInset: () => {
+    renderCounts.chatPage += 1;
+  },
 }));
 
 vi.mock('../../lib/useFileDrop', () => {
@@ -376,6 +402,7 @@ describe('ChatPage cross-session & streaming re-render isolation', () => {
   const botRosterValue = { roster: { sessionIds: new Set<string>(), known: true }, publish: () => {} };
 
   beforeEach(() => {
+    renderCounts.chatPage = 0;
     renderCounts.headerBar = 0;
     renderCounts.activityStrip = 0;
     renderCounts.queueStrip = 0;
@@ -703,7 +730,6 @@ describe('ChatPage cross-session & streaming re-render isolation', () => {
       ],
     });
 
-    let chatPageCommits = 0;
     render(
       <UnsavedChangesContext.Provider value={unsavedChangesValue}>
         <ToastContext.Provider value={toastValue}>
@@ -713,19 +739,7 @@ describe('ChatPage cross-session & streaming re-render isolation', () => {
                 <WorkbenchProjectsProvider>
                   <MemoryRouter initialEntries={[`/chat/${activitySessionId}`]}>
                     <Routes>
-                      <Route
-                        path="/chat/:sessionId"
-                        element={
-                          <Profiler
-                            id="ChatPage"
-                            onRender={() => {
-                              chatPageCommits += 1;
-                            }}
-                          >
-                            <ChatPage />
-                          </Profiler>
-                        }
-                      />
+                      <Route path="/chat/:sessionId" element={<ChatPage />} />
                     </Routes>
                   </MemoryRouter>
                 </WorkbenchProjectsProvider>
@@ -751,7 +765,9 @@ describe('ChatPage cross-session & streaming re-render isolation', () => {
     expect(renderCounts.activityChipsById['grp-b']).toBe(chipBRendersBefore);
 
     // 2. Live activity rows after ActivityCard mounts must cause 0 ChatPage and
-    //    0 Transcript commits while updating ActivityCard live via its store.
+    //    0 Transcript renders while updating ActivityCard live via its store.
+    const chatRendersBeforeCard = renderCounts.chatPage;
+    const transcriptRendersBeforeCard = renderCounts.transcript;
     act(() => {
       for (const h of apiEventSubscribers) {
         h.onTurnStart?.({ session_id: activitySessionId });
@@ -766,8 +782,10 @@ describe('ChatPage cross-session & streaming re-render isolation', () => {
     await waitFor(() => expect(screen.getByText('Live step 1')).toBeTruthy());
     await settle();
 
-    const chatCommitsWithCard = chatPageCommits;
-    const transcriptCommitsWithCard = renderCounts.transcript;
+    const chatRendersWithCard = renderCounts.chatPage;
+    const transcriptRendersWithCard = renderCounts.transcript;
+    expect(chatRendersWithCard).toBeGreaterThan(chatRendersBeforeCard);
+    expect(transcriptRendersWithCard).toBeGreaterThan(transcriptRendersBeforeCard);
 
     for (let i = 2; i <= 6; i += 1) {
       act(() => {
@@ -784,7 +802,7 @@ describe('ChatPage cross-session & streaming re-render isolation', () => {
     await settle();
 
     expect(screen.getByText('Live step 6')).toBeTruthy();
-    expect(chatPageCommits).toBe(chatCommitsWithCard);
-    expect(renderCounts.transcript).toBe(transcriptCommitsWithCard);
+    expect(renderCounts.chatPage).toBe(chatRendersWithCard);
+    expect(renderCounts.transcript).toBe(transcriptRendersWithCard);
   });
 });

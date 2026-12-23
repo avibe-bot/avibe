@@ -6,10 +6,6 @@ import { Button } from '../ui/button';
 
 type Handover = { hold_id: string; online: boolean; waiting_for_user: boolean };
 
-// Remember a server-wide 404 (feature disabled, e.g. SHIPS_BROWSER_ACCOUNT_CHANNEL = False)
-// for the lifetime of this page so subsequent session switches issue zero wasted 404s.
-let browserHandoversDisabled = false;
-
 function handoversEqual(prev: Handover[], next: Handover[]): boolean {
   if (prev.length !== next.length) return false;
   for (let i = 0; i < prev.length; i += 1) {
@@ -33,21 +29,21 @@ export function BrowserHandovers({ sessionId, active }: { sessionId: string; act
   const endpoint = `/api/sessions/${encodeURIComponent(sessionId)}/browser-handovers`;
 
   useEffect(() => {
-    if (!active || browserHandoversDisabled) return;
+    if (!active) return;
     let controller: AbortController | null = null;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let stopped = false;
 
     const scheduleNext = () => {
       clearTimeout(timer);
-      if (stopped || browserHandoversDisabled || document.visibilityState !== 'visible') return;
+      if (stopped || document.visibilityState !== 'visible') return;
       timer = setTimeout(() => {
         void load();
       }, 5_000);
     };
 
     async function load() {
-      if (stopped || browserHandoversDisabled || document.visibilityState !== 'visible') return;
+      if (stopped || document.visibilityState !== 'visible') return;
       clearTimeout(timer);
       controller?.abort();
       const requestController = new AbortController();
@@ -55,13 +51,7 @@ export function BrowserHandovers({ sessionId, active }: { sessionId: string; act
       try {
         const response = await apiFetch(endpoint, { cache: 'no-store', signal: requestController.signal });
         if (requestController.signal.aborted || stopped) return;
-        if (response.status === 404) {
-          browserHandoversDisabled = true;
-          stopped = true;
-          setHandovers((prev) => (prev.length === 0 ? prev : []));
-          return;
-        }
-        if (response.status === 403) {
+        if (response.status === 403 || response.status === 404) {
           stopped = true;
           setHandovers((prev) => (prev.length === 0 ? prev : []));
           return;
@@ -80,7 +70,7 @@ export function BrowserHandovers({ sessionId, active }: { sessionId: string; act
     }
 
     const handleVisibilityChange = () => {
-      if (stopped || browserHandoversDisabled) return;
+      if (stopped) return;
       if (document.visibilityState === 'visible') {
         void load();
       } else {

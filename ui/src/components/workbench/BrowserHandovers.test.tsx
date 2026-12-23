@@ -28,6 +28,8 @@ vi.mock('../../lib/apiFetch', () => ({
   apiFetch: mocks.apiFetch,
 }));
 
+import { BrowserHandovers } from './BrowserHandovers';
+
 const jsonResponse = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), {
     status,
@@ -40,12 +42,6 @@ const setVisibility = (state: 'visible' | 'hidden') => {
     value: state,
   });
   document.dispatchEvent(new Event('visibilitychange'));
-};
-
-const loadComponent = async () => {
-  vi.resetModules();
-  const mod = await import('./BrowserHandovers');
-  return mod.BrowserHandovers;
 };
 
 describe('BrowserHandovers', () => {
@@ -65,7 +61,6 @@ describe('BrowserHandovers', () => {
   });
 
   it('avoids redundant re-renders when repeated polls return structurally unchanged handovers', async () => {
-    const BrowserHandovers = await loadComponent();
     mocks.apiFetch.mockImplementation(() => Promise.resolve(jsonResponse({ handovers: [] })));
 
     let commits = 0;
@@ -96,7 +91,6 @@ describe('BrowserHandovers', () => {
   });
 
   it('pauses polling while hidden and immediately re-fetches when returning to visible', async () => {
-    const BrowserHandovers = await loadComponent();
     mocks.apiFetch.mockImplementation(() => Promise.resolve(jsonResponse({ handovers: [] })));
 
     render(<BrowserHandovers sessionId="ses_vis" active />);
@@ -123,58 +117,42 @@ describe('BrowserHandovers', () => {
     expect(mocks.apiFetch).toHaveBeenCalledTimes(2);
   });
 
-  it('stops polling on 404 and skips requests across subsequent sessions when feature is disabled', async () => {
-    const BrowserHandovers = await loadComponent();
-    mocks.apiFetch.mockImplementation(() => Promise.resolve(jsonResponse({ code: 'not_found' }, 404)));
-
-    const first = render(<BrowserHandovers sessionId="ses_a" active />);
-    await act(async () => {
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    expect(mocks.apiFetch).toHaveBeenCalledTimes(1);
-
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(15_000);
-    });
-    expect(mocks.apiFetch).toHaveBeenCalledTimes(1);
-
-    first.unmount();
-
-    // Subsequent session switches issue 0 wasted 404 requests.
-    render(<BrowserHandovers sessionId="ses_b" active />);
-    await act(async () => {
-      await Promise.resolve();
-      await vi.advanceTimersByTimeAsync(15_000);
-    });
-    expect(mocks.apiFetch).toHaveBeenCalledTimes(1);
-  });
-
-  it('stops polling on 403 for the current session without globally disabling subsequent sessions', async () => {
-    const BrowserHandovers = await loadComponent();
+  it.each([
+    { status: 404, code: 'not_found' },
+    { status: 403, code: 'forbidden' },
+  ])('stops polling on $status for the current session without blocking subsequent sessions', async ({ status, code }) => {
     mocks.apiFetch
-      .mockResolvedValueOnce(jsonResponse({ code: 'forbidden' }, 403))
+      .mockResolvedValueOnce(jsonResponse({ code }, status))
       .mockResolvedValueOnce(jsonResponse({ handovers: [] }, 200));
 
-    const first = render(<BrowserHandovers sessionId="ses_denied" active />);
+    const first = render(<BrowserHandovers sessionId={`ses_stopped_${status}`} active />);
     await act(async () => {
       await Promise.resolve();
       await Promise.resolve();
     });
     expect(mocks.apiFetch).toHaveBeenCalledTimes(1);
 
+    // No further 5s polls for the stopped session (including across visibility changes).
     await act(async () => {
       await vi.advanceTimersByTimeAsync(15_000);
+      setVisibility('hidden');
+      setVisibility('visible');
+      await Promise.resolve();
     });
     expect(mocks.apiFetch).toHaveBeenCalledTimes(1);
 
     first.unmount();
 
-    render(<BrowserHandovers sessionId="ses_allowed" active />);
+    // Switching to another session still fetches handovers cleanly (no cross-session poisoning).
+    render(<BrowserHandovers sessionId={`ses_next_${status}`} active />);
     await act(async () => {
       await Promise.resolve();
       await Promise.resolve();
     });
     expect(mocks.apiFetch).toHaveBeenCalledTimes(2);
+    expect(mocks.apiFetch).toHaveBeenLastCalledWith(
+      `/api/sessions/ses_next_${status}/browser-handovers`,
+      expect.objectContaining({ cache: 'no-store' }),
+    );
   });
 });
