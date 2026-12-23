@@ -13,7 +13,11 @@ Mailbox is off by default. The exchange already owns registration and withdrawal
 
 `mail.replacement` is a recovery receipt, not a second source of keys. This release understands schema 1 (also the default when absent). It uses known fields and drops additional fields on the next write. An incompatible schema, unknown phase or cause, or malformed receipt supplies no decision. The switch remains available, the exchange reconciles the file with the directory, and a still-needed replacement requires fresh consent. A later release must change the schema if a new field changes authority or recovery semantics.
 
-If a missing file, a restored backup, or an interrupted handoff leaves letters without their key or replacement receipt, keep them sealed. Ordinary registration cannot dispose of them. Letters of an earlier pairing whose file is gone have no line or question. A later authorized replacement clears superseded holds for its own pairing. Until then, a letter nobody can open still counts on the card and towards the 100 letters or 4 MiB per correspondent. After his yes the card can say "Confirmed. 1 letter was released." although none arrives. Filter by the current key before paging approved letters, so old holds cannot block new deliveries.
+The [accepted owner boundary](mail-owner-checks.md) applies to the switch and to replacement too.
+
+A named first pair is ordinary registration unless an owner's receipt names that exact pair. Restoring a backup or completing ordinary registration cannot dispose of earlier holds. An earlier pairing whose file is missing has no line or question. Already-approved letters stay sealed and ready; they count toward the 100 letters or 4 MiB per correspondent. Filter by current key before paging, so older holds do not block new deliveries.
+
+Only a valid, nonempty file for this pairing restricts the open count and release to current and candidate key IDs. On approval, other pending letters get 14 days. An existing deadline is never extended. If the right file returns in time, a later letter from that correspondent can make them ready again; without one, an approved letter can expire unread. A missing, empty, foreign, damaged or unsafe file supplies no evidence of loss, so the card counts as before and approval makes matching letters ready without a new deadline.
 
 A transient fault affecting only the old key throughout the entire proof (five consecutive helper calls in the observed case), while the new key works on both sides, is indistinguishable from loss and can cost an approved letter.
 

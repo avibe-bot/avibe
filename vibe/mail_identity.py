@@ -191,6 +191,21 @@ def _slots(raw: bytes | None) -> tuple[custody.MailSlot | None, custody.MailSlot
     return current, candidate
 
 
+def held_recipient_ids(backend_origin: str, instance_id: str) -> tuple[str, ...] | None:
+    """Public IDs only, from a bounded private snapshot. Unknown never proves loss.
+
+    The caller already fences its live binding. Do not consult the helper,
+    pairing credentials or another database while counting or releasing holds.
+    """
+    try:
+        slots = _slots(_read_file())
+    except (OSError, ValueError, MailIdentityUnavailableError):
+        return None
+    ids = tuple(slot.key_id for slot in slots if slot and
+                (slot.backend_origin, slot.instance_id) == (backend_origin, instance_id))
+    return ids or None
+
+
 def _foreign(scope: MailScope, slot: custody.MailSlot | None) -> bool:
     return slot is not None and (slot.backend_origin, slot.instance_id) != (scope.backend_origin, scope.instance_id)
 

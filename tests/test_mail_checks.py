@@ -286,7 +286,7 @@ async def test_answer_fences_changes_after_lookup_started(homes, monkeypatch, ra
     elif race == "twice":
         _receive(store, replace(NEXT, instance_id="One", label="one"))
     elif race == "receive":
-        _receive(store, peer)
+        _receive(store, peer, opened=_opened(peer, recipient=homes.relay.keys["Two"]))
     elif race == "new_pairing":
         cfg = V2Config.load()
         cfg.remote_access.vibe_cloud.instance_secret = "different-generation"
