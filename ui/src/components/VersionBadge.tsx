@@ -881,25 +881,26 @@ export const VersionBadge: React.FC<{
     let stopped = false;
     let timer: number | undefined;
     const deadline = Date.now() + 5 * 60_000;
+    const settleFailed = () => {
+      cutFollowRef.current = null;
+      setCutConfirming(false);
+      setUpgradeResult({ ok: false, message: 'Upgrade did not finish', output: null, restarting: false });
+    };
     const confirm = async () => {
       try {
         const fresh = await readCoalescedVersion();
         if (stopped) return;
         lastReadAtRef.current = Date.now();
         receiveVersion(fresh);
-        if (!stopped && cutFollowRef.current && Date.now() < deadline) {
-          timer = window.setTimeout(() => { void confirm(); }, 3000);
+        if (!stopped && cutFollowRef.current) {
+          if (Date.now() >= deadline) settleFailed();
+          else timer = window.setTimeout(() => { void confirm(); }, 3000);
         }
       } catch {
         if (stopped) return;
         if (cutFollowRef.current) cutFollowRef.current.clearReads = 0;
-        if (Date.now() >= deadline) {
-          cutFollowRef.current = null;
-          setCutConfirming(false);
-          setUpgradeResult({ ok: false, message: 'Upgrade did not finish', output: null, restarting: false });
-        } else {
-          timer = window.setTimeout(() => { void confirm(); }, 3000);
-        }
+        if (Date.now() >= deadline) settleFailed();
+        else timer = window.setTimeout(() => { void confirm(); }, 3000);
       }
     };
     timer = window.setTimeout(() => { void confirm(); }, 3000);

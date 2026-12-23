@@ -2221,12 +2221,12 @@ describe('Windows pip self-update block contract', () => {
       };
       api.getConfig.mockResolvedValue({ update: { auto_update: true, prereleases: false } });
 
-      // Subcase 1: followed install fails -> real server answers install: null on old version twice -> failed.
+      // Subcase 1: followed install fails -> real server answers distinct install: null objects twice -> failed.
       api.getVersion
-        .mockResolvedValueOnce(base)
-        .mockResolvedValueOnce(running)
-        .mockResolvedValueOnce(base)
-        .mockResolvedValueOnce(base);
+        .mockResolvedValueOnce({ ...base })
+        .mockResolvedValueOnce({ ...running })
+        .mockResolvedValueOnce({ ...base })
+        .mockResolvedValueOnce({ ...base });
       api.doUpgrade.mockRejectedValueOnce(new ApiError('Upgrade request failed', 524, null));
 
       const failedView = render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
@@ -2250,9 +2250,9 @@ describe('Windows pip self-update block contract', () => {
       // Subcase 2: a single clear read shared by focus + follow poll (coalesced) counts once,
       // and when the next read reports the new version it reloads cleanly without false-failing.
       api.getVersion
-        .mockResolvedValueOnce(base)
-        .mockResolvedValueOnce(running)
-        .mockResolvedValueOnce(base)
+        .mockResolvedValueOnce({ ...base })
+        .mockResolvedValueOnce({ ...running })
+        .mockResolvedValueOnce({ ...base })
         .mockResolvedValueOnce({ ...base, current: '3.2.13', has_update: false, install: null });
       api.doUpgrade.mockRejectedValueOnce(new TypeError('Failed to fetch'));
 
