@@ -2748,6 +2748,9 @@ pub(crate) fn focus_or_restore_main_window(app: &AppHandle) {
 }
 
 fn focus_or_restore_main_window_unlocked(app: &AppHandle) {
+    if let Some(gate) = app.try_state::<native_frame::InitialMainWindowGate>() {
+        gate.mark_revealed();
+    }
     let created = app.get_window(MAIN_WINDOW).is_none();
     let Some(window) = ensure_main_window(app) else {
         return;

@@ -73,24 +73,46 @@ pub fn clamp<R: Runtime>(window: &Window<R>) -> tauri::Result<()> {
     Ok(())
 }
 
-/// Controls whether the first creation of `main` reveals the window on screen.
+/// Controls whether the first creation of `main` (and any background startup
+/// remote-instance restoration before the user opens the window) reveals the
+/// physical window on screen.
 ///
-/// Login launches suppress only that initial show; later recreations (or
-/// explicit user opens via `focus_or_restore_main_window`) always show.
+/// Login launches suppress the initial show and keep `is_background_startup()`
+/// true until the user explicitly opens the window or a terminal startup error
+/// reveals it.
 #[derive(Clone, Default)]
 pub struct InitialMainWindowGate {
     suppress_initial_show: Arc<AtomicBool>,
+    stay_hidden_until_revealed: Arc<AtomicBool>,
 }
 
 impl InitialMainWindowGate {
     pub fn set_start_hidden(&self, start_hidden: bool) {
         self.suppress_initial_show.store(start_hidden, Ordering::SeqCst);
+        self.stay_hidden_until_revealed.store(start_hidden, Ordering::SeqCst);
     }
 
     /// Consumes the one-shot initial-hide flag and returns whether `main`
     /// should call `window.show()` on `on_window_ready`.
     pub fn should_show_on_ready(&self) -> bool {
-        !self.suppress_initial_show.swap(false, Ordering::SeqCst)
+        let show = !self.suppress_initial_show.swap(false, Ordering::SeqCst);
+        if show {
+            self.stay_hidden_until_revealed.store(false, Ordering::SeqCst);
+        }
+        show
+    }
+
+    /// Whether Desktop started hidden at login and has not yet been revealed by
+    /// the user or a terminal error.
+    pub fn is_background_startup(&self) -> bool {
+        self.stay_hidden_until_revealed.load(Ordering::SeqCst)
+    }
+
+    /// Marks the main window as revealed so later transitions (such as
+    /// remote-instance switches) show and focus normally.
+    pub fn mark_revealed(&self) {
+        self.suppress_initial_show.store(false, Ordering::SeqCst);
+        self.stay_hidden_until_revealed.store(false, Ordering::SeqCst);
     }
 }
 
@@ -141,11 +163,17 @@ mod tests {
     fn initial_main_window_gate_hides_only_the_first_ready_on_login_launch() {
         let login_gate = InitialMainWindowGate::default();
         login_gate.set_start_hidden(true);
+        assert!(login_gate.is_background_startup());
         assert!(!login_gate.should_show_on_ready());
+        // Remains in background startup for automatic instance restore until revealed.
+        assert!(login_gate.is_background_startup());
+        login_gate.mark_revealed();
+        assert!(!login_gate.is_background_startup());
         assert!(login_gate.should_show_on_ready());
 
         let manual_gate = InitialMainWindowGate::default();
+        assert!(!manual_gate.is_background_startup());
         assert!(manual_gate.should_show_on_ready());
-        assert!(manual_gate.should_show_on_ready());
+        assert!(!manual_gate.is_background_startup());
     }
 }

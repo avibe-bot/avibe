@@ -52,8 +52,7 @@ pub(crate) fn is_valid_macos_launch_agent_plist(
     let Some(exe) = plist_first_program_argument(trimmed) else {
         return false;
     };
-    let path = Path::new(&exe);
-    path.is_absolute() && exe_exists(path)
+    exe.starts_with('/') && exe_exists(Path::new(&exe))
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -164,7 +163,8 @@ pub(crate) fn effective_start_at_login(app_name: &str, plugin_enabled: bool) -> 
 /// launcher, or updater URL) that should open the window even beside `--login`.
 pub(crate) fn has_interactive_startup_arg(args: &[String]) -> bool {
     args.iter().any(|arg| {
-        arg == updater::OPEN_URL
+        arg == "avibe://open"
+            || arg == updater::OPEN_URL
             || avibe_runtime_host::deep_link::parse_deep_link(arg).is_some()
             || avibe_runtime_host::show_entry::parse_link(arg).is_some()
     })

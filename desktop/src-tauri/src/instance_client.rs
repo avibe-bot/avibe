@@ -871,6 +871,9 @@ pub(crate) fn native_copy(key: &str) -> Option<String> {
         .map(str::to_owned)
 }
 pub(crate) fn menu_present(app: &AppHandle, view: &'static str) {
+    if let Some(gate) = app.try_state::<crate::native_frame::InitialMainWindowGate>() {
+        gate.mark_revealed();
+    }
     let _ = present_guarded(app, view);
 }
 
@@ -3786,8 +3789,16 @@ fn reveal_view<R: tauri::Runtime>(
         return Err(ClientError::new("instance_navigation_mismatch"));
     }
     view.show().map_err(failure)?;
-    view.window().show().map_err(failure)?;
-    view.set_focus().map_err(failure)?;
+    // Keep the physical window hidden during background startup remote-instance
+    // restoration after an OS login launch; the restored WebView is already
+    // active inside `main` when the user opens the window.
+    if !app
+        .try_state::<crate::native_frame::InitialMainWindowGate>()
+        .is_some_and(|gate| gate.is_background_startup())
+    {
+        view.window().show().map_err(failure)?;
+        view.set_focus().map_err(failure)?;
+    }
     epoch.check()
 }
 
