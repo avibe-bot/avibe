@@ -79,13 +79,16 @@ if (params.get('edge') === 'top' || params.has('offset')) {
 const hasMain = params.get('main') !== 'false';
 const layers = Number(params.get('layers') ?? 3);
 const personal = params.get('scenario') === 'personal';
+const successorScenario = params.get('scenario') === 'successor' || params.get('scenario') === 'successor-answered';
+const successorAnswered = params.get('scenario') === 'successor-answered';
+const reviseLatest = params.get('revise') === '1' || successorScenario;
 const historyActions = params.get('history') === 'actions';
 // Earlier turns that overflow the history box, with the latest reply unread
 // unless `unread=0`.
 const historyLong = params.get('history') === 'long';
 // A latest reply too tall for the history box on its own.
 const replyLong = params.get('reply') === 'long';
-const title = personal ? '检查桌宠 mini 的交互' : 'A long unbroken title '.repeat(40);
+const title = successorScenario ? '欢迎流程周一能上线吗？' : personal ? '检查桌宠 mini 的交互' : 'A long unbroken title '.repeat(40);
 const session = {
   id: 'ses_main', scope_id: 'fixture', title, agent_backend: 'codex',
   capabilities: { can_chat: true },
@@ -97,7 +100,40 @@ const earlier = historyLong ? Array.from({ length: 6 }, (_, i) => ({
   text: i % 2 ? `第 ${i} 轮的回复。`.repeat(6) : `第 ${i} 轮的问题`, metadata: {}, content: {},
   created_at: `2026-10-11T00:00:0${i}Z`, updated_at: `2026-10-11T00:00:0${i}Z`, read_at: '2026-10-11T00:00:09Z',
 })) : [];
-const messages = hasMain ? [...earlier, {
+const messages: Array<Record<string, unknown>> = !hasMain ? [] : successorScenario ? [
+  {
+    id: 'u_q', session_id: session.id, scope_id: session.scope_id,
+    author: 'user', type: 'user', text: '欢迎流程周一能上线吗？', metadata: {}, content: {},
+    created_at: '2026-12-23T03:55:30Z', updated_at: '2026-12-23T03:55:30Z', read_at: '2026-12-23T03:55:30Z',
+  },
+  {
+    id: 'm_restored', session_id: session.id, scope_id: session.scope_id,
+    author: 'agent', type: 'result',
+    text: '试用登录已经改好，复验约在周二上午十点。现在只差复验，上线改到周三，还是先上一半？',
+    revision: 3, revised_at: '2026-12-23T03:58:00Z', seen_revision: 3,
+    metadata: {}, content: { quick_replies: ['改到周三', '先上一半'], quick_reply_chosen: '先上一半' },
+    created_at: '2026-12-23T03:55:35Z', updated_at: '2026-12-23T03:58:44Z', read_at: '2026-12-23T03:56:00Z',
+  },
+  {
+    id: 'u_late', session_id: session.id, scope_id: session.scope_id,
+    author: 'user', type: 'user', text: '先上一半', metadata: {}, content: {},
+    created_at: '2026-12-23T03:58:43Z', updated_at: '2026-12-23T03:58:43Z', read_at: '2026-12-23T03:58:43Z',
+  },
+  {
+    id: 'm_succ', session_id: session.id, scope_id: session.scope_id,
+    author: 'agent', type: 'output', revision_successor: true,
+    text: '复验提前做完了，通过。整个流程周一就能上。周一上午十点发布，可以吗？',
+    metadata: {}, content: { quick_replies: ['可以，周一十点', '还是周三'] },
+    created_at: '2026-12-23T03:58:44Z', updated_at: '2026-12-23T03:58:44Z', read_at: null,
+  },
+  ...(successorAnswered ? [{
+    id: 'm_answer', session_id: session.id, scope_id: session.scope_id,
+    author: 'agent', type: 'result',
+    text: '好的，先上不含试用登录的那一半。',
+    metadata: {}, content: {},
+    created_at: '2026-12-23T04:10:03Z', updated_at: '2026-12-23T04:10:03Z', read_at: '2026-12-23T04:10:04Z',
+  }] : []),
+] : [...earlier, {
   id: 'user', session_id: session.id, scope_id: session.scope_id,
   author: 'user', type: 'user', text: title, metadata: {}, content: {},
   created_at: '2026-10-12T00:00:00Z', updated_at: '2026-10-12T00:00:00Z',
@@ -107,8 +143,8 @@ const messages = hasMain ? [...earlier, {
   text: replyLong ? '这是一条很长的回复。'.repeat(60) : personal ? '我会帮你跟进各个项目。需要授权的事已经排在前面。' : 'Ready to help with your next task.',
   metadata: {}, content: historyActions ? { quick_replies: ['继续', '稍后'] } : {}, read_at: historyLong && params.get('unread') !== '0' ? null : '2026-10-12T00:00:01Z',
   created_at: '2026-10-12T00:00:01Z', updated_at: '2026-10-12T00:00:01Z',
-}] : [];
-const agents = Array.from({ length: Number(params.get('activities') ?? layers + 1) }, (_, i) => ({
+}];
+const agents = successorScenario ? [] : Array.from({ length: Number(params.get('activities') ?? layers + 1) }, (_, i) => ({
   backend: i === 1 ? 'claude' : 'codex', state: personal && i === 2 ? 'idle' : 'active',
   session_id: `ses_fixture_${i}`, base_session_id: `native_${i}`, composite_key: null,
   pid: null, pid_shared: false, workdir: null, native_session_id: null, model: null, elapsed_seconds: 10,
@@ -172,7 +208,7 @@ window.fetch = async (input, init) => {
   const payloads: Record<string, unknown> = {
     '/api/csrf-token': { csrf_token: 'fixture-only-token' },
     '/api/config': { mode: 'self_host', setup_state: { needs_setup: false } },
-    '/api/session': { remote: false, instance_kind: 'personal', capabilities: OWNER_INSTANCE_CAPABILITIES },
+    '/api/session': { remote: false, instance_kind: 'personal', capabilities: OWNER_INSTANCE_CAPABILITIES, revise_latest: reviseLatest },
     '/api/sessions/ses_main': session,
     '/api/sessions/ses_main/messages': { messages, next_after_id: null, next_before_id: null },
     '/api/sessions/ses_main/turn-state': {
@@ -302,7 +338,7 @@ const root = createRoot(document.getElementById('root')!);
 window.setPetLayoutVisible = (visible) => root.render(
   <ToastProvider>
     <ApiProvider>
-      <InstanceAuthorizationProvider session={{ remote: false, instance_kind: 'personal', capabilities: OWNER_INSTANCE_CAPABILITIES }}>
+      <InstanceAuthorizationProvider session={{ remote: false, instance_kind: 'personal', capabilities: OWNER_INSTANCE_CAPABILITIES, revise_latest: reviseLatest }}>
         {pinnedPose ? (
           visible ? (
             <PetWindow>

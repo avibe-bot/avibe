@@ -313,7 +313,7 @@ async def test_search_admission_uses_worker_snapshot_during_catalog_refresh(tmp_
     stamp = 1
     reads = []
 
-    def read_catalog():
+    def read_catalog(**kwargs):
         reads.append(stamp)
         return {"openai": {"models": {"gpt-10-mini": {"tool_call": stamp == 1}}}}
 
@@ -347,7 +347,7 @@ def test_renamed_search_models_use_first_party_prices_and_output_capabilities(tm
         "gpt-15-mini": {"modalities": {"output": ["embedding"]}},
     }
     monkeypatch.setattr(models_dev_catalog, "cached_models_dev_stamp", lambda: (str(tmp_path), 1, 1))
-    monkeypatch.setattr(models_dev_catalog, "cached_models_dev_catalog", lambda: {"openai": {"models": rows}})
+    monkeypatch.setattr(models_dev_catalog, "cached_models_dev_catalog", lambda **_: {"openai": {"models": rows}})
     source = _source("src_next0001", "openai", "openai_responses", cheap, listed=tuple(rows)[1:] + ("gpt-11-astra",))
     assert hosted_tool_spec("openai", source.protocol, cheap, "web_search").declaration == {"type": "web_search"}
     assert hosted_tool_spec("custom", source.protocol, "relay/brand-new-cheap-model", "web_search") is None
@@ -447,7 +447,7 @@ def test_an_exact_image_output_signal_adds_only_listed_models(tmp_path, monkeypa
 
     monkeypatch.undo()
     monkeypatch.setattr(models_dev_catalog, "cached_models_dev_stamp", lambda: (str(tmp_path), 1, 1))
-    monkeypatch.setattr(models_dev_catalog, "cached_models_dev_catalog", lambda: {"relay": {"models": {
+    monkeypatch.setattr(models_dev_catalog, "cached_models_dev_catalog", lambda **_: {"relay": {"models": {
         "canvas": {"modalities": {"output": ["image"]}},
         "vision": {"modalities": {"input": ["image"], "output": ["text"]}},
         "unlisted": {"modalities": {"output": ["image"]}},

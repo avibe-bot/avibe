@@ -143,7 +143,7 @@ def _create_sqlite_engine(
     if observed is not None and observed.st_size:
         # Explicit-path stores also use this factory, sometimes without the
         # importer. Reject incompatible epochs before even changing WAL mode.
-        from storage.migrations import alembic_config, preflight_database, preflight_for_write
+        from storage.migrations import preflight_database, preflight_for_write
 
         identity = (observed.st_dev, observed.st_ino)
         with _cached_engine_lock:
@@ -151,8 +151,7 @@ def _create_sqlite_engine(
         if checked != identity:
             try:
                 if binding is not None:
-                    cfg = alembic_config(original, binding=binding)
-                    decision = preflight_for_write(path, cfg=cfg)
+                    decision = preflight_for_write(original, binding=binding)
                 elif binding_read:
                     decision = preflight_database(path, read_only=True, application_open=False)
                 else:

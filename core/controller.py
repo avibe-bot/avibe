@@ -425,6 +425,7 @@ class Controller:
         # binds the routing-context builder + exposes the gate endpoints; the gate,
         # dispatcher, and scheduler all share this one owner's in_flight + flush state.
         turn_started = time.monotonic()
+        from core.mail_exchange_work import ExchangeWork
         from core.mail_notice import MailNoticeHandler
         from core.session_turns import SessionTurnManager
 
@@ -443,12 +444,14 @@ class Controller:
         self.runtime_work_supervisor = RuntimeWorkSupervisor(
             on_lease_lost=lambda: self.request_shutdown("service lease lost")
         )
+        self.mail_exchange = ExchangeWork(self.session_turns._sqlite_engine(), self.runtime_work_supervisor)
         self._runtime_work_tokens = [
             self.runtime_work_supervisor.register(
                 RuntimeWorkLane.SESSION_DELIVERIES,
                 SessionDeliveryRecoveryHandler(self.session_turns),
             ),
             self.runtime_work_supervisor.register(RuntimeWorkLane.MAIL_NOTICES, MailNoticeHandler(self.session_turns)),
+            self.runtime_work_supervisor.register(RuntimeWorkLane.MAIL_EXCHANGE, self.mail_exchange),
         ]
         # The internal server publishes the Session gate before waiting on this
         # event. Controller startup owns backend restoration, durable owner
@@ -2678,6 +2681,9 @@ class Controller:
     async def _stop_runtime_work_stack(self) -> None:
         """Stop lane consumers before disposing their shared executor."""
 
+        exchange = getattr(self, "mail_exchange", None)
+        if exchange is not None:
+            exchange.stop()
         supervisor = getattr(self, "runtime_work_supervisor", None)
         quiesce = getattr(supervisor, "quiesce", None)
         if callable(quiesce):
@@ -2785,6 +2791,12 @@ class Controller:
                 await stop_supervisor()
             except BaseException as exc:  # noqa: BLE001
                 errors.append(exc)
+        cli_stores = getattr(self, "cli_control_stores", None)
+        if cli_stores is not None:
+            try:
+                await asyncio.to_thread(cli_stores.close)
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
         if errors:
             self._shutdown_tainted = True
             raise RuntimeError("runtime work stack shutdown failed") from errors[0]
@@ -2882,7 +2894,8 @@ class Controller:
         for name in (
             "session_turns", "session_turn_gate", "message_handler", "session_handler",
             "command_handler", "settings_handler", "message_dispatcher", "processing_indicator",
-            "runtime_work_supervisor", "runtime_ownership", "runtime_activation", "_runtime_work_tokens",
+            "runtime_work_supervisor", "runtime_ownership", "runtime_activation", "_runtime_work_tokens", "mail_exchange",
+            "cli_control_stores",
             "im_client", "im_clients", "_removed_im_clients", "_im_run_exception",
             "agent_service", "agent_auth_service", "backend_restart_coordinator", "vibey_recovery",
             "scheduled_task_service", "watch_service", "runtime_command_watcher", "native_inventory_refresh",
@@ -3704,6 +3717,13 @@ class Controller:
             phase1_coroutines.append(("Vibey recovery", vibey_recovery.stop, 5))
 
         _run_loop_coroutines(phase1_coroutines)
+
+        cli_stores = getattr(self, "cli_control_stores", None)
+        if cli_stores is not None:
+            try:
+                cli_stores.close()
+            except Exception as e:
+                logger.debug(f"CLI control stores cleanup skipped: {e}")
 
         try:
             from core import internal_server as _internal_server

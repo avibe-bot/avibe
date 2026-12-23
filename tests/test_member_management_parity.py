@@ -787,6 +787,17 @@ def test_vault_settings_patch_http_splits_field_authority(management_http, role,
         assert body["settings"] == after.get_json()["settings"] == expected
 
 
+def test_connection_route_honors_runtime_override(management_http, monkeypatch):
+    from types import SimpleNamespace
+    from vibe import ui_connection_routes
+
+    runtime = SimpleNamespace(view=lambda actor: {'operation': 'test-override'})
+    monkeypatch.setattr(ui_connection_routes, 'runtime', runtime)
+    result = management_http('owner')('GET', '/api/devices/connection')
+    assert result.status_code == 200
+    assert result.get_json() == {'operation': 'test-override'}
+
+
 @pytest.mark.parametrize('role,expected', [(None, 401), ('viewer', 403), ('editor', 403), ('member', 403), ('owner', 200)])
 def test_connection_page_role_gate(management_http, role, expected):
     request = management_http(role, authenticated=role is not None)

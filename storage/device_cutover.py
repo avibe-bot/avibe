@@ -646,14 +646,30 @@ def _registry_transaction(registry):
 def _completed_main(db, main=None):
     """Only the final receipt on the supported, sealed, physical registry counts."""
     from storage.compatibility import require_recognized_storage_epoch
-    from storage.device_migration_target import cut_epoch, device_boundary, _descendants
-    from storage.migrations import alembic_config, _script_directory, declared_compatibility_epoch
+    from storage.migrations import HEAD_EPOCH, _matches_startup_head
 
     main = paths.get_sqlite_state_path() if main is None else main
     _require(Path(db.execute('PRAGMA database_list').fetchone()[2]).samefile(main))
     record = _phase(db)
     _require(record['phase'] == 'paired')
     _check_file(main.resolve(strict=True))
+    if _matches_startup_head(db, main):
+        require_recognized_storage_epoch(HEAD_EPOCH)
+    else:
+        _check_main_revision(db, main)
+    _main_names(db)
+    for name in MAIN_TABLES:
+        _require(db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (PREFIX + name,)).fetchone())
+    _stored(isinstance(record.get('manifest'), str)
+            and re.fullmatch('[a-f0-9]{64}', record['manifest']))
+    return record
+
+
+def _check_main_revision(db, main):
+    from storage.compatibility import require_recognized_storage_epoch
+    from storage.device_migration_target import cut_epoch, device_boundary, _descendants
+    from storage.migrations import alembic_config, _script_directory, declared_compatibility_epoch
+
     graph = _script_directory(alembic_config(main))
     boundary = device_boundary(graph)
     stamps = db.execute('SELECT version_num FROM alembic_version LIMIT 2').fetchall()
@@ -672,12 +688,6 @@ def _completed_main(db, main=None):
         _require(all(r.revision != stamp for r in graph.walk_revisions()))
         require_supported_compatibility_epoch(epoch)
         _require(_compatible_schema_problem(db, script=graph) is None)
-    _main_names(db)
-    for name in MAIN_TABLES:
-        _require(db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (PREFIX + name,)).fetchone())
-    _stored(isinstance(record.get('manifest'), str)
-            and re.fullmatch('[a-f0-9]{64}', record['manifest']))
-    return record
 
 
 def _baseline_contents(record, baseline, *, check_bytes):

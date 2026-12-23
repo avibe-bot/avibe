@@ -13,4 +13,5 @@ lent = SimpleNamespace(
     watch_runtime_store=None,
     session_turns=None,
     model_hub_service=None,
+    mail_exchange=None,
 )

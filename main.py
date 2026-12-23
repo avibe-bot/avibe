@@ -122,7 +122,22 @@ def _shipping_preparation():
     with ordinary_missing_registry(registry) if missing else nullcontext():
         def prepare(config):
             report = prepare_sqlite_state(config)
-            state = prepare_device_storage(previous=previous, missing_main=missing)
+            # Device staging must finish before controller or credential imports.
+            # Warm only the independent ASGI libraries on the main thread while
+            # the bounded child is running. No app, routes, listener or server
+            # task here; Controller.run still owns scheduling and failure policy.
+            from concurrent.futures import ThreadPoolExecutor
+            from contextvars import copy_context
+
+            with ThreadPoolExecutor(max_workers=1, thread_name_prefix='device-preparation') as worker:
+                pending = worker.submit(copy_context().run, prepare_device_storage,
+                                        previous=previous, missing_main=missing)
+                try:
+                    import fastapi  # noqa: F401
+                    import uvicorn  # noqa: F401
+                except Exception:
+                    logging.getLogger(__name__).debug('ASGI preload deferred', exc_info=True)
+                state = pending.result()
             prepare.device_storage = state
             if state.state == 'ready':
                 from uuid import uuid4
@@ -367,10 +382,11 @@ def main():
                 raise
             _relocate_home_stores(config)
         logger.info(
-            "SQLite state ready: imported=%s db_path=%s backup_path=%s",
+            "SQLite state ready: imported=%s db_path=%s backup_path=%s schema_check=%s",
             report.imported,
             report.db_path,
             report.backup_path,
+            getattr(report, "schema_check", "unknown"),
         )
         logger.info(
             "Startup phase=sqlite_state duration_ms=%d elapsed_ms=%d",

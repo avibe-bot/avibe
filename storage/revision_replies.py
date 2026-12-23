@@ -255,6 +255,7 @@ def _successor(conn, split, at, user_id=None, ordinal=0):
     body = {key: value for key, value in display.items()
             if key not in ('revision', 'revised_at', 'frozen_from', 'model', 'revising', 'revising_until', 'seen_revision')}
     body['kind'] = 'output'
+    body['revision_successor'] = True
     if body.get('withdrawn') and display.get('revised_at'):
         body['revised_at'] = display['revised_at']
     # Binary ID tiebreaker, even on recovery long after the original acceptance.

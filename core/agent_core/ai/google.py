@@ -248,6 +248,7 @@ class GoogleAdapter(ProviderAdapter):
                 stream_requests=request.stream_requests,
                 on_upload=request.on_upload,
             )
+            del wire, prepared, transformed_messages, loaded_images
             try:
                 async for event in driver:
                     if isinstance(event, PinUnavailable):
