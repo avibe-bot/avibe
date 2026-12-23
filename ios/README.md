@@ -2043,12 +2043,8 @@ permission. Only newly confirmed types receive a 30-day backfill. Expansion pres
 existing pairing; the instance keeps the owner's history across pairings either way.
 
 The protected, backup-excluded outbox uses monotonic persisted sequence numbers
-and sends queued uploads over the foreground iroh device connection. Health
-collection can continue when a secure connection is unavailable; the queued
-recent and history data waits for the next foreground connection. Older system
-background uploads are canceled after an app upgrade, and their completions
-cannot acknowledge queued entries. Payload and execution dependencies commit
-together. An upload acknowledgement removes the outbox reference and
+and one background URLSession upload at a time. Payload and execution dependencies
+commit together. An upload acknowledgement removes the outbox reference and
 releases its value-free request result in one state write. A reclaimed request
 uses its recorded result with the new lease token rather than querying again;
 an interrupted query without a durable payload is resumed. Redirects and cookies

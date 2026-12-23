@@ -517,7 +517,7 @@ AvibeTests	DirectPathAppTests	testAnAppAlivePastTheConfirmationsLifetimeClosesIt
 AvibeTests	DirectPathAppTests	testAnAppRequestInTheBackgroundReopensFailoverForTheCurrentStoreOnly	NIGHTLY	5.9	direct-path behaviour/timing
 AvibeTests	DirectPathAppTests	testAnAutomaticLoadThatMeetsAHeldGateIsMadeOnceWhenTheGateOpens	NIGHTLY	2.9	open/recovery flow the owner meets in an RC
 AvibeTests	DirectPathAppTests	testAnEarlierVersionsFaultNoteIsRemovedUnreadAndOnlyWithATransport	NIGHTLY	10.1	direct-path behaviour/timing
-AvibeTests	DirectPathAppTests	testAnInFrontCreateOfAnotherInstanceWaitsForItsSecureRoute	NIGHTLY	7.1	alarm/reminder flow
+AvibeTests	DirectPathAppTests	testAnInFrontCreateOfAnotherInstanceComesUpOverTheOpenOne	NIGHTLY	7.1	alarm/reminder flow
 AvibeTests	DirectPathAppTests	testAnInFrontDeliveryLeasesNothingItCannotShow	NIGHTLY	6.4	open/recovery flow the owner meets in an RC
 AvibeTests	DirectPathAppTests	testAnInstanceListedOfflineKeepsOnlyACachedPageThatKeepsItsShell	NIGHTLY	86.6	open/recovery flow the owner meets in an RC
 AvibeTests	DirectPathAppTests	testAnOpenReplacedWhileItsRouteWasPreparedNeverShowsItsBrowser	NIGHTLY	5.4	direct-path behaviour/timing
@@ -892,7 +892,6 @@ AvibeTests	HealthSyncTests	testApprovedHeartExpansionUsesExistingTerminalManifes
 AvibeTests	HealthSyncTests	testAuthenticatedEventRestartsPausedObserversOnlyOnce	GATING	0.0	restored to gate (4-shard review P1): credential/upload boundary by name
 AvibeTests	HealthSyncTests	testAuthenticationFinishesAStalledRestorationOnlyWhileItIsUnconverged	NIGHTLY	0.3	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testAuthenticationWaitsForActiveConsentAndCannotReviveCleanup	NIGHTLY	0.0	Health flow the owner walks in an RC
-AvibeTests	HealthSyncTests	testBackgroundWakeSecureConnectionFailureNeverRaisesNotice	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testBackgroundingOrCancellationStopsTheRetry	NIGHTLY	0.4	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testBeforeTheGrantIsKnownAStampedOutboxIsKept	NIGHTLY	0.0	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testBootstrapRevalidatesAlreadyLoadedIdentityWhileEarlierResumeIsSuspended	NIGHTLY	0.0	Health flow the owner walks in an RC
@@ -931,7 +930,6 @@ AvibeTests	HealthSyncTests	testFailedLogoutCleanupCannotRestoreEvenForTheSameAcc
 AvibeTests	HealthSyncTests	testFailedSetupCleanupRetriesAfterRelaunch	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testFirstConnectionOffersOptionalHelpOnlyForACompleteEmptyStepWindow	NIGHTLY	0.6	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testForegroundRestorationPollsDespiteTheManifestAndRetriesAFailedManifest	NIGHTLY	6.1	Health flow the owner walks in an RC
-AvibeTests	HealthSyncTests	testForegroundSecureConnectionRetriesNeverRaiseNoticeAndStillRetry	NIGHTLY	5.5	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testGrantRetiredDropsTheEntryAndReadsAgain	NIGHTLY	0.2	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testHealthAuthorizationWaitsForTheActualConsentSheetDismissal	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testHealthClaimArgsAreExactlyTheContractsAndTheNameNeverFailsThem	NIGHTLY	0.1	Health flow the owner walks in an RC
@@ -971,6 +969,7 @@ AvibeTests	HealthSyncTests	testPresentedConsentHostDismissesBeforeAuthorizingHea
 AvibeTests	HealthSyncTests	testPreviouslyDeterminedAuthorizationCanConnectWithEmptyReadResults	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testProtectedStartupWaitsForUnlockedAuthoritativeAccountBeforeBindingComparison	GATING	0.0	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testReadableCorruptStateClearsCapturedCredentialWithoutQuerying	GATING	0.0	credential/upload boundary by name
+AvibeTests	HealthSyncTests	testRealUploadDelegateFinishesSystemEventsAfterLocalAckWithoutWaitingForNetwork	NIGHTLY	1.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testReconcileAfterAdoptionDiscardsTheLegacyOutboxAndSendsOneFreshWindow	GATING	0.0	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testReconnectingReplacesADelistedDeviceWithoutRevokingItAtItsOldOrigin	GATING	0.1	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testRepeatedClaimsUseTheDurableResultWithoutQueryingAgain	NIGHTLY	0.1	Health flow the owner walks in an RC
@@ -978,7 +977,6 @@ AvibeTests	HealthSyncTests	testRestartReconcilesAnApprovedExpansionAfterItsManif
 AvibeTests	HealthSyncTests	testRestoreQueriesAnInterruptedReservationAndWaitsForTheNewPayloadAck	NIGHTLY	0.0	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testRestoreReplaysDurablePayloadWithoutRequeryAndConsumesItsAck	NIGHTLY	0.0	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testResumeDoesNotCleanActiveProvisionalConnect	NIGHTLY	0.1	Health flow the owner walks in an RC
-AvibeTests	HealthSyncTests	testRetiredBackgroundCompletionCannotAcknowledgeAQueuedUpload	NIGHTLY	0.1	The retired background transport cannot acknowledge a durable Health entry.
 AvibeTests	HealthSyncTests	testRevokedSuspendedPausedOrBackgroundContinuationsSendNothingFurther	GATING	6.8	credential/upload boundary by name
 AvibeTests	HealthSyncTests	testRollbackWithAHeldSystemCallbackReturnsFailureAndKeepsCleanupPending	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testSequenceAndOutboxSurviveReopenAndAreExcludedFromBackup	NIGHTLY	0.0	Health flow the owner walks in an RC
@@ -1017,7 +1015,6 @@ AvibeTests	HealthSyncTests	testUnknownAccountNeverRestoresAndLaterAccountWithout
 AvibeTests	HealthSyncTests	testUnreadableStorageWithoutCleanupIntentIsRetained	NIGHTLY	0.0	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testUnreturnedConsentDismissalFailsWithoutClaimingUserDeclined	NIGHTLY	0.1	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testUploadsCarryTheirGrantAndOnlyAMatchingAckClearsThem	NIGHTLY	0.1	Health flow the owner walks in an RC
-AvibeTests	HealthSyncTests	testUserInitiatedConnectSecureConnectionFailureRaisesNoticeOnce	NIGHTLY	0.5	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testWhileTheReleaseSwitchIsOffAnOfferChangesNothing	NIGHTLY	0.2	Health flow the owner walks in an RC
 AvibeTests	HealthSyncTests	testWithoutAUsablePageApprovalNothingIsSentAndNoDeviceStays	NIGHTLY	0.0	Health flow the owner walks in an RC
 AvibeTests	InstanceSessionCopyTests	testAClientTakesTheSessionOfASignInMadeSinceItWasCopied	NIGHTLY	9.0	voice-capture client takes a later sign-in on its next request (401 retry); functional and visible as a sign-in prompt; the cookie-scope boundary is in the class defaults

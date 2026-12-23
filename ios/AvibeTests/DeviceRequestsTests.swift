@@ -1240,13 +1240,10 @@ final class DeviceRequestsTests: XCTestCase {
     /// nothing back; the link's floor (503) holds the next upload until it
     /// passes; a signed-out account sends nothing.
     /// With the tunnel forbidden and no direct path (the route unavailable),
-    /// nothing is sent: the poll and a Health upload wait without escalating
-    /// a network failure backoff, and
+    /// nothing is sent: the poll and a Health upload back off and wait, and
     /// nothing goes out another way.
     func testAnUnavailableRouteSendsNothingAndWaits() async throws {
         route = .unavailable
-        var routeChecks = 0
-        onRoute = { routeChecks += 1 }
         let loop = makeLoop()
         loop.refresh()
         let body: [String: Any] = ["device_seq": 1]
@@ -1255,15 +1252,9 @@ final class DeviceRequestsTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(200))
         XCTAssertTrue(channel.requests.isEmpty, "\(channel.requests.map(\.path))")
         XCTAssertTrue(loop.isPolling, "it waits")
-        // Several waits for local route preparation must not accumulate the
-        // exponential delay reserved for failed network exchanges.
-        for _ in 0..<4 {
-            let previousChecks = routeChecks
-            clock = clock.addingTimeInterval(1)
-            try await eventually { routeChecks > previousChecks }
-        }
+        // The route comes back: after the floor the poll goes on.
         route = .normal
-        clock = clock.addingTimeInterval(1)
+        clock = clock.addingTimeInterval(61)
         try await eventually { self.channel.requests.contains { $0.path == .claim } }
     }
 
