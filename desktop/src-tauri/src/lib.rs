@@ -1945,7 +1945,6 @@ fn spawn_owned_bootstrap(app: AppHandle, trigger: BootstrapTrigger) {
         #[cfg(not(target_os = "macos"))]
         let status = host.bootstrap(&sink, trigger).await;
         if status.phase == BootstrapPhase::Ready {
-            updater::on_bootstrap_ready(&app);
             open_workbench(&app, &status, activity);
         } else {
             updater::on_bootstrap_failed(&app);
@@ -2067,6 +2066,7 @@ fn complete_workbench_handoff(
 /// Hands the window to the Workbench. Reached only from a `Ready` status, so the
 /// Runtime has already proved both UI and Controller readiness at this origin.
 fn open_workbench(app: &AppHandle, ready: &BootstrapStatus, activity: Arc<AtomicU8>) {
+    updater::on_bootstrap_ready(app);
     let client_enabled = instance_client::enabled(app);
     let _client_navigation = instance_client::bootstrap_navigation(app);
     if client_enabled && _client_navigation.is_none() {
