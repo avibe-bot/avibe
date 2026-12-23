@@ -805,6 +805,10 @@ def maybe_notify_inbox_message(message: dict[str, Any] | None, inbox_row: dict[s
     Called after the message row and inbox row exist in the same durable write
     path. Sending happens on a background thread with its own SQLite connection
     so a slow push service never blocks message persistence or SSE fan-out.
+
+    True means handed over. False is final ineligibility, not a retry hint:
+    the quota drain closes its debt on either return. Transient failures must
+    raise so that the caller can keep the hand-over pending.
     """
 
     if not message or not inbox_row:

@@ -1938,8 +1938,13 @@ def _insert_message(
     # A continuation needs a real accepted input for execution, but it isn't
     # visible progress. Keep the display translation separate from model text.
     if message_id.startswith("~quota_") and is_quota_row(members[0]):
-        # Private until progress: agent_initiated is indexed as Inbox activity.
-        values.update(type="quota_trial", content_text=None)
+        # A released input kind is required by Vibey's unconsumed-input
+        # index and by older transcript readers after downgrade. Keep only
+        # its display order behind the anchor until there is real progress.
+        from storage import quota_episode
+
+        values.update(type="agent_initiated", content_text=None,
+                      delivered_at=quota_episode.trial_order(conn, snapshot["session_id"]) or normalized_accepted_at)
     if existing is None:
         conn.execute(messages.insert().values(**values))
         stamp_message(conn, snapshot["session_id"], message_id)

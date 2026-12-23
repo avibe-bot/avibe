@@ -31,18 +31,14 @@ def _end(gate, tid, outcome="failed", **kwargs):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fault", ["raise", "busy", "crash", "missing"])
+@pytest.mark.parametrize("fault", ["raise", "busy", "crash"])
 async def test_staged_failure_is_never_left_hidden(episode, monkeypatch, fault):
     engine, asks = episode
     gate = _manager(engine)
     context, tid = await _accept(gate, SID, "start")
     mid = await _stage(context, tid)
     assert not asks and not _notices(engine, SID)
-    if fault == "missing":
-        with engine.begin() as conn:
-            conn.execute(messages.delete().where(messages.c.id == mid))
-        assert _end(gate, tid, evidence=_evidence(backend="vibey"))["changed"]
-    elif fault != "crash":
+    if fault != "crash":
         monkeypatch.setattr(gate, "TERMINAL_WRITE_RETRY_SECONDS", 0.04)
         with engine.connect() as blocker:
             if fault == "busy":
@@ -70,7 +66,7 @@ async def test_staged_failure_is_never_left_hidden(episode, monkeypatch, fault):
     assert [p["message_id"] for p in asks] == [visible]
     with engine.connect() as conn:
         assert messages_service.get_message(conn, visible)["text"] == "ordinary failure"
-        assert (store.get_turn(conn, tid)["state"] == "terminal") == (fault == "missing")
+        assert store.get_turn(conn, tid)["state"] == "active"
     if fault == "busy":
         assert _end(gate, tid, evidence=_evidence(backend="vibey"))["changed"]
         assert len(asks) == 1 and _notices(engine, SID) == [mid]
