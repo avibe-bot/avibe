@@ -4674,11 +4674,11 @@ mod tests {
                 queue.workbench_listener_ready(source.clone());
             }
             assert!(queue.resume_ready_workbench());
-            let retry = queue
-                .begin_guard(intent, source.url.clone(), false)
-                .unwrap();
+            let retry = queue.begin_guard(intent, source.url.clone(), false).unwrap();
             assert_ne!(retry.token(), attempt.token());
-            assert!(queue.guard_authority(&attempt.token(), "account", 4, &receiver).is_none());
+            assert!(queue
+                .guard_authority(&attempt.token(), "account", 4, &receiver)
+                .is_none());
             for _ in 0..3 {
                 queue.workbench_listener_ready(source.clone());
                 queue.guard_result(&attempt, "\"unconsumed\"");
