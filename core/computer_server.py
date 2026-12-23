@@ -1099,14 +1099,18 @@ def _remove_legacy_lease_files(directory: Path) -> None:
 
 
 def _has_non_finite_number(value: Any) -> bool:
-    if isinstance(value, bool):
-        return False
-    if isinstance(value, float):
-        return not math.isfinite(value)
-    if isinstance(value, Mapping):
-        return any(_has_non_finite_number(item) for item in value.values())
-    if isinstance(value, list):
-        return any(_has_non_finite_number(item) for item in value)
+    stack = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, bool):
+            continue
+        if isinstance(current, float):
+            if not math.isfinite(current):
+                return True
+        elif isinstance(current, Mapping):
+            stack.extend(current.values())
+        elif isinstance(current, list):
+            stack.extend(current)
     return False
 
 

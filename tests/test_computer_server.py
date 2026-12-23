@@ -793,6 +793,39 @@ async def test_desktop_input_rejects_non_finite_coordinates_before_dispatch(
 
 
 @pytest.mark.asyncio
+async def test_desktop_input_rejects_deeply_nested_non_finite_action_without_recursion_error(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr(computer_server, "desktop_control_enabled", lambda: True)
+    state_path, _ = _state(
+        tmp_path, snapshot_source=Path("desktop/cua-driver/desktop-control/tools-v0.31.0.json")
+    )
+
+    def unexpected_driver_lookup():
+        pytest.fail("deeply nested non-finite desktop input attempted to look up the driver")
+
+    nested: Any = float("inf")
+    for _ in range(1500):
+        nested = [nested]
+
+    server = ComputerUseServer(
+        state_path=state_path,
+        status_reader=unexpected_driver_lookup,
+    )
+    refused = await server.call_tool(
+        "avibe_desktop_input",
+        {"session": "ses-owner", "frame_id": "frame-1", "action": {"kind": "drag", "extra": nested}},
+        handle_descriptor=None,
+    )
+    assert refused["isError"] is True
+    assert refused["structuredContent"] == {
+        "code": "invalid_arguments",
+        "dispatched": False,
+        "params": {},
+    }
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("snapshot_source, windows, count", [
     (Path("tests/fixtures/computer_use/released-tools-v0.31.0-28.json"), False, 28),
     (Path("tests/fixtures/computer_use/released-tools-v0.31.0-29.json"), False, 29),
