@@ -1213,8 +1213,10 @@ class WindowsInstallerProgressAndInterruptTests(_InstallerProgressSharedMixin, u
             self.assertTrue(result["ctrl_c_ok"], f"GenerateConsoleCtrlEvent failed ({result['ctrl_c_err']}):\n{output}")
             self.assertFalse(result["timed_out"], f"Installer hung after Ctrl+C at {moment}:\n{output}")
             if script_block:
-                # Script-block / iex mode must NOT call Environment.Exit(130) (which would close a user's shell).
-                self.assertEqual(result["returncode"], 0, output)
+                # Script-block / iex mode must NOT call Environment.Exit(130) (which would close a user's shell);
+                # PowerShell 5.1 exits -Command with 1 (pwsh with 0) after PipelineStoppedException cleanup.
+                self.assertNotEqual(result["returncode"], 130, output)
+                self.assertIn(result["returncode"], (0, 1), output)
             else:
                 self.assertEqual(result["returncode"], 130, output)
             self.assertEqual(survivors, [], f"Orphan child process(es) left after Ctrl+C at {moment}: {survivors}")

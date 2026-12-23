@@ -579,8 +579,12 @@ function Get-UvProgressWatchPaths {
         return $script:UvWatchCachePaths
     }
     $cacheDir = try {
-        $out = (& uv cache dir 2>$null | Select-Object -First 1)
-        if ($LASTEXITCODE -eq 0 -and $out) { $out.Trim() } else { $null }
+        $lines = @(& uv cache dir 2>$null)
+        if ($LASTEXITCODE -eq 0 -and $lines.Count -gt 0 -and "$($lines[0])".Trim()) {
+            "$($lines[0])".Trim()
+        } else {
+            $null
+        }
     } catch { $null }
     if (-not $cacheDir) {
         $cacheDir = if ($env:UV_CACHE_DIR) {
@@ -592,8 +596,12 @@ function Get-UvProgressWatchPaths {
         }
     }
     $pythonDir = try {
-        $out = (& uv python dir 2>$null | Select-Object -First 1)
-        if ($LASTEXITCODE -eq 0 -and $out) { $out.Trim() } else { $null }
+        $lines = @(& uv python dir 2>$null)
+        if ($LASTEXITCODE -eq 0 -and $lines.Count -gt 0 -and "$($lines[0])".Trim()) {
+            "$($lines[0])".Trim()
+        } else {
+            $null
+        }
     } catch { $null }
     if (-not $pythonDir) {
         $pythonDir = if ($env:UV_PYTHON_INSTALL_DIR) {
@@ -791,11 +799,12 @@ function Invoke-MonitoredNativeCommand {
         }
 
         if ($watchEnabled) {
-            $baseStart = $stopwatch.Elapsed.TotalSeconds
+            $baseWalkSec = 0.0
             if ($WatchUvCache -and -not $script:UvWatchCacheDisabled) {
-                $cachePaths = Get-UvProgressWatchPaths
+                $cachePaths = @(Get-UvProgressWatchPaths)
                 if (-not $script:UvWatchCacheDisabled -and $cachePaths.Count -gt 0) {
                     $cacheInit = Measure-DirectoryBytes -Paths $cachePaths -BudgetMs 5000
+                    $baseWalkSec = $cacheInit.ElapsedMs / 1000.0
                     if ($cacheInit.TimedOut) {
                         $script:UvWatchCacheDisabled = $true
                     } else {
@@ -803,10 +812,9 @@ function Invoke-MonitoredNativeCommand {
                     }
                 }
             }
-            $baseElapsed = $stopwatch.Elapsed.TotalSeconds - $baseStart
             $lastPollSec = $stopwatch.Elapsed.TotalSeconds
             $lastProgressSec = $lastPollSec
-            $nextPollDelaySec = [Math]::Max($pollIntervalSec, $baseElapsed * 10.0)
+            $nextPollDelaySec = [Math]::Max($pollIntervalSec, $baseWalkSec * 10.0)
         }
 
         while (-not $proc.HasExited) {
