@@ -875,7 +875,11 @@ def _message_still_unread(conn: Any, message_id: str | None) -> bool:
     metadata = _parse_metadata(row[2])
     # A row that counts as unread is gated on it, like the Inbox counts it: a catalog unread
     # type, or a new workspace notice (messages_service.unread_message_predicates).
+    from storage.quota_episode import UNREAD
+
     gated = row[0] in _UNREAD_GATED_TYPES or (
+        row[0] == "notify" and metadata.get(UNREAD) is True
+    ) or (
         row[0] == "notify"
         and row[3] == WORKSPACE_NOTICE_SESSION_ID
         and metadata.get(WORKSPACE_NOTICE_UNREAD_METADATA_KEY) is True

@@ -8602,6 +8602,13 @@ class SessionTurnManager:
         if result.get("changed"):
             if result.get("retired_quota_owner"):
                 quota_notices.publish(self._sqlite_engine(), result["retired_quota_owner"])
+            if result.get("quota_effect"):
+                from storage import quota_episode
+
+                try:
+                    quota_episode.publish(self._sqlite_engine(), owner_session_id, result["quota_effect"])
+                except Exception:
+                    logger.warning("Could not publish quota receipt for Turn=%s", turn_id)
             if result.get("quota_owner"):
                 quota_notices.publish(self._sqlite_engine(), result["quota_owner"], joined=True)
                 quota.try_wake(self.controller, turn_id=turn_id)
@@ -9231,6 +9238,7 @@ class SessionTurnManager:
                         "unknown_start_exhausted": unknown_start_exhausted,
                         "browser_wait_prompt": browser_wait_prompt,
                         **({"retired_quota_owner": retired_quota_owner} if retired_quota_owner else {}),
+                        **({"quota_effect": settled["quota_effect"]} if settled.get("quota_effect") else {}),
                         **({"quota_owner": settled["quota_owner"]} if settled.get("quota_owner") else {}),
                     }
                     terminal_run_ids = (
@@ -10615,6 +10623,8 @@ class SessionTurnManager:
 
         if delivery_id.startswith("~quota_"):
             quota_notices.publish(self._sqlite_engine(), delivery_id)
+            # Acceptance creates a model input. Only actual progress publishes its label.
+            return
         try:
             with self._sqlite_engine().connect() as conn:
                 row = messages_service.get_message(conn, delivery_id)

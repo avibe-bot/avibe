@@ -49,7 +49,7 @@ def project(conn: Connection, row: Row, metadata: Row, content: Row) -> str | No
     if not projected:
         return None
     message_id, text, field = projected
-    if field["cut_turn_id"] != turn_id or row["id"] != message_id:
+    if row["id"] != message_id:
         return None
     content.update(quota_continuation=field, text=text)
     return text
@@ -79,7 +79,7 @@ def _projection(conn: Connection, sid: str) -> tuple[str, str, Row] | None:
     if not linked:
         return None
     turn, cut = linked
-    ids = _notice_ids(conn, turn)
+    ids = [cut["notice_id"]] if cut.get("notice_id") else _notice_ids(conn, turn)
     if not ids:
         return None
     field = {"id": owner["id"], "state": "pending", "cut_turn_id": turn["id"],
@@ -134,7 +134,8 @@ def publish(engine: Engine, delivery_id: str, *, joined: bool = False, retired_o
                 turn = deliveries.get_turn(conn, cut["cut_turn_id"])
                 if not turn or turn["session_id"] != sid:
                     continue
-                ids = _notice_ids(conn, turn)
+                ending = deliveries._json_object(turn["terminal_evidence_json"]).get("ending") or {}
+                ids = [ending["notice_id"]] if ending.get("notice_id") else _notice_ids(conn, turn)
                 if ids and (row := messages_service.get_message(conn, ids[0], session_id=sid)):
                     bus.publish("message.updated", row)
             if not joined and (inbox := messages_service.get_inbox_session(conn, sid)):

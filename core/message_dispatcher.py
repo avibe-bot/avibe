@@ -3261,6 +3261,7 @@ class ConsolidatedMessageDispatcher:
                             quota_evidence["quota_cut"] = {
                                 **asdict(cut), "reset_at": cut.reset_at and cut.reset_at.isoformat(),
                                 "notice_language": _controller_language(self.controller),
+                                **({"held_bot_ending": True} if output_semantics.metadata.get("held_bot_ending") is True else {}),
                             }
                 except Exception:
                     logger.warning("Quota evidence unavailable for Turn=%s", turn_id)
@@ -3819,6 +3820,17 @@ class ConsolidatedMessageDispatcher:
             # Mirror accepted IM sends and always try to save Web notifications.
             if persists_without_delivery or message_id is not None:
                 persist_errors: list[BaseException] = []
+                stage = False
+                if (target_context.platform == "avibe" and decision.web_push
+                        and (output_metadata or {}).get("event") == "backend_failure"):
+                    spec = context.platform_specific or {}
+                    registry = getattr(getattr(self.controller, "model_hub_turn_gateway", None), "correlation", None)
+                    try:
+                        if registry and spec.get("turn_token"):
+                            cut = registry.quota_cut_facts(spec["turn_token"], backend=spec.get("agent_backend"))
+                            stage = cut is not None and cut.cause == "quota_exhausted"
+                    except Exception:
+                        logger.warning("Quota notice evidence unavailable for Turn=%s", spec.get("turn_token"))
                 persisted_notify = await persist_agent_message(
                     target_context,
                     "notify",
@@ -3828,6 +3840,7 @@ class ConsolidatedMessageDispatcher:
                     error_sink=persist_errors,
                     citations=citations,
                     presentation=decision,
+                    **({"stage_quota": True} if stage else {}),
                 )
                 if delivery is not None:
                     delivery.persisted_row = persisted_notify
@@ -3836,6 +3849,8 @@ class ConsolidatedMessageDispatcher:
                             "Web notification returned without a persisted receipt"
                         )
                         delivery.error_stage = STAGE_PERSIST
+                if persisted_notify and persisted_notify.get("quota_staged"):
+                    return message_id
             # Keep the original stream identity independent of the receipt.
             try:
                 await _stream_chunk(

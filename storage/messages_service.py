@@ -1245,7 +1245,11 @@ def _message_write_metadata(
     author: str,
     message_type: str,
 ) -> dict[str, Any]:
+    from storage.quota_episode import UNREAD
+
     row_metadata = dict(metadata or {})
+    # Only the winning Turn writer may mark a first Bot quota ending.
+    row_metadata.pop(UNREAD, None)
     if (
         session_id == WORKSPACE_NOTICE_SESSION_ID
         and author == "agent"
@@ -1964,6 +1968,15 @@ def _workspace_notice_unread_predicate() -> Any | None:
     )
 
 
+def _bot_ending_predicate():
+    from storage.quota_episode import UNREAD
+
+    # Pin the unread index by Bot Session before inspecting the private marker.
+    return and_(messages.c.type == NOTIFY_TYPE, messages.c.author == "agent", messages.c.read_at.is_(None),
+                current_bot_session_predicate(messages.c.session_id),
+                func.json_extract(messages.c.metadata_json, f"$.{UNREAD}") == 1)
+
+
 def unread_message_predicates() -> tuple[Any, ...]:
     """Disjoint branches of the shared unread predicate, for indexed probes.
 
@@ -1975,7 +1988,7 @@ def unread_message_predicates() -> tuple[Any, ...]:
     workspace = _workspace_notice_unread_predicate()
     if workspace is None:
         return catalog
-    return (*catalog, workspace)
+    return (*catalog, workspace, _bot_ending_predicate())
 
 
 def _unread_platform_filter(platform: str | None):
@@ -2160,6 +2173,14 @@ def unread_summary(
         for predicate in _unread_catalog_predicates()
     ]
     workspace_predicate = _workspace_notice_unread_predicate()
+    if workspace_predicate is not None:
+        arms.append(
+            select(literal(0).label("is_catalog"), literal(None).label("scope_id"),
+                   messages.c.session_id.label("session_id"), func.count().label("cnt"))
+            .where(_unread_platform_filter(platform), _bot_ending_predicate(), *hidden_filters)
+            .group_by(messages.c.platform, messages.c.session_id)
+            .having(_session_not_excluded())
+        )
     if workspace_predicate is not None and WORKSPACE_NOTICE_SESSION_ID not in hidden_set:
         arms.append(
             select(

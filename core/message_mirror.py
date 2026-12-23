@@ -662,6 +662,7 @@ def _persist_agent_message_attempt(
     final_reply: bool = False,
     has_files: bool = False,
     has_secrets: bool = False,
+    stage_quota: bool = False,
 ) -> Optional[_MirrorCommit]:
     """Persist one agent output into the workbench ``messages`` store.
 
@@ -1028,6 +1029,16 @@ def _persist_agent_message_attempt(
                 # the browser without a refetch. avibe-only: the workbench inbox is
                 # scoped to avibe sessions (IM rows persist but aren't shown there).
                 if appended_row is not None and context.platform == "avibe" and session_id and not suppress_delivery:
+                    if stage_quota:
+                        from storage import quota_episode
+
+                        effect = quota_episode.try_stage(conn, appended_row)
+                        if effect is not None:
+                            def after_quota_commit():
+                                if effect:
+                                    quota_episode.publish(engine, session_id, effect)
+
+                            return _MirrorCommit({**appended_row, "quota_staged": True}, after_quota_commit)
                     inbox_row = messages_service.get_inbox_session(conn, session_id)
             # Both branches rejoin here: a chat row and a tool-call trace event are
             # equally proof the agent is working, and the session list ranked on

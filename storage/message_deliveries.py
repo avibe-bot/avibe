@@ -1923,6 +1923,10 @@ def _insert_message(
         "delivered_at": normalized_accepted_at,
         "read_at": snapshot.get("read_at"),
     }
+    # A continuation needs a real accepted input for execution, but it isn't
+    # visible progress. Keep the display translation separate from model text.
+    if message_id.startswith("~quota_") and is_quota_row(members[0]):
+        values.update(type="agent_initiated", content_text=None)
     if existing is None:
         conn.execute(messages.insert().values(**values))
         stamp_message(conn, snapshot["session_id"], message_id)
@@ -2583,6 +2587,12 @@ def terminalize_turn(
                 restart_cut=restart_cut, cancelled=cancelled,
             )
         carried = carry_accepted_inputs(conn, settled, accepted_inputs, quota_owned=bool(quota_owner))
+        if quota_owner or outcome == "completed" or "quota_notice" in (turn.get("terminal_evidence_json") or ""):
+            from storage import quota_episode
+
+            effect = quota_episode.finish(conn, turn, settled, accepted_inputs, quota_owner)
+            if effect:
+                carried["quota_effect"] = effect
         if quota_owner:
             carried["quota_owner"] = quota_owner
     return {"changed": settled is not None, "turn": settled or turn, "browser_parked": browser_parked, **carried}
@@ -3959,6 +3969,10 @@ def retire_for_run_cancellation(
         inline_return=inline_return,
         stopped_by=stopped_by,
     ):
+        if delivery and is_quota_row(delivery):
+            from storage import quota_episode
+
+            quota_episode.clear(conn, session_id)
         return True
     delivery = get_delivery(conn, delivery_id)
     if (
@@ -4048,6 +4062,9 @@ def retire_for_archive(conn: Connection, session_id: str) -> dict[str, Any]:
             .where(message_deliveries.c.state.in_(RUN_CANCEL_RETIRE_STATES))
         ).mappings()
     ]
+    from storage import quota_episode
+
+    quota_episode.clear(conn, session_id)
     retired = 0
     retired_delivery_ids: list[str] = []
     # The leader retires its own members; do not let SQLite's scan order
