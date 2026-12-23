@@ -1419,12 +1419,12 @@ fn stop_runtime(app: AppHandle, quit: bool) {
 }
 
 fn toggle_start_at_login(app: &AppHandle) {
-    migration::clear_pending_desktop_autostart_for_current_home(app);
-    let requested = app
-        .autolaunch()
-        .is_enabled()
-        .map(|enabled| !enabled)
-        .map_err(|error| error.to_string());
+    let requested = migration::clear_pending_desktop_autostart_for_current_home(app).and_then(|()| {
+        app.autolaunch()
+            .is_enabled()
+            .map(|enabled| !enabled)
+            .map_err(|error| error.to_string())
+    });
     set_start_at_login(app, requested);
 }
 

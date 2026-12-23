@@ -285,23 +285,29 @@ fn reconcile_pending_desktop_autostart(
     Some(outcome)
 }
 
-fn clear_pending_desktop_autostart_if_waiting(store: &MigrationStore, home: &Path) -> bool {
+fn clear_pending_desktop_autostart_if_waiting(store: &MigrationStore, home: &Path) -> Result<(), String> {
     if !store.has_pending_desktop_autostart(home) {
-        return false;
+        return Ok(());
     }
-    store.clear_desktop_autostart_pending(home)
+    if store.clear_desktop_autostart_pending(home) {
+        Ok(())
+    } else {
+        Err("desktop_autostart_clear_failed".to_owned())
+    }
 }
 
 /// Settles any waiting take-over Start at Login mark when the user clicks the
 /// tray toggle, so a later launch from an installed path never overrules their
-/// manual choice. Read-only when no mark is waiting.
-pub(crate) fn clear_pending_desktop_autostart_for_current_home(app: &AppHandle) {
+/// manual choice. Read-only (`Ok(())`) when no mark is waiting; fails closed if
+/// a waiting mark cannot be cleared.
+pub(crate) fn clear_pending_desktop_autostart_for_current_home(app: &AppHandle) -> Result<(), String> {
     let Some(home) = current_avibe_home() else {
-        return;
+        return Ok(());
     };
-    if let Some(controller) = app.try_state::<MigrationController>() {
-        let _ = clear_pending_desktop_autostart_if_waiting(&controller.store, &home);
-    }
+    let Some(controller) = app.try_state::<MigrationController>() else {
+        return Ok(());
+    };
+    clear_pending_desktop_autostart_if_waiting(&controller.store, &home)
 }
 
 fn complete_pending_desktop_autostart(app: &AppHandle, home: &Path) {
@@ -1160,7 +1166,7 @@ mod tests {
         // F3: a manual tray toggle while a mark is waiting settles the mark so a later
         // launch from /Applications does not overrule the user's choice.
         assert!(store.record_completed(&home_manual, launcher.clone(), None, true));
-        assert!(clear_pending_desktop_autostart_if_waiting(&store, &home_manual));
+        assert_eq!(clear_pending_desktop_autostart_if_waiting(&store, &home_manual), Ok(()));
         assert!(!store.has_pending_desktop_autostart(&home_manual));
         let manual_calls = AtomicUsize::new(0);
         assert_eq!(
@@ -1173,7 +1179,10 @@ mod tests {
         assert_eq!(manual_calls.load(Ordering::SeqCst), 0);
         let fresh_store_path = dir.path().join("fresh-store.json");
         let fresh_store = MigrationStore::new(fresh_store_path.clone());
-        assert!(!clear_pending_desktop_autostart_if_waiting(&fresh_store, &home_fresh));
+        assert_eq!(
+            clear_pending_desktop_autostart_if_waiting(&fresh_store, &home_fresh),
+            Ok(())
+        );
         assert!(!fresh_store_path.exists());
 
         // OS refusal keeps take-over completed, clears pending so it never loops, and logs refusal.
@@ -1207,12 +1216,14 @@ mod tests {
             fail_clear_calls.fetch_add(1, Ordering::SeqCst);
             true
         });
+        let manual_clear_failed = clear_pending_desktop_autostart_if_waiting(&locked_store, &home_refused);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o755)).expect("rw dir");
         }
         #[cfg(windows)]
+        #[allow(clippy::permissions_set_readonly_false)]
         {
             let mut perms = std::fs::metadata(&locked_store_path).expect("meta").permissions();
             perms.set_readonly(false);
@@ -1220,6 +1231,7 @@ mod tests {
         }
         assert_eq!(clear_failed, Some(StartAtLoginHandoffOutcome::ClearFailed));
         assert_eq!(fail_clear_calls.load(Ordering::SeqCst), 0);
+        assert!(manual_clear_failed.is_err());
 
         let log_text = std::fs::read_to_string(&log_path).expect("bootstrap log");
         assert!(log_text.contains("outcome=\"skipped_ephemeral_path\""));
