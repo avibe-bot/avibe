@@ -139,7 +139,8 @@ async def test_five_trials_share_one_alert_and_show_only_real_progress(episode, 
 
 
 @pytest.mark.asyncio
-async def test_person_gets_a_visible_answer_but_only_normal_completion_rearms(episode):
+@pytest.mark.parametrize("stop_wait", [False, True])
+async def test_person_gets_a_visible_answer_but_only_normal_completion_rearms(episode, stop_wait):
     engine, asks = episode
     gate = _manager(engine)
     sid = "ses_main"
@@ -152,6 +153,13 @@ async def test_person_gets_a_visible_answer_but_only_normal_completion_rearms(ep
             assert [r["id"] for r in rows if r["content"].get("quota_continuation")] == [rows[-1]["id"]]
             assert messages_service.session_unread_summary(conn, sid)["unread_count"] == 1 - step
             messages_service.mark_session_read(conn, sid)
+        if stop_wait and not step:
+            assert (await gate.cancel(sid, person_stop=True))["ok"]
+            with engine.connect() as conn:
+                assert not quota.pending(conn, sid)
+                ending = messages_service.get_message(conn, rows[-1]["id"])
+                assert ending["type"] == "notify" and "quota_continuation" not in ending["content"]
+            assert len(asks) == 1
     assert len(asks) == 1
     # Success on a replacement model belongs to this Session, not the old route.
     with engine.begin() as conn:
