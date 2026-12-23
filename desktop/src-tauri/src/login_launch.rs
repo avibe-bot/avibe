@@ -526,52 +526,54 @@ mod tests {
 
     #[test]
     fn macos_relaunch_sync_pairs_disable_and_enable_calls_strictly_with_switch_changes() {
+        use std::cell::{Cell, RefCell};
+
         let sync = MacosRelaunchSync::default();
-        let mut count: i32 = 0;
-        let mut events: Vec<&'static str> = Vec::new();
-        let mut apply = |enabled: bool| {
+        let count = Cell::new(0i32);
+        let events = RefCell::new(Vec::<&'static str>::new());
+        let apply = |enabled: bool| {
             sync.set_desired(enabled);
             sync.apply_on_main(
                 || {
-                    count += 1;
-                    events.push("disable");
+                    count.set(count.get() + 1);
+                    events.borrow_mut().push("disable");
                 },
                 || {
-                    count -= 1;
-                    events.push("enable");
+                    count.set(count.get() - 1);
+                    events.borrow_mut().push("enable");
                 },
             );
         };
 
         // Start with Start at Login OFF: macOS default stays untouched (0 calls).
         apply(false);
-        assert_eq!(count, 0);
-        assert!(events.is_empty());
+        assert_eq!(count.get(), 0);
+        assert!(events.borrow().is_empty());
 
         // Failed enable (displayed stays false): still 0 calls.
         apply(false);
-        assert_eq!(count, 0);
-        assert!(events.is_empty());
+        assert_eq!(count.get(), 0);
+        assert!(events.borrow().is_empty());
 
         // Switched ON (e.g. tray toggle or take-over hand-over): exactly 1 disable call.
         apply(true);
-        assert_eq!(count, 1);
-        assert_eq!(events, vec!["disable"]);
+        assert_eq!(count.get(), 1);
+        assert_eq!(*events.borrow(), vec!["disable"]);
 
         // Repeated ON (e.g. redundant sync or restore already ON): no second disable call.
         apply(true);
-        assert_eq!(count, 1);
-        assert_eq!(events, vec!["disable"]);
+        assert_eq!(count.get(), 1);
+        assert_eq!(*events.borrow(), vec!["disable"]);
 
         // Switched OFF: exactly 1 enable call restores AppKit counter to 0.
         apply(false);
-        assert_eq!(count, 0);
-        assert_eq!(events, vec!["disable", "enable"]);
+        assert_eq!(count.get(), 0);
+        assert_eq!(*events.borrow(), vec!["disable", "enable"]);
 
         // Repeated OFF: never decrements below 0.
         apply(false);
-        assert_eq!(count, 0);
-        assert_eq!(events, vec!["disable", "enable"]);
+        assert_eq!(count.get(), 0);
+        assert_eq!(*events.borrow(), vec!["disable", "enable"]);
 
         // Out-of-order cross-thread race: off-main sets ON, main-thread toggle sets OFF
         // before the queued main-thread apply runs -> final state converges to 0 without overshoot.
@@ -579,23 +581,26 @@ mod tests {
         sync.set_desired(false);
         sync.apply_on_main(
             || {
-                count += 1;
-                events.push("disable");
+                count.set(count.get() + 1);
+                events.borrow_mut().push("disable");
             },
             || {
-                count -= 1;
-                events.push("enable");
+                count.set(count.get() - 1);
+                events.borrow_mut().push("enable");
             },
         );
-        assert_eq!(count, 0);
-        assert_eq!(events, vec!["disable", "enable"]);
+        assert_eq!(count.get(), 0);
+        assert_eq!(*events.borrow(), vec!["disable", "enable"]);
 
         // Start with Start at Login already ON: exactly 1 disable call at startup.
         let started_on = MacosRelaunchSync::default();
-        let mut startup_count: i32 = 0;
+        let startup_count = Cell::new(0i32);
         started_on.set_desired(true);
-        started_on.apply_on_main(|| startup_count += 1, || startup_count -= 1);
-        assert_eq!(startup_count, 1);
+        started_on.apply_on_main(
+            || startup_count.set(startup_count.get() + 1),
+            || startup_count.set(startup_count.get() - 1),
+        );
+        assert_eq!(startup_count.get(), 1);
     }
 
     #[test]
