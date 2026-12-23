@@ -295,8 +295,7 @@ class _Round:
                 self.exchange.active = None
             retry = exc.retry_after
         except custody.MailCustodyError as exc:
-            if exc.authorization_required or isinstance(exc, custody.SlotUnavailable):
-                self.exchange.active = None
+            self.exchange.active = None
             state = State.KEYCHAIN if exc.authorization_required else State.CUSTODY
         except MailError as exc:
             if exc.code == "mailbox_disabled":
@@ -749,6 +748,7 @@ class MailExchange:
         self.requires_lease = runtime.service_instance_lock_attached_to_process()
         self.state = State.OFF
         self.active: str | None = None
+        self.candidate_recheck = 0.0
         self.label = None
         self.in_hand: _InHand | None = None
         self.next_pull = self.retry_at = self.address_until = 0.0
@@ -801,7 +801,10 @@ class MailExchange:
             self.active = None
 
     def _cycle(self, submit=None, *, wake=False, deadline=None, recheck=False) -> Result | None:
-        mail_state.expire_request(self.engine)
+        if (not submit and not self.stop.is_set()
+                and (not self.requires_lease or runtime.current_process_owns_service_instance())
+                and mail_state.expire_request(self.engine)):
+            self.retry_at = 0
         round_ = _Round(self, deadline)
         job = round_.decision
         requested = job and job.phase == "asked" and job.seen != self._last_request

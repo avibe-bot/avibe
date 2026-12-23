@@ -180,8 +180,13 @@ async def test_recovery_converges_across_generated_histories(homes, owner, monke
     keys = homes.relay.keys
     shape = ("older", "whole", "missing", "damaged", "foreign")[seed % 5]
     approved = bool(seed % 2)
+    count = 0
     if approved:
-        assert _approve(homes, store) == 1
+        for _ in range(rng.randint(1, 3)):
+            assert homes.send().outcome == Outcome.ACCEPTED
+        homes.tick("Two")
+        count = _approve(homes, store)
+        assert count >= 2
     path = identity.mail_key_path()
     original = path.read_bytes()
     name = "Two"
@@ -212,8 +217,11 @@ async def test_recovery_converges_across_generated_histories(homes, owner, monke
     async def observe():
         nonlocal decision
         view, status = await owner()
-        assert status == 200, history
+        assert status == 200 and view["enabled"] == enabled, history
+        if not enabled:
+            assert view["line"] is None and not view["working"], history
         if view["seen"]:
+            assert view["line"] in ("key_gone", "letters_left") and not view["working"], history
             windows.append(view["seen"])
         if view["result"] == "unchanged" and decision:
             old, waiting = decision
@@ -257,21 +265,24 @@ async def test_recovery_converges_across_generated_histories(homes, owner, monke
                 elif action == "limit":
                     patch.setitem(homes.relay.override, "put", (429, {"error": "rate_limited"}))
                 try:
-                    homes.tick("Two", restart=True)
+                    homes.tick("Two", restart=action == "restart")
                 except Stop:
                     assert action == "cut"
         await observe()
         if enabled and readable:
-            assert len(homes.received()) + len(store.ready_holds()) == 2, history
+            assert len(homes.received()) + len(store.ready_holds()) == count + 1, history
 
     # With faults gone, give consent only for fresh offers. Do not repair the
     # file, edit the journal or manufacture an acknowledgement for the worker.
     homes.relay.losses.clear()
     await owner(enabled=True)
+    enabled = True
+    delay = 1
     for _ in range(10):
-        homes.relay.advance(120)
-        state = homes.tick("Two", restart=True)
+        homes.relay.advance(delay)
+        state = homes.tick("Two")
         view = await observe()
+        delay = 1 if view["seen"] else 960
         if view["seen"]:
             await click(view["seen"])
         elif state == State.READY and not view["working"]:
@@ -284,6 +295,6 @@ async def test_recovery_converges_across_generated_histories(homes, owner, monke
         for binding, key in conn.execute(select(models.mail_held.c.local_instance_id, models.mail_held.c.recipient_key_id)):
             assert (binding, key) == (name, saved.current.key_id), history
     if readable:
-        assert len(homes.received()) == 2, history
+        assert len(homes.received()) == count + 1, history
     if shape == "whole" and not homes.relay.retired.get(name):
         assert path.read_bytes() == original, history

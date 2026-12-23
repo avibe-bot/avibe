@@ -7,6 +7,7 @@ import os
 import random
 import threading
 from dataclasses import asdict
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -18,15 +19,17 @@ from config.v2_config import V2Config
 from core import internal_server, mail, mail_state
 from core.mail_exchange_work import ExchangeWork
 from core.mail_exchange import Outcome, State
+from core.mail_peer import Wait
 from core.mail_registration import Registration
 from core.mail_relay import Relay
 from storage import models
+from storage.db import get_cached_sqlite_engine
 from tests.mail_relay_double import RelayDouble, uid
 from tests.test_mail_checks import _answer, _cards, endpoint as endpoint
 from tests.test_mail_exchange import MailExchange, _hold_after_rotation, homes as homes
 from tests.test_mail_peer import _owner
 from tests.test_member_management_parity import management_http as management_http
-from vibe import internal_client, mail_custody as custody, mail_identity as identity
+from vibe import internal_client, mail_custody as custody, mail_identity as identity, runtime
 from vibe.authorization import instance_owner_context
 from vibe.mailbox_settings import request_mailbox
 from vibe.sse_broker import broker
@@ -81,8 +84,6 @@ async def _ask(owner):
 
 def _crash_at(pipe, now, boundary):
     """Spawn, never fork the parent's SQLite handles. No real network or helper."""
-    from storage.db import get_cached_sqlite_engine
-
     patch = pytest.MonkeyPatch()
     server = RelayDouble(patch)
     patch.setattr(mail, "_now", lambda: now)
@@ -338,7 +339,7 @@ async def test_open_limit_and_unavailable_helper_never_authorize_loss(homes, own
     before = homes.relay.keys["Two"]
     await _ask(owner)
     with monkeypatch.context() as patch:
-        patch.setattr(type(store), "open_budget", lambda self: 60)
+        patch.setattr(type(store), "open_budget", lambda self: Wait(homes.relay.now + timedelta(minutes=1)))
         homes.tick("Two")
     assert store.ready_holds() and homes.relay.keys["Two"] == before
     with monkeypatch.context() as patch:
@@ -482,6 +483,42 @@ async def test_unsafe_inputs_start_a_durable_clock_but_never_supply_consent(home
     assert homes.tick("Two", restart=True) == State.CUSTODY
     view, _ = await owner()
     assert view["line"] == "unreadable" and not view["seen"]
+
+
+@pytest.mark.parametrize("reason", ["stopping", "lost_lease"])
+async def test_retired_worker_must_not_expire_consent(homes, owner, monkeypatch, reason):
+    _hold_after_rotation(homes)
+    _backup_and_change_directory(homes)
+    seen = await _ask(owner)
+    homes.relay.advance(601)
+    service = homes.use("Two")
+    if reason == "stopping":
+        service.stop.set()
+    else:
+        service.requires_lease = True
+        monkeypatch.setattr(runtime, "current_process_owns_service_instance", lambda: False)
+    assert homes.tick("Two") == State.OFF
+    with service.engine.connect() as conn:
+        job = mail_state.read(conn)
+        assert job.phase == "asked" and job.seen == seen
+
+
+async def test_full_sync_uses_the_exchange_database_not_the_default(homes, owner, tmp_path):
+    _hold_after_rotation(homes)
+    _backup_and_change_directory(homes)
+    default = homes.use("Two").engine
+    explicit = get_cached_sqlite_engine(tmp_path / "exchange.sqlite")
+    with default.connect() as src, explicit.connect() as dest:
+        src.connection.driver_connection.backup(dest.connection.driver_connection)
+    homes.services["Two"] = MailExchange(explicit)
+    assert homes.tick("Two") == State.OWNER
+    await _ask(owner)
+    assert homes.tick("Two") == State.READY
+    assert identity.read_snapshot().current.key_id == homes.relay.keys["Two"].key_id
+    with explicit.connect() as conn:
+        assert mail_state.read(conn).phase == "done"
+    with default.connect() as conn:
+        assert mail_state.read(conn).seen is None
 
 
 async def test_unstarted_consent_expires_even_during_an_hour_without_a_relay(homes, owner, monkeypatch):

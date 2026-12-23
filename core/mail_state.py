@@ -93,18 +93,19 @@ def read(conn: Connection) -> Decision | None:
     return decision
 
 
-def expire_request(engine: Engine) -> None:
+def expire_request(engine: Engine) -> bool:
     """An unstarted decision expires even while credentials, custody or relay are down."""
     with engine.connect() as conn:
         job = read(conn)
     if not job or job.phase != "asked" or 0 <= mail._now().timestamp() - job.started_at < 600:
-        return
+        return False
     with engine.begin() as conn:
         reserve_write_lock(conn)
         if read(conn) != job:
-            return
+            return False
         replace(job, phase="unchanged").save(conn)
     bus.publish(UPDATED, {})
+    return True
 
 
 def approvals_paused(conn: Connection) -> bool:

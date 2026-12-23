@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import asdict, replace
+from pathlib import Path
 
 from sqlalchemy import select
 
@@ -62,8 +63,11 @@ class Registration:
         if decision.phase in ("dispatch", "install"):
             # Force prior releases through the WAL before the remote cutover
             # or an atomic slot promotion (including a recovered registration).
-            full = get_cached_sqlite_engine(synchronous_full=True)
-            if full.url.database != self.lane.engine.url.database:
+            database = self.lane.engine.url.database
+            if not database or database == ":memory:":
+                raise _Pause(State.RETRY)
+            full = get_cached_sqlite_engine(Path(database), synchronous_full=True)
+            if full.url.database != database:
                 raise _Pause(State.RETRY)
             store = MailStore(full, self.lane.config)
         with config_file_lock():
@@ -263,9 +267,10 @@ class Registration:
                     return
             elif exc.code == Failure.LIMIT or exc.code.uncertain_after_write:
                 raise
-            elif self.decision.discarded and not exc.record:
-                if exc.code == Failure.REPLACE:
-                    self._publish("stage", None, None)
+            elif self.decision.discarded and exc.code == Failure.REPLACE:
+                self._publish("stage", None, None)
+            elif self.decision.discarded and exc.code in (Failure.ABSENT, Failure.REBIND, Failure.UNAUTHORIZED):
+                raise
             else:
                 self._reject(retired=exc.code == Failure.REPLACE, unchanged=not exc.record)
             raise
@@ -275,6 +280,7 @@ class Registration:
 
     def _active(self):
         self.service.active = self.revision
+        self.service.candidate_recheck = _now() + 3600 if self.candidate else 0
         self.service.address_until = 0
         self._used()
         self.lane.attested = True
@@ -287,7 +293,10 @@ class Registration:
     def _offer(self, cause):
         view = replace(self.lane.view, line="letters_left" if cause in ("foreign", "retired") else "key_gone",
                        revision=self.revision, remote=self.remote, cause=cause)
-        self.lane.view = view.offer(self.service.observation)
+        previous = self.service.observation
+        if self.decision and self.decision.seen == previous.seen:
+            previous = mail_state.Observation()
+        self.lane.view = view.offer(previous)
         raise _Pause(State.OWNER)
 
     def _needs_key(self, *, retired=False):
@@ -413,7 +422,11 @@ class Registration:
     def register(self):
         lane = self.lane
         pending = self.decision and self.decision.working
-        if (not pending and not self.candidate and self.service.active == self.revision
+        # A retained candidate may still win a delayed PUT. Reconcile at most
+        # hourly while the same current slot remains active. A directory state
+        # conflict or a different file invalidates that fast path immediately.
+        if (not pending and self.service.active == self.revision
+                and (not self.candidate or 0 < self.service.candidate_recheck - _now() <= 3600)
                 and lane.marker.withdraw and not lane.marker.deleting):
             return
         self.record = lane.relay.get()
