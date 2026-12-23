@@ -1,0 +1,196 @@
+// @vitest-environment jsdom
+import 'fake-indexeddb/auto';
+
+import { act, cleanup, render } from '@testing-library/react';
+import { useEffect } from 'react';
+import { afterEach, expect, it, vi } from 'vitest';
+
+import { InstanceAuthorizationProvider } from '@/context/InstanceAuthorizationProvider';
+import { WorkbenchProjectsProvider } from '@/context/WorkbenchProjectsProvider';
+
+import { at, projectOf, sessionOf, topicServer } from '../__fixtures__/topicServer';
+import { clearLocalSnapshots, forgetLocalSnapshots, readLocalSnapshot, setLocalSnapshotPrincipal, writeLocalSnapshot } from '../localSnapshots';
+import { readExpandedProjects, rememberExpandedProjects } from '../projectExpansionSnapshot';
+import type { TopicList } from './types';
+import { useTopicList } from './useTopicList';
+
+// Opening the app draws the list as this device last had it, whole and in one
+// frame, and the server's answer replaces it. The risks: a frame with a part of the
+// list, rows of the other list taken for rows of this one, and a list that outlives
+// the reader or the authorization it was stored under.
+
+const apiRef = { current: null as unknown };
+vi.mock('@/context/ApiContext', async () => {
+  const actual = await vi.importActual<typeof import('@/context/ApiContext')>('@/context/ApiContext');
+  return { ...actual, useApi: () => apiRef.current };
+});
+vi.mock('@/context/ToastContext', () => ({ useToast: () => ({ showToast: vi.fn() }) }));
+vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
+
+type Frame = { projects: string[]; live: boolean; open: string[]; root: string[] | null; a: string[] | null; words: (string | null)[]; totals: number[] };
+
+function open(server: ReturnType<typeof topicServer>, reader = 'local') {
+  apiRef.current = { ...server.api, getSession: vi.fn() };
+  const page = { list: null as unknown as TopicList, frames: [] as Frame[] };
+  const Probe = () => {
+    const list = useTopicList();
+    const rows = (place: string | null) => list.group(place).rows;
+    page.frames.push({
+      projects: (list.projects ?? []).map((project) => project.id),
+      live: list.projectsLoaded,
+      open: (list.projects ?? []).map((project) => project.id).filter((id) => list.isOpen(id)),
+      root: rows(null)?.map((row) => row.id) ?? null,
+      a: rows('a')?.map((row) => row.id) ?? null,
+      words: [...rows(null) ?? [], ...rows('a') ?? []].map((row) => row.sentence?.text ?? null),
+      totals: [list.group(null).total, list.group('a').total],
+    });
+    useEffect(() => { page.list = list; });
+    return null;
+  };
+  const app = (authorId: string) => (
+    <WorkbenchProjectsProvider>
+      <InstanceAuthorizationProvider session={{ remote: false, instance_kind: null, topic_list: true, author_id: authorId }}>
+        <Probe />
+      </InstanceAuthorizationProvider>
+    </WorkbenchProjectsProvider>
+  );
+  const view = render(app(reader));
+  return Object.assign(page, { as: (other: string) => view.rerender(app(other)) });
+}
+
+const settle = (ms = 100) => act(async () => { await new Promise((resolve) => setTimeout(resolve, ms)); });
+const drawn = (frame: Frame) => frame.projects.length > 0 || frame.root !== null || frame.a !== null;
+
+function fullServer() {
+  const server = topicServer({ projects: ['a', 'b'] });
+  server.put('r1', { at: at(9) });
+  for (let index = 1; index <= 12; index += 1) server.put(`a${index + 10}`, { place: 'a', at: at(index) });
+  server.answer('r1', 20, 'said at the root');
+  server.answer('a22', 21, 'said in a');
+  return server;
+}
+
+/** A visit that leaves ``a`` open, and everything stored. */
+async function visit(server = fullServer()) {
+  const page = open(server);
+  await settle();
+  act(() => page.list.toggle('a'));
+  await settle();
+  // Hiding the page stores what is waiting.
+  vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+  act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+  vi.restoreAllMocks();
+  await settle();
+  cleanup();
+  await act(async () => { setLocalSnapshotPrincipal(null); });
+  return server;
+}
+
+afterEach(async () => {
+  cleanup();
+  vi.restoreAllMocks();
+  setLocalSnapshotPrincipal(null);
+  await clearLocalSnapshots();
+});
+
+it('draws the whole stored list in its first frame, and then the answer', async () => {
+  const server = await visit();
+  server.server.holding = true;
+  server.put('new', { place: 'a', at: at(300) });
+  const page = open(server);
+  await settle();
+  const first = page.frames.find(drawn)!;
+  expect(first).toMatchObject({ projects: ['a', 'b'], live: false, open: ['a'], root: ['r1'], totals: [1, 12] });
+  expect(first.a).toEqual(['a22', 'a21', 'a20', 'a19', 'a18', 'a17', 'a16', 'a15']);
+  expect(first.words.slice(0, 2)).toEqual(['said at the root', 'said in a']);
+  // Painted rows have no page after them to read on from.
+  act(() => page.list.loadMore('a'));
+  await settle();
+  expect(server.asked().at(-1)).toBe('page a:8');
+
+  act(() => { for (const request of server.requests) request.release(); });
+  await settle();
+  expect(page.frames.at(-1)).toMatchObject({ live: true, open: ['a'], totals: [1, 13] });
+  expect(page.frames.at(-1)!.a![0]).toBe('new');
+});
+
+it('stores the list as it stands, not as it was read', async () => {
+  const server = fullServer();
+  const page = open(server);
+  await settle();
+  act(() => page.list.toggle('a'));
+  await settle();
+  act(server.answer('a15', 90, 'said later'));
+  await settle(1_200);
+  cleanup();
+  await act(async () => { setLocalSnapshotPrincipal(null); });
+  server.server.holding = true;
+  const again = open(server);
+  await settle();
+  expect(again.frames.find(drawn)).toMatchObject({ words: ['said at the root', 'said later', 'said in a', null, null, null, null, null, null] });
+});
+
+it('takes nothing from the records of the list before it, and leaves them alone', async () => {
+  const old = { projects: [projectOf('old')] };
+  const oldPage = { sessions: [sessionOf(topicServer({ projects: [] }).put('old-row', { place: 'a' }))], next_before_id: null };
+  setLocalSnapshotPrincipal('local');
+  await writeLocalSnapshot('projects:bootstrap', 1, old);
+  await writeLocalSnapshot('projects:sessions:a', 1, oldPage);
+  await rememberExpandedProjects(['a']);
+  setLocalSnapshotPrincipal(null);
+
+  const server = fullServer();
+  server.server.holding = true;
+  const page = open(server);
+  await settle();
+  expect(page.frames.some(drawn)).toBe(false);
+  act(() => { for (const request of server.requests) request.release(); });
+  await settle(1_200);
+  // Which Projects are open is the same record for both lists.
+  expect(page.frames.at(-1)!.open).toEqual(['a']);
+  expect(await readLocalSnapshot('projects:bootstrap', 1, (value) => value)).toEqual(old);
+  expect(await readLocalSnapshot('projects:sessions:a', 1, (value) => value)).toEqual(oldPage);
+});
+
+it.each([
+  ['a row without a time of its own', (list: Stored) => { delete (list.pages.a.rows[0] as Partial<Row>).sorted_at; }],
+  ['a row without its rights', (list: Stored) => { delete (list.pages.root.rows[0] as Partial<Row>).capabilities; }],
+])('draws nothing of a stored list with %s', async (_what, spoil) => {
+  const server = await visit();
+  setLocalSnapshotPrincipal('local');
+  const stored = (await readLocalSnapshot('topics:list', 1, (value) => value as Stored))!;
+  spoil(stored);
+  await writeLocalSnapshot('topics:list', 1, stored);
+  setLocalSnapshotPrincipal(null);
+  server.server.holding = true;
+  const page = open(server);
+  await settle();
+  expect(page.frames.some(drawn)).toBe(false);
+});
+type Row = { sorted_at: string; capabilities: unknown };
+type Stored = { pages: Record<string, { rows: Row[] }> };
+
+it('of one reader is never drawn for another, nor kept on the page when the reader turns out to be another', async () => {
+  const server = await visit();
+  server.server.holding = true;
+  const page = open(server);
+  await settle();
+  expect(page.frames.at(-1)!.a).toHaveLength(8);
+  page.frames.length = 0;
+  page.as('remote:someone-else');
+  await settle();
+  expect(page.frames.at(-1)).toMatchObject({ projects: [], root: null, a: null });
+});
+
+it('is gone after a sign-out, with what was still waiting to be stored', async () => {
+  const server = fullServer();
+  const page = open(server);
+  await settle();
+  act(() => page.list.toggle('a'));
+  await settle();
+  await act(async () => { await forgetLocalSnapshots(); });
+  await settle(1_200);
+  setLocalSnapshotPrincipal('local');
+  expect(await readLocalSnapshot('topics:list', 1, (value) => value)).toBeNull();
+  expect(await readExpandedProjects()).toEqual([]);
+});

@@ -1,0 +1,510 @@
+// @vitest-environment jsdom
+import { act, cleanup, render } from '@testing-library/react';
+import { useEffect } from 'react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { at, sessionOf, topicServer } from '../lib/__fixtures__/topicServer';
+import type { TopicList, TopicPlace, TopicUnread } from '../lib/topicList/types';
+import { useTopicList } from '../lib/topicList/useTopicList';
+import { useTopicUnread } from '../lib/topicList/useTopicUnread';
+import { InstanceAuthorizationProvider } from './InstanceAuthorizationProvider';
+import { useWorkbenchInbox } from './WorkbenchInboxContext';
+import { WorkbenchInboxProvider } from './WorkbenchInboxProvider';
+import { useWorkbenchProjectsTree, type WorkbenchProjectsTree } from './WorkbenchProjectsContext';
+import { WorkbenchProjectsProvider } from './WorkbenchProjectsProvider';
+
+// The one list of topics as the page holds it, against a server that speaks its
+// wire. What can go wrong here is time: an answer from before an event, an event
+// from before an answer, two moves of one chat, a stream that says a hundred things
+// in a second. Each test names what the reader sees at the end of it.
+
+const apiRef = { current: null as unknown };
+vi.mock('./ApiContext', async () => {
+  const actual = await vi.importActual<typeof import('./ApiContext')>('./ApiContext');
+  return { ...actual, useApi: () => apiRef.current };
+});
+vi.mock('./ToastContext', () => ({ useToast: () => ({ showToast: vi.fn() }) }));
+vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
+
+type Server = ReturnType<typeof topicServer>;
+
+/** The page: the Inbox and the list, for a reader whose session says ``on``. */
+function open(server: Server, { on = true, more = {} }: { on?: boolean; more?: Record<string, unknown> } = {}) {
+  const inbox = () => Object.fromEntries([...server.chats.values()].filter((chat) => chat.unread > 0).map((chat) => [chat.id, chat.unread]));
+  apiRef.current = {
+    ...server.api,
+    listInbox: vi.fn(async () => ({ sessions: [], next_cursor: null, unread_by_session: inbox() })),
+    getSession: vi.fn(async (id: string) => sessionOf(server.chats.get(id)!)),
+    getWorkbenchProjectsBootstrap: vi.fn(async () => ({ projects: [], sessions: {} })),
+    listSessions: vi.fn(async () => ({ sessions: [], next_before_id: null })),
+    ...more,
+  };
+  const page = {
+    list: null as unknown as TopicList, unread: null as unknown as TopicUnread, tree: null as unknown as WorkbenchProjectsTree, inboxTotal: 0,
+  };
+  const Probe = () => {
+    const list = useTopicList();
+    const unread = useTopicUnread();
+    const tree = useWorkbenchProjectsTree();
+    const { totalUnread } = useWorkbenchInbox({ feed: false });
+    useEffect(() => { Object.assign(page, { list, unread, tree, inboxTotal: totalUnread }); });
+    return null;
+  };
+  const app = (topicList: boolean) => (
+    <WorkbenchInboxProvider>
+      <WorkbenchProjectsProvider>
+        <InstanceAuthorizationProvider session={{ remote: false, instance_kind: null, topic_list: topicList }}>
+          <Probe />
+        </InstanceAuthorizationProvider>
+      </WorkbenchProjectsProvider>
+    </WorkbenchInboxProvider>
+  );
+  const view = render(app(on));
+  return Object.assign(page, { turn: (next: boolean) => view.rerender(app(next)) });
+}
+
+/** Let everything that is due happen, for this long. */
+const pass = (ms = 0) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+const SETTLED = 2_000;
+
+const ids = (page: { list: TopicList }, place: TopicPlace) => page.list.group(place).rows?.map((row) => row.id) ?? null;
+const words = (page: { list: TopicList }, place: TopicPlace, id: string) =>
+  page.list.group(place).rows?.find((row) => row.id === id)?.sentence?.text ?? null;
+
+beforeEach(() => { vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] }); });
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
+
+/** Two Projects with ``a`` open and read, and whatever the test puts there first. */
+async function openedPage(fill: (server: Server) => void, options?: Parameters<typeof open>[1]) {
+  const server = topicServer({ projects: ['a', 'b'] });
+  fill(server);
+  const page = open(server, options);
+  await pass(SETTLED);
+  act(() => page.list.toggle('a'));
+  await pass(SETTLED);
+  server.requests.length = 0;
+  return { server, page };
+}
+const many = (server: Server, count: number, place: TopicPlace) => {
+  for (let index = 1; index <= count; index += 1) server.put(`${place}${String(index).padStart(3, '0')}`, { place, at: at(index) });
+};
+
+describe('what the list shows', () => {
+  it('is the root and the Projects at once, and a Project\'s rows when it is opened, with all that it has', async () => {
+    const server = topicServer({ projects: ['a', 'b'] });
+    server.put('r1', { at: at(5) });
+    many(server, 12, 'a');
+    const page = open(server);
+    await pass(SETTLED);
+    expect(page.list.projects?.map((project) => project.id)).toEqual(['a', 'b']);
+    expect(ids(page, null)).toEqual(['r1']);
+    expect(ids(page, 'a')).toBeNull();
+    expect(page.list.group('a').total).toBe(12);
+
+    act(() => page.list.toggle('a'));
+    expect(page.list.group('a').loading).toBe(true);
+    await pass(SETTLED);
+    expect(ids(page, 'a')).toHaveLength(8);
+    expect(ids(page, 'a')![0]).toBe('a012');
+    expect(page.list.group('a')).toMatchObject({ total: 12, hasMore: true, loading: false, error: false });
+
+    act(() => page.list.loadMore('a'));
+    await pass(SETTLED);
+    expect(ids(page, 'a')).toHaveLength(12);
+    expect(page.list.group('a').hasMore).toBe(false);
+    expect(server.asked()).toEqual(['list root:5', 'page a:8', 'page a:30 on']);
+  });
+
+  it('offers the read again when it failed, and keeps what it had', async () => {
+    const { server, page } = await openedPage((put) => { many(put, 2, 'a'); });
+    server.server.failing = new Error('no network');
+    act(() => page.list.reload(null));
+    await pass(SETTLED);
+    expect(page.list.projectsError).toBe('no network');
+    expect(ids(page, 'a')).toEqual(['a002', 'a001']);
+    act(() => page.list.toggle('b'));
+    await pass(SETTLED);
+    expect(page.list.group('b')).toMatchObject({ rows: null, error: true, loading: false });
+
+    server.server.failing = null;
+    act(() => page.list.reload(null));
+    await pass(SETTLED);
+    expect(page.list.projectsError).toBeNull();
+    expect(page.list.group('b')).toMatchObject({ rows: [], error: false });
+  });
+});
+
+describe('what the stream says', () => {
+  it('moves a topic up with its new sentence, without a read', async () => {
+    const { server, page } = await openedPage((put) => { many(put, 3, 'a'); });
+    act(server.answer('a001', 60, 'the new answer'));
+    expect(ids(page, 'a')).toEqual(['a001', 'a003', 'a002']);
+    expect(words(page, 'a', 'a001')).toBe('the new answer');
+    await pass(SETTLED);
+    expect(server.asked()).toEqual([]);
+  });
+
+  it('is not undone by an answer from before it', async () => {
+    const { server, page } = await openedPage((put) => { many(put, 3, 'a'); });
+    server.server.holding = true;
+    act(() => page.list.reload(null));
+    await pass();
+    // Asked, and answered from what stood then; all of this happens before it lands.
+    act(server.answer('a001', 60, 'first words', { message: 'm', revision: 1 }));
+    act(server.answer('a001', 61, 'rewritten', { message: 'm', revision: 2 }));
+    act(() => server.activity('a002', 'updated', { title: 'New title', pinned: true }));
+    act(() => { server.chats.delete('a003'); server.activity('a003', 'archived', { project_id: 'a' }); });
+    act(() => server.tell((to) => to.onSessionStatus?.({ session_id: 'a001', agent_status: 'running' })));
+    act(() => server.requests[0].release());
+    await pass();
+    expect(ids(page, 'a')).toEqual(['a002', 'a001']);
+    expect(words(page, 'a', 'a001')).toBe('rewritten');
+    expect(page.list.group('a').rows).toMatchObject([{ title: 'New title', pinned: true }, { agent_status: 'running' }]);
+  });
+
+  it('is a hundred things in a second and one read', async () => {
+    const { server, page } = await openedPage((put) => { many(put, 30, 'a'); });
+    // None of these is among the eight rows held.
+    for (let round = 0; round < 100; round += 1) {
+      act(server.answer(`a0${String((round % 20) + 1).padStart(2, '0')}`, 100 + round, `words ${round}`));
+      await pass(10);
+    }
+    await pass(SETTLED);
+    expect(server.asked()).toEqual(['list root:5 a:8']);
+    expect(words(page, 'a', 'a020')).toBe('words 99');
+  });
+
+  it('reads only the row of a chat the page does not hold', async () => {
+    const { server, page } = await openedPage((put) => { many(put, 12, 'a'); });
+    act(server.answer('a001', 60, 'from far down'));
+    await pass(SETTLED);
+    expect(server.asked()).toEqual(['row a001']);
+    expect(ids(page, 'a')!.slice(0, 2)).toEqual(['a001', 'a012']);
+    expect(page.list.group('a').total).toBe(12);
+  });
+
+  it('does not read for a chat of a closed Project, nor for one that is not of this list', async () => {
+    const { server } = await openedPage((put) => { many(put, 2, 'b'); });
+    act(server.answer('b001', 60, 'unseen'));
+    act(() => server.tell((to) => to.onInboxSessionUpdated?.({
+      session_id: 'partner-main', scope_id: null, project_id: null, project_name: null, title: 'Partner', last_activity_at: at(60),
+      last_message_author: 'agent', replied: false, preview_text: 'hello', preview_at: at(60), unread_count: 1, unread: true,
+    })));
+    await pass(SETTLED);
+    expect(server.asked()).toEqual([]);
+  });
+
+  it('brings a chat made in another window, and takes an archived one', async () => {
+    const { server, page } = await openedPage((put) => { many(put, 2, 'a'); });
+    server.put('new', { place: 'a', at: at(60) });
+    act(() => server.activity('new', 'created'));
+    await pass(SETTLED);
+    expect(ids(page, 'a')).toEqual(['new', 'a002', 'a001']);
+    expect(page.list.group('a').total).toBe(3);
+
+    act(() => server.activity('a002', 'archived'));
+    expect(ids(page, 'a')).toEqual(['new', 'a001']);
+    expect(page.list.group('a').total).toBe(2);
+  });
+
+  it('takes a chat moved in another window from its place to the other, and lets go of one that moved out of sight', async () => {
+    const { server, page } = await openedPage((put) => { many(put, 2, 'a'); put.put('r1', { at: at(1) }); });
+    act(server.movedElsewhere('a002', null));
+    expect([ids(page, 'a'), ids(page, null)]).toEqual([['a001'], ['a002', 'r1']]);
+    expect([page.list.group('a').total, page.list.group(null).total]).toEqual([1, 2]);
+
+    // Into a Project this reader may not read: only where it was is said.
+    act(() => server.tell((to) => to.onSessionActivity?.({ session_id: 'r1', scope_id: null, event: 'moved', previous_project_id: null })));
+    expect(ids(page, null)).toEqual(['a002']);
+    expect(server.asked()).toEqual([]);
+  });
+});
+
+describe('the list comes back', () => {
+  it('after a gap at the length every open place had, in one read, and closed Projects are read when they open', async () => {
+    const { server, page } = await openedPage((put) => { many(put, 50, 'a'); many(put, 9, 'b'); many(put, 9, null); });
+    act(() => { page.list.loadMore('a'); page.list.loadMore(null); page.list.toggle('b'); });
+    await pass(SETTLED);
+    act(() => page.list.toggle('b'));
+    server.requests.length = 0;
+
+    server.chats.get('a001')!.at = at(500);
+    server.chats.get('b001')!.at = at(500);
+    act(() => server.tell((to) => to.onConnected?.()));
+    await pass(SETTLED);
+    expect(server.asked()).toEqual(['list root:9 a:38']);
+    expect(ids(page, 'a')).toHaveLength(38);
+    expect(ids(page, 'a')![0]).toBe('a001');
+
+    act(() => page.list.toggle('b'));
+    await pass(SETTLED);
+    expect(ids(page, 'b')![0]).toBe('b001');
+  });
+
+  it('longer than one request answers, too', async () => {
+    const { server, page } = await openedPage((put) => { many(put, 260, 'a'); });
+    for (let round = 0; round < 8; round += 1) {
+      act(() => page.list.loadMore('a'));
+      await pass();
+    }
+    const length = ids(page, 'a')!.length;
+    expect(length).toBeGreaterThan(200);
+    act(() => server.tell((to) => to.onConnected?.()));
+    await pass(SETTLED);
+    expect(ids(page, 'a')).toHaveLength(length);
+  });
+
+  it('keeps the page the reader loaded while the read was out', async () => {
+    const { server, page } = await openedPage((put) => { many(put, 60, 'a'); });
+    server.server.holding = true;
+    act(() => server.tell((to) => to.onConnected?.()));
+    await pass();
+    act(() => page.list.loadMore('a'));
+    await pass();
+    act(() => server.requests[1].release());
+    await pass();
+    expect(ids(page, 'a')).toHaveLength(38);
+    server.server.holding = false;
+    act(() => server.requests[0].release());
+    await pass(SETTLED);
+    expect(ids(page, 'a')).toHaveLength(38);
+    expect(new Set(ids(page, 'a')).size).toBe(38);
+  });
+
+  it('is empty at once when the authorization changes, and what was under way brings nothing back', async () => {
+    const { server, page } = await openedPage((put) => { many(put, 3, 'a'); put.put('r1'); });
+    server.server.holding = true;
+    act(() => page.list.reload(null));
+    await pass();
+    server.chats.clear();
+    server.server.projects = ['b'];
+    act(() => server.tell((to) => to.onAuthorizationChanged?.({})));
+    expect(page.list.projects).toBeNull();
+    expect([ids(page, null), ids(page, 'a')]).toEqual([null, null]);
+    await pass();
+    act(() => server.requests[0].release());
+    await pass();
+    expect(page.list.projects).toBeNull();
+    act(() => { for (const request of server.requests) request.release(); });
+    await pass(SETTLED);
+    expect(page.list.projects?.map((project) => project.id)).toEqual(['b']);
+    expect([ids(page, null), ids(page, 'a')]).toEqual([[], null]);
+  });
+});
+
+describe('moving a topic', () => {
+  const twoOpen = async (more?: Parameters<typeof open>[1]) => {
+    const opened = await openedPage((put) => { many(put, 2, 'a'); put.put('b1', { place: 'b', at: at(1) }); }, more);
+    act(() => opened.page.list.toggle('b'));
+    await pass(SETTLED);
+    opened.server.requests.length = 0;
+    return opened;
+  };
+  const where = (page: { list: TopicList }, id: string) => [null, 'a', 'b'].filter((place) => ids(page, place)?.includes(id));
+
+  it('shows it at its new place before the server has answered', async () => {
+    const { server, page } = await twoOpen();
+    server.server.holding = true;
+    let result: unknown = null;
+    act(() => { void page.list.move('a002', 'b').then((value) => { result = value; }); });
+    expect([ids(page, 'a'), ids(page, 'b')]).toEqual([['a001'], ['a002', 'b1']]);
+    expect([page.list.group('a').total, page.list.group('b').total]).toEqual([1, 2]);
+    expect(page.list.group('b').rows![0].project_id).toBe('b');
+    expect(result).toBeNull();
+    act(() => server.requests[0].release());
+    await pass();
+    expect(result).toBe('moved');
+    // Its own event says it once more.
+    act(server.movedElsewhere('a002', 'b'));
+    expect([page.list.group('a').total, page.list.group('b').total]).toEqual([1, 2]);
+  });
+
+  it('takes it back when it failed, to where it stands by then', async () => {
+    const { server, page } = await twoOpen();
+    server.server.failing = new Error('no network');
+    server.server.holding = true;
+    let result: unknown = null;
+    act(() => { void page.list.move('a002', 'b').then((value) => { result = value; }); });
+    expect(where(page, 'a002')).toEqual(['b']);
+    // Another window moved it meanwhile, and it got an answer there.
+    act(server.movedElsewhere('a002', null));
+    act(server.answer('a002', 90, 'said at the root'));
+    expect(where(page, 'a002')).toEqual(['b']);
+    act(() => server.requests[0].release());
+    await pass();
+    expect(result).toBe('failed');
+    expect(where(page, 'a002')).toEqual([null]);
+    expect(words(page, null, 'a002')).toBe('said at the root');
+  });
+
+  it('asks before a shared Project without having moved anything, and moves on a yes', async () => {
+    const { server, page } = await twoOpen();
+    server.shared.add('b');
+    const move = async (options?: { confirmShared?: boolean }) => {
+      let result: unknown = null;
+      act(() => { void page.list.move('a002', 'b', options).then((value) => { result = value; }); });
+      await pass();
+      return result;
+    };
+    expect(await move()).toBe('ask-shared');
+    expect(where(page, 'a002')).toEqual(['a']);
+    expect(server.chats.get('a002')!.place).toBe('a');
+    expect(await move({ confirmShared: true })).toBe('moved');
+    expect(where(page, 'a002')).toEqual(['b']);
+    expect(server.asked()).toEqual(['move a002 b', 'move a002 b confirmed']);
+  });
+
+  it('twice in a row ends where the last one said, whatever comes back when', async () => {
+    const { server, page } = await twoOpen();
+    server.server.holding = true;
+    const results: unknown[] = [];
+    act(() => {
+      void page.list.move('a002', 'b').then((value) => results.push(value));
+      void page.list.move('a002', null).then((value) => results.push(value));
+    });
+    expect(where(page, 'a002')).toEqual([null]);
+    expect(server.asked()).toEqual(['move a002 b']);
+    const said = server.movedElsewhere('a002', 'b');
+    act(() => server.requests[0].release());
+    await pass();
+    act(said);
+    expect(where(page, 'a002')).toEqual([null]);
+    act(() => server.requests[1].release());
+    await pass();
+    expect(server.chats.get('a002')!.place).toBeNull();
+    expect(where(page, 'a002')).toEqual([null]);
+    expect(results).toEqual(['moved', 'moved']);
+    // The stream tells the last move, and after it another window's.
+    act(server.movedElsewhere('a002', null));
+    act(server.movedElsewhere('a002', 'b'));
+    expect(where(page, 'a002')).toEqual(['b']);
+  });
+
+  it('is not shown at an earlier place again when the stream is behind the answers', async () => {
+    const { server, page } = await twoOpen();
+    act(() => { void page.list.move('a002', 'b'); });
+    await pass();
+    const first = server.movedElsewhere('a002', 'b');
+    act(() => { void page.list.move('a002', null); });
+    await pass();
+    act(first);
+    expect(where(page, 'a002')).toEqual([null]);
+    act(server.movedElsewhere('a002', null));
+    expect(where(page, 'a002')).toEqual([null]);
+  });
+
+  it('there and back again sends no second move when the first was refused', async () => {
+    const { server, page } = await twoOpen();
+    server.shared.add('b');
+    act(() => { void page.list.move('a002', 'b'); void page.list.move('a002', 'a'); });
+    await pass();
+    expect(server.asked()).toEqual(['move a002 b']);
+    expect(where(page, 'a002')).toEqual(['a']);
+  });
+});
+
+describe('unread messages are counted once', () => {
+  const placesOf = (page: ReturnType<typeof open>) => [null, 'a', 'b'].map((place) => page.unread.total(place));
+
+  it('at every level, and together they are the Inbox\'s number', async () => {
+    const { server, page } = await openedPage((put) => {
+      many(put, 12, 'a');
+      put.put('r1', { unread: 1 });
+      put.put('b1', { place: 'b', unread: 5 });
+      Object.assign(put.chats.get('a012')!, { unread: 2 });
+      Object.assign(put.chats.get('a001')!, { unread: 3 });
+    });
+    const shown = ids(page, 'a')!.slice(0, 5);
+    expect(page.unread.of('a012')).toBe(2);
+    expect(page.unread.beyond('a', shown)).toBe(3);
+    expect(placesOf(page)).toEqual([1, 5, 5]);
+    expect(page.unread.all()).toBe(11);
+    expect(page.unread.all()).toBe(page.inboxTotal);
+
+    act(server.answer('a011', 70, 'one more', { unread: 1 }));
+    expect(page.unread.of('a011')).toBe(1);
+    expect(placesOf(page)).toEqual([1, 6, 5]);
+    // Read on another device.
+    act(() => { server.chats.get('a001')!.unread = 0; server.unreadEvent(); });
+    expect(placesOf(page)).toEqual([1, 3, 5]);
+    expect(page.unread.all()).toBe(page.inboxTotal);
+  });
+
+  it('goes with a chat that moves, while it is still moving', async () => {
+    const { server, page } = await openedPage((put) => { many(put, 2, 'a'); put.chats.get('a002')!.unread = 4; });
+    server.server.holding = true;
+    act(() => { void page.list.move('a002', 'b'); });
+    expect(placesOf(page)).toEqual([0, 0, 4]);
+    act(() => server.requests[0].release());
+    await pass();
+    expect(placesOf(page)).toEqual([0, 0, 4]);
+  });
+
+  it('nowhere while its place is not known', async () => {
+    const { page, server } = await openedPage((put) => { many(put, 1, 'a'); });
+    act(() => server.tell((to) => to.onInboxUnreadChanged?.({ unread_counts: {}, unread_by_session: { 'partner-main': 2, a001: 1 } })));
+    expect(page.inboxTotal).toBe(3);
+    expect(page.unread.all()).toBe(1);
+    expect(page.unread.of('partner-main')).toBe(0);
+  });
+
+  it('is the list\'s own count until the Inbox has answered', async () => {
+    const server = topicServer({ projects: ['a', 'b'] });
+    server.put('b1', { place: 'b', unread: 5 });
+    server.put('r1', { unread: 1 });
+    const page = open(server, { more: { listInbox: vi.fn(() => new Promise(() => undefined)) } });
+    await pass(SETTLED);
+    expect(placesOf(page)).toEqual([1, 0, 5]);
+    expect([page.unread.of('r1'), page.unread.all()]).toEqual([1, 6]);
+  });
+});
+
+describe('the switch', () => {
+  const oldRequests = () => {
+    const api = apiRef.current as Record<string, { mock?: { calls: unknown[] } }>;
+    return ['getWorkbenchProjectsBootstrap', 'listSessions'].map((name) => api[name].mock!.calls.length);
+  };
+
+  it('off asks nothing new and shows nothing of the list', async () => {
+    const server = topicServer({ projects: ['a'] });
+    server.put('r1', { unread: 2 });
+    const page = open(server, { on: false });
+    await pass(SETTLED);
+    act(server.answer('r1', 60, 'words', { unread: 1 }));
+    act(() => { server.unreadEvent(); server.activity('r1', 'created'); server.tell((to) => to.onConnected?.()); });
+    await pass(SETTLED);
+    expect(server.asked()).toEqual([]);
+    expect(page.list.projects).toBeNull();
+    expect(page.unread.all()).toBe(0);
+    expect(oldRequests()[0]).toBeGreaterThan(0);
+  });
+
+  it('turns over in the open page, both ways, with the Projects and what is open in place', async () => {
+    const { page, server } = await openedPage((put) => { many(put, 2, 'a'); }, {
+      more: {
+        getWorkbenchProjectsBootstrap: vi.fn(async (params?: { projectIds?: string[] }) => ({
+          projects: (await topicServer({ projects: ['a', 'b'] }).api.readTopicList([])).projects,
+          sessions: Object.fromEntries((params?.projectIds ?? []).map((id) => [id, {
+            sessions: [sessionOf(topicServer({ projects: [] }).put('old-row', { place: id }))], next_before_id: null,
+          }])),
+        })),
+      },
+    });
+    act(() => page.turn(false));
+    expect(page.tree.projects?.map((project) => project.id)).toEqual(['a', 'b']);
+    expect(page.tree.isExpanded('a')).toBe(true);
+    await pass(SETTLED);
+    expect(page.tree.sessionsOf('a').sessions?.map((row) => row.id)).toEqual(['old-row']);
+    expect(server.asked()).toEqual([]);
+
+    act(() => page.turn(true));
+    expect(page.list.projects?.map((project) => project.id)).toEqual(['a', 'b']);
+    expect(ids(page, 'a')).toBeNull();
+    await pass(SETTLED);
+    expect(ids(page, 'a')).toEqual(['a002', 'a001']);
+    expect(server.asked()).toEqual(['list root:5 a:8']);
+  });
+});

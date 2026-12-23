@@ -2,7 +2,7 @@ import { createContext, useContext } from 'react';
 
 import type { TopicUnread } from './types';
 
-const NOTHING_UNREAD: TopicUnread = {
+export const NOTHING_UNREAD: TopicUnread = {
   of: () => 0,
   total: () => 0,
   beyond: () => 0,

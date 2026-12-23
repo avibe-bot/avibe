@@ -1,0 +1,685 @@
+import type { WorkbenchEventHandlers, WorkbenchProject, WorkbenchSession } from '@/context/ApiContext';
+import { errorMessage } from '@/lib/errorMessage';
+
+import { PROJECT_SHARED, TOPIC_LIST_DISABLED, type TopicListApi } from '../apiClient/domains/topicListApi';
+import { getLocalSnapshotEpoch, getLocalSnapshotPrincipal } from '../localSnapshots';
+import { sessionActivityInboxAction } from '../inboxActivity';
+import { STORED_PLACES, STORED_ROWS, writeStoredTopicList, type StoredTopicList, type StoredTopicPage } from './snapshot';
+import {
+  answerTopic,
+  applyTopicList,
+  applyTopicPage,
+  dropTopic,
+  EMPTY_TOPIC_STATE,
+  heldRow,
+  keyOf,
+  moveTopic,
+  noteUnreadPlace,
+  paintTopicPage,
+  patchTopic,
+  placeOf,
+  placeOfKey,
+  putTopic,
+  ranksAmongRows,
+  ROOT,
+  setGroupFlags,
+  setUnreadPlaces,
+  topicRowFrom,
+  type TopicChange,
+  type TopicState,
+} from './state';
+import type { MoveResult, TopicPlace } from './types';
+import type { TopicListAnswer, TopicPageAnswer } from './wire';
+
+// The one list as the server has it: its reads, what the stream says between them,
+// and moves. `WorkbenchProjectsProvider` holds the result beside its Projects and
+// hands over here wherever it reads today, while the switch is on; with the switch
+// off nothing in this file runs. The rules of the list itself are in `state.ts`.
+
+/** Rows a place opens with. */
+const FIRST_ROWS = STORED_ROWS;
+const FIRST_ROOT_ROWS = 5;
+/** Rows a "load more" brings. */
+const MORE_ROWS = 30;
+/** The most rows one request answers per place. */
+const MOST_ROWS = 200;
+// What a read has to answer is collected for this long after the last event that
+// asked for it, and never longer than the second number.
+const SETTLE_MS = 450;
+const SETTLE_AT_MOST_MS = 1_500;
+/** Changes kept for the answers of reads under way. A read that takes longer than
+ *  this many is given up and asked again, so an open page cannot collect them. */
+const KEPT_CHANGES = 500;
+const STORE_DELAY_MS = 1_000;
+
+type SessionActivity = Parameters<NonNullable<WorkbenchEventHandlers['onSessionActivity']>>[0];
+type InboxRow = Parameters<NonNullable<WorkbenchEventHandlers['onInboxSessionUpdated']>>[0];
+type UnreadChange = Parameters<NonNullable<WorkbenchEventHandlers['onInboxUnreadChanged']>>[0];
+
+export interface TopicListHost {
+  api(): TopicListApi;
+  /** Whether anything on this page renders the list. */
+  hasReader(): boolean;
+  /** The open Projects, once the ones the reader left open are known. */
+  openProjects(): Promise<string[]>;
+  isOpen(projectId: string): boolean;
+  inTree(projectId: string): boolean;
+  /** The list to draw: what the server said, and the moves to lay over it. */
+  publish(state: TopicState, moves: ReadonlyMap<string, TopicPlace>): void;
+  /** Take a list answer's Projects, unless one of them changed since ``begin``:
+   *  the reader's own rename or reorder outranks an answer from before it. */
+  projects: { begin(): unknown; accept(stamp: unknown, projects: WorkbenchProject[]): boolean };
+  /** The last read of the whole list: its error, or null when it answered. */
+  listRead(error: string | null): void;
+  /** The server says the switch is off. */
+  refused(): void;
+}
+
+type Move = { to: TopicPlace; confirmShared: boolean; settle: (result: MoveResult) => void };
+
+/** ``moved``: it is what the stream said of a chat's place. */
+type Kept = { at: number; change: TopicChange; counts: boolean; moved?: { id: string; to: TopicPlace } };
+
+// Everything that belongs to one reader's list. An authorization change, a sign-out
+// or another reader replaces it whole: what is still under way then holds the old
+// one, finds it replaced, and changes nothing.
+const freshList = () => ({
+  state: EMPTY_TOPIC_STATE,
+  shownMoves: new Map<string, TopicPlace>() as ReadonlyMap<string, TopicPlace>,
+  moves: new Map<string, { now: Move; next: Move | null }>(),
+  clock: 0,
+  reads: new Set<number>(),
+  kept: [] as Kept[],
+  /** Moves of this page the server has answered and the stream has not told yet. */
+  echoes: new Map<string, TopicPlace>(),
+  listRead: null as Promise<void> | null,
+  listAgain: false,
+  placeReads: new Set<string>(),
+  rowReads: new Map<string, Promise<void>>(),
+  /** Advanced each time the rows of a place are replaced or paged on. */
+  windows: new Map<string, number>(),
+  /** What still has to be read. A row is ``new`` when its place counts one more by
+   *  it, and read even if it is held when the page made it up (``provisional``). */
+  due: { list: false, rows: new Map<string, { new: boolean; provisional: boolean }>() },
+  dueSince: null as number | null,
+  dueTimer: null as ReturnType<typeof setTimeout> | null,
+  storeTimer: null as ReturnType<typeof setTimeout> | null,
+  /** For whom the last answer was read, and the Projects as it named them. */
+  answered: null as { reader: string; epoch: number; projects: WorkbenchProject[] } | null,
+  /** Whose rows these are; null while there are none. */
+  reader: null as string | null,
+  /** The pages stored on the device that this document has not opened itself. */
+  storedPages: {} as Record<string, StoredTopicPage>,
+});
+
+export type TopicListSource = ReturnType<typeof createTopicListSource>;
+
+export function createTopicListSource() {
+  let host: TopicListHost;
+  let list = freshList();
+
+  // ── State ───────────────────────────────────────────────────────────────────
+  const show = (state: TopicState) => {
+    list.state = state;
+    host.publish(state, list.shownMoves);
+    storeSoon();
+  };
+
+  /** Apply something the server's rows do not depend on (a spinner, a painted page). */
+  const tell = (change: TopicChange) => {
+    const next = change(list.state);
+    if (next !== list.state) show(next);
+  };
+
+  /** Apply something that happened, and keep it for the reads already under way:
+   *  their answers may be from before it. ``counts``: it changed how many chats a
+   *  place has, which an answer may or may not have in its totals. */
+  const change = (what: TopicChange, { counts = false, moved }: Partial<Pick<Kept, 'counts' | 'moved'>> = {}) => {
+    if (list.reads.size > 0) {
+      if (list.kept.length >= KEPT_CHANGES) {
+        list.kept = [];
+        list.reads.clear();
+      }
+      list.clock += 1;
+      list.kept.push({ at: list.clock, change: what, counts, moved });
+    }
+    tell(what);
+  };
+
+  const beginRead = (): number => {
+    list.clock += 1;
+    list.reads.add(list.clock);
+    return list.clock;
+  };
+
+  const endRead = (read: number) => {
+    list.reads.delete(read);
+    const oldest = Math.min(...list.reads);
+    list.kept = list.reads.size === 0 ? [] : list.kept.filter((entry) => entry.at > oldest);
+  };
+
+  /** ``answer`` with everything that happened since its read was asked for. */
+  const sinceRead = (read: number, answer: TopicChange, holds: (entry: Kept) => boolean = () => true): TopicChange => {
+    const later = list.kept.filter((entry) => entry.at > read && holds(entry));
+    return (state) => later.reduce((next, entry) => entry.change(next), answer(state));
+  };
+
+  const countedSince = (read: number) => list.kept.some((entry) => entry.at > read && entry.counts);
+
+  const shows = (key: string) => key === ROOT || host.isOpen(key);
+  const firstRows = (key: string) => (key === ROOT ? FIRST_ROOT_ROWS : FIRST_ROWS);
+  const windowOf = (key: string) => list.windows.get(key) ?? 0;
+  const windowChanged = (key: string) => list.windows.set(key, windowOf(key) + 1);
+  /** The length a place is read at: the one it has, painted rows aside. */
+  const lengthOf = (key: string) => {
+    const group = list.state.groups[key];
+    return Math.max(firstRows(key), group?.painted ? 0 : group?.sessions?.length ?? 0);
+  };
+
+  // ── Reads ───────────────────────────────────────────────────────────────────
+
+  /** Read on until a place has ``length`` rows: one request answers at most 200. */
+  const lengthen = async <T extends Pick<TopicPageAnswer, 'rows' | 'next'>>(place: TopicPlace, page: T, length: number): Promise<T> => {
+    let whole = page;
+    while (whole.next && whole.rows.length < length) {
+      const more = await host.api().readTopicPage({
+        place, cursor: whole.next, limit: Math.min(MOST_ROWS, length - whole.rows.length),
+      });
+      if (more.rows.length === 0) break;
+      const have = new Set(whole.rows.map((row) => row.id));
+      whole = { ...whole, rows: [...whole.rows, ...more.rows.filter((row) => !have.has(row.id))], next: more.next };
+    }
+    return whole;
+  };
+
+  const isDisabled = (error: unknown) => (error as { code?: unknown } | null)?.code === TOPIC_LIST_DISABLED;
+
+  const readListOnce = async (mine: typeof list) => {
+    const open = [ROOT, ...await host.openProjects()];
+    if (mine !== list) return;
+    const wanted = new Map(open.map((key) => [key, lengthOf(key)]));
+    for (const key of open) if (!list.state.groups[key]?.sessions) tell(setGroupFlags(key, { loading: true, error: false }));
+    const windows = new Map(list.windows);
+    const reader = getLocalSnapshotPrincipal();
+    const epoch = getLocalSnapshotEpoch();
+    const stamp = host.projects.begin();
+    const echoes = [...list.echoes.keys()];
+    // This read answers whatever was waiting for one.
+    clearDue();
+    const read = beginRead();
+    try {
+      let answer: TopicListAnswer = await host.api().readTopicList(
+        [...wanted].map(([key, length]) => ({ place: placeOfKey(key), length: Math.min(MOST_ROWS, length) })),
+      );
+      for (const [key, length] of wanted) {
+        if (length <= MOST_ROWS || mine !== list) continue;
+        if (key === ROOT) answer = { ...answer, root: await lengthen(null, answer.root, length) };
+        else if (answer.open[key]) answer = { ...answer, open: { ...answer.open, [key]: await lengthen(key, answer.open[key], length) } };
+      }
+      if (mine !== list) return;
+      if (!list.reads.has(read)) {
+        list.listAgain = true;
+        return;
+      }
+      // Rows read or paged on meanwhile stay; the ones this read also asked for are
+      // read once more, at the length they have now.
+      const since = [...list.windows].filter(([key, version]) => version !== (windows.get(key) ?? 0)).map(([key]) => key);
+      if (since.some((key) => wanted.has(key))) list.listAgain = true;
+      const recount = countedSince(read);
+      const next = sinceRead(read, applyTopicList(answer, new Set(since)))(list.state);
+      for (const id of echoes) list.echoes.delete(id);
+      list.reader = reader;
+      list.answered = reader ? { reader, epoch, projects: answer.projects } : null;
+      show(next);
+      if (!host.projects.accept(stamp, answer.projects)) list.listAgain = true;
+      host.listRead(null);
+      if (recount) dueList();
+    } catch (error) {
+      if (mine !== list) return;
+      if (isDisabled(error)) {
+        host.refused();
+        return;
+      }
+      for (const key of open) {
+        if (!list.state.groups[key]?.sessions) tell(setGroupFlags(key, { loading: false, error: true }));
+      }
+      host.listRead(errorMessage(error) ?? String(error));
+    } finally {
+      if (mine === list) endRead(read);
+    }
+  };
+
+  /** Read the Projects, the root and every open Project, each at the length it has.
+   *  One at a time; a call meanwhile is answered by one more read after it. */
+  const readList = (): Promise<void> => {
+    if (list.listRead) {
+      list.listAgain = true;
+      return list.listRead;
+    }
+    const mine = list;
+    const run = async () => {
+      do {
+        mine.listAgain = false;
+        await readListOnce(mine);
+      } while (mine === list && mine.listAgain && host.hasReader());
+      mine.listRead = null;
+    };
+    mine.listRead = run();
+    return mine.listRead;
+  };
+
+  /** Read one place from its beginning, or its next rows. */
+  const readPlace = async (key: string, { more = false }: { more?: boolean } = {}): Promise<void> => {
+    const mine = list;
+    if (list.placeReads.has(key) || (key !== ROOT && !host.inTree(key))) return;
+    const held = list.state.groups[key];
+    // A painted place is not a page the server answered, so there is nothing to
+    // read on from: its first rows are read instead.
+    const append = more && !held?.painted && !!held?.sessions;
+    if (append && !held.cursor) return;
+    const cursor = append ? held.cursor : null;
+    const length = lengthOf(key);
+    list.placeReads.add(key);
+    tell(setGroupFlags(key, append ? { loadingMore: true } : { loading: true, error: false }));
+    const read = beginRead();
+    let again = false;
+    try {
+      let answer = await host.api().readTopicPage({
+        place: placeOfKey(key), cursor, limit: append ? MORE_ROWS : Math.min(MOST_ROWS, length),
+      });
+      if (!append && length > MOST_ROWS) answer = await lengthen(placeOfKey(key), answer, length);
+      if (mine !== list || (key !== ROOT && !host.inTree(key))) return;
+      // The list was read anew meanwhile and this page no longer follows its rows,
+      // or too much happened to answer with it.
+      again = !list.reads.has(read) || (append && list.state.groups[key]?.cursor !== cursor);
+      if (again) {
+        tell(setGroupFlags(key, { loading: false, loadingMore: false }));
+        return;
+      }
+      const recount = countedSince(read);
+      windowChanged(key);
+      show(sinceRead(read, applyTopicPage(key, answer, cursor))(list.state));
+      if (recount) dueList();
+    } catch (error) {
+      if (mine !== list) return;
+      if (isDisabled(error)) host.refused();
+      else tell(setGroupFlags(key, append ? { loadingMore: false } : { loading: false, error: true }));
+    } finally {
+      if (mine === list) {
+        endRead(read);
+        list.placeReads.delete(key);
+        if (again && host.hasReader()) void readPlace(key, { more });
+      }
+    }
+  };
+
+  /** Read one chat's row: it is new here, or it came into view from further down. */
+  const readRow = async (id: string, isNew: boolean) => {
+    const mine = list;
+    const read = beginRead();
+    try {
+      const row = await host.api().readTopicRow(id);
+      if (mine !== list) return;
+      if (list.reads.has(read)) change(sinceRead(read, row ? putTopic(row, { arrived: isNew }) : dropTopic(id)), { counts: true });
+      else dueRow(id, { new: isNew });
+    } catch {
+      // Best effort: the chat's next event, or the next read of the list, brings it.
+    } finally {
+      if (mine === list) {
+        endRead(read);
+        list.rowReads.delete(id);
+      }
+    }
+  };
+
+  // ── What still has to be read ───────────────────────────────────────────────
+  const clearDue = () => {
+    if (list.dueTimer !== null) clearTimeout(list.dueTimer);
+    list.dueTimer = null;
+    list.dueSince = null;
+    list.due = { list: false, rows: new Map() };
+  };
+
+  const readDue = () => {
+    const mine = list;
+    // Nobody renders the list: whoever does next reads all of it.
+    if (!host.hasReader()) return clearDue();
+    const rows = [...list.due.rows].filter(([id, { provisional }]) => provisional || !heldRow(list.state, id));
+    const whole = list.due.list || rows.length > 1;
+    // An answer already under way may be from before what is due: wait for it.
+    const under = list.listRead ?? (rows.length === 1 && !whole ? list.rowReads.get(rows[0][0]) : undefined);
+    if (under) {
+      void under.then(() => { if (mine === list && list.dueTimer === null) readDue(); });
+      return;
+    }
+    clearDue();
+    if (whole) void readList();
+    else for (const [id, row] of rows) list.rowReads.set(id, readRow(id, row.new));
+  };
+
+  const settleDue = () => {
+    if (list.dueTimer !== null) clearTimeout(list.dueTimer);
+    const now = Date.now();
+    list.dueSince ??= now;
+    list.dueTimer = setTimeout(() => {
+      list.dueTimer = null;
+      readDue();
+    }, Math.max(0, Math.min(SETTLE_MS, SETTLE_AT_MOST_MS - (now - list.dueSince))));
+  };
+
+  const dueList = () => {
+    list.due.list = true;
+    settleDue();
+  };
+
+  const dueRow = (id: string, row: { new?: boolean; provisional?: boolean } = {}) => {
+    const before = list.due.rows.get(id);
+    list.due.rows.set(id, {
+      new: !!row.new || !!before?.new,
+      provisional: !!row.provisional || !!before?.provisional,
+    });
+    settleDue();
+  };
+
+  /** A place that lost rows while it has more of them is filled up again. */
+  const fillUp = (before: TopicState) => {
+    for (const [key, group] of Object.entries(list.state.groups)) {
+      const had = before.groups[key]?.sessions?.length ?? 0;
+      const has = group.sessions?.length ?? 0;
+      if (shows(key) && group.cursor !== null && !group.painted && has < had && has < firstRows(key)) dueList();
+    }
+  };
+
+  // ── The stream ──────────────────────────────────────────────────────────────
+
+  /** A chat spoke. One that is held has moved already; one that is not is read only
+   *  if it would now stand among the rows shown. */
+  const spoke = (id: string, key: string, sortedAt: string) => {
+    if (heldRow(list.state, id) || !shows(key)) return;
+    if (ranksAmongRows(list.state.groups[key], { id, pinned: false, sorted_at: sortedAt })) dueRow(id);
+  };
+
+  const onActivity = (data: SessionActivity) => {
+    const id = data.session_id;
+    const before = list.state;
+    // Only a chat of this list brings its place; for a Project this reader may not
+    // read it is absent, which is never the root (null).
+    const listed = 'project_id' in data;
+    const place = data.project_id ?? null;
+    const known = placeOf(before, id);
+    if (data.event === 'moved') {
+      if (list.echoes.has(id)) {
+        // The stream is still behind what the server answered this page: until it
+        // tells that very move, what it says of this chat's place is older.
+        if (listed && list.echoes.get(id) === place) list.echoes.delete(id);
+        return;
+      }
+      forgetStored(id);
+      if (!listed) {
+        gone(id, 'previous_project_id' in data ? data.previous_project_id : undefined);
+        return;
+      }
+      change(moveTopic(id, { from: data.previous_project_id, to: place, scopeId: data.scope_id ?? null }), {
+        counts: true, moved: { id, to: place },
+      });
+      // It came from where the page holds no rows: read the one that arrived.
+      if (known !== place && !heldRow(list.state, id)) {
+        if (shows(keyOf(place))) dueRow(id);
+        else recount(place);
+      }
+      fillUp(before);
+      return;
+    }
+    if (sessionActivityInboxAction(data) === 'drop') {
+      forgetStored(id);
+      gone(id, listed ? place : undefined);
+      return;
+    }
+    if (data.event === 'updated') {
+      const hasTitle = Object.prototype.hasOwnProperty.call(data, 'title');
+      const pinned = typeof data.pinned === 'boolean' ? data.pinned : null;
+      change(patchTopic(id, (row) => {
+        const title = hasTitle ? data.title ?? null : row.title;
+        const pin = pinned ?? row.pinned;
+        return title === row.title && pin === row.pinned ? row : { ...row, title, pinned: pin };
+      }));
+      // Pinned rows come first, so one that is not held was pinned just now.
+      if (pinned && listed && !heldRow(list.state, id) && shows(keyOf(place))) dueRow(id);
+      fillUp(before);
+      return;
+    }
+    if (data.event === 'created') {
+      // ``restored`` is this page's own word for a chat brought back into view.
+      if (heldRow(before, id) || !(listed || data.restored)) return;
+      if (data.restored || shows(keyOf(place))) dueRow(id, { new: true });
+      else recount(place);
+      return;
+    }
+    // Input, a Show Page event, or output with nobody replying: only the time moved.
+    if (!listed || data.sorted_at === undefined) return;
+    change(answerTopic(id, { sortedAt: data.sorted_at }));
+    spoke(id, keyOf(place), data.sorted_at);
+  };
+
+  /** A chat left the list, from ``place`` if the page is told. */
+  const gone = (id: string, place: TopicPlace | undefined) => {
+    const before = list.state;
+    const counted = heldRow(before, id) !== null || id in before.elsewhere;
+    change(dropTopic(id), { counts: true });
+    if (!counted && place !== undefined) recount(place);
+    fillUp(before);
+  };
+
+  /** How many chats a place has is no longer known. Only a shown place says it, and
+   *  only one with more rows than it holds can have lost one it did not hold. */
+  const recount = (place: TopicPlace) => {
+    const key = keyOf(place);
+    const group = list.state.groups[key];
+    if (!group) return;
+    if (!shows(key)) tell(setGroupFlags(key, { stale: true }));
+    else if (group.cursor !== null) dueList();
+  };
+
+  /** An answer, a rewrite, a withdrawal, or the reader's own message. */
+  const onInboxRow = (row: InboxRow) => {
+    // Only a chat of this list carries a time of its own.
+    if (row.sorted_at === undefined) return;
+    const { session_id: id, sorted_at: sortedAt, sentence } = row;
+    change(answerTopic(id, { sentence, sortedAt }));
+    if (row.unread_count > 0) change(noteUnreadPlace(id, row.project_id));
+    spoke(id, keyOf(row.project_id), sortedAt);
+  };
+
+  const onUnread = (data: UnreadChange) => {
+    if (data?.unread_projects) change(setUnreadPlaces(data.unread_projects));
+  };
+
+  // ── Moves ───────────────────────────────────────────────────────────────────
+
+  const showMoves = () => {
+    list.shownMoves = new Map([...list.moves].map(([id, { now, next }]) => [id, (next ?? now).to]));
+    host.publish(list.state, list.shownMoves);
+  };
+
+  const sendMove = async (id: string, move: Move): Promise<void> => {
+    const mine = list;
+    const read = beginRead();
+    let result: MoveResult;
+    try {
+      const row = await host.api().moveSession(id, move.to, { confirmShared: move.confirmShared });
+      result = 'moved';
+      if (mine === list) {
+        if (!list.reads.has(read)) dueList();
+        // The stream told of this move already, or it will; whatever it said of the
+        // chat's place before that is from before this answer.
+        const told = list.kept.filter((entry) => entry.at > read && entry.moved?.id === id && entry.moved.to === move.to).at(-1);
+        if (!told) list.echoes.set(id, move.to);
+        change(sinceRead(read, putTopic(row), (entry) => entry.moved?.id !== id || (!!told && entry.at > told.at)), { counts: true });
+      }
+    } catch (error) {
+      const code = (error as { code?: unknown } | null)?.code;
+      result = code === PROJECT_SHARED ? 'ask-shared' : 'failed';
+      // Refused for what the page shows wrongly: a Project or a chat that is gone.
+      if (mine === list && result === 'failed' && typeof code === 'string') dueList();
+    }
+    if (mine !== list) {
+      move.settle(result);
+      mine.moves.get(id)?.next?.settle('failed');
+      return;
+    }
+    endRead(read);
+    const next = list.moves.get(id)?.next ?? null;
+    if (next && placeOf(list.state, id) !== next.to) {
+      list.moves.set(id, { now: next, next: null });
+      showMoves();
+      move.settle(result);
+      return sendMove(id, next);
+    }
+    list.moves.delete(id);
+    showMoves();
+    move.settle(result);
+    next?.settle('moved');
+  };
+
+  /** Move a chat: drawn at once, sent one after the other, and the last word for a
+   *  chat is where it ends up. */
+  const move = (id: string, to: TopicPlace, { confirmShared = false }: { confirmShared?: boolean } = {}): Promise<MoveResult> => {
+    const under = list.moves.get(id);
+    if (!under && placeOf(list.state, id) === to) return Promise.resolve('moved');
+    return new Promise((settle) => {
+      const asked: Move = { to, confirmShared, settle };
+      if (under) {
+        // One that never left is over: the reader has decided again.
+        under.next?.settle('moved');
+        under.next = asked;
+        showMoves();
+        return;
+      }
+      list.moves.set(id, { now: asked, next: null });
+      showMoves();
+      void sendMove(id, asked);
+    });
+  };
+
+  // ── The device ──────────────────────────────────────────────────────────────
+
+  const store = () => {
+    if (list.storeTimer !== null) clearTimeout(list.storeTimer);
+    list.storeTimer = null;
+    const { answered, state } = list;
+    if (!answered || answered.reader !== getLocalSnapshotPrincipal() || answered.epoch !== getLocalSnapshotEpoch()) return;
+    const pages: Record<string, StoredTopicPage> = {};
+    const held = Object.keys(state.groups).filter((key) => state.groups[key].sessions);
+    const first = [ROOT, ...held.filter((key) => key !== ROOT && host.isOpen(key)), ...held.filter((key) => !shows(key))];
+    for (const key of first) {
+      const { sessions, cursor, total } = state.groups[key] ?? {};
+      const rows = sessions ?? [];
+      pages[key] = {
+        rows: rows.slice(0, STORED_ROWS).map(({ unread: _unread, ...row }) => row),
+        more: !!cursor || rows.length > STORED_ROWS,
+        total: total ?? rows.length,
+      };
+    }
+    const all = { ...pages, ...Object.fromEntries(Object.entries(list.storedPages).filter(([key]) => !(key in pages) && host.inTree(key))) };
+    void writeStoredTopicList({
+      projects: answered.projects.filter((project) => host.inTree(project.id)),
+      pages: Object.fromEntries(Object.entries(all).slice(0, STORED_PLACES)),
+      unreadPlaces: state.unreadPlaces,
+    });
+  };
+
+  function storeSoon() {
+    if (!list.answered) return;
+    if (list.storeTimer !== null) clearTimeout(list.storeTimer);
+    list.storeTimer = setTimeout(store, STORE_DELAY_MS);
+  }
+
+  /** A chat that left its place is not painted there again from a stored page of a
+   *  Project this document has not opened. */
+  const forgetStored = (id: string) => {
+    for (const [key, page] of Object.entries(list.storedPages)) {
+      const rows = page.rows.filter((row) => row.id !== id);
+      if (rows.length === page.rows.length) continue;
+      list.storedPages = { ...list.storedPages, [key]: { ...page, rows, total: Math.max(0, page.total - 1) } };
+      storeSoon();
+    }
+  };
+
+  /** Draw a Project's rows as the device last had them. False: it has none, or none
+   *  worth drawing (an empty Project is the server's to say). */
+  const paintPlace = (key: string): boolean => {
+    const page = list.storedPages[key];
+    if (!page || (page.rows.length === 0 && key !== ROOT) || list.state.groups[key]?.sessions) return false;
+    tell(paintTopicPage(key, page));
+    return true;
+  };
+
+  const discard = () => {
+    clearDue();
+    if (list.storeTimer !== null) clearTimeout(list.storeTimer);
+    const had = list;
+    list = freshList();
+    if (had.state !== list.state || had.moves.size > 0) host.publish(list.state, list.shownMoves);
+  };
+
+  return {
+    /** The provider this source reads for, as it is now; before anything else. */
+    connect(next: TopicListHost) {
+      host = next;
+    },
+    state: () => list.state,
+    /** Something this page did, once the server has accepted it. */
+    change(what: TopicChange, options?: { counts?: boolean }) {
+      const before = list.state;
+      change(what, options);
+      fillUp(before);
+    },
+    tell,
+    readList,
+    readPlace,
+    onActivity,
+    onInboxRow,
+    onUnread,
+    move,
+    paintPlace,
+
+    /** The stored list, for a document that has no answer yet. */
+    paint(stored: StoredTopicList, reader: string) {
+      list.storedPages = stored.pages;
+      if (list.state.live) return;
+      list.reader = reader;
+      tell(setUnreadPlaces(stored.unreadPlaces));
+      paintPlace(ROOT);
+    },
+
+    /** A chat this page has just created or forked, as the answer gave it. */
+    created(session: WorkbenchSession) {
+      change(putTopic(topicRowFrom(session, heldRow(list.state, session.id)?.row), { arrived: true }), { counts: true });
+      dueRow(session.id, { provisional: true });
+    },
+
+    /** Write what is waiting, now: the page is being hidden. */
+    storeNow() {
+      if (list.storeTimer !== null) store();
+    },
+
+    isReading: () => list.listRead !== null,
+
+    /** Forget this list and everything under way for it: another authorization, a
+     *  sign-out, or the other way of reading. */
+    discard,
+
+    /** Forget it if it is someone else's than ``reader``. Whether it was. */
+    dropForReader(reader: string): boolean {
+      if (list.reader === null || list.reader === reader) return false;
+      discard();
+      return true;
+    },
+
+    /** The page goes away: nothing may fire after it. */
+    dispose() {
+      clearDue();
+      if (list.storeTimer !== null) store();
+    },
+  };
+}

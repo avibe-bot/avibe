@@ -1,4 +1,4 @@
-import { useEffect, useMemo, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useMemo, type ReactNode } from 'react';
 
 import type { SessionInfo } from './ApiContext';
 import {
@@ -10,6 +10,7 @@ import {
   OWNER_INSTANCE_CAPABILITIES,
 } from '../lib/sessionInfo';
 import { setLocalSnapshotPrincipal } from '../lib/localSnapshots';
+import { tellTopicListSwitch } from '../lib/topicList/switchStore';
 
 export const InstanceAuthorizationProvider = ({
   session,
@@ -62,6 +63,11 @@ export const InstanceAuthorizationProvider = ({
     setLocalSnapshotPrincipal(principal);
     return () => setLocalSnapshotPrincipal(null);
   }, [principal]);
+
+  // For the list's provider, which stands above this boundary. A layout effect: the
+  // list's readers ask for it in theirs after paint, and it turns over in this frame.
+  const topicList = value.topicList === true;
+  useLayoutEffect(() => tellTopicListSwitch(topicList), [topicList]);
 
   return (
     <InstanceAuthorizationContext.Provider value={value}>
