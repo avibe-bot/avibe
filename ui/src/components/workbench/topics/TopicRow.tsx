@@ -10,17 +10,16 @@ import { useBots } from '@/context/BotsContext';
 import { useWorkbenchProjectsActions } from '@/context/WorkbenchProjectsContext';
 import { agentDisplayLabel, backendDisplayLabel } from '@/lib/agentBackends';
 import { formatRelativeTime } from '@/lib/relativeTime';
-import { useCommitOwnTopicAction, useHoldTopicList } from '@/lib/topicList/heldOrder';
+import { useHoldTopicList } from '@/lib/topicList/heldOrder';
 import type { TopicRowData } from '@/lib/topicList/types';
 
 import { TextLine } from '../mobileProjectCardsSkeleton';
 import { SessionPinIndicator } from '../SessionPinIndicator';
 import { TopicCount } from './TopicCount';
 import { TopicFace } from './TopicFace';
-import type { TopicMenuHandler } from './topicMenuTypes';
+import { TOPIC_LONG_PRESS_MS, type TopicMenuHandler } from './topicMenuTypes';
 
-/** Long-press hold duration (ms) before opening a topic's action sheet on touch/phone. */
-export const TOPIC_LONG_PRESS_MS = 480;
+export { TOPIC_LONG_PRESS_MS };
 /** Pointer travel threshold (px) that cancels a pending long press (scroll/drag). */
 const LONG_PRESS_MOVE_TOLERANCE_PX = 8;
 
@@ -52,7 +51,6 @@ function TopicRowRenameEditor({
 }) {
   const { t } = useTranslation();
   const { renameSession } = useWorkbenchProjectsActions();
-  const commitOwnAction = useCommitOwnTopicAction();
   useHoldTopicList(true);
   const [draft, setDraft] = useState(topic.title ?? '');
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -69,9 +67,7 @@ function TopicRowRenameEditor({
     onDone?.();
     if (trimmed === (topic.title ?? '').trim()) return;
     try {
-      commitOwnAction();
       await renameSession(topic.project_id, topic.id, trimmed);
-      commitOwnAction();
     } catch {
       // apiFetch already surfaced the error toast.
     }

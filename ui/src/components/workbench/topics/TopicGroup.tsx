@@ -168,9 +168,7 @@ export const TopicGroup = memo(function TopicGroup({
       return;
     }
     try {
-      commitOwnAction();
       await renameProject(project.id, trimmed);
-      commitOwnAction();
     } catch {
       // apiFetch already surfaced the error toast.
     }

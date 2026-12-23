@@ -406,23 +406,12 @@ describe('TopicsHome, TopicGroup, and TopicsPlacePage', () => {
     expect(topicActivate).not.toHaveBeenCalled();
   });
 
-  it('waits until the project tree loads before issuing the initial reload on /topics/:projectId', () => {
+  it('registers the active Project place with useTopicList({ place }) on /topics/:projectId', () => {
     const actions = makeActions();
-    const reload = vi.fn();
+    const unshow = vi.fn();
+    const show = vi.fn(() => unshow);
 
-    const makeStore = (projects: WorkbenchProject[] | null): TopicListStore => ({
-      projects,
-      projectsLoaded: projects !== null,
-      projectsError: null,
-      group: () => ({ rows: null, total: 0, hasMore: false, loading: false, loadingMore: false, error: false }),
-      isOpen: () => false,
-      toggle: vi.fn(),
-      loadMore: vi.fn(),
-      reload,
-      move: vi.fn().mockResolvedValue('moved'),
-    });
-
-    const wrap = (projects: WorkbenchProject[] | null) => (
+    const view = render(
       <InstanceAuthorizationContext.Provider
         value={{
           remote: false,
@@ -433,7 +422,20 @@ describe('TopicsHome, TopicGroup, and TopicsPlacePage', () => {
         }}
       >
         <WorkbenchProjectsActionsContext.Provider value={actions}>
-          <TopicListContext.Provider value={makeStore(projects)}>
+          <TopicListContext.Provider
+            value={{
+              projects: [PROJ_A],
+              projectsLoaded: true,
+              projectsError: null,
+              group: () => ({ rows: null, total: 0, hasMore: false, loading: true, loadingMore: false, error: false }),
+              isOpen: () => false,
+              toggle: vi.fn(),
+              loadMore: vi.fn(),
+              reload: vi.fn(),
+              move: vi.fn().mockResolvedValue('moved'),
+              show,
+            }}
+          >
             <MemoryRouter initialEntries={[`/topics/${PROJ_A.id}`]}>
               <Routes>
                 <Route path="/topics/:place" element={<TopicsPlacePage />} />
@@ -441,17 +443,13 @@ describe('TopicsHome, TopicGroup, and TopicsPlacePage', () => {
             </MemoryRouter>
           </TopicListContext.Provider>
         </WorkbenchProjectsActionsContext.Provider>
-      </InstanceAuthorizationContext.Provider>
+      </InstanceAuthorizationContext.Provider>,
     );
 
-    const view = render(wrap(null));
-    // Project list has not arrived yet: must NOT burn the one-shot reload before the Project exists in tree.
-    expect(reload).not.toHaveBeenCalled();
-
-    // Once the project tree arrives, reload(PROJ_A.id) fires exactly once.
-    view.rerender(wrap([PROJ_A]));
-    expect(reload).toHaveBeenCalledTimes(1);
-    expect(reload).toHaveBeenCalledWith(PROJ_A.id);
+    expect(show).toHaveBeenCalledTimes(1);
+    expect(show).toHaveBeenCalledWith(PROJ_A.id);
+    view.unmount();
+    expect(unshow).toHaveBeenCalledTimes(1);
   });
 
   it('shows a retry button calling reload(null) when the root group fails while projects succeeded', () => {
@@ -487,6 +485,117 @@ describe('TopicsHome, TopicGroup, and TopicsPlacePage', () => {
             <MemoryRouter initialEntries={['/projects']}>
               <Routes>
                 <Route path="/projects" element={<ProjectsPage />} />
+              </Routes>
+            </MemoryRouter>
+          </TopicListContext.Provider>
+        </WorkbenchProjectsActionsContext.Provider>
+      </InstanceAuthorizationContext.Provider>,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'projects.loadFailed' }));
+    expect(reload).toHaveBeenCalledWith(null);
+  });
+
+  it('pauses automatic IntersectionObserver pagination after a failed page read until Load more is clicked manually', () => {
+    const actions = makeActions();
+    const loadMore = vi.fn();
+    let observeCb: ((entries: Array<{ isIntersecting: boolean }>) => void) | null = null;
+    const OrigIO = window.IntersectionObserver;
+    class FakeIO {
+      constructor(cb: (entries: Array<{ isIntersecting: boolean }>) => void) {
+        observeCb = cb;
+      }
+      observe() {
+        observeCb?.([{ isIntersecting: true }]);
+      }
+      disconnect() {}
+    }
+    window.IntersectionObserver = FakeIO as unknown as typeof IntersectionObserver;
+
+    try {
+      const rows = [makeTopic('c1', PROJ_A.id, 1)];
+      const makeView = (loadingMore: boolean) => (
+        <InstanceAuthorizationContext.Provider
+          value={{
+            remote: false,
+            instanceKind: null,
+            instanceRole: 'owner',
+            capabilities: OWNER_INSTANCE_CAPABILITIES,
+            topicList: true,
+          }}
+        >
+          <WorkbenchProjectsActionsContext.Provider value={actions}>
+            <TopicListContext.Provider
+              value={{
+                projects: [PROJ_A],
+                projectsLoaded: true,
+                projectsError: null,
+                group: () => ({ rows, total: 10, hasMore: true, loading: false, loadingMore, error: false }),
+                isOpen: () => true,
+                toggle: vi.fn(),
+                loadMore,
+                reload: vi.fn(),
+                move: vi.fn().mockResolvedValue('moved'),
+              }}
+            >
+              <MemoryRouter initialEntries={[`/topics/${PROJ_A.id}`]}>
+                <Routes>
+                  <Route path="/topics/:place" element={<TopicsPlacePage />} />
+                </Routes>
+              </MemoryRouter>
+            </TopicListContext.Provider>
+          </WorkbenchProjectsActionsContext.Provider>
+        </InstanceAuthorizationContext.Provider>
+      );
+
+      // Initial render: sentinel intersects -> auto-triggers loadMore once.
+      const view = render(makeView(false));
+      expect(loadMore).toHaveBeenCalledTimes(1);
+
+      // Request starts (`loadingMore: true`), then fails (`loadingMore: false` with same row count & `hasMore: true`).
+      view.rerender(makeView(true));
+      view.rerender(makeView(false));
+      // Must NOT auto-retry in an unbounded loop even though sentinel is still visible.
+      expect(loadMore).toHaveBeenCalledTimes(1);
+
+      // Clicking Load more manually resumes and retries once.
+      fireEvent.click(screen.getByRole('button', { name: /projects\.loadMore/ }));
+      expect(loadMore).toHaveBeenCalledTimes(2);
+    } finally {
+      window.IntersectionObserver = OrigIO;
+    }
+  });
+
+  it('surfaces projectsError with a whole-list reload(null) retry on /topics/:projectId', () => {
+    const actions = makeActions();
+    const reload = vi.fn();
+    render(
+      <InstanceAuthorizationContext.Provider
+        value={{
+          remote: false,
+          instanceKind: null,
+          instanceRole: 'owner',
+          capabilities: OWNER_INSTANCE_CAPABILITIES,
+          topicList: true,
+        }}
+      >
+        <WorkbenchProjectsActionsContext.Provider value={actions}>
+          <TopicListContext.Provider
+            value={{
+              projects: null,
+              projectsLoaded: false,
+              projectsError: 'network down',
+              group: () => ({ rows: null, total: 0, hasMore: false, loading: false, loadingMore: false, error: false }),
+              isOpen: () => false,
+              toggle: vi.fn(),
+              loadMore: vi.fn(),
+              reload,
+              move: vi.fn().mockResolvedValue('moved'),
+            }}
+          >
+            <MemoryRouter initialEntries={[`/topics/${PROJ_A.id}`]}>
+              <Routes>
+                <Route path="/topics/:place" element={<TopicsPlacePage />} />
               </Routes>
             </MemoryRouter>
           </TopicListContext.Provider>

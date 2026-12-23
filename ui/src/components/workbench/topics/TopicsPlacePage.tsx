@@ -44,7 +44,7 @@ function TopicsPlaceContent({
 }: TopicsPlacePageProps & { place: TopicPlace }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
-  const topicList = useTopicList();
+  const topicList = useTopicList({ place });
   const unread = useTopicUnread();
   const sentinelRef = useRef<HTMLDivElement | null>(null);
 
@@ -81,35 +81,47 @@ function TopicsPlaceContent({
     rows: liveGroup.rows,
     total: liveGroup.total,
     hasMore: liveGroup.hasMore,
+    loadingMore: liveGroup.loadingMore,
     showAll: liveGroup.hasMore,
   });
 
   const project = place === null ? null : (topicList.projects ?? []).find((p) => p.id === place) ?? null;
-  const placeReady = place === null || project !== null;
   const projectMissing = place !== null && topicList.projectsLoaded && project === null;
+  const treeError = place !== null && !project && Boolean(topicList.projectsError);
+  const hasError = liveGroup.error || treeError;
 
-  // Load initial rows once the place exists in the project tree (e.g. direct navigation
-  // to `/topics/:projectId` for a closed Project in a fresh document).
-  const initialRequestedRef = useRef(false);
-  useEffect(() => {
-    initialRequestedRef.current = false;
-  }, [place]);
+  const autoPagingRef = useRef({ inFlight: false, rowCount: 0, paused: false });
+  const prevLoadingMoreRef = useRef(liveGroup.loadingMore);
 
+  // Declared before the IntersectionObserver effect below so a failed/empty
+  // pagination transition (`loadingMore: true -> false` with no added rows)
+  // pauses automatic retries before the observer re-subscribes.
   useEffect(() => {
-    if (!placeReady) return;
-    if (liveGroup.rows === null && !liveGroup.loading && !liveGroup.error && !initialRequestedRef.current) {
-      initialRequestedRef.current = true;
-      topicList.reload(place);
+    const wasLoadingMore = prevLoadingMoreRef.current;
+    prevLoadingMoreRef.current = liveGroup.loadingMore;
+    const count = liveGroup.rows?.length ?? 0;
+    if (wasLoadingMore && !liveGroup.loadingMore && autoPagingRef.current.inFlight) {
+      const failedOrEmpty = liveGroup.hasMore && count <= autoPagingRef.current.rowCount;
+      autoPagingRef.current = { inFlight: false, rowCount: count, paused: failedOrEmpty };
     }
-  }, [liveGroup.error, liveGroup.loading, liveGroup.rows, place, placeReady, topicList]);
+  }, [liveGroup.hasMore, liveGroup.loadingMore, liveGroup.rows]);
 
-  const triggerLoadMore = useCallback(() => {
-    if (!liveGroup.hasMore || liveGroup.loadingMore) return;
-    hold.commitLoadMore(place);
-    topicList.loadMore(place);
-  }, [hold, liveGroup.hasMore, liveGroup.loadingMore, place, topicList]);
+  const triggerLoadMore = useCallback(
+    (source: 'auto' | 'manual') => {
+      if (!liveGroup.hasMore || liveGroup.loadingMore) return;
+      if (source === 'auto' && autoPagingRef.current.paused) return;
+      autoPagingRef.current = {
+        inFlight: source === 'auto',
+        rowCount: liveGroup.rows?.length ?? 0,
+        paused: false,
+      };
+      hold.commitLoadMore(place);
+      topicList.loadMore(place);
+    },
+    [hold, liveGroup.hasMore, liveGroup.loadingMore, liveGroup.rows, place, topicList],
+  );
 
-  // Auto-page as the reader scrolls near the end of the list.
+  // Auto-page as the reader scrolls near the end of the list, unless paused by a failed read.
   useEffect(() => {
     const sentinel = sentinelRef.current;
     if (!sentinel || !liveGroup.hasMore || liveGroup.loadingMore) return;
@@ -117,7 +129,7 @@ function TopicsPlaceContent({
     const observer = new IntersectionObserver(
       (entries) => {
         if (entries.some((entry) => entry.isIntersecting)) {
-          triggerLoadMore();
+          triggerLoadMore('auto');
         }
       },
       { root: appShellScrollElement() as Element | null, rootMargin: '200px 0px' },
@@ -139,7 +151,7 @@ function TopicsPlaceContent({
   const rows = held.rows ?? [];
   const shownIds = rows.map((row) => row.id);
   const moreUnread = liveGroup.hasMore ? unread.beyond(place, shownIds) : 0;
-  const rowsLoading = !projectMissing && (liveGroup.loading || held.rows === null) && rows.length === 0 && !liveGroup.error;
+  const rowsLoading = !projectMissing && !hasError && (liveGroup.loading || held.rows === null) && rows.length === 0;
   const flipIds = rows.map((row) => row.id);
   const flipGroup = `${place ?? 'root'}:${rowsLoading ? 'loading' : 'ready'}`;
 
@@ -162,10 +174,10 @@ function TopicsPlaceContent({
           <div className="flex flex-col gap-0.5 px-2 py-2">
             {rowsLoading && <TopicRowsSkeleton rows={6} />}
 
-            {liveGroup.error && rows.length === 0 && !rowsLoading && (
+            {hasError && rows.length === 0 && !rowsLoading && (
               <button
                 type="button"
-                onClick={() => topicList.reload(place)}
+                onClick={() => topicList.reload(treeError ? null : place)}
                 className="flex items-center justify-center gap-2 rounded-lg px-3 py-6 text-[13px] text-muted transition hover:text-foreground"
               >
                 <RotateCw className="size-3.5" />
@@ -173,7 +185,7 @@ function TopicsPlaceContent({
               </button>
             )}
 
-            {(held.rows !== null || projectMissing) && rows.length === 0 && !liveGroup.loading && !liveGroup.error && (
+            {(held.rows !== null || projectMissing) && rows.length === 0 && !liveGroup.loading && !hasError && (
               <div className="px-3 py-6 text-center text-[13px] text-muted">{t('projects.noSessions')}</div>
             )}
 
@@ -199,7 +211,7 @@ function TopicsPlaceContent({
               <div ref={sentinelRef}>
                 <button
                   type="button"
-                  onClick={triggerLoadMore}
+                  onClick={() => triggerLoadMore('manual')}
                   className="relative flex w-full items-center justify-center gap-1.5 rounded-lg px-3 py-2.5 text-[12px] font-medium text-cyan-ink transition hover:bg-cyan/[0.06]"
                 >
                   <ChevronDown className="size-3.5" />
@@ -228,6 +240,6 @@ export function TopicsPlacePage(props: TopicsPlacePageProps) {
     return <Navigate to="/projects" replace />;
   }
   const rawPlace = params.place ?? 'root';
-  const place: TopicPlace = rawPlace === 'root' ? null : decodeURIComponent(rawPlace);
-  return <TopicsPlaceContent {...props} place={place} />;
+  const place: TopicPlace = rawPlace === 'root' ? null : rawPlace;
+  return <TopicsPlaceContent key={rawPlace} {...props} place={place} />;
 }

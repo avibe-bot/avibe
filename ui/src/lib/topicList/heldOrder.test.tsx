@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 
 import type { WorkbenchProject } from '@/context/ApiContext';
+import { REMOTE_AUTH_STATE_EVENT } from '@/lib/remoteAuth';
 import {
   HOLD_RELEASE_DELAY_MS,
   TopicListHoldProvider,
@@ -108,7 +109,7 @@ describe('heldOrder (the list stands still under his finger)', () => {
 
     // Finger goes down on row 3.
     const row3 = screen.getByTestId('row-r3');
-    fireEvent.pointerDown(row3, { pointerType: 'touch', clientX: 40, clientY: 120 });
+    fireEvent.touchStart(row3, { touches: [{ clientX: 40, clientY: 120 }] });
 
     // 20 live events arrive over 2000ms: reshuffling order, inserting new rows, dropping r1,
     // and updating row 3's sentence + running status in place.
@@ -143,7 +144,7 @@ describe('heldOrder (the list stands still under his finger)', () => {
     expect(screen.getByTestId('status-r3').textContent).toBe('running');
 
     // Finger lifts and completes the tap on row 3 -> opens row 3.
-    fireEvent.pointerUp(row3, { pointerType: 'touch' });
+    fireEvent.touchEnd(row3, { touches: [] });
     fireEvent.click(row3);
     expect(opened).toEqual(['r3']);
 
@@ -261,13 +262,14 @@ describe('heldOrder (the list stands still under his finger)', () => {
     expect(screen.getByTestId('project-ids').textContent).toBe('c,b');
   });
 
-  it('appends rows immediately on commitLoadMore without reordering existing frozen rows', () => {
-    function PagingHarness({ rows, hasMore }: { rows: TopicRowData[]; hasMore: boolean }) {
+  it('appends rows immediately on commitLoadMore without reordering existing frozen rows or consuming early on background arrivals', () => {
+    function PagingHarness({ rows, hasMore, loadingMore = false }: { rows: TopicRowData[]; hasMore: boolean; loadingMore?: boolean }) {
       const hold = useTopicListHoldController();
       const held = useHeldTopicRows(hold, 'proj_alpha', {
         rows,
         total: 10,
         hasMore,
+        loadingMore,
         showAll: hasMore,
       });
       const [expanded, setExpanded] = useState(false);
@@ -291,12 +293,20 @@ describe('heldOrder (the list stands still under his finger)', () => {
     const view = render(<PagingHarness rows={[makeTopic('r1'), makeTopic('r2')]} hasMore />);
     // Mouse moves over list -> held.
     fireEvent.pointerMove(screen.getByTestId('pager'), { pointerType: 'mouse' });
-    // User clicks load more; server responds with reordered top + newly appended r3, r4.
+    // Background live topic arrives while held -> stays hidden.
+    view.rerender(<PagingHarness rows={[makeTopic('bg_1'), makeTopic('r1'), makeTopic('r2')]} hasMore />);
+    expect(screen.getByTestId('ids').textContent).toBe('r1,r2');
+
+    // User clicks load more -> loadingMore becomes true; background bg_1 must NOT consume the pending expand.
     fireEvent.click(screen.getByTestId('load-more'));
+    view.rerender(<PagingHarness rows={[makeTopic('bg_1'), makeTopic('r1'), makeTopic('r2')]} hasMore loadingMore />);
+    expect(screen.getByTestId('ids').textContent).toBe('r1,r2');
+
+    // Server responds with reordered top + newly appended r3, r4 (`loadingMore: false`).
     view.rerender(
-      <PagingHarness rows={[makeTopic('r2'), makeTopic('r1'), makeTopic('r3'), makeTopic('r4')]} hasMore={false} />,
+      <PagingHarness rows={[makeTopic('bg_1'), makeTopic('r2'), makeTopic('r1'), makeTopic('r3'), makeTopic('r4')]} hasMore={false} loadingMore={false} />,
     );
-    // Own load-more appended r3, r4 immediately WITHOUT reordering frozen r1, r2 above them.
+    // Own load-more appended r3, r4 immediately WITHOUT reordering frozen r1, r2 or leaking bg_1!
     expect(screen.getByTestId('ids').textContent).toBe('r1,r2,r3,r4');
   });
 
@@ -337,5 +347,139 @@ describe('heldOrder (the list stands still under his finger)', () => {
       vi.advanceTimersByTime(HOLD_RELEASE_DELAY_MS);
     });
     expect(list.textContent).toBe('b,a');
+  });
+
+  it('stays held under a resting finger after scroll-triggered pointercancel until touchend + 1s', () => {
+    const renderedOrders: string[][] = [];
+
+    function TouchScrollHarness({ rows }: { rows: TopicRowData[] }) {
+      const hold = useTopicListHoldController();
+      const held = useHeldTopicRows(hold, 'proj_alpha', {
+        rows,
+        total: rows.length,
+        hasMore: false,
+        showAll: false,
+      });
+      const ids = (held.rows ?? []).map((r) => r.id);
+      renderedOrders.push(ids);
+      return (
+        <div data-testid="touch-list" {...hold.bind}>
+          {ids.join(',')}
+        </div>
+      );
+    }
+
+    const view = render(<TouchScrollHarness rows={[makeTopic('t1'), makeTopic('t2'), makeTopic('t3')]} />);
+    const list = screen.getByTestId('touch-list');
+
+    // Touch down, scroll starts, browser takes over scroll and fires pointercancel while finger stays on glass.
+    fireEvent.touchStart(list, { touches: [{ clientX: 20, clientY: 100 }] });
+    fireEvent.touchMove(list, { touches: [{ clientX: 20, clientY: 80 }] });
+    fireEvent.pointerCancel(window, { pointerType: 'touch' });
+
+    // Finger rests for two seconds while live events arrive -> STILL held.
+    act(() => {
+      vi.advanceTimersByTime(2000);
+    });
+    view.rerender(<TouchScrollHarness rows={[makeTopic('t3'), makeTopic('t2'), makeTopic('t1')]} />);
+    expect(list.textContent).toBe('t1,t2,t3');
+
+    // A second finger lifting while one remains down still keeps the list held.
+    fireEvent.touchEnd(window, { touches: [{ clientX: 20, clientY: 80 }] });
+    act(() => {
+      vi.advanceTimersByTime(HOLD_RELEASE_DELAY_MS + 500);
+    });
+    expect(list.textContent).toBe('t1,t2,t3');
+
+    // Last finger lifts -> still held for 999ms, then ONE re-order at 1000ms.
+    fireEvent.touchEnd(window, { touches: [] });
+    act(() => {
+      vi.advanceTimersByTime(HOLD_RELEASE_DELAY_MS - 1);
+    });
+    expect(list.textContent).toBe('t1,t2,t3');
+
+    const beforeRelease = renderedOrders.length;
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(renderedOrders.length - beforeRelease).toBe(1);
+    expect(list.textContent).toBe('t3,t2,t1');
+  });
+
+  it('does not leak an unheld commitLoadMore into a subsequent hold', () => {
+    function UnheldPager({ rows }: { rows: TopicRowData[] }) {
+      const hold = useTopicListHoldController();
+      const held = useHeldTopicRows(hold, 'proj_alpha', {
+        rows,
+        total: rows.length,
+        hasMore: true,
+        showAll: true,
+      });
+      return (
+        <div data-testid="unheld-pager" {...hold.bind}>
+          <div data-testid="ids">{(held.rows ?? []).map((r) => r.id).join(',')}</div>
+          <button type="button" data-testid="more" onClick={() => hold.commitLoadMore('proj_alpha')}>
+            more
+          </button>
+        </div>
+      );
+    }
+
+    const view = render(<UnheldPager rows={[makeTopic('a'), makeTopic('b')]} />);
+    // Click load more while NOT held.
+    fireEvent.click(screen.getByTestId('more'));
+    // Later, finger touches the list and a foreign live row arrives -> must stay frozen!
+    fireEvent.touchStart(screen.getByTestId('unheld-pager'), { touches: [{ clientX: 10, clientY: 10 }] });
+    view.rerender(<UnheldPager rows={[makeTopic('foreign'), makeTopic('a'), makeTopic('b')]} />);
+    expect(screen.getByTestId('ids').textContent).toBe('a,b');
+  });
+
+  it('drops cached rows and projects immediately when authorization invalidates the list even while a menu holds it', () => {
+    function AuthTree({
+      projects,
+      rows,
+    }: {
+      projects: WorkbenchProject[] | null;
+      rows: TopicRowData[] | null;
+    }) {
+      const hold = useTopicListHoldController({ externalHold: true });
+      const held = useHeldTopicTree(hold, {
+        root: { rows: [], total: 0, hasMore: false, showAll: false },
+        projects: projects
+          ? projects.map((project) => ({
+              project,
+              open: true,
+              slice: { rows, total: rows?.length ?? 0, hasMore: false, showAll: false },
+            }))
+          : null,
+      });
+      return (
+        <div data-testid="auth-tree">
+          <div data-testid="project-count">{held.projects === null ? 'null' : held.projects.length}</div>
+          <div data-testid="row-ids">{(held.projects?.[0]?.slice.rows ?? []).map((r) => r.id).join(',')}</div>
+        </div>
+      );
+    }
+
+    const view = render(<AuthTree projects={[PROJECT_ALPHA]} rows={[makeTopic('secret_1')]} />);
+    expect(screen.getByTestId('row-ids').textContent).toBe('secret_1');
+
+    // Authorization invalidates the tree (`projects -> null`) while externalHold is still active.
+    view.rerender(<AuthTree projects={null} rows={null} />);
+    expect(screen.getByTestId('project-count').textContent).toBe('null');
+    expect(screen.getByTestId('row-ids').textContent).toBe('');
+
+    // Replacement response excluding the revoked project arrives -> must NOT resurrect the old project.
+    view.rerender(<AuthTree projects={[]} rows={[]} />);
+    expect(screen.getByTestId('project-count').textContent).toBe('0');
+
+    // Also verify REMOTE_AUTH_STATE_EVENT('changed') flushes held snapshots even without an intermediate null render.
+    const projBeta: WorkbenchProject = { ...PROJECT_ALPHA, id: 'proj_beta', display_name: 'Beta' };
+    view.rerender(<AuthTree projects={[PROJECT_ALPHA]} rows={[makeTopic('old_1')]} />);
+    act(() => {
+      window.dispatchEvent(new CustomEvent(REMOTE_AUTH_STATE_EVENT, { detail: { state: 'changed' } }));
+    });
+    view.rerender(<AuthTree projects={[projBeta]} rows={[makeTopic('fresh_1', { project_id: 'proj_beta' })]} />);
+    expect(screen.getByTestId('row-ids').textContent).toBe('fresh_1');
   });
 });

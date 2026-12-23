@@ -31,6 +31,7 @@ import { createSessionsApi } from './domains/sessionsApi';
 import { createSettingsApi } from './domains/settingsApi';
 import { createShowPagesApi } from './domains/showPagesApi';
 import { createSystemApi } from './domains/systemApi';
+import { createTopicListApi } from './domains/topicListApi';
 import { createVaultApi } from './domains/vaultApi';
 import { ApiError, createApiTransport, INBOX_READ_CACHE_TTL_MS } from './transport';
 
@@ -379,6 +380,7 @@ const EXPECTED_API_CONTEXT_METHODS: readonly string[] = [
   'listVaultSecrets',
   'listVibeAgents',
   'markSessionRead',
+  'moveSession',
   'mutateConfig',
   'onConfigChanged',
   'onSessionArchived',
@@ -394,6 +396,9 @@ const EXPECTED_API_CONTEXT_METHODS: readonly string[] = [
   'probeShowPageAccess',
   'readModelHubAgentCatalogForModelPicker',
   'readOpencodeOptionsForModelPicker',
+  'readTopicList',
+  'readTopicPage',
+  'readTopicRow',
   'reboxVaultStandardUpgrade',
   'reconcileSessionDraftAfterSend',
   'recoverSessionDraftAfterRejectedSend',
@@ -503,6 +508,7 @@ describe('ApiContext facade parity and identity stability', () => {
       createBotsAgentsApi(transport),
       createVaultApi(transport),
       createHarnessApi(transport),
+      createTopicListApi(transport),
     ];
 
     const seen = new Set<string>(['connectWorkbenchEvents']);
