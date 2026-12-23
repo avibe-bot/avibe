@@ -1,4 +1,6 @@
 """Custody and counts when a saved key or the database is restored independently."""
+import sqlite3
+from contextlib import closing
 from datetime import timedelta
 
 import pytest
@@ -11,7 +13,7 @@ from storage.models import mail_held as held
 from tests.test_mail_checks import _answer, _cards
 from tests.test_mail_exchange import _hold_after_rotation, homes as homes
 from tests.test_mail_peer import _opened, _owner, _receive
-from tests.test_mail_registration import _backup_and_change_directory
+from tests.test_mail_registration import _ask, _backup_and_change_directory, owner as owner
 from vibe import mail_identity as identity
 
 
@@ -38,6 +40,49 @@ def test_named_first_pair_is_not_permission_to_clear_old_holds(homes, approved):
     assert before and homes.tick("Two", restart=True) == State.READY
     assert identity.read_snapshot().current == pair.candidate and _rows(homes) == before
     assert homes.tick("Two", restart=True) == State.READY and _rows(homes) == before
+
+
+@pytest.mark.parametrize("clicked", [False, True])
+async def test_older_database_after_lost_registration_reply_keeps_its_letters(homes, owner, clicked):
+    store = _hold_after_rotation(homes)
+    engine = homes.use("Two").engine
+    old = identity.read_snapshot().current
+    before = _rows(homes)
+    assert len(before) == 1 and before[0].state == "pending"
+    with closing(sqlite3.connect(":memory:")) as backup:
+        with engine.connect() as conn:
+            conn.connection.driver_connection.backup(backup)
+        if clicked:
+            _backup_and_change_directory(homes)
+            await _ask(owner)
+        else:
+            # Read the letter first. Retirement now needs no replacement decision.
+            _answer(store, _cards(store)[0], homes.relay.keys["One"])
+            assert homes.tick("Two") == State.READY and not _rows(homes)
+            homes.relay.retire("Two")
+        dispatch = homes.relay.dispatch
+        lost = False
+
+        def lose(name, action, body):
+            nonlocal lost
+            answer = dispatch(name, action, body)
+            if action == "put" and body["seal_key"] != old.seal_key and answer[0] == 200 and not lost:
+                lost = True
+                raise OSError
+            return answer
+
+        homes.relay.dispatch = lose
+        homes.relay.advance(130)
+        assert homes.tick("Two", restart=True) == State.RETRY and lost
+        pair = identity.read_snapshot()
+        assert pair.current == old and pair.candidate.key_id == homes.relay.keys["Two"].key_id
+        with engine.connect() as conn:
+            backup.backup(conn.connection.driver_connection)
+    assert _rows(homes) == before
+    homes.relay.advance(130)
+    assert homes.tick("Two", restart=True) == State.READY
+    assert identity.read_snapshot().current == pair.candidate
+    assert _rows(homes) == before
 
 
 @pytest.mark.parametrize("file", ["current", "candidate", "missing", "damaged", "unsafe", "empty", "foreign"])

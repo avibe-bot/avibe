@@ -193,7 +193,8 @@ async def test_saved_pair_named_by_directory_wins_even_without_decision(homes, o
         conn.execute(models.state_meta.delete().filter_by(key=mail_state.JOURNAL))
     provisioned = homes.pipes.calls["provision"]
     assert homes.tick("Two", restart=True) == State.READY
-    assert identity.read_snapshot().current == pair.candidate and not _held(homes)
+    assert identity.read_snapshot().current == pair.candidate
+    assert _held(homes) == [(pair.current.key_id, "pending")]
     assert homes.pipes.calls["provision"] == provisioned and (await owner())[0]["line"] is None
 
 

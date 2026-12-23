@@ -204,18 +204,18 @@ class Registration:
                 raise _Pause(State.RETRY)
 
     def _install(self):
-        # Dispatch was fenced and drained before PUT. Older versions can also
-        # leave two slots without a decision; protect any approvals there too.
+        # The directory decides which pair to install, not which holds to
+        # discard. A restored database may have lost the owner's decision.
         job = self.decision
-        # A named first pair is ordinary registration. Only an exact owner
-        # receipt can carry cleanup authority across a crash or re-pairing.
-        chosen = job and job.seen and job.installed == self._installed_digest(self.candidate)
-        if not self.current and not chosen:
-            self._save(Decision("drain", self.lane.pairing, self.revision, self.remote, "empty"))
-        elif (not job or not job.working or job.pairing != self.lane.pairing
-              or self.revision not in (job.revision, job.after) or job.phase == "asked"):
+        begun = (job and job.working and job.phase != "asked" and job.pairing == self.lane.pairing
+                 and self.revision in (job.revision, job.after))
+        chosen = job and job.seen and (job.installed == self._installed_digest(self.candidate)
+                                       or (begun and self.current is not None))
+        if chosen and not begun:
             self._save(Decision("drain", self.lane.pairing, self.revision, self.remote, "named",
-                                seen=job.seen if chosen else None, installed=job.installed if chosen else ""))
+                                seen=job.seen, installed=job.installed))
+        elif not chosen and not (begun and job.cause == "empty"):
+            self._save(Decision("drain", self.lane.pairing, self.revision, self.remote, "empty"))
         if self.current:
             with self.lane.engine.connect() as conn:
                 approved = conn.scalar(select(held.c.sequence).filter_by(**asdict(self.lane.binding), state="ready",
