@@ -2872,6 +2872,9 @@ fn receive_startup_arguments(app: &AppHandle, arguments: Vec<String>) {
 
 fn receive_native_deep_link(app: &AppHandle, arguments: impl IntoIterator<Item = impl AsRef<str>>) {
     let arguments: Vec<String> = arguments.into_iter().map(|a| a.as_ref().to_owned()).collect();
+    let Some(arguments) = login_launch::single_instance_forward_args(arguments) else {
+        return;
+    };
     let deferred = arguments.clone();
     let kind = if arguments.iter().any(|argument| {
         argument == updater::OPEN_URL
@@ -3468,10 +3471,7 @@ pub fn run() {
         // Registered first, as the plugin documents: a second launch is handed to
         // the running shell instead of starting a competing Runtime.
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
-            let args: Vec<String> = argv.into_iter().skip(1).collect();
-            if let Some(forwarded) = login_launch::single_instance_forward_args(args) {
-                receive_native_deep_link(app, forwarded);
-            }
+            receive_native_deep_link(app, argv.iter().skip(1));
         }))
         .plugin(tauri_plugin_deep_link::init());
     #[cfg(target_os = "macos")]

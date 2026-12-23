@@ -93,7 +93,7 @@ impl InitialMainWindowGate {
     }
 
     /// Consumes the one-shot initial-hide flag and returns whether `main`
-    /// should call `window.show()` on `on_window_ready`.
+    /// should be shown on `on_window_ready`.
     pub fn should_show_on_ready(&self) -> bool {
         let show = !self.suppress_initial_show.swap(false, Ordering::SeqCst);
         if show {
