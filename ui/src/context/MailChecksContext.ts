@@ -159,29 +159,32 @@ export function useMailChecksSource(): MailChecksState {
   }, [api]);
 
   const load = useCallback((allowRetry = true) => {
-    if (!enabled) return;
-    clearRetryTimer();
-    void read().then((outcome) => {
-      if (outcome.kind === 'stale') return;
-      if (outcome.kind === 'ok') {
-        setChecks((prev) => (sameChecks(prev, outcome.checks) ? prev : outcome.checks));
-        pruneNoticesFor(outcome.checks);
-        return;
-      }
-      if (outcome.kind === 'forbidden') {
-        setChecks([]);
-        setStoredNotices({});
-        return;
-      }
-      // Keep last known cards on transient read error, and retry once so a failed initial
-      // or event-triggered read recovers without waiting for another event.
-      if (allowRetry && retryTimerRef.current === null) {
-        retryTimerRef.current = window.setTimeout(() => {
-          retryTimerRef.current = null;
-          load(false);
-        }, 3000);
-      }
-    });
+    const run = (retry: boolean) => {
+      if (!enabled) return;
+      clearRetryTimer();
+      void read().then((outcome) => {
+        if (outcome.kind === 'stale') return;
+        if (outcome.kind === 'ok') {
+          setChecks((prev) => (sameChecks(prev, outcome.checks) ? prev : outcome.checks));
+          pruneNoticesFor(outcome.checks);
+          return;
+        }
+        if (outcome.kind === 'forbidden') {
+          setChecks([]);
+          setStoredNotices({});
+          return;
+        }
+        // Keep last known cards on transient read error, and retry once so a failed initial
+        // or event-triggered read recovers without waiting for another event.
+        if (retry && retryTimerRef.current === null) {
+          retryTimerRef.current = window.setTimeout(() => {
+            retryTimerRef.current = null;
+            run(false);
+          }, 3000);
+        }
+      });
+    };
+    run(allowRetry);
   }, [clearRetryTimer, enabled, pruneNoticesFor, read]);
 
   useEffect(() => {
