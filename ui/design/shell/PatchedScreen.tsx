@@ -1,7 +1,8 @@
 import { type ReactNode, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 
-export type PatchPlace = 'prepend' | 'append' | 'before' | 'after';
+/** `replace`: the pieces stand where the shipped element stood, and that element is not shown. */
+export type PatchPlace = 'prepend' | 'append' | 'before' | 'after' | 'replace';
 
 export interface Patch {
   key: string;
@@ -18,11 +19,14 @@ export interface Patch {
  * components, and each patch finds one place in it and puts the proposed pieces there. A page that offers a
  * proposal slot or a `copy` fixture for the change should use that instead; this is for a page that has
  * neither. Patches are looked up only inside this wrapper, and re-applied when the shipped page re-renders.
+ * A proposal that takes a shipped part away says so with `replace`: the part stays in the page, unshown,
+ * and the rest of the page still renders from its own components.
  */
 export function PatchedScreen({ children, patches }: { children: ReactNode; patches: Patch[] }) {
   const rootRef = useRef<HTMLDivElement>(null);
   const latest = useRef(patches);
   const placed = useRef<Record<string, HTMLElement>>({});
+  const replaced = useRef<Set<HTMLElement>>(new Set());
   const [hosts, setHosts] = useState<Record<string, HTMLElement>>({});
 
   useLayoutEffect(() => {
@@ -44,8 +48,12 @@ export function PatchedScreen({ children, patches }: { children: ReactNode; patc
         host.className = patch.className ?? '';
         if (patch.place === 'prepend') target.prepend(host);
         else if (patch.place === 'append') target.append(host);
-        else if (patch.place === 'before') target.before(host);
-        else target.after(host);
+        else if (patch.place === 'after') target.after(host);
+        else target.before(host);
+        if (patch.place === 'replace' && target instanceof HTMLElement) {
+          target.hidden = true;
+          replaced.current.add(target);
+        }
         next[patch.key] = host;
         changed = true;
       }
@@ -60,6 +68,8 @@ export function PatchedScreen({ children, patches }: { children: ReactNode; patc
     return () => {
       observer.disconnect();
       for (const host of Object.values(placed.current)) host.remove();
+      for (const target of replaced.current) target.hidden = false;
+      replaced.current = new Set();
       placed.current = {};
     };
   }, []);
