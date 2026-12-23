@@ -13,7 +13,7 @@ from typing import Literal
 from core.agent_core.harness.context import text_tokens
 from core.prompt_registry import prompt_module
 from modules.agents.vibey.instructions import file_frame, project_opening
-from modules.agents.vibey.prompt import VIBEY_PREAMBLE, coding_parts
+from modules.agents.vibey.prompt import LEADING_AVIBE_MODULES, VIBEY_PREAMBLE, coding_parts
 from modules.agents.vibey.prompt_snapshot import Prefix
 from vibe.i18n import t
 
@@ -77,28 +77,43 @@ def _split_system(prefix: Prefix, language: str) -> tuple[SystemBlock, ...]:
             kind, path, len(text), text_tokens(text), text, global_file=global_file,
         ))
 
+    def add_modules(group):
+        for index, item in enumerate(group):
+            module = prompt_module(item.id)
+            kind = _PERSON_MODULES.get(item.id)
+            text = item.content
+            if index == 0:
+                text = "\n\n" + text.lstrip()
+            if index == len(group) - 1:
+                text = text.rstrip()
+            add(item.id, text, None if kind else module.source_path, kind=kind)
+
     # The diagnostic coding-rules component deliberately uses generic identity
-    # and no rg. Re-render the three real boundaries using the *saved* inputs.
-    identity, tools, rules = coding_parts(
+    # and no rg. Re-render the real boundaries using the *saved* inputs.
+    identity, rules = coding_parts(
         (spec.name for spec in prefix.tools), builtin_agent=parts["agent-identity"].content == VIBEY_PREAMBLE,
         rg=parts["tool-environment"].content == "True",
     )
     head_source = "modules/agents/vibey/prompt.py"
     add("agent-identity", identity, head_source)
-    add("available-tools", "\n\n" + tools, head_source)
     add("coding-rules", "\n\n" + rules, head_source)
 
-    # Registry components already include their own spacing. system_prompt strips
-    # the joined section just once, at the outside edges.
+    # Registry components already include their own spacing. Product-static
+    # leading modules sit before <project_context>; the rest follow it.
     modules = [item for item in prefix.components if item.contract_revision is not None]
-    tail = "".join(item.content for item in modules).strip()
+    leading = [item for item in modules if item.id in LEADING_AVIBE_MODULES]
+    trailing = [item for item in modules if item.id not in LEADING_AVIBE_MODULES]
+    add_modules(leading)
+
+    tail = "".join(item.content for item in trailing).strip()
     start = sum(item.chars for item in result)
     stop = len(prefix.system) - (2 + len(tail) if tail else 0)
     context = prefix.system[start:stop]
     source = "modules/agents/vibey/instructions.py"
     files = [item for item in prefix.components if item.path and item.content.startswith(file_frame(item.path)[0])]
     if not files:
-        add("instruction-contract", context, source)
+        if context:
+            add("instruction-contract", context, source)
     else:
         # The first frame starts directly after Avibe's fixed opening. Advance
         # over stored spans by length even when file text itself imitates tags.
@@ -111,15 +126,7 @@ def _split_system(prefix: Prefix, language: str) -> tuple[SystemBlock, ...]:
             offset += len(item.content)
         add("instruction-close", context[offset:], source)
 
-    for index, item in enumerate(modules):
-        module = prompt_module(item.id)
-        kind = _PERSON_MODULES.get(item.id)
-        text = item.content
-        if index == 0:
-            text = "\n\n" + text.lstrip()
-        if index == len(modules) - 1:
-            text = text.rstrip()
-        add(item.id, text, None if kind else module.source_path, kind=kind)
+    add_modules(trailing)
     if "".join(item.text for item in result) != prefix.system:
         raise ValueError("unavailable")
     return tuple(result)
