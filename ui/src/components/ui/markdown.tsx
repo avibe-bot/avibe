@@ -872,7 +872,11 @@ function signatureOfReactNode(node: React.ReactNode): string {
         k === 'data-md-start' ||
         k === 'data-md-end' ||
         k === 'data-md-def-start' ||
-        k === 'data-md-def-end'
+        k === 'data-md-def-end' ||
+        k === 'dataCitationStart' ||
+        k === 'dataCitationEnd' ||
+        k === 'data-citation-start' ||
+        k === 'data-citation-end'
       ) {
         continue;
       }

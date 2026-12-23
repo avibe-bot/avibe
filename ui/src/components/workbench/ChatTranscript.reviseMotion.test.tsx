@@ -53,6 +53,8 @@ vi.mock('../../lib/useIsDesktop', () => ({
 
 import { Transcript } from './ChatTranscript';
 import { MessageRow } from './ChatMessageRow';
+import { Markdown } from '../ui/markdown';
+import type { CitationBinding } from '../../lib/citations';
 
 const i18n = createInstance();
 void i18n.use(initReactI18next).init({
@@ -1025,5 +1027,55 @@ describe('ChatTranscript revise-latest swap motion & button safety hold (Commit 
     } finally {
       waapi.restore();
     }
+  });
+
+  it('(citations) excludes citation source offsets from block signatures so unchanged trailing paragraphs with links/SecretRequestCard keep their DOM nodes', () => {
+    const link = '[example.com](https://example.com/docs)';
+    const tail = '末尾不变段：请先查看 [帮助](https://example.com/help) 并填写 $<OPENAI_KEY> 后继续。';
+    const text1 = `第一段：${link}。\n\n${tail}`;
+    const text2 = `第一段加长后的说明文字，使后续所有源码偏移量都整体右移：${link}。\n\n${tail}`;
+    const bindingFor = (text: string): CitationBinding => {
+      const start = text.indexOf(link);
+      return {
+        bound: [
+          {
+            source: { index: 1, url: 'https://example.com/docs', label: 'example.com' },
+            spans: [[start, start + link.length]],
+          },
+        ],
+        legacy: [],
+      };
+    };
+
+    const wrap = (content: string) => (
+      <I18nextProvider i18n={i18n}>
+        <MemoryRouter>
+          <Markdown
+            content={content}
+            citations={bindingFor(content)}
+            secretRequests
+            stableBlocks
+          />
+        </MemoryRouter>
+      </I18nextProvider>
+    );
+
+    const view = render(wrap(text1));
+    const root = view.container.querySelector('.vr-markdown') as HTMLElement;
+    expect(root.children).toHaveLength(2);
+    const endBefore = root.children[1];
+    const secretBtn = endBefore.querySelector('button') as HTMLButtonElement;
+    expect(secretBtn).not.toBeNull();
+    fireEvent.click(secretBtn);
+    const inputBefore = screen.getByTestId('secret-draft-input') as HTMLInputElement;
+    fireEvent.change(inputBefore, { target: { value: 'sk-citation-shift-draft' } });
+
+    view.rerender(wrap(text2));
+    expect(root.children).toHaveLength(2);
+    expect(root.children[1]).toBe(endBefore);
+    const inputAfter = screen.getByTestId('secret-draft-input') as HTMLInputElement;
+    expect(inputAfter).toBe(inputBefore);
+    expect(inputAfter.value).toBe('sk-citation-shift-draft');
+    view.unmount();
   });
 });

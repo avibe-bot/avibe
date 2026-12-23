@@ -375,7 +375,11 @@ test.describe('revise-latest motion, working dots, and quick-reply touch guard',
           0,
           ...Array.from(md.children)
             .filter((el): el is HTMLElement => el instanceof HTMLElement && parseFloat(getComputedStyle(el).opacity) > 0.1)
-            .map((el) => el.getBoundingClientRect().right),
+            .map((el) => {
+              const range = document.createRange();
+              range.selectNodeContents(el);
+              return range.getBoundingClientRect().right;
+            }),
         );
         return { shellRight: shellBox.getBoundingClientRect().right, maxVisRight };
       }, msgId);
@@ -450,12 +454,15 @@ test.describe('revise-latest motion, working dots, and quick-reply touch guard',
           if (!(child instanceof HTMLElement)) continue;
           if (parseFloat(getComputedStyle(child).opacity) <= 0.1) continue;
           const r = child.getBoundingClientRect();
+          const range = document.createRange();
+          range.selectNodeContents(child);
+          const textRight = range.getBoundingClientRect().right;
           const m = /^inset\(([^)]+)\)/.exec(getComputedStyle(child).clipPath);
-          let visRight = r.right;
+          let visRight = textRight;
           if (m) {
             const parts = m[1].trim().split(/\s+/).map((v) => parseFloat(v));
             const rightInset = parts.length === 1 ? parts[0] : parts[1];
-            if (Number.isFinite(rightInset)) visRight = r.right - rightInset;
+            if (Number.isFinite(rightInset)) visRight = Math.min(textRight, r.right - rightInset);
           }
           if (visRight > r.left + 0.5) maxVisRight = Math.max(maxVisRight, visRight);
         }
