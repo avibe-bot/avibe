@@ -29,7 +29,7 @@ import { hasDesktopNativeVoiceCapture } from '@/lib/desktopShell';
 import { ShowPageVoiceDictation } from '@/lib/showPageVoiceDictation';
 import { VoiceTranscriptionError } from '@/lib/voiceTranscription';
 import { VOICE_MESSAGE_METADATA } from '@/lib/voiceMessage';
-import { heldRevisionForMessage, latestHeldBotRevision } from '@/lib/messageRevision';
+import { heldRevisionForMessage, latestHeldBotRevision, revisionOf } from '@/lib/messageRevision';
 import { useReviseLatestEnabled } from '@/lib/useReviseLatestEnabled';
 
 import { PetAvatar, type PetPose } from './PetAvatar';
@@ -1997,7 +1997,7 @@ const MainDetail: React.FC<MainDetailProps> = (props) => {
       {/* The pinned Open in Avibe button is where the rest of the tail lives. */}
       {!props.exchange.unreadComplete && <p className="pet-mini-detail-muted">{t('pet.moreInAvibe')}</p>}
       {props.vaultRequestIds.map((id) => <Button key={id} variant="outline" size="sm" className="h-auto max-w-full justify-start gap-2 whitespace-normal text-left" onClick={() => void petBridge.open(vaultRequestLink(id))}><KeyRound className="size-3.5" />{t('pet.vaultRequest')}</Button>)}
-      {props.canChat && !props.uncertain && props.quickReplies && <QuickReplies key={props.quickReplies.message.id} options={props.quickReplies.options} chosen={null} onChoose={(choice) => props.onChoose(props.quickReplies!.message, choice)} />}
+      {props.canChat && !props.uncertain && props.quickReplies && <QuickReplies key={props.quickReplies.message.id} messageId={props.quickReplies.message.id} revision={revisionOf(props.quickReplies.message)} options={props.quickReplies.options} chosen={null} onChoose={(choice) => props.onChoose(props.quickReplies!.message, choice)} />}
       {props.uncertain && <div className="pet-mini-detail-notice" role="status"><p>{t('newSession.sendUncertain')}</p><Button variant="link" size="sm" className="px-0" onClick={props.onInspect}>{t('pet.openInAvibe')}</Button></div>}
     </div>
   );

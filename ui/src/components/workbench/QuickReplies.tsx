@@ -3,6 +3,7 @@ import { Check } from 'lucide-react';
 import clsx from 'clsx';
 
 import { Button } from '../ui/button';
+import { pressBeganElsewhere } from '../../lib/pointerPressGuard';
 
 // Quick-reply buttons under an agent message — the workbench counterpart of the
 // IM channels' quick replies (parsed from the same trailing ``---\n[label]…``
@@ -26,8 +27,12 @@ export const QuickReplies: React.FC<{
   /** Safety hold after a live rewrite: keeps the buttons' layout box, hides them,
    *  and blocks pointer, mouse, touch, and keyboard activation until the hold ends. */
   held?: boolean;
+  /** Message identity for the press-target guard: a pointer/touch click counts only
+   *  if the press began on the same button of the same message at the same revision. */
+  messageId?: string;
+  revision?: number | null;
   onChoose: (choice: string) => boolean | void | Promise<boolean | void>;
-}> = ({ options, chosen, readOnly = false, held = false, onChoose }) => {
+}> = ({ options, chosen, readOnly = false, held = false, messageId, revision, onChoose }) => {
   const [clicked, setClicked] = React.useState<string | null>(null);
   const selected = clicked ?? chosen ?? null;
   const locked = readOnly || held || selected !== null;
@@ -49,6 +54,7 @@ export const QuickReplies: React.FC<{
     >
       {options.map((opt, i) => {
         const isChosen = locked && opt === selected;
+        const guardTarget = `quick-reply:${JSON.stringify([messageId ?? '', revision ?? null, i, opt])}`;
         return (
           <Button
             key={`${i}-${opt}`}
@@ -57,8 +63,9 @@ export const QuickReplies: React.FC<{
             size="sm"
             disabled={locked}
             aria-pressed={isChosen}
-            onClick={() => {
-              if (locked) return;
+            data-press-guard={guardTarget}
+            onClick={(event) => {
+              if (locked || pressBeganElsewhere(event, guardTarget)) return;
               const result = onChoose(opt);
               if (result === false) return;
               setClicked(opt); // optimistic lock

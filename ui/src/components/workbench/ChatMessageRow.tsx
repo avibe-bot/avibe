@@ -527,6 +527,8 @@ const MessageRowInner = memo(function MessageRowInner({
   const quickRepliesNode =
     !isWithdrawn && quickReplyOptions.length > 0 && onQuickReply ? (
       <QuickReplies
+        messageId={message.id}
+        revision={revisionOf(message)}
         options={quickReplyOptions}
         chosen={quickReplyChosen}
         // Archived: keep the record (which options were offered, which was
