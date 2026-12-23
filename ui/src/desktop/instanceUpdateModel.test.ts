@@ -126,6 +126,19 @@ describe('a standalone instance', () => {
       snapshot: NEW,
     }), NOW);
     expect(explicitFail.model?.status).toEqual({ kind: 'update-failed', reason: 'install', retry: true });
+
+    // A followed install that ended on the old version (receipt kept accepted, following=false)
+    // says "didn't finish", then clears to "updated" if another way installs the new version later.
+    const endedOld = instanceSection(state({
+      request: install('accepted', false, { installed_from: '3.2.8rc2' }),
+      snapshot: OLD,
+    }), NOW);
+    expect(endedOld.model?.status).toEqual({ kind: 'update-failed', reason: 'install', retry: true });
+    const laterUpgraded = instanceSection(state({
+      request: install('accepted', false, { installed_from: '3.2.8rc2' }),
+      snapshot: NEW,
+    }), NOW);
+    expect(laterUpgraded.model?.status).toEqual({ kind: 'updated', version: '3.2.8rc4' });
   });
 
   it('blocks install and autoUpdate via self_update_block even when install is in host_actions, and keeps master takes behavior', () => {

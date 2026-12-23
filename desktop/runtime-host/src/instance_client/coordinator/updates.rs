@@ -316,54 +316,30 @@ impl Coordinator {
             // Observed in the same critical section as the receipt: an action
             // publishes `sending` only while it holds this lock.
             let in_flight = session.sending.try_lock().is_err();
-            // Only reads started after this settled receipt was published may
-            // advance `recovered_clear_reads` (prevents a pre-settlement read
-            // from falsely counting as a post-install clear read).
+            // Only reads started after this settled receipt was published may count.
             let same =
                 |a: &Receipt, b: &Receipt| (a.action, a.phase, &a.updated_at) == (b.action, b.phase, &b.updated_at);
-            let after_settled = match (update.request.as_ref(), before.as_ref()) {
-                (Some(now), Some(then)) => same(now, then) && then.phase != Phase::Sending,
-                _ => false,
-            };
+            let after_settled = matches!(
+                (update.request.as_ref(), before.as_ref()),
+                (Some(now), Some(then)) if same(now, then) && then.phase != Phase::Sending
+            );
             match &result {
                 Ok((snapshot, can_manage)) => {
                     update.status = Status::Ready;
                     update.can_manage = *can_manage;
                     update.fetched_at = Some(instance_update::now());
                     let mut hold_snapshot = false;
-                    if after_settled && update.recovered_install && snapshot["managed_by"].is_null() {
-                        let from = update
-                            .request
-                            .as_ref()
-                            .and_then(|request| request.installed_from.as_deref());
-                        if instance_update::running(snapshot, Action::Install) {
-                            update.recovered_clear_reads = 0;
-                        } else if snapshot["current"].as_str() == from {
-                            update.recovered_clear_reads = update.recovered_clear_reads.saturating_add(1);
-                            if update.recovered_clear_reads < 2 {
-                                // Wait for two consecutive good clear reads before latching failure;
-                                // keep the prior installing snapshot on the first clear read so the
-                                // panel never flashes "updated / restarting" before confirmation.
-                                hold_snapshot = true;
-                            } else {
-                                // Confirmed failure is terminal: latch Phase::Failed so a later
-                                // unreachable read can never resurrect following or show "updated".
-                                update.recovered_install = false;
-                                update.recovered_clear_reads = 0;
-                                if let Some(receipt) = update
-                                    .request
-                                    .as_mut()
-                                    .filter(|r| r.action == Action::Install && r.phase == Phase::Accepted)
-                                {
-                                    receipt.phase = Phase::Failed;
-                                    receipt.error_code = Some("install_failed".to_owned());
-                                    receipt.updated_at = instance_update::now();
-                                }
-                            }
-                        } else {
-                            update.recovered_install = false;
-                            update.recovered_clear_reads = 0;
-                        }
+                    if let Some(clear) = update
+                        .recovered_clear_reads
+                        .as_mut()
+                        .filter(|n| after_settled && **n < 2)
+                    {
+                        let from = update.request.as_ref().and_then(|r| r.installed_from.as_deref());
+                        let old_idle = snapshot["managed_by"].is_null()
+                            && !instance_update::running(snapshot, Action::Install)
+                            && snapshot["current"].as_str() == from;
+                        *clear = if old_idle { *clear + 1 } else { 0 };
+                        hold_snapshot = *clear == 1;
                     }
                     if !hold_snapshot {
                         update.snapshot = Some(instance_update::keep_checked_offer(
@@ -378,12 +354,12 @@ impl Coordinator {
                     update.status = Status::Unauthorized;
                     update.snapshot = None;
                     update.can_manage = false;
-                    update.recovered_install = false;
-                    update.recovered_clear_reads = 0;
                 }
                 Err(status) => {
                     update.status = *status;
-                    update.recovered_clear_reads = 0;
+                    if update.recovered_clear_reads == Some(1) {
+                        update.recovered_clear_reads = Some(0);
+                    }
                 }
             }
             update.reconcile(in_flight);
@@ -465,8 +441,7 @@ impl Coordinator {
             }
             update.request_seen = false;
             update.install_ref = None;
-            update.recovered_install = false;
-            update.recovered_clear_reads = 0;
+            update.recovered_clear_reads = None;
             update.request = Some(Receipt {
                 action: kind,
                 phase: Phase::Sending,
@@ -488,10 +463,8 @@ impl Coordinator {
                 Err(_) => admitted.epoch.check()?,
             }
         };
-        // If `/api/upgrade` ended without an answer from Avibe (e.g. 15-minute
-        // transport limit or cut proxy connection), read the version once before
-        // calling it failed: follow a running install or accept the new version.
-        let mut recovered_read: Option<(Value, bool, bool)> = None;
+        // Cut `/api/upgrade` without an answer from Avibe: read once to follow a running install or new version.
+        let mut recovered_read: Option<(Value, bool)> = None;
         if kind == Action::Install
             && path == "/api/upgrade"
             && matches!(&outcome, Err(error) if error.code != "stale_generation")
@@ -501,35 +474,31 @@ impl Coordinator {
                 .await
             {
                 Err(error) if error.code == "stale_generation" => return Err(error),
-                Ok(Ok((snapshot, can_manage))) => {
-                    let running_now = instance_update::running(&snapshot, Action::Install);
-                    let upgraded_now = installed_from
-                        .as_deref()
-                        .is_some_and(|from| snapshot["current"].as_str().is_some_and(|cur| cur != from));
-                    if running_now || upgraded_now {
-                        recovered_read = Some((snapshot, can_manage, running_now));
-                    }
+                Ok(Ok((snapshot, can_manage)))
+                    if instance_update::running(&snapshot, Action::Install)
+                        || installed_from
+                            .as_deref()
+                            .is_some_and(|from| snapshot["current"].as_str().is_some_and(|cur| cur != from)) =>
+                {
+                    recovered_read = Some((snapshot, can_manage));
                 }
                 _ => {}
             }
         }
-        let failure = if recovered_read.is_some() {
-            None
-        } else {
-            match &outcome {
-                Err(error) if error.code == "stale_generation" => return Err(error.clone()),
-                Err(error) => Some(error.code.clone()),
-                Ok(Outcome::Unauthorized) => Some("instance_unauthorized".to_owned()),
-                Ok(Outcome::Refused(code)) => Some(code.clone()),
-                // `/api/upgrade` answers 200 with `ok: false` when its installer fails.
-                Ok(Outcome::Ok(reply)) if reply["ok"] != true => Some(instance_update::error_code(
-                    reply.get("code").and_then(Value::as_str).or(match kind {
-                        Action::Install => Some("install_failed"),
-                        _ => None,
-                    }),
-                )),
-                Ok(Outcome::Ok(_)) => None,
-            }
+        let failure = match &outcome {
+            _ if recovered_read.is_some() => None,
+            Err(error) if error.code == "stale_generation" => return Err(error.clone()),
+            Err(error) => Some(error.code.clone()),
+            Ok(Outcome::Unauthorized) => Some("instance_unauthorized".to_owned()),
+            Ok(Outcome::Refused(code)) => Some(code.clone()),
+            // `/api/upgrade` answers 200 with `ok: false` when its installer fails.
+            Ok(Outcome::Ok(reply)) if reply["ok"] != true => Some(instance_update::error_code(
+                reply.get("code").and_then(Value::as_str).or(match kind {
+                    Action::Install => Some("install_failed"),
+                    _ => None,
+                }),
+            )),
+            Ok(Outcome::Ok(_)) => None,
         };
         self.publish_instance(admitted, |update| {
             let Some(receipt) = update
@@ -546,7 +515,7 @@ impl Coordinator {
             };
             receipt.error_code = failure.clone();
             receipt.updated_at = instance_update::now();
-            if let Some((snapshot, can_manage, running_now)) = &recovered_read {
+            if let Some((snapshot, can_manage)) = &recovered_read {
                 update.status = Status::Ready;
                 update.snapshot = Some(instance_update::keep_checked_offer(
                     snapshot.clone(),
@@ -554,8 +523,7 @@ impl Coordinator {
                 ));
                 update.can_manage = *can_manage;
                 update.fetched_at = Some(instance_update::now());
-                update.recovered_install = *running_now;
-                update.recovered_clear_reads = 0;
+                update.recovered_clear_reads = Some(0);
             } else if let Ok(Outcome::Ok(reply)) = &outcome {
                 update.install_ref = reply["request_id"].as_str().map(str::to_owned);
                 // A standalone Runtime answers a check (or a channel switch) at once.

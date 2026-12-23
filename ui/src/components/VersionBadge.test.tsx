@@ -2233,7 +2233,7 @@ describe('Windows pip self-update block contract', () => {
       await act(async () => { await vi.advanceTimersByTimeAsync(0); });
       fireEvent.click(screen.getByTitle('v3.2.12'));
       fireEvent.click(screen.getByRole('button', { name: i18n.t('update.action.update') }));
-      await act(async () => { await Promise.resolve(); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
       expect(screen.getByText(i18n.t('update.status.installing'))).toBeTruthy();
 
       // 1st clear read on old version: still Installing (no premature failure or "ready to install" flash).
@@ -2247,13 +2247,14 @@ describe('Windows pip self-update block contract', () => {
       expect(screen.getByRole('button', { name: i18n.t('update.action.retry') })).toBeTruthy();
       failedView.unmount();
 
-      // Subcase 2: a single clear read shared by focus + follow poll (coalesced) counts once,
-      // and when the next read reports the new version it reloads cleanly without false-failing.
-      let resolveCoalesced!: (value: typeof base) => void;
+      // Subcase 2: silence (network error) after seeing install never fails and resets clear count;
+      // a single clear read gap followed by the new version reloads cleanly without false-failing.
       api.getVersion
         .mockResolvedValueOnce({ ...base })
         .mockResolvedValueOnce({ ...running })
-        .mockImplementationOnce(() => new Promise((resolve) => { resolveCoalesced = resolve; }))
+        .mockResolvedValueOnce({ ...base })
+        .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+        .mockResolvedValueOnce({ ...base })
         .mockResolvedValueOnce({ ...base, current: '3.2.13', has_update: false, install: null });
       api.doUpgrade.mockRejectedValueOnce(new TypeError('Failed to fetch'));
 
@@ -2261,14 +2262,13 @@ describe('Windows pip self-update block contract', () => {
       await act(async () => { await vi.advanceTimersByTimeAsync(0); });
       fireEvent.click(screen.getByTitle('v3.2.12'));
       fireEvent.click(screen.getByRole('button', { name: i18n.t('update.action.update') }));
-      await act(async () => { await Promise.resolve(); });
-      // Advance 3 s to start useFollowInstall's poll, then fire focus while that request
-      // is still in flight so both coalesce onto the exact same VersionInfo response object.
-      await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
-      fireEvent(window, new Event('focus'));
-      await act(async () => { resolveCoalesced({ ...base }); await Promise.resolve(); });
-      expect(screen.getByText(i18n.t('update.status.installing'))).toBeTruthy();
-      expect(screen.queryByText(i18n.t('update.failure.install.title'))).toBeNull();
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      // 1st clear read, then transient network error (resets clearReads), then 1st clear read again: still Installing!
+      for (let i = 0; i < 3; i += 1) {
+        await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
+        expect(screen.getByText(i18n.t('update.status.installing'))).toBeTruthy();
+        expect(screen.queryByText(i18n.t('update.failure.install.title'))).toBeNull();
+      }
       await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
       expect(reload).toHaveBeenCalledTimes(1);
     } finally {

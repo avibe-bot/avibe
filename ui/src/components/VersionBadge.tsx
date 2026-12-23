@@ -34,6 +34,7 @@ import type { UpdatePanelModel } from './update/updatePanelModel';
 import { activeSelfUpdateBlock, installRunning, keepCheckedOffer, normalizeVersion, remoteRequestSettled, selfUpdateBlockFromUpgradeResult } from './update/versions';
 import { useAcceptedInstall } from './update/useAcceptedInstall';
 import {
+  FOLLOW_LIMIT_MS,
   REFRESH_MIN_INTERVAL_MS,
   useCoalescedVersionRead,
   useFollowInstall,
@@ -120,7 +121,6 @@ export const VersionBadge: React.FC<{
   const [isPopupOpen, setIsPopupOpen] = React.useState(false);
   const [checking, setChecking] = React.useState(false);
   const [upgrading, setUpgrading] = React.useState(false);
-  const [cutConfirming, setCutConfirming] = React.useState(false);
   const [restarting, setRestarting] = React.useState(false);
   const [restartRefused, setRestartRefused] = React.useState(false);
   const [upgradeResult, setUpgradeResult] = React.useState<UpgradeResult | null>(null);
@@ -220,7 +220,11 @@ export const VersionBadge: React.FC<{
 
   const lastReadAtRef = React.useRef(0);
   const resetOutageRef = React.useRef(() => {});
-  const cutFollowRef = React.useRef<{ from: string; clearReads: number; lastInfo?: VersionInfo } | null>(null);
+  const unmountedRef = React.useRef(false);
+  React.useEffect(() => {
+    unmountedRef.current = false;
+    return () => { unmountedRef.current = true; };
+  }, []);
   const probeOwner = React.useRef<{
     active: boolean; local: boolean; admitted: boolean; desktopManaged: boolean | null;
     sequence: number; pending: Promise<DesktopUpdateState | null> | null; followup: boolean;
@@ -256,26 +260,6 @@ export const VersionBadge: React.FC<{
     setVersionInfo(info);
     setVersionLoadFailed(false);
     reconcileInstall(info);
-    const cut = cutFollowRef.current;
-    if (cut && cut.lastInfo !== info) {
-      cut.lastInfo = info;
-      if (installRunning(info)) {
-        cut.clearReads = 0;
-        setCutConfirming(false);
-      } else if (normalizeVersion(info.current) !== normalizeVersion(cut.from)) {
-        cutFollowRef.current = null;
-        setCutConfirming(false);
-      } else {
-        cut.clearReads += 1;
-        if (cut.clearReads >= 2) {
-          cutFollowRef.current = null;
-          setCutConfirming(false);
-          setUpgradeResult({ ok: false, message: 'Upgrade did not finish', output: null, restarting: false });
-        } else {
-          setCutConfirming(true);
-        }
-      }
-    }
     if (info.install) {
       setRemoteRequestError(null);
       setRemoteUpdateTimedOut(false);
@@ -651,8 +635,6 @@ export const VersionBadge: React.FC<{
     const options = { confirmInterrupt: true };
     if (!isDesktopManaged) {
       if (upgrading) return;
-      cutFollowRef.current = null;
-      setCutConfirming(false);
       setUpgrading(true);
       setUpgradeResult(null);
       const startedFrom = versionInfo.current;
@@ -696,25 +678,39 @@ export const VersionBadge: React.FC<{
         const withoutAnswer = !(error instanceof ApiError)
           || (error.code === null && error.status >= 500);
         if (withoutAnswer) {
-          try {
-            const fresh = await api.getVersion({ cache: false, background: true });
-            if (installRunning(fresh)) {
-              cutFollowRef.current = { from: startedFrom, clearReads: 0 };
-              setCutConfirming(false);
+          const deadline = Date.now() + FOLLOW_LIMIT_MS;
+          let sawInstall = false;
+          let clearReads = 0;
+          while (!unmountedRef.current) {
+            try {
+              const fresh = await api.getVersion({ cache: false, background: true });
+              if (unmountedRef.current) return;
               applyVersionRead(fresh);
-              return;
+              if (normalizeVersion(fresh.current) !== normalizeVersion(startedFrom)) {
+                setUpgradeTarget(fresh.current);
+                setUpgradeResult({ ok: true, message: '', output: null, restarting: false });
+                reportNativePageReloadReason('upgrade_reload');
+                window.location.reload();
+                return;
+              }
+              if (fresh.install?.phase === 'restarting'
+                || fresh.upgrade_result?.state === 'installed_restart_blocked') return;
+              if (installRunning(fresh)) {
+                sawInstall = true;
+                clearReads = 0;
+              } else {
+                clearReads += 1;
+                if (!sawInstall || clearReads >= 2) break;
+              }
+            } catch {
+              if (unmountedRef.current) return;
+              if (!sawInstall) break;
+              clearReads = 0;
             }
-            applyVersionRead(fresh);
-            if (normalizeVersion(fresh.current) !== normalizeVersion(startedFrom)) {
-              setUpgradeTarget(fresh.current);
-              setUpgradeResult({ ok: true, message: '', output: null, restarting: false });
-              reportNativePageReloadReason('upgrade_reload');
-              window.location.reload();
-              return;
-            }
-          } catch {
-            // Version read failed too; fall through to failure as today.
+            if (Date.now() >= deadline) return;
+            await new Promise((resolve) => window.setTimeout(resolve, 3000));
           }
+          if (unmountedRef.current) return;
         }
         setUpgradeResult({ ok: false, message: String(error), output: null, restarting: false });
       } finally {
@@ -873,43 +869,6 @@ export const VersionBadge: React.FC<{
       receiveVersion(fresh);
     }).catch(() => undefined)
   ), [readCoalescedVersion, receiveVersion]);
-  // After a cut /api/upgrade whose followed install disappeared on one read,
-  // confirm with a second good read in a row before reporting failure so a
-  // brief restart handoff gap (e.g. Windows deferred helper) does not false-fail.
-  React.useEffect(() => {
-    if (!cutConfirming) return;
-    let stopped = false;
-    let timer: number | undefined;
-    const deadline = Date.now() + 5 * 60_000;
-    const settleFailed = () => {
-      cutFollowRef.current = null;
-      setCutConfirming(false);
-      setUpgradeResult({ ok: false, message: 'Upgrade did not finish', output: null, restarting: false });
-    };
-    const confirm = async () => {
-      try {
-        const fresh = await readCoalescedVersion();
-        if (stopped) return;
-        lastReadAtRef.current = Date.now();
-        if (cutFollowRef.current && normalizeVersion(fresh.current) !== normalizeVersion(cutFollowRef.current.from)) {
-          cutFollowRef.current = null;
-          setCutConfirming(false);
-        }
-        receiveVersion(fresh);
-        if (!stopped && cutFollowRef.current) {
-          if (Date.now() >= deadline) settleFailed();
-          else timer = window.setTimeout(() => { void confirm(); }, 3000);
-        }
-      } catch {
-        if (stopped) return;
-        if (cutFollowRef.current) cutFollowRef.current.clearReads = 0;
-        if (Date.now() >= deadline) settleFailed();
-        else timer = window.setTimeout(() => { void confirm(); }, 3000);
-      }
-    };
-    timer = window.setTimeout(() => { void confirm(); }, 3000);
-    return () => { stopped = true; window.clearTimeout(timer); };
-  }, [cutConfirming, readCoalescedVersion, receiveVersion]);
   const restartHint = useDeviceChannelRestartHint();
   // An install may have started since this page last read the version: read again quietly on focus/return.
   // Inside the Desktop app on the local instance, re-read on return only while a restart notice is lit so
@@ -1069,7 +1028,7 @@ export const VersionBadge: React.FC<{
         }, inDesktopShell ? 'this-desktop' : 'host-desktop')
         : modelFromRuntime(versionInfo!, {
           checking,
-          installing: upgrading || cutConfirming,
+          installing: upgrading,
           restarting,
           migrating: serviceMigrating,
           result: upgradeResult && {
@@ -1092,8 +1051,6 @@ export const VersionBadge: React.FC<{
     && !(['check', 'prereleases', 'auto_update'] as const).every((action) => versionInfo?.host_actions?.includes(action));
   const refresh = () => {
     // A new check supersedes the last install's result.
-    cutFollowRef.current = null;
-    setCutConfirming(false);
     setUpgradeResult(null);
     setRestartRefused(false);
     setRemoteRequestError(null);
@@ -1103,10 +1060,10 @@ export const VersionBadge: React.FC<{
   };
   const manager = capabilities.can_manage_instance;
   const hostInstallActive = Boolean(hostInstall) && !followTimedOut;
-  const settingsBusy = savingPrereleases || savingAutoUpdate || checking || upgrading || cutConfirming || restarting
+  const settingsBusy = savingPrereleases || savingAutoUpdate || checking || upgrading || restarting
     || followingInstall || hostInstallActive || Boolean(followedControlId) || serviceMigrating;
   const panelActions: UpdatePanelActions = { close: () => setIsPopupOpen(false), settingsBusy };
-  const checkDisabled = checking || cutConfirming || restarting || followingInstall || hostInstallActive || refreshBlockedByRemoteRequest || Boolean(followedControlId) || serviceMigrating;
+  const checkDisabled = checking || upgrading || restarting || followingInstall || hostInstallActive || refreshBlockedByRemoteRequest || Boolean(followedControlId) || serviceMigrating;
   if (nativeState) {
     // The desktop app's own updater, over its IPC.
     const actions = nativeState.hostActions;

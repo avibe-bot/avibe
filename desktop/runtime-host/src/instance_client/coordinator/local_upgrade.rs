@@ -112,28 +112,21 @@ impl Coordinator {
                 }
             }
             Ok(reply) if reply.json().is_ok() => return Err(failed()),
-            Ok(_) => {
-                // Non-JSON error: request ended without an answer from Avibe.
+            other => {
+                // Request ended without an answer from Avibe (cut connection or non-JSON error).
+                let restarting_ok = match other {
+                    Ok(_) => false,
+                    Err(e) if e.code == "network_unavailable" => true,
+                    Err(_) => return Err(failed()),
+                };
                 match self.local_version(&mut session()).await {
                     Some(v) if v["current"].as_str().is_some_and(|c| c != before) => upgraded = true,
-                    Some(v) if v.get("install").is_some_and(|install| !install.is_null()) => saw_install = true,
-                    // Older Runtimes omit `install`; keep the bounded compatibility wait.
+                    Some(v) if v.get("install").is_some_and(|i| !i.is_null()) => saw_install = true,
                     Some(v) if v.get("install").is_none() => {}
+                    None if restarting_ok => {}
                     _ => return Err(failed()),
                 }
             }
-            Err(error) if error.code == "network_unavailable" => {
-                // Request cut (15-min limit or reply lost to restart): read version once.
-                match self.local_version(&mut session()).await {
-                    Some(v) if v["current"].as_str().is_some_and(|c| c != before) => upgraded = true,
-                    Some(v) if v.get("install").is_some_and(|install| !install.is_null()) => saw_install = true,
-                    // Older Runtimes omit `install`, or the Runtime may already be restarting.
-                    Some(v) if v.get("install").is_none() => {}
-                    None => {}
-                    Some(_) => return Err(failed()),
-                }
-            }
-            Err(_) => return Err(failed()),
         }
         let mut deadline = Instant::now() + UPGRADE_WAIT;
         let mut first = true;
