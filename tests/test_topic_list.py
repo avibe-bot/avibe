@@ -25,3 +25,11 @@ def test_first_frame_and_its_continuations(management_http, tmp_path):
     assert row["unread"] == snapshot["projects"][0]["unread"] == 1
     assert owner("GET", f"{url}/page?place={pid}").get_json()["rows"] == [row]
     assert owner("GET", f"{url}/row/{chat['id']}").get_json() == {"row": row}
+    session_url = f"/api/sessions/{chat['id']}"
+    assert owner("PATCH", session_url, payload={"project_id": None, "title": "x"}).status_code == 400
+    moved = owner("PATCH", session_url, payload={"project_id": None}).get_json()["row"]
+    assert moved["project_id"] is None and moved["unread"] == 1
+    refused = owner("PATCH", session_url, payload={"project_id": pid})
+    assert (refused.status_code, refused.get_json()["code"]) == (409, "project_shared")
+    accepted = owner("PATCH", session_url, payload={"project_id": pid, "confirm_shared": True})
+    assert accepted.get_json()["row"]["project_id"] == pid

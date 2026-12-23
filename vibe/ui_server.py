@@ -13269,6 +13269,23 @@ async def sessions_update(session_id: str):
     from vibe.sse_broker import broker
 
     payload = request.json or {}
+    if isinstance(payload, dict) and "project_id" in payload:
+        from storage import topic_list
+
+        context = _request_authorization_context()
+
+        def move():
+            binding = position_snapshot()
+            with _projects_engine().begin() as conn:
+                return topic_list.move(conn, context, session_id, payload, binding)
+
+        try:
+            result, event = await asyncio.to_thread(move)
+        except topic_list.ListError as exc:
+            return jsonify({"code": exc.code}), exc.status
+        if event is not None:
+            broker.publish("session.activity", event)
+        return jsonify(result)
     updatable = {
         key: payload[key]
         for key in (
@@ -16206,6 +16223,22 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str)
 def _workbench_payload_for_delivery(context, event_type, payload):
     # Per-event disclosure is independent of a socket's stable admission. Both
     # operations can block on SQLite; keep them on one worker, in this order.
+    if event_type == "session.activity":
+        data = _workbench_event_data(payload)
+        if data and data.get("event") == "moved":
+            from storage import project_access_service
+
+            if not context or not context.can_read_instance:
+                return None
+            moved = {"event": "moved", "session_id": data["session_id"]}
+            with _projects_engine().connect() as conn:
+                for key in ("previous_project_id", "project_id"):
+                    pid = data.get(key)
+                    if context.can_manage_instance or (pid and project_access_service.can_read_project(conn, context, pid)):
+                        moved[key] = pid
+            if len(moved) == 2:
+                return None
+            return json.dumps({"type": event_type, "data": moved}, separators=(",", ":"))
     if not _workbench_event_visible_to_context(context, event_type, payload):
         return None
     return _workbench_event_payload_for_context(context, event_type, payload)

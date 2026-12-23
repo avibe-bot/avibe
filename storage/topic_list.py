@@ -10,7 +10,8 @@ from sqlalchemy.engine import Connection
 
 from storage import messages_service, project_access_service as access, projects_service, topic_list_setting
 from storage import workbench_sessions_service as sessions
-from storage.models import agent_sessions, messages, scopes, scope_settings
+from storage.agent_session_rows import reserve_write_lock
+from storage.models import agent_sessions, messages, remote_access_authorizations, scopes, scope_settings
 from vibe.authorization import AuthorizationContext
 from vibe.message_types import types_with
 
@@ -104,7 +105,7 @@ def _rows(conn: Connection, ids: list[str], counts: dict, context: Authorization
     payloads = sessions._session_payloads(conn, rows, include_local_details=context.has_role("member"), context=context)
     editable = context.has_role("member")
     for payload, row in zip(payloads, rows):
-        payload.update(partner=None, sentence=_sentence(row), sorted_at=row["last_active_at"],
+        payload.update(partner=None, sentence=_sentence(row), sorted_at=row["last_active_at"] or row["created_at"],
                        unread=counts.get(row["id"], 0),
                        capabilities={"can_chat": editable, "can_move": editable, "can_edit": editable})
     return {p["id"]: p for p in payloads}
@@ -149,7 +150,7 @@ def snapshot(conn: Connection, context: AuthorizationContext, *, opened=(), plac
     counts = messages_service.unread_counts_by_session(conn, platform="avibe")
     unread_projects = {}
     totals = defaultdict(int)
-    for sid, scope, pin, at in conn.execute(select(c.id, c.scope_id, c.pinned, c.last_active_at).where(
+    for sid, scope, pin, at in conn.execute(select(c.id, c.scope_id, c.pinned, func.coalesce(c.last_active_at, c.created_at)).where(
         eligible, *_eligible(conn),
     )):
         pid = access.project_id_from_scope_id(scope)
@@ -173,7 +174,7 @@ def snapshot(conn: Connection, context: AuthorizationContext, *, opened=(), plac
 
 def placement(conn: Connection, context: AuthorizationContext, sid: str):
     c = agent_sessions.c
-    row = conn.execute(select(c.scope_id, c.last_active_at, scopes.c.native_id).select_from(
+    row = conn.execute(select(c.scope_id, func.coalesce(c.last_active_at, c.created_at).label("sorted_at"), scopes.c.native_id).select_from(
         agent_sessions.outerjoin(scopes, scopes.c.id == c.scope_id)
         .outerjoin(scope_settings, scope_settings.c.scope_id == c.scope_id)
     ).where(c.id == sid, *_eligible(conn), or_(c.scope_id.is_(None),
@@ -194,3 +195,64 @@ def read_row(conn: Connection, context: AuthorizationContext, sid: str) -> dict:
         raise ListError(404, "not_found")
     counts = messages_service.unread_counts_by_session(conn, platform="avibe", only_session=sid)
     return {"row": _rows(conn, [sid], counts, context)[sid]}
+
+
+def shared(conn: Connection, pid: str, binding) -> bool:
+    import time
+    from vibe.network_position import BindingState
+
+    config, state = binding
+    if state is BindingState.UNBOUND:
+        return False
+    if state is not BindingState.BOUND:
+        raise ListError(503, "unavailable")
+    cloud = config.remote_access.vibe_cloud
+    if cloud.instance_kind == "organization" or (access.get_project_policy(conn, pid) or {}).get("bindings"):
+        return True
+    # The instance has no upstream roster. Count only current local grants,
+    # not a second login by the actual owner or an expired invitation.
+    auth = remote_access_authorizations.c
+    reader = conn.execute(select(auth.subject).where(
+        auth.instance_id == cloud.instance_id, auth.authorization_state == "current",
+        or_(auth.expires_at.is_(None), auth.expires_at > int(time.time())),
+        func.json_extract(auth.claims_json, "$.vibe_instance_access_source").is_not("owner"),
+    ).limit(1)).first()
+    return reader is not None
+
+
+def move(conn: Connection, context: AuthorizationContext, sid: str, payload: dict, binding) -> tuple[dict, dict | None]:
+    reserve_write_lock(conn)
+    require_enabled(conn)
+    if not context or not context.has_role("member"):
+        raise ListError(403, "forbidden")
+    if (set(payload) - {"project_id", "confirm_shared"} or type(payload.get("confirm_shared", False)) is not bool):
+        raise ListError(400, "invalid_payload")
+    pid = payload["project_id"]
+    if pid is not None and (not isinstance(pid, str) or not pid.strip()):
+        raise ListError(400, "invalid_payload")
+    old = placement(conn, context, sid)
+    if not old:
+        status = conn.scalar(select(agent_sessions.c.status).where(agent_sessions.c.id == sid))
+        if not status:
+            raise ListError(404, "not_found")
+        raise ListError(409, "not_in_list")
+    if pid == old.native_id:
+        return read_row(conn, context, sid), None
+    target = access.project_scope_id(pid) if pid is not None else None
+    if target:
+        project = conn.execute(select(scope_settings.c.enabled).select_from(scopes.outerjoin(
+            scope_settings, scope_settings.c.scope_id == scopes.c.id
+        )).where(scopes.c.id == target, scopes.c.platform == "avibe", scopes.c.scope_type == "project",
+                 scopes.c.native_id == pid)).first()
+        if not project:
+            raise ListError(404, "not_found")
+        if project.enabled == 0:
+            raise ListError(409, "project_archived")
+        if not access.can_chat_project(conn, context, pid):
+            raise ListError(403, "forbidden")
+        if not payload.get("confirm_shared") and shared(conn, pid, binding):
+            raise ListError(409, "project_shared")
+    sessions.update_session(conn, sid, scope_id=target, authorization_context=context)
+    return read_row(conn, context, sid), {
+        "event": "moved", "session_id": sid, "previous_project_id": old.native_id, "project_id": pid,
+    }
