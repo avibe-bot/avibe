@@ -595,14 +595,10 @@ fn install_native_tray(app: &AppHandle) -> tauri::Result<()> {
         .is_enabled()
         .map(|enabled| login_launch::effective_start_at_login(&app.package_info().name, enabled));
     let login_unavailable = login_state.is_err();
-    let login = CheckMenuItem::with_id(
-        app,
-        LOGIN_MENU_ID,
-        &catalog.login,
-        true,
-        login_state.unwrap_or(false),
-        None::<&str>,
-    )?;
+    let login_enabled = login_state.unwrap_or(false);
+    #[cfg(target_os = "macos")]
+    login_launch::sync_macos_relaunch_on_login(app, login_enabled);
+    let login = CheckMenuItem::with_id(app, LOGIN_MENU_ID, &catalog.login, true, login_enabled, None::<&str>)?;
     let quit = quit_menu_item(app, &catalog.quit)?;
     let notifications = CheckMenuItem::with_id(
         app,
@@ -1466,6 +1462,8 @@ fn apply_start_at_login(app: &AppHandle, requested: Result<bool, String>, show_f
             if let Some(menus) = app.try_state::<NativeMenus>() {
                 let _ = menus.login.set_checked(checked);
             }
+            #[cfg(target_os = "macos")]
+            login_launch::sync_macos_relaunch_on_login(app, checked);
         },
         || {
             if show_failure_dialog {
@@ -3502,7 +3500,9 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_deep_link::init());
     #[cfg(target_os = "macos")]
-    let builder = builder.activate_ignoring_other_apps(login_launch::should_activate_ignoring_other_apps(start_hidden));
+    let builder = builder
+        .manage(login_launch::MacosRelaunchSync::default())
+        .activate_ignoring_other_apps(login_launch::should_activate_ignoring_other_apps(start_hidden));
     #[cfg(target_os = "macos")]
     let builder = builder.plugin(macos_deep_link::init());
     #[cfg(target_os = "macos")]

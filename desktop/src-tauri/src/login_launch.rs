@@ -22,6 +22,69 @@ const XPC_SERVICE_NAME_ENV: &str = "XPC_SERVICE_NAME";
 #[cfg(target_os = "macos")]
 const MAX_PLIST_BYTES: u64 = 64 * 1024;
 
+/// Tracks whether this process currently holds one macOS
+/// `NSApplication.disableRelaunchOnLogin` count (0 or 1).
+///
+/// Updates store the latest desired state atomically and converge on the main
+/// thread so startup, tray toggles, take-over hand-over, and failed writes stay
+/// strictly balanced and cannot invert order across threads.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+pub(crate) struct MacosRelaunchSync {
+    desired_disabled: std::sync::atomic::AtomicBool,
+    applied_disabled: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl MacosRelaunchSync {
+    pub(crate) fn set_desired(&self, start_at_login_enabled: bool) {
+        self.desired_disabled
+            .store(start_at_login_enabled, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn apply_on_main(&self, disable_relaunch: impl FnOnce(), enable_relaunch: impl FnOnce()) {
+        let desired = self.desired_disabled.load(std::sync::atomic::Ordering::SeqCst);
+        let previous = self.applied_disabled.swap(desired, std::sync::atomic::Ordering::SeqCst);
+        match (previous, desired) {
+            (false, true) => disable_relaunch(),
+            (true, false) => enable_relaunch(),
+            (false, false) | (true, true) => {}
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn apply_macos_relaunch_on_main(app: &tauri::AppHandle) {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::NSApplication;
+    use tauri::Manager;
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let Some(sync) = app.try_state::<MacosRelaunchSync>() else {
+        return;
+    };
+    let ns_app = NSApplication::sharedApplication(mtm);
+    sync.apply_on_main(|| ns_app.disableRelaunchOnLogin(), || ns_app.enableRelaunchOnLogin());
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn sync_macos_relaunch_on_login(app: &tauri::AppHandle, start_at_login_enabled: bool) {
+    use tauri::Manager;
+
+    let Some(sync) = app.try_state::<MacosRelaunchSync>() else {
+        return;
+    };
+    sync.set_desired(start_at_login_enabled);
+    if objc2::MainThreadMarker::new().is_some() {
+        apply_macos_relaunch_on_main(app);
+    } else {
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || apply_macos_relaunch_on_main(&handle));
+    }
+}
+
 /// Validates the XML LaunchAgent plist written by `tauri-plugin-autostart` so
 /// 0-byte, half-written, disabled, wrong-label, or dangling-executable files
 /// never display as ON.
@@ -460,6 +523,80 @@ mod win_registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_relaunch_sync_pairs_disable_and_enable_calls_strictly_with_switch_changes() {
+        let sync = MacosRelaunchSync::default();
+        let mut count: i32 = 0;
+        let mut events: Vec<&'static str> = Vec::new();
+        let mut apply = |enabled: bool| {
+            sync.set_desired(enabled);
+            sync.apply_on_main(
+                || {
+                    count += 1;
+                    events.push("disable");
+                },
+                || {
+                    count -= 1;
+                    events.push("enable");
+                },
+            );
+        };
+
+        // Start with Start at Login OFF: macOS default stays untouched (0 calls).
+        apply(false);
+        assert_eq!(count, 0);
+        assert!(events.is_empty());
+
+        // Failed enable (displayed stays false): still 0 calls.
+        apply(false);
+        assert_eq!(count, 0);
+        assert!(events.is_empty());
+
+        // Switched ON (e.g. tray toggle or take-over hand-over): exactly 1 disable call.
+        apply(true);
+        assert_eq!(count, 1);
+        assert_eq!(events, vec!["disable"]);
+
+        // Repeated ON (e.g. redundant sync or restore already ON): no second disable call.
+        apply(true);
+        assert_eq!(count, 1);
+        assert_eq!(events, vec!["disable"]);
+
+        // Switched OFF: exactly 1 enable call restores AppKit counter to 0.
+        apply(false);
+        assert_eq!(count, 0);
+        assert_eq!(events, vec!["disable", "enable"]);
+
+        // Repeated OFF: never decrements below 0.
+        apply(false);
+        assert_eq!(count, 0);
+        assert_eq!(events, vec!["disable", "enable"]);
+
+        // Out-of-order cross-thread race: off-main sets ON, main-thread toggle sets OFF
+        // before the queued main-thread apply runs -> final state converges to 0 without overshoot.
+        sync.set_desired(true);
+        sync.set_desired(false);
+        sync.apply_on_main(
+            || {
+                count += 1;
+                events.push("disable");
+            },
+            || {
+                count -= 1;
+                events.push("enable");
+            },
+        );
+        assert_eq!(count, 0);
+        assert_eq!(events, vec!["disable", "enable"]);
+
+        // Start with Start at Login already ON: exactly 1 disable call at startup.
+        let started_on = MacosRelaunchSync::default();
+        let mut startup_count: i32 = 0;
+        started_on.set_desired(true);
+        started_on.apply_on_main(|| startup_count += 1, || startup_count -= 1);
+        assert_eq!(startup_count, 1);
+    }
 
     #[test]
     fn macos_launch_agent_plist_validator_rejects_half_written_disabled_and_missing_exe() {
