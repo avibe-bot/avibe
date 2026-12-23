@@ -925,7 +925,7 @@ class SessionTurnManager:
         self._queued_outage_probes: dict[tuple[asyncio.AbstractEventLoop, str, str], asyncio.Task[bool]] = {}
         self._inflight_outage_probes: set[asyncio.Task[bool]] = set()
         self.in_flight: dict[str, Turn] = {}
-        self._signaling_stops: dict[str, _EarlyStop] = {}  # stopped terminal evidence only
+        self._signaling_stops: dict[str, _EarlyStop] = {}  # stopped evidence and concurrent signal guard
         self._unknown_interrupts: set[str] = set()  # not_active is not proof after an ambiguous signal
         self._early_stops: dict[str, _EarlyStop] = {}
         self._early_stop_waits: dict[str, str] = {}  # wait id -> fencing Turn id
@@ -6922,7 +6922,9 @@ class SessionTurnManager:
                 },
             )
             receipt_result = {
-                "state": fallback_state or ("refused" if definitive else "reconciling"),
+                "state": fallback_state or (
+                    "waiting_terminal" if terminal_proven and saved is not None else "refused" if definitive else "reconciling"
+                ),
                 "reason": (
                     reason
                     if definitive
@@ -10545,12 +10547,14 @@ class SessionTurnManager:
     ) -> bool | None:
         if logical_turn_id in self._dispatching_interrupts:
             return False
-        if (note := self._early_stops.get(logical_turn_id)) and note.task and not note.task.done():
-            return False
+        note = self._early_stops.get(logical_turn_id)
+        if logical_turn_id in self._signaling_stops or (note and note.task and not note.task.done()):
+            # Keep a wake already owed until it can consume the early receipt.
+            return None if retry_control is not None else False
         with self._sqlite_engine().begin() as conn:
             acquired = _try_reserve_write_lock(conn)
             pending = delivery_store.pending_control_for_turn(conn, logical_turn_id)
-            if pending is None or (logical_turn_id in self._early_stops and pending["control_state"] != "pending"):
+            if pending is None or pending["state"] != "active" or (note and pending["control_state"] != "pending"):
                 return False
             if (
                 str(pending.get("session_id") or "") != session_id
@@ -10576,11 +10580,8 @@ class SessionTurnManager:
                 )
             ):
                 return False
-            # Superseding a replacement changes the version, not the Stop owed.
-            control = (
-                pending["control_attempt_id"], pending["control_state"], pending["start_attempt_id"], pending["native_turn_id"],
-                None if pending["control_state"] == "pending" else pending["version"],
-            )
+            # Neither a native rebind nor superseding a replacement lifts the Stop owed.
+            control = pending["control_attempt_id"], pending["control_state"]
             if retry_control and retry_control != control:
                 return False
             if not acquired:
@@ -12012,7 +12013,7 @@ class SessionTurnManager:
                         observation=observation,
                     )
                 )
-            return await self._run_pending_interrupt(
+            return (await self._run_pending_interrupt(
                 observation.session_id,
                 predecessor_id,
                 expected_state=observation.predecessor_state,
@@ -12030,7 +12031,7 @@ class SessionTurnManager:
                 expected_successor_turn_id=(
                     observation.predecessor_successor_turn_id
                 ),
-            )
+            )) is not False
         if turn is not None and turn.get("control_state") in {
             "pending",
             "interrupting",

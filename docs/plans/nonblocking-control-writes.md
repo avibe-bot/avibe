@@ -41,6 +41,12 @@ pass can spend a fresh claim's only replay before its worker returns to launch i
   `test_terminalize_turn_offloop.py` and wake the Harness retry as soon as its
   steer materializes in `test_harness_failure_retry.py`. Earlier sleeps did not
   order these windows.
+- A deferred interrupt follows the same control attempt and state across bind,
+  native rebind or unlink. A starting Turn has no claim; its bind drives it.
+  Force an overlapping early signal and a delayed early recorder: checking only
+  a normal interrupt misses both a second signal and an abandoned wake. Also
+  check `not_active` through a new manager, a Turn ending before its steer wake,
+  and populated recovery loops. An empty pass never reaches the per-row awaits.
 - Before merge: independent read, exact-head review and CI, busy restart S1–S4
   against both builds in the isolated release environment.
 
@@ -53,6 +59,9 @@ ambiguous launch, terminal Run follow-up and Run settlements, unsolicited status
 and registration, non-durable ends, legacy restore and failed poll registration
 can also block. This does not bound storage I/O, pool waits, remote authorization
 or device writes, IM ingress or backend response time.
+
+A recovered replacement refused while its receipt waits for SQLite is queued,
+but its queued reaction in the chat app can arrive late or not at all.
 
 If Claude hangs inside `interrupt()` holding its steering lock, a new Stop
 still joins the ordinary interrupt in progress; recovery no longer queues a
