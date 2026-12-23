@@ -5,9 +5,9 @@ import { answerTopic, applyTopicList, applyTopicPage, dropTopic, EMPTY_TOPIC_STA
 import type { TopicSentence } from './types';
 import type { TopicListAnswer } from './wire';
 
-// What the list makes of what it is told, one fact at a time. The order in which
-// events arrive is not the order in which things happened, so most of these state
-// the same end for both orders.
+// What the list makes of what it is told, one fact at a time. An event is applied
+// again to the answer of a read that was out when it came, so it can meet a list that
+// is newer than itself; most of these state what stands then.
 
 const says = (message: string, seconds: number, text: string, revision?: number): TopicSentence =>
   ({ message_id: message, at: at(seconds), text, ...(revision === undefined ? {} : { revision }) });
@@ -30,19 +30,15 @@ describe('the sentence of a topic', () => {
   const rewritten = { sentence: says('m2', 30, 'second, rewritten', 2), sortedAt: at(30) };
   // Taking m2 back leaves m1, and does not move the row.
   const withdrawn = { sentence: says('m1', 10, 'first'), sortedAt: at(20) };
-  // m3 and then m2 are taken back; the row stays at m3's time.
-  const third = { sentence: says('m3', 30, 'third', 1), sortedAt: at(30) };
-  const withdrawnThird = { ...second, sortedAt: at(30) };
-  const withdrawn30 = { ...withdrawn, sortedAt: at(30) };
 
   it.each([
-    ['an answer that overtook the one before it', [second, first], 'second'],
-    ['a rewrite that overtook the answer it rewrites', [first, rewritten, second], 'second, rewritten'],
+    ['an answer, and the event of an older one', [second, first], 'second'],
+    ['a rewrite, and the event of the answer it rewrites', [first, rewritten, second], 'second, rewritten'],
+    ['a rewrite within the same second, and that event', [{ ...rewritten, sortedAt: at(20) }, second], 'second, rewritten'],
     ['a rewrite of a message that was written over by a newer one', [rewritten, { sentence: says('m3', 40, 'third'), sortedAt: at(40) }, second], 'third'],
     ['a withdrawal', [first, second, withdrawn], 'first'],
-    ['an answer that arrives after its own withdrawal', [first, second, withdrawn, second], 'first'],
-    ['the first answer, told after the reader has written again', [{ sortedAt: at(40) }, first], 'first'],
-    ['two withdrawals in a row, and the late event of the first one', [first, second, third, withdrawnThird, withdrawn30, third], 'first'],
+    ['two withdrawals in a row', [first, second, { sentence: says('m3', 30, 'third', 1), sortedAt: at(30) }, { ...second, sortedAt: at(30) }, { ...withdrawn, sortedAt: at(30) }], 'first'],
+    ['an answer that is taken for withdrawn by an older event of the same second, and its own event', [second, { ...first, sortedAt: at(20) }, second], 'second'],
     ['the withdrawal of the only answer', [first, { sentence: null, sortedAt: at(10) }], null],
     ['a late "there is none" from before the answer', [second, { sentence: null, sortedAt: at(5) }], 'second'],
     ['an event that does not speak of it', [first, { sortedAt: at(50) }], 'first'],
@@ -134,6 +130,13 @@ describe('how many topics a place has', () => {
     expect(told.groups.a.total).toBe(4);
     expect(after(told, putTopic(row)).groups.a.total).toBe(5);
     expect(after(told, dropTopic('new')).groups.a.total).toBe(4);
+    // Told of in one place and moved to the other before its row is read.
+    server.chats.get('new')!.place = 'b';
+    const left = await server.api.readTopicPage({ place: 'a', limit: 3 });
+    server.chats.get('new')!.place = 'a';
+    const long = after(told, (state) => ({ ...state, groups: { ...state.groups, b: { ...state.groups.b, total: 7, cursor: 'more' } } }));
+    const moved = after(long, moveTopic('new', { from: 'a', to: 'b' }), applyTopicPage('a', left), putTopic({ ...row, project_id: 'b' }));
+    expect(moved.groups.b.total).toBe(8);
     // A page read after it was made has it in its total already.
     const page = await server.api.readTopicPage({ place: 'a', limit: 8 });
     expect(after(told, applyTopicPage('a', page), putTopic(row)).groups.a.total).toBe(1);

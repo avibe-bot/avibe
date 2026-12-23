@@ -1325,7 +1325,8 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
       // A restored project draws its stored rows in the same render as the list.
       if (stored.length > 0 && hydrated) await hydrated;
       if (cancelled || getLocalSnapshotPrincipal() !== principal || on !== isTopicListOn()) return;
-      if (storedTopics) topics.paint(storedTopics, principal);
+      const storedAny = !!storedTopics && (storedTopics.projects.length > 0 || storedTopics.pages[ROOT].rows.length > 0);
+      if (storedTopics && (storedAny || projectsRef.current !== null)) topics.paint(storedTopics, principal);
       if (projectsRef.current !== null) {
         // A live list is on screen already, because the reader was named after it
         // landed: what they left open opens on it.
@@ -1338,7 +1339,8 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
       const painted = snapshot?.projects ?? storedTopics?.projects;
       if (!painted || snapshotRetiredRef.current) return;
       // An empty list stays unpainted: the empty state is the live answer's to show.
-      if (painted.length === 0) return;
+      // Topics in no project are not an empty list.
+      if (painted.length === 0 && !storedAny) return;
       const listed = new Set(painted.map((project) => project.id));
       setPaintedSnapshot({ principal, ids: listed });
       commitProjects(painted);
@@ -1353,8 +1355,6 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
       const painted = paintedSnapshotRef.current;
       if (principal && painted && principal !== painted.principal) dropPainted();
       if (principal) dropPaintedWindows(principal);
-      // Another reader's topics go as well, live ones included, and theirs are read.
-      if (principal && topics.dropForReader(principal) && isActive()) void topics.readList();
       // The projects another reader left open are not this reader's to see open.
       const expansion = expansionRef.current;
       if (principal && expansion && expansion.principal !== principal) {
@@ -1362,6 +1362,15 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
         restoredUnloadedRef.current.clear();
         expandedRef.current = new Set();
         setExpanded(new Set());
+      }
+      // Another reader's topics go as well, with their projects, live ones included.
+      // Then the new reader's list is read: last, so that it asks for nothing of theirs.
+      if (isTopicListOn() && principal && topics.dropForReader(principal)) {
+        commitProjects(null, { confirmed: null });
+        setPaintedSnapshot(null);
+        liveProjectIdsRef.current = null;
+        setProjectsError(null);
+        if (isActive()) void topics.readList();
       }
       void seed(principal);
     });

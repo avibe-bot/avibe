@@ -44,7 +44,10 @@ export function createTopicListApi(transport: ApiTransport) {
       const path = `/api/topic-list/row/${encodeURIComponent(sessionId)}`;
       const res = await apiFetch(path);
       if (res.status === 404) return null;
-      if (!res.ok) throw new ApiError(`Request failed: ${path} (${res.status})`, res.status, null);
+      if (!res.ok) {
+        const code = selectApiErrorFields(await res.json().catch(() => ({})), '')?.code ?? null;
+        throw new ApiError(`Request failed: ${path} (${res.status})`, res.status, code);
+      }
       return ((await res.json()) as { row: TopicWireRow }).row;
     },
     /** Rejects with `project_shared` when others can read the target and the reader
@@ -70,7 +73,7 @@ export function createTopicListApi(transport: ApiTransport) {
       }
       if (failure.code !== PROJECT_SHARED) {
         const words = MOVE_REFUSALS[failure.code ?? '']
-          ?? (failure.status === 403 || failure.status === 404 ? 'move_refused' : 'move_failed');
+          ?? (failure.status >= 400 && failure.status < 500 ? 'move_refused' : 'move_failed');
         showToast(tRef.current(`errors.${words}`, { defaultValue: failure.message }), 'error');
       }
       throw failure;

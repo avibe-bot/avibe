@@ -43,7 +43,7 @@ function numbers(of: (id: string) => number, state: TopicState, places: Record<s
     total,
     // A row can be drawn a moment longer where its chat no longer stands (the list holds
     // still under a finger). It is counted at its new place, so it takes nothing off here.
-    beyond: (place, shownIds) => Math.max(0, total(place) - shownIds
+    beyond: (place, shownIds) => Math.max(0, total(place) - [...new Set(shownIds)]
       .filter((id) => placeOf(state, id) === place)
       .reduce((sum, id) => sum + of(id), 0)),
     all: () => all,
