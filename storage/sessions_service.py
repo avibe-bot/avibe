@@ -6,7 +6,7 @@ import re
 import secrets
 import threading
 import weakref
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone, timedelta
@@ -373,10 +373,11 @@ def _session_db_bootstrap_identity(db_path: Path) -> tuple[Path, int, int, float
 
 
 @dataclass
-class _BulkPublishTarget:
-    callback: Callable[[SessionState], None]
+class _BulkLoadTicket:
+    # Report the accepted generation without calling back into the store
+    # under _probe_lock. A superseded read has no publishable generation.
     handled: bool = False
-    published: bool = False
+    generation: int | None = None
 
 
 class SQLiteSessionsService:
@@ -447,10 +448,8 @@ class SQLiteSessionsService:
             self.engine.dispose()
 
     @contextmanager
-    def _bulk_publish_target(
-        self, callback: Callable[[SessionState], None]
-    ) -> Iterator[_BulkPublishTarget]:
-        target = _BulkPublishTarget(callback=callback)
+    def _bulk_load_ticket(self) -> Iterator[_BulkLoadTicket]:
+        target = _BulkLoadTicket()
         previous = getattr(self._bulk_publish_local, "target", None)
         self._bulk_publish_local.target = target
         try:
@@ -1832,7 +1831,7 @@ class SQLiteSessionsService:
 
     @track_read_op("sessions_load_state")
     def load_state(self) -> SessionState:
-        target: _BulkPublishTarget | None = getattr(self._bulk_publish_local, "target", None)
+        target: _BulkLoadTicket | None = getattr(self._bulk_publish_local, "target", None)
         if target is not None:
             self._bulk_publish_local.target = None
         with self._probe_lock:
@@ -1856,8 +1855,7 @@ class SQLiteSessionsService:
                 and load_generation > self._bulk_acknowledged_generation
             ):
                 if target is not None:
-                    target.callback(state)
-                    target.published = True
+                    target.generation = load_generation
                 self._bulk_acknowledged_generation = load_generation
                 self._bulk_seen_epoch = pre_read_epoch
         return state

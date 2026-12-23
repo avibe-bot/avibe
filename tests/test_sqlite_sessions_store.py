@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import ast
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
@@ -172,6 +174,68 @@ def test_multi_settings_defers_sessions_until_first_bulk_access(monkeypatch, dir
         assert bool(store.state.processed_message_ts) is dirty
     finally:
         manager.sessions_store.close()
+
+
+@pytest.mark.parametrize("close_during_read", [False, True])
+def test_lazy_snapshot_does_not_block_point_writes_or_close(tmp_path, monkeypatch, close_during_read):
+    with closing(SessionsStore(tmp_path / "sessions.json", lazy_load=True)) as store:
+        snapshot_read, release = threading.Event(), threading.Event()
+        load = store._service.load_state
+        reads = 0
+
+        def pause_first_snapshot():
+            nonlocal reads
+            state = load()
+            reads += 1
+            if reads == 1:
+                snapshot_read.set()
+                assert release.wait(10)
+            return state
+
+        monkeypatch.setattr(store._service, "load_state", pause_first_snapshot)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            reader = pool.submit(lambda: store.state)
+            try:
+                assert snapshot_read.wait(5)
+                if close_during_read:
+                    pool.submit(store.close).result(timeout=5)
+                else:
+                    writer = pool.submit(store.bind_agent_session, "slack::C1", "claude", "thread", "native")
+                    assert writer.result(timeout=5)
+                assert not store._bulk_loaded
+            finally:
+                release.set()
+            if close_during_read:
+                with pytest.raises(RuntimeError, match="not published"):
+                    reader.result(timeout=5)
+                assert not store._bulk_loaded
+                assert reads == 1
+            else:
+                published = reader.result(timeout=5)
+                assert published is store.state
+                assert published.session_mappings["slack::C1"]["claude"] == {"thread": "native"}
+                assert reads == 2
+
+
+def test_lazy_save_aborts_under_continuous_writes_and_retries_later(tmp_path):
+    with closing(SessionsStore(tmp_path / "sessions.json", lazy_load=True)) as store:
+        load = store._service.load_state
+
+        def always_race():
+            assert reads.call_count <= 3, "sustained writes must not spin the reader indefinitely"
+            state = load()
+            store.mark_thread_active("slack::C1", "C1", "thread", 123.0)
+            return state
+
+        with patch.object(store._service, "load_state", side_effect=always_race) as reads, patch.object(
+            store._service, "save_state"
+        ) as save:
+            with pytest.raises(RuntimeError, match="snapshot attempt"):
+                store.save()
+            assert reads.call_count == 3
+            save.assert_not_called()
+            assert not store._bulk_loaded
+        assert store.state.active_slack_threads["slack::C1"]["C1"] == {"thread": 123.0}
 
 
 def test_lazy_point_writes_and_migration_checks_do_not_load_history_before_save(tmp_path, monkeypatch):
