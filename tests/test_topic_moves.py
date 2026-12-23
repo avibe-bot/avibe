@@ -99,9 +99,68 @@ def test_move_from_no_project_base_does_not_inherit_new_rules(isolated_state):
         row = sessions.create_session(conn, scope_id=None, agent_backend="codex", workdir=str(isolated_state / "parent"))
     sid = row["id"]
     assert _request(sid, "codex").context.platform_specific["agent_run_target"]["project_base"] is None
+    from core.services.session_fork import reserve_forked_session
+
     with db.begin() as conn:
+        other = _project(conn, isolated_state / "other")
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id == sid).values(native_session_id="thread"))
+        sessions.update_session(conn, sid, scope_id=other["scope_id"])
         sessions.update_session(conn, sid, scope_id=dest["scope_id"])
-    assert _request(sid, "codex").context.platform_specific["agent_run_target"]["project_base"] is None
+    fork = reserve_forked_session(source_session_id=sid)
+    for session_id in (sid, fork.session_id):
+        assert _request(session_id, "codex").context.platform_specific["agent_run_target"]["project_base"] is None
+
+
+def test_im_room_moves_keep_thread_semantics(isolated_state):
+    from storage.settings_service import upsert_scope
+
+    with get_cached_sqlite_engine().begin() as conn:
+        project = _project(conn, isolated_state / "project")
+        room = upsert_scope(conn, platform="slack", scope_type="channel", native_id="C1", now=vibey.NOW)
+        sid = sessions.create_session(conn, scope_id=None, agent_backend="codex", workdir=str(isolated_state))["id"]
+        for scope, base in [(room, "slack_C1"), (project["scope_id"], f"avibe_{project['id']}")]:
+            result = sessions.update_session(conn, sid, scope_id=scope)
+            assert result["session_anchor"] == f"{base}:session_{sid}"
+            assert "project_base" not in conn.scalar(agent_sessions.select().with_only_columns(
+                agent_sessions.c.metadata_json).where(agent_sessions.c.id == sid))
+
+
+async def test_antigravity_move_keeps_the_running_acp_chain(isolated_state):
+    from tests import test_antigravity_agent as agy
+
+    db = get_cached_sqlite_engine()
+    async with agy.make_agent_harness(isolated_state, record_rpc=True) as h:
+        with db.begin() as conn:
+            dest = _project(conn, isolated_state / "dest")
+            sid = sessions.create_session(conn, scope_id=None, agent_backend="antigravity", workdir=str(h.workdir))["id"]
+
+        def request(text, token):
+            routed = _request(sid, "antigravity")
+            return agy.make_request(message=text, workdir=h.workdir, base_session_id=routed.base_session_id,
+                                    platform="avibe", session_key=f"avibe::channel::{sid}",
+                                    platform_specific={**routed.context.platform_specific, "turn_token": token})
+
+        initial = request("STEER_CHAIN", "first")
+        key = initial.composite_session_id
+        target = agy.ActiveSteerTarget(key, "first", initial.context, initial, h.agent)
+        task = h.start_turn(initial)
+        await asyncio.wait_for(h.wait_for_signal(h.controller.token_noted, task), timeout=8)
+        native = h.agent._sessions[key].native_session_id
+        with db.begin() as conn:
+            conn.execute(agent_sessions.update().where(agent_sessions.c.id == sid).values(native_session_id=native))
+            sessions.update_session(conn, sid, scope_id=dest["scope_id"])
+        correction = replace(agy._chain_steer(h, target), target_session_id=sid)
+        assert (await h.agent.steer_active_turn(correction, target)).outcome == agy.SteerOutcome.ACCEPTED
+        assert await h.agent.handle_stop(request("stop", "first"))
+        await task
+        for index, text in enumerate(("queued", "next"), start=3):
+            follow = h.start_turn(request(text, text))
+            while not follow.done() and len(h.rpcs("session/prompt")) < index:
+                await asyncio.sleep(0.01)
+            assert h.agent._sessions[key].native_session_id == native
+            await agy._chain_control(h.agent._sessions[key], "finish")
+            await follow
+        assert len(h.controller.events("result")) == 3
 
 
 def _request(sid, backend):
