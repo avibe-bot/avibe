@@ -336,6 +336,22 @@ function Initialize-IsolatedDesktopAppData([string]$ProfileDir) {
     return $dir
 }
 
+function Test-WindowsRunAutostartPresent {
+    foreach ($runKey in @(
+        'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run',
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run'
+    )) {
+        try {
+            $props = Get-ItemProperty -LiteralPath $runKey -Name 'Avibe' -ErrorAction Stop
+            if ($null -ne $props -and $null -ne $props.Avibe) {
+                return $true
+            }
+        } catch {
+        }
+    }
+    return $false
+}
+
 function Read-HomeMigrationRecord([string]$StatePath, [string]$HomePath) {
     if (-not (Test-Path -LiteralPath $StatePath -PathType Leaf)) { return $null }
     $doc = [System.IO.File]::ReadAllText($StatePath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
@@ -894,6 +910,7 @@ if ($effectiveMode -eq 'stage2_gate') {
         # publish_current_runtime_pointer() to fail cleanly at step 10b with
         # zero production test hooks, exercising real rollback -> FailedRestored.
         # -------------------------------------------------------------------
+        $runAutostartBeforeFault = Test-WindowsRunAutostartPresent
         $pointerPath = Join-Path $appLocalDataDir 'current-runtime.json'
         if (Test-Path -LiteralPath $pointerPath) {
             Remove-Item -LiteralPath $pointerPath -Recurse -Force
@@ -939,6 +956,9 @@ if ($effectiveMode -eq 'stage2_gate') {
             if ($null -eq $recAfterFault -or $null -ne (Get-JsonProp $recAfterFault 'in_progress') -or $null -ne (Get-JsonProp $recAfterFault 'migrated_at')) {
                 throw 'journal_not_cleared_after_fault_rollback'
             }
+            if ((Test-WindowsRunAutostartPresent) -ne $runAutostartBeforeFault) {
+                throw 'windows_run_autostart_mutated_by_rollback'
+            }
             $closeFault = Invoke-UiaHelper $desktopProc.Id 'click-migration-action' @{
                 MigrationAction = 'close'
                 TimeoutSec = 20
@@ -954,6 +974,7 @@ if ($effectiveMode -eq 'stage2_gate') {
         # -------------------------------------------------------------------
         # Row 2 + Row 1 (part 2): yes_cmd_and_powershell + ask_once
         # -------------------------------------------------------------------
+        $runAutostartBeforeAccept = Test-WindowsRunAutostartPresent
         $openSet2 = Invoke-UiaHelper $desktopProc.Id 'open-settings' @{
             LabelRegex = $settingsNavRegex
             ExpectedTextsFile = $settingsGeneralFile
@@ -990,6 +1011,11 @@ if ($effectiveMode -eq 'stage2_gate') {
         $migratedAt = Get-JsonProp $recAfterAccept 'migrated_at'
         if ([string]::IsNullOrWhiteSpace([string]$migratedAt) -or $null -ne (Get-JsonProp $recAfterAccept 'in_progress')) {
             throw 'migration_state_not_completed_after_accept'
+        }
+        if ((Get-JsonProp $recAfterAccept 'autostart_was_on') -ne $false -or
+            (Get-JsonProp $recAfterAccept 'desktop_autostart_pending') -eq $true -or
+            (Test-WindowsRunAutostartPresent) -ne $runAutostartBeforeAccept) {
+            throw 'windows_run_autostart_changed_when_script_autostart_off'
         }
         if (-not (Test-Path -LiteralPath $trampCmd -PathType Leaf) -or (Test-Path -LiteralPath $stableExe)) {
             throw 'windows_trampoline_swap_incomplete'

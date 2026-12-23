@@ -49,6 +49,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
 import shutil
 import stat
@@ -357,8 +358,12 @@ def evaluate_r1a_script_accept(
     settings_managed_visible: bool,
     settings_offer_action_absent: bool,
     relaunch_ask_absent: bool,
+    cli_autostart_enabled_before: bool = True,
+    login_agent_state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     failures: list[str] = []
+    if not cli_autostart_enabled_before:
+        failures.append("r1a_cli_autostart_not_enabled_before")
     if not ask_seen:
         failures.append("r1a_ask_dialog_not_shown")
     if pre_accept_destructive_events:
@@ -386,6 +391,17 @@ def evaluate_r1a_script_accept(
     in_progress = home_record.get("in_progress") if isinstance(home_record, dict) else None
     if not (isinstance(migrated_at, str) and migrated_at.strip()) or in_progress is not None:
         failures.append("r1a_migration_state_not_completed")
+    if (
+        not isinstance(home_record, dict)
+        or home_record.get("autostart_was_on") is not True
+        or bool(home_record.get("desktop_autostart_pending"))
+    ):
+        failures.append("r1a_autostart_handoff_state_invalid")
+    agent_state = login_agent_state if isinstance(login_agent_state, dict) else {}
+    if not (agent_state.get("old_plist_absent") and agent_state.get("old_agent_unloaded")):
+        failures.append("r1a_old_login_agent_still_present")
+    if not (agent_state.get("desktop_plist_present") and agent_state.get("desktop_plist_valid")):
+        failures.append("r1a_desktop_login_agent_missing_or_invalid")
     if not trampoline_version_ok:
         failures.append("r1a_trampoline_version_failed")
     if not (
@@ -412,6 +428,11 @@ def evaluate_r1a_script_accept(
         "running_version": version_payload.get("current") if isinstance(version_payload, dict) else None,
         "migrated_at_recorded": isinstance(migrated_at, str) and bool(migrated_at.strip()),
         "in_progress_cleared": in_progress is None,
+        "cli_autostart_enabled_before": cli_autostart_enabled_before,
+        "autostart_was_on_recorded": isinstance(home_record, dict) and home_record.get("autostart_was_on") is True,
+        "desktop_autostart_pending_cleared": isinstance(home_record, dict)
+        and not bool(home_record.get("desktop_autostart_pending")),
+        "login_agent_state": agent_state,
         "trampoline_version_ok": trampoline_version_ok,
         "trampoline_stop_refusal": trampoline_stop_summary,
         "settings_managed_visible": settings_managed_visible,
@@ -892,6 +913,9 @@ R7_MAX_INVENTORY = 5000
 R7_TRANSIENT_SUFFIXES = ("-wal", "-shm", "-journal", ".lock", ".tmp", ".pid")
 R7_SYSTEM_PATH = ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
 R7_LOGIN_AGENT_REL = Path("Library/LaunchAgents/bot.avibe.autostart.plist")
+CLI_LOGIN_AGENT_LABEL = "bot.avibe.autostart"
+DESKTOP_LOGIN_AGENT_LABEL = "Avibe"
+DESKTOP_LOGIN_AGENT_REL = Path("Library/LaunchAgents/Avibe.plist")
 # Tags whose checked-out install.sh predates #6017; R7 is not run for exactly these.
 R7_NOT_RUN_TAGS = frozenset({"gh-v3.2.15rc8", "v3.2.15rc8", "gh-v3.2.15rc9", "v3.2.15rc9"})
 
@@ -1493,6 +1517,210 @@ def _r7_not_run(release_tag: str) -> dict[str, Any]:
     }
 
 
+def _launchctl_gui_domain() -> str:
+    return f"gui/{os.getuid()}"
+
+
+def _bootout_gui_agent(label: str) -> None:
+    subprocess.run(
+        ["/bin/launchctl", "bootout", f"{_launchctl_gui_domain()}/{label}"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=15,
+        check=False,
+    )
+
+
+def _enable_isolated_cli_autostart(
+    *,
+    home: Path,
+    avibe_home: Path,
+    vibe_bin: Path,
+    service_env: dict[str, str],
+    case_root: Path,
+) -> bool:
+    """Seed and load the CLI login LaunchAgent inside the isolated case home.
+
+    Pins EnvironmentVariables to the isolated home so launchd's RunAtLoad check
+    never touches the runner's real `~/.avibe`, while still exercising real
+    `launchctl bootstrap`, `vibe autostart status --json`, and `vibe autostart off`.
+    """
+    plist_path = home / R7_LOGIN_AGENT_REL
+    plist_path.parent.mkdir(parents=True, exist_ok=True)
+    log_file = avibe_home / "logs" / "autostart.log"
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    definition: dict[str, Any] = {
+        "Label": CLI_LOGIN_AGENT_LABEL,
+        "ProgramArguments": [str(vibe_bin), "__login-start"],
+        "RunAtLoad": True,
+        "LimitLoadToSessionType": "Aqua",
+        "StandardOutPath": str(log_file),
+        "StandardErrorPath": str(log_file),
+        "EnvironmentVariables": {
+            key: service_env[key]
+            for key in ("HOME", "AVIBE_HOME", "PATH", "TMPDIR", "LANG", "LC_ALL")
+            if key in service_env
+        },
+    }
+    with plist_path.open("wb") as handle:
+        plistlib.dump(definition, handle, sort_keys=True)
+    os.chmod(plist_path, 0o644)
+    _bootout_gui_agent(CLI_LOGIN_AGENT_LABEL)
+    boot = subprocess.run(
+        ["/bin/launchctl", "bootstrap", _launchctl_gui_domain(), str(plist_path)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=15,
+        check=False,
+    )
+    if boot.returncode != 0:
+        return False
+    status = subprocess.run(
+        [str(vibe_bin), "autostart", "status", "--json"],
+        cwd=case_root,
+        env=service_env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        timeout=30,
+        check=False,
+    )
+    if status.returncode != 0:
+        return False
+    try:
+        payload = json.loads(status.stdout.decode("utf-8", errors="replace"))
+    except json.JSONDecodeError:
+        return False
+    return bool(payload.get("enabled") is True and payload.get("loaded") is True)
+
+
+def _inspect_r1a_login_agents(home: Path, expected_binary: Path) -> dict[str, bool]:
+    old_plist = home / R7_LOGIN_AGENT_REL
+    old_plist_absent = not old_plist.exists() and not old_plist.is_symlink()
+    old_loaded_probe = subprocess.run(
+        ["/bin/launchctl", "print", f"{_launchctl_gui_domain()}/{CLI_LOGIN_AGENT_LABEL}"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=15,
+        check=False,
+    )
+    old_agent_unloaded = old_loaded_probe.returncode != 0
+
+    desktop_plist = home / DESKTOP_LOGIN_AGENT_REL
+    desktop_plist_present = desktop_plist.is_file() and not desktop_plist.is_symlink()
+    desktop_plist_valid = False
+    if desktop_plist_present:
+        try:
+            with desktop_plist.open("rb") as handle:
+                parsed = plistlib.load(handle)
+            args = parsed.get("ProgramArguments")
+            desktop_plist_valid = (
+                isinstance(parsed, dict)
+                and parsed.get("Label") == DESKTOP_LOGIN_AGENT_LABEL
+                and parsed.get("RunAtLoad") is True
+                and isinstance(args, list)
+                and len(args) == 1
+                and isinstance(args[0], str)
+                and os.path.realpath(args[0]) == os.path.realpath(expected_binary)
+            )
+        except Exception:
+            desktop_plist_valid = False
+    return {
+        "old_plist_absent": old_plist_absent,
+        "old_agent_unloaded": old_agent_unloaded,
+        "desktop_plist_present": desktop_plist_present,
+        "desktop_plist_valid": desktop_plist_valid,
+    }
+
+
+def _verify_desktop_login_agent_launch(
+    *,
+    home: Path,
+    manifest: dict[str, Any],
+    desktop_env: dict[str, str],
+    case_root: Path,
+    runtime_id: str,
+    timeout: float = 90.0,
+) -> dict[str, bool]:
+    """Load Desktop's generated `Avibe.plist` via `launchctl bootout/bootstrap` in the GUI session.
+
+    Copies the generated plist's LaunchAgent definition verbatim into a case-scoped
+    plist with `EnvironmentVariables` pinned to the isolated home so launchd never
+    writes into the runner's real home, proves the app starts and the taken-over
+    bundled Runtime serves `/ready`, then boots out and stops cleanly.
+    """
+    desktop_plist = home / DESKTOP_LOGIN_AGENT_REL
+    with desktop_plist.open("rb") as handle:
+        definition = dict(plistlib.load(handle))
+    definition["EnvironmentVariables"] = {
+        key: desktop_env[key]
+        for key in ("HOME", "CFFIXED_USER_HOME", "AVIBE_HOME", "TMPDIR", "PATH", "LANG", "LC_ALL", "LOGNAME", "USER")
+        if key in desktop_env
+    }
+    launch_plist = case_root / "avibe-login-agent-launch.plist"
+    with launch_plist.open("wb") as handle:
+        plistlib.dump(definition, handle, sort_keys=True)
+    os.chmod(launch_plist, 0o644)
+
+    bootstrapped = False
+    app_started = False
+    runtime_ready = False
+    domain = _launchctl_gui_domain()
+    try:
+        _bootout_gui_agent(DESKTOP_LOGIN_AGENT_LABEL)
+        boot = subprocess.run(
+            ["/bin/launchctl", "bootstrap", domain, str(launch_plist)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+            check=False,
+        )
+        bootstrapped = boot.returncode == 0
+        if bootstrapped:
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if not app_started:
+                    probe = subprocess.run(
+                        ["/bin/launchctl", "print", f"{domain}/{DESKTOP_LOGIN_AGENT_LABEL}"],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
+                        timeout=15,
+                        check=False,
+                    )
+                    if probe.returncode == 0 and re.search(
+                        r"\bpid\s*=\s*[1-9]\d*\b", probe.stdout.decode("utf-8", errors="replace")
+                    ):
+                        app_started = True
+                _, ready_payload = _probe_ready_status()
+                if (
+                    isinstance(ready_payload, dict)
+                    and ready_payload.get("ready") is True
+                    and ready_payload.get("desktop_runtime_id") == runtime_id
+                ):
+                    runtime_ready = True
+                    if app_started:
+                        break
+                time.sleep(0.5)
+    finally:
+        _bootout_gui_agent(DESKTOP_LOGIN_AGENT_LABEL)
+        time.sleep(1.0)
+        try:
+            intel_smoke.stop_bundled_runtime(home, manifest, desktop_env)
+            intel_smoke.wait_for(lambda: not intel_smoke.occupied(), 30)
+        except Exception:
+            pass
+    return {
+        "bootstrapped": bootstrapped,
+        "app_started": app_started,
+        "runtime_ready": runtime_ready,
+    }
+
+
 def _run_r1a(
     *,
     main_bundle: matrix.VerifiedReleaseBundle,
@@ -1518,6 +1746,13 @@ def _run_r1a(
     try:
         case_d._start_cli_service(vibe_bin, case_root, service_env)
         service_started = True
+        cli_autostart_enabled_before = _enable_isolated_cli_autostart(
+            home=home,
+            avibe_home=avibe_home,
+            vibe_bin=vibe_bin,
+            service_env=service_env,
+            case_root=case_root,
+        )
         app_proc, app_pgid, app_known = matrix._launch_desktop(main_bundle.binary, desktop_env, case_root)
         bootstrap_log = home / base.BOOTSTRAP_LOG_REL
         pre_bootstrap = matrix._wait_desktop_attach(app_proc, bootstrap_log)
@@ -1609,6 +1844,7 @@ def _run_r1a(
         time.sleep(3.0)
         relaunch_nodes = ax_helper.walk_app_ax_tree(app_proc.pid)
         relaunch_ask_absent = not _contains_label(relaunch_nodes, copy["dialog_title"])
+        login_agent_state = _inspect_r1a_login_agents(home, main_bundle.binary)
 
         details = evaluate_r1a_script_accept(
             ask_seen=ask_seen,
@@ -1628,6 +1864,8 @@ def _run_r1a(
             settings_managed_visible=settings_managed_visible,
             settings_offer_action_absent=settings_offer_action_absent,
             relaunch_ask_absent=relaunch_ask_absent,
+            cli_autostart_enabled_before=cli_autostart_enabled_before,
+            login_agent_state=login_agent_state,
         )
 
         # R7: the old install's uninstall on this taken-over home, Desktop still running it.
@@ -1653,19 +1891,34 @@ def _run_r1a(
         app_proc, app_pgid, app_known = None, None, {}
         intel_smoke.stop_bundled_runtime(home, main_bundle.manifest, desktop_env)
         intel_smoke.wait_for(lambda: not intel_smoke.occupied(), 30)
+
+        # Simulate desktop login via launchctl bootout/bootstrap of Desktop's Avibe.plist.
+        login_launch = _verify_desktop_login_agent_launch(
+            home=home,
+            manifest=main_bundle.manifest,
+            desktop_env=desktop_env,
+            case_root=case_root,
+            runtime_id=runtime_id,
+        )
+        details["login_agent_launch"] = login_launch
+        if not (login_launch.get("bootstrapped") and login_launch.get("app_started") and login_launch.get("runtime_ready")):
+            raise base.AttachAssertionError("r1a_desktop_login_agent_launch_failed", details)
         return {
             "id": "R1a",
             "status": "pass",
             "what_a_user_gets": (
                 f"Script home showed Ask once; AX click ({accept_res.get('method')}) ran all 3 steps "
                 f"(stop_script/start_bundled/install_trampoline), showed completion toast, switched to Desktop-managed "
-                f"{main_bundle.package_version}, wired trampoline (`vibe stop` refused exit {plain_stop['exit_code']}), "
+                f"{main_bundle.package_version}, replaced CLI LaunchAgent with Desktop Start at Login and launched "
+                f"serving via launchctl, wired trampoline (`vibe stop` refused exit {plain_stop['exit_code']}), "
                 "showed Settings managed state, and stayed quiet on relaunch."
             ),
             "details": details,
         }
     finally:
         cleanup_error: BaseException | None = None
+        _bootout_gui_agent(DESKTOP_LOGIN_AGENT_LABEL)
+        _bootout_gui_agent(CLI_LOGIN_AGENT_LABEL)
         try:
             base.cleanup_app_process_group(app_proc, app_pgid, app_known)
         except BaseException as exc:

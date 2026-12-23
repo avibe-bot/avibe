@@ -1419,11 +1419,12 @@ fn stop_runtime(app: AppHandle, quit: bool) {
 }
 
 fn toggle_start_at_login(app: &AppHandle) {
-    let requested = app
-        .autolaunch()
-        .is_enabled()
-        .map(|enabled| !enabled)
-        .map_err(|error| error.to_string());
+    let requested = migration::clear_pending_desktop_autostart_for_current_home(app).and_then(|()| {
+        app.autolaunch()
+            .is_enabled()
+            .map(|enabled| !enabled)
+            .map_err(|error| error.to_string())
+    });
     set_start_at_login(app, requested);
 }
 
@@ -1432,6 +1433,17 @@ fn toggle_start_at_login(app: &AppHandle) {
 /// uninstall's own disable does not, because its failure already fails that
 /// uninstall closed. Returns whether the requested state now holds.
 fn set_start_at_login(app: &AppHandle, requested: Result<bool, String>) -> bool {
+    apply_start_at_login(app, requested, true)
+}
+
+/// Enables Start at Login after a completed CLI take-over through the same
+/// write/read-back/menu-update policy as the tray toggle, without showing a
+/// failure dialog (the caller records refusal in diagnostics).
+pub(crate) fn enable_start_at_login_for_takeover(app: &AppHandle) -> bool {
+    apply_start_at_login(app, Ok(true), false)
+}
+
+fn apply_start_at_login(app: &AppHandle, requested: Result<bool, String>, show_failure_dialog: bool) -> bool {
     let manager = app.autolaunch();
     settle_start_at_login(
         requested,
@@ -1446,12 +1458,14 @@ fn set_start_at_login(app: &AppHandle, requested: Result<bool, String>) -> bool 
             }
         },
         || {
-            let catalog = native_tray_catalog();
-            app.dialog()
-                .message(catalog.login_failure)
-                .title(catalog.failure_title)
-                .kind(MessageDialogKind::Error)
-                .show(|_| {});
+            if show_failure_dialog {
+                let catalog = native_tray_catalog();
+                app.dialog()
+                    .message(catalog.login_failure)
+                    .title(catalog.failure_title)
+                    .kind(MessageDialogKind::Error)
+                    .show(|_| {});
+            }
         },
     )
 }
