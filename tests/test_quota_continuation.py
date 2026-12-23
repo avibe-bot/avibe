@@ -898,6 +898,32 @@ def test_retry_and_queue_controls_cannot_bypass_recovery(managers):
         assert not store.claimable_fifo_head(conn, SID)
 
 
+async def test_fenced_oldest_wait_does_not_block_another_session_on_the_route(managers, monkeypatch):
+    from types import SimpleNamespace
+    from core.session_turns import _EarlyStop
+
+    gate, _, engine, _, _ = managers
+    _seed_session(engine, "second")
+    with engine.begin() as conn:
+        for sid in (SID, "second"):
+            seed_failed_notice(conn, session_id=sid, evidence=_evidence())
+    observed, _ = gate.scan_runtime_delivery_recovery(limit=50, occupied=frozenset())
+    indexed = {row.delivery_id: row for row in observed}
+    generation, (older, younger) = gate._outage_candidates(ROUTE)
+    # The older Turn cut during its interrupt. Acceptance is waiting for
+    # retirement; the younger Session must still be able to try this route.
+    tid = quota.cuts(older)[-1]["cut_turn_id"]
+    gate._early_stops[tid] = _EarlyStop(tid, None, None)
+    assert not gate._claim_outage_head(indexed[older["id"]], generation)
+    gate.controller.model_hub_service = SimpleNamespace(route_eligible_for_held_trial=AsyncMock(return_value=True))
+    monkeypatch.setattr(gate, "_outage_binding_matches", AsyncMock(return_value=True))
+    monkeypatch.setattr(gate, "_start_persisted_turn", AsyncMock(return_value=True))
+    assert await gate.recover_outage_head(indexed[younger["id"]])
+    with engine.connect() as conn:
+        assert store.get_delivery(conn, older["id"])["state"] == "queued"
+        assert store.active_turn(conn, younger["session_id"])["initial_delivery_id"] == younger["id"]
+
+
 def test_thirty_sessions_share_one_trial_until_verified(managers):
     gate, other, engine, _, _ = managers
     for number in range(30):
