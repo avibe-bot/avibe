@@ -1089,6 +1089,31 @@ describe('WatchDetail runtime', () => {
     expect(zh.harness.detail.finished).toBeTruthy();
     expect(zh.harness.detail.endedByWaiter).toBeTruthy();
 
+    const whileFinalFollowUpRuns = render(
+      <WatchDetail
+        watch={watch({
+          mode: 'forever',
+          enabled: false,
+          retry_exit_codes: [75],
+          health: 'healthy',
+          lifecycle_state: 'running',
+          lifecycle_detail: null,
+          retired_at: '2026-12-23T12:00:00Z',
+          last_finished_at: '2026-12-23T12:00:00Z',
+          last_exit_code: 65,
+          last_error: null,
+          process_alive: false,
+        })}
+        onToggleEnabled={() => undefined}
+        pending={false}
+      />,
+    );
+    expect(whileFinalFollowUpRuns).toContain(`>${en.harness.lifecycle.running}<`);
+    expect(whileFinalFollowUpRuns).not.toContain(en.harness.failure.generic);
+    expect(whileFinalFollowUpRuns).not.toContain(`>${en.harness.detail.failureSummary}<`);
+    expect(whileFinalFollowUpRuns).toContain('<span class="font-mono text-[11px] text-muted">65</span>');
+    expect(whileFinalFollowUpRuns).not.toContain('text-pink-ink');
+
     const bare65 = render(
       <WatchDetail
         watch={watch({
