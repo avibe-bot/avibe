@@ -75,7 +75,6 @@ import { useTopicListEnabled } from '../../lib/topicList/useTopicListEnabled';
 import type { TopicPlace } from '../../lib/topicList/types';
 import { ChatTopicMoveHost } from './topics/ChatTopicMoveHost';
 import { isMovableTopicSession } from './topics/topicMenuPolicy';
-import { readNewTopicRouteSeed } from './topics/topicSeed';
 import { useLatestRef } from '../../lib/useLatestRef';
 import type { MentionSearchResult } from './MentionEditor';
 import { archiveSessionShortcutLabel, isArchiveSessionChord, isArchiveSessionKeydown } from './chatShortcuts';
@@ -1341,10 +1340,6 @@ export const ChatPage: React.FC = () => {
   // cached copy as recent: its row from the Projects tree, else from its Inbox
   // row and its Bot, and from the Inbox row its newest message.
   const knownFromLists = useCallback((id: string): ChatListSeed | null => {
-    const routeSeed = readNewTopicRouteSeed(id);
-    if (routeSeed) {
-      return { session: routeSeed.session, latest: routeSeed.message };
-    }
     const inboxRow = inboxRef.current.inboxSessions?.find((row) => row.session_id === id) ?? null;
     const bot = isBotSessionId(id) ? botForSession(id) : undefined;
     const session = listedSession(getProjectsTree(), id, inboxRow?.project_id ?? null)

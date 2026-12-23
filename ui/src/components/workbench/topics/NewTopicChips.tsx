@@ -40,6 +40,8 @@ export interface NewTopicChipsProps {
   projects: readonly WorkbenchProject[];
   /** Currently selected Project (last used, or pre-selected from a Project's ＋). */
   selectedProject: WorkbenchProject | null;
+  /** Label shown on the Project chip when no Project is currently selected (e.g. pinned Project went away). */
+  emptyProjectLabel?: string;
   onSelectProject: (projectId: string) => void;
   onNewProject: () => void;
   disabled?: boolean;
@@ -64,6 +66,7 @@ export const NewTopicChips: React.FC<NewTopicChipsProps> = ({
   onSelectAgent,
   projects,
   selectedProject,
+  emptyProjectLabel,
   onSelectProject,
   onNewProject,
   disabled = false,
@@ -170,7 +173,7 @@ export const NewTopicChips: React.FC<NewTopicChipsProps> = ({
             >
               <Folder className="size-3.5 shrink-0 text-muted" aria-hidden="true" />
               <span className="truncate">
-                {selectedProject?.display_name ?? t('newSession.newProject')}
+                {selectedProject?.display_name ?? emptyProjectLabel ?? t('newSession.newProject')}
               </span>
               <ChevronDown className="size-3.5 shrink-0 text-muted" aria-hidden="true" />
             </button>

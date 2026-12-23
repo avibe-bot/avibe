@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { Link, Navigate, useNavigate, useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { ArrowLeft, MessageSquare } from 'lucide-react';
@@ -18,13 +18,21 @@ import { useTopicListEnabled } from '@/lib/topicList/useTopicListEnabled';
 import type { UnsavedChangesActionAuthorization } from '@/lib/unsavedChangesRegistry';
 import { useIsDesktop } from '@/lib/useIsDesktop';
 import { useIosKeyboardInset } from '@/lib/useIosKeyboardInset';
-import { useNewSession, type NewSessionSendResult } from '@/lib/useNewSession';
+import { useNewSession } from '@/lib/useNewSession';
 import { AgentRoutePicker } from '../AgentRoutePicker';
 import { Composer, type ComposerAttachment, type ComposerHandle } from '../Composer';
 import { LazyNewProjectDialog } from '../LazyNewProjectDialog';
 import { NewTopicChips } from './NewTopicChips';
-import { clearNewTopicDraft, readNewTopicDraft, writeNewTopicDraft } from './newTopicDraft';
-import { setNewTopicRouteSeed } from './topicSeed';
+import {
+  beginNewTopicSend,
+  clearNewTopicDraft,
+  isNewTopicSendInFlight,
+  readNewTopicDraft,
+  readNewTopicUncertain,
+  subscribeNewTopicDraftState,
+  writeNewTopicDraft,
+  writeNewTopicUncertain,
+} from './newTopicDraft';
 
 const preloadNewProjectDialog = () => {
   void LazyNewProjectDialog.preload().catch(() => {});
@@ -32,7 +40,6 @@ const preloadNewProjectDialog = () => {
 
 interface PendingNavigation {
   sessionId: string;
-  seed: NewSessionSendResult | null;
   authorization: UnsavedChangesActionAuthorization | undefined;
 }
 
@@ -41,13 +48,15 @@ interface PendingNavigation {
  *
  * The chat is created ONLY on the first explicit Send through the shared `useNewSession`
  * hook — never on opening the page — so changing Project before sending always creates
- * the chat in the final Project's folder. After sending, replaces this history entry with
- * `/chat/:id` carrying a seed of the first message so Back returns to the list and the
- * transcript paints immediately with zero empty-page flash.
+ * the chat in the final Project's folder. Once begun, a send finishes even if the user
+ * leaves the page (clearing the draft on success, keeping words on failure, or recording
+ * the uncertain chat link). After sending, replaces this history entry with `/chat/:id`
+ * so Back returns to the list.
  */
 export const NewTopicPage: React.FC = () => {
   const topicListEnabled = useTopicListEnabled();
-  if (!topicListEnabled) {
+  const { capabilities } = useInstanceAuthorization();
+  if (!topicListEnabled || !capabilities.can_chat) {
     return <Navigate to="/" replace />;
   }
   return <NewTopicPageInner />;
@@ -68,17 +77,55 @@ const NewTopicPageInner: React.FC = () => {
   const composerRef = useRef<ComposerHandle>(null);
   useIosKeyboardInset(surfaceRef);
 
-  const lastSentRef = useRef<NewSessionSendResult | null>(null);
+  const sendInFlight = useSyncExternalStore(
+    subscribeNewTopicDraftState,
+    isNewTopicSendInFlight,
+    () => false,
+  );
+  const storedUncertain = useSyncExternalStore(
+    subscribeNewTopicDraftState,
+    readNewTopicUncertain,
+    () => null,
+  );
+
+  const handleUncertain = useCallback((sessionId: string, errorMessage: string) => {
+    writeNewTopicUncertain({ sessionId, error: errorMessage });
+  }, []);
+
   const ns = useNewSession({
     active: capabilities.can_chat,
     initialProjectId,
+    continueAfterUnmount: true,
     loadErrorText: t('newSession.loadError'),
     createFailedText: t('newSession.createFailed'),
     errorText: t,
-    onSent: (sent) => {
-      lastSentRef.current = sent;
-    },
+    onUncertain: handleUncertain,
   });
+
+  // Pin the target Project once Projects load so activity in another Project never
+  // swaps the chip under the user while they write, and if the pinned Project goes
+  // away (archived/revoked), hold Send until they explicitly pick another.
+  const [pinnedProjectId, setPinnedProjectId] = useState<string | null>(initialProjectId);
+  const [prevInitialProjectId, setPrevInitialProjectId] = useState<string | null>(initialProjectId);
+  if (prevInitialProjectId !== initialProjectId) {
+    setPrevInitialProjectId(initialProjectId);
+    setPinnedProjectId(initialProjectId);
+  }
+  if (pinnedProjectId === null && ns.loaded && ns.projects.length > 0) {
+    setPinnedProjectId(ns.projects[0].id);
+  }
+  useEffect(() => {
+    if (pinnedProjectId && ns.selectedId !== pinnedProjectId) {
+      ns.setSelected(pinnedProjectId);
+    }
+  }, [ns, pinnedProjectId]);
+
+  const pinnedProject = useMemo(
+    () => (pinnedProjectId ? ns.projects.find((project) => project.id === pinnedProjectId) ?? null : null),
+    [ns.projects, pinnedProjectId],
+  );
+  const pinnedProjectMissing = ns.loaded && pinnedProjectId !== null && pinnedProject === null;
+  const activeProject = pinnedProjectMissing ? null : (pinnedProject ?? ns.target);
 
   const [initialDraft] = useState<string>(() => readNewTopicDraft());
   const [newProjectOpen, setNewProjectOpen] = useState(false);
@@ -105,16 +152,8 @@ const NewTopicPageInner: React.FC = () => {
       return;
     }
     navigationClaimRef.current = pendingNavigation;
-    const { sessionId, seed, authorization } = pendingNavigation;
-    const go = () => {
-      if (seed) {
-        setNewTopicRouteSeed(sessionId, {
-          session: seed.session,
-          message: seed.message,
-        });
-      }
-      navigate(`/chat/${encodeURIComponent(sessionId)}`, { replace: true });
-    };
+    const { sessionId, authorization } = pendingNavigation;
+    const go = () => navigate(`/chat/${encodeURIComponent(sessionId)}`, { replace: true });
     if (authorization) authorization.runNavigation(go);
     else go();
   }, [navigate, pendingNavigation, surfaceActive]);
@@ -128,18 +167,37 @@ const NewTopicPageInner: React.FC = () => {
     [ns.agents, botAgentNames],
   );
 
-  const selectedAgent = useMemo(() => {
-    const name = ns.agentRoute.agent_name;
-    if (name) {
-      const match = selectableAgents.find((agent) => agent.name === name);
-      if (match) return match;
-    }
+  // Derive chip and create payload from ONE route. If the inherited route points
+  // to a non-selectable (Bot-owned) Agent or is unset, explicitly pin the shown
+  // selectable Agent on `ns` so the chip, model picker, and create POST agree.
+  const routeAgent = useMemo(
+    () =>
+      ns.agentRoute.agent_name
+        ? selectableAgents.find((agent) => agent.name === ns.agentRoute.agent_name) ?? null
+        : null,
+    [ns.agentRoute.agent_name, selectableAgents],
+  );
+  const fallbackSelectableAgent = useMemo(() => {
     if (ns.defaultAgentName) {
       const def = selectableAgents.find((agent) => agent.name === ns.defaultAgentName);
       if (def) return def;
     }
     return selectableAgents[0] ?? null;
-  }, [ns.agentRoute.agent_name, ns.defaultAgentName, selectableAgents]);
+  }, [ns.defaultAgentName, selectableAgents]);
+
+  useEffect(() => {
+    if (!ns.loaded || routeAgent || !fallbackSelectableAgent) return;
+    ns.setAgentRoute({
+      agent_name: fallbackSelectableAgent.name,
+      agent_id: fallbackSelectableAgent.id,
+      agent_backend: fallbackSelectableAgent.backend,
+      agent_variant: fallbackSelectableAgent.backend,
+      model: fallbackSelectableAgent.model,
+      reasoning_effort: fallbackSelectableAgent.reasoning_effort,
+    });
+  }, [fallbackSelectableAgent, ns, routeAgent]);
+
+  const selectedAgent = routeAgent ?? fallbackSelectableAgent;
 
   // The composer's route picker is locked to the Agent chosen in Chip 1, so it
   // displays and switches ONLY the model, effort, and speed (never repeating the
@@ -163,6 +221,14 @@ const NewTopicPageInner: React.FC = () => {
     [ns],
   );
 
+  const handleSelectProject = useCallback(
+    (projectId: string) => {
+      setPinnedProjectId(projectId);
+      ns.setSelected(projectId);
+    },
+    [ns],
+  );
+
   const handleBack = useCallback(() => {
     const idx =
       typeof window !== 'undefined' && typeof window.history?.state?.idx === 'number'
@@ -179,6 +245,16 @@ const NewTopicPageInner: React.FC = () => {
     writeNewTopicDraft(text);
   }, []);
 
+  const activeUncertain = useMemo(
+    () =>
+      ns.uncertainSessionId
+        ? { sessionId: ns.uncertainSessionId, error: ns.error ?? t('newSession.sendUncertain') }
+        : storedUncertain,
+    [ns.error, ns.uncertainSessionId, storedUncertain, t],
+  );
+  const visibleError = activeUncertain?.error ?? ns.error;
+  const busySending = ns.sending || sendInFlight || pendingNavigation !== null;
+
   const handleSend = useCallback(
     async (
       text: string,
@@ -189,7 +265,9 @@ const NewTopicPageInner: React.FC = () => {
       if (
         !currentRef.current.surfaceActive
         || sendingGuardRef.current
+        || isNewTopicSendInFlight()
         || pendingNavigation !== null
+        || activeUncertain !== null
       ) {
         return false;
       }
@@ -197,8 +275,8 @@ const NewTopicPageInner: React.FC = () => {
       const hasPayload = trimmed.length > 0 || attachments.length > 0;
       if (!hasPayload) return false;
 
-      // Keep the draft in storage in case send fails or the user detours through
-      // NewProjectDialog.
+      // Keep the draft in storage in case send fails (even after leaving) or the
+      // user detours through NewProjectDialog.
       writeNewTopicDraft(text);
 
       if (ns.needsProject && canCreateProject) {
@@ -206,30 +284,45 @@ const NewTopicPageInner: React.FC = () => {
         return false;
       }
 
-      const canCreate = ns.loaded && ns.target !== null && !ns.sending && !ns.uncertainSessionId;
+      if (pinnedProjectMissing) return false;
+
+      const canCreate = ns.loaded && activeProject !== null && !ns.sending;
       if (!canCreate) return false;
 
       const authorization = authorizeRouteAction();
       if (authorization === null) return false;
 
       sendingGuardRef.current = true;
-      lastSentRef.current = null;
+      const endSend = beginNewTopicSend();
       try {
         const result = await ns.send(text, attachments, metadata);
-        if (!currentRef.current.mounted) return false;
         if (result) {
+          // Clear draft unconditionally on success — even if the user left this
+          // page while the send was in flight — so reopening never offers a duplicate.
           clearNewTopicDraft();
-          const latestSent = lastSentRef.current as NewSessionSendResult | null;
-          const seed = latestSent?.sessionId === result.sessionId ? latestSent : null;
-          setPendingNavigation({ sessionId: result.sessionId, seed, authorization });
+          if (currentRef.current.mounted) {
+            setPendingNavigation({ sessionId: result.sessionId, authorization });
+          }
           return true;
         }
+        // Failed (or uncertain): ensure the words remain in the draft even if the
+        // user left the page while the request was in flight.
+        writeNewTopicDraft(text);
         return false;
       } finally {
         sendingGuardRef.current = false;
+        endSend();
       }
     },
-    [authorizeRouteAction, canCreateProject, ns, pendingNavigation],
+    [
+      activeProject,
+      activeUncertain,
+      authorizeRouteAction,
+      canCreateProject,
+      ns,
+      pendingNavigation,
+      pinnedProjectMissing,
+    ],
   );
 
   const fallbackAgentLabel =
@@ -270,9 +363,9 @@ const NewTopicPageInner: React.FC = () => {
         </div>
       </div>
 
-      {/* Empty transcript area (matches P10). */}
-      <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2.5 px-6 text-center">
-        <MessageSquare className="size-8 text-muted/60" strokeWidth={1.6} aria-hidden="true" />
+      {/* Empty transcript area (matches P10); overflow-hidden keeps landscape/keyboard tight viewports clean. */}
+      <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2.5 overflow-hidden px-6 text-center">
+        <MessageSquare className="size-8 shrink-0 text-muted/60" strokeWidth={1.6} aria-hidden="true" />
         <p className="text-[13px] text-muted">{t('chat.transcriptEmpty')}</p>
       </div>
 
@@ -282,16 +375,16 @@ const NewTopicPageInner: React.FC = () => {
         style={{ background: 'linear-gradient(to top, var(--background) 65%, transparent)' }}
       >
         <div className="mx-auto flex w-full max-w-[780px] flex-col gap-2">
-          {ns.error ? (
+          {visibleError ? (
             <div
               role="alert"
               className="break-words rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink"
             >
-              {ns.error}
-              {ns.uncertainSessionId ? (
+              {visibleError}
+              {activeUncertain ? (
                 <Link
                   className="ml-2 underline underline-offset-2"
-                  to={`/chat/${encodeURIComponent(ns.uncertainSessionId)}`}
+                  to={`/chat/${encodeURIComponent(activeUncertain.sessionId)}`}
                   target="_blank"
                   rel="noopener noreferrer"
                 >
@@ -308,10 +401,11 @@ const NewTopicPageInner: React.FC = () => {
             fallbackBackend={ns.agentRoute.agent_backend}
             onSelectAgent={handleSelectAgent}
             projects={ns.projects}
-            selectedProject={ns.target}
-            onSelectProject={ns.setSelected}
+            selectedProject={activeProject}
+            emptyProjectLabel={pinnedProjectMissing ? t('topics.new.projectLabel') : undefined}
+            onSelectProject={handleSelectProject}
             onNewProject={() => setNewProjectOpen(true)}
-            disabled={ns.sending || pendingNavigation !== null}
+            disabled={busySending}
           />
 
           <Composer
@@ -325,12 +419,12 @@ const NewTopicPageInner: React.FC = () => {
                 value={ns.agentRoute}
                 agents={lockedAgents}
                 onChange={ns.setAgentRoute}
-                disabled={ns.sending || pendingNavigation !== null}
+                disabled={busySending}
                 align="end"
                 triggerClassName="max-w-[min(60vw,360px)]"
                 speed={ns.speed}
                 onSpeedChange={ns.setSpeed}
-                shortcutEnabled={surfaceActive && !ns.sending && ns.loaded && pendingNavigation === null}
+                shortcutEnabled={surfaceActive && !busySending && ns.loaded}
                 onReturnFocus={() => composerRef.current?.focusInput()}
               />
             }
@@ -340,13 +434,13 @@ const NewTopicPageInner: React.FC = () => {
             placeholder={t('newSession.placeholder')}
             holdPlaceholder={t('voice.composer.homePlaceholder')}
             voiceTarget={{
-              name: ns.target?.display_name ?? '',
-              title: ns.target
-                ? t('voice.composer.toNewSession', { project: ns.target.display_name })
+              name: activeProject?.display_name ?? '',
+              title: activeProject
+                ? t('voice.composer.toNewSession', { project: activeProject.display_name })
                 : t('voice.composer.toHere'),
             }}
-            disabled={ns.sending || !ns.loaded || pendingNavigation !== null}
-            sendDisabled={Boolean(ns.uncertainSessionId)}
+            disabled={busySending || !ns.loaded}
+            sendDisabled={Boolean(activeUncertain) || pinnedProjectMissing}
             autoFocus
           />
 
@@ -360,10 +454,11 @@ const NewTopicPageInner: React.FC = () => {
 
       {newProjectOpen && canCreateProject ? (
         <LazyNewProjectDialog
-          initialPath={ns.target?.folder_path}
+          initialPath={activeProject?.folder_path}
           onClose={() => setNewProjectOpen(false)}
           onCreated={(project) => {
             setNewProjectOpen(false);
+            setPinnedProjectId(project.id);
             ns.upsertSelectProject(project);
           }}
         />

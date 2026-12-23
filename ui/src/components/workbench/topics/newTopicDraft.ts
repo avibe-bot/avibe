@@ -1,36 +1,105 @@
-import { getLocalSnapshotPrincipal, subscribeLocalSnapshotPrincipal } from '@/lib/localSnapshots';
+import {
+  getLocalSnapshotPrincipal,
+  subscribeLocalSnapshotForget,
+  subscribeLocalSnapshotPrincipal,
+} from '@/lib/localSnapshots';
 
 const STORAGE_KEY_PREFIX = 'avibe:new-topic-draft:v1:';
-const memoryDrafts = new Map<string, string>();
-let lastPrincipal = getLocalSnapshotPrincipal();
+const UNCERTAIN_KEY_PREFIX = 'avibe:new-topic-uncertain:v1:';
 
-function scopeKey(): string {
-  return getLocalSnapshotPrincipal() ?? '__anon__';
+export interface NewTopicUncertainState {
+  sessionId: string;
+  error: string;
 }
 
-function storageKey(scope: string): string {
+const memoryDrafts = new Map<string, string>();
+const memoryUncertain = new Map<string, NewTopicUncertainState>();
+let lastKnownPrincipal: string | null = getLocalSnapshotPrincipal();
+let inFlightSends = 0;
+const stateListeners = new Set<() => void>();
+
+function notify(): void {
+  for (const listener of stateListeners) listener();
+}
+
+function scopeKey(): string {
+  return getLocalSnapshotPrincipal() ?? lastKnownPrincipal ?? '__anon__';
+}
+
+function draftStorageKey(scope: string): string {
   return `${STORAGE_KEY_PREFIX}${scope}`;
 }
 
-function clearStorageKey(scope: string): void {
+function uncertainStorageKey(scope: string): string {
+  return `${UNCERTAIN_KEY_PREFIX}${scope}`;
+}
+
+function removeStorageItem(key: string): void {
   try {
     if (typeof window !== 'undefined' && window.sessionStorage) {
-      window.sessionStorage.removeItem(storageKey(scope));
+      window.sessionStorage.removeItem(key);
     }
   } catch {
     // Restricted storage environments fall back to in-memory drafts.
   }
 }
 
-// Clear prior reader's draft on sign-out or principal change so a different
-// reader never inherits text typed by the previous account.
+function clearScope(scope: string): void {
+  memoryDrafts.delete(scope);
+  memoryUncertain.delete(scope);
+  removeStorageItem(draftStorageKey(scope));
+  removeStorageItem(uncertainStorageKey(scope));
+}
+
+function clearAllScopes(): void {
+  for (const scope of new Set([...memoryDrafts.keys(), ...memoryUncertain.keys(), scopeKey()])) {
+    clearScope(scope);
+  }
+  if (lastKnownPrincipal) {
+    clearScope(lastKnownPrincipal);
+  }
+  notify();
+}
+
+// Ignore transient `null` principal (outage / shell remount / expired session for
+// the same reader) so the user's draft survives. Clear only when another account
+// signs in, or on an explicit local-snapshot forget (real sign-out).
 subscribeLocalSnapshotPrincipal((next) => {
-  if (next === lastPrincipal) return;
-  const previous = lastPrincipal ?? '__anon__';
-  lastPrincipal = next;
-  memoryDrafts.delete(previous);
-  clearStorageKey(previous);
+  if (next === null) return;
+  if (lastKnownPrincipal !== null && next !== lastKnownPrincipal) {
+    clearScope(lastKnownPrincipal);
+    notify();
+  }
+  lastKnownPrincipal = next;
 });
+
+subscribeLocalSnapshotForget(() => {
+  clearAllScopes();
+  lastKnownPrincipal = getLocalSnapshotPrincipal();
+});
+
+export function subscribeNewTopicDraftState(listener: () => void): () => void {
+  stateListeners.add(listener);
+  return () => {
+    stateListeners.delete(listener);
+  };
+}
+
+export function isNewTopicSendInFlight(): boolean {
+  return inFlightSends > 0;
+}
+
+export function beginNewTopicSend(): () => void {
+  inFlightSends += 1;
+  notify();
+  let ended = false;
+  return () => {
+    if (ended) return;
+    ended = true;
+    inFlightSends = Math.max(0, inFlightSends - 1);
+    notify();
+  };
+}
 
 export function readNewTopicDraft(): string {
   const scope = scopeKey();
@@ -38,7 +107,7 @@ export function readNewTopicDraft(): string {
   if (inMemory !== undefined) return inMemory;
   try {
     if (typeof window !== 'undefined' && window.sessionStorage) {
-      const saved = window.sessionStorage.getItem(storageKey(scope));
+      const saved = window.sessionStorage.getItem(draftStorageKey(scope));
       if (typeof saved === 'string') {
         memoryDrafts.set(scope, saved);
         return saved;
@@ -54,19 +123,64 @@ export function writeNewTopicDraft(text: string): void {
   const scope = scopeKey();
   if (!text) {
     memoryDrafts.delete(scope);
-    clearStorageKey(scope);
+    removeStorageItem(draftStorageKey(scope));
+    notify();
     return;
   }
   memoryDrafts.set(scope, text);
   try {
     if (typeof window !== 'undefined' && window.sessionStorage) {
-      window.sessionStorage.setItem(storageKey(scope), text);
+      window.sessionStorage.setItem(draftStorageKey(scope), text);
     }
   } catch {
     // Ignore quota / private-mode storage errors.
   }
+  notify();
+}
+
+export function readNewTopicUncertain(): NewTopicUncertainState | null {
+  const scope = scopeKey();
+  const inMemory = memoryUncertain.get(scope);
+  if (inMemory !== undefined) return inMemory;
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      const raw = window.sessionStorage.getItem(uncertainStorageKey(scope));
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<NewTopicUncertainState>;
+        if (typeof parsed.sessionId === 'string' && typeof parsed.error === 'string') {
+          const valid = { sessionId: parsed.sessionId, error: parsed.error };
+          memoryUncertain.set(scope, valid);
+          return valid;
+        }
+      }
+    }
+  } catch {
+    // Ignore storage / parse errors.
+  }
+  return null;
+}
+
+export function writeNewTopicUncertain(state: NewTopicUncertainState | null): void {
+  const scope = scopeKey();
+  if (!state) {
+    memoryUncertain.delete(scope);
+    removeStorageItem(uncertainStorageKey(scope));
+    notify();
+    return;
+  }
+  memoryUncertain.set(scope, state);
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      window.sessionStorage.setItem(uncertainStorageKey(scope), JSON.stringify(state));
+    }
+  } catch {
+    // Ignore quota / private-mode storage errors.
+  }
+  notify();
 }
 
 export function clearNewTopicDraft(): void {
-  writeNewTopicDraft('');
+  const scope = scopeKey();
+  clearScope(scope);
+  notify();
 }

@@ -18,6 +18,7 @@ import { useAppLaunch } from '../apps/useAppLaunch';
 import { isAppAllowedForCapabilities } from '../apps/useVisibleBuiltinApps';
 import { ShellSidebarContext } from '../context/ShellSidebarContext';
 import { NewSessionSheetContext, type OpenNewSessionSheet } from '../context/NewSessionSheetContext';
+import { useTopicListEnabled } from '../lib/topicList/useTopicListEnabled';
 import { StandaloneAppTabContext } from '../context/StandaloneAppTabContext';
 import { useApi, type MacOSLoginSessionStatus } from '../context/ApiContext';
 import { useStatus } from '../context/StatusContext';
@@ -499,6 +500,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
   // implies visible, so the mount site has to carry the viewport too.
   const isDesktop = useIsDesktop();
   const { capabilities, provisional } = useInstanceAuthorization();
+  const topicListEnabled = useTopicListEnabled();
   const isWindowAppAllowed = useCallback(
     (appId: AppId) => isAppAllowedForCapabilities(appId, capabilities),
     [capabilities],
@@ -1097,7 +1099,11 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
         <WorkbenchMobileTabBar
           items={workbenchTabs}
           barHidden={!bottomNavVisible}
-          onNewSession={capabilities.can_chat ? () => openNewSessionSheet() : undefined}
+          onNewSession={
+            capabilities.can_chat
+              ? () => (topicListEnabled ? navigate('/topics/new') : openNewSessionSheet())
+              : undefined
+          }
         />
       )}
 
