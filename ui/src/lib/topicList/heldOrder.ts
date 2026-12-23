@@ -106,6 +106,7 @@ function createTopicListHoldController(): TopicListHoldController {
       if (activeTouch || activeMouseButton || externalHolds > 0) return;
       if (!held) return;
       held = false;
+      pendingExpand.clear();
       for (const listener of listeners) listener.onSync();
       emitSnapshot();
     }, HOLD_RELEASE_DELAY_MS);
@@ -128,10 +129,16 @@ function createTopicListHoldController(): TopicListHoldController {
   };
 
   const onWindowPointerEnd = (event: PointerEvent) => {
-    endPress(event.pointerType === 'mouse' ? 'mouse' : 'touch');
+    // Pointer events govern mouse only: a browser scrolling a touch fires `pointercancel`
+    // while the finger is still resting on the glass, so touch ends only on touchend/touchcancel.
+    if (event.pointerType === 'mouse') {
+      endPress('mouse');
+    }
   };
-  const onWindowTouchEnd = () => {
-    endPress('touch');
+  const onWindowTouchEnd = (event: TouchEvent) => {
+    if ((event.touches?.length ?? 0) === 0) {
+      endPress('touch');
+    }
   };
 
   const attachWindowListeners = () => {
@@ -170,10 +177,12 @@ function createTopicListHoldController(): TopicListHoldController {
   };
 
   const commitLoadMore = (place: TopicPlace) => {
+    // Unheld loads flow directly into live rows; do not leave a stale expand mark
+    // that would admit a foreign row on the next hold.
+    if (!held) return;
     pendingExpand.add(placeKey(place));
     // Do NOT bump syncVersion: existing frozen rows above must keep their order
     // while newly fetched rows append at the bottom.
-    if (!held) return;
     emitSnapshot();
   };
 
@@ -195,20 +204,22 @@ function createTopicListHoldController(): TopicListHoldController {
     onTouchMove: () => {
       pulseActivity();
     },
-    onTouchEnd: () => {
-      endPress('touch');
+    onTouchEnd: (event) => {
+      if ((event.touches?.length ?? 0) === 0) {
+        endPress('touch');
+      }
     },
-    onTouchCancel: () => {
-      endPress('touch');
+    onTouchCancel: (event) => {
+      if ((event.touches?.length ?? 0) === 0) {
+        endPress('touch');
+      }
     },
     onPointerDown: (event) => {
       if (event.pointerType === 'mouse') {
         activeMouseButton = true;
-      } else {
-        activeTouch = true;
+        clearTimer();
+        engageHold();
       }
-      clearTimer();
-      engageHold();
     },
     onPointerMove: (event) => {
       if (event.pointerType === 'mouse') {

@@ -103,13 +103,38 @@ function TopicsPlaceContent({
     }
   }, [liveGroup.error, liveGroup.loading, liveGroup.rows, place, placeReady, topicList]);
 
-  const triggerLoadMore = useCallback(() => {
-    if (!liveGroup.hasMore || liveGroup.loadingMore) return;
-    hold.commitLoadMore(place);
-    topicList.loadMore(place);
-  }, [hold, liveGroup.hasMore, liveGroup.loadingMore, place, topicList]);
+  const autoPagingRef = useRef({ inFlight: false, rowCount: 0, paused: false });
+  const prevLoadingMoreRef = useRef(liveGroup.loadingMore);
 
-  // Auto-page as the reader scrolls near the end of the list.
+  // Declared before the IntersectionObserver effect below so a failed/empty
+  // pagination transition (`loadingMore: true -> false` with no added rows)
+  // pauses automatic retries before the observer re-subscribes.
+  useEffect(() => {
+    const wasLoadingMore = prevLoadingMoreRef.current;
+    prevLoadingMoreRef.current = liveGroup.loadingMore;
+    const count = liveGroup.rows?.length ?? 0;
+    if (wasLoadingMore && !liveGroup.loadingMore && autoPagingRef.current.inFlight) {
+      const failedOrEmpty = liveGroup.hasMore && count <= autoPagingRef.current.rowCount;
+      autoPagingRef.current = { inFlight: false, rowCount: count, paused: failedOrEmpty };
+    }
+  }, [liveGroup.hasMore, liveGroup.loadingMore, liveGroup.rows]);
+
+  const triggerLoadMore = useCallback(
+    (source: 'auto' | 'manual') => {
+      if (!liveGroup.hasMore || liveGroup.loadingMore) return;
+      if (source === 'auto' && autoPagingRef.current.paused) return;
+      autoPagingRef.current = {
+        inFlight: source === 'auto',
+        rowCount: liveGroup.rows?.length ?? 0,
+        paused: false,
+      };
+      hold.commitLoadMore(place);
+      topicList.loadMore(place);
+    },
+    [hold, liveGroup.hasMore, liveGroup.loadingMore, liveGroup.rows, place, topicList],
+  );
+
+  // Auto-page as the reader scrolls near the end of the list, unless paused by a failed read.
   useEffect(() => {
     const sentinel = sentinelRef.current;
     if (!sentinel || !liveGroup.hasMore || liveGroup.loadingMore) return;
@@ -117,7 +142,7 @@ function TopicsPlaceContent({
     const observer = new IntersectionObserver(
       (entries) => {
         if (entries.some((entry) => entry.isIntersecting)) {
-          triggerLoadMore();
+          triggerLoadMore('auto');
         }
       },
       { root: appShellScrollElement() as Element | null, rootMargin: '200px 0px' },
@@ -199,7 +224,7 @@ function TopicsPlaceContent({
               <div ref={sentinelRef}>
                 <button
                   type="button"
-                  onClick={triggerLoadMore}
+                  onClick={() => triggerLoadMore('manual')}
                   className="relative flex w-full items-center justify-center gap-1.5 rounded-lg px-3 py-2.5 text-[12px] font-medium text-cyan-ink transition hover:bg-cyan/[0.06]"
                 >
                   <ChevronDown className="size-3.5" />
@@ -228,6 +253,6 @@ export function TopicsPlacePage(props: TopicsPlacePageProps) {
     return <Navigate to="/projects" replace />;
   }
   const rawPlace = params.place ?? 'root';
-  const place: TopicPlace = rawPlace === 'root' ? null : decodeURIComponent(rawPlace);
-  return <TopicsPlaceContent {...props} place={place} />;
+  const place: TopicPlace = rawPlace === 'root' ? null : rawPlace;
+  return <TopicsPlaceContent key={rawPlace} {...props} place={place} />;
 }

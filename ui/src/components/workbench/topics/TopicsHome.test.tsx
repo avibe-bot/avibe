@@ -497,4 +497,74 @@ describe('TopicsHome, TopicGroup, and TopicsPlacePage', () => {
     fireEvent.click(screen.getByRole('button', { name: 'projects.loadFailed' }));
     expect(reload).toHaveBeenCalledWith(null);
   });
+
+  it('pauses automatic IntersectionObserver pagination after a failed page read until Load more is clicked manually', () => {
+    const actions = makeActions();
+    const loadMore = vi.fn();
+    let observeCb: ((entries: Array<{ isIntersecting: boolean }>) => void) | null = null;
+    const OrigIO = window.IntersectionObserver;
+    class FakeIO {
+      constructor(cb: (entries: Array<{ isIntersecting: boolean }>) => void) {
+        observeCb = cb;
+      }
+      observe() {
+        observeCb?.([{ isIntersecting: true }]);
+      }
+      disconnect() {}
+    }
+    window.IntersectionObserver = FakeIO as unknown as typeof IntersectionObserver;
+
+    try {
+      const rows = [makeTopic('c1', PROJ_A.id, 1)];
+      const makeView = (loadingMore: boolean) => (
+        <InstanceAuthorizationContext.Provider
+          value={{
+            remote: false,
+            instanceKind: null,
+            instanceRole: 'owner',
+            capabilities: OWNER_INSTANCE_CAPABILITIES,
+            topicList: true,
+          }}
+        >
+          <WorkbenchProjectsActionsContext.Provider value={actions}>
+            <TopicListContext.Provider
+              value={{
+                projects: [PROJ_A],
+                projectsLoaded: true,
+                projectsError: null,
+                group: () => ({ rows, total: 10, hasMore: true, loading: false, loadingMore, error: false }),
+                isOpen: () => true,
+                toggle: vi.fn(),
+                loadMore,
+                reload: vi.fn(),
+                move: vi.fn().mockResolvedValue('moved'),
+              }}
+            >
+              <MemoryRouter initialEntries={[`/topics/${PROJ_A.id}`]}>
+                <Routes>
+                  <Route path="/topics/:place" element={<TopicsPlacePage />} />
+                </Routes>
+              </MemoryRouter>
+            </TopicListContext.Provider>
+          </WorkbenchProjectsActionsContext.Provider>
+        </InstanceAuthorizationContext.Provider>
+      );
+
+      // Initial render: sentinel intersects -> auto-triggers loadMore once.
+      const view = render(makeView(false));
+      expect(loadMore).toHaveBeenCalledTimes(1);
+
+      // Request starts (`loadingMore: true`), then fails (`loadingMore: false` with same row count & `hasMore: true`).
+      view.rerender(makeView(true));
+      view.rerender(makeView(false));
+      // Must NOT auto-retry in an unbounded loop even though sentinel is still visible.
+      expect(loadMore).toHaveBeenCalledTimes(1);
+
+      // Clicking Load more manually resumes and retries once.
+      fireEvent.click(screen.getByRole('button', { name: /projects\.loadMore/ }));
+      expect(loadMore).toHaveBeenCalledTimes(2);
+    } finally {
+      window.IntersectionObserver = OrigIO;
+    }
+  });
 });
