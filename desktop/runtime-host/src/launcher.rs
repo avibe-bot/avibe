@@ -1191,18 +1191,15 @@ pub const ROLLBACK_DB_PREFLIGHT_SCRIPT: &str = concat!(
     "except IncompatibleDatabaseRevisionError:\n    sys.exit(3)\n",
 );
 
-/// Runs the previous bundle's read-only SQLite compatibility check before rollback.
-pub fn check_bundle_database_compatibility_for_rollback(
+fn prepare_bundle_runtime_command(
     bundle_runtime_dir: &Path,
     install_root: &Path,
     backend_root: &Path,
-    avibe_home: &Path,
-) -> crate::migration::DatabaseRevisionCheck {
-    let Ok(rt) = PrivateRuntimeBundle::new(bundle_runtime_dir.to_path_buf(), install_root.to_path_buf()).prepare()
-    else {
-        return crate::migration::DatabaseRevisionCheck::Unavailable;
-    };
-    let cmd = RuntimeCommand::private(
+) -> Option<RuntimeCommand> {
+    let rt = PrivateRuntimeBundle::new(bundle_runtime_dir.to_path_buf(), install_root.to_path_buf())
+        .prepare()
+        .ok()?;
+    Some(RuntimeCommand::private(
         rt.root,
         rt.python,
         rt.node,
@@ -1210,21 +1207,66 @@ pub fn check_bundle_database_compatibility_for_rollback(
         backend_root.to_path_buf(),
         &rt.runtime_id,
         Some(bundle_runtime_dir.to_path_buf()),
-    );
-    run_readonly_database_revision_check_with_script(&cmd, avibe_home, ROLLBACK_DB_PREFLIGHT_SCRIPT)
+    ))
+}
+
+pub fn check_bundle_database_compatibility_for_rollback(
+    bundle_runtime_dir: &Path,
+    install_root: &Path,
+    backend_root: &Path,
+    avibe_home: &Path,
+) -> crate::migration::DatabaseRevisionCheck {
+    prepare_bundle_runtime_command(bundle_runtime_dir, install_root, backend_root).map_or(
+        crate::migration::DatabaseRevisionCheck::Unavailable,
+        |cmd| {
+            run_readonly_database_revision_check_with_script(
+                &cmd,
+                avibe_home,
+                ROLLBACK_DB_PREFLIGHT_SCRIPT,
+                Duration::from_secs(60),
+            )
+        },
+    )
+}
+
+pub fn stop_runtime_with_bundle(
+    bundle_runtime_dir: &Path,
+    install_root: &Path,
+    backend_root: &Path,
+    target_runtime_id: &str,
+) -> CliOutcome {
+    prepare_bundle_runtime_command(bundle_runtime_dir, install_root, backend_root).map_or(
+        CliOutcome::Unrunnable,
+        |cmd| {
+            run_lifecycle_verb(
+                &cmd,
+                &stop_arguments(target_runtime_id),
+                None,
+                true,
+                &BootstrapLog::disabled(),
+                "runtime.rollback_stop",
+            )
+        },
+    )
 }
 
 fn run_readonly_database_revision_check(
     runtime: &RuntimeCommand,
     avibe_home: &Path,
 ) -> crate::migration::DatabaseRevisionCheck {
-    run_readonly_database_revision_check_with_script(runtime, avibe_home, READONLY_DB_PREFLIGHT_SCRIPT)
+    run_readonly_database_revision_check_with_script(
+        runtime,
+        avibe_home,
+        READONLY_DB_PREFLIGHT_SCRIPT,
+        Duration::from_secs(15),
+    )
 }
 
 fn run_readonly_database_revision_check_with_script(
     runtime: &RuntimeCommand,
     avibe_home: &Path,
     script: &str,
+    timeout: Duration,
 ) -> crate::migration::DatabaseRevisionCheck {
     let mut command = Command::new(&runtime.executable);
     // Run `-I -B -c <script>` directly on the bundled Python interpreter
@@ -1252,7 +1294,7 @@ fn run_readonly_database_revision_check_with_script(
     let Ok(mut child) = command.spawn() else {
         return crate::migration::DatabaseRevisionCheck::Unavailable;
     };
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {

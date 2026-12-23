@@ -53,9 +53,9 @@ pub use bootstrap::{
 pub use bootstrap_log::{BootstrapLog, BOOTSTRAP_LOG_NAME};
 pub use health::{HealthProbe, HttpHealthProbe, Presence};
 pub use launcher::{
-    check_bundle_database_compatibility_for_rollback, vibe_executable_candidates, BundledVibeLauncher, CliOutcome,
-    InstalledVibeLauncher, LaunchError, LaunchExit, LaunchWatch, LaunchedRuntime, ResolvedRuntimeLauncher,
-    RuntimeLauncher, DESKTOP_BACKENDS_ROOT_ENV, DESKTOP_NPM_CLI_ENV, DESKTOP_RUNTIME_ROOT_ENV,
+    check_bundle_database_compatibility_for_rollback, stop_runtime_with_bundle, vibe_executable_candidates,
+    BundledVibeLauncher, CliOutcome, InstalledVibeLauncher, LaunchError, LaunchExit, LaunchWatch, LaunchedRuntime,
+    ResolvedRuntimeLauncher, RuntimeLauncher, DESKTOP_BACKENDS_ROOT_ENV, DESKTOP_NPM_CLI_ENV, DESKTOP_RUNTIME_ROOT_ENV,
     ROLLBACK_DB_PREFLIGHT_SCRIPT, UV_TOOL_BIN_DIR_ENV, VIBE_PATH_ENV,
 };
 pub use migration::{

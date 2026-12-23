@@ -1906,15 +1906,35 @@ fn spawn_owned_bootstrap(app: AppHandle, trigger: BootstrapTrigger) {
             app: app.clone(),
             latest,
         };
+        #[cfg(target_os = "macos")]
+        let mut status = host.bootstrap(&sink, trigger).await;
+        #[cfg(not(target_os = "macos"))]
         let status = host.bootstrap(&sink, trigger).await;
-
+        #[cfg(target_os = "macos")]
+        if status.phase != BootstrapPhase::Ready {
+            let mut action = updater::handle_launch_failure(&app, &host, trigger, &status).await;
+            if matches!(action, updater::RollbackAction::RetryLaunch) {
+                status = host.bootstrap(&sink, trigger).await;
+                if status.phase != BootstrapPhase::Ready {
+                    action = updater::handle_launch_failure(&app, &host, trigger, &status).await;
+                }
+            }
+            match action {
+                updater::RollbackAction::Restarting => return,
+                updater::RollbackAction::AdoptReady if status.phase != BootstrapPhase::Ready => {
+                    status = host.bootstrap(&sink, BootstrapTrigger::Recovery).await;
+                }
+                _ => {}
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        if status.phase != BootstrapPhase::Ready {
+            updater::on_bootstrap_failed(&app, &status);
+        }
         if status.phase == BootstrapPhase::Ready {
             updater::on_bootstrap_ready(&app);
             open_workbench(&app, &status, activity);
         } else {
-            if updater::maybe_rollback_after_launch_failure(&app, &host, trigger, &status).await {
-                return;
-            }
             let watcher_origin = (status.notice.code == BootstrapNoticeCode::ExternalServiceUnavailable)
                 .then(|| LoopbackOrigin::parse(&status.origin).ok())
                 .flatten();

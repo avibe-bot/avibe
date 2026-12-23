@@ -4303,74 +4303,114 @@ exit 0
     }
 }
 
-#[tokio::test]
-async fn stop_new_runtime_for_rollback_distinguishes_clear_occupied_predecessor_and_stop_failed() {
+#[tokio::test(start_paused = true)]
+async fn stop_new_runtime_for_rollback_covers_broken_cli_ready_slow_runtime_and_occupation() {
     use avibe_runtime_host::RollbackStopOutcome;
 
     let orig = origin();
-    // 1. New Runtime stopped + port absent => Clear (scoped to new bundle id).
-    let launcher = FakeLauncher::bundled();
+
+    // Red test (a1, Finding 3): broken new CLI never launched anything and its own stop fails ->
+    // stop nothing and return Clear when absent or when old predecessor still serves.
+    for served in [Served::Nothing, Served::Ready(Some(predecessor()))] {
+        let launcher = FakeLauncher::bundled();
+        launcher.answer_stop(CliOutcome::Failed {
+            part: "cli_broken".into(),
+        });
+        let host = runtime_host(FakeProbe::serving([served]), launcher.clone(), fast_settings());
+        assert_eq!(
+            host.stop_new_runtime_for_rollback(Some(&orig), Some(&predecessor()), None)
+                .await,
+            RollbackStopOutcome::Clear
+        );
+        assert!(
+            launcher.stops().is_empty(),
+            "must not invoke broken CLI when nothing launched"
+        );
+    }
+
+    // Red test (a2, Finding 3): new Runtime WAS launched and failed, new CLI's stop is broken ->
+    // stop via OLD bundle's command with new bundle_id and return Clear.
+    let launcher = FakeLauncher::bundled_exiting(LaunchExit::Failed);
+    launcher.answer_stop(CliOutcome::Failed {
+        part: "cli_broken".into(),
+    });
     let host = runtime_host(FakeProbe::serving([Served::Nothing]), launcher.clone(), fast_settings());
+    assert_eq!(boot(&host, Launch).await.phase, BootstrapPhase::Failed);
+    let old_stopped = Arc::new(Mutex::new(Vec::<String>::new()));
+    let old_stopped_rec = old_stopped.clone();
     assert_eq!(
-        host.stop_new_runtime_for_rollback(Some(&orig), Some(&predecessor()))
-            .await,
+        host.stop_new_runtime_for_rollback(
+            Some(&orig),
+            Some(&predecessor()),
+            Some(Box::new(move |id| {
+                old_stopped_rec.lock().unwrap().push(id.to_owned());
+                CliOutcome::Completed
+            })),
+        )
+        .await,
         RollbackStopOutcome::Clear
     );
-    assert_eq!(launcher.stops(), vec![bundle_id()]);
+    assert_eq!(*old_stopped.lock().unwrap(), vec![bundle_id()]);
+    assert!(launcher.stops().is_empty());
 
-    // 2. Port held by another non-Avibe process (Unknown) => Occupied (Req 5).
+    // Red test (b, Finding 1b): probes 0..1 during boot see Nothing; probe 2 (rollback initial)
+    // sees healthy slow new Runtime is now Ready -> return NewRuntimeReady and NEVER stop it!
+    let launcher = FakeLauncher::bundled_exiting(LaunchExit::Failed);
+    let host = runtime_host(
+        FakeProbe::serving([Served::Nothing, Served::Nothing, Served::Ready(Some(bundle_id()))]),
+        launcher.clone(),
+        fast_settings(),
+    );
+    assert_eq!(boot(&host, Launch).await.phase, BootstrapPhase::Failed);
+    assert_eq!(
+        host.stop_new_runtime_for_rollback(Some(&orig), Some(&predecessor()), None)
+            .await,
+        RollbackStopOutcome::NewRuntimeReady
+    );
+    assert!(launcher.stops().is_empty(), "must never stop a ready new Runtime");
+
+    // Port held by another non-Avibe process (Unknown) => Occupied (Req 5).
     let launcher = FakeLauncher::bundled();
     let host = runtime_host(FakeProbe::serving([Served::Starting]), launcher, fast_settings());
     assert_eq!(
-        host.stop_new_runtime_for_rollback(Some(&orig), Some(&predecessor()))
+        host.stop_new_runtime_for_rollback(Some(&orig), Some(&predecessor()), None)
             .await,
         RollbackStopOutcome::Occupied
     );
 
-    // 3. Another service holds service.lock (stop Refused) while port is Absent or Unmanaged => Occupied (Req 5).
+    // Another service holds service.lock (stop Refused) while port is Absent, Unmanaged, or other Foreign => Occupied.
     for served in [
         Served::Nothing,
         Served::Ready(None),
         Served::Ready(Some("other-desktop-id".into())),
     ] {
-        let launcher = FakeLauncher::bundled();
+        let launcher = FakeLauncher::bundled_exiting(LaunchExit::Failed);
         launcher.answer_stop(CliOutcome::Refused {
             reason: "other_owner".into(),
         });
-        let host = runtime_host(FakeProbe::serving([served]), launcher, fast_settings());
+        let host = runtime_host(
+            FakeProbe::serving([Served::Nothing, Served::Nothing, Served::Nothing, served]),
+            launcher,
+            fast_settings(),
+        );
+        assert_eq!(boot(&host, Launch).await.phase, BootstrapPhase::Failed);
         assert_eq!(
-            host.stop_new_runtime_for_rollback(Some(&orig), Some(&predecessor()))
+            host.stop_new_runtime_for_rollback(Some(&orig), Some(&predecessor()), None)
                 .await,
             RollbackStopOutcome::Occupied
         );
     }
 
-    // 4. Previous version's own Runtime still holds the lock (stop Refused, Foreign == predecessor) => Clear!
-    let launcher = FakeLauncher::bundled();
-    launcher.answer_stop(CliOutcome::Refused {
-        reason: "other_owner".into(),
-    });
+    // Active database migration => Occupied BEFORE issuing stop (probes 0..1 boot, probe 2 Migrating).
+    let launcher = FakeLauncher::bundled_exiting(LaunchExit::Failed);
     let host = runtime_host(
-        FakeProbe::serving([Served::Ready(Some(predecessor()))]),
-        launcher,
-        fast_settings(),
-    );
-    assert_eq!(
-        host.stop_new_runtime_for_rollback(Some(&orig), Some(&predecessor()))
-            .await,
-        RollbackStopOutcome::Clear
-    );
-
-    // 5. Active database migration => Occupied BEFORE issuing stop (Req 5).
-    // Transitions Migrating -> Nothing if stop were mistakenly called.
-    let launcher = FakeLauncher::bundled();
-    let host = runtime_host(
-        FakeProbe::serving([Served::Migrating, Served::Nothing]),
+        FakeProbe::serving([Served::Nothing, Served::Nothing, Served::Migrating, Served::Nothing]),
         launcher.clone(),
         fast_settings(),
     );
+    assert_eq!(boot(&host, Launch).await.phase, BootstrapPhase::Failed);
     assert_eq!(
-        host.stop_new_runtime_for_rollback(Some(&orig), Some(&predecessor()))
+        host.stop_new_runtime_for_rollback(Some(&orig), Some(&predecessor()), None)
             .await,
         RollbackStopOutcome::Occupied
     );
@@ -4379,15 +4419,21 @@ async fn stop_new_runtime_for_rollback_distinguishes_clear_occupied_predecessor_
         "must not stop a Runtime while a database migration is active"
     );
 
-    // 6. New Runtime still answering after stop => StopFailed.
-    let launcher = FakeLauncher::bundled();
+    // New Runtime still answering unready (UiMismatch) after stop => StopFailed.
+    let launcher = FakeLauncher::bundled_exiting(LaunchExit::Failed);
     let host = runtime_host(
-        FakeProbe::serving([Served::Ready(Some(bundle_id()))]),
+        FakeProbe::serving([
+            Served::Nothing,
+            Served::Nothing,
+            Served::UiMismatch(bundle_id()),
+            Served::UiMismatch(bundle_id()),
+        ]),
         launcher,
         fast_settings(),
     );
+    assert_eq!(boot(&host, Launch).await.phase, BootstrapPhase::Failed);
     assert_eq!(
-        host.stop_new_runtime_for_rollback(Some(&orig), Some(&predecessor()))
+        host.stop_new_runtime_for_rollback(Some(&orig), Some(&predecessor()), None)
             .await,
         RollbackStopOutcome::StopFailed
     );

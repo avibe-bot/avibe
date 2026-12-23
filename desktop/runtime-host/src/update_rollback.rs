@@ -1,9 +1,8 @@
 //! Post-update rollback engine for Avibe Desktop.
 
-use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
@@ -18,7 +17,6 @@ use crate::status::{BootstrapNoticeCode, BootstrapPhase, BootstrapStatus};
 pub const UPDATE_ROLLBACK_FILE: &str = "update-rollback.json";
 pub const UPDATE_ROLLBACK_SCHEMA_VERSION: u32 = 1;
 pub const MACOS_ROLLBACK_BACKUP_NAME: &str = ".avibe-rollback-previous.app";
-pub const MACOS_ROLLBACK_DISPLACED_NAME: &str = ".avibe-rollback-previous.app.rollback-replaced";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -37,7 +35,8 @@ pub struct UpdateRollbackRecord {
     pub state: UpdateRollbackState,
     pub from_version: String,
     pub to_version: String,
-    pub backup_path: PathBuf,
+    #[serde(default)]
+    pub failed_starts: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_runtime_id: Option<String>,
     pub updated_at: String,
@@ -47,7 +46,6 @@ impl UpdateRollbackRecord {
     pub fn pending(
         from_version: impl Into<String>,
         to_version: impl Into<String>,
-        backup_path: PathBuf,
         from_runtime_id: Option<String>,
         now: SystemTime,
     ) -> Self {
@@ -56,7 +54,7 @@ impl UpdateRollbackRecord {
             state: UpdateRollbackState::PendingVerification,
             from_version: from_version.into(),
             to_version: to_version.into(),
-            backup_path,
+            failed_starts: 0,
             from_runtime_id,
             updated_at: DateTime::<Utc>::from(now).to_rfc3339(),
         }
@@ -85,76 +83,56 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 #[derive(Debug, Clone)]
-pub struct UpdateRollbackStore {
-    path: PathBuf,
-}
+pub struct UpdateRollbackStore(PathBuf);
 
 impl UpdateRollbackStore {
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self(path)
     }
 
     pub fn read(&self) -> io::Result<Option<UpdateRollbackRecord>> {
-        let bytes = match fs::read(&self.path) {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(err),
+        let bytes = match fs::read(&self.0) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
         };
         let rec: UpdateRollbackRecord =
-            serde_json::from_slice(&bytes).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-        if rec.schema_version != UPDATE_ROLLBACK_SCHEMA_VERSION
-            || rec.from_version.trim().is_empty()
-            || rec.to_version.trim().is_empty()
-        {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid rollback record"));
-        }
-        Ok(Some(rec))
+            serde_json::from_slice(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        (rec.schema_version == UPDATE_ROLLBACK_SCHEMA_VERSION
+            && !rec.from_version.trim().is_empty()
+            && !rec.to_version.trim().is_empty())
+        .then_some(Some(rec))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid rollback record"))
     }
 
     pub fn write(&self, record: &UpdateRollbackRecord) -> io::Result<()> {
         let bytes = serde_json::to_vec_pretty(record).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        atomic_write_bytes(&self.path, &bytes)
+        atomic_write_bytes(&self.0, &bytes)
     }
 
     pub fn clear(&self) -> io::Result<()> {
-        match fs::remove_file(&self.path) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(err),
-        }
+        remove_path_no_follow(&self.0)
     }
 }
 
-pub fn is_safe_rollback_backup_path(backup_path: &Path, expected_app_parent: Option<&Path>) -> bool {
-    if !backup_path.is_absolute() || backup_path.components().any(|c| matches!(c, Component::ParentDir)) {
-        return false;
-    }
-    let Some(leaf) = backup_path.file_name().and_then(OsStr::to_str) else {
-        return false;
-    };
-    expected_app_parent.is_some_and(|p| backup_path.parent() == Some(p) && leaf == MACOS_ROLLBACK_BACKUP_NAME)
-}
-
-/// Allowlist of startup failures that indicate a defect of the new version.
-/// Long database migrations, ownership/external-service refusals, and registry
-/// or take-over states return `false`.
 pub fn is_version_failure_eligible_for_rollback(status: &BootstrapStatus) -> bool {
+    use BootstrapNoticeCode as C;
     status.phase == BootstrapPhase::Failed
         && matches!(
             status.notice.code,
-            BootstrapNoticeCode::RuntimeNotFound
-                | BootstrapNoticeCode::RuntimeInstallFailed
-                | BootstrapNoticeCode::RuntimeDiscoveryFailed
-                | BootstrapNoticeCode::RuntimeSpawnFailed
-                | BootstrapNoticeCode::RuntimeStopFailed
-                | BootstrapNoticeCode::LauncherExited
-                | BootstrapNoticeCode::ReadyTimeout
+            C::RuntimeNotFound
+                | C::RuntimeInstallFailed
+                | C::RuntimeDiscoveryFailed
+                | C::RuntimeSpawnFailed
+                | C::LauncherExited
+                | C::ReadyTimeout
         )
 }
 
 pub trait RollbackOps {
-    fn stop_new_runtime(&self, allowed_from_runtime_id: Option<&str>) -> RollbackStopOutcome;
+    fn is_exiting(&self) -> bool;
     fn check_old_bundle_and_db(&self, backup_path: &Path, expected_version: &str) -> Option<DatabaseRevisionCheck>;
+    fn stop_new_runtime(&self, allowed_from_runtime_id: Option<&str>, backup_path: &Path) -> RollbackStopOutcome;
     fn persist_skipped_and_settle(&self, bad_version: &str) -> io::Result<()>;
     fn swap_and_launch_old(&self, backup_path: &Path, expected_version: &str) -> Result<(), String>;
 }
@@ -162,7 +140,10 @@ pub trait RollbackOps {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RollbackDecision {
     NotPending,
+    Exiting,
     NotEligible,
+    RetryBeforeRollback,
+    NewRuntimeReady,
     RefusedOccupied,
     RefusedStopFailed,
     RefusedBackupInvalid,
@@ -173,115 +154,94 @@ pub enum RollbackDecision {
     RolledBack,
 }
 
-impl RollbackDecision {
-    pub fn as_log_str(self) -> &'static str {
-        match self {
-            Self::NotPending => "not_pending",
-            Self::NotEligible => "not_eligible",
-            Self::RefusedOccupied => "refused_occupied",
-            Self::RefusedStopFailed => "refused_stop_failed",
-            Self::RefusedBackupInvalid => "refused_backup_invalid",
-            Self::RefusedDatabaseIncompatible => "refused_database_incompatible",
-            Self::RefusedDatabaseUnverifiable => "refused_database_unverifiable",
-            Self::FailedSkipPersist => "failed_skip_persist",
-            Self::FailedSwap => "failed_swap",
-            Self::RolledBack => "rolled_back",
-        }
-    }
-}
-
 pub fn run_rollback_if_eligible(
     store: &UpdateRollbackStore,
     current_version: &str,
     trigger: BootstrapTrigger,
     status: &BootstrapStatus,
-    expected_app_parent: Option<&Path>,
+    app_parent: Option<&Path>,
     ops: &dyn RollbackOps,
 ) -> RollbackDecision {
     if !matches!(trigger, BootstrapTrigger::Launch | BootstrapTrigger::Retry) || status.phase != BootstrapPhase::Failed
     {
         return RollbackDecision::NotPending;
     }
-    let Ok(Some(record)) = store.read() else {
+    if ops.is_exiting() {
+        return RollbackDecision::Exiting;
+    }
+    let Some(rec) = store.read().ok().flatten() else {
         return RollbackDecision::NotPending;
     };
-    if record.state != UpdateRollbackState::PendingVerification || record.to_version != current_version {
+    if rec.state != UpdateRollbackState::PendingVerification || rec.to_version != current_version {
         return RollbackDecision::NotPending;
     }
     if !is_version_failure_eligible_for_rollback(status) {
         return RollbackDecision::NotEligible;
     }
-    match ops.stop_new_runtime(record.from_runtime_id.as_deref()) {
-        RollbackStopOutcome::Clear => {}
-        RollbackStopOutcome::Occupied => return RollbackDecision::RefusedOccupied,
-        RollbackStopOutcome::StopFailed | RollbackStopOutcome::Unverifiable => {
-            return RollbackDecision::RefusedStopFailed;
-        }
+    if rec.failed_starts == 0 {
+        let mut next = rec.transition(UpdateRollbackState::PendingVerification, SystemTime::now());
+        next.failed_starts = 1;
+        let _ = store.write(&next);
+        return RollbackDecision::RetryBeforeRollback;
     }
-    if !is_safe_rollback_backup_path(&record.backup_path, expected_app_parent) {
+    let Some(backup) = app_parent.map(|p| p.join(MACOS_ROLLBACK_BACKUP_NAME)) else {
         return RollbackDecision::RefusedBackupInvalid;
-    }
-    match ops.check_old_bundle_and_db(&record.backup_path, &record.from_version) {
+    };
+    match ops.check_old_bundle_and_db(&backup, &rec.from_version) {
         None => return RollbackDecision::RefusedBackupInvalid,
         Some(DatabaseRevisionCheck::Compatible) => {}
         Some(DatabaseRevisionCheck::Ahead) => {
-            let _ =
-                store.write(&record.transition(UpdateRollbackState::RefusedDatabaseIncompatible, SystemTime::now()));
+            let _ = store.write(&rec.transition(UpdateRollbackState::RefusedDatabaseIncompatible, SystemTime::now()));
             return RollbackDecision::RefusedDatabaseIncompatible;
         }
         Some(DatabaseRevisionCheck::Unavailable) => return RollbackDecision::RefusedDatabaseUnverifiable,
     }
-    // Requirement 3: persist skipped bad version and consume the one attempt BEFORE swap.
-    if ops.persist_skipped_and_settle(&record.to_version).is_err() {
+    match ops.stop_new_runtime(rec.from_runtime_id.as_deref(), &backup) {
+        RollbackStopOutcome::Clear => {}
+        RollbackStopOutcome::NewRuntimeReady => return RollbackDecision::NewRuntimeReady,
+        RollbackStopOutcome::Occupied => return RollbackDecision::RefusedOccupied,
+        RollbackStopOutcome::StopFailed => return RollbackDecision::RefusedStopFailed,
+    }
+    if ops.is_exiting() {
+        return RollbackDecision::Exiting;
+    }
+    if ops.persist_skipped_and_settle(&rec.to_version).is_err() {
         return RollbackDecision::FailedSkipPersist;
     }
-    let swapping = record.transition(UpdateRollbackState::Swapping, SystemTime::now());
+    let swapping = rec.transition(UpdateRollbackState::Swapping, SystemTime::now());
     if store.write(&swapping).is_err() {
         return RollbackDecision::FailedSwap;
     }
-    match ops.swap_and_launch_old(&record.backup_path, &record.from_version) {
-        Ok(()) => {
-            let _ = store.write(&swapping.transition(UpdateRollbackState::RolledBack, SystemTime::now()));
-            RollbackDecision::RolledBack
-        }
-        Err(_) => {
-            let _ = store.write(&swapping.transition(UpdateRollbackState::RollbackFailed, SystemTime::now()));
-            RollbackDecision::FailedSwap
-        }
-    }
+    let (next_state, decision) = if ops.swap_and_launch_old(&backup, &rec.from_version).is_ok() {
+        (UpdateRollbackState::RolledBack, RollbackDecision::RolledBack)
+    } else {
+        (UpdateRollbackState::RollbackFailed, RollbackDecision::FailedSwap)
+    };
+    let _ = store.write(&swapping.transition(next_state, SystemTime::now()));
+    decision
 }
 
 pub fn cleanup_on_ready(store: &UpdateRollbackStore, current_version: &str, app_parent_dir: Option<&Path>) {
     match store.read() {
-        Ok(Some(record)) => {
-            if is_safe_rollback_backup_path(&record.backup_path, app_parent_dir) {
-                let _ = remove_path_no_follow(&record.backup_path);
-            }
-            match record.state {
-                UpdateRollbackState::Swapping if record.from_version == current_version => {
-                    let _ = store.write(&record.transition(UpdateRollbackState::RolledBack, SystemTime::now()));
-                }
-                UpdateRollbackState::RolledBack if record.from_version == current_version => {}
-                _ => {
-                    let _ = store.clear();
-                }
-            }
+        Ok(Some(rec)) if rec.state == UpdateRollbackState::Swapping && rec.from_version == current_version => {
+            let _ = store.write(&rec.transition(UpdateRollbackState::RolledBack, SystemTime::now()));
         }
+        Ok(Some(rec)) if rec.state == UpdateRollbackState::RolledBack && rec.from_version == current_version => {}
         Ok(None) => {}
-        Err(_) => {
+        _ => {
             let _ = store.clear();
         }
     }
-    let Some(entries) = app_parent_dir.and_then(|d| fs::read_dir(d).ok()) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        if name == MACOS_ROLLBACK_BACKUP_NAME
-            || name == MACOS_ROLLBACK_DISPLACED_NAME
-            || name.starts_with(".avibe-update-")
+    for entry in app_parent_dir
+        .and_then(|d| fs::read_dir(d).ok())
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n == MACOS_ROLLBACK_BACKUP_NAME || n.starts_with(".avibe-update-"))
         {
             let _ = remove_path_no_follow(&entry.path());
         }
@@ -294,48 +254,10 @@ pub trait SwapFs {
     fn atomic_swap(&mut self, a: &Path, b: &Path) -> io::Result<()>;
 }
 
-/// Atomically exchanges two sibling bundle paths (`RENAME_SWAP` on macOS),
-/// falling back to a 3-step rename through a sibling displaced path only on
-/// `ErrorKind::Unsupported`.
-pub fn swap_bundle_pair(fs: &mut impl SwapFs, current: &Path, other: &Path) -> Result<(), String> {
-    swap_bundle_pair_inner(fs, current, other, false)
-}
-
-fn swap_bundle_pair_inner(
-    fs: &mut impl SwapFs,
-    current: &Path,
-    other: &Path,
-    require_backup_retained: bool,
-) -> Result<(), String> {
-    match fs.atomic_swap(current, other) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::Unsupported => {
-            let displaced = other.with_file_name(MACOS_ROLLBACK_DISPLACED_NAME);
-            fs.remove_no_follow(&displaced)
-                .map_err(|e| format!("swap cleanup failed: {e}"))?;
-            fs.rename(current, &displaced)
-                .map_err(|e| format!("application retained: {e}"))?;
-            if let Err(error) = fs.rename(other, current) {
-                fs.rename(&displaced, current).map_err(|restore| {
-                    format!(
-                        "swap failed: {error}; previous app retained at {}: {restore}",
-                        displaced.display()
-                    )
-                })?;
-                return Err(format!("swap failed; previous app restored: {error}"));
-            }
-            if !require_backup_retained {
-                let _ = fs.rename(&displaced, other);
-            } else if let Err(error) = fs.rename(&displaced, other) {
-                if fs.rename(current, other).is_ok() {
-                    let _ = fs.rename(&displaced, current);
-                }
-                return Err(format!("could not retain previous app at {}: {error}", other.display()));
-            }
-            Ok(())
-        }
-        Err(error) => Err(format!("atomic swap failed; current app retained: {error}")),
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForwardSwapOutcome {
+    AtomicWithBackup,
+    FallbackWithoutBackup,
 }
 
 pub fn atomic_swap_forward(
@@ -343,18 +265,37 @@ pub fn atomic_swap_forward(
     current: &Path,
     replacement: &Path,
     backup: &Path,
+    staging_backup: &Path,
     before_install: impl FnOnce() -> Result<(), String>,
-) -> Result<(), String> {
+) -> Result<ForwardSwapOutcome, String> {
     before_install()?;
     fs.remove_no_follow(backup)
-        .map_err(|e| format!("could not clear previous backup: {e}"))?;
+        .map_err(|e| format!("backup cleanup: {e}"))?;
     fs.rename(replacement, backup)
         .map_err(|e| format!("application retained: {e}"))?;
-    if let Err(error) = swap_bundle_pair_inner(fs, current, backup, true) {
-        let _ = fs.rename(backup, replacement);
-        return Err(error);
+    match fs.atomic_swap(current, backup) {
+        Ok(()) => Ok(ForwardSwapOutcome::AtomicWithBackup),
+        Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+            fs.rename(backup, replacement)
+                .map_err(|e| format!("application retained: {e}"))?;
+            fs.rename(current, staging_backup)
+                .map_err(|e| format!("application retained: {e}"))?;
+            if let Err(error) = fs.rename(replacement, current) {
+                fs.rename(staging_backup, current).map_err(|r| {
+                    format!(
+                        "replacement failed: {error}; retained at {}: {r}",
+                        staging_backup.display()
+                    )
+                })?;
+                return Err(format!("replacement failed; previous app restored: {error}"));
+            }
+            Ok(ForwardSwapOutcome::FallbackWithoutBackup)
+        }
+        Err(error) => {
+            let _ = fs.rename(backup, replacement);
+            Err(format!("atomic swap failed; current app retained: {error}"))
+        }
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -372,7 +313,14 @@ mod tests {
         BootstrapStatus::failed(&sample_origin(), 1, BootstrapNotice::new(code), true)
     }
 
+    fn seed_pending(store: &UpdateRollbackStore, failed_starts: u32) {
+        let mut rec = UpdateRollbackRecord::pending("3.2.15", "3.2.16", Some("rt-old".into()), SystemTime::now());
+        rec.failed_starts = failed_starts;
+        store.write(&rec).unwrap();
+    }
+
     struct FakeRollbackOps {
+        exiting: bool,
         stop_outcome: RollbackStopOutcome,
         bundle_check: Option<DatabaseRevisionCheck>,
         skip_result: Result<(), io::ErrorKind>,
@@ -383,6 +331,7 @@ mod tests {
     impl Default for FakeRollbackOps {
         fn default() -> Self {
             Self {
+                exiting: false,
                 stop_outcome: RollbackStopOutcome::Clear,
                 bundle_check: Some(DatabaseRevisionCheck::Compatible),
                 skip_result: Ok(()),
@@ -393,11 +342,8 @@ mod tests {
     }
 
     impl RollbackOps for FakeRollbackOps {
-        fn stop_new_runtime(&self, allowed: Option<&str>) -> RollbackStopOutcome {
-            self.events
-                .borrow_mut()
-                .push(format!("stop:{}", allowed.unwrap_or("none")));
-            self.stop_outcome
+        fn is_exiting(&self) -> bool {
+            self.exiting
         }
 
         fn check_old_bundle_and_db(
@@ -407,6 +353,13 @@ mod tests {
         ) -> Option<DatabaseRevisionCheck> {
             self.events.borrow_mut().push(format!("check:{expected_version}"));
             self.bundle_check
+        }
+
+        fn stop_new_runtime(&self, allowed: Option<&str>, _backup_path: &Path) -> RollbackStopOutcome {
+            self.events
+                .borrow_mut()
+                .push(format!("stop:{}", allowed.unwrap_or("none")));
+            self.stop_outcome
         }
 
         fn persist_skipped_and_settle(&self, bad_version: &str) -> io::Result<()> {
@@ -428,58 +381,135 @@ mod tests {
 
         let backup = app_parent.join(MACOS_ROLLBACK_BACKUP_NAME);
         let stale_staging = app_parent.join(".avibe-update-aborted");
-        let stale_displaced = app_parent.join(MACOS_ROLLBACK_DISPLACED_NAME);
-        let foreign_displaced = app_parent.join("OtherApp.rollback-replaced");
+        let foreign_backup = app_parent.join("OtherApp.rollback-replaced");
         let live_app = app_parent.join("Avibe.app");
-        for dir in [&backup, &stale_staging, &stale_displaced, &foreign_displaced, &live_app] {
+        for dir in [&backup, &stale_staging, &foreign_backup, &live_app] {
             fs::create_dir_all(dir).unwrap();
             fs::write(dir.join("marker"), b"ok").unwrap();
         }
 
         let store = UpdateRollbackStore::new(root.path().join("data").join(UPDATE_ROLLBACK_FILE));
-        store
-            .write(&UpdateRollbackRecord::pending(
-                "3.2.15",
-                "3.2.16",
-                backup.clone(),
-                Some("rt-old".into()),
-                SystemTime::now(),
-            ))
-            .unwrap();
+        seed_pending(&store, 0);
 
         cleanup_on_ready(&store, "3.2.16", Some(&app_parent));
 
         assert!(!backup.exists(), "kept backup must be deleted once Ready");
         assert!(!stale_staging.exists(), "interrupted staging dir must be cleared");
-        assert!(!stale_displaced.exists(), "Avibe displaced dir must be cleared");
-        assert!(
-            foreign_displaced.exists(),
-            "unrelated sibling ending in .rollback-replaced must never be deleted"
-        );
+        assert!(foreign_backup.exists(), "unrelated sibling must never be deleted");
         assert!(live_app.exists(), "live app must never be touched");
         assert_eq!(store.read().unwrap(), None, "normal good start leaves no record behind");
     }
 
     #[test]
-    fn req2_and_req3_rollback_order_skip_before_swap_and_one_attempt_only() {
+    fn req1_finding1_healthy_slow_new_version_stays_after_first_failed_start_and_when_ready() {
         let root = tempfile::tempdir().unwrap();
         let app_parent = root.path().join("Applications");
         fs::create_dir_all(&app_parent).unwrap();
-        let backup = app_parent.join(MACOS_ROLLBACK_BACKUP_NAME);
-        fs::create_dir_all(&backup).unwrap();
-
         let store = UpdateRollbackStore::new(root.path().join(UPDATE_ROLLBACK_FILE));
-        store
-            .write(&UpdateRollbackRecord::pending(
-                "3.2.15",
+        seed_pending(&store, 0);
+
+        // 1st failed start (e.g. single slow 5s probe -> RuntimeDiscoveryFailed) asks for retry, never stops.
+        let ops = FakeRollbackOps::default();
+        assert_eq!(
+            run_rollback_if_eligible(
+                &store,
                 "3.2.16",
-                backup,
-                Some("rt-old".into()),
-                SystemTime::now(),
-            ))
-            .unwrap();
+                BootstrapTrigger::Launch,
+                &failed_status(BootstrapNoticeCode::RuntimeDiscoveryFailed),
+                Some(&app_parent),
+                &ops,
+            ),
+            RollbackDecision::RetryBeforeRollback
+        );
+        assert!(ops.events.borrow().is_empty());
+        assert_eq!(store.read().unwrap().unwrap().failed_starts, 1);
+
+        // On 2nd failed start, if first probe sees new Runtime is actually Ready, keep new version!
+        let ready_ops = FakeRollbackOps {
+            stop_outcome: RollbackStopOutcome::NewRuntimeReady,
+            ..Default::default()
+        };
+        assert_eq!(
+            run_rollback_if_eligible(
+                &store,
+                "3.2.16",
+                BootstrapTrigger::Launch,
+                &failed_status(BootstrapNoticeCode::ReadyTimeout),
+                Some(&app_parent),
+                &ready_ops,
+            ),
+            RollbackDecision::NewRuntimeReady
+        );
+        assert_eq!(*ready_ops.events.borrow(), vec!["check:3.2.15", "stop:rt-old"]);
+        assert_eq!(
+            store.read().unwrap().unwrap().state,
+            UpdateRollbackState::PendingVerification
+        );
+
+        // Refused backup check NEVER calls stop_new_runtime!
+        let bad_backup = FakeRollbackOps {
+            bundle_check: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            run_rollback_if_eligible(
+                &store,
+                "3.2.16",
+                BootstrapTrigger::Launch,
+                &failed_status(BootstrapNoticeCode::ReadyTimeout),
+                Some(&app_parent),
+                &bad_backup,
+            ),
+            RollbackDecision::RefusedBackupInvalid
+        );
+        assert_eq!(*bad_backup.events.borrow(), vec!["check:3.2.15"]);
+    }
+
+    #[test]
+    fn req2_finding2_handover_old_service_stop_failure_does_not_roll_back() {
+        let root = tempfile::tempdir().unwrap();
+        let app_parent = root.path().join("Applications");
+        fs::create_dir_all(&app_parent).unwrap();
+        let store = UpdateRollbackStore::new(root.path().join(UPDATE_ROLLBACK_FILE));
+        seed_pending(&store, 1);
 
         let ops = FakeRollbackOps::default();
+        assert_eq!(
+            run_rollback_if_eligible(
+                &store,
+                "3.2.16",
+                BootstrapTrigger::Launch,
+                &failed_status(BootstrapNoticeCode::RuntimeStopFailed),
+                Some(&app_parent),
+                &ops,
+            ),
+            RollbackDecision::NotEligible
+        );
+        assert!(ops.events.borrow().is_empty());
+    }
+
+    #[test]
+    fn req2_and_req3_rollback_order_backup_before_stop_skip_before_swap_and_one_attempt_only() {
+        let root = tempfile::tempdir().unwrap();
+        let app_parent = root.path().join("Applications");
+        fs::create_dir_all(&app_parent).unwrap();
+        let store = UpdateRollbackStore::new(root.path().join(UPDATE_ROLLBACK_FILE));
+        seed_pending(&store, 0);
+
+        let ops = FakeRollbackOps::default();
+        // First failed start records failed_starts = 1 and requests a second full start.
+        assert_eq!(
+            run_rollback_if_eligible(
+                &store,
+                "3.2.16",
+                BootstrapTrigger::Launch,
+                &failed_status(BootstrapNoticeCode::RuntimeSpawnFailed),
+                Some(&app_parent),
+                &ops,
+            ),
+            RollbackDecision::RetryBeforeRollback
+        );
+        // Second failed start verifies backup & DB BEFORE stopping, skips BEFORE swap, then swaps.
         assert_eq!(
             run_rollback_if_eligible(
                 &store,
@@ -493,7 +523,7 @@ mod tests {
         );
         assert_eq!(
             *ops.events.borrow(),
-            vec!["stop:rt-old", "check:3.2.15", "skip:3.2.16", "swap:3.2.15"]
+            vec!["check:3.2.15", "stop:rt-old", "skip:3.2.16", "swap:3.2.15"]
         );
         assert_eq!(store.read().unwrap().unwrap().state, UpdateRollbackState::RolledBack);
 
@@ -516,23 +546,12 @@ mod tests {
     }
 
     #[test]
-    fn req2_incompatible_db_refuses_rollback_without_skip_or_swap() {
+    fn req2_incompatible_db_refuses_rollback_without_stopping_or_swapping() {
         let root = tempfile::tempdir().unwrap();
         let app_parent = root.path().join("Applications");
         fs::create_dir_all(&app_parent).unwrap();
-        let backup = app_parent.join(MACOS_ROLLBACK_BACKUP_NAME);
-        fs::create_dir_all(&backup).unwrap();
-
         let store = UpdateRollbackStore::new(root.path().join(UPDATE_ROLLBACK_FILE));
-        store
-            .write(&UpdateRollbackRecord::pending(
-                "3.2.15",
-                "3.2.16",
-                backup,
-                None,
-                SystemTime::now(),
-            ))
-            .unwrap();
+        seed_pending(&store, 1);
 
         let ops = FakeRollbackOps {
             bundle_check: Some(DatabaseRevisionCheck::Ahead),
@@ -549,7 +568,8 @@ mod tests {
             ),
             RollbackDecision::RefusedDatabaseIncompatible
         );
-        assert_eq!(*ops.events.borrow(), vec!["stop:none", "check:3.2.15"]);
+        // Must NOT call stop_new_runtime, skip, or swap when DB is incompatible!
+        assert_eq!(*ops.events.borrow(), vec!["check:3.2.15"]);
         assert_eq!(
             store.read().unwrap().unwrap().state,
             UpdateRollbackState::RefusedDatabaseIncompatible
@@ -561,19 +581,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let app_parent = root.path().join("Applications");
         fs::create_dir_all(&app_parent).unwrap();
-        let backup = app_parent.join(MACOS_ROLLBACK_BACKUP_NAME);
-        fs::create_dir_all(&backup).unwrap();
-
         let store = UpdateRollbackStore::new(root.path().join(UPDATE_ROLLBACK_FILE));
-        store
-            .write(&UpdateRollbackRecord::pending(
-                "3.2.15",
-                "3.2.16",
-                backup,
-                None,
-                SystemTime::now(),
-            ))
-            .unwrap();
+        seed_pending(&store, 1);
 
         let ops = FakeRollbackOps {
             skip_result: Err(io::ErrorKind::StorageFull),
@@ -598,20 +607,9 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let app_parent = root.path().join("Applications");
         fs::create_dir_all(&app_parent).unwrap();
-        let backup = app_parent.join(MACOS_ROLLBACK_BACKUP_NAME);
-        fs::create_dir_all(&backup).unwrap();
         let store = UpdateRollbackStore::new(root.path().join(UPDATE_ROLLBACK_FILE));
-        store
-            .write(&UpdateRollbackRecord::pending(
-                "3.2.15",
-                "3.2.16",
-                backup,
-                None,
-                SystemTime::now(),
-            ))
-            .unwrap();
+        seed_pending(&store, 1);
 
-        // Long DB migration and foreign/external service notices must not trigger rollback.
         for code in [
             BootstrapNoticeCode::DatabaseMigrationTimeout,
             BootstrapNoticeCode::DatabaseMigrating,
@@ -634,7 +632,6 @@ mod tests {
             assert!(ops.events.borrow().is_empty());
         }
 
-        // Post-stop check proving another process holds the port or another service holds the lock.
         let occupied = FakeRollbackOps {
             stop_outcome: RollbackStopOutcome::Occupied,
             ..Default::default()
@@ -657,57 +654,49 @@ mod tests {
     }
 
     #[test]
-    fn rejects_backup_path_outside_expected_location() {
+    fn finding7_exiting_shell_never_retries_or_rolls_back() {
         let root = tempfile::tempdir().unwrap();
         let app_parent = root.path().join("Applications");
-        let outside = root.path().join("evil");
         fs::create_dir_all(&app_parent).unwrap();
-        fs::create_dir_all(&outside).unwrap();
-
         let store = UpdateRollbackStore::new(root.path().join(UPDATE_ROLLBACK_FILE));
-        store
-            .write(&UpdateRollbackRecord::pending(
-                "3.2.15",
-                "3.2.16",
-                outside.clone(),
-                None,
-                SystemTime::now(),
-            ))
-            .unwrap();
+        seed_pending(&store, 0);
 
-        let ops = FakeRollbackOps::default();
+        let ops = FakeRollbackOps {
+            exiting: true,
+            ..Default::default()
+        };
         assert_eq!(
             run_rollback_if_eligible(
                 &store,
                 "3.2.16",
                 BootstrapTrigger::Launch,
-                &failed_status(BootstrapNoticeCode::RuntimeSpawnFailed),
+                &failed_status(BootstrapNoticeCode::LauncherExited),
                 Some(&app_parent),
                 &ops,
             ),
-            RollbackDecision::RefusedBackupInvalid
+            RollbackDecision::Exiting
         );
-        cleanup_on_ready(&store, "3.2.16", Some(&app_parent));
-        assert!(outside.exists());
+        assert!(ops.events.borrow().is_empty());
+        assert_eq!(store.read().unwrap().unwrap().failed_starts, 0);
     }
 
-    struct CrashInjectSwapFs {
+    struct FaultInjectSwapFs {
         fail_at_step: Option<usize>,
         steps: usize,
         support_atomic_swap: bool,
     }
 
-    impl CrashInjectSwapFs {
+    impl FaultInjectSwapFs {
         fn tick(&mut self) -> io::Result<()> {
             self.steps += 1;
             if self.fail_at_step == Some(self.steps) {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "simulated power cut"));
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "injected fs error"));
             }
             Ok(())
         }
     }
 
-    impl SwapFs for CrashInjectSwapFs {
+    impl SwapFs for FaultInjectSwapFs {
         fn remove_no_follow(&mut self, path: &Path) -> io::Result<()> {
             self.tick()?;
             remove_path_no_follow(path)
@@ -734,36 +723,44 @@ mod tests {
     }
 
     #[test]
-    fn req6_crash_at_every_step_of_forward_and_rollback_swap_leaves_one_startable_app() {
-        // Atomic RENAME_SWAP forward swap stopping at every step (1, 2, 3, complete).
+    fn req6_injected_failure_at_each_swap_step_and_unsupported_volume_fallback() {
         for fail_at in [Some(1), Some(2), Some(3), None] {
             let root = tempfile::tempdir().unwrap();
             let current = root.path().join("Avibe.app");
-            let replacement = root.path().join(".avibe-update-test/Avibe.app");
+            let staging = root.path().join(".avibe-update-test");
+            let replacement = staging.join("Avibe.app");
+            let staging_backup = staging.join("previous.app");
             let backup = root.path().join(MACOS_ROLLBACK_BACKUP_NAME);
             fs::create_dir_all(&current).unwrap();
             fs::create_dir_all(&replacement).unwrap();
             fs::write(current.join("version.txt"), "3.2.15").unwrap();
             fs::write(replacement.join("version.txt"), "3.2.16").unwrap();
 
-            let mut swap_fs = CrashInjectSwapFs {
+            let mut swap_fs = FaultInjectSwapFs {
                 fail_at_step: fail_at,
                 steps: 0,
                 support_atomic_swap: true,
             };
-            let result = atomic_swap_forward(&mut swap_fs, &current, &replacement, &backup, || Ok(()));
+            let result = atomic_swap_forward(
+                &mut swap_fs,
+                &current,
+                &replacement,
+                &backup,
+                &staging_backup,
+                || Ok(()),
+            );
             let active = read_bundle_version(&current);
             if fail_at.is_some() {
                 assert!(result.is_err());
                 assert_eq!(active.as_deref(), Some("3.2.15"));
             } else {
-                assert!(result.is_ok());
+                assert_eq!(result, Ok(ForwardSwapOutcome::AtomicWithBackup));
                 assert_eq!(active.as_deref(), Some("3.2.16"));
                 assert_eq!(read_bundle_version(&backup).as_deref(), Some("3.2.15"));
             }
         }
 
-        // Atomic RENAME_SWAP rollback swap stopping at step 1 and complete.
+        // Rollback atomic swap: failure retains current; success exchanges atomically.
         for fail_at in [Some(1), None] {
             let root = tempfile::tempdir().unwrap();
             let current = root.path().join("Avibe.app");
@@ -773,12 +770,12 @@ mod tests {
             fs::write(current.join("version.txt"), "3.2.16").unwrap();
             fs::write(backup.join("version.txt"), "3.2.15").unwrap();
 
-            let mut swap_fs = CrashInjectSwapFs {
+            let mut swap_fs = FaultInjectSwapFs {
                 fail_at_step: fail_at,
                 steps: 0,
                 support_atomic_swap: true,
             };
-            let result = swap_bundle_pair(&mut swap_fs, &current, &backup);
+            let result = swap_fs.atomic_swap(&current, &backup);
             let active = read_bundle_version(&current);
             if fail_at.is_some() {
                 assert!(result.is_err());
@@ -790,59 +787,41 @@ mod tests {
             }
         }
 
-        // ENOTSUP 3-step fallback forward swap stopping at every step (4, 5, 6, 7, complete).
-        for fail_at in [Some(4), Some(5), Some(6), Some(7), None] {
+        // Volume without RENAME_SWAP keeps 2-rename update and produces no rollback backup.
+        for fail_at in [Some(4), Some(5), Some(6), None] {
             let root = tempfile::tempdir().unwrap();
             let current = root.path().join("Avibe.app");
-            let replacement = root.path().join(".avibe-update-test/Avibe.app");
+            let staging = root.path().join(".avibe-update-test");
+            let replacement = staging.join("Avibe.app");
+            let staging_backup = staging.join("previous.app");
             let backup = root.path().join(MACOS_ROLLBACK_BACKUP_NAME);
             fs::create_dir_all(&current).unwrap();
             fs::create_dir_all(&replacement).unwrap();
             fs::write(current.join("version.txt"), "3.2.15").unwrap();
             fs::write(replacement.join("version.txt"), "3.2.16").unwrap();
 
-            let mut swap_fs = CrashInjectSwapFs {
+            let mut swap_fs = FaultInjectSwapFs {
                 fail_at_step: fail_at,
                 steps: 0,
                 support_atomic_swap: false,
             };
-            let result = atomic_swap_forward(&mut swap_fs, &current, &replacement, &backup, || Ok(()));
+            let result = atomic_swap_forward(
+                &mut swap_fs,
+                &current,
+                &replacement,
+                &backup,
+                &staging_backup,
+                || Ok(()),
+            );
             let active = read_bundle_version(&current);
             if fail_at.is_some() {
-                assert!(
-                    result.is_err(),
-                    "fallback failure at step {fail_at:?} must report error"
-                );
-                assert_eq!(
-                    active.as_deref(),
-                    Some("3.2.15"),
-                    "fallback failure at step {fail_at:?} must keep/restore old app"
-                );
+                assert!(result.is_err());
+                assert_eq!(active.as_deref(), Some("3.2.15"));
             } else {
-                assert!(result.is_ok());
+                assert_eq!(result, Ok(ForwardSwapOutcome::FallbackWithoutBackup));
                 assert_eq!(active.as_deref(), Some("3.2.16"));
-                assert_eq!(read_bundle_version(&backup).as_deref(), Some("3.2.15"));
+                assert!(!backup.exists());
             }
-        }
-
-        // ENOTSUP 3-step fallback rollback swap stopping at every step (2, 3, 4, 5, complete).
-        for fail_at in [Some(2), Some(3), Some(4), Some(5), None] {
-            let root = tempfile::tempdir().unwrap();
-            let current = root.path().join("Avibe.app");
-            let backup = root.path().join(MACOS_ROLLBACK_BACKUP_NAME);
-            fs::create_dir_all(&current).unwrap();
-            fs::create_dir_all(&backup).unwrap();
-            fs::write(current.join("version.txt"), "3.2.16").unwrap();
-            fs::write(backup.join("version.txt"), "3.2.15").unwrap();
-
-            let mut swap_fs = CrashInjectSwapFs {
-                fail_at_step: fail_at,
-                steps: 0,
-                support_atomic_swap: false,
-            };
-            let _ = swap_bundle_pair(&mut swap_fs, &current, &backup);
-            let active = read_bundle_version(&current);
-            assert!(matches!(active.as_deref(), Some("3.2.15") | Some("3.2.16")));
         }
     }
 
@@ -855,14 +834,8 @@ mod tests {
         fs::create_dir_all(&backup).unwrap();
 
         let store = UpdateRollbackStore::new(root.path().join(UPDATE_ROLLBACK_FILE));
-        let swapping = UpdateRollbackRecord::pending(
-            "3.2.15",
-            "3.2.16",
-            backup.clone(),
-            Some("rt-old".into()),
-            SystemTime::now(),
-        )
-        .transition(UpdateRollbackState::Swapping, SystemTime::now());
+        let swapping = UpdateRollbackRecord::pending("3.2.15", "3.2.16", Some("rt-old".into()), SystemTime::now())
+            .transition(UpdateRollbackState::Swapping, SystemTime::now());
         store.write(&swapping).unwrap();
 
         let ops = FakeRollbackOps::default();

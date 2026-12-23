@@ -16,7 +16,15 @@ fn current_macos_bundle() -> Result<PathBuf, String> {
 }
 
 #[cfg(target_os = "macos")]
-fn verify_macos_bundle(bundle: &Path, version: &str) -> Result<(), String> {
+const MACOS_ROLLBACK_CODESIGN_REQUIREMENT: &str = concat!(
+    "=anchor apple generic and identifier \"bot.avibe.desktop\"",
+    " and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */",
+    " and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */",
+    " and certificate leaf[subject.OU] = \"68B2SQ6YK3\"",
+);
+
+#[cfg(target_os = "macos")]
+fn verify_macos_bundle(bundle: &Path, version: &str, requirement: Option<&str>) -> Result<(), String> {
     use std::process::Command;
     let meta = std::fs::symlink_metadata(bundle).map_err(|e| e.to_string())?;
     if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
@@ -39,13 +47,12 @@ fn verify_macos_bundle(bundle: &Path, version: &str) -> Result<(), String> {
     if !runs_on_this_mac(&bundle.join("Contents/MacOS/avibe-desktop")).map_err(|e| e.to_string())? {
         return Err("replacement architecture mismatch".into());
     }
-    if !Command::new("/usr/bin/codesign")
-        .args(["--verify", "--deep", "--strict"])
-        .arg(bundle)
-        .status()
-        .map_err(|e| e.to_string())?
-        .success()
-    {
+    let mut codesign = Command::new("/usr/bin/codesign");
+    codesign.args(["--verify", "--deep", "--strict"]);
+    if let Some(req) = requirement {
+        codesign.args(["-R", req]);
+    }
+    if !codesign.arg(bundle).status().map_err(|e| e.to_string())?.success() {
         return Err("replacement app seal is invalid".into());
     }
     Ok(())
@@ -92,7 +99,7 @@ pub fn install_with_before_exit(
     before_exit: impl FnOnce(),
 ) -> Result<(), String> {
     use avibe_runtime_host::update_rollback::{
-        atomic_swap_forward, UpdateRollbackRecord, UpdateRollbackStore, MACOS_ROLLBACK_BACKUP_NAME,
+        atomic_swap_forward, ForwardSwapOutcome, UpdateRollbackRecord, UpdateRollbackStore, MACOS_ROLLBACK_BACKUP_NAME,
         UPDATE_ROLLBACK_FILE,
     };
     use std::{io::Cursor, time::SystemTime};
@@ -108,36 +115,47 @@ pub fn install_with_before_exit(
     let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(Cursor::new(bytes)));
     archive.unpack(staging.path()).map_err(|e| e.to_string())?;
     let replacement = staging.path().join("Avibe.app");
-    verify_macos_bundle(&replacement, version)?;
+    verify_macos_bundle(&replacement, version, None)?;
     // Keep the previous app beside the new one until the new version reaches Ready.
     let backup = parent.join(MACOS_ROLLBACK_BACKUP_NAME);
+    let staging_backup = staging.path().join("previous.app");
     let mut persisted_store = None;
-    let swap = atomic_swap_forward(&mut MacOsSwapFs, &current, &replacement, &backup, || {
-        before_install()?;
-        let data_dir = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
-        let store = UpdateRollbackStore::new(data_dir.join(UPDATE_ROLLBACK_FILE));
-        let from_runtime_id = app.try_state::<super::Shell>().and_then(|s| s.host.owned_runtime_id());
-        let record = UpdateRollbackRecord::pending(
-            app.package_info().version.to_string(),
-            version,
-            backup.clone(),
-            from_runtime_id,
-            SystemTime::now(),
-        );
-        store
-            .write(&record)
-            .map_err(|e| format!("rollback state write failed: {e}"))?;
-        persisted_store = Some(store);
-        Ok(())
-    });
+    let swap = atomic_swap_forward(
+        &mut MacOsSwapFs,
+        &current,
+        &replacement,
+        &backup,
+        &staging_backup,
+        || {
+            before_install()?;
+            let data_dir = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
+            let store = UpdateRollbackStore::new(data_dir.join(UPDATE_ROLLBACK_FILE));
+            let from_runtime_id = app.try_state::<super::Shell>().and_then(|s| s.host.owned_runtime_id());
+            let record = UpdateRollbackRecord::pending(
+                app.package_info().version.to_string(),
+                version,
+                from_runtime_id,
+                SystemTime::now(),
+            );
+            store
+                .write(&record)
+                .map_err(|e| format!("rollback state write failed: {e}"))?;
+            persisted_store = Some(store);
+            Ok(())
+        },
+    );
     match swap {
-        Ok(()) => {
+        Ok(outcome) => {
+            if outcome == ForwardSwapOutcome::FallbackWithoutBackup {
+                let _ = persisted_store.map(|s| s.clear());
+            }
             before_exit();
             Ok(())
         }
         Err(error) => {
-            if let Some(store) = persisted_store {
-                let _ = store.clear();
+            let _ = persisted_store.map(|s| s.clear());
+            if staging_backup.exists() {
+                let _ = staging.keep();
             }
             Err(error)
         }
@@ -153,7 +171,7 @@ pub(crate) fn current_macos_app_parent() -> Option<PathBuf> {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn verify_macos_rollback_bundle(backup_path: &Path, expected_version: &str) -> bool {
-    verify_macos_bundle(backup_path, expected_version).is_ok()
+    verify_macos_bundle(backup_path, expected_version, Some(MACOS_ROLLBACK_CODESIGN_REQUIREMENT)).is_ok()
 }
 
 #[cfg(target_os = "macos")]
@@ -162,9 +180,12 @@ pub(crate) fn rollback_macos_and_restart(
     backup_path: &Path,
     expected_version: &str,
 ) -> Result<(), String> {
+    use avibe_runtime_host::update_rollback::SwapFs;
     let current = current_macos_bundle()?;
-    verify_macos_bundle(backup_path, expected_version)?;
-    avibe_runtime_host::update_rollback::swap_bundle_pair(&mut MacOsSwapFs, &current, backup_path)?;
+    verify_macos_bundle(backup_path, expected_version, Some(MACOS_ROLLBACK_CODESIGN_REQUIREMENT))?;
+    MacOsSwapFs
+        .atomic_swap(&current, backup_path)
+        .map_err(|e| format!("rollback swap failed: {e}"))?;
     super::restart_after_computer_use_shutdown(app.clone());
     Ok(())
 }
@@ -338,17 +359,18 @@ mod tests {
         let current = root.path().join("Avibe.app");
         let next = root.path().join("next.app");
         let backup = root.path().join("old.app");
+        let staging_backup = root.path().join("staging-previous.app");
         std::fs::write(&current, b"current runnable application").unwrap();
         std::fs::write(&next, b"new application").unwrap();
         let mut calls = 0;
         let mut fs = FallbackSwapFs(|a: &std::path::Path, b: &std::path::Path| {
             calls += 1;
-            if calls == 3 {
+            if calls == 4 {
                 return Err(std::io::Error::other("injected disk failure"));
             }
             std::fs::rename(a, b)
         });
-        let result = atomic_swap_forward(&mut fs, &current, &next, &backup, || Ok(()));
+        let result = atomic_swap_forward(&mut fs, &current, &next, &backup, &staging_backup, || Ok(()));
         assert!(result.is_err());
         assert_eq!(std::fs::read(&current).unwrap(), b"current runnable application");
     }
@@ -359,6 +381,7 @@ mod tests {
         let current = root.path().join("Avibe.app");
         let next = root.path().join("next.app");
         let backup = root.path().join("old.app");
+        let staging_backup = root.path().join("staging-previous.app");
         std::fs::write(&current, b"current runnable application").unwrap();
         std::fs::write(&next, b"new application").unwrap();
         for code in [
@@ -370,7 +393,9 @@ mod tests {
             let mut fs = FallbackSwapFs(|_: &std::path::Path, _: &std::path::Path| {
                 panic!("a denied handoff must not rename any application bytes")
             });
-            let result = atomic_swap_forward(&mut fs, &current, &next, &backup, || Err(code.to_owned()));
+            let result = atomic_swap_forward(&mut fs, &current, &next, &backup, &staging_backup, || {
+                Err(code.to_owned())
+            });
             assert_eq!(result, Err(code.to_owned()));
             assert_eq!(std::fs::read(&current).unwrap(), b"current runnable application");
             assert!(!backup.exists());
@@ -383,22 +408,19 @@ mod tests {
         let current = root.path().join("app");
         let next = root.path().join("next");
         let backup = root.path().join("backup");
+        let staging_backup = root.path().join("staging-previous");
         std::fs::write(&current, b"old").unwrap();
         std::fs::write(&next, b"new").unwrap();
         let mut fs = FallbackSwapFs(|a: &std::path::Path, b: &std::path::Path| {
-            if a == next || a == current {
+            if a == current || (a == next && b == backup) || (a == backup && b == next) {
                 std::fs::rename(a, b)
             } else {
                 Err(std::io::Error::other("disk unavailable"))
             }
         });
-        let result = atomic_swap_forward(&mut fs, &current, &next, &backup, || Ok(()));
+        let result = atomic_swap_forward(&mut fs, &current, &next, &backup, &staging_backup, || Ok(()));
         assert!(result.is_err());
-        assert_eq!(
-            std::fs::read(backup.with_file_name(avibe_runtime_host::update_rollback::MACOS_ROLLBACK_DISPLACED_NAME))
-                .unwrap(),
-            b"old"
-        );
+        assert_eq!(std::fs::read(&staging_backup).unwrap(), b"old");
     }
 
     const CPU_TYPE_I386: u32 = 7;
@@ -482,7 +504,9 @@ mod tests {
     fn macos_renamex_swap_exchanges_bundles_atomically_both_ways() {
         let root = tempfile::tempdir().unwrap();
         let current = root.path().join("Avibe.app");
-        let replacement = root.path().join(".avibe-update-real/Avibe.app");
+        let staging = root.path().join(".avibe-update-real");
+        let replacement = staging.join("Avibe.app");
+        let staging_backup = staging.join("previous.app");
         let backup = root
             .path()
             .join(avibe_runtime_host::update_rollback::MACOS_ROLLBACK_BACKUP_NAME);
@@ -491,12 +515,63 @@ mod tests {
         std::fs::write(current.join("version"), b"3.2.15").unwrap();
         std::fs::write(replacement.join("version"), b"3.2.16").unwrap();
 
-        atomic_swap_forward(&mut MacOsSwapFs, &current, &replacement, &backup, || Ok(())).unwrap();
+        assert_eq!(
+            atomic_swap_forward(
+                &mut MacOsSwapFs,
+                &current,
+                &replacement,
+                &backup,
+                &staging_backup,
+                || Ok(())
+            ),
+            Ok(avibe_runtime_host::update_rollback::ForwardSwapOutcome::AtomicWithBackup)
+        );
         assert_eq!(std::fs::read(current.join("version")).unwrap(), b"3.2.16");
         assert_eq!(std::fs::read(backup.join("version")).unwrap(), b"3.2.15");
 
-        avibe_runtime_host::update_rollback::swap_bundle_pair(&mut MacOsSwapFs, &current, &backup).unwrap();
+        MacOsSwapFs.atomic_swap(&current, &backup).unwrap();
         assert_eq!(std::fs::read(current.join("version")).unwrap(), b"3.2.15");
         assert_eq!(std::fs::read(backup.join("version")).unwrap(), b"3.2.16");
+    }
+
+    /// Finding 4 (red test e): an ad-hoc-signed bundle matching our bundle id,
+    /// version, and arch passes plain `codesign --verify` but is refused by the
+    /// rollback Developer ID `-R` requirement.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ad_hoc_signed_bundle_in_rollback_slot_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let bundle = root
+            .path()
+            .join(avibe_runtime_host::update_rollback::MACOS_ROLLBACK_BACKUP_NAME);
+        let macos = bundle.join("Contents/MacOS");
+        std::fs::create_dir_all(&macos).unwrap();
+        std::fs::copy(std::env::current_exe().unwrap(), macos.join("avibe-desktop")).unwrap();
+        std::fs::write(
+            bundle.join("Contents/Info.plist"),
+            concat!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+                "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n",
+                "<plist version=\"1.0\"><dict>\n",
+                "<key>CFBundleExecutable</key><string>avibe-desktop</string>\n",
+                "<key>CFBundleIdentifier</key><string>bot.avibe.desktop</string>\n",
+                "<key>CFBundleShortVersionString</key><string>3.2.15</string>\n",
+                "<key>CFBundleVersion</key><string>1</string>\n",
+                "<key>CFBundlePackageType</key><string>APPL</string>\n",
+                "</dict></plist>\n",
+            ),
+        )
+        .unwrap();
+        assert!(std::process::Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-"])
+            .arg(&bundle)
+            .status()
+            .unwrap()
+            .success());
+        assert!(verify_macos_bundle(&bundle, "3.2.15", None).is_ok());
+        assert!(
+            !verify_macos_rollback_bundle(&bundle, "3.2.15"),
+            "ad-hoc-signed bundle in rollback slot must be refused by Developer ID -R requirement"
+        );
     }
 }
