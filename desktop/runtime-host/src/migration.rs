@@ -3316,64 +3316,149 @@ fn read_running_service_command(avibe_home: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Parses the first argv token from `service.lock`'s `command` string:
-/// POSIX shell quoting (`shlex.join` on macOS/Unix) or Windows double-quoting.
-fn parse_first_command_arg(command: &str, is_windows: bool) -> Option<String> {
-    let trimmed = command.trim_start();
-    if trimmed.is_empty() {
-        return None;
+/// Parses argv tokens from `service.lock`'s `command` string:
+/// POSIX shell quoting (`shlex.join` on macOS/Unix) or Windows `list2cmdline`
+/// double-quoting. Returns `None` on empty input or unterminated quotes/escapes.
+fn parse_command_args(command: &str, is_windows: bool) -> Option<Vec<String>> {
+    let mut args = Vec::new();
+    let mut chars = command.chars().peekable();
+    while chars.peek().is_some_and(|c| c.is_ascii_whitespace()) {
+        chars.next();
     }
-    let mut out = String::new();
-    let mut chars = trimmed.chars().peekable();
+    chars.peek()?;
+
     if is_windows {
-        let mut in_quotes = false;
-        for c in chars.by_ref() {
-            match c {
-                '"' => in_quotes = !in_quotes,
-                c if !in_quotes && c.is_ascii_whitespace() => break,
-                c => out.push(c),
+        while chars.peek().is_some() {
+            let mut token = String::new();
+            let mut in_quotes = false;
+            while let Some(c) = chars.next() {
+                match c {
+                    '\\' => {
+                        let mut slashes = 1usize;
+                        while chars.peek() == Some(&'\\') {
+                            chars.next();
+                            slashes += 1;
+                        }
+                        if chars.peek() == Some(&'"') {
+                            for _ in 0..(slashes / 2) {
+                                token.push('\\');
+                            }
+                            if slashes % 2 == 1 {
+                                chars.next();
+                                token.push('"');
+                            } else {
+                                chars.next();
+                                in_quotes = !in_quotes;
+                            }
+                        } else {
+                            for _ in 0..slashes {
+                                token.push('\\');
+                            }
+                        }
+                    }
+                    '"' => in_quotes = !in_quotes,
+                    c if !in_quotes && c.is_ascii_whitespace() => break,
+                    c => token.push(c),
+                }
+            }
+            if in_quotes {
+                return None;
+            }
+            args.push(token);
+            while chars.peek().is_some_and(|c| c.is_ascii_whitespace()) {
+                chars.next();
             }
         }
-        return (!out.is_empty() && !in_quotes).then_some(out);
+        return (!args.is_empty()).then_some(args);
     }
-    let mut in_single = false;
-    let mut in_double = false;
-    while let Some(c) = chars.next() {
-        if in_single {
-            if c == '\'' {
-                in_single = false;
-            } else {
-                out.push(c);
-            }
-        } else if in_double {
-            if c == '"' {
-                in_double = false;
-            } else if c == '\\' {
-                match chars.peek().copied() {
-                    Some(esc @ ('"' | '\\' | '$' | '`')) => {
-                        chars.next();
-                        out.push(esc);
+
+    while chars.peek().is_some() {
+        let mut token = String::new();
+        let mut in_single = false;
+        let mut in_double = false;
+        while let Some(c) = chars.next() {
+            if in_single {
+                if c == '\'' {
+                    in_single = false;
+                } else {
+                    token.push(c);
+                }
+            } else if in_double {
+                if c == '"' {
+                    in_double = false;
+                } else if c == '\\' {
+                    match chars.peek().copied() {
+                        Some(esc @ ('"' | '\\' | '$' | '`')) => {
+                            chars.next();
+                            token.push(esc);
+                        }
+                        _ => token.push('\\'),
                     }
-                    _ => out.push('\\'),
+                } else {
+                    token.push(c);
                 }
             } else {
-                out.push(c);
-            }
-        } else {
-            match c {
-                '\'' => in_single = true,
-                '"' => in_double = true,
-                '\\' => {
-                    if let Some(esc) = chars.next() {
-                        out.push(esc);
+                match c {
+                    '\'' => in_single = true,
+                    '"' => in_double = true,
+                    '\\' => {
+                        let esc = chars.next()?;
+                        token.push(esc);
                     }
+                    c if c.is_ascii_whitespace() => break,
+                    c => token.push(c),
                 }
-                c if c.is_ascii_whitespace() => break,
-                c => out.push(c),
             }
         }
+        if in_single || in_double {
+            return None;
+        }
+        args.push(token);
+        while chars.peek().is_some_and(|c| c.is_ascii_whitespace()) {
+            chars.next();
+        }
     }
-    (!out.is_empty() && !in_single && !in_double).then_some(out)
+    (!args.is_empty()).then_some(args)
+}
+
+/// Extracts the script entrypoint path argument from Python argv (`args[1..]`),
+/// mirroring `vibe/runtime.py:_service_entry_arg_from_argv`. Returns `None` for
+/// `-m`/`-c` invocations or when no script path is present.
+fn extract_service_entry_arg(args: &[String]) -> Option<&str> {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "-c" || arg == "-m" {
+            return None;
+        }
+        if arg == "--" {
+            return args.get(i + 1).map(String::as_str).filter(|s| !s.is_empty());
+        }
+        if matches!(arg, "-W" | "-X" | "--check-hash-based-pycs") {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return (!arg.is_empty()).then_some(arg);
+    }
+    None
+}
+
+fn is_service_main_entry(path: &Path, is_windows: bool) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let Some(parent) = path.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if is_windows {
+        name.eq_ignore_ascii_case("service_main.py") && parent.eq_ignore_ascii_case("vibe")
+    } else {
+        name == "service_main.py" && parent == "vibe"
+    }
 }
 
 fn path_starts_with_dir(exe: &Path, dir: &Path, is_windows: bool) -> bool {
@@ -3516,32 +3601,73 @@ pub fn discover_verified_takeover_launcher(
     // back to the old backup if the running service belongs elsewhere (checkout,
     // external venv, pip install, or Desktop private runtime).
     let candidate = if let Some(cmd) = running_service_command.filter(|c| !c.trim().is_empty()) {
-        let exe_raw =
-            parse_first_command_arg(cmd, ctx.is_windows).ok_or(LauncherVerificationError::LauncherUnverified)?;
-        let exe_path = PathBuf::from(&exe_raw);
+        let argv = parse_command_args(cmd, ctx.is_windows).ok_or(LauncherVerificationError::LauncherUnverified)?;
+        let exe_path = PathBuf::from(&argv[0]);
         let canonical_exe = fs::canonicalize(&exe_path).unwrap_or_else(|_| exe_path.clone());
+        let entry_path = extract_service_entry_arg(&argv[1..]).map(PathBuf::from);
+        let canonical_entry = entry_path
+            .as_deref()
+            .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+
         if is_source_checkout_path(&exe_path)
             || is_source_checkout_path(&canonical_exe)
             || venv_is_editable_avibe_checkout(&exe_path)
+            || entry_path.as_deref().is_some_and(is_source_checkout_path)
+            || canonical_entry.as_deref().is_some_and(is_source_checkout_path)
         {
             return Err(LauncherVerificationError::SourceCheckout);
         }
         if is_inside_desktop_private_runtime(&exe_path, &ctx.private_install_root)
             || is_inside_desktop_private_runtime(&canonical_exe, &ctx.private_install_root)
+            || entry_path
+                .as_deref()
+                .is_some_and(|p| is_inside_desktop_private_runtime(p, &ctx.private_install_root))
+            || canonical_entry
+                .as_deref()
+                .is_some_and(|p| is_inside_desktop_private_runtime(p, &ctx.private_install_root))
         {
             return Err(LauncherVerificationError::LauncherUnverified);
         }
-        let matches: Vec<_> = valid_generations
+
+        let exe_matches: Vec<_> = valid_generations
             .iter()
             .filter(|g| {
                 path_starts_with_dir(&exe_path, &g.dir, ctx.is_windows)
                     || path_starts_with_dir(&canonical_exe, &g.dir, ctx.is_windows)
             })
             .collect();
-        if matches.len() != 1 {
-            return Err(LauncherVerificationError::LauncherUnverified);
-        }
-        matches[0].bin_dir.join(exe_name)
+        // On macOS, Framework Python (`bin/python3`) re-execs to
+        // `.../Python.app/Contents/MacOS/Python`, so `argv[0]` is outside
+        // `install-generations/` while `argv[1]` is `<gen>/<env>/.../vibe/service_main.py`.
+        // Verify the script entrypoint whenever present (and reject any
+        // mixed-generation or external-script mismatch).
+        let matched = if let Some(ref ep) = entry_path {
+            if !is_service_main_entry(ep, ctx.is_windows) {
+                return Err(LauncherVerificationError::LauncherUnverified);
+            }
+            let entry_matches: Vec<_> = valid_generations
+                .iter()
+                .filter(|g| {
+                    path_starts_with_dir(ep, &g.env_dir, ctx.is_windows)
+                        || canonical_entry
+                            .as_deref()
+                            .is_some_and(|ce| path_starts_with_dir(ce, &g.env_dir, ctx.is_windows))
+                })
+                .collect();
+            if entry_matches.len() != 1 {
+                return Err(LauncherVerificationError::LauncherUnverified);
+            }
+            if !exe_matches.is_empty() && (exe_matches.len() != 1 || exe_matches[0].dir != entry_matches[0].dir) {
+                return Err(LauncherVerificationError::LauncherUnverified);
+            }
+            entry_matches[0]
+        } else {
+            if exe_matches.len() != 1 {
+                return Err(LauncherVerificationError::LauncherUnverified);
+            }
+            exe_matches[0]
+        };
+        matched.bin_dir.join(exe_name)
     } else {
         record
             .launcher_backup_path
@@ -7751,6 +7877,46 @@ mod tests {
             })
         );
 
+        // macOS Framework Python (`Python.app/Contents/MacOS/Python`) puts the
+        // generation path in `argv[1]` (`.../vibe/service_main.py`) instead of `argv[0]`.
+        let framework_gen_cmd = format!(
+            "/Library/Frameworks/Python.framework/Versions/3.12/Resources/Python.app/Contents/MacOS/Python {}/tools/avibe-os/lib/python3.12/site-packages/vibe/service_main.py",
+            canonical_gen_dir.display()
+        );
+        assert_eq!(
+            discover_verified_takeover_launcher(&ctx, Some(&record), Some(&framework_gen_cmd)),
+            Ok(ResolvedTakeoverLauncher::KeepInstalledTrampoline {
+                script_launcher: canonical_gen_vibe.clone(),
+                trampoline_path: stable_vibe.clone(),
+            })
+        );
+        // Framework Python running a source checkout `main.py` or checkout `.venv`
+        // `service_main.py` must be rejected as SourceCheckout.
+        let framework_checkout_cmd = format!(
+            "/Library/Frameworks/Python.framework/Versions/3.12/Resources/Python.app/Contents/MacOS/Python '{}/main.py'",
+            checkout.display()
+        );
+        assert_eq!(
+            discover_verified_takeover_launcher(&ctx, Some(&record), Some(&framework_checkout_cmd)),
+            Err(LauncherVerificationError::SourceCheckout)
+        );
+        // Generation interpreter running an external script (outside `g.env_dir`)
+        // or Framework Python running Desktop's private runtime must fail closed.
+        let mixed_script_cmd = format!(
+            "{}/tools/avibe-os/bin/python3 '{}/other venv/lib/python3.12/site-packages/vibe/service_main.py'",
+            canonical_gen_dir.display(),
+            root.path().display()
+        );
+        assert_eq!(
+            discover_verified_takeover_launcher(&ctx, Some(&record), Some(&mixed_script_cmd)),
+            Err(LauncherVerificationError::LauncherUnverified)
+        );
+        let framework_private_cmd = "/Library/Frameworks/Python.framework/Versions/3.12/Resources/Python.app/Contents/MacOS/Python '/Users/alice/Library/Application Support/bot.avibe.desktop/runtime/trees.noindex/3.2.15/abc/python/lib/python3.12/site-packages/vibe/service_main.py'";
+        assert_eq!(
+            discover_verified_takeover_launcher(&ctx, Some(&record), Some(framework_private_cmd)),
+            Err(LauncherVerificationError::LauncherUnverified)
+        );
+
         // Windows `\\?\` verbatim canonical prefix and BOM-prefixed absolute generation marker.
         assert!(path_starts_with_dir(
             Path::new(r"C:\Users\My User\.avibe\runtime\install-generations\gen1\tools\avibe-os\Scripts\python.exe"),
@@ -7758,8 +7924,14 @@ mod tests {
             true,
         ));
         assert_eq!(
-            parse_first_command_arg(r#""C:\Users\My User\.avibe\python.exe" -m vibe"#, true).as_deref(),
-            Some(r"C:\Users\My User\.avibe\python.exe")
+            parse_command_args(
+                r#""C:\Users\My User\.avibe\python.exe" "C:\Users\My User\.avibe\vibe\service_main.py""#,
+                true
+            ),
+            Some(vec![
+                r"C:\Users\My User\.avibe\python.exe".to_owned(),
+                r"C:\Users\My User\.avibe\vibe\service_main.py".to_owned(),
+            ])
         );
         let win_backup = root.path().join("win-backup");
         fs::create_dir_all(&win_backup).unwrap();
