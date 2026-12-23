@@ -122,7 +122,9 @@ export function UnreadCount({ value }: { value: number }) {
 }
 
 /** The state of a topic, at the lower right of its face, as the partners' strip marks a running Turn:
- *  mint and pulsing while one runs, red and still when the last one failed. Idle shows nothing. */
+ *  mint and pulsing while one runs, red and still when the last one failed. Idle shows nothing.
+ *  Failed means what the red dot on today's Session row means, and goes when that one goes. It is no
+ *  count and no unread, so a closed Project does not carry it. */
 function StateMark({ state, small }: { state: 'running' | 'failed'; small?: boolean }) {
   const dot = small ? 'size-1.5' : 'size-2';
   return (

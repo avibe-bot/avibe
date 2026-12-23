@@ -10,8 +10,9 @@
 // opened (the partner's face before its title, the partner's name on its rows, a composer without a
 // model, no Show Page) and its Inbox card (the partner's face with the topic's title).
 // Status: `approved` is what the owner held on his phone and said yes to, with the unread rule he asked
-// for. Three frames stay `proposed`: the new topic (its header without actions follows from the build, he
-// has not seen it), the failed mark on a face, and dragging (a later step).
+// for; the failed mark on a face (phone-small-project) is Product's yes, inside what he decided. Two frames
+// stay `proposed` until they are built: the new topic (its header without actions follows from the build,
+// he has not seen it) and dragging (a later step).
 // The same frames read in English with `--lang en`; the English words are a draft.
 import type { ReactNode } from 'react';
 
@@ -424,7 +425,7 @@ const designFrames = frames([
   phone('phone', '手机 · 工作台 · 一个列表：不在项目里的话题，然后是项目', 1180, {}),
   phone('phone-first-day', '手机 · 第一天：原有的对话都在项目里，根上什么都没有', 844, { firstDay: true }),
   phone('phone-project-open', '手机 · 同一个项目打开：项目不带数字，数字在话题上；最新 8 个，然后「全部」', 1180, { firstDay: true, open: AVIBE }),
-  { ...phone('phone-small-project', '手机 · 小项目打开：没有「全部」那一行；失败的对话在脸上留一个不动的红点', 1080, { firstDay: true, open: ['proj_chainbot'] }), status: 'proposed' },
+  phone('phone-small-project', '手机 · 小项目打开：没有「全部」那一行；失败的对话在脸上留一个不动的红点', 1080, { firstDay: true, open: ['proj_chainbot'] }),
   phone('phone-unread-closed', '手机 · 未读很多的一天：合着的项目带总数，下面什么都没有；看不见的在「全部」那一行', 1180, { unread: busy, older: busyOlder }),
   phone('phone-unread-open', '手机 · 同一天，项目打开：数字在话题上，其余的在「全部 48 个」那一行', 1180, { firstDay: true, open: AVIBE, unread: busy, older: busyOlder }),
   {
