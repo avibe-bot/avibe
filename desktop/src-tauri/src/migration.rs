@@ -204,6 +204,7 @@ pub(crate) async fn recover_pending_journal_for_current_home(app: &AppHandle) ->
 enum StartAtLoginHandoffOutcome {
     Enabled,
     Refused,
+    ClearFailed,
     SkippedEphemeralPath,
 }
 
@@ -212,17 +213,30 @@ impl StartAtLoginHandoffOutcome {
         match self {
             Self::Enabled => "enabled",
             Self::Refused => "refused",
+            Self::ClearFailed => "clear_failed",
             Self::SkippedEphemeralPath => "skipped_ephemeral_path",
         }
     }
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn is_ephemeral_macos_app_path(path: &Path) -> bool {
-    path.starts_with("/Volumes")
+fn is_ephemeral_macos_app_path(path: &Path, read_only_mount: Option<bool>) -> bool {
+    read_only_mount != Some(false)
         || path
             .components()
             .any(|component| component == std::path::Component::Normal(std::ffi::OsStr::new("AppTranslocation")))
+}
+
+#[cfg(target_os = "macos")]
+fn path_mount_is_read_only(path: &Path) -> Option<bool> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut buf = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+    if unsafe { libc::statfs(c_path.as_ptr(), buf.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let buf = unsafe { buf.assume_init() };
+    Some((buf.f_flags & (libc::MNT_RDONLY as u32)) != 0)
 }
 
 fn running_from_ephemeral_macos_path() -> bool {
@@ -232,7 +246,8 @@ fn running_from_ephemeral_macos_path() -> bool {
             return true;
         };
         let resolved = std::fs::canonicalize(&exe).unwrap_or_else(|_| exe.clone());
-        is_ephemeral_macos_app_path(&exe) || is_ephemeral_macos_app_path(&resolved)
+        let read_only = path_mount_is_read_only(&resolved);
+        is_ephemeral_macos_app_path(&exe, read_only) || is_ephemeral_macos_app_path(&resolved, read_only)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -242,6 +257,8 @@ fn running_from_ephemeral_macos_path() -> bool {
 
 /// Completes the one-shot Desktop Start at Login handoff for `home` iff `home`
 /// finished take-over with script autostart on and has not yet settled this step.
+/// Clears the mark first and enables Start at Login only if the clear succeeded,
+/// failing closed rather than risking an unclearable mark overruling later manual Off.
 fn reconcile_pending_desktop_autostart(
     store: &MigrationStore,
     home: &Path,
@@ -254,19 +271,37 @@ fn reconcile_pending_desktop_autostart(
     }
     let (outcome, cleared) = if ephemeral_path {
         (StartAtLoginHandoffOutcome::SkippedEphemeralPath, false)
+    } else if !store.clear_desktop_autostart_pending(home) {
+        (StartAtLoginHandoffOutcome::ClearFailed, false)
+    } else if enable_login() {
+        (StartAtLoginHandoffOutcome::Enabled, true)
     } else {
-        let outcome = if enable_login() {
-            StartAtLoginHandoffOutcome::Enabled
-        } else {
-            StartAtLoginHandoffOutcome::Refused
-        };
-        (outcome, store.clear_desktop_autostart_pending(home))
+        (StartAtLoginHandoffOutcome::Refused, true)
     };
     diagnostics.record(
         "migration.start_at_login",
         &[("outcome", outcome.as_code().into()), ("cleared", cleared.to_string())],
     );
     Some(outcome)
+}
+
+fn clear_pending_desktop_autostart_if_waiting(store: &MigrationStore, home: &Path) -> bool {
+    if !store.has_pending_desktop_autostart(home) {
+        return false;
+    }
+    store.clear_desktop_autostart_pending(home)
+}
+
+/// Settles any waiting take-over Start at Login mark when the user clicks the
+/// tray toggle, so a later launch from an installed path never overrules their
+/// manual choice. Read-only when no mark is waiting.
+pub(crate) fn clear_pending_desktop_autostart_for_current_home(app: &AppHandle) {
+    let Some(home) = current_avibe_home() else {
+        return;
+    };
+    if let Some(controller) = app.try_state::<MigrationController>() {
+        let _ = clear_pending_desktop_autostart_if_waiting(&controller.store, &home);
+    }
 }
 
 fn complete_pending_desktop_autostart(app: &AppHandle, home: &Path) {
@@ -1053,34 +1088,51 @@ mod tests {
 
         let log_text = std::fs::read_to_string(&log_path).expect("bootstrap log");
         assert!(log_text.contains("migration.start_at_login"));
-        assert!(log_text.contains("outcome=enabled"));
+        assert!(log_text.contains("outcome=\"enabled\""));
     }
 
     #[test]
-    fn desktop_autostart_handoff_records_os_refusal_and_defers_ephemeral_macos_paths() {
+    fn desktop_autostart_handoff_records_os_refusal_defers_ephemeral_paths_and_fails_closed() {
         let dir = tempfile::tempdir().expect("tempdir");
         let home_refused = dir.path().join("home-refused");
         let home_dmg = dir.path().join("home-dmg");
-        std::fs::create_dir_all(&home_refused).expect("home_refused");
-        std::fs::create_dir_all(&home_dmg).expect("home_dmg");
+        let home_manual = dir.path().join("home-manual");
+        let home_fresh = dir.path().join("home-fresh");
+        for h in [&home_refused, &home_dmg, &home_manual, &home_fresh] {
+            std::fs::create_dir_all(h).expect("home dir");
+        }
         let store = MigrationStore::new(dir.path().join("desktop-migration.json"));
         let log_path = dir.path().join("bootstrap.log");
         let log = avibe_runtime_host::BootstrapLog::at(log_path.clone());
         let launcher = dir.path().join("vibe");
 
-        // Ephemeral DMG / AppTranslocation path guard.
-        assert!(is_ephemeral_macos_app_path(Path::new(
-            "/Volumes/Avibe/Avibe.app/Contents/MacOS/avibe-desktop"
-        )));
-        assert!(is_ephemeral_macos_app_path(Path::new(
-            "/private/var/folders/ab/cd/T/AppTranslocation/1234/d/Avibe.app/Contents/MacOS/avibe-desktop"
-        )));
-        assert!(!is_ephemeral_macos_app_path(Path::new(
-            "/Applications/Avibe.app/Contents/MacOS/avibe-desktop"
-        )));
-        assert!(!is_ephemeral_macos_app_path(Path::new(
-            "/Users/alice/Applications/Avibe.app/Contents/MacOS/avibe-desktop"
-        )));
+        // F4: read-only DMG mount, failed statfs, and AppTranslocation are ephemeral;
+        // writable /Applications and writable external /Volumes/<disk>/Applications are installed.
+        assert!(is_ephemeral_macos_app_path(
+            Path::new("/Volumes/Avibe/Avibe.app/Contents/MacOS/avibe-desktop"),
+            Some(true),
+        ));
+        assert!(is_ephemeral_macos_app_path(
+            Path::new("/Applications/Avibe.app/Contents/MacOS/avibe-desktop"),
+            None,
+        ));
+        assert!(is_ephemeral_macos_app_path(
+            Path::new("/private/var/folders/ab/cd/T/AppTranslocation/1234/d/Avibe.app/Contents/MacOS/avibe-desktop"),
+            Some(false),
+        ));
+        assert!(!is_ephemeral_macos_app_path(
+            Path::new("/Applications/Avibe.app/Contents/MacOS/avibe-desktop"),
+            Some(false),
+        ));
+        assert!(!is_ephemeral_macos_app_path(
+            Path::new("/Volumes/SSD/Applications/Avibe.app/Contents/MacOS/avibe-desktop"),
+            Some(false),
+        ));
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(path_mount_is_read_only(dir.path()), Some(false));
+            assert_eq!(path_mount_is_read_only(&dir.path().join("missing-path")), None);
+        }
 
         // Running from a DMG/translocated path skips without writing a dead plist and
         // preserves pending so launching from /Applications enables it once.
@@ -1105,8 +1157,27 @@ mod tests {
         assert_eq!(dmg_calls.load(Ordering::SeqCst), 1);
         assert!(!store.has_pending_desktop_autostart(&home_dmg));
 
+        // F3: a manual tray toggle while a mark is waiting settles the mark so a later
+        // launch from /Applications does not overrule the user's choice.
+        assert!(store.record_completed(&home_manual, launcher.clone(), None, true));
+        assert!(clear_pending_desktop_autostart_if_waiting(&store, &home_manual));
+        assert!(!store.has_pending_desktop_autostart(&home_manual));
+        let manual_calls = AtomicUsize::new(0);
+        assert_eq!(
+            reconcile_pending_desktop_autostart(&store, &home_manual, &log, false, || {
+                manual_calls.fetch_add(1, Ordering::SeqCst);
+                true
+            }),
+            None
+        );
+        assert_eq!(manual_calls.load(Ordering::SeqCst), 0);
+        let fresh_store_path = dir.path().join("fresh-store.json");
+        let fresh_store = MigrationStore::new(fresh_store_path.clone());
+        assert!(!clear_pending_desktop_autostart_if_waiting(&fresh_store, &home_fresh));
+        assert!(!fresh_store_path.exists());
+
         // OS refusal keeps take-over completed, clears pending so it never loops, and logs refusal.
-        assert!(store.record_completed(&home_refused, launcher, None, true));
+        assert!(store.record_completed(&home_refused, launcher.clone(), None, true));
         assert_eq!(
             reconcile_pending_desktop_autostart(&store, &home_refused, &log, false, || false),
             Some(StartAtLoginHandoffOutcome::Refused)
@@ -1114,8 +1185,45 @@ mod tests {
         assert!(!store.has_pending_desktop_autostart(&home_refused));
         assert!(store.load_for_home(&home_refused).unwrap().migrated_at.is_some());
 
+        // F2: if clearing the mark fails, Start at Login is NOT written (fails closed).
+        let locked_dir = dir.path().join("locked");
+        std::fs::create_dir_all(&locked_dir).expect("locked dir");
+        let locked_store_path = locked_dir.join("desktop-migration.json");
+        let locked_store = MigrationStore::new(locked_store_path.clone());
+        assert!(locked_store.record_completed(&home_refused, launcher, None, true));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o555)).expect("ro dir");
+        }
+        #[cfg(windows)]
+        {
+            let mut perms = std::fs::metadata(&locked_store_path).expect("meta").permissions();
+            perms.set_readonly(true);
+            std::fs::set_permissions(&locked_store_path, perms).expect("ro file");
+        }
+        let fail_clear_calls = AtomicUsize::new(0);
+        let clear_failed = reconcile_pending_desktop_autostart(&locked_store, &home_refused, &log, false, || {
+            fail_clear_calls.fetch_add(1, Ordering::SeqCst);
+            true
+        });
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o755)).expect("rw dir");
+        }
+        #[cfg(windows)]
+        {
+            let mut perms = std::fs::metadata(&locked_store_path).expect("meta").permissions();
+            perms.set_readonly(false);
+            std::fs::set_permissions(&locked_store_path, perms).expect("rw file");
+        }
+        assert_eq!(clear_failed, Some(StartAtLoginHandoffOutcome::ClearFailed));
+        assert_eq!(fail_clear_calls.load(Ordering::SeqCst), 0);
+
         let log_text = std::fs::read_to_string(&log_path).expect("bootstrap log");
-        assert!(log_text.contains("outcome=skipped_ephemeral_path"));
-        assert!(log_text.contains("outcome=refused"));
+        assert!(log_text.contains("outcome=\"skipped_ephemeral_path\""));
+        assert!(log_text.contains("outcome=\"refused\""));
+        assert!(log_text.contains("outcome=\"clear_failed\""));
     }
 }

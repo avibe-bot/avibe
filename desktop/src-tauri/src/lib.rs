@@ -1419,6 +1419,7 @@ fn stop_runtime(app: AppHandle, quit: bool) {
 }
 
 fn toggle_start_at_login(app: &AppHandle) {
+    migration::clear_pending_desktop_autostart_for_current_home(app);
     let requested = app
         .autolaunch()
         .is_enabled()

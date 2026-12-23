@@ -1532,12 +1532,38 @@ fn start_at_login_is_restored_through_the_toggle_write_policy() {
     // adapter, which hands the write, the read-back, the checkbox and the
     // optional failure message to the policy the unit tests exercise.
     assert!(body("toggle_start_at_login").contains("set_start_at_login(app, requested);"));
+    assert!(
+        body("toggle_start_at_login")
+            .contains("migration::clear_pending_desktop_autostart_for_current_home(app);")
+    );
     assert!(body("request_private_runtime_removal").contains("|| set_start_at_login(&restore_app, Ok(true)),"));
     assert!(body("set_start_at_login").contains("apply_start_at_login(app, requested, true)"));
     assert!(body("enable_start_at_login_for_takeover").contains("apply_start_at_login(app, Ok(true), false)"));
     let migration_source = shipping_source("src/migration.rs");
+    let migration_body = |name: &str| -> String {
+        migration_source
+            .split(&format!("fn {name}("))
+            .nth(1)
+            .unwrap_or_else(|| panic!("{name} exists"))
+            .split("\n}\n")
+            .next()
+            .expect("function body")
+            .to_owned()
+    };
     assert!(migration_source.contains("enable_start_at_login_for_takeover("));
     assert!(!migration_source.contains(".autolaunch()"));
+    assert_eq!(
+        migration_source.matches("complete_pending_desktop_autostart(").count(),
+        5,
+        "1 definition + 1 live take-over call + 3 non-unrecovered startup recovery exits"
+    );
+    assert!(migration_body("desktop_migration_start").contains("complete_pending_desktop_autostart(&app, home);"));
+    assert_eq!(
+        migration_body("run_pending_journal_recovery")
+            .matches("complete_pending_desktop_autostart(app, home);")
+            .count(),
+        3
+    );
     let adapter = body("apply_start_at_login");
     for required in [
         "settle_start_at_login(",
