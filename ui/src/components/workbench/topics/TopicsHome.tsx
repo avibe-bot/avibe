@@ -156,9 +156,8 @@ export function TopicsHome({
 
   const handleReorderProjects = useCallback(
     async (order: string[], expectedOrder: string[]) => {
-      hold.commitOwnAction();
       await reorderProjects(order, expectedOrder);
-      hold.commitOwnAction();
+      hold.commitOwnAction({ projectOrder: true });
     },
     [hold, reorderProjects],
   );
@@ -200,7 +199,10 @@ export function TopicsHome({
   const rootShownIds = rootRows.map((row) => row.id);
   const rootBeyondUnread = held.root.showAll ? unread.beyond(null, rootShownIds) : 0;
 
-  const projectsSkeleton = topicList.projects === null && !topicList.projectsError;
+  const rootPending = liveRoot.rows === null && !liveRoot.error;
+  const projectsSkeleton =
+    (topicList.projects === null && !topicList.projectsError) ||
+    (heldProjects.length === 0 && rootRows.length === 0 && rootPending && !topicList.projectsError);
   const projectsHandover = useSkeletonHandover(projectsSkeleton);
 
   const heldByProjectId = new Map(heldProjects.map((entry) => [entry.project.id, entry]));
@@ -239,8 +241,14 @@ export function TopicsHome({
     topicList.projects !== null &&
     heldProjects.length === 0 &&
     rootRows.length === 0 &&
+    liveRoot.rows !== null &&
+    !liveRoot.loading &&
     !topicList.projectsError &&
     !liveRoot.error;
+
+  const hasVisibleList = rootRows.length > 0 || heldProjects.length > 0;
+  const showProjectsError = Boolean(topicList.projectsError) && (heldProjects.length === 0 || !topicList.projectsLoaded);
+  const showRootError = liveRoot.error && rootRows.length === 0 && !topicList.projectsError;
 
   return (
     <TopicListHoldProvider controller={hold}>
@@ -249,7 +257,9 @@ export function TopicsHome({
 
         {projectsSkeleton && <MobileProjectCardsSkeleton rows={4} />}
 
-        {topicList.projectsError && (heldProjects.length === 0 || !topicList.projectsLoaded) && (
+        {/* Only show load-failed above when no list is drawn yet; over a cached list, place
+            retry below the rows so a failed refresh never shifts rows under a resting finger. */}
+        {showProjectsError && !hasVisibleList && (
           <button
             type="button"
             onClick={() => topicList.reload(null)}
@@ -260,7 +270,7 @@ export function TopicsHome({
           </button>
         )}
 
-        {liveRoot.error && rootRows.length === 0 && !topicList.projectsError && (
+        {showRootError && !hasVisibleList && (
           <button
             type="button"
             onClick={() => topicList.reload(null)}
@@ -277,7 +287,7 @@ export function TopicsHome({
           </div>
         )}
 
-        {(rootRows.length > 0 || heldProjects.length > 0) && (
+        {hasVisibleList && (
           <FlipList ids={motion.ids} group={motion.group} className="flex flex-col gap-2">
             {/* Root topics (in no Project): nothing is drawn on first day when there are none. */}
             {rootRows.length > 0 && (
@@ -346,6 +356,17 @@ export function TopicsHome({
               </SortableProjectList>
             )}
           </FlipList>
+        )}
+
+        {hasVisibleList && (showProjectsError || showRootError) && (
+          <button
+            type="button"
+            onClick={() => topicList.reload(null)}
+            className="flex items-center justify-center gap-2 rounded-xl border border-edge bg-surface px-4 py-4 text-[13px] text-muted shadow-elevation-0 transition hover:text-foreground"
+          >
+            <RotateCw className="size-3.5" />
+            {t('projects.loadFailed')}
+          </button>
         )}
 
         {showNewProject && canCreateProject && (

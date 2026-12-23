@@ -25,9 +25,23 @@ export type ScrollListenable = {
   removeEventListener?(type: 'scroll', listener: () => void): void;
 };
 
+/**
+ * Surgical own-action descriptor: re-places ONLY what the user acted on after the
+ * write settles, leaving every other waiting row and group undisturbed while held.
+ */
+export type OwnTopicAction =
+  | { topic: string }
+  | { project: string }
+  | { projectOrder: true };
+
+export type QueuedOwnAction = {
+  seq: number;
+  action: OwnTopicAction;
+};
+
 export interface HoldControllerSnapshot {
   held: boolean;
-  syncVersion: number;
+  actionSeq: number;
 }
 
 type HoldListener = {
@@ -43,6 +57,8 @@ export interface TopicListHoldController {
   isHeld(): boolean;
   getSnapshot(): HoldControllerSnapshot;
   subscribeSnapshot(listener: () => void): () => void;
+  /** Return own actions committed strictly after `afterSeq`, in order. */
+  getActionsSince(afterSeq: number): readonly QueuedOwnAction[];
   /** Places currently awaiting a user-triggered `loadMore` append so newly fetched rows appear immediately. */
   hasPendingExpand(place: TopicPlace): boolean;
   clearPendingExpand(place: TopicPlace): void;
@@ -50,8 +66,12 @@ export interface TopicListHoldController {
   subscribe(listener: HoldListener): () => void;
   /** Hold while an external surface (row menu, move sheet/popover) is open. */
   acquireExternalHold(): () => void;
-  /** Signal that the user performed their own action (move, pin, archive, reorder) so it is never held back. */
-  commitOwnAction(): void;
+  /**
+   * Signal that the user's own write has settled (move, pin, archive, create, reorder)
+   * so ONLY that item/order updates immediately while everything else stays held.
+   * Call ONLY AFTER the write completes (never before).
+   */
+  commitOwnAction(action: OwnTopicAction): void;
   /** Signal that the user triggered `loadMore` for a place so the next page appends immediately. */
   commitLoadMore(place: TopicPlace): void;
   /** DOM event props to attach to the list's interactive container. */
@@ -61,7 +81,7 @@ export interface TopicListHoldController {
   >;
   /** Attach a scroll listener to an external scroll container (e.g. AppShell's scroller). */
   attachScrollElement(element: ScrollListenable | null): () => void;
-  /** Attach window-level press-release listeners; replay-safe for React StrictMode. */
+  /** Attach window/document press-release & visibility listeners; replay-safe for React StrictMode. */
   attachWindowListeners(): () => void;
 }
 
@@ -74,15 +94,22 @@ function createTopicListHoldController(): TopicListHoldController {
   let activeTouch = false;
   let activeMouseButton = false;
   let externalHolds = 0;
-  let syncVersion = 0;
+  let actionSeq = 0;
+  let actions: QueuedOwnAction[] = [];
   let timer: ReturnType<typeof setTimeout> | null = null;
-  let snapshot: HoldControllerSnapshot = { held, syncVersion };
+  let snapshot: HoldControllerSnapshot = { held, actionSeq };
   const pendingExpand = new Set<string>();
   const listeners = new Set<HoldListener>();
   const snapshotListeners = new Set<() => void>();
+  const targetTouchCleanups = new Set<() => void>();
+
+  const clearTargetTouchListeners = () => {
+    for (const cleanup of targetTouchCleanups) cleanup();
+    targetTouchCleanups.clear();
+  };
 
   const emitSnapshot = () => {
-    snapshot = { held, syncVersion };
+    snapshot = { held, actionSeq };
     for (const listener of snapshotListeners) listener();
   };
 
@@ -93,9 +120,21 @@ function createTopicListHoldController(): TopicListHoldController {
     }
   };
 
+  const releaseNow = () => {
+    clearTimer();
+    clearTargetTouchListeners();
+    if (!held) return;
+    held = false;
+    pendingExpand.clear();
+    actions = [];
+    for (const listener of listeners) listener.onSync();
+    emitSnapshot();
+  };
+
   const engageHold = () => {
     if (!held) {
       held = true;
+      actions = [];
       for (const listener of listeners) listener.onFreeze();
       emitSnapshot();
     }
@@ -107,11 +146,7 @@ function createTopicListHoldController(): TopicListHoldController {
     timer = setTimeout(() => {
       timer = null;
       if (activeTouch || activeMouseButton || externalHolds > 0) return;
-      if (!held) return;
-      held = false;
-      pendingExpand.clear();
-      for (const listener of listeners) listener.onSync();
-      emitSnapshot();
+      releaseNow();
     }, HOLD_RELEASE_DELAY_MS);
   };
 
@@ -124,6 +159,7 @@ function createTopicListHoldController(): TopicListHoldController {
     if (kind === 'touch') {
       if (!activeTouch) return;
       activeTouch = false;
+      clearTargetTouchListeners();
     } else {
       if (!activeMouseButton) return;
       activeMouseButton = false;
@@ -143,9 +179,19 @@ function createTopicListHoldController(): TopicListHoldController {
       endPress('touch');
     }
   };
+  const onVisibilityChange = () => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+      activeTouch = false;
+      activeMouseButton = false;
+      clearTargetTouchListeners();
+      if (externalHolds === 0) {
+        releaseNow();
+      }
+    }
+  };
   const invalidateOnAuthChange = () => {
     pendingExpand.clear();
-    syncVersion += 1;
+    actions = [];
     for (const listener of listeners) listener.onInvalidate();
     emitSnapshot();
   };
@@ -164,14 +210,21 @@ function createTopicListHoldController(): TopicListHoldController {
     window.addEventListener('touchcancel', onWindowTouchEnd, { passive: true });
     window.addEventListener(REMOTE_AUTH_REQUIRED_EVENT, invalidateOnAuthChange);
     window.addEventListener(REMOTE_AUTH_STATE_EVENT, onAuthStateEvent);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
     return () => {
       clearTimer();
+      clearTargetTouchListeners();
       window.removeEventListener('pointerup', onWindowPointerEnd);
       window.removeEventListener('pointercancel', onWindowPointerEnd);
       window.removeEventListener('touchend', onWindowTouchEnd);
       window.removeEventListener('touchcancel', onWindowTouchEnd);
       window.removeEventListener(REMOTE_AUTH_REQUIRED_EVENT, invalidateOnAuthChange);
       window.removeEventListener(REMOTE_AUTH_STATE_EVENT, onAuthStateEvent);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
     };
   };
 
@@ -188,10 +241,13 @@ function createTopicListHoldController(): TopicListHoldController {
     };
   };
 
-  const commitOwnAction = () => {
-    syncVersion += 1;
-    emitSnapshot();
+  const commitOwnAction = (action: OwnTopicAction) => {
     if (!held) return;
+    actionSeq += 1;
+    actions.push({ seq: actionSeq, action });
+    // Cap history to prevent unbounded growth across long holds.
+    if (actions.length > 64) actions = actions.slice(-64);
+    emitSnapshot();
     for (const listener of listeners) listener.onSync();
   };
 
@@ -200,8 +256,6 @@ function createTopicListHoldController(): TopicListHoldController {
     // that would admit a foreign row on the next hold.
     if (!held) return;
     pendingExpand.add(placeKey(place));
-    // Do NOT bump syncVersion: existing frozen rows above must keep their order
-    // while newly fetched rows append at the bottom.
     emitSnapshot();
   };
 
@@ -215,10 +269,32 @@ function createTopicListHoldController(): TopicListHoldController {
   };
 
   const bind: TopicListHoldController['bind'] = {
-    onTouchStart: () => {
+    onTouchStart: (event) => {
       activeTouch = true;
       clearTimer();
       engageHold();
+      // If the touched node unmounts while the finger is down (e.g. timestamp replaced
+      // by unread badge or skeleton replaced by rows), its touchend fires only on the
+      // detached target and never bubbles to window; listen directly on event.target too.
+      const target = event.target;
+      if (target && typeof (target as EventTarget).addEventListener === 'function') {
+        const el = target as EventTarget;
+        const onTargetEnd = (nativeEvent: Event) => {
+          const touches = (nativeEvent as TouchEvent).touches;
+          if ((touches?.length ?? 0) === 0) {
+            cleanup();
+            endPress('touch');
+          }
+        };
+        const cleanup = () => {
+          el.removeEventListener('touchend', onTargetEnd);
+          el.removeEventListener('touchcancel', onTargetEnd);
+          targetTouchCleanups.delete(cleanup);
+        };
+        el.addEventListener('touchend', onTargetEnd, { passive: true });
+        el.addEventListener('touchcancel', onTargetEnd, { passive: true });
+        targetTouchCleanups.add(cleanup);
+      }
     },
     onTouchMove: () => {
       pulseActivity();
@@ -234,7 +310,9 @@ function createTopicListHoldController(): TopicListHoldController {
       }
     },
     onPointerDown: (event) => {
-      if (event.pointerType === 'mouse') {
+      // Only primary mouse button holds activeMouseButton: a right-click context menu
+      // can swallow pointerup on some engines.
+      if (event.pointerType === 'mouse' && event.button === 0) {
         activeMouseButton = true;
         clearTimer();
         engageHold();
@@ -259,6 +337,7 @@ function createTopicListHoldController(): TopicListHoldController {
         snapshotListeners.delete(listener);
       };
     },
+    getActionsSince: (afterSeq) => actions.filter((entry) => entry.seq > afterSeq),
     hasPendingExpand: (place) => pendingExpand.has(placeKey(place)),
     clearPendingExpand: (place) => {
       pendingExpand.delete(placeKey(place));
@@ -337,12 +416,15 @@ export function useHoldTopicList(active: boolean): void {
   }, [active, controller]);
 }
 
-const noop = () => {};
+const noopCommit = (_action: OwnTopicAction) => {};
 
-/** Signal that the user performed their own action (move, pin, archive) so it takes effect immediately. */
-export function useCommitOwnTopicAction(): () => void {
+/**
+ * Signal that the user's own write settled (`{ topic }`, `{ project }`, or `{ projectOrder: true }`)
+ * so ONLY that item/order updates immediately while everything else stays held.
+ */
+export function useCommitOwnTopicAction(): (action: OwnTopicAction) => void {
   const controller = useContext(TopicListHoldContext);
-  return controller ? controller.commitOwnAction : noop;
+  return controller ? controller.commitOwnAction : noopCommit;
 }
 
 // ----- Held projection hooks (order + membership frozen while held; in-row content stays live) -----
@@ -399,6 +481,87 @@ function freezeRows(live: LiveTopicGroupSlice): FrozenRows {
   };
 }
 
+/**
+ * Surgically insert `targetId` into `frozenIds` at the position dictated by `liveIds`
+ * relative to the rows that remain frozen, without moving any other frozen row.
+ */
+function insertIdRelativeToLive(frozenIds: string[], targetId: string, liveIds: readonly string[]): void {
+  const liveIdx = liveIds.indexOf(targetId);
+  if (liveIdx < 0) return;
+  if (liveIdx === 0) {
+    frozenIds.unshift(targetId);
+    return;
+  }
+  const indexInFrozen = new Map(frozenIds.map((id, i) => [id, i]));
+  for (let j = liveIdx - 1; j >= 0; j -= 1) {
+    const predPos = indexInFrozen.get(liveIds[j]);
+    if (predPos !== undefined) {
+      frozenIds.splice(predPos + 1, 0, targetId);
+      return;
+    }
+  }
+  for (let j = liveIdx + 1; j < liveIds.length; j += 1) {
+    const succPos = indexInFrozen.get(liveIds[j]);
+    if (succPos !== undefined) {
+      frozenIds.splice(succPos, 0, targetId);
+      return;
+    }
+  }
+  frozenIds.splice(Math.min(liveIdx, frozenIds.length), 0, targetId);
+}
+
+/**
+ * Surgically re-place (or remove, if archived/moved out) a single topic id inside
+ * a frozen slice, leaving every other waiting row untouched.
+ */
+function applyTopicActionToFrozenRows(
+  frozen: FrozenRows,
+  live: LiveTopicGroupSlice,
+  topicId: string,
+): void {
+  if (frozen.ids === null) {
+    const liveRows = live.rows ?? [];
+    const liveIdx = liveRows.findIndex((row) => row.id === topicId);
+    if (liveIdx < 0 || (live.limit !== undefined && liveIdx >= live.limit)) return;
+    frozen.ids = [topicId];
+    frozen.rowCache.set(topicId, liveRows[liveIdx]);
+    frozen.total = live.total;
+    frozen.hasMore = live.hasMore;
+    frozen.showAll = live.showAll;
+    return;
+  }
+  const existingIdx = frozen.ids.indexOf(topicId);
+  const wasPresent = existingIdx >= 0;
+  if (wasPresent) {
+    frozen.ids.splice(existingIdx, 1);
+  }
+
+  const liveRows = live.rows ?? [];
+  const liveIdx = liveRows.findIndex((row) => row.id === topicId);
+  const withinLimit = liveIdx >= 0 && (live.limit === undefined || liveIdx < live.limit);
+
+  if (withinLimit) {
+    const liveRow = liveRows[liveIdx];
+    frozen.rowCache.set(topicId, liveRow);
+    insertIdRelativeToLive(
+      frozen.ids,
+      topicId,
+      liveRows.map((row) => row.id),
+    );
+    if (live.limit !== undefined && frozen.ids.length > live.limit) {
+      frozen.ids.length = live.limit;
+    }
+    frozen.total = live.total;
+    frozen.hasMore = live.hasMore;
+    frozen.showAll = live.showAll;
+  } else if (wasPresent) {
+    frozen.rowCache.delete(topicId);
+    frozen.total = live.total;
+    frozen.hasMore = live.hasMore;
+    frozen.showAll = live.showAll;
+  }
+}
+
 function projectFrozenRows(frozen: FrozenRows, live: LiveTopicGroupSlice): HeldTopicRowsResult {
   if (frozen.ids === null) {
     return {
@@ -438,7 +601,7 @@ function sameIdList(a: readonly string[], b: readonly string[]): boolean {
 function createHeldRowsProjector() {
   let latestLive: LiveTopicGroupSlice | null = null;
   let frozen: FrozenRows | null = null;
-  let appliedSync = 0;
+  let appliedActionSeq = 0;
   let invalidatedRowIds: string[] | null = null;
   let expandBaselineIds: Set<string> | null = null;
 
@@ -446,20 +609,22 @@ function createHeldRowsProjector() {
     captureLive(live: LiveTopicGroupSlice) {
       latestLive = live;
     },
-    onFreeze(syncVersion: number) {
+    onFreeze(actionSeq: number) {
       if (frozen === null && latestLive !== null && latestLive.rows !== null) {
         frozen = freezeRows(latestLive);
-        appliedSync = syncVersion;
+        appliedActionSeq = actionSeq;
       }
     },
     onSync(held: boolean) {
       if (!held) {
         frozen = null;
         expandBaselineIds = null;
+        invalidatedRowIds = null;
       }
     },
     onInvalidate() {
-      invalidatedRowIds = latestLive?.rows ? latestLive.rows.map((row) => row.id) : null;
+      // Only guard against stale props if something was actually frozen under a hold.
+      invalidatedRowIds = frozen !== null && latestLive?.rows ? latestLive.rows.map((row) => row.id) : null;
       frozen = null;
       latestLive = null;
       expandBaselineIds = null;
@@ -476,61 +641,68 @@ function createHeldRowsProjector() {
         latestLive = null;
         invalidatedRowIds = null;
         expandBaselineIds = null;
-        appliedSync = snapshot.syncVersion;
-        return live;
-      }
-      if (invalidatedRowIds !== null) {
-        const liveIds = live.rows.map((row) => row.id);
-        if (sameIdList(liveIds, invalidatedRowIds)) {
-          appliedSync = snapshot.syncVersion;
-          return live;
-        }
-        invalidatedRowIds = null;
-        frozen = snapshot.held ? freezeRows(live) : null;
-        appliedSync = snapshot.syncVersion;
-        return live;
+        appliedActionSeq = snapshot.actionSeq;
+        return visibleSlice(live);
       }
       if (!snapshot.held) {
         frozen = null;
         expandBaselineIds = null;
-        appliedSync = snapshot.syncVersion;
+        invalidatedRowIds = null;
+        appliedActionSeq = snapshot.actionSeq;
+        return visibleSlice(live);
+      }
+      if (invalidatedRowIds !== null) {
+        const liveIds = live.rows.map((row) => row.id);
+        if (sameIdList(liveIds, invalidatedRowIds)) {
+          appliedActionSeq = snapshot.actionSeq;
+          return visibleSlice(live);
+        }
+        invalidatedRowIds = null;
+        frozen = freezeRows(live);
+        appliedActionSeq = snapshot.actionSeq;
         return visibleSlice(live);
       }
       if (frozen === null) {
         frozen = freezeRows(latestLive && latestLive.rows !== null ? latestLive : live);
-        appliedSync = snapshot.syncVersion;
-      } else if (appliedSync !== snapshot.syncVersion) {
-        frozen = freezeRows(live);
-        expandBaselineIds = null;
-        appliedSync = snapshot.syncVersion;
+        appliedActionSeq = snapshot.actionSeq;
       } else if (frozen.ids === null && live.rows !== null) {
         frozen = freezeRows(live);
-      } else if (controller.hasPendingExpand(place) && live.rows && frozen.ids) {
-        // Record IDs already held in live before pagination finishes so background arrivals
-        // never prematurely consume the pending page expansion while loadingMore is in flight.
-        if (expandBaselineIds === null) {
-          expandBaselineIds = new Set((latestLive?.rows ?? []).map((row) => row.id));
-        }
-        if (!live.loadingMore) {
-          const existing = new Set(frozen.ids);
-          let appended = false;
-          for (const row of live.rows) {
-            if (!existing.has(row.id) && !expandBaselineIds.has(row.id)) {
-              frozen.ids.push(row.id);
-              frozen.rowCache.set(row.id, row);
-              appended = true;
+        appliedActionSeq = snapshot.actionSeq;
+      } else {
+        if (appliedActionSeq !== snapshot.actionSeq) {
+          const pending = controller.getActionsSince(appliedActionSeq);
+          for (const entry of pending) {
+            if ('topic' in entry.action) {
+              applyTopicActionToFrozenRows(frozen, live, entry.action.topic);
             }
           }
-          if (appended || !live.hasMore) {
-            frozen.total = live.total;
-            frozen.hasMore = live.hasMore;
-            frozen.showAll = live.showAll;
-            expandBaselineIds = null;
-            controller.clearPendingExpand(place);
-          }
+          appliedActionSeq = snapshot.actionSeq;
         }
-      } else {
-        expandBaselineIds = null;
+        if (controller.hasPendingExpand(place) && live.rows && frozen.ids) {
+          if (expandBaselineIds === null) {
+            expandBaselineIds = new Set((latestLive?.rows ?? []).map((row) => row.id));
+          }
+          if (!live.loadingMore) {
+            const existing = new Set(frozen.ids);
+            let appended = false;
+            for (const row of live.rows) {
+              if (!existing.has(row.id) && !expandBaselineIds.has(row.id)) {
+                frozen.ids.push(row.id);
+                frozen.rowCache.set(row.id, row);
+                appended = true;
+              }
+            }
+            if (appended || !live.hasMore) {
+              frozen.total = live.total;
+              frozen.hasMore = live.hasMore;
+              frozen.showAll = live.showAll;
+              expandBaselineIds = null;
+              controller.clearPendingExpand(place);
+            }
+          }
+        } else {
+          expandBaselineIds = null;
+        }
       }
       return projectFrozenRows(frozen, live);
     },
@@ -560,7 +732,7 @@ export function useHeldTopicRows(
     return controller.subscribe({
       onFreeze: () => {
         projector.captureLive(liveRef.current);
-        projector.onFreeze(controller.getSnapshot().syncVersion);
+        projector.onFreeze(controller.getSnapshot().actionSeq);
       },
       onSync: () => {
         projector.onSync(controller.isHeld());
@@ -614,27 +786,101 @@ function freezeTree(live: LiveTopicTreeSnapshot): FrozenTree {
   };
 }
 
+function visibleTree(live: LiveTopicTreeSnapshot): HeldTopicTreeResult {
+  return {
+    root: visibleSlice(live.root),
+    projects: live.projects
+      ? live.projects.map((entry) => ({ ...entry, slice: visibleSlice(entry.slice) }))
+      : null,
+  };
+}
+
+function applyOwnActionToFrozenTree(
+  frozen: FrozenTree,
+  live: LiveTopicTreeSnapshot,
+  action: OwnTopicAction,
+): void {
+  const liveByProjectId = new Map<string, LiveTopicTreeProject>();
+  if (live.projects) {
+    for (const entry of live.projects) liveByProjectId.set(entry.project.id, entry);
+  }
+
+  if ('topic' in action) {
+    applyTopicActionToFrozenRows(frozen.root, live.root, action.topic);
+    for (const [projectId, frozenGroup] of frozen.groups) {
+      if (!frozenGroup.open) continue;
+      const liveEntry = liveByProjectId.get(projectId);
+      if (liveEntry) {
+        applyTopicActionToFrozenRows(frozenGroup.rows, liveEntry.slice, action.topic);
+      }
+    }
+    return;
+  }
+
+  if ('project' in action) {
+    if (frozen.projectIds === null || !live.projects) return;
+    const projectId = action.project;
+    const liveEntry = liveByProjectId.get(projectId);
+    const existingIdx = frozen.projectIds.indexOf(projectId);
+    if (!liveEntry) {
+      if (existingIdx >= 0) frozen.projectIds.splice(existingIdx, 1);
+      frozen.projectCache.delete(projectId);
+      frozen.groups.delete(projectId);
+    } else if (existingIdx < 0) {
+      insertIdRelativeToLive(
+        frozen.projectIds,
+        projectId,
+        live.projects.map((entry) => entry.project.id),
+      );
+      frozen.projectCache.set(projectId, liveEntry.project);
+      frozen.groups.set(projectId, { open: liveEntry.open, rows: freezeRows(liveEntry.slice) });
+    }
+    return;
+  }
+
+  if ('projectOrder' in action) {
+    if (frozen.projectIds === null || !live.projects) return;
+    const known = new Set(frozen.projectIds);
+    const reordered: string[] = [];
+    for (const entry of live.projects) {
+      if (known.has(entry.project.id)) reordered.push(entry.project.id);
+    }
+    // Preserve any cached id that wasn't part of this reorder payload.
+    for (const id of frozen.projectIds) {
+      if (!reordered.includes(id)) reordered.push(id);
+    }
+    frozen.projectIds = reordered;
+  }
+}
+
 function createHeldTreeProjector() {
   let latestLive: LiveTopicTreeSnapshot | null = null;
   let frozen: FrozenTree | null = null;
-  let appliedSync = 0;
+  let appliedActionSeq = 0;
   let invalidatedProjectIds: string[] | null = null;
 
   return {
     captureLive(live: LiveTopicTreeSnapshot) {
       latestLive = live;
     },
-    onFreeze(syncVersion: number) {
+    onFreeze(actionSeq: number) {
       if (frozen === null && latestLive !== null && latestLive.projects !== null) {
         frozen = freezeTree(latestLive);
-        appliedSync = syncVersion;
+        appliedActionSeq = actionSeq;
       }
     },
     onSync(held: boolean) {
-      if (!held) frozen = null;
+      if (!held) {
+        frozen = null;
+        invalidatedProjectIds = null;
+      }
     },
     onInvalidate() {
-      invalidatedProjectIds = latestLive?.projects ? latestLive.projects.map((entry) => entry.project.id) : null;
+      // Only guard against stale props if something was actually frozen under a hold.
+      invalidatedProjectIds =
+        frozen !== null && latestLive?.projects
+          ? latestLive.projects.map((entry) => entry.project.id)
+          : null;
       frozen = null;
       latestLive = null;
     },
@@ -648,43 +894,39 @@ function createHeldTreeProjector() {
         frozen = null;
         latestLive = null;
         invalidatedProjectIds = null;
-        appliedSync = snapshot.syncVersion;
-        return live;
+        appliedActionSeq = snapshot.actionSeq;
+        return visibleTree(live);
+      }
+      if (!snapshot.held) {
+        frozen = null;
+        invalidatedProjectIds = null;
+        appliedActionSeq = snapshot.actionSeq;
+        return visibleTree(live);
       }
       if (invalidatedProjectIds !== null) {
         const liveIds = live.projects.map((entry) => entry.project.id);
         if (sameIdList(liveIds, invalidatedProjectIds)) {
-          appliedSync = snapshot.syncVersion;
-          return {
-            root: visibleSlice(live.root),
-            projects: live.projects.map((entry) => ({ ...entry, slice: visibleSlice(entry.slice) })),
-          };
+          appliedActionSeq = snapshot.actionSeq;
+          return visibleTree(live);
         }
         invalidatedProjectIds = null;
-        frozen = snapshot.held ? freezeTree(live) : null;
-        appliedSync = snapshot.syncVersion;
-        return {
-          root: visibleSlice(live.root),
-          projects: live.projects.map((entry) => ({ ...entry, slice: visibleSlice(entry.slice) })),
-        };
-      }
-      if (!snapshot.held) {
-        frozen = null;
-        appliedSync = snapshot.syncVersion;
-        return {
-          root: visibleSlice(live.root),
-          projects: live.projects.map((entry) => ({ ...entry, slice: visibleSlice(entry.slice) })),
-        };
+        frozen = freezeTree(live);
+        appliedActionSeq = snapshot.actionSeq;
+        return visibleTree(live);
       }
 
       if (frozen === null) {
         frozen = freezeTree(latestLive && latestLive.projects !== null ? latestLive : live);
-        appliedSync = snapshot.syncVersion;
-      } else if (appliedSync !== snapshot.syncVersion) {
-        frozen = freezeTree(live);
-        appliedSync = snapshot.syncVersion;
+        appliedActionSeq = snapshot.actionSeq;
       } else if (frozen.projectIds === null && live.projects !== null) {
         frozen = freezeTree(live);
+        appliedActionSeq = snapshot.actionSeq;
+      } else if (appliedActionSeq !== snapshot.actionSeq) {
+        const pending = controller.getActionsSince(appliedActionSeq);
+        for (const entry of pending) {
+          applyOwnActionToFrozenTree(frozen, live, entry.action);
+        }
+        appliedActionSeq = snapshot.actionSeq;
       }
 
       const projectedRoot = projectFrozenRows(frozen.root, live.root);
@@ -693,10 +935,8 @@ function createHeldTreeProjector() {
       }
 
       const liveByProjectId = new Map<string, LiveTopicTreeProject>();
-      if (live.projects) {
-        for (const entry of live.projects) {
-          liveByProjectId.set(entry.project.id, entry);
-        }
+      for (const entry of live.projects) {
+        liveByProjectId.set(entry.project.id, entry);
       }
 
       const projectedProjects: LiveTopicTreeProject[] = [];
@@ -763,7 +1003,7 @@ function createHeldTreeProjector() {
 /**
  * Freeze the entire topic tree (root + Projects + each open Project's rows) while held,
  * keeping in-row content and Project metadata live, and allowing user-initiated toggles,
- * first-page arrivals for newly opened Projects, and committed own actions immediately.
+ * first-page arrivals for newly opened Projects, and surgical own actions immediately.
  */
 export function useHeldTopicTree(
   controller: TopicListHoldController,
@@ -782,7 +1022,7 @@ export function useHeldTopicTree(
     return controller.subscribe({
       onFreeze: () => {
         projector.captureLive(liveRef.current);
-        projector.onFreeze(controller.getSnapshot().syncVersion);
+        projector.onFreeze(controller.getSnapshot().actionSeq);
       },
       onSync: () => {
         projector.onSync(controller.isHeld());

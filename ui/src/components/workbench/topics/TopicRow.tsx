@@ -17,6 +17,7 @@ import { TextLine } from '../mobileProjectCardsSkeleton';
 import { SessionPinIndicator } from '../SessionPinIndicator';
 import { TopicCount } from './TopicCount';
 import { TopicFace } from './TopicFace';
+import { swallowClickAfterLongPress } from './longPressGuard';
 import { TOPIC_LONG_PRESS_MS, type TopicMenuHandler } from './topicMenuTypes';
 
 export { TOPIC_LONG_PRESS_MS };
@@ -125,6 +126,7 @@ export const TopicRow = memo(function TopicRow({
   const startRef = useRef<{ x: number; y: number } | null>(null);
   const longPressFiredRef = useRef(false);
   const scrollCleanupRef = useRef<(() => void) | null>(null);
+  const clickSwallowCleanupRef = useRef<(() => void) | null>(null);
 
   const cancelLongPress = () => {
     if (timerRef.current !== null) {
@@ -136,7 +138,14 @@ export const TopicRow = memo(function TopicRow({
     scrollCleanupRef.current = null;
   };
 
-  useEffect(() => cancelLongPress, []);
+  useEffect(
+    () => () => {
+      cancelLongPress();
+      clickSwallowCleanupRef.current?.();
+      clickSwallowCleanupRef.current = null;
+    },
+    [],
+  );
 
   if (renaming) {
     return <TopicRowRenameEditor topic={topic} onDone={onRenameDone} />;
@@ -181,6 +190,8 @@ export const TopicRow = memo(function TopicRow({
       scrollCleanupRef.current?.();
       scrollCleanupRef.current = null;
       longPressFiredRef.current = true;
+      clickSwallowCleanupRef.current?.();
+      clickSwallowCleanupRef.current = swallowClickAfterLongPress();
       try {
         window.getSelection?.()?.removeAllRanges?.();
       } catch {

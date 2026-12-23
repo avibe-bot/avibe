@@ -206,4 +206,53 @@ describe('TopicRow (phone)', () => {
     fireEvent.contextMenu(link);
     expect(onMenu).toHaveBeenCalledTimes(3);
   });
+
+  it('swallows the lift click on a newly opened sheet button after long press until the next pointerdown', () => {
+    const onPin = vi.fn();
+    let sheetOpen = false;
+    const onMenu = vi.fn(() => {
+      sheetOpen = true;
+    });
+    const actions = { renameSession: vi.fn() } as unknown as WorkbenchProjectsActions;
+    const renderWithSheet = () => (
+      <WorkbenchProjectsActionsContext.Provider value={actions}>
+        <MemoryRouter initialEntries={['/projects']}>
+          <Routes>
+            <Route
+              path="/projects"
+              element={
+                <>
+                  <TopicRow topic={makeTopic()} unread={0} onMenu={onMenu} />
+                  {sheetOpen && (
+                    <button type="button" data-testid="sheet-pin" onClick={onPin}>
+                      Pin
+                    </button>
+                  )}
+                </>
+              }
+            />
+          </Routes>
+        </MemoryRouter>
+      </WorkbenchProjectsActionsContext.Provider>
+    );
+
+    const view = render(renderWithSheet());
+    const link = screen.getByRole('link');
+    fireEvent.pointerDown(link, { button: 0, clientX: 20, clientY: 20 });
+    act(() => {
+      vi.advanceTimersByTime(TOPIC_LONG_PRESS_MS);
+    });
+    expect(onMenu).toHaveBeenCalledTimes(1);
+    view.rerender(renderWithSheet());
+
+    // Synthetic click on lift hitting the newly mounted Pin button is swallowed!
+    const pinBtn = screen.getByTestId('sheet-pin');
+    fireEvent.click(pinBtn);
+    expect(onPin).not.toHaveBeenCalled();
+
+    // A deliberate second press + click succeeds.
+    fireEvent.pointerDown(pinBtn, { button: 0 });
+    fireEvent.click(pinBtn);
+    expect(onPin).toHaveBeenCalledTimes(1);
+  });
 });
