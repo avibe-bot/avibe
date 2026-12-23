@@ -459,6 +459,198 @@ test.describe('revise-latest motion, working dots, and quick-reply touch guard',
     expect(scrolledState.text).toContain('上翻状态下改写');
   });
 
+  test('A: shrink WITH unchanged last paragraph keeps it inside the travelling lower cap; grow WITH file attachment keeps attachment inside bubble; second rewrite mid-swap keeps bubble outline opaque', async ({
+    page,
+  }) => {
+    await openFixture(page, 'reviseLatest=1');
+
+    // 1. Shrink WITH an unchanged LAST paragraph: 4 paragraphs -> 2 paragraphs (last unchanged).
+    const shrinkId = await page.evaluate(() => {
+      const row = window.__scrollLab.arrive({
+        author: 'agent',
+        type: 'result',
+        source: 'agent',
+        text: '旧第一段：配置核对已完成。\n\n旧第二段：这里原本写了较长的排查说明，占了两三行高度，方便改写后明显收缩。\n\n旧第三段：这一段也会被合并精简掉。\n\n末尾不变段：接口兼容层无需改动。',
+        revision: 1,
+        content: { quick_replies: ['确认打包', '再核对'] },
+      });
+      return row.id;
+    });
+    await page.evaluate(() =>
+      Promise.all(
+        document
+          .getAnimations()
+          .filter((a) => a.effect?.getComputedTiming().iterations !== Infinity)
+          .map((a) => a.finished.catch(() => {})),
+      ),
+    );
+
+    await triggerAndFreezeAnimations(
+      page,
+      (id: string) => {
+        window.__scrollLab.updateRow(id, {
+          text: '精简后的一句话说明。\n\n末尾不变段：接口兼容层无需改动。',
+          revision: 2,
+          revised_at: new Date().toISOString(),
+          content: { quick_replies: ['确认打包', '稍后发'] },
+        });
+      },
+      shrinkId,
+    );
+
+    for (const t of [45, 100, 160, 250, 440]) {
+      await seekFrozenAnimations(page, t);
+      const st = await page.evaluate((id) => {
+        const row = document.querySelector<HTMLElement>(`[data-message-id="${id}"]`)!;
+        const md = row.querySelector<HTMLElement>('.vr-markdown')!;
+        const lastP = md.children[md.children.length - 1] as HTMLElement;
+        const shellLayer = document.querySelector<HTMLElement>(`[data-rewrite-shell="${id}"]`);
+        const oldShell = shellLayer?.querySelector<HTMLElement>('[data-rewrite-shell-old]') ?? null;
+        const capShell = shellLayer?.querySelector<HTMLElement>('[data-rewrite-shell-cap]') ?? null;
+        const oldOpacity = oldShell ? parseFloat(getComputedStyle(oldShell).opacity) : 0;
+        const activeShell = oldOpacity > 0.5 ? oldShell : capShell;
+        return {
+          lastBottom: lastP.getBoundingClientRect().bottom,
+          shellBottom: activeShell ? activeShell.getBoundingClientRect().bottom : 0,
+        };
+      }, shrinkId);
+      expect(st.shellBottom).toBeGreaterThan(0);
+      expect(st.lastBottom).toBeLessThanOrEqual(st.shellBottom + 1.5);
+    }
+
+    await page.evaluate(() => {
+      for (const anim of (window as unknown as { __frozenAnims?: Animation[] }).__frozenAnims ?? []) {
+        anim.play();
+      }
+    });
+    await page.evaluate(() =>
+      Promise.all(
+        document
+          .getAnimations()
+          .filter((a) => a.effect?.getComputedTiming().iterations !== Infinity)
+          .map((a) => a.finished.catch(() => {})),
+      ),
+    );
+
+    // 2. Grow WITH a file attachment inside the bubble: attachment moves with edge & new text clips above it.
+    const fileId = await page.evaluate(() => {
+      const row = window.__scrollLab.arrive({
+        author: 'agent',
+        type: 'result',
+        source: 'agent',
+        text: '附上初版发版说明。',
+        revision: 1,
+        content: {
+          attachments: [
+            {
+              kind: 'file',
+              name: 'release-checklist.pdf',
+              media_token: 'tok_release_pdf',
+              size_bytes: 24576,
+              mime: 'application/pdf',
+            },
+          ],
+        },
+      });
+      return row.id;
+    });
+    await page.evaluate(() =>
+      Promise.all(
+        document
+          .getAnimations()
+          .filter((a) => a.effect?.getComputedTiming().iterations !== Infinity)
+          .map((a) => a.finished.catch(() => {})),
+      ),
+    );
+
+    await triggerAndFreezeAnimations(
+      page,
+      (id: string) => {
+        window.__scrollLab.updateRow(id, {
+          text: '更新后的发版说明第一段，补充了回归时间窗口。\n\n第二段：新增桌面端自更新与移动端直达验证记录。\n\n第三段：所有必检项已全部通过，可直接参考下方附件。\n\n第四段：如有疑问随时告诉我。',
+          revision: 2,
+          revised_at: new Date().toISOString(),
+          content: {
+            attachments: [
+              {
+                kind: 'file',
+                name: 'release-checklist.pdf',
+                media_token: 'tok_release_pdf',
+                size_bytes: 24576,
+                mime: 'application/pdf',
+              },
+            ],
+          },
+        });
+      },
+      fileId,
+    );
+
+    for (const t of [0, 45, 120, 220, 350]) {
+      await seekFrozenAnimations(page, t);
+      const st = await page.evaluate((id) => {
+        const row = document.querySelector<HTMLElement>(`[data-message-id="${id}"]`)!;
+        const att = row.querySelector<HTMLElement>('[data-message-attachments]')!;
+        const md = row.querySelector<HTMLElement>('.vr-markdown')!;
+        const shellLayer = document.querySelector<HTMLElement>(`[data-rewrite-shell="${id}"]`);
+        const oldShell = shellLayer?.querySelector<HTMLElement>('[data-rewrite-shell-old]') ?? null;
+        const capShell = shellLayer?.querySelector<HTMLElement>('[data-rewrite-shell-cap]') ?? null;
+        const oldOpacity = oldShell ? parseFloat(getComputedStyle(oldShell).opacity) : 0;
+        const activeShell = oldOpacity > 0.5 ? oldShell : capShell;
+        let maxVisTextBottom = 0;
+        for (const child of Array.from(md.children)) {
+          if (!(child instanceof HTMLElement)) continue;
+          if (parseFloat(getComputedStyle(child).opacity) <= 0.1) continue;
+          const r = child.getBoundingClientRect();
+          const m = /^inset\(([^)]+)\)/.exec(getComputedStyle(child).clipPath);
+          let visBottom = r.bottom;
+          if (m) {
+            const parts = m[1].trim().split(/\s+/).map((v) => parseFloat(v));
+            const bi = parts.length === 1 ? parts[0] : parts.length === 2 ? parts[0] : parts[2];
+            if (Number.isFinite(bi)) visBottom = r.bottom - bi;
+          }
+          if (visBottom > r.top + 0.5) maxVisTextBottom = Math.max(maxVisTextBottom, visBottom);
+        }
+        return {
+          attTop: att.getBoundingClientRect().top,
+          attBottom: att.getBoundingClientRect().bottom,
+          shellBottom: activeShell ? activeShell.getBoundingClientRect().bottom : 0,
+          maxVisTextBottom,
+        };
+      }, fileId);
+      expect(st.attBottom).toBeLessThanOrEqual(st.shellBottom + 1.5);
+      if (st.maxVisTextBottom > 0) {
+        expect(st.maxVisTextBottom).toBeLessThanOrEqual(st.attTop + 0.5);
+      }
+    }
+
+    // 3. Second rewrite mid-swap (while first swap is still paused & bubble is transparent):
+    //    new oldShell MUST still have non-transparent fill and border at t = 45 ms!
+    await triggerAndFreezeAnimations(
+      page,
+      (id: string) => {
+        window.__scrollLab.updateRow(id, {
+          text: '第三次快速改写，检查气泡轮廓不会继承透明色。',
+          revision: 3,
+          revised_at: new Date().toISOString(),
+          content: {},
+        });
+      },
+      fileId,
+    );
+    await seekFrozenAnimations(page, 45);
+    const midSecond = await page.evaluate((id) => {
+      const oldShell = document.querySelector<HTMLElement>(`[data-rewrite-shell="${id}"] [data-rewrite-shell-old]`);
+      const s = oldShell ? getComputedStyle(oldShell) : null;
+      return {
+        bg: s?.backgroundColor ?? 'rgba(0, 0, 0, 0)',
+        border: s?.borderColor ?? 'rgba(0, 0, 0, 0)',
+      };
+    }, fileId);
+    expect(midSecond.bg).not.toBe('rgba(0, 0, 0, 0)');
+    expect(midSecond.border).not.toBe('rgba(0, 0, 0, 0)');
+  });
+
   test('A: reduced motion swaps words at once with 3s pale mint wash on changed paragraphs and keeps button hold', async ({
     page,
   }) => {

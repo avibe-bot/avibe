@@ -1291,6 +1291,7 @@ type RewriteBeforeSnapshot = {
   headStampText: string | null;
   sinceTop: number | null;
   timeTop: number | null;
+  attachmentsTop: number | null;
 };
 
 type ActiveRewriteSwap = {
@@ -1337,6 +1338,8 @@ function createBubbleShellClone(
     if (child instanceof HTMLElement) child.style.visibility = 'hidden';
   }
   Object.assign(shell.style, {
+    backgroundColor: '',
+    borderColor: '',
     position: 'absolute',
     top: `${box.top}px`,
     left: `${box.left}px`,
@@ -1552,6 +1555,7 @@ export function useTranscriptMotion({
         const buttonsEl = rowEl.querySelector<HTMLElement>(`[${QUICK_REPLIES_ATTRIBUTE}]`);
         const sinceEl = rowEl.querySelector<HTMLElement>('[data-since-line]');
         const timeEl = rowEl.querySelector<HTMLElement>('[data-message-time]');
+        const attachmentsEl = rowEl.querySelector<HTMLElement>('[data-message-attachments]');
         beforeRevisions.current.set(id, {
           id,
           revision: prevRev,
@@ -1566,6 +1570,7 @@ export function useTranscriptMotion({
           headStampText: rowEl.querySelector('[data-head-stamp]')?.textContent ?? null,
           sinceTop: sinceEl ? layoutBox(column, sinceEl).top : null,
           timeTop: timeEl ? layoutBox(column, timeEl).top : null,
+          attachmentsTop: attachmentsEl ? layoutBox(column, attachmentsEl).top : null,
         });
       }
     }
@@ -1816,35 +1821,25 @@ export function useTranscriptMotion({
             newShellGroup.setAttribute('data-rewrite-shell-new', '');
             Object.assign(newShellGroup.style, { position: 'absolute', inset: '0', pointerEvents: 'none' });
 
-            if (afterBubbleH > beforeBubbleH + 0.5) {
-              const capH = Math.min(22, Math.max(8, Math.floor(Math.min(beforeBubbleH, afterBubbleH) / 2)));
-              const growDy = afterBubbleH - beforeBubbleH;
-              const bodyShell = createBubbleShellClone(afterBubbleBox.clone, afterBubbleBox);
-              bodyShell.setAttribute('data-rewrite-shell-body', '');
-              const capShell = createBubbleShellClone(afterBubbleBox.clone, afterBubbleBox);
-              capShell.setAttribute('data-rewrite-shell-cap', '');
-              capShell.style.clipPath = `inset(${Math.max(0, afterBubbleH - capH)}px -2px -2px -2px)`;
-              newShellGroup.append(bodyShell, capShell);
-
+            const capH = Math.min(22, Math.max(8, Math.floor(Math.min(beforeBubbleH, afterBubbleH) / 2)));
+            const maxH = Math.max(beforeBubbleH, afterBubbleH);
+            const bodyShell = createBubbleShellClone(afterBubbleBox.clone, {
+              ...afterBubbleBox,
+              bottom: afterBubbleBox.top + maxH,
+            });
+            bodyShell.setAttribute('data-rewrite-shell-body', '');
+            const bodyClip = (height: number) => `inset(-2px -2px ${maxH - height + capH}px -2px)`;
+            bodyShell.style.clipPath = bodyClip(afterBubbleH);
+            const capShell = createBubbleShellClone(afterBubbleBox.clone, afterBubbleBox);
+            capShell.setAttribute('data-rewrite-shell-cap', '');
+            capShell.style.clipPath = `inset(${Math.max(0, afterBubbleH - capH)}px -2px -2px -2px)`;
+            newShellGroup.append(bodyShell, capShell);
+            if (bubbleHeightChanged) {
+              const travel = { ...glideTiming, delay: clearAt, fill: 'backwards' as const };
               swapAnims.push(
-                bodyShell.animate(
-                  [
-                    { clipPath: `inset(-2px -2px ${growDy + capH}px -2px)` },
-                    { clipPath: `inset(-2px -2px ${capH}px -2px)` },
-                  ],
-                  { ...tokens.discloseOpen, delay: clearAt, fill: 'backwards' },
-                ),
+                bodyShell.animate([{ clipPath: bodyClip(beforeBubbleH) }, { clipPath: bodyClip(afterBubbleH) }], travel),
+                capShell.animate([{ transform: `translateY(${beforeBubbleH - afterBubbleH}px)` }, { transform: 'translateY(0px)' }], travel),
               );
-              swapAnims.push(
-                capShell.animate(
-                  [{ transform: `translateY(${-growDy}px)` }, { transform: 'translateY(0px)' }],
-                  { ...tokens.discloseOpen, delay: clearAt, fill: 'backwards' },
-                ),
-              );
-            } else {
-              const wholeShell = createBubbleShellClone(afterBubbleBox.clone, afterBubbleBox);
-              wholeShell.setAttribute('data-rewrite-shell-cap', '');
-              newShellGroup.append(wholeShell);
             }
             shellLayer.append(newShellGroup);
 
@@ -1948,8 +1943,10 @@ export function useTranscriptMotion({
             }
           } else if (afterBubbleEl && afterBubbleBox && snap.bubble && afterBubbleH > beforeBubbleH + 0.5) {
             const padBottom = parseFloat(getComputedStyle(afterBubbleEl).paddingBottom) || 10;
-            revealClip0 = snap.bubble.bottom - snap.rowTop - padBottom;
-            revealClip1 = afterBubbleBox.bottom - afterRowBox.top - padBottom;
+            const files = rowEl.querySelector<HTMLElement>('[data-message-attachments]');
+            const cutAtFiles = files !== null && snap.attachmentsTop !== null;
+            revealClip0 = (cutAtFiles ? snap.attachmentsTop! - 4 : snap.bubble.bottom - padBottom) - snap.rowTop;
+            revealClip1 = (cutAtFiles ? layoutBox(column, files!).top - 4 : afterBubbleBox.bottom - padBottom) - afterRowBox.top;
           }
 
           // New changed paragraphs fade in from ~90 ms (base, enter), never overlapping old words
@@ -2003,6 +2000,18 @@ export function useTranscriptMotion({
             if (Math.abs(dy) >= 0.5) {
               swapAnims.push(
                 sinceEl.animate(
+                  [{ transform: `translateY(${dy}px)` }, { transform: 'translateY(0px)' }],
+                  { ...glideTiming, delay: clearAt, fill: 'backwards' },
+                ),
+              );
+            }
+          }
+          const attachmentsEl = rowEl.querySelector<HTMLElement>('[data-message-attachments]');
+          if (attachmentsEl && snap.attachmentsTop !== null && canAnimate(attachmentsEl)) {
+            const dy = (snap.attachmentsTop - snap.rowTop) - (layoutBox(column, attachmentsEl).top - afterRowBox.top);
+            if (Math.abs(dy) >= 0.5) {
+              swapAnims.push(
+                attachmentsEl.animate(
                   [{ transform: `translateY(${dy}px)` }, { transform: 'translateY(0px)' }],
                   { ...glideTiming, delay: clearAt, fill: 'backwards' },
                 ),

@@ -913,10 +913,10 @@ describe('ChatTranscript revise-latest swap motion & button safety hold (Commit 
     viewOff.unmount();
   });
 
-  it('(P3-1, P3-3, cleanup) strips wash spans from second-rewrite ghosts, avoids table wash outset, skips hidden/off-screen swaps, and cleans up on surface hide or session change', () => {
+  it('(P3-1, P3-2, P3-3, cleanup) strips wash spans from second-rewrite ghosts, releases finished swaps, avoids table wash outset, skips hidden/off-screen swaps, and cleans up on surface hide or session change', async () => {
     const waapi = installMockWaapi();
     try {
-      // 1. P3-1: second rewrite within 3 s must NOT clone a static wash span into the ghost.
+      // 1. P3-1: second rewrite within 3 s must NOT clone a static wash span (`.bg-mint-soft`) into the ghost.
       const v1 = makeMessage('m1', { text: '版本一。', revision: 1 });
       const v2 = makeMessage('m1', { text: '版本二。', revision: 2, revised_at: '2026-12-23T05:00:00Z' });
       const v3 = makeMessage('m1', { text: '版本三。', revision: 3, revised_at: '2026-12-23T05:00:01Z' });
@@ -926,6 +926,7 @@ describe('ChatTranscript revise-latest swap motion & button safety hold (Commit 
       view.applyLiveRewrite([v3], 'm1', 3);
       const ghost = view.container.querySelector(`[${REWRITE_GHOST_ATTRIBUTE}="m1"]`)!;
       expect(ghost).not.toBeNull();
+      expect(ghost.querySelector('.bg-mint-soft')).toBeNull();
       expect(ghost.querySelector(`[${REWRITE_WASH_ATTRIBUTE}]`)).toBeNull();
 
       // 2. Cleanup when surface hides -> removes active ghost & wash immediately.
@@ -935,13 +936,18 @@ describe('ChatTranscript revise-latest swap motion & button safety hold (Commit 
       expect(view.container.querySelector(`[${REWRITE_GHOST_ATTRIBUTE}]`)).toBeNull();
       expect(view.container.querySelector(`[${REWRITE_WASH_ATTRIBUTE}]`)).toBeNull();
 
-      // 3. Cleanup when session changes -> removes active ghost & wash immediately.
+      // 3. Cleanup when session changes WITH non-empty target messages (column stays mounted!) -> removes active ghost & wash.
       act(() => {
         view.rerenderProps({ surfaceVisible: true });
       });
       const v4 = makeMessage('m1', { text: '版本四。', revision: 4, revised_at: '2026-12-23T05:00:02Z' });
       view.applyLiveRewrite([v4], 'm1', 4);
       expect(view.container.querySelector(`[${REWRITE_GHOST_ATTRIBUTE}]`)).not.toBeNull();
+      const otherMsg = makeMessage('m_other', {
+        session_id: 'ses_other',
+        text: '另一个会话的消息。',
+        revision: 1,
+      });
       act(() => {
         view.rerenderProps({
           session: {
@@ -965,12 +971,33 @@ describe('ChatTranscript revise-latest swap motion & button safety hold (Commit 
             last_active_at: '2026-12-23T04:00:00Z',
             metadata: {},
           } as WorkbenchSession,
-          messages: [],
+          messages: [otherMsg],
         });
       });
       expect(view.container.querySelector(`[${REWRITE_GHOST_ATTRIBUTE}]`)).toBeNull();
       expect(view.container.querySelector(`[${REWRITE_WASH_ATTRIBUTE}]`)).toBeNull();
       view.unmount();
+
+      // 3b. P3-2: finished swap releases its activeSwaps entry once animations settle (later surface hide does not cancel settled animations).
+      waapi.records.length = 0;
+      const viewRelease = mountTranscript([v1]);
+      viewRelease.applyLiveRewrite([v2], 'm1', 2);
+      const swapRecords = [...waapi.records];
+      expect(swapRecords.length).toBeGreaterThan(0);
+      const cancelSpies = swapRecords.map((rec) => vi.spyOn(rec, 'cancel'));
+      act(() => {
+        for (const rec of swapRecords) rec.finish();
+      });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      act(() => {
+        viewRelease.rerenderProps({ surfaceVisible: false });
+      });
+      for (const spy of cancelSpies) expect(spy).not.toHaveBeenCalled();
+      viewRelease.unmount();
 
       // 4. Hidden page when rewrite lands -> no swap ghost, no wash.
       Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });

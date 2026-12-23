@@ -508,7 +508,7 @@ const MessageRowInner = memo(function MessageRowInner({
   // inbound records a media token rather than a URL, and reading ``url`` directly
   // dropped those rows from the transcript entirely.
   const attachmentsNode = messageAttachments.length > 0 ? (
-    <div className="mt-2 flex flex-col gap-2">
+    <div data-message-attachments={isAgentRevisionEligible ? '' : undefined} className="mt-2 flex flex-col gap-2">
       {messageAttachments.map((att, i) => {
         // Nothing to point at — no URL and no token to mint one from. Existing
         // behaviour: the transcript says nothing rather than offering a dead card.
