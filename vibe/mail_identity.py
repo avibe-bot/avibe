@@ -145,7 +145,7 @@ def _registration_lock():
         raise MailIdentityUnavailableError() from None
 
 
-def _read_file() -> bytes | None:
+def _read_file(*, damaged_ok: bool = False) -> bytes | None:
     path = mail_key_path()
     try:
         _check_directory(path.parent)
@@ -163,7 +163,7 @@ def _read_file() -> bytes | None:
         if not os.path.samestat(info, opened) or not _private(path, opened, handle.fileno()):
             raise MailIdentityUnavailableError()
         raw = handle.read(_MAX_STATE_BYTES + 1)
-    if len(raw) > _MAX_STATE_BYTES or len(raw) != opened.st_size or not raw.isascii():
+    if len(raw) > _MAX_STATE_BYTES or len(raw) != opened.st_size or (not damaged_ok and not raw.isascii()):
         raise MailIdentityUnavailableError()
     return raw
 
@@ -172,6 +172,8 @@ def _slots(raw: bytes | None) -> tuple[custody.MailSlot | None, custody.MailSlot
     """Validate against the file's own binding before deciding whether it is foreign."""
     if raw is None:
         return None, None
+    if not raw.isascii():
+        raise MailIdentityUnavailableError()
     saved = custody.parse_document(raw)
     if (not isinstance(saved, dict)
             or saved.keys() != {"schema", "backend_origin", "instance_id", "current", "candidate"}
@@ -204,9 +206,14 @@ def _snapshot(scope: MailScope, raw: bytes | None) -> MailKeySnapshot:
             instance_id=foreign.instance_id,
             key_id=foreign.key_id,
         )
+    return MailKeySnapshot(scope, current, candidate, revision(scope, raw))
+
+
+def revision(scope: MailScope, raw: bytes | None) -> str:
+    """Also identify a foreign or damaged private file without making it usable."""
     binding = [scope.backend_origin, scope.instance_id, scope.pairing_epoch, scope.device_binding]
-    revision = hashlib.sha256(json.dumps(binding, separators=(",", ":")).encode("ascii") + b"\0" + (raw or b"")).hexdigest()
-    return MailKeySnapshot(scope, current, candidate, revision)
+    material = b"\0" + raw if raw is not None else b"\1"
+    return hashlib.sha256(json.dumps(binding, separators=(",", ":")).encode("ascii") + material).hexdigest()
 
 
 def _live(config: V2Config | None, *, db=None) -> tuple[MailScope, str]:
@@ -258,21 +265,23 @@ def _checked(config: V2Config | None, expected: MailKeySnapshot | None = None, *
         raise
 
 
+def _encode(scope: MailScope, current: custody.MailSlot | None, candidate: custody.MailSlot | None) -> bytes:
+    return json.dumps({
+        "schema": 1, "backend_origin": scope.backend_origin, "instance_id": scope.instance_id,
+        "current": current.to_wire() if current else None, "candidate": candidate.to_wire() if candidate else None,
+    }, separators=(",", ":")).encode("ascii")
 def _publish(
     scope: MailScope, previous: bytes | None, current: custody.MailSlot | None, candidate: custody.MailSlot | None,
 ) -> MailKeySnapshot:
     """Both writer locks are held. Check the unpublished state and the last disk snapshot."""
     path = mail_key_path()
-    raw = json.dumps({
-        "schema": 1, "backend_origin": scope.backend_origin, "instance_id": scope.instance_id,
-        "current": current.to_wire() if current else None, "candidate": candidate.to_wire() if candidate else None,
-    }, separators=(",", ":")).encode("ascii")
+    raw = _encode(scope, current, candidate)
     if len(raw) > _MAX_STATE_BYTES:
         raise MailIdentityUnavailableError()
     updated = _snapshot(scope, raw)
 
     def before_replace():
-        if reset_in_progress() or _read_file() != previous:
+        if reset_in_progress() or _read_file(damaged_ok=True) != previous:
             raise MailStateConflictError()
 
     if os.name == "nt":

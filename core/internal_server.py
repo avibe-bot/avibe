@@ -2405,6 +2405,21 @@ def create_app(
     # request: losing the caller or reaching its deadline can't stop a thread.
     mail_lookup: asyncio.Task | None = None
 
+    @app.post("/internal/mail/state")
+    async def _mail_state(request: Request) -> Any:
+        try:
+            payload = await _bounded_json_object(request, limit=64)
+        except _RequestBodyTooLarge:
+            payload = None
+        if payload != {} and (not isinstance(payload, dict) or set(payload) != {"wake"} or payload["wake"] is not True):
+            return JSONResponse(status_code=400, content={"error": "invalid_request"})
+        lane = getattr(controller, "mail_exchange", None)
+        if not lane:
+            return JSONResponse(status_code=503, content={"error": "later"})
+        if payload:
+            await asyncio.to_thread(lane.recheck)
+        return lane.snapshot()
+
     @app.post("/internal/mail/lookup")
     async def _mail_lookup(request: Request) -> Any:
         nonlocal mail_lookup

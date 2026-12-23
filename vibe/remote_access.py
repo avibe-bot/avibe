@@ -7512,6 +7512,9 @@ def _persist_pairing_impl(
             _check_pairing_home()
             _report_runtime_status_async(config, event="pair", last_error=start_result.get("error"))
     result = _pairing_result_status(config, start_result=start_result)
+    from vibe.internal_client import wake_mail_exchange
+
+    wake_mail_exchange()
     if disposition := (record.get("personal_claim") or {}).get("binding_disposition"):
         result["binding_disposition"] = disposition
     return result

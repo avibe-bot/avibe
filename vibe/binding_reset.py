@@ -267,7 +267,7 @@ def _advance(record, *, open_source=None):
         with get_cached_sqlite_engine().begin() as conn:
             generations = set(conn.scalars(select(remote_device_sessions.c.binding).distinct()))
             conn.execute(remote_access_authorizations.delete())
-            conn.execute(state_meta.delete().filter_by(key="mail.exchange"))
+            conn.execute(state_meta.delete().where(state_meta.c.key.in_(("mail.exchange", "mail.replacement"))))
             # A new pairing must not inherit correspondents, wire references
             # or delivery work. Replay decisions follow the key in artifacts.
             # Keep a detached receipt with the local history, never an address,

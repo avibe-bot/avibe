@@ -198,6 +198,9 @@ _RETAINED_OWNER_ROUTES = {
     ("POST", "/api/lark/temp_ws/start"),
     ("POST", "/api/lark/temp_ws/stop"),
     ("GET", "/api/platforms/connected-accounts"),
+    ("GET", "/api/settings/experimental/mailbox"),
+    ("PUT", "/api/settings/experimental/mailbox"),
+    ("POST", "/api/settings/experimental/mailbox/new-key"),
     ("GET", "/api/mail/checks"),
     ("POST", "/api/mail/checks/answer"),
     ("GET", "/api/topics/capability"),
@@ -415,7 +418,7 @@ def test_complete_registered_api_management_inventory():
     # + 7 direct Owner topic methods.
     # + 2 Owner-only revise-latest setting methods.
     # + 2 direct Owner mail-check methods.
-    assert len(endpoints) == 495
+    assert len(endpoints) == 498
     assert ("GET", "/api/sessions/{session_id}/browser-handovers") in endpoints
     assert ("POST", "/api/sessions/{session_id}/browser-handovers/{hold_id}/take-back") in endpoints
     assert http_authorization_policy("GET", "/api/sessions/ses_test/browser-handovers").minimum_role == "member"

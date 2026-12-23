@@ -468,19 +468,17 @@ def test_unavailable_before_registration_keeps_local_mail(homes, status, code, e
     assert local.read_unread("bob", 1, "ses_bob")[0].body == "works"
 
 
-def test_existing_slot_and_empty_directory_are_not_permission_to_rotate(homes):
+def test_empty_directory_republishes_a_saved_pair_unless_it_was_retired(homes):
     homes.start()
     server = homes.relay
     original = server.keys["Two"]
     del server.keys["Two"], server.registered["Two"]
     assert homes.tick("Two", restart=True) == State.READY and server.keys["Two"] == original
-    del server.keys["Two"], server.registered["Two"]
-    server.override["put"] = 409, {"error": "new_key_required"}
-    assert homes.tick("Two", restart=True) == State.OWNER
-    puts = server.calls["put"]
-    server.advance(3600)
-    assert homes.tick("Two", restart=True) == State.OWNER and server.calls["put"] == puts
-    assert homes.pipes.calls["provision"] == 2 and not identity.read_snapshot().candidate
+    server.retire("Two")
+    server.advance()
+    assert homes.tick("Two", restart=True) == State.READY
+    assert server.keys["Two"] != original
+    assert homes.pipes.calls["provision"] == 3 and not identity.read_snapshot().candidate
 
 
 def test_send_failure_certainty_is_exhaustive():
@@ -1124,8 +1122,8 @@ def test_transfer_bars_old_device_and_retires_published_key(homes):
     config = V2Config.load()
     config.remote_access.vibe_cloud.instance_secret = server.devices["Two"] = uid()
     config.save()
-    assert homes.tick("Two") == State.OWNER
-    assert homes.pipes.calls["provision"] == 2 and not server.live("Two")
+    assert homes.tick("Two") == State.READY
+    assert homes.pipes.calls["provision"] == 3 and server.live("Two")
     homes.tick("One")
     assert homes.outcome("One", sent.letter_id) == Outcome.KEY_REPLACED
 

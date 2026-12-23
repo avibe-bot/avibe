@@ -79,7 +79,8 @@ def mark_ready(conn: Connection, binding: Binding, peer: Peer, now: datetime) ->
     return len(matching)
 
 
-def ready(conn: Connection, binding: Binding, sender_id: str | None = None, *, sequence: int | None = None) -> list[Hold]:
+def ready(conn: Connection, binding: Binding, sender_id: str | None = None, *, sequence: int | None = None,
+          recipient: str | None = None) -> list[Hold]:
     # Ready certifies the *original* signed pair, even after another rotation.
     # Only the displayed label tracks the current pin. SQLite assigns sequence
     # under the writer reservation, independent of clock skew and timestamp ties.
@@ -87,6 +88,8 @@ def ready(conn: Connection, binding: Binding, sender_id: str | None = None, *, s
     query = select(held, label.label("current_label")).filter_by(**asdict(binding), state="ready")
     if sender_id is not None:
         query = query.filter_by(sender_id=sender_id)
+    if recipient is not None:
+        query = query.filter_by(recipient_key_id=recipient)
     if sequence is not None:
         query = query.filter_by(sequence=sequence)
     result = []
@@ -214,6 +217,11 @@ class MailOwner:
             return result(409)
         if answer == "yes" and current.retired_key:
             return result(409)
+        if answer != "no":
+            from core.mail_state import approvals_paused
+
+            if approvals_paused(conn):
+                return mail_checks.Result(503)
         if preview:
             return None
         if answer == "no":
@@ -230,6 +238,10 @@ class MailOwner:
         return result(200, changed=True)
 
     def _confirm(self, conn: Connection, request: mail_checks.Answer, directory: Peer) -> bool:
+        from core.mail_state import approvals_paused
+
+        if approvals_paused(conn):
+            raise MailError("later")
         validate_peer(directory, self.binding, self.local_label)
         shown = request.shown
         change = snapshot(conn, self.binding, directory)

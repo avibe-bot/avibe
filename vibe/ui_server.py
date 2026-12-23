@@ -6515,6 +6515,39 @@ def _mail_checks_owner(context) -> None:
             raise InstanceAuthorizationError("owner")
 
 
+@app.get("/api/settings/experimental/mailbox", include_in_schema=False)
+@app.put("/api/settings/experimental/mailbox", include_in_schema=False)
+@app.post("/api/settings/experimental/mailbox/new-key", include_in_schema=False)
+async def mailbox_settings_endpoint(starlette_request: FastAPIRequest):
+    async def handler():
+        from vibe.authorization import InstanceAuthorizationError
+        from vibe.mailbox_settings import request_mailbox
+
+        context = _request_authorization_context()
+        try:
+            await asyncio.to_thread(_mail_checks_owner, context)
+            if request.args or (request.method == "GET" and await starlette_request.body()):
+                raise InstanceAuthorizationError("owner")
+            args = {}
+            if request.method != "GET":
+                args = request.json
+                if isinstance(args, dict) and any("session" in k.lower() for k in args):
+                    raise InstanceAuthorizationError("owner")
+                field = "enabled" if request.method == "PUT" else "seen"
+                if (not isinstance(args, dict) or set(args) != {field}
+                        or field == "enabled" and type(args[field]) is not bool
+                        or field == "seen" and (not isinstance(args[field], str) or not 0 < len(args[field]) <= 128)):
+                    return jsonify({"error": "invalid_request"}), 400
+            data, status = await request_mailbox(await asyncio.to_thread(_projects_engine), context, **args)
+        except InstanceAuthorizationError as exc:
+            return jsonify({"error": exc.code}), 403
+        response = jsonify(data)
+        response.headers["Cache-Control"] = "private, no-store"
+        return response, status
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
 @app.get("/api/mail/checks", include_in_schema=False)
 @app.post("/api/mail/checks/answer", include_in_schema=False)
 async def mail_checks_endpoint(starlette_request: FastAPIRequest):

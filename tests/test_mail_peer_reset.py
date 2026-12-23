@@ -75,6 +75,7 @@ def test_reset_retires_mail_key_and_decisions_together_but_keeps_local_history(p
     slot.write_bytes(b"synthetic")
     with engine.begin() as conn:
         conn.execute(state_meta.insert().values(key="mail.exchange", value_json='{"withdraw":true}', updated_at="t"))
+        conn.execute(state_meta.insert().values(key="mail.replacement", value_json='{"phase":"dispatch"}', updated_at="t"))
     with gate.admitted("reset"), config_file_lock():
         reset._seal(cfg)
     # A failed unlink must not erase replay protection. A restart resumes
@@ -97,6 +98,7 @@ def test_reset_retires_mail_key_and_decisions_together_but_keeps_local_history(p
     assert not slot.exists()
     with engine.connect() as conn:
         assert not conn.execute(select(state_meta).filter_by(key="mail.exchange")).first()
+        assert not conn.execute(select(state_meta).filter_by(key="mail.replacement")).first()
         assert not conn.execute(select(mail_decisions)).first()
         for table in PRIVATE:
             if table is not mail_outbox:
