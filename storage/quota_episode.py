@@ -12,7 +12,7 @@ from sqlalchemy.engine import Connection, Engine
 
 from storage import message_deliveries as store
 from storage.optional_step import StepFailed, optional_step
-from storage.models import messages, session_turns, state_meta
+from storage.models import messages, state_meta
 
 Row = dict[str, Any]
 logger = logging.getLogger(__name__)
@@ -80,8 +80,7 @@ def stage(conn: Connection, row: Row) -> Row | None:
     if turn["state"] != "active" or "quota_notice" in evidence:
         return None
     evidence["quota_notice"] = row["id"]
-    conn.execute(update(session_turns).where(session_turns.c.id == turn["id"]).values(
-        terminal_evidence_json=store._canonical_json(evidence)))
+    store.save_quota_notice_evidence(conn, turn, evidence)
     conn.execute(update(messages).where(messages.c.id == row["id"]).values(type="quota_pending"))
     return {}
 
@@ -132,8 +131,7 @@ def _bind(conn: Connection, turn: Row, inputs: list[Row], mid: str, *, staged: b
         if staged:
             result.update(notice=mid, push=first)
     cut["notice_id"] = receipt["anchor"]
-    saved = store._canonical_json(evidence)
-    conn.execute(update(session_turns).where(session_turns.c.id == turn["id"]).values(terminal_evidence_json=saved))
+    saved = store.save_quota_notice_evidence(conn, turn, evidence)
     _save(conn, sid, receipt)
     # Assign to the returned Turn only after RELEASE has succeeded.
     result["evidence"] = saved

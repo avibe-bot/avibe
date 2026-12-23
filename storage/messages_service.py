@@ -1897,7 +1897,7 @@ def _bot_ending_predicate():
                 func.json_extract(messages.c.metadata_json, f"$.{UNREAD}") == 1)
 
 
-def unread_message_predicates() -> tuple[Any, ...]:
+def unread_message_predicates(only_session: str | None = None) -> tuple[Any, ...]:
     """Disjoint branches of the shared unread predicate, for indexed probes.
 
     Do not combine these with SQL OR: SQLite can choose a platform/history walk.
@@ -1908,6 +1908,14 @@ def unread_message_predicates() -> tuple[Any, ...]:
     workspace = _workspace_notice_unread_predicate()
     if workspace is None:
         return catalog
+    if only_session:
+        # Generated Session ids never belong to the reserved Bot namespace.
+        # A targeted read pays for at most one kind of special notice.
+        from storage.agent_session_rows import is_bot_session_id
+
+        if only_session == WORKSPACE_NOTICE_SESSION_ID:
+            return (*catalog, workspace)
+        return (*catalog, _bot_ending_predicate()) if is_bot_session_id(only_session) else catalog
     return (*catalog, workspace, _bot_ending_predicate())
 
 
@@ -2030,7 +2038,7 @@ def unread_counts_by_session(
     if hidden:
         query = query.where(messages.c.session_id.not_in(hidden))
     counts: dict[str, int] = {}
-    for predicate in unread_message_predicates():
+    for predicate in unread_message_predicates(only_session):
         for session_id, count in conn.execute(query.where(predicate)).all():
             counts[session_id] = counts.get(session_id, 0) + int(count)
     return counts
@@ -2212,7 +2220,7 @@ def session_unread_summary(
     first_key: tuple[str, str] | None = None
     first_id: str | None = None
 
-    for predicate in unread_message_predicates():
+    for predicate in unread_message_predicates(session_id):
         count = int(
             conn.execute(
                 select(func.count()).select_from(messages).where(*base_filters, predicate)

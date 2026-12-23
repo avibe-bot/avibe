@@ -308,6 +308,18 @@ def get_turn(conn: Connection, turn_id: str) -> dict[str, Any] | None:
     return _one(conn, select(session_turns).where(session_turns.c.id == turn_id))
 
 
+def save_quota_notice_evidence(conn: Connection, turn: dict[str, Any], evidence: dict[str, Any]) -> str:
+    """Attach the mirror or settled alert under the same Turn writer, without a new lifecycle event."""
+    saved = _canonical_json(evidence)
+    written = conn.execute(update(session_turns).where(
+        session_turns.c.id == turn["id"], session_turns.c.session_id == turn["session_id"],
+        session_turns.c.terminal_evidence_json == turn["terminal_evidence_json"],
+    ).values(terminal_evidence_json=saved))
+    if written.rowcount != 1:
+        raise RuntimeError("stale quota notice evidence")
+    return saved
+
+
 def get_delivery(conn: Connection, delivery_id: str) -> dict[str, Any] | None:
     return _one(conn, select(message_deliveries).where(message_deliveries.c.id == delivery_id))
 

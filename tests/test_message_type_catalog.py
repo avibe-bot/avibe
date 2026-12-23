@@ -170,14 +170,28 @@ def test_unread_types_match_current_queries(query: Any) -> None:
 
     expected = ("result",)
     assert types_with("unread") == expected
-    # Separate equality probes cover each catalog type; the by-Session surface
-    # also probes the reserved Session's badge-eligible notices.
+    # Session counts have two disjoint notice probes: workspace notices
+    # and a Bot's first quota ending. Neither makes notify a catalog unread.
     bound = [
         value for statement in connection.statements
         for key, value in statement.compile().params.items() if key.startswith("type_")
     ]
-    notice = ("notify",) if query is messages_service.unread_counts_by_session else ()
-    assert tuple(bound) == expected + notice
+    if query is messages_service.unread_counts_by_session:
+        workspace, bot = connection.statements[-2:]
+        assert "$.quota_bot_ending" in bot.compile().params.values()
+        assert "$.quota_bot_ending" not in workspace.compile().params.values()
+        assert tuple(bound) == expected + ("notify", "notify")
+    else:
+        assert tuple(bound) == expected
+
+
+def test_one_generated_session_skips_both_notice_probes() -> None:
+    connection = _CaptureConnection()
+    messages_service.unread_counts_by_session(connection, only_session="ses123ordinary")
+    assert len(connection.statements) == 1
+    statement, = connection.statements
+    assert "notify" not in statement.compile().params.values()
+    assert "agents." not in str(statement)
 
 
 def test_input_turn_pairs_match_current_constant() -> None:
