@@ -240,12 +240,14 @@ async def test_topic_event_disclosure_on_workbench_stream(context, allowed):
             for _ in range(3):
                 await anext(stream)  # handshake, connected, bridge status
             broker.publish("topic.updated", {"topic_id": "top_1", "seq": 1, "direction": "in"})
+            broker.publish("mail.checks.updated", {})
             broker.publish(SSE_BROKER_CLOSED_EVENT, {})
             frames = []
             with pytest.raises(StopAsyncIteration):
                 while True:
                     frames.append(await asyncio.wait_for(anext(stream), 2))
             assert any("event: topic.updated" in frame and "top_1" in frame for frame in frames) == allowed
+            assert any("event: mail.checks.updated" in frame for frame in frames) == allowed
         finally:
             await stream.aclose()
 

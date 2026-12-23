@@ -266,6 +266,16 @@ export function attachWorkbenchDomainEventListeners(deps: WorkbenchEventListener
     });
   });
 
+  source.addEventListener('mail.checks.updated', (e: MessageEvent) => {
+    const envelope = parseEnvelope<Record<string, unknown>>(e.data);
+    if (!envelope) return;
+    transport.clearReadCacheMatching((path) => path === '/api/mail/checks');
+    dispatch((handlers) => {
+      handlers.onAny?.(envelope);
+      handlers.onMailChecksUpdated?.();
+    });
+  });
+
   source.addEventListener('mail.state.updated', (e: MessageEvent) => {
     const envelope = parseEnvelope<Record<string, unknown>>(e.data);
     if (!envelope) return;

@@ -8,7 +8,7 @@ import logging
 import random
 import threading
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta
 from enum import Enum
 from typing import Callable
@@ -20,7 +20,8 @@ from sqlalchemy.engine import Engine
 
 from config.paths import get_state_dir
 from config.v2_config import V2Config, config_file_lock
-from core import mail, mail_notice, mail_pins
+from core import mail, mail_notice, mail_pins, mail_state
+from core.inbox_events import bus
 from core.mail import Address, MailError, MailStore
 from core.mail_exchange_work import read_marker
 from core.mail_peer import Opened, PeerMailStore, Wait
@@ -74,6 +75,7 @@ class Result:
     letter_id: str | None = None
     row_id: str | None = None
     to_addr: str | None = None
+    attempted_at: str | None = None
 
 
 class _NotWaiting(Exception):
@@ -87,8 +89,7 @@ class _Pause(Exception):
 
 _SUBMIT_WAIT = 30
 _SUBMIT_BUDGET = 95  # Shared by lock wait, registration, lookup and one send.
-_SWITCH = "experimental.mailbox"
-_SWITCH_ROW = select(state_meta.c.value_json, state_meta.c.updated_at).filter_by(key=_SWITCH)
+_SWITCH_ROW = mail_state.SWITCH_ROW
 _MARKER = "mail.exchange"
 _TTL = timedelta(hours=24)
 _SLOW = {State.ABSENT: 3600, State.REBIND: 900, State.OWNER: 900, State.AUTH: 600,
@@ -109,7 +110,7 @@ def _future(stamp: float) -> bool:
 
 
 def _outcome(store: PeerMailStore, session_id: str, letter_id: str) -> Result:
-    status, to_addr = store.receipt(letter_id, session_id=session_id)
+    status, to_addr = store.receipt(letter_id, session_id=session_id, answering=True)
     if not status:
         raise LookupError
     try:
@@ -118,7 +119,7 @@ def _outcome(store: PeerMailStore, session_id: str, letter_id: str) -> Result:
         outcome = Outcome.FAILED
     if status.state == "failed" and outcome in (Outcome.WAITING, Outcome.HELD, Outcome.ACCEPTED):
         outcome = Outcome.FAILED
-    return Result(outcome, letter_id, status.row_id, to_addr)
+    return Result(outcome, letter_id, status.row_id, to_addr, status.attempted_at)
 
 
 @dataclass
@@ -131,6 +132,8 @@ class _Marker:
     rejected: str = ""
     deleting: str = ""
     collecting: bool = False
+    paused_pairing: str = ""
+    unavailable_since: float = 0
 
     @classmethod
     def read(cls, engine, binding):
@@ -142,10 +145,13 @@ class _Marker:
         if data.get("binding", tag) == tag:
             saved.withdraw = data.get("withdraw", False)
             saved.collecting = data.get("collecting") is True
-            for attr in ("rejected", "deleting"):
+            for attr in ("rejected", "deleting", "paused_pairing"):
                 value = data.get(attr)
                 if isinstance(value, str) and len(value) == 64:
                     setattr(saved, attr, value)
+            since = data.get("unavailable_since")
+            if type(since) in (int, float) and 0 < since <= _now():
+                saved.unavailable_since = since
             stamp = data.get("absent_until")
             if type(stamp) in (int, float) and _now() < stamp <= _now() + 3600:
                 saved.absent_until = stamp
@@ -153,7 +159,7 @@ class _Marker:
 
     def save(self, engine):
         with engine.begin() as conn:
-            if not self.withdraw and not self.rejected and self.absent_until <= _now():
+            if not self.withdraw and not self.rejected and not self.unavailable_since and self.absent_until <= _now():
                 conn.execute(state_meta.delete().filter_by(key=_MARKER))
                 return
             values = dict(value_json=json.dumps(vars(self)), updated_at=mail._now().isoformat())
@@ -188,7 +194,7 @@ class _InHand:
 class _Round:
     """One live admission. Never hold a config or database writer lock across network/helper I/O."""
 
-    def __init__(self, exchange: MailExchange, deadline: float | None = None):
+    def __init__(self, exchange: MailExchange, deadline: float | None = None, *, independent: bool = False):
         self.exchange = exchange
         self.engine = exchange.engine
         self.config = V2Config.load(recover=False)
@@ -207,7 +213,9 @@ class _Round:
         self.store = PeerMailStore(MailStore(self.engine, self.config), self.binding, self.label)
         self.marker, self.stale_marker = _Marker.read(self.engine, self.binding)
         self.network_failed = False
-        self.relay = Relay(credentials, self.check, limits=exchange.limits, stop=exchange.stop)
+        # A lookup may overlap the long pull. Share its rate limits, never its abort callback.
+        stop = exchange.lookup_stop if independent else exchange.stop
+        self.relay = Relay(credentials, self.check, limits=exchange.limits, stop=stop)
         self.relay.deadline = deadline
         self.state = State.READY
         self.attested = False
@@ -215,9 +223,13 @@ class _Round:
         self.target: Address | None = None
         self.author: str | None = None
         self.snapshot: identity.MailKeySnapshot | None = None
+        self.file_revision = None
+        self.pairing = mail_state.digest(asdict(self.scope))
         with self.engine.connect() as conn:
             self.switch = conn.execute(_SWITCH_ROW).first()
             self.enabled = bool(self.switch and _enabled(self.switch.value_json))
+            self.decision = mail_state.read(conn) if self.enabled else None
+        self.view = mail_state.Observation(self.pairing, mail_state.digest(tuple(self.switch or ())))
         self.check()
 
     def check(self) -> None:
@@ -236,7 +248,14 @@ class _Round:
                 raise _Pause(State.UNPAIRED)
             if self.switch != conn.execute(_SWITCH_ROW).first():
                 raise _Pause(State.RETRY)
-            if self.snapshot:
+            if self.file_revision:
+                try:
+                    actual = identity.revision(self.scope, identity._read_file(damaged_ok=True))
+                except OSError:
+                    raise identity.MailIdentityUnavailableError() from None
+                if actual != self.file_revision:
+                    raise _Pause(State.RETRY)
+            elif self.snapshot:
                 # We already checked the live pairing and epoch under the same
                 # lock. Reuse custody's file checks without a second config load.
                 try:
@@ -276,6 +295,8 @@ class _Round:
                 self.exchange.active = None
             retry = exc.retry_after
         except custody.MailCustodyError as exc:
+            if exc.authorization_required or isinstance(exc, custody.SlotUnavailable):
+                self.exchange.active = None
             state = State.KEYCHAIN if exc.authorization_required else State.CUSTODY
         except MailError as exc:
             if exc.code == "mailbox_disabled":
@@ -300,66 +321,10 @@ class _Round:
             self.marker.absent_until = 0
             self.commit(self.marker.save, self.engine)
 
-    def load_identity(self) -> identity.MailKeySnapshot:
-        try:
-            return identity.read_snapshot(config=self.config)
-        except identity.MailForeignSlotError as exc:
-            # Pairing with a different instance was an owner action, not
-            # consent to lose unreadable holds at the previous binding.
-            old = PeerMailStore(self.store.store, Binding(exc.backend_origin, exc.instance_id), self.label)
-            if self.commit(old.has_held, exc.key_id):
-                raise _Pause(State.OWNER)
-            self.check()
-            return identity.retire_foreign_slot(config=self.config)
-
     def register(self) -> None:
-        """GET is the recovery path for every uncertain PUT, even with a saved candidate."""
-        service = self.exchange
-        if service.active == self.snapshot.revision and self.marker.withdraw and not self.marker.deleting:
-            return
-        record = self.relay.get()
-        self.check()
-        if record.on:
-            self._remember(withdraw=True)
-        current, candidate = self.snapshot.current, self.snapshot.candidate
-        # A registration refused as retired must not be tried again until
-        # either side changes, including across a service update.
-        fingerprint = hashlib.sha256((self.snapshot.revision + record.state).encode()).hexdigest()
-        if self.marker.rejected == fingerprint:
-            raise _Pause(State.OWNER)
-        if self.marker.rejected:
-            self.marker.rejected = ""
-            self.commit(self.marker.save, self.engine)
-        if current and record.key_id in (None, current.key_id):
-            target, slot = "current", current
-        elif record.key_id is None:
-            if candidate is None:
-                self.check()
-                self.snapshot = identity.create_candidate(config=self.config)
-                candidate = self.snapshot.candidate
-            target, slot = "candidate", candidate
-        elif candidate and candidate.key_id == record.key_id and not current:
-            target, slot = "candidate", candidate
-        else:
-            raise _Pause(State.OWNER)
-        self.check()
-        proof = identity.attest_snapshot(self.snapshot, target=target, config=self.config)
-        self._remember(withdraw=True)  # A crash after dispatch still owes withdrawal on Off.
-        try:
-            self.relay.put(record.state, slot, proof)
-        except RelayError as exc:
-            if exc.code == Failure.REPLACE:
-                self.marker.rejected = hashlib.sha256((self.snapshot.revision + record.state).encode()).hexdigest()
-                self.marker.withdraw = record.on
-                self.commit(self.marker.save, self.engine)
-            raise
-        self.check()
-        if target == "candidate":
-            self.snapshot = identity.install_candidate(self.snapshot, config=self.config)
-            self.check()
-        service.active = self.snapshot.revision
-        service.address_until = 0
-        self.attested = True
+        from core.mail_registration import Registration
+
+        Registration(self).register()
 
     def withdraw(self) -> None:
         if not self.marker.withdraw:
@@ -537,11 +502,13 @@ class _Round:
                 return  # The store owns the terminal block decision.
             previous = mail_pins.snapshot(conn, self.binding, peer).previous
         if not previous or previous.keys() != peer.keys():
-            # queue can establish a first pin. Only avault validates both
-            # points. Use a disposable, never transmitted seal before pinning.
-            self.check()
-            identity.seal_letter(self.snapshot, recipient=self._recipient(peer), letter_id=str(uuid4()),
-                                 content=b"\0", config=self.config)
+            self.validate_keys(peer)
+
+    def validate_keys(self, peer: Peer) -> None:
+        # Only avault validates both points. Never send this disposable seal.
+        self.check()
+        identity.seal_letter(self.snapshot, recipient=self._recipient(peer), letter_id=str(uuid4()),
+                             content=b"\0", config=self.config)
 
     def preflight(self, session_id, address, subject, body, reply_to) -> None:
         self.target, self.author = self.commit(
@@ -616,6 +583,9 @@ class _Round:
             if time.monotonic() >= request_deadline or self.exchange.stop.is_set():
                 self.store.declined(letter_id, dispatch)
                 raise RelayError(Failure.NETWORK)
+            if self.submission:
+                # Keep the fallback accurate if shutdown prevents the receipt read.
+                self.submission = replace(self.submission, attempted_at=dispatch.previous or dispatch.stamp)
 
         for attempt in range(2):
             dispatch = None
@@ -641,7 +611,9 @@ class _Round:
                 return
             except RelayError as exc:
                 if dispatch and not exc.code.uncertain_after_write:
-                    self.commit(self.store.declined, letter_id, dispatch)
+                    self.store.declined(letter_id, dispatch)
+                    if self.submission:
+                        self.submission = replace(self.submission, attempted_at=dispatch.previous)
                 if exc.code in (Failure.NO_MAILBOX, Failure.FULL):
                     # Only the *first* definitive answer describes this letter.
                     # A prior dispatch could have succeeded despite a lost reply.
@@ -683,6 +655,8 @@ class _Round:
         opened = identity.open_letter(self.snapshot, addressed_key_id=hold.recipient_key_id,
             letter={"letter_id": hold.letter_id, "sealed": custody.encode_field(hold.sealed)}, config=self.config)
         if isinstance(opened, custody.MailOpenUnavailable):
+            if opened.failed_slot:
+                raise custody.SlotUnavailable()
             raise custody.MailCustodyError(authorization_required=opened.authorization_required)
         if isinstance(opened, custody.MailOpenRejected):
             self.commit(self.store.reject_hold, hold)
@@ -746,7 +720,6 @@ class _Round:
             raise _Pause(State.UNPAIRED)
         if submit:
             self.preflight(*submit)
-        self.snapshot = self.load_identity()
         self.register()
         self.verify_address()
         if submit:
@@ -768,6 +741,7 @@ class MailExchange:
     def __init__(self, engine: Engine):
         self.engine = engine
         self.stop = RelayStop()
+        self.lookup_stop = RelayStop()
         self.submitting = threading.Event()
         self._submit_lock = threading.Lock()
         self._submitters = 0
@@ -784,6 +758,40 @@ class MailExchange:
         self.misses: dict[str, list[float]] = {}
         self.cleanup_at = self.notes_at = 0.0
         self._scope = None
+        self.observation = mail_state.Observation()
+        self._last_request = None
+
+    def _observe(self, view: mail_state.Observation) -> None:
+        if self.observation != view:
+            self.observation = view
+            bus.publish(mail_state.UPDATED, {})
+
+    def lookup(self, instance_id: str, deadline: float) -> Peer | None:
+        """Directory validation only. No exchange lane lock, registration or change to a pin."""
+        try:
+            custody.validate_instance_id(instance_id)
+            if self.stop.is_set() or self.state not in (State.READY, State.RETRY) or not self.active:
+                return None
+            with self.engine.connect() as conn:
+                if not mail.mailbox_enabled(conn):
+                    return None
+            current = _Round(self, deadline, independent=True)
+            if not current.enabled or self._scope != (current.scope, current.switch, current.label):
+                return None
+            current.snapshot = identity.read_snapshot(config=current.config)
+            if not current.snapshot.current or self.active != current.snapshot.revision:
+                return None
+            peer = current.relay.lookup(instance_id=instance_id)
+            mail_pins.validate_peer(peer, current.binding, current.label)
+            current.validate_keys(peer)
+            current.check()
+            if self.state in (State.READY, State.RETRY) and self.active == current.snapshot.revision:
+                return peer
+        except (_Pause, MailError, RelayError, identity.MailIdentityUnavailableError, custody.MailCustodyError):
+            pass
+        except Exception as exc:
+            _unexpected("lookup", exc)
+        return None
 
     def _pause(self, state: State, retry: float = 0) -> None:
         self.state = state
@@ -792,8 +800,21 @@ class MailExchange:
         if state not in (State.RETRY, State.CUSTODY, State.KEYCHAIN):
             self.active = None
 
-    def _cycle(self, submit=None, *, wake=False, deadline=None) -> Result | None:
+    def _cycle(self, submit=None, *, wake=False, deadline=None, recheck=False) -> Result | None:
+        mail_state.expire_request(self.engine)
         round_ = _Round(self, deadline)
+        job = round_.decision
+        requested = job and job.phase == "asked" and job.seen != self._last_request
+        switched_pair = round_.marker.paused_pairing and round_.pairing != round_.marker.paused_pairing
+        if recheck or requested or switched_pair:
+            if round_.marker.absent_until:
+                round_.marker.absent_until = 0
+                round_.marker.paused_pairing = ""
+                round_.commit(round_.marker.save, self.engine)
+            if requested:
+                self._last_request = job.seen
+            self.next_pull = self.retry_at = 0
+            self.delays.clear()
         scope = (round_.scope, round_.switch, round_.label)
         if self._scope != scope:
             self._scope = scope
@@ -821,9 +842,21 @@ class MailExchange:
             state = {Failure.REBIND: State.REBIND, Failure.ABSENT: State.ABSENT,
                      Failure.UNAUTHORIZED: State.AUTH, Failure.FORBIDDEN: State.AUTH,
                      Failure.REPLACE: State.OWNER}.get(exc.code, State.RETRY)
+            if exc.code in (Failure.REBIND, Failure.UNAUTHORIZED):
+                round_.view = replace(round_.view, line="pair_again")
             if exc.code == Failure.ABSENT:
+                round_.marker.paused_pairing = round_.pairing
                 round_.marker.absent_until = _now() + 3600
-                round_.commit(round_.marker.save, self.engine)
+                try:
+                    round_.commit(round_.marker.save, self.engine)
+                except Exception as failure:
+                    # The cooldown is secondary. If admission just closed,
+                    # never tell a Bot its durable submission did not happen.
+                    if not round_.submission:
+                        raise
+                    if not isinstance(failure, (_Pause, identity.MailIdentityUnavailableError)):
+                        _unexpected("cooldown", failure)
+                    return round_.submission
             if exc.code in (Failure.STATE, Failure.PROTOCOL, Failure.NO_MAILBOX):
                 self.active = None
             self._pause(state, exc.retry_after)
@@ -848,22 +881,32 @@ class MailExchange:
             self.state = round_.state
             self.failures = self.retry_at = 0
             return result
+        finally:
+            view = round_.view
+            if self.state == State.ABSENT:
+                view = replace(view, line="not_offered")
+            elif self.state == State.KEYCHAIN:
+                view = replace(view, line="allow")
+            if not submit:
+                self._observe(view)
         return round_.submission or (round_.unqueued(Outcome.UNAVAILABLE) if submit else None)
 
-    def tick(self, *, wake: bool = False) -> float:
+    def tick(self, *, wake: bool = False, recheck: bool = False) -> float:
         """Run on the supervisor's worker; never let data-bearing exceptions reach its logger."""
         try:
             with MigrationFileLock(get_state_dir() / "mail-exchange.lock", timeout_seconds=0):
-                self._cycle(wake=wake)
+                self._cycle(wake=wake, recheck=recheck)
         except MigrationLockTimeout:
             return 2
         except _Pause as exc:
             self._pause(exc.state)
+            self._observe(mail_state.Observation())
         except Exception as exc:
             _unexpected("tick", exc)
             self._pause(State.RETRY)
+            self._observe(mail_state.Observation())
         if _future(self.retry_at):
-            return max(1, self.retry_at - _now())
+            return max(1, min(30, self.retry_at - _now()))
         due = self.delays.get(("pull", ""), (self.next_pull, 0))[0]
         if self.resume:
             self.resume = False

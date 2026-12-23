@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 
 from config.v2_config import V2Config
-from core import mail, mail_exchange, mail_peer, mail_relay
+from core import mail, mail_exchange, mail_failures, mail_peer, mail_relay
 from core.mail import Address, MailStore
 from core.mail_exchange import MailExchange, Outcome, State
 from core.mail_exchange_work import ExchangeWork
@@ -468,19 +468,17 @@ def test_unavailable_before_registration_keeps_local_mail(homes, status, code, e
     assert local.read_unread("bob", 1, "ses_bob")[0].body == "works"
 
 
-def test_existing_slot_and_empty_directory_are_not_permission_to_rotate(homes):
+def test_empty_directory_republishes_a_saved_pair_unless_it_was_retired(homes):
     homes.start()
     server = homes.relay
     original = server.keys["Two"]
     del server.keys["Two"], server.registered["Two"]
     assert homes.tick("Two", restart=True) == State.READY and server.keys["Two"] == original
-    del server.keys["Two"], server.registered["Two"]
-    server.override["put"] = 409, {"error": "new_key_required"}
-    assert homes.tick("Two", restart=True) == State.OWNER
-    puts = server.calls["put"]
-    server.advance(3600)
-    assert homes.tick("Two", restart=True) == State.OWNER and server.calls["put"] == puts
-    assert homes.pipes.calls["provision"] == 2 and not identity.read_snapshot().candidate
+    server.retire("Two")
+    server.advance()
+    assert homes.tick("Two", restart=True) == State.READY
+    assert server.keys["Two"] != original
+    assert homes.pipes.calls["provision"] == 3 and not identity.read_snapshot().candidate
 
 
 def test_send_failure_certainty_is_exhaustive():
@@ -520,8 +518,28 @@ def test_attempt_means_relay_may_have_the_letter(homes, monkeypatch, failure):
     assert sent.outcome == (Outcome.GIVEN_UP if failure == "deadline" else Outcome.WAITING)
     assert server.calls["send"] == int(failure in ("key_changed", "unavailable", "broken"))
     possible = failure in ("broken", "unavailable")
-    assert bool(store.status(sent.letter_id).attempted_at) == possible
+    assert bool(sent.attempted_at) == possible
+    assert sent.attempted_at == store.status(sent.letter_id).attempted_at
     assert bool(store.last_note_source()) == possible
+
+
+@pytest.mark.parametrize("reply", [False, True])
+def test_waiting_command_result_carries_the_same_uncertainty_as_the_receipt(homes, reply):
+    from core.handlers.mail import _deliver_remote
+
+    homes.start()
+    if reply:
+        homes.send()
+        homes.tick("Two")
+        parent, = homes.received()
+        name, session, target, previous = "Two", "ses_bob", None, parent.id
+    else:
+        name, session, target, previous = "One", "ses_alice", Address("bob", "two"), None
+    homes.relay.losses["send"] = "after"
+    answer = _deliver_remote(homes.use(name), session, target, "", "subject", "body", previous, "reply" if reply else "send")
+    assert answer["outcome"] == "waiting" and answer["attempted_at"] == homes.relay.now.isoformat()
+    letter, = homes.store(name).store.list_for(session.removeprefix("ses_"), sent=True)
+    assert letter.id == answer["id"] and letter.outgoing.attempted_at == answer["attempted_at"]
 
 
 def test_refusal_after_rate_limit_is_definitive(homes):
@@ -618,8 +636,38 @@ def test_terminal_send_reasons(homes, code, outcome):
     homes.relay.override["send"] = (404 if code == "no_mailbox" else 409), {"error": code}
     result = homes.send()
     assert result.outcome == outcome and result.letter_id
+    with homes.use("One").engine.connect() as conn:
+        assert mail_failures.count(conn, "alice") == 0  # The send result already told this Bot.
     homes.tick("One")
     assert homes.relay.calls["send"] == 1 and not homes.relay.rows
+
+
+@pytest.mark.parametrize("change, status, error", [("stop", 429, "rate_limited"), ("off", 429, "rate_limited"),
+                                                   ("stop", 404, "not_found")])
+def test_refusal_rolls_back_reservation_even_after_admission_closes(homes, monkeypatch, change, status, error):
+    homes.start()
+    server = homes.relay
+    server.override["send"] = status, {"error": error}
+    dispatch = server.dispatch
+
+    def close_after_reply(caller, action, body):
+        answer = dispatch(caller, action, body)
+        if action == "send":
+            if change == "stop":
+                homes.services["One"].stop.set()
+            else:
+                homes.switch_off("One")
+        return answer
+
+    monkeypatch.setattr(server, "dispatch", close_after_reply)
+    sent = homes.send()
+    assert sent.outcome == Outcome.WAITING and sent.letter_id and server.calls["send"] == 1
+    assert sent.attempted_at is None
+    with homes.services["One"].engine.connect() as conn:
+        box, limits = models.mail_outbox, models.mail_open_limits
+        row = conn.execute(box.select().filter_by(letter_id=sent.letter_id)).one()
+        assert row.attempted_at is None
+        assert not conn.execute(limits.select().filter_by(kind="note", entry_id=sent.letter_id)).first()
 
 
 def test_retry_by_identity_not_reallocated_name(homes):
@@ -1025,17 +1073,23 @@ def test_lost_acceptance_still_collects_a_definitive_note_after_giving_up(homes)
     assert homes.tick("One", restart=True) == State.RETRY
     service = homes.use("One")
     assert homes.outcome("One", pending.letter_id) == Outcome.NOT_CONFIRMED
+    with service.engine.connect() as conn:
+        assert mail_failures.count(conn, "alice") == 1
     homes.tick("Two")
     assert server.notes
     assert MailStore(service.engine).purge(1) == 0
     homes.tick("One", restart=True)
     service = homes.use("One")
     assert not server.notes and homes.outcome("One", pending.letter_id) == Outcome.NO_SUCH_BOT
+    with service.engine.connect() as conn:
+        assert mail_failures.count(conn, "alice") == 1
     polls = server.calls["notes"]
     server.advance(901)
     homes.tick("One")
     assert server.calls["notes"] == polls
     assert MailStore(service.engine).purge(1) == 1
+    with service.engine.connect() as conn:
+        assert not mail_failures.count(conn, "alice")
 
 
 def test_approved_outbox_gets_full_deadline(homes):
@@ -1124,8 +1178,8 @@ def test_transfer_bars_old_device_and_retires_published_key(homes):
     config = V2Config.load()
     config.remote_access.vibe_cloud.instance_secret = server.devices["Two"] = uid()
     config.save()
-    assert homes.tick("Two") == State.OWNER
-    assert homes.pipes.calls["provision"] == 2 and not server.live("Two")
+    assert homes.tick("Two") == State.READY
+    assert homes.pipes.calls["provision"] == 3 and server.live("Two")
     homes.tick("One")
     assert homes.outcome("One", sent.letter_id) == Outcome.KEY_REPLACED
 
@@ -1206,3 +1260,21 @@ def test_unexpected_failure_reports_only_type_and_place(homes, monkeypatch, capl
     assert homes.tick("One") == State.RETRY
     assert "holds: TypeError" in caplog.text and "do not log" not in caplog.text
     assert homes.relay.calls["pull"] == 3
+
+
+def test_relay_sends_mail_client_version_2(homes, monkeypatch):
+    from core import mail_relay
+    from tests.mail_relay_double import Connection
+
+    assert mail_relay.MAIL_CLIENT_VERSION == "2"
+    seen: list[str] = []
+    orig = Connection.request
+
+    def spy(self, method, path, data, headers):
+        seen.append(headers["X-Avibe-Mail-Client"])
+        return orig(self, method, path, data, headers)
+
+    monkeypatch.setattr(Connection, "request", spy)
+    homes.start()
+    assert seen and all(v == "2" for v in seen)
+

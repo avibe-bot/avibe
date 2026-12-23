@@ -8188,7 +8188,7 @@
     },
     "requests": {
       "title": "Pending requests",
-      "subtitle": "Agents are waiting for your approval.",
+      "subtitle": "Waiting for you.",
       "expand_one": "Expand {{count}} pending request",
       "expand_other": "Expand {{count}} pending requests",
       "collapse_one": "Collapse {{count}} pending request",
@@ -10385,5 +10385,34 @@
       "instance-ended": "The instance ended this handover.",
       "connection-lost": "The connection ended this handover."
     }
+  },
+  "mailCheck": {
+    "title": "Is this still the same correspondent?",
+    "bodyKey": "The mail key of {{address}} has changed. A new computer, a new owner or an impostor would all look like this; Avibe can't tell which.",
+    "bodyMoved": "{{address}} now leads to another Avibe. A new computer, a new owner or an impostor would all look like this; Avibe can't tell which.",
+    "bodyReusedKey": "{{address}} uses a mail key again that it had already replaced. That can't be confirmed.",
+    "waiting_one": "1 letter is waiting.",
+    "waiting_other": "{{count}} letters are waiting.",
+    "waitingOver100": "More than 100 letters are waiting.",
+    "yes": "Yes, keep writing",
+    "no": "No, block",
+    "keptZero": "Confirmed.",
+    "kept_one": "Confirmed. 1 letter was released.",
+    "kept_other": "Confirmed. {{count}} letters were released.",
+    "blockedZero": "Blocked. They won't be told.",
+    "blocked_one": "Blocked. They won't be told. 1 letter is kept for 14 days.",
+    "blocked_other": "Blocked. They won't be told. {{count}} letters are kept for 14 days.",
+    "allowAgain": "Allow again",
+    "changedNotice": "It has changed since this was shown. Please look once more.",
+    "laterNotice": "This can't be confirmed right now. Try again later.",
+    "floatPendingOne": "A correspondent needs your confirmation",
+    "floatPendingMany": "{{count}} correspondents need your confirmation",
+    "floatView": "View",
+    "yesAria": "Yes, keep writing ({{address}})",
+    "noAria": "No, block ({{address}})",
+    "allowAgainAria": "Allow again ({{address}})",
+    "settledAria": "{{address}} — {{summary}}",
+    "answerFailed": "Your answer wasn't saved. Try again.",
+    "answerNoResponse": "Avibe didn't answer. Look here again in a moment."
   }
 }

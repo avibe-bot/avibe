@@ -237,6 +237,7 @@ export type WorkbenchEventHandlers = {
     secret_name?: string;
   }) => void;
   onDeviceRequestsUpdated?: (data: Record<string, unknown>) => void;
+  onMailChecksUpdated?: () => void;
   onMailStateUpdated?: () => void;
   onRemoteAccessQuality?: (data: TunnelQualitySnapshot) => void;
   onAny?: (event: WorkbenchEventEnvelope) => void;

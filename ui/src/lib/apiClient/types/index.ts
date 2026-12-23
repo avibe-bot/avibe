@@ -11,6 +11,7 @@ export type { ShowPageAccess } from '../../showPageAccess';
 
 export * from './botsAgents';
 export * from './harness';
+export * from './mailChecks';
 export * from './models';
 export * from './sessions';
 export * from './settings';

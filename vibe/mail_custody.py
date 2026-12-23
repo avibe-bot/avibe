@@ -47,6 +47,14 @@ class MailCustodyError(ValueError):
         self.authorization_required = authorization_required
 
 
+class SlotUnavailable(MailCustodyError):
+    """Complete, unsuccessful helper operation; not a timeout or a broken pipe.
+
+    This alone is never evidence of key loss. In particular the helper can
+    also exit 70 for local resource and internal errors.
+    """
+
+
 class MailAddressingMismatchError(ValueError):
     """Stop and reconcile the pull; do not open, acknowledge or refuse this row."""
 
@@ -206,6 +214,9 @@ class MailOpenRejected:
 @dataclass(frozen=True)
 class MailOpenUnavailable:
     authorization_required: bool = False
+    # Not a disposition; only used by the local recovery worker after a
+    # successful new-slot attestation. Pull must always keep this letter.
+    failed_slot: bool = field(default=False, repr=False, compare=False)
 
 
 MailOpenResult = MailOpenOpened | MailOpenRejected | MailOpenUnavailable
@@ -262,6 +273,8 @@ def _pipe(command: list[str], directory: str, payload: bytes, cap: int) -> bytes
             for pump in pumps:
                 if pump.ident is not None:
                     pump.join()
+        if rc == 70 and sent and not timed_out and output == b"":
+            raise SlotUnavailable()
         if rc or timed_out or not sent or output is None:
             raise MailCustodyError(authorization_required=rc == 77)
         return output
@@ -384,4 +397,4 @@ def open_letter(
         result = _call(configured_path, "open", {"slot": slot.to_wire(), "letter": filtered})
         return _open_result(result, slot)
     except MailCustodyError as exc:
-        return MailOpenUnavailable(authorization_required=exc.authorization_required)
+        return MailOpenUnavailable(authorization_required=exc.authorization_required, failed_slot=isinstance(exc, SlotUnavailable))

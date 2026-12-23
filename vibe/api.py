@@ -14584,6 +14584,9 @@ def avault_key_authorize() -> dict:
         return {"ok": False, "reason": "timed_out"}
     if proc.returncode == 0:
         avault_authorization.clear_authorization_required()
+        from vibe.internal_client import wake_mail_exchange
+
+        wake_mail_exchange()
         return {"ok": True, "reason": "authorized"}
     # avault exits 70 for a deny, a cancel, the cooldown after one, and a session
     # that cannot show the dialog alike; classify the process's own session first.

@@ -6503,6 +6503,81 @@ def platforms_get():
     return jsonify(api.get_platform_catalog())
 
 
+def _mail_checks_owner(context) -> None:
+    from vibe.authorization import InstanceAuthorizationError
+    from vibe.mail_checks import authorize
+
+    authorize(context, _is_direct_loopback_connection() or _is_trusted_docker_loopback_request(), request.headers)
+    if context.is_remote:
+        config = _load_remote_access_config(network_only=True, recover=False)
+        instance_id = config.remote_access.vibe_cloud.instance_id if config else None
+        if not instance_id or context.instance_id != instance_id:
+            raise InstanceAuthorizationError("owner")
+
+
+@app.get("/api/settings/experimental/mailbox", include_in_schema=False)
+@app.put("/api/settings/experimental/mailbox", include_in_schema=False)
+@app.post("/api/settings/experimental/mailbox/new-key", include_in_schema=False)
+async def mailbox_settings_endpoint(starlette_request: FastAPIRequest):
+    async def handler():
+        from vibe.authorization import InstanceAuthorizationError
+        from vibe.mailbox_settings import request_mailbox
+
+        context = _request_authorization_context()
+        try:
+            await asyncio.to_thread(_mail_checks_owner, context)
+            if request.args or (request.method == "GET" and await starlette_request.body()):
+                raise InstanceAuthorizationError("owner")
+            args = {}
+            if request.method != "GET":
+                args = request.json
+                if isinstance(args, dict) and any("session" in k.lower() for k in args):
+                    raise InstanceAuthorizationError("owner")
+                field = "enabled" if request.method == "PUT" else "seen"
+                if (not isinstance(args, dict) or set(args) != {field}
+                        or field == "enabled" and type(args[field]) is not bool
+                        or field == "seen" and (not isinstance(args[field], str) or not 0 < len(args[field]) <= 128)):
+                    return jsonify({"error": "invalid_request"}), 400
+            data, status = await request_mailbox(await asyncio.to_thread(_projects_engine), context, **args)
+        except InstanceAuthorizationError as exc:
+            return jsonify({"error": exc.code}), 403
+        response = jsonify(data)
+        response.headers["Cache-Control"] = "private, no-store"
+        return response, status
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
+@app.get("/api/mail/checks", include_in_schema=False)
+@app.post("/api/mail/checks/answer", include_in_schema=False)
+async def mail_checks_endpoint(starlette_request: FastAPIRequest):
+    async def handler():
+        from vibe.authorization import InstanceAuthorizationError
+        from vibe.mail_checks import parse_answer, request_checks
+
+        context = _request_authorization_context()
+        try:
+            await asyncio.to_thread(_mail_checks_owner, context)
+            if request.args or (request.method == "GET" and await starlette_request.body()):
+                raise InstanceAuthorizationError("owner")
+            answer = None
+            if request.method == "POST":
+                if isinstance(request.json, dict) and any("session" in k.lower() for k in request.json):
+                    raise InstanceAuthorizationError("owner")
+                try:
+                    answer = parse_answer(request.json)
+                except ValueError:
+                    return jsonify({"error": "invalid_request"}), 400
+            data, status = await request_checks(await asyncio.to_thread(_projects_engine), context, answer)
+        except InstanceAuthorizationError as exc:
+            return jsonify({"error": exc.code}), 403
+        response = jsonify(data)
+        response.headers["Cache-Control"] = "private, no-store"
+        return response, status
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
 async def _topic_endpoint(starlette_request: FastAPIRequest, action: str, topic_id: str = ""):
     async def handler():
         from core.handlers.topics import Refused, retired_send, topic_request
@@ -11136,7 +11211,9 @@ def instance_address_change():
 
 
 def _session_experiments(context) -> dict[str, bool]:
+    from core.mail import mailbox_enabled
     from storage import message_revisions
+    from vibe.authorization import InstanceAuthorizationError
 
     flags = {'revise_latest': False}
     if not context.has_role('member'):
@@ -11144,6 +11221,12 @@ def _session_experiments(context) -> dict[str, bool]:
     try:
         with _projects_engine().connect() as conn:
             flags['revise_latest'] = message_revisions.enabled(conn)
+            enabled = context.is_instance_owner and mailbox_enabled(conn)
+        if enabled:
+            _mail_checks_owner(context)
+            flags['mailbox'] = True
+    except InstanceAuthorizationError:
+        pass
     except Exception:
         # Bootstrap also runs before the instance database is available.
         logger.debug('Session experiments unavailable during bootstrap', exc_info=True)

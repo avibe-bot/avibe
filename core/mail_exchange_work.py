@@ -37,6 +37,17 @@ class ExchangeWork:
         self.supervisor = supervisor
         self.service: MailExchange | None = None
         self.stopped = False
+        self.hint = self.handled = None
+
+    def recheck(self) -> None:
+        self.hint = object()
+        self.supervisor.notify(RuntimeWorkLane.MAIL_EXCHANGE)
+
+    def snapshot(self) -> dict:
+        from dataclasses import asdict
+
+        service = self.service
+        return asdict(service.observation) if service and not self.stopped else {}
 
     def scan(self, *, limit, occupied, cursor):
         if self.stopped or occupied:
@@ -63,7 +74,11 @@ class ExchangeWork:
             self.service = MailExchange(self.engine)
         if self.stopped:
             return None
-        delay = self.service.tick()
+        hint = self.hint
+        delay = self.service.tick(recheck=hint is not self.handled)
+        self.handled = hint
+        if self.hint is not hint:
+            return 1
         if self.service.state == State.OFF:
             self.service = None
             return None
@@ -79,3 +94,4 @@ class ExchangeWork:
         service = self.service
         if service:
             service.stop.set()
+            service.lookup_stop.set()

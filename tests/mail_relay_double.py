@@ -104,6 +104,9 @@ class Connection:
     def request(self, method, path, data, headers):
         _, api, version, instances, caller, mail, action = path.split("/")
         assert (api, version, instances, mail) == ("api", "v1", "instances", "mail")
+        # All operations, including key reads and withdrawal. The final empty
+        # headers assertion also rejects a duplicate under different casing.
+        assert headers.pop("X-Avibe-Mail-Client") == "2"
         assert headers.pop("X-Vibe-Device-Secret") == self.server.devices[caller]
         assert headers.pop("Host") == "backend.test" and headers.pop("Connection") == "close"
         if method == "GET":
