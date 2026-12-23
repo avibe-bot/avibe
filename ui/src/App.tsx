@@ -42,6 +42,7 @@ import {
   ContextRewriteSessionPickerPage,
   ContextRewritePage,
   SettingsVoiceboxPage,
+  SettingsTopicListPage,
   SettingsDiagnosticsPage,
   SettingsGeneralPage,
   SettingsLayout,
@@ -1257,6 +1258,10 @@ const settingsRoute = () => (
     <Route
       path="experimental/voicebox"
       element={<InstanceOwnerGate><SettingsVoiceboxPage /></InstanceOwnerGate>}
+    />
+    <Route
+      path="experimental/topics"
+      element={<InstanceOwnerGate><SettingsTopicListPage /></InstanceOwnerGate>}
     />
   </Route>
 );
