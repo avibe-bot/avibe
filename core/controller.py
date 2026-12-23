@@ -2681,14 +2681,15 @@ class Controller:
     async def _stop_runtime_work_stack(self) -> None:
         """Stop lane consumers before disposing their shared executor."""
 
-        exchange = getattr(self, "mail_exchange", None)
-        if exchange is not None:
-            # Relay stops can take a guard and interrupt a live socket.
-            await asyncio.to_thread(exchange.stop)
         supervisor = getattr(self, "runtime_work_supervisor", None)
         quiesce = getattr(supervisor, "quiesce", None)
         if callable(quiesce):
             quiesce()
+        exchange = getattr(self, "mail_exchange", None)
+        if exchange is not None:
+            # Close admission before waiting for a worker. Interrupt the relay
+            # off-loop, before joining any lane that may be waiting on it.
+            await asyncio.to_thread(exchange.stop)
 
         # Controller-generation lanes can still be finishing work after
         # quiesce. Join them before ScheduledTaskService releases durable Turn
