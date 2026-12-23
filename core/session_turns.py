@@ -8637,13 +8637,6 @@ class SessionTurnManager:
                 self._forget_early_stop(turn_id)
             if result.get("retired_quota_owner"):
                 quota_notices.publish(self._sqlite_engine(), result["retired_quota_owner"])
-            if result.get("quota_effect"):
-                from storage import quota_episode
-
-                try:
-                    quota_episode.publish(self._sqlite_engine(), owner_session_id, result["quota_effect"])
-                except Exception:
-                    logger.warning("Could not publish quota receipt for Turn=%s", turn_id)
             if result.get("quota_owner"):
                 quota_notices.publish(self._sqlite_engine(), result["quota_owner"], joined=True)
                 quota.try_wake(self.controller, turn_id=turn_id)
@@ -9349,6 +9342,15 @@ class SessionTurnManager:
                         .values(agent_status=projected_status)
                     )
                     status_changed = bool(projected.rowcount)
+        # The push receipt requires a new writer. Stay on the terminal worker,
+        # after commit and outside any retry of the authoritative write.
+        if effect := result.get("quota_effect"):
+            from storage import quota_episode
+
+            try:
+                quota_episode.publish(self._sqlite_engine(), session_id, effect)
+            except Exception:
+                logger.warning("Could not publish quota receipt for Turn=%s", turn_id)
         return _TerminalizeTxResult(
             result=result,
             materialized_id=materialized_id, successors=successors,

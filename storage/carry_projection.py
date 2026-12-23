@@ -158,6 +158,13 @@ _QUOTA_EDGES = """
     AND m.context_seq IS NOT NULL AND (:bound IS NULL OR m.context_seq<=:bound)
     AND json_extract(t.terminal_evidence_json, '$.ending.cause')='quota_cut'
     AND json_extract(t.terminal_evidence_json, '$.ending.quota_delivery_id') IS NOT NULL
+    -- A checkpoint already stamped against this input must keep its identity.
+    -- A different Turn's checkpoint was stamped against the spent projection.
+    AND NOT EXISTS (
+        SELECT 1 FROM agent_events AS e INDEXED BY ix_agent_events_turn_sequence_id
+        WHERE e.turn_id=t.id AND e.session_id=t.session_id
+        AND e.event_type='context_compaction' AND e.context_seq>m.context_seq
+    )
 """
 _CARRY_EDGES = text(_CARRY_SQL + " UNION ALL " + _QUOTA_EDGES)
 # The message join precedes json_each. A fork mask, unlike a projection,

@@ -6,7 +6,7 @@ import json
 import logging
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection, Engine
 
@@ -27,11 +27,24 @@ def clear(conn: Connection, sid: str) -> None:
     conn.execute(state_meta.delete().where(state_meta.c.key == _key(sid)))
 
 
-def _read(conn: Connection, sid: str) -> Row:
+# One live Turn per Session. Seek from the cut, not through the Session's
+# completed history. A completion being labelled cannot retire its own label.
+_COMPLETED_SINCE = """
+    SELECT 1 FROM session_turns INDEXED BY ix_session_turns_session_created
+    WHERE session_id=:sid AND created_at>=:cut AND terminal_at>:cut
+    AND terminal_outcome='completed' AND id<>:current LIMIT 1
+"""
+
+
+def _read(conn: Connection, sid: str, *, current: str = "") -> Row:
     raw = conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == _key(sid)))
     if raw is None:
         return {}
     receipt = json.loads(raw)
+    if not receipt.get("cut") or conn.scalar(text(_COMPLETED_SINCE), {
+        "sid": sid, "cut": receipt["cut"], "current": current,
+    }):
+        return {}
     # A damaged or dangling pointer is never permission to suppress a failure.
     for mid in {receipt["first"], receipt["anchor"]}:
         if not conn.scalar(select(messages.c.id).where(messages.c.id == mid, messages.c.session_id == sid,
@@ -106,7 +119,7 @@ def _bind(conn: Connection, turn: Row, inputs: list[Row], mid: str, *, staged: b
     receipt = _read(conn, sid)
     first = not receipt
     if first:
-        receipt = {"first": mid, "anchor": mid}
+        receipt = {"first": mid, "anchor": mid, "push": "owed"}
         if is_bot_session(conn, sid):
             raw = conn.scalar(select(messages.c.metadata_json).where(messages.c.id == mid))
             conn.execute(update(messages).where(messages.c.id == mid).values(
@@ -129,7 +142,10 @@ def _bind(conn: Connection, turn: Row, inputs: list[Row], mid: str, *, staged: b
     else:
         receipt["anchor"] = mid
         if staged:
-            result.update(notice=mid, push=first)
+            result["notice"] = mid
+    receipt["cut"] = turn["terminal_at"]
+    if staged and receipt.get("push") != "told":
+        result["owed"] = receipt["first"]
     cut["notice_id"] = receipt["anchor"]
     saved = store.save_quota_notice_evidence(conn, turn, evidence)
     _save(conn, sid, receipt)
@@ -195,7 +211,7 @@ def finish(conn: Connection, before: Row, turn: Row, inputs: list[Row], owner: s
         with optional_step(conn):
             if turn["terminal_outcome"] == "completed":
                 initial = turn["initial_delivery_id"]
-                if initial and initial.startswith("~quota_") and not _read(conn, sid).get("label"):
+                if initial and initial.startswith("~quota_") and not _read(conn, sid, current=turn["id"]).get("label"):
                     result["label"] = _promote(conn, initial)
                 clear(conn, sid)
             elif owner:
@@ -224,6 +240,27 @@ def publish(engine: Engine, sid: str, effect: Row) -> None:
 
     if effect.get("joined"):
         quota_notices.publish(engine, effect["joined"], joined=True)
+    if effect.get("owed") or effect.get("push"):
+        try:
+            owed = effect.get("owed")
+            mid = owed or effect["notice"]
+            with engine.connect() as conn:
+                if owed:
+                    receipt = _read(conn, sid)
+                    if receipt.get("first") != owed or receipt.get("push") == "told":
+                        return
+                row = messages_service.get_message(conn, mid, session_id=sid, include_local_error_detail=True)
+                inbox = messages_service.get_inbox_session(conn, sid)
+            if maybe_notify_inbox_message(row, inbox) and owed:
+                # A later cut may have moved the anchor or started another episode.
+                # Only the exact first Message can acknowledge this hand-over.
+                with engine.begin() as conn:
+                    conn.execute(text("""
+                        UPDATE state_meta SET value_json=json_set(value_json, '$.push', 'told'), updated_at=:now
+                        WHERE key=:key AND json_extract(value_json, '$.first')=:mid
+                    """), {"key": _key(sid), "mid": mid, "now": store.turn_now_iso()})
+        except Exception:
+            logger.warning("Could not hand over quota alert for Session=%s", sid)
     with engine.connect() as conn:
         for key in ("label", "notice"):
             if not (mid := effect.get(key)):
@@ -234,7 +271,5 @@ def publish(engine: Engine, sid: str, effect: Row) -> None:
                     _publish_session_message(row)
                     if key == "notice" and (inbox := messages_service.get_inbox_session(conn, sid)):
                         _publish_event("inbox.session.updated", inbox)
-                        if effect.get("push"):
-                            maybe_notify_inbox_message(row, inbox)
             except Exception:
                 logger.warning("Could not publish quota %s for Message=%s", key, mid)

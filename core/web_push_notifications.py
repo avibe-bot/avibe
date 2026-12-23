@@ -799,7 +799,7 @@ def _parse_metadata(value: Any) -> dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {}
 
 
-def maybe_notify_inbox_message(message: dict[str, Any] | None, inbox_row: dict[str, Any] | None) -> None:
+def maybe_notify_inbox_message(message: dict[str, Any] | None, inbox_row: dict[str, Any] | None) -> bool:
     """Schedule Web Push for a newly persisted inbox-visible Workbench message.
 
     Called after the message row and inbox row exist in the same durable write
@@ -808,13 +808,13 @@ def maybe_notify_inbox_message(message: dict[str, Any] | None, inbox_row: dict[s
     """
 
     if not message or not inbox_row:
-        return
+        return False
     if message.get("platform") != "avibe":
-        return
+        return False
     if message.get("author") != "agent":
-        return
+        return False
     if not _is_notifiable_message(message.get("type"), message.get("metadata")):
-        return
+        return False
 
     # ``session_id`` used to be a hard requirement, which made this the LAST rung of
     # the failure-notification ladder to be empty rather than the one that always
@@ -844,6 +844,7 @@ def maybe_notify_inbox_message(message: dict[str, Any] | None, inbox_row: dict[s
     }
     thread = threading.Thread(target=_send_to_enabled_subscriptions, args=(payload,), daemon=True)
     thread.start()
+    return True  # Handed over, not a device receipt.
 
 
 def _notification_url(session_id: Any, message_id: Any) -> str:

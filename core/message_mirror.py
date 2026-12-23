@@ -106,10 +106,15 @@ def _retry_mirror(operation: Callable[[], _MirrorCommit | None], *, failure: Any
         return committed
 
     try:
-        return retry_sqlite_write(write)
+        committed = retry_sqlite_write(write)
     except Exception as error:
         logger.exception("Message mirror transaction failed: %s", getattr(operation, "func", operation))
         return _MirrorCommit(failure, error=error)
+    # A late quota mirror may owe a push acknowledgement write. Finish it on
+    # the worker, strictly outside the retry, before passing the receipt back.
+    if isinstance(committed.value, dict) and committed.value.get("quota_staged"):
+        return _MirrorCommit(_finish_mirror(committed))
+    return committed
 
 
 def _finish_mirror(committed: _MirrorCommit, error_sink: list | None = None) -> Any:
