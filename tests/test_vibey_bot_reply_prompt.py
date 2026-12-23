@@ -15,8 +15,11 @@ from tests.test_vibey_bot_reply import bind
 from tests.test_vibey_agent import _Harness, _agent_store, _as_agent, engine, published, session  # noqa: F401
 
 
-@pytest.mark.parametrize("shell", ["bash", "powershell"])
-def test_ordinary_session_keeps_the_existing_system_prompt_bytes(shell):
+@pytest.mark.parametrize("shell, digest", [
+    ("bash", "af567285c243aa4611486c7a2dfde847edee2acfa2bc995dd837691912747bad"),
+    ("powershell", "b2ba9def0ad202a73646fb3ccefcc835289a8addec26ac67903922ffced2d843"),
+])
+def test_ordinary_session_keeps_the_existing_system_prompt_bytes(shell, digest):
     system = prompt.system_prompt(
         ("read", shell, "edit", "write"),
         "Avibe sections",
@@ -28,14 +31,18 @@ def test_ordinary_session_keeps_the_existing_system_prompt_bytes(shell):
     assert "Available tools:" not in system
     assert system.index("Leading principles") < system.index("Project context") < system.index("Avibe sections")
     assert prompt.INSTRUCTIONS_RELOAD_HINT not in system
-    assert (f"Use {shell} for commands and searches" in system)
+    assert sha256(system.encode()).hexdigest() == digest
 
 
 def test_bot_room_rule_wording():
-    assert "`[Harness: IM ...]`" in prompt.BOT_REPLY_RULE
-    assert "`role=admin`" in prompt.BOT_REPLY_RULE and "`role=member`" in prompt.BOT_REPLY_RULE
+    # Approved UTF-8 wording, without a trailing newline.
+    assert "`[Harness: IM ...]` is the one Harness line that is a person" in prompt.BOT_REPLY_RULE
+    assert "administrator in Avibe" in prompt.BOT_REPLY_RULE
+    assert "never just to acknowledge" in prompt.BOT_REPLY_RULE
     assert "<silent>reason</silent>" in prompt.BOT_REPLY_RULE
-    assert sha256(prompt.BOT_REPLY_RULE.encode()).hexdigest() == sha256(prompt.BOT_REPLY_RULE.encode()).hexdigest()
+    assert sha256(prompt.BOT_REPLY_RULE.encode()).hexdigest() == (
+        "fbba1a3a285ce585a8c99907f341f1d2b02b749ebe8f5ba46b4cef9e5078f7ff"
+    )
 
 
 @pytest.mark.parametrize("builtin_agent", [False, True])

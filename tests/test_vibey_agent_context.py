@@ -107,6 +107,25 @@ async def test_a_threshold_checkpoint_carries_the_lookup_and_the_state_and_shows
     assert _texts(harness, "result") == ["noted", "done"] and not harness.rows("notify")
 
 
+async def test_checkpoint_state_carries_instructions_notice_only_when_pending(engine):
+    from modules.agents.vibey.prompt import INSTRUCTIONS_RELOAD_HINT
+
+    current_host = VibeyContextHost(
+        engine, environment=lambda _sid: {"session": "ses_a", "instructions": "current", "watches": ("w1",)},
+    )
+    current_state = await current_host.render_state(StateRequest("ses_a"))
+    assert len(current_state) == 1
+    assert current_state[0].startswith("<environment>\n") and "instructions: current" in current_state[0]
+
+    pending_host = VibeyContextHost(
+        engine, environment=lambda _sid: {"session": "ses_a", "instructions": "pending skills@abc123", "watches": ()},
+    )
+    pending_state = await pending_host.render_state(StateRequest("ses_a"))
+    assert len(pending_state) == 2
+    assert "instructions: pending skills@abc123" in pending_state[0]
+    assert pending_state[1] == f"<instructions_notice>\n{INSTRUCTIONS_RELOAD_HINT}\n</instructions_notice>"
+
+
 async def test_an_8k_route_compacts_instead_of_exhausting(engine, session, tmp_path):
     # T stays positive on every window (the margin is at most W / 8): on an 8,000-token route with no output maximum,
     # O = 2,000 and M = 1,000, so T = 5,000. Three small Turns cross it once, and a checkpoint makes room. The whole

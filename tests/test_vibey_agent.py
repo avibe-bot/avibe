@@ -6480,7 +6480,7 @@ async def test_a_turns_bash_runs_the_managed_rg_when_the_service_path_has_none(
 
     result = (await harness.context_rows())[2].message
     assert not result.is_error and "ripgrep 15.2.0" in result.content[0].text
-    assert "- Use bash for file operations like ls, rg, find" in harness.provider.requests[0].system
+    assert "- Use bash for commands and searches (ls, rg, find)." in harness.provider.requests[0].system
     assert harness.provider.requests[0].system.count(RG_HINT) == 1
 
 
