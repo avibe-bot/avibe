@@ -10,6 +10,10 @@
 //                  opens on the Mac, so the button says so, and once pressed the line says where to look
 //   lost           the key is gone or belongs to an older state: a new key, which cannot be undone
 //   lost-confirm   so it asks once before it does it
+//   stale          the key is here, but sealed letters from before a new pairing still lie here: the same
+//                  button, and its own question, because other letters are lost
+//   failed         he confirmed and it could not be done: nothing changed, the line stays, and the page says
+//                  so where it says that a switch could not be saved
 //   not-offered    avibe.bot does not offer letters to this Avibe yet: nothing he can do, so no button
 //   unreadable     the key is there but could not be read for more than ten minutes: Avibe keeps trying
 // At most one line shows, the first cause that applies, in this order: unpaired, repair, not-offered,
@@ -24,7 +28,7 @@ import { EXPERIMENTAL_PATH } from '@/components/settings/experimental/SettingsVo
 import { SOURCE_FILTER_HOOKS } from '@/components/settings/experimental/sourceFilterApi';
 
 import { frames, type FrameSpec } from '../../frame';
-import { type MailBlock, MailExperimentRow, type MailNewKeyConfirm } from '../../kit/mail-own-state';
+import { type MailBlock, MailExperimentRow, type MailNewKeyConfirm, MailNewKeyFailed } from '../../kit/mail-own-state';
 import { IPHONE_17_PRO } from '../../shell/fixtures';
 import { type Patch, PatchedScreen } from '../../shell/PatchedScreen';
 import { settingsFixtures } from '../settings/fixtures';
@@ -72,6 +76,11 @@ const lost: MailBlock = {
   ),
   action: pick('换新钥匙', 'Make a new key'),
 };
+const stale: MailBlock = {
+  line: pick('这里还有重新配对之前留下的信。换新钥匙会删除它们。', 'Letters from before this Avibe was paired again are still here. A new key deletes them.'),
+  action: lost.action,
+};
+const failed = pick('没有换成，什么都没变。请稍后再试。', 'Nothing was changed. Try again later.');
 const confirmNewKey: MailNewKeyConfirm = {
   title: pick('换新的邮件钥匙？', 'Make a new mail key?'),
   description: pick(
@@ -80,6 +89,14 @@ const confirmNewKey: MailNewKeyConfirm = {
   ),
   confirm: pick('换新钥匙', 'Make a new key'),
   cancel: pick('取消', 'Cancel'),
+};
+
+const confirmStale: MailNewKeyConfirm = {
+  ...confirmNewKey,
+  description: pick(
+    '不能撤销。重新配对之前留下的信会被删除，和你通信的人会被问到还是不是你。',
+    "This can't be undone. Letters from before the new pairing are deleted, and the people you write with will be asked whether it's still you.",
+  ),
 };
 
 // ----- The shipped page, with the proposed row as its last -----
@@ -116,25 +133,27 @@ const page = (
     </Route>
   </Routes>
 );
-const lastRow = (node: ReactNode): Patch[] => [
-  // The list of experiments: the information cocoon's row is always in it.
-  { key: 'mail', find: (root) => root.querySelector('[data-experiment="source-filter"]')?.parentElement ?? null, place: 'append', node },
+// The list of experiments: the information cocoon's row is always in it.
+const list = (root: HTMLElement) => root.querySelector('[data-experiment="source-filter"]')?.parentElement ?? null;
+const lastRow = (node: ReactNode, alert?: string): Patch[] => [
+  { key: 'mail', find: list, place: 'append', node },
+  ...(alert ? [{ key: 'failed', find: list, place: 'after' as const, node: <MailNewKeyFailed>{alert}</MailNewKeyFailed> }] : []),
 ];
-const withRow = (block?: MailBlock, confirm?: MailNewKeyConfirm) => () => (
-  <PatchedScreen patches={lastRow(<MailExperimentRow {...row} enabled block={block} confirm={confirm} />)}>{page}</PatchedScreen>
+const withRow = (block?: MailBlock, confirm?: MailNewKeyConfirm, alert?: string) => () => (
+  <PatchedScreen patches={lastRow(<MailExperimentRow {...row} enabled block={block} confirm={confirm} />, alert)}>{page}</PatchedScreen>
 );
 
 const DESKTOP = { width: 1440, height: 800 };
 // Taller than a phone: a frame cannot scroll, and the row is the page's last.
 const PHONE = { width: IPHONE_17_PRO.width, height: 1060 };
-const frame = (name: string, title: string, size: { width: number; height: number }, block?: MailBlock, confirm?: MailNewKeyConfirm): FrameSpec => ({
+const frame = (name: string, title: string, size: { width: number; height: number }, block?: MailBlock, confirm?: MailNewKeyConfirm, alert?: string): FrameSpec => ({
   name,
   title,
   ...size,
   status: 'proposed',
   route: EXPERIMENTAL_PATH,
   fixtures,
-  render: withRow(block, confirm),
+  render: withRow(block, confirm, alert),
 });
 
 const designFrames = frames([
@@ -154,6 +173,12 @@ const designFrames = frames([
   frame('lost-phone', '钥匙不在了 · 手机', PHONE, lost),
   frame('lost-confirm-desktop', '换新钥匙之前问一次 · 桌面', DESKTOP, lost, confirmNewKey),
   frame('lost-confirm-phone', '换新钥匙之前问一次 · 手机', IPHONE_17_PRO, lost, confirmNewKey),
+  frame('stale-desktop', '还有重新配对之前留下的信 · 桌面', DESKTOP, stale),
+  frame('stale-phone', '还有重新配对之前留下的信 · 手机', PHONE, stale),
+  frame('stale-confirm-desktop', '重新配对之前的信：换新钥匙之前问一次 · 桌面', DESKTOP, stale, confirmStale),
+  frame('stale-confirm-phone', '重新配对之前的信：换新钥匙之前问一次 · 手机', IPHONE_17_PRO, stale, confirmStale),
+  frame('failed-desktop', '确认了，但没有换成 · 桌面', DESKTOP, lost, undefined, failed),
+  frame('failed-phone', '确认了，但没有换成 · 手机', PHONE, lost, undefined, failed),
 ]);
 
 export default designFrames;

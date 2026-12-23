@@ -27,6 +27,15 @@ export interface MailNewKeyConfirm {
 
 const noop = () => {};
 
+/** A new key could not be made: said the way this page says that a switch could not be saved, under the list. */
+export function MailNewKeyFailed({ children }: { children: string }): ReactNode {
+  return (
+    <p role="alert" className="text-xs text-destructive">
+      {children}
+    </p>
+  );
+}
+
 export function MailExperimentRow({
   title,
   description,
