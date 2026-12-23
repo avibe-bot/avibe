@@ -1,6 +1,7 @@
 """One real Slack thread and the normal dispatcher, with a controlled transport."""
 
 import asyncio
+import json
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -14,7 +15,7 @@ from core.handlers.model_hub.provenance import QuotaCutFacts, QuotaNotice
 from core.internal_server import _build_session_context
 from core.session_turns import DeliveryRequest
 from storage import message_deliveries as store, quota_continuations as quota
-from storage.models import agent_sessions, messages, state_meta
+from storage.models import agent_sessions, messages, scope_settings, state_meta
 from storage.settings_service import upsert_scope
 from tests.test_harness_failure_visibility import _workbench_session
 from tests.test_model_hub_quota_cut import EXHAUSTED
@@ -30,14 +31,15 @@ class Room:
         self.scope = scope
         self.sends = []
         self.outcomes = []
+        self.platform, self.user = "slack", "U1"
         self.start()
 
     def start(self):
         self.gate = gate = _manager(self.engine)
         self.controller = ctl = gate.controller
-        ctl.config.platform = "slack"
+        ctl.config.platform = self.platform
         ctl.im_client = self
-        ctl.im_clients = {"slack": self}
+        ctl.im_clients = {self.platform: self}
         self.calls = []
         ctl._schedule_controller_callback = lambda callback, *args: self.calls.append((callback, args))
         ctl.get_im_client_for_context = lambda ctx: self
@@ -65,9 +67,9 @@ class Room:
         await self.gate.schedule_native_start(context, backend="vibey", runtime_key="base", runtime_turn_id=runtime)
 
     async def person(self, text):
-        ctx = _build_session_context(SID, user_id="U1", message_id=f"1700000000.{len(self.sends)+2:06d}")
-        result = await self.gate.deliver(DeliveryRequest(session_id=SID, priority="p3", content=text, platform="slack",
-                                                         scope_id=self.scope, author_id="U1"), context=ctx)
+        ctx = _build_session_context(SID, user_id=self.user, message_id=f"1700000000.{len(self.sends)+2:06d}")
+        result = await self.gate.deliver(DeliveryRequest(session_id=SID, priority="p3", content=text, platform=self.platform,
+                                                         scope_id=self.scope, author_id=self.user), context=ctx)
         assert result.turn_id
 
     async def trial(self):
@@ -87,7 +89,7 @@ class Room:
         await asyncio.to_thread(self.gate.scan_runtime_delivery_recovery, limit=50, occupied=frozenset())
         await self.flush()
 
-    async def cut(self, *, wrote=False, lookup_error=False, flush=True, reset=None, model="fixture-model"):
+    async def cut(self, *, wrote=False, lookup_error=False, flush=True, reset=None, model="fixture-model", notify=False):
         token = self.current.platform_specific["turn_token"]
         facts = QuotaCutFacts("quota_exhausted", "vibey", model, "source", "Fixture", reset, wrote, wrote)
 
@@ -99,7 +101,7 @@ class Room:
         self.controller.model_hub_turn_gateway = SimpleNamespace(correlation=SimpleNamespace(
             quota_cut_facts=lookup, terminal_projection=lambda t, backend: replace(EXHAUSTED, quota_notice=QuotaNotice("Fixture")),
         ))
-        await emit_backend_failure(self.controller, self.current, "vibey", "raw provider text")
+        await emit_backend_failure(self.controller, self.current, "vibey", "raw provider text", notify_conversation=notify)
         for _ in range(150):
             with self.engine.connect() as conn:
                 if store.get_turn(conn, token)["state"] == "terminal" and (self.calls or not conn.scalar(
@@ -124,6 +126,104 @@ def room(episode, monkeypatch):
             scope_id=scope, session_anchor="slack_" + THREAD, agent_backend="vibey", model="fixture-model"))
     monkeypatch.setattr(store, "quota_trial_deferred", lambda *args: False)
     return Room(engine, scope)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("platform,user,chat", [("slack", "U1", "D1"), ("telegram", "123", "123")])
+async def test_direct_chat_uses_bound_address_across_reopen(room, platform, user, chat):
+    room.platform, room.user = platform, user
+    with room.engine.begin() as conn:
+        now = store.turn_now_iso()
+        room.scope = upsert_scope(conn, platform, "user", user, now=now)
+        conn.execute(scope_settings.insert().values(scope_id=room.scope, enabled=1, settings_version=1,
+                     settings_json=json.dumps({"dm_chat_id": chat}), created_at=now, updated_at=now))
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id == SID).values(scope_id=room.scope, session_anchor=SID))
+    room.start()
+    await room.person("go")
+    assert room.current.channel_id == chat
+    await room.cut()
+    room.engine.dispose()
+    room.start()
+    await room.trial()
+    await room.cut()
+    assert len(room.sends) == 1 and room.sends[0][:2] == (chat, None)
+    assert "continues by itself" in room.sends[0][2]
+    await room.person("again")
+    await room.cut(flush=False)
+    with room.engine.begin() as conn:
+        conn.execute(scope_settings.update().where(scope_settings.c.scope_id == room.scope).values(
+            settings_json=json.dumps({"dm_chat_id": "another"})))
+    await room.flush()
+    assert len(room.sends) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("open_wait", [False, True])
+async def test_missing_client_expires_only_closed_outage(room, monkeypatch, open_wait):
+    from storage import quota_episode
+
+    class Later(datetime):
+        @classmethod
+        def now(cls, tz=timezone.utc):
+            return datetime.now(tz) + timedelta(hours=2)
+
+    await room.person("go")
+    room.controller.im_clients.clear()
+    tid = await room.cut()
+    if not open_wait:
+        assert quota.cancel_queued(room.engine, SID)
+    monkeypatch.setattr(quota_episode, "datetime", Later)
+    await room.drain()
+    with room.engine.connect() as conn:
+        assert bool(quota_episode._due(conn, tid)) == open_wait
+    room.start()
+    await room.drain()
+    assert len(room.sends) == int(open_wait)
+
+
+@pytest.mark.asyncio
+async def test_definite_refusal_is_not_replayed_or_counted_as_told(room):
+    from modules.im.base import SendRejected
+
+    await room.person("go")
+    room.outcomes = [SendRejected("refused")]
+    await room.cut()
+    await room.drain()
+    assert len(room.sends) == 1
+    await room.trial()
+    await room.cut()
+    assert len(room.sends) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["agent_run", "scheduled"])
+async def test_accepted_room_run_cannot_owe_a_second_failure(room, kind):
+    from core.scheduled_tasks import TaskExecutionStore
+    from core.scheduled_tasks_models import TaskExecutionRequest
+    from tests.test_delegation_safety_net import _accept, _send
+
+    requests = TaskExecutionStore()
+    h = SimpleNamespace(engine=room.engine, requests=requests)
+    if kind == "agent_run":
+        run = _send(h, sender="ses_project", recipient=SID)
+    else:
+        run = TaskExecutionRequest(id="fire", request_type=kind, session_key="slack::channel::C1", session_policy="existing",
+                                   session_id=SID, agent_backend="vibey", source_kind="scheduler", prompt="one event")
+        requests.enqueue(run)
+    spec = {"task_execution_id": run.id, "task_trigger_kind": kind, "source_kind": run.source_kind}
+    tid = _accept(h, run, finish=False, provenance={run.id: {"platform_specific": spec}})
+    room.current = _build_session_context(SID)
+    room.current.platform_specific.update(spec, turn_token=tid, agent_backend="vibey", agent_runtime_turn_token=tid)
+    room.controller.scheduled_task_service.request_store = requests
+    await room.cut(notify=True, flush=False)
+    assert not room.sends and not requests.sqlite_backend.owed_failure_notice(run.id)
+    await room.flush()
+    await room.drain()
+    with room.engine.connect() as conn:
+        assert quota.pending(conn, SID)
+    assert len(room.sends) == 1 and "continues by itself" in room.sends[0][2]
+    assert not requests.sqlite_backend.owed_failure_notice(run.id)
+    assert requests.get_run(run.id)["status"] != "failed"
 
 
 @pytest.mark.asyncio

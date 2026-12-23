@@ -79,8 +79,22 @@ def matches_room(conn: Connection, sid: str, room: list[str]) -> bool:
     except UnresolvableSessionTarget:
         return False
     key = target.session_key
-    return (target.visibility == "foreground" and key.scope_type == "channel"
-            and [key.platform, key.scope_id, key.thread_id or ""] == room)
+    if target.visibility != "foreground" or [key.platform, key.thread_id or ""] != [room[0], room[2]]:
+        return False
+    if key.scope_type == "channel":
+        return len(room) == 3 and key.scope_id == room[1]
+    if key.scope_type != "user" or len(room) != 4 or key.scope_id != room[3]:
+        return False
+    # Like _build_session_context, resolve the bound chat rather than using
+    # the user ID as a Slack channel. Only the original address is eligible.
+    from storage.models import scope_settings
+
+    settings = conn.execute(select(scope_settings.c.enabled, scope_settings.c.settings_json)
+                            .where(scope_settings.c.scope_id == target.scope_id)).first()
+    if not settings or not settings.enabled:
+        return False
+    bound = str(json.loads(settings.settings_json).get("dm_chat_id") or "").strip()
+    return (bound or key.scope_id) == room[1]
 
 
 def stage(conn: Connection, row: Row, *, room: list[str] | None = None) -> Row | None:
@@ -122,7 +136,8 @@ def stage(conn: Connection, row: Row, *, room: list[str] | None = None) -> Row |
     due = {"sid": row["session_id"], "mid": row["id"]}
     if room:
         evidence["quota_notice_room"] = True
-        due["effect"] = {"room": room, "due": turn["id"], "mid": row["id"], "failure": meta["failure_id"]}
+        due["effect"] = {"room": room, "due": turn["id"], "mid": row["id"], "failure": meta["failure_id"],
+                         "expires": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()}
     else:
         evidence.pop("quota_notice_room", None)
     _put_due(conn, turn["id"], due)
@@ -475,14 +490,14 @@ def claim_room(engine: Engine, sid: str, effect: Row) -> str | None:
         return body
 
 
-def finish_room(engine: Engine, sid: str, effect: Row, body: str, native_id: str | None) -> None:
+def finish_room(engine: Engine, sid: str, effect: Row, body: str, native_id: str | None, *, refused: bool = False) -> None:
     """Only a returned platform ID can turn this pending line into proof."""
     tid, mid = effect["due"], effect["mid"]
     with engine.begin() as conn:
         due = _due(conn, tid)
         if due.get("sid") != sid or due.get("effect") != effect:
             return
-        if not native_id and due["attempts"] < 2:
+        if not native_id and not refused and due["attempts"] < 2:
             return
         values = {"type": "quota_diagnostic"}
         if native_id:
@@ -537,6 +552,16 @@ def recover(engine: Engine, tid: str, *, observed: str | None = None, schedule_r
                     effect = {"notice": released, "push": True}
                     logger.warning("Could not attach recovered quota receipt for Turn=%s", tid)
                 effect = _record_effect(conn, turn, effect)
+            elif effect.get("room"):
+                from storage import quota_continuations as quota
+
+                if (datetime.now(timezone.utc) >= datetime.fromisoformat(effect["expires"])
+                        and not quota.pending(conn, sid)):
+                    conn.execute(update(messages).where(messages.c.id == mid, messages.c.type == "quota_pending")
+                                 .values(type="quota_diagnostic"))
+                    _forget(conn, tid, mid)
+                    return
+                conn.execute(update(state_meta).where(state_meta.c.key == key).values(updated_at=store.turn_now_iso()))
             elif effect.get("expires") and datetime.now(timezone.utc) >= datetime.fromisoformat(effect["expires"]):
                 _forget(conn, tid, mid)
                 return

@@ -942,6 +942,8 @@ def _persist_agent_message_attempt(
                     from storage import quota_episode
 
                     room = [context.platform, context.channel_id, context.thread_id or ""]
+                    if (context.platform_specific or {}).get("is_dm"):
+                        room.append(context.user_id)
                     if suppress_delivery or not session_id or not quota_episode.matches_room(conn, session_id, room):
                         return None
                 identity = _author_identity(context, session_row)

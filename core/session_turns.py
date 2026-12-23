@@ -7896,7 +7896,7 @@ class SessionTurnManager:
         self.controller._schedule_controller_callback(self._send_quota_room, sid, effect)
 
     async def _send_quota_room(self, sid: str, effect: dict[str, Any]) -> None:
-        from modules.im.base import MessageContext
+        from modules.im.base import MessageContext, SendRejected
         from storage import quota_episode
 
         mid = effect["mid"]
@@ -7905,11 +7905,11 @@ class SessionTurnManager:
         self._quota_room_sends.add(mid)
         try:
             engine = self._sqlite_engine()
-            platform, channel, thread = effect["room"]
+            platform, channel, thread, *direct = effect["room"]
             # Only use the original address. claim_room revalidates it against
             # the current Session under the writer before either send.
-            context = MessageContext(user_id="workbench", channel_id=channel, platform=platform,
-                                     thread_id=thread or None, platform_specific={"agent_session_id": sid})
+            context = MessageContext(user_id=direct[0] if direct else "workbench", channel_id=channel, platform=platform,
+                                     thread_id=thread or None, platform_specific={"agent_session_id": sid, "is_dm": bool(direct)})
             # The ordinary getter may fall back to a different platform.
             client = self.controller.im_clients.get(platform)
             if client is None:
@@ -7917,11 +7917,14 @@ class SessionTurnManager:
             body = await self._run_off_loop(lambda: quota_episode.claim_room(engine, sid, effect))
             if body is None:
                 return
+            refused = False
             try:
                 native_id = await client.send_message(context, body, parse_mode="markdown")
+            except SendRejected:
+                native_id, refused = None, True
             except Exception:
                 native_id = None
-            await self._run_off_loop(lambda: quota_episode.finish_room(engine, sid, effect, body, native_id))
+            await self._run_off_loop(lambda: quota_episode.finish_room(engine, sid, effect, body, native_id, refused=refused))
         except Exception:
             logger.warning("Quota room hand-over deferred for Message=%s", mid)
         finally:
