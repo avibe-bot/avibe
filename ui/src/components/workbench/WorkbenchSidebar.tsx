@@ -63,6 +63,11 @@ const LazyProjectSettingsDialog = lazyPage(() =>
 const LazyProjectAgentsMdDialog = lazyPage(() =>
   import('./ProjectAgentsMdDialog').then((module) => module.ProjectAgentsMdDialog),
 );
+/** Start fetching the project dialogs ahead of the menu press that opens them. */
+const preloadProjectDialogs = () => {
+  void LazyProjectSettingsDialog.preload().catch(() => {});
+  void LazyProjectAgentsMdDialog.preload().catch(() => {});
+};
 import { SortableProjectList, type ProjectDragHandle } from './SortableProjectList';
 import { BotStrip } from './bots/BotStrip';
 import { InboxHoverPopover } from './InboxHoverPopover';
@@ -824,6 +829,8 @@ const ProjectRow: React.FC<ProjectRowProps> = memo(({
                   type="button"
                   data-settings-interaction-owner="true"
                   aria-label={t('workbench.projectActions')}
+                  onPointerEnter={preloadProjectDialogs}
+                  onFocus={preloadProjectDialogs}
                   className={clsx(
                     'flex size-5 shrink-0 items-center justify-center rounded-md text-muted transition',
                     'opacity-0 group-hover:opacity-100 hover:text-foreground hover:bg-wash',

@@ -383,8 +383,10 @@ export const HarnessPage: React.FC = () => {
     const seq = refreshSeq.current + 1;
     refreshSeq.current = seq;
     const isCurrent = () => refreshSeq.current === seq;
-    if (!silent) setLoading(true);
-    setError(null);
+    if (!silent) {
+      setLoading(true);
+      setError(null);
+    }
     const query = debouncedSearch || undefined;
     try {
       const result = await api.getHarnessBootstrap({
@@ -399,6 +401,7 @@ export const HarnessPage: React.FC = () => {
         limit: PAGE_LIMIT,
       });
       if (!isCurrent()) return;
+      setError(null);
       setTaskCounts(result.counts.tasks);
       setWatchCounts(result.counts.watches);
       setRunCounts(result.counts.runs);
@@ -470,17 +473,17 @@ export const HarnessPage: React.FC = () => {
     const flush = () => {
       clearScheduledSseRefresh();
       void refreshRef.current({ silent: true });
+      void refreshAgentsRef.current();
     };
     sseRefreshTimerRef.current = window.setTimeout(flush, SSE_REFRESH_DEBOUNCE_MS);
     if (sseRefreshMaxTimerRef.current === null) {
       sseRefreshMaxTimerRef.current = window.setTimeout(flush, SSE_REFRESH_MAX_WAIT_MS);
     }
-  }, [clearScheduledSseRefresh, refreshRef]);
+  }, [clearScheduledSseRefresh, refreshAgentsRef, refreshRef]);
 
   useEffect(() => {
     const disconnect = api.connectWorkbenchEvents({
-      // Refresh the Agent catalog on reconnect or Bot/Agent catalog changes,
-      // rather than on every run status tick.
+      // Refresh the Agent catalog on reconnect or Bot changes.
       onConnected: () => {
         void refreshAgentsRef.current();
       },
@@ -488,7 +491,8 @@ export const HarnessPage: React.FC = () => {
         void refreshAgentsRef.current();
       },
       // A definition or run row changed somewhere else -- coalesce bursts into
-      // one silent refetch without flickering the loading indicator.
+      // one silent bootstrap refetch and one Agent catalog refresh without
+      // flickering the loading indicator or polling per frame.
       onDefinitionsUpdated: scheduleSseRefresh,
       onRunsUpdated: scheduleSseRefresh,
     });

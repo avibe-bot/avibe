@@ -105,18 +105,19 @@ describe('PERMISSIONS-016 HarnessPage wakes an Editor on the bare runs.updated f
     });
 
     await waitFor(() => expect(api.getHarnessBootstrap.mock.calls.length).toBeGreaterThan(before));
-    // Run updates coalesce into a Harness bootstrap refetch without redundantly
-    // polling the Agent catalog; reconnect and Bot/Agent catalog events own that.
-    expect(api.listVibeAgents.mock.calls.length).toBe(agentsBefore);
+    // The Agent catalog refreshes once per coalesced SSE flush alongside the
+    // bootstrap read (so ordinary Agent edits/renames/archives stay fresh),
+    // as well as on Bot catalog and reconnect signals.
+    await waitFor(() => expect(api.listVibeAgents.mock.calls.length).toBe(agentsBefore + 1));
 
     await act(async () => {
       for (const handler of [...eventHandlers]) handler.onBotsChanged?.({});
     });
-    await waitFor(() => expect(api.listVibeAgents.mock.calls.length).toBe(agentsBefore + 1));
+    await waitFor(() => expect(api.listVibeAgents.mock.calls.length).toBe(agentsBefore + 2));
 
     await act(async () => {
       for (const handler of [...eventHandlers]) handler.onConnected?.();
     });
-    await waitFor(() => expect(api.listVibeAgents.mock.calls.length).toBe(agentsBefore + 2));
+    await waitFor(() => expect(api.listVibeAgents.mock.calls.length).toBe(agentsBefore + 3));
   });
 });

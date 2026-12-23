@@ -337,7 +337,7 @@ describe('HarnessPage scale & render isolation', () => {
     expect(screen.queryByText('Scheduled task 1060')).toBeNull();
   });
 
-  it('coalesces a burst of runs.updated events into one silent bootstrap refresh without refetching agents or flickering loading', async () => {
+  it('coalesces a burst of runs.updated events into one silent bootstrap and one agent-catalog refresh without flickering loading', async () => {
     vi.useFakeTimers();
     const settle = async () => {
       await act(async () => {
@@ -374,13 +374,14 @@ describe('HarnessPage scale & render isolation', () => {
       });
     }
     expect(api.getHarnessBootstrap).toHaveBeenCalledTimes(bootstrapBefore);
+    expect(api.listVibeAgents).toHaveBeenCalledTimes(agentsBefore);
 
-    // 250 ms after the final event: exactly one coalesced silent refresh fires, with 0 extra agent-catalog calls.
+    // 250 ms after the final event: exactly one coalesced silent bootstrap + one agent-catalog refresh fires.
     await act(async () => {
       await vi.advanceTimersByTimeAsync(200);
     });
     expect(api.getHarnessBootstrap).toHaveBeenCalledTimes(bootstrapBefore + 1);
-    expect(api.listVibeAgents).toHaveBeenCalledTimes(agentsBefore);
+    expect(api.listVibeAgents).toHaveBeenCalledTimes(agentsBefore + 1);
     expect(refreshButton.disabled).toBe(false);
     expect(refreshButton.querySelector('.animate-spin')).toBeNull();
 
@@ -399,7 +400,56 @@ describe('HarnessPage scale & render isolation', () => {
       await vi.advanceTimersByTimeAsync(1_500);
     });
     expect(api.getHarnessBootstrap).toHaveBeenCalledTimes(bootstrapBefore + 1);
-    expect(api.listVibeAgents).toHaveBeenCalledTimes(agentsBefore);
+    expect(api.listVibeAgents).toHaveBeenCalledTimes(agentsBefore + 1);
+  });
+
+  it('keeps an existing error banner visible during an in-flight silent SSE refresh and clears it on success', async () => {
+    vi.useFakeTimers();
+    const settle = async () => {
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+    };
+
+    api.getHarnessBootstrap.mockRejectedValueOnce(new Error('Bootstrap temporarily unavailable'));
+
+    render(
+      <MemoryRouter initialEntries={['/harness?tab=tasks']}>
+        <HarnessPage />
+      </MemoryRouter>,
+    );
+    await settle();
+    expect(screen.getByText('Bootstrap temporarily unavailable')).toBeTruthy();
+
+    let resolveRecovery!: (value: unknown) => void;
+    const recoveryResult = new Promise((resolve) => {
+      resolveRecovery = resolve;
+    });
+    api.getHarnessBootstrap.mockReturnValueOnce(recoveryResult);
+
+    act(() => {
+      eventHandlers.onRunsUpdated?.();
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(250);
+    });
+
+    // While the silent refresh is still in flight, the error banner remains visible.
+    expect(screen.getByText('Bootstrap temporarily unavailable')).toBeTruthy();
+
+    const counts = {
+      tasks: { total: 210, running: 0, waiting: 210, paused: 0, finished: 0 },
+      watches: { total: 0, running: 0, waiting: 0, paused: 0, finished: 0 },
+      runs: { all: 210, queued: 0, running: 0, succeeded: 210, failed: 0, canceled: 0 },
+    };
+    await act(async () => {
+      resolveRecovery({ counts, page: { tasks: allTasks, counts: counts.tasks, has_more: false } });
+      await recoveryResult;
+    });
+
+    expect(screen.queryByText('Bootstrap temporarily unavailable')).toBeNull();
+    expect(screen.getByText('Scheduled task 0')).toBeTruthy();
   });
 
   it('keeps connectWorkbenchEvents subscribed without teardown across search, filter, and tab changes', async () => {
