@@ -2,7 +2,7 @@
 // ui/design: update/instance-and-app. The owner updated this computer's desktop app while meaning to update
 // the instance it showed: one panel, one "Update", nothing saying whose. With two subjects in the panel,
 // each version, state and button must say whose it is.
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { createInstance } from 'i18next';
 import { I18nextProvider } from 'react-i18next';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -440,6 +440,50 @@ it('shows neutral starting state and the exact shared database_migrating sentenc
     expect(screen.queryByRole('button', { name: zh.update.action.update })).toBeNull();
   } finally {
     await i18n.changeLanguage('en');
+    cleanup();
+  }
+});
+
+it('shows the exact slow-install line under the spinner after 5 minutes in en and zh, including across reload', async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date('2026-12-23T04:00:00Z'));
+  const enSlow = 'This is taking longer than usual. The network may be slow or blocked. Avibe keeps trying, and your current version keeps working.';
+  const zhSlow = '比平时久一些，可能是网络慢或不通。Avibe 会继续尝试，现在的版本照常可用。';
+  try {
+    const view = render(<I18nextProvider i18n={i18n}>
+      <UpdatePanel model={instance({}, { installing: true })} actions={{}} />
+    </I18nextProvider>);
+    expect(screen.getByText(en.update.status.installing)).toBeTruthy();
+    expect(screen.queryByText(enSlow)).toBeNull();
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(5 * 60_000 - 1000); });
+    expect(screen.queryByText(enSlow)).toBeNull();
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(screen.getByText(enSlow)).toBeTruthy();
+
+    // Leaving installing clears the notice immediately.
+    view.rerender(<I18nextProvider i18n={i18n}>
+      <UpdatePanel model={instance({}, { restarting: true })} actions={{}} />
+    </I18nextProvider>);
+    expect(screen.queryByText(enSlow)).toBeNull();
+    cleanup();
+
+    // Reopening/reloading 6 minutes after server started_at shows the zh notice immediately.
+    await i18n.changeLanguage('zh');
+    const startedSixMinutesAgo = new Date(Date.now() - 6 * 60_000).toISOString();
+    render(<I18nextProvider i18n={i18n}>
+      <UpdatePanel
+        model={instance({ install: { phase: 'installing', target: '3.2.8rc4', started_at: startedSixMinutesAgo } }, {})}
+        actions={{}}
+      />
+    </I18nextProvider>);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(screen.getByText(zh.update.status.installing)).toBeTruthy();
+    expect(screen.getByText(zhSlow)).toBeTruthy();
+  } finally {
+    await i18n.changeLanguage('en');
+    vi.useRealTimers();
     cleanup();
   }
 });

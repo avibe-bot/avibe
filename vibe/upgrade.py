@@ -68,7 +68,7 @@ UV_FALLBACK_BIN_DIRS = (".local/bin", ".cargo/bin")
 # in addition to PATH and uv's configured tool bin. Discovery checks these
 # names; it never scans the filesystem.
 INSTALLER_LAUNCHER_DIRS = ("~/.local/bin", "~/bin", "/usr/local/bin", "/opt/homebrew/bin")
-UPGRADE_INSTALL_TIMEOUT_SECONDS = 30 * 60
+UPGRADE_INSTALL_TIMEOUT_SECONDS = 2 * 60 * 60
 # A slow interpreter download may finish; a hung one must not take the whole
 # install bound from the Avibe install that follows it.
 PYTHON_PATCH_UPGRADE_TIMEOUT_SECONDS = 10 * 60

@@ -9,7 +9,7 @@
 // separately, so the panel has a section for each (`UpdateSubjectsPanel`): the
 // instance under its own name, then this computer's desktop app. No version is
 // shown without saying whose it is. ui/design: update/instance-and-app
-import { Fragment, useState, type ReactNode } from 'react';
+import { Fragment, useEffect, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AlertCircle, ArrowUpCircle, Check, ChevronDown, Download, ExternalLink, Info, RefreshCw, TriangleAlert, WifiOff, X } from 'lucide-react';
 import { cn } from '@/lib/utils';
@@ -62,8 +62,31 @@ type Copy = { tone: Tone; title: string; detail?: string; spin?: boolean; offer?
 /** One of the two things a two-section panel updates, and the other one's name. */
 type Named = { kind: 'instance' | 'app'; name: string; other: string };
 
-function useStatusCopy(status: UpdatePanelStatus | null, subject: UpdateSubject, named?: Named): Copy | null {
+const INSTALLING_SLOW_MS = 5 * 60_000;
+
+function useSlowInstallNotice(installing: boolean, startedAt?: string | null): boolean {
+  const [slow, setSlow] = useState(false);
+  const [prevKey, setPrevKey] = useState<string | null>(null);
+  const activeKey = installing ? (startedAt ?? 'local') : null;
+  if (activeKey !== prevKey) {
+    setPrevKey(activeKey);
+    if (slow) setSlow(false);
+  }
+  useEffect(() => {
+    if (!activeKey) return;
+    const parsed = startedAt ? Date.parse(startedAt) : Number.NaN;
+    const remaining = Number.isFinite(parsed)
+      ? Math.max(0, parsed + INSTALLING_SLOW_MS - Date.now())
+      : INSTALLING_SLOW_MS;
+    const timer = window.setTimeout(() => setSlow(true), remaining);
+    return () => window.clearTimeout(timer);
+  }, [activeKey, startedAt]);
+  return installing && slow;
+}
+
+function useStatusCopy(status: UpdatePanelStatus | null, subject: UpdateSubject, named?: Named, installStartedAt?: string | null): Copy | null {
   const { t } = useTranslation();
+  const slowInstall = useSlowInstallNotice(status?.kind === 'installing', installStartedAt);
   const host = subject === 'host-desktop';
   if (!status) return null;
   switch (status.kind) {
@@ -110,7 +133,12 @@ function useStatusCopy(status: UpdatePanelStatus | null, subject: UpdateSubject,
           : t('update.status.downloadingProgress', { progress: status.progress }),
       };
     case 'installing':
-      return { tone: 'info', spin: true, title: t('update.status.installing') };
+      return {
+        tone: 'info',
+        spin: true,
+        title: t('update.status.installing'),
+        detail: slowInstall ? t('update.status.installingSlow') : undefined,
+      };
     case 'restarting':
       return { tone: 'info', spin: true, title: t(host ? 'update.status.restartingHost' : 'update.status.restarting') };
     case 'database-migrating':
@@ -353,7 +381,7 @@ export function UpdatePanel({ model, actions, extra, title }: {
   const { t } = useTranslation();
   const { subject } = model;
   const status = effectiveStatus(model);
-  const copy = useStatusCopy(status, subject);
+  const copy = useStatusCopy(status, subject, undefined, model.installStartedAt);
   // A desktop app too old to take these from here gets one line; its container offers only what it accepts.
   const legacy = Boolean(model.legacyHost);
   // A source build has no release to check; the button reads its build again.
@@ -449,7 +477,7 @@ function SubjectSection({ named, section, first }: { named: Named; section: Upda
   const { model, actions } = section;
   const check = actions.check;
   const status = effectiveStatus(model);
-  const copy = useStatusCopy(status, model?.subject ?? 'runtime', named);
+  const copy = useStatusCopy(status, model?.subject ?? 'runtime', named, model?.installStartedAt);
   // Two buttons in one panel each say what they update.
   const updateLabel = named.kind === 'instance' ? t('update.action.updateNamed', { name: named.name }) : t('update.action.updateApp');
   const lead = status?.kind === 'restart-blocked'

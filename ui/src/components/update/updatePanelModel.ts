@@ -52,6 +52,8 @@ export type UpdatePanelModel = {
   /** A desktop-managed host whose desktop app is too old to take a check or a setting from here. */
   legacyHost?: boolean;
   checkedAt: string | null;
+  /** When an in-progress install started, when reported by the Runtime. */
+  installStartedAt?: string | null;
   /** None for a source build, which has no release to check. */
   status: UpdatePanelStatus | null;
 };
@@ -248,6 +250,7 @@ export function modelFromDesktopRelay(
     autoUpdate: typeof autoUpdate === 'boolean' ? { enabled: autoUpdate } : legacyHost ? { enabled: false } : null,
     legacyHost,
     checkedAt: info.checked_at ?? null,
+    installStartedAt: liveInstall?.phase === 'installing' ? liveInstall.started_at : null,
     status,
   };
 }
@@ -324,6 +327,7 @@ export function modelFromRuntime(info: VersionInfo, {
     prereleases: prereleases === null ? null : { enabled: prereleases },
     autoUpdate: activeBlock || autoUpdate === null ? null : { enabled: autoUpdate },
     checkedAt,
+    installStartedAt: reported?.phase === 'installing' ? reported.started_at : null,
     status,
   };
 }

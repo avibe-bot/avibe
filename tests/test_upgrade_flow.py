@@ -1690,7 +1690,7 @@ def test_do_upgrade_uses_upgrade_plan_env_and_restarts(monkeypatch):
     assert calls["run_cmd"] == plan.command
     assert calls["run_kwargs"]["capture_output"] is True
     assert calls["run_kwargs"]["text"] is True
-    assert calls["run_kwargs"]["timeout"] == 1800
+    assert calls["run_kwargs"]["timeout"] == 7200
     assert calls["run_kwargs"]["env"] == plan.env
     # The offered release candidate installs from its own wheel, through the same plan.
     assert calls["plan_kwargs"]["target_version"] == "3.0.15rc1"
