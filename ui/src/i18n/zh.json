@@ -3786,6 +3786,15 @@
         "loadFailed": "读取存档点设置失败，请重试。",
         "saveFailed": "没能保存存档点设置，请重试。"
       },
+      "topicList": {
+        "title": "话题",
+        "summary": "实验中：会话和项目合成一个列表。",
+        "description": "关掉后回到现在的界面，内容都保留。",
+        "badgeOn": "已开启",
+        "badgeOff": "关闭",
+        "loadFailed": "读取话题设置失败，请重试。",
+        "saveFailed": "没能保存话题设置，请重试。"
+      },
       "contextRewrite": {
         "title": "上下文改写",
         "description": "实验中：查看并改写 Vibey 会话的对话上下文（删除、修改、添加消息）；系统提示词只读。",

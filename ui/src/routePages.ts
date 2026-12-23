@@ -139,6 +139,7 @@ export const SettingsSourceFilterLogPage = lazyPage(() => settings().then((m) =>
 export const ContextRewriteSessionPickerPage = lazyPage(() => settings().then((m) => m.ContextRewriteSessionPickerPage));
 export const ContextRewritePage = lazyPage(() => settings().then((m) => m.ContextRewritePage));
 export const SettingsVoiceboxPage = lazyPage(() => settings().then((m) => m.SettingsVoiceboxPage));
+export const SettingsTopicListPage = lazyPage(() => settings().then((m) => m.SettingsTopicListPage));
 export const PermissionsPage = lazyPage(() => settings().then((m) => m.PermissionsPage));
 
 const EXACT_PAGES: Record<string, { preload: () => Promise<unknown> }> = {
