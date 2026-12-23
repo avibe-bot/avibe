@@ -1424,10 +1424,11 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
         if (!canIssueRead('revalidation', projectId)) return;
         const resource = `project-session:${sessionId}`;
         const read = readOwnershipRef.current.beginRead(resource);
+        const asked = topics.now();
         let stale = false;
         try {
           const updated = await api.getSession(sessionId, { cache: false });
-          stale = !readOwnershipRef.current.isCurrent(read, resource);
+          stale = !readOwnershipRef.current.isCurrent(read, resource) || topics.hasNewer(sessionId, asked);
           if (!stale) {
             sessionProjectRef.current.set(updated.id, projectId);
             patchSession(sessionId, () => updated);
@@ -1446,7 +1447,7 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
         queueMicrotask(() => void refreshCachedSessionRow(sessionId));
       }
     }
-  }, [api, canIssueRead, patchSession]);
+  }, [api, canIssueRead, patchSession, topics]);
 
   // Load the first page (append=false) or the next page (append=true) of a
   // project's sessions, with dedupe + per-project serialisation.
@@ -1577,6 +1578,7 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
       // read's own rule now (``reconcileSessions``), so this handler — like every
       // other trigger below — states the intent and lets the read decide.
       onConnected: () => {
+        topics.reconnected();
         void reconcileProjectTree();
       },
       onProjectsChanged: () => {
@@ -2063,7 +2065,9 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
       acceptSessionMutation(projectId, sessionId);
       // Session-keyed: patches whatever project holds the row (none, for a
       // standalone session). Only the pinned-first re-order needs a project.
-      patchSession(sessionId, () => updated, true);
+      // A row of the topic list takes the pin alone: the rest of this answer can be older
+      // than what the stream has told meanwhile.
+      patchSession(sessionId, (s) => (isTopicListOn() ? { ...s, pinned: updated.pinned } : updated), true);
       if (projectId == null) return;
       const loaded = sessionsRef.current[projectId]?.sessions?.length ?? 0;
       void reconcileSessions(projectId, { minCount: loaded });
