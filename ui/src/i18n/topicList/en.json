@@ -1,0 +1,323 @@
+{
+  "projects": {
+    "newSessionIn": "New topic in {{name}}",
+    "noSessions": "No topics",
+    "sessions": "{{count}} topics"
+  },
+  "newSession": {
+    "title": "New topic",
+    "createFailed": "Couldn't start the topic. Please try again."
+  },
+  "settings": {
+    "notifications": {
+      "sessionsHint": "Replies and failure notices from topics. Turn this off when you only follow your Bots: topics keep running and keep arriving in the Inbox, just quietly."
+    },
+    "shortcuts": {
+      "builtIn": {
+        "archiveConversation": "Archive topic"
+      }
+    },
+    "storageSlim": {
+      "descriptionRunningOnline": "Releasing internal database pages in batches in the background while the service and conversations keep running.",
+      "online": {
+        "serviceRunning": "Avibe service running normally; Agent conversations uninterrupted"
+      },
+      "healthy": {
+        "manualDescription": "Nothing to reclaim right now. You can rescan anytime after heavy conversation activity."
+      },
+      "actions": {
+        "slimOnlineNoteBody": "Keeps active Agent conversations running and frees internal pages to stop the file from growing further."
+      },
+      "confirm": {
+        "restartDetailWithAgents_one": "{{count}} Agent conversation is currently active. Avibe and the Web UI will pause for ~1–3 min, then restart automatically.",
+        "restartDetailWithAgents_other": "{{count}} Agent conversations are currently active. Avibe and the Web UI will pause for ~1–3 min, then restart automatically."
+      }
+    },
+    "backends": {
+      "addAssistant": {
+        "removeConfirm": "After removing it, you can't start or continue conversations with it. Existing history stays."
+      },
+      "testConnectionSubtitle": "Send a one-token \"Hi\" prompt to verify the account, the model, and any custom Base URL."
+    },
+    "models": {
+      "gateway": {
+        "modelEditor": {
+          "id": {
+            "renameNote": "After saving, Agents and conversations that use this model switch to the new ID. An old ID written in a command or script does not change."
+          }
+        }
+      }
+    }
+  },
+  "errors": {
+    "session_agent_unavailable": "The source topic's Agent is no longer available. Choose an enabled Agent to fork this topic.",
+    "session_archived": "This topic is archived, so its Show Page can't be changed.",
+    "backend_locked": "This conversation can't change to that backend now. A running turn has to finish first.",
+    "backend_busy": "This conversation still has background work running on its current backend. Switch after it finishes.",
+    "continue_agent_unavailable": "Vibey isn't available right now, so this conversation can't switch to it.",
+    "project_archived": "This project was archived, so no new topic can start in it.",
+    "session_send_forbidden": "You don't have permission to send in this conversation.",
+    "reserved_session": "Avibe owns this conversation — it only receives workspace notifications.",
+    "task_owner_session_unavailable": "This Task's managing conversation is no longer available. Create a replacement Task from an available conversation.",
+    "not_in_list": "This conversation can't be moved.",
+    "move_project_archived": "This project is archived, so topics can't be moved into it.",
+    "move_failed": "Couldn't move this topic. Try again.",
+    "move_refused": "This topic can't be moved there."
+  },
+  "appShell": {
+    "newSession": "New topic"
+  },
+  "workbench": {
+    "addSession": "New topic in this project",
+    "sessionActions": "Conversation actions",
+    "projectArchiveConfirm": "Archive project \"{{name}}\"? Topic history is preserved; it just stops showing in the sidebar.",
+    "sessionRenamePlaceholder": "Topic name",
+    "sessionReference": "Reference this conversation",
+    "sessionFork": "Fork topic",
+    "sessionForkUnavailable": "This topic has no agent history to fork yet.",
+    "sessionArchive": "Archive topic",
+    "archiveSession": {
+      "title": "Archive this topic permanently?",
+      "noReclaim": "No scheduled tasks or watches are linked to this topic."
+    },
+    "sessionsLoading": "Loading topics…",
+    "sessionsEmpty": "No topics in this project.",
+    "untitledSession": "Untitled topic",
+    "nav": {
+      "newChat": "New topic"
+    },
+    "inbox": {
+      "sections": {
+        "sessions": "Topics"
+      },
+      "emptyBody": "New replies from your Agents show up here.",
+      "moreUnreadBeyond": "More unread conversations may be further down — load more to see them.",
+      "moreUnreadInFull": "Some unread conversations aren't in this preview — open the full inbox."
+    },
+    "modules": {
+      "agents": {
+        "description": "Global registry of every Avibe Agent — Claude / OpenCode / Codex variants you can pick when starting a topic."
+      },
+      "inbox": {
+        "description": "Cross-project notifications from every Avibe conversation."
+      }
+    },
+    "notifications": {
+      "sessions": "Topic messages",
+      "sessionsHint": "Replies and failure notices from topics",
+      "sessionsOff": "Topic messages still arrive in the Inbox; they are not pushed or counted in badges.",
+      "mode": {
+        "sessions": "Topics only"
+      }
+    },
+    "search": {
+      "entryAll": "Search all conversations",
+      "footerNote": "Apps and message content · all conversations"
+    }
+  },
+  "agents": {
+    "running": {
+      "openChat": "Open topic"
+    },
+    "runDialog": {
+      "title": "Start a topic with this agent",
+      "description": "Pick a project. A new topic starts under it and opens right away.",
+      "open": "Start topic",
+      "opening": "Creating topic…"
+    },
+    "graph": {
+      "subtitle": "Who started whom, who reports back — click a node for details, double-click to open the conversation.",
+      "empty": "No conversations in this view yet.",
+      "truncated": "Showing the most recent 300 conversations — narrow the filters to see the rest.",
+      "orphans": {
+        "description": "Live runtimes with no conversation — not shown as graph nodes. End them here."
+      },
+      "filters": {
+        "showBackground": "Show background conversations"
+      },
+      "triggerDetail": {
+        "firedSessions": "Triggered conversations",
+        "noFiredSessions": "No conversations triggered in this window."
+      },
+      "search": {
+        "placeholder": "Find a conversation or trigger…",
+        "noLongerInWindow": "That conversation is no longer in the current window."
+      },
+      "detail": {
+        "runsTitle": "Runs · this conversation",
+        "openChat": "Open conversation · view transcript",
+        "endGone": "This conversation is no longer live."
+      }
+    },
+    "deleteConfirm": "Archive agent \"{{name}}\"? It will disappear from Agents, while existing conversations and automations keep their saved configuration."
+  },
+  "projectSettings": {
+    "description": "Configure where this project runs and which Agent its new topics use.",
+    "defaultAgent": {
+      "hint": "New topics in this project start with this Agent, model, and reasoning effort. Leave it on \"Follow global default\" to use your global default Agent instead. Changing it never affects existing topics."
+    },
+    "guidance": {
+      "hint": "Project-level instructions (AGENTS.md) handed to the Agent for every topic in this project."
+    }
+  },
+  "chat": {
+    "untitled": "Untitled topic",
+    "archived": {
+      "sendBlocked": "This topic is archived and read-only.",
+      "editBlocked": "This topic is archived and can no longer be changed."
+    },
+    "selection": {
+      "askInNew": "Ask in a new topic",
+      "askFailed": "Couldn't start a new topic from the selection."
+    },
+    "titlePlaceholder": "Topic title",
+    "sessionOverrideHint": "New topics inherit the project's defaults; changes here apply immediately and only to this topic.",
+    "organizationNotice": "This is an organization conversation — messages show who sent them.",
+    "forkedEmptyTitle": "Forked topic ready",
+    "forkedEmptyBody": "This topic has been forked from the source context. The visible transcript starts clean, and the source context is preserved so you can continue here.",
+    "forkedSource": "Open source topic",
+    "showPage": {
+      "prompt": "Please visualize this conversation as a Show Page."
+    },
+    "notFound": "Conversation not found.",
+    "workspaceNotice": {
+      "openSession": "Open conversation"
+    },
+    "compose": {
+      "placeholderArchived": "This topic is archived — read-only",
+      "placeholderSystem": "Avibe posts workspace notifications here — this conversation does not accept messages",
+      "attachmentSessionUnavailable": "This conversation is no longer available."
+    },
+    "contextRewrite": {
+      "menuAction": "Rewrite conversation context"
+    },
+    "restorePoints": {
+      "runningBanner": "This conversation is running. Wait for this turn to finish before returning to a restore point.",
+      "runningBannerManageOnly": "This conversation is running. Wait for this turn to finish before saving a restore point.",
+      "footerLimit": "Up to 20 per conversation. When full, the oldest automatic restore point is deleted first. Manual ones are never deleted automatically, so delete one yourself if all 20 are manual.",
+      "errors": {
+        "limit": "This conversation has 20 restore points and all are manual. Delete one you don't need, then save again.",
+        "busy": "This conversation is busy. Wait for the current turn or operation to finish and try again.",
+        "stale_head": "This conversation just changed. Refresh the list and try again.",
+        "archived": "Archived conversations are read-only and can't save, edit, or return to restore points. Restore it from the archive, or start a new conversation.",
+        "not_vibey": "Restore points are available only for Vibey conversations. Switch to Vibey first."
+      }
+    },
+    "find": {
+      "menuAction": "Find in conversation",
+      "placeholder": "Find in conversation"
+    }
+  },
+  "voice": {
+    "composer": {
+      "toNewSession": "A new topic in “{{project}}”"
+    }
+  },
+  "desktopTakeover": {
+    "dialog": {
+      "bodyFirst": "Avibe on this computer was installed from the command line. After the switch, Avibe Desktop starts, stops and updates it; your data, your conversations and the vibe command in your terminal all stay.",
+      "unrecoveredCli": "The last switch did not finish and could not be undone by itself. Your data and conversations are still here. Run vibe start in a terminal, then quit Avibe Desktop and open it again.",
+      "unrecoveredCliWindows": "The last switch did not finish and could not be undone by itself. Your data and conversations are still here. Run vibe start in a terminal, then quit Avibe from its icon in the system tray and open it again.",
+      "unrecoveredDesktop": "The last switch did not finish and could not be undone by itself. Your data and conversations are still here. Quit Avibe Desktop, then open it again.",
+      "unrecoveredDesktopWindows": "The last switch did not finish and could not be undone by itself. Your data and conversations are still here. Quit Avibe from its icon in the system tray and open it again.",
+      "unrecoveredReinstall": "The last switch did not finish and could not be undone by itself. Your data and conversations are still here. In a terminal, run the Avibe install script again, then run vibe start, then quit Avibe Desktop and open it again.",
+      "unrecoveredReinstallWindows": "The last switch did not finish and could not be undone by itself. Your data and conversations are still here. In PowerShell, run the Avibe install script again, then run vibe start, then quit Avibe from its icon in the system tray and open it again."
+    }
+  },
+  "showPages": {
+    "searchPlaceholder": "Search by title or conversation…",
+    "col": {
+      "session": "Conversation"
+    },
+    "empty": "No Show Pages yet. They appear here once an Agent creates one in a conversation."
+  },
+  "apps": {
+    "showPage": {
+      "missingBody": "The Show Page for this conversation is missing or was archived. It may come back if the conversation does."
+    }
+  },
+  "pet": {
+    "untitled": "Untitled conversation",
+    "referenceSession": "Reference conversation: {{title}}",
+    "stack": {
+      "expand_one": "Expand {{displayCount}} conversation card",
+      "expand_other": "Expand {{displayCount}} conversation cards"
+    }
+  },
+  "update": {
+    "status": {
+      "availableDetail": "Avibe restarts to finish. Your conversations and settings are kept."
+    }
+  },
+  "devices": {
+    "capability": {
+      "notificationsPush": "Messages from Bots and topics are pushed to this device."
+    }
+  },
+  "globalPrompts": {
+    "tipEffect": "Prepended to the system prompt of every {{backend}} agent. New conversations pick it up."
+  },
+  "harness": {
+    "bannerToggle": {
+      "description": "Show in-progress background tasks at the bottom of conversations."
+    },
+    "sessionFilter": {
+      "chip": "Only: this conversation {{id}}",
+      "clear": "Clear conversation filter"
+    },
+    "detail": {
+      "session": "Conversation",
+      "sessionPolicy": "Conversation mode",
+      "sessionNone": "No bound conversation",
+      "sessionDeleted": "Conversation deleted",
+      "cwdFromSession": "Bound conversation, else runtime default or Avibe state dir"
+    },
+    "sessionPolicy": {
+      "createPerRun": "New conversation each run",
+      "existing": "Reuse the same conversation"
+    },
+    "delivery": {
+      "session": "Default · conversation location"
+    },
+    "createDialog": {
+      "open": "Open a conversation and walk me through",
+      "opening": "Creating conversation…",
+      "body": "Scheduled tasks and watches come from a conversation with an agent. The agent turns your intent into vibe task add / vibe watch add arguments, so you never have to remember cron syntax."
+    },
+    "taskPauseReason": {
+      "ownerSessionUnavailable": "The conversation that managed this Task is no longer available. Create a replacement Task from an available conversation."
+    }
+  },
+  "vaults": {
+    "grants": {
+      "session": {
+        "bound": "Conversation-bound",
+        "any": "Any conversation"
+      }
+    },
+    "protectedUnlock": {
+      "unlocked": "Protected vault unlocked for this conversation"
+    },
+    "approval": {
+      "session": "Conversation",
+      "thisSessionOnly": "This conversation only",
+      "sessionBound": "Bound to this conversation"
+    },
+    "request": {
+      "expired": "This conversation is archived — this request has expired."
+    },
+    "totp": {
+      "approvalNotice": "Returns only one short-lived 2FA code to this conversation. The underlying seed stays inside Vault.",
+      "approvalNoticeTimed": "Allows this conversation to request short-lived 2FA codes until the grant expires. The underlying seed stays inside Vault."
+    },
+    "generatedBy": {
+      "openSession": "Open conversation"
+    }
+  },
+  "channelList": {
+    "topicIdLabel": "Telegram topic ID: {{id}}",
+    "topicRouteChangedElsewhere": "This Telegram topic was changed elsewhere. Reloaded; choose again.",
+    "placeTopic": "this Telegram topic",
+    "showMessageTypesSublineTopic": "Progress shown in this Telegram topic"
+  }
+}

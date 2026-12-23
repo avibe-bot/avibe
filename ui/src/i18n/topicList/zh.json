@@ -1,0 +1,357 @@
+{
+  "projects": {
+    "newSessionIn": "在 {{name}} 里新建话题",
+    "noSessions": "暂无话题",
+    "sessions": "{{count}} 个话题"
+  },
+  "newSession": {
+    "sendUncertain": "发送结果暂时无法确认，草稿已保留。请先打开对话查看，避免重复发送。",
+    "inspectSession": "查看对话",
+    "title": "新建话题",
+    "createFailed": "话题创建失败，请重试。"
+  },
+  "settings": {
+    "notifications": {
+      "sessionsHint": "话题的回复和失败提醒。只关心伙伴时把它关掉：话题照常进行、照常进收件箱，只是安静。"
+    },
+    "shortcuts": {
+      "builtIn": {
+        "archiveConversation": "归档话题"
+      }
+    },
+    "offlineHistory": {
+      "description": "本机打开过的对话保存在这里，再次打开时立即显示，没有网络也能阅读。"
+    },
+    "storageSlim": {
+      "descriptionRunningOnline": "正在后台分批释放数据库内部空闲页，服务与所有对话保持正常运行。",
+      "online": {
+        "serviceRunning": "Avibe 服务正常运行中，Agent 对话不受影响"
+      },
+      "healthy": {
+        "manualDescription": "当前没有可回收的冗余空间。若刚完成大批量对话归档，可随时重新扫描。"
+      },
+      "actions": {
+        "slimOnlineNoteBody": "不中断当前工作与 Agent 对话，先释放内部空闲页以立刻止住文件继续变大。"
+      },
+      "confirm": {
+        "restartDetailWithAgents_one": "当前有 {{count}} 个运行中的 Agent 对话。整理期间 Avibe 服务与 Web UI 会暂停约 1–3 分钟，完成后自动重新启动并恢复连接。",
+        "restartDetailWithAgents_other": "当前有 {{count}} 个运行中的 Agent 对话。整理期间 Avibe 服务与 Web UI 会暂停约 1–3 分钟，完成后自动重新启动并恢复连接。"
+      }
+    },
+    "backends": {
+      "routingHint": "选择默认承载新对话的后端。每个群组的覆盖项在「群组」页配置。",
+      "addAssistant": {
+        "removeConfirm": "移除后，不能再用它新建或继续对话；已有的记录会保留。"
+      }
+    },
+    "models": {
+      "gateway": {
+        "modelEditor": {
+          "id": {
+            "renameNote": "保存后，用这个模型的 Agent 和对话改用新 ID。命令或脚本里写的旧 ID 不会改。"
+          }
+        }
+      }
+    }
+  },
+  "errors": {
+    "session_agent_unavailable": "源话题的 Agent 已不可用。请选择一个已启用的 Agent 来复刻此话题。",
+    "session_archived": "该话题已归档，无法修改它的展示页面。",
+    "backend_locked": "这个对话现在不能切换到该后端：正在运行的回合需要先结束。",
+    "backend_busy": "这个对话在当前后端上还有后台任务在运行，等它结束后再切换。",
+    "continue_agent_unavailable": "Vibey 现在用不了，这个对话暂时没法切换过去。",
+    "project_archived": "这个项目已归档，无法在其中新建话题。",
+    "retry_stale": "对话已经开始了后续任务，如需继续请发送消息。",
+    "retry_pending_input": "对话已有待处理输入，请先等待处理，避免重复或打乱顺序。",
+    "session_send_forbidden": "你没有权限在这个对话里发送消息。",
+    "reserved_session": "该对话由 Avibe 管理，只接收工作区通知。",
+    "task_owner_session_unavailable": "管理这个 Task 的对话已不可用。请在其他对话里重新创建这个 Task。",
+    "not_in_list": "这个对话不能移动。",
+    "move_project_archived": "这个项目已归档，不能移进去。",
+    "move_failed": "没能移过去，请再试一次。",
+    "move_refused": "这个话题不能移到那里。"
+  },
+  "appShell": {
+    "newSession": "新建话题"
+  },
+  "workbench": {
+    "addSession": "在该项目新建话题",
+    "sessionActions": "对话操作",
+    "projectArchiveConfirm": "确定归档项目「{{name}}」？话题历史会保留，侧栏不再显示。",
+    "sessionRenamePlaceholder": "话题名称",
+    "sessionReference": "引用该对话",
+    "sessionFork": "复刻话题",
+    "sessionForkUnavailable": "这个话题还没有可复刻的对话记录。",
+    "sessionArchive": "归档话题",
+    "archiveSession": {
+      "title": "永久归档此话题？",
+      "body": "话题「{{name}}」将被永久归档，且无法恢复。",
+      "noReclaim": "此话题没有关联的定时任务或 Watch。"
+    },
+    "sessionsLoading": "加载话题中…",
+    "sessionsEmpty": "项目里还没有话题。",
+    "untitledSession": "未命名话题",
+    "nav": {
+      "newChat": "新建话题"
+    },
+    "inbox": {
+      "sections": {
+        "sessions": "话题"
+      },
+      "emptyBody": "Agent 有新回复时，会显示在这里。",
+      "moreUnreadBeyond": "还有未读对话在后面的分页里，点击「加载更多」查看。",
+      "moreUnreadInFull": "有未读对话不在这个预览里，打开完整收件箱查看。"
+    },
+    "modules": {
+      "agents": {
+        "description": "全局 Avibe Agent 注册表 —— Claude / OpenCode / Codex 各自的变体，开话题时可选。"
+      },
+      "inbox": {
+        "description": "跨项目汇聚所有 Avibe 对话的通知。"
+      }
+    },
+    "notifications": {
+      "sessions": "话题消息",
+      "sessionsHint": "话题的回复和失败提醒",
+      "sessionsOff": "话题消息照常进收件箱，只是不推送、不计入角标。",
+      "mode": {
+        "sessions": "仅话题"
+      }
+    },
+    "search": {
+      "entryAll": "搜索全部对话",
+      "footerNote": "应用与消息内容 · 全部对话"
+    }
+  },
+  "agents": {
+    "running": {
+      "openChat": "打开话题"
+    },
+    "runDialog": {
+      "title": "用此 Agent 开一个话题",
+      "description": "选个项目，话题会建在里面并直接打开。",
+      "open": "新建话题",
+      "opening": "创建话题中…"
+    },
+    "graph": {
+      "subtitle": "谁启动了谁、向谁汇报 — 点节点看详情，双击进入对话。",
+      "empty": "该视图暂无对话。",
+      "truncated": "仅显示最近 300 个对话 — 收窄筛选条件可查看其余。",
+      "orphans": {
+        "title": "{{count}} 个未归属进程",
+        "description": "无法归属到对话的运行时，不作为图节点显示，可在此结束。"
+      },
+      "filters": {
+        "showBackground": "显示后台对话"
+      },
+      "triggerDetail": {
+        "firedSessions": "触发的对话",
+        "noFiredSessions": "该窗口内未触发任何对话。"
+      },
+      "search": {
+        "placeholder": "查找对话或触发器…",
+        "noLongerInWindow": "该对话已不在当前窗口。"
+      },
+      "legend": {
+        "background": "后台对话"
+      },
+      "detail": {
+        "visibilityBackground": "后台 · 不在对话列表",
+        "runsTitle": "RUNS · 本对话",
+        "openChat": "打开对话 · 查看记录",
+        "endGone": "该对话已不在运行。"
+      }
+    },
+    "deleteConfirm": "确认归档 Agent \"{{name}}\"？它将从 Agent 列表中消失，但已有对话和自动化仍会使用已保存的配置。"
+  },
+  "projectSettings": {
+    "description": "设置该项目的工作目录，以及在该项目下新建话题默认使用的 Agent。",
+    "defaultAgent": {
+      "hint": "在该项目下新建的话题会默认使用这个 Agent、模型和推理强度。保持「跟随全局默认」则使用全局默认 Agent。修改它不会影响已有话题。"
+    },
+    "guidance": {
+      "hint": "项目级指令（AGENTS.md），会在该项目的每个话题中提供给 Agent。"
+    }
+  },
+  "chat": {
+    "untitled": "未命名话题",
+    "archived": {
+      "sendBlocked": "该话题已归档，无法发送消息。",
+      "editBlocked": "该话题已归档，无法再修改。"
+    },
+    "selection": {
+      "askInNew": "在新话题询问",
+      "askFailed": "无法从选中内容新建话题，请重试。"
+    },
+    "titlePlaceholder": "话题标题",
+    "sessionOverrideHint": "新建话题直接进入，所有选项继承项目默认；在这里改即时生效，只覆盖本话题",
+    "organizationNotice": "这是一个组织对话，消息会显示发送者。",
+    "forkedEmptyTitle": "复刻话题已创建",
+    "forkedEmptyBody": "已从原话题复刻。这里从空白开始，原话题的上下文都保留着，直接接着聊就行。",
+    "forkedSource": "打开源话题",
+    "showPage": {
+      "prompt": "把这个对话做成 Show Page。"
+    },
+    "notFound": "未找到该对话。",
+    "workspaceNotice": {
+      "openSession": "打开对话"
+    },
+    "compose": {
+      "placeholderArchived": "话题已归档，仅可查看",
+      "placeholderSystem": "Avibe 在这里发布工作区通知，该对话不接受发送消息",
+      "attachmentSessionUnavailable": "当前对话已不可用。"
+    },
+    "queue": {
+      "sendStatusUnknown": "暂时无法确认发送结果，请先查看对话记录和队列，避免重复发送。"
+    },
+    "contextRewrite": {
+      "menuAction": "改写对话上下文"
+    },
+    "restorePoints": {
+      "runningBanner": "这个对话正在运行。等这一轮结束再回到存档点。",
+      "runningBannerManageOnly": "这个对话正在运行。等这一轮结束再保存存档点。",
+      "footerLimit": "每个对话最多 20 个。满了先删最旧的自动存档点；手动存的不会自动删，全是手动的就要自己删一个。",
+      "errors": {
+        "limit": "这个对话已有 20 个手动存档点。请先删除一个不需要的手动存档点，再重新保存。",
+        "busy": "这个对话正在运行或正在处理其他操作。等当前这一轮或操作结束后再试。",
+        "stale_head": "对话刚刚有了新变化。请刷新列表后再试。",
+        "archived": "已归档的对话为只读，不能保存、修改或回到存档点。可以从归档里恢复它，或新建一个对话。",
+        "not_vibey": "存档点目前仅支持 Vibey 对话，请先换用 Vibey。"
+      }
+    }
+  },
+  "voice": {
+    "composer": {
+      "toNewSession": "在「{{project}}」开一个新话题"
+    }
+  },
+  "liveActivity": {
+    "description": "离开 Avibe 时，如果正在看的对话还在处理，就在锁屏和灵动岛上显示进度。"
+  },
+  "desktopTakeover": {
+    "dialog": {
+      "bodyFirst": "这台电脑上的 Avibe 是用命令行安装的。切换后由桌面端负责启动、停止和更新；数据、对话和终端里的 vibe 命令都保留。",
+      "unrecoveredCli": "上次切换没有完成，也没能自动恢复。数据和对话都还在。在终端里运行 vibe start，然后退出 Avibe 桌面端，再重新打开。",
+      "unrecoveredCliWindows": "上次切换没有完成，也没能自动恢复。数据和对话都还在。在终端里运行 vibe start，然后从系统托盘的 Avibe 图标退出 Avibe，再重新打开。",
+      "unrecoveredDesktop": "上次切换没有完成，也没能自动恢复。数据和对话都还在。退出 Avibe 桌面端，再重新打开。",
+      "unrecoveredDesktopWindows": "上次切换没有完成，也没能自动恢复。数据和对话都还在。从系统托盘的 Avibe 图标退出 Avibe，再重新打开。",
+      "unrecoveredReinstall": "上次切换没有完成，也没能自动恢复。数据和对话都还在。在终端里重新运行 Avibe 安装脚本，再运行 vibe start，然后退出 Avibe 桌面端，再重新打开。",
+      "unrecoveredReinstallWindows": "上次切换没有完成，也没能自动恢复。数据和对话都还在。在 PowerShell 里重新运行 Avibe 安装脚本，再运行 vibe start，然后从系统托盘的 Avibe 图标退出 Avibe，再重新打开。"
+    }
+  },
+  "showPages": {
+    "searchPlaceholder": "按标题或对话搜索…",
+    "col": {
+      "session": "对话"
+    },
+    "empty": "暂无展示页面。Agent 在对话里创建展示页面后，会显示在这里。",
+    "detail": {
+      "session": "Session ID"
+    }
+  },
+  "apps": {
+    "showPage": {
+      "missingBody": "这个对话的 Show Page 已丢失或被归档，若对话恢复它可能会重新出现。"
+    }
+  },
+  "pet": {
+    "untitled": "未命名对话",
+    "unknownProject": "对话",
+    "referenceSession": "引用对话：{{title}}"
+  },
+  "update": {
+    "status": {
+      "availableDetail": "更新后 Avibe 会重新启动，对话和设置都会保留。"
+    }
+  },
+  "health": {
+    "note": {
+      "claimed": "正在处理，请回到对话查看结果。",
+      "connected": "健康连接已建立。请回到对话查看同步结果。",
+      "declined": "你拒绝了这次连接请求。可以在对话里重新发起。",
+      "failed": "这次请求未完成。你可以稍后在对话里重新查询。",
+      "expired": "这个请求已过期。请在对话里重新发起。"
+    },
+    "landing": {
+      "openConversations": "打开对话列表",
+      "retiredBody": "如果还需要这些数据，可以在对话里再问一次。"
+    }
+  },
+  "devices": {
+    "capability": {
+      "notificationsPush": "伙伴和话题的消息会推送到这台设备。"
+    }
+  },
+  "globalPrompts": {
+    "tipEffect": "会加在 {{backend}} 所有 agent 系统提示词的最前面，新对话自动生效。"
+  },
+  "harness": {
+    "bannerToggle": {
+      "description": "在对话底部显示进行中的后台任务。"
+    },
+    "sessionFilter": {
+      "chip": "仅看：本对话 {{id}}",
+      "clear": "移除对话筛选"
+    },
+    "detail": {
+      "session": "关联对话",
+      "sessionPolicy": "对话模式",
+      "sessionNone": "未绑定对话",
+      "sessionDeleted": "对话已删除",
+      "cwdFromSession": "跟随绑定对话，否则运行时默认目录或 Avibe 状态目录"
+    },
+    "sessionPolicy": {
+      "createPerRun": "每次运行新建对话",
+      "existing": "复用同一对话"
+    },
+    "delivery": {
+      "session": "默认 · 对话所在位置"
+    },
+    "createDialog": {
+      "open": "打开对话引导我创建",
+      "opening": "创建对话中…"
+    },
+    "taskPauseReason": {
+      "ownerSessionUnavailable": "管理这个 Task 的对话已不可用。请在其他对话里重新创建这个 Task。"
+    }
+  },
+  "vaults": {
+    "grants": {
+      "session": {
+        "bound": "限单对话",
+        "any": "全部对话"
+      }
+    },
+    "protectedUnlock": {
+      "unlocked": "保护层已在本对话解锁"
+    },
+    "approval": {
+      "session": "对话",
+      "thisSessionOnly": "仅限本对话",
+      "sessionBound": "绑定到此对话"
+    },
+    "request": {
+      "expired": "该对话已归档，此请求已失效。"
+    },
+    "totp": {
+      "approvalNotice": "批准后仅向该对话返回 1 个短期有效的 2FA 动态码，原始密钥始终留在保险库内。",
+      "approvalNoticeTimed": "批准后允许该对话在授权时段内获取短期有效的 2FA 动态码，原始密钥始终留在保险库内。"
+    },
+    "hd": {
+      "wallet": {
+        "lastSigned": "最近签名：{{when}} · 对话「{{session}}」",
+        "lastSignedChain": "最近签名：{{chain}} · {{when}} · 对话「{{session}}」"
+      }
+    },
+    "generatedBy": {
+      "agentInSession": "Agent 在对话「{{session}}」里生成",
+      "openSession": "打开对话"
+    }
+  },
+  "channelList": {
+    "topicIdLabel": "Telegram 话题 ID：{{id}}",
+    "topicRouteChangedElsewhere": "这个 Telegram 话题的设置已在别处变更，已重新加载，请再选一次。",
+    "placeTopic": "这个 Telegram 话题",
+    "showMessageTypesSublineTopic": "Telegram 话题里能看到的过程"
+  }
+}
