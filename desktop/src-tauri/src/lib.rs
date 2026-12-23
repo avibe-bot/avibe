@@ -1909,8 +1909,12 @@ fn spawn_owned_bootstrap(app: AppHandle, trigger: BootstrapTrigger) {
         let status = host.bootstrap(&sink, trigger).await;
 
         if status.phase == BootstrapPhase::Ready {
+            updater::on_bootstrap_ready(&app);
             open_workbench(&app, &status, activity);
         } else {
+            if updater::maybe_rollback_after_launch_failure(&app, &host, trigger, &status).await {
+                return;
+            }
             let watcher_origin = (status.notice.code == BootstrapNoticeCode::ExternalServiceUnavailable)
                 .then(|| LoopbackOrigin::parse(&status.origin).ok())
                 .flatten();

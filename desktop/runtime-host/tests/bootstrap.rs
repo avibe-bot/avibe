@@ -4302,3 +4302,84 @@ exit 0
         assert_reinstall_then_vibe_start_then_fenced_retry_adopts(&sc, probe, "4b-iii").await;
     }
 }
+
+#[tokio::test]
+async fn stop_new_runtime_for_rollback_distinguishes_clear_occupied_predecessor_and_stop_failed() {
+    use avibe_runtime_host::RollbackStopOutcome;
+
+    let orig = origin();
+    // 1. New Runtime stopped + port absent => Clear (scoped to new bundle id).
+    let launcher = FakeLauncher::bundled();
+    let host = runtime_host(FakeProbe::serving([Served::Nothing]), launcher.clone(), fast_settings());
+    assert_eq!(
+        host.stop_new_runtime_for_rollback(Some(&orig), Some(&predecessor()))
+            .await,
+        RollbackStopOutcome::Clear
+    );
+    assert_eq!(launcher.stops(), vec![bundle_id()]);
+
+    // 2. Port held by another non-Avibe process (Unknown) => Occupied (Req 5).
+    let launcher = FakeLauncher::bundled();
+    let host = runtime_host(FakeProbe::serving([Served::Starting]), launcher, fast_settings());
+    assert_eq!(
+        host.stop_new_runtime_for_rollback(Some(&orig), Some(&predecessor()))
+            .await,
+        RollbackStopOutcome::Occupied
+    );
+
+    // 3. Another service holds service.lock (stop Refused) while port is Absent or Unmanaged => Occupied (Req 5).
+    for served in [
+        Served::Nothing,
+        Served::Ready(None),
+        Served::Ready(Some("other-desktop-id".into())),
+    ] {
+        let launcher = FakeLauncher::bundled();
+        launcher.answer_stop(CliOutcome::Refused {
+            reason: "other_owner".into(),
+        });
+        let host = runtime_host(FakeProbe::serving([served]), launcher, fast_settings());
+        assert_eq!(
+            host.stop_new_runtime_for_rollback(Some(&orig), Some(&predecessor()))
+                .await,
+            RollbackStopOutcome::Occupied
+        );
+    }
+
+    // 4. Previous version's own Runtime still holds the lock (stop Refused, Foreign == predecessor) => Clear!
+    let launcher = FakeLauncher::bundled();
+    launcher.answer_stop(CliOutcome::Refused {
+        reason: "other_owner".into(),
+    });
+    let host = runtime_host(
+        FakeProbe::serving([Served::Ready(Some(predecessor()))]),
+        launcher,
+        fast_settings(),
+    );
+    assert_eq!(
+        host.stop_new_runtime_for_rollback(Some(&orig), Some(&predecessor()))
+            .await,
+        RollbackStopOutcome::Clear
+    );
+
+    // 5. Active database migration => Occupied (Req 5).
+    let launcher = FakeLauncher::bundled();
+    let host = runtime_host(FakeProbe::serving([Served::Migrating]), launcher, fast_settings());
+    assert_eq!(
+        host.stop_new_runtime_for_rollback(Some(&orig), Some(&predecessor()))
+            .await,
+        RollbackStopOutcome::Occupied
+    );
+
+    // 6. New Runtime still answering after stop => StopFailed.
+    let launcher = FakeLauncher::bundled();
+    let host = runtime_host(
+        FakeProbe::serving([Served::Ready(Some(bundle_id()))]),
+        launcher,
+        fast_settings(),
+    );
+    assert_eq!(
+        host.stop_new_runtime_for_rollback(Some(&orig), Some(&predecessor()))
+            .await,
+        RollbackStopOutcome::StopFailed
+    );
+}
