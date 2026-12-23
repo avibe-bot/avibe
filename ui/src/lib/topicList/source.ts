@@ -258,10 +258,12 @@ export function createTopicListSource() {
         list.listAgain = true;
         return;
       }
-      // Rows read or paged on meanwhile stay; the ones this read also asked for are
-      // read once more, at the length they have now.
+      // Places that were read or paged on while this read was out keep their rows, and
+      // the list is read once more, with them, at the length they have now: of two
+      // answers that crossed, neither is right about everything (a total, a chat that
+      // stands in the other one's place).
       const since = [...list.windows].filter(([key, version]) => version !== (windows.get(key) ?? 0)).map(([key]) => key);
-      if (since.some((key) => wanted.has(key))) list.listAgain = true;
+      if (since.length > 0) list.listAgain = true;
       const recount = countedSince(read);
       const next = sinceRead(read, applyTopicList(answer, new Set(since)))(list.state);
       list.left.clear();
@@ -337,7 +339,11 @@ export function createTopicListSource() {
         tell(setGroupFlags(key, { loading: false, loadingMore: false }));
         return;
       }
-      const recount = countedSince(read);
+      // A newer answer has one of these chats in another place: this page is right about
+      // neither that chat nor its total.
+      const crossed = answer.rows.some(({ id }) =>
+        (list.chatSaid.get(id) ?? 0) > read && (heldRow(list.state, id)?.key ?? key) !== key);
+      const recount = crossed || countedSince(read);
       windowChanged(key);
       saysOf(read, append ? null : key, answer.rows.map((row) => row.id));
       show(sinceRead(read, applyTopicPage(key, answer, cursor))(list.state));

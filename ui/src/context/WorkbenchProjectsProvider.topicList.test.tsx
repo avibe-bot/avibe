@@ -448,6 +448,43 @@ describe('the list comes back', () => {
     expect(page.list.group('a').total).toBe(3);
   });
 
+  it('ends right when a Project is opened while the list is being read, and the older answer lands last', async () => {
+    const { server, page } = await openedPage((put) => { many(put, 10, 'b'); });
+    server.server.holding = true;
+    act(() => page.list.reload(null));
+    await pass();
+    // A gap: nothing tells of the new chat.
+    server.put('new', { place: 'b', at: at(60) });
+    act(() => page.list.toggle('b'));
+    await pass();
+    act(() => server.requests[1].release());
+    await pass();
+    expect(page.list.group('b')).toMatchObject({ total: 11 });
+    server.server.holding = false;
+    act(() => server.requests[0].release());
+    await pass(SETTLED);
+    expect(page.list.group('b')).toMatchObject({ total: 11, loading: false });
+    expect(ids(page, 'b')![0]).toBe('new');
+    expect(server.asked()).toEqual(['list root:5 a:8', 'page b:8', 'list root:5 a:8 b:8']);
+  });
+
+  it('ends right when the pages of two Projects cross over a chat that went from one to the other', async () => {
+    const { server, page } = await openedPage((put) => { many(put, 2, 'a'); many(put, 2, 'b'); });
+    server.server.holding = true;
+    act(() => page.list.reload('a'));
+    await pass();
+    server.chats.get('a002')!.place = 'b';
+    act(() => page.list.toggle('b'));
+    await pass();
+    act(() => server.requests[1].release());
+    await pass();
+    server.server.holding = false;
+    act(() => server.requests[0].release());
+    await pass(SETTLED);
+    expect([ids(page, 'a'), ids(page, 'b')]).toEqual([['a001'], ['b002', 'a002', 'b001']]);
+    expect([page.list.group('a').total, page.list.group('b').total]).toEqual([1, 3]);
+  });
+
   it('has a chat that spoke while the first rows were still being read', async () => {
     const server = topicServer({ projects: ['a', 'b'] });
     many(server, 9, null);
