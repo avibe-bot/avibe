@@ -40,7 +40,9 @@ struct Runtime {
     omit_install_field: bool,
     /// How many `/api/version` polls after a cut `/api/upgrade` still report `install` running.
     install_polls_after_cut: StdMutex<usize>,
-    /// After `install_polls_after_cut` runs out, report `install_failed` instead of upgrading.
+    /// Optional single clear-read gap (1 poll with `install: null` on old version) before upgrading.
+    single_gap_after_install: StdMutex<usize>,
+    /// After `install_polls_after_cut` runs out, keep answering the old version with `install: null` (real server failure).
     fail_after_cut: bool,
     /// The upgrade is accepted, but the Runtime never comes back newer.
     never_restarts: bool,
@@ -76,14 +78,11 @@ impl Transport for Runtime {
         let upgrade_sent = self.calls.lock().unwrap().iter().any(|c| c == "POST /api/upgrade");
         let version = |checked: bool| {
             let mut installing = false;
-            let mut failed_after = false;
             if self.cut_upgrade_request && upgrade_sent && !upgraded {
                 let mut left = self.install_polls_after_cut.lock().unwrap();
                 if *left > 0 {
                     *left -= 1;
                     installing = true;
-                } else if self.fail_after_cut {
-                    failed_after = true;
                 }
             }
             let mut payload = json!({
@@ -92,7 +91,6 @@ impl Transport for Runtime {
                 "has_update": offered && (checked || !self.silent),
                 "prereleases": prereleases,
                 "managed_by": if self.managed { json!("desktop") } else { Value::Null },
-                "upgrade_result": if failed_after { json!({"state": "install_failed"}) } else { Value::Null },
             });
             if !self.omit_install_field {
                 payload["install"] = if installing {
@@ -109,7 +107,12 @@ impl Transport for Runtime {
                 {
                     let left = *self.install_polls_after_cut.lock().unwrap();
                     if left == 0 {
-                        self.state.lock().unwrap().1 = true;
+                        let mut gap = self.single_gap_after_install.lock().unwrap();
+                        if *gap > 0 {
+                            *gap -= 1;
+                        } else {
+                            self.state.lock().unwrap().1 = true;
+                        }
                     }
                 }
                 let (_, now_upgraded) = *self.state.lock().unwrap();
@@ -657,7 +660,8 @@ async fn a_cut_local_upgrade_follows_a_long_running_install_past_upgrade_wait() 
     );
     assert!(started.elapsed() < POLL);
 
-    // Cut request where install runs briefly then ends with install_failed -> fails promptly.
+    // Cut request where install runs briefly then disappears (real server: install: null
+    // on old version for two consecutive good reads) -> fails promptly instead of waiting 5 min.
     let runtime = Runtime {
         describes: true,
         stable_update: true,
@@ -673,6 +677,18 @@ async fn a_cut_local_upgrade_follows_a_long_running_install_past_upgrade_wait() 
         "local_runtime_upgrade_failed"
     );
     assert!(started.elapsed() < Duration::from_secs(15));
+
+    // Single clear read (1 poll gap before restart) does NOT false-fail: next read sees new version -> upgraded.
+    let runtime = Runtime {
+        describes: true,
+        stable_update: true,
+        cut_upgrade_request: true,
+        install_polls_after_cut: StdMutex::new(3),
+        single_gap_after_install: StdMutex::new(1),
+        ..Default::default()
+    };
+    let (c, _runtime, host, _root) = setup(runtime, "3.2.9").await;
+    assert_eq!(state(c.upgrade_local_runtime(&host).await), "upgraded");
 
     // Older Runtime omitting `/api/version.install` keeps the bounded compatibility wait after a cut.
     let runtime = Runtime {

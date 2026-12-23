@@ -2197,4 +2197,76 @@ describe('Windows pip self-update block contract', () => {
     expect(await screen.findByText(i18n.t('update.failure.install.title'))).toBeTruthy();
     expect(api.getVersion).toHaveBeenCalledTimes(2);
   });
+
+  it('marks a cut-recovered install failed after two consecutive clear reads on the old version, and survives a single gap read', async () => {
+    vi.useFakeTimers();
+    const reload = vi.fn();
+    const origLocation = window.location;
+    Object.defineProperty(window, 'location', { configurable: true, value: { ...origLocation, reload } });
+    try {
+      const base = {
+        current: '3.2.12',
+        latest: '3.2.13',
+        has_update: true,
+        error: null,
+        prereleases: false,
+        auto_update: true,
+        host_actions: ['check', 'prereleases', 'auto_update', 'install'],
+        build: { kind: 'package' as const },
+        install: null,
+      };
+      const running = {
+        ...base,
+        install: { phase: 'installing' as const, target: '3.2.13', started_at: '2026-12-23T00:00:00Z' },
+      };
+      api.getConfig.mockResolvedValue({ update: { auto_update: true, prereleases: false } });
+
+      // Subcase 1: followed install fails -> real server answers install: null on old version twice -> failed.
+      api.getVersion
+        .mockResolvedValueOnce(base)
+        .mockResolvedValueOnce(running)
+        .mockResolvedValueOnce(base)
+        .mockResolvedValueOnce(base);
+      api.doUpgrade.mockRejectedValueOnce(new ApiError('Upgrade request failed', 524, null));
+
+      const failedView = render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      fireEvent.click(screen.getByTitle('v3.2.12'));
+      fireEvent.click(screen.getByRole('button', { name: i18n.t('update.action.update') }));
+      await act(async () => { await Promise.resolve(); });
+      expect(screen.getByText(i18n.t('update.status.installing'))).toBeTruthy();
+
+      // 1st clear read on old version: still Installing (no premature failure or "ready to install" flash).
+      await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
+      expect(screen.getByText(i18n.t('update.status.installing'))).toBeTruthy();
+      expect(screen.queryByText(i18n.t('update.failure.install.title'))).toBeNull();
+
+      // 2nd consecutive clear read on old version: now failed with Retry.
+      await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
+      expect(screen.getByText(i18n.t('update.failure.install.title'))).toBeTruthy();
+      expect(screen.getByRole('button', { name: i18n.t('update.action.retry') })).toBeTruthy();
+      failedView.unmount();
+
+      // Subcase 2: 1 clear read (brief handoff gap) followed by new version -> reloads cleanly, never fails.
+      api.getVersion
+        .mockResolvedValueOnce(base)
+        .mockResolvedValueOnce(running)
+        .mockResolvedValueOnce(base)
+        .mockResolvedValueOnce({ ...base, current: '3.2.13', has_update: false, install: null });
+      api.doUpgrade.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+
+      render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      fireEvent.click(screen.getByTitle('v3.2.12'));
+      fireEvent.click(screen.getByRole('button', { name: i18n.t('update.action.update') }));
+      await act(async () => { await Promise.resolve(); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
+      expect(screen.getByText(i18n.t('update.status.installing'))).toBeTruthy();
+      await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
+      expect(reload).toHaveBeenCalledTimes(1);
+    } finally {
+      Object.defineProperty(window, 'location', { configurable: true, value: origLocation });
+      vi.useRealTimers();
+    }
+  });
 });

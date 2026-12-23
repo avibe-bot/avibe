@@ -2736,6 +2736,57 @@ async fn a_cut_upgrade_request_follows_running_install_or_reports_new_version() 
     .await;
     assert_eq!(reply.error.unwrap().code, "instance_unreachable");
     assert_eq!(update(&f)["request"]["phase"], "failed");
+
+    // Followed install after a cut that later fails (real server reports install: null
+    // on the old version): 1st clear read holds the installing snapshot (never shows
+    // "updated / restarting"); 2nd consecutive clear read ends following so UI shows failed.
+    let f = selected_for_update().await;
+    update_reads(&f, true, offer());
+    assert!(refresh(&f).await.ok);
+    let mut running = offer();
+    running["install"] = json!({"phase": "installing", "target": "3.2.8rc4", "started_at": "2026-12-23T00:00:00Z"});
+    f.http
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(("/api/upgrade", Reply::Failure));
+    update_reads(&f, true, running);
+    assert!(
+        action(
+            &f.client,
+            ClientAction::InstanceUpdateInstall {
+                target_version: "3.2.8rc4".into(),
+            },
+        )
+        .await
+        .ok
+    );
+    // 1st clear read on old version: still following and snapshot still reports install (not "updated").
+    update_reads(&f, true, offer());
+    f.client.poll_instance_update(false).await;
+    let st1 = update(&f);
+    assert_eq!(st1["request"]["following"], true);
+    assert!(st1["snapshot"]["install"].is_object());
+    // An unreachable read in between resets the consecutive clear-read count (restart gap).
+    f.http
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(("/api/session", Reply::Failure));
+    f.client.poll_instance_update(false).await;
+    assert_eq!(update(&f)["request"]["following"], true);
+    // Next single clear read is count 1 again -> still following.
+    update_reads(&f, true, offer());
+    f.client.poll_instance_update(false).await;
+    assert_eq!(update(&f)["request"]["following"], true);
+    assert!(update(&f)["snapshot"]["install"].is_object());
+    // 2nd consecutive clear read on old version -> settles immediately as ended on old version (failed).
+    update_reads(&f, true, offer());
+    f.client.poll_instance_update(false).await;
+    let st2 = update(&f);
+    assert_eq!(st2["request"]["following"], false);
+    assert!(st2["snapshot"]["install"].is_null());
+    assert_eq!(st2["snapshot"]["current"], "3.2.8rc2");
 }
 
 // Desktop lists the current remote, then instances this account opened as the

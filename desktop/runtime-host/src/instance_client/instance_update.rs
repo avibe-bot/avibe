@@ -29,6 +29,14 @@ pub struct InstanceUpdate {
     /// Native only.
     #[serde(skip)]
     pub(crate) checked: Option<Value>,
+    /// True when a standalone `POST /api/upgrade` ended without an answer and
+    /// recovery read observed `install` running. Native only.
+    #[serde(skip)]
+    pub(crate) recovered_install: bool,
+    /// Consecutive `Status::Ready` reads on the old version with no running
+    /// install while following a recovered install. Two in a row ends it failed.
+    #[serde(skip)]
+    pub(crate) recovered_clear_reads: u8,
 }
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -91,6 +99,8 @@ impl InstanceUpdate {
             request_seen: false,
             install_ref: None,
             checked: None,
+            recovered_install: false,
+            recovered_clear_reads: 0,
         }
     }
 
@@ -159,12 +169,17 @@ impl InstanceUpdate {
         let refused = self.install_ref.is_some()
             && remote["request_id"].as_str() == self.install_ref.as_deref()
             && matches!(remote["phase"].as_str(), Some("failed" | "declined" | "expired"));
+        // A standalone Runtime whose install was followed after a cut request
+        // and is no longer reported across two consecutive good reads on the
+        // old version has failed (never show "updated" / "restarting").
+        let recovered_failed =
+            self.recovered_install && snapshot["managed_by"].is_null() && self.recovered_clear_reads >= 2;
         // A standalone Runtime still on the old version after its answer was
         // read, with no install of its own reported, did not take this one.
         let not_taken = snapshot["managed_by"].is_null()
             && self.request_seen
             && now.signed_duration_since(accepted) >= STANDALONE_RESTART;
-        refused || not_taken || snapshot["current"].as_str() != from
+        refused || recovered_failed || not_taken || snapshot["current"].as_str() != from
     }
 
     /// A receipt left `sending` by a reply that could not be published (its

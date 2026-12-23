@@ -137,6 +137,7 @@ impl Coordinator {
         }
         let mut deadline = Instant::now() + UPGRADE_WAIT;
         let mut first = true;
+        let mut clear_reads_after_install: u8 = 0;
         while Instant::now() < deadline {
             if !first || !upgraded {
                 sleep(POLL).await;
@@ -144,20 +145,26 @@ impl Coordinator {
             first = false;
             if !upgraded {
                 if let Some(version) = self.local_version(&mut session()).await {
-                    if !version["install"].is_null() {
+                    if version.get("install").is_some_and(|v| !v.is_null()) {
                         // Still actively installing; keep the post-install restart wait intact.
                         saw_install = true;
+                        clear_reads_after_install = 0;
                         deadline = Instant::now() + UPGRADE_WAIT;
                         continue;
                     }
                     if version["current"].as_str().is_some_and(|current| current != before) {
                         upgraded = true;
-                    } else if saw_install && version["upgrade_result"]["state"] == "install_failed" {
-                        return Err(failed());
+                    } else if saw_install {
+                        clear_reads_after_install = clear_reads_after_install.saturating_add(1);
+                        if clear_reads_after_install >= 2 {
+                            return Err(failed());
+                        }
+                        continue;
                     } else {
                         continue;
                     }
                 } else {
+                    clear_reads_after_install = 0;
                     continue;
                 }
             }
