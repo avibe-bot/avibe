@@ -61,7 +61,8 @@ export interface TopicListHost {
   api(): TopicListApi;
   /** Whether anything on this page renders the list. */
   hasReader(): boolean;
-  /** The open Projects, once the ones the reader left open are known. */
+  /** The Projects whose rows are shown: open in the list, or on screen by themselves;
+   *  once the ones the reader left open are known. */
   openProjects(): Promise<string[]>;
   isOpen(projectId: string): boolean;
   inTree(projectId: string): boolean;
@@ -547,6 +548,7 @@ export function createTopicListSource() {
     } catch (error) {
       const code = (error as { code?: unknown } | null)?.code;
       result = code === PROJECT_SHARED ? 'ask-shared' : 'failed';
+      if (mine === list && isDisabled(error)) host.refused();
       // Refused for what the page shows wrongly: a Project or a chat that is gone.
       if (mine === list && result === 'failed' && typeof code === 'string') dueList();
     }
@@ -673,7 +675,7 @@ export function createTopicListSource() {
       if (list.state.live) return;
       list.reader = reader;
       tell(setUnreadPlaces(stored.unreadPlaces));
-      paintPlace(ROOT);
+      for (const key of Object.keys(stored.pages)) if (shows(key)) paintPlace(key);
     },
 
     /** A chat this page has just created or forked, as the answer gave it. */
