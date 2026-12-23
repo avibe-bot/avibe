@@ -16,20 +16,19 @@ acts. A success candidate is not merge authorization.
 | Waiter exit | Meaning |
 | --- | --- |
 | `0` | One **new** reportable event; summary on stdout |
-| `75` / retry code | Still waiting; no turn, except one notice after 1h of retries |
-| `64` + `avibe-watch: no-event` on stderr | Quiet cycle: retire once, re-arm forever |
-| `124` / other error | Once/job: notify & stop (configured `124` retries). Forever: retry any error (no stop code), 30/60/120/240/300s backoff (>= retry delay); one notice at 3 consecutive failures until recovery |
+| `75` / retry code | Still waiting; no turn (one notice after 1h) |
+| `64` + `avibe-watch: no-event` on stderr | Quiet cycle: end `once`, re-arm `--forever` |
+| `65` + `avibe-watch: done` on stderr | End `--forever` cleanly; nonblank stdout is the last report |
+| `124` / other error | `once`/job: notify & stop. `--forever`: retry with 30–300s backoff; notice at 3 failures |
 
-Bare `64`, missing cwd, and launch errors are errors; `0`, marked `64`, or retry
-code (incl. `124`) resets the streak. Keep diagnostics on stderr; once Watches wait
-with a retry code, not `64`. Forever waiters need cursors or edge detection; Avibe
-serializes follow-ups, re-arms after settle, and pauses rapid bursts for repair.
-
-- Read `vibe watch add --help` before first use; inspect/update with
-  `vibe watch <list|show|update|pause|resume|remove>`.
-- `--timeout` bounds each cycle (default six hours); `--lifetime-timeout` bounds
-  the whole Watch. Use `0` for an intentionally unbounded PR delivery loop.
-- Remove the Watch at close-out. Do not use detached shells for durable waits.
+Bare `64`/`65`, missing cwd, and launch errors fail; `0`, marked `64`, or a retry
+code (incl. `124`) resets the streak. A custom `--forever` waiter ends itself with
+`echo 'avibe-watch: done' >&2; exit 65` (stdout holds the final report; avoid piping
+it or merging stderr, which can drop the exit code or marker). Keep logs on stderr
+and cursors on `--forever` waiters; Avibe serializes turns, pauses bursts, and
+bounds cycles with `--timeout` (default 6h; `0` for PR loops) and
+`--lifetime-timeout`. Inspect with `vibe watch <list|show|update|pause|resume|remove>`,
+read `vibe watch add --help`, and avoid detached shells.
 
 ## Session targeting
 
@@ -43,34 +42,32 @@ serializes follow-ups, re-arms after settle, and pauses rapid bursts for repair.
 ## Preferred PR + CI watch
 
 Use `--forever` and one owner-specific state file for the whole loop. Seed and
-arm before the watched push/review trigger; for a new PR, create it first, then
-immediately seed/arm. Keep the same Watch and cursor across all later rounds.
+arm before the watched push/review trigger (for a new PR, right after creating
+it) and keep the same Watch and cursor across rounds.
 
-- `wait_pr.py --workflow <exact-name>` (or `--workflow id:<workflow-id>`)
-  combines PR activity with exact-head CI. Names resolve to workflow IDs using
-  the repository workflow list, not run titles; use an ID for duplicate names.
-  Repeat `--workflow` for every required workflow. Omit `--sha` to follow pushes.
-- Authenticated PR watches also report paginated merge-queue timeline events:
-  enqueue, removal (with GitHub's reason), and `MERGED` (with merge commit/ref).
-  These survive filters, success coalescing, and restart/delivery acknowledgement.
-  Keep this same Watch through queue validation; PR-head CI is not merge-group CI.
-  On removal, inspect the reason and associated queue run, then follow
-  `pr-delivery-loop` recovery. Only `MERGED` readback permits close-out.
-- `--coalesce-success`: keep half-success quiet; report one same-head CI/review
-  success candidate. Findings, errors and unfamiliar results remain reportable.
-- `--actionable-only` drops review triggers and empty envelopes; `--settle 20`
-  batches review bursts. New CI failures bypass settle. Final gates belong to
-  `pr-delivery-loop`, including the stricter qualification of Codex reactions.
-- A Codex review of the current head that stays running for
-  `--review-stall-minutes` (default 30, `0` disables) is reported
-  as `Codex review stalled`, again each further window it lasts; the follow-up
-  re-requests the review as `pr-delivery-loop` says.
-- Set `--timeout 0` on both sides of the `--` command separator; six quiet hours
-  is not a PR failure. Verify workflow identities: missing CI is never green.
-- Never reseed or replace its state between rounds. Filters/reporting modes are
-  part of cursor ownership; enable them on the initial seed and armed command.
-- Cursor corruption, ownership conflicts or write failures require repair with
-  evidence preserved, not a fresh baseline. Retryable GitHub failures keep waiting.
+- `--workflow <exact-name>` (or `id:<workflow-id>` for duplicates) adds
+  exact-head CI from the repo workflow list; repeat per required workflow. Omit
+  `--sha` to follow pushes.
+- Authenticated watches report merge-queue `ENQUEUED`, `DEQUEUED` (with reason),
+  and `MERGED` (with merge commit/ref) across filters and coalescing. Keep the
+  Watch through queue checks; only live `MERGED` readback closes out.
+- `--coalesce-success --actionable-only` keeps half-success, review triggers,
+  empty envelopes, pushes, and unresolved→resolved threads quiet, while reporting
+  findings, CI failures, new/reopened threads, and one same-head success
+  candidate. On merge it reports once and retires (`65`); an unmerged close
+  reports first and retires once the next quiet poll confirms closure. If a quiet
+  push goes 45 minutes with no check or review (or no Codex review where Codex
+  wrote before), it wakes once per SHA. Followers awaiting another writer's push
+  pass `--notify-head` on **both** `--seed-state` and the armed waiter
+  (`--coalesce-success --actionable-only --notify-head`), because mismatched
+  flags mean a different cursor identity.
+- `--settle 20` batches review bursts (new CI failures bypass it). A running
+  Codex review stuck for `--review-stall-minutes` (default 30, `0` disables)
+  reports `Codex review stalled` each window; final gates belong to
+  `pr-delivery-loop`.
+- Set `--timeout 0` on both sides of the `--` command separator (six quiet hours
+  is not a failure). Never reseed or replace its state between rounds; repair
+  cursor errors with evidence preserved. Retryable GitHub errors keep waiting.
 
 Run scripts from the loaded Skill directory, not a guessed installation path:
 

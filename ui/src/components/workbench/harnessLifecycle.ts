@@ -357,13 +357,31 @@ export type HarnessFailureSummaryKey =
   | 'harness.failure.generic'
   | 'harness.failure.circuitPaused';
 
+export function definitionEndedByWaiter(
+  row: Pick<
+    HarnessDefinitionFacts,
+    'health' | 'lifecycle_detail' | 'lifecycle_state' | 'last_exit_code' | 'mode' | 'retired_at' | 'retry_exit_codes'
+  >,
+): boolean {
+  return (
+    Array.isArray(row.retry_exit_codes) &&
+    row.mode === 'forever' &&
+    row.lifecycle_state === 'finished' &&
+    (row.lifecycle_detail == null || row.lifecycle_detail === 'normal') &&
+    row.health === 'healthy' &&
+    Boolean(row.retired_at) &&
+    row.last_exit_code === 65
+  );
+}
+
 export function definitionHasNeutralWatchExit(
   row: Pick<
     HarnessDefinitionFacts,
-    'health' | 'lifecycle_detail' | 'lifecycle_state' | 'last_exit_code' | 'retired_at' | 'retry_exit_codes'
+    'health' | 'lifecycle_detail' | 'lifecycle_state' | 'last_exit_code' | 'mode' | 'retired_at' | 'retry_exit_codes'
   >,
 ): boolean {
   if (!Array.isArray(row.retry_exit_codes)) return false;
+  if (definitionEndedByWaiter(row)) return true;
   // A terminal pre-cycle failure (for example a missing cwd) can reuse the
   // configured code, but its projected health must remain visible. A manually
   // paused Watch preserves its most recent healthy cycle even though disabled
@@ -405,6 +423,7 @@ export function definitionFailureSummaryKey(
     | 'lifecycle_state'
     | 'last_exit_code'
     | 'metadata'
+    | 'mode'
     | 'retired_at'
     | 'retry_exit_codes'
   >,
@@ -438,6 +457,7 @@ export function definitionExitCodeTone(
     | 'lifecycle_state'
     | 'last_exit_code'
     | 'metadata'
+    | 'mode'
     | 'retired_at'
     | 'retry_exit_codes'
   >,

@@ -49,7 +49,13 @@ from core.caller_context import (
     caller_resource_user_context,
     caller_resource_user_context_from_env,
 )
-from core.watch_protocol import DEFAULT_RETRY_EXIT_CODE, NO_EVENT_EXIT_CODE, NO_EVENT_MARKER
+from core.watch_protocol import (
+    DEFAULT_RETRY_EXIT_CODE,
+    DONE_EXIT_CODE,
+    DONE_MARKER,
+    NO_EVENT_EXIT_CODE,
+    NO_EVENT_MARKER,
+)
 from vibe import __version__
 from vibe.i18n import t as i18n_t
 from vibe.logging_config import RedactingFormatter, configure_library_logging
@@ -2455,12 +2461,13 @@ def _watch_add_examples_text() -> str:
     return _heredoc_ends_at_column_zero(dedent(
         f"""\
         Waiter exit codes:
-          0      one new event: start the follow-up Run
-          {DEFAULT_RETRY_EXIT_CODE}     still waiting (any --retry-exit-code): rerun after --retry-delay
-          {NO_EVENT_EXIT_CODE}     plus the stderr line '{NO_EVENT_MARKER}': quiet cycle, no Agent turn
-          other  failure (124 = timed out): a follow-up Run, then the Watch stops
-        A once Watch stops at its first event or quiet cycle; --forever re-arms after each.
-        Exit 0 only for a new event: rapid repeats pause the Watch. A bare {NO_EVENT_EXIT_CODE} is a failure.
+          0      new event: start follow-up Run
+          {DEFAULT_RETRY_EXIT_CODE}     waiting (any --retry-exit-code): rerun after --retry-delay
+          {NO_EVENT_EXIT_CODE}     + stderr '{NO_EVENT_MARKER}': quiet cycle, no turn
+          {DONE_EXIT_CODE}     + stderr '{DONE_MARKER}': end --forever (stdout = last report)
+          other  failure (124 = timeout): stop once; backoff retry in --forever
+        Once ends on 0 or marked {NO_EVENT_EXIT_CODE}; --forever re-arms until marked {DONE_EXIT_CODE}.
+        Bare {NO_EVENT_EXIT_CODE}/{DONE_EXIT_CODE} fail; pipes can drop exit/marker. Rapid 0s pause Watch.
 
         Examples:
           vibe watch add --name export --message 'The export finished. Check it.' -- python3 wait_export.py

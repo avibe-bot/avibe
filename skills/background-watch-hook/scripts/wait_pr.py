@@ -2610,15 +2610,22 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Include reviews and comments authored by the current authenticated GitHub user",
     )
-    parser.add_argument("--notify-head", action="store_true")
+    parser.add_argument(
+        "--notify-head",
+        action="store_true",
+        help=(
+            "With --coalesce-success --actionable-only, keep reporting PR head pushes for "
+            "followers; pass on both --seed-state and the armed waiter so cursor identity matches"
+        ),
+    )
     parser.add_argument(
         "--actionable-only",
         action="store_true",
         help=(
-            "Only wake the Agent for review activity that needs a response: reviews carrying a "
-            "verdict or a body, inline review comments, the Codex pass reaction, and merged/closed "
-            "transitions. Drops bodyless COMMENTED review envelopes, bot trigger comments such as "
-            "'@codex review', and draft toggles."
+            "Wake only for actionable PR activity: verdict/body reviews, inline comments, Codex pass "
+            "reactions, and merged/closed transitions. Drops empty COMMENTED envelopes, '@codex review' "
+            "triggers, and draft toggles; with --coalesce-success, also quiets pushes and "
+            "thread resolutions"
         ),
     )
     parser.add_argument(
@@ -2670,8 +2677,10 @@ def _build_parser() -> argparse.ArgumentParser:
         "--coalesce-success",
         action="store_true",
         help=(
-            "In combined PR/CI mode, defer recognized Codex and CI successes until both are "
-            "present at the same head; findings, errors, and unfamiliar activity still report"
+            "In combined PR/CI mode, wait for same-head Codex + CI success before reporting; findings, "
+            "errors, and unfamiliar activity still report. With --actionable-only, quiets pushes "
+            "(unless --notify-head) and resolved threads, flags a 45-min unclaimed push once, and "
+            "retires a forever watch on merge/close (exit 65)"
         ),
     )
     parser.add_argument(
@@ -2679,10 +2688,10 @@ def _build_parser() -> argparse.ArgumentParser:
         type=float,
         default=DEFAULT_REVIEW_STALL_MINUTES,
         help=(
-            "PR mode: report when Codex's summary has shown the current head's review running "
-            "this many minutes on an open PR (a re-request restarts the clock), and again each "
-            "further interval while it stays stuck; 0 disables. A head Codex never started on "
-            "is not detected. Default 30."
+            "PR mode: report when Codex's summary shows the current head running this many minutes on "
+            "an open PR (re-requesting resets the clock), repeating each interval; 0 disables. Only "
+            "tracks started reviews (quiet combined mode separately flags unclaimed heads at 45 min). "
+            "Default 30."
         ),
     )
     parser.add_argument(
