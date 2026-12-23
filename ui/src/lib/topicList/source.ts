@@ -11,6 +11,7 @@ import {
   applyTopicPage,
   dropTopic,
   EMPTY_TOPIC_STATE,
+  expectTopic,
   heldRow,
   keyOf,
   moveTopic,
@@ -102,9 +103,9 @@ const freshList = () => ({
   windows: new Map<string, number>(),
   /** The newest read that has answered for a place from its beginning. */
   answeredBy: new Map<string, number>(),
-  /** What still has to be read. A row is ``new`` when its place counts one more by
-   *  it, and read even if it is held when the page made it up (``provisional``). */
-  due: { list: false, rows: new Map<string, { new: boolean; provisional: boolean }>() },
+  /** What still has to be read. A row that is held is read all the same when the page
+   *  has made it up from a create (``provisional``). */
+  due: { list: false, rows: new Map<string, { provisional: boolean }>() },
   dueSince: null as number | null,
   dueTimer: null as ReturnType<typeof setTimeout> | null,
   storeTimer: null as ReturnType<typeof setTimeout> | null,
@@ -344,16 +345,16 @@ export function createTopicListSource() {
   };
 
   /** Read one chat's row: it is new here, or it came into view from further down. */
-  const readRow = async (id: string, isNew: boolean) => {
+  const readRow = async (id: string) => {
     const mine = list;
     const read = beginRead();
     try {
       const row = await host.api().readTopicRow(id);
       if (mine !== list) return;
-      if (!list.reads.has(read)) dueRow(id, { new: isNew });
+      if (!list.reads.has(read)) dueRow(id);
       // A place that has answered since says what this row would, and later.
       else if (!isOvertaken(row ? keyOf(row.project_id) : ROOT, read)) {
-        change(sinceRead(read, row ? putTopic(row, { arrived: isNew }) : dropTopic(id)), { counts: true });
+        change(sinceRead(read, row ? putTopic(row) : dropTopic(id)), { counts: true });
       }
     } catch {
       // Best effort: the chat's next event, or the next read of the list, brings it.
@@ -387,7 +388,7 @@ export function createTopicListSource() {
     }
     clearDue();
     if (whole) void readList();
-    else for (const [id, row] of rows) list.rowReads.set(id, readRow(id, row.new));
+    else for (const [id] of rows) list.rowReads.set(id, readRow(id));
   };
 
   const settleDue = () => {
@@ -405,12 +406,8 @@ export function createTopicListSource() {
     settleDue();
   };
 
-  const dueRow = (id: string, row: { new?: boolean; provisional?: boolean } = {}) => {
-    const before = list.due.rows.get(id);
-    list.due.rows.set(id, {
-      new: !!row.new || !!before?.new,
-      provisional: !!row.provisional || !!before?.provisional,
-    });
+  const dueRow = (id: string, { provisional = false }: { provisional?: boolean } = {}) => {
+    list.due.rows.set(id, { provisional: provisional || !!list.due.rows.get(id)?.provisional });
     settleDue();
   };
 
@@ -420,7 +417,11 @@ export function createTopicListSource() {
    *  if it would now stand among the rows shown. */
   const spoke = (id: string, key: string, sortedAt: string) => {
     if (heldRow(list.state, id) || !shows(key)) return;
-    if (ranksAmongRows(list.state.groups[key], { id, pinned: false, sorted_at: sortedAt })) dueRow(id);
+    const group = list.state.groups[key];
+    // A chat that is not held is pinned only if the pinned ones go on past the rows
+    // held. Then it may be one of them, and its row says so.
+    const pinned = group?.edge?.pinned === true;
+    if (ranksAmongRows(group, { id, pinned, sorted_at: sortedAt })) dueRow(id);
   };
 
   const onActivity = (data: SessionActivity) => {
@@ -474,8 +475,9 @@ export function createTopicListSource() {
       // ``restored`` is this page's own word for a chat brought back into view.
       if (heldRow(before, id) || !(listed || data.restored)) return;
       list.left.delete(id);
-      if (data.restored || shows(keyOf(place))) dueRow(id, { new: true });
-      else recount(place);
+      if (!data.restored && !shows(keyOf(place))) return recount(place);
+      change(expectTopic(id, listed ? place : undefined));
+      dueRow(id);
       return;
     }
     // Input, a Show Page event, or output with nobody replying: only the time moved.
@@ -486,7 +488,7 @@ export function createTopicListSource() {
 
   /** A chat left the list, from ``place`` if the page is told. */
   const gone = (id: string, place: TopicPlace | undefined) => {
-    const counted = placeOf(list.state, id) !== undefined;
+    const counted = placeOf(list.state, id) !== undefined || id in list.state.arriving;
     change(dropTopic(id), { counts: true });
     // Told twice, as an archive made here is, it is counted off once.
     if (counted) list.left.add(id);

@@ -199,6 +199,31 @@ describe('what the stream says', () => {
     expect(page.list.group('a').total).toBe(12);
   });
 
+  it('reads a chat that may be pinned when the pinned ones go on past the rows held', async () => {
+    const { server, page } = await openedPage((put) => {
+      many(put, 12, 'a');
+      for (const chat of put.chats.values()) chat.pinned = chat.id !== 'a001';
+    });
+    act(server.answer('a002', 60, 'pinned, from further down'));
+    await pass(SETTLED);
+    expect(ids(page, 'a')![0]).toBe('a002');
+    act(server.answer('a001', 61, 'not pinned'));
+    await pass(SETTLED);
+    expect(ids(page, 'a')).not.toContain('a001');
+    expect(server.asked()).toEqual(['row a002', 'row a001']);
+  });
+
+  it('counts a chat made in another window once when its first answer comes at once', async () => {
+    const { server, page } = await openedPage((put) => { many(put, 12, 'a'); });
+    server.put('new', { place: 'a', at: at(60) });
+    act(() => server.activity('new', 'created'));
+    act(server.answer('new', 61, 'already', { unread: 1 }));
+    await pass(SETTLED);
+    expect(ids(page, 'a')![0]).toBe('new');
+    expect(page.list.group('a').total).toBe(13);
+    expect(server.asked()).toEqual(['row new']);
+  });
+
   it('does not read for a chat of a closed Project, nor for one that is not of this list', async () => {
     const { server } = await openedPage((put) => { many(put, 2, 'b'); });
     act(server.answer('b001', 60, 'unseen'));
