@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from sqlalchemy import select
 
 from core.controller import Controller
 from core.native_dispatch_phase import DISPATCH_PHASE_ATTEMPTING, set_dispatch_phase
@@ -17,6 +18,7 @@ from core.run_settlement import SETTLED_BY_STOPPED, SETTLED_BY_TERMINAL_RESULT
 from core.runtime_activation import RuntimeActivationRegistry, RuntimeActivationResolution
 from core.services.agent_steering import SteerOutcome, result as steer_result
 from core.services.dispatch import TurnDispatchOutcome
+from core.session_handoff import BACKEND_HANDOFF_TURN_KEY
 from core.session_turns import DeliveryRequest, SessionTurnManager, Turn
 from modules.agents.base import AGENT_RUNTIME_TURN_KEY, AGENT_RUNTIME_TURN_TOKEN
 from modules.agents.service import AgentService
@@ -29,7 +31,9 @@ from storage.db import (
     get_cached_sqlite_engine,
 )
 from storage.importer import ensure_sqlite_state
+from storage.models import agent_sessions, session_turns
 from storage.workbench_sessions_service import get_session
+from tests import hang_guard
 
 
 @pytest.fixture
@@ -677,6 +681,155 @@ def test_mid_commit_fences_compensate_claimed_successor_offloop(
         assert session_id in manager._deferred_restart_sessions.get("codex", set())
 
 
+def test_recovery_joins_native_receipt_scheduled_after_initial_drain(isolated_terminal_census, monkeypatch):
+    """MESSAGE-DELIVERY-017: identity alone must not publish acceptance ahead of the full receipt."""
+    tmp_path, engine, _ = isolated_terminal_census
+    sid = "ses_receipt"
+    with engine.begin() as conn:
+        create_agent_session_row(
+            conn, session_id=sid, scope_id=None, session_anchor=f"anchor-{sid}", agent_backend="vibey",
+            workdir=str(tmp_path), metadata={"backend_handoff": {"id": "switch"}},
+        )
+    manager = _make_manager(_minimal_controller())
+    manager._active_identity = lambda *_: None
+    manager._run = AsyncMock(return_value=None)
+    published = []
+    manager._publish_materialized_delivery = lambda mid, *_: published.append(mid)
+    commit = manager._commit_native_start_db
+    entered, release = threading.Event(), threading.Event()
+
+    def paused_commit(**kwargs):
+        entered.set()
+        hang_guard.wait(release, "release native receipt")
+        return commit(**kwargs)
+
+    monkeypatch.setattr(manager, "_commit_native_start_db", paused_commit)
+
+    async def exercise():
+        admitted = await manager.deliver(DeliveryRequest(session_id=sid, priority="p1", content="first"), context=_context(sid))
+        tid = admitted.turn_id
+        ctx = _context(sid)
+        ctx.platform_specific.update({
+            "turn_token": tid, "vibey_execution": {"agent_name": "original"}, BACKEND_HANDOFF_TURN_KEY: "switch",
+        })
+        manager._active_identity = lambda *_: (tid, "native")
+        join = manager._join_session_native_start
+        drained, resume, joining = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def observe_join(session):
+            if drained.is_set():
+                joining.set()
+                await join(session)
+            else:
+                await join(session)
+                drained.set()
+                await resume.wait()
+
+        monkeypatch.setattr(manager, "_join_session_native_start", observe_join)
+        recovery = asyncio.create_task(manager.recover_durable_delivery_state(sid))
+        await hang_guard.within(drained.wait(), "initial native-start drain")
+        native = manager.schedule_native_start(ctx, backend="vibey", runtime_key="rk", runtime_turn_id="rt")
+        try:
+            await asyncio.to_thread(hang_guard.wait, entered, "native receipt writer")
+            resume.set()
+            recovery.add_done_callback(lambda _: joining.set())
+            await hang_guard.within(joining.wait(), "per-owner join or premature recovery exit")
+            assert not recovery.done() and not published
+            assert sid in manager._inflight_admissions
+        finally:
+            release.set()
+        await asyncio.gather(native, recovery)
+        assert published == [admitted.delivery_id]
+        with engine.connect() as conn:
+            turn = delivery_store.get_turn(conn, tid)
+            metadata = conn.execute(select(agent_sessions.c.metadata_json).where(agent_sessions.c.id == sid)).scalar_one()
+        assert (turn["state"], turn["runtime_key"], turn["runtime_turn_id"], turn["native_turn_id"]) == (
+            "active", "rk", "rt", "native",
+        )
+        assert delivery_store.recorded_execution(turn) == {"agent_name": "original"}
+        assert json.loads(metadata)["backend_handoff"]["accepted"] is True
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("gate", ["admission", "owner_read", "terminal_read"])
+def test_recovery_and_persisted_start_have_one_owner(isolated_terminal_census, monkeypatch, gate):
+    """MESSAGE-DELIVERY-017: start and restart replay exclude each other in both orders."""
+    tmp_path, engine, _ = isolated_terminal_census
+    sid = "ses_start_race"
+    _seed_session(engine, sid, workdir=str(tmp_path))
+    manager = _make_manager(_minimal_controller())
+    manager._active_identity = lambda *_: None
+    manager._run = AsyncMock(return_value=None)
+    start = manager._start_persisted_turn
+
+    async def exercise():
+        entered, release = asyncio.Event(), asyncio.Event()
+        request = DeliveryRequest(session_id=sid, priority="p1", content="once")
+
+        async def pause_start(tid, **kwargs):
+            entered.set()
+            await release.wait()
+            return await start(tid, **kwargs)
+
+        if gate == "admission":
+            monkeypatch.setattr(manager, "_start_persisted_turn", pause_start)
+            launch = asyncio.create_task(manager.deliver(request, context=_context(sid)))
+            await hang_guard.within(entered.wait(), "committed admission")
+        else:
+            # Leave a committed claim for the independent runtime-work launcher.
+            monkeypatch.setattr(manager, "_start_persisted_turn", AsyncMock(return_value=False))
+            await manager.deliver(request, context=_context(sid))
+            monkeypatch.setattr(manager, "_start_persisted_turn", start)
+        with engine.connect() as conn:
+            turn = delivery_store.active_turn(conn, sid)
+        tid, attempt = turn["id"], turn["start_attempt_id"]
+        assert sid not in manager._inflight_admissions
+
+        def terminalize():
+            return manager._terminalize_durable_turn_async(
+                tid, "not_written", session_id=sid, skip_if_live_start=True,
+                expected_start_attempt_id=attempt, resume_successors=False,
+            )
+
+        if gate != "admission":
+            run = manager._run_off_loop
+
+            async def pause_first_read(operation):
+                if not entered.is_set():
+                    entered.set()
+                    await release.wait()
+                return await run(operation)
+
+            monkeypatch.setattr(manager, "_run_off_loop", pause_first_read)
+            if gate == "terminal_read":
+                terminal = asyncio.create_task(terminalize())
+                await hang_guard.within(entered.wait(), "terminal owner read")
+                assert manager._defer_for_pending_terminal(sid)
+                assert not manager._defer_for_pending_terminal("unrelated")
+                assert not await start(tid)
+                release.set()
+                assert (await terminal)["changed"]
+                manager._run.assert_not_awaited()
+                return
+            launch = asyncio.create_task(start(tid, read_owner_off_loop=True))
+            await hang_guard.within(entered.wait(), "off-loop start owner read")
+
+        assert manager._start_is_live(sid, tid, attempt)
+        assert await manager.recover_durable_delivery_state(sid, service_restart=True) == []
+        assert await terminalize() == {"changed": False}
+        with engine.connect() as conn:
+            row = delivery_store.get_turn(conn, tid)
+            assert conn.execute(select(session_turns.c.id).where(session_turns.c.session_id == sid)).scalars().all() == [tid]
+        assert row["state"] == "starting" and row["start_receipt_outcome"] is None
+        release.set()
+        await launch
+        manager._run.assert_awaited_once()
+
+    asyncio.run(exercise())
+    assert not manager._pending_start_turns and not manager._inflight_terminals
+
+
 def test_deliver_send_now_recovery_and_reset_join_inflight_offloop_terminalize(
     isolated_terminal_census,
     monkeypatch,
@@ -688,7 +841,7 @@ def test_deliver_send_now_recovery_and_reset_join_inflight_offloop_terminalize(
 
     ctrl = _minimal_controller()
     manager = _make_manager(ctrl, backend="vibey")
-    manager._active_identity = lambda _b, _s, tid: (tid, f"native-{tid}")
+    manager._active_identity = lambda *_: None
 
     async def _noop_run(*_args, **_kwargs):
         return None
@@ -713,6 +866,7 @@ def test_deliver_send_now_recovery_and_reset_join_inflight_offloop_terminalize(
             context=_context("ses_barriers", backend="vibey"),
         )
         turn_id = str(admitted.turn_id)
+        manager._active_identity = lambda _b, _s, tid: (tid, f"native-{tid}") if tid == turn_id else None
         ctx = _context("ses_barriers", backend="vibey")
         ctx.platform_specific["turn_token"] = turn_id
         await manager.schedule_native_start(ctx, backend="vibey", runtime_key="rk", runtime_turn_id="rt")
@@ -723,9 +877,27 @@ def test_deliver_send_now_recovery_and_reset_join_inflight_offloop_terminalize(
 
         manager.on_terminal_result(ctx, is_error=False, terminal_evidence={"result_text": "done"})
         manager.on_terminal_delivery_complete(ctx)
-        await asyncio.to_thread(tx_entered.wait, 2.0)
+        assert await asyncio.to_thread(tx_entered.wait, 2.0)
 
-        # Launch deliver, send_now, recovery, and reset-drain while off-loop terminal is paused.
+        # Observe the real terminal barrier, then order only the *next* admission:
+        # recovery inspects the terminal owner before the no-op runner's new claim.
+        barrier = manager._inflight_terminals[turn_id].done
+        wait, admit = barrier.wait, manager._admit_p1
+        waiting, recover_done = asyncio.Event(), asyncio.Event()
+        waiters = set()
+
+        async def observe_wait():
+            waiters.add(asyncio.current_task())
+            if len(waiters) == 4:
+                waiting.set()
+            return await wait()
+
+        async def admit_after_recovery(*args, **kwargs):
+            await recover_done.wait()
+            return await admit(*args, **kwargs)
+
+        monkeypatch.setattr(barrier, "wait", observe_wait)
+        monkeypatch.setattr(manager, "_admit_p1", admit_after_recovery)
         deliver_task = asyncio.create_task(
             manager.deliver(
                 DeliveryRequest(session_id="ses_barriers", priority="p1", content="after-terminal"),
@@ -734,8 +906,10 @@ def test_deliver_send_now_recovery_and_reset_join_inflight_offloop_terminalize(
         )
         send_now_task = asyncio.create_task(manager.send_now("ses_barriers"))
         recover_task = asyncio.create_task(manager.recover_durable_delivery_state(session_id="ses_barriers"))
+        recover_task.add_done_callback(lambda _: recover_done.set())
         reset_drain_task = asyncio.create_task(manager._drain_session_pending_terminals("ses_barriers"))
-        await asyncio.sleep(0.03)
+        await asyncio.wait_for(waiting.wait(), timeout=2.0)
+        assert waiters == {deliver_task, send_now_task, recover_task, reset_drain_task}
         assert not deliver_task.done()
         assert not send_now_task.done()
         assert not recover_task.done()

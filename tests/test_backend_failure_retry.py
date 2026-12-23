@@ -682,6 +682,124 @@ def test_later_recovery_pass_skips_a_bound_live_rerun(isolated_state, tmp_path, 
     asyncio.run(recover())
 
 
+@pytest.mark.parametrize("stop", [False, True], ids=["bound", "stop_after_bind"])
+def test_recovery_delayed_by_steer_cannot_replace_or_fail_live_rerun(isolated_state, tmp_path, monkeypatch, stop):
+    """MESSAGE-DELIVERY-327/329: a pass already past owner discovery resumes after another binds."""
+    from core import restart_resume
+    from core.run_settlement import SETTLED_BY_TERMINAL_RESULT
+    from core.services.dispatch import TurnDispatchOutcome
+    from tests import hang_guard
+
+    cut = _accepted_turn(tmp_path, backend="vibey")
+    _previous_process("tool")(cut.engine, cut.session_id, cut.turn_id)
+    manager, sid, tid = cut.manager, cut.session_id, cut.turn_id
+    del manager._run  # publish the real runner, as in the sequential case above
+    manager._active_identity = lambda *_: None
+    manager._transport_can_deliver = lambda _: True
+    manager.controller.set_agent_status = lambda *_: None
+    manager.controller._session_id_from_context = lambda ctx: ctx.platform_specific["agent_session_id"]
+    steer, recover_cut = manager._recover_steer_attempts, manager._recover_restart_cut_vibey_turn
+
+    async def exercise():
+        paused, resume, bound, release = (asyncio.Event() for _ in range(4))
+        outcomes = []
+
+        async def pause_first(*args, **kwargs):
+            if kwargs.get("target_turn_id") == tid and not paused.is_set():
+                paused.set()
+                await resume.wait()
+            return await steer(*args, **kwargs)
+
+        async def record_outcome(*args):
+            outcome = await recover_cut(*args)
+            outcomes.append(outcome)
+            return outcome
+
+        async def dispatch(_controller, ctx, text, **_kwargs):
+            cut.starts.append((sid, text))
+            manager._active_identity = lambda *_: (tid, "native")
+            manager.on_native_start(ctx, backend="vibey", runtime_key="rk", runtime_turn_id="rt")
+            bound.set()
+            await release.wait()
+            return TurnDispatchOutcome(None, SETTLED_BY_TERMINAL_RESULT, True)
+
+        monkeypatch.setattr(manager, "_recover_steer_attempts", pause_first)
+        monkeypatch.setattr(manager, "_recover_restart_cut_vibey_turn", record_outcome)
+        monkeypatch.setattr("core.session_turns.dispatch_turn_with_outcome", dispatch)
+        delayed = asyncio.create_task(manager.recover_durable_delivery_state(sid, service_restart=True))
+        await hang_guard.within(paused.wait(), "overlapping pass to reach steer reconciliation")
+        await manager.recover_durable_delivery_state(sid, service_restart=True)
+        runner = manager.in_flight[sid]
+        try:
+            await hang_guard.within(bound.wait(), "new generation to bind")
+            if stop:
+                _request_stop(cut.engine, sid, tid)
+            with cut.engine.connect() as conn:
+                before = message_deliveries.get_turn(conn, tid)
+                assert restart_resume.restart_resume_plan(conn, before) == ("unavailable" if stop else "rerun")
+            assert message_deliveries.restart_receipt(before)["restart_process"] == restart_resume.PROCESS_TOKEN
+            if not stop:
+                # A version check alone would let this writer erase the new generation.
+                assert not await asyncio.to_thread(
+                    manager._rotate_for_rerun, tid, before["start_attempt_id"], before["version"],
+                )
+            resume.set()
+            assert await delayed == []
+            assert outcomes == ["rerun", "live"]
+            with cut.engine.connect() as conn:
+                after = message_deliveries.get_turn(conn, tid)
+            assert after["version"] == before["version"] and after["state"] == "active"
+            assert (after["runtime_key"], after["runtime_turn_id"], after["native_turn_id"]) == ("rk", "rt", "native")
+            assert manager.in_flight[sid] is runner and not runner.task.done()
+            assert cut.starts == [(sid, "")]
+        finally:
+            resume.set()
+            release.set()
+            await asyncio.gather(delayed, runner.task)
+
+    asyncio.run(exercise())
+
+
+def test_restart_retry_is_armed_only_after_status_projection(isolated_state, tmp_path, monkeypatch):
+    """MESSAGE-DELIVERY-327: the pass waiting for a steer must finish before its own retry."""
+    import threading
+
+    from tests import hang_guard
+
+    cut = _accepted_turn(tmp_path, backend="vibey")
+    _previous_process("tool")(cut.engine, cut.session_id, cut.turn_id)
+    manager, sid = cut.manager, cut.session_id
+    _hold_restart_recovery_retry(manager)
+    manager._active_identity = lambda *_: None
+    wait = AsyncMock(return_value="wait")
+    monkeypatch.setattr(manager, "_recover_restart_cut_vibey_turn", wait)
+    project = manager.project_durable_agent_status
+    entered, release = threading.Event(), threading.Event()
+
+    def paused_projection():
+        entered.set()
+        hang_guard.wait(release, "release status projection")
+        return project()
+
+    monkeypatch.setattr(manager, "project_durable_agent_status", paused_projection)
+
+    async def exercise():
+        recovery = asyncio.create_task(manager.recover_durable_delivery_state(sid, service_restart=True))
+        try:
+            await asyncio.to_thread(hang_guard.wait, entered, "trailing status projection")
+            wait.assert_awaited_once()
+            assert not recovery.done() and sid not in manager._restart_recovery_retries
+        finally:
+            release.set()
+        await recovery
+        retry = manager._restart_recovery_retries[sid]
+        assert not retry.done()
+        retry.cancel()
+        await asyncio.gather(retry, return_exceptions=True)
+
+    asyncio.run(exercise())
+
+
 def test_a_rerun_whose_setup_fails_is_retried_not_settled(isolated_state, tmp_path):
     """MESSAGE-DELIVERY-327: a transient failure setting the rerun up (its routing context, here)
     is not the Turn's: the Turn stays open, recovery retries and reruns it, and the restart counts

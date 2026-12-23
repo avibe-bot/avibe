@@ -23,7 +23,7 @@ import re
 import time
 import uuid
 import weakref
-from contextlib import ExitStack, asynccontextmanager, contextmanager, suppress
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -925,6 +925,7 @@ class SessionTurnManager:
         self._inflight_admissions: dict[str, _InFlightAdmission] = {}
         self._dispatching_steers: set[str] = set()
         self._dispatching_interrupts: dict[str, object] = {}
+        self._pending_start_turns: dict[str, int] = {}
         self._dispatching_starts: set[str] = set()
         self._shutting_down: bool = False
         self._native_terminal_tasks: set[asyncio.Task[None]] = set()
@@ -1099,13 +1100,40 @@ class SessionTurnManager:
     async def _control_admission(self, session_id: str) -> AsyncIterator[_InFlightAdmission]:
         """Share P1/P3's barrier through commit and compensation, never through adapter calls."""
         async with self._session_delivery_lock(session_id):
-            entry = _InFlightAdmission(session_id, asyncio.current_task(), shutdown_fenced=self._shutting_down)
-            self._inflight_admissions[session_id] = entry
+            admissions = getattr(self, "_inflight_admissions", None)
+            if admissions is None:
+                admissions = self._inflight_admissions = {}
+            entry = _InFlightAdmission(
+                session_id, asyncio.current_task(), shutdown_fenced=bool(getattr(self, "_shutting_down", False)),
+            )
+            admissions[session_id] = entry
             try:
                 yield entry
             finally:
-                self._inflight_admissions.pop(session_id, None)
+                if admissions.get(session_id) is entry:
+                    admissions.pop(session_id, None)
                 entry.done.set()
+
+    @contextmanager
+    def _hold_pending_start(self, turn_id: str | None) -> Iterator[None]:
+        """Keep a committed launch visible across admission release and yielding owner reads.
+
+        Handoffs and concurrent start callers can overlap. Only the attempt fence
+        elects a dispatcher; recovery must see every caller until the last exits.
+        """
+        if not turn_id:
+            yield
+            return
+        pending = getattr(self, "_pending_start_turns", None)
+        if pending is None:
+            pending = self._pending_start_turns = {}
+        pending[turn_id] = pending.get(turn_id, 0) + 1
+        try:
+            yield
+        finally:
+            pending[turn_id] -= 1
+            if not pending[turn_id]:
+                del pending[turn_id]
 
     async def _land_control_write(self, operation: Callable[[], _T]) -> _T:
         """Do not release a barrier or lose a committed claim on caller cancellation."""
@@ -2689,18 +2717,9 @@ class SessionTurnManager:
         cancelled = False
         effective_backend = backend
 
-        async with self._session_delivery_lock(session_id):
-            inflight_map = getattr(self, "_inflight_admissions", None)
-            if inflight_map is None:
-                inflight_map = {}
-                self._inflight_admissions = inflight_map
-            inflight = _InFlightAdmission(
-                session_id=session_id,
-                task=asyncio.current_task(),
-                shutdown_fenced=bool(shutdown_fenced or getattr(self, "_shutting_down", False)),
-            )
-            inflight_map[session_id] = inflight
-            try:
+        with ExitStack() as handoff:
+            async with self._control_admission(session_id) as inflight:
+                inflight.shutdown_fenced |= shutdown_fenced
                 if self._defer_for_pending_terminal(session_id):
                     return _NO_WAKE_OUTCOME
                 if backend in self._draining_backends:
@@ -2845,52 +2864,37 @@ class SessionTurnManager:
                                 wake_claimed_ids = frozenset()
                             else:
                                 wake_comp_failed = True
-            finally:
-                if inflight_map.get(session_id) is inflight:
-                    inflight_map.pop(session_id, None)
-                inflight.done.set()
+                if wake_turn_id and not wake_comp_failed and not wake_store_failed:
+                    handoff.enter_context(self._hold_pending_start(wake_turn_id))
 
-        for drain_backend in {backend, effective_backend}:
-            if drain_backend in self._draining_backends:
-                self._deferred_restart_sessions.setdefault(drain_backend, set()).add(session_id)
-        if cancelled:
-            rearm_caught_cancellation()
-        if wake_comp_failed or wake_store_failed:
-            if not (
-                backend in self._draining_backends
-                or effective_backend in self._draining_backends
-                or session_id in self._resetting_conversations
-                or getattr(self, "_shutting_down", False)
-                or shutdown_fenced
-            ):
-                self._schedule_delivery_recovery_recheck()
-            return _NO_WAKE_OUTCOME
-        if not wake_turn_id:
-            return _NO_WAKE_OUTCOME
-        try:
-            started = await self._start_persisted_turn(wake_turn_id, read_owner_off_loop=True)
-        except Exception:
-            logger.warning(
-                "Optional post-compensation wake launch failed for Session=%s Turn=%s; "
-                "deferring to delivery recovery lane",
-                session_id,
-                wake_turn_id,
-                exc_info=True,
-            )
-            if not (
-                backend in self._draining_backends
-                or effective_backend in self._draining_backends
-                or session_id in self._resetting_conversations
-                or getattr(self, "_shutting_down", False)
-                or shutdown_fenced
-            ):
-                self._schedule_delivery_recovery_recheck()
-            return _NO_WAKE_OUTCOME
-        if started:
-            return _WakeDeliveryOutcome(
-                turn_id=wake_turn_id,
-                claimed_delivery_ids=wake_claimed_ids,
-            )
+            for drain_backend in {backend, effective_backend}:
+                if drain_backend in self._draining_backends:
+                    self._deferred_restart_sessions.setdefault(drain_backend, set()).add(session_id)
+            if cancelled:
+                rearm_caught_cancellation()
+            if not wake_comp_failed and not wake_store_failed:
+                if not wake_turn_id:
+                    return _NO_WAKE_OUTCOME
+                try:
+                    if await self._start_persisted_turn(wake_turn_id, read_owner_off_loop=True):
+                        return _WakeDeliveryOutcome(turn_id=wake_turn_id, claimed_delivery_ids=wake_claimed_ids)
+                    return _NO_WAKE_OUTCOME
+                except Exception:
+                    logger.warning(
+                        "Optional post-compensation wake launch failed for Session=%s Turn=%s; "
+                        "deferring to delivery recovery lane",
+                        session_id,
+                        wake_turn_id,
+                        exc_info=True,
+                    )
+        if not (
+            backend in self._draining_backends
+            or effective_backend in self._draining_backends
+            or session_id in self._resetting_conversations
+            or getattr(self, "_shutting_down", False)
+            or shutdown_fenced
+        ):
+            self._schedule_delivery_recovery_recheck()
         return _NO_WAKE_OUTCOME
 
     async def _recover_uncompensated_retired_generation_start(
@@ -4459,18 +4463,8 @@ class SessionTurnManager:
         cancelled = False
         comp_outcome = _NO_START_COMPENSATION
 
-        async with self._session_delivery_lock(request.session_id):
-            inflight_map = getattr(self, "_inflight_admissions", None)
-            if inflight_map is None:
-                inflight_map = {}
-                self._inflight_admissions = inflight_map
-            inflight = _InFlightAdmission(
-                session_id=request.session_id,
-                task=asyncio.current_task(),
-                shutdown_fenced=bool(getattr(self, "_shutting_down", False)),
-            )
-            inflight_map[request.session_id] = inflight
-            try:
+        with ExitStack() as handoff:
+            async with self._control_admission(request.session_id) as inflight:
                 start_owner, activation_registry = (
                     await self._resolve_off_loop_start_owner(
                         request.session_id,
@@ -4773,24 +4767,23 @@ class SessionTurnManager:
                             )
                 if use_caller_context:
                     start_context = context
-            finally:
-                if inflight_map.get(request.session_id) is inflight:
-                    inflight_map.pop(request.session_id, None)
-                inflight.done.set()
+                launch = early_result is None and bool(turn_id) and comp_outcome == _NO_START_COMPENSATION
+                if launch:
+                    handoff.enter_context(self._hold_pending_start(turn_id))
 
-        if backend in self._draining_backends:
-            self._deferred_restart_sessions.setdefault(backend, set()).add(
-                request.session_id
-            )
-        if early_result is not None:
+            if backend in self._draining_backends:
+                self._deferred_restart_sessions.setdefault(backend, set()).add(request.session_id)
             if cancelled:
                 rearm_caught_cancellation()
+            if launch:
+                await self._start_persisted_turn(turn_id, context=start_context)
+
+        if early_result is not None:
             return early_result
         assert committed_delivery is not None
         delivery = committed_delivery
         if comp_outcome.failed:
             if cancelled:
-                rearm_caught_cancellation()
                 return DeliveryResult(
                     str(delivery["id"]),
                     str(delivery.get("message_id") or "") or None,
@@ -4846,8 +4839,6 @@ class SessionTurnManager:
                         reason=retry_denial,
                     )
             self._publish_queue_update(request.session_id)
-            if cancelled:
-                rearm_caught_cancellation()
             return DeliveryResult(
                 str(delivery["id"]),
                 str(delivery.get("message_id") or "") or None,
@@ -4856,10 +4847,7 @@ class SessionTurnManager:
                 reason=retry_denial,
                 queue_update_published=True,
             )
-        if cancelled:
-            rearm_caught_cancellation()
-        if turn_id:
-            await self._start_persisted_turn(turn_id, context=start_context)
+        if launch:
             live_result = self._reload_committed_delivery_result_best_effort(
                 str(delivery["id"]),
                 attempted_turn_id=turn_id if not retry_denial else None,
@@ -4918,18 +4906,8 @@ class SessionTurnManager:
         cancelled = False
         comp_outcome = _NO_START_COMPENSATION
 
-        async with self._session_delivery_lock(request.session_id):
-            inflight_map = getattr(self, "_inflight_admissions", None)
-            if inflight_map is None:
-                inflight_map = {}
-                self._inflight_admissions = inflight_map
-            inflight = _InFlightAdmission(
-                session_id=request.session_id,
-                task=asyncio.current_task(),
-                shutdown_fenced=bool(getattr(self, "_shutting_down", False)),
-            )
-            inflight_map[request.session_id] = inflight
-            try:
+        with ExitStack() as handoff:
+            async with self._control_admission(request.session_id) as inflight:
                 observed, identity = await self._observe_active_delivery_turn_async(request.session_id)
                 observed_id = str((observed or {}).get("id") or "") or None
                 start_owner, activation_registry = (
@@ -5211,25 +5189,26 @@ class SessionTurnManager:
                                 failed=True,
                                 retired_generation_only=step_retired_generation_only,
                             )
-            finally:
-                if inflight_map.get(request.session_id) is inflight:
-                    inflight_map.pop(request.session_id, None)
-                inflight.done.set()
+                launch = (
+                    early_result is None and bool(turn_id) and comp_outcome == _NO_START_COMPENSATION
+                    and committed_delivery is not None and committed_delivery["state"] == "claimed"
+                )
+                if launch:
+                    handoff.enter_context(self._hold_pending_start(turn_id))
 
-        if backend in self._draining_backends:
-            self._deferred_restart_sessions.setdefault(backend, set()).add(
-                request.session_id
-            )
-
-        if early_result is not None:
+            if backend in self._draining_backends:
+                self._deferred_restart_sessions.setdefault(backend, set()).add(request.session_id)
             if cancelled:
                 rearm_caught_cancellation()
+            if launch:
+                await self._start_persisted_turn(turn_id, context=context)
+
+        if early_result is not None:
             return early_result
         assert committed_delivery is not None
         delivery = committed_delivery
         if comp_outcome.failed:
             if cancelled:
-                rearm_caught_cancellation()
                 return DeliveryResult(
                     str(delivery["id"]),
                     str(delivery.get("message_id") or "") or None,
@@ -5276,8 +5255,6 @@ class SessionTurnManager:
                         wake_outcome.turn_id,
                     )
             self._publish_queue_update(request.session_id)
-            if cancelled:
-                rearm_caught_cancellation()
             return DeliveryResult(
                 str(delivery["id"]),
                 str(delivery.get("message_id") or "") or None,
@@ -5285,10 +5262,7 @@ class SessionTurnManager:
                 turn_id,
                 queue_update_published=True,
             )
-        if cancelled:
-            rearm_caught_cancellation()
-        if delivery["state"] == "claimed" and turn_id:
-            await self._start_persisted_turn(turn_id, context=context)
+        if launch:
             live_result = self._reload_committed_delivery_result_best_effort(
                 str(delivery["id"]),
                 attempted_turn_id=turn_id,
@@ -5332,18 +5306,8 @@ class SessionTurnManager:
         cancelled = False
         comp_outcome = _NO_START_COMPENSATION
 
-        async with self._session_delivery_lock(session_id):
-            inflight_map = getattr(self, "_inflight_admissions", None)
-            if inflight_map is None:
-                inflight_map = {}
-                self._inflight_admissions = inflight_map
-            inflight = _InFlightAdmission(
-                session_id=session_id,
-                task=asyncio.current_task(),
-                shutdown_fenced=bool(getattr(self, "_shutting_down", False)),
-            )
-            inflight_map[session_id] = inflight
-            try:
+        with ExitStack() as handoff:
+            async with self._control_admission(session_id) as inflight:
                 def _read_observed_head() -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
                     with self._sqlite_engine().connect() as conn:
                         head = delivery_store.ordering_head(conn, session_id)
@@ -5740,18 +5704,23 @@ class SessionTurnManager:
                                 failed=True,
                                 retired_generation_only=step_retired_generation_only,
                             )
-            finally:
-                if inflight_map.get(session_id) is inflight:
-                    inflight_map.pop(session_id, None)
-                inflight.done.set()
+                launch = (
+                    early_result is None and bool(turn_id) and comp_outcome == _NO_START_COMPENSATION
+                    and claimed_rows[0]["state"] == "claimed"
+                )
+                if launch:
+                    handoff.enter_context(self._hold_pending_start(turn_id))
 
-        if backend in self._draining_backends:
-            self._deferred_restart_sessions.setdefault(backend, set()).add(session_id)
+            if backend in self._draining_backends:
+                self._deferred_restart_sessions.setdefault(backend, set()).add(session_id)
+            if cancelled:
+                rearm_caught_cancellation()
+            if launch:
+                await self._start_persisted_turn(turn_id)
 
         if comp_outcome.failed:
             leader = claimed_rows[0]
             if cancelled:
-                rearm_caught_cancellation()
                 return DeliveryResult(
                     delivery_id,
                     str(leader.get("message_id") or "") or None,
@@ -5800,8 +5769,6 @@ class SessionTurnManager:
                 ):
                     return DeliveryResult(delivery_id, None, "claimed", wake_outcome.turn_id)
             self._publish_queue_update(session_id)
-            if cancelled:
-                rearm_caught_cancellation()
             assert early_result is not None
             return DeliveryResult(
                 early_result.delivery_id,
@@ -5813,14 +5780,9 @@ class SessionTurnManager:
             )
 
         if early_result is not None:
-            if cancelled:
-                rearm_caught_cancellation()
             return early_result
-        if cancelled:
-            rearm_caught_cancellation()
         leader = claimed_rows[0]
-        if leader["state"] == "claimed" and turn_id:
-            await self._start_persisted_turn(turn_id)
+        if launch:
             live_result = self._reload_committed_delivery_result_best_effort(
                 delivery_id,
                 attempted_turn_id=turn_id,
@@ -6585,7 +6547,8 @@ class SessionTurnManager:
         await self._join_session_delivery_admission(sid)
         compensated: bool | None = None
         canceled_owner: Turn | None = None
-        async with self._control_admission(sid) as admission:
+        async with AsyncExitStack() as scope:
+            admission = await scope.enter_async_context(self._control_admission(sid))
             # hold_if_current is a synchronous generation lock, not an async lease.
             # Resolve on the loop, recheck the binding in _claim_start_batch, then
             # compensate an idle start if the generation or lifecycle changed.
@@ -6631,12 +6594,14 @@ class SessionTurnManager:
             if backend in self._draining_backends:
                 self._deferred_restart_sessions.setdefault(backend, set()).add(sid)
 
-        if interrupt_target_id is None and successor_id:
-            await self._start_persisted_turn(successor_id, context=context)
-            return self._committed_delivery_result(
-                str(delivery_id),
-                attempted_turn_id=successor_id,
-            )
+            if interrupt_target_id is None and successor_id:
+                with self._hold_pending_start(successor_id):
+                    await scope.aclose()
+                    await self._start_persisted_turn(successor_id, context=context)
+                return self._committed_delivery_result(
+                    str(delivery_id),
+                    attempted_turn_id=successor_id,
+                )
         if interrupt_target_id is None and delivery_id:
             result = self._committed_delivery_result(delivery_id)
             if compensated is False:
@@ -7108,11 +7073,15 @@ class SessionTurnManager:
         expected_start_attempt_id: str | None = None,
         read_owner_off_loop: bool = False,
     ) -> bool:
-        # The runtime-work lane's re-entry reads its owner off the loop: on a
-        # slow state disk this read held the loop for 3 s (#2706). That Turn
-        # was already ``starting`` with no live projection when the lane found
-        # it, so the yield exposes nothing new. A shared Bot's final check may
-        # yield below as well; it rechecks the launch fence after the worker.
+        with self._hold_pending_start(turn_id):
+            return await self._start_held_turn(turn_id, context, expected_start_attempt_id, read_owner_off_loop)
+
+    async def _start_held_turn(
+        self, turn_id: str, context: Optional["MessageContext"], expected_start_attempt_id: str | None,
+        read_owner_off_loop: bool,
+    ) -> bool:
+        # The runtime-work lane reads off-loop (#2706). Keep the Turn visible
+        # until validation and dispatch have handed off to the live projection.
         read = partial(self._read_start_owner, turn_id, expected_start_attempt_id)
         owner = await self._run_off_loop(read) if read_owner_off_loop else read()
         if owner is None:
@@ -9603,6 +9572,8 @@ class SessionTurnManager:
         retire_unwritten_attempt_outcome: str = "invalid_input",
         resume_successors: bool = True,
         suppress_cancel_rearm: bool = False,
+        session_id: str | None = None,
+        skip_if_live_start: bool = False,
     ) -> dict[str, Any]:
         """Offload durable Turn terminalization SQLite reads and writes off the controller loop.
 
@@ -9649,6 +9620,10 @@ class SessionTurnManager:
             pending = self._pending_terminals.get(turn_id)
             pending_start = getattr(self, "_pending_native_starts", {}).get(turn_id)
             if pending_start is not None and not pending_start.task.done():
+                if skip_if_live_start:
+                    # A native receipt arrived while recovery waited for the
+                    # Turn lock. Never queue a stale failure behind that bind.
+                    return {"changed": False}
                 incoming_delivered = evidence_kind in {"terminal_result", "agent_initiated_terminal"}
                 if pending is None:
                     pending = _PendingDurableTerminal(
@@ -9692,7 +9667,7 @@ class SessionTurnManager:
                     return {"changed": False, "defer_queue_resume": True, "completion_pending": True}
                 _adopt_pending(pending)
 
-            initial_session_id: str | None = (
+            initial_session_id = session_id or (
                 pending.session_id
                 if pending is not None
                 else next(
@@ -9712,6 +9687,13 @@ class SessionTurnManager:
             )
             inflight_map[turn_id] = inflight
             try:
+                # Publish the terminal fence and check the opposite launch fence
+                # in one loop step, even if acquiring the Turn lock had to wait.
+                if skip_if_live_start and initial_session_id and self._start_is_live(
+                    initial_session_id, turn_id, expected_start_attempt_id or ""
+                ):
+                    return {"changed": False}
+
                 def _read_observed_and_binding() -> tuple[bool, dict[str, Any] | None, dict[str, Any] | None]:
                     if not self._durable_schema_available():
                         return False, None, None
@@ -12735,7 +12717,7 @@ class SessionTurnManager:
         return await asyncio.to_thread(_query)
 
     async def _recover_restart_cut_vibey_turn(self, turn_id: str, attempt_id: str) -> str:
-        """Settle a Vibey Turn a restart cut: ``rerun``, ``held``, ``wait``, or ``unavailable``.
+        """Settle a Vibey Turn a restart cut: ``live``, ``rerun``, ``held``, ``wait``, or ``unavailable``.
 
         T2 has already given every open call a result. An eligible Turn reruns in place,
         with its restart streak written in the same transaction that releases the dead
@@ -12752,10 +12734,12 @@ class SessionTurnManager:
             turn = delivery_store.get_turn(conn, turn_id)
             if turn is None or str(turn.get("start_attempt_id") or "") != attempt_id:
                 return "unavailable"
+            session_id = str(turn["session_id"])
+            if self._start_is_live(session_id, turn_id, attempt_id):
+                return "live"
             plan = restart_resume_plan(conn, turn)
         if plan != "rerun":
             return plan
-        session_id = str(turn["session_id"])
         try:
             platform = str(getattr(self._delivery_context(session_id), "platform", "") or "")
         except Exception:
@@ -12767,14 +12751,24 @@ class SessionTurnManager:
             if (session_id, turn_id) not in held:
                 held.append((session_id, turn_id))
             return "held"
+        if self._start_is_live(session_id, turn_id, attempt_id):
+            return "live"
         if not await asyncio.to_thread(self._rotate_for_rerun, turn_id, attempt_id, int(turn["version"])):
             return "wait"  # it changed meanwhile: the retry decides again
-        try:
-            started = await self._rerun_turn(turn_id)
-        except Exception:
-            # Setting up the rerun failed, not the Turn: it stays open and recovery retries.
-            logger.exception("restart rerun could not start Turn=%s; retrying", turn_id)
+        if self._start_is_live(session_id, turn_id, attempt_id):
+            return "live"
+        if self._defer_for_pending_terminal(session_id):
             return "wait"
+        with self._hold_pending_start(turn_id):
+            self._dispatching_starts.add(attempt_id)
+            try:
+                started = await self._rerun_turn(turn_id)
+            except Exception:
+                # Setting up the rerun failed, not the Turn: it stays open and recovery retries.
+                logger.exception("restart rerun could not start Turn=%s; retrying", turn_id)
+                return "wait"
+            finally:
+                self._dispatching_starts.discard(attempt_id)
         return "rerun" if started else "unavailable"
 
     def _rotate_for_rerun(self, turn_id: str, attempt_id: str, decided_version: int) -> bool:
@@ -12792,6 +12786,11 @@ class SessionTurnManager:
                 turn is None
                 or int(turn["version"]) != decided_version
                 or str(turn.get("start_attempt_id") or "") != attempt_id
+                # A late pass can have read the *new* version after rebind.
+                or (
+                    delivery_store.restart_receipt(turn).get("restart_process") == PROCESS_TOKEN
+                    and any(turn.get(key) for key in ("runtime_key", "runtime_turn_id", "native_turn_id"))
+                )
                 or restart_resume_plan(conn, turn) != "rerun"
             ):
                 return False
@@ -12810,8 +12809,10 @@ class SessionTurnManager:
 
     def _start_is_live(self, session_id: str, turn_id: str, attempt_id: str) -> bool:
         projected = self.in_flight.get(session_id)
-        return attempt_id in self._dispatching_starts or (
-            projected is not None and projected.logical_turn_id == turn_id and not projected.task.done()
+        return (
+            attempt_id in getattr(self, "_dispatching_starts", ())
+            or turn_id in getattr(self, "_pending_start_turns", {})
+            or (projected is not None and projected.logical_turn_id == turn_id and not projected.task.done())
         )
 
     async def recover_durable_delivery_state(
@@ -12826,14 +12827,25 @@ class SessionTurnManager:
         cannot still be executing in another live controller recovery pass.
         """
 
+        # A retry must not overtake its own pass during trailing store work.
+        deferred_restart_retries: list[tuple[str, str]] = []
+        try:
+            return await self._recover_delivery_pass(session_id, service_restart, deferred_restart_retries)
+        finally:
+            for target_session, turn_id in dict.fromkeys(deferred_restart_retries):
+                self._retry_restart_recovery(target_session, turn_id)
+
+    async def _recover_delivery_pass(
+        self, session_id: str | None, service_restart: bool, deferred_restart_retries: list[tuple[str, str]],
+    ) -> list[str]:
         if session_id is not None:
+            await self._drain_session_pending_terminals(session_id)
             await self._join_session_delivery_admission(session_id)
             await self._join_session_native_start(session_id)
-            await self._drain_session_pending_terminals(session_id)
         else:
+            await self._drain_all_pending_terminals()
             await self._join_all_delivery_admissions()
             await self._join_all_pending_native_starts()
-            await self._drain_all_pending_terminals()
         engine = self._sqlite_engine()
 
         def read_turns():
@@ -12910,7 +12922,7 @@ class SessionTurnManager:
                     return None
                 # A live launch explains missing evidence, not a persisted Stop
                 # or a deferred native binding. Honor both of those above.
-                if latest["state"] == "starting" and start_live:
+                if latest["state"] in {"starting", "active"} and start_live:
                     return None
                 delivery = delivery_store.delivery_for_turn(conn, turn_id)
                 if delivery is None:
@@ -12958,6 +12970,9 @@ class SessionTurnManager:
                 # admission. Never apply an old identity to a newer generation.
                 observed = turn
                 while True:
+                    # The full native receipt may have arrived during read_turns
+                    # or a version retry. Its writer doesn't need admission.
+                    await self._join_session_native_start(target_session)
                     attempt_id = str(observed.get("start_attempt_id") or "")
                     backend = str(observed["backend"])
                     identity = self._active_identity(backend, target_session, turn_id)
@@ -12993,17 +13008,19 @@ class SessionTurnManager:
                     settled_by="adapter_not_active",
                     evidence_kind="stop_not_active",
                     evidence={"reason": "not_active", "source": "recovery"},
+                    session_id=target_session,
                 )
-                projected = self.in_flight.get(target_session)
-                if projected is not None and projected.logical_turn_id == turn_id and not projected.task.done():
-                    projected.cancel_settled_by = "adapter_not_active"
-                    projected.task.cancel()
-                    await asyncio.gather(projected.task, return_exceptions=True)
-                    if self.in_flight.get(target_session) is projected:
-                        self.in_flight.pop(target_session, None)
                 successor_turn_id = str(terminal.get("successor_turn_id") or "")
-                if successor_turn_id:
-                    await self._start_persisted_turn(successor_turn_id)
+                with self._hold_pending_start(successor_turn_id):
+                    projected = self.in_flight.get(target_session)
+                    if projected is not None and projected.logical_turn_id == turn_id and not projected.task.done():
+                        projected.cancel_settled_by = "adapter_not_active"
+                        projected.task.cancel()
+                        await asyncio.gather(projected.task, return_exceptions=True)
+                        if self.in_flight.get(target_session) is projected:
+                            self.in_flight.pop(target_session, None)
+                    if successor_turn_id:
+                        await self._start_persisted_turn(successor_turn_id)
 
         for target_session, turn_id, attempt_id, backend, is_outage_trial in lost_active_turns:
             if self._start_is_live(target_session, turn_id, attempt_id):
@@ -13015,11 +13032,13 @@ class SessionTurnManager:
                     await self._recover_steer_attempts(target_session, target_turn_id=turn_id)
                 )
                 outcome = await self._recover_restart_cut_vibey_turn(turn_id, attempt_id)
+                if outcome == "live":
+                    continue
                 if outcome in ("wait", "held"):
                     # A steer the dead run may have accepted is not settled yet, so it joins
                     # the Turn before the Turn reruns; or its surface cannot deliver yet, and
                     # its transport's ready callback starts it. The retry keeps the Turn owned.
-                    self._retry_restart_recovery(target_session, turn_id)
+                    deferred_restart_retries.append((target_session, turn_id))
                     continue
                 if outcome != "unavailable":
                     recovered.append(target_session)
@@ -13029,7 +13048,9 @@ class SessionTurnManager:
                 # could take it yet. T2 before T4: the Turn stays open until it is handed over,
                 # so its notice names the Watch and its Runs are not failed under a running
                 # command. A Stop still settles it.
-                self._retry_restart_recovery(target_session, turn_id)
+                deferred_restart_retries.append((target_session, turn_id))
+                continue
+            if self._start_is_live(target_session, turn_id, attempt_id):
                 continue
             # Read Run attribution BEFORE terminalizing: the notice below is owed
             # only to a turn that has none, and terminalization retires the
@@ -13045,16 +13066,19 @@ class SessionTurnManager:
                     "backend": backend,
                     "reason": "accepted_turn_runtime_not_restorable",
                 },
+                session_id=target_session,
+                skip_if_live_start=True,
                 expected_start_attempt_id=attempt_id,
             )
             if not terminal.get("changed"):
                 continue
             recovered.append(target_session)
-            if not owning_run_ids and not terminal.get("browser_wait_prompt"):
-                await self._report_interrupted_turn(target_session, origin_message_id, turn_id, backend)
             successor_turn_id = str(terminal.get("successor_turn_id") or "")
-            if successor_turn_id:
-                await self._start_persisted_turn(successor_turn_id)
+            with self._hold_pending_start(successor_turn_id):
+                if not owning_run_ids and not terminal.get("browser_wait_prompt"):
+                    await self._report_interrupted_turn(target_session, origin_message_id, turn_id, backend)
+                if successor_turn_id:
+                    await self._start_persisted_turn(successor_turn_id)
 
         for target_session, turn_id, attempt_id in unresolved_starts:
             if self._start_is_live(target_session, turn_id, attempt_id):
@@ -13068,6 +13092,8 @@ class SessionTurnManager:
                     "reason": "native_start_acceptance_unrecoverable",
                     "automatic_replay_limit": _MAX_AUTOMATIC_UNKNOWN_START_REPLAYS,
                 },
+                session_id=target_session,
+                skip_if_live_start=True,
                 expected_start_attempt_id=attempt_id,
                 replay_unknown_start=True,
             )
@@ -13076,7 +13102,8 @@ class SessionTurnManager:
             recovered.append(target_session)
             retry_turn_id = str(terminal.get("successor_turn_id") or "")
             if retry_turn_id:
-                await self._start_persisted_turn(retry_turn_id)
+                with self._hold_pending_start(retry_turn_id):
+                    await self._start_persisted_turn(retry_turn_id)
 
         recovered.extend(await self._recover_steer_attempts(session_id, service_restart=service_restart))
 
