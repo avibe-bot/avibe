@@ -544,8 +544,6 @@ format_install_elapsed() {
 
 start_install_heartbeat() {
     local parent_pid="${BASHPID:-$$}" interval=30 slow_after=300
-    case "${AVIBE_INSTALL_HEARTBEAT_SECONDS:-}" in ''|*[!0-9]*|0) ;; *) interval="$AVIBE_INSTALL_HEARTBEAT_SECONDS" ;; esac
-    case "${AVIBE_INSTALL_SLOW_NOTICE_SECONDS:-}" in ''|*[!0-9]*|0) ;; *) slow_after="$AVIBE_INSTALL_SLOW_NOTICE_SECONDS" ;; esac
     (
         local elapsed=0 noticed=0
         while kill -0 "$parent_pid" 2>/dev/null; do

@@ -1933,16 +1933,36 @@ def test_install_script_heartbeat_slow_notice_and_ctrlc_silence(tmp_path):
     home_dir.mkdir()
     path_dir = tmp_path / "path-bin"
     path_dir.mkdir()
+    tool_bin = tmp_path / "tool-bin"
+    tool_bin.mkdir()
     uv_log = tmp_path / "uv.log"
     attempt_file = tmp_path / "attempt.count"
     _write_fake_uname(path_dir / "uname")
     _write_fake_sysctl(path_dir / "sysctl", arm64=True)
+    # Keep choose_tool_bin_dir() strictly inside tmp_path whether running as root or non-root.
+    _write_executable(
+        path_dir / "id",
+        """\
+        #!/usr/bin/env bash
+        if [ "${1:-}" = "-u" ]; then echo 0; exit 0; fi
+        exec /usr/bin/id "$@"
+        """,
+    )
     _write_executable(
         path_dir / "node",
         """\
         #!/usr/bin/env bash
         echo "v22.23.4"
         """,
+    )
+    script_text = INSTALL_SCRIPT.read_text(encoding="utf-8")
+    assert "interval=30 slow_after=300" in script_text
+    assert 'ROOT_TOOL_BIN_DIR="/usr/local/bin"' in script_text
+    isolated_script = script_text.replace('ROOT_TOOL_BIN_DIR="/usr/local/bin"', f'ROOT_TOOL_BIN_DIR="{tool_bin}"', 1)
+    fast_install = tmp_path / "install-fast.sh"
+    fast_install.write_text(
+        isolated_script.replace("interval=30 slow_after=300", "interval=1 slow_after=2", 1),
+        encoding="utf-8",
     )
     # Part 1: uv 0.10.7 triggers CDN mirror + retry. First attempt is slow during
     # prepare (uv run) and fails in uv tool install after the slow notice; retry
@@ -2002,15 +2022,16 @@ VIBE
     env.update({
         "HOME": str(home_dir),
         "AVIBE_HOME": str(home_dir / ".avibe"),
-        "PATH": os.pathsep.join([str(path_dir), "/usr/bin", "/bin"]),
+        "PATH": os.pathsep.join([str(path_dir), str(tool_bin), "/usr/bin", "/bin"]),
+        "UV_TOOL_BIN_DIR": str(tool_bin),
+        "VIBE_INSTALL_SKIP_NODE": "1",
         "VIBE_INSTALL_SKIP_SHOW_RUNTIME": "1",
         "AVIBE_INSTALL_PACKAGE_SPEC": "git+https://example.invalid/avibe.git",
-        "AVIBE_INSTALL_HEARTBEAT_SECONDS": "1",
-        "AVIBE_INSTALL_SLOW_NOTICE_SECONDS": "2",
     })
-    res = _install(env, cwd=tmp_path)
+    res = _run(f'bash "{fast_install}"', cwd=tmp_path, env=env)
     out = res.stdout + res.stderr
     assert res.returncode == 0, out
+    assert (tool_bin / "vibe").exists()
     start_msg = "Downloading and installing Avibe. This can take a few minutes."
     slow_msg = (
         "This is taking longer than usual. If your network is slow or blocked, "
@@ -2027,6 +2048,11 @@ VIBE
     assert out.index(start_msg) < out.index("Still installing... (1 s)") < out.index(slow_msg) < out.index(finish_msg)
 
     # Part 2: Ctrl+C stops heartbeat cleanly — zero further "Still installing" lines.
+    ctrlc_install = tmp_path / "install-ctrlc.sh"
+    ctrlc_install.write_text(
+        isolated_script.replace("interval=30 slow_after=300", "interval=1 slow_after=60", 1),
+        encoding="utf-8",
+    )
     _write_executable(
         path_dir / "uv",
         """\
@@ -2039,10 +2065,9 @@ VIBE
         """,
     )
     out_file = tmp_path / "ctrlc.out"
-    env["AVIBE_INSTALL_SLOW_NOTICE_SECONDS"] = "60"
     with out_file.open("wb") as fh:
         proc = subprocess.Popen(
-            ["bash", str(INSTALL_SCRIPT)],
+            ["bash", str(ctrlc_install)],
             cwd=tmp_path,
             env=env,
             stdin=subprocess.DEVNULL,

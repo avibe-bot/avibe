@@ -359,8 +359,8 @@ function Invoke-NativeCommand {
     )
 
     if ($Heartbeat) {
-        $interval = if ($env:AVIBE_INSTALL_HEARTBEAT_SECONDS -match '^[1-9][0-9]*$') { [int]$env:AVIBE_INSTALL_HEARTBEAT_SECONDS } else { 30 }
-        $slowAfter = if ($env:AVIBE_INSTALL_SLOW_NOTICE_SECONDS -match '^[1-9][0-9]*$') { [int]$env:AVIBE_INSTALL_SLOW_NOTICE_SECONDS } else { 300 }
+        $interval = 30
+        $slowAfter = 300
         $resolved = (Get-Command $FilePath -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
         $psi = [System.Diagnostics.ProcessStartInfo]::new()
         $psi.WorkingDirectory = $PWD.ProviderPath

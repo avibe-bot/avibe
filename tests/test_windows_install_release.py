@@ -170,6 +170,8 @@ def test_powershell_heartbeat_slow_notice_redacts_password_and_stops_on_ctrlc(tm
         pytest.skip("Windows PowerShell is required for Windows heartbeat coverage")
 
     source = (ROOT / "install.ps1").read_text(encoding="utf-8").split("\n# Each option means one thing", 1)[0]
+    assert "$interval = 30" in source and "$slowAfter = 300" in source
+    fast_source = source.replace("$interval = 30", "$interval = 1", 1).replace("$slowAfter = 300", "$slowAfter = 2", 1)
     stub_py = tmp_path / "slow_uv_stub.py"
     stub_py.write_text(
         "import os, sys, time\n"
@@ -188,7 +190,7 @@ def test_powershell_heartbeat_slow_notice_redacts_password_and_stops_on_ctrlc(tm
     # zero secret stdout/stderr leakage on both success and failure.
     script = tmp_path / "heartbeat-test.ps1"
     script.write_text(
-        source + r'''
+        fast_source + r'''
 Write-Host ("FMT=" + (Format-InstallElapsed 30) + "|" + (Format-InstallElapsed 60) + "|" + (Format-InstallElapsed 90))
 $script:InstallHeartbeatSw = [System.Diagnostics.Stopwatch]::StartNew()
 $script:InstallHeartbeatNextTick = $null
@@ -205,8 +207,6 @@ Write-Host ("LASTEXITCODE_AFTER_FAIL=" + $LASTEXITCODE)
     env.update({
         "TEST_PYTHON": sys.executable,
         "TEST_STUB": str(stub_py),
-        "AVIBE_INSTALL_HEARTBEAT_SECONDS": "1",
-        "AVIBE_INSTALL_SLOW_NOTICE_SECONDS": "2",
     })
     res = subprocess.run(
         [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)],
@@ -231,9 +231,10 @@ Write-Host ("LASTEXITCODE_AFTER_FAIL=" + $LASTEXITCODE)
 
     # Part 2: real CTRL_C_EVENT stops the heartbeat immediately, kills stand-in process,
     # and emits zero later lines.
+    ctrlc_source = source.replace("$interval = 30", "$interval = 1", 1).replace("$slowAfter = 300", "$slowAfter = 60", 1)
     ctrlc_ps1 = tmp_path / "heartbeat-ctrlc.ps1"
     ctrlc_ps1.write_text(
-        source + '\n$null = Invoke-NativeCommand -FilePath $env:TEST_PYTHON -Arguments @($env:TEST_STUB, "30", "0") -Heartbeat\n',
+        ctrlc_source + '\n$null = Invoke-NativeCommand -FilePath $env:TEST_PYTHON -Arguments @($env:TEST_STUB, "30", "0") -Heartbeat\n',
         encoding="utf-8-sig",
     )
     driver = tmp_path / "win_ctrlc.py"
@@ -289,7 +290,6 @@ Write-Host ("LASTEXITCODE_AFTER_FAIL=" + $LASTEXITCODE)
     ctrlc_spec = tmp_path / "ctrlc.spec.json"
     stub_pid_file = tmp_path / "stub.pid"
     ctrlc_env = dict(env)
-    ctrlc_env["AVIBE_INSTALL_SLOW_NOTICE_SECONDS"] = "60"
     ctrlc_env["TEST_PID_FILE"] = str(stub_pid_file)
     ctrlc_spec.write_text(
         json.dumps({
