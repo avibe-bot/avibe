@@ -6,11 +6,15 @@ import {
   InstanceAuthorizationContext,
   type InstanceAuthorizationValue,
 } from './InstanceAuthorizationContext';
+import { apiFetch } from '../lib/apiFetch';
 import {
   DENIED_INSTANCE_CAPABILITIES,
   OWNER_INSTANCE_CAPABILITIES,
+  normalizeSessionInfo,
 } from '../lib/sessionInfo';
 import { setLocalSnapshotPrincipal } from '../lib/localSnapshots';
+
+const MAILBOX_GATE_RETRY_MS = 3000;
 
 export const InstanceAuthorizationProvider = ({
   session,
@@ -38,32 +42,73 @@ export const InstanceAuthorizationProvider = ({
     return session.capabilities.is_instance_owner === true;
   }, [session]);
 
-  // Refresh the session-derived mailbox gate whenever the owner switches mail on/off
-  // (including in already-open windows where `mailbox` started as false).
+  // Refresh the session-derived mailbox gate quietly whenever the owner switches mail on/off
+  // or the event stream reconnects (including in already-open windows where `mailbox` started false).
+  // Aborts any in-flight read when a newer event arrives so quick off->on cannot settle on off;
+  // on failure keeps what is known, shows no error, and retries once.
   useEffect(() => {
-    if (!isOwner || provisional || !api?.connectWorkbenchEvents || typeof api.getAuthSession !== 'function') {
+    if (!isOwner || provisional || !api?.connectWorkbenchEvents) {
       return undefined;
     }
     let alive = true;
-    const refreshMailboxGate = () => {
-      const mine = ++mailboxRefreshSeq.current;
-      void api.getAuthSession().then(
-        (next) => {
-          if (!alive || mine !== mailboxRefreshSeq.current) return;
-          const nextOwner = !next.remote
-            ? (next.capabilities ?? OWNER_INSTANCE_CAPABILITIES).is_instance_owner === true
-            : next.authenticated && next.authorization_state === 'current' && next.capabilities.is_instance_owner === true;
-          const nextMailbox = 'mailbox' in next && next.mailbox === true;
-          setMailboxOverride({ forSession: session, value: nextOwner && nextMailbox });
-        },
-        () => undefined,
-      );
+    let activeController: AbortController | null = null;
+    let retryTimer: number | null = null;
+
+    const clearRetry = () => {
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+        retryTimer = null;
+      }
     };
+
+    const runRead = (canRetry: boolean) => {
+      clearRetry();
+      activeController?.abort();
+      const controller = new AbortController();
+      activeController = controller;
+      const mine = ++mailboxRefreshSeq.current;
+      void apiFetch('/api/session', {
+        cache: 'no-store',
+        signal: controller.signal,
+        headers: { Accept: 'application/json' },
+      })
+        .then(async (res) => {
+          if (!res.ok) throw new Error(`session_http_${res.status}`);
+          const payload: unknown = await res.json();
+          if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+            throw new Error('session_invalid_payload');
+          }
+          return normalizeSessionInfo(payload);
+        })
+        .then(
+          (next) => {
+            if (!alive || controller.signal.aborted || mine !== mailboxRefreshSeq.current) return;
+            const nextOwner = !next.remote
+              ? (next.capabilities ?? OWNER_INSTANCE_CAPABILITIES).is_instance_owner === true
+              : next.authenticated && next.authorization_state === 'current' && next.capabilities.is_instance_owner === true;
+            const nextMailbox = 'mailbox' in next && next.mailbox === true;
+            setMailboxOverride({ forSession: session, value: nextOwner && nextMailbox });
+          },
+          () => {
+            if (!alive || controller.signal.aborted || mine !== mailboxRefreshSeq.current) return;
+            if (canRetry && retryTimer === null) {
+              retryTimer = window.setTimeout(() => {
+                retryTimer = null;
+                runRead(false);
+              }, MAILBOX_GATE_RETRY_MS);
+            }
+          },
+        );
+    };
+
     const unsubscribe = api.connectWorkbenchEvents({
-      onMailStateUpdated: refreshMailboxGate,
+      onMailStateUpdated: () => runRead(true),
+      onConnected: () => runRead(true),
     });
     return () => {
       alive = false;
+      clearRetry();
+      activeController?.abort();
       unsubscribe();
     };
   }, [api, isOwner, provisional, session]);
