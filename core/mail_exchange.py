@@ -8,7 +8,7 @@ import logging
 import random
 import threading
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta
 from enum import Enum
 from typing import Callable
@@ -74,6 +74,7 @@ class Result:
     letter_id: str | None = None
     row_id: str | None = None
     to_addr: str | None = None
+    attempted_at: str | None = None
 
 
 class _NotWaiting(Exception):
@@ -109,7 +110,7 @@ def _future(stamp: float) -> bool:
 
 
 def _outcome(store: PeerMailStore, session_id: str, letter_id: str) -> Result:
-    status, to_addr = store.receipt(letter_id, session_id=session_id)
+    status, to_addr = store.receipt(letter_id, session_id=session_id, answering=True)
     if not status:
         raise LookupError
     try:
@@ -118,7 +119,7 @@ def _outcome(store: PeerMailStore, session_id: str, letter_id: str) -> Result:
         outcome = Outcome.FAILED
     if status.state == "failed" and outcome in (Outcome.WAITING, Outcome.HELD, Outcome.ACCEPTED):
         outcome = Outcome.FAILED
-    return Result(outcome, letter_id, status.row_id, to_addr)
+    return Result(outcome, letter_id, status.row_id, to_addr, status.attempted_at)
 
 
 @dataclass
@@ -620,6 +621,9 @@ class _Round:
             if time.monotonic() >= request_deadline or self.exchange.stop.is_set():
                 self.store.declined(letter_id, dispatch)
                 raise RelayError(Failure.NETWORK)
+            if self.submission:
+                # Keep the fallback accurate if shutdown prevents the receipt read.
+                self.submission = replace(self.submission, attempted_at=dispatch.previous or dispatch.stamp)
 
         for attempt in range(2):
             dispatch = None
@@ -645,7 +649,9 @@ class _Round:
                 return
             except RelayError as exc:
                 if dispatch and not exc.code.uncertain_after_write:
-                    self.commit(self.store.declined, letter_id, dispatch)
+                    self.store.declined(letter_id, dispatch)
+                    if self.submission:
+                        self.submission = replace(self.submission, attempted_at=dispatch.previous)
                 if exc.code in (Failure.NO_MAILBOX, Failure.FULL):
                     # Only the *first* definitive answer describes this letter.
                     # A prior dispatch could have succeeded despite a lost reply.
@@ -855,7 +861,16 @@ class MailExchange:
                      Failure.REPLACE: State.OWNER}.get(exc.code, State.RETRY)
             if exc.code == Failure.ABSENT:
                 round_.marker.absent_until = _now() + 3600
-                round_.commit(round_.marker.save, self.engine)
+                try:
+                    round_.commit(round_.marker.save, self.engine)
+                except Exception as failure:
+                    # The cooldown is secondary. If admission just closed,
+                    # never tell a Bot its durable submission did not happen.
+                    if not round_.submission:
+                        raise
+                    if not isinstance(failure, (_Pause, identity.MailIdentityUnavailableError)):
+                        _unexpected("cooldown", failure)
+                    return round_.submission
             if exc.code in (Failure.STATE, Failure.PROTOCOL, Failure.NO_MAILBOX):
                 self.active = None
             self._pause(state, exc.retry_after)

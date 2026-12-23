@@ -155,8 +155,10 @@ class MailOwner:
             state=BLOCKED, overflow=0, letters=kept, answered_at=now.isoformat(), answer_json=answer_json))
         if not changed.rowcount:
             raise MailError("stale_change")
-        conn.execute(outbox.update().filter_by(**scope, target_id=instance_id).where(
-            outbox.c.state.in_(("held", "waiting"))).values(mail.outbox_end(BLOCKED)))
+        c = outbox.c
+        mail.outbox_end(conn, (c.backend_origin == self.binding.backend_origin) &
+                        (c.local_instance_id == self.binding.local_instance_id) &
+                        (c.target_id == instance_id) & c.state.in_(("held", "waiting")), BLOCKED)
 
     def approve(self, instance_id: str, shown_key_id: str, shown_label: str, directory: Peer) -> list[Hold]:
         return self._accept(instance_id, shown_key_id, shown_label, directory, "pending")
