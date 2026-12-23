@@ -1128,6 +1128,10 @@ async def _stop_active_agent(
             settled["backend"] = backend
         return settled
 
+    # A busy retirement writer must not hold up the runtime interrupt.
+    result = await _stop_runtime_agent(
+        controller, backend=backend, session_id=session_id, composite_key=composite_key, base_session_id=base_session_id,
+    )
     if session_id and getattr(controller, "session_turns", None) is not None:
         # The adapter can outlive its Turn. Retire only a queued wait here:
         # manager.cancel could interrupt a different runtime under this Session.
@@ -1140,13 +1144,9 @@ async def _stop_active_agent(
                 stopped_by=PERSON,
             )
         except Exception:
-            # Still interrupt the clicked adapter. The final check below must
-            # see absence before its success can be reported.
+            # The final check must rule out continuation before reporting success.
             logger.warning("end: queued continuation could not be retired")
-
-    return await _stop_runtime_agent(
-        controller, backend=backend, session_id=session_id, composite_key=composite_key, base_session_id=base_session_id,
-    )
+    return result
 
 
 async def _stop_runtime_agent(
@@ -1416,18 +1416,8 @@ def _resolve_live_state(
 
 async def _continuation_cleared(manager: Any, session_id: str) -> bool:
     """A wait can be accepted while the adapter is tearing down its runtime."""
-    def running_continuation() -> bool:
-        from core.restart_resume import stop_requested
-        from storage import message_deliveries
-
-        with manager._sqlite_engine().connect() as conn:
-            turn = message_deliveries.active_turn(conn, session_id)
-            return bool(turn and turn["initial_delivery_id"].startswith("~quota_") and not stop_requested(conn, turn))
-
     try:
-        if await manager.has_quota_wait(session_id) is not False:
-            return False
-        return not await asyncio.to_thread(running_continuation)
+        return await manager.can_continue_after_stop(session_id) is False
     except Exception:
         logger.warning("end: continuation could not be verified after Stop")
         return False

@@ -30,13 +30,13 @@ class _AsyncFlag:
 
 
 def _stop_manager(**kwargs):
-    """No pending wait; use the isolated test database for the post-Stop Turn check."""
+    """No continuation; use the isolated test database for queued retirement."""
     from storage.db import get_cached_sqlite_engine
     from storage.importer import ensure_sqlite_state
 
     ensure_sqlite_state()
     engine = get_cached_sqlite_engine()
-    return types.SimpleNamespace(has_quota_wait=_AsyncFlag(ret=False), _sqlite_engine=lambda: engine, **kwargs)
+    return types.SimpleNamespace(can_continue_after_stop=_AsyncFlag(ret=False), _sqlite_engine=lambda: engine, **kwargs)
 
 
 class _FakeClaudeClient:
