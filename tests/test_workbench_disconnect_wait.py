@@ -17,8 +17,9 @@ from storage import quota_continuations as quota
 from storage.models import agent_sessions, session_turns
 from tests.backend_failure_retry_helpers import seed_failed_notice
 from tests.test_model_hub_l3 import _service as _model_hub_service
-from tests.test_quota_continuation import SID, _evidence
-from tests.test_session_delivery_fsm import _context, _fsm_schema_template, _seed_session, managers  # noqa: F401
+from tests.test_person_stop_contention import _recorded
+from tests.test_quota_continuation import SID, _claim, _evidence, _observe
+from tests.test_session_delivery_fsm import _activate, _context, _fsm_schema_template, _seed_session, managers  # noqa: F401
 from tests.test_workbench_stop_wait import ANCHOR, BACKENDS, SUB
 
 
@@ -258,7 +259,7 @@ async def test_idle_disconnect_with_quota_wait_sets_field_off_loop_and_leaves_wa
     assert result["ok"] is True
     assert result["action"] == "ended"
     assert result["quota_wait_remains"] is True
-    assert len(readers) == 1 and caller_thread not in readers
+    assert len(readers) == 2 and caller_thread not in readers
     assert _full_wait_row(engine, wait["id"]) == before
 
 
@@ -313,6 +314,8 @@ async def test_idle_disconnect_when_wait_read_raises_omits_field_logs_once_and_k
         r for r in caplog.records if r.name == "core.services.running_agents" and r.levelno == logging.WARNING
     ]
     assert len(warn_records) == 1
+    assert "private wait read error" not in warn_records[0].getMessage()
+    assert warn_records[0].exc_info is None
     assert _full_wait_row(engine, wait["id"]) == before
 
 
@@ -677,3 +680,98 @@ async def test_antigravity_idle_disconnect_after_first_subagent_turn_keeps_pinne
     assert result["action"] == "ended"
     assert result["quota_wait_remains"] is True
     assert _full_wait_row(engine, wait["id"]) == before
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+async def test_idle_disconnect_while_wait_is_being_claimed_reports_wait_remains(
+    managers, tmp_path, monkeypatch, backend
+):
+    gate, _, engine, _, _ = managers
+    _wire_hub(gate, tmp_path, monkeypatch, backend=backend, mode="hub")
+    wait = _seed_wait(gate, backend, anchor=ANCHOR)
+    trial = _claim(gate, _observe(gate))
+    assert trial
+    before = _full_wait_row(engine, wait["id"])
+    assert before["state"] == "claimed"
+    target = _setup_idle_backend(gate, backend, session_id=SID, base=SUB)
+
+    result = await end_running_agent(gate.controller, state="idle", session_id=SID, **target)
+
+    assert result["ok"] is True
+    assert result["action"] == "ended"
+    assert result["quota_wait_remains"] is True
+    assert _full_wait_row(engine, wait["id"]) == before
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+async def test_idle_disconnect_with_running_continuation_reports_wait_remains(
+    managers, tmp_path, monkeypatch, backend
+):
+    gate, _, engine, _, _ = managers
+    _wire_hub(gate, tmp_path, monkeypatch, backend=backend, mode="hub")
+    wait = _seed_wait(gate, backend, anchor=ANCHOR)
+    trial = _claim(gate, _observe(gate))
+    assert trial
+    with engine.begin() as conn:
+        assert store.bind_native_start(
+            conn,
+            trial,
+            expected_version=store.get_turn(conn, trial)["version"],
+            runtime_key="runtime",
+            runtime_turn_id="active",
+            native_turn_id=f"native-{trial}",
+        )
+        store.materialize_start_acceptance(conn, turn_id=trial, evidence={"kind": "fixture"})
+        assert quota.pending(conn, SID) is None
+        assert store.active_turn(conn, SID)["id"] == trial
+    before = _full_wait_row(engine, wait["id"])
+    assert before["state"] == "accepted"
+    target = _setup_idle_backend(gate, backend, session_id=SID, base=SUB)
+
+    result = await end_running_agent(gate.controller, state="idle", session_id=SID, **target)
+
+    assert result["ok"] is True
+    assert result["action"] == "ended"
+    assert result["quota_wait_remains"] is True
+    assert _full_wait_row(engine, wait["id"]) == before
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("running", [False, True], ids=["beside-turn", "running-continuation"])
+async def test_idle_disconnect_after_accepted_stop_waiting_for_db_omits_field(
+    managers, tmp_path, monkeypatch, backend, running
+):
+    gate, _, engine, other, _ = managers
+    _wire_hub(gate, tmp_path, monkeypatch, backend=backend, mode="hub")
+    wait = _seed_wait(gate, backend, anchor=ANCHOR)
+    if running:
+        tid = _claim(gate, _observe(gate))
+        assert tid
+        with engine.begin() as conn:
+            assert store.bind_native_start(
+                conn,
+                tid,
+                expected_version=store.get_turn(conn, tid)["version"],
+                runtime_key="runtime",
+                runtime_turn_id="active",
+                native_turn_id=f"native-{tid}",
+            )
+            store.materialize_start_acceptance(conn, turn_id=tid, evidence={"kind": "fixture"})
+        gate._active_identity = lambda _backend, _sid, logical_id: (logical_id, f"native-{logical_id}")
+    else:
+        tid, _ = await _activate(gate, text="separate work")
+    before = _full_wait_row(engine, wait["id"])
+    target = _setup_idle_backend(gate, backend, session_id=SID, base=SUB)
+
+    with other.connect() as lock:
+        lock.exec_driver_sql("BEGIN IMMEDIATE")
+        stop = await gate.cancel(SID, person_stop=True)
+        assert stop["interrupt_accepted"] is True
+        assert _full_wait_row(engine, wait["id"]) == before
+
+        result = await end_running_agent(gate.controller, state="idle", session_id=SID, **target)
+
+    await _recorded(gate, tid)
+    assert result["ok"] is True
+    assert result["action"] == "ended"
+    assert "quota_wait_remains" not in result

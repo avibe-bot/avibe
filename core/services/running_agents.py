@@ -1420,28 +1420,36 @@ def _resolve_live_state(
 
 
 async def _quota_wait_remains(controller: "Controller", session_id: Optional[str]) -> bool:
-    """Report whether an active, non-superseded Model Hub quota wait stays behind
-    after an idle Disconnect and can still continue on its managed route."""
+    """Report whether an active, non-superseded Model Hub quota continuation stays
+    behind after an idle Disconnect and can still continue on its managed route."""
     if not session_id:
         return False
     manager = getattr(controller, "session_turns", None)
+    can_continue = getattr(manager, "can_continue_after_stop", None)
     get_engine = getattr(manager, "_sqlite_engine", None)
-    if manager is None or not callable(get_engine):
+    if manager is None or not callable(can_continue) or not callable(get_engine):
         return False
+    from core.restart_resume import stop_requested
+    from storage import message_deliveries as delivery_store
     from storage import quota_continuations as quota
 
-    def _has_live_ending() -> bool:
+    def _ending_still_live() -> bool:
         with get_engine().connect() as conn:
             owner = quota.pending(conn, session_id)
-            return bool(owner and quota.current_ending(conn, owner, for_notice=True))
+            if owner is not None:
+                return quota.current_ending(conn, owner, for_notice=True) is not None
+            turn = delivery_store.active_turn(conn, session_id)
+            return bool(turn and turn["initial_delivery_id"].startswith("~quota_") and not stop_requested(conn, turn))
 
     run_off_loop = getattr(manager, "_run_off_loop", None)
     try:
+        if await can_continue(session_id) is not True:
+            return False
         if callable(run_off_loop):
-            has_wait = await run_off_loop(_has_live_ending)
+            live_ending = await run_off_loop(_ending_still_live)
         else:
-            has_wait = await asyncio.to_thread(_has_live_ending)
-        if not has_wait:
+            live_ending = await asyncio.to_thread(_ending_still_live)
+        if not live_ending:
             return False
         return await quota.selected_route(controller, session_id) is not None
     except Exception:  # noqa: BLE001
