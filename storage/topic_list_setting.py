@@ -29,7 +29,10 @@ def events_enabled(engine: Engine) -> bool:
 
 
 def subscribe(engine: Engine) -> None:
+    if engine in _event_flags:
+        return
     with engine.connect() as conn:
+        # A concurrent PUT can commit between this read and publication.
         _event_flags.setdefault(engine, enabled(conn))
 
 
@@ -67,12 +70,12 @@ def _relocate(conn, *, turning_on, returned, binding, now):
     # before moving; never infer a return path from a matching folder or fork.
     c = agent_sessions.c
     candidates = c.id.in_(returned) if turning_on else c.scope_id.is_(None)
-    rows = conn.execute(select(c.id, c.scope_id, c.metadata_json).where(
+    rows = conn.execute(select(c.id, c.scope_id, c.metadata_json, c.session_anchor).where(
         candidates, *topic_list._eligible(conn),
     )).all()
     moved = []
     safe = {}
-    for sid, scope, raw in rows:
+    for sid, scope, raw, anchor in rows:
         metadata = sessions._load_metadata(raw)
         mark = metadata.get("topic_root")
         if not isinstance(mark, dict) or mark.get("id") != sid:
@@ -80,17 +83,23 @@ def _relocate(conn, *, turning_on, returned, binding, now):
         pid = mark.get("project_id")
         if not isinstance(pid, str) or not pid:
             continue
+        if pid not in safe:
+            safe[pid] = access.is_active_project(conn, pid) and (turning_on or not topic_list.shared(conn, pid, binding))
+        if not safe[pid]:
+            continue
         if turning_on:
             if scope != access.project_scope_id(pid) or mark.get("returned") is not True:
                 continue
             mark.pop("returned")
             destination = None
         else:
-            if pid not in safe:
-                safe[pid] = access.is_active_project(conn, pid) and not topic_list.shared(conn, pid, binding)
-            if not safe[pid]:
-                continue
             destination = access.project_scope_id(pid)
+            # Check each slot under the writer lock, not just the initial
+            # snapshot: another returning chat may have claimed it this turn.
+            if conn.exec_driver_sql(
+                "SELECT 1 FROM agent_sessions WHERE scope_id=? AND session_anchor=?", (destination, anchor),
+            ).first():
+                continue
             mark["returned"] = True
             moved.append(sid)
         metadata.pop("legacy_scope_key", None)

@@ -16276,6 +16276,13 @@ def _workbench_payload_for_delivery(context, event_type, payload):
     # operations can block on SQLite; keep them on one worker, in this order.
     from storage import topic_list, topic_list_setting
 
+    # A transient read error at stream startup must not disable projection
+    # until reconnect. Retry on the worker only, never on the publisher loop.
+    if event_type in {"session.activity", "inbox.session.updated", "inbox.unread.changed"}:
+        try:
+            topic_list_setting.subscribe(_projects_engine())
+        except Exception:
+            logger.debug("Topic list setting unavailable at delivery", exc_info=True)
     if event_type == "session.activity":
         data = _workbench_event_data(payload)
         if data and data.get("event") == "moved":
