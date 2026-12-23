@@ -6,15 +6,18 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, Navigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { ArrowLeft, ChevronRight, LayoutList } from 'lucide-react';
+import { ArrowLeft, ChevronRight, LayoutList, LoaderCircle } from 'lucide-react';
 
 import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { Switch } from '@/components/ui/switch';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 import { SETTINGS_LANDING_PATH } from '@/lib/adminNavigation';
 import { announceExperimentsChanged, EXPERIMENTS_CHANGED_EVENT } from '@/lib/experimentsChanged';
+import { onPageReactivated } from '@/lib/pageActivity';
 import { useTopicListEnabled } from '@/lib/topicList/useTopicListEnabled';
 import { SettingsPageShell } from '../SettingsPageShell';
-import { SettingsPanel, ToggleSwitch } from '../SettingsPrimitives';
+import { SettingsPanel } from '../SettingsPrimitives';
 import { topicListSettingApi } from './topicListSettingApi';
 
 export const EXPERIMENTAL_PATH = '/settings/experimental';
@@ -66,6 +69,8 @@ const TopicListOwnerPage: React.FC = () => {
   const sessionEnabled = useTopicListEnabled();
   const [confirmed, setConfirmed] = useState<boolean | null>(null);
   const [pendingDesired, setPendingDesired] = useState<boolean | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [retryingLoad, setRetryingLoad] = useState(false);
   const [errorKind, setErrorKind] = useState<'load' | 'save' | null>(null);
 
   const liveRef = useRef(true);
@@ -73,101 +78,196 @@ const TopicListOwnerPage: React.FC = () => {
   const desiredRef = useRef<boolean | null>(null);
   const loopRunningRef = useRef(false);
   const notifyingSelfRef = useRef(false);
+  const eventDuringLoopRef = useRef(false);
+  const errorKindRef = useRef<'load' | 'save' | null>(null);
   const readEpochRef = useRef(0);
+  const activeReadControllerRef = useRef<AbortController | null>(null);
+  const prevSessionEnabledRef = useRef(sessionEnabled);
+
+  useEffect(() => {
+    errorKindRef.current = errorKind;
+  }, [errorKind]);
+
+  const readSetting = useCallback(async (mode: 'load' | 'refresh') => {
+    if (loopRunningRef.current) return;
+    activeReadControllerRef.current?.abort();
+    const controller = new AbortController();
+    activeReadControllerRef.current = controller;
+    const epoch = ++readEpochRef.current;
+    if (mode === 'load' && liveRef.current) {
+      setRetryingLoad(true);
+    }
+    try {
+      const next = await topicListSettingApi.get(controller.signal);
+      if (!liveRef.current || loopRunningRef.current || readEpochRef.current !== epoch || controller.signal.aborted) {
+        return;
+      }
+      const changed = confirmedRef.current !== next.enabled;
+      confirmedRef.current = next.enabled;
+      setConfirmed(next.enabled);
+      if (mode === 'load' || changed || errorKindRef.current === 'load') {
+        setErrorKind(null);
+      }
+    } catch {
+      if (!liveRef.current || loopRunningRef.current || readEpochRef.current !== epoch || controller.signal.aborted) {
+        return;
+      }
+      if (mode === 'load' && confirmedRef.current === null) {
+        setErrorKind('load');
+      }
+    } finally {
+      if (activeReadControllerRef.current === controller) {
+        activeReadControllerRef.current = null;
+      }
+      if (mode === 'load' && liveRef.current && readEpochRef.current === epoch) {
+        setRetryingLoad(false);
+      }
+    }
+  }, []);
 
   useEffect(() => {
     liveRef.current = true;
-    const epoch = ++readEpochRef.current;
-    const controller = new AbortController();
-    topicListSettingApi.get(controller.signal).then(
-      (next) => {
-        if (!liveRef.current || readEpochRef.current !== epoch || controller.signal.aborted) return;
-        confirmedRef.current = next.enabled;
-        setConfirmed(next.enabled);
-        setErrorKind(null);
-      },
-      () => {
-        if (!liveRef.current || readEpochRef.current !== epoch || controller.signal.aborted) return;
-        setErrorKind('load');
-      },
-    );
+    void readSetting('load');
     return () => {
       liveRef.current = false;
-      controller.abort();
+      activeReadControllerRef.current?.abort();
+      activeReadControllerRef.current = null;
     };
-  }, []);
+  }, [readSetting]);
 
   useEffect(() => {
-    let controller: AbortController | null = null;
     const onChanged = () => {
-      if (!liveRef.current || loopRunningRef.current || notifyingSelfRef.current) return;
-      controller?.abort();
-      controller = new AbortController();
-      const currentController = controller;
-      const epoch = ++readEpochRef.current;
-      void topicListSettingApi.get(currentController.signal).then(
-        (next) => {
-          if (!liveRef.current || loopRunningRef.current || readEpochRef.current !== epoch || currentController.signal.aborted) {
-            return;
-          }
-          const changed = confirmedRef.current !== next.enabled;
-          confirmedRef.current = next.enabled;
-          setConfirmed(next.enabled);
-          if (changed) setErrorKind(null);
-        },
-        () => undefined,
-      );
+      if (!liveRef.current || notifyingSelfRef.current) return;
+      if (loopRunningRef.current) {
+        eventDuringLoopRef.current = true;
+        return;
+      }
+      void readSetting('refresh');
     };
     window.addEventListener(EXPERIMENTS_CHANGED_EVENT, onChanged);
-    return () => {
-      controller?.abort();
-      window.removeEventListener(EXPERIMENTS_CHANGED_EVENT, onChanged);
-    };
-  }, []);
+    return () => window.removeEventListener(EXPERIMENTS_CHANGED_EVENT, onChanged);
+  }, [readSetting]);
+
+  // If the page stands in an error state when the user returns to the front,
+  // try one fresh read so a transient outage clears without forcing a reload.
+  useEffect(() => onPageReactivated(() => {
+    if (!liveRef.current || loopRunningRef.current) return;
+    if (errorKindRef.current === 'load') {
+      void readSetting('load');
+    } else if (errorKindRef.current === 'save') {
+      void readSetting('refresh');
+    }
+  }), [readSetting]);
+
+  // Follow `/api/session` (`useTopicListEnabled`) when another window turns the
+  // switch and this page's own setting read fails.
+  useEffect(() => {
+    if (prevSessionEnabledRef.current === sessionEnabled) return;
+    prevSessionEnabledRef.current = sessionEnabled;
+    if (loopRunningRef.current) return;
+    if (confirmedRef.current !== null) {
+      const changed = confirmedRef.current !== sessionEnabled;
+      confirmedRef.current = sessionEnabled;
+      setConfirmed(sessionEnabled);
+      if (changed) setErrorKind(null);
+    } else {
+      void readSetting('load');
+    }
+  }, [readSetting, sessionEnabled]);
 
   // Serialize PUT mutations so two quick turns never race on the server and
-  // always settle on the last requested value. List turnover happens only after
-  // the server answers (and commits any moves), never at the tap.
+  // always settle on the last requested value. After every drained loop (failed
+  // ones too), read the setting once (no-store) so the switch always shows the
+  // server's true position. List turnover happens only after the loop settles,
+  // never at the tap.
   const drainSaves = useCallback(async () => {
     if (loopRunningRef.current) return;
     loopRunningRef.current = true;
-    let settledServerValue: boolean | null = null;
-    let lastFailed = false;
+    setSaving(true);
+    const confirmedBeforeLoop = confirmedRef.current;
+    let anyMutationCommitted = false;
+    let lastFailedTarget: boolean | null = null;
+    let extraEventReconciles = 0;
+
     try {
-      while (desiredRef.current !== null) {
-        const target = desiredRef.current;
-        if (confirmedRef.current === target && !lastFailed) {
-          desiredRef.current = null;
-          break;
-        }
-        try {
-          const next = await topicListSettingApi.setEnabled(target);
-          confirmedRef.current = next.enabled;
-          settledServerValue = next.enabled;
-          lastFailed = false;
-          if (liveRef.current) {
-            setConfirmed(next.enabled);
-            setErrorKind(null);
-          }
-          if (desiredRef.current === target) {
+      for (;;) {
+        while (desiredRef.current !== null) {
+          const target = desiredRef.current;
+          if (confirmedRef.current === target && lastFailedTarget === null) {
             desiredRef.current = null;
+            break;
           }
-        } catch {
-          lastFailed = true;
-          if (desiredRef.current === target) {
-            desiredRef.current = null;
+          try {
+            const next = await topicListSettingApi.setEnabled(target);
+            confirmedRef.current = next.enabled;
+            anyMutationCommitted = true;
+            lastFailedTarget = null;
             if (liveRef.current) {
-              setErrorKind('save');
+              setConfirmed(next.enabled);
+              setErrorKind(null);
+            }
+            if (desiredRef.current === target) {
+              desiredRef.current = null;
+            }
+          } catch {
+            lastFailedTarget = target;
+            if (desiredRef.current === target) {
+              desiredRef.current = null;
+              if (liveRef.current) {
+                setPendingDesired(null);
+                setErrorKind('save');
+              }
             }
           }
         }
+
+        if (!liveRef.current) break;
+
+        // Reconcile once with the server's actual state after draining all taps.
+        eventDuringLoopRef.current = false;
+        activeReadControllerRef.current?.abort();
+        const controller = new AbortController();
+        activeReadControllerRef.current = controller;
+        const epoch = ++readEpochRef.current;
+        try {
+          const latest = await topicListSettingApi.get(controller.signal);
+          if (desiredRef.current !== null) continue;
+          if (readEpochRef.current === epoch && !controller.signal.aborted) {
+            confirmedRef.current = latest.enabled;
+            if (liveRef.current) {
+              setConfirmed(latest.enabled);
+              if (lastFailedTarget !== null && latest.enabled !== lastFailedTarget) {
+                setErrorKind('save');
+              } else {
+                setErrorKind(null);
+              }
+            }
+          }
+        } catch {
+          if (desiredRef.current !== null) continue;
+          if (lastFailedTarget !== null && liveRef.current) {
+            setErrorKind('save');
+          }
+        } finally {
+          if (activeReadControllerRef.current === controller) {
+            activeReadControllerRef.current = null;
+          }
+        }
+
+        if (desiredRef.current !== null) continue;
+        if (eventDuringLoopRef.current && extraEventReconciles < 2 && liveRef.current) {
+          extraEventReconciles += 1;
+          continue;
+        }
+        break;
       }
     } finally {
       loopRunningRef.current = false;
       if (liveRef.current) {
+        setSaving(false);
         setPendingDesired(null);
       }
-      if (settledServerValue !== null) {
+      if (anyMutationCommitted || confirmedRef.current !== confirmedBeforeLoop) {
         notifyingSelfRef.current = true;
         try {
           announceExperimentsChanged();
@@ -183,6 +283,7 @@ const TopicListOwnerPage: React.FC = () => {
     const currentShown = desiredRef.current ?? confirmedRef.current;
     const nextTarget = !currentShown;
     readEpochRef.current += 1;
+    activeReadControllerRef.current?.abort();
     desiredRef.current = nextTarget;
     setPendingDesired(nextTarget);
     setErrorKind(null);
@@ -210,20 +311,43 @@ const TopicListOwnerPage: React.FC = () => {
           title={t('settings.experimental.topicList.title')}
           description={t('settings.experimental.topicList.description')}
           actions={(
-            <ToggleSwitch
-              enabled={displayedEnabled}
-              disabled={confirmed === null}
-              onClick={handleToggle}
-              label={t('settings.experimental.topicList.title')}
-            />
+            <span className="inline-flex items-center gap-2">
+              {saving && (
+                <LoaderCircle
+                  aria-hidden="true"
+                  className="size-3.5 shrink-0 animate-spin text-muted"
+                />
+              )}
+              <Switch
+                size="md"
+                checked={displayedEnabled}
+                onCheckedChange={handleToggle}
+                disabled={confirmed === null}
+                aria-busy={saving || undefined}
+                label={t('settings.experimental.topicList.title')}
+              />
+            </span>
           )}
         />
         {errorKind && (
-          <p role="alert" className="text-[12px] text-destructive">
-            {t(errorKind === 'save'
-              ? 'settings.experimental.topicList.saveFailed'
-              : 'settings.experimental.topicList.loadFailed')}
-          </p>
+          <div role="alert" className="flex flex-wrap items-center gap-2 text-[12px] text-destructive">
+            <span>
+              {t(errorKind === 'save'
+                ? 'settings.experimental.topicList.saveFailed'
+                : 'settings.experimental.topicList.loadFailed')}
+            </span>
+            {errorKind === 'load' && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                disabled={retryingLoad}
+                onClick={() => { void readSetting('load'); }}
+              >
+                {t('common.retry')}
+              </Button>
+            )}
+          </div>
         )}
       </SettingsPageShell>
     </div>

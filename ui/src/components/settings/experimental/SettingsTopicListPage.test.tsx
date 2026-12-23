@@ -1,8 +1,10 @@
 /* @vitest-environment jsdom */
 
 // Settings › Experimental › Topics (`experimental.topic-list`): owner-only row
-// and detail page, exact zh/en Product copy, serialized quick turns, error
-// revert, and switch-off / no-turnover-at-tap guarantees.
+// and detail page, exact zh/en Product copy, serialized quick turns, post-loop
+// server-truth reconciliation, 30 s PUT timeout + busy state, load-error retry
+// + foreground re-read, session-flag fallback, cache:'no-store' GETs, and
+// 503 unavailable recovery.
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { createInstance } from 'i18next';
 import { I18nextProvider } from 'react-i18next';
@@ -20,7 +22,7 @@ import { DENIED_INSTANCE_CAPABILITIES } from '@/lib/sessionInfo';
 import { capabilitiesFor } from '@/lib/testing/instanceRoleCapabilities';
 import { SettingsExperimentalPage } from './SettingsExperimentalPages';
 import { SettingsTopicListPage, TOPICS_EXPERIMENT_PATH } from './SettingsTopicListPage';
-import { TOPIC_LIST_SETTING_PATH } from './topicListSettingApi';
+import { TOPIC_LIST_PUT_TIMEOUT_MS, TOPIC_LIST_SETTING_PATH } from './topicListSettingApi';
 
 const { apiFetch } = vi.hoisted(() => ({ apiFetch: vi.fn() }));
 
@@ -55,6 +57,49 @@ function listenExperimentsChanged(): { count: () => number; stop: () => void } {
   };
 }
 
+/** Single-truth stand-in server: PUT mutates `enabled` and GET always returns it. */
+function createTopicSettingServer(initial = false) {
+  let enabled = initial;
+  const putBodies: boolean[] = [];
+  const getInits: Array<RequestInit | undefined> = [];
+  let onGet: ((init?: RequestInit) => Promise<Response> | Response) | null = null;
+  let onPut: ((next: boolean, init?: RequestInit) => Promise<Response> | Response) | null = null;
+
+  const install = () => {
+    apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path === '/api/settings/experimental/source-filter') return answer({ ok: true, enabled: false, dir: '', hooks: {} });
+      if (path === '/api/settings/experimental/restore-points') return answer({ enabled: false });
+      if (path === '/api/settings/experimental/context-rewrite') return answer({ enabled: false });
+      if (path === '/api/settings/experimental/voicebox') {
+        return answer({ ok: true, installed: false, state_unavailable: false, running: false, paired: false, binding: null, ota_address: null, can_unpair: false, bots: [] });
+      }
+      if (path === TOPIC_LIST_SETTING_PATH && (!init?.method || init.method === 'GET')) {
+        getInits.push(init);
+        if (onGet) return onGet(init);
+        return answer({ enabled });
+      }
+      if (path === TOPIC_LIST_SETTING_PATH && init?.method === 'PUT') {
+        const body = JSON.parse(String(init.body)) as { enabled: boolean };
+        putBodies.push(body.enabled);
+        if (onPut) return onPut(body.enabled, init);
+        enabled = body.enabled;
+        return answer({ enabled });
+      }
+      return answer({ ok: false, error: 'unexpected' }, 404);
+    });
+  };
+
+  return {
+    install,
+    get enabled() { return enabled; },
+    set enabled(value: boolean) { enabled = value; },
+    putBodies,
+    getInits,
+    setOnGet(fn: ((init?: RequestInit) => Promise<Response> | Response) | null) { onGet = fn; },
+    setOnPut(fn: ((next: boolean, init?: RequestInit) => Promise<Response> | Response) | null) { onPut = fn; },
+  };
+}
+
 async function renderView(options: {
   lng: 'en' | 'zh';
   role?: InstanceAuthorizationValue['instanceRole'];
@@ -68,44 +113,40 @@ async function renderView(options: {
     resources: { en: { translation: en }, zh: { translation: zh } },
     interpolation: { escapeValue: false },
   });
-  const auth: InstanceAuthorizationValue = {
-    remote: true,
-    instanceKind: 'organization',
-    instanceRole: role,
-    capabilities: role ? capabilitiesFor(role) : DENIED_INSTANCE_CAPABILITIES,
-    topicList,
+  const makeTree = (currentTopicList: boolean) => {
+    const auth: InstanceAuthorizationValue = {
+      remote: true,
+      instanceKind: 'organization',
+      instanceRole: role,
+      capabilities: role ? capabilitiesFor(role) : DENIED_INSTANCE_CAPABILITIES,
+      topicList: currentTopicList,
+    };
+    return (
+      <I18nextProvider i18n={i18n}>
+        <InstanceAuthorizationContext.Provider value={auth}>
+          <MemoryRouter initialEntries={[path]}>
+            <Routes>
+              <Route path="/settings/general" element={<div data-testid="general-settings">General</div>} />
+              <Route path="/settings/experimental" element={<SettingsExperimentalPage />} />
+              <Route path={TOPICS_EXPERIMENT_PATH} element={<SettingsTopicListPage />} />
+            </Routes>
+          </MemoryRouter>
+        </InstanceAuthorizationContext.Provider>
+      </I18nextProvider>
+    );
   };
-  return render(
-    <I18nextProvider i18n={i18n}>
-      <InstanceAuthorizationContext.Provider value={auth}>
-        <MemoryRouter initialEntries={[path]}>
-          <Routes>
-            <Route path="/settings/general" element={<div data-testid="general-settings">General</div>} />
-            <Route path="/settings/experimental" element={<SettingsExperimentalPage />} />
-            <Route path={TOPICS_EXPERIMENT_PATH} element={<SettingsTopicListPage />} />
-          </Routes>
-        </MemoryRouter>
-      </InstanceAuthorizationContext.Provider>
-    </I18nextProvider>,
-  );
-}
-
-function mockExperimentalListApis() {
-  apiFetch.mockImplementation(async (path: string) => {
-    if (path === '/api/settings/experimental/source-filter') return answer({ ok: true, enabled: false, dir: '', hooks: {} });
-    if (path === '/api/settings/experimental/restore-points') return answer({ enabled: false });
-    if (path === '/api/settings/experimental/context-rewrite') return answer({ enabled: false });
-    if (path === '/api/settings/experimental/voicebox') {
-      return answer({ ok: true, installed: false, state_unavailable: false, running: false, paired: false, binding: null, ota_address: null, can_unpair: false, bots: [] });
-    }
-    if (path === TOPIC_LIST_SETTING_PATH) return answer({ enabled: false });
-    return answer({ ok: false, error: 'unexpected' }, 404);
-  });
+  const view = render(makeTree(topicList));
+  return {
+    ...view,
+    setSessionTopicList: (next: boolean) => view.rerender(makeTree(next)),
+  };
 }
 
 afterEach(() => {
   cleanup();
   apiFetch.mockReset();
+  vi.restoreAllMocks();
+  vi.useRealTimers();
 });
 
 describe.each([
@@ -118,6 +159,7 @@ describe.each([
     badgeOff: '关闭',
     saveFailed: '没能保存话题设置，请重试。',
     loadFailed: '读取话题设置失败，请重试。',
+    retryLabel: '重试',
   },
   {
     lng: 'en' as const,
@@ -128,12 +170,14 @@ describe.each([
     badgeOff: 'Off',
     saveFailed: "Couldn't save topics setting. Try again.",
     loadFailed: 'Could not load topics setting. Try again.',
+    retryLabel: 'Retry',
   },
 ])('Settings › Experimental › Topics ($lng)', ({
-  lng, title, summary, description, badgeOn, badgeOff, saveFailed, loadFailed,
+  lng, title, summary, description, badgeOn, badgeOff, saveFailed, loadFailed, retryLabel,
 }) => {
   it('renders the owner-only row without a switch, with on/off badge and exact copy, and zero extra requests on the list', async () => {
-    mockExperimentalListApis();
+    const server = createTopicSettingServer(false);
+    server.install();
     await renderView({ lng, role: 'owner', path: '/settings/experimental', topicList: false });
 
     const row = await screen.findByRole('link', { name: new RegExp(title) });
@@ -146,14 +190,15 @@ describe.each([
 
     cleanup();
     apiFetch.mockClear();
-    mockExperimentalListApis();
+    server.install();
     await renderView({ lng, role: 'owner', path: '/settings/experimental', topicList: true });
     const onRow = await screen.findByRole('link', { name: new RegExp(title) });
     expect(within(onRow).getByText(badgeOn)).toBeTruthy();
   });
 
   it('hides the row and redirects direct URL visits for non-owners without calling the API', async () => {
-    mockExperimentalListApis();
+    const server = createTopicSettingServer(false);
+    server.install();
     await renderView({ lng, role: 'member', path: '/settings/experimental', topicList: false });
     await screen.findByRole('link', { name: lng === 'zh' ? /信息茧房/ : /Information cocoon/ });
     expect(screen.queryByRole('link', { name: new RegExp(title) })).toBeNull();
@@ -161,19 +206,20 @@ describe.each([
 
     cleanup();
     apiFetch.mockClear();
-    mockExperimentalListApis();
+    server.install();
     await renderView({ lng, role: 'viewer', path: TOPICS_EXPERIMENT_PATH, topicList: false });
     await screen.findByTestId('general-settings');
     expect(apiFetch.mock.calls.some(([path]) => path === TOPIC_LIST_SETTING_PATH)).toBe(false);
   });
 
-  it('shows exact copy on the page, waits for the PUT answer before announcing turnover, and reverts with error on failure', async () => {
+  it('shows exact copy, marks switch busy while saving, waits for PUT before announcing, and reverts on 503', async () => {
+    const server = createTopicSettingServer(false);
     const put = deferred<Response>();
-    apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
-      if (path === TOPIC_LIST_SETTING_PATH && !init?.method) return answer({ enabled: false });
-      if (path === TOPIC_LIST_SETTING_PATH && init?.method === 'PUT') return put.promise;
-      return answer({ ok: false }, 404);
+    server.setOnPut((next) => {
+      server.enabled = next;
+      return put.promise;
     });
+    server.install();
     const changed = listenExperimentsChanged();
 
     try {
@@ -181,14 +227,17 @@ describe.each([
       await screen.findByRole('heading', { name: title, level: 1 });
       expect(screen.getByText(summary)).toBeTruthy();
       expect(screen.getByText(description)).toBeTruthy();
+      expect(server.getInits[0]?.cache).toBe('no-store');
 
       const toggle = screen.getByRole('switch', { name: title }) as HTMLButtonElement;
       await waitFor(() => expect(toggle.disabled).toBe(false));
       expect(toggle.getAttribute('aria-checked')).toBe('false');
+      expect(toggle.getAttribute('aria-busy')).toBeNull();
 
       fireEvent.click(toggle);
-      // Switch flips immediately on tap, but list turnover MUST wait for the server answer.
+      // Switch flips immediately and marks busy, but list turnover MUST wait for the server answer.
       expect(toggle.getAttribute('aria-checked')).toBe('true');
+      expect(toggle.getAttribute('aria-busy')).toBe('true');
       expect(changed.count()).toBe(0);
 
       await act(async () => {
@@ -196,52 +245,60 @@ describe.each([
       });
       await waitFor(() => expect(changed.count()).toBe(1));
       expect(toggle.getAttribute('aria-checked')).toBe('true');
+      expect(toggle.getAttribute('aria-busy')).toBeNull();
+      // Post-loop reconcile GET uses cache:'no-store'.
+      expect(server.getInits.length).toBeGreaterThanOrEqual(2);
+      expect(server.getInits.every((init) => init?.cache === 'no-store')).toBe(true);
 
-      // Failed turn-off puts the switch back to true and shows the shipped error.
-      apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
-        if (path === TOPIC_LIST_SETTING_PATH && init?.method === 'PUT') {
-          return answer({ ok: false, code: 'unavailable' }, 503);
-        }
-        return answer({ ok: false }, 404);
-      });
+      // Failed turn-off (HTTP 503 {"code":"unavailable"}) keeps ON, shows error, and next tap works.
+      server.setOnPut(() => answer({ code: 'unavailable' }, 503));
       fireEvent.click(toggle);
-      expect(toggle.getAttribute('aria-checked')).toBe('false');
       expect((await screen.findByRole('alert')).textContent).toBe(saveFailed);
+      await waitFor(() => expect(toggle.getAttribute('aria-busy')).toBeNull());
       expect(toggle.getAttribute('aria-checked')).toBe('true');
       expect(changed.count()).toBe(1);
+
+      // Next tap succeeds when server recovers.
+      server.setOnPut(null);
+      fireEvent.click(toggle);
+      await waitFor(() => expect(changed.count()).toBe(2));
+      expect(toggle.getAttribute('aria-checked')).toBe('false');
+      expect(screen.queryByRole('alert')).toBeNull();
     } finally {
       changed.stop();
     }
   });
 
-  it('keeps the switch disabled and reports load error when initial GET fails', async () => {
-    apiFetch.mockImplementation(async (path: string) => {
-      if (path === TOPIC_LIST_SETTING_PATH) return answer({ ok: false, code: 'unavailable' }, 503);
-      return answer({ ok: false }, 404);
-    });
+  it('shows a Retry button on load failure and recovers when pressed', async () => {
+    const server = createTopicSettingServer(false);
+    server.setOnGet(() => answer({ code: 'unavailable' }, 503));
+    server.install();
+
     await renderView({ lng, role: 'owner', path: TOPICS_EXPERIMENT_PATH, topicList: false });
-    expect((await screen.findByRole('alert')).textContent).toBe(loadFailed);
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain(loadFailed);
     const toggle = screen.getByRole('switch', { name: title }) as HTMLButtonElement;
     expect(toggle.disabled).toBe(true);
+
+    const retryButton = within(alert).getByRole('button', { name: retryLabel });
+    server.setOnGet(null);
+    fireEvent.click(retryButton);
+    await waitFor(() => expect(toggle.disabled).toBe(false));
+    expect(toggle.getAttribute('aria-checked')).toBe('false');
+    expect(screen.queryByRole('alert')).toBeNull();
   });
 });
 
-describe('Settings › Experimental › Topics rapid toggles and live sync', () => {
+describe('Settings › Experimental › Topics reconciliation, timeouts, and recovery', () => {
   it('serializes two quick turns and settles on the last requested value', async () => {
+    const server = createTopicSettingServer(false);
     const firstPut = deferred<Response>();
     const secondPut = deferred<Response>();
-    const putBodies: boolean[] = [];
-
-    apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
-      if (path === TOPIC_LIST_SETTING_PATH && !init?.method) return answer({ enabled: false });
-      if (path === TOPIC_LIST_SETTING_PATH && init?.method === 'PUT') {
-        const body = JSON.parse(String(init.body)) as { enabled: boolean };
-        putBodies.push(body.enabled);
-        return putBodies.length === 1 ? firstPut.promise : secondPut.promise;
-      }
-      return answer({ ok: false }, 404);
+    server.setOnPut((next) => {
+      server.enabled = next;
+      return server.putBodies.length === 1 ? firstPut.promise : secondPut.promise;
     });
-
+    server.install();
     const changed = listenExperimentsChanged();
 
     try {
@@ -249,20 +306,18 @@ describe('Settings › Experimental › Topics rapid toggles and live sync', () 
       const toggle = screen.getByRole('switch', { name: 'Topics' }) as HTMLButtonElement;
       await waitFor(() => expect(toggle.disabled).toBe(false));
 
-      // Two quick turns: ON, then OFF before PUT 1 answers.
       fireEvent.click(toggle);
       expect(toggle.getAttribute('aria-checked')).toBe('true');
       fireEvent.click(toggle);
       expect(toggle.getAttribute('aria-checked')).toBe('false');
 
-      // Only the first PUT is in flight; the second waits so the server never sees them out of order.
-      expect(putBodies).toEqual([true]);
+      expect(server.putBodies).toEqual([true]);
       expect(changed.count()).toBe(0);
 
       await act(async () => {
         firstPut.resolve(answer({ enabled: true }));
       });
-      await waitFor(() => expect(putBodies).toEqual([true, false]));
+      await waitFor(() => expect(server.putBodies).toEqual([true, false]));
       expect(changed.count()).toBe(0);
       expect(toggle.getAttribute('aria-checked')).toBe('false');
 
@@ -278,19 +333,17 @@ describe('Settings › Experimental › Topics rapid toggles and live sync', () 
   });
 
   it('reverts to the first confirmed state when the second of two quick turns fails', async () => {
+    const server = createTopicSettingServer(false);
     const firstPut = deferred<Response>();
     const secondPut = deferred<Response>();
-    let putCount = 0;
-
-    apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
-      if (path === TOPIC_LIST_SETTING_PATH && !init?.method) return answer({ enabled: false });
-      if (path === TOPIC_LIST_SETTING_PATH && init?.method === 'PUT') {
-        putCount += 1;
-        return putCount === 1 ? firstPut.promise : secondPut.promise;
+    server.setOnPut((next) => {
+      if (server.putBodies.length === 1) {
+        server.enabled = next;
+        return firstPut.promise;
       }
-      return answer({ ok: false }, 404);
+      return secondPut.promise;
     });
-
+    server.install();
     const changed = listenExperimentsChanged();
 
     try {
@@ -303,13 +356,13 @@ describe('Settings › Experimental › Topics rapid toggles and live sync', () 
       await act(async () => {
         firstPut.resolve(answer({ enabled: true }));
       });
-      await waitFor(() => expect(putCount).toBe(2));
+      await waitFor(() => expect(server.putBodies).toEqual([true, false]));
 
       await act(async () => {
-        secondPut.resolve(answer({ ok: false, code: 'unavailable' }, 503));
+        secondPut.resolve(answer({ code: 'unavailable' }, 503));
       });
       await screen.findByRole('alert');
-      // Server committed PUT 1 (true), PUT 2 failed -> switch reverts to true and app syncs to true.
+      await waitFor(() => expect(toggle.getAttribute('aria-busy')).toBeNull());
       expect(toggle.getAttribute('aria-checked')).toBe('true');
       expect(changed.count()).toBe(1);
     } finally {
@@ -318,18 +371,13 @@ describe('Settings › Experimental › Topics rapid toggles and live sync', () 
   });
 
   it('coalesces three quick turns (ON -> OFF -> ON) into one PUT when the first already matches', async () => {
+    const server = createTopicSettingServer(false);
     const firstPut = deferred<Response>();
-    const putBodies: boolean[] = [];
-
-    apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
-      if (path === TOPIC_LIST_SETTING_PATH && !init?.method) return answer({ enabled: false });
-      if (path === TOPIC_LIST_SETTING_PATH && init?.method === 'PUT') {
-        putBodies.push((JSON.parse(String(init.body)) as { enabled: boolean }).enabled);
-        return firstPut.promise;
-      }
-      return answer({ ok: false }, 404);
+    server.setOnPut((next) => {
+      server.enabled = next;
+      return firstPut.promise;
     });
-
+    server.install();
     const changed = listenExperimentsChanged();
 
     try {
@@ -346,26 +394,213 @@ describe('Settings › Experimental › Topics rapid toggles and live sync', () 
         firstPut.resolve(answer({ enabled: true }));
       });
       await waitFor(() => expect(changed.count()).toBe(1));
-      expect(putBodies).toEqual([true]);
+      expect(server.putBodies).toEqual([true]);
       expect(toggle.getAttribute('aria-checked')).toBe('true');
     } finally {
       changed.stop();
     }
   });
 
-  it('re-reads status on an idle Topics page when another window emits experiments.changed', async () => {
-    let serverEnabled = false;
-    apiFetch.mockImplementation(async (path: string) => {
-      if (path === TOPIC_LIST_SETTING_PATH) return answer({ enabled: serverEnabled });
-      return answer({ ok: false }, 404);
+  it('reconciles to ON when the PUT answer is lost after the server already committed ON (finding #1a)', async () => {
+    const server = createTopicSettingServer(false);
+    const put = deferred<Response>();
+    server.setOnPut((next) => {
+      server.enabled = next;
+      return put.promise;
     });
+    server.install();
+    const changed = listenExperimentsChanged();
+
+    try {
+      await renderView({ lng: 'en', role: 'owner', path: TOPICS_EXPERIMENT_PATH, topicList: false });
+      const toggle = screen.getByRole('switch', { name: 'Topics' }) as HTMLButtonElement;
+      await waitFor(() => expect(toggle.disabled).toBe(false));
+
+      fireEvent.click(toggle);
+      // Server committed ON and broadcast experiments.changed while our PUT was still in flight,
+      // then the HTTP response itself was dropped on the wire.
+      act(() => {
+        announceExperimentsChanged();
+      });
+      await act(async () => {
+        put.reject(new TypeError('Failed to fetch'));
+      });
+
+      await waitFor(() => expect(toggle.getAttribute('aria-busy')).toBeNull());
+      expect(toggle.getAttribute('aria-checked')).toBe('true');
+      expect(screen.queryByRole('alert')).toBeNull();
+      // Server state changed from false to true, so post-loop also announces turnover.
+      expect(changed.count()).toBeGreaterThanOrEqual(2);
+    } finally {
+      changed.stop();
+    }
+  });
+
+  it('reconciles to OFF when another device turns it OFF before our PUT ON answer arrives (finding #1b)', async () => {
+    const server = createTopicSettingServer(false);
+    const put = deferred<Response>();
+    server.setOnPut((next) => {
+      server.enabled = next;
+      return put.promise;
+    });
+    server.install();
+
+    await renderView({ lng: 'en', role: 'owner', path: TOPICS_EXPERIMENT_PATH, topicList: false });
+    const toggle = screen.getByRole('switch', { name: 'Topics' }) as HTMLButtonElement;
+    await waitFor(() => expect(toggle.disabled).toBe(false));
+
+    fireEvent.click(toggle);
+    // Another device flips the server back to OFF and emits experiments.changed
+    // while our earlier PUT ON answer is still on its way back.
+    server.enabled = false;
+    act(() => {
+      announceExperimentsChanged();
+    });
+    await act(async () => {
+      put.resolve(answer({ enabled: true }));
+    });
+
+    await waitFor(() => expect(toggle.getAttribute('aria-busy')).toBeNull());
+    expect(toggle.getAttribute('aria-checked')).toBe('false');
+  });
+
+  it('times out a hanging PUT at 30 s, reconciles with the server, and accepts late events afterward (finding #2)', async () => {
+    const server = createTopicSettingServer(false);
+    let capturedSignal: AbortSignal | undefined;
+    server.setOnPut((_next, init) => {
+      capturedSignal = init?.signal ?? undefined;
+      return new Promise<Response>(() => {});
+    });
+    server.install();
+
+    await renderView({ lng: 'en', role: 'owner', path: TOPICS_EXPERIMENT_PATH, topicList: false });
+    const toggle = screen.getByRole('switch', { name: 'Topics' }) as HTMLButtonElement;
+    await waitFor(() => expect(toggle.disabled).toBe(false));
+
+    vi.useFakeTimers();
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute('aria-checked')).toBe('true');
+    expect(toggle.getAttribute('aria-busy')).toBe('true');
+
+    // Before 30 s: still waiting and marked busy.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(TOPIC_LIST_PUT_TIMEOUT_MS - 1_000);
+    });
+    expect(toggle.getAttribute('aria-busy')).toBe('true');
+    expect(capturedSignal?.aborted).toBe(false);
+
+    // At 30 s: PUT aborts, post-loop GET reads server's false, busy clears, error shows.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(toggle.getAttribute('aria-busy')).toBeNull();
+    expect(toggle.getAttribute('aria-checked')).toBe('false');
+    expect(screen.getByRole('alert').textContent).toContain("Couldn't save topics setting");
+
+    // Server later finishes committing ON and emits experiments.changed -> page follows it.
+    server.enabled = true;
+    await act(async () => {
+      announceExperimentsChanged();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(toggle.getAttribute('aria-checked')).toBe('true');
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('re-reads when returning to the front while in a load error state (finding #3)', async () => {
+    const server = createTopicSettingServer(true);
+    server.setOnGet(() => answer({ code: 'unavailable' }, 503));
+    server.install();
+
+    await renderView({ lng: 'en', role: 'owner', path: TOPICS_EXPERIMENT_PATH, topicList: false });
+    await screen.findByRole('alert');
+    const toggle = screen.getByRole('switch', { name: 'Topics' }) as HTMLButtonElement;
+    expect(toggle.disabled).toBe(true);
+
+    // Server comes back while user is away; returning the page to the front recovers automatically.
+    server.setOnGet(null);
+    vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    const visibilitySpy = vi.spyOn(document, 'visibilityState', 'get');
+    visibilitySpy.mockReturnValue('hidden');
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    visibilitySpy.mockReturnValue('visible');
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+
+    await waitFor(() => expect(toggle.disabled).toBe(false));
+    expect(toggle.getAttribute('aria-checked')).toBe('true');
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('follows useTopicListEnabled() when another window changes it and the page GET fails (finding #4)', async () => {
+    const server = createTopicSettingServer(false);
+    server.install();
+
+    const view = await renderView({ lng: 'en', role: 'owner', path: TOPICS_EXPERIMENT_PATH, topicList: false });
+    const toggle = screen.getByRole('switch', { name: 'Topics' }) as HTMLButtonElement;
+    await waitFor(() => expect(toggle.disabled).toBe(false));
+    expect(toggle.getAttribute('aria-checked')).toBe('false');
+
+    // Another window turns it ON: GET fails, but `/api/session` updates `useTopicListEnabled()`.
+    server.setOnGet(() => answer({ code: 'unavailable' }, 503));
+    act(() => {
+      announceExperimentsChanged();
+    });
+    view.setSessionTopicList(true);
+
+    await waitFor(() => expect(toggle.getAttribute('aria-checked')).toBe('true'));
+  });
+
+  it('keeps ON, shows error, announces nothing, and lets the next tap succeed on 503 unavailable when turning OFF', async () => {
+    const server = createTopicSettingServer(true);
+    server.setOnPut(() => answer({ code: 'unavailable' }, 503));
+    server.install();
+    const changed = listenExperimentsChanged();
+
+    try {
+      await renderView({ lng: 'zh', role: 'owner', path: TOPICS_EXPERIMENT_PATH, topicList: true });
+      const toggle = screen.getByRole('switch', { name: '话题' }) as HTMLButtonElement;
+      await waitFor(() => expect(toggle.disabled).toBe(false));
+      expect(toggle.getAttribute('aria-checked')).toBe('true');
+
+      fireEvent.click(toggle);
+      expect((await screen.findByRole('alert')).textContent).toBe('没能保存话题设置，请重试。');
+      await waitFor(() => expect(toggle.getAttribute('aria-busy')).toBeNull());
+      expect(toggle.getAttribute('aria-checked')).toBe('true');
+      expect(changed.count()).toBe(0);
+
+      // Server recovers: next tap turns it OFF cleanly.
+      server.setOnPut(null);
+      fireEvent.click(toggle);
+      await waitFor(() => expect(changed.count()).toBe(1));
+      expect(toggle.getAttribute('aria-checked')).toBe('false');
+      expect(screen.queryByRole('alert')).toBeNull();
+    } finally {
+      changed.stop();
+    }
+  });
+
+  it('re-reads status on an idle Topics page when another window emits experiments.changed', async () => {
+    const server = createTopicSettingServer(false);
+    server.install();
 
     await renderView({ lng: 'en', role: 'owner', path: TOPICS_EXPERIMENT_PATH, topicList: false });
     const toggle = screen.getByRole('switch', { name: 'Topics' }) as HTMLButtonElement;
     await waitFor(() => expect(toggle.disabled).toBe(false));
     expect(toggle.getAttribute('aria-checked')).toBe('false');
 
-    serverEnabled = true;
+    server.enabled = true;
     act(() => {
       announceExperimentsChanged();
     });
