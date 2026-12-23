@@ -1309,10 +1309,12 @@ class OpenAIResponsesAdapter(ProviderAdapter):
                         await driver.aclose()
                 else:
                     responses_native.forget(observation.session_id)
+            input_items = len(wire.body["input"])
+
             def full_http_sent(n: int) -> None:
                 ep = request.endpoint
                 reason = "not_sent" if http_handback else "ineligible_request" if ep.native_responses_grant else "no_admission"
-                frame = {"mode": "direct_full", "reason": reason, "input_items": len(wire.body["input"]),
+                frame = {"mode": "direct_full", "reason": reason, "input_items": input_items,
                          "client_body_bytes": n, "engine_create_bytes": None}
                 if reason == "ineligible_request" and reasons:
                     frame["eligibility_refusals"] = list(reasons)
@@ -1337,6 +1339,9 @@ class OpenAIResponsesAdapter(ProviderAdapter):
                 on_upload=request.on_upload,
                 on_send=full_http_sent if observation and observation.session_id else None,
             )
+            # Native continuation/HTTP handback is settled; this send cannot reuse the tree.
+            del wire, prepared, transformed_messages
+            loaded_images = {}
             try:
                 async for event in driver:
                     if isinstance(event, PinUnavailable):

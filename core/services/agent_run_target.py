@@ -177,57 +177,21 @@ def resolve_agent_run_target(
             if source == "human" or implicit_scheduled_agent(context):
                 raise BotRoute(BotRoute.agent_required)
 
-        anchor_candidates = (anchor,)
-        thread_id = resolve_context_thread_id(context) or context.thread_id
-        if platform == "telegram" and thread_id:
-            canonical_anchor = build_thread_session_anchor(platform, context.channel_id, thread_id)
-            if anchor == canonical_anchor:
-                anchor_candidates = build_thread_session_anchor_candidates(
-                    platform,
-                    context.channel_id,
-                    thread_id,
-                )
-
-        existing = None
-        for candidate_scope_id in _session_scope_ids_for_context(
+        existing, matched_anchor = _find_existing_session_row(
+            conn,
             context,
             platform=platform,
+            anchor=anchor,
             preferred_scope_id=_optional_str(scope_id),
-        ):
-            for candidate_anchor in anchor_candidates:
-                existing = conn.execute(
-                    select(
-                        agent_sessions,
-                        scopes.c.scope_type.label("_scope_type"),
-                        scope_settings.c.workdir.label("_scope_workdir"),
-                    )
-                    .select_from(
-                        agent_sessions
-                        .outerjoin(scopes, scopes.c.id == agent_sessions.c.scope_id)
-                        .outerjoin(scope_settings, scope_settings.c.scope_id == agent_sessions.c.scope_id)
-                    )
-                    .where(agent_sessions.c.scope_id == candidate_scope_id)
-                    .where(agent_sessions.c.session_anchor == candidate_anchor)
-                    # Never resolve a turn onto an archived row. The archived row's
-                    # anchor is vacated on archive (so it won't match a live thread
-                    # anyway); this is the explicit guard, matching the bind path.
-                    .where(agent_sessions.c.status != "archived")
-                    .order_by(agent_sessions.c.last_active_at.desc(), agent_sessions.c.id.desc())
-                    .limit(1)
-                ).mappings().first()
-                if existing is not None:
-                    if candidate_anchor != anchor:
-                        conn.execute(
-                            update(agent_sessions)
-                            .where(agent_sessions.c.id == existing["id"])
-                            .values(session_anchor=anchor, updated_at=utc_now_iso())
-                        )
-                        existing = dict(existing)
-                        existing["session_anchor"] = anchor
-                    break
-            if existing is not None:
-                break
+        )
         if existing is not None:
+            if matched_anchor != anchor:
+                conn.execute(
+                    update(agent_sessions)
+                    .where(agent_sessions.c.id == existing["id"])
+                    .values(session_anchor=anchor, updated_at=utc_now_iso())
+                )
+                existing["session_anchor"] = anchor
             return _cache_target(
                 context,
                 _target_from_session_row(
@@ -657,6 +621,94 @@ def _scope_for_context(conn, context: MessageContext, platform: str, settings_ke
         if row is not None:
             return row
     return None
+
+
+def _find_existing_session_row(
+    conn: Connection,
+    context: MessageContext,
+    *,
+    platform: str,
+    anchor: str,
+    preferred_scope_id: Optional[str],
+) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    """Read-only search for the latest non-archived Session matching ``context``.
+
+    Lifted from ``resolve_agent_run_target`` so Stop and ordinary messages search
+    the exact same scopes and anchor candidates (newest first, never archived)
+    without creating a Session, rewriting a legacy anchor, or resolving an Agent.
+    """
+
+    anchor_candidates = (anchor,)
+    thread_id = resolve_context_thread_id(context) or context.thread_id
+    if platform == "telegram" and thread_id:
+        canonical_anchor = build_thread_session_anchor(platform, context.channel_id, thread_id)
+        if anchor == canonical_anchor:
+            anchor_candidates = build_thread_session_anchor_candidates(
+                platform,
+                context.channel_id,
+                thread_id,
+            )
+
+    for candidate_scope_id in _session_scope_ids_for_context(
+        context,
+        platform=platform,
+        preferred_scope_id=preferred_scope_id,
+    ):
+        for candidate_anchor in anchor_candidates:
+            existing = conn.execute(
+                select(
+                    agent_sessions,
+                    scopes.c.scope_type.label("_scope_type"),
+                    scope_settings.c.workdir.label("_scope_workdir"),
+                )
+                .select_from(
+                    agent_sessions
+                    .outerjoin(scopes, scopes.c.id == agent_sessions.c.scope_id)
+                    .outerjoin(scope_settings, scope_settings.c.scope_id == agent_sessions.c.scope_id)
+                )
+                .where(agent_sessions.c.scope_id == candidate_scope_id)
+                .where(agent_sessions.c.session_anchor == candidate_anchor)
+                # Never resolve a turn onto an archived row. The archived row's
+                # anchor is vacated on archive (so it won't match a live thread
+                # anyway); this is the explicit guard, matching the bind path.
+                .where(agent_sessions.c.status != "archived")
+                .order_by(agent_sessions.c.last_active_at.desc(), agent_sessions.c.id.desc())
+                .limit(1)
+            ).mappings().first()
+            if existing is not None:
+                return dict(existing), candidate_anchor
+    return None, None
+
+
+def find_existing_session_for_context(
+    context: MessageContext,
+    *,
+    controller: Any,
+    base_session_id: Optional[str] = None,
+    engine: Optional[Engine] = None,
+) -> Optional[dict[str, Any]]:
+    """Read-only lookup of the existing non-archived Session for ``context``.
+
+    Uses the exact same preferred scope and scope/anchor search as
+    ``resolve_agent_run_target`` without creating a Session, rewriting a legacy
+    anchor, raising ``BotRoute``, or resolving an Agent.
+    """
+
+    platform = _platform_for(context, controller)
+    settings_key = _settings_key_for(context)
+    anchor = str(base_session_id or _fallback_anchor(context, platform))
+    db_engine = engine if engine is not None else _engine_for(controller)
+    with db_engine.connect() as conn:
+        scope_row = _scope_for_context(conn, context, platform, settings_key)
+        scope_id = scope_row.get("scope_id") if scope_row else None
+        existing, _ = _find_existing_session_row(
+            conn,
+            context,
+            platform=platform,
+            anchor=anchor,
+            preferred_scope_id=_optional_str(scope_id),
+        )
+        return existing
 
 
 def _session_scope_ids_for_context(

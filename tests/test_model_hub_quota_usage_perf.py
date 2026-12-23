@@ -110,10 +110,10 @@ def test_load_price_table_reuses_parsed_catalog_and_invalidates_on_catalog_or_ov
     read_calls = 0
     real_read_cache = models_dev_catalog._read_cache
 
-    def counting_read_cache():
+    def counting_read_cache(**kwargs):
         nonlocal read_calls
         read_calls += 1
-        return real_read_cache()
+        return real_read_cache(**kwargs)
 
     monkeypatch.setattr(models_dev_catalog, "_read_cache", counting_read_cache)
 

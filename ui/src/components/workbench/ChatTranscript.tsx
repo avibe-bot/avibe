@@ -914,6 +914,16 @@ export const Transcript = memo(function Transcript({
     pinnedIds: offloadPinnedIds,
     ineligibleIds: offloadIneligibleIds,
   });
+  // Index of the newest user message in the loaded transcript, or -1 if none.
+  // Any revised Bot row before this index has already been answered by the
+  // owner, so it must never show the since-line (even if latched earlier in
+  // this visit).
+  const lastUserMessageIndex = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      if (chatRowKind(messages[i]).kind === 'user') return i;
+    }
+    return -1;
+  }, [messages]);
   // One transcript row with the Activity chips positioned relative to it: 'before'
   // it (done/failed, hugging the reply from above) and 'after' it (interrupted, or
   // a Turn that did not reply, just below its trigger). A Harness group draws its
@@ -980,6 +990,7 @@ export const Transcript = memo(function Transcript({
           transcriptScrollRef={scrollRef}
           transcriptHydrated={unreadHydrated}
           surfaceVisible={(revisionOf(message) ?? 0) > 1 ? surfaceVisible : true}
+          answeredByLaterUser={(revisionOf(message) ?? 0) > 1 && index < lastUserMessageIndex}
         />
         {after?.map((group) => renderActivityChip(group))}
       </>

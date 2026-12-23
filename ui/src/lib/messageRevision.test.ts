@@ -568,6 +568,23 @@ describe('held_revision helpers', () => {
       }),
     ).toBeNull();
 
+    // Successor row (`type: 'output'`, `revision_successor: true`, no `revision`) sits below user's
+    // reply -> counts as the newest Bot row without `revision` and omits `held_revision`.
+    const successor = msg({
+      id: 'm_succ',
+      author: 'agent',
+      type: 'output',
+      revision: undefined,
+      revision_successor: true,
+      text: '复验提前做完了，通过。',
+    });
+    expect(
+      latestHeldBotRevision([revBot, userRow, successor], {
+        reviseLatestEnabled: true,
+        historicalWindow: false,
+      }),
+    ).toBeNull();
+
     // Historical window -> omitted.
     expect(
       latestHeldBotRevision([revBot], {

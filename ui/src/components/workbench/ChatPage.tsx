@@ -2742,13 +2742,14 @@ export const ChatPage: React.FC = () => {
             (heldRev === null || nextRev > heldRev)
           ) {
             const scroller = transcriptScrollRef.current;
-            const bubble =
+            const rowEl =
               cb.chatSurfaceVisible && scroller
-                ? scroller.querySelector(
-                    `[data-message-id="${CSS.escape(msg.id)}"] [data-message-bubble]`,
-                  )
+                ? scroller.querySelector(`[data-message-id="${CSS.escape(msg.id)}"]`)
                 : null;
-            if (isElementPartlyInScrollViewport(bubble, scroller)) {
+            // Withdrawn rows render head-only with no bubble; fall back to the
+            // row itself so a restore after withdrawal counts as watched.
+            const target = rowEl?.querySelector('[data-message-bubble]') ?? rowEl;
+            if (isElementPartlyInScrollViewport(target, scroller)) {
               if (cb.visitRevisions.noteWatchedLand(msg.id, nextRev)) {
                 scheduleSeenRevisionsFlushRef.current();
               }

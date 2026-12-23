@@ -54,10 +54,16 @@ def check_connection_cut(db, path) -> bool:
     """
     from storage.compatibility import read_compatibility_epoch, require_supported_compatibility_epoch
     from storage.device_cutover import MAIN_TABLES, PREFIX
-    from storage.migrations import IncompatibleDatabaseRevisionError, _script_directory, alembic_config
+    from storage.migrations import HEAD_EPOCH, IncompatibleDatabaseRevisionError, _matches_startup_head, _script_directory, alembic_config
 
     if not db.in_transaction:
         raise RuntimeError('Registry admission requires a physical SQLite transaction')
+    try:
+        if _matches_startup_head(db, path):
+            require_supported_compatibility_epoch(HEAD_EPOCH)
+            return True
+    except CompatibilityEpochError as exc:
+        raise IncompatibleDatabaseRevisionError(str(exc)) from exc
     graph = _script_directory(alembic_config(path))
     cut = device_boundary(graph)
     if cut is None:

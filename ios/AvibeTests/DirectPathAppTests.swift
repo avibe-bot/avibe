@@ -634,10 +634,8 @@ final class DirectPathAppTests: XCTestCase {
     /// confirms the stored link's manifest, hands queued claims to the held
     /// poll and takes receipts.
     private final class ClaimingInstance: @unchecked Sendable {
-        let transport = StandInDirectTransport()
         private let lock = NSLock()
         private var queue: [[String: Any]] = []
-        private var exactOnly: Set<String> = []
         private var epochValue = 3
         private var retired = false
         /// The row is over: the instance no longer knows this link, so the
@@ -647,12 +645,7 @@ final class DirectPathAppTests: XCTestCase {
             get { lock.withLock { epochValue } }
             set { lock.withLock { epochValue = newValue } }
         }
-        func enqueue(_ claim: [String: Any], exact: Bool = false) {
-            lock.withLock {
-                queue.append(claim)
-                if exact, let id = claim["id"] as? String { exactOnly.insert(id) }
-            }
-        }
+        func enqueue(_ claim: [String: Any]) { lock.withLock { queue.append(claim) } }
         func answer(_ request: FakeDeviceChannel.Request) -> DeviceChannelResponse {
             if lock.withLock({ retired }) {
                 return DeviceChannelResponse(status: 401, body: ["ok": false, "code": "unknown_credential"], retryAfter: nil)
@@ -664,19 +657,7 @@ final class DirectPathAppTests: XCTestCase {
                     "accepted_at": "2026-11-29T10:00:00Z",
                 ], retryAfter: nil)
             case .claim:
-                let next = lock.withLock { () -> [String: Any]? in
-                    let requested = request.body?["request_id"] as? String
-                    guard let index = queue.firstIndex(where: { claim in
-                        guard let id = claim["id"] as? String else { return false }
-                        if request.body?["allow_create"] as? Bool == false,
-                           (claim["operation"] as? String)?.hasSuffix(".create") == true { return false }
-                        if let requested { return requested == id }
-                        return !exactOnly.contains(id)
-                    }) else { return nil }
-                    let claim = queue.remove(at: index)
-                    if let id = claim["id"] as? String { exactOnly.remove(id) }
-                    return claim
-                }
+                let next = lock.withLock { queue.isEmpty ? nil : queue.removeFirst() }
                 return DeviceChannelResponse(status: 200, body: ["requests": next.map { [$0] } ?? []], retryAfter: nil)
             case .result:
                 return DeviceChannelResponse(status: 200, body: ["state": "done"], retryAfter: nil)
@@ -702,19 +683,12 @@ final class DirectPathAppTests: XCTestCase {
         // latency keeps the loop from spinning.
         channel.latency = .milliseconds(100)
         channel.respond = { instance.answer($0) }
-        let transport = instance.transport
-        transport.currentPath = .relay
-        transport.onSelect = { _, report in report(.usable(generation: "fixture")) }
         let app = try await makeApp(
-            directTransport: transport,
+            directTransport: nil,
             sessionResponse: session.map { session -> @Sendable () -> LocalHTTPResponse? in { session.response } },
             systemSchedulePlatform: platform, systemScheduleNow: { now },
             deviceChannel: (store, channel, DeviceResultMemoryStore()), deviceChannelEnabled: channelEnabled
         )
-        let choices = DirectPathPreferenceStore(defaults: try XCTUnwrap(appDefaults))
-        for host in ["instance-one.example", "instance-two.example"] {
-            choices.set(DirectPathPreference(mode: .direct), accountID: "account-1", origin: "https://\(host)")
-        }
         let runtime = try await select("instance-1", in: app)
         let page = try await showRuntimePage(app, runtime)
         // The held poll ends with the row, without holding the App (whose
@@ -851,9 +825,7 @@ final class DirectPathAppTests: XCTestCase {
         var again = claim
         again["lease_token"] = "lease-again"
         instance.enqueue(again)
-        try await eventually(timeout: .seconds(10), diagnostic: { self.claimDiagnostics(app, instance, channel) }) {
-            app.systemScheduleConfirmation != nil
-        }
+        try await eventually(timeout: .seconds(10)) { app.systemScheduleConfirmation != nil }
         app.confirmSystemSchedule(id: try XCTUnwrap(app.systemScheduleConfirmation).id)
         try await eventually { self.receipts(channel, for: id).last?["state"] as? String == "scheduled" }
         XCTAssertEqual(platform.systemCreationCalls, 1)
@@ -904,14 +876,12 @@ final class DirectPathAppTests: XCTestCase {
     func testWithTheChannelOffNothingIsClaimed() async throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         for enabled in [true, false] {
-            let (app, instance, _, channel, page) = try await claimedScheduleApp(
+            let (_, _, _, channel, page) = try await claimedScheduleApp(
                 now: now, platform: RuntimeSystemSchedulePlatform(), channelEnabled: enabled
             )
             defer { page.close() }
             if enabled {
-                try await eventually(diagnostic: { self.claimDiagnostics(app, instance, channel) }) {
-                    channel.requests.contains { $0.path == .claim }
-                }
+                try await eventually { channel.requests.contains { $0.path == .claim } }
             } else {
                 try await Task.sleep(for: .milliseconds(300))
                 XCTAssertFalse(channel.requests.contains { $0.path == .claim })
@@ -932,16 +902,11 @@ final class DirectPathAppTests: XCTestCase {
         channel.requests.filter { $0.path == .claim && $0.body?["request_id"] as? String == id }
     }
 
+    /// A create's notification while another instance is open: the exact
+    /// claim, with zero wait, puts the decision up at the root, and the
+    /// banner is suppressed.
     @MainActor
-    private func claimDiagnostics(_ app: AppModel, _ instance: ClaimingInstance, _ channel: FakeDeviceChannel) -> String {
-        let calls = channel.requests.suffix(8).map { "\($0.path.rawValue) create=\($0.body?["allow_create"] ?? "-") exact=\($0.body?["request_id"] ?? "-")" }
-        return "route=\(app.route) appState=\(UIApplication.shared.applicationState.rawValue) selections=\(instance.transport.selections.count) failedStreams=\(instance.transport.failedTags.count) calls=\(channel.requests.count) \(calls)"
-    }
-
-    /// A notification for another instance cannot claim while that instance
-    /// has no secure route. The banner remains available to open it.
-    @MainActor
-    func testAnInFrontCreateOfAnotherInstanceWaitsForItsSecureRoute() async throws {
+    func testAnInFrontCreateOfAnotherInstanceComesUpOverTheOpenOne() async throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let platform = RuntimeSystemSchedulePlatform()
         let (app, instance, _, channel, page) = try await claimedScheduleApp(now: now, platform: platform)
@@ -951,17 +916,13 @@ final class DirectPathAppTests: XCTestCase {
         let id = "dreq_00000000000000000000000000000041"
         instance.enqueue(scheduleClaim("alarm.create", id: id, item: id, now: now))
         let shown = await app.presentDeviceRequestInFront(requestNotice(.alarmCreate, id))
-        XCTAssertFalse(shown)
-        XCTAssertNil(app.systemScheduleConfirmation)
-        XCTAssertTrue(exactClaims(channel, for: id).isEmpty)
-        XCTAssertEqual(platform.systemCreationCalls, 0)
-        other.close()
-        let reopened = try await showRuntimePage(app, try await select("instance-1", in: app))
-        defer { reopened.close() }
-        try await eventually { app.systemScheduleConfirmation?.request.requestID == id }
+        XCTAssertTrue(shown)
         let confirmation = try XCTUnwrap(app.systemScheduleConfirmation)
         XCTAssertEqual(confirmation.request.requestID, id)
         XCTAssertEqual(confirmation.request.instanceID, "instance-1")
+        let sent = try XCTUnwrap(exactClaims(channel, for: id).first)
+        XCTAssertEqual(sent.body?["wait_seconds"] as? Int, 0)
+        XCTAssertEqual(sent.body?["allow_create"] as? Bool, true)
         XCTAssertEqual(platform.systemCreationCalls, 0, "a notification never writes")
         app.confirmSystemSchedule(id: confirmation.id)
         try await eventually { self.receipts(channel, for: id).last?["state"] as? String == "scheduled" }
@@ -1019,11 +980,9 @@ final class DirectPathAppTests: XCTestCase {
         try await eventually { self.receipts(channel, for: create).last?["state"] as? String == "scheduled" }
 
         let cancel = "dreq_00000000000000000000000000000046"
-        instance.enqueue(scheduleClaim("alarm.cancel", id: cancel, item: create, now: now), exact: true)
+        instance.enqueue(scheduleClaim("alarm.cancel", id: cancel, item: create, now: now))
         app.handleDeviceRequestTap(requestNotice(.alarmCancel, cancel))
-        try await eventually(diagnostic: { self.claimDiagnostics(app, instance, channel) }) {
-            self.receipts(channel, for: cancel).last?["state"] as? String == "cancelled"
-        }
+        try await eventually { self.receipts(channel, for: cancel).last?["state"] as? String == "cancelled" }
         XCTAssertEqual(platform.cancelCalls, 1)
         let sent = try XCTUnwrap(exactClaims(channel, for: cancel).first)
         XCTAssertEqual(sent.body?["wait_seconds"] as? Int, 0)
@@ -1043,12 +1002,10 @@ final class DirectPathAppTests: XCTestCase {
         app.deviceRequestTapOpenWait = .seconds(5)
         let older = "dreq_00000000000000000000000000000047"
         let newer = "dreq_00000000000000000000000000000048"
-        instance.enqueue(scheduleClaim("alarm.create", id: newer, item: newer, now: now), exact: true)
+        instance.enqueue(scheduleClaim("alarm.create", id: newer, item: newer, now: now))
         app.handleDeviceRequestTap(requestNotice(.alarmCreate, older))
         app.handleDeviceRequestTap(requestNotice(.alarmCreate, newer))
-        try await eventually(timeout: .seconds(10), diagnostic: { self.claimDiagnostics(app, instance, channel) }) {
-            !self.exactClaims(channel, for: newer).isEmpty
-        }
+        try await eventually(timeout: .seconds(10)) { !self.exactClaims(channel, for: newer).isEmpty }
         XCTAssertTrue(exactClaims(channel, for: older).isEmpty, "the superseded tap claims nothing")
     }
 

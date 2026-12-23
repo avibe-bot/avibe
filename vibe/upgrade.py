@@ -2041,6 +2041,7 @@ def _complete_remote_feed_fetch(
     written_seq: dict[tuple[str, str], int],
     retry_after: dict[tuple[str, str], tuple[float, float]],
     background: bool = False,
+    warmup: bool = False,
 ) -> Mapping[str, object] | None:
     flight_key = (cache_name, url)
     result: Mapping[str, object] | None = None
@@ -2103,7 +2104,9 @@ def _complete_remote_feed_fetch(
                                     written_seq=written_seq,
                                     retry_after=retry_after,
                                 )
-                        else:
+                        # A speculative failure wakes any current waiters with the
+                        # real error but must not negative-cache the next page read.
+                        elif not warmup:
                             _store_remote_feed(
                                 cache_name,
                                 cache,
@@ -2131,6 +2134,7 @@ def _fetch_remote_feed(
     ttls: tuple[float, float],
     invalid_message: str,
     cached: bool = False,
+    warmup: bool = False,
 ) -> Mapping[str, object]:
     global _remote_feed_seq
 
@@ -2220,12 +2224,13 @@ def _fetch_remote_feed(
         written_seq=written_seq,
         retry_after=retry_after,
         background=False,
+        warmup=warmup,
     )
     assert result is not None
     return result
 
 
-def _fetch_release_index(*, cached: bool = False) -> tuple[Mapping[str, object], str]:
+def _fetch_release_index(*, cached: bool = False, warmup: bool = False) -> tuple[Mapping[str, object], str]:
     url = get_release_index_url()
     index = _fetch_remote_feed(
         "release_index",
@@ -2234,11 +2239,12 @@ def _fetch_release_index(*, cached: bool = False) -> tuple[Mapping[str, object],
         ttls=_RELEASE_INDEX_TTL_SECONDS,
         invalid_message="invalid release index",
         cached=cached,
+        warmup=warmup,
     )
     return index, url
 
 
-def _fetch_update_metadata(*, cached: bool = False) -> Mapping[str, object]:
+def _fetch_update_metadata(*, cached: bool = False, warmup: bool = False) -> Mapping[str, object]:
     url = get_update_metadata_url()
     return _fetch_remote_feed(
         "update_metadata",
@@ -2247,7 +2253,36 @@ def _fetch_update_metadata(*, cached: bool = False) -> Mapping[str, object]:
         ttls=_UPDATE_METADATA_TTL_SECONDS,
         invalid_message="invalid update metadata",
         cached=cached,
+        warmup=warmup,
     )
+
+
+def warm_version_feeds() -> None:
+    """Prime the two standalone package feeds without blocking the UI listener.
+
+    Use the same cached reads as the page: a racing poll joins either flight,
+    and a later explicit check takes precedence over a slow startup result.
+    """
+    from vibe.build_identity import BUILD_METADATA_PATH_ENV
+
+    # Desktop owns its own updates. A metadata path marks a source deployment
+    # even if the file is unreadable; do not open it on the event loop.
+    if is_desktop_managed_runtime() or os.environ.get(BUILD_METADATA_PATH_ENV, "").strip():
+        return
+
+    def warm(fetch):
+        try:
+            fetch(cached=True, warmup=True)
+        except Exception:
+            logger.debug("Startup version feed unavailable", exc_info=True)
+
+    for fetch in (_fetch_release_index, _fetch_update_metadata):
+        try:
+            threading.Thread(
+                target=warm, args=(fetch,), name=f"avibe-feed-refresh-{fetch.__name__}", daemon=True,
+            ).start()
+        except Exception:
+            logger.debug("Could not start version feed warm-up", exc_info=True)
 
 
 def _should_overlap_version_feeds(*, listed_only: bool) -> bool:

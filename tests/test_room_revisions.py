@@ -29,7 +29,7 @@ def _call(engine, ref, text=None, *, session=SID):
 def _start(engine, *, platform='avibe', metadata=None):
     with engine.begin() as conn:
         snapshot = deliveries.message_snapshot(scope_id=None, session_id=SID, platform=platform, author='harness',
-                                               source='harness', text='wake', metadata=metadata or {})
+                                               source='harness', message_type='harness', text='wake', metadata=metadata or {})
         deliveries.insert_delivery(conn, delivery_id='wake', session_id=SID, state='queued', priority='p1',
                                    snapshot=snapshot, dispatch_text='wake')
         return _accept(conn, ['wake'])
@@ -157,7 +157,10 @@ async def test_only_current_stored_harness_delivery_can_offer_and_probes_are_bou
         for key in ('state_meta', 'message_revision_heads', 'session_turns', 'messages', '(turn_id=?)',
                     '(current_target_turn_id=?)'):
             assert any(key in p and 'SEARCH' in p for p in plans), plans
-        assert len(trace) == 7
+        walk = [p for p in plans if 'SEARCH' in p and 'ix_messages_session_transcript_id' in p]
+        assert any('session_id=? AND <expr>=? AND id>?' in p for p in walk), plans
+        assert any('session_id=? AND <expr>>?' in p for p in walk), plans
+        assert len(trace) == 8 and 'ix_messages_session_transcript_id' in trace[-1][0]
     with monkeypatch.context() as patch:
         def lost(*args):
             raise RuntimeError('optional read')
@@ -169,18 +172,35 @@ async def test_only_current_stored_harness_delivery_can_offer_and_probes_are_bou
     assert (await manager._steer_input_metadata(claimed)).room_ref is None
 
 
-@pytest.mark.parametrize('kind', ['comment', 'button', 'queued'])
-async def test_person_input_suppresses_the_offer_even_when_the_head_is_live(live, bot, queue, kind):
-    """An unaccepted Show steer or a callback in a human Turn is not an unanswered Task."""
+def _reserve_show(kind):
     from core.show_session_events import ShowSessionEventStore
 
+    store = ShowSessionEventStore()
+    try:
+        request = ({'type': 'human.annotation.created', 'annotation': {
+            'intent': 'question', 'comment': 'question', 'dispatch': True,
+            'anchor': {'kind': 'text-range', 'selector': '#part', 'textQuote': 'part'}}}
+            if kind == 'comment' else {'type': 'human.intent.submitted', 'payload': {
+                'component': 'decision', 'intent': 'choose', 'value': 'B', 'dispatch': True}})
+        return store.append(SID, request, reserve_dispatch=True)['delivery']['id']
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize('kind', ['comment', 'button', 'person_above_result'])
+async def test_person_input_suppresses_the_offer_even_when_the_head_is_live(live, bot, queue, kind):
+    """The Turn check still catches a callback after a new result *below* the person's input."""
+    from storage import message_revisions
+
     engine, mid = live
-    if kind == 'queued':
+    if kind == 'person_above_result':
         assert (await asyncio.to_thread(_post, mid, held=1)).status_code == 202
+        with engine.begin() as conn:
+            turn = _accept(conn, queue)
         new = await persist_agent_message_async(bot, 'result', 'later', final_reply=True)
         mid = new['id']
         with engine.begin() as conn:
-            turn = _accept(conn, queue)
+            assert message_revisions.offer(conn, SID, turn) is None
             snapshot = deliveries.message_snapshot(scope_id=None, session_id=SID, platform='avibe', author='harness',
                 source='harness', message_type='harness', text='callback', metadata={
                     'scheduled_provenance': {'platform_specific': {'task_trigger_kind': 'callback'}}})
@@ -189,24 +209,106 @@ async def test_person_input_suppresses_the_offer_even_when_the_head_is_live(live
     else:
         turn = _start(engine, metadata={'scheduled_provenance': {'platform_specific': {'task_trigger_kind': 'task'}}})
         assert (await _start_facts(engine, turn)).room_ref == f'{mid}@1'
-        store = ShowSessionEventStore()
-        try:
-            request = ({'type': 'human.annotation.created', 'annotation': {
-                'intent': 'question', 'comment': 'question', 'dispatch': True,
-                'anchor': {'kind': 'text-range', 'selector': '#part', 'textQuote': 'part'}}}
-                if kind == 'comment' else {'type': 'human.intent.submitted', 'payload': {
-                    'component': 'decision', 'intent': 'choose', 'value': 'B', 'dispatch': True}})
-            event = store.append(SID, request, reserve_dispatch=True)
-        finally:
-            store.close()
+        did = _reserve_show(kind)
         with engine.connect() as conn:
-            row = deliveries.get_delivery(conn, event['delivery']['id'])
+            row = deliveries.get_delivery(conn, did)
+            assert message_revisions.offer(conn, SID, turn) == f'{mid}@1'
         assert deliveries.scheduled_delivery_provenance(deliveries.delivery_payload(row)) is None
     with engine.begin() as conn:
         claimed = deliveries.open_steer_attempt_batch(conn, deliveries=[row], turn_id=turn, attempt_id='attempt',
                                                        expected_native_turn_id='native')
     assert _head(engine)['message_id'] == mid and not _head(engine)['freeze_delivery_id']
     assert (await _manager()._steer_input_metadata(claimed)).room_ref is None
+
+
+@pytest.mark.parametrize('kind', ['queued', 'member', 'im', 'merged_im', 'topic', 'comment', 'button', 'harness'])
+async def test_next_task_after_silent_turn_respects_people_below_the_result(live, bot, queue, kind):
+    """A new Turn has no person or IM route of its own. Acceptance order, not submission, settles the display."""
+    from core.im_input import admit_room_input
+
+    engine, mid = live
+    if kind == 'queued':
+        assert (await asyncio.to_thread(_post, mid, held=1)).status_code == 202
+        mid = (await persist_agent_message_async(bot, 'result', 'later', final_reply=True))['id']
+        ids = queue
+    elif kind in ('button', 'comment'):
+        ids = [_reserve_show(kind)]
+    else:
+        ids = []
+    with engine.begin() as conn:
+        if kind in ('member', 'harness', 'merged_im'):
+            author = 'user' if kind == 'member' else 'harness'
+            snapshot = deliveries.message_snapshot(scope_id=None, session_id=SID, platform='avibe', author=author,
+                source=author, author_id='other' if kind == 'member' else None, message_type=author, text='first')
+            deliveries.insert_delivery(conn, delivery_id='first', session_id=SID, state='queued', priority='p1',
+                                       snapshot=snapshot, dispatch_text='first')
+            ids.append('first')
+        if kind in ('im', 'merged_im', 'topic'):
+            topic = kind == 'topic'
+            origin = {'platform': 'avibe' if topic else 'slack', 'sender_id': 'owner' if topic else 'member',
+                      'room': 'channel', 'message_id': 'external', 'role': 'admin', 'is_reply': False, 'body_chars': 5}
+            ids.append(admit_room_input(conn, SID, origin, 'external', 'words', 'room', owner_topic=topic).delivery['id'])
+        turn = _accept(conn, ids)
+        assert deliveries.terminalize_turn(conn, turn, outcome='completed', settled_by='terminal_result',
+                                           evidence_kind='terminal_result')['changed']
+    assert _head(engine)['message_id'] == mid and not _head(engine)['freeze_delivery_id']
+    task = _start(engine, metadata={'scheduled_provenance': {'platform_specific': {'task_trigger_kind': 'task'}}})
+    ref = f'{mid}@1'
+    offer = (await _start_facts(engine, task)).room_ref
+    result = _call(engine, ref, 'new')
+    if kind == 'harness':
+        assert offer == ref and result['changed']
+    else:
+        assert (offer, result.get('code')) == (None, 'superseded')
+        assert _call(engine, ref)['code'] == 'superseded' and _head(engine)['revision'] == 1
+
+
+async def test_discarded_person_with_later_display_time_does_not_close_the_new_branch(live, bot):
+    from storage import context_return, messages_service, restore_points
+    from tests.test_restore_points import _save
+
+    engine, _ = live
+    with engine.begin() as conn:
+        restore_points.set_enabled(conn, True)
+    point = _save(engine, SID)
+    with engine.begin() as conn:
+        messages_service.append(conn, scope_id=None, session_id=SID, platform='avibe', author='user', source='user',
+                                text='discarded', delivered_at='2099-01-01T00:00:00+00:00')
+    context_return.switch(engine, SID, point, save_present=False)
+    mid = (await persist_agent_message_async(bot, 'result', 'fresh', final_reply=True))['id']
+    task = _start(engine, metadata={'scheduled_provenance': {'platform_specific': {'task_trigger_kind': 'task'}}})
+    assert (await _start_facts(engine, task)).room_ref == f'{mid}@1'
+    assert _call(engine, f'{mid}@1', 'new')['changed']
+    with engine.begin() as conn:
+        messages_service.append(conn, scope_id=None, session_id=SID, platform='avibe', author='user', source='user',
+                                text='on the current branch')
+    assert _call(engine, f'{mid}@2')['code'] == 'superseded'
+
+
+async def test_more_than_500_raw_rows_closes_even_a_harness_only_tail(live):
+    from storage import message_revisions
+
+    engine, mid = live
+    turn = _start(engine)
+    with engine.begin() as conn:
+        # The Task itself is row 500. Tie the others with the result to exercise the id range.
+        insert = '''INSERT INTO messages(id,session_id,platform,author,type,source,created_at,updated_at,content_json,metadata_json)
+            SELECT ?,session_id,platform,'harness','harness','harness',coalesce(delivered_at,created_at),updated_at,'{}','{}'
+            FROM messages WHERE id=?'''
+        conn.exec_driver_sql(insert, [(f'{mid}_{n}', mid) for n in range(499)])
+        assert message_revisions.offer(conn, SID, turn) == f'{mid}@1'
+    assert _call(engine, f'{mid}@1', 'allowed')['changed']
+    with engine.begin() as conn:
+        conn.exec_driver_sql(insert, (f'{mid}_last', mid))
+        assert message_revisions.offer(conn, SID, turn) is None
+        # Even non-transcript rows count towards the bound, and the SQL
+        # itself stops at the overflow marker, not just the Python loop.
+        conn.exec_driver_sql("UPDATE messages SET type='assistant',author='agent' WHERE id=?", (f'{mid}_last',))
+        assert message_revisions.offer(conn, SID, turn) is None
+        conn.exec_driver_sql(insert, (f'{mid}_extra', mid))
+        at = message_revisions.display_target(conn, SID, mid).displayed_at
+        assert len(conn.exec_driver_sql(message_revisions._WALK, (SID, at, mid, SID, at)).all()) == 501
+    assert _call(engine, f'{mid}@2')['code'] == 'superseded'
 
 
 def _manager():

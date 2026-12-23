@@ -1928,6 +1928,7 @@ async def drive_sse_stream(
     translate: WireTranslator,
     refused: Callable[[ProviderError], bool] | None = None,
     on_send: Callable[[int], None] | None = None,
+    on_encoded: Callable[[bytes], None] | None = None,
     on_upload: Callable[[bytes, str | None], Awaitable[None]] | None = None,
     successful_wires: list[dict[str, Any]] | None = None,
     stream_requests: list[dict[str, Any]] | None = None,
@@ -2011,8 +2012,13 @@ async def drive_sse_stream(
                     ),
                     cancel,
                 )
-            if request is not None and not cancel.cancelled and on_send is not None:
-                on_send(len(request.content))
+            # HTTPX now owns the exact bytes used for upload and failure capture.
+            del json_body
+            if request is not None and not cancel.cancelled:
+                if on_encoded is not None:
+                    on_encoded(request.content)
+                if on_send is not None:
+                    on_send(len(request.content))
             if cancel.cancelled or request is None:
                 candidate = assembler.aborted(cancel.reason)
             else:

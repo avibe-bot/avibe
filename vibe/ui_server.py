@@ -57,6 +57,7 @@ from vibe.ui_compat import (
 
 from config import paths
 from config.atomic_io import read_snapshot
+from core.services.settings import load_config_or_default as _default_config_reader
 from config.v2_config import CONFIG_LOCK, V2Config
 from core.read_attribution import requested_read_stats, track_read_op
 from core.live_database_files import require_non_database_file
@@ -680,7 +681,7 @@ def _current_origin() -> str:
     scheme = parsed.scheme
     netloc = parsed.netloc
 
-    config = _load_remote_access_config()
+    config = _load_remote_access_config(network_only=True)
     trusted_forwarded_origin = _trusted_forwarded_origin(default_scheme=scheme)
     if trusted_forwarded_origin and _trusted_public_origin_local_request(config):
         return trusted_forwarded_origin
@@ -997,8 +998,13 @@ def _ensure_csrf_cookie(response: Response) -> Response:
     return response
 
 
-def _load_remote_access_config(*, recover: bool = True) -> V2Config | None:
+_DEFAULT_CONFIG_LOAD = V2Config.load
+
+
+def _load_remote_access_config(*, recover: bool = True, network_only: bool = False):
     try:
+        if network_only and V2Config.load == _DEFAULT_CONFIG_LOAD:
+            return V2Config.read_network(recover=recover)
         if not recover:
             config_path = paths.get_config_path()
             if not config_path.exists():
@@ -2778,28 +2784,28 @@ def _auth_rate_limit_response():
 
 
 @app.before_request
-def start_api_request_timer():
+async def start_api_request_timer():
     if request.path.startswith("/api/"):
         g.api_request_started_at = time.perf_counter()
     return None
 
 
 @app.before_request
-def reject_disabled_model_hub_api():
+async def reject_disabled_model_hub_api():
     """Keep the unreleased Model Hub REST surface dormant by default."""
 
     from config.v2_config import is_model_hub_enabled
-    from core.handlers.model_hub.service import CONTRACT_VERSION
 
     if request.path.startswith("/api/models/") and not is_model_hub_enabled():
-        return jsonify(
-            {
-                "ok": False,
-                "contract_version": CONTRACT_VERSION,
-                "error": "feature_disabled",
-            }
-        ), 404
+        # The lazy service import can be cold on the first disabled request.
+        return await asyncio.to_thread(_disabled_model_hub_response)
     return None
+
+
+def _disabled_model_hub_response():
+    from core.handlers.model_hub.service import CONTRACT_VERSION
+
+    return jsonify({"ok": False, "contract_version": CONTRACT_VERSION, "error": "feature_disabled"}), 404
 
 
 def _migration_refusal():
@@ -2831,12 +2837,13 @@ def enforce_remote_access_cookie():
 
         g.authorization_context = instance_owner_context()
         return None
+    from vibe import remote_access
+
+    # Authorization refresh may update instance_kind. Keep its detached config;
+    # host checks without a session need only immutable network inputs.
+    cookie = request.cookies.get(remote_access.SESSION_COOKIE_NAME)
     non_recovering_status_read = request.method == "GET" and request.path == "/api/vault/agent/status"
-    config = (
-        _load_remote_access_config(recover=False)
-        if non_recovering_status_read
-        else _load_remote_access_config()
-    )
+    config = _load_remote_access_config(recover=not non_recovering_status_read, network_only=not cookie)
     if request.path == "/remote/claim/callback":
         # Never route a credential-bearing callback through ordinary login's `next` URL.
         from vibe.personal_claim_client import local_origin
@@ -2914,13 +2921,11 @@ def enforce_remote_access_cookie():
         return None
     if _remote_auth_exempt_path():
         return None
-    from vibe import remote_access
 
     if not config.remote_access.vibe_cloud.enabled:
         return jsonify({"ok": False, "error": "remote_access_disabled"}), 503
     if not config.remote_access.vibe_cloud.session_secret:
         return jsonify({"ok": False, "error": "remote_access_session_secret_missing"}), 503
-    cookie = request.cookies.get(remote_access.SESSION_COOKIE_NAME)
     if not storage_route and cookie and runtime.database_migration_in_progress():
         # The public SPA requires no principal. Do not grant access to private
         # readiness/progress on the strength of an unverified cookie.
@@ -3163,7 +3168,7 @@ def _require_runtime_record(context: Any, record: Any, *, not_found: tuple[dict[
 
 
 @app.before_request
-def enforce_instance_role_capabilities():
+async def enforce_instance_role_capabilities():
     if getattr(g, "mobile_device_route", False):
         return None
     if _remote_auth_exempt_path():
@@ -3579,7 +3584,7 @@ def protect_mutating_ui_requests():
 
 
 @app.after_request
-def prevent_desktop_enrollment_caching(response: Response) -> Response:
+async def prevent_desktop_enrollment_caching(response: Response) -> Response:
     if request.path == "/remote/claim/callback" or request.path.startswith(("/api/remote-access/claims", "/api/remote-access/rebind")):
         response.headers["Cache-Control"] = "no-store"
         response.headers["Referrer-Policy"] = "no-referrer"
@@ -3597,7 +3602,7 @@ def compress_materialized_api_response(response: Response) -> Response:
 
 
 @app.after_request
-def add_public_show_representation_vary(response: Response) -> Response:
+async def add_public_show_representation_vary(response: Response) -> Response:
     if not getattr(request._request.state, "public_show_representation_varies", False):
         return response
     for header in _PUBLIC_SHOW_REPRESENTATION_HEADERS:
@@ -3647,7 +3652,7 @@ def _answer_is_never_stored(response: Response) -> bool:
 
 
 @app.after_request
-def add_request_via_header(response: Response) -> Response:
+async def add_request_via_header(response: Response) -> Response:
     via = getattr(g, "remote_request_via", None)
     if via is not None and _answer_is_never_stored(response):
         response.headers[REQUEST_VIA_HEADER] = via
@@ -3655,7 +3660,7 @@ def add_request_via_header(response: Response) -> Response:
 
 
 @app.after_request
-def apply_api_cache_default(response: Response) -> Response:
+async def apply_api_cache_default(response: Response) -> Response:
     # Hooks run in reverse registration order: let the arrival-word hook see
     # the policy that will actually go to the client.
     if request.path.startswith("/api/"):
@@ -3664,7 +3669,7 @@ def apply_api_cache_default(response: Response) -> Response:
 
 
 @app.after_request
-def add_api_timing_headers(response: Response) -> Response:
+async def add_api_timing_headers(response: Response) -> Response:
     started_at = getattr(g, "api_request_started_at", None)
     if started_at is None:
         return response
@@ -3686,7 +3691,8 @@ def add_api_timing_headers(response: Response) -> Response:
         history_spans = getattr(g, "graph_history_spans", None)
         if history_spans is not None:
             stages_text += " history_statements=" + json.dumps(history_spans.log_fields(), separators=(",", ":"))
-        logger.warning(
+        await asyncio.to_thread(
+            logger.warning,
             "slow api request path=%s method=%s status=%s duration_ms=%.1f size=%s%s",
             request.path,
             request.method,
@@ -3699,7 +3705,7 @@ def add_api_timing_headers(response: Response) -> Response:
 
 
 @app.after_request
-def add_csrf_cookie(response: Response) -> Response:
+async def add_csrf_cookie(response: Response) -> Response:
     if getattr(g, "mobile_device_route", False):
         return response
     return _ensure_csrf_cookie(response)
@@ -4380,7 +4386,7 @@ def renew_remote_access_cookie(response: Response) -> Response:
     # authenticated action.
     if response.status_code >= 400:
         return response
-    config = _load_remote_access_config()
+    config = _load_remote_access_config(network_only=True)
     if config is None or not config.remote_access.vibe_cloud.session_secret:
         return response
     from vibe import remote_access
@@ -5897,8 +5903,13 @@ def _config_payload_for_context(config: Any, authorization_context: Any) -> dict
 
     from vibe import api
 
+    return _filter_client_config(api.client_config_payload(config), authorization_context)
+
+
+def _filter_client_config(result, authorization_context):
+    from vibe import api
+
     if authorization_context is None or authorization_context.can_manage_instance:
-        result = api.client_config_payload(config)
         if authorization_context is None or not authorization_context.is_instance_owner:
             for key in ("direct", "public_relay_trial"):
                 result["remote_access"]["vibe_cloud"].pop(key, None)
@@ -5909,7 +5920,7 @@ def _config_payload_for_context(config: Any, authorization_context: Any) -> dict
             web_search.pop("source_filter_policy", None)
             web_search.pop("source_filter", None)
         return result
-    return api.non_owner_config_payload(config)
+    return api.non_owner_client_payload(result)
 
 
 def _routing_name_for_backend(backend: str) -> str:
@@ -12761,46 +12772,107 @@ async def sessions_bootstrap(session_id: str):
     from vibe import internal_client
 
     authorization_context = getattr(g, "authorization_context", None)
-    payload = await asyncio.to_thread(_read_session_bootstrap, session_id, authorization_context)
-    if not isinstance(payload, dict):
-        return payload  # session not found
+    # turn_state can repair a running projection. Even for owners, resolve
+    # existence and access before dispatching any controller work.
     try:
-        turn_result = await internal_client.turn_state(session_id)
-        turn_body = turn_result.get("body") or {}
-        controller_available = True
-    except internal_client.InternalServerUnavailable:
-        turn_body, controller_available = None, False
-    except internal_client.InternalServerTimeout:
-        turn_body, controller_available = None, None
-    authorization_context = getattr(g, "authorization_context", None)
+        session = await asyncio.to_thread(_bootstrap_session, session_id, authorization_context)
+    except LookupError as err:
+        return jsonify({"error": str(err)}), 404
+
+    async def runtime():
+        try:
+            turn_result = await internal_client.turn_state(session_id)
+            return turn_result.get("body") or {}, True
+        except internal_client.InternalServerUnavailable:
+            return None, False
+        except internal_client.InternalServerTimeout:
+            return None, None
+
+    turn_task = asyncio.create_task(runtime())
+    read_task = asyncio.create_task(asyncio.to_thread(_read_session_bootstrap, session_id, authorization_context, session))
+    try:
+        (payload, shared_bot), (turn_body, controller_available) = await asyncio.gather(
+            asyncio.shield(read_task), asyncio.shield(turn_task),
+        )
+    except BaseException:
+        # Cancelling to_thread would discard our handle without stopping SQLite.
+        # Cancel only IPC and drain both, even across repeated disconnects.
+        turn_task.cancel()
+        drain = asyncio.gather(read_task, turn_task, return_exceptions=True)
+        while not drain.done():
+            try:
+                await asyncio.shield(drain)
+            except asyncio.CancelledError:
+                continue
+        raise
     payload["turn_state"] = _session_runtime_projection(
         turn_body, pending_input_count=_web_pending_input_count(payload["queued"]),
         controller_available=controller_available, authorization_context=authorization_context,
-        shared_bot=bool(authorization_context and not authorization_context.is_instance_owner and _is_bot_session(session_id)),
+        shared_bot=shared_bot,
     )
     return jsonify(payload)
 
 
-@track_read_op("ui_messages_tail")
-def _read_session_bootstrap(session_id, authorization_context):
+def _bootstrap_session(session_id, authorization_context):
     from core.services import sessions as workbench_sessions_service
-    from core.services import settings as settings_service
+
+    with _projects_engine().connect() as conn:
+        return workbench_sessions_service.get_session(
+            conn, session_id, authorization_context=authorization_context, bot_conversation=True,
+        )
+
+
+_bootstrap_config_cache = None
+
+
+def _bootstrap_config(authorization_context):
+    """Detach the private client template before applying any role redactions."""
+    from copy import deepcopy
+    from config.platform_registry import platform_descriptors
+    from core.services import settings
+    from modules.agents import catalog
+    from vibe import api
+
+    global _bootstrap_config_cache
+    if settings.load_config_or_default is not _default_config_reader or V2Config.load != _DEFAULT_CONFIG_LOAD:
+        return _config_payload_for_context(settings.load_config_or_default(), authorization_context)
+    try:
+        token = V2Config.read_revision_token()
+    except FileNotFoundError:
+        return _config_payload_for_context(settings.load_config_or_default(), authorization_context)
+
+    # Setup and pairing are presence checks over this config and the static
+    # registries. The machine name is live, independent of the file revision.
+    hostname = api._system_hostname()
+    key = (
+        token, hostname, tuple(platform_descriptors()), tuple(catalog.agent_backend_descriptors()),
+        api.client_config_payload, V2Config.setup_state, V2Config.platform_catalog, catalog.agent_backend_catalog_payload,
+    )
+    cached = _bootstrap_config_cache
+    if cached is not None and cached[0] == key:
+        return _filter_client_config(deepcopy(cached[1]), authorization_context)
+    config = settings.load_config_or_default()
+    payload = api.client_config_payload(config)
+    # Never certify a load racing replacement/deletion as the earlier revision.
+    if not config.load_warnings and payload.get("ui", {}).get("system_hostname") == hostname:
+        try:
+            if V2Config.read_revision_token() is token:
+                _bootstrap_config_cache = key, deepcopy(payload)
+        except OSError:
+            pass
+    return _filter_client_config(payload, authorization_context)
+
+
+@track_read_op("ui_messages_tail")
+def _read_session_bootstrap(session_id, authorization_context, session):
     from storage import messages_service
+    from storage.agent_session_rows import is_bot_session
     from vibe import api as vibe_api
 
     engine = _projects_engine()
     with engine.connect() as conn:
-        try:
-            session = workbench_sessions_service.get_session(
-                conn,
-                session_id,
-                authorization_context=authorization_context,
-                bot_conversation=True,
-            )
-        except LookupError as err:
-            return jsonify({"error": str(err)}), 404
         can_chat = _session_can_chat(conn, authorization_context, session_id)
-        shared_bot = bool(authorization_context and not authorization_context.is_instance_owner and _is_bot_session(session_id))
+        shared_bot = bool(authorization_context and not authorization_context.is_instance_owner and is_bot_session(conn, session_id))
         if can_chat:
             accessible_scope_ids = _accessible_project_scope_ids_for_context(conn, authorization_context)
             hidden_session_ids = _hidden_bot_session_ids(conn, authorization_context)
@@ -12876,8 +12948,7 @@ def _read_session_bootstrap(session_id, authorization_context):
             logger.exception("sessions_bootstrap: failed to load Vibe Agents")
 
     try:
-        config = settings_service.load_config_or_default()
-        config_payload = _config_payload_for_context(config, authorization_context)
+        config_payload = _bootstrap_config(authorization_context)
     except Exception:
         logger.exception("sessions_bootstrap: failed to load config")
         config_payload = None
@@ -12897,7 +12968,7 @@ def _read_session_bootstrap(session_id, authorization_context):
         "first_unread_message_id": unread_summary["first_unread_message_id"],
         **({"restore_points": restore_points_payload} if restore_points_payload is not None else {}),
         **({"context_rewrite": context_rewrite_payload} if context_rewrite_payload is not None else {}),
-    }
+    }, shared_bot
 
 
 def _session_archived_response():
@@ -15306,7 +15377,7 @@ async def sessions_cancel_quota_continuation(session_id: str, delivery_id: str):
     from storage.state_switches import quota_auto_continue_enabled
     from vibe import internal_client
 
-    if not quota_auto_continue_enabled(_projects_engine()):
+    if not await asyncio.to_thread(lambda: quota_auto_continue_enabled(_projects_engine())):
         return jsonify({"ok": False, "code": "quota_auto_continue_disabled"}), 404
     try:
         result = await internal_client.cancel_quota_continuation(session_id, delivery_id)
@@ -15615,11 +15686,14 @@ async def sessions_queue_send_now(session_id: str, message_id: str):
 
     context = getattr(g, "authorization_context", None)
     if context is not None and not context.is_instance_owner:
-        with _projects_engine().connect() as conn:
-            if is_bot_session(conn, session_id):
-                row = message_deliveries.get_delivery(conn, message_id)
-                if not _queue_item_for_context(conn, session_id, row, context):
-                    return jsonify({"ok": False, "code": "not_found"}), 404
+        def allowed(conn):
+            if not is_bot_session(conn, session_id):
+                return True
+            row = message_deliveries.get_delivery(conn, message_id)
+            return _queue_item_for_context(conn, session_id, row, context)
+
+        if not await _session_db(lambda: _projects_engine().connect(), allowed):
+            return jsonify({"ok": False, "code": "not_found"}), 404
     try:
         result = await internal_client.send_now(
             session_id,
@@ -20612,12 +20686,16 @@ async def _stop_voicebox_listener_reconcile() -> None:
             logger.debug("voice hardware listener reconcile shutdown raised", exc_info=True)
 
 
-async def _reconcile_startup_dependencies_task() -> None:
+async def _reconcile_startup_dependencies_task(*, warm_feeds: bool = False) -> None:
     start = time.monotonic()
     try:
         await _wait_for_ui_host_ready()
         from vibe import api
 
+        if warm_feeds:
+            from vibe.upgrade import warm_version_feeds
+
+            warm_version_feeds()
         result = await asyncio.to_thread(api.reconcile_startup_dependencies)
         show_runtime = result.get("show_runtime") if isinstance(result.get("show_runtime"), dict) else {}
         policy = show_runtime.get("policy") if isinstance(show_runtime.get("policy"), dict) else {}
@@ -20705,7 +20783,9 @@ async def _start_startup_dependency_reconcile() -> None:
     global _startup_dependency_reconcile_task
     if _startup_dependency_reconcile_task is None or _startup_dependency_reconcile_task.done():
         _startup_dependency_reconcile_task = asyncio.create_task(
-            _reconcile_startup_dependencies_task(),
+            # Only the serving runtime should initiate remote update discovery,
+            # never a standalone ASGI client or dependency reconciliation.
+            _reconcile_startup_dependencies_task(warm_feeds=_UI_RUNTIME_ACTIVE),
             name="startup-dependency-reconcile",
         )
 

@@ -497,6 +497,11 @@ class RecoveryPolicy:
             state.owner = None
             self.notify()
 
+    def has_pending_state(self, source_id: str, model_id: str) -> bool:
+        """Include retired disk observations without restoring or reconciling state."""
+        key = source_id, model_id
+        return key in self._sources or key in self._retired_cooldowns
+
     def succeeded(self, source: ModelHubSourceConfig, model_id: str) -> bool:
         state = self._state(source, model_id)
         if state is None:

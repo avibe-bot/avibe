@@ -26,7 +26,7 @@ def test_only_strict_loopback_health_skips_cookie_config(monkeypatch, method, pa
     # Observe the owning hook: a route-only status test cannot distinguish the
     # costly original read, and outer Host fences can mask a broader exemption.
     reads = []
-    monkeypatch.setattr(ui_server, "_load_remote_access_config", lambda: reads.append(1))
+    monkeypatch.setattr(ui_server, "_load_remote_access_config", lambda **_: reads.append(1))
     monkeypatch.setattr(ui_server, "_is_trusted_docker_peer", lambda: docker)
     with ui_server.app.test_request_context(path, method=method, base_url=f"http://{host}", headers=headers) as req:
         req._request.scope["client"] = (peer, 5123)

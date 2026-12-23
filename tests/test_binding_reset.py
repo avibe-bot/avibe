@@ -60,6 +60,7 @@ def test_confirmed_reset_retires_a1_without_loading_its_private_key(paired_reset
     from core import device_channel_release
     from core.mobile_health_contract import MobileError
     from vibe import browser_channel_custody as custody, browser_channel_identity as identity
+    from vibe.mail_identity import mail_key_path
 
     config, _, _ = paired_reset_base
     config.remote_access.vibe_cloud.enabled = True
@@ -69,6 +70,11 @@ def test_confirmed_reset_retires_a1_without_loading_its_private_key(paired_reset
     path.write_text(json.dumps({"pairing_epoch": epoch, "private_key": "synthetic legacy only", "key_version": 1}))
     path.chmod(0o600)
     original = path.read_bytes()
+    # A damaged mail slot must not obstruct reset or lead to a lock-inode replacement.
+    mail_key_path().write_bytes(b"damaged")
+    lock = mail_key_path().with_suffix(".lock")
+    lock.touch(mode=0o600)
+    lock_inode = lock.stat().st_ino
 
     def unexpected_helper(*args):
         pytest.fail("A confirmed reset must not invoke avault")
@@ -82,6 +88,8 @@ def test_confirmed_reset_retires_a1_without_loading_its_private_key(paired_reset
         reset._seal(config)
     assert reset.resume() == {"state": "unpaired"}
     assert not path.exists()
+    assert not mail_key_path().exists()
+    assert lock.stat().st_ino == lock_inode
     assert identity._pairing_retired(epoch=epoch)
 
 

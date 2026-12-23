@@ -917,7 +917,7 @@ def _search_rows() -> _SearchRows:
     from vibe.models_dev_catalog import cached_models_dev_catalog
 
     rows: dict[str, dict[str, SearchModelInfo]] = {}
-    catalog = cached_models_dev_catalog()
+    catalog = cached_models_dev_catalog(projected=True)
     for vendor in bundled_provider_vendors():
         provider = "google" if vendor == "gemini" else vendor
         entry = catalog.get(provider)
@@ -1115,7 +1115,7 @@ def _image_outputs(stamp: tuple[str, int, int], ids: tuple[str, ...]) -> frozens
     from vibe.models_dev_catalog import cached_models_dev_catalog, exact_models_dev_matches
 
     try:
-        matches = exact_models_dev_matches(ids, cached_models_dev_catalog())
+        matches = exact_models_dev_matches(ids, cached_models_dev_catalog(projected=True))
         return frozenset(key for key, row in matches.items() if "image" in (row.get("output_modalities") or ()))
     except (OSError, ValueError, TypeError, KeyError):
         return frozenset()

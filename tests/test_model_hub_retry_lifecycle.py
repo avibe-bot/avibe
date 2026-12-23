@@ -12,6 +12,7 @@ from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import aiohttp
 from aiohttp import web
@@ -303,6 +304,288 @@ async def test_route_verification_diagnostic_preserves_held_recovery(tmp_path, s
     assert lines == ([] if reason is None else [
         f"Model Hub route verification skipped: reason={reason} route={digest} generation=1",
     ])
+
+
+@pytest.mark.parametrize("writer", ["pooled", "independent"])
+async def test_healthy_settlements_skip_only_when_no_outage_waits(tmp_path, sqlite_db_factory, monkeypatch, caplog, writer):
+    """MH-RETRY-RECOVERY-001: a fresh hold must be visible even after a burst of healthy observations."""
+    from sqlalchemy import event
+    from core.session_turns import SessionTurnManager
+    from storage import message_deliveries as deliveries
+    from storage.db import create_sqlite_engine, sqlite_engine_scope
+
+    service, clock, models = configured_service(tmp_path)
+    source = service.store.load().sources[0]
+    route = ("codex", models["codex"])
+    target = "shared-model"
+    monkeypatch.setattr(deliveries, "turn_now_iso", lambda: clock.now().isoformat())
+    caplog.set_level(logging.INFO, logger="core.handlers.model_hub.service")
+    acquire = AsyncMock(wraps=service._mutation_lock.acquire)
+    monkeypatch.setattr(service._mutation_lock, "acquire", acquire)
+
+    def settle(generation):
+        return service._record_recovery_success(
+            source.id, generation, backend=route[0], model_id=route[1], target_model_id=target,
+        )
+
+    path = sqlite_db_factory(tmp_path / "healthy.db")
+    with sqlite_engine_scope(path) as engine:
+        manager = SessionTurnManager()
+        manager._engine = engine
+        service.on_verified_route_inference = manager.record_verified_outage_recovery
+        begin = Mock(wraps=engine.begin)
+        monkeypatch.setattr(engine, "begin", begin)
+        plans = []
+
+        @event.listens_for(engine, "before_cursor_execute")
+        def capture(conn, cursor, statement, parameters, context, executemany):
+            if statement.startswith("SELECT") and "state_meta" in statement:
+                plans.extend(row[3] for row in cursor.connection.execute("EXPLAIN QUERY PLAN " + statement, parameters))
+
+        async def healthy_burst():
+            caplog.clear()
+            acquire.reset_mock()
+            begin.reset_mock()
+            generations = [service._reserve_settlement_generation(source.id, model_id=target) for _ in range(10)]
+            plans.clear()
+            await asyncio.gather(*(settle(g) for g in generations))
+            assert len(plans) == 1 and "SEARCH state_meta" in plans[0] and "key=?" in plans[0], plans
+            await manager.record_verified_outage_recovery(*route, clock.now())
+            assert "route verification skipped" not in caplog.text
+            acquire.assert_not_awaited()
+            begin.assert_not_called()
+            return generations[-1]
+
+        latest = await healthy_burst()
+        other = engine if writer == "pooled" else create_sqlite_engine(path)
+        try:
+            with other.begin() as conn:
+                deliveries.mark_outage_route_waiting(conn, route)
+        finally:
+            if other is not engine:
+                other.dispose()
+        begin.reset_mock()
+        await settle(latest - 1)
+        digest = hashlib.sha256(json.dumps(route, separators=(",", ":")).encode()).hexdigest()[:16]
+        assert f"Model Hub route verification skipped: reason=stale_generation route={digest} generation={latest - 1}" in caplog.messages
+        with engine.connect() as conn:
+            assert not deliveries.outage_route_state(conn, route).get("verified")
+        await manager.record_verified_outage_recovery(*route, clock.now() - timedelta(seconds=1))
+        begin.assert_not_called()
+        with monkeypatch.context() as fault:
+            # If the optional probe fails, the verified observation still
+            # reaches the recorder, which performs its own independent check.
+            if writer == "independent":
+                fault.setattr(manager, "has_waiting_outage_route", AsyncMock(side_effect=OSError))
+            await settle(latest)
+        assert acquire.await_count == 2
+        begin.assert_called_once()
+        with engine.connect() as conn:
+            assert deliveries.outage_route_state(conn, route)["verified"] is True
+        await healthy_burst()
+        with engine.begin() as conn:
+            episode = deliveries.mark_outage_route_waiting(conn, route)
+            deliveries.close_outage_episode(conn, route, episode)
+        begin.reset_mock()
+        await settle(service._reserve_settlement_generation(source.id, model_id=target))
+        acquire.assert_awaited_once()
+        begin.assert_called_once()
+        with engine.connect() as conn:
+            assert deliveries.outage_route_state(conn, route)["verified"] is True
+        await healthy_burst()
+
+
+async def test_closed_summary_still_accepts_recovery_for_blocked_sibling(tmp_path, sqlite_db_factory, monkeypatch):
+    """HFR-504: summary closure can precede recovery of a sibling behind an explicit retry."""
+    from core.session_turns import SessionTurnManager
+    from storage import message_deliveries as deliveries
+    from storage.db import sqlite_engine_scope
+    from tests.test_session_delivery_fsm import _seed_session
+
+    service, clock, models = configured_service(tmp_path)
+    source = service.store.load().sources[0]
+    route = ("codex", models["codex"])
+    monkeypatch.setattr(deliveries, "turn_now_iso", lambda: clock.now().isoformat())
+    with sqlite_engine_scope(sqlite_db_factory(tmp_path / "sibling.db")) as engine:
+        manager = SessionTurnManager()
+        manager._engine = engine
+        service.on_verified_route_inference = manager.record_verified_outage_recovery
+        _seed_session(engine, "sibling")
+        with engine.begin() as conn:
+            head = deliveries.enqueue_queued(
+                conn, scope_id=None, session_id="sibling", text="retry", now=(clock.now() - timedelta(seconds=1)).isoformat(),
+            )
+            assert deliveries.cas_delivery(
+                conn, head["id"], expected_version=head["version"], expected_states=("queued",), values={},
+                history_event={"kind": "start", "outcome": "not_written", "receipt": {"requires_explicit_retry": True}},
+            )
+            sibling = deliveries.enqueue_queued(conn, scope_id=None, session_id="sibling", text="held", now=clock.now().isoformat())
+            deliveries.park_outage_action_delivery(conn, sibling["id"], route, state="queued")
+            episode = deliveries.outage_route_state(conn, route)["episode"]
+            assert deliveries.outage_episode_busy(conn, episode, route)
+            assert not deliveries.outage_episode_busy(conn, episode, route, for_summary=True)
+            deliveries.close_outage_episode(conn, route, episode)
+            assert deliveries.retire_queued(conn, "sibling", head["id"])
+            held, = deliveries.outage_holds(conn, route)
+            assert deliveries.is_session_outage_head(conn, held)
+            assert not deliveries.has_verified_outage_recovery(conn, held, route)
+
+        clock.advance(1)
+        generation = service._reserve_settlement_generation(source.id, model_id="shared-model")
+        await service._record_recovery_success(
+            source.id, generation, backend=route[0], model_id=route[1], target_model_id="shared-model",
+        )
+        with engine.connect() as conn:
+            state = deliveries.outage_route_state(conn, route)
+            assert state["closed"] and state.get("verified") is True
+            assert deliveries.has_verified_outage_recovery(conn, held, route)
+
+
+async def test_cancelled_outage_waiter_does_not_orphan_probe_failure(monkeypatch):
+    import gc
+    import threading
+    from core.session_turns import SessionTurnManager
+
+    manager = SessionTurnManager()
+    loop = asyncio.get_running_loop()
+    started, finished, release = asyncio.Event(), asyncio.Event(), threading.Event()
+    errors = []
+
+    def fail_read():
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(5)
+        raise RuntimeError("probe failed after disconnect")
+
+    monkeypatch.setattr(manager, "_sqlite_engine", fail_read)
+    previous = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _, context: errors.append(context["message"]))
+    try:
+        waiter = asyncio.create_task(manager.has_waiting_outage_route("codex", "model"))
+        await asyncio.sleep(0)
+        probe, = manager._queued_outage_probes.values()
+        probe.add_done_callback(lambda _: finished.set())
+        del probe
+        await asyncio.wait_for(started.wait(), 5)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        del waiter
+        release.set()
+        await asyncio.wait_for(finished.wait(), 5)
+        gc.collect()
+        assert "Task exception was never retrieved" not in errors
+        assert not manager._inflight_outage_probes
+    finally:
+        release.set()
+        loop.set_exception_handler(previous)
+
+
+@pytest.mark.parametrize("started", [False, True])
+async def test_cancelled_queued_outage_probe_does_not_poison_route(monkeypatch, started):
+    from core.session_turns import SessionTurnManager
+
+    manager = SessionTurnManager()
+    monkeypatch.setattr(manager, "_run_off_loop", AsyncMock(return_value=False))
+    waiter = asyncio.create_task(manager.has_waiting_outage_route("codex", "model"))
+    await asyncio.sleep(0)
+    probe, = manager._queued_outage_probes.values()
+    if started:
+        await asyncio.sleep(0)  # Cancel during the batching yield, not before the coroutine starts.
+    probe.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    assert not manager._queued_outage_probes
+    assert not await manager.has_waiting_outage_route("codex", "model")
+    manager._run_off_loop.assert_awaited_once()
+
+
+@pytest.mark.parametrize("late_proof", [False, True])
+async def test_outage_hold_committed_during_probe(tmp_path, sqlite_db_factory, monkeypatch, late_proof):
+    """MH-RETRY-RECOVERY-001: neither share a stale read nor date old evidence after a new hold."""
+    import threading
+    from core.session_turns import SessionTurnManager
+    from storage import message_deliveries as deliveries
+    from storage.db import sqlite_engine_scope
+
+    service, clock, models = configured_service(tmp_path)
+    source = service.store.load().sources[0]
+    route = ("codex", models["codex"])
+    generation = service._reserve_settlement_generation(source.id, model_id="shared-model")
+    manager = SessionTurnManager()
+    service.on_verified_route_inference = manager.record_verified_outage_recovery
+    monkeypatch.setattr(deliveries, "turn_now_iso", lambda: clock.now().isoformat())
+    loop = asyncio.get_running_loop()
+    started, release = asyncio.Event(), threading.Event()
+    read = deliveries.has_waiting_outage_route
+    observed_at = clock.now().isoformat()
+    recorder_checks = []
+
+    def pause_first(conn, route, timestamp=None):
+        if timestamp is not None:
+            recorder_checks.append(timestamp)
+        if started.is_set():
+            return read(conn, route, timestamp)
+        # Pause after a negative snapshot, or before the first read so that
+        # an older inference will see a newer hold and reach the write fence.
+        snapshot = None if late_proof else read(conn, route)
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(10)
+        return read(conn, route) if late_proof else snapshot
+
+    monkeypatch.setattr(deliveries, "has_waiting_outage_route", pause_first)
+    with sqlite_engine_scope(sqlite_db_factory(tmp_path / "overlap.db")) as engine:
+        manager._engine = engine
+        first = asyncio.create_task(service._record_recovery_success(
+            source.id, generation, backend=route[0], model_id=route[1], target_model_id="shared-model",
+        ) if late_proof else manager.has_waiting_outage_route(*route))
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            clock.advance(1)
+            with engine.begin() as conn:  # The first worker still owns its connection.
+                deliveries.mark_outage_route_waiting(conn, route)
+            assert await asyncio.wait_for(manager.has_waiting_outage_route(*route), 5)
+        finally:
+            release.set()
+            result = await first
+        if late_proof:
+            assert recorder_checks == [observed_at]
+        else:
+            assert result is False
+        with engine.connect() as conn:
+            assert not deliveries.outage_route_state(conn, route).get("verified")
+
+
+@pytest.mark.parametrize("case", ["live", "persisted", "needs_action", "error", "callback"])
+async def test_recovery_without_held_route_still_checks_ownership(tmp_path, caplog, case):
+    service, clock, models = configured_service(tmp_path)
+    source = service.store.load().sources[0]
+    target = "shared-model"
+    if case == "live":
+        await fail(service, source)
+        clock.advance(1)
+    elif case == "persisted":
+        source.model_states[target] = ModelHubSourceStateConfig(
+            status="cooldown", retry_at=clock.now().isoformat(), detail_key="models.source.cooldown.server_error",
+        )
+    elif case == "callback":
+        service.on_verified_route_inference = AsyncMock()
+    else:
+        source.state = ModelHubSourceStateConfig(status=case)
+    caplog.set_level(logging.INFO, logger="core.handlers.model_hub.service")
+    stale, current = [service._reserve_settlement_generation(source.id, model_id=target) for _ in range(2)]
+    for generation in (stale, current):
+        await service._record_recovery_success(
+            source.id, generation, backend="codex", model_id=models["codex"], target_model_id=target,
+        )
+    assert "reason=stale_generation" in caplog.text
+    if case == "callback":
+        service.on_verified_route_inference.assert_awaited_once_with("codex", models["codex"], clock.now())
+    elif case in {"needs_action", "error"}:
+        assert "reason=source_blocked" in caplog.text
+        assert service.store.load().sources[0].state.status == case
+    else:
+        assert target not in service.store.load().sources[0].model_states
+        assert [e["kind"] for e in service.events.list() if e["kind"] == "recover"] == ["recover"]
 
 
 @pytest.mark.parametrize("backend", BACKENDS)

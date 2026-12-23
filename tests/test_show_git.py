@@ -93,6 +93,23 @@ def _head_message(repo: ShowGitRepository) -> str:
 
 
 
+def test_checkpoint_git_discovery_is_lazy_and_cached(monkeypatch, resolved_git):
+    from concurrent.futures import ThreadPoolExecutor
+    from unittest.mock import Mock
+
+    lookup = Mock(return_value=None)
+    monkeypatch.setattr("core.show_git.resolve_git", lookup)
+    service = ShowGitCheckpointService()
+    lookup.assert_not_called()
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        assert not any(workers.map(lambda _: service.enabled, range(4)))
+    lookup.assert_called_once_with()
+    service.git = resolved_git
+    assert service.enabled and service.git is resolved_git
+    assert ShowGitCheckpointService(None).git is None
+    lookup.assert_called_once_with()
+
+
 def test_repack_with_config_prefix_is_detected_as_packing(resolved_git, monkeypatch):
     repo = _repo("ses_repack_detection", resolved_git)
     captured = {}

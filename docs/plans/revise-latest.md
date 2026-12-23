@@ -13,7 +13,7 @@ positive or assume that an existing head is still live.
 
 ## Invariants
 
-- Only the owner's reply settles a message. In a Bot shared with another member, that member's answer can therefore end up under a version older than the one they read; no words are lost. Whose reply settles a message is to be decided for the split and the rewrite together before Bots are shared more widely.
+- A message under which a person has written can no longer be changed, whoever wrote it. Only the owner's reply freezes the version his device had and can split it. In a Bot shared with another member, that member's answer can therefore still end up under an older version than the one they read, when the owner's first stale reply restores it; no words are lost.
 
 - A newly queryable Vibey result reserves a non-editable pending head before
   its Web receipt. Its matching delivery keeps a concurrent freeze. Real
@@ -76,6 +76,7 @@ onto eligible messages. Edits are atomic; no operation in progress is exposed.
 Server snapshots and attempt details are not display data. A revision never
 orders the conversation. Clients discard strictly older revisions and accept
 equal-revision updates such as a button choice.
+Only a split's successor `output` carries top-level `revision_successor: true`, for every reader even with editing disabled.
 
 The first served revision and `mark_read: false` ship together. Only literal
 false on the existing mark-read POST observes without clearing unread messages.
@@ -123,6 +124,7 @@ inherits all its cuts, not just its Harness label. A Retry or carried input
 keeps the route of its source. Follow at most eight predecessor Turns in the
 same Session; unreadable, missing or excessive ancestry prevents editing.
 A refused steer still carries its original snapshot when it is queued.
+Work that an IM Turn started itself, a delegated run, a Task or a Watch, comes back as an ordinary Harness input without a stored link to its origin; the Bot can change its message in that later Turn.
 
 ## Before enabling
 

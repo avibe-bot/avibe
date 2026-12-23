@@ -895,3 +895,129 @@ def test_controller_cycle_released_before_exit_without_losing_finalizers(tmp_pat
     if after >= before:
         after = min(after, tail("release"))
     assert after < before, (before, after)
+
+
+def test_cold_migration_honors_direct_alembic_patch(tmp_path):
+    _child(tmp_path, """
+        from functools import wraps
+        from pathlib import Path
+        from alembic import command
+        from storage import migrations
+
+        @wraps(command.upgrade)
+        def intercepted(cfg, revision):
+            raise RuntimeError('intercepted cold upgrade')
+
+        command.upgrade = intercepted
+        try:
+            migrations.run_migrations(Path('fresh.sqlite'))
+        except RuntimeError as exc:
+            assert str(exc) == 'intercepted cold upgrade', exc
+        else:
+            raise AssertionError('bypassed patched command.upgrade')
+    """)
+
+
+def test_locked_head_does_not_retry_or_load_alembic(tmp_path, sqlite_db_factory):
+    db = sqlite_db_factory(tmp_path / 'locked.sqlite')
+    _child(tmp_path, """
+        import sqlite3
+        from pathlib import Path
+        from unittest.mock import patch
+        from storage import migrations
+
+        path = Path(sys.argv[2])
+        connect = sqlite3.connect
+        with connect(path) as owner:
+            assert owner.execute('PRAGMA journal_mode=DELETE').fetchone() == ('delete',)
+            owner.execute('BEGIN EXCLUSIVE')
+            with patch.object(sqlite3, 'connect', side_effect=lambda *a, **kw: connect(*a, timeout=0.01, **kw)) as calls:
+                try:
+                    migrations.run_migrations(path)
+                except sqlite3.OperationalError as exc:
+                    assert str(exc) == 'database is locked', exc
+                else:
+                    raise AssertionError('admitted exclusively locked database')
+                assert calls.call_count == 1, calls.call_count
+                assert 'alembic' not in sys.modules
+    """, str(db))
+
+
+def test_registry_repair_reports_schema_check(tmp_path, sqlite_db_factory):
+    db = sqlite_db_factory(tmp_path / 'current.sqlite')
+    _child(tmp_path, """
+        from pathlib import Path
+        from storage.importer import repair_sqlite_state
+        path = Path(sys.argv[2])
+        report = repair_sqlite_state(db_path=path, state_dir=path.parent, include_counts=False)
+        assert report.schema_check == 'installed_head'
+        assert 'alembic' not in sys.modules
+        import alembic
+        report = repair_sqlite_state(db_path=path, state_dir=path.parent, include_counts=False)
+        assert report.schema_check == 'alembic'
+    """, str(db))
+
+
+def test_current_registry_keeps_alembic_cold_but_rechecks_schema(tmp_path, sqlite_db_factory):
+    # Pytest already loaded Alembic to build this DB. A fresh process must
+    # prove the installed graph, not just accept a familiar-looking stamp.
+    db = sqlite_db_factory(tmp_path / 'current.sqlite')
+    _child(tmp_path, """
+        import sqlite3
+        from pathlib import Path
+        from storage import migrations
+        from storage.db import create_sqlite_engine
+        path = Path(sys.argv[2])
+        assert 'alembic' not in sys.modules
+        decision = migrations.run_migrations(path)
+        assert decision.compatibility_epoch == 4 and decision.backup_revisions is None
+        inspection = migrations.preflight_database(path, read_only=True, application_open=False, _background_open=True)
+        assert not inspection.background_ready
+        engine = create_sqlite_engine(path)
+        with engine.connect() as db:
+            assert db.exec_driver_sql('select version_num from alembic_version').scalar_one() in decision.stored_revisions
+        engine.dispose()
+        assert 'alembic' not in sys.modules
+        with sqlite3.connect(path) as db:
+            db.execute('DROP INDEX ix_messages_turn_id')
+        try:
+            migrations.run_migrations(path)
+        except migrations.IncompatibleDatabaseRevisionError as exc:
+            assert 'ix_messages_turn_id' in str(exc)
+        else:
+            raise AssertionError('admitted incomplete schema at head')
+        assert 'alembic' in sys.modules
+    """, str(db))
+
+
+def test_service_preloads_only_frameworks_while_device_staging(monkeypatch):
+    from vibe import device_cutover_handoff as handoff
+
+    staging = threading.Event()
+    preloaded = threading.Event()
+    events = []
+    original = builtins.__import__
+
+    def stage(**kwargs):
+        events.append('device')
+        staging.set()
+        assert preloaded.wait(5)
+        events.append('staged')
+        return SimpleNamespace(state='ready')
+
+    def load(name, *args, **kwargs):
+        if threading.current_thread() is threading.main_thread() and name == 'uvicorn':
+            assert staging.wait(5)
+            events.append('framework')
+            preloaded.set()
+        return original(name, *args, **kwargs)
+
+    monkeypatch.setattr(main, 'acquire_service_instance_lock', lambda: None)
+    monkeypatch.setattr(main, 'prepare_sqlite_state', lambda config: events.append('sqlite'))
+    monkeypatch.setattr(handoff, 'prepare_device_storage', stage)
+    monkeypatch.setattr(builtins, '__import__', load)
+    with main._shipping_preparation() as prepare:
+        prepare(object())
+        assert prepare.device_storage.state == 'ready'
+        assert events[:3] == ['sqlite', 'device', 'framework']
+        assert 'staged' in events
