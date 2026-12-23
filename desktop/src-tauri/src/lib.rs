@@ -590,7 +590,10 @@ fn install_native_tray(app: &AppHandle) -> tauri::Result<()> {
     let stop = MenuItem::with_id(app, STOP_MENU_ID, &catalog.stop, true, None::<&str>)?;
     // Enabled by `refresh_runtime_tray` once the window shows a Workbench.
     let settings = MenuItem::with_id(app, SETTINGS_MENU_ID, &catalog.settings, false, Some("CmdOrCtrl+,"))?;
-    let login_state = app.autolaunch().is_enabled();
+    let login_state = app
+        .autolaunch()
+        .is_enabled()
+        .map(|enabled| login_launch::effective_start_at_login(&app.package_info().name, enabled).is_enabled());
     let login_unavailable = login_state.is_err();
     let login = CheckMenuItem::with_id(
         app,
@@ -1420,12 +1423,19 @@ fn stop_runtime(app: AppHandle, quit: bool) {
 }
 
 fn toggle_start_at_login(app: &AppHandle) {
-    let requested = migration::clear_pending_desktop_autostart_for_current_home(app).and_then(|()| {
-        app.autolaunch()
-            .is_enabled()
-            .map(|enabled| !enabled)
-            .map_err(|error| error.to_string())
-    });
+    let effective = app
+        .autolaunch()
+        .is_enabled()
+        .map(|enabled| login_launch::effective_start_at_login(&app.package_info().name, enabled))
+        .map_err(|error| error.to_string());
+    if matches!(effective, Ok(login_launch::EffectiveStartAtLogin::DisabledByOsSettings)) {
+        let _ = migration::clear_pending_desktop_autostart_for_current_home(app);
+        render_saved_checkmarks(app);
+        login_launch::open_os_login_items_settings();
+        return;
+    }
+    let requested = migration::clear_pending_desktop_autostart_for_current_home(app)
+        .and_then(|()| effective.map(|state| !state.is_enabled()));
     set_start_at_login(app, requested);
 }
 
@@ -1452,7 +1462,10 @@ fn apply_start_at_login(app: &AppHandle, requested: Result<bool, String>, show_f
             let written = if enabled { manager.enable() } else { manager.disable() };
             written.map_err(|error| error.to_string())
         },
-        || manager.is_enabled().map_err(|error| error.to_string()),
+        || {
+            let enabled = manager.is_enabled().map_err(|error| error.to_string())?;
+            Ok(login_launch::effective_start_at_login(&app.package_info().name, enabled).is_enabled())
+        },
         |checked| {
             if let Some(menus) = app.try_state::<NativeMenus>() {
                 let _ = menus.login.set_checked(checked);
@@ -1484,9 +1497,17 @@ fn settle_start_at_login(
     render: impl FnOnce(bool),
     report_failure: impl FnOnce(),
 ) -> bool {
+    let requested_enable = matches!(requested, Ok(true));
     let written = requested.and_then(|enabled| write(enabled).map(|()| enabled));
     let observed = observe();
-    render(observed.as_ref().copied().unwrap_or(false));
+    // If enabling itself failed (for example, a locked pre-existing file or a
+    // half-written plist), show OFF rather than trusting a stale file on disk.
+    let displayed = if requested_enable && written.is_err() {
+        false
+    } else {
+        observed.as_ref().copied().unwrap_or(false)
+    };
+    render(displayed);
     let settled = matches!((&written, &observed), (Ok(requested), Ok(observed)) if requested == observed);
     if !settled {
         report_failure();
@@ -3339,9 +3360,19 @@ fn render_saved_checkmarks(app: &AppHandle) {
         let login = app
             .try_state::<checkmark_peer::Login>()
             .map(|state| state.0)
-            .unwrap_or_else(|| app.autolaunch().is_enabled().unwrap_or(false));
+            .unwrap_or_else(|| {
+                login_launch::effective_start_at_login(
+                    &app.package_info().name,
+                    app.autolaunch().is_enabled().unwrap_or(false),
+                )
+                .is_enabled()
+            });
         #[cfg(not(all(target_os = "macos", feature = "app-lock-e2e")))]
-        let login = app.autolaunch().is_enabled().unwrap_or(false);
+        let login = login_launch::effective_start_at_login(
+            &app.package_info().name,
+            app.autolaunch().is_enabled().unwrap_or(false),
+        )
+        .is_enabled();
         let _ = menus.login.set_checked(login);
         if let Some(notifications) = app.try_state::<notifications::Notifications>() {
             notifications::sync_native_menu(app, notifications.enabled());
@@ -4613,6 +4644,19 @@ mod tests {
         // The write failed: the checkbox shows the registration that remains.
         assert_eq!(
             settle_login(Ok(true), Err("enable failed".to_owned()), Ok(false)),
+            (
+                false,
+                vec![
+                    LoginEffect::Write(true),
+                    LoginEffect::Render(false),
+                    LoginEffect::ReportFailure,
+                ],
+            ),
+        );
+        // A failed enable (e.g. locked pre-existing file) shows OFF even if a
+        // stale file still reads back true on disk.
+        assert_eq!(
+            settle_login(Ok(true), Err("enable failed".to_owned()), Ok(true)),
             (
                 false,
                 vec![

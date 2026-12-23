@@ -10,12 +10,199 @@
 //!   an exact match for the current executable without `--login` is upgraded
 //!   once in place without touching `StartupApproved\Run`.
 
+use std::path::Path;
+
 use crate::updater;
 
 pub(crate) const LOGIN_ARG: &str = "--login";
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const MACOS_LOGIN_ITEMS_SETTINGS_URL: &str =
+    "x-apple.systempreferences:com.apple.LoginItems-Settings.extension";
+
 #[cfg(target_os = "macos")]
 const XPC_SERVICE_NAME_ENV: &str = "XPC_SERVICE_NAME";
+
+#[cfg(target_os = "macos")]
+const MAX_PLIST_BYTES: u64 = 64 * 1024;
+
+/// Observed effective state of Avibe Desktop's OS Start at Login registration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EffectiveStartAtLogin {
+    /// Entry is present, valid, points to an existing executable, and is not
+    /// disabled in OS settings.
+    Enabled,
+    /// Entry is absent, invalid/half-written, or points to a missing executable.
+    Disabled,
+    /// Entry is present and valid on disk, but the user switched it off in
+    /// macOS System Settings > Login Items where the app cannot overrule it.
+    DisabledByOsSettings,
+}
+
+impl EffectiveStartAtLogin {
+    pub(crate) fn is_enabled(self) -> bool {
+        matches!(self, Self::Enabled)
+    }
+}
+
+/// Validates the XML LaunchAgent plist written by `tauri-plugin-autostart` so
+/// 0-byte, half-written, disabled, wrong-label, or dangling-executable files
+/// never display as ON.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn is_valid_macos_launch_agent_plist(
+    raw: &str,
+    expected_label: &str,
+    exe_exists: impl Fn(&Path) -> bool,
+) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || !trimmed.contains("<plist")
+        || !trimmed.ends_with("</plist>")
+        || !trimmed.contains("<dict>")
+        || !trimmed.contains("</dict>")
+    {
+        return false;
+    }
+    if plist_key_value_tag(trimmed, "Label").as_deref() != Some(expected_label) {
+        return false;
+    }
+    if !plist_key_is_true(trimmed, "RunAtLoad") {
+        return false;
+    }
+    if plist_key_is_true(trimmed, "Disabled") {
+        return false;
+    }
+    let Some(exe) = plist_first_program_argument(trimmed) else {
+        return false;
+    };
+    let path = Path::new(&exe);
+    path.is_absolute() && exe_exists(path)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn xml_unescape(value: &str) -> String {
+    value
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn after_plist_key<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("<key>{key}</key>");
+    let idx = text.find(&needle)?;
+    Some(text[idx + needle.len()..].trim_start())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn plist_key_value_tag(text: &str, key: &str) -> Option<String> {
+    let rest = after_plist_key(text, key)?;
+    let inner = rest.strip_prefix("<string>")?;
+    let end = inner.find("</string>")?;
+    Some(xml_unescape(inner[..end].trim()))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn plist_key_is_true(text: &str, key: &str) -> bool {
+    after_plist_key(text, key).is_some_and(|rest| rest.starts_with("<true/>") || rest.starts_with("<true />"))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn plist_first_program_argument(text: &str) -> Option<String> {
+    let rest = after_plist_key(text, "ProgramArguments")?;
+    let array_body = rest.strip_prefix("<array>")?;
+    let array_end = array_body.find("</array>")?;
+    let body = array_body[..array_end].trim_start();
+    let inner = body.strip_prefix("<string>")?;
+    let end = inner.find("</string>")?;
+    let exe = xml_unescape(inner[..end].trim());
+    (!exe.is_empty()).then_some(exe)
+}
+
+/// Extracts the executable path from a Windows `Run` command string.
+#[cfg(any(windows, test))]
+pub(crate) fn extract_windows_run_executable(value: &str) -> Option<&str> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"')?;
+        let exe = rest[..end].trim();
+        return (!exe.is_empty()).then_some(exe);
+    }
+    let exe = trimmed.strip_suffix(LOGIN_ARG).map(str::trim_end).unwrap_or(trimmed);
+    (!exe.is_empty()).then_some(exe)
+}
+
+#[cfg(target_os = "macos")]
+fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > max_bytes {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
+}
+
+/// Evaluates effective Start at Login state given the plugin's boolean read,
+/// file/entry validity, and whether OS settings disabled the valid entry.
+pub(crate) fn classify_effective_start_at_login(
+    plugin_enabled: bool,
+    entry_valid: bool,
+    disabled_in_os_settings: bool,
+) -> EffectiveStartAtLogin {
+    if !plugin_enabled || !entry_valid {
+        return EffectiveStartAtLogin::Disabled;
+    }
+    if disabled_in_os_settings {
+        EffectiveStartAtLogin::DisabledByOsSettings
+    } else {
+        EffectiveStartAtLogin::Enabled
+    }
+}
+
+/// Reads the truthful effective Start at Login state for `app_name` given
+/// `tauri-plugin-autostart`'s `is_enabled()` result.
+pub(crate) fn effective_start_at_login(app_name: &str, plugin_enabled: bool) -> EffectiveStartAtLogin {
+    if !plugin_enabled {
+        return EffectiveStartAtLogin::Disabled;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+            return EffectiveStartAtLogin::Disabled;
+        };
+        let plist_path = home
+            .join("Library")
+            .join("LaunchAgents")
+            .join(format!("{app_name}.plist"));
+        let valid = read_bounded_utf8(&plist_path, MAX_PLIST_BYTES)
+            .is_some_and(|raw| is_valid_macos_launch_agent_plist(&raw, app_name, |p| p.is_file()));
+        // TODO(tart-probe): plug in the Tart-verified macOS Login Items disabled check here.
+        let disabled_in_os_settings = false;
+        classify_effective_start_at_login(true, valid, disabled_in_os_settings)
+    }
+    #[cfg(windows)]
+    {
+        let valid = win_registry::registered_run_target_exists(app_name);
+        classify_effective_start_at_login(true, valid, false)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = app_name;
+        EffectiveStartAtLogin::Enabled
+    }
+}
+
+/// Opens the macOS System Settings > General > Login Items & Extensions pane.
+pub(crate) fn open_os_login_items_settings() {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = tauri_plugin_opener::open_url(MACOS_LOGIN_ITEMS_SETTINGS_URL, None::<&str>);
+    }
+}
 
 /// Whether `args` carries an explicit interactive destination (deep link, Show
 /// launcher, or updater URL) that should open the window even beside `--login`.
@@ -254,11 +441,102 @@ mod win_registry {
         };
         write_reg_sz(root, subkey, name, &upgraded)
     }
+
+    /// Returns whether any registered `Run\<app_name>` value points to an
+    /// existing executable file on disk.
+    pub(super) fn registered_run_target_exists(app_name: &str) -> bool {
+        const RUN_SUBKEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
+        for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+            if let Some(value) = read_reg_sz(root, RUN_SUBKEY, app_name) {
+                if super::extract_windows_run_executable(&value).is_some_and(|exe| std::path::Path::new(exe).is_file())
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_launch_agent_plist_validator_rejects_half_written_disabled_and_missing_exe() {
+        let valid = concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" ",
+            "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n",
+            "<plist version=\"1.0\">\n  <dict>\n  ",
+            "<key>Label</key>\n  <string>Avibe</string>\n  ",
+            "<key>AssociatedBundleIdentifiers</key>\n  <array></array>\n  ",
+            "<key>ProgramArguments</key>\n  ",
+            "<array><string>/Applications/Avibe.app/Contents/MacOS/avibe-desktop</string></array>\n  ",
+            "<key>RunAtLoad</key>\n  <true/>\n  ",
+            "</dict>\n</plist>"
+        );
+        assert!(is_valid_macos_launch_agent_plist(valid, "Avibe", |p| {
+            p == Path::new("/Applications/Avibe.app/Contents/MacOS/avibe-desktop")
+        }));
+        // Missing executable (app moved/deleted) -> false.
+        assert!(!is_valid_macos_launch_agent_plist(valid, "Avibe", |_| false));
+        // Wrong label -> false.
+        assert!(!is_valid_macos_launch_agent_plist(valid, "Other", |_| true));
+        // Empty / half-written / truncated plist -> false.
+        assert!(!is_valid_macos_launch_agent_plist("", "Avibe", |_| true));
+        assert!(!is_valid_macos_launch_agent_plist(
+            &valid[..valid.len() / 2],
+            "Avibe",
+            |_| true
+        ));
+        // Disabled key set to true -> false.
+        let disabled = valid.replace("<key>RunAtLoad</key>", "<key>Disabled</key><true/><key>RunAtLoad</key>");
+        assert!(!is_valid_macos_launch_agent_plist(&disabled, "Avibe", |_| true));
+        // RunAtLoad false -> false.
+        let no_run = valid.replace("<true/>", "<false/>");
+        assert!(!is_valid_macos_launch_agent_plist(&no_run, "Avibe", |_| true));
+    }
+
+    #[test]
+    fn effective_start_at_login_classification_and_windows_run_target_extraction() {
+        assert_eq!(
+            classify_effective_start_at_login(true, true, false),
+            EffectiveStartAtLogin::Enabled
+        );
+        assert!(classify_effective_start_at_login(true, true, false).is_enabled());
+        assert_eq!(
+            classify_effective_start_at_login(true, true, true),
+            EffectiveStartAtLogin::DisabledByOsSettings
+        );
+        assert!(!classify_effective_start_at_login(true, true, true).is_enabled());
+        assert_eq!(
+            classify_effective_start_at_login(true, false, false),
+            EffectiveStartAtLogin::Disabled
+        );
+        assert_eq!(
+            classify_effective_start_at_login(false, true, false),
+            EffectiveStartAtLogin::Disabled
+        );
+
+        assert_eq!(
+            extract_windows_run_executable(r"C:\Program Files\Avibe\avibe-desktop.exe --login"),
+            Some(r"C:\Program Files\Avibe\avibe-desktop.exe")
+        );
+        assert_eq!(
+            extract_windows_run_executable(r#""C:\Program Files\Avibe\avibe-desktop.exe" --login"#),
+            Some(r"C:\Program Files\Avibe\avibe-desktop.exe")
+        );
+        assert_eq!(
+            extract_windows_run_executable(r"C:\Avibe\avibe-desktop.exe "),
+            Some(r"C:\Avibe\avibe-desktop.exe")
+        );
+        assert_eq!(extract_windows_run_executable("   "), None);
+        assert_eq!(
+            MACOS_LOGIN_ITEMS_SETTINGS_URL,
+            "x-apple.systempreferences:com.apple.LoginItems-Settings.extension"
+        );
+    }
 
     #[test]
     fn login_launch_detection_distinguishes_login_from_manual_and_deep_link_starts() {
