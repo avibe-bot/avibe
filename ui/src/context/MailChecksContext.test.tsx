@@ -13,7 +13,7 @@ const api = vi.hoisted(() => ({
 }));
 const authorization = vi.hoisted(() => ({
   capabilities: { is_instance_owner: true },
-  mailboxEnabled: true,
+  mailboxEnabled: true as boolean | undefined,
 }));
 
 vi.mock('./ApiContext', async (original) => ({
@@ -56,7 +56,16 @@ afterEach(() => {
 });
 
 describe('useMailChecksSource', () => {
-  it('loads and subscribes to nothing when mailbox is off or viewer is not the owner', () => {
+  it('loads and subscribes to nothing when mailbox is off, missing from /api/session, or viewer is not the owner', () => {
+    authorization.mailboxEnabled = undefined;
+    const missing = renderHook(() => useMailChecksSource());
+    expect(missing.result.current.enabled).toBe(false);
+    expect(missing.result.current.checks).toEqual([]);
+    expect(missing.result.current.openChecks).toEqual([]);
+    expect(api.getMailChecks).not.toHaveBeenCalled();
+    expect(api.connectWorkbenchEvents).not.toHaveBeenCalled();
+    missing.unmount();
+
     authorization.mailboxEnabled = false;
     const off = renderHook(() => useMailChecksSource());
     expect(off.result.current.enabled).toBe(false);
