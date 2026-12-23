@@ -924,7 +924,9 @@ test.describe('revise-latest motion, working dots, and quick-reply touch guard',
 
   test('C: CDP real touch-lift clicks across revision swap or message shift send nothing and do not lock', async ({
     page,
+    browserName,
   }) => {
+    test.skip(browserName !== 'chromium', 'CDP touch dispatch is Chromium-only');
     const cdp = await page.context().newCDPSession(page);
 
     // Case 1 (switch ON): finger down on rev-1 button -> live rewrite -> hold finishes -> finger lifts.
