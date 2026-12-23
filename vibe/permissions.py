@@ -16,7 +16,8 @@ import requests
 from config import paths
 from config.atomic_io import write_atomic
 from config.json_time import utc_now_iso_z as _utc_now_iso
-from config.v2_config import V2Config, config_file_lock
+from config.v2_config import V2Config
+from vibe.system_secrets import remote_config_lock as config_file_lock
 
 from sqlalchemy import select
 from sqlalchemy.engine import Connection

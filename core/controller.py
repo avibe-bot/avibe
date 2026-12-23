@@ -3258,7 +3258,8 @@ class Controller:
 
     async def _recover_platform_credentials(self) -> None:
         health = getattr(self.config, "system_credentials", None)
-        if health and health.approval:
+        if health and (health.approval or getattr(health, 'outside_gui_session', ())
+                       or getattr(health, 'remote_access', 'ok') != 'ok'):
             from vibe.avault_authorization import authorization_required
 
             # The authorization action may run in the CLI or Web process. The

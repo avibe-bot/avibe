@@ -13,7 +13,8 @@ from urllib.parse import quote, urlsplit
 
 from config import paths
 from config.atomic_io import write_atomic
-from config.v2_config import V2Config, config_file_lock
+from config.v2_config import V2Config
+from vibe.system_secrets import remote_config_lock as config_file_lock
 from vibe.account_session_revoke import pairing_epoch
 
 

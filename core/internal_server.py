@@ -989,7 +989,9 @@ def create_app(
         from config.credential_fields import PlatformCredentialHealth
         health = getattr(getattr(controller, "config", None), "system_credentials", None)
         if isinstance(health, PlatformCredentialHealth):
-            payload["system_credentials"] = health.summary()
+            from vibe.system_secrets import controller_health
+            payload['system_credentials'] = await asyncio.to_thread(controller_health, health)
+            payload['remote_restart_proof'] = True
         from vibe.device_storage_state import DeviceStorageState
         observed = getattr(controller, 'device_storage', None)
         if isinstance(observed, DeviceStorageState):
@@ -1918,6 +1920,8 @@ def create_app(
     async def _reconcile_platforms() -> Any:
         """Hot-apply the persisted platform config on the controller loop."""
         try:
+            from vibe.system_secrets import invalidate_remote_access_cache
+            invalidate_remote_access_cache()
             result = await controller.reconcile_platforms()
             return JSONResponse(status_code=200, content=result)
         except Exception as exc:

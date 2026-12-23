@@ -9,7 +9,8 @@ import time
 from contextlib import contextmanager
 
 from config import paths
-from config.v2_config import V2Config, config_file_lock
+from config.v2_config import V2Config
+from vibe.system_secrets import remote_config_lock as config_file_lock
 from core.direct_transport_runtime import DirectTransportRuntimeManager
 from vibe import connection_settings as cs, direct_lifecycle, remote_access as tunnel
 from vibe.direct_rendezvous import rendezvous

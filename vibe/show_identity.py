@@ -176,7 +176,8 @@ def _decode_signed_payload(
 
 
 def _cloud(config: V2Config):
-    cloud = config.remote_access.vibe_cloud
+    from vibe.system_secrets import resolve_remote_access
+    cloud, _ = resolve_remote_access(config)
     required = (
         cloud.enabled,
         cloud.backend_url,
@@ -192,7 +193,8 @@ def _cloud(config: V2Config):
 
 
 def _lease_secret(config: V2Config) -> str:
-    secret = config.remote_access.vibe_cloud.session_secret
+    from vibe.system_secrets import resolve_remote_access
+    secret = resolve_remote_access(config)[0].session_secret
     if not isinstance(secret, str) or not secret:
         raise ShowIdentityError("identity_unavailable")
     return secret

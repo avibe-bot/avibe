@@ -50,7 +50,7 @@ class ExchangeWork:
             # The lightweight network snapshot doesn't load any slot. A later
             # pairing is picked up by the supervisor's ordinary reconciliation.
             try:
-                if not V2Config.read_network(recover=False).remote_access.vibe_cloud.runtime_credentials():
+                if not V2Config.read_network(recover=False).remote_access.vibe_cloud.is_runtime_paired():
                     return [], False
             except Exception:
                 return [], False

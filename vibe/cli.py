@@ -15280,6 +15280,11 @@ def cmd_upgrade():
         return 1
     print(f"Using {plan.method}: {' '.join(plan.command)}")
     runtime_was_running = _runtime_process_was_running()
+    if runtime_was_running:
+        from vibe.restart_supervisor import remote_restart_refusal
+        if refusal := remote_restart_refusal():
+            print(refusal['message'], file=sys.stderr)
+            return 3
 
     # Use a stable directory as cwd to avoid issues when running from a
     # directory that uv may delete during upgrade (e.g. inside the uv tool venv).
@@ -15366,6 +15371,10 @@ def cmd_upgrade():
                         prepare_show_runtime=not should_skip_show_runtime_prepare(),
                         **({"python_executable": str(restart_python)} if restart_python else {}),
                     )
+                    if isinstance(restart, dict) and restart.get('ok') is False:
+                        message = restart['message']
+                        restart = None
+                        raise RuntimeError(message)
                 except Exception as exc:
                     restart_error = exc
                     record_install_blocked_locked()
@@ -15847,7 +15856,7 @@ def _ensure_cloudflared_during_prepare(offline: bool | None = None, force: bool 
     try:
         config = V2Config.load()
         cloud = config.remote_access.vibe_cloud
-        if not (config.remote_access.provider == "vibe_cloud" and cloud.enabled and cloud.tunnel_token):
+        if not (config.remote_access.provider == "vibe_cloud" and cloud.enabled and cloud.has_credential('tunnel_token')):
             return {"ok": True, "skipped": True, "reason": "remote_access_disabled"}
         from vibe import remote_access
 
@@ -16124,6 +16133,9 @@ def _schedule_delayed_restart(delay_seconds: float) -> int:
 
     current_vibe_path = cache_running_vibe_path()
     result = schedule_restart(delay_seconds=delay_seconds, vibe_path=current_vibe_path, trigger="cli")
+    if result.get('ok') is False:
+        print(result['message'], file=sys.stderr)
+        return 3
     print(f"Restart scheduled in {_format_restart_delay(delay_seconds)}.")
     _print_restart_job(result)
     print("This command exits immediately; the restart supervisor will run in the background.")
@@ -16180,6 +16192,9 @@ def _cmd_restart_with_delay(delay_seconds: float) -> int:
         return _schedule_delayed_restart(delay_seconds)
 
     result = schedule_restart(delay_seconds=0.0, vibe_path=cache_running_vibe_path(), trigger="cli")
+    if result.get('ok') is False:
+        print(result['message'], file=sys.stderr)
+        return 3
     print("Restart scheduled.")
     _print_restart_job(result)
     print("Run `vibe status` to inspect the restart result and database migration progress.")

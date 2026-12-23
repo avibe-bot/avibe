@@ -18,7 +18,8 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from config.atomic_io import open_snapshot, write_atomic
 from config.paths import get_state_dir
-from config.v2_config import V2Config, config_file_lock
+from config.v2_config import V2Config
+from vibe.system_secrets import remote_config_lock as config_file_lock
 from core import device_channel_release
 from core.mobile_health_contract import MobileError
 from storage.db import get_cached_sqlite_engine

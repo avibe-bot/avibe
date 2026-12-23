@@ -19,7 +19,8 @@ if TYPE_CHECKING:
     from sqlalchemy.engine import Connection
     from storage.device_cutover import SealedSource
 
-from config.v2_config import V2Config, config_file_lock
+from config.v2_config import V2Config
+from vibe.system_secrets import remote_config_lock as config_file_lock
 from core import device_channel_contract as wire, device_poll_wake
 from core.handlers.device_schedule_admission import Admission, AcceptedReceipt, EvidenceRefusal, LeaseDeadline, checked, command_output, selected_link
 from core.mobile_health_contract import HeldPollStillLocked, MobileError, PairedSourceLocked, at_field, integer, object_fields, text

@@ -15,7 +15,7 @@ import time
 from sqlalchemy import select
 from sqlalchemy.exc import StatementError
 
-from config.v2_config import config_file_lock
+from vibe.system_secrets import remote_config_lock as config_file_lock
 from core import device_channel_release
 from core.mobile_health_contract import MobileError, PairedSourceLocked
 from storage import device_channel_registry as links, device_health_source as sources, device_request_store as queue

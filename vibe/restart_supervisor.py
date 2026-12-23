@@ -696,6 +696,9 @@ def _run_restart_job(
         refusal = runtime.desktop_provenance_refusal(include_ui=restart_ui, runtime_ids=provenance)
         if refusal is not None:
             return fail(f"restart refused: {refusal}", 3, started_at=restart_started_at)
+        if refusal := remote_restart_refusal():
+            payload.update(code=refusal['code'], reason=refusal['reason'])
+            return fail(refusal['message'], 3, started_at=restart_started_at)
         write(f"relaunching {_carry_desktop_identity()}")
         env_prewarm = _start_runtime_environment_prewarm()
         if env_prewarm is not None:
@@ -916,6 +919,52 @@ def _run_restart_job(
         return 0
 
 
+def remote_restart_refusal() -> dict | None:
+    """Probe the launching session, including on the service side of a handover.
+
+    Never accept a previous runtime's cached success. A delayed job repeats
+    this test in the actual successor environment just before shutdown.
+    """
+    from config.v2_config import V2Config
+
+    def refused(reason, code='remote_access_outside_gui_session'):
+        message = f'Restart refused before shutdown: cannot open Remote Access credentials ({reason}).'
+        return {'ok': False, 'error': code, 'code': code, 'reason': reason, 'message': message}
+
+    try:
+        cloud = V2Config.read_network(recover=False).remote_access.vibe_cloud
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        return refused('remote_access_config_unavailable')
+    if not cloud.has_sealed_credentials():
+        return None
+    from vibe import api, system_secrets
+
+    result = []
+
+    def prove():
+        try:
+            state = api.macos_login_session_state()
+            if outside_desktop_session() or state not in ('healthy', 'not_applicable'):
+                result.append(refused(state if state not in ('healthy', 'not_applicable') else 'outside_gui_session'))
+                return
+            _, status = system_secrets.resolve_remote_access(cloud, fresh=True)
+            if status.error:
+                result.append(refused(status.reason, status.error))
+            elif V2Config.read_network(recover=False).remote_access.vibe_cloud != cloud:
+                result.append(refused('credential_changed'))
+            else:
+                result.append(None)
+        except Exception:
+            result.append(refused('avault_unavailable'))
+
+    worker = threading.Thread(target=prove, daemon=True, name='restart-unseal-proof')
+    worker.start()
+    worker.join(timeout=5)
+    return result[0] if result else refused('avault_timeout')
+
+
 def outside_desktop_session() -> bool:
     """Whether this Mac has a desktop session and this process is not in it.
 
@@ -975,6 +1024,15 @@ def _hand_over_to_service(arguments: Mapping[str, object]) -> dict | None:
         or identity.get("desktop_runtime_id") is not None
     ):
         return None
+    if identity.get('remote_restart_proof') is not True:
+        from config.v2_config import V2Config
+        try:
+            if V2Config.read_network(recover=False).remote_access.vibe_cloud.has_sealed_credentials():
+                return None  # Older services cannot prove the successor can open these.
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError):
+            return None
     requested_offline_action = arguments.get("offline_action")
     if requested_offline_action is not None:
         # Check capability BEFORE sending the restart RPC: an older service that
@@ -1127,6 +1185,8 @@ def _schedule_restart_locked(
     will be missing.
     """
     validated_offline_action = _validate_offline_action(offline_action, scope=scope)
+    if refusal := remote_restart_refusal():
+        return refusal
     job_id = uuid.uuid4().hex[:12]
     entry = "from vibe._fast_cli import main; main()"
     if source_checkout is not None:

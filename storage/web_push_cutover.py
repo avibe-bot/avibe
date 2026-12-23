@@ -23,7 +23,8 @@ from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.exc import SQLAlchemyError
 
 from config import paths
-from config.v2_config import V2Config, config_file_lock, config_recovery_refusal, try_config_file_lock
+from config.v2_config import V2Config, config_recovery_refusal
+from vibe.system_secrets import remote_config_lock, require_remote_access, resolve_remote_access
 from storage.db import _is_sqlite_busy, get_cached_sqlite_engine, try_admitted_sqlite_writer
 from storage.models import state_meta, web_push_subscriptions as push
 from storage.web_push_service import RETIRED_LOCAL, _utc_now_iso, get_deliverable_by_endpoint
@@ -56,7 +57,7 @@ def _digest(values):
 
 
 def _generation(config):
-    cloud = config.remote_access.vibe_cloud
+    cloud = require_remote_access(config)
     return _digest([cloud.backend_url, cloud.instance_id, cloud.instance_secret])
 
 
@@ -165,6 +166,10 @@ def _attest(conn, config, policy, *, first=False, predecessor=None):
 def publishing(previous, current):
     """Caller holds config lock. Roll back the decision if file replacement fails."""
     old_bound = binding_state(previous) is BindingState.BOUND
+    if old_bound and current.remote_access.vibe_cloud == previous.remote_access.vibe_cloud and (
+            current.ui.trusted_public_origins == previous.ui.trusted_public_origins):
+        yield
+        return
     if binding_state(current) is not BindingState.BOUND or (old_bound and _stamp(previous) == _stamp(current)):
         yield
         return
@@ -222,6 +227,8 @@ def reconcile_startup(config, *, current_only=False) -> bool:
     state = binding_state(config)
     if state is not BindingState.BOUND:
         return state is BindingState.UNBOUND
+    if resolve_remote_access(config)[1].error:
+        return False
     if current_only:
         from storage.importer import probe_current_sqlite_state
 
@@ -246,9 +253,9 @@ def reconcile_startup(config, *, current_only=False) -> bool:
                 return True
     elif current_only:
         return False
-    with try_config_file_lock() if current_only else config_file_lock():
+    with remote_config_lock(nonblocking=current_only):
         current = V2Config.load()
-        if binding_state(current) is not BindingState.BOUND:
+        if binding_state(current) is not BindingState.BOUND or resolve_remote_access(current)[1].error:
             return False
         policy = declared_proxy.listener_policy(current)
         if policy is None:
@@ -338,7 +345,7 @@ def serving_listener():
 
 
 def receipt_current(conn, config):
-    if config_recovery_refusal(config, 'ui', 'remote_access'):
+    if config_recovery_refusal(config, 'ui', 'remote_access') or resolve_remote_access(config)[1].error:
         return False
     record = _record(_raw(conn))
     return (isinstance(record, dict) and 'pending' not in record and record['stamp'] == _stamp(config)
@@ -352,6 +359,9 @@ def may_dispatch(engine, subscription):
     if attestation_pending():
         return False
     try:
+        initial, state = position_snapshot()
+        if state is BindingState.BOUND and resolve_remote_access(initial)[1].error:
+            return False
         with engine.connect() as conn:
             conn.exec_driver_sql('BEGIN')
             current = get_deliverable_by_endpoint(conn, endpoint=subscription['endpoint'], user_key='local')

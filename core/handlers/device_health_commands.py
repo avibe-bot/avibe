@@ -6,7 +6,7 @@ from core.handlers import devices, device_health_service as health, device_sched
 from core.mobile_health_contract import MobileError, object_fields, text
 from storage import device_request_store as queue
 from storage.resource_access_service import metadata_with_resource_user_context
-from config.v2_config import config_file_lock
+from vibe.system_secrets import remote_config_lock as config_file_lock
 from vibe.authorization import current_invocation_authority
 
 

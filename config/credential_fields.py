@@ -14,14 +14,24 @@ class PlatformCredentialHealth:
     approval: tuple[str, ...] = ()
     reentry: tuple[str, ...] = ()
 
+    outside_gui_session: tuple[str, ...] = ()
+    remote_access: str = 'ok'
+    remote_access_since: str | None = None
+
     def summary(self) -> dict:
-        # Approval can unblock several reads at once. Don't ask for reentry on
-        # those platforms; after approval, report any remaining damaged fields.
-        if self.approval:
-            return {"state": "needs_mac_approval", "affected_platforms": list(self.approval)}
-        if self.reentry:
-            return {"state": "needs_reentry", "affected_platforms": list(self.reentry)}
-        return {"state": "ok", "affected_platforms": []}
+        result = {'state': 'ok', 'affected_platforms': []}
+        if self.outside_gui_session:
+            result['outside_gui_session'] = list(self.outside_gui_session)
+        if self.remote_access != 'ok':
+            result.update(remote_access=self.remote_access, remote_access_since=self.remote_access_since)
+        for state, platforms in (('needs_mac_approval', self.approval),
+                                 ('outside_gui_session', self.outside_gui_session), ('needs_reentry', self.reentry)):
+            if result['state'] == 'ok' and (platforms or self.remote_access == state):
+                result['state'] = state
+            if platforms:
+                result['affected_platforms'] = list(platforms)
+                break
+        return result
 
 
 @dataclass(frozen=True)

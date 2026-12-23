@@ -26,7 +26,8 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from config.atomic_io import open_snapshot, replace_snapshot, write_atomic
 from config.paths import get_state_dir
-from config.v2_config import V2Config, config_file_lock
+from config.v2_config import V2Config
+from vibe.system_secrets import remote_config_lock
 from core import private_fs
 from storage.db import get_cached_sqlite_engine
 from storage.lock import MigrationFileLock
@@ -129,8 +130,8 @@ def _open_lock(path: Path):
 
 
 @contextmanager
-def _registration_lock():
-    path = get_state_dir() / "mail-key.lock"
+def _registration_lock(name='mail-key.lock'):
+    path = get_state_dir() / name
 
     def valid(handle):
         opened = os.fstat(handle.fileno())
@@ -223,10 +224,10 @@ def _live(config: V2Config | None, *, db=None) -> tuple[MailScope, str]:
 
 
 @contextmanager
-def _locked_state(config: V2Config | None, *, db=None):
+def _locked_state(config: V2Config | None, *, db=None, writing=False):
     """Serialize with pairing publication/reset; never hold this lock over avault I/O."""
     try:
-        with config_file_lock():
+        with remote_config_lock(expected=config, before_lock=_registration_lock if writing else None):
             scope, helper = _live(config, db=db)
             raw = _read_file()
             if reset_in_progress():
@@ -239,9 +240,9 @@ def _locked_state(config: V2Config | None, *, db=None):
 
 
 @contextmanager
-def _checked(config: V2Config | None, expected: MailKeySnapshot | None = None, *, active_only=False, db=None):
+def _checked(config: V2Config | None, expected: MailKeySnapshot | None = None, *, active_only=False, db=None, writing=False):
     try:
-        with _locked_state(config, db=db) as (scope, helper, raw):
+        with _locked_state(config, db=db, writing=writing) as (scope, helper, raw):
             actual = _snapshot(scope, raw)
             if active_only:
                 if (expected is None or actual.current is None
@@ -307,7 +308,7 @@ def retire_foreign_slot(*, config: V2Config | None = None) -> MailKeySnapshot:
 
     Pass ``config`` to tie consent to one live pairing. Call outside config_file_lock().
     """
-    with _registration_lock(), _locked_state(config) as (scope, _, raw):
+    with _locked_state(config, writing=True) as (scope, _, raw):
         current, candidate = _slots(raw)
         if not _foreign(scope, current or candidate):
             raise MailStateConflictError()
@@ -316,12 +317,14 @@ def retire_foreign_slot(*, config: V2Config | None = None) -> MailKeySnapshot:
 
 def create_candidate(*, config: V2Config | None = None) -> MailKeySnapshot:
     """Save one candidate before registration. Call outside config_file_lock()."""
-    with _registration_lock():
-        with _checked(config) as (snapshot, helper, _):
+    # Serialize only competing provisioners across IPC. The publisher lock
+    # and config lock are both free; recheck the complete snapshot afterwards.
+    with _registration_lock('mail-provision.lock'):
+        with _checked(config, writing=True) as (snapshot, helper, _):
             if snapshot.candidate:
                 raise MailCandidateExistsError()
         candidate = custody.provision(helper, backend_origin=snapshot.scope.backend_origin, instance_id=snapshot.scope.instance_id)
-        with _checked(config, snapshot) as (_, _, raw):
+        with _checked(config, snapshot, writing=True) as (_, _, raw):
             return _publish(snapshot.scope, raw, snapshot.current, candidate)
 
 
@@ -344,7 +347,7 @@ def install_candidate(expected: MailKeySnapshot, *, config: V2Config | None = No
     """Promote only the exact directory-confirmed candidate. Call outside config_file_lock()."""
     if expected.candidate is None:
         raise MailStateConflictError()
-    with _registration_lock(), _checked(config, expected) as (_, _, raw):
+    with _checked(config, expected, writing=True) as (_, _, raw):
         return _publish(expected.scope, raw, expected.candidate, None)
 
 
@@ -352,7 +355,7 @@ def drop_candidate(expected: MailKeySnapshot, *, config: V2Config | None = None)
     """Discard only after a definitive refusal. Call outside config_file_lock()."""
     if expected.candidate is None:
         raise MailStateConflictError()
-    with _registration_lock(), _checked(config, expected) as (_, _, raw):
+    with _checked(config, expected, writing=True) as (_, _, raw):
         return _publish(expected.scope, raw, expected.current, None)
 
 
@@ -360,7 +363,7 @@ def clear_current(expected: MailKeySnapshot, *, config: V2Config | None = None) 
     """Explicit retirement, not ordinary switch-off. Call outside config_file_lock()."""
     if expected.current is None or expected.candidate is not None:
         raise MailStateConflictError()
-    with _registration_lock(), _checked(config, expected) as (_, _, raw):
+    with _checked(config, expected, writing=True) as (_, _, raw):
         return _publish(expected.scope, raw, None, None)
 
 

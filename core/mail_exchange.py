@@ -19,7 +19,8 @@ from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Engine
 
 from config.paths import get_state_dir
-from config.v2_config import V2Config, config_file_lock
+from config.v2_config import V2Config
+from vibe.system_secrets import remote_config_lock as config_file_lock, resolve_remote_access
 from core import mail, mail_notice, mail_pins
 from core.mail import Address, MailError, MailStore
 from core.mail_exchange_work import read_marker
@@ -226,12 +227,13 @@ class _Round:
             raise _Pause(State.RETRY)
         if service.stop.is_set() or (service.requires_lease and not runtime.current_process_owns_service_instance()):
             raise _Pause(State.OFF)
-        with config_file_lock(), self.engine.connect() as conn:
+        with config_file_lock(expected=self.config), self.engine.connect() as conn:
             if reset_in_progress() or pairing_retired(conn, binding=self.scope.device_binding, epoch=self.scope.pairing_epoch):
                 raise _Pause(State.UNPAIRED)
-            live = V2Config.read_network(recover=False).remote_access.vibe_cloud
-            cloud = self.config.remote_access.vibe_cloud
-            if (live.runtime_credentials() != cloud.runtime_credentials() or live.session_secret != cloud.session_secret
+            live, current = resolve_remote_access(V2Config.read_network(recover=False))
+            cloud, original = resolve_remote_access(self.config)
+            if (current.error or original.error or live.runtime_credentials() != cloud.runtime_credentials()
+                    or live.session_secret != cloud.session_secret
                     or live.public_url != cloud.public_url):
                 raise _Pause(State.UNPAIRED)
             if self.switch != conn.execute(_SWITCH_ROW).first():

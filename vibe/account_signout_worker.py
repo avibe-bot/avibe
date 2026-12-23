@@ -187,7 +187,7 @@ def _fresh_signout_config():
 
 
 def run_once(load_config, hint=None):
-    from config.v2_config import config_file_lock
+    from vibe.system_secrets import remote_config_lock as config_file_lock
     from vibe.binding_admission import reset_in_progress
     # Retiring other epochs is destructive. Keep the config read and its DB
     # write on the same side of publication, never around the issuer request.

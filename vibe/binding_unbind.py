@@ -166,7 +166,10 @@ def send_original(config, operation: str, *, accepted: bool) -> str:
     """One attempt against the hosted issuer. Do not replay inside a transport fallback."""
     from vibe import remote_access
 
-    cloud = config.remote_access.vibe_cloud
+    from vibe.system_secrets import resolve_remote_access
+    cloud, status = resolve_remote_access(config)
+    if status.error:
+        return 'repair' if status.state == 'needs_reentry' else 'retry'
     if (cloud.backend_url.rstrip('/') != 'https://avibe.bot' or not cloud.instance_id or
             not cloud.instance_secret or not valid_operation(operation)):
         return 'repair'

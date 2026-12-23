@@ -1684,6 +1684,10 @@ def schedule_restart_sync(
             payload = response.json()
     except Exception:
         return None
+    if (isinstance(payload, dict) and payload.get('ok') is False and
+            payload.get('code') in ('remote_access_credentials_locked', 'remote_access_outside_gui_session',
+                                    'remote_access_credentials_corrupt')):
+        return payload  # Explicit successor veto, never a signal to retry in this session.
     if not isinstance(payload, dict) or not isinstance(payload.get("job_id"), str):
         return None
     return payload

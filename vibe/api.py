@@ -1188,7 +1188,7 @@ def remote_access_runtime_changed(previous: V2Config | None, current: V2Config) 
             config.remote_access.provider,
             bool(cloud.enabled),
             str(cloud.public_url or ""),
-            str(cloud.tunnel_token or ""),
+            str(cloud.tunnel_token or ''), cloud.tunnel_token_ref, cloud.tunnel_token_generation,
             str(cloud.cloudflared_path or ""),
             *_remote_access_connector_control_signature(config),
         )
@@ -1233,6 +1233,7 @@ def save_config(
     generic_remote_access: bool = False,
     direct_origin_writer: bool = False,
     desktop_control_choice: bool = False,
+    _pairing_prepared: dict | None = None,
     user_context: Any = None,
 ) -> V2Config:
     """Save general settings while discarding removed optional-feature sections."""
@@ -1269,7 +1270,14 @@ def save_config(
             section = section.get(part) if isinstance(section, dict) else None
         if isinstance(section, dict) and item.field in section:
             secret_edits[item.key] = section[item.field]
-    prepared = secret_store.prepare_live(secret_edits)
+    from vibe.system_secrets import REMOTE_FIELDS, remote_config_lock
+    remote_keys = {item.key for item in REMOTE_FIELDS}
+    if _pairing_prepared is not None:
+        if set(secret_edits) != remote_keys or (set(_pairing_prepared) - remote_keys):
+            raise ValueError('invalid pairing credential set')
+        prepared = _pairing_prepared
+    else:
+        prepared = secret_store.prepare_live(secret_edits)
     payload = _mark_explicit_audio_asr_enabled(payload)
     # The list-operations verb is a merge instruction, never config
     # state: pull it out before anything treats the payload as data —
@@ -1302,7 +1310,7 @@ def save_config(
     # losing one another. It cannot identify stale fields a client explicitly
     # resubmits, so UI callers still declare field mutations instead of sending
     # config snapshots.
-    with config_file_lock():
+    with remote_config_lock() if remote_fields or 'ui' in payload else config_file_lock():
         base_payload: dict = {}
         base_config: Optional[V2Config] = None
         try:
@@ -1355,12 +1363,18 @@ def save_config(
         # plaintext replacement. Deletions need no custody binary.
         from config.credential_fields import BY_KEY
 
+        replacements = {}
         for key in secret_edits:
             item = BY_KEY[key]
             owner = item.owner(config)
             if owner is not None and getattr(owner, item.field + "_ref", None):
                 if key not in prepared:
-                    raise ValueError("Cannot replace a stored credential without a compatible custody provider")
+                    if key not in remote_keys or generic_remote_access or not remote_keys <= secret_edits.keys():
+                        raise ValueError('Cannot replace a stored credential without a compatible custody provider')
+                    # Re-pairing on the rollback release writes new plaintext
+                    # credentials, never the retired pairing's references.
+                    prepared[key] = None
+                    replacements[item.field] = secret_edits[key]
                 setattr(owner, item.field + "_ref", None)
                 setattr(owner, item.field + "_generation", None)
                 setattr(owner, item.field + "_masked", None)
@@ -1474,6 +1488,8 @@ def save_config(
         )
         with publishing(base_config, config):
             with secret_store.publishing(base_config, config, prepared):
+                for name, value in replacements.items():
+                    setattr(config.remote_access.vibe_cloud, name, value)
                 config.save()
         if previous_auto_update and not config.update.auto_update:
             from core.update_checker import clear_package_failure
@@ -9449,6 +9465,10 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
     if refusal := self_update_refusal():
         return refusal
 
+    if auto_restart:
+        from vibe.restart_supervisor import remote_restart_refusal
+        if refusal := remote_restart_refusal():
+            return {**refusal, 'restarting': False, 'output': None, 'activation_notice': None}
     current_vibe_path = get_running_vibe_path()
     source_build = get_build_identity().kind == "source"
     if target_version is None or source_build:
@@ -9638,13 +9658,16 @@ def do_upgrade(auto_restart: bool = True, target_version: str | None = None) -> 
                     }
             if result.returncode == 0 and auto_restart and runtime_was_running and not deferred_activation:
                 try:
-                    schedule_restart(
+                    restart = schedule_restart(
                         delay_seconds=2.0,
                         vibe_path=current_vibe_path,
                         trigger="upgrade",
                         prepare_show_runtime=not should_skip_show_runtime_prepare(),
                         **({"python_executable": str(restart_python)} if restart_python else {}),
                     )
+                    if isinstance(restart, dict) and restart.get('ok') is False:
+                        record_install_blocked_locked()
+                        return {**restart, 'restarting': False, 'output': None, 'activation_notice': None}
                     restarting = True
                 except Exception as exc:
                     restart_failed = True
@@ -14583,7 +14606,9 @@ def avault_key_authorize() -> dict:
     except subprocess.TimeoutExpired:
         return {"ok": False, "reason": "timed_out"}
     if proc.returncode == 0:
+        from vibe.system_secrets import wake_after_authorization
         avault_authorization.clear_authorization_required()
+        wake_after_authorization()
         return {"ok": True, "reason": "authorized"}
     # avault exits 70 for a deny, a cancel, the cooldown after one, and a session
     # that cannot show the dialog alike; classify the process's own session first.

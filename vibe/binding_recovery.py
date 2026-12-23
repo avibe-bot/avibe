@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from config import paths
-from config.v2_config import config_file_lock
+from vibe.system_secrets import remote_config_lock as config_file_lock
 from vibe import binding_admission as gate, binding_reset as reset, desktop_local_instance as local, remote_access as remote
 from vibe.personal_claim_client import ClaimError
 

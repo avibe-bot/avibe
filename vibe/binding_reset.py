@@ -6,6 +6,7 @@ stale markers leave enrollment closed; never guess which config to clear.
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -16,7 +17,9 @@ import sys
 import time
 
 from config.atomic_io import write_atomic
-from config.v2_config import VibeCloudRemoteAccessConfig, config_file_lock
+from config.v2_config import VibeCloudRemoteAccessConfig
+from vibe.system_secrets import (REMOTE_FIELDS, SystemSecretStore, remote_config_lock as config_file_lock,
+                                 resolve_remote_access)
 from vibe import binding_admission as gate, desktop_local_instance as local, remote_access as remote
 from vibe.personal_claim_client import ClaimError
 
@@ -25,7 +28,14 @@ _PHASES = ('retire', 'clear', 'artifacts', 'address', 'health', 'done')
 
 
 def _stamp(cloud):
-    return remote._pairing_identity_fingerprint(remote._pairing_identity_from_cloud(cloud))
+    resolved, status = resolve_remote_access(cloud)
+    if status.state == 'needs_reentry':
+        # A damaged binding has no trustworthy logical fingerprint. Fence this
+        # local-only reset to the exact stored identity, including generations.
+        return hashlib.sha256(b'damaged-remote:v1:' + json.dumps(cloud.persisted_fields(), sort_keys=True).encode()).hexdigest()
+    if status.error:
+        raise ClaimError(status.error)
+    return remote._pairing_identity_fingerprint(remote._pairing_identity_from_cloud(resolved))
 
 
 def _save(intent):
@@ -111,7 +121,45 @@ def _file_stamps():
 def _new_record(config):
     cloud = config.remote_access.vibe_cloud
     return {'source': _stamp(cloud), 'target': _stamp(_blank(cloud)), 'instance': cloud.instance_id,
-            'registry': remote.device_binding(config), **_file_stamps()}
+            'registry': (_stamp(cloud) if resolve_remote_access(config)[1].state == 'needs_reentry'
+                         else remote.device_binding(config)), **_file_stamps()}
+
+
+def _damaged_candidate():
+    from vibe.binding_unbind import root_stamp
+    if gate.reset_in_progress():
+        raise ClaimError('operation_in_progress')
+    gate.check_rename_admission()
+    cfg = local._config()
+    _, status = resolve_remote_access(cfg)
+    if status.state != 'needs_reentry' or not cfg.remote_access.vibe_cloud.instance_id:
+        raise ClaimError(status.error or 'local_binding_changed')
+    pending, error = remote._read_pending_pairing_record()
+    if error or (pending and not remote._issuer_replay_refused(pending)):
+        raise ClaimError('pairing_recovery_required')
+    from storage.mobile_store import has_synced_health_data
+    try:
+        synced = has_synced_health_data()
+    except Exception:
+        # Do not under-warn or clear unreadable history on a guessed answer.
+        raise ClaimError('private_storage_unavailable') from None
+    return cfg, {'root': root_stamp(), 'has_synced_health_data': synced, **_new_record(cfg)}
+
+
+def damaged_snapshot():
+    with gate.admitted('reset'), config_file_lock(fresh=True):
+        return _damaged_candidate()[1]
+
+
+def reset_damaged(expected):
+    with gate.admitted('reset'):
+        with remote._connector_lifecycle(timeout=0), config_file_lock(fresh=True):
+            config, actual = _damaged_candidate()
+            if actual != expected:
+                raise ClaimError('local_binding_changed')
+            _seal(config)
+        from vibe.binding_recovery import _resume_reset
+        return _resume_reset()
 
 
 def _unbind_candidate(config):
@@ -119,7 +167,10 @@ def _unbind_candidate(config):
     if gate.reset_in_progress():
         raise ClaimError('operation_in_progress')
     cloud = config.remote_access.vibe_cloud
-    if not cloud.instance_id or not cloud.instance_secret or cloud.backend_url.rstrip('/') != 'https://avibe.bot':
+    _, status = resolve_remote_access(config)
+    if status.error:
+        raise ClaimError(status.error)
+    if not cloud.instance_id or not cloud.has_credential('instance_secret') or cloud.backend_url.rstrip('/') != 'https://avibe.bot':
         raise ClaimError('not_bound')
     if binding_health.rejected_at(config) is not None:
         raise ClaimError('binding_rejected')
@@ -300,8 +351,10 @@ def _advance(record, *, open_source=None):
                 cleared = _blank(cfg.remote_access.vibe_cloud)
                 for field, restored in pins.items():
                     setattr(cleared, field, restored)
+                base = copy.deepcopy(cfg)
                 cfg.remote_access.vibe_cloud = cleared
-                cfg.save()
+                with SystemSecretStore().publishing(base, cfg, {item.key: None for item in REMOTE_FIELDS}):
+                    cfg.save()
             journal.retire_version(record.get('connection_file'))
     elif phase == 'artifacts':
         from vibe.browser_channel_identity import _key_path as browser_key_path
@@ -379,7 +432,7 @@ def _cli_snapshot():
     config = local._config()
     cloud = config.remote_access.vibe_cloud
     files = _file_stamps()
-    if not any((cloud.instance_id, cloud.instance_secret, cloud.tunnel_token, cloud.client_id, cloud.session_secret,
+    if not any((cloud.instance_id, cloud.has_any_credential(), cloud.client_id,
                 files['identity_file'], files['pairing_file'])):
         raise ClaimError('not_bound')
     from vibe.binding_recovery import _pair_reason
@@ -506,6 +559,8 @@ def _resume_cloud(record):
     from vibe import binding_unbind
     with config_file_lock():
         cfg = local._config()
+        if resolve_remote_access(cfg)[1].error:
+            return {'state': 'unbinding'}
         _verify_stage(record, cfg)
     _remember_direct_stop(record, remote._stop_direct_lifecycle_before_pairing_discard(cfg))
     if not remote.stop(cfg).get('ok'):
