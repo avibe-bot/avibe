@@ -42,7 +42,8 @@ import { useLatestRef } from './useLatestRef';
 /** How a departing element leaves. */
 export type DepartureKind = 'withdrawn' | 'working';
 
-type Placed = { node: HTMLElement; top: number; left: number; width: number };
+type DotState = { opacity: string; transform: string };
+type Placed = { node: HTMLElement; top: number; left: number; width: number; dotStates?: DotState[] };
 /** What left, where it was; for the working bubble also its body (what follows its head), where it was. */
 type Departure = Placed & { kind: DepartureKind; body: Placed | null };
 
@@ -1199,6 +1200,18 @@ function ghostOf(column: HTMLElement, departure: Placed): HTMLElement {
   const ghost = departure.node.cloneNode(true) as HTMLElement;
   // A copy is nothing the transcript or its scroller may take for an item.
   stripGhostMarks(ghost);
+  if (departure.dotStates?.length) {
+    // Freeze the typing dots at the exact brightness/position they had when leaving
+    // so cloning does not restart their CSS pulse animation from frame 0.
+    const ghostDots = ghost.querySelectorAll<HTMLElement>('.vr-typing-dot');
+    ghostDots.forEach((dot, index) => {
+      const state = departure.dotStates?.[index];
+      if (!state) return;
+      dot.style.animation = 'none';
+      dot.style.opacity = state.opacity;
+      dot.style.transform = state.transform;
+    });
+  }
   Object.assign(ghost.style, {
     position: 'absolute',
     top: `${departure.top}px`,
@@ -1577,12 +1590,29 @@ export function useTranscriptMotion({
   }, [scrollRef, columnRef, pinnedRef, sessionId, reviseLatestEnabled, getPendingLiveRevisions]);
 
   const depart = useCallback((node: HTMLElement, kind: DepartureKind) => {
+    const captureDots = (root: HTMLElement): DotState[] | undefined => {
+      if (kind !== 'working') return undefined;
+      const dots = root.querySelectorAll<HTMLElement>('.vr-typing-dot');
+      if (dots.length === 0) return undefined;
+      return Array.from(dots, (dot) => {
+        const cs = getComputedStyle(dot);
+        return { opacity: cs.opacity, transform: cs.transform };
+      });
+    };
     // The body's offsets are in the same box as the row's (the column) only if nothing between is positioned.
     const [first] = kind === 'working' ? bodyOf(node) : [];
     const body = first && first.offsetParent === node.offsetParent
-      ? { node: first, top: first.offsetTop, left: first.offsetLeft, width: first.offsetWidth }
+      ? { node: first, top: first.offsetTop, left: first.offsetLeft, width: first.offsetWidth, dotStates: captureDots(first) }
       : null;
-    departures.current.push({ node, kind, top: node.offsetTop, left: node.offsetLeft, width: node.offsetWidth, body });
+    departures.current.push({
+      node,
+      kind,
+      top: node.offsetTop,
+      left: node.offsetLeft,
+      width: node.offsetWidth,
+      dotStates: captureDots(node),
+      body,
+    });
   }, []);
 
   const afterCommit = useCallback(

@@ -745,4 +745,64 @@ describe('transcriptMotion clip-path disclosures', () => {
     expect(replacingGlide).toBeDefined();
     expect(Number(replacingGlide!.options.delay ?? 0)).toBe(0);
   });
+
+  it('freezes departing working dots at their live opacity and transform so the ghost does not restart their pulse', () => {
+    function DotsFreezeHarness({ working }: { working: boolean }) {
+      const scrollRef = useRef<HTMLDivElement>(null);
+      const columnRef = useRef<HTMLDivElement>(null);
+      const pinnedRef = useRef(true);
+      const workingRef = useRef<HTMLDivElement>(null);
+      const motion = useTranscriptMotion({
+        scrollRef,
+        columnRef,
+        pinnedRef,
+        sessionId: 's-dots-freeze',
+      });
+      useLayoutEffect(() => {
+        const node = workingRef.current;
+        if (!working || !node) return undefined;
+        return () => motion.depart(node, 'working');
+      }, [working, motion]);
+      useLayoutEffect(() => {
+        const scroller = scrollRef.current;
+        const column = columnRef.current;
+        if (!scroller || !column) return;
+        Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 600 });
+        scroller.getBoundingClientRect = () => rect(0, 600);
+        column.getBoundingClientRect = () => rect(0, 600);
+        motion.afterCommit(() => true, false);
+      });
+      return (
+        <div ref={scrollRef}>
+          <div ref={columnRef}>
+            <BeforeCommit onBefore={motion.capture} />
+            <div data-message-id="m0">Previous</div>
+            {working ? (
+              <div ref={workingRef} {...{ [WORKING_ATTRIBUTE]: '' }}>
+                <div {...{ [HEAD_ATTRIBUTE]: '' }}>Bot</div>
+                <div>
+                  <span className="vr-typing-dot" style={{ opacity: '0.85', transform: 'translateY(-1.5px)' }} />
+                  <span className="vr-typing-dot" style={{ opacity: '0.4', transform: 'translateY(-0.5px)' }} />
+                  <span className="vr-typing-dot" style={{ opacity: '0.25', transform: 'translateY(0px)' }} />
+                </div>
+              </div>
+            ) : null}
+          </div>
+        </div>
+      );
+    }
+
+    const { container, rerender } = render(<DotsFreezeHarness working />);
+    rerender(<DotsFreezeHarness working={false} />);
+
+    const ghostDots = Array.from(container.querySelectorAll<HTMLElement>('.vr-typing-dot'));
+    expect(ghostDots).toHaveLength(3);
+    expect(ghostDots.map((d) => d.style.animation)).toEqual(['none', 'none', 'none']);
+    expect(ghostDots.map((d) => d.style.opacity)).toEqual(['0.85', '0.4', '0.25']);
+    expect(ghostDots.map((d) => d.style.transform)).toEqual([
+      'translateY(-1.5px)',
+      'translateY(-0.5px)',
+      'translateY(0px)',
+    ]);
+  });
 });
