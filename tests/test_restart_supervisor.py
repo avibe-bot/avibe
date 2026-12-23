@@ -514,6 +514,96 @@ def test_restart_releases_recorded_ui_listener_before_replacement(monkeypatch, t
     assert runtime.read_status()["ui_pid"] == new_ui_pid
 
 
+@pytest.fixture
+def desktop_restart(tmp_path, monkeypatch):
+    import psutil
+
+    home = tmp_path / "home"
+    monkeypatch.setenv("AVIBE_HOME", str(home))
+    paths.ensure_data_dirs()
+    root = tmp_path / "runtime" / "tree"
+    name = "vibe.cmd" if os.name == "nt" else "vibe"
+    old = home / "runtime" / "install-generations" / "old" / "uv" / "tools" / "avibe-os" / "bin" / "vibe"
+    stable = tmp_path / "custom bin" / name
+    bundled = root / "bin" / name
+    for executable in (stable, old, bundled):
+        executable.parent.mkdir(parents=True, exist_ok=True)
+        executable.touch(mode=0o755)
+    if os.name == "nt":
+        stable.write_bytes(b"@echo off\r\nrem AVIBE_DESKTOP_TRAMPOLINE_V1\r\n")
+        original = stable.with_suffix(".exe")
+    else:
+        stable.write_bytes(b"#!/bin/sh\n# AVIBE_DESKTOP_TRAMPOLINE_V1\n")
+        original = stable
+    (tmp_path / "desktop-migration.json").write_text(json.dumps({
+        "schema_version": 1, "homes": {str(home.resolve()): {"original_launcher": str(original)}},
+    }), encoding="utf-8")
+    service = {
+        "AVIBE_DESKTOP_MANAGED_RUNTIME": "1", "AVIBE_DESKTOP_RUNTIME_ID": "a" * 64,
+        "AVIBE_DESKTOP_RUNTIME_ROOT": str(root), "AVIBE_DESKTOP_BACKENDS_ROOT": str(tmp_path / "backends"),
+    }
+    monkeypatch.setattr(runtime, "resolve_service_owner_pid", os.getpid)
+    monkeypatch.setattr(psutil.Process, "environ", lambda self: service)
+    monkeypatch.setattr(sys, "argv", [str(old), "restart"])
+    monkeypatch.delenv("VIBE_CURRENT_EXECUTABLE", raising=False)
+    return service, stable, bundled, old
+
+
+@pytest.mark.parametrize("case", ["old", "delayed", "reinstalled", "agent", "bundle", "script", "gone", "unknown"])
+def test_cli_restart_checks_the_selected_launcher_before_scheduling(desktop_restart, case, monkeypatch, capsys):
+    from vibe import cli
+
+    service, stable, bundled, old = desktop_restart
+    selected = old
+    if case == "agent":
+        selected = stable
+        monkeypatch.setenv("VIBE_CURRENT_EXECUTABLE", str(stable))
+    elif case == "bundle":
+        selected = bundled
+        # The trampoline execs python -m vibe with the private bin directory first on PATH.
+        monkeypatch.setattr(sys, "argv", ["__main__.py", "restart"])
+        monkeypatch.setenv("PATH", str(bundled.parent))
+    elif case == "reinstalled":
+        stable.write_bytes(b"not the Desktop trampoline")
+    elif case == "script":
+        service.clear()
+    elif case == "gone":
+        service["AVIBE_DESKTOP_APP_BUNDLE_DIR"] = str(stable.parent / "removed.app")
+    elif case == "unknown":
+        def unreadable(self):
+            raise PermissionError
+
+        monkeypatch.setattr(runtime.psutil.Process, "environ", unreadable)
+    scheduled = []
+    monkeypatch.setattr(restart_supervisor, "schedule_restart", lambda **kw: scheduled.append(kw) or {"job_id": "j"})
+    delay = 30 if case == "delayed" else 0
+    rc = cli._cmd_restart_with_delay(delay)
+    if case in ("old", "delayed", "reinstalled"):
+        assert scheduled == []
+        assert rc == 3
+        retry = bundled if case == "reinstalled" else stable
+        error = capsys.readouterr().err
+        assert "Nothing was restarted." in error and str(retry) in error and " restart." in error
+    else:
+        assert rc == 0
+        assert scheduled == [{"trigger": "cli", "delay_seconds": delay, "vibe_path": str(selected)}]
+
+
+def test_cli_restart_rechecks_the_interpreter_after_desktop_takeover(desktop_restart, monkeypatch):
+    service, stable, _, old = desktop_restart
+    desktop = service.copy()
+    service.clear()
+    monkeypatch.setattr(restart_supervisor.time, "sleep", lambda delay: service.update(desktop))
+    monkeypatch.setattr(sys, "executable", str(old.parent / "python"))
+    monkeypatch.setattr(restart_supervisor, "_start_runtime_environment_prewarm", lambda: None)
+    monkeypatch.setattr(restart_supervisor, "_stop_runtime_for_restart", lambda **kw: pytest.fail("stopped after takeover"))
+    # The stable path now belongs to Desktop, but this job was already running from the old install.
+    rc = restart_supervisor._run_restart_job(job_id="switch", delay_seconds=30, vibe_path=str(stable), trigger="cli")
+    assert rc == 3
+    status = runtime.read_json(runtime.get_restart_status_path())
+    assert status["state"] == "failed" and str(stable) in status["error"]
+
+
 _DESKTOP_IDENTITY = (
     "AVIBE_DESKTOP_RUNTIME_ID",
     "AVIBE_DESKTOP_MANAGED_RUNTIME",

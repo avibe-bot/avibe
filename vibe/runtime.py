@@ -4528,22 +4528,24 @@ def _desktop_app_still_installed(env: Mapping[str, str]) -> bool:
     return checked_any
 
 
-def _process_is_desktop_managed(pid: int, *, require_managed_flag: bool = False) -> bool | None:
+def desktop_manages_environment(proc_env: Mapping[str, str], *, require_managed_flag: bool = False) -> bool:
     from vibe.desktop_runtime import desktop_runtime_id
     from vibe.upgrade import is_desktop_managed_runtime
 
+    has_provenance = is_desktop_managed_runtime(proc_env) or (
+        not require_managed_flag and desktop_runtime_id(proc_env) is not None
+    )
+    return has_provenance and _desktop_app_still_installed(proc_env)
+
+
+def _process_is_desktop_managed(pid: int, *, require_managed_flag: bool = False) -> bool | None:
     try:
         proc_env = psutil.Process(pid).environ()
     except psutil.NoSuchProcess:
         return False
     except (psutil.Error, OSError):
         return None
-    has_provenance = is_desktop_managed_runtime(proc_env) or (
-        not require_managed_flag and desktop_runtime_id(proc_env) is not None
-    )
-    if not has_provenance:
-        return False
-    return _desktop_app_still_installed(proc_env)
+    return desktop_manages_environment(proc_env, require_managed_flag=require_managed_flag)
 
 
 def refuse_desktop_managed_process(pid: int, part: str, *, require_managed_flag: bool = False) -> None:

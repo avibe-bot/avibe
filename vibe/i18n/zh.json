@@ -1409,7 +1409,8 @@
     "apiUpgrade": "此 Runtime 由 Avibe 桌面应用管理。",
     "backendUpgrade": "此 Codex 后端属于旧版 Avibe 桌面 Runtime，无法原地更新。请重新打开当前桌面应用，将其安装为私有后端。",
     "stopRefused": "这个 Avibe 由桌面应用管理。请从菜单栏的 Avibe 图标停止。没有改动任何内容。",
-    "stopRefusedWindows": "这个 Avibe 由桌面应用管理。请从系统托盘的 Avibe 图标停止。没有改动任何内容。"
+    "stopRefusedWindows": "这个 Avibe 由桌面应用管理。请从系统托盘的 Avibe 图标停止。没有改动任何内容。",
+    "restartRefused": "未执行重启。这个 Avibe 由 Avibe Desktop 管理，而当前命令属于旧版安装。请改用 {path} restart。"
   },
   "cliHealth": {
     "versionMismatch": "预期安装 OpenCode {expected}，但所选路径实际返回 {actual}。请检查路径后重试。",

@@ -7,6 +7,7 @@ import math
 import os
 import platform
 import re
+import shlex
 import subprocess
 import sys
 import threading
@@ -388,6 +389,51 @@ def _replaced_runtime_environ() -> Mapping[str, str] | None:
     return None
 
 
+def _desktop_trampoline(path: Path) -> bool:
+    # The two wrappers rendered by desktop/runtime-host/src/trampoline.rs.
+    with contextlib.suppress(OSError):
+        if path.is_file() and os.access(path, os.X_OK):
+            with path.open("rb") as script:
+                lines = script.read(128).splitlines()
+            return len(lines) > 1 and lines[1] in (b"# AVIBE_DESKTOP_TRAMPOLINE_V1", b"rem AVIBE_DESKTOP_TRAMPOLINE_V1")
+    return False
+
+
+def _desktop_launcher(source: Mapping[str, str]) -> Path:
+    # Desktop records the pre-takeover launcher per physical home, even off PATH.
+    with contextlib.suppress(KeyError, TypeError, ValueError, OSError):
+        state = runtime.read_json(Path(source[DESKTOP_BACKENDS_ROOT_ENV]).parent / "desktop-migration.json")
+        record = state["homes"][str(paths.physical_home(paths.get_vibe_remote_dir()))]
+        launcher = Path(record["original_launcher"])
+        if sys.platform == "win32":
+            launcher = launcher.with_suffix(".cmd")
+        if launcher.is_absolute() and _desktop_trampoline(launcher):
+            return launcher
+    return Path(source[DESKTOP_RUNTIME_ROOT_ENV]) / "bin" / ("vibe.cmd" if sys.platform == "win32" else "vibe")
+
+
+def desktop_restart_refusal(launcher: str | None = None) -> str | None:
+    """Check the selected CLI launcher; in the job only its actual interpreter counts."""
+    from vibe.i18n import t
+
+    try:
+        pid = runtime.resolve_service_owner_pid()
+        if not pid:
+            return None
+        source = psutil.Process(pid).environ()
+        if not runtime.desktop_manages_environment(source) or not source.get(DESKTOP_RUNTIME_ROOT_ENV):
+            return None
+        if is_private_desktop_runtime_path(launcher or sys.executable, source):
+            return None
+        if launcher and _desktop_trampoline(Path(launcher)):
+            return None
+    except (psutil.Error, OSError, RuntimeError):
+        return None
+    path = str(_desktop_launcher(source))
+    command = "& '" + path.replace("'", "''") + "'" if sys.platform == "win32" else shlex.quote(path)
+    return t("desktopRuntime.restartRefused", "en", path=command)
+
+
 def _carry_desktop_identity() -> str:
     """Give the successor the replaced Runtime's desktop identity when it runs the same bundle.
 
@@ -696,6 +742,8 @@ def _run_restart_job(
         refusal = runtime.desktop_provenance_refusal(include_ui=restart_ui, runtime_ids=provenance)
         if refusal is not None:
             return fail(f"restart refused: {refusal}", 3, started_at=restart_started_at)
+        if trigger == "cli" and (message := desktop_restart_refusal()):
+            return fail(message, 3, started_at=restart_started_at)
         write(f"relaunching {_carry_desktop_identity()}")
         env_prewarm = _start_runtime_environment_prewarm()
         if env_prewarm is not None:
