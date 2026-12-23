@@ -11,6 +11,7 @@ from core import mail
 from core.bots import bot_session_id, list_visible_bots_in
 from core.mail_pins import Binding, PinChange
 from storage.models import mail_changes as changes, mail_held as held, mail_outbox as outbox
+from vibe import mail_identity
 
 UPDATED = "mail.checks.updated"
 
@@ -61,17 +62,23 @@ class Result:
 def cards(conn: Connection, binding: Binding, instance_id: str | None = None) -> list[Card]:
     scope = asdict(binding)
     now = mail._now().isoformat()
+    query = select(changes).filter_by(**scope).where(changes.c.placed_at.is_not(None))
+    if instance_id is not None:
+        query = query.filter_by(instance_id=instance_id)
+    # No private file read for an empty list or for historical answers.
+    pending = query.with_only_columns(changes.c.instance_id).where(changes.c.state == "pending").limit(1)
     incoming = select(func.count()).select_from(held).filter_by(**scope).where(
         held.c.sender_id == changes.c.instance_id, (held.c.state == "pending") | (held.c.expires_at > now),
-    ).scalar_subquery()
+    )
+    if conn.scalar(pending) is not None:
+        recipients = mail_identity.held_recipient_ids(binding.backend_origin, binding.local_instance_id)
+        if recipients:
+            incoming = incoming.where(held.c.recipient_key_id.in_(recipients))
     outgoing = select(func.count()).select_from(outbox).filter_by(**scope, state="held").where(
         outbox.c.target_id == changes.c.instance_id,
     ).scalar_subquery()
     # Historical records need neither count. Dropped and already-ready rows never enter a count.
-    query = select(changes).filter_by(**scope).where(changes.c.placed_at.is_not(None))
-    if instance_id is not None:
-        query = query.filter_by(instance_id=instance_id)
-    total = case((changes.c.state == "pending", incoming + outgoing), else_=changes.c.letters)
+    total = case((changes.c.state == "pending", incoming.scalar_subquery() + outgoing), else_=changes.c.letters)
     rows = conn.execute(query.add_columns(total.label("total")).order_by(changes.c.placed_at.desc())).all()
     if not rows:
         return []

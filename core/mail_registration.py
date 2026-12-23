@@ -206,9 +206,16 @@ class Registration:
     def _install(self):
         # Dispatch was fenced and drained before PUT. Older versions can also
         # leave two slots without a decision; protect any approvals there too.
-        if (not self.decision or not self.decision.working or self.decision.pairing != self.lane.pairing
-                or self.revision not in (self.decision.revision, self.decision.after)):
-            self._save(Decision("drain", self.lane.pairing, self.revision, self.remote, "named"))
+        job = self.decision
+        # A named first pair is ordinary registration. Only an exact owner
+        # receipt can carry cleanup authority across a crash or re-pairing.
+        chosen = job and job.seen and job.installed == self._installed_digest(self.candidate)
+        if not self.current and not chosen:
+            self._save(Decision("drain", self.lane.pairing, self.revision, self.remote, "empty"))
+        elif (not job or not job.working or job.pairing != self.lane.pairing
+              or self.revision not in (job.revision, job.after) or job.phase == "asked"):
+            self._save(Decision("drain", self.lane.pairing, self.revision, self.remote, "named",
+                                seen=job.seen if chosen else None, installed=job.installed if chosen else ""))
         if self.current:
             with self.lane.engine.connect() as conn:
                 approved = conn.scalar(select(held.c.sequence).filter_by(**asdict(self.lane.binding), state="ready",
@@ -225,7 +232,8 @@ class Registration:
         return hashlib.sha256(identity._encode(self.scope, slot, None)).hexdigest()
 
     def _installed(self):
-        self._reconcile_holds()
+        if self.decision.cause != "empty":
+            self._reconcile_holds()
         self._finish()
 
     def _reconcile_holds(self):

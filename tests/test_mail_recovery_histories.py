@@ -12,7 +12,9 @@ import sqlite3
 from contextlib import closing
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select
+from sqlalchemy.engine import Engine
+from sqlalchemy.exc import OperationalError
 
 from config.v2_config import V2Config
 from core import mail_state
@@ -173,14 +175,57 @@ _WRITES = [(Registration, "_save", i) for i in range(1, 6)] + [
 ]
 
 
-@pytest.mark.parametrize("seed", range(2 * len(_WRITES) + 2))
+@pytest.mark.parametrize("operation,nth", [("COMMIT", 1), ("COMMIT", 3), ("COMMIT", 5),
+                                           ("DELETE FROM mail_held", 1), ("INSERT INTO mail_letters", 2)])
+async def test_one_sql_failure_during_replacement_never_loses_an_approval(homes, owner, operation, nth):
+    # Sample the full SQL sweep at transactions and both letter boundaries.
+    # A process cut after a successful operation cannot exercise a rollback.
+    store = _hold_after_rotation(homes)
+    assert homes.send().outcome == Outcome.ACCEPTED
+    homes.tick("Two")
+    assert _approve(homes, store) == 2
+    _backup_and_change_directory(homes)
+    await _ask(owner)
+    count = 0
+
+    def fail(sql):
+        nonlocal count
+        if sql.startswith(operation):
+            count += 1
+            if count == nth:
+                raise OperationalError(operation, None, sqlite3.OperationalError("disk I/O error"))
+
+    def statement(conn, cursor, sql, params, context, many):
+        fail(sql)
+
+    def commit(conn):
+        fail("COMMIT")
+
+    event.listen(Engine, "before_cursor_execute", statement)
+    event.listen(Engine, "commit", commit)
+    try:
+        homes.tick("Two", restart=True)
+    finally:
+        event.remove(Engine, "before_cursor_execute", statement)
+        event.remove(Engine, "commit", commit)
+    assert count >= nth
+    assert len(homes.received()) + len(store.ready_holds()) == 3
+    for delay in (130, 130, 130, 700, 1000):
+        homes.relay.advance(delay)
+        if homes.tick("Two", restart=True) == State.READY:
+            break
+    assert len(homes.received()) == 3 and not _held(homes)
+    assert (await owner())[0]["line"] is None and not identity.read_snapshot().candidate
+
+
+@pytest.mark.parametrize("seed", range(2 * len(_WRITES) + 4))
 async def test_recovery_converges_across_generated_histories(homes, owner, monkeypatch, seed):
     rng = random.Random(10831 + seed)
     store = _hold_after_rotation(homes)
     keys = homes.relay.keys
     shape = ("older", "whole", "missing", "damaged", "foreign")[seed % 5]
     if seed >= 2 * len(_WRITES):
-        shape = "stranded"
+        shape = "stranded" if seed < 2 * len(_WRITES) + 2 else "first-pair"
     approved = bool(seed % 2)
     count = 0
     if approved:
@@ -205,11 +250,19 @@ async def test_recovery_converges_across_generated_histories(homes, owner, monke
             path.unlink()
         name = "Third"
         _pair(homes, name)
+    elif shape == "first-pair":
+        # A predecessor published a first pair despite holds in an older DB.
+        # Its answer was lost before the file was promoted. Nobody consented.
+        path.unlink()
+        homes.relay.retire(name)
+        pair = identity.create_candidate()
+        relay = Relay(("https://backend.test", name, homes.relay.devices[name]), lambda: None)
+        relay.put(homes.relay.state[name], pair.candidate, identity.attest_snapshot(pair))
     elif shape == "missing":
         path.unlink()
     elif shape == "damaged":
         path.write_bytes(b"not a slot")
-    if name in keys and rng.randrange(2):
+    if shape != "first-pair" and name in keys and rng.randrange(2):
         homes.relay.retire(name)
     readable = approved and shape in ("older", "whole")
     enabled = True
@@ -238,7 +291,7 @@ async def test_recovery_converges_across_generated_histories(homes, owner, monke
             old = remaining[letter]
             expired = old.state == "aging" and old.expires_at <= homes.relay.now.isoformat()
             assert decision or letter in confirmed or expired or (approved and old.state == "ready"), history
-        if shape == "stranded":
+        if shape in ("stranded", "first-pair"):
             assert current == initial, history
         remaining = current
         view, status = await owner()
@@ -320,6 +373,8 @@ async def test_recovery_converges_across_generated_histories(homes, owner, monke
         for binding, key in conn.execute(select(models.mail_held.c.local_instance_id, models.mail_held.c.recipient_key_id)):
             if shape == "stranded":
                 assert binding == "Two" and name == "Third", history
+            elif shape == "first-pair":
+                assert binding == name and key != saved.current.key_id, history
             else:
                 assert (binding, key) == (name, saved.current.key_id), history
     if readable:

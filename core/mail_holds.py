@@ -15,6 +15,7 @@ from core.mail_pins import Binding, Peer, PinChange, _install, ask, blocked, sna
 from storage.models import (
     mail_changes as changes, mail_decisions as decisions, mail_held as held, mail_outbox as outbox, mail_pins as pins,
 )
+from vibe import mail_identity
 from vibe.authorization import AuthorizationContext, current_invocation_authority, require_room_owner
 
 MAX_HELD = 100
@@ -71,9 +72,17 @@ def keep(conn: Connection, change: PinChange, recipient_key_id: str, letter_id: 
 def mark_ready(conn: Connection, binding: Binding, peer: Peer, now: datetime) -> int:
     """The same keys can regain trust by ordinary delivery after a block was lifted offline."""
     # At most 100. Never revive expired work, or revoke an earlier approval.
-    rows = select(held.c.sequence, held.c.change_json).filter_by(**asdict(binding), sender_id=peer.instance_id).where(
+    query = select(held.c.sequence, held.c.change_json, held.c.recipient_key_id).filter_by(
+        **asdict(binding), sender_id=peer.instance_id).where(
         (held.c.state == "pending") | (held.c.expires_at > now.isoformat()))
-    matching = [r.sequence for r in conn.execute(rows) if PinChange.decode(r.change_json).current.keys() == peer.keys()]
+    rows = conn.execute(query).all()
+    if not rows:
+        return 0
+    # Apply the same check to a later ordinary delivery. It must not remove
+    # the deadline of a letter still sealed to an absent local key.
+    recipients = mail_identity.held_recipient_ids(binding.backend_origin, binding.local_instance_id)
+    matching = [r.sequence for r in rows if (not recipients or r.recipient_key_id in recipients)
+                and PinChange.decode(r.change_json).current.keys() == peer.keys()]
     if matching:
         conn.execute(held.update().where(held.c.sequence.in_(matching)).values(state="ready", expires_at=None))
     return len(matching)
