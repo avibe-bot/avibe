@@ -23,6 +23,26 @@ import { forgetSessionUnacknowledgedSends } from '../../lib/unacknowledgedSends'
 // 2. Hold-to-talk "Edit" lands words in draft; v3 lands; Send posts v3 (typed, no input:'voice').
 // 3. Switch off: hold-to-talk and typed sends post exact today bodies without held_revision.
 
+vi.hoisted(() => {
+  Range.prototype.getBoundingClientRect = () => new DOMRect();
+  Range.prototype.getClientRects = () => [] as unknown as DOMRectList;
+  Object.defineProperty(window, 'matchMedia', {
+    configurable: true,
+    value: () => ({
+      matches: false,
+      media: '',
+      onchange: null,
+      addListener() {},
+      removeListener() {},
+      addEventListener() {},
+      removeEventListener() {},
+      dispatchEvent() {
+        return false;
+      },
+    }),
+  });
+});
+
 const mocks = vi.hoisted(() => ({
   api: {
     cancelSession: vi.fn(),
