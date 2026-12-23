@@ -1,6 +1,6 @@
 import type { TFunction } from 'i18next';
 import type { TranslationKey } from '@/i18n/types';
-import { lazy, memo, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { lazy, memo, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   AlertTriangle,
@@ -49,6 +49,8 @@ import {
   type ActivityRow,
   type ActivityStatus,
   type FileOp,
+  type LiveActivitySnapshot,
+  type LiveActivityStore,
   type ParsedToolCall,
   type ToolIconKind,
 } from '../../lib/agentActivity';
@@ -385,27 +387,31 @@ type RowsVariant = 'compact-live' | 'panel';
 // only the trailing 12 visible rows always fills well past the 110px fade cap
 // without mounting 100+ clipped tool/narration rows in the DOM during long turns.
 const COMPACT_VISIBLE_ROWS_LIMIT = 12;
+// Expanded panels (40vh–60vh scrollers) bound initial DOM to the trailing 80
+// visible rows so very long turns stay responsive; scrolling up in the running
+// card progressively reveals older rows in 80-row chunks.
+const PANEL_VISIBLE_ROWS_LIMIT = 80;
 
 const ActivityRows = memo(function ActivityRows({
   rows,
   showToolCalls,
   variant,
+  maxRows,
 }: {
   rows: ActivityRow[];
   showToolCalls: boolean;
   variant: RowsVariant;
+  maxRows?: number;
 }) {
   const { t } = useTranslation();
   const { visible, hiddenTools } = useMemo(
     () => filterActivityRows(rows, showToolCalls),
     [rows, showToolCalls],
   );
+  const limit = maxRows ?? (variant === 'compact-live' ? COMPACT_VISIBLE_ROWS_LIMIT : PANEL_VISIBLE_ROWS_LIMIT);
   const rendered = useMemo(
-    () =>
-      variant === 'compact-live' && visible.length > COMPACT_VISIBLE_ROWS_LIMIT
-        ? visible.slice(-COMPACT_VISIBLE_ROWS_LIMIT)
-        : visible,
-    [variant, visible],
+    () => (visible.length > limit ? visible.slice(-limit) : visible),
+    [limit, visible],
   );
 
   if (visible.length === 0) {
@@ -478,9 +484,15 @@ function DisableActivityButton({ onClick }: { onClick: () => void }) {
   );
 }
 
+const EMPTY_ACTIVITY_ROWS: ActivityRow[] = [];
+const NOOP_LIVE_SUBSCRIBE = () => () => {};
+const EMPTY_LIVE_SNAPSHOT_FALLBACK: LiveActivitySnapshot = { rows: EMPTY_ACTIVITY_ROWS, startedAt: null };
+const GET_EMPTY_LIVE_SNAPSHOT = () => EMPTY_LIVE_SNAPSHOT_FALLBACK;
+
 export const ActivityCard = memo(function ActivityCard({
-  rows,
-  startedAtMs,
+  liveStore,
+  rows: rowsProp,
+  startedAtMs: startedAtMsProp = null,
   expanded,
   onToggleExpanded,
   showToolCalls,
@@ -489,8 +501,9 @@ export const ActivityCard = memo(function ActivityCard({
   statusLabel,
   onDepart,
 }: {
-  rows: ActivityRow[];
-  startedAtMs: number | null;
+  liveStore?: LiveActivityStore;
+  rows?: ActivityRow[];
+  startedAtMs?: number | null;
   expanded: boolean;
   onToggleExpanded: () => void;
   showToolCalls: boolean;
@@ -501,8 +514,24 @@ export const ActivityCard = memo(function ActivityCard({
   onDepart?: (node: HTMLElement, kind: DepartureKind) => void;
 }) {
   const { t } = useTranslation();
+  const storeSnapshot = useSyncExternalStore(
+    liveStore ? liveStore.subscribe : NOOP_LIVE_SUBSCRIBE,
+    liveStore ? liveStore.getSnapshot : GET_EMPTY_LIVE_SNAPSHOT,
+    liveStore ? liveStore.getSnapshot : GET_EMPTY_LIVE_SNAPSHOT,
+  );
+  const rows = liveStore ? storeSnapshot.rows : (rowsProp ?? EMPTY_ACTIVITY_ROWS);
+  const startedAtMs = liveStore ? storeSnapshot.startedAt : startedAtMsProp;
   // The full view while it is open, and for the moment it takes to leave once closed.
   const full = useDisclosure(expanded);
+  const [panelLimit, setPanelLimit] = useState(PANEL_VISIBLE_ROWS_LIMIT);
+  const [prevExpanded, setPrevExpanded] = useState(expanded);
+  if (prevExpanded !== expanded) {
+    setPrevExpanded(expanded);
+    if (!expanded && panelLimit !== PANEL_VISIBLE_ROWS_LIMIT) {
+      setPanelLimit(PANEL_VISIBLE_ROWS_LIMIT);
+    }
+  }
+  const prependRestoreRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
   // The turn at work, at the transcript's tail: it enters as the working bubble
   // gives way to it, and fades as what settles the turn comes in.
   const rootRef = useRef<HTMLDivElement>(null);
@@ -513,6 +542,14 @@ export const ActivityCard = memo(function ActivityCard({
   }, [onDepart]);
   const scrollRef = useRef<HTMLDivElement>(null);
   const [following, setFollowing] = useState(true);
+  useLayoutEffect(() => {
+    const pending = prependRestoreRef.current;
+    const el = scrollRef.current;
+    if (!pending || !el) return;
+    prependRestoreRef.current = null;
+    const delta = el.scrollHeight - pending.scrollHeight;
+    if (delta > 0) el.scrollTop = pending.scrollTop + delta;
+  }, [panelLimit]);
   // Compact body clipped at its cap → apply the top alpha fade mask so older rows
   // fade smoothly at the top edge. Below the cap (or fitting without clipping) the
   // body stays unmasked and exactly content-tall.
@@ -601,10 +638,14 @@ export const ActivityCard = memo(function ActivityCard({
                 const el = scrollRef.current;
                 if (!el) return;
                 setFollowing(el.scrollHeight - el.scrollTop - el.clientHeight < 40);
+                if (el.scrollTop < 120 && panelLimit < rows.length) {
+                  prependRestoreRef.current = { scrollHeight: el.scrollHeight, scrollTop: el.scrollTop };
+                  setPanelLimit((prev) => prev + PANEL_VISIBLE_ROWS_LIMIT);
+                }
               }}
               className="max-h-[40vh] overflow-y-auto px-1.5 py-1.5 [overflow-anchor:none]"
             >
-              <ActivityRows rows={rows} showToolCalls={showToolCalls} variant="panel" />
+              <ActivityRows rows={rows} showToolCalls={showToolCalls} variant="panel" maxRows={panelLimit} />
             </div>
             {!following && (
               <button

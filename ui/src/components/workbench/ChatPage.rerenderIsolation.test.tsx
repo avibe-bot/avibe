@@ -24,12 +24,15 @@ import { useWorkbenchProjectsTree, type WorkbenchProjectsTree } from '../../cont
 import { WorkbenchProjectsProvider } from '../../context/WorkbenchProjectsProvider';
 import { DEFAULT_NOTIFICATION_PREFERENCES } from '../../lib/notificationPreferences';
 import { clearLocalSnapshots, setLocalSnapshotPrincipal } from '../../lib/localSnapshots';
+import type { TurnActivityGroupWire } from '../../lib/agentActivity';
 
 const renderCounts = vi.hoisted(() => ({
   headerBar: 0,
   activityStrip: 0,
   queueStrip: 0,
   pendingSendLine: 0,
+  transcript: 0,
+  activityChipsById: {} as Record<string, number>,
 }));
 
 const apiEventSubscribers = vi.hoisted(() => new Set<WorkbenchEventHandlers>());
@@ -112,6 +115,47 @@ vi.mock('./ChatQueueAndActivity', async (importOriginal) => {
     PendingSendLine: instrumentMemoComponent('PendingSendLine', actual.PendingSendLine, () => {
       renderCounts.pendingSendLine += 1;
     }),
+  };
+});
+
+vi.mock('./ChatTranscript', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./ChatTranscript')>();
+  return {
+    ...actual,
+    Transcript: instrumentMemoComponent('Transcript', actual.Transcript, () => {
+      renderCounts.transcript += 1;
+    }),
+  };
+});
+
+vi.mock('./AgentActivityGroup', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./AgentActivityGroup')>();
+  const maybeMemo = actual.ActivityChip as unknown as {
+    $$typeof?: symbol;
+    type?: React.ComponentType<React.ComponentProps<typeof actual.ActivityChip>>;
+    compare?: ((
+      prev: Readonly<React.ComponentProps<typeof actual.ActivityChip>>,
+      next: Readonly<React.ComponentProps<typeof actual.ActivityChip>>,
+    ) => boolean) | null;
+  };
+  const InnerChip = maybeMemo?.$$typeof === Symbol.for('react.memo') && typeof maybeMemo.type === 'function'
+    ? maybeMemo.type
+    : actual.ActivityChip;
+  const TrackedChip = (props: React.ComponentProps<typeof actual.ActivityChip>) =>
+    React.createElement(
+      Profiler,
+      {
+        id: `ActivityChip:${props.group.id}`,
+        onRender: () => {
+          renderCounts.activityChipsById[props.group.id] =
+            (renderCounts.activityChipsById[props.group.id] ?? 0) + 1;
+        },
+      },
+      React.createElement(InnerChip, props),
+    );
+  return {
+    ...actual,
+    ActivityChip: React.memo(TrackedChip, maybeMemo?.compare ?? undefined),
   };
 });
 
@@ -336,6 +380,8 @@ describe('ChatPage cross-session & streaming re-render isolation', () => {
     renderCounts.activityStrip = 0;
     renderCounts.queueStrip = 0;
     renderCounts.pendingSendLine = 0;
+    renderCounts.transcript = 0;
+    renderCounts.activityChipsById = {};
     apiEventSubscribers.clear();
     setLocalSnapshotPrincipal('local');
 
@@ -603,5 +649,139 @@ describe('ChatPage cross-session & streaming re-render isolation', () => {
       });
     });
     await waitFor(() => expect(screen.getByText('Authoritative live row')).toBeTruthy());
+  });
+
+  it('isolates live ActivityCard ticks from ChatPage/Transcript commits and keeps sibling ActivityChip memos stable across toggles', async () => {
+    const groupA: TurnActivityGroupWire = {
+      id: 'grp-a',
+      anchor_message_id: 'm1',
+      anchor_position: 'before',
+      open: false,
+      status: 'done',
+      steps: 2,
+      duration_ms: 1200,
+    };
+    const groupB: TurnActivityGroupWire = {
+      id: 'grp-b',
+      anchor_message_id: 'm3',
+      anchor_position: 'before',
+      open: false,
+      status: 'done',
+      steps: 3,
+      duration_ms: 2400,
+    };
+    mocks.api.getSessionBootstrap.mockResolvedValue({
+      session: makeSession('ses_active'),
+      capabilities: { can_chat: true },
+      agents: [],
+      default_agent_name: null,
+      config: { ui: { show_agent_activity: true } },
+      messages: [
+        makeMessage('ses_active', 'm0', 'First question', 0),
+        makeMessage('ses_active', 'm1', 'First reply', 1),
+        makeMessage('ses_active', 'm2', 'Second question', 2),
+        makeMessage('ses_active', 'm3', 'Second reply', 3),
+      ],
+      next_before_id: null,
+      turn_state: idleTurnState,
+      queued: [],
+      draft: { text: '' },
+    });
+    mocks.api.getSessionActivity.mockResolvedValue({ groups: [groupA, groupB] });
+    mocks.api.getSessionActivityGroup.mockResolvedValue({
+      ...groupA,
+      rows: [
+        {
+          id: 'detail-a-1',
+          kind: 'assistant',
+          text: 'Chip A step detail',
+          created_at: '2026-12-11T00:00:01Z',
+        },
+      ],
+    });
+
+    let chatPageCommits = 0;
+    render(
+      <UnsavedChangesContext.Provider value={unsavedChangesValue}>
+        <ToastContext.Provider value={toastValue}>
+          <NotificationPreferencesContext.Provider value={notifPrefsValue}>
+            <BotRosterContext.Provider value={botRosterValue}>
+              <WorkbenchInboxProvider>
+                <WorkbenchProjectsProvider>
+                  <MemoryRouter initialEntries={['/chat/ses_active']}>
+                    <Routes>
+                      <Route
+                        path="/chat/:sessionId"
+                        element={
+                          <Profiler
+                            id="ChatPage"
+                            onRender={() => {
+                              chatPageCommits += 1;
+                            }}
+                          >
+                            <ChatPage />
+                          </Profiler>
+                        }
+                      />
+                    </Routes>
+                  </MemoryRouter>
+                </WorkbenchProjectsProvider>
+              </WorkbenchInboxProvider>
+            </BotRosterContext.Provider>
+          </NotificationPreferencesContext.Provider>
+        </ToastContext.Provider>
+      </UnsavedChangesContext.Provider>,
+    );
+
+    await waitFor(() => expect(screen.getAllByRole('button', { name: /chat\.agentActivity\.label/ })).toHaveLength(2));
+    await settle();
+
+    // 1. Expanding & lazy-loading chip A must keep sibling chip B at 0 extra renders
+    //    because toggleActivityGroup and loadActivityDetail stay referentially stable.
+    const chipBRendersBefore = renderCounts.activityChipsById['grp-b'] ?? 0;
+    expect(chipBRendersBefore).toBeGreaterThan(0);
+
+    const chips = screen.getAllByRole('button', { name: /chat\.agentActivity\.label/ });
+    fireEvent.click(chips[0]);
+    await waitFor(() => expect(screen.getByText('Chip A step detail')).toBeTruthy());
+    await settle();
+    expect(renderCounts.activityChipsById['grp-b']).toBe(chipBRendersBefore);
+
+    // 2. Live activity rows after ActivityCard mounts must cause 0 ChatPage and
+    //    0 Transcript commits while updating ActivityCard live via its store.
+    act(() => {
+      for (const h of apiEventSubscribers) {
+        h.onTurnStart?.({ session_id: 'ses_active' });
+        h.onMessageNew?.({
+          ...makeMessage('ses_active', 'live-act-1', 'Live step 1', 10),
+          author: 'agent',
+          type: 'assistant',
+          source: 'agent',
+        });
+      }
+    });
+    await waitFor(() => expect(screen.getByText('Live step 1')).toBeTruthy());
+    await settle();
+
+    const chatCommitsWithCard = chatPageCommits;
+    const transcriptCommitsWithCard = renderCounts.transcript;
+
+    for (let i = 2; i <= 6; i += 1) {
+      act(() => {
+        for (const h of apiEventSubscribers) {
+          h.onMessageNew?.({
+            ...makeMessage('ses_active', `live-act-${i}`, `Live step ${i}`, 10 + i),
+            author: 'agent',
+            type: 'assistant',
+            source: 'agent',
+          });
+        }
+      });
+    }
+    await settle();
+
+    expect(screen.getByText('Live step 6')).toBeTruthy();
+    expect(chatPageCommits).toBe(chatCommitsWithCard);
+    expect(renderCounts.transcript).toBe(transcriptCommitsWithCard);
   });
 });

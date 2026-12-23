@@ -22,9 +22,15 @@ export function createShowPagesApi(transport: ApiTransport) {
     getShowPages: () => getJson('/api/show-pages'),
     getShowPageAccess: (sessionId: string): Promise<ShowPageAccess> =>
       readShowPageJson<ShowPageAccess>(`/api/show-pages/${encodeURIComponent(sessionId)}/access`),
-    probeShowPageAccess: async (sessionId: string): Promise<ShowPageAccessProbe> => {
+    probeShowPageAccess: async (
+      sessionId: string,
+      options?: { signal?: AbortSignal },
+    ): Promise<ShowPageAccessProbe> => {
       try {
-        const response = await apiFetch(`/api/show-pages/${encodeURIComponent(sessionId)}/access`);
+        const response = await apiFetch(
+          `/api/show-pages/${encodeURIComponent(sessionId)}/access`,
+          options?.signal ? { signal: options.signal } : undefined,
+        );
         let payload: unknown;
         try {
           payload = await response.json();

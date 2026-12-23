@@ -2841,8 +2841,9 @@ describe('ChatPage transcript hydration', () => {
       });
       act(() => mocks.events?.onTurnEnd({ session_id: 'session-new' }));
       await flushPromises();
-      // onTurnEnd triggers direct scheduleActivityRefresh + reconcile -> 2 coalesced reads (2 -> 4).
-      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(4);
+      // onTurnEnd calls scheduleActivityRefresh once and passes skipActivityRefresh
+      // to reconcile, so it triggers 1 activity read (2 -> 3), not 2.
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(3);
 
       await act(async () => {
         pendingCancel.resolve({ ok: false, code: 'not_in_flight' });
@@ -2851,7 +2852,7 @@ describe('ChatPage transcript hydration', () => {
         await Promise.resolve();
       });
       await flushPromises();
-      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(5);
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(4);
 
       // Steady idle ticks after terminate settle do not re-fetch.
       for (let tick = 0; tick < 2; tick += 1) {
@@ -2861,7 +2862,30 @@ describe('ChatPage transcript hydration', () => {
           await Promise.resolve();
         });
       }
-      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(5);
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(4);
+    });
+
+    it('issues only one getSessionActivity refresh on turn.end even after reconcile settles', async () => {
+      await mountIdleWithActivity(runningWithBackground);
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(1);
+
+      const reconcileMessages = deferred<{ messages: never[] }>();
+      mocks.api.listSessionMessages.mockReturnValueOnce(reconcileMessages.promise);
+      mocks.api.getTurnState.mockResolvedValue(idleWithBackground);
+
+      act(() => mocks.events?.onTurnEnd({ session_id: 'session-new' }));
+      await flushPromises();
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(2);
+
+      // Settling reconcile's tail message read after onTurnEnd's direct activity
+      // refresh completes must NOT fire a duplicate second getSessionActivity read.
+      await act(async () => {
+        reconcileMessages.resolve({ messages: [] });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await flushPromises();
+      expect(mocks.api.getSessionActivity).toHaveBeenCalledTimes(2);
     });
 
     it('does not cache a failed idle summary read, so a later steady idle tick still recovers', async () => {

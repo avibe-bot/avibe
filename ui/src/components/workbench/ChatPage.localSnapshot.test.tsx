@@ -1548,10 +1548,53 @@ describe('ChatPage history this device saved', () => {
       });
       expect(mocks.api.ensureShowPage).not.toHaveBeenCalled();
       if (instanceCanChat) {
-        expect(mocks.shareControlCanReadDetail).toContain(false);
+        await waitFor(() => expect(mocks.shareControlCanReadDetail).toContain(false));
       } else {
         expect(screen.queryByTestId('show-page-share')).toBeNull();
       }
+    });
+
+    it('skips /show-pages/:id/access on writable session switches in Chat mode and aborts in-flight probes on rapid switch', async () => {
+      mocks.capabilities.can_chat = true;
+      mocks.capabilities.can_use_show_pages = true;
+      mocks.api.getSessionBootstrap.mockImplementation((id: string) =>
+        Promise.resolve(
+          bootstrap([message(`m-${id}`, `hello ${id}`, { session_id: id })], {
+            session: { id },
+          }),
+        ),
+      );
+      mocks.api.probeShowPageAccess.mockResolvedValue({ status: 'denied', access: null });
+
+      mount();
+      await screen.findByText(`hello ${SESSION}`);
+      await act(async () => {});
+      expect(mocks.api.probeShowPageAccess).not.toHaveBeenCalled();
+
+      // Switching sessions while remaining in Chat mode still issues zero /access probes.
+      fireEvent.click(screen.getByRole('button', { name: 'switch chat' }));
+      await screen.findByText('hello ses_other');
+      await act(async () => {});
+      expect(mocks.api.probeShowPageAccess).not.toHaveBeenCalled();
+
+      // Viewers (can_chat: false) DO probe immediately and abort in-flight probes on rapid switch.
+      cleanup();
+      mocks.capabilities.can_chat = false;
+      const signals: AbortSignal[] = [];
+      mocks.api.probeShowPageAccess.mockImplementation((_id: string, opts?: { signal?: AbortSignal }) => {
+        if (opts?.signal) signals.push(opts.signal);
+        return new Promise(() => {});
+      });
+
+      mount();
+      await waitFor(() => expect(mocks.api.probeShowPageAccess).toHaveBeenCalledTimes(1));
+      expect(signals).toHaveLength(1);
+      expect(signals[0].aborted).toBe(false);
+
+      fireEvent.click(screen.getByRole('button', { name: 'switch chat' }));
+      await waitFor(() => expect(mocks.api.probeShowPageAccess).toHaveBeenCalledTimes(2));
+      expect(signals[0].aborted).toBe(true);
+      expect(signals[1].aborted).toBe(false);
     });
   });
 });
@@ -1672,15 +1715,19 @@ describe('Show Page entry stages the build request', () => {
     await waitFor(() => expect(mocks.api.ensureShowPage).toHaveBeenLastCalledWith(SESSION, 'en'));
   });
 
-  it('does not focus the composer when the page is known to exist', async () => {
+  it('does not focus the composer when opening an existing page, and defers /access until Show Page mode opens', async () => {
     mocks.api.ensureShowPage.mockResolvedValueOnce({ ok: true, existed: true, visibility: 'private' });
     mocks.api.probeShowPageAccess.mockResolvedValue(granted);
     await open();
-    await waitFor(() => expect(mocks.api.probeShowPageAccess).toHaveBeenCalled());
     await act(async () => {});
+    expect(mocks.api.probeShowPageAccess).not.toHaveBeenCalled();
     fireEvent.click(await screen.findByTestId('show-page-launch'));
     expect(mocks.focusInput).not.toHaveBeenCalled();
     await waitFor(() => expect(frame()).not.toBeNull());
+    await waitFor(() => expect(mocks.api.probeShowPageAccess).toHaveBeenCalledWith(
+      SESSION,
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    ));
     expect(mocks.stageLine).not.toHaveBeenCalled();
   });
 

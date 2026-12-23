@@ -243,6 +243,45 @@ export const initialLiveActivity = (): LiveActivityState => ({
   startedAt: null,
 });
 
+export type LiveActivitySnapshot = {
+  rows: ActivityRow[];
+  startedAt: number | null;
+};
+
+/**
+ * Lightweight external store holding the live running-card buffer so per-row
+ * SSE ticks re-render only the subscribed `ActivityCard` instead of committing
+ * `ChatPage` + `Transcript` + `<BeforeCommit>` on every tool/narration step.
+ */
+export type LiveActivityStore = {
+  subscribe: (listener: () => void) => () => void;
+  getSnapshot: () => LiveActivitySnapshot;
+  update: (rows: ActivityRow[], startedAt: number | null) => void;
+};
+
+const EMPTY_LIVE_ACTIVITY_SNAPSHOT: LiveActivitySnapshot = { rows: [], startedAt: null };
+
+export const createLiveActivityStore = (): LiveActivityStore => {
+  let snapshot: LiveActivitySnapshot = EMPTY_LIVE_ACTIVITY_SNAPSHOT;
+  const listeners = new Set<() => void>();
+  return {
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    getSnapshot: () => snapshot,
+    update: (rows, startedAt) => {
+      if (snapshot.rows === rows && snapshot.startedAt === startedAt) return;
+      snapshot = rows.length === 0 && startedAt === null
+        ? EMPTY_LIVE_ACTIVITY_SNAPSHOT
+        : { rows, startedAt };
+      for (const listener of listeners) listener();
+    },
+  };
+};
+
 export type LiveActivityEvent =
   | { type: 'turn_start' }
   | { type: 'reset' }

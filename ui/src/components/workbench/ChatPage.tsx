@@ -41,9 +41,8 @@ import { useIsDesktop } from '../../lib/useIsDesktop';
 import { loadVoiceContext, voiceContextFromMessages, type VoiceContextSource } from '../../lib/voiceContext';
 import { needsHarnessProvenanceReconcile } from '../../lib/chatTrigger';
 import type { FailureRetryOptions } from './FailureRetry';
-import { ResetConversationDialog } from './ResetConversationDialog';
-import { RestorePointsPanel } from './RestorePointsPanel';
-import { RestorePointReturnToast } from './RestorePointReturnConfirm';
+import { lazyPage } from '../../lib/lazyPage';
+import { LazyDialog } from '../ui/lazy-dialog';
 import {
   onRestorePointsSettingChanged,
   type RestorePointReturnResult,
@@ -104,7 +103,7 @@ import { useCoalescedWrite } from '../../lib/useCoalescedWrite';
 import { hasInAppBackEntry } from '../../lib/navigationHistory';
 import type { ComposerAttachment, ComposerHandle } from './Composer';
 import type { MentionReference } from '../../lib/mentions';
-import { activityGroupsForForeground, activityRowFromMessage, hasUnconfirmedHostedInterruption, groupFromWire, initialLiveActivity, isActivityMessageType, liveActivityReducer, type ActivityForeground, type ActivityGroup, type ActivityRow, type LiveActivityEvent, type LiveActivityState, type TurnActivityGroupWire } from '../../lib/agentActivity';
+import { activityGroupsForForeground, activityRowFromMessage, createLiveActivityStore, hasUnconfirmedHostedInterruption, groupFromWire, initialLiveActivity, isActivityMessageType, liveActivityReducer, type ActivityForeground, type ActivityGroup, type LiveActivityEvent, type LiveActivityState, type TurnActivityGroupWire } from '../../lib/agentActivity';
 import { errorMessage } from '@/lib/errorMessage';
 import { pendingInitialMessageHandoff } from '@/lib/chatInitialMessage';
 import { sessionAgentBackend, sessionAgentDisplayName } from './sessionAgentName';
@@ -115,6 +114,16 @@ import { ChatHeaderBar, ChatRoutePicker, Compose, type TitleFieldHandle } from '
 import { MAX_RETAINED_MESSAGES, OLDER_PAGE_SIZE, Transcript } from './ChatTranscript';
 import { ChatMissing, MessageRow, ThinkingBubble, type MessageRowProps } from './ChatMessageRow';
 import { ToolRewriteProvider } from './ToolRewriteLink';
+
+const LazyResetConversationDialog = lazyPage(() =>
+  import('./ResetConversationDialog').then((module) => module.ResetConversationDialog),
+);
+const LazyRestorePointsPanel = lazyPage(() =>
+  import('./RestorePointsPanel').then((module) => module.RestorePointsPanel),
+);
+const LazyRestorePointReturnToast = lazyPage(() =>
+  import('./RestorePointReturnConfirm').then((module) => module.RestorePointReturnToast),
+);
 
 // While a turn is in flight, reconcile the working/Stop state against the
 // controller on this cadence (the backend ``GET /turn-state`` is authoritative).
@@ -489,27 +498,49 @@ export const ChatPage: React.FC = () => {
     selectChatView(sid, true);
     setShowPageUrl(null);
   }, [selectChatView, sessionId, showPageAccessDenied]);
+  const showPageAccessAbortRef = useRef<AbortController | null>(null);
   const probeShowPageAccess = useCallback(async (targetSessionId: string) => {
+    showPageAccessAbortRef.current?.abort();
+    const controller = new AbortController();
+    showPageAccessAbortRef.current = controller;
     const generation = ++showPageAccessProbeGenerationRef.current;
     try {
-      const nextProbe = await api.probeShowPageAccess(targetSessionId);
-      if (generation !== showPageAccessProbeGenerationRef.current) return;
+      const nextProbe = await api.probeShowPageAccess(targetSessionId, { signal: controller.signal });
+      if (controller.signal.aborted || generation !== showPageAccessProbeGenerationRef.current) return;
       setShowPageAccessResult({ sessionId: targetSessionId, probe: nextProbe });
     } catch {
-      if (generation !== showPageAccessProbeGenerationRef.current) return;
+      if (controller.signal.aborted || generation !== showPageAccessProbeGenerationRef.current) return;
       setShowPageAccessResult({
         sessionId: targetSessionId,
         probe: { status: 'error', access: null },
       });
+    } finally {
+      if (showPageAccessAbortRef.current === controller) {
+        showPageAccessAbortRef.current = null;
+      }
     }
   }, [api]);
+  // Writable owners/editors (`canCreateShowPage`) already satisfy header/restore
+  // access checks without probing on every session switch; defer `/access` until
+  // Show Page mode opens. Viewers and read-only session callers probe immediately.
+  const shouldProbeShowPageAccess = Boolean(
+    sessionId
+    && canUseShowPages
+    && (
+      !capabilities.can_chat
+      || showPageMode
+      || (session?.id === sessionId && !canCreateShowPage)
+    ),
+  );
   useEffect(() => {
-    if (!sessionId || !canUseShowPages) return undefined;
+    if (!sessionId || !shouldProbeShowPageAccess) return undefined;
     void probeShowPageAccess(sessionId);
     return () => {
       showPageAccessProbeGenerationRef.current += 1;
+      showPageAccessAbortRef.current?.abort();
+      showPageAccessAbortRef.current = null;
     };
-  }, [canUseShowPages, probeShowPageAccess, sessionId]);
+  }, [probeShowPageAccess, sessionId, shouldProbeShowPageAccess]);
   // The mounted Show Page frame, so parent-level chords can also be bound inside
   // its document (see the ⌘⇧D effect). Stable callback + ref, never state: a ref
   // callback that set state would re-create itself on every commit and re-attach
@@ -863,7 +894,8 @@ export const ChatPage: React.FC = () => {
   //  - ``activityGroups``: settled turns, set ONLY from the endpoint.
   //  - ``liveState``: the in-flight running-card buffer, a pure generation state
   //    machine (see ``liveActivityReducer``). ``liveStateRef`` is the synchronous
-  //    source of truth; ``liveRows`` / ``liveStartedAt`` mirror it for rendering.
+  //    source of truth; ``liveActivityStore`` notifies only ``ActivityCard`` while
+  //    ``hasLiveRows`` flips solely on ``0 <-> >0`` transitions.
   const [showAgentActivity, setShowAgentActivity] = useState(false);
   const showAgentActivityRef = useRef(false);
   showAgentActivityRef.current = showAgentActivity;
@@ -871,8 +903,8 @@ export const ChatPage: React.FC = () => {
   const agentActivityVisibilityRequestRef = useRef(0);
   const [activityGroups, setActivityGroups] = useState<ActivityGroup[]>([]);
   const liveStateRef = useRef<LiveActivityState>(initialLiveActivity());
-  const [liveRows, setLiveRows] = useState<ActivityRow[]>([]);
-  const [liveStartedAt, setLiveStartedAt] = useState<number | null>(null);
+  const [liveActivityStore] = useState(createLiveActivityStore);
+  const [hasLiveRows, setHasLiveRows] = useState(false);
   const [activityCardExpanded, setActivityCardExpanded] = useState(false);
   // Tool-row visibility (``config.ui.show_tool_calls``, default on). Global +
   // cross-device: the eye pill and the Settings toggle write the same config field.
@@ -935,14 +967,16 @@ export const ChatPage: React.FC = () => {
   // Latest ``scheduleActivityRefresh`` (assigned below) so its own async resolution
   // can re-enter for the trailing / retry pass without a definition cycle.
   const scheduleActivityRefreshRef = useRef<(isRetry?: boolean, prefetched?: PrefetchedActivitySummary) => void>(() => {});
-  // Advance the live-buffer state machine + mirror it into render state. The ref is
-  // updated synchronously so same-tick reads (generation, settled) are current.
+  // Advance the live-buffer state machine + push into the external store so
+  // per-row updates re-render only ActivityCard (0 ChatPage/Transcript commits
+  // once the card is mounted). The ref is updated synchronously so same-tick
+  // reads (generation, settled) are current.
   const dispatchLive = useCallback((event: LiveActivityEvent) => {
     const next = liveActivityReducer(liveStateRef.current, event);
     liveStateRef.current = next;
-    setLiveRows(next.rows);
-    setLiveStartedAt(next.startedAt);
-  }, []);
+    liveActivityStore.update(next.rows, next.startedAt);
+    setHasLiveRows(next.rows.length > 0);
+  }, [liveActivityStore]);
   // Lifecycle guards for ``syncTurnState``'s clear-on-idle (Codex P2):
   //  - ``turnEpochRef`` fences lifecycle changes and confirmed live state.
   //    Runtime reads capture it before requesting: a stale snapshot cannot clear
@@ -1725,7 +1759,10 @@ export const ChatPage: React.FC = () => {
   // Does NOT touch ``working``: ``turn.end`` is the authoritative end signal, and
   // clearing on a fetched (possibly older) result could hide Stop on a newer
   // queued turn that is still in flight (Codex P2). Cheap + idempotent.
-  const reconcile = useCallback(async ({ force = false }: { force?: boolean } = {}) => {
+  const reconcile = useCallback(async ({
+    force = false,
+    skipActivityRefresh = false,
+  }: { force?: boolean; skipActivityRefresh?: boolean } = {}) => {
     if (!sessionId) return;
     if (historicalWindowRef.current && !force) return;
     // Reader scrolled up in an already-capped window: don't recover tail rows they
@@ -1783,7 +1820,7 @@ export const ChatPage: React.FC = () => {
     // Resync activity too: an SSE gap can drop the terminal/turn.end, so rebuild
     // settled groups from storage (a recovered turn gets its chip; a still-running
     // turn keeps/re-hydrates its card). Coalesced + no-op when the toggle is off.
-    scheduleActivityRefresh();
+    if (!skipActivityRefresh) scheduleActivityRefresh();
   }, [api, sessionId, scheduleActivityRefresh, beginTranscriptSnapshotRead]);
 
   // The send-while-busy queue (pending messages shown above the composer).
@@ -2849,7 +2886,8 @@ export const ChatPage: React.FC = () => {
           // generation settled and rebuild from storage. Authoritative idle makes a
           // trailing open group render as interrupted and clears the finished card's
           // buffer — the interrupt case needs no client-side snapshot or grace timer.
-          if (showAgentActivityRef.current) {
+          const refreshedActivity = showAgentActivityRef.current;
+          if (refreshedActivity) {
             cb.dispatchLive({ type: 'settle' });
             cb.scheduleActivityRefresh();
           }
@@ -2858,7 +2896,7 @@ export const ChatPage: React.FC = () => {
           // so the header picks up both that route and a first native bind.
           void cb.refreshSessionRow();
           void cb.syncTurnState();
-          void cb.reconcile({ force: true });
+          void cb.reconcile({ force: true, skipActivityRefresh: refreshedActivity });
         }
       },
       onQueueUpdated: (data) => {
@@ -4356,9 +4394,11 @@ export const ChatPage: React.FC = () => {
   // Lazy-load a group's rows from the endpoint (history chips arrive as summary
   // only). On failure, record an error so the chip offers retry instead of showing
   // a misleading "no activity" empty state.
+  const loadingActivityRef = useLatestRef(loadingActivity);
+  const expandedActivityRef = useLatestRef(expandedActivity);
   const loadActivityDetail = useCallback(
     (group: ActivityGroup) => {
-      if (!sessionId || loadingActivity[group.id]) return;
+      if (!sessionId || loadingActivityRef.current[group.id]) return;
       const sid = sessionId;
       setLoadingActivity((prev) => ({ ...prev, [group.id]: true }));
       setActivityError((prev) => (prev[group.id] ? { ...prev, [group.id]: false } : prev));
@@ -4378,17 +4418,17 @@ export const ChatPage: React.FC = () => {
           setLoadingActivity((prev) => ({ ...prev, [group.id]: false }));
         });
     },
-    [api, sessionId, loadingActivity],
+    [api, sessionId, loadingActivityRef],
   );
   // Toggle a chip open/closed; lazy-load its rows on first expand (live-completed
   // groups already carry their rows, so no fetch there).
   const toggleActivityGroup = useCallback(
     (group: ActivityGroup) => {
-      const willExpand = !expandedActivity[group.id];
+      const willExpand = !expandedActivityRef.current[group.id];
       setExpandedActivity((prev) => ({ ...prev, [group.id]: willExpand }));
       if (willExpand && !group.rows) loadActivityDetail(group);
     },
-    [expandedActivity, loadActivityDetail],
+    [expandedActivityRef, loadActivityDetail],
   );
 
   // A direct session→session switch reuses this ChatPage instance. Until the
@@ -4573,8 +4613,8 @@ export const ChatPage: React.FC = () => {
       beforeAnchor: activityByAnchor.before,
       afterAnchor: activityByAnchor.after,
       topGroups: activityByAnchor.top,
-      liveRows,
-      liveStartedAt,
+      liveStore: liveActivityStore,
+      hasLiveRows,
       cardExpanded: activityCardExpanded,
       onToggleCard: handleToggleActivityCard,
       onEnable: offersActivitySwitch ? handleEnableActivity : undefined,
@@ -4590,8 +4630,8 @@ export const ChatPage: React.FC = () => {
     [
       details.executionProcess,
       activityByAnchor,
-      liveRows,
-      liveStartedAt,
+      liveActivityStore,
+      hasLiveRows,
       activityCardExpanded,
       handleToggleActivityCard,
       offersActivitySwitch,
@@ -5070,38 +5110,44 @@ export const ChatPage: React.FC = () => {
         </AttachmentDownloadAnchor>
       </div>
       {activeRestoreReturnToast && (
-        <RestorePointReturnToast
-          message={activeRestoreReturnToast}
-          placement={isDesktop ? 'desktop' : 'phone'}
-          onDismiss={() => setRestoreReturnToast(null)}
-        />
+        <LazyDialog onFailed={() => { LazyRestorePointReturnToast.reset(); setRestoreReturnToast(null); }}>
+          <LazyRestorePointReturnToast
+            message={activeRestoreReturnToast}
+            placement={isDesktop ? 'desktop' : 'phone'}
+            onDismiss={() => setRestoreReturnToast(null)}
+          />
+        </LazyDialog>
       )}
       </div>
       {restorePointsOpen && (
-        <RestorePointsPanel
-          variant={isDesktop ? 'desktop' : 'phone'}
-          sessionId={session.id}
-          sessionTitle={restorePointsTitle}
-          isBot={isBotTarget}
-          running={working}
-          returnAvailable={restorePointsStatus.return_available}
-          onClose={closeRestorePoints}
-          onReturned={handleRestorePointReturned}
-        />
+        <LazyDialog onFailed={() => { LazyRestorePointsPanel.reset(); closeRestorePoints(); }}>
+          <LazyRestorePointsPanel
+            variant={isDesktop ? 'desktop' : 'phone'}
+            sessionId={session.id}
+            sessionTitle={restorePointsTitle}
+            isBot={isBotTarget}
+            running={working}
+            returnAvailable={restorePointsStatus.return_available}
+            onClose={closeRestorePoints}
+            onReturned={handleRestorePointReturned}
+          />
+        </LazyDialog>
       )}
       {/* Archive confirm — mounted at the chat surface (not inside the header's
           popover) so the ⌘⇧D chord can open it in Show Page mode too. */}
       {sessionArchiveDialog}
-      {conversationBotName && (
-        <ResetConversationDialog
-          open={resetDialogOpen}
-          onOpenChange={handleResetDialogOpenChange}
-          botName={conversationBotName}
-          busy={resetBusy}
-          confirmDisabled={session ? unsupportedResetSessionIds.has(session.id) : false}
-          error={activeResetError}
-          onConfirm={handleConfirmReset}
-        />
+      {conversationBotName && resetDialogOpen && (
+        <LazyDialog onFailed={() => { LazyResetConversationDialog.reset(); handleResetDialogOpenChange(false); }}>
+          <LazyResetConversationDialog
+            open={resetDialogOpen}
+            onOpenChange={handleResetDialogOpenChange}
+            botName={conversationBotName}
+            busy={resetBusy}
+            confirmDisabled={session ? unsupportedResetSessionIds.has(session.id) : false}
+            error={activeResetError}
+            onConfirm={handleConfirmReset}
+          />
+        </LazyDialog>
       )}
       </div>
       </VaultProvisionDialogProvider>

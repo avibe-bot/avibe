@@ -6,6 +6,24 @@ import { Button } from '../ui/button';
 
 type Handover = { hold_id: string; online: boolean; waiting_for_user: boolean };
 
+// Remember a server-wide 404 (feature disabled, e.g. SHIPS_BROWSER_ACCOUNT_CHANNEL = False)
+// for the lifetime of this page so subsequent session switches issue zero wasted 404s.
+let browserHandoversDisabled = false;
+
+function handoversEqual(prev: Handover[], next: Handover[]): boolean {
+  if (prev.length !== next.length) return false;
+  for (let i = 0; i < prev.length; i += 1) {
+    if (
+      prev[i].hold_id !== next[i].hold_id
+      || prev[i].online !== next[i].online
+      || prev[i].waiting_for_user !== next[i].waiting_for_user
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function BrowserHandovers({ sessionId, active }: { sessionId: string; active: boolean }) {
   const { t } = useTranslation();
   const { showToast } = useToast();
@@ -15,30 +33,72 @@ export function BrowserHandovers({ sessionId, active }: { sessionId: string; act
   const endpoint = `/api/sessions/${encodeURIComponent(sessionId)}/browser-handovers`;
 
   useEffect(() => {
-    if (!active) return;
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
+    if (!active || browserHandoversDisabled) return;
+    let controller: AbortController | null = null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let stopped = false;
+
+    const scheduleNext = () => {
+      clearTimeout(timer);
+      if (stopped || browserHandoversDisabled || document.visibilityState !== 'visible') return;
+      timer = setTimeout(() => {
+        void load();
+      }, 5_000);
+    };
+
     async function load() {
+      if (stopped || browserHandoversDisabled || document.visibilityState !== 'visible') return;
+      clearTimeout(timer);
+      controller?.abort();
+      const requestController = new AbortController();
+      controller = requestController;
       try {
-        const response = await apiFetch(endpoint, { cache: 'no-store', signal: controller.signal });
-        if (response.status === 403 || response.status === 404) {
-          if (!controller.signal.aborted) setHandovers([]);
+        const response = await apiFetch(endpoint, { cache: 'no-store', signal: requestController.signal });
+        if (requestController.signal.aborted || stopped) return;
+        if (response.status === 404) {
+          browserHandoversDisabled = true;
+          stopped = true;
+          setHandovers((prev) => (prev.length === 0 ? prev : []));
+          return;
+        }
+        if (response.status === 403) {
+          stopped = true;
+          setHandovers((prev) => (prev.length === 0 ? prev : []));
           return;
         }
         if (response.ok) {
           const data = await response.json() as { handovers?: Handover[] } | null;
+          if (requestController.signal.aborted || stopped) return;
           if (!Array.isArray(data?.handovers)) return;
-          if (!controller.signal.aborted) setHandovers(data.handovers);
+          const next = data.handovers;
+          setHandovers((prev) => (handoversEqual(prev, next) ? prev : next));
         }
       } catch {
         // Keep Take back visible through a transient instance connection loss.
       }
-      if (!controller.signal.aborted) timer = setTimeout(load, 5_000);
+      if (!requestController.signal.aborted && !stopped) scheduleNext();
     }
-    void load();
+
+    const handleVisibilityChange = () => {
+      if (stopped || browserHandoversDisabled) return;
+      if (document.visibilityState === 'visible') {
+        void load();
+      } else {
+        clearTimeout(timer);
+        controller?.abort();
+        controller = null;
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    if (document.visibilityState === 'visible') {
+      void load();
+    }
     return () => {
-      controller.abort();
+      stopped = true;
       clearTimeout(timer);
+      controller?.abort();
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
   }, [active, endpoint, revision]);
 

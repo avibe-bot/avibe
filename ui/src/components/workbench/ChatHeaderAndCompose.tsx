@@ -1,7 +1,7 @@
 import { desktopDragRegion } from '../../lib/desktopShell';
 import { createPortal } from 'react-dom';
 import { useDesktopWindowChrome } from '../../context/DesktopWindowChromeContext';
-import { forwardRef, memo, useEffect, useImperativeHandle, useRef, useState } from 'react';
+import { forwardRef, memo, Suspense, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ArrowLeft, EyeOff, FilePenLine, History, MessageSquarePlus, Pencil, Search } from 'lucide-react';
 import clsx from 'clsx';
@@ -22,8 +22,8 @@ import { showPagePrivatePath } from '../../apps/showPageAvatar';
 import { AgentRoutePicker } from './AgentRoutePicker';
 import { findInChatShortcutLabel } from './chatShortcuts';
 import { ChatSessionActionMenu, type SessionActionDescriptor } from './sessionActions';
-import { ShowPageShareControl } from './ShowPageShareControl';
-import { ShowPageAnnotateControl } from './ShowPageAnnotateControl';
+import { lazyPage } from '../../lib/lazyPage';
+import { ErrorBoundary } from '../ui/error-boundary';
 import { ShowPageLaunchControl } from './ShowPageLaunchControl';
 import type { AnnotationBridge } from './useShowPageAnnotation';
 import { showPageControlActions, type SessionReadOnlyReason } from './sessionArchived';
@@ -35,6 +35,20 @@ import { Composer, type ComposerAttachment, type ComposerHandle, type ComposerPr
 import type { MentionReference } from '../../lib/mentions';
 import { sessionAgentDisplayName } from './sessionAgentName';
 import { agentDisplayLabel } from '@/lib/agentBackends';
+
+const LazyShowPageShareControl = lazyPage(() =>
+  import('./ShowPageShareControl').then((module) => module.ShowPageShareControl),
+);
+const LazyShowPageAnnotateControl = lazyPage(() =>
+  import('./ShowPageAnnotateControl').then((module) => module.ShowPageAnnotateControl),
+);
+
+const preloadShowPageControls = () => {
+  LazyShowPageShareControl.reset();
+  LazyShowPageAnnotateControl.reset();
+  void LazyShowPageShareControl.preload().catch(() => {});
+  void LazyShowPageAnnotateControl.preload().catch(() => {});
+};
 
 export interface ComposeProps {
   composerRef: React.Ref<ComposerHandle>;
@@ -328,6 +342,9 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
   // chat header never carries it, for anyone — access-only managers reach it
   // from the framed view (or the app window title bar) instead.
   const showShareControl = showPageActions.share && canManageShowPage;
+  useEffect(() => {
+    if (showPageMode) preloadShowPageControls();
+  }, [showPageMode]);
   // ``!readOnly`` twice over: useSessionActions already yields an empty list for a
   // read-only session, and the withdrawal is re-stated here so this header cannot
   // grow a ⋯ full of guaranteed-409 rows if a future caller passes actions anyway.
@@ -516,15 +533,23 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
         {/* In Show Page mode the order is: annotation control, launch/back, Share.
             Share exists only there — never on the plain chat header. */}
         {(showLaunchControl || showShareControl || showCompactSessionActions) && (
-          <div className="ml-auto flex items-center gap-1.5">
+          <div
+            className="ml-auto flex items-center gap-1.5"
+            onPointerEnter={showLaunchControl && !showPageMode ? preloadShowPageControls : undefined}
+            onFocus={showLaunchControl && !showPageMode ? preloadShowPageControls : undefined}
+          >
             {showPageActions.annotate && writable && (
-              <ShowPageAnnotateControl
-                state={annotation.state}
-                onEnable={annotation.enable}
-                onDisable={annotation.disable}
-                onSetMode={annotation.setMode}
-                onPopoverOpenChange={onAnnotateOpenChange}
-              />
+              <ErrorBoundary variant="inline" fallback={() => null}>
+                <Suspense fallback={null}>
+                  <LazyShowPageAnnotateControl
+                    state={annotation.state}
+                    onEnable={annotation.enable}
+                    onDisable={annotation.disable}
+                    onSetMode={annotation.setMode}
+                    onPopoverOpenChange={onAnnotateOpenChange}
+                  />
+                </Suspense>
+              </ErrorBoundary>
             )}
             {showLaunchControl && (
               <ShowPageLaunchControl
@@ -537,17 +562,20 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
               />
             )}
             {showShareControl && (
-              <ShowPageShareControl
-                key={session.id}
-                sessionId={session.id}
-                showRoute={showPagePrivatePath(session.id)}
-                initialAccess={showPageAccess}
-                canReadDetail={canReadShowPageDetail}
-                canManageInstance={canManageInstance}
-                canPinToDock={canPinToDock}
-                onPayloadChange={onShowPageVisibilityChange}
-                onOpenChange={onShareOpenChange}
-              />
+              <ErrorBoundary key={session.id} variant="inline" fallback={() => null}>
+                <Suspense fallback={null}>
+                  <LazyShowPageShareControl
+                    sessionId={session.id}
+                    showRoute={showPagePrivatePath(session.id)}
+                    initialAccess={showPageAccess}
+                    canReadDetail={canReadShowPageDetail}
+                    canManageInstance={canManageInstance}
+                    canPinToDock={canPinToDock}
+                    onPayloadChange={onShowPageVisibilityChange}
+                    onOpenChange={onShareOpenChange}
+                  />
+                </Suspense>
+              </ErrorBoundary>
             )}
             {showCompactSessionActions && (
               <ChatSessionActionMenu

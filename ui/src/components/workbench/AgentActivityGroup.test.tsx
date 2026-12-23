@@ -10,6 +10,7 @@ vi.mock('react-i18next', () => ({
 }));
 
 import { ActivityCard, ActivityChip } from './AgentActivityGroup';
+import { createLiveActivityStore } from '../../lib/agentActivity';
 
 afterEach(() => {
   cleanup();
@@ -380,5 +381,70 @@ describe('ActivityCard compact top fade mask', () => {
     );
     expect(screen.getAllByText(/^step-marker-\d+$/)).toHaveLength(21);
     expect(screen.getByText('step-marker-0')).toBeTruthy();
+  });
+
+  it('bounds expanded ActivityCard panel DOM to the trailing 80 rows initially and reveals earlier rows on upward scroll', () => {
+    const rows120 = Array.from({ length: 120 }, (_, i) => ({
+      id: `panel-row-${i}`,
+      kind: 'assistant' as const,
+      text: `panel-marker-${i}`,
+      created_at: `2026-11-30T00:${String(Math.floor(i / 60)).padStart(2, '0')}:${String(i % 60).padStart(2, '0')}Z`,
+    }));
+
+    const { container } = render(
+      <ActivityCard
+        rows={rows120}
+        startedAtMs={Date.now()}
+        expanded
+        onToggleExpanded={vi.fn()}
+        showToolCalls
+        onToggleTools={vi.fn()}
+      />,
+    );
+
+    expect(screen.getAllByText(/^panel-marker-\d+$/)).toHaveLength(80);
+    expect(screen.queryByText('panel-marker-0')).toBeNull();
+    expect(screen.getByText('panel-marker-40')).toBeTruthy();
+    expect(screen.getByText('panel-marker-119')).toBeTruthy();
+
+    // Scrolling near the top progressively reveals the remaining earlier rows.
+    const scroller = container.querySelector<HTMLElement>('.overflow-y-auto')!;
+    Object.defineProperty(scroller, 'scrollTop', { configurable: true, writable: true, value: 40 });
+    Object.defineProperty(scroller, 'scrollHeight', { configurable: true, value: 2400 });
+    Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 300 });
+    fireEvent.scroll(scroller);
+
+    expect(screen.getAllByText(/^panel-marker-\d+$/)).toHaveLength(120);
+    expect(screen.getByText('panel-marker-0')).toBeTruthy();
+  });
+
+  it('updates live from an external LiveActivityStore without requiring parent prop updates', () => {
+    const store = createLiveActivityStore();
+    const initial = [
+      { id: 's-1', kind: 'assistant' as const, text: 'store-step-1', created_at: '2026-11-30T00:00:00Z' },
+    ];
+    store.update(initial, Date.now());
+
+    render(
+      <ActivityCard
+        liveStore={store}
+        expanded
+        onToggleExpanded={vi.fn()}
+        showToolCalls
+        onToggleTools={vi.fn()}
+      />,
+    );
+    expect(screen.getByText('store-step-1')).toBeTruthy();
+
+    act(() => {
+      store.update(
+        [
+          ...initial,
+          { id: 's-2', kind: 'assistant' as const, text: 'store-step-2', created_at: '2026-11-30T00:00:01Z' },
+        ],
+        Date.now(),
+      );
+    });
+    expect(screen.getByText('store-step-2')).toBeTruthy();
   });
 });
