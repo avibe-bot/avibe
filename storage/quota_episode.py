@@ -493,7 +493,7 @@ def claim_room(engine: Engine, sid: str, effect: Row) -> str | None:
 
 
 def finish_room(engine: Engine, sid: str, effect: Row, body: str, native_id: str | None, *,
-                refused: bool = False, deferred: bool = False) -> None:
+                deferred: bool = False) -> None:
     """Only a returned platform ID can turn this pending line into proof."""
     tid, mid = effect["due"], effect["mid"]
     with engine.begin() as conn:
@@ -502,7 +502,7 @@ def finish_room(engine: Engine, sid: str, effect: Row, body: str, native_id: str
             return
         if deferred:
             return _put_due(conn, tid, {**due, "attempts": due["attempts"] - 1})
-        if not native_id and not refused and not due.get("moved") and due["attempts"] < 2:
+        if not native_id and not due.get("moved") and due["attempts"] < 2:
             return
         values = {"type": "quota_diagnostic"}
         if native_id:

@@ -182,17 +182,18 @@ async def test_missing_client_expires_only_closed_outage(room, monkeypatch, open
 
 
 @pytest.mark.asyncio
-async def test_definite_refusal_is_not_replayed_or_counted_as_told(room):
+async def test_refusal_including_rate_limit_is_retried_once(room):
     from modules.im.base import SendRejected
 
     await room.person("go")
-    room.outcomes = [SendRejected("refused")]
+    room.outcomes = [SendRejected("429"), SendRejected("429")]
     await room.cut()
     await room.drain()
-    assert len(room.sends) == 1
+    await room.drain()
+    assert len(room.sends) == 2
     await room.trial()
     await room.cut()
-    assert len(room.sends) == 2
+    assert len(room.sends) == 3
 
 
 @pytest.mark.asyncio
@@ -381,6 +382,16 @@ async def test_room_defers_cut_during_busy_stop(room, entry, monkeypatch):
     handler.controller.session_handler.get_session_info = lambda _: (SID, "/", SID)
     gate._interrupt_target = lambda *_: (None, room.current, None)
     before_release = []
+    writer, resume = asyncio.Event(), asyncio.Event()
+    wait = gate._wait_for_stop_writer
+
+    async def pause_writer(note, *, accepted):
+        if accepted:
+            writer.set()
+            await resume.wait()
+        await wait(note, accepted=accepted)
+
+    monkeypatch.setattr(gate, "_wait_for_stop_writer", pause_writer)
 
     async def interrupt(ctx):
         blocker.rollback()
@@ -397,7 +408,14 @@ async def test_room_defers_cut_during_busy_stop(room, entry, monkeypatch):
             assert status == 200 and json.loads(response.body)["ok"]
         else:
             assert await handler.handle_im_stop(_build_session_context(SID, user_id="U1"))
-    if note := gate._early_stops.get(tid):
+    # The press has returned; the accepted Stop's writer still owns the fence.
+    note = gate._early_stops[tid]
+    try:
+        await asyncio.wait_for(writer.wait(), 2)
+        await room.drain()
+        assert not room.sends
+    finally:
+        resume.set()
         await asyncio.wait_for(note.task, 3)
     assert before_release == [(True, [])]
     with room.engine.connect() as conn:
@@ -418,10 +436,13 @@ async def test_moved_channel_only_gets_plain_original_unless_archived(room, arch
     await room.flush()
     await room.drain()
     assert room.sends == ([] if archived else [("C1", THREAD, "Fixture quota used up.")])
+    with room.engine.connect() as conn:
+        assert not conn.scalar(select(state_meta.c.key).where(state_meta.c.key == f"quota_alert:{SID}"))
 
 
 @pytest.mark.asyncio
-async def test_abandoned_press_expires_without_holding_up_stop_or_delivery(room, monkeypatch):
+@pytest.mark.parametrize("press", ["before", "after_claim", "other_session"])
+async def test_room_stop_fence_is_local_checked_after_claim_and_expires(room, monkeypatch, press):
     from core import session_turns
 
     await room.person("go")
@@ -436,11 +457,34 @@ async def test_abandoned_press_expires_without_holding_up_stop_or_delivery(room,
         return "stale_released"
 
     monkeypatch.setattr(room.gate, "_early_person_stop", stall)
-    task = asyncio.create_task(room.gate.cancel(SID, person_stop=True))
+    claimed, hand_over = asyncio.Event(), asyncio.Event()
+    run = room.gate._run_off_loop
+
+    async def pause_after_claim(operation):
+        result = await run(operation)
+        if isinstance(result, str) and not claimed.is_set():
+            claimed.set()
+            await hand_over.wait()
+        return result
+
+    if press == "after_claim":
+        monkeypatch.setattr(room.gate, "_run_off_loop", pause_after_claim)
+        sending = asyncio.create_task(room.flush())
+        await asyncio.wait_for(claimed.wait(), 2)
+    sid = "ses_project" if press == "other_session" else SID
+    task = asyncio.create_task(room.gate.cancel(sid, person_stop=True))
     try:
         await asyncio.wait_for(pressed.wait(), 1)
-        await room.flush()
-        assert not room.sends
+        if press == "after_claim":
+            hand_over.set()
+            await sending
+            from storage import quota_episode
+
+            with room.engine.connect() as conn:
+                assert quota_episode._due(conn, room.current.platform_specific["turn_token"])["attempts"] == 0
+        else:
+            await room.flush()
+        assert len(room.sends) == int(press == "other_session")
         clock.monotonic = lambda: 121.0
         await room.drain()
         assert len(room.sends) == 1
