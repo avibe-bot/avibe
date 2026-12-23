@@ -1049,8 +1049,9 @@ pub fn trampoline_backup_exists(backup_dir: &Path) -> bool {
 }
 
 /// Resolves the original script launcher path recorded inside `backup_dir`'s
-/// `backup.json` (either a POSIX symlink target or a Windows/generation marker
-/// under `generations_root`), without mutating disk state.
+/// `backup.json` (either a POSIX symlink target, an absolute generation path
+/// written by `install.ps1` / `vibe/upgrade.py`, or a bare generation name
+/// under `generations_root`), stripping any UTF-8 BOM without mutating disk.
 pub fn read_backup_generation_launcher(
     backup_dir: &Path,
     generations_root: &Path,
@@ -1060,17 +1061,28 @@ pub fn read_backup_generation_launcher(
     match meta.kind {
         BackupLauncherKind::Symlink { target } => Some(target),
         BackupLauncherKind::File { .. } => {
-            let gen_name = meta.generation_marker_content.as_deref()?.trim();
-            if gen_name.is_empty()
-                || gen_name.contains('/')
-                || gen_name.contains('\\')
-                || gen_name == "."
-                || gen_name == ".."
-            {
+            let raw = meta
+                .generation_marker_content
+                .as_deref()?
+                .trim_start_matches('\u{feff}')
+                .trim();
+            if raw.is_empty() {
                 return None;
             }
             let exe = if is_windows { "vibe.exe" } else { "vibe" };
-            Some(generations_root.join(gen_name).join("bin").join(exe))
+            let marker_path = Path::new(raw);
+            let is_abs = marker_path.is_absolute()
+                || (is_windows
+                    && raw.len() >= 3
+                    && raw.as_bytes()[1] == b':'
+                    && matches!(raw.as_bytes()[2], b'\\' | b'/'));
+            if is_abs {
+                return Some(marker_path.join("bin").join(exe));
+            }
+            if raw.contains('/') || raw.contains('\\') || raw == "." || raw == ".." {
+                return None;
+            }
+            Some(generations_root.join(raw).join("bin").join(exe))
         }
     }
 }

@@ -393,7 +393,12 @@ async fn run_pending_journal_recovery(app: &AppHandle, current_home_only: bool) 
                 if let Some(origin) = fallback_origin {
                     host.arm_external_fence_for_startup_recovery(origin, home.clone());
                 }
-                let launcher_is_trampoline = is_desktop_trampoline(&journal.launcher);
+                let launcher_is_trampoline = is_desktop_trampoline(
+                    journal
+                        .preserved_trampoline_path
+                        .as_deref()
+                        .unwrap_or(&journal.launcher),
+                );
                 let kind = classify_unrecovered_state(&Presence::Absent, launcher_is_trampoline, false);
                 unrecovered_code = Some(notice_for_unrecovered_kind(kind));
             }
@@ -409,7 +414,14 @@ async fn run_pending_journal_recovery(app: &AppHandle, current_home_only: bool) 
                         .and_then(|raw| LoopbackOrigin::parse(raw).ok())
                         .unwrap_or_else(|| TakeoverOps::origin(&ops));
                     host.arm_external_fence_for_startup_recovery(origin, home.clone());
-                    let kind = inspect_unrecovered_state(&ops, &journal.launcher).await;
+                    let kind = inspect_unrecovered_state(
+                        &ops,
+                        journal
+                            .preserved_trampoline_path
+                            .as_deref()
+                            .unwrap_or(&journal.launcher),
+                    )
+                    .await;
                     unrecovered_code = Some(notice_for_unrecovered_kind(kind));
                 }
                 JournalRecoveryOutcome::CompletedAlreadyRunning | JournalRecoveryOutcome::RolledBack => {
@@ -771,7 +783,16 @@ pub(crate) async fn desktop_migration_start(window: Webview, app: AppHandle) -> 
                 .and_then(|home| store.load_for_home(home))
                 .and_then(|record| record.in_progress)
             {
-                Some(journal) => inspect_unrecovered_state(&ops, &journal.launcher).await,
+                Some(journal) => {
+                    inspect_unrecovered_state(
+                        &ops,
+                        journal
+                            .preserved_trampoline_path
+                            .as_deref()
+                            .unwrap_or(&journal.launcher),
+                    )
+                    .await
+                }
                 None => classify_unrecovered_state(&ops.probe_bundled_presence().await, false, false),
             };
             if let TakeoverOutcome::FailedRestoreIncomplete {
