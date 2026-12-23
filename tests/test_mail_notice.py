@@ -3,14 +3,16 @@
 import asyncio
 from argparse import Namespace
 import json
+import sqlite3
 from threading import Event
 from unittest.mock import AsyncMock
 
 import pytest
 from sqlalchemy import event, select
+from sqlalchemy.exc import OperationalError
 
 from config.v2_config import V2Config
-from core import mail_failures
+from core import mail, mail_failures
 from core.agent_input import harness_label, mail_failure_notice_text, mail_notice_text
 from core.handlers.mail import execute_mail
 from core.inbox_events import bus
@@ -22,7 +24,7 @@ from core.services.agent_steering import SteerOutcome, result as steer_result
 from core.session_turns import DeliveryRequest, SETTLED_BY_BACKEND_REFRESH, SETTLED_BY_STOPPED
 from storage import message_deliveries as deliveries
 from storage.models import agent_sessions, agents, message_deliveries, messages, runtime_records, session_turns, state_meta
-from tests.test_mail import _seed
+from tests.test_mail import _at, _seed
 from tests.test_mail_peer import BINDING, BOB, HOME
 from tests.test_session_delivery_fsm import _context, _fsm_schema_template, _rows, managers  # noqa: F401
 
@@ -98,12 +100,102 @@ async def test_failure_notice_is_sender_only_once_until_a_list_shows_a_failure(m
     restarted = MailNoticeHandler(managers[1])
     assert not _items(restarted)
     page = execute_mail(store.engine, "ses_alice", Namespace(mail_command="list", unread=False, sent=True, limit=1))
-    assert len(page["letters"]) == 1
-    assert not _items(restarted)  # The page itself does not ask for a reminder.
+    assert [row["id"] for row in page["letters"]] == [first.envelope.id]
+    assert len(_items(restarted)) == 1  # One more notice for the unseen remainder.
     _failed(client)
     next_item, = _items(restarted)
     await restarted.process(next_item)
-    assert [r["dispatch_text"] for r in _rows(store.engine)] == [mail_failure_notice_text(n) for n in (2, 3)]
+    rows = _rows(store.engine)
+    assert len(rows) == 2
+    # Accepted delivery payloads are cleared; the first dispatch was checked at claim above.
+    again, = [r for r in rows if r["id"] != notice["id"]]
+    assert again["dispatch_text"] == mail_failure_notice_text(3)
+
+
+async def test_day_fourteen_failure_precedes_two_hundred_newer_letters_and_rearms(mailbox, monkeypatch):
+    store, handler = mailbox
+    client = PeerMailStore(store, BINDING, HOME.label)
+    _at(monkeypatch)
+    old = client.queue("ses_alice", BOB, "bob", "old", "body")
+    client.finish(old.letter_id)
+    for i in range(200):
+        _at(monkeypatch, minutes=30 * (i + 1))
+        if i % 2:
+            newest = store.create("ses_alice", "carol", "local", "body")
+        else:
+            client.finish(client.queue("ses_alice", BOB, "bob", "new", "body").letter_id)
+    _at(monkeypatch, days=14)
+    client.finish(old.letter_id, reason="expired")
+    manager = handler.manager
+    manager._run = AsyncMock()
+    for expected in (old, None):
+        if expected is None:
+            expected = _failed(client)
+        item, = [i for i in _items(handler) if i.observation == "alice"]
+        await handler.process(item)
+        session, context, text = manager._run.await_args.args[:3]
+        assert session == "ses_alice" and text == mail_failure_notice_text(1)
+        notice, = [r for r in _rows(store.engine) if r["state"] == "claimed"]
+        _accept(manager, context, notice["turn_id"])
+        assert await manager.terminalize_turn(notice["turn_id"])
+        rows = store.list_for("alice", sent=True, session_id="ses_alice")
+        assert len({row.id for row in rows}) == len(rows) == 50
+        assert rows[0].id == expected.envelope.id and rows[1].id == newest.id
+        assert not [i for i in _items(handler) if i.observation == "alice"]
+    assert manager._run.await_count == 2
+
+
+def test_failure_listing_never_needs_a_writer_to_show_the_results(mailbox, monkeypatch):
+    store, _ = mailbox
+    local = store.create("ses_alice", "bob", "local", "body")
+    client = PeerMailStore(store, BINDING, HOME.label)
+    attempts = []
+
+    def busy(conn):
+        attempts.append(1)
+        raise OperationalError("", (), sqlite3.OperationalError("database is locked"))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mail, "reserve_write_lock", busy)
+        assert store.list_for("alice", sent=True, session_id="ses_alice") == [local]
+        assert not attempts
+    failed = _failed(client)
+    with monkeypatch.context() as patch:
+        patch.setattr(mail, "reserve_write_lock", busy)
+        assert not store.list_for("alice", sent=True, session_id="ses_alice", limit=0)
+        assert not attempts
+        assert store.list_for("alice", sent=True, session_id="ses_alice")[0].id == failed.envelope.id
+        assert attempts == [1]
+    with store.engine.connect() as conn:
+        assert mail_failures.count(conn, "alice") == 1
+
+
+def test_failure_hint_observes_commit_and_legacy_purge_cannot_mask_unread(mailbox, monkeypatch):
+    from storage.models import mail_letters, mail_outbox
+
+    store, handler = mailbox
+    observed = []
+
+    def observe(topic, payload):
+        with store.engine.connect() as conn:
+            observed.append((topic, payload, mail_failures.count(conn, "alice")))
+        raise RuntimeError("lost hint")
+
+    monkeypatch.setattr(bus, "publish", observe)
+    failed = _failed(PeerMailStore(store, BINDING, HOME.label))
+    assert observed == [("mail.updated", {}, 1)] and _items(handler)
+    with store.engine.begin() as conn:
+        conn.execute(mail_outbox.delete().filter_by(row_id=failed.envelope.id))
+        conn.execute(mail_letters.delete().filter_by(id=failed.envelope.id))
+    assert not store.list_for("alice", sent=True, session_id="ses_alice")
+    with store.engine.begin() as conn:
+        assert not mail_failures.has_unseen(conn, "alice") and not _owed(conn, "alice", failed=True)
+        conn.execute(runtime_records.insert().values(id=mail_failures.marker_id("alice"), record_type=mail_failures.WAITING,
+                     record_key="alice", payload_json="{}", created_at="t", updated_at="t"))
+    store.create("ses_bob", "alice", "new", "body")
+    with store.engine.connect() as conn:
+        from core.mail_notice import _next_notice
+        assert _next_notice(conn, "alice") == mail._notice_id("alice")
 
 
 def test_failure_scan_and_unseen_count_use_marker_indexes(mailbox):

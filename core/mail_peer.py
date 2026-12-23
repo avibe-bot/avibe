@@ -17,7 +17,7 @@ from sqlalchemy import case, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection
 
-from core import mail, mail_failures, mail_holds
+from core import mail, mail_holds
 from core.mail import Address, Envelope, MailError, MailStore, Outgoing
 from core.mail_content import Content, build_content, parse_content
 from core.mail_pins import Binding, Peer, blocked, check_pin, remember_local, validate_peer
@@ -393,7 +393,7 @@ class PeerMailStore:
 
     def receipt(self, letter_id: str, *, session_id: str | None, answering: bool = False) -> tuple[Outgoing | None, str | None]:
         """Only a direct command result acknowledges a failure, never a service read."""
-        with self.store._connection(write=answering) as conn:
+        with self.store._connection() as conn:
             c = outbox.c
             query = select(c.state, c.reason, c.queued_at, c.row_id, c.waiting_since, c.attempted_at).where(
                 c.letter_id == letter_id)
@@ -407,9 +407,9 @@ class PeerMailStore:
             row = conn.execute(query).first()
             if not row:
                 return None, None
-            if answering and session_id is not None and row.state == "failed":
-                mail_failures.forget(conn, sender, [row.row_id])
-            return (Outgoing(*row[:-1]), row.to_addr) if session_id is not None else (Outgoing(*row), None)
+        if answering and session_id is not None and row.state == "failed":
+            self.store.acknowledge_failures(sender, session_id, [row.row_id], listed=False)
+        return (Outgoing(*row[:-1]), row.to_addr) if session_id is not None else (Outgoing(*row), None)
 
     def last_accepted(self) -> datetime | None:
         """Newest acceptance awaiting a possible failure note for this binding."""

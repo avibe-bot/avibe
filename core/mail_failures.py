@@ -10,7 +10,7 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection
 
-from storage.models import runtime_records as records
+from storage.models import mail_letters as letters, mail_outbox, runtime_records as records
 
 WAITING = "mail_failure_waiting"
 DELIVERED = "mail_failure_delivered"
@@ -27,48 +27,83 @@ def _unseen(bot: str) -> str:
 def _key(row_id: str) -> str:
     # Runtime records aren't private mail history. Never put a local or wire
     # letter ID, correspondent, reason or letter content in a notice record.
-    return hashlib.sha256(row_id.encode()).hexdigest()
+    return "mail_unseen:" + hashlib.sha256(row_id.encode()).hexdigest()
+
+
+def has_unseen(conn: Connection, bot: str) -> bool:
+    return bool(conn.scalar(select(records.c.id).filter_by(record_type=_unseen(bot)).limit(1)))
 
 
 def count(conn: Connection, bot: str) -> int:
-    # The (record_type, record_key) range contains only still-unseen failures.
     return conn.scalar(select(func.count()).select_from(records).filter_by(record_type=_unseen(bot)))
 
 
-def forget(conn: Connection, bot: str, row_ids: Iterable[str], *, listed: bool = False) -> None:
-    keys = [_key(row_id) for row_id in row_ids]
-    changed = False
-    for start in range(0, len(keys), 500):
-        result = conn.execute(records.delete().filter_by(record_type=_unseen(bot)).where(
-            records.c.record_key.in_(keys[start:start + 500])))
-        changed |= bool(result.rowcount)
-    if not changed:
+def pending(conn: Connection, bot: str, limit: int) -> tuple[list[str], list[str]]:
+    """Oldest unseen first. Seek the private sent index only at dates in the notice set."""
+    ids, stale = [], []
+    if limit <= 0:
+        return ids, stale
+    query = select(records.c.id, records.c.created_at).filter_by(record_type=_unseen(bot)).order_by(records.c.record_key)
+    # A pre-notice binary may have purged some letters. Never tell the caller
+    # their identifiers; keep walking until the page is full or the set ends.
+    for page in conn.execute(query).partitions(min(limit, 500)):
+        candidates = select(letters.c.id).join(mail_outbox, mail_outbox.c.row_id == letters.c.id).where(
+            letters.c.from_bot == bot, letters.c.date.in_({m.created_at for m in page}),
+            letters.c.route == "outgoing", mail_outbox.c.state == "failed")
+        by_key = {_key(uid): uid for uid in conn.scalars(candidates)}
+        for member in page:
+            if member.id in by_key:
+                ids.append(by_key[member.id])
+                if len(ids) == limit:
+                    return ids, stale
+            else:
+                stale.append(member.id)
+    return ids, stale
+
+
+def forget(conn: Connection, bot: str, row_ids: Iterable[str], *, listed: bool = False, stale=()) -> None:
+    def remove(keys) -> bool:
+        changed = False
+        for start in range(0, len(keys), 500):
+            result = conn.execute(records.delete().filter_by(record_type=_unseen(bot)).where(
+                records.c.id.in_(keys[start:start + 500])))
+            changed |= bool(result.rowcount)
+        return changed
+
+    changed = remove([_key(row_id) for row_id in row_ids])
+    cleaned = remove(stale)
+    if not changed and not cleaned:
         return
     marker = records.delete().filter_by(id=marker_id(bot))
-    if not conn.scalar(select(records.c.id).filter_by(record_type=_unseen(bot)).limit(1)):
+    if not has_unseen(conn, bot):
         conn.execute(marker)
-    elif listed:
-        # A partial listing permits a *new* failure to start another cycle.
-        # Do not send a reminder just because older rows were outside the page.
-        conn.execute(marker.filter_by(record_type=DELIVERED))
+    elif listed and changed:
+        # A real look, not a stale page or delivery, permits one more notice.
+        rearmed = conn.execute(records.update().filter_by(id=marker_id(bot), record_type=DELIVERED).values(
+            record_type=WAITING, payload_json="{}"))
+        if rearmed.rowcount:
+            conn.execution_options(mail_notice_wake=True)
 
 
 def reconcile(conn: Connection, query, *, failed_at: str | None = None) -> None:
     """Add first failures or drop overturned / purged ones, grouped by local sender."""
     for page in conn.execute(query).partitions(500):
         grouped = defaultdict(list)
-        for bot, row_id in page:
-            grouped[bot].append(row_id)
-        for bot, ids in grouped.items():
+        for bot, row_id, date in page:
+            grouped[bot].append((row_id, date))
+        for bot, rows in grouped.items():
             if failed_at is None:
-                forget(conn, bot, ids)
+                forget(conn, bot, (row_id for row_id, _ in rows))
                 continue
-            # Separate indexed membership from the one-per-Bot delivery marker:
-            # acknowledging a page never rewrites a growing list of history.
-            common = dict(payload_json="{}", created_at=failed_at, updated_at=failed_at)
+            # Use the letter's creation time for the sent-index seek and order.
+            # The opaque key disambiguates letters written at the same instant.
             conn.execute(insert(records).on_conflict_do_nothing(index_elements=["id"]), [
-                dict(id=f"mail_unseen:{key}", record_type=_unseen(bot), record_key=key, **common)
-                for key in map(_key, ids)
+                dict(id=key, record_type=_unseen(bot), record_key=f"{date}/{key}",
+                     payload_json="{}", created_at=date, updated_at=failed_at)
+                for key, date in ((_key(uid), stamp) for uid, stamp in rows)
             ])
-            conn.execute(insert(records).values(id=marker_id(bot), record_type=WAITING, record_key=bot, **common)
-                         .on_conflict_do_nothing(index_elements=["id"]))
+            armed = conn.execute(insert(records).values(id=marker_id(bot), record_type=WAITING, record_key=bot,
+                                 payload_json="{}", created_at=failed_at, updated_at=failed_at)
+                                 .on_conflict_do_nothing(index_elements=["id"]))
+            if armed.rowcount:
+                conn.execution_options(mail_notice_wake=True)

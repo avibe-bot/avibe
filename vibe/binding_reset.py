@@ -264,7 +264,7 @@ def _advance(record, *, open_source=None):
             raise ClaimError('reset_in_progress')  # transient failure; the same sealed phase can retry
         # Explicit reset detaches this entire data root, not just the instance ID
         # still readable in its config. In particular repair can start after clear.
-        with get_cached_sqlite_engine().begin() as conn:
+        with mail.transaction(get_cached_sqlite_engine()) as conn:
             generations = set(conn.scalars(select(remote_device_sessions.c.binding).distinct()))
             conn.execute(remote_access_authorizations.delete())
             conn.execute(state_meta.delete().filter_by(key="mail.exchange"))

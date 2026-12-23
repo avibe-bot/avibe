@@ -95,6 +95,14 @@ def _retired_unseen_delivery(conn: Connection, bot: str, delivery_id: str) -> bo
 logger = logging.getLogger(__name__)
 
 
+def wake_lane() -> None:
+    """Best-effort only: a later scan reconciles durable markers."""
+    try:
+        bus.publish("mail.updated", {})
+    except Exception as exc:
+        logger.warning("Mail notice wake deferred (%s)", type(exc).__name__)
+
+
 def _wake(engine: Engine, bot_handle: str) -> None:
     # No data in the hint. Losing it is harmless: the supervisor reconciles
     # durable markers on activation and on its normal periodic pass.
@@ -102,7 +110,7 @@ def _wake(engine: Engine, bot_handle: str) -> None:
         with engine.connect() as conn:
             if not mailbox_enabled(conn) or not _owed(conn, bot_handle):
                 return
-        bus.publish("mail.updated", {})
+        wake_lane()
     except Exception as exc:
         logger.warning("Mail notice wake deferred (%s)", type(exc).__name__)
 
@@ -153,7 +161,7 @@ def _owed(conn: Connection, bot: str, *, failed: bool = False) -> bool:
 
 
 def _next_notice(conn: Connection, bot: str) -> str | None:
-    if _owed(conn, bot, failed=True):
+    if _owed(conn, bot, failed=True) and mail_failures.has_unseen(conn, bot):
         return mail_failures.marker_id(bot)
     if _owed(conn, bot) and _has_unread(conn, bot):
         return _notice_id(bot)
