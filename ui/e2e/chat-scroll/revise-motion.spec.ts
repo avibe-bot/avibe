@@ -1,0 +1,654 @@
+import { expect, test, type Page } from '../support/browserTest';
+
+// Deterministic animation-clock checks for revise-latest live swap motion (Commit A),
+// working indicator leaving alone (Commit B), and quick-reply touch press-target guard (Commit C).
+// Every motion assertion steps Web Animation `currentTime` explicitly instead of sleeping.
+
+async function stubClipboard(page: Page) {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: async () => undefined, readText: async () => '' },
+    });
+    document.execCommand = () => false;
+  });
+}
+
+async function openFixture(page: Page, query: string) {
+  await stubClipboard(page);
+  await page.route('**/api/**', (route) =>
+    route.fulfill({ status: 503, json: { error: 'No backend in this fixture' } }),
+  );
+  await page.goto(`/e2e/chat-scroll/fixture.html?images=0&count=30&lang=zh&${query}`);
+  await expect(page.getByTestId('chat-transcript').locator('[data-message-id]').first()).toBeVisible();
+  await expect(page.locator('[contenteditable="true"]').first()).toBeAttached();
+  await expect
+    .poll(() =>
+      page
+        .getByTestId('chat-transcript')
+        .evaluate((el) => Math.round(el.scrollHeight - el.clientHeight - el.scrollTop)),
+    )
+    .toBeLessThan(1);
+  // Wait for any finite initial open animations to settle cleanly (skip infinite dots spinners).
+  await page.evaluate(() =>
+    Promise.all(
+      document
+        .getAnimations()
+        .filter((a) => a.effect?.getComputedTiming().iterations !== Infinity)
+        .map((a) => a.finished.catch(() => {})),
+    ),
+  );
+}
+
+/**
+ * Run a DOM-mutating callback inside the page, immediately capture and pause every newly created
+ * Web Animation on the transcript so callers can scrub `currentTime` deterministically.
+ */
+async function triggerAndFreezeAnimations<TArg, TRes>(
+  page: Page,
+  fn: (arg: TArg) => TRes,
+  arg: TArg,
+): Promise<{ result: TRes; count: number }> {
+  return page.evaluate(
+    async ({ fnSource, fnArg }) => {
+      const existing = new Set(document.getAnimations());
+      const runner = new Function('arg', `return (${fnSource})(arg);`) as (a: TArg) => TRes;
+      const result = runner(fnArg);
+      const collect = () =>
+        document
+          .getAnimations()
+          .filter((a) => !existing.has(a) && a.effect?.getComputedTiming().iterations !== Infinity);
+      let created = collect();
+      for (let i = 0; i < 15 && created.length === 0; i += 1) {
+        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+        created = collect();
+      }
+      for (const anim of created) {
+        anim.pause();
+        anim.currentTime = 0;
+      }
+      (window as unknown as { __frozenAnims?: Animation[] }).__frozenAnims = created;
+      return { result, count: created.length };
+    },
+    { fnSource: fn.toString(), fnArg: arg },
+  );
+}
+
+async function seekFrozenAnimations(page: Page, timeMs: number) {
+  await page.evaluate((t) => {
+    const list = (window as unknown as { __frozenAnims?: Animation[] }).__frozenAnims ?? [];
+    for (const anim of list) {
+      if (anim.playState !== 'idle') anim.currentTime = t;
+    }
+  }, timeMs);
+}
+
+test.describe('revise-latest motion, working dots, and quick-reply touch guard', () => {
+  test('A: live rewrite swap order, unchanged start/end DOM stability, clip-path growth, wash, composer stability, and button hold', async ({
+    page,
+  }) => {
+    await openFixture(page, 'reviseLatest=1');
+
+    // Push rev 1 with unchanged start, replaceable middle, unchanged end, and quick replies.
+    const msgId = await page.evaluate(() => {
+      const row = window.__scrollLab.arrive({
+        author: 'agent',
+        type: 'result',
+        source: 'agent',
+        text: '开头段保持不变，用来检查节点不被重新挂载。\n\n旧中间段：周二下午三点同步进度。\n\n结尾段同样不变，滑移过程中不得跳动。',
+        revision: 1,
+        content: { quick_replies: ['用浅色', '用深色'] },
+      });
+      return row.id;
+    });
+    await page.evaluate(() => Promise.all(document.getAnimations().map((a) => a.finished.catch(() => {}))));
+
+    // Type a draft into the composer and keep focus there to verify A.11 (composer never moves, keeps draft & focus).
+    const editor = page.locator('[contenteditable="true"]').first();
+    await editor.click();
+    await page.keyboard.type('我的草稿');
+    const beforeState = await page.evaluate((id) => {
+      const row = document.querySelector<HTMLElement>(`[data-message-id="${id}"]`)!;
+      const md = row.querySelector<HTMLElement>('.vr-markdown')!;
+      const startP = md.children[0] as HTMLElement;
+      const endP = md.children[2] as HTMLElement;
+      (window as unknown as { __revStartNode?: Element; __revEndNode?: Element }).__revStartNode = startP;
+      (window as unknown as { __revStartNode?: Element; __revEndNode?: Element }).__revEndNode = endP;
+      const composer = document.querySelector<HTMLElement>('[contenteditable="true"]')!;
+      const qr = row.querySelector<HTMLElement>('[data-quick-replies]')!;
+      return {
+        startTop: startP.getBoundingClientRect().top,
+        endTop: endP.getBoundingClientRect().top,
+        composerTop: composer.getBoundingClientRect().top,
+        qrHeight: qr.getBoundingClientRect().height,
+      };
+    }, msgId);
+
+    // Trigger live rewrite (middle expands from 1 paragraph to 2; same quick-reply words) and freeze all new animations at t=0.
+    const frozen = await triggerAndFreezeAnimations(
+      page,
+      (id: string) => {
+        window.__scrollLab.updateRow(id, {
+          text: '开头段保持不变，用来检查节点不被重新挂载。\n\n新中间段一：上线时间已调整到周三上午十点，所有联调项已完成。\n\n新中间段二：复验清单已更新，请确认帮助文档默认主题。\n\n结尾段同样不变，滑移过程中不得跳动。',
+          revision: 2,
+          revised_at: new Date().toISOString(),
+          content: { quick_replies: ['用浅色', '用深色'] },
+        });
+        return true;
+      },
+      msgId,
+    );
+    expect(frozen.count).toBeGreaterThan(0);
+
+    const sampleAt = async (t: number) => {
+      await seekFrozenAnimations(page, t);
+      return page.evaluate((id) => {
+        const row = document.querySelector<HTMLElement>(`[data-message-id="${id}"]`)!;
+        const bubble = row.querySelector<HTMLElement>('[data-message-bubble]')!;
+        const md = bubble.querySelector<HTMLElement>('.vr-markdown')!;
+        const ghost = document.querySelector<HTMLElement>(`[data-rewrite-ghost="${id}"]`);
+        const qr = row.querySelector<HTMLElement>('[data-quick-replies]')!;
+        const washes = Array.from(md.querySelectorAll<HTMLElement>('[data-rewrite-wash]'));
+        const composer = document.querySelector<HTMLElement>('[contenteditable="true"]')!;
+        const win = window as unknown as { __revStartNode?: Element; __revEndNode?: Element };
+        return {
+          childCount: md.children.length,
+          sameStartNode: md.children[0] === win.__revStartNode,
+          sameEndNode: md.children[3] === win.__revEndNode,
+          startOpacity: parseFloat(getComputedStyle(md.children[0]).opacity),
+          new1Opacity: parseFloat(getComputedStyle(md.children[1]).opacity),
+          new2Opacity: parseFloat(getComputedStyle(md.children[2]).opacity),
+          endOpacity: parseFloat(getComputedStyle(md.children[3]).opacity),
+          endTop: md.children[3].getBoundingClientRect().top,
+          ghostPresent: ghost !== null,
+          ghostAriaHidden: ghost?.getAttribute('aria-hidden') ?? null,
+          ghostInert: ghost?.inert ?? false,
+          ghostOpacity: ghost ? parseFloat(getComputedStyle(ghost).opacity) : 0,
+          bubbleClipPath: getComputedStyle(bubble).clipPath,
+          washCount: washes.length,
+          washOpacities: washes.map((w) => parseFloat(getComputedStyle(w).opacity)),
+          startHasWash: md.children[0].querySelector('[data-rewrite-wash]') !== null,
+          endHasWash: md.children[3].querySelector('[data-rewrite-wash]') !== null,
+          qrHeld: qr.hasAttribute('data-quick-replies-held'),
+          qrHeight: qr.getBoundingClientRect().height,
+          composerTop: composer.getBoundingClientRect().top,
+          composerText: composer.textContent ?? '',
+          composerFocused: document.activeElement === composer || composer.contains(document.activeElement),
+        };
+      }, msgId);
+    };
+
+    // t = 0 ms: ghost full, new words hidden (never overlapping), unchanged start/end kept & at pre-swap position, buttons held with place kept.
+    const s0 = await sampleAt(0);
+    expect(s0.childCount).toBe(4);
+    expect(s0.sameStartNode).toBe(true);
+    expect(s0.sameEndNode).toBe(true);
+    expect(s0.startOpacity).toBe(1);
+    expect(s0.endOpacity).toBe(1);
+    expect(s0.ghostPresent).toBe(true);
+    expect(s0.ghostAriaHidden).toBe('true');
+    expect(s0.ghostInert).toBe(true);
+    expect(s0.ghostOpacity).toBeGreaterThan(0.95);
+    expect(s0.new1Opacity).toBe(0);
+    expect(s0.new2Opacity).toBe(0);
+    expect(s0.bubbleClipPath).toContain('inset(');
+    expect(s0.washCount).toBe(2);
+    expect(s0.startHasWash).toBe(false);
+    expect(s0.endHasWash).toBe(false);
+    expect(s0.qrHeld).toBe(true);
+    expect(Math.abs(s0.qrHeight - beforeState.qrHeight)).toBeLessThan(2);
+    expect(Math.abs(s0.endTop - beforeState.endTop)).toBeLessThan(3);
+    expect(Math.abs(s0.composerTop - beforeState.composerTop)).toBeLessThan(1);
+    expect(s0.composerText).toContain('我的草稿');
+    expect(s0.composerFocused).toBe(true);
+
+    // t = 45 ms: old ghost is fading out; new words are STILL 0 (two versions never readable over each other).
+    const s45 = await sampleAt(45);
+    expect(s45.ghostOpacity).toBeGreaterThan(0.1);
+    expect(s45.ghostOpacity).toBeLessThan(0.99);
+    expect(s45.new1Opacity).toBe(0);
+    expect(s45.new2Opacity).toBe(0);
+
+    // t = 180 ms: ghost is gone (0), new words are fading in, pale mint wash is visible.
+    const s180 = await sampleAt(180);
+    expect(s180.ghostOpacity).toBe(0);
+    expect(s180.new1Opacity).toBeGreaterThan(0.2);
+    expect(s180.new1Opacity).toBeLessThan(1);
+    expect(s180.washOpacities[0]).toBeGreaterThan(0.7);
+
+    // t = 350 ms: new words at full opacity, wash still softly visible.
+    const s350 = await sampleAt(350);
+    expect(s350.new1Opacity).toBe(1);
+    expect(s350.new2Opacity).toBe(1);
+    expect(s350.washOpacities[0]).toBeGreaterThan(0.5);
+    expect(s350.washOpacities[0]).toBeLessThan(0.99);
+
+    // t = 3200 ms: 3 s pale mint wash has faded completely to 0.
+    const s3200 = await sampleAt(3200);
+    expect(s3200.washOpacities[0]).toBe(0);
+  });
+
+  test('A: live rewrite shrink keeps unchanged start paragraph uncovered and closes smoothly; scrolled up moves nothing', async ({
+    page,
+  }) => {
+    await openFixture(page, 'reviseLatest=1');
+
+    const msgId = await page.evaluate(() => {
+      const row = window.__scrollLab.arrive({
+        author: 'agent',
+        type: 'result',
+        source: 'agent',
+        text: '开头段保持不变。\n\n较长的旧第二段：这里原本写了两三行详细说明，等下改写后会大幅缩减为一小句。\n\n旧第三段：这一整段在改写后也会被删除。',
+        revision: 1,
+        content: { quick_replies: ['选项一', '选项二', '选项三'] },
+      });
+      return row.id;
+    });
+    await page.evaluate(() =>
+      Promise.all(
+        document
+          .getAnimations()
+          .filter((a) => a.effect?.getComputedTiming().iterations !== Infinity)
+          .map((a) => a.finished.catch(() => {})),
+      ),
+    );
+
+    const beforeHeight = await page
+      .locator(`[data-message-id="${msgId}"] [data-message-bubble]`)
+      .evaluate((el) => el.getBoundingClientRect().height);
+
+    // Shrink bubble & reduce buttons from 3 -> 1.
+    const frozen = await triggerAndFreezeAnimations(
+      page,
+      (id: string) => {
+        window.__scrollLab.updateRow(id, {
+          text: '开头段保持不变。\n\n精简后的一句话。',
+          revision: 2,
+          revised_at: new Date().toISOString(),
+          content: { quick_replies: ['仅剩一项'] },
+        });
+      },
+      msgId,
+    );
+    expect(frozen.count).toBeGreaterThan(0);
+
+    await seekFrozenAnimations(page, 0);
+    const shrink0 = await page.evaluate((id) => {
+      const row = document.querySelector<HTMLElement>(`[data-message-id="${id}"]`)!;
+      const bubble = row.querySelector<HTMLElement>('[data-message-bubble]')!;
+      const md = bubble.querySelector<HTMLElement>('.vr-markdown')!;
+      const ghost = document.querySelector<HTMLElement>(`[data-rewrite-ghost="${id}"]`);
+      return {
+        afterHeight: bubble.getBoundingClientRect().height,
+        startOpacity: parseFloat(getComputedStyle(md.children[0]).opacity),
+        newOpacity: parseFloat(getComputedStyle(md.children[1]).opacity),
+        ghostOpacity: ghost ? parseFloat(getComputedStyle(ghost).opacity) : 0,
+        qrHeld: row.querySelector('[data-quick-replies]')!.hasAttribute('data-quick-replies-held'),
+        btnCount: row.querySelectorAll('[data-quick-replies] button').length,
+      };
+    }, msgId);
+    expect(shrink0.afterHeight).toBeLessThan(beforeHeight - 10);
+    expect(shrink0.startOpacity).toBe(1);
+    expect(shrink0.newOpacity).toBe(0);
+    expect(shrink0.ghostOpacity).toBeGreaterThan(0.95);
+    expect(shrink0.qrHeld).toBe(true);
+    expect(shrink0.btnCount).toBe(1);
+
+    // Resume animations and let them finish, then scroll up so the row is still on screen but NOT pinned to tail.
+    await page.evaluate(() => {
+      for (const anim of (window as unknown as { __frozenAnims?: Animation[] }).__frozenAnims ?? []) {
+        anim.play();
+      }
+    });
+    await expect(page.locator(`[data-message-id="${msgId}"] [data-quick-replies-held]`)).toHaveCount(0, {
+      timeout: 2000,
+    });
+
+    // Scroll up ~140 px as a reader (leaves tail, row still partly visible near bottom of viewport).
+    await page.getByTestId('chat-transcript').evaluate((el) => {
+      window.__scrollLab.reader();
+      el.scrollTop = Math.max(0, el.scrollTop - 140);
+      el.dispatchEvent(new Event('scroll'));
+    });
+    await page.waitForTimeout(150);
+
+    const scrolledBefore = await page.getByTestId('chat-transcript').evaluate((el) => el.scrollTop);
+    await page.evaluate((id) => {
+      window.__scrollLab.updateRow(id, {
+        text: '开头段保持不变。\n\n上翻状态下改写，画面不动、不淡入、不染色，仅锁按钮。',
+        revision: 3,
+        revised_at: new Date().toISOString(),
+        content: { quick_replies: ['仅剩一项'] },
+      });
+    }, msgId);
+    await page.waitForTimeout(50);
+
+    const scrolledState = await page.evaluate((id) => {
+      const scroller = document.querySelector<HTMLElement>('[data-testid="chat-transcript"]')!;
+      const row = document.querySelector<HTMLElement>(`[data-message-id="${id}"]`)!;
+      return {
+        scrollTop: scroller.scrollTop,
+        ghostPresent: document.querySelector(`[data-rewrite-ghost="${id}"]`) !== null,
+        washCount: row.querySelectorAll('[data-rewrite-wash]').length,
+        qrHeld: row.querySelector('[data-quick-replies]')!.hasAttribute('data-quick-replies-held'),
+        text: row.textContent ?? '',
+      };
+    }, msgId);
+    expect(Math.abs(scrolledState.scrollTop - scrolledBefore)).toBeLessThan(2);
+    expect(scrolledState.ghostPresent).toBe(false);
+    expect(scrolledState.washCount).toBe(0);
+    expect(scrolledState.qrHeld).toBe(true);
+    expect(scrolledState.text).toContain('上翻状态下改写');
+  });
+
+  test('A: reduced motion swaps words at once with 3s pale mint wash on changed paragraphs and keeps button hold', async ({
+    page,
+  }) => {
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await openFixture(page, 'reviseLatest=1');
+
+    const msgId = await page.evaluate(() => {
+      const row = window.__scrollLab.arrive({
+        author: 'agent',
+        type: 'result',
+        source: 'agent',
+        text: '第一段不变。\n\n旧的第二段。',
+        revision: 1,
+        content: { quick_replies: ['确认', '取消'] },
+      });
+      return row.id;
+    });
+    await page.evaluate(() => Promise.all(document.getAnimations().map((a) => a.finished.catch(() => {}))));
+
+    await triggerAndFreezeAnimations(
+      page,
+      (id: string) => {
+        window.__scrollLab.updateRow(id, {
+          text: '第一段不变。\n\n新的第二段文案。',
+          revision: 2,
+          revised_at: new Date().toISOString(),
+          content: { quick_replies: ['确认', '取消'] },
+        });
+      },
+      msgId,
+    );
+
+    await seekFrozenAnimations(page, 0);
+    const at0 = await page.evaluate((id) => {
+      const row = document.querySelector<HTMLElement>(`[data-message-id="${id}"]`)!;
+      const md = row.querySelector<HTMLElement>('.vr-markdown')!;
+      const washes = Array.from(md.querySelectorAll<HTMLElement>('[data-rewrite-wash]'));
+      return {
+        ghostPresent: document.querySelector(`[data-rewrite-ghost="${id}"]`) !== null,
+        newOpacity: parseFloat(getComputedStyle(md.children[1]).opacity),
+        washCount: washes.length,
+        washOpacity: washes[0] ? parseFloat(getComputedStyle(washes[0]).opacity) : 0,
+        startHasWash: md.children[0].querySelector('[data-rewrite-wash]') !== null,
+        qrHeld: row.querySelector('[data-quick-replies]')!.hasAttribute('data-quick-replies-held'),
+      };
+    }, msgId);
+
+    expect(at0.ghostPresent).toBe(false);
+    expect(at0.newOpacity).toBe(1);
+    expect(at0.washCount).toBe(1);
+    expect(at0.washOpacity).toBeGreaterThan(0.95);
+    expect(at0.startHasWash).toBe(false);
+    expect(at0.qrHeld).toBe(true);
+
+    await seekFrozenAnimations(page, 1500);
+    const washMid = await page.evaluate(() => {
+      const w = document.querySelector<HTMLElement>('[data-rewrite-wash]');
+      return w ? parseFloat(getComputedStyle(w).opacity) : -1;
+    });
+    expect(washMid).toBeGreaterThan(0.05);
+    expect(washMid).toBeLessThan(0.8);
+
+    await seekFrozenAnimations(page, 3100);
+    const washEnd = await page.evaluate(() => {
+      const w = document.querySelector<HTMLElement>('[data-rewrite-wash]');
+      return w ? parseFloat(getComputedStyle(w).opacity) : 0;
+    });
+    expect(washEnd).toBe(0);
+  });
+
+  test('A: live withdrawal fades bubble and buttons together and leaves head', async ({ page }) => {
+    await openFixture(page, 'reviseLatest=1');
+
+    const msgId = await page.evaluate(() => {
+      const row = window.__scrollLab.arrive({
+        author: 'agent',
+        type: 'result',
+        source: 'agent',
+        text: '待撤回的一条消息。',
+        revision: 1,
+        content: { quick_replies: ['选项一'] },
+      });
+      return row.id;
+    });
+    await page.evaluate(() => Promise.all(document.getAnimations().map((a) => a.finished.catch(() => {}))));
+
+    await triggerAndFreezeAnimations(
+      page,
+      (id: string) => {
+        window.__scrollLab.updateRow(id, {
+          text: '',
+          revision: 2,
+          revised_at: new Date().toISOString(),
+          withdrawn: true,
+          content: {},
+        });
+      },
+      msgId,
+    );
+
+    await seekFrozenAnimations(page, 0);
+    const w0 = await page.evaluate((id) => {
+      const ghost = document.querySelector<HTMLElement>(`[data-rewrite-ghost="${id}"]`);
+      const row = document.querySelector<HTMLElement>(`[data-message-id="${id}"]`)!;
+      return {
+        ghostOpacity: ghost ? parseFloat(getComputedStyle(ghost).opacity) : 0,
+        ghostHasText: ghost?.textContent?.includes('待撤回的一条消息。') ?? false,
+        ghostHasBtn: ghost?.textContent?.includes('选项一') ?? false,
+        hasWithdrawnMark: row.querySelector('[data-message-withdrawn]') !== null,
+        hasBubble: row.querySelector('[data-message-bubble]') !== null,
+      };
+    }, msgId);
+    expect(w0.ghostOpacity).toBeGreaterThan(0.95);
+    expect(w0.ghostHasText).toBe(true);
+    expect(w0.ghostHasBtn).toBe(true);
+    expect(w0.hasWithdrawnMark).toBe(true);
+    expect(w0.hasBubble).toBe(false);
+
+    await seekFrozenAnimations(page, 120);
+    const w120 = await page.evaluate((id) => {
+      const ghost = document.querySelector<HTMLElement>(`[data-rewrite-ghost="${id}"]`);
+      return ghost ? parseFloat(getComputedStyle(ghost).opacity) : 0;
+    }, msgId);
+    expect(w120).toBe(0);
+  });
+
+  test('B: working dots fade in place first (fast, exit) before conversation glides down (350ms, move), also with switch off', async ({
+    page,
+  }) => {
+    // Switch OFF on purpose: B also applies with the switch off (e.g. after Stop).
+    await openFixture(page, 'running=1');
+    await expect(page.locator('[data-transcript-working]')).toBeVisible();
+    await page.evaluate(() =>
+      Promise.all(
+        document
+          .getAnimations()
+          .filter((a) => a.effect?.getComputedTiming().iterations !== Infinity)
+          .map((a) => a.finished.catch(() => {})),
+      ),
+    );
+
+    const beforeRowTop = await page.evaluate(() => {
+      const rows = document.querySelectorAll<HTMLElement>('[data-message-id]');
+      const last = rows[rows.length - 1]!;
+      return last.getBoundingClientRect().top;
+    });
+
+    // Turn ends with NO new message -> working bubble leaves alone.
+    const frozen = await triggerAndFreezeAnimations(
+      page,
+      () => {
+        window.__scrollLab.turn('end');
+      },
+      undefined,
+    );
+    expect(frozen.count).toBeGreaterThan(0);
+
+    const sampleDots = async (t: number) => {
+      await seekFrozenAnimations(page, t);
+      return page.evaluate(() => {
+        const rows = document.querySelectorAll<HTMLElement>('[data-message-id]');
+        const last = rows[rows.length - 1]!;
+        const column = last.parentElement!;
+        const transform = getComputedStyle(column).transform;
+        const ty = transform && transform !== 'none' ? new DOMMatrixReadOnly(transform).m42 : 0;
+        // The departing working ghost is the last non-message child appended to column with absolute positioning.
+        const ghosts = Array.from(column.children).filter(
+          (c) => c instanceof HTMLElement && c.style.position === 'absolute' && !c.hasAttribute('data-message-id'),
+        ) as HTMLElement[];
+        const ghost = ghosts[ghosts.length - 1] ?? null;
+        return {
+          lastTop: last.getBoundingClientRect().top,
+          columnTy: ty,
+          ghostOpacity: ghost ? parseFloat(getComputedStyle(ghost).opacity) : 0,
+          ghostTop: ghost ? ghost.getBoundingClientRect().top : null,
+        };
+      });
+    };
+
+    // t = 0 ms: dots ghost full, column held at negative offset so conversation has NOT moved yet.
+    const d0 = await sampleDots(0);
+    expect(d0.ghostOpacity).toBeGreaterThan(0.95);
+    expect(d0.columnTy).toBeLessThan(-10);
+    expect(Math.abs(d0.lastTop - beforeRowTop)).toBeLessThan(2);
+
+    // t = 75 ms: dots are fading IN PLACE (same top, column still held at exact t=0 offset!).
+    const d75 = await sampleDots(75);
+    expect(d75.ghostOpacity).toBeGreaterThan(0.1);
+    expect(d75.ghostOpacity).toBeLessThan(0.95);
+    expect(Math.abs(d75.columnTy - d0.columnTy)).toBeLessThan(0.5);
+    expect(Math.abs((d75.ghostTop ?? 0) - (d0.ghostTop ?? 0))).toBeLessThan(0.5);
+
+    // t = 250 ms: dots are completely faded (0), conversation is gliding smoothly toward 0.
+    const d250 = await sampleDots(250);
+    expect(d250.ghostOpacity).toBe(0);
+    expect(d250.columnTy).toBeGreaterThan(d0.columnTy + 5);
+    expect(d250.columnTy).toBeLessThan(-2);
+
+    // t = 520 ms: glide has settled cleanly at 0.
+    const d520 = await sampleDots(520);
+    expect(Math.abs(d520.columnTy)).toBeLessThan(0.5);
+  });
+
+  test('C: CDP real touch-lift clicks across revision swap or message shift send nothing and do not lock', async ({
+    page,
+  }) => {
+    const cdp = await page.context().newCDPSession(page);
+
+    // Case 1 (switch ON): finger down on rev-1 button -> live rewrite -> hold finishes -> finger lifts.
+    await openFixture(page, 'reviseLatest=1');
+    const m1Id = await page.evaluate(() => {
+      const row = window.__scrollLab.arrive({
+        author: 'agent',
+        type: 'result',
+        source: 'agent',
+        text: '第一版确认文案。',
+        revision: 1,
+        content: { quick_replies: ['用浅色', '用深色'] },
+      });
+      return row.id;
+    });
+    await page.evaluate(() => Promise.all(document.getAnimations().map((a) => a.finished.catch(() => {}))));
+    const btn1 = page.locator(`[data-message-id="${m1Id}"] [data-quick-replies] button`).first();
+    const box1 = (await btn1.boundingBox())!;
+    const x1 = box1.x + box1.width / 2;
+    const y1 = box1.y + box1.height / 2;
+
+    await cdp.send('Input.dispatchTouchEvent', {
+      type: 'touchStart',
+      touchPoints: [{ x: x1, y: y1, id: 1 }],
+    });
+
+    await page.evaluate((id) => {
+      window.__scrollLab.updateRow(id, {
+        text: '第二版确认文案！',
+        revision: 2,
+        revised_at: new Date().toISOString(),
+        content: { quick_replies: ['用浅色', '用深色'] },
+      });
+    }, m1Id);
+
+    // Wait for the ~530 ms hold to unlock while the finger is still resting.
+    await expect(page.locator(`[data-message-id="${m1Id}"] [data-quick-replies-held]`)).toHaveCount(0, {
+      timeout: 2000,
+    });
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await page.waitForTimeout(250);
+
+    expect(await page.evaluate(() => window.__scrollLab.sentMessages())).toHaveLength(0);
+    await expect(btn1).toBeEnabled();
+
+    // Positive control: a fresh touch starting AND ending on the rev-2 button works.
+    const box1After = (await btn1.boundingBox())!;
+    const x1a = box1After.x + box1After.width / 2;
+    const y1a = box1After.y + box1After.height / 2;
+    await cdp.send('Input.dispatchTouchEvent', {
+      type: 'touchStart',
+      touchPoints: [{ x: x1a, y: y1a, id: 2 }],
+    });
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await expect.poll(() => page.evaluate(() => window.__scrollLab.sentMessages().length)).toBe(1);
+
+    // Case 2 (switch OFF): finger down on message A's button -> message B slides under finger -> finger lifts.
+    await openFixture(page, '');
+    const mAId = await page.evaluate(() => {
+      const row = window.__scrollLab.arrive({
+        author: 'agent',
+        type: 'result',
+        source: 'agent',
+        text: '消息 A：旧问题。',
+        content: { quick_replies: ['旧按钮一', '旧按钮二'] },
+      });
+      return row.id;
+    });
+    await page.evaluate(() => Promise.all(document.getAnimations().map((a) => a.finished.catch(() => {}))));
+    const btnA = page.locator(`[data-message-id="${mAId}"] [data-quick-replies] button`).first();
+    const boxA = (await btnA.boundingBox())!;
+    const x2 = boxA.x + boxA.width / 2;
+    const y2 = boxA.y + boxA.height / 2;
+
+    await cdp.send('Input.dispatchTouchEvent', {
+      type: 'touchStart',
+      touchPoints: [{ x: x2, y: y2, id: 3 }],
+    });
+
+    const mBId = await page.evaluate(() => {
+      const row = window.__scrollLab.arrive({
+        author: 'agent',
+        type: 'result',
+        source: 'agent',
+        text: '消息 B：全新的操作确认。',
+        content: { quick_replies: ['危险操作', '取消'] },
+      });
+      return row.id;
+    });
+    await page.evaluate(() => Promise.all(document.getAnimations().map((a) => a.finished.catch(() => {}))));
+
+    // Verify B's button really sits under (x2, y2) before lifting the finger.
+    const underFinger = await page.evaluate(
+      ({ x, y }) => document.elementFromPoint(x, y)?.textContent?.trim() ?? null,
+      { x: x2, y: y2 },
+    );
+    expect(underFinger).toBe('危险操作');
+
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await page.waitForTimeout(250);
+
+    expect(await page.evaluate(() => window.__scrollLab.sentMessages())).toHaveLength(0);
+    await expect(page.locator(`[data-message-id="${mBId}"] [data-quick-replies] button`).first()).toBeEnabled();
+  });
+});
