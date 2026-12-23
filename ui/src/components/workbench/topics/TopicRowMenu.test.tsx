@@ -410,11 +410,11 @@ describe('TopicRowMenu', () => {
 
     expect(acquireExternalHold).toHaveBeenCalledTimes(1);
 
-    // Move commits own action immediately so it is never held back.
+    // Move commits own action before and after the async move settles so held order stays synced.
     fireEvent.click(screen.getByRole('button', { name: 'Move to…' }));
     fireEvent.click(screen.getByRole('button', { name: 'Beta Lab' }));
     await waitFor(() => expect(move).toHaveBeenCalledWith('ses_demo_1', 'proj_beta'));
-    expect(commitOwnAction).toHaveBeenCalledTimes(1);
+    expect(commitOwnAction).toHaveBeenCalledTimes(2);
 
     rerender(
       <MemoryRouter>
@@ -516,5 +516,72 @@ describe('TopicRowMenu', () => {
     expect(screen.queryByRole('dialog')).toBeNull();
 
     pushSpy.mockRestore();
+  });
+
+  it('re-commits held order after an async Pin write resolves even after the menu closes', async () => {
+    let resolvePin!: () => void;
+    mocks.setSessionPinned.mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          resolvePin = resolve;
+        }),
+    );
+    const commitOwnAction = vi.fn();
+    const fakeController = {
+      acquireExternalHold: vi.fn(() => vi.fn()),
+      commitOwnAction,
+      commitLoadMore: vi.fn(),
+      bind: {},
+      subscribe: vi.fn(() => () => undefined),
+      getSnapshot: vi.fn(() => ({
+        held: false,
+        ownActionSeq: 0,
+        loadMoreSeq: 0,
+        loadMorePlace: null,
+      })),
+    } as unknown as TopicListHoldController;
+
+    const anchorEl = document.createElement('button');
+    document.body.appendChild(anchorEl);
+    const { rerender } = render(
+      <MemoryRouter>
+        <TopicListHoldProvider controller={fakeController}>
+          <TopicRowMenu
+            topic={makeTopic()}
+            anchorEl={anchorEl}
+            mode="sheet"
+            projects={PROJECTS}
+            move={vi.fn<TopicList['move']>(async () => 'moved')}
+            onClose={() => {
+              rerender(
+                <MemoryRouter>
+                  <TopicListHoldProvider controller={fakeController}>
+                    <TopicRowMenu
+                      topic={null}
+                      anchorEl={null}
+                      mode="sheet"
+                      projects={PROJECTS}
+                      move={vi.fn<TopicList['move']>(async () => 'moved')}
+                      onClose={vi.fn()}
+                      onOpenSession={vi.fn()}
+                    />
+                  </TopicListHoldProvider>
+                </MemoryRouter>,
+              );
+            }}
+            onOpenSession={vi.fn()}
+          />
+        </TopicListHoldProvider>
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Pin/i }));
+    expect(commitOwnAction).toHaveBeenCalledTimes(1);
+
+    // Resolve the async pin after the menu has already closed and unmounted its inner session.
+    await act(async () => {
+      resolvePin();
+    });
+    expect(commitOwnAction).toHaveBeenCalledTimes(2);
   });
 });

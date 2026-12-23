@@ -28,7 +28,7 @@ interface PendingSharedMove {
 
 /**
  * Standalone "Move to…" sheet/dialog with the shared-Project confirmation step
- * (ui/design: topics/held P7, P8, D6). Used from the chat header's ⋯ menu.
+ * (ui/design: topics/one-list/phone-move, topics/one-list/phone-move-ask). Used from the chat header's ⋯ menu.
  */
 export const TopicMoveDialog: React.FC<TopicMoveDialogProps> = ({
   open,

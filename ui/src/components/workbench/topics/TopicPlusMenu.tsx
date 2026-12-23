@@ -26,8 +26,8 @@ export interface TopicPlusMenuProps {
 }
 
 /**
- * The single plus on the 话题 section header (ui/design: topics/held P5, D8):
- * offers "New topic" and "New project" (opening the shipped NewProjectDialog).
+ * The single plus on the 话题 section header (ui/design: topics/one-list/phone-plus,
+ * topics/one-list/desktop-plus): offers "New topic" and "New project" (opening the shipped NewProjectDialog).
  */
 export const TopicPlusMenu: React.FC<TopicPlusMenuProps> = ({
   variant = 'phone',

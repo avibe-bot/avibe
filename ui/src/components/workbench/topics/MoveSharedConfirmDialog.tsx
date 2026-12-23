@@ -12,7 +12,7 @@ export interface MoveSharedConfirmDialogProps {
 
 /**
  * Confirmation before moving a topic into a Project others can read
- * (ui/design: topics/held P8, D6). Moving out asks nothing.
+ * (ui/design: topics/one-list/phone-move-ask, topics/one-list/desktop-move-ask). Moving out asks nothing.
  */
 export const MoveSharedConfirmDialog: React.FC<MoveSharedConfirmDialogProps> = ({
   open,

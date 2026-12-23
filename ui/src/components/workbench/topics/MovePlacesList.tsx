@@ -25,7 +25,7 @@ interface PlaceEntry {
 }
 
 /**
- * Places a topic can move to (ui/design: topics/held P7, D5):
+ * Places a topic can move to (ui/design: topics/one-list/phone-move, topics/one-list/desktop-move):
  * "No project" first, then Projects in their fixed order, with the topic's present
  * place marked and not pressable. Shared across thumb, mouse, and keyboard.
  */

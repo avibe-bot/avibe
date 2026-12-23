@@ -65,7 +65,9 @@ interface PendingSharedMove {
 }
 
 /**
- * Row menu for the one list of topics (ui/design: topics/held P6, P7, P8, D4, D5, D6).
+ * Row menu for the one list of topics (ui/design: topics/one-list/phone-row-menu,
+ * topics/one-list/phone-move, topics/one-list/phone-move-ask,
+ * topics/one-list/desktop-menu, topics/one-list/desktop-move, topics/one-list/desktop-move-ask).
  *
  * Mounts its inner `useSessionActions` host ONLY while a row menu is open, so idle
  * rows keep zero hook subscriptions.
@@ -185,6 +187,15 @@ const TopicRowMenuSession: React.FC<TopicRowMenuProps & { topic: TopicRowData }>
     onClose();
   }, [onArchived, onClose, onOwnAction, topic]);
 
+  const onOwnActionRef = useRef(onOwnAction);
+  onOwnActionRef.current = onOwnAction;
+
+  const handleSessionPatched = useCallback(() => {
+    // Re-sync held order after async writes (e.g. setSessionPinned) commit,
+    // even if the menu closed before the network call finished.
+    onOwnActionRef.current?.();
+  }, []);
+
   const { actions: sessionActions, archiveDialog } = useSessionActions({
     session: topic,
     writable: topic.capabilities.can_edit,
@@ -193,6 +204,7 @@ const TopicRowMenuSession: React.FC<TopicRowMenuProps & { topic: TopicRowData }>
     onRenameStart: onRenameStart ? handleRenameStart : undefined,
     onOpenSession,
     onArchived: handleArchived,
+    onSessionPatched: handleSessionPatched,
   });
 
   // Track the shipped ArchiveSessionDialog lifecycle: keep this component mounted
@@ -291,6 +303,7 @@ const TopicRowMenuSession: React.FC<TopicRowMenuProps & { topic: TopicRowData }>
           return;
         }
         if (result === 'moved') {
+          onOwnAction?.();
           onMoved?.(topic.id, place);
         }
         setPendingShared(null);
@@ -316,6 +329,7 @@ const TopicRowMenuSession: React.FC<TopicRowMenuProps & { topic: TopicRowData }>
       const result = await move(topic.id, projectId, { confirmShared: true });
       if (!mountedRef.current) return;
       if (result === 'moved') {
+        onOwnAction?.();
         onMoved?.(topic.id, projectId);
       }
       setPendingShared(null);
