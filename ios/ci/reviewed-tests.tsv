@@ -201,6 +201,7 @@ AvibeTests	DeviceRequestsTests	testAConsentUnderAFloorIsNotSentAndALostReplyIsUn
 AvibeTests	DeviceRequestsTests	testADroppedInstanceStaysDetachedThroughALockedKeychainAndARelisting	NIGHTLY	0.0	class default
 AvibeTests	DeviceRequestsTests	testAHandedBackLeaseThatIsAlreadyPastIsStillLeftOutForAWhile	NIGHTLY	0.2	class default
 AvibeTests	DeviceRequestsTests	testAKeptReceiptsLeaseIsNotClaimedAgain	NIGHTLY	0.0	class default
+AvibeTests	DeviceRequestsTests	testALapseDuringAFlushKeepsTheRest	NIGHTLY	0.1	class default
 AvibeTests	DeviceRequestsTests	testALateReplyNeverSettlesAReplacementUnderANewerLease	NIGHTLY	0.1	class default
 AvibeTests	DeviceRequestsTests	testALeaseHandedBackIsNotAskedForAgainAtOnce	NIGHTLY	0.0	class default
 AvibeTests	DeviceRequestsTests	testALeaseWithAKeptReceiptIsNeverHandedOverAgain	NIGHTLY	0.1	class default
@@ -227,6 +228,7 @@ AvibeTests	DeviceRequestsTests	testAnAbsurdRetryAfterIsBounded	NIGHTLY	0.1	class
 AvibeTests	DeviceRequestsTests	testAnExactClaimTakesOnlyTheRequestItNames	NIGHTLY	0.0	class default
 AvibeTests	DeviceRequestsTests	testAnExactClaimWaitsForTheRetryFloorAndAnOlderSuccessKeepsANewerFloor	NIGHTLY	0.1	class default
 AvibeTests	DeviceRequestsTests	testAnOvertakenDecisionIsClaimedAgainAsNewNeverHeldBack	NIGHTLY	0.0	class default
+AvibeTests	DeviceRequestsTests	testAnUnavailableRouteSendsNothingAndWaits	NIGHTLY	0.2	class default
 AvibeTests	DeviceRequestsTests	testAnUnhandledClaimIsHeldBackNoLongerThanItsLease	NIGHTLY	0.0	class default
 AvibeTests	DeviceRequestsTests	testAnUnreadableReceiptStoreNeitherClaimsNorSpins	NIGHTLY	0.2	class default
 AvibeTests	DeviceRequestsTests	testAnotherInstancesReceiptIsNotHeldBackByAFailingManifest	NIGHTLY	0.1	class default
@@ -497,6 +499,7 @@ AvibeTests	DirectPathAppTests	testASignOutStillRefusesTheRegistrationWhileAProvi
 AvibeTests	DirectPathAppTests	testAStatusWithNothingCurrentToAnswerForIsAnErrorNotATunnel	NIGHTLY	1.3	direct-path behaviour/timing
 AvibeTests	DirectPathAppTests	testATapOnARemovalClaimsItsOwnRequestOnly	NIGHTLY	7.7	notification-tap routing the person sees: a removal tap claims its own request with no wait and no second question; the removal decision is pinned in the RC set
 AvibeTests	DirectPathAppTests	testATapSupersededByANewerOpenClaimsNothingLate	NIGHTLY	7.4	notification-tap ordering the person sees: a tap superseded by a newer open claims nothing late; no boundary
+AvibeTests	DirectPathAppTests	testATapWaitsForItsLinkBeforeItClaims	NIGHTLY	8.0	notification-tap routing the person sees: a tap waits for its link before it claims; no boundary
 AvibeTests	DirectPathAppTests	testATappedInstanceOpensAcrossThePushUpdateItStartsWithATransport	NIGHTLY	13.6	direct-path behaviour/timing
 AvibeTests	DirectPathAppTests	testATappedInstanceOpensAcrossThePushUpdateItStartsWithoutATransport	NIGHTLY	11.8	direct-path behaviour/timing
 AvibeTests	DirectPathAppTests	testATransportChangeIsDeliveredOnlyToInstanceDocumentsOfALiveRuntime	NIGHTLY	2.3	direct-path behaviour/timing
