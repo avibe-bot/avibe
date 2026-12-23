@@ -606,9 +606,6 @@ final class DirectPathController {
 
     private var listener: DirectConnectListener?
     private var listenerPort: UInt16?
-    /// A separate proxy for device requests. It never receives a public plan.
-    private var deviceListener: DirectConnectListener?
-    private var deviceProxyRoute: DeviceSecureProxyRoute?
     /// The bind of `listener` that serves: route publication names it.
     private var listenerGeneration: Int?
     private var listenerStart: Task<Bool, Never>?
@@ -1052,11 +1049,8 @@ final class DirectPathController {
             notificationCenter.removeObserver(observer)
         }
         let listener = listener
-        let deviceListener = deviceListener
-        deviceProxyRoute?.invalidate()
         Task {
             await listener?.stop()
-            await deviceListener?.stop()
         }
     }
 
@@ -1745,9 +1739,10 @@ final class DirectPathController {
         return gate
     }
 
-    /// The route for ordinary runtime probes: the page's own host and failover
-    /// policy. Credentialed device requests use `secureDeviceRoute`.
-    /// Read only, like `loadGate`.
+    /// The route a native foreground request to `url`'s host takes now (the
+    /// device channel, #4510): the one the page's store has for that host,
+    /// so the request meets the path and the failover policy the page's
+    /// requests meet. Read only, like `loadGate`.
     func nativeRoute(forInstanceURL url: URL) -> DeviceChannelRoute {
         guard let authority = DirectAuthority(instanceURL: url) else { return .normal }
         guard loadGate(forInstanceURL: url) == .open else { return .unavailable }
@@ -1756,80 +1751,6 @@ final class DirectPathController {
             return .normal
         }
         return .listener(port: port, allowsFailover: routeOwner.allowsFailover(authority.host, store: store))
-    }
-
-    /// Device requests never inherit the Web store's failover policy.
-    /// The separate socket is available only for the current usable iroh target.
-    func secureDeviceRoute(forInstanceURL url: URL) -> DeviceChannelRoute {
-        guard let authority = DirectAuthority(instanceURL: url),
-              directStreamTag(for: authority) != nil else { return .unavailable }
-        if deviceListener != nil {
-            guard let proxy = deviceProxyRoute, proxy.available else { return .unavailable }
-            return .secureListener(proxy)
-        }
-        startDeviceListener(authority: authority)
-        return .unavailable
-    }
-
-    private func startDeviceListener(authority: DirectAuthority) {
-        let box = DirectListenerBox()
-        let proxy = DirectConnectListener(
-            limits: limits,
-            planner: { [weak self] requested in
-                guard requested == authority else { return nil }
-                return await self?.secureDevicePlan(for: requested)
-            },
-            onListenerFailure: { [weak self, box] in
-                Task { @MainActor in
-                    guard let self, let failed = box.listener, self.deviceListener === failed else { return }
-                    self.stopDeviceListener()
-                }
-            }
-        )
-        box.listener = proxy
-        deviceListener = proxy
-        let seconds = timing.rebindSeconds
-        Task { @MainActor [weak self] in
-            await proxy.allowHost(authority.host)
-            guard let binding = try? await proxy.bind(port: nil),
-                  await DirectConnectListener.ownershipCheck(port: binding.port, nonce: proxy.ownershipNonce, within: seconds),
-                  let self, self.deviceListener === proxy, self.directStreamTag(for: authority) != nil,
-                  proxy.lifecycle.confirm(binding.generation) else {
-                if let self, self.deviceListener === proxy { self.stopDeviceListener() }
-                await proxy.stop()
-                return
-            }
-            self.deviceProxyRoute = DeviceSecureProxyRoute(port: binding.port) {
-                if case .serving = proxy.lifecycle.phase { return true }
-                return false
-            }
-            self.onAvailabilityChanged()
-        }
-    }
-
-    private func stopDeviceListener() {
-        guard let proxy = deviceListener else { return }
-        deviceProxyRoute?.invalidate()
-        deviceProxyRoute = nil
-        deviceListener = nil
-        Task { await proxy.stop() }
-    }
-
-    private func secureDevicePlan(for authority: DirectAuthority) -> DirectConnectPlan? {
-        guard let tag = directStreamTag(for: authority) else { return nil }
-        let transport = transport
-        let fence = Fence(selection: selection, pathGeneration: pathGeneration, accountEpoch: accountEpoch)
-        return DirectConnectPlan(
-            scope: scope, generation: pathGeneration,
-            openDirect: { try await transport.openStream(for: tag) }, openPublic: nil,
-            isCurrent: { [weak self] in
-                guard let self else { return false }
-                return self.isCurrent(fence, lease: tag.target.runtime) && self.directStreamTag(for: authority) != nil
-            },
-            directFailed: { [weak self] in
-                Task { @MainActor in self?.directCandidateFailed(tag) }
-            }
-        )
     }
 
     /// The gate of a host routed to `listener`, from its lifecycle and from
@@ -2294,7 +2215,6 @@ final class DirectPathController {
     /// same instance is selected again on the return, and what was recorded
     /// before is what a diagnosis after the return needs.
     private func deselect(stoppingTransport: Bool = true, keepingDiagnostics: Bool = false) {
-        stopDeviceListener()
         if let host = target?.authority.host { armed.remove(host) }
         lossWake?.cancel()
         lossWake = nil

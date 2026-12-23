@@ -1631,9 +1631,7 @@ final class DeviceRequestLoop {
         }
         let route = route(link.origin)
         guard route != .unavailable else {
-            // A local path may still be preparing; no request reached the
-            // instance. Wait without escalating the network failure count.
-            raiseFloor(link.instanceID, to: now().addingTimeInterval(1))
+            backOff(link)
             return (nil, false, true)
         }
         let floor = notBefore[link.instanceID]?.version
@@ -1679,13 +1677,7 @@ final class DeviceRequestLoop {
             guard links.isCurrentForConfirmation(link) else { return (nil, true, false) }
             switch verifyListedOrigin(for: link) {
             case .matches:
-                if !Task.isCancelled {
-                    if (error as? HealthSyncError)?.code == "secure_connection_required" {
-                        raiseFloor(link.instanceID, to: now().addingTimeInterval(1))
-                    } else {
-                        backOff(link)
-                    }
-                }
+                if !Task.isCancelled { backOff(link) }
             case .unconfirmed:
                 if poll?.link == link { fencePoll() }
                 log(DeviceOriginGuardEvent.listUnconfirmed.logLine)

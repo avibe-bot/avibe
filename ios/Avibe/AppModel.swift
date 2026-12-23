@@ -492,7 +492,8 @@ final class AppModel: ObservableObject {
         client: deviceChannelClient,
         shellVersion: NativeShellMetadata().shellVersion,
         route: { [weak self] origin in
-            self?.secureNativeDeviceRoute(origin: origin) ?? .unavailable
+            guard let url = URL(string: origin) else { return .unavailable }
+            return self?.directPathController?.nativeRoute(forInstanceURL: url) ?? .normal
         },
         manifestBody: {
             DeviceChannelManifest.body(
@@ -525,7 +526,12 @@ final class AppModel: ObservableObject {
         links: deviceLink,
         client: deviceChannelClient,
         route: { [weak self] origin in
-            self?.secureNativeDeviceRoute(origin: origin) ?? .unavailable
+            guard let url = URL(string: origin) else { return .unavailable }
+            let route = self?.directPathController?.nativeRoute(forInstanceURL: url) ?? .normal
+            // The native route is a foreground one: in the background the
+            // listener is closed and its port may be another process's.
+            if case .listener = route, UIApplication.shared.applicationState == .background { return .unavailable }
+            return route
         },
         results: deviceResultStore,
         accountID: { [weak self] in self?.sessionCoordinator.settledAccountID },
@@ -557,11 +563,6 @@ final class AppModel: ObservableObject {
             self?.sessionCoordinator.confirmedListedOrigin(accountID: accountID, instanceID: instanceID) ?? .unconfirmed
         }
     )
-
-    private func secureNativeDeviceRoute(origin: String) -> DeviceChannelRoute {
-        guard UIApplication.shared.applicationState != .background, let url = URL(string: origin) else { return .unavailable }
-        return directPathController?.secureDeviceRoute(forInstanceURL: url) ?? .unavailable
-    }
 
     /// The instance open in front, for the device channel.
     private var openDeviceInstanceID: String? {
@@ -1085,9 +1086,6 @@ final class AppModel: ObservableObject {
         // sent now and whenever the network returns (#4510).
         deviceLink.watchNetwork()
         deviceRequestsReady = true
-        healthSync?.secureDeviceRoute = { [weak self] origin in
-            self?.secureNativeDeviceRoute(origin: origin) ?? .unavailable
-        }
         // Off, nothing claims, whatever links an earlier build left.
         if deviceChannelEnabled {
             deviceRequests.register(SystemScheduleClaimHandler { [weak self] claim, reporter in
@@ -1139,10 +1137,6 @@ final class AppModel: ObservableObject {
                 else {
                     return .unavailable
                 }
-                let foreground = UIApplication.shared.applicationState != .background
-                guard foreground, self.secureNativeDeviceRoute(origin: origin).securePort != nil else {
-                    return .waitingForSecureConnection
-                }
                 // Only a link its instance has confirmed (since this launch and
                 // any lapse) carries Health's data. One kept but unconfirmed is
                 // confirmed first: nothing goes until its manifest is answered.
@@ -1172,9 +1166,13 @@ final class AppModel: ObservableObject {
                 else {
                     return .unavailable
                 }
+                // The public address only in the background (the contract's
+                // exception for background uploads); otherwise the instance's
+                // own route, for this exact link.
+                let foreground = UIApplication.shared.applicationState != .background
                 let accepted = "\(link.deviceID)#\(link.linkEpoch)"
                 return .link(HealthLinkTransport(
-                    foreground: foreground,
+                    bearer: link.bearer, foreground: foreground,
                     authorizes: { [weak self] body in
                         // Health's own authority for this body's frozen grant
                         // (current, not retired, nothing held, owed or
@@ -1196,6 +1194,19 @@ final class AppModel: ObservableObject {
                         await self?.deviceRequests.healthDays(link: link, body: body)
                     }
                 ))
+            }
+            healthSync?.onLinkRefused = { [weak self] bearer, updateRequired in
+                // A background upload's answer about its exact credential: a
+                // typed refusal retires it, a 426 stops it, as the request loop
+                // does for its own requests — only while the address is still
+                // the confirmed listed one.
+                guard let self, let accountID = self.sessionCoordinator.settledAccountID else { return }
+                for link in self.deviceLink.confirmationUses(accountID: accountID) where link.bearer == bearer {
+                    guard case .confirmed(let listed) = self.sessionCoordinator.confirmedListedOrigin(
+                        accountID: link.accountID, instanceID: link.instanceID
+                    ), DeviceRequestLoop.sameOrigin(link.origin, listed) else { continue }
+                    if updateRequired { self.deviceRequests.updateRequired(link) } else { self.deviceLink.linkRefused(link) }
+                }
             }
         }
     }
@@ -1235,7 +1246,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// How long a tap waits for its instance and secure device route before it claims.
+    /// How long a tap waits for its instance to open before it claims.
     var deviceRequestTapOpenWait: Duration = .seconds(15)
 
     /// A tap on a request notification: it opens the request's instance, then
@@ -1258,22 +1269,20 @@ final class AppModel: ObservableObject {
         handlePushTap(PushNotificationTap(accountID: notice.accountID, instanceOrigin: notice.instanceOrigin, url: "/"))
         let deadline = ContinuousClock.now.advanced(by: deviceRequestTapOpenWait)
         Task { @MainActor [weak self] in
+            // Health's decision needs its instance open; a schedule's does not,
+            // but the person asked to go there, so it is waited for (a while).
+            while let self, self.openDeviceInstanceID != notice.instanceID, ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(200))
+            }
             // This tap's own open is one request; a second one is newer.
             let current: @MainActor () -> Bool = { [weak self] in
                 self?.openDeviceInstanceID == notice.instanceID && (self?.instanceOpenRequest ?? Int.max) <= before + 1
             }
-            while let self, self.instanceOpenRequest <= before + 1, ContinuousClock.now < deadline {
-                if current(), self.secureNativeDeviceRoute(origin: notice.instanceOrigin).secureProxy != nil,
-                   self.deviceLink.use(accountID: notice.accountID, instanceID: notice.instanceID) != nil { break }
-                try? await Task.sleep(for: .milliseconds(200))
-            }
-            guard let self, current(),
-                  self.secureNativeDeviceRoute(origin: notice.instanceOrigin).secureProxy != nil,
-                  self.deviceLink.use(accountID: notice.accountID, instanceID: notice.instanceID) != nil else { return }
+            guard let self, current() else { return }
             // Asked again when the claim is back, right before the handler gets it.
             _ = await self.deviceRequests.claimExact(
                 requestID: notice.requestID, instanceID: notice.instanceID, operation: notice.operation,
-                target: (notice.accountID, notice.instanceOrigin), stillWanted: current, userInitiated: true
+                target: (notice.accountID, notice.instanceOrigin), stillWanted: current
             )
         }
     }
