@@ -1169,7 +1169,8 @@ class ShowGitCheckpointService:
     """
 
     def __init__(self, git: ResolvedGit | None | object = _UNSET) -> None:
-        self.git = resolve_git() if git is _UNSET else git
+        self._git = git
+        self._git_lock = threading.Lock()
         self._bus: Any = None
         self._subscription_id: int | None = None
         # Read and written only by the worker.
@@ -1194,6 +1195,19 @@ class ShowGitCheckpointService:
         self._sweep_stop = threading.Event()
         self._sweep_thread: threading.Thread | None = None
         self._dormant_sweep_enabled = True
+
+    @property
+    def git(self) -> ResolvedGit | None:
+        # Discovery can spawn xcode-select. Cache even a negative result.
+        with self._git_lock:
+            if self._git is _UNSET:
+                self._git = resolve_git()
+            return self._git if isinstance(self._git, ResolvedGit) else None
+
+    @git.setter
+    def git(self, value: ResolvedGit | None) -> None:
+        with self._git_lock:
+            self._git = value
 
     @property
     def enabled(self) -> bool:

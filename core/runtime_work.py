@@ -104,6 +104,7 @@ OUTAGE_RECHECK_SECONDS = 5.0
 class RuntimeWorkLane(str, Enum):
     SESSION_DELIVERIES = "delivery_queue_recovery"
     MAIL_NOTICES = "mail_notices"
+    MAIL_EXCHANGE = "mail_exchange"
     TASK_DEFINITIONS = "task_definitions"
     WATCH_DEFINITIONS = "watch_definitions"
     REQUESTS = "requests"

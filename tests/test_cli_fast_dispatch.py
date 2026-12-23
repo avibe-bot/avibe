@@ -294,6 +294,33 @@ def _invoke_entry(monkeypatch, capsys, entry, argv: list[str], env_overrides: di
     return code, captured.out, captured.err
 
 
+def test_supervisor_fast_path_requires_absent_caller_provenance():
+    # PERMISSIONS-026: even help requires activation admission for a remote caller.
+    script = """
+import sys
+from vibe._fast_cli import main
+try:
+    main()
+finally:
+    print('full_cli', 'vibe.cli' in sys.modules)
+"""
+    env = {k: v for k, v in os.environ.items() if k not in CALLER_CONTEXT_ENV_NAMES}
+    env.pop(_fast_cli._NO_FAST_PATH_ENV, None)
+    for markers, full, code in [
+        ({}, False, 0),
+        ({"AVIBE_CALLER_RESOURCE_CONTEXT": ""}, True, 0),
+        ({"AVIBE_CALLER_REMOTE": "1", "AVIBE_CALLER_RESOURCE_CONTEXT": "{"}, True, 1),
+        ({_fast_cli._NO_FAST_PATH_ENV: "1"}, True, 0),
+    ]:
+        result = subprocess.run(
+            [sys.executable, "-c", script, "__restart-supervisor", "--help"],
+            env={**env, **markers}, capture_output=True, text=True, timeout=15,
+        )
+        assert result.returncode == code, result.stderr
+        assert f"full_cli {full}" in result.stdout
+        assert ("usage:" in result.stdout) == (code == 0)
+
+
 def test_fast_cli_import_is_stdlib_only():
     """Importing vibe._fast_cli must stay stdlib-only and never drag in heavy runtime modules."""
     forbidden = [

@@ -175,7 +175,7 @@ def load_fast_mode_catalog() -> FastModeCatalog:
         if stamp is not None and _CACHED[0] == stamp:
             return _CACHED[1]
         try:
-            catalog = models_dev_catalog.cached_models_dev_catalog() if stamp is not None else {}
+            catalog = models_dev_catalog.cached_models_dev_catalog(projected=True) if stamp is not None else {}
             vendor_map = models_dev_catalog.load_model_vendor_map()
             built = FastModeCatalog.from_models_dev(catalog, vendor_map)
         except Exception as exc:  # noqa: BLE001 - optional metadata never fails a request

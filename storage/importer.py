@@ -76,6 +76,7 @@ class MigrationImportReport:
     counts: dict[str, int] = field(default_factory=dict)
     backup_attempt_id: str | None = None
     direct_backup_edge: DirectBackupEdge | None = None
+    schema_check: str = "probe"
 
 
 _ordinary_miss: ContextVar[tuple[Path, tuple[int, int] | None] | None] = ContextVar('ordinary_miss', default=None)
@@ -296,6 +297,7 @@ def ensure_sqlite_state(
     """
     target_db = resolve_sqlite_path(db_path)
     target_state_dir = (state_dir or paths.get_state_dir()).expanduser().resolve()
+    guard_source_checkout_default_state_migration(target_db, state_dir=target_state_dir)
     ensured_key = (target_db, target_state_dir)
     with _ensured_lock:
         memo = _ensured_targets.get(ensured_key)
@@ -311,7 +313,6 @@ def ensure_sqlite_state(
 
         if _startup_head() is None and device_boundary(_script_directory(alembic_config(target_db))) is None:
             return ensured
-    guard_source_checkout_default_state_migration(target_db)
     if (_probe_current_sqlite_state(target_db, previously_ensured=True) if ensured is not None
             else probe_current_sqlite_state(target_db)):
         if ensured is not None:
@@ -360,8 +361,8 @@ def repair_sqlite_state(
     """
     target_db = resolve_sqlite_path(db_path)
     target_state_dir = (state_dir or paths.get_state_dir()).expanduser().resolve()
+    guard_source_checkout_default_state_migration(target_db, state_dir=target_state_dir)
     ensured_key = (target_db, target_state_dir)
-    guard_source_checkout_default_state_migration(target_db)
     if not target_db.exists() or not target_db.stat().st_size:
         _ensure_sqlite_target_dirs(
             target_state_dir=target_state_dir,
@@ -405,7 +406,10 @@ def repair_sqlite_state(
             # proved there was no importer work on its preflight snapshot. An omitted epoch-3
             # copy may short-circuit ONLY with that independent completion proof.
             # Pending importer work below must still run exactly as before.
-            report = MigrationImportReport(db_path=target_db, imported=False, direct_backup_edge=decision.direct_backup_edge)
+            report = MigrationImportReport(
+                db_path=target_db, imported=False, direct_backup_edge=decision.direct_backup_edge,
+                schema_check=decision.schema_check,
+            )
             with _ensured_lock:
                 _remember_ensure(ensured_key, report)
             return report
@@ -482,8 +486,7 @@ def repair_sqlite_state(
             engine.dispose()
         if report is None:
             raise RuntimeError("SQLite state initialization completed without a report")
-        if decision.direct_backup_edge is not None:
-            report = replace(report, direct_backup_edge=decision.direct_backup_edge)
+        report = replace(report, direct_backup_edge=decision.direct_backup_edge, schema_check=decision.schema_check)
         if not decision.backup_omitted:
             try:
                 complete_sqlite_backup_validation(target_db, backup_attempt)

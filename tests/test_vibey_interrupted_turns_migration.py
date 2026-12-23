@@ -186,3 +186,34 @@ def test_unsettled_interrupted_query_parity_and_covering_plan(tmp_path: Path) ->
     assert sum(f"SEARCH session_turns USING COVERING INDEX {INDEX_NAME}" in line for line in plan) == 2, plan
     assert not any("SCAN session_turns" in line for line in plan), plan
     assert not any("SCAN messages" in line for line in plan), plan
+    assert sum("SEARCH messages" in line for line in plan) == 1, plan
+
+    with closing(sqlite3.connect(db_path)) as conn:
+        for analyzed in (False, True):
+            if analyzed:
+                conn.execute("ANALYZE")
+            # A durable result settles only one of two calls.
+            pair = json.loads(_tool_call_content("call-fs"))
+            pair["model"]["message"]["content"].append({"type": "tool_call", "id": "second"})
+            conn.execute("UPDATE messages SET content_json=? WHERE id='m-fs-1'", (json.dumps(pair),))
+            assert {row[0] for row in conn.execute(str(stmt))} == before | {"ses-failed-settled"}
+            conn.execute("UPDATE messages SET content_json=? WHERE id='m-fs-1'", (_tool_call_content("call-fs"),))
+            # An earlier open call must not win over a newer final. Conversely,
+            # do not assume that only an assistant row can contain a call.
+            for message_type in ("result", "error"):
+                for raw, open_call in (
+                    (_plain_content("mentions tool_call"), False),
+                    ('{"model": "tool_call"', False),
+                    ("", False),
+                    (_tool_call_content("escaped").replace("tool_call", r"tool_\u0063all"), True),
+                ):
+                    conn.execute(
+                        "INSERT INTO messages (id, session_id, platform, author, type, content_text, content_json, "
+                        "metadata_json, created_at, updated_at, context_seq) VALUES "
+                        "('later', 'ses-canceled-open', 'avibe', 'agent', ?, '', ?, '{}', 'now', 'now', 4)",
+                        (message_type, raw),
+                    )
+                    assert {row[0] for row in conn.execute(str(stmt))} == (
+                        before if open_call else {"ses-failed-open"}
+                    )
+                    conn.execute("DELETE FROM messages WHERE id = 'later'")

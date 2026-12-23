@@ -775,7 +775,7 @@ def _load_cached_price_table(state_dir: Path, models_dev_catalog: Any) -> Option
             models_dev_catalog._refresh_in_background()
     else:
         try:
-            catalog, fetched_at, fetching = models_dev_catalog.load_models_dev_catalog_with_date()
+            catalog, fetched_at, fetching = models_dev_catalog.load_models_dev_catalog_with_date(projected=True)
         except Exception as exc:  # noqa: BLE001 - an optional valuation never fails a read
             logger.info("Model Hub pricing has no models.dev catalog: %s", type(exc).__name__)
             catalog, fetched_at, fetching = {}, None, False

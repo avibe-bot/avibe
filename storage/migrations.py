@@ -176,6 +176,7 @@ class MigrationPreflight:
     committed_cut_hop: tuple[str, str] | None = None
     direct_backup_edge: DirectBackupEdge | None = None
     background_ready: bool = False
+    schema_check: str = "alembic"
 
 
 PRE_CUT_HEAD_TABLES = INITIAL_TABLES | {
@@ -261,7 +262,8 @@ HEAD_TABLES = (
         "browser_account_links",
         "browser_handover_grants",
         "browser_handover_successors",
-        "mail_letters",
+        "mail_letters", "mail_pins", "mail_addresses", "mail_retired_keys", "mail_peer_refs",
+        "mail_outbox", "mail_held", "mail_open_limits", "mail_decisions", "mail_changes",
         "topics",
         "topic_messages",
         "session_status",
@@ -1024,7 +1026,8 @@ def _current_head_preflight(binding: RegistryBinding, *, background: bool = Fals
                 return None
             require_supported_compatibility_epoch(HEAD_EPOCH)
             decision = MigrationPreflight(effective_revision='head', stored_revisions=frozenset((head,)),
-                                          compatibility_epoch=HEAD_EPOCH, background_ready=background)
+                                          compatibility_epoch=HEAD_EPOCH, background_ready=background,
+                                          schema_check='installed_head')
             if background:
                 key = (os.getpid(), binding.original, binding.path, binding.identity, head, HEAD_EPOCH,
                        conn.execute('PRAGMA schema_version').fetchone(),
@@ -1412,19 +1415,29 @@ def ensure_background_indexes(db_path: Path | None = None) -> None:
             conn.commit()
 
 
-def guard_source_checkout_default_state_migration(db_path: Path | None = None) -> None:
+def guard_source_checkout_default_state_migration(
+    db_path: Path | None = None, *, state_dir: Path | None = None
+) -> None:
     if _env_flag_enabled(ALLOW_DEV_STATE_MIGRATION_ENV):
         return
     if not _running_from_source_checkout():
         return
-    if db_path is None:
-        db_path = paths.get_sqlite_state_path()
-    if not _is_default_user_state_db(db_path):
+    target_db = (db_path or paths.get_sqlite_state_path()).expanduser().resolve()
+    default_dirs = _default_user_state_dir_candidates()
+    # Resolve the DB and JSON/backup roots independently: vibe.sqlite itself may be a symlink.
+    if any(target_db == (root / "vibe.sqlite").resolve() for root in default_dirs):
+        target = f"DB at {target_db}"
+    elif state_dir is not None:
+        source = state_dir.expanduser().resolve()
+        if not any(source.is_relative_to(root.resolve()) for root in default_dirs):
+            return
+        target = f"directory at {source}"
+    else:
         return
 
     raise UnsafeDefaultStateMigrationError(
         "Refusing to run SQLite migrations from an Avibe source checkout "
-        f"against the default user state DB at {db_path.expanduser().resolve()}. "
+        f"against the default user state {target}. "
         f"Source root: {_SOURCE_ROOT}. "
         "Set AVIBE_HOME to an isolated development directory before running "
         "worktree/source CLI commands. If you intentionally need to migrate the "
@@ -1440,17 +1453,9 @@ def _running_from_source_checkout() -> bool:
     return (_SOURCE_ROOT / "pyproject.toml").exists() and (_SOURCE_ROOT / "storage" / "migrations.py").exists()
 
 
-def _is_default_user_state_db(db_path: Path) -> bool:
-    target = db_path.expanduser().resolve()
-    return target in _default_user_state_db_candidates()
-
-
-def _default_user_state_db_candidates() -> set[Path]:
+def _default_user_state_dir_candidates() -> tuple[Path, Path]:
     home = Path.home().expanduser().resolve()
-    return {
-        (home / paths.AVIBE_HOME_DIRNAME / "state" / "vibe.sqlite").resolve(),
-        (home / paths.LEGACY_HOME_DIRNAME / "state" / "vibe.sqlite").resolve(),
-    }
+    return home / paths.AVIBE_HOME_DIRNAME / "state", home / paths.LEGACY_HOME_DIRNAME / "state"
 
 
 def _env_flag_enabled(name: str) -> bool:
@@ -1621,6 +1626,8 @@ def _head_schema_ready(conn: sqlite3.Connection, tables: set[str], *, background
     expected = _expected_head_tables(conn)
     if expected is HEAD_TABLES:
         if (PRE_CUT_HEAD_TABLES - HEAD_TABLES) & tables:
+            return False
+        if not {"peer_instance_id", "peer_message_id", "claimed_date"}.issubset(_column_names(conn, "mail_letters")):
             return False
         if background_only:
             # The sealed schedule tables belong to the device boundary. Ordinary

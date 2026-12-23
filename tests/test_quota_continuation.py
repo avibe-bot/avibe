@@ -3,7 +3,7 @@
 import asyncio
 import json
 
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from sqlalchemy import event
@@ -60,7 +60,10 @@ def _observe(gate):
 
 def _claim(gate, observation):
     generation, _ = gate._outage_candidates(observation.outage_route)
-    return gate._claim_outage_head(observation, generation)
+    # These ownership tests start at an eligible instant. The route-clock
+    # suite exercises the real gate, including its locked recheck.
+    with patch.object(store, "quota_trial_deferred", return_value=False):
+        return gate._claim_outage_head(observation, generation)
 
 
 def test_claim_never_admits_a_transcript_resume_or_a_downgraded_empty_marker(managers):
@@ -307,6 +310,10 @@ async def test_im_stop_reaches_the_backend_once_or_reports_failure(managers, fau
         if fault == "receipt":
             with engine.connect() as conn:
                 assert store.get_turn(conn, turn)["control_state"] == "interrupting"
+        elif fault == "busy":
+            assert accepted[0] is not incoming  # early call on the restored runtime, no room fallback
+            if note := gate._early_stops.get(turn):
+                await note.task
         else:
             assert accepted[0] is incoming
 
@@ -397,6 +404,9 @@ async def test_wait_stop_retries_one_real_writer_timeout(managers, persistent):
         @event.listens_for(engine, "handle_error")
         def release(error):
             if error.statement == "BEGIN IMMEDIATE" and "locked" in str(error.original_exception):
+                # The zero-timeout Stop probe isn't a retirement attempt.
+                if error.connection.connection.driver_connection.execute("PRAGMA busy_timeout").fetchone()[0] == 0:
+                    return
                 busy.append(error.statement)
                 if not persistent:
                     lock.rollback()
@@ -411,7 +421,7 @@ async def test_wait_stop_retries_one_real_writer_timeout(managers, persistent):
         assert quota.pending(conn, SID) is None
 
 
-@pytest.mark.parametrize("phase", ["exact", "after_write", "after_commit"])
+@pytest.mark.parametrize("phase", ["exact", "pinned_session", "after_write", "after_commit"])
 def test_stop_retries_only_a_rolled_back_session_retirement(managers, phase):
     import sqlite3
 
@@ -433,8 +443,11 @@ def test_stop_retries_only_a_rolled_back_session_retirement(managers, phase):
         if phase == "after_commit" and writes and sql.startswith("SELECT") and f"quota:{SID}" in params:
             pytest.fail("a post-commit fault retried the wait lookup")
 
-    if phase == "after_write":
-        assert quota.cancel_queued(engine, SID)
+    if phase in {"after_write", "pinned_session"}:
+        if phase == "pinned_session":
+            assert quota.cancel_queued(engine, SID, matches=lambda row: row["id"] == wait)
+        else:
+            assert quota.cancel_queued(engine, SID)
         assert len(writes) == 2
     elif phase == "exact":
         from sqlalchemy.exc import OperationalError
@@ -551,7 +564,7 @@ async def test_web_stop_preserves_failed_wait_when_active_owner_writer_also_fail
 
     @event.listens_for(engine, "before_cursor_execute")
     def fail_writers(conn, cursor, sql, params, *rest):
-        if sql == "BEGIN IMMEDIATE":
+        if sql == "BEGIN IMMEDIATE" and cursor.connection.execute("PRAGMA busy_timeout").fetchone()[0] != 0:
             attempts.append(sql)
             raise RuntimeError("writer fault")
 
@@ -888,7 +901,37 @@ def test_retry_and_queue_controls_cannot_bypass_recovery(managers):
         assert not store.claimable_fifo_head(conn, SID)
 
 
-def test_thirty_sessions_share_one_trial_until_verified(managers):
+async def test_fenced_oldest_wait_does_not_block_another_session_on_the_route(managers, monkeypatch):
+    from types import SimpleNamespace
+    from core.session_turns import _EarlyStop
+
+    gate, _, engine, _, _ = managers
+    _seed_session(engine, "second")
+    with engine.begin() as conn:
+        for sid in (SID, "second"):
+            seed_failed_notice(conn, session_id=sid, evidence=_evidence())
+    observed, _ = gate.scan_runtime_delivery_recovery(limit=50, occupied=frozenset())
+    indexed = {row.delivery_id: row for row in observed}
+    # Drive both reads after the route distance has elapsed: only the
+    # accepted Stop should keep the older head from starting.
+    monkeypatch.setattr(store, "quota_trial_deferred", lambda *args: False)
+    generation, (older, younger) = gate._outage_candidates(ROUTE)
+    # The older Turn cut during its interrupt. Acceptance is waiting for
+    # retirement; the younger Session must still be able to try this route.
+    tid = quota.cuts(older)[-1]["cut_turn_id"]
+    gate._early_stops[tid] = _EarlyStop(tid, None, None)
+    assert not gate._claim_outage_head(indexed[older["id"]], generation)
+    gate.controller.model_hub_service = SimpleNamespace(route_eligible_for_held_trial=AsyncMock(return_value=True))
+    monkeypatch.setattr(gate, "_outage_binding_matches", AsyncMock(return_value=True))
+    monkeypatch.setattr(gate, "_start_persisted_turn", AsyncMock(return_value=True))
+    assert await gate.recover_outage_head(indexed[younger["id"]])
+    with engine.connect() as conn:
+        assert store.get_delivery(conn, older["id"])["state"] == "queued"
+        assert store.active_turn(conn, younger["session_id"])["initial_delivery_id"] == younger["id"]
+
+
+def test_thirty_sessions_share_one_trial_until_verified(managers, monkeypatch):
+    monkeypatch.setattr(store, "quota_trial_deferred", lambda *args: False)
     gate, other, engine, _, _ = managers
     for number in range(30):
         sid = f"held-{number:02d}"
