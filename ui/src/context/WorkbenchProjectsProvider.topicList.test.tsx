@@ -165,6 +165,19 @@ describe('what the stream says', () => {
     expect(page.list.group('a').rows).toMatchObject([{ title: 'New title', pinned: true }, { agent_status: 'running' }]);
   });
 
+  it('is read again when more happened than is worth keeping for one answer', async () => {
+    const { server, page } = await openedPage((put) => { many(put, 3, 'a'); });
+    server.server.holding = true;
+    act(() => page.list.reload(null));
+    await pass();
+    for (let round = 0; round < 600; round += 1) act(server.answer('a001', 60 + round, `words ${round}`));
+    server.server.holding = false;
+    act(() => server.requests[0].release());
+    await pass(SETTLED);
+    expect(server.asked()).toEqual(['list root:5 a:8', 'list root:5 a:8']);
+    expect(words(page, 'a', 'a001')).toBe('words 599');
+  });
+
   it('is a hundred things in a second and one read', async () => {
     const { server, page } = await openedPage((put) => { many(put, 30, 'a'); });
     // None of these is among the eight rows held.
@@ -220,6 +233,102 @@ describe('what the stream says', () => {
     act(() => server.tell((to) => to.onSessionActivity?.({ session_id: 'r1', scope_id: null, event: 'moved', previous_project_id: null })));
     expect(ids(page, null)).toEqual(['a002']);
     expect(server.asked()).toEqual([]);
+  });
+});
+
+describe('what the reader does to a topic', () => {
+  const session = (server: Server, id: string) => sessionOf(server.chats.get(id)!);
+  const withWrites = async () => {
+    const writes = {
+      createSession: vi.fn(async ({ project_id: place }: { project_id: string }) => {
+        server.put('made', { place, at: at(200), title: 'Made here' });
+        return { ...session(server, 'made'), created_at: at(200) };
+      }),
+      updateSession: vi.fn(async (id: string, fields: { title?: string; pinned?: boolean }) => {
+        Object.assign(server.chats.get(id)!, fields);
+        return session(server, id);
+      }),
+      archiveSession: vi.fn(async (id: string) => { server.chats.delete(id); }),
+      forkSession: vi.fn(async (id: string) => {
+        server.put('fork', { place: server.chats.get(id)!.place, at: at(210), title: 'Fork' });
+        return { ...session(server, 'fork'), created_at: at(210) };
+      }),
+    };
+    const { server, page } = await openedPage((put) => {
+      many(put, 12, 'a');
+      put.answer('a012', 100, 'its words');
+      put.put('r1', { at: at(3) });
+    }, { more: writes });
+    return { server, page };
+  };
+
+  it('rename and pin leave it its words and its time', async () => {
+    const { server, page } = await withWrites();
+    await act(async () => { await page.tree.setSessionPinned('a', 'a009', true); });
+    await act(async () => { await page.tree.setSessionPinned('a', 'a012', true); });
+    await act(async () => { await page.tree.renameSession('a', 'a012', 'Renamed'); });
+    await act(async () => { await page.tree.renameSession(null, 'r1', 'Root, renamed'); });
+    expect(ids(page, 'a')!.slice(0, 3)).toEqual(['a012', 'a009', 'a011']);
+    expect(page.list.group('a').rows![0]).toMatchObject({ title: 'Renamed', sorted_at: at(100), sentence: { text: 'its words' } });
+    expect(page.list.group(null).rows![0].title).toBe('Root, renamed');
+    await pass(SETTLED);
+    expect(server.asked()).toEqual([]);
+  });
+
+  it('a new one and a fork stand on top at once, and are read once for the rest', async () => {
+    const { server, page } = await withWrites();
+    await act(async () => { await page.tree.createSessionForProject('a'); });
+    expect(ids(page, 'a')![0]).toBe('made');
+    expect(page.list.group('a').total).toBe(13);
+    act(() => server.activity('made', 'created'));
+    await pass(SETTLED);
+    expect(server.asked()).toEqual(['row made']);
+    expect(page.list.group('a').rows![0].capabilities.can_move).toBe(true);
+    expect(page.list.group('a').total).toBe(13);
+
+    await act(async () => { await page.tree.forkSession(null, 'r1'); });
+    expect(ids(page, null)).toEqual(['fork', 'r1']);
+  });
+
+  it('archive takes it out once, however often it is told', async () => {
+    const { server, page } = await withWrites();
+    await act(async () => { await page.tree.archiveSession('a', 'a012'); });
+    act(() => server.activity('a012', 'archived', { project_id: 'a' }));
+    expect(ids(page, 'a')).not.toContain('a012');
+    expect(page.list.group('a').total).toBe(11);
+    await pass(SETTLED);
+    // Seven rows of a longer Project are filled up again, in one read.
+    expect(server.asked()).toEqual(['list root:5 a:8']);
+    expect(ids(page, 'a')).toHaveLength(8);
+
+    // With more rows than that held there is nothing left to ask.
+    for (let index = 20; index < 60; index += 1) server.put(`a0${index}`, { place: 'a', at: at(index) });
+    act(() => { page.list.loadMore('a'); page.list.reload(null); });
+    await pass(SETTLED);
+    server.requests.length = 0;
+    const { total } = page.list.group('a');
+    await act(async () => { await page.tree.archiveSession('a', 'a059'); });
+    act(() => server.activity('a059', 'archived', { project_id: 'a' }));
+    await pass(SETTLED);
+    expect(page.list.group('a')).toMatchObject({ total: total - 1, hasMore: true });
+    expect(server.asked()).toEqual([]);
+  });
+
+  it('a row read on its own neither puts it back where it stood nor undoes a rename', async () => {
+    const reads: ((value: unknown) => void)[] = [];
+    const { server, page } = await openedPage((put) => { many(put, 2, 'a'); put.chats.get('a002')!.native = null; }, {
+      more: { getSession: vi.fn(() => new Promise((resolve) => { reads.push(resolve); })) },
+    });
+    const early = sessionOf(server.chats.get('a002')!);
+    act(() => server.tell((to) => to.onTurnEnd?.({ session_id: 'a002' })));
+    act(server.movedElsewhere('a002', null));
+    act(() => server.activity('a002', 'updated', { title: 'Renamed' }));
+    await act(async () => { reads[0](early); });
+    expect(page.list.group(null).rows).toMatchObject([{ id: 'a002', project_id: null, title: 'Renamed' }]);
+    // It is asked again, and even that answer may be from before the move.
+    await act(async () => { reads[1]({ ...early, title: 'Renamed', native_session_id: 'bound' }); });
+    expect(page.list.group(null).rows).toMatchObject([{ id: 'a002', project_id: null, title: 'Renamed', native_session_id: 'bound' }]);
+    expect(ids(page, 'a')).toEqual(['a001']);
   });
 });
 
@@ -380,6 +489,17 @@ describe('moving a topic', () => {
     // The stream tells the last move, and after it another window's.
     act(server.movedElsewhere('a002', null));
     act(server.movedElsewhere('a002', 'b'));
+    expect(where(page, 'a002')).toEqual(['b']);
+  });
+
+  it('outranks an earlier move of another window that is told while it is under way', async () => {
+    const { server, page } = await twoOpen();
+    const earlier = server.movedElsewhere('a002', null);
+    server.server.holding = true;
+    act(() => { void page.list.move('a002', 'b'); });
+    act(earlier);
+    act(() => server.requests[0].release());
+    await pass();
     expect(where(page, 'a002')).toEqual(['b']);
   });
 

@@ -394,18 +394,23 @@ export const applyTopicPage = (key: string, answer: TopicPageAnswer, after: stri
 
 /** A place as the device last stored it, until the server answers for it. Its
  *  cursor only says that there is more: a painted place is never paged on from. */
-export const paintTopicPage = (key: string, page: StoredTopicPage): TopicChange => (state) =>
-  state.groups[key]?.sessions
-    ? state
-    : withGroup(state, key, (group) => ({
-        ...group,
-        sessions: page.rows,
-        cursor: page.more ? 'stored' : null,
-        painted: true,
-        edge: page.rows.length > 0 ? keyOfRow(page.rows[page.rows.length - 1]) : null,
-        total: group.total ?? page.total,
-        error: false,
-      }));
+export const paintTopicPage = (key: string, page: StoredTopicPage): TopicChange => (state) => {
+  if (state.groups[key]?.sessions) return state;
+  // A chat that is known to stand elsewhere by now is not drawn here as well.
+  const rows = page.rows.filter((row) => {
+    const known = placeOf(state, row.id);
+    return known === undefined || keyOf(known) === key;
+  });
+  return withGroup(state, key, (group) => ({
+    ...group,
+    sessions: rows,
+    cursor: page.more ? 'stored' : null,
+    painted: true,
+    edge: rows.length > 0 ? keyOfRow(rows[rows.length - 1]) : null,
+    total: group.total ?? page.total,
+    error: false,
+  }));
+};
 
 /** Projects that left the list take their rows and their numbers with them. */
 export const keepProjects = (projects: readonly Pick<WorkbenchProject, 'id'>[]): TopicChange => (state) => {

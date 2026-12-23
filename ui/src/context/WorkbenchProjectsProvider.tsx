@@ -1391,7 +1391,8 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
       if (isTopicListOn()) {
         topics.change(patchTopic(sessionId, (row) => {
           const patched = patch(row);
-          return patched === row ? row : topicRowFrom(patched, row);
+          // Where it stands is the move's to say: this answer can be from before one.
+          return patched === row ? row : topicRowFrom({ ...patched, project_id: row.project_id, scope_id: row.scope_id }, row);
         }));
         return;
       }
@@ -1595,7 +1596,12 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
         if (isActive()) readTreeForActiveConsumer();
       },
       onSessionActivity: (data) => {
-        if (isTopicListOn()) return topics.onActivity(data);
+        if (isTopicListOn()) {
+          // A row read on its own (``refreshCachedSessionRow``) is from before this.
+          acceptSessionMutation(null, data.session_id);
+          topics.onActivity(data);
+          return;
+        }
         const projectId =
           projectsRef.current?.find((project) => project.scope_id === data.scope_id)?.id ??
           projectIdForSession(data.session_id);

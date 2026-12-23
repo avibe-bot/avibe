@@ -96,6 +96,8 @@ const freshList = () => ({
   listAgain: false,
   placeReads: new Set<string>(),
   rowReads: new Map<string, Promise<void>>(),
+  /** Chats this page has taken out and counted off, until the next whole answer. */
+  left: new Set<string>(),
   /** Advanced each time the rows of a place are replaced or paged on. */
   windows: new Map<string, number>(),
   /** What still has to be read. A row is ``new`` when its place counts one more by
@@ -228,6 +230,7 @@ export function createTopicListSource() {
       const recount = countedSince(read);
       const next = sinceRead(read, applyTopicList(answer, new Set(since)))(list.state);
       for (const id of echoes) list.echoes.delete(id);
+      list.left.clear();
       list.reader = reader;
       list.answered = reader ? { reader, epoch, projects: answer.projects } : null;
       show(next);
@@ -451,6 +454,7 @@ export function createTopicListSource() {
     if (data.event === 'created') {
       // ``restored`` is this page's own word for a chat brought back into view.
       if (heldRow(before, id) || !(listed || data.restored)) return;
+      list.left.delete(id);
       if (data.restored || shows(keyOf(place))) dueRow(id, { new: true });
       else recount(place);
       return;
@@ -466,7 +470,9 @@ export function createTopicListSource() {
     const before = list.state;
     const counted = heldRow(before, id) !== null || id in before.elsewhere;
     change(dropTopic(id), { counts: true });
-    if (!counted && place !== undefined) recount(place);
+    // Told twice, as an archive made here is, it is counted off once.
+    if (counted) list.left.add(id);
+    else if (place !== undefined && !list.left.has(id)) recount(place);
     fillUp(before);
   };
 
