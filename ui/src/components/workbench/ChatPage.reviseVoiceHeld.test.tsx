@@ -3,7 +3,7 @@ import 'fake-indexeddb/auto';
 import './ChatPage.duplicateKeyGuard';
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 
 import type {
@@ -210,6 +210,7 @@ vi.mock('./useShowPageAnnotation', () => ({
 }));
 
 import { ChatPage } from './ChatPage';
+import { DeferredMentionEditor } from './deferredMentionEditor';
 
 const BOT_SESSION = 'ses_bot_pm';
 
@@ -290,6 +291,10 @@ function postedMessageBodies(): Array<{ text: string; metadata: Record<string, u
 }
 
 describe('ChatPage + real Composer revise-latest voice held_revision', () => {
+  beforeAll(async () => {
+    await DeferredMentionEditor.preload();
+  });
+
   beforeEach(() => {
     vi.clearAllMocks();
     mocks.reviseLatest = true;
@@ -301,6 +306,8 @@ describe('ChatPage + real Composer revise-latest voice held_revision', () => {
       vi.stubGlobal('CSS', { escape: (s: string) => s });
     }
     Element.prototype.scrollIntoView = vi.fn();
+    Range.prototype.getBoundingClientRect = () => new DOMRect();
+    Range.prototype.getClientRects = () => [] as unknown as DOMRectList;
     vi.stubGlobal(
       'ResizeObserver',
       class {
