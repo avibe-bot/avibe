@@ -549,22 +549,15 @@ def desktop_restart(tmp_path, monkeypatch):
     return service, stable, bundled, old
 
 
-@pytest.mark.parametrize("case", ["old", "delayed", "reinstalled", "agent", "bundle", "script", "gone", "unknown"])
+@pytest.mark.parametrize("case", ["delayed", "agent", "script", "gone", "unknown"])
 def test_cli_restart_checks_the_selected_launcher_before_scheduling(desktop_restart, case, monkeypatch, capsys):
     from vibe import cli
 
-    service, stable, bundled, old = desktop_restart
+    service, stable, _, old = desktop_restart
     selected = old
     if case == "agent":
         selected = stable
         monkeypatch.setenv("VIBE_CURRENT_EXECUTABLE", str(stable))
-    elif case == "bundle":
-        selected = bundled
-        # The trampoline execs python -m vibe with the private bin directory first on PATH.
-        monkeypatch.setattr(sys, "argv", ["__main__.py", "restart"])
-        monkeypatch.setenv("PATH", str(bundled.parent))
-    elif case == "reinstalled":
-        stable.write_bytes(b"not the Desktop trampoline")
     elif case == "script":
         service.clear()
     elif case == "gone":
@@ -578,15 +571,45 @@ def test_cli_restart_checks_the_selected_launcher_before_scheduling(desktop_rest
     monkeypatch.setattr(restart_supervisor, "schedule_restart", lambda **kw: scheduled.append(kw) or {"job_id": "j"})
     delay = 30 if case == "delayed" else 0
     rc = cli._cmd_restart_with_delay(delay)
-    if case in ("old", "delayed", "reinstalled"):
+    if case == "delayed":
         assert scheduled == []
         assert rc == 3
-        retry = bundled if case == "reinstalled" else stable
-        error = capsys.readouterr().err
-        assert "Nothing was restarted." in error and str(retry) in error and " restart." in error
+        assert "Nothing was restarted." in capsys.readouterr().err
     else:
         assert rc == 0
         assert scheduled == [{"trigger": "cli", "delay_seconds": delay, "vibe_path": str(selected)}]
+
+
+@pytest.mark.parametrize("reinstalled", [False, True])
+def test_the_named_command_is_not_refused_itself(desktop_restart, reinstalled, monkeypatch, capsys):
+    from vibe import cli
+
+    _, stable, bundled, _ = desktop_restart
+    if reinstalled:
+        stable.write_bytes(b"#!/bin/sh\n# a script installation put back by install.sh\n")
+    scheduled = []
+    monkeypatch.setattr(restart_supervisor, "schedule_restart", lambda **kw: scheduled.append(kw) or {"job_id": "j"})
+    monkeypatch.setenv("PATH", str(stable.parent))
+    assert cli.cmd_restart() == 3
+    assert not scheduled
+    retry = bundled if reinstalled else stable
+    assert str(retry) in capsys.readouterr().err.split("Use ")[1].split(" restart.")[0]
+
+    # Both wrappers run the bundle's python -m vibe, but only the trampoline prepends bin to PATH.
+    monkeypatch.delenv("VIBE_CURRENT_EXECUTABLE", raising=False)
+    monkeypatch.setattr(sys, "argv", ["__main__.py", "restart"])
+    monkeypatch.setattr(sys, "executable", str(bundled.parent.parent / "python" / "bin" / "python3"))
+    if not reinstalled:
+        monkeypatch.setenv("PATH", str(bundled.parent), prepend=os.pathsep)
+    assert cli.cmd_restart() == 0
+    assert [job["vibe_path"] for job in scheduled] == [str(bundled)]
+
+
+def test_windows_restart_path_needs_no_shell_specific_syntax_for_plain_paths(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "win32")
+    plain = r"C:\Users\Alice\.local\bin\vibe.cmd"
+    assert restart_supervisor._restart_command_path(plain) == plain
+    assert restart_supervisor._restart_command_path(r"C:\A B\vibe.cmd") == r"& 'C:\A B\vibe.cmd'"
 
 
 def test_cli_restart_rechecks_the_interpreter_after_desktop_takeover(desktop_restart, monkeypatch):

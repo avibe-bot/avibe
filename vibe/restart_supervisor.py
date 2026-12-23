@@ -36,7 +36,7 @@ from vibe.desktop_runtime import (
     desktop_runtime_id,
     is_private_desktop_runtime_path,
 )
-from vibe.launcher_path import get_running_vibe_path
+from vibe.launcher_path import cache_running_vibe_path, get_running_vibe_path
 from vibe.upgrade import (
     DESKTOP_MANAGED_RUNTIME_ENV,
     RestartState,
@@ -399,7 +399,7 @@ def _desktop_trampoline(path: Path) -> bool:
     return False
 
 
-def _desktop_launcher(source: Mapping[str, str]) -> Path:
+def _desktop_launcher(source: Mapping[str, str], bundled: Path) -> Path:
     # Desktop records the pre-takeover launcher per physical home, even off PATH.
     with contextlib.suppress(KeyError, TypeError, ValueError, OSError):
         state = runtime.read_json(Path(source[DESKTOP_BACKENDS_ROOT_ENV]).parent / "desktop-migration.json")
@@ -409,29 +409,41 @@ def _desktop_launcher(source: Mapping[str, str]) -> Path:
             launcher = launcher.with_suffix(".cmd")
         if launcher.is_absolute() and _desktop_trampoline(launcher):
             return launcher
-    return Path(source[DESKTOP_RUNTIME_ROOT_ENV]) / "bin" / ("vibe.cmd" if sys.platform == "win32" else "vibe")
+    return bundled
 
 
-def desktop_restart_refusal(launcher: str | None = None) -> str | None:
-    """Check the selected CLI launcher; in the job only its actual interpreter counts."""
+def _restart_command_path(path: str) -> str:
+    if sys.platform != "win32":
+        return shlex.quote(path)
+    # Plain paths work in cmd.exe and PowerShell. Use PowerShell quoting when needed.
+    return path if re.fullmatch(r"[\w.:\\/-]+", path) else "& '" + path.replace("'", "''") + "'"
+
+
+def desktop_restart_plan(launcher: str | None = None) -> tuple[str | None, str | None]:
+    """Return the CLI launcher and any refusal. In the job only its actual interpreter counts."""
     from vibe.i18n import t
 
     try:
         pid = runtime.resolve_service_owner_pid()
         if not pid:
-            return None
+            return launcher, None
         source = psutil.Process(pid).environ()
         if not runtime.desktop_manages_environment(source) or not source.get(DESKTOP_RUNTIME_ROOT_ENV):
-            return None
+            return launcher, None
         if is_private_desktop_runtime_path(launcher or sys.executable, source):
-            return None
+            return launcher, None
         if launcher and _desktop_trampoline(Path(launcher)):
-            return None
+            return launcher, None
+        bundled = Path(source[DESKTOP_RUNTIME_ROOT_ENV]) / "bin" / ("vibe.cmd" if sys.platform == "win32" else "vibe")
+        # The private wrapper runs python -m vibe without changing PATH. After a
+        # script reinstall, pin its job to itself rather than rediscovering the script.
+        if launcher and is_private_desktop_runtime_path(sys.executable, source):
+            if bundled.is_file() and cache_running_vibe_path(str(bundled)) == str(bundled):
+                return str(bundled), None
     except (psutil.Error, OSError, RuntimeError):
-        return None
-    path = str(_desktop_launcher(source))
-    command = "& '" + path.replace("'", "''") + "'" if sys.platform == "win32" else shlex.quote(path)
-    return t("desktopRuntime.restartRefused", "en", path=command)
+        return launcher, None
+    path = _restart_command_path(str(_desktop_launcher(source, bundled)))
+    return None, t("desktopRuntime.restartRefused", "en", path=path)
 
 
 def _carry_desktop_identity() -> str:
@@ -742,8 +754,10 @@ def _run_restart_job(
         refusal = runtime.desktop_provenance_refusal(include_ui=restart_ui, runtime_ids=provenance)
         if refusal is not None:
             return fail(f"restart refused: {refusal}", 3, started_at=restart_started_at)
-        if trigger == "cli" and (message := desktop_restart_refusal()):
-            return fail(message, 3, started_at=restart_started_at)
+        if trigger == "cli":
+            _, message = desktop_restart_plan()
+            if message:
+                return fail(message, 3, started_at=restart_started_at)
         write(f"relaunching {_carry_desktop_identity()}")
         env_prewarm = _start_runtime_environment_prewarm()
         if env_prewarm is not None:

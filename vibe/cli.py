@@ -16157,15 +16157,15 @@ def _generation_downgrade_blocks(command: str | None, *, allow_downgrade: bool =
 def _cmd_restart_with_delay(delay_seconds: float) -> int:
     # Checked again by the restart job, which acts on whatever runs by then.
     from vibe import runtime
-    from vibe.restart_supervisor import desktop_restart_refusal, schedule_restart
+    from vibe.restart_supervisor import desktop_restart_plan, schedule_restart
 
     if runtime.offline_maintenance_holds_service_lock():
         print(_CLI_MAINTENANCE_LOCK_HELD_MESSAGE, file=sys.stderr)
         return 1
     if _desktop_provenance_refused("restart"):
         return 3
-    launcher = cache_running_vibe_path()
-    if refusal := desktop_restart_refusal(launcher):
+    launcher, refusal = desktop_restart_plan(cache_running_vibe_path())
+    if refusal:
         print(refusal, file=sys.stderr)
         return 3
 
