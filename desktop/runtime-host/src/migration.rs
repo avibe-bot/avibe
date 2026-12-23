@@ -1189,7 +1189,9 @@ pub async fn run_takeover<O: TakeoverOps>(
         && ops.verify_origin_owned_by_home(&checked_home).await
         && ops.fetch_script_runtime_version().await.is_some_and(|live_ver| {
             compare_script_vs_bundled_version(&live_ver, &bundled_version) == VersionCompatibility::Compatible
-        });
+        })
+        // A different process may have taken the port during the version read.
+        && (!cfg!(target_os = "macos") || ops.verify_origin_owned_by_home(&checked_home).await);
     if !still_same_target {
         log.record(
             "migration.step",
@@ -3826,6 +3828,7 @@ mod tests {
         corrupt_store_on_trampoline_install: Option<PathBuf>,
         origin_owned_by_home: Option<bool>,
         flip_origin_owner_after_autostart_off: bool,
+        flip_origin_owner_during_version_recheck: bool,
         late_stop_drops_after_polls: Option<usize>,
         fail_publish_pointer: bool,
         fail_install_trampoline: bool,
@@ -3924,6 +3927,9 @@ mod tests {
             }
         }
         async fn fetch_script_runtime_version(&self) -> Option<String> {
+            if self.cfg.flip_origin_owner_during_version_recheck && self.events().iter().any(|e| e == "autostart_off") {
+                self.origin_owned.store(false, Ordering::SeqCst);
+            }
             match &self.cfg.script_version {
                 Some(v) => v.clone(),
                 None => Some("3.2.15rc5".into()),
@@ -5155,6 +5161,23 @@ mod tests {
         );
         assert!(ops_late_swap.events().contains(&"autostart_on".to_owned()));
         assert!(!store.has_pending_journal(&home));
+
+        // On macOS a change during the final version fetch must also prevent stop.
+        #[cfg(target_os = "macos")]
+        {
+            let ops = FakeTakeoverOps::new(
+                home.clone(),
+                FaultConfig {
+                    initial_autostart: Some(AutostartState::Enabled),
+                    flip_origin_owner_during_version_recheck: true,
+                    ..Default::default()
+                },
+            );
+            let (outcome, _) = run_takeover(&ops, &store, &BootstrapLog::disabled(), fast_timeouts(), |_| {}).await;
+            assert_eq!(outcome, TakeoverOutcome::RefusedTargetChanged);
+            assert_eq!(ops.events(), ["autostart_off", "autostart_on"]);
+            assert!(!store.has_pending_journal(&home));
+        }
     }
 
     /// Negative test for S3: when Desktop crashed AFTER dispatching `vibe stop`
