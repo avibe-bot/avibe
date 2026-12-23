@@ -726,6 +726,17 @@ def test_rules_rendering_splits_over_24k_and_skips_unchanged_rewrite(tmp_path: P
 
 
 @pytest.mark.asyncio
+async def test_antigravity_wechat_omits_quick_replies_prompt(tmp_path: Path) -> None:
+    async with make_agent_harness(tmp_path) as h:
+        req = make_request(message="hi", workdir=h.workdir, platform="wechat")
+        await h.agent.handle_message(req)
+        rendered = "\n".join(
+            path.read_text(encoding="utf-8") for path in sorted(h.agent._rules_base_dir.rglob("AGENTS.md"))
+        )
+        assert "## Quick-reply buttons" not in rendered
+
+
+@pytest.mark.asyncio
 async def test_pre_tool_use_hook_enforces_policy_and_unattributable_permission_rejected(tmp_path: Path) -> None:
     rules_base, workspace = tmp_path / "avibe-rules", tmp_path / "workspace"
     workspace.mkdir()
