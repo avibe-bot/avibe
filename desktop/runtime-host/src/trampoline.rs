@@ -1048,10 +1048,8 @@ pub fn trampoline_backup_exists(backup_dir: &Path) -> bool {
     read_backup_metadata(backup_dir).is_some()
 }
 
-/// Resolves the original script launcher path recorded inside `backup_dir`'s
-/// `backup.json` (either a POSIX symlink target, an absolute generation path
-/// written by `install.ps1` / `vibe/upgrade.py`, or a bare generation name
-/// under `generations_root`), stripping any UTF-8 BOM without mutating disk.
+/// Resolves the original script launcher recorded in `backup_dir/backup.json`
+/// (POSIX symlink target, absolute Windows/Unix generation path, or bare name).
 pub fn read_backup_generation_launcher(
     backup_dir: &Path,
     generations_root: &Path,
@@ -1059,13 +1057,8 @@ pub fn read_backup_generation_launcher(
 ) -> Option<PathBuf> {
     let meta = read_backup_metadata(backup_dir)?;
     match meta.kind {
-        BackupLauncherKind::Symlink { target } => {
-            if target.is_absolute() {
-                Some(target)
-            } else {
-                meta.original_path.parent().map(|parent| parent.join(&target))
-            }
-        }
+        BackupLauncherKind::Symlink { target } if target.is_absolute() => Some(target),
+        BackupLauncherKind::Symlink { target } => meta.original_path.parent().map(|p| p.join(target)),
         BackupLauncherKind::File { .. } => {
             let raw = meta
                 .generation_marker_content
@@ -1076,19 +1069,14 @@ pub fn read_backup_generation_launcher(
                 return None;
             }
             let exe = if is_windows { "vibe.exe" } else { "vibe" };
-            let marker_path = Path::new(raw);
-            let is_abs = marker_path.is_absolute()
-                || (is_windows
-                    && raw.len() >= 3
-                    && raw.as_bytes()[1] == b':'
-                    && matches!(raw.as_bytes()[2], b'\\' | b'/'));
-            if is_abs {
-                return Some(marker_path.join("bin").join(exe));
+            let p = Path::new(raw);
+            let win_abs =
+                is_windows && raw.len() >= 3 && raw.as_bytes()[1] == b':' && matches!(raw.as_bytes()[2], b'\\' | b'/');
+            if p.is_absolute() || win_abs {
+                return Some(p.join("bin").join(exe));
             }
-            if raw.contains('/') || raw.contains('\\') || raw == "." || raw == ".." {
-                return None;
-            }
-            Some(generations_root.join(raw).join("bin").join(exe))
+            (!raw.contains(['/', '\\']) && raw != "." && raw != "..")
+                .then(|| generations_root.join(raw).join("bin").join(exe))
         }
     }
 }
