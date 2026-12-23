@@ -4545,12 +4545,17 @@ def test_done_replays_terminal_report_until_delivery_then_retires_quietly(tmp_pa
     options = ("--coalesce-success", "--actionable-only")
     with patch.dict("os.environ", {"AVIBE_WATCH_DONE_EXIT_CODE": "65"}):
         rc, output, payload = _ci_cycle(module, path, [state], extra_args=options)
-        assert rc == 65 and f"open -> {terminal}" in output
+        expected = 65 if terminal == "merged" else 0
+        assert rc == expected and f"open -> {terminal}" in output
         if terminal == "merged":
             assert "MERGED into master" in output and "b" * 40 in output
         # Crash after waiter exit but before the outbox+retirement transaction.
         replay = _ci_cycle(module, path, [state], extra_args=options)
-        assert replay == (65, output, payload)
+        assert replay == (expected, output, payload)
+        if terminal == "closed":
+            reopened = tmp_path / "reopened.json"
+            reopened.write_bytes(path.read_bytes())
+            assert _ci_cycle(module, reopened, [_ci_state(pending)], delivery="2", extra_args=options)[0] != 65
         # A deliberate resume after delivery must not announce the same merge twice.
         assert _ci_cycle(module, path, [state], delivery="2", extra_args=options)[:2] == (65, "")
 
@@ -6908,6 +6913,78 @@ def test_a_codex_review_that_never_concludes_is_reported_as_stalled(comments, mi
     closed = _success_state(issue_comments=comments)
     closed["pull_request"]["state"] = "closed"
     assert stall(closed, minutes) is None
+
+
+@pytest.mark.parametrize("pickup", ["none", "failed", "check", "status", "other-workflow", "previous-codex", "review", "running"])
+def test_quiet_push_pickup_uses_exact_head_and_only_probes_missing_checks_at_deadline(tmp_path, pickup):
+    from datetime import datetime, timedelta, timezone
+
+    module = _load_module()
+    path = tmp_path / "ci.json"
+    _seed_ci_state(module, path, head="a" * 40)
+    head = "b" * 40
+    state = _success_state(head=head)
+    if pickup == "other-workflow":
+        state["actions"] = [dict(_ci_run(head=head, conclusion="skipped"), workflow_id=123456)]
+    if pickup in {"previous-codex", "running"}:
+        state["issue_comments"] = [_details_summary(head=head if pickup == "running" else "a" * 40, status="running")]
+    if pickup == "review":
+        state["reviews"] = [{"id": 1, "commit_id": head, "user": {"login": "chatgpt-codex-connector[bot]"}}]
+    options = ("--coalesce-success", "--actionable-only", "--review-stall-minutes", "0")
+    start = datetime(2026, 12, 23, 12, tzinfo=timezone.utc)
+
+    def cycle(minutes, delivery="1"):
+        with patch.object(module, "_utc_now", return_value=start + timedelta(minutes=minutes)):
+            return _ci_cycle(module, path, [state], delivery=delivery, extra_args=options)[:2]
+
+    def get(url, token):
+        assert f"/commits/{head}/" in url
+        if "check-runs" in url:
+            return {"check_runs": [{"conclusion": "skipped"}] if pickup in {"check", "previous-codex"} else []}
+        assert "/statuses" in url
+        return [{"state": "pending"}] if pickup == "status" else []
+
+    with patch.object(module, "github_get", side_effect=get) as probe:
+        assert cycle(0) == cycle(44) == (124, "")
+        probe.assert_not_called()
+        if pickup == "failed":
+            with patch.object(module, "github_get", side_effect=OSError("offline")):
+                assert cycle(45) == (124, "")
+        rc, output = cycle(46)
+        if pickup in {"check", "status", "other-workflow", "review", "running"}:
+            assert (rc, output) == (124, "")
+            assert probe.call_count == {"check": 1, "status": 2}.get(pickup, 0)
+        else:
+            assert rc == 0 and head[:12] in output and "2026-12-23T12:00:00" in output
+            assert ("no Codex review" if pickup == "previous-codex" else "no check or review") in output
+            assert cycle(47) == (rc, output)  # lost before delivery
+        probe.reset_mock()
+        assert cycle(95, "2") == (124, "")
+        probe.assert_not_called()
+
+
+def test_pickup_notice_is_not_reissued_when_same_head_becomes_ready_again(tmp_path):
+    from datetime import datetime, timedelta, timezone
+
+    module = _load_module()
+    path = tmp_path / "ci.json"
+    _seed_ci_state(module, path, head="a" * 40)
+    state = _success_state(head="b" * 40)
+    options = ("--coalesce-success", "--actionable-only")
+    start = datetime(2026, 12, 23, 12, tzinfo=timezone.utc)
+
+    def cycle(minute, delivery, draft):
+        state["pull_request"]["draft"] = draft
+        with patch.object(module, "_utc_now", return_value=start + timedelta(minutes=minute)):
+            return _ci_cycle(module, path, [state], delivery=str(delivery), extra_args=options)[1]
+
+    with patch.object(module, "github_get", side_effect=[{"check_runs": []}, []]) as probe:
+        assert cycle(0, 1, False) == ""
+        assert "no check or review" in cycle(45, 1, False)
+        cycle(46, 2, True)
+        cycle(47, 3, False)
+        assert cycle(95, 4, False) == ""
+        assert probe.call_count == 2
 
 
 def test_a_managed_watch_reports_a_stalled_review_once_per_window(tmp_path):

@@ -1411,7 +1411,7 @@ def _is_done_cycle(watch: ManagedWatch, result: _CycleResult) -> bool:
         watch.mode == "forever"
         and not result.timed_out
         and result.exit_code == DONE_EXIT_CODE
-        and DONE_MARKER in (result.stderr or "").splitlines()
+        and any(line.strip() == DONE_MARKER for line in (result.stderr or "").splitlines())
     )
 
 
