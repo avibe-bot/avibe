@@ -525,6 +525,25 @@ def test_attempt_means_relay_may_have_the_letter(homes, monkeypatch, failure):
     assert bool(store.last_note_source()) == possible
 
 
+@pytest.mark.parametrize("reply", [False, True])
+def test_waiting_command_result_carries_the_same_uncertainty_as_the_receipt(homes, reply):
+    from core.handlers.mail import _deliver_remote
+
+    homes.start()
+    if reply:
+        homes.send()
+        homes.tick("Two")
+        parent, = homes.received()
+        name, session, target, previous = "Two", "ses_bob", None, parent.id
+    else:
+        name, session, target, previous = "One", "ses_alice", Address("bob", "two"), None
+    homes.relay.losses["send"] = "after"
+    answer = _deliver_remote(homes.use(name), session, target, "", "subject", "body", previous, "reply" if reply else "send")
+    assert answer["outcome"] == "waiting" and answer["attempted_at"] == homes.relay.now.isoformat()
+    letter, = homes.store(name).store.list_for(session.removeprefix("ses_"), sent=True)
+    assert letter.id == answer["id"] and letter.outgoing.attempted_at == answer["attempted_at"]
+
+
 def test_refusal_after_rate_limit_is_definitive(homes):
     homes.start()
     server = homes.relay

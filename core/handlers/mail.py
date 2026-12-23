@@ -117,6 +117,8 @@ def _deliver_remote(
     to_addr = getattr(outcome_result, "to_addr", None) or fallback_to_addr
     if code in NON_ERROR_OUTCOMES:
         payload = {"schema_version": 1, "ok": True, "kind": f"mail.{verb}", "outcome": code, "to_addr": to_addr}
+        if code == "waiting":
+            payload["attempted_at"] = getattr(outcome_result, "attempted_at", None)
         if letter_id:
             payload["id"] = letter_id
         return payload
