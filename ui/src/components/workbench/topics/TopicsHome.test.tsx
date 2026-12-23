@@ -405,4 +405,96 @@ describe('TopicsHome, TopicGroup, and TopicsPlacePage', () => {
     expect(screen.getByTestId('projects-landing')).toBeTruthy();
     expect(topicActivate).not.toHaveBeenCalled();
   });
+
+  it('waits until the project tree loads before issuing the initial reload on /topics/:projectId', () => {
+    const actions = makeActions();
+    const reload = vi.fn();
+
+    const makeStore = (projects: WorkbenchProject[] | null): TopicListStore => ({
+      projects,
+      projectsLoaded: projects !== null,
+      projectsError: null,
+      group: () => ({ rows: null, total: 0, hasMore: false, loading: false, loadingMore: false, error: false }),
+      isOpen: () => false,
+      toggle: vi.fn(),
+      loadMore: vi.fn(),
+      reload,
+      move: vi.fn().mockResolvedValue('moved'),
+    });
+
+    const wrap = (projects: WorkbenchProject[] | null) => (
+      <InstanceAuthorizationContext.Provider
+        value={{
+          remote: false,
+          instanceKind: null,
+          instanceRole: 'owner',
+          capabilities: OWNER_INSTANCE_CAPABILITIES,
+          topicList: true,
+        }}
+      >
+        <WorkbenchProjectsActionsContext.Provider value={actions}>
+          <TopicListContext.Provider value={makeStore(projects)}>
+            <MemoryRouter initialEntries={[`/topics/${PROJ_A.id}`]}>
+              <Routes>
+                <Route path="/topics/:place" element={<TopicsPlacePage />} />
+              </Routes>
+            </MemoryRouter>
+          </TopicListContext.Provider>
+        </WorkbenchProjectsActionsContext.Provider>
+      </InstanceAuthorizationContext.Provider>
+    );
+
+    const view = render(wrap(null));
+    // Project list has not arrived yet: must NOT burn the one-shot reload before the Project exists in tree.
+    expect(reload).not.toHaveBeenCalled();
+
+    // Once the project tree arrives, reload(PROJ_A.id) fires exactly once.
+    view.rerender(wrap([PROJ_A]));
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(reload).toHaveBeenCalledWith(PROJ_A.id);
+  });
+
+  it('shows a retry button calling reload(null) when the root group fails while projects succeeded', () => {
+    const actions = makeActions();
+    const reload = vi.fn();
+    const topicStore: TopicListStore = {
+      projects: [PROJ_A],
+      projectsLoaded: true,
+      projectsError: null,
+      group: (place) =>
+        place === null
+          ? { rows: [], total: 0, hasMore: false, loading: false, loadingMore: false, error: true }
+          : { rows: [], total: 0, hasMore: false, loading: false, loadingMore: false, error: false },
+      isOpen: () => false,
+      toggle: vi.fn(),
+      loadMore: vi.fn(),
+      reload,
+      move: vi.fn().mockResolvedValue('moved'),
+    };
+
+    render(
+      <InstanceAuthorizationContext.Provider
+        value={{
+          remote: false,
+          instanceKind: null,
+          instanceRole: 'owner',
+          capabilities: OWNER_INSTANCE_CAPABILITIES,
+          topicList: true,
+        }}
+      >
+        <WorkbenchProjectsActionsContext.Provider value={actions}>
+          <TopicListContext.Provider value={topicStore}>
+            <MemoryRouter initialEntries={['/projects']}>
+              <Routes>
+                <Route path="/projects" element={<ProjectsPage />} />
+              </Routes>
+            </MemoryRouter>
+          </TopicListContext.Provider>
+        </WorkbenchProjectsActionsContext.Provider>
+      </InstanceAuthorizationContext.Provider>,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'projects.loadFailed' }));
+    expect(reload).toHaveBeenCalledWith(null);
+  });
 });

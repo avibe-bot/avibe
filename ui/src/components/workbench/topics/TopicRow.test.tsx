@@ -97,6 +97,7 @@ describe('TopicRow (phone)', () => {
     expect(screen.getByText('2m ago')).toBeTruthy();
     expect(link.getAttribute('aria-label')).toContain('Design notes for spring release');
     expect(link.getAttribute('aria-label')).toContain('Vibey');
+    expect(link.getAttribute('aria-label')).toContain('workbench.sessionStatus.running');
     expect(link.getAttribute('aria-label')).toContain('2m ago');
   });
 
@@ -192,5 +193,6 @@ describe('TopicRow (phone)', () => {
     expect(failedMark).toBeTruthy();
     expect(link.querySelector('[data-topic-running]')).toBeNull();
     expect(failedMark?.querySelector('.animate-ping')).toBeNull();
+    expect(link.getAttribute('aria-label')).toContain('workbench.sessionStatus.failed');
   });
 });

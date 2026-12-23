@@ -84,18 +84,24 @@ function TopicsPlaceContent({
     showAll: liveGroup.hasMore,
   });
 
-  // Load initial rows if this place hasn't been fetched yet (e.g. direct navigation or closed Project).
+  const project = place === null ? null : (topicList.projects ?? []).find((p) => p.id === place) ?? null;
+  const placeReady = place === null || project !== null;
+  const projectMissing = place !== null && topicList.projectsLoaded && project === null;
+
+  // Load initial rows once the place exists in the project tree (e.g. direct navigation
+  // to `/topics/:projectId` for a closed Project in a fresh document).
   const initialRequestedRef = useRef(false);
   useEffect(() => {
     initialRequestedRef.current = false;
   }, [place]);
 
   useEffect(() => {
+    if (!placeReady) return;
     if (liveGroup.rows === null && !liveGroup.loading && !liveGroup.error && !initialRequestedRef.current) {
       initialRequestedRef.current = true;
       topicList.reload(place);
     }
-  }, [liveGroup.error, liveGroup.loading, liveGroup.rows, place, topicList]);
+  }, [liveGroup.error, liveGroup.loading, liveGroup.rows, place, placeReady, topicList]);
 
   const triggerLoadMore = useCallback(() => {
     if (!liveGroup.hasMore || liveGroup.loadingMore) return;
@@ -129,12 +135,11 @@ function TopicsPlaceContent({
     }
   };
 
-  const project = place === null ? null : (topicList.projects ?? []).find((p) => p.id === place) ?? null;
   const placeTitle = place === null ? t('topics.title') : (project?.display_name ?? place);
   const rows = held.rows ?? [];
   const shownIds = rows.map((row) => row.id);
   const moreUnread = liveGroup.hasMore ? unread.beyond(place, shownIds) : 0;
-  const rowsLoading = (liveGroup.loading || held.rows === null) && rows.length === 0 && !liveGroup.error;
+  const rowsLoading = !projectMissing && (liveGroup.loading || held.rows === null) && rows.length === 0 && !liveGroup.error;
   const flipIds = rows.map((row) => row.id);
   const flipGroup = `${place ?? 'root'}:${rowsLoading ? 'loading' : 'ready'}`;
 
@@ -168,7 +173,7 @@ function TopicsPlaceContent({
               </button>
             )}
 
-            {held.rows !== null && rows.length === 0 && !liveGroup.loading && !liveGroup.error && (
+            {(held.rows !== null || projectMissing) && rows.length === 0 && !liveGroup.loading && !liveGroup.error && (
               <div className="px-3 py-6 text-center text-[13px] text-muted">{t('projects.noSessions')}</div>
             )}
 

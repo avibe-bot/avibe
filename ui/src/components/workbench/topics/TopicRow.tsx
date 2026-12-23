@@ -149,10 +149,15 @@ export const TopicRow = memo(function TopicRow({
   const displayTitle = topic.title?.trim() || t('workbench.untitledSession');
   const relativeTime = formatRelativeTime(topic.sorted_at, t);
   const sentence = topic.sentence?.text?.trim() || '';
+  const statusLabel =
+    topic.agent_status === 'running' || topic.agent_status === 'failed'
+      ? t(`workbench.sessionStatus.${topic.agent_status}`)
+      : null;
 
   const ariaParts = [
     displayTitle,
     responder,
+    statusLabel,
     unread > 0 ? t('topics.unreadCount', { count: unread }) : null,
     relativeTime,
   ].filter((part): part is string => Boolean(part));

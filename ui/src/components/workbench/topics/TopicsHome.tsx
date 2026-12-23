@@ -237,7 +237,8 @@ export function TopicsHome({
     topicList.projects !== null &&
     heldProjects.length === 0 &&
     rootRows.length === 0 &&
-    !topicList.projectsError;
+    !topicList.projectsError &&
+    !liveRoot.error;
 
   return (
     <TopicListHoldProvider controller={hold}>
@@ -253,6 +254,17 @@ export function TopicsHome({
             className="flex items-center justify-center gap-2 rounded-xl border border-edge bg-surface px-4 py-10 text-sm text-muted shadow-elevation-0 transition hover:text-foreground"
           >
             <RotateCw className="size-4" />
+            {t('projects.loadFailed')}
+          </button>
+        )}
+
+        {liveRoot.error && rootRows.length === 0 && !topicList.projectsError && (
+          <button
+            type="button"
+            onClick={() => topicList.reload(null)}
+            className="flex items-center justify-center gap-2 rounded-xl border border-edge bg-surface px-4 py-4 text-[13px] text-muted shadow-elevation-0 transition hover:text-foreground"
+          >
+            <RotateCw className="size-3.5" />
             {t('projects.loadFailed')}
           </button>
         )}
