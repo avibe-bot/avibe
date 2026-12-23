@@ -11999,6 +11999,111 @@ def test_hfr_477_job_error_event_recovers_only_registered_generation(
     assert generation is not None and generation["job_id"] == job_id
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("edge", ["before", "refreshed", "refused", "error_event", "missed", "committed", "running_error"])
+async def test_hfr_477_shutdown_at_one_shot_admission(tmp_path, monkeypatch, edge):
+    """HFR-477/478: the enqueue commit, not a shutdown error, spends the date."""
+    from functools import partial
+
+    from apscheduler.events import EVENT_JOB_ERROR, EVENT_JOB_EXECUTED, EVENT_JOB_MISSED, JobExecutionEvent
+    from apscheduler.executors import base as executor
+
+    _binding_env(tmp_path, monkeypatch)
+    due = datetime(2026, 11, 11, 10, 27, tzinfo=timezone.utc)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return (due + timedelta(seconds=10)).astimezone(tz)
+
+    monkeypatch.setattr(executor, "datetime", Clock)
+    task = ScheduledTaskStore().add_task(
+        session_key="", prompt="digest", schedule_type="at", run_at=due.isoformat(),
+        timezone_name="UTC", session_policy="create_per_run",
+    )
+
+    def start():
+        service = ScheduledTaskService(controller=SimpleNamespace(platform_settings_managers={}))
+        # Drive the registered job and the request worker ourselves, in order.
+        monkeypatch.setattr(service.scheduler, "start", partial(service.scheduler.start, paused=True))
+        monkeypatch.setattr(service, "_spawn_watch_store", lambda: None)
+        monkeypatch.setattr(service, "_request_mobile_probe", lambda **kw: None)
+        service.start()
+        return service
+
+    first = start()
+    job = first.scheduler.get_job(first._job_ids[task.id])
+    first.scheduler.remove_job(job.id)
+    run = first._run_runtime_sync
+    steps = []
+
+    async def interrupt(operation, *args, **kwargs):
+        steps.append(operation)
+        if operation == first.request_store.enqueue_task_run and edge in ("refused", "error_event", "running_error"):
+            if edge == "refused":
+                await first.stop()
+            raise RuntimeError("queue unavailable")
+        if operation == first._recover_failed_one_shot_fire and edge == "error_event":
+            raise RuntimeError("store closed")  # APS now owns the callback error.
+        result = await run(operation, *args, **kwargs)
+        if (edge == "refreshed" and operation == first.store.refresh_task) or (
+            edge == "committed" and operation == first.request_store.enqueue_task_run
+        ):
+            await first.stop()
+        return result
+
+    monkeypatch.setattr(first, "_run_runtime_sync", interrupt)
+    if edge == "missed":
+        event = JobExecutionEvent(EVENT_JOB_MISSED, job.id, "default", due)
+    else:
+        if edge == "before":
+            await first.stop()
+        event, = await executor.run_coroutine_job(job, "default", [due], "test.shutdown")
+        assert event.code == (EVENT_JOB_ERROR if edge == "error_event" else EVENT_JOB_EXECUTED)
+    if edge in ("error_event", "missed"):
+        await first.stop()
+        monkeypatch.setattr(first, "_run_runtime_sync", run)
+        first._on_scheduler_event(event)
+        await asyncio.gather(*first._scheduler_event_tasks)
+    backend = first.request_store.sqlite_backend
+    if edge == "running_error":
+        await first.stop()
+        failed, = backend.list_runs()
+        assert failed["status"] == "failed" and "queue unavailable" in failed["error"]
+        assert backend.owed_failure_notice(failed["id"])["state"] == "pending"
+        return
+    if edge == "before":
+        assert not steps
+    committed = edge == "committed"
+    assert first.store.refresh_task(task.id).enabled == (not committed)
+    rows = backend.list_runs()
+    assert [r["status"] for r in rows] == (["queued"] if committed else [])
+    assert not backend.list_owed_failure_notices()
+
+    second = start()
+    calls = []
+
+    async def dispatch(definition, **kwargs):
+        calls.append(definition.id)
+        return TaskExecutionResult(error=None, session_key="", session_id=None)
+
+    monkeypatch.setattr(second, "_execute_task", dispatch)
+    if committed:
+        assert task.id not in second._job_ids
+    else:
+        restored = second.scheduler.get_job(second._job_ids[task.id])
+        event, = await executor.run_coroutine_job(restored, "default", [due], "test.restart")
+        assert event.code == EVENT_JOB_EXECUTED
+    request, = second.request_store.list_pending()
+    await second._execute_claimed_request(second.request_store.claim(request.id))
+    await second.stop()
+    assert calls == [task.id]
+    owner, = backend.list_runs()
+    assert owner["status"] == "succeeded" and not backend.owed_failure_notice(owner["id"])
+    if committed:
+        assert owner["id"] == rows[0]["id"]
+
+
 @pytest.mark.parametrize("late_seconds", [1.230657, 3, 300, 301])
 @pytest.mark.parametrize("command", [False, True])
 def test_one_shot_late_executor(tmp_path: Path, monkeypatch, late_seconds, command) -> None:
