@@ -36,7 +36,6 @@ from core.agent_input import HARNESS_SOURCE_FIELDS, RETRY_HARNESS_SOURCE, is_voi
 from core.input_source import source_label
 from core.delivery_target import normalize_message_kind
 from storage import revision_replies
-from storage.state_switches import quota_auto_continue_enabled
 from storage.delivery_states import (
     CLAIMABLE_QUEUE_STATES,
     FENCE_STATES,
@@ -1694,8 +1693,7 @@ def bind_native_start(
             "started_at": turn.get("started_at") or turn_now_iso(),
         },
     )
-    if (bound and turn["backend"] != "vibey" and turn["state"] == "starting"
-            and quota_auto_continue_enabled(conn)):
+    if bound and turn["backend"] != "vibey" and turn["state"] == "starting":
         from storage.person_stop import accepted
 
         accepted(conn, bound)
@@ -2469,8 +2467,6 @@ def _reserve_quota_at_end(
     conn: Connection, turn: dict[str, Any], settled: dict[str, Any], inputs: list[dict[str, Any]], facts: dict[str, Any],
 ) -> str | None:
     """The normal terminal CAS already won. Only optional work belongs in the savepoint."""
-    if not quota_auto_continue_enabled(conn):
-        return None
     try:
         from storage import quota_continuations as quota
 
@@ -2527,7 +2523,6 @@ def terminalize_turn(
             or (evidence_kind == "runtime_gone" and evidence.get("origin") == "person_stop"
                 and turn["control_mode"] is None)
         )
-        and quota_auto_continue_enabled(conn)
     )
     if stopped:
         evidence["ending"] = {"cause": "person_stop", "at": terminal_at, "turn_id": turn_id}
@@ -2763,8 +2758,6 @@ def outage_route(conn: Connection, delivery: dict[str, Any]) -> tuple[str, str] 
     carry = current_parked_carry(delivery)
     if carry and carry.get("quota_leader"):
         return None  # Only its leader participates in either outage scan.
-    if carry and carry.get("quota_wait") and not quota_auto_continue_enabled(conn):
-        return None
     if not carry or any(
         isinstance(event, dict) and event.get("kind") == "outage_binding_changed"
         for event in _history(delivery.get("delivery_history_json"))["events"]
@@ -3160,8 +3153,7 @@ def carry_accepted_inputs(
     owner = None
     ending = evidence.get("ending")
     if (late and isinstance(ending, dict) and ending.get("turn_id") == turn_id
-            and ending.get("cause") == "quota_cut" and ending.get("quota_delivery_id")
-            and quota_auto_continue_enabled(conn)):
+            and ending.get("cause") == "quota_cut" and ending.get("quota_delivery_id")):
         # A later wait in this Session cannot take over this Turn's steers.
         # A retired wait cannot take them either. Acceptance consumes the key
         # but preserves the owner's authority in its materialized Message.

@@ -4083,7 +4083,6 @@ def test_delayed_quota_push_reads_the_current_notice_not_the_scheduled_body(monk
     from unittest.mock import Mock
 
     from storage import quota_continuations as quota
-    from storage.models import state_meta
     from tests.backend_failure_retry_helpers import seed_failed_notice
     from tests.test_quota_continuation import _evidence
     from vibe.i18n import t
@@ -4100,7 +4099,6 @@ def test_delayed_quota_push_reads_the_current_notice_not_the_scheduled_body(monk
     now = message_deliveries.turn_now_iso()
     with engine.begin() as conn:
         scope = _push_session_fixture(conn, scope_native_id="proj_push", session_id=sid, title="Local", now=now)
-        conn.execute(state_meta.insert().values(key="experimental.quota_auto_continue", value_json='{"enabled":true}', updated_at=now))
         facts = _evidence(reset_at="2033-07-07T11:05:00+08:00", notice_language=language)
         notice, _, _ = seed_failed_notice(conn, scope_id=scope, session_id=sid, evidence=facts)
         web_push_service.upsert_subscription(conn, user_key="local", payload={
