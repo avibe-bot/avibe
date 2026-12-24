@@ -413,6 +413,40 @@ describe('ONE MODEL PER PARTNER on AgentsPage', () => {
     });
   });
 
+  it('still sends a queued partner edit after leaving AgentsPage while the first PATCH is in flight', async () => {
+    const cso = botRow('cso', { model: 'claude-opus-5-5', reasoning_effort: 'medium', speed: null });
+    const agentsRef = { current: [cso] };
+    let resolveFirst!: (value: { ok: true; agent: VibeAgentFull; default_agent_name: string }) => void;
+    const updateVibeAgent = vi.fn()
+      .mockImplementationOnce((_name: string, patch: Partial<VibeAgentBrief>) => new Promise((resolve) => {
+        resolveFirst = (val) => {
+          agentsRef.current = [{ ...agentsRef.current[0], ...patch }];
+          resolve(val);
+        };
+      }))
+      .mockImplementationOnce(async (_name: string, patch: Partial<VibeAgentBrief>) => {
+        agentsRef.current = [{ ...agentsRef.current[0], ...patch }];
+        return full(agentsRef.current[0]);
+      });
+    const api = makeApi(agentsRef, { updateVibeAgent });
+    const view = renderAgents(api, { bots: makeBotsState([makeBot('cso')]), initialEntry: '/agents?agent=cso' });
+
+    await waitFor(() => expect(within(panel()).getByRole('combobox').textContent).toContain('claude-opus-5-5'));
+    await chooseModelInPanel('gpt-6-astra');
+    await waitFor(() => expect(updateVibeAgent).toHaveBeenCalledTimes(1));
+    fireEvent.click(within(panel()).getByRole('button', { name: 'chat.picker.effortOptions.high' }));
+    expect(updateVibeAgent).toHaveBeenCalledTimes(1);
+
+    // Navigate away (unmount AgentsPage) while the first PATCH is still in flight.
+    view.unmount();
+
+    await act(async () => {
+      resolveFirst(full({ ...cso, model: 'gpt-6-astra' }));
+    });
+    await waitFor(() => expect(updateVibeAgent).toHaveBeenCalledTimes(2));
+    expect(updateVibeAgent).toHaveBeenNthCalledWith(2, 'cso', { reasoning_effort: 'high' });
+  });
+
   it('does not overwrite an in-flight speed PATCH when an external bots.changed arrives mid-flight, then converges both', async () => {
     const cso = botRow('cso', { model: 'claude-opus-5-5', reasoning_effort: 'medium', speed: null });
     const agentsRef = { current: [cso] };

@@ -112,6 +112,10 @@ type PartnerRouteQueue = {
   pending?: PartnerRoutePending;
 };
 
+// Module-scoped so accepted partner route/speed edits survive navigating away
+// from AgentsPage (e.g. clicking "Open conversation" while a PATCH is in flight).
+const partnerWriteQueues = new Map<string, PartnerRouteQueue>();
+
 const readPartnerPending = (queue: PartnerRouteQueue): PartnerRoutePending | undefined => queue.pending;
 
 const isPartnerRoutePatch = (agent: VibeAgentFull, botAgents: ReadonlySet<string> | null, patch: VibeAgentUpdatePayload): boolean =>
@@ -364,7 +368,6 @@ export const AgentsPage: React.FC = () => {
   const definitionsBarrierRef = useRef<DefinitionsBarrierState>({ publishedVersion: 0, waiters: [] });
   const onboardingVersionRef = useRef(createAgentRequestVersion());
   const selectedCoordinatorRef = useRef(createSelectedCoordinator());
-  const partnerWriteQueuesRef = useRef<Map<string, PartnerRouteQueue>>(new Map());
   const selectedMountedRef = useRef(true);
   const catchUpEpochRef = useRef(0);
   // Mobile drill-down: a row tap opens the detail full-screen. The agent
@@ -468,10 +471,6 @@ export const AgentsPage: React.FC = () => {
       }
       coordinator.reconciliationDebt.clear();
       coordinator.mutations.clear();
-      for (const queue of partnerWriteQueuesRef.current.values()) {
-        for (const waiter of queue.pending?.waiters ?? []) waiter.reject(new Error('Agent page unmounted'));
-      }
-      partnerWriteQueuesRef.current.clear();
     };
   }, []);
 
@@ -1120,7 +1119,7 @@ export const AgentsPage: React.FC = () => {
     const coordinator = selectedCoordinatorRef.current;
     const identity = coordinator.desiredName;
     if (!identity || coordinator.mutations.has(identity)) return;
-    const partnerQueue = partnerWriteQueuesRef.current.get(identity);
+    const partnerQueue = partnerWriteQueues.get(identity);
     if (partnerQueue?.inFlight) {
       partnerQueue.reconcileAfter = true;
       return;
@@ -1418,9 +1417,8 @@ export const AgentsPage: React.FC = () => {
 
 
   const enqueuePartnerRoutePatch = (name: string, patch: VibeAgentUpdatePayload): Promise<VibeAgentFull | undefined> => {
-    const queues = partnerWriteQueuesRef.current;
-    const queue: PartnerRouteQueue = queues.get(name) ?? { inFlight: false, reconcileAfter: false };
-    queues.set(name, queue);
+    const queue: PartnerRouteQueue = partnerWriteQueues.get(name) ?? { inFlight: false, reconcileAfter: false };
+    partnerWriteQueues.set(name, queue);
     const promise = new Promise<VibeAgentFull | undefined>((resolve, reject) => {
       if (queue.pending) {
         queue.pending.patch = { ...queue.pending.patch, ...patch };
@@ -1435,14 +1433,16 @@ export const AgentsPage: React.FC = () => {
       const coordinator = selectedCoordinatorRef.current;
       let hadFailure = false;
       try {
-        while (queue.pending && selectedMountedRef.current) {
+        while (queue.pending) {
           const { patch: currentPatch, waiters } = queue.pending;
           queue.pending = undefined;
           const seq = ++coordinator.nextMutationVersion;
-          mutationErrorSequenceRef.current = Math.max(mutationErrorSequenceRef.current, seq);
-          beginResourceError('mutation');
-          advanceSelectedRead(coordinator, name);
-          definitionsVersionRef.current.invalidate();
+          if (selectedMountedRef.current) {
+            mutationErrorSequenceRef.current = Math.max(mutationErrorSequenceRef.current, seq);
+            beginResourceError('mutation');
+            advanceSelectedRead(coordinator, name);
+            definitionsVersionRef.current.invalidate();
+          }
           try {
             const result = await api.updateVibeAgent(name, currentPatch);
             if (!result.ok) throw result;
@@ -1454,6 +1454,14 @@ export const AgentsPage: React.FC = () => {
               } catch {
                 // The PATCH already succeeded; a transient follow-up read error must not fail it.
               }
+            }
+            if (settledAgent?.bot?.handle) {
+              patchLocalStoreSessionRoute(`ses_${settledAgent.bot.handle}`, {
+                agent_name: settledAgent.name,
+                model: settledAgent.model,
+                reasoning_effort: settledAgent.reasoning_effort,
+                speed: settledAgent.speed ?? null,
+              });
             }
             if (selectedMountedRef.current && settledAgent && coordinator.desiredName === name && !coordinator.retired.has(name)) {
               commitSelected(settledAgent);
@@ -1477,7 +1485,7 @@ export const AgentsPage: React.FC = () => {
         const shouldReconcile = hadFailure || queue.reconcileAfter;
         queue.inFlight = false;
         queue.reconcileAfter = false;
-        if (!queue.pending) queues.delete(name);
+        if (!readPartnerPending(queue)) partnerWriteQueues.delete(name);
         if (selectedMountedRef.current) {
           void refreshRef.current();
           if (shouldReconcile && coordinator.desiredName === name) void reconcileSelected();
