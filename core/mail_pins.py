@@ -11,7 +11,7 @@ from sqlalchemy.engine import Connection
 
 from core.mail import MailError
 from storage.models import (
-    mail_addresses as addresses, mail_changes as changes, mail_friends as friends, mail_pins as pins, mail_retired_keys as retired,
+    mail_addresses as addresses, mail_changes as changes, mail_pins as pins, mail_retired_keys as retired,
 )
 
 
@@ -99,7 +99,7 @@ def snapshot(conn: Connection, binding: Binding, peer: Peer) -> PinChange:
                      former_local=owner == binding.local_instance_id, retired_key=reused)
 
 
-def _install(conn: Connection, change: PinChange, *, local_label: str | None = None) -> None:
+def _install(conn: Connection, change: PinChange, *, local_label: str | None = None, claim: bool = False) -> None:
     """Caller is either first/unchanged contact or the authenticated owner's decision transaction."""
     scope = asdict(change.binding)
     peer, old = change.current, change.previous
@@ -113,14 +113,14 @@ def _install(conn: Connection, change: PinChange, *, local_label: str | None = N
     if old != peer:
         conn.execute(insert(pins).values(**scope, **asdict(peer)).on_conflict_do_update(set_=asdict(peer)))
     if peer.label not in ("local", local_label) and (old != peer or change.moved):
-        # Agreement by number can create two friends with the same label.
-        # Only the original active owner may be reached by that label.
-        active = select(friends.c.instance_id).filter_by(**scope).where(
-            friends.c.instance_id == addresses.c.instance_id, friends.c.state.in_(("friend", "asked", "stopped"))
-        ).correlate(addresses).exists()
-        conn.execute(insert(addresses).values(**scope, label=peer.label, instance_id=peer.instance_id)
-                     .on_conflict_do_update(set_={"instance_id": peer.instance_id},
-                                            where=(addresses.c.instance_id != change.binding.local_instance_id) & ~active))
+        # Pins follow a number. A local address never moves with them unless
+        # the owner explicitly adds that address or approves a move.
+        entry = insert(addresses).values(**scope, label=peer.label, instance_id=peer.instance_id)
+        if claim:
+            conn.execute(entry.on_conflict_do_update(set_={"instance_id": peer.instance_id},
+                                                     where=addresses.c.instance_id != change.binding.local_instance_id))
+        else:
+            conn.execute(entry.on_conflict_do_nothing())
 
 
 def ask(conn: Connection, change: PinChange) -> None:

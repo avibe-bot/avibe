@@ -565,6 +565,34 @@ def test_approved_new_friend_cannot_take_an_existing_alias(homes):
     with two.store.engine.connect() as conn:
         assert conn.scalar(select(mail_addresses.c.instance_id).filter_by(label=source.label)) == "First"
 
+    # The second number is reachable by reply, never by silently inheriting
+    # an old label, even after removal and a fresh authenticated observation.
+    first = homes.store("Two")
+    with first.store.engine.connect() as conn:
+        original_request = conn.scalar(select(friends.c.request).filter_by(instance_id="First"))
+    two.remove("First", original_request)
+    for _ in range(2):
+        with pytest.raises(MailError, match="not_a_friend"):
+            first.preflight("ses_bob", Address("alice", source.label), "", "message")
+        with first.store.engine.begin() as conn:
+            assert first._follow(conn, source)
+            assert conn.scalar(select(mail_addresses.c.instance_id).filter_by(label=source.label)) == "First"
+
+
+def test_only_explicit_add_can_take_over_a_removed_friends_address(client):
+    book = Friends(client)
+    client.queue("ses_alice", BOB, "bob", "", "first")
+    with client.store.engine.connect() as conn:
+        request = conn.scalar(select(friends.c.request).filter_by(instance_id=BOB.instance_id))
+    book.remove(BOB.instance_id, request)
+    moved = client.queue("ses_alice", replace(OTHER, label=BOB.label), "bob", "", "second")
+    assert moved.envelope.to_addr == f"bob@{OTHER.label}.avibe.email"
+    with pytest.raises(MailError, match="not_a_friend"):
+        client.preflight("ses_alice", Address("bob", BOB.label), "", "third")
+    book.add(replace(BOB, instance_id="New"), "bob")
+    with client.store.engine.connect() as conn:
+        assert conn.scalar(select(mail_addresses.c.instance_id).filter_by(label=BOB.label)) == "New"
+
 
 def test_rename_keeps_the_alias_and_cannot_reassign_another_friends_name(client):
     def owner(label):
