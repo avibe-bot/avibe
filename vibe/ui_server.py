@@ -6252,6 +6252,7 @@ async def revise_latest_setting(starlette_request: FastAPIRequest):
         from core.handlers.request_preview import preview_caller
         from storage import message_revisions
         from vibe import internal_client
+        from vibe.sse_broker import broker
 
         authority = getattr(g, 'authorization_context', None)
         if not authority or not authority.is_instance_owner:
@@ -6265,8 +6266,12 @@ async def revise_latest_setting(starlette_request: FastAPIRequest):
             })
         except Exception as exc:
             logger.warning('Revise-latest setting unavailable: %s', type(exc).__name__)
+            if request.method == 'PUT':
+                broker.publish('experiments.changed', {})
             return jsonify({'ok': False, 'code': 'unavailable'}), 503
         status = 200 if 'enabled' in result else {'invalid_payload': 400, 'not_owner': 403}.get(result.get('code'), 503)
+        if status in (200, 503):
+            broker.publish('experiments.changed', {})
         return jsonify(result), status
 
     return await _dispatch_native_ui_request(starlette_request, handler)

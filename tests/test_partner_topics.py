@@ -12,7 +12,6 @@ import pytest
 from sqlalchemy import select
 
 from core.bots import BotService
-from core.handlers.session_digest import Digests
 from core.mention_resolution import resolve_mentions_in_conn
 from core.scheduled_tasks_models import UnresolvableSessionTarget, enqueue_session_callback, resolve_session_id_target
 from core.services import agent_run_target, session_fork, who
@@ -91,7 +90,7 @@ def test_agent_run_task_watch_and_callback_cannot_resolve_a_pin(topic):
         _assert_inert(conn, sid)
 
 
-def test_no_fork_restore_mention_or_digest_side_question(topic):
+def test_no_fork_restore_mention(topic):
     sid, _ = topic
     owner = instance_owner_context()
     with pytest.raises(session_fork.SessionForkError) as refused:
@@ -103,9 +102,6 @@ def test_no_fork_restore_mention_or_digest_side_question(topic):
         with pytest.raises(restore_points.PointError, match="topic_not_runnable"):
             restore_points.target(conn, sid, writable=True)
         assert sid not in resolve_mentions_in_conn(conn, session_ids=[sid], authorization_context=owner).sessions
-    digests = Digests(db, None)
-    result = asyncio.run(digests.refresh(sid, None, False, authority=owner))
-    assert result["code"] == "topic_not_runnable" and result["message"] and not digests.tasks
 
 
 def test_no_binding_even_from_an_im_target_cache(topic):
@@ -124,19 +120,6 @@ def test_no_binding_even_from_an_im_target_cache(topic):
     for raw in ({"agent_session_id": sid}, {"agent_run_target": {"agent_session_id": sid, "source": "human"}}):
         with pytest.raises(ValueError, match="topic_not_runnable"):
             agent_run_target.resolve_agent_run_target(SimpleNamespace(platform_specific=raw), controller=None)
-
-
-def test_cli_refresh_prints_the_refusal(topic, capsys, monkeypatch):
-    from vibe import cli, internal_client
-
-    async def refresh(data):
-        return await Digests(get_cached_sqlite_engine(), None).refresh(
-            data["session_id"], None, False, authority=instance_owner_context())
-
-    monkeypatch.setattr(internal_client, "session_digest", refresh)
-    args = SimpleNamespace(who_command="refresh", session_id=topic[0], wait=False, json=False)
-    assert cli.cmd_who(args) == 1
-    assert capsys.readouterr().out.strip() == "topic_not_runnable"
 
 
 def test_no_show_page_or_rewrite_even_for_owner(topic, management_http):

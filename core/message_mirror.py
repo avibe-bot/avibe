@@ -400,6 +400,9 @@ async def publish_tool_projection(
     if not session_id or (facts is None and not publish):
         return
 
+    def _streaming_enabled() -> bool:
+        return frozen.platform == "avibe" and not spec.get("suppress_delivery") and _activity_streaming_enabled()
+
     def _load_steps(conn) -> list[dict]:
         steps = tool_activity_service.response_steps(conn, session_id=session_id, response_ids=(response_id,)) if publish else []
         if call_id is not None:
@@ -424,17 +427,27 @@ async def publish_tool_projection(
                 )
                 steps = _load_steps(conn)
                 ranked = bool(steps) and workbench_sessions_service.touch_session_agent_activity(conn, session_id)
+            enabled = _streaming_enabled()
         else:
+            enabled = _streaming_enabled()
+            needs_quota_progress = spec.get("task_trigger_kind") == "quota_continuation"
             with engine.connect() as conn:
-                steps = _load_steps(conn)
-                needs_touch = bool(steps) and needs_session_agent_activity_touch(conn, session_id)
+                if enabled or needs_quota_progress:
+                    steps = _load_steps(conn)
+                    needs_touch = bool(steps) and needs_session_agent_activity_touch(conn, session_id)
+                else:
+                    if not needs_session_agent_activity_touch(conn, session_id):
+                        return _MirrorCommit()
+                    # A response row alone isn't evidence of activity: formatting,
+                    # hosted results and call_id can all leave no matching steps.
+                    steps = _load_steps(conn)
+                    needs_touch = bool(steps)
             ranked = False
             if needs_touch:
                 with track_read_op("mirror_tx"), engine.begin() as wconn:
                     ranked = workbench_sessions_service.touch_session_agent_activity(wconn, session_id)
         if steps:
             _saved_progress(engine, frozen, session_id)
-        enabled = frozen.platform == "avibe" and not spec.get("suppress_delivery") and _activity_streaming_enabled()
 
         def after_commit() -> None:
             if ranked and frozen.platform == "avibe":
@@ -1237,8 +1250,7 @@ def _write_committed_row(
         return None
     _keep_close_result(body, content)
     body = {key: value for key, value in body.items() if key not in _DISPLAY_CONTENT_KEYS}
-    body.update({key: value for key, value in (content or {}).items() if key != "model"})
-    body["text"] = text
+    body.update({key: value for key, value in (content or {}).items() if key not in ("model", "text")})
     merged_metadata = {key: value for key, value in old_metadata.items() if key != "delivery_suppressed"}
     merged_metadata.update(metadata or {})
     if suppress_delivery:

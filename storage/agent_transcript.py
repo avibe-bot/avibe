@@ -742,7 +742,12 @@ class SQLiteTranscriptStore:
         """A non-context audit row (C-9 ``ModelAttempt`` or C-10 ``ForkTurn``); its id. Never loaded as context."""
         if kind not in _AUDIT_EVENT_TYPE:
             raise ValueError(f"not an audit kind: {kind!r}")
-        data = _canonical(dict(payload), f"{kind} audit")
+        audit = dict(payload)
+        if kind == "fork_turn":
+            # The loop keeps the side conversation in memory. Recovery and
+            # diagnostics need only the outcome, cache and checkpoint facts.
+            audit.pop("messages", None)
+        data = _canonical(audit, f"{kind} audit")
 
         def work(conn: Connection) -> str:
             origin = _turn_origin(conn, session_id, agent_name, turn_id)

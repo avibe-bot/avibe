@@ -3868,6 +3868,12 @@
         "loadFailed": "Couldn't load the Topics setting.",
         "saveFailed": "Couldn't save the Topics setting. Try again."
       },
+      "reviseLatest": {
+        "title": "Rewrite the last message",
+        "description": "Experimental: until you reply, a Bot can rewrite its last message instead of sending another.",
+        "loadFailed": "Couldn't load the setting for Rewrite the last message. Try again.",
+        "saveFailed": "Couldn't save the setting for Rewrite the last message. Try again."
+      },
       "contextRewrite": {
         "title": "Context rewrite",
         "description": "Experimental: inspect and rewrite a Vibey session's conversation context (delete, edit, or insert messages); system prompts stay read-only.",

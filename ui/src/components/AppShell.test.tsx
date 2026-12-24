@@ -31,6 +31,8 @@ import type { WindowInstance } from '../context/WindowManagerContext';
 import { ToastProvider } from '../context/ToastProvider';
 import { LazyMobileDockDrawer } from '../routePages';
 import { setDeviceChannelRestartHint } from '../lib/deviceLinkState';
+import { usePendingVaultRequestsList } from '../context/PendingVaultRequestsContext';
+import { usePendingDeviceRequestsList } from '../context/PendingDeviceRequestsContext';
 import { AppShell, AppShellFooter } from './AppShell';
 
 const viewport = vi.hoisted(() => {
@@ -51,6 +53,10 @@ const viewport = vi.hoisted(() => {
   return state;
 });
 
+const eventListeners = vi.hoisted(() => new Set<{
+  onVaultsUpdated?: () => void;
+  onDeviceRequestsUpdated?: () => void;
+}>());
 const api = vi.hoisted(() => ({
   getConfig: vi.fn(),
   getVersion: vi.fn(),
@@ -58,8 +64,14 @@ const api = vi.hoisted(() => ({
   getAuthSession: vi.fn(),
   signOut: vi.fn(),
   // The shell's read of the Vault requests waiting on the reader: none here.
-  getVaultRequests: async () => ({ ok: true, requests: [] }),
-  connectWorkbenchEvents: () => () => {},
+  getVaultRequests: vi.fn(async () => ({ ok: true, requests: [] as Array<Record<string, unknown>> })),
+  getPendingDeviceRequests: vi.fn(async () => ({ ok: true, requests: [] as Array<Record<string, unknown>> })),
+  connectWorkbenchEvents: (handlers: { onVaultsUpdated?: () => void; onDeviceRequestsUpdated?: () => void }) => {
+    eventListeners.add(handlers);
+    return () => {
+      eventListeners.delete(handlers);
+    };
+  },
 }));
 const status = vi.hoisted(() => ({ state: 'ready' as string, startup_refusal: undefined as Record<string, unknown> | undefined }));
 const statusListeners = vi.hoisted(() => new Set<() => void>());
@@ -69,6 +81,12 @@ const notifyStatus = () => {
   for (const listener of statusListeners) listener();
 };
 const inbox = vi.hoisted(() => ({ totalUnread: 0 }));
+const inboxListeners = vi.hoisted(() => new Set<() => void>());
+let inboxVersion = 0;
+const notifyInbox = () => {
+  inboxVersion += 1;
+  for (const listener of inboxListeners) listener();
+};
 /** One per test, not one per file: a language operation belongs to the i18n
  *  instance and outlives any render root, so a pick made in one test would
  *  follow a shared instance into the next. */
@@ -135,7 +153,18 @@ vi.mock('../context/StatusContext', () => ({
     return { status, control: statusControl };
   },
 }));
-vi.mock('../context/WorkbenchInboxContext', () => ({ useWorkbenchInbox: () => inbox }));
+vi.mock('../context/WorkbenchInboxContext', () => ({
+  useWorkbenchInbox: () => {
+    useSyncExternalStore(
+      (listener) => {
+        inboxListeners.add(listener);
+        return () => inboxListeners.delete(listener);
+      },
+      () => inboxVersion,
+    );
+    return inbox;
+  },
+}));
 vi.mock('../context/InstanceAuthorizationContext', () => ({
   useInstanceAuthorization: () => instanceAuth,
 }));
@@ -209,9 +238,15 @@ vi.mock('./apps/WindowLayer', () => ({
 vi.mock('./workbench/NewSessionSheet', () => ({
   NewSessionSheet: () => null,
 }));
-const workbenchSidebarMockState = vi.hoisted(() => ({ error: null as Error | null }));
+const workbenchSidebarMockState = vi.hoisted(() => ({
+  error: null as Error | null,
+  renders: 0,
+  lastOnOpenSearch: undefined as (() => void) | undefined,
+}));
 vi.mock('./workbench/WorkbenchSidebar', () => ({
-  WorkbenchSidebar: () => {
+  WorkbenchSidebar: ({ onOpenSearch }: { onOpenSearch?: () => void }) => {
+    workbenchSidebarMockState.renders += 1;
+    workbenchSidebarMockState.lastOnOpenSearch = onOpenSearch;
     if (workbenchSidebarMockState.error) throw workbenchSidebarMockState.error;
     return <div data-testid="workbench-sidebar" />;
   },
@@ -279,11 +314,18 @@ beforeEach(() => {
     email: 'max@example.com',
   });
   api.signOut.mockResolvedValue(undefined);
+  inbox.totalUnread = 0;
+  workbenchSidebarMockState.renders = 0;
+  workbenchSidebarMockState.lastOnOpenSearch = undefined;
+  api.getVaultRequests.mockResolvedValue({ ok: true, requests: [] });
+  api.getPendingDeviceRequests.mockResolvedValue({ ok: true, requests: [] });
 });
 
 afterEach(() => {
   cleanup();
   clearMobileProjectsListSnapshot();
+  inboxListeners.clear();
+  eventListeners.clear();
   Reflect.deleteProperty(window, 'avibeNative');
   Reflect.deleteProperty(window, 'visualViewport');
   vi.clearAllMocks();
@@ -1948,6 +1990,122 @@ it('isolates StatusContext updates to SidebarStatusFooter without re-rendering A
     status.state = 'ready';
     notifyStatus();
   }
+});
+
+it('isolates totalUnread and pending vault/device request updates from AppShell, Outlet, and WorkbenchSidebar on desktop', async () => {
+  viewport.isDesktop = true;
+  const onOutletCommit = vi.fn();
+  const OutletCounter = () => {
+    useEffect(() => {
+      onOutletCommit();
+    });
+    return <div data-testid="outlet-probe" />;
+  };
+  const PendingConsumer = () => {
+    const vault = usePendingVaultRequestsList();
+    const device = usePendingDeviceRequestsList();
+    return <div data-testid="pending-counts">{vault.requests.length}:{device.requests.length}</div>;
+  };
+
+  render(
+    <MemoryRouter initialEntries={['/']}>
+      <Routes>
+        <Route element={<AppShell />}>
+          <Route
+            index
+            element={
+              <>
+                <OutletCounter />
+                <PendingConsumer />
+              </>
+            }
+          />
+        </Route>
+      </Routes>
+    </MemoryRouter>,
+  );
+
+  await screen.findByTestId('outlet-probe');
+  await screen.findByTestId('workbench-sidebar');
+  await waitFor(() => {
+    expect(api.getConfig).toHaveBeenCalled();
+    expect(api.getVaultRequests).toHaveBeenCalled();
+    expect(api.getPendingDeviceRequests).toHaveBeenCalled();
+  });
+  await act(async () => {
+    await Promise.resolve();
+  });
+  expect(screen.getByTestId('pending-counts').textContent).toBe('0:0');
+
+  const outletCommitsBefore = onOutletCommit.mock.calls.length;
+  const sidebarRendersBefore = workbenchSidebarMockState.renders;
+  const initialOnOpenSearch = workbenchSidebarMockState.lastOnOpenSearch;
+
+  api.getVaultRequests.mockResolvedValue({
+    ok: true,
+    requests: [{ id: 'vrq_1', request_type: 'access', card: { request_type: 'access' } }],
+  });
+  api.getPendingDeviceRequests.mockResolvedValue({
+    ok: true,
+    requests: [{ id: 'drq_1', expires_at: '2099-01-01T00:00:00Z', fire_at: '2099-01-01T00:00:00Z' }],
+  });
+
+  await act(async () => {
+    inbox.totalUnread = 4;
+    notifyInbox();
+    for (const listener of [...eventListeners]) {
+      listener.onVaultsUpdated?.();
+      listener.onDeviceRequestsUpdated?.();
+    }
+  });
+
+  await waitFor(() => {
+    expect(screen.getByTestId('pending-counts').textContent).toBe('1:1');
+  });
+
+  expect(onOutletCommit).toHaveBeenCalledTimes(outletCommitsBefore);
+  expect(workbenchSidebarMockState.renders).toBe(sidebarRendersBefore);
+  expect(workbenchSidebarMockState.lastOnOpenSearch).toBe(initialOnOpenSearch);
+});
+
+it('shows the combined totalUnread + pending vault + pending device badge on the mobile Inbox tab', async () => {
+  viewport.isDesktop = false;
+  inbox.totalUnread = 3;
+  api.getVaultRequests.mockResolvedValue({
+    ok: true,
+    requests: [
+      { id: 'vrq_1', request_type: 'access', card: { request_type: 'access' } },
+      { id: 'vrq_2', request_type: 'sign', card: { request_type: 'sign' } },
+    ],
+  });
+  api.getPendingDeviceRequests.mockResolvedValue({
+    ok: true,
+    requests: [{ id: 'drq_1', expires_at: '2099-01-01T00:00:00Z', fire_at: '2099-01-01T00:00:00Z' }],
+  });
+
+  render(
+    <MemoryRouter initialEntries={['/']}>
+      <Routes>
+        <Route element={<AppShell />}>
+          <Route index element={<div data-testid="mobile-home" />} />
+        </Route>
+      </Routes>
+    </MemoryRouter>,
+  );
+
+  await screen.findByTestId('mobile-home');
+  const inboxTab = screen.getByRole('link', { name: /nav\.inbox/ });
+  await waitFor(() => {
+    expect(inboxTab.textContent).toContain('6');
+  });
+
+  await act(async () => {
+    inbox.totalUnread = 5;
+    notifyInbox();
+  });
+  await waitFor(() => {
+    expect(inboxTab.textContent).toContain('8');
+  });
 });
 
 it('shows recoverable retry UI when WindowLayer fails to load and mounts it on retry', async () => {
