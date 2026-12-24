@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     Column,
     DDL,
@@ -328,6 +329,34 @@ topic_messages = Table(
     Index("ix_topic_messages_unread", "topic_id", "direction", "seq"),
 )
 
+mail_names = Table(
+    "mail_names", metadata,
+    Column("name", String, primary_key=True),
+    Column("bot", String, nullable=False),
+    Column("note", Text, nullable=False),
+    Column("writes_from", Boolean, nullable=False),
+    Column("since", String, nullable=False),
+    Column("closed_at", String),
+    Column("removed", Boolean, nullable=False),
+    Column("generation", String, nullable=False),
+    Index("ix_mail_names_open", "closed_at", "generation"),
+    Index("ix_mail_names_bot", "bot", "closed_at", "writes_from"),
+)
+
+mail_friends = Table(
+    "mail_friends", metadata,
+    Column("backend_origin", String, primary_key=True),
+    Column("local_instance_id", String, primary_key=True),
+    Column("instance_id", String, primary_key=True),
+    Column("label", String, nullable=False),
+    Column("seal_key", String, nullable=False),
+    Column("sign_key", String, nullable=False),
+    Column("key_id", String, nullable=False),
+    Column("request", String, nullable=False),
+    Column("state", String, nullable=False),
+    Index("ix_mail_friends_label", "backend_origin", "local_instance_id", "label"),
+)
+
 mail_letters = Table(
     "mail_letters",
     metadata,
@@ -427,6 +456,8 @@ mail_outbox = Table(
     Column("target_id", String),
     Column("wire_parent", String),
     Column("wire_thread", String),
+    Column("request", String),
+    Column("receipt", String),
     Column("state", String, nullable=False),
     Column("reason", String),
     Index("ix_mail_outbox_state", "state", "backend_origin", "local_instance_id", "row_id"),
@@ -478,6 +509,10 @@ mail_decisions = Table(
     Column("sender_key_id", String, nullable=False),
     Column("charged_at", String),
     Column("rejected_at", String),
+    Column("receipt", String),
+    Column("head_time", Integer),
+    Index("ix_mail_decisions_letter", "backend_origin", "local_instance_id", "kind", "sender_id", "letter_id"),
+    Index("ix_mail_decisions_clock", "backend_origin", "local_instance_id", "head_time"),
     Index("ix_mail_decisions_rejected", "backend_origin", "local_instance_id", "kind", "rejected_at"),
     Index("ix_mail_decisions_arrivals", "backend_origin", "local_instance_id", "sender_id", "sender_key_id", "charged_at"),
     Index("ix_mail_decisions_drops", "backend_origin", "local_instance_id", "action", "sender_id"),
