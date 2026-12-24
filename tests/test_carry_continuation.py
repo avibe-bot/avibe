@@ -182,6 +182,37 @@ def test_unanswered_person_question_keeps_its_place_and_is_never_quoted_to_the_s
     finish(h, turn)
 
 
+@pytest.mark.parametrize('stop', [False, True])
+def test_a_person_goes_first_and_a_stop_never_starts_another_continuation(callers, stop):
+    h = callers
+    failed_pair(h)
+    with h.engine.begin() as conn:
+        person = store.message_snapshot(scope_id=None, session_id='sesB', platform='avibe', author='user', source='user',
+                                        message_type='user', text='new question')
+        store.insert_delivery(conn, delivery_id='person', session_id='sesB', priority='p1', state='queued',
+                              snapshot=person, dispatch_text='new question')
+        turn = claim(h, conn)
+        assert store.get_turn(conn, turn)['dispatch_text'] == 'new question'
+    assert len(accept(h, turn)) == 1
+    finish(h, turn)
+    with h.engine.begin() as conn:
+        turn = claim(h, conn)
+        assert store.get_turn(conn, turn)['dispatch_text'] == FACT
+    if not stop:
+        h.gate._terminalize_durable_turn(turn, 'not_written', settled_by='pre_write_failure', evidence_kind='fixture')
+        with h.engine.begin() as conn:
+            turn = claim(h, conn)
+            assert store.get_turn(conn, turn)['dispatch_text'] == FACT
+    assert len(accept(h, turn)) == 2
+    if stop:
+        with h.engine.begin() as conn:
+            store.terminalize_turn(conn, turn, outcome='canceled', settled_by='stopped', evidence_kind='terminal_result')
+    else:
+        finish(h, turn)
+    with h.engine.begin() as conn:
+        assert not claim(h, conn)
+
+
 @pytest.mark.parametrize('worked', [False, True])
 def test_unconsumed_letter_returns_once_with_truthful_line(callers, worked):
     h = callers
