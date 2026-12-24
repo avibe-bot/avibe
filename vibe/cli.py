@@ -16119,18 +16119,6 @@ def _print_restart_job(restart: dict) -> None:
         print("The running Avibe, which is in this Mac's desktop session, performs the restart.")
 
 
-def _schedule_delayed_restart(delay_seconds: float) -> int:
-    from vibe.restart_supervisor import schedule_restart
-
-    current_vibe_path = cache_running_vibe_path()
-    result = schedule_restart(delay_seconds=delay_seconds, vibe_path=current_vibe_path, trigger="cli")
-    print(f"Restart scheduled in {_format_restart_delay(delay_seconds)}.")
-    _print_restart_job(result)
-    print("This command exits immediately; the restart supervisor will run in the background.")
-    print("Run `vibe status` to inspect the restart result and database migration progress.")
-    return 0
-
-
 def _generation_downgrade_blocks(command: str | None, *, allow_downgrade: bool = False) -> bool:
     """Report running an install older than the last activated one.
 
@@ -16169,19 +16157,23 @@ def _generation_downgrade_blocks(command: str | None, *, allow_downgrade: bool =
 def _cmd_restart_with_delay(delay_seconds: float) -> int:
     # Checked again by the restart job, which acts on whatever runs by then.
     from vibe import runtime
-    from vibe.restart_supervisor import schedule_restart
+    from vibe.restart_supervisor import desktop_restart_plan, schedule_restart
 
     if runtime.offline_maintenance_holds_service_lock():
         print(_CLI_MAINTENANCE_LOCK_HELD_MESSAGE, file=sys.stderr)
         return 1
     if _desktop_provenance_refused("restart"):
         return 3
-    if delay_seconds > 0:
-        return _schedule_delayed_restart(delay_seconds)
+    launcher, refusal = desktop_restart_plan(cache_running_vibe_path())
+    if refusal:
+        print(refusal, file=sys.stderr)
+        return 3
 
-    result = schedule_restart(delay_seconds=0.0, vibe_path=cache_running_vibe_path(), trigger="cli")
-    print("Restart scheduled.")
+    result = schedule_restart(delay_seconds=delay_seconds, vibe_path=launcher, trigger="cli")
+    print(f"Restart scheduled in {_format_restart_delay(delay_seconds)}." if delay_seconds else "Restart scheduled.")
     _print_restart_job(result)
+    if delay_seconds:
+        print("This command exits immediately; the restart supervisor will run in the background.")
     print("Run `vibe status` to inspect the restart result and database migration progress.")
     return 0
 

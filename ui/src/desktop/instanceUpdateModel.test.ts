@@ -93,7 +93,20 @@ describe('a standalone instance', () => {
     expect(shown.model?.status).toEqual({ kind: 'installing' });
     expect(shown).toMatchObject({ canUpdate: false, busy: true });
     expect(instanceSection(state({ status: 'unreachable', snapshot: elsewhere }), NOW).model?.status).toMatchObject({ kind: 'updated', restarting: true });
-    // It never came back: a lost connection once that report is half an hour old.
+    // An install running 40 minutes that was still answering 1 minute ago stays active during restart;
+    // OWN_INSTALL_MS counts from fetched_at (last answer), not started_at.
+    const fortyMinStart = new Date(Date.parse(AT) - 40 * 60_000).toISOString();
+    const longElsewhere = { ...OLD, install: { phase: 'restarting' as const, target: '3.2.8rc4', started_at: fortyMinStart } };
+    const longRestarting = instanceSection(state({ status: 'unreachable', fetched_at: AT, snapshot: longElsewhere }), NOW);
+    expect(longRestarting.model?.status).toMatchObject({ kind: 'updated', restarting: true });
+    // Suppresses slow-network notice when unreachable.
+    const unreachableInstalling = instanceSection(state({
+      status: 'unreachable',
+      fetched_at: AT,
+      snapshot: { ...OLD, install: { phase: 'installing', target: '3.2.8rc4', started_at: fortyMinStart } },
+    }), NOW);
+    expect(unreachableInstalling.model?.suppressSlowInstallNotice).toBe(true);
+    // It never came back: a lost connection once the last answer (fetched_at) is half an hour old.
     expect(instanceSection(state({ status: 'unreachable', snapshot: elsewhere }), Date.parse(AT) + 31 * 60_000)).toMatchObject({ model: null, busy: false });
   });
 
@@ -101,6 +114,44 @@ describe('a standalone instance', () => {
     const shown = instanceSection(state({ request: install('failed', false, { error_code: 'request_failed' }) }), NOW);
     expect(shown.model?.status).toEqual({ kind: 'update-failed', reason: 'install', retry: true });
     expect(shown.canUpdate).toBe(true);
+  });
+
+  it('counts a failed instance_unreachable receipt as done when the instance now runs another version than installed_from', () => {
+    // Request and recovery read were both lost (e.g. laptop slept), then the new version answered.
+    const done = instanceSection(state({
+      request: install('failed', false, { error_code: 'instance_unreachable', installed_from: '3.2.8rc2' }),
+      snapshot: NEW,
+    }), NOW);
+    expect(done.model?.status).toEqual({ kind: 'updated', version: '3.2.8rc4' });
+    expect(done.canUpdate).toBe(false);
+
+    // Same old version still running -> remains failed.
+    const stillOld = instanceSection(state({
+      request: install('failed', false, { error_code: 'instance_unreachable', installed_from: '3.2.8rc2' }),
+      snapshot: OLD,
+    }), NOW);
+    expect(stillOld.model?.status).toEqual({ kind: 'update-failed', reason: 'install', retry: true });
+    expect(stillOld.canUpdate).toBe(true);
+
+    // Explicit failure from Avibe (not instance_unreachable) stays failed even if version differs.
+    const explicitFail = instanceSection(state({
+      request: install('failed', false, { error_code: 'install_failed', installed_from: '3.2.8rc2' }),
+      snapshot: NEW,
+    }), NOW);
+    expect(explicitFail.model?.status).toEqual({ kind: 'update-failed', reason: 'install', retry: true });
+
+    // A followed install that ended on the old version (receipt kept accepted, following=false)
+    // says "didn't finish", then clears to "updated" if another way installs the new version later.
+    const endedOld = instanceSection(state({
+      request: install('accepted', false, { installed_from: '3.2.8rc2' }),
+      snapshot: OLD,
+    }), NOW);
+    expect(endedOld.model?.status).toEqual({ kind: 'update-failed', reason: 'install', retry: true });
+    const laterUpgraded = instanceSection(state({
+      request: install('accepted', false, { installed_from: '3.2.8rc2' }),
+      snapshot: NEW,
+    }), NOW);
+    expect(laterUpgraded.model?.status).toEqual({ kind: 'updated', version: '3.2.8rc4' });
   });
 
   it('blocks install and autoUpdate via self_update_block even when install is in host_actions, and keeps master takes behavior', () => {

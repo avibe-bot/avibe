@@ -38,8 +38,8 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional, Tuple
 
 _HARNESS_HINT = (
-    "Avibe Harness records the run in `agent_runs` and delivers the result "
-    "through a callback, so it survives a restart."
+    "Avibe Harness records the run in `agent_runs` and delivers replies, "
+    "read receipts, or failure notices even across restarts."
 )
 
 
@@ -99,8 +99,7 @@ def _check_agent(tool_input: Dict[str, Any]) -> ToolPolicyDecision:
         "A background subagent dies with this agent process and its result is "
         "never delivered.\n"
         "Use the durable Harness instead:\n"
-        "  vibe agent run --agent <name> --message-file <path> "
-        "--callback-session-id $AVIBE_SESSION_ID\n"
+        "  vibe agent run --agent <name> --title '<job>' --message-file - <<'MSG_END'\n"
         "A synchronous subagent is still fine — re-call this tool with "
         "run_in_background: false when you need the result in this same turn. "
         "This does not force you to work serially: several synchronous calls "
@@ -167,8 +166,8 @@ def _check_workflow(tool_input: Dict[str, Any]) -> ToolPolicyDecision:
         "this agent process, so a workflow still running when the session ends "
         "is lost.\n"
         "Express the orchestration through the Harness instead — one "
-        "`vibe agent run` per unit of work, each with "
-        "--callback-session-id $AVIBE_SESSION_ID.\n"
+        "`vibe agent run --agent <name> --title '<job>' --message-file - <<'MSG_END'` "
+        "per unit of work.\n"
         f"{_HARNESS_HINT}"
     )
 
@@ -192,8 +191,7 @@ def _check_antigravity_subagent(tool_input: Dict[str, Any]) -> ToolPolicyDecisio
         "A backend-native subagent dies with this agent process and its result "
         "is never delivered once the session ends.\n"
         "Use the durable Harness instead:\n"
-        "  vibe agent run --agent <name> --message-file <path> "
-        "--callback-session-id $AVIBE_SESSION_ID\n"
+        "  vibe agent run --agent <name> --title '<job>' --message-file - <<'MSG_END'\n"
         f"{_HARNESS_HINT}"
     )
 

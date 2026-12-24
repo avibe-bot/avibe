@@ -13,6 +13,7 @@ type Row = {
   id: string;
   type: string;
   author: string;
+  author_name?: string | null;
   source?: string | null;
   content?: unknown;
   metadata?: Record<string, unknown> | null;
@@ -159,6 +160,16 @@ describe('groupNoticeRuns', () => {
     expect(shape(runGroup(messages, { beforeActivity: ['n1'], afterActivity: ['n4'] }))).toEqual([
       { notices: ['n1', 'n2', 'n3', 'n4'] },
     ]);
+  });
+
+  // A Retry press's input draws nothing unless an Activity chip hangs on it, so it does not split
+  // failure, Retry, failure into separate pills.
+  it('folds across a Retry input with no Activity chip, and breaks at one that has a chip', () => {
+    const retry: Row = { id: 'rt', type: 'harness', author: 'harness', source: 'harness', author_name: 'retry' };
+    const messages = [failure('n1'), retry, failure('n2')];
+
+    expect(shape(runGroup(messages))).toEqual([{ notices: ['n1', 'n2'] }]);
+    expect(shape(runGroup(messages, { afterActivity: ['rt'] }))).toEqual(['n1', 'rt', 'n2']);
   });
 
   it('folds across hidden Harness rows when Harness details are hidden', () => {

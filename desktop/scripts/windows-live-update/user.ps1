@@ -101,24 +101,41 @@ function Get-PanelWindow($Desktop) {
     }
     return $window
 }
-function Read-Panel([string] $Action, [string] $Version, [int] $Seconds, [long] $PreviousCheck = 0, [string] $Channel = '') {
+function Read-Panel([string] $Action, [string] $Version, [int] $Seconds, [long] $PreviousCheck = 0, [string] $Channel = '', [string] $CheckAction = '', [string] $Origin = '') {
     $argv = @((Join-Path $Root 'cdp.mjs'), '--port', "$port", '--action', $Action, '--current-version', $Version, '--seconds', "$Seconds")
-    if ($Action -eq 'install') { $argv += @('--channel', $Channel, '--target-version', $data.runtime, "--previous-check=$PreviousCheck") }
+    if ($Action -eq 'workbench') { $argv += @('--origin', $Origin) }
+    if ($Action -eq 'install') {
+        $argv += @('--channel', $Channel, '--target-version', $data.runtime, "--previous-check=$PreviousCheck")
+        if ($CheckAction) { $argv += @('--check-action', $CheckAction) }
+    }
     $r = Run-Child $data.node $argv ($Seconds + 12)
     $receipt = $r.text | ConvertFrom-Json -AsHashtable
     $report.observations[$report.phase + '_' + $Action] = $receipt
-    if ($Action -eq 'install' -and $Channel -ceq 'stable' -and $receipt.check_clicked -eq $true) {
+    if ($Action -eq 'install' -and $receipt.ContainsKey('check_clicked') -and $receipt['check_clicked'] -eq $true) {
         $report.observations.explicit_check_dispatched = 'Trusted Desktop panel > Check for updates'
     }
     Save-Journey
     if ($r.exit -ne 0 -or !$receipt.ok) { throw $receipt.reason }
-    if ($Action -ne 'account' -and $receipt.current -cne $Version) { throw 'panel_version_mismatch' }
+    if ($Action -notin 'workbench', 'account' -and $receipt.current -cne $Version) { throw 'panel_version_mismatch' }
     return $receipt
 }
-function Open-Panel($Desktop, [string] $Version, [string] $ProductVersion) {
-    # 3.2.11's File updater command opens a popover when Workbench owns IPC;
-    # from the native Account view it instead opens the guarded Desktop panel.
+function Open-Panel($Desktop, [string] $Version, [string] $ProductVersion, [string] $Origin) {
+    # Wait for the shell to leave the bootstrap card (Settings… enabled) and
+    # mount the Workbench document so File > avibe.bot is never dispatched
+    # into a half-loaded page before DesktopClientPresentation mounts.
     $window = Get-PanelWindow $Desktop
+    $deadline = (Get-Date).AddSeconds(25)
+    $menuReady = $false
+    do {
+        $Desktop.Refresh()
+        if ($Desktop.HasExited) { throw 'native_window_not_visible' }
+        $window = $Desktop.MainWindowHandle
+        $menuReady = [LiveUpdateWindow]::IsWorkbenchMenuReady($window, $Desktop.Id)
+        if ($menuReady) { break }
+        Start-Sleep -Milliseconds 250
+    } while ((Get-Date) -lt $deadline)
+    if (!$menuReady) { throw 'native_workbench_menu_not_ready' }
+    $null = Read-Panel 'workbench' $Version 25 0 '' '' $Origin
     if (![LiveUpdateWindow]::OpenAccount($window, $Desktop.Id)) { throw 'native_account_menu_unavailable' }
     $null = Read-Panel 'account' $Version 25
     if (![LiveUpdateWindow]::OpenUpdates($window, $Desktop.Id, $ProductVersion)) { throw 'native_update_menu_unavailable' }
@@ -212,7 +229,10 @@ try {
     $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($links[0].FullName)
     $shell = [IO.Path]::GetFullPath($shortcut.TargetPath)
     if (!$shell.StartsWith($env:LOCALAPPDATA + '\', [StringComparison]::OrdinalIgnoreCase) -or [IO.Path]::GetFileName($shell) -ne 'avibe-desktop.exe') { throw 'default_per_user_install_unproven' }
-    if (([Diagnostics.FileVersionInfo]::GetVersionInfo($shell)).ProductVersion -cne '3.2.11') { throw 'installed_previous_version_mismatch' }
+    $prevTarget = if ($data.ContainsKey('previous_target') -and $data['previous_target']) { [string]$data['previous_target'] } else { '3.2.11' }
+    $prevRuntime = if ($data.ContainsKey('previous_runtime') -and $data['previous_runtime']) { [string]$data['previous_runtime'] } else { '3.2.11' }
+    $prevMode = if ($data.ContainsKey('previous_mode') -and $data['previous_mode']) { [string]$data['previous_mode'] } else { 'stable' }
+    if (([Diagnostics.FileVersionInfo]::GetVersionInfo($shell)).ProductVersion -cne $prevTarget) { throw 'installed_previous_version_mismatch' }
     $install = Split-Path -Parent $shell
     $runtimeRoot = Join-Path $env:LOCALAPPDATA 'bot.avibe.desktop\runtime'
     $probe = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
@@ -220,16 +240,17 @@ try {
     $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=$port --remote-debugging-address=127.0.0.1"
     Enter-Phase 'previous_runtime'
     $old = Start-Desktop; $oldPid = $old.Id
-    $origin = Wait-Runtime $old '3.2.11' '3.2.11'
+    $origin = Wait-Runtime $old $prevRuntime $prevTarget
     Enter-Phase 'gui_preflight'
     # Complete only first-run setup in the disposable Runtime, through its
     # product HTTP API. No sign-in, provider, update API or mock feed.
     $csrf = Invoke-RestMethod -Uri "$origin/api/csrf-token" -Headers @{ Origin = $origin } -SessionVariable session -TimeoutSec 10 -MaximumRedirection 0
     $null = Invoke-RestMethod -Uri "$origin/api/config" -Method Post -ContentType 'application/json' -Headers @{ Origin = $origin; 'X-Vibe-CSRF-Token' = $csrf.csrf_token } `
         -WebSession $session -Body (@{ setup_completed = $true; runtime = @{ default_cwd = $work } } | ConvertTo-Json) -TimeoutSec 30 -MaximumRedirection 0
-    $before = Open-Panel $old '3.2.11' '3.2.11'
+    $before = Open-Panel $old $prevRuntime $prevTarget $origin
     Enter-Phase 'live_offer_and_click'
-    if ($before.prereleases -ne $false -or $before.auto_update -ne $false) { throw 'update_fresh_preferences_unproven' }
+    $expectedFreshPrereleases = ($prevMode -ceq 'rc')
+    if ($before.prereleases -ne $expectedFreshPrereleases -or $before.auto_update -ne $false) { throw 'update_fresh_preferences_unproven' }
     $baselineCheck = if ($null -ne $before.checked_at_ms) { [long]$before.checked_at_ms } else { 0L }
     if ($data.mode -ceq 'stable' -and $data.check_action -ceq 'stable_explicit_check') {
         $report.observations.prerelease_opt_in = $false
@@ -239,7 +260,7 @@ try {
         Start-Sleep -Milliseconds 1100
         $old.Refresh()
         if ($old.HasExited) { throw 'desktop_exited_before_explicit_check' }
-        $receipt = Read-Panel 'install' '3.2.11' 100 $baselineCheck 'stable'
+        $receipt = Read-Panel 'install' $prevRuntime 100 $baselineCheck 'stable' 'stable_explicit_check'
         if ($receipt.check_clicked -ne $true -or $receipt.check_via -cne 'Trusted Desktop panel > Check for updates' -or
             $null -eq $receipt.check_baseline_ms -or [long]$receipt.check_baseline_ms -lt $baselineCheck) {
             throw 'stable_explicit_check_unproven'
@@ -253,6 +274,29 @@ try {
         }
         $report.observations.offer_path = 'explicit check (Trusted Desktop panel > Check for updates), prerelease opt-in off'
         Save-Journey
+    } elseif ($data.check_action -ceq 'rc_explicit_check' -and $data.mode -in 'rc', 'stable') {
+        $report.observations.prerelease_opt_in = $false
+        Save-Journey
+        # An RC predecessor already defaults to the Test channel (prereleases on,
+        # auto-update off), which offers both newer RCs and superseding stable
+        # releases; trigger an explicit check from the trusted Desktop panel.
+        Start-Sleep -Milliseconds 1100
+        $old.Refresh()
+        if ($old.HasExited) { throw 'desktop_exited_before_explicit_check' }
+        $receipt = Read-Panel 'install' $prevRuntime 100 $baselineCheck $data.mode 'rc_explicit_check'
+        if ($receipt.check_clicked -ne $true -or $receipt.check_via -cne 'Trusted Desktop panel > Check for updates' -or
+            $null -eq $receipt.check_baseline_ms -or [long]$receipt.check_baseline_ms -lt $baselineCheck) {
+            throw 'stable_explicit_check_unproven'
+        }
+        $effectiveBaseline = [long]$receipt.check_baseline_ms
+        if ($receipt.channel -cne $data.mode -or $receipt.check_action -cne 'rc_explicit_check' -or
+            $receipt.prerelease_opt_in -ne $false -or $receipt.prereleases -ne $true -or $receipt.auto_update -ne $false -or
+            $receipt.update_clicked -ne $true -or $receipt.offered -cne $data.runtime -or
+            !$receipt.checked_at -or $null -eq $receipt.checked_at_ms -or [long]$receipt.checked_at_ms -le $effectiveBaseline) {
+            throw 'exact_offer_click_unproven'
+        }
+        $report.observations.offer_path = 'explicit check (Trusted Desktop panel > Check for updates), RC predecessor already on Test channel'
+        Save-Journey
     } elseif ($data.mode -ceq 'rc' -and $data.check_action -ceq 'prerelease_opt_in') {
         # The shipped native channel menu persists Test and immediately checks
         # interactively. Allow second-resolution check receipts to differ.
@@ -262,7 +306,7 @@ try {
             $report.observations.prerelease_opt_in_dispatched = 'File > Get Pre-release Updates'
             Save-Journey
         } else { throw 'native_prerelease_menu_unavailable' }
-        $receipt = Read-Panel 'install' '3.2.11' 100 $baselineCheck 'rc'
+        $receipt = Read-Panel 'install' $prevRuntime 100 $baselineCheck 'rc' 'prerelease_opt_in'
         if ($receipt.channel -cne 'rc' -or $receipt.check_action -cne 'prerelease_opt_in' -or
             $receipt.prerelease_opt_in -ne $true -or $receipt.update_clicked -ne $true -or
             $receipt.prereleases -ne $true -or $receipt.auto_update -ne $false -or $receipt.offered -cne $data.runtime -or
@@ -293,11 +337,26 @@ try {
     $actual = (Get-FileHash -LiteralPath $shell -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($actual -cne $data.target_shell_sha256) { throw 'installed_target_signed_shell_bytes_mismatch' }
     $report.handoff.old_pid = $old.Id; $report.handoff.new_pid = $new.Id
+    $report.handoff.old_process_gone = $old.HasExited
+    $relaunchedPids = [Collections.Generic.HashSet[int]]::new()
+    $null = $relaunchedPids.Add($new.Id)
+    foreach ($snap in @($report.handoff.snapshots)) {
+        foreach ($proc in @($snap.processes)) {
+            if ($proc.image -eq 'avibe-desktop.exe' -and $proc.pid -ne $old.Id -and $proc.parent -eq $report.handoff['helper_pid']) {
+                $null = $relaunchedPids.Add([int]$proc.pid)
+            }
+        }
+    }
+    $report.handoff.relaunch_count = $relaunchedPids.Count
     $report.handoff.target_shell_sha256 = $actual
     Enter-Phase 'target_runtime'
     $origin = Wait-Runtime $new $data.runtime $data.target
+    $cfgAfter = Invoke-RestMethod -Uri "$origin/api/config" -TimeoutSec 10 -MaximumRedirection 0
+    $savedCwd = if ($cfgAfter.runtime -and $cfgAfter.runtime.default_cwd) { [IO.Path]::GetFullPath([string]$cfgAfter.runtime.default_cwd) } else { '' }
+    if ($cfgAfter.setup_completed -ne $true -or $savedCwd -ine [IO.Path]::GetFullPath($work)) { throw 'user_config_not_preserved_after_update' }
+    $report.observations.user_data_preserved = $true
     Enter-Phase 'target_gui'
-    $null = Open-Panel $new $data.runtime $data.target
+    $null = Open-Panel $new $data.runtime $data.target $origin
     Enter-Phase 'deliberate_quit'
     $new.Refresh()
     if (![LiveUpdateWindow]::Quit($new.MainWindowHandle, $new.Id)) { throw 'native_quit_menu_unavailable' }
@@ -351,6 +410,23 @@ try {
     $report.reason = if ($message -cmatch '^[a-z][a-z0-9_]{2,79}$') { $message } else { $_.Exception.GetType().Name }
     $report.error_line = $_.InvocationInfo.ScriptLineNumber
     if ($report.phase -eq 'native_handoff') { try { $null = Observe-Handoff } catch { } }
+    try {
+        $live = @()
+        foreach ($row in @(Get-CimInstance Win32_Process -Filter "Name='avibe-desktop.exe' OR Name='python.exe' OR Name='powershell.exe' OR Name='update.exe'" -OperationTimeoutSec 5 -ErrorAction SilentlyContinue)) {
+            $exePath = [string]$row.ExecutablePath
+            if (!$exePath) { continue }
+            $prodVer = $null
+            if (Test-Path -LiteralPath $exePath -PathType Leaf) {
+                try { $prodVer = ([Diagnostics.FileVersionInfo]::GetVersionInfo($exePath)).ProductVersion } catch { }
+            }
+            $runtimeSlot = $null
+            if ($exePath -match '\\bot\.avibe\.desktop\\runtime\\([^\\]+)\\') { $runtimeSlot = $Matches[1] }
+            if ($row.Name -eq 'avibe-desktop.exe' -or $runtimeSlot -or $row.Name -eq 'update.exe') {
+                $live += @{ pid = [int]$row.ProcessId; name = [string]$row.Name; product_version = $prodVer; runtime_version = $runtimeSlot }
+            }
+        }
+        $report.observations.live_processes_on_error = $live
+    } catch { }
     if ($report.phase -in 'gui_preflight', 'target_gui', 'ordinary_user' -or
         $report.reason -in 'update_offer_absent', 'update_wrong_offer', 'update_button_or_exact_offer_changed',
             'update_check_failed', 'update_held_by_cutover', 'stable_check_not_actionable',

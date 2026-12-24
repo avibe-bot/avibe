@@ -29,6 +29,11 @@ pub struct InstanceUpdate {
     /// Native only.
     #[serde(skip)]
     pub(crate) checked: Option<Value>,
+    /// Consecutive clear good reads on the old version while following an
+    /// install recovered from a cut `POST /api/upgrade` (`None` otherwise).
+    /// At `Some(2)` the follow ends permanently. Native only.
+    #[serde(skip)]
+    pub(crate) recovered_clear_reads: Option<u8>,
 }
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -91,6 +96,7 @@ impl InstanceUpdate {
             request_seen: false,
             install_ref: None,
             checked: None,
+            recovered_clear_reads: None,
         }
     }
 
@@ -145,6 +151,9 @@ impl InstanceUpdate {
     }
 
     fn install_ended(&self, accepted: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+        if self.recovered_clear_reads.is_some_and(|n| n >= 2) {
+            return true;
+        }
         let Some(snapshot) = self.snapshot.as_ref().filter(|_| self.status == Status::Ready) else {
             return false;
         };
@@ -288,7 +297,7 @@ mod checked_offer_tests {
 }
 
 /// The instance reports the accepted action still running.
-fn running(snapshot: &Value, action: Action) -> bool {
+pub(crate) fn running(snapshot: &Value, action: Action) -> bool {
     match action {
         Action::Install => {
             let remote = &snapshot["remote_request"];

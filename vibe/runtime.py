@@ -3726,6 +3726,68 @@ def wait_for_desktop_startup_ready(
     return asyncio.run(wait(first_tick, first_tick < deadline and migrating()))
 
 
+def _macos_origin_owned(holder, owner, target, port):
+    """Resolve an incomplete wildcard scan with a direct accept and the kernel socket table."""
+    def address(raw):
+        ip = ipaddress.ip_address(raw)
+        return getattr(ip, 'ipv4_mapped', None) or ip
+
+    def endpoint(pair):
+        return address(pair[0]), pair[1]
+
+    def bindings():
+        rows = owner.net_connections(kind='tcp')
+        if not any(c.status == psutil.CONN_ESTABLISHED and endpoint(c.laddr) == server
+                   and endpoint(c.raddr) == peer for c in rows):
+            return []
+        return [address(c.laddr.ip) for c in rows if c.status == psutil.CONN_LISTEN and c.laddr.port == port]
+
+    path = paths.get_runtime_ui_pid_path()
+    record = _RuntimePidRecord.read(path)
+    if owner != holder and (not record or record.pid != owner.pid or _runtime_stop_target(record.pid, 'ui', record) != owner):
+        return False  # birth token or legacy UI argv + home
+    if not all(p.uids().effective == os.geteuid() for p in (owner, holder)):
+        return False
+    with socket.create_connection((str(target), port), timeout=1) as client:
+        server, peer = (target, port), endpoint(client.getsockname())
+        if endpoint(client.getpeername()) != server:
+            return False
+        for _ in range(20):  # connect can precede accept
+            if bindings():
+                break
+            time.sleep(0.025)
+        else:
+            return False
+        # An accept can win a SO_REUSEPORT lottery. Require one matching kernel listener.
+        table = subprocess.run(['/usr/sbin/netstat', '-anWl', '-p', 'tcp'], capture_output=True,
+                               text=True, check=True, timeout=2)
+        title, header, *lines = table.stdout.splitlines()
+        if table.stderr or title != 'Active Internet connections (including servers)' or (
+                ' '.join(header.split()) != 'Proto Recv-Q Send-Q Local Address Foreign Address (state)'):
+            return False
+        listeners = []
+        for line in lines:
+            proto, recv, send, local, foreign, state = line.split()
+            if proto not in ('tcp4', 'tcp6', 'tcp46') or not line.isascii() or not recv.isdecimal() or not send.isdecimal():
+                return False
+            if local == foreign == '*.*' and state == 'CLOSED':
+                continue  # unbound TCP socket
+            host, number = local.rsplit('.', 1)
+            if not number.isdecimal() or not 0 < int(number) <= 65535 or (state == 'LISTEN' and foreign != '*.*'):
+                return False
+            if state not in ('LISTEN', 'CLOSED', 'SYN_SENT', 'SYN_RCVD', 'ESTABLISHED', 'CLOSE_WAIT',
+                             'FIN_WAIT_1', 'FIN_WAIT_2', 'CLOSING', 'LAST_ACK', 'TIME_WAIT'):
+                return False
+            wildcard = '0.0.0.0' if proto == 'tcp4' else '::'
+            ip = address(wildcard if host == '*' else host)
+            if state == 'LISTEN' and int(number) == port:
+                if ip == target or (ip.is_unspecified and (ip.version == 6 or target.version == 4)):
+                    listeners.append(ip)
+        return (len(listeners) == 1 and listeners[0] in bindings() and _RuntimePidRecord.read(path) == record
+                and service_instance_lock_available() == (False, holder.pid) and service_instance_running(holder.pid)
+                and all(p.is_running() and _process_home_matches_current(p, require_marker=False) is True for p in (owner, holder)))
+
+
 def _is_ui_server_command(command: str) -> bool:
     return "vibe.ui_server" in command and "run_ui_server" in command
 
@@ -4466,22 +4528,24 @@ def _desktop_app_still_installed(env: Mapping[str, str]) -> bool:
     return checked_any
 
 
-def _process_is_desktop_managed(pid: int, *, require_managed_flag: bool = False) -> bool | None:
+def desktop_manages_environment(proc_env: Mapping[str, str], *, require_managed_flag: bool = False) -> bool:
     from vibe.desktop_runtime import desktop_runtime_id
     from vibe.upgrade import is_desktop_managed_runtime
 
+    has_provenance = is_desktop_managed_runtime(proc_env) or (
+        not require_managed_flag and desktop_runtime_id(proc_env) is not None
+    )
+    return has_provenance and _desktop_app_still_installed(proc_env)
+
+
+def _process_is_desktop_managed(pid: int, *, require_managed_flag: bool = False) -> bool | None:
     try:
         proc_env = psutil.Process(pid).environ()
     except psutil.NoSuchProcess:
         return False
     except (psutil.Error, OSError):
         return None
-    has_provenance = is_desktop_managed_runtime(proc_env) or (
-        not require_managed_flag and desktop_runtime_id(proc_env) is not None
-    )
-    if not has_provenance:
-        return False
-    return _desktop_app_still_installed(proc_env)
+    return desktop_manages_environment(proc_env, require_managed_flag=require_managed_flag)
 
 
 def refuse_desktop_managed_process(pid: int, part: str, *, require_managed_flag: bool = False) -> None:

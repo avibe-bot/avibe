@@ -7068,7 +7068,7 @@
         "busy": "这个会话正在运行或正在处理其他操作。等当前这一轮或操作结束后再试。",
         "stale_head": "会话刚刚有了新变化。请刷新列表后再试。",
         "unavailable": "存档点暂时不可用。请稍后重试；如果一直失败，请重启 Avibe。",
-        "archived": "已归档的会话为只读，不能保存、修改或回到存档点。可以从归档里恢复它，或新建一个会话。",
+        "archived": "已归档的会话为只读，不能保存、修改或回到存档点。请新建一个会话。",
         "not_found": "找不到这个存档点，可能已被删除。请刷新列表。",
         "not_vibey": "存档点目前仅支持 Vibey 会话。请换用 Vibey 会话。",
         "not_owner": "只有实例所有者可以使用存档点。请用所有者身份登录，或联系所有者。",
@@ -7102,7 +7102,7 @@
       "attempting": "正在重试…"
     },
     "notifyLabel": "通知",
-    "retryRequested": "已请求重试",
+    "retryRequested": "已重试",
     "workspaceNotice": {
       "openSession": "打开会话"
     },
@@ -9519,6 +9519,7 @@
       "downloading": "正在下载更新…",
       "downloadingProgress": "正在下载更新 {{progress}}%",
       "installing": "正在安装更新…",
+      "installingSlow": "比平时久一些，可能是网络慢或不通。Avibe 会继续尝试，当前版本照常可用。",
       "restarting": "正在重新启动 Avibe…",
       "restartingHost": "运行 Avibe 的电脑正在重新启动 Avibe，稍后会自动重新连接…",
       "restartBlocked": "新版本已安装，但没能自动重启。请重启 Avibe 完成更新。",

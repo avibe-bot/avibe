@@ -407,16 +407,29 @@ def _is_codex_summary_shape(body: str) -> bool:
     if table_start is None:
         return False
 
-    allowed_prefix = {
-        "<!-- codex-pull-request-review-summary -->",
-        "## Codex Review Summary",
-        "This comment shows the latest Codex review activity on this pull request.",
-    }
-    if any(
-        line.strip()
-        and line.strip() not in allowed_prefix
+    intro = "This comment shows the latest Codex review activity on this pull request."
+    prefix = [line.strip() for line in lines[:table_start] if line.strip()]
+    if "<details>" in prefix:
+        # Only unwrap the observed outer shell. The nested About footer and
+        # the table still have to pass their own checks below.
+        if not (
+            len(prefix) == 5
+            and prefix[0] == CODEX_SUMMARY_MARKER
+            and _is_codex_summary_state_line(prefix[1])
+            and prefix[2] == "<details>"
+            and prefix[3] in {
+                "<summary><strong>Codex Review Summary</strong>: 🔄 Running</summary>",
+                "<summary><strong>Codex Review Summary</strong>: ✅ Completed</summary>",
+            }
+            and prefix[4] == intro
+            and lines[-1].strip() == "</details>"
+        ):
+            return False
+        lines.pop()
+    elif any(
+        line not in {CODEX_SUMMARY_MARKER, "## Codex Review Summary", intro}
         and not _is_codex_summary_state_line(line)
-        for line in lines[:table_start]
+        for line in prefix
     ):
         return False
 
@@ -782,26 +795,21 @@ def _format_pull_request(pr: dict[str, Any]) -> str:
 
 
 def _item_fingerprint(item: dict[str, Any]) -> str:
-    mutable = {
-        key: item.get(key)
-        for key in (
-            "id",
-            "body",
-            "state",
-            "submitted_at",
-            "commit_id",
-            "path",
-            "line",
-            "original_line",
-            "side",
-            "start_line",
-            "start_side",
-            "user",
-            "updated_at",
+    # Only inline comments have a path. GitHub remaps the current commit and
+    # line range on a push even when the comment has never been edited.
+    inline = "path" in item
+    if inline:
+        fields = (
+            "original_commit_id", "original_line", "original_start_line", "path", "side", "body", "user", "updated_at",
         )
-    }
+    else:
+        fields = (
+            "id", "body", "state", "submitted_at", "commit_id", "path", "line", "original_line",
+            "side", "start_line", "start_side", "user", "updated_at",
+        )
+    mutable = {key: item.get(key) for key in fields}
     encoded = json.dumps(mutable, sort_keys=True, separators=(",", ":"), default=str)
-    return hashlib.sha256(encoded.encode()).hexdigest()
+    return ("inline:" if inline else "") + hashlib.sha256(encoded.encode()).hexdigest()
 
 
 def _changed_items(
@@ -1346,6 +1354,14 @@ def _render_activity(
     current_pr_status = _current_pr_status(state.get("pull_request"))
     current_head_sha = _current_pr_head_sha(state.get("pull_request"))
     new_reviews = _changed_items(state["reviews"], review_cursor, review_fingerprints)
+    # Old inline hashes included the moving coordinates. Upgrade against the
+    # saved visible content, never by blindly accepting the first fetch.
+    if snapshot is not None:
+        old_comments = snapshot.get("review_comments", {})
+        for key, comment in current_snapshot["review_comments"].items():
+            previous = review_comment_fingerprints.get(key)
+            if previous and not previous.startswith("inline:") and old_comments.get(key) == comment:
+                del review_comment_fingerprints[key]
     new_review_comments = _changed_items(
         state["review_comments"], review_comment_cursor, review_comment_fingerprints
     )

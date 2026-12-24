@@ -421,7 +421,8 @@ How the files are read:
 - Of `.git` and `commondir`, only the one path line Git writes is read (8 KiB at most).
 
 **Where they enter.** A `<project_context>` section of the system prompt. It comes after the Agent's head (preamble,
-tools, guidelines) and before Avibe's injected sections:
+guidelines) and product-static Avibe working principles (`base-capabilities-intro`, `agent-working-principles`, and
+`gpt-reporting-prompt` on OpenAI models), and before the remaining Avibe sections:
 
 ```text
 <project_context>
@@ -448,10 +449,11 @@ A directory below the working directory may hold its own instruction file with m
     `<project_context>`, the line, `</project_context>`.
 - Each path is escaped (see Bound below) and never cut.
 - Three reasons for the place:
-  - It is Pi's order: rules, then project context, then skills.
-  - The head and these files are the same for every Session in that cwd, while Avibe's sections carry the Session's
-    own facts, so the provider's cache shares the longer prefix across Sessions.
-  - The Agent's own definition, in Avibe's sections, is more specific than a repository's guidance, and comes later.
+  - Product-static working principles come first (higher attention, never buried after up to 64 KiB of workspace files),
+    followed by `<project_context>`, then runtime/capability sections and skills.
+  - Automatic prefix-matching providers share the longer prefix across Sessions in that cwd, while Avibe's trailing
+    sections carry the Session's own facts and catalogs.
+  - The Agent's own definition, in Avibe's trailing sections, is more specific than a repository's guidance, and comes later.
 
 **Read every Turn, apply by tier.** Files and prompt catalogs are read again at each Turn start, but the whole
 cached prefix (system prompt components and tool definitions) is retained in the Session's optional

@@ -2623,6 +2623,195 @@ async fn an_expired_instance_jar_recovers_from_the_webview_store() {
     assert_eq!(f.view.cookie_reads.load(Ordering::SeqCst), 1);
 }
 
+// When POST /api/upgrade ends without an answer from Avibe (15-min timeout or
+// non-JSON gateway 524 cut), read the version once: follow a running install
+// or mark done when the new version is already running; explicit failures stay failed.
+#[tokio::test]
+async fn a_cut_upgrade_request_follows_running_install_or_reports_new_version() {
+    let html_524 = || {
+        Reply::Ready(Response {
+            status: 524,
+            body: b"<html>524 A Timeout Occurred</html>".to_vec(),
+            headers: HeaderMap::new(),
+        })
+    };
+    for (case, cut_reply) in [
+        ("transport timeout/cut", Reply::Failure),
+        ("gateway 524 HTML", html_524()),
+    ] {
+        let f = selected_for_update().await;
+        update_reads(&f, true, offer());
+        assert!(refresh(&f).await.ok);
+        let mut running = offer();
+        running["install"] = json!({"phase": "installing", "target": "3.2.8rc4", "started_at": "2026-12-23T00:00:00Z"});
+        f.http.replies.lock().unwrap().push_back(("/api/upgrade", cut_reply));
+        update_reads(&f, true, running);
+        let reply = action(
+            &f.client,
+            ClientAction::InstanceUpdateInstall {
+                target_version: "3.2.8rc4".into(),
+            },
+        )
+        .await;
+        assert!(reply.ok, "{case}: {:?}", reply.error);
+        let st = update(&f);
+        assert_eq!(st["request"]["phase"], "accepted", "{case}");
+        assert_eq!(st["request"]["following"], true, "{case}");
+        assert!(st["snapshot"]["install"].is_object(), "{case}");
+        // Once the install finishes and the new version answers, it settles as accepted (not failed).
+        let mut done = offer();
+        done["current"] = json!("3.2.8-rc.4");
+        done["has_update"] = json!(false);
+        update_reads(&f, true, done);
+        f.client.poll_instance_update(false).await;
+        let st = update(&f);
+        assert_eq!(st["request"]["phase"], "accepted", "{case}");
+        assert_eq!(st["request"]["following"], false, "{case}");
+        assert_eq!(st["snapshot"]["current"], "3.2.8-rc.4", "{case}");
+    }
+
+    // Cut request where the new version is already running on the single version read -> done immediately.
+    let f = selected_for_update().await;
+    update_reads(&f, true, offer());
+    assert!(refresh(&f).await.ok);
+    let mut done = offer();
+    done["current"] = json!("3.2.8-rc.4");
+    done["has_update"] = json!(false);
+    f.http
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(("/api/upgrade", Reply::Failure));
+    update_reads(&f, true, done);
+    let reply = action(
+        &f.client,
+        ClientAction::InstanceUpdateInstall {
+            target_version: "3.2.8rc4".into(),
+        },
+    )
+    .await;
+    assert!(reply.ok, "{:?}", reply.error);
+    let st = update(&f);
+    assert_eq!(st["request"]["phase"], "accepted");
+    assert_eq!(st["request"]["following"], false);
+    assert_eq!(st["snapshot"]["current"], "3.2.8-rc.4");
+
+    // Explicit failure from Avibe stays failed without reading /api/version.
+    let f = selected_for_update().await;
+    update_reads(&f, true, offer());
+    assert!(refresh(&f).await.ok);
+    let calls_before = f.http.calls.lock().unwrap().len();
+    f.http
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(("/api/upgrade", ok(json!({"ok": false, "code": "install_failed"}))));
+    let reply = action(
+        &f.client,
+        ClientAction::InstanceUpdateInstall {
+            target_version: "3.2.8rc4".into(),
+        },
+    )
+    .await;
+    assert_eq!(reply.error.unwrap().code, "install_failed");
+    assert_eq!(update(&f)["request"]["phase"], "failed");
+    assert_eq!(f.http.calls.lock().unwrap()[calls_before..], ["/api/upgrade"]);
+
+    // Cut request where version read shows old version and no running install -> stays failed.
+    let f = selected_for_update().await;
+    update_reads(&f, true, offer());
+    assert!(refresh(&f).await.ok);
+    f.http
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(("/api/upgrade", Reply::Failure));
+    update_reads(&f, true, offer());
+    let reply = action(
+        &f.client,
+        ClientAction::InstanceUpdateInstall {
+            target_version: "3.2.8rc4".into(),
+        },
+    )
+    .await;
+    assert_eq!(reply.error.unwrap().code, "instance_unreachable");
+    assert_eq!(update(&f)["request"]["phase"], "failed");
+
+    // Followed install after a cut that later fails (real server reports install: null
+    // on the old version): 1st clear read holds the installing snapshot (never shows
+    // "updated / restarting"); 2nd consecutive clear read ends following so UI shows failed.
+    let f = selected_for_update().await;
+    update_reads(&f, true, offer());
+    assert!(refresh(&f).await.ok);
+    let mut running = offer();
+    running["install"] = json!({"phase": "installing", "target": "3.2.8rc4", "started_at": "2026-12-23T00:00:00Z"});
+    f.http
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(("/api/upgrade", Reply::Failure));
+    update_reads(&f, true, running);
+    assert!(
+        action(
+            &f.client,
+            ClientAction::InstanceUpdateInstall {
+                target_version: "3.2.8rc4".into(),
+            },
+        )
+        .await
+        .ok
+    );
+    // 1st clear read on old version: still following and snapshot still reports install (not "updated").
+    update_reads(&f, true, offer());
+    f.client.poll_instance_update(false).await;
+    let st1 = update(&f);
+    assert_eq!(st1["request"]["following"], true);
+    assert!(st1["snapshot"]["install"].is_object());
+    // An unreachable read in between resets the consecutive clear-read count (restart gap).
+    f.http
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(("/api/session", Reply::Failure));
+    f.client.poll_instance_update(false).await;
+    assert_eq!(update(&f)["request"]["following"], true);
+    // Next single clear read is count 1 again -> still following.
+    update_reads(&f, true, offer());
+    f.client.poll_instance_update(false).await;
+    assert_eq!(update(&f)["request"]["following"], true);
+    assert!(update(&f)["snapshot"]["install"].is_object());
+    // 2nd consecutive clear read on old version -> ends following while receipt stays accepted
+    // (so the panel shows "didn't finish" now, and auto-corrects to "updated" if a later update succeeds).
+    update_reads(&f, true, offer());
+    f.client.poll_instance_update(false).await;
+    let st2 = update(&f);
+    assert_eq!(st2["request"]["phase"], "accepted");
+    assert_eq!(st2["request"]["following"], false);
+    assert!(st2["snapshot"]["install"].is_null());
+    assert_eq!(st2["snapshot"]["current"], "3.2.7rc1");
+    // A subsequent unreachable read + good clear read never revives following.
+    f.http
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(("/api/session", Reply::Failure));
+    f.client.poll_instance_update(true).await;
+    assert_eq!(update(&f)["request"]["following"], false);
+    update_reads(&f, true, offer());
+    f.client.poll_instance_update(true).await;
+    assert_eq!(update(&f)["request"]["following"], false);
+    // Later, another way (auto-update / CLI / tab) installs the new version -> snapshot updates cleanly.
+    let mut later_done = offer();
+    later_done["current"] = json!("3.2.8-rc.4");
+    later_done["has_update"] = json!(false);
+    update_reads(&f, true, later_done);
+    f.client.poll_instance_update(true).await;
+    let st3 = update(&f);
+    assert_eq!(st3["request"]["phase"], "accepted");
+    assert_eq!(st3["request"]["following"], false);
+    assert_eq!(st3["snapshot"]["current"], "3.2.8-rc.4");
+}
+
 // Desktop lists the current remote, then instances this account opened as the
 // selected runtime on this device, newest first, then avibe.bot's order. Only
 // a published selection counts: a failed or fenced one leaves order and file.
