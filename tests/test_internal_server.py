@@ -495,14 +495,20 @@ async def test_read_stats_stay_behind_control_ipc_auth():
         assert "operations" in response.json()
 
 
-def test_health_endpoint(monkeypatch):
+@pytest.mark.parametrize("channel_active", [False, True])
+def test_health_endpoint(monkeypatch, channel_active):
+    from core import device_channel_release
+
     monkeypatch.delenv("AVIBE_DESKTOP_RUNTIME_ID", raising=False)
+    monkeypatch.setattr(device_channel_release, "browser_account_channel_state", lambda *, generation: channel_active)
     resp = asyncio.run(_health_round_trip())
     assert resp.status_code == 200
     assert resp.json() == {
         "ok": True,
         "service": "vibe-remote-internal",
         "version": 1,
+        "browser_account_channel_active": channel_active,
+        "browser_account_loaded_generation": None,
         "supported_offline_actions": ["storage_compact"],
     }
 
@@ -517,6 +523,7 @@ def test_health_endpoint_reports_the_controller_runtime_identity(monkeypatch):
         "ok": True,
         "service": "vibe-remote-internal",
         "version": 1,
+        "browser_account_loaded_generation": None,
         "desktop_runtime_id": "a" * 64,
         "supported_offline_actions": ["storage_compact"],
     }

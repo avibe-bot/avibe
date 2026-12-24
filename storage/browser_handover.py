@@ -32,3 +32,9 @@ def settle(conn, request_id, state):
 
 def disconnect(conn, connection_id):
     conn.execute(delete(requests).where(requests.c.connection_id == connection_id))
+
+
+def cancel_pending_devices(conn, device_ids):
+    conn.execute(update(requests).where(
+        requests.c.device_id.in_(device_ids), requests.c.state == "pending",
+    ).values(state="request_cancelled", chat_title=None))

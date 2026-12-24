@@ -56,22 +56,24 @@ def _preflight_read():
 
 
 @contextmanager
-def _scope_write(expected, *, callback=False):
+def _scope_write(expected, *, callback=False, guard=None):
     from storage.background import run_update_event_transaction
     engine = get_cached_sqlite_engine()
     with config_file_lock(), (run_update_event_transaction(engine) if callback else engine.begin()) as db:
         db.exec_driver_sql('BEGIN IMMEDIATE')
         if expected != _scope(V2Config.load()) or registry.device_registry.binding_retired(db, expected[1]):
             raise MobileError('instance_eligibility_unavailable', 503)
+        if guard is not None:
+            guard(db, expected)
         yield db
 
 
-def _live_observation(*, exact: bool = False):
+def _live_observation(*, exact: bool = False, guard=None):
     """Commit the ordered owner observation before trying any operation."""
     _enabled()
     config = V2Config.load()
     expected = _scope(config)
-    with _scope_write(expected) as db:
+    with _scope_write(expected, **({"guard": guard} if guard is not None else {})) as db:
         if exact:
             ticket, anchor = registry.reserve_observation(db, expected[1], expected[0]), None
         else:
@@ -85,7 +87,7 @@ def _live_observation(*, exact: bool = False):
         observed.get('owner') or '', observed.get('name') or '',
     )
     # Commit the transition separately: refusing the operation must never roll it back.
-    with _scope_write(expected) as db:
+    with _scope_write(expected, **({"guard": guard} if guard is not None else {})) as db:
         accepted = registry.observe(db, owner, ticket, int(time.time()), anchor=anchor)
     if not accepted:
         # Refuse only after the observation transaction commits its revocations.
@@ -94,10 +96,10 @@ def _live_observation(*, exact: bool = False):
 
 
 @contextmanager
-def _observed_transaction(observation, *, callback=False):
+def _observed_transaction(observation, *, callback=False, guard=None):
     owner, (ticket, anchor), started = observation
     expected = owner.instance, owner.binding, owner.pairing_epoch
-    with _scope_write(expected, callback=callback) as db:
+    with _scope_write(expected, callback=callback, **({"guard": guard} if guard is not None else {})) as db:
         if not registry.observation_current(db, owner, ticket, anchor=anchor) or not 0 <= suspend_elapsed() - started < 180:
             raise MobileError('instance_eligibility_unavailable', 503)
         yield db, owner, int(time.time()), started
@@ -285,7 +287,7 @@ def redeem_link(data, prior, *, open_source=None):
         object_fields(data, {'code', 'device_kind', 'credential_digest'})
         if data['device_kind'] != BROWSER_DEVICE_KIND:
             raise MobileError('invalid_payload')
-        if not device_channel_release.SHIPS_BROWSER_CONNECTION or device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+        if not device_channel_release.SHIPS_BROWSER_CONNECTION or device_channel_release.browser_account_channel_enabled():
             raise MobileError('not_found', 404)
         options = {'device_kind': BROWSER_DEVICE_KIND, 'digest_only': True}
         with _preflight_read() as db:

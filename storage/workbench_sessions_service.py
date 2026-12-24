@@ -2508,9 +2508,9 @@ def archive_session(
         )
     )
 
-    from core import device_channel_release
+    from storage.browser_handover_receipts import has_grant_storage
 
-    if device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+    if has_grant_storage(conn):
         from storage.browser_handover_grants import end_session
 
         end_session(conn, session_id, int(time.time()))
