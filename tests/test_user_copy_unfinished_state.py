@@ -92,6 +92,12 @@ ALLOWED: dict[str, str] = {
     "ui/src/i18n/en.json:desktopTakeover.dialog.bodySecond": (
         "refers to user work interrupted by service restart, not unfinished product state (Product 2026-12-21)"
     ),
+    "ui/src/i18n/zh.json:letters.mailbox.nameDetail.deleteConfirmBodyWithWaiting_one": (
+        "refers to letters currently in transit, not unfinished product state (spec-mailbox.md)"
+    ),
+    "ui/src/i18n/zh.json:letters.mailbox.nameDetail.deleteConfirmBodyWithWaiting_other": (
+        "refers to letters currently in transit, not unfinished product state (spec-mailbox.md)"
+    ),
 }
 
 

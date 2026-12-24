@@ -272,6 +272,16 @@ export function attachWorkbenchDomainEventListeners(deps: WorkbenchEventListener
     });
   });
 
+  source.addEventListener('mail.mailboxes.updated', (e: MessageEvent) => {
+    const envelope = parseEnvelope<Record<string, unknown>>(e.data);
+    if (!envelope) return;
+    transport.clearReadCacheMatching((path) => path.startsWith('/api/mail/mailboxes'));
+    dispatch((handlers) => {
+      handlers.onAny?.(envelope);
+      handlers.onMailboxesUpdated?.();
+    });
+  });
+
   source.addEventListener('remote_access.quality.changed', (e: MessageEvent) => {
     const envelope = parseEnvelope<TunnelQualitySnapshot>(e.data);
     if (!envelope) return;
