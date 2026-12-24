@@ -761,6 +761,46 @@ async def test_hundred_overdue_crons_rotate_without_replanning_behind_full_slots
 
 
 @pytest.mark.asyncio
+async def test_counting_a_later_outage_leaves_request_capacity_free(service, monkeypatch):
+    for i in range(9):
+        _add(service, session=f'owner{i}', policy='agent', cron='0 * * * *')
+    resolve = service._recovery.resolve
+    counting, release = asyncio.Event(), asyncio.Event()
+    calls = 0
+
+    async def barrier(*args):
+        nonlocal calls
+        calls += 1
+        if calls == 9:
+            counting.set()
+            await release.wait()
+        return await resolve(*args)
+
+    spawned = []
+    monkeypatch.setattr(service._recovery, 'resolve', barrier)
+    monkeypatch.setattr(service, '_claim_activation', lambda request: (True, None))
+    monkeypatch.setattr(service, '_spawn_execution', lambda request, key: spawned.append(request.id))
+    attempts = []
+    poll = asyncio.create_task(service._recovery.poll(LATE))
+    try:
+        await asyncio.wait_for(counting.wait(), 3)
+        reports = service.request_store.list_pending()
+        assert len(reports) == 8
+        attempts = [asyncio.create_task(service._process_pending_request(item)) for item in reports]
+        await asyncio.sleep(0)
+        assert not service._request_capacity_reservations
+        assert all(attempt.done() and attempt.result() for attempt in attempts) and not spawned
+        assert {row.id for row in service.request_store.list_pending()} == {row.id for row in reports}
+        live = service.request_store.enqueue_agent_run(session_id='other', message='normal')
+        assert await service._process_pending_request(live)
+        assert spawned == [live.id]
+    finally:
+        release.set()
+        await poll
+        await asyncio.gather(*attempts)
+
+
+@pytest.mark.asyncio
 async def test_night_off_reports_share_task_pacing_across_eight_sessions(service, monkeypatch):
     backend = service.request_store.sqlite_backend
     for i in range(8):

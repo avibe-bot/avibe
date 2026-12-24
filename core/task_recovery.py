@@ -22,6 +22,7 @@ class TaskRecovery:
         self.previous = self.last = None
         self.baseline = datetime.min.replace(tzinfo=timezone.utc)
         self.seed_pending = False
+        self.polling = asyncio.Lock()
         self.pacing = asyncio.Lock()
         self.recent = []
         self.activation = None
@@ -138,6 +139,10 @@ class TaskRecovery:
         # A report can also come from a live command absorbing an older outage.
         # Its durable queue entry costs no slot until we actually claim it.
         service = self.service
+        # Never queue a REQUESTS worker behind a long poll. Check before
+        # joining the short claim queue, even if the poll itself is waiting.
+        if self.polling.locked():
+            return None
         async with self.pacing:
             now = datetime.now(timezone.utc)
             if self._full():
@@ -160,7 +165,7 @@ class TaskRecovery:
     async def poll(self, now):
         # One controller owns both admission paths. Serialize the load through
         # its durable change so a report cannot slip past a cached poll budget.
-        async with self.pacing:
+        async with self.polling, self.pacing:
             await self._poll(now)
 
     async def _poll(self, now):
