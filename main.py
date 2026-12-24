@@ -335,6 +335,7 @@ def main():
     lock_acquired = False
     macos_session_diagnostics = None
     controller = None
+    browser_controller = None
     shutdown_intent = None
     shutdown_diagnostics = ShutdownDiagnostics(get_logs_dir())
     try:
@@ -387,6 +388,13 @@ def main():
                 _record_database_disk_full(exc, logger)
                 raise
             device_channel_release.configure_browser_channel_at_startup()
+            if isinstance(device_channel_release.browser_account_loaded_generation(), str):
+                from vibe.browser_channel_setting import STORAGE_ERRORS
+
+                try:
+                    browser_controller = device_channel_release.start_browser_controller()
+                except STORAGE_ERRORS:
+                    logger.warning("Browser Controller startup unavailable", exc_info=True)
             _relocate_home_stores(config)
         logger.info(
             "SQLite state ready: imported=%s db_path=%s backup_path=%s schema_check=%s",
@@ -406,6 +414,7 @@ def main():
         controller_started_at = time.monotonic()
         Controller, app_config = _load_controller(config, logger)
         controller = Controller(app_config)
+        controller.browser_controller = browser_controller
         controller.device_storage = getattr(prepare, 'device_storage', None)
         controller.device_staged_generation = getattr(prepare, 'device_staged_generation', None)
         controller._startup_started_at = process_started_at
@@ -444,7 +453,14 @@ def main():
         # `running` in that window read a release dying in its own startup as an
         # upgrade that worked.
         try:
-            controller.run()
+            browser_listener = nullcontext()
+            if browser_controller is not None:
+                from vibe.browser_loopback import serving_browser_loopback
+
+                browser_listener = serving_browser_loopback(controller=browser_controller)
+            with browser_listener as stop_browser_listener:
+                controller.stop_browser_listener = stop_browser_listener
+                controller.run()
         finally:
             shutdown_diagnostics.phase("controller_run_return")
             if _should_reap_desktop_runtime_ui(shutdown_intent):
@@ -459,6 +475,11 @@ def main():
         sys.exit(1)
     finally:
         try:
+            if browser_controller is not None:
+                try:
+                    device_channel_release.stop_browser_controller(browser_controller)
+                except Exception:
+                    logging.getLogger(__name__).warning("Browser Controller stop could not be recorded", exc_info=True)
             _stop_macos_session_diagnostics(macos_session_diagnostics, shutdown_diagnostics)
         finally:
             try:

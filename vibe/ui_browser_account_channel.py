@@ -38,7 +38,7 @@ from vibe.browser_lan_addresses import direct_peer
 from vibe.browser_noise import BrowserNoise, InvalidBrowserTransport, MAX_MESSAGE_BYTES, MAX_PLAINTEXT_BYTES
 from vibe.connection_settings import suspend_elapsed
 
-CONNECTION_PATH = "/api/device/v1/browser/connection"
+CONNECTION_PATH = browser_channel_runtime.RELAY_CONNECTION_PATH
 CONNECTION_METHODS = ("GET", "POST", "OPTIONS")
 STREAM_HEADER = "X-Avibe-Stream"
 EXTENSION_ORIGINS_ENV = "AVIBE_BROWSER_EXTENSION_ORIGINS"
@@ -498,13 +498,18 @@ async def _post(request: Request, stream: _HttpTransport) -> int:
 
 def register_browser_account_channel(
     app, *, local_bindings: dict[tuple[str, int], IPv4Network | None] | None = None,
+    generation=None, accepting=lambda: True,
 ):
     streams: dict[str, _HttpTransport] = {}
     attempts = _LanAttempts()
+    mounted_generation = (
+        device_channel_release.browser_account_loaded_generation() if local_bindings is None else generation
+    )
 
     async def connect(request: Request):
-        generation = device_channel_release.browser_account_loaded_generation()
-        if not await asyncio.to_thread(device_channel_release.browser_account_channel_available, generation=generation):
+        if not accepting() or not await asyncio.to_thread(
+            device_channel_release.browser_account_channel_available, generation=mounted_generation,
+        ):
             return Response(status_code=404)
         endpoint = None
         peer = None
@@ -559,18 +564,34 @@ def register_browser_account_channel(
                 if (stream is None or stream.closed or stream.origin != origin
                         or stream.endpoint != endpoint or stream.peer != peer):
                     return Response(status_code=404)
+                if projection := request.scope.get(browser_channel_runtime.ACCOUNT_PROJECTION):
+                    projection.generation = stream.generation
                 return Response(status_code=await _post(request, stream))
             if ((is_lan and peer is not None and not attempts.admit(peer, time.monotonic())) or
                     _at_stream_capacity(streams, peer if is_lan else None)):
                 return Response(status_code=503)
+            try:
+                generation = (
+                    await asyncio.to_thread(device_channel_release.select_browser_controller, mounted_generation)
+                    if local_bindings is None else mounted_generation
+                )
+            except MobileError:
+                return Response(status_code=503)
             if generation is not True:
                 controller = await internal_client.health_identity() or {}
-                if controller.get("browser_account_loaded_generation") != generation:
+                if (controller.get("browser_account_loaded_generation") != device_channel_release.decision_id(generation)
+                        or controller.get("browser_account_controller_generation") != device_channel_release.controller_number(generation)
+                        or controller.get("browser_account_controller_id") != device_channel_release.controller_incarnation(generation)
+                        or controller.get("browser_account_channel_active") is not True):
                     return Response(status_code=503)
+            if not accepting():
+                return Response(status_code=404)
             try:
                 registration = await asyncio.to_thread(load_registered_browser_identity)
             except MobileError:
                 return Response(status_code=503)
+            if projection := request.scope.get(browser_channel_runtime.ACCOUNT_PROJECTION):
+                projection.generation = generation
             stream = _HttpTransport(registration, origin, endpoint, peer, generation=generation)
             return _DownlinkResponse(stream, streams, secrets.token_urlsafe(16), cors, is_lan)
 
@@ -588,7 +609,11 @@ def create_loopback_browser_app(port: int) -> FastAPI:
     return create_local_browser_app({("127.0.0.1", port): None})
 
 
-def create_local_browser_app(bindings: dict[tuple[str, int], IPv4Network | None]) -> FastAPI:
+def create_local_browser_app(
+    bindings: dict[tuple[str, int], IPv4Network | None], *, generation=None, accepting=lambda: True,
+) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
-    register_browser_account_channel(app, local_bindings=bindings)
+    if generation is None and device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+        generation = True  # Isolated fixtures only.
+    register_browser_account_channel(app, local_bindings=bindings, generation=generation, accepting=accepting)
     return app

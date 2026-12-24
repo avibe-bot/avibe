@@ -299,6 +299,8 @@ def test_symlink_backup_root_is_not_traversed(tmp_path):
 
 
 def test_restore_revokes_all_prior_expiry_and_preserves_displaced_writes(restore_state_dir):
+    from storage import browser_publication
+
     db_path = _database(restore_state_dir, directory=".")
     old = _attempt(db_path)
     latest = _attempt(db_path, now=START + timedelta(days=1))
@@ -308,6 +310,7 @@ def test_restore_revokes_all_prior_expiry_and_preserves_displaced_writes(restore
     displaced = backups.restore_sqlite_backup(old, db_path)
 
     assert displaced is not None
+    assert browser_publication._restore_path(db_path).is_file()
     with sqlite3.connect(displaced) as connection:
         assert connection.execute("select body from notes where body = 'after backup'").fetchone()
     assert _manifest(old)["expiry_lifecycle"]["phase"] == "restored"

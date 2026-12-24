@@ -15,6 +15,7 @@ const activationText = {
 const blockedText = {
   config: 'settings.browserExtensionReadConfigFailed',
   pairing_changed: 'settings.browserExtensionPairingChanged',
+  publication_pairing_required: 'settings.browserExtensionPublicationPairingRequired',
   paused: 'settings.browserExtensionPaused',
   unpaired: 'settings.browserExtensionUnpaired',
 } as const;
@@ -137,7 +138,7 @@ export function BrowserExtensionSettingRow({ runtimeRevision, onAvailability }: 
   }
 
   // No known saved choice is shown while the database is unavailable.
-  if (!setting || (!setting.enabled && !setting.canEnable && !setting.closed && !error)) return null;
+  if (!setting || (!setting.enabled && !setting.canEnable && !setting.closed && !setting.blocked && !error)) return null;
   const status = setting.closed ? 'settings.browserExtensionClosed'
     : setting.blocked ? blockedText[setting.blocked]
     : setting.enabled && !error ? activationText[setting.activation] : null;

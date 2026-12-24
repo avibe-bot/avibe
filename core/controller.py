@@ -2665,6 +2665,8 @@ class Controller:
         if getattr(self, "_shutdown_requested", False):
             return
         self._shutdown_requested = True
+        if (stop := getattr(self, "stop_browser_listener", None)) is not None:
+            stop()
         if (cancel := getattr(self, "_install_sweep_cancel", None)) is not None:
             cancel.set()
         self._service_lock_safe_to_release = False
@@ -2690,6 +2692,17 @@ class Controller:
         """Join passive recovery owners before allowing the loop to stop."""
 
         logger.info("Controller shutdown started: %s", reason)
+        if (stop := getattr(self, "stop_browser_listener", None)) is not None:
+            stop()
+        if (browser_controller := getattr(self, "browser_controller", None)) is not None:
+            from core import device_channel_release
+
+            try:
+                await asyncio.wait_for(
+                    asyncio.to_thread(device_channel_release.stop_browser_controller, browser_controller), timeout=2,
+                )
+            except Exception:
+                logger.warning("Browser Controller stop deferred; successor must replace the lifetime", exc_info=True)
         try:
             stop_task = self._begin_runtime_work_stack_shutdown()
             grace = max(
@@ -3048,6 +3061,14 @@ class Controller:
                 self._revision_cursor = revision_replies.maintain(engine, getattr(self, '_revision_cursor', ''))
             except Exception as exc:
                 logger.warning('Reply maintenance deferred: %s', type(exc).__name__)
+            try:
+                from storage import browser_handover
+
+                self._browser_request_cursor = browser_handover.prune_expired(
+                    engine, int(time.time()), cursor=getattr(self, "_browser_request_cursor", ""),
+                )
+            except Exception:
+                logger.warning("Expired browser request cleanup deferred", exc_info=True)
         for cleanup in (device_activity.prune, device_health_registry.maintain):
             try:
                 cleanup(engine, int(time.time()), cancel_event)

@@ -179,6 +179,22 @@ describe('the console server address for someone who is not the owner', () => {
 });
 
 describe('browser extension access', () => {
+  it('tells the owner to pair again when publication is paused, while allowing them to turn access off', async () => {
+    api.getConfig.mockResolvedValue({ ui: {}, capabilities: { browser_channel_settings: true } });
+    const decisionId = 'a'.repeat(32);
+    apiFetch.mockResolvedValueOnce(Response.json({
+      enabled: true, activation: 'unknown', blocked: 'publication_pairing_required', decision_id: decisionId,
+    })).mockResolvedValueOnce(Response.json({ enabled: false, activation: 'off', closure: 'closed' }));
+    renderPage();
+
+    expect(await screen.findByText(en.settings.browserExtensionPublicationPairingRequired)).toBeTruthy();
+    expect(screen.queryByText(en.settings.browserExtensionRestart)).toBeNull();
+    const toggle = screen.getByRole('switch', { name: en.settings.browserExtensionTitle });
+    await userEvent.click(toggle);
+    expect(await screen.findByText(en.settings.browserExtensionClosed)).toBeTruthy();
+    expect(JSON.parse(apiFetch.mock.calls[1][1].body)).toEqual({ enabled: false, decision_id: decisionId });
+  });
+
   it('refreshes the saved setting on the same page as both processes restart', async () => {
     api.getConfig.mockResolvedValue({ ui: {}, capabilities: { browser_channel_settings: true } });
     statusContext.control.mockResolvedValue({});

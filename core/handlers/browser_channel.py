@@ -109,19 +109,16 @@ class Connection:
 
 
 _ACCOUNT_HOLD_FIELDS = ("predecessor_hold_id", "retained_hold_id", "verified_hold_id", "recovered_hold_id")
-
-
 class BrowserChannel:
-    def __init__(self, receiving_turn_live: Callable[[str, str], bool]):
+    def __init__(self, receiving_turn_live: Callable[[str, str], bool], *, generation=None):
         self._receiving_turn_live = receiving_turn_live
-        self.generation = device_channel_release.browser_account_loaded_generation()
+        self.generation = device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL if generation is None else generation
         self._lock = asyncio.Lock()
         self._tickets: dict[str, tuple[float, Admission]] = {}
         self._connections: dict[str, Connection] = {}
         self._by_device: dict[str, Connection] = {}
         self.holds = BrowserTabHoldService(on_end=self._hold_ended)
         self._loop: asyncio.AbstractEventLoop | None = None
-        self._initialized = False
         self._pending: dict[tuple[str, str], set[str]] = {}
         self._grants_changed = asyncio.Event()
 
@@ -336,12 +333,6 @@ class BrowserChannel:
                 # The new admission is current. Any other snapshot for this
                 # device was superseded, including rotations within one epoch.
                 await self._detach_locked(previous)
-            if not self._initialized:
-                decision = await self.capture_decision() if admission.account is not None else None
-                await asyncio.to_thread(
-                    _discard_interrupted_requests, admission, decision=decision, scope=admission.scope,
-                )
-                self._initialized = True
             connection = Connection(secrets.token_hex(24), admission)
             if admission.account is not None:
                 connection.predecessor_hold_id = await self._write_operation(_capture_predecessor, admission, admission=admission)
@@ -663,14 +654,17 @@ class BrowserChannel:
             if connection.snapshot is pending and not pending.result.done():
                 pending.result.set_result(result)
 
-    async def cancel(self, caller: CallerContext, request_id: str) -> None:
+    async def cancel(self, caller: CallerContext, request_id: str) -> dict:
         chain = _chain(caller)
         async with self._lock:
-            connection_id = await self._write_operation(
-                _cancel_request, request_id, caller.session_id, chain, account=bool(self.generation),
+            live = frozenset(key for key, connection in self._connections.items() if not connection.closed.is_set())
+            connection_id, outcome = await self._write_operation(
+                _cancel_request, request_id, caller.session_id, chain, live, account=bool(self.generation),
             )
-            self._forget_pending(caller.session_id, chain, request_id)
-            self._send_cancelled(connection_id, request_id)
+            if connection_id is not None:
+                self._forget_pending(caller.session_id, chain, request_id)
+                self._send_cancelled(connection_id, request_id)
+            return outcome
 
     def _forget_pending(self, session_id, chain, request_id):
         key = (session_id, chain)
@@ -695,10 +689,12 @@ class BrowserChannel:
             if request is None or (request["session_id"], request["run_chain_id"]) != (caller.session_id, _chain(caller)):
                 raise MobileError("request_unknown", 404)
             code = request["state"]
-            if code == "pending" and time.time() >= request["expires_at"]:
+            connection = self._connections.get(request["connection_id"])
+            if code == "pending" and (
+                connection is None or connection.closed.is_set() or time.time() >= request["expires_at"]
+            ):
                 code = "request_expired"
             result = {"request_id": request_id, "code": code, "expires_at": request["expires_at"]}
-            connection = self._connections.get(request["connection_id"])
             if code == "accepted" and connection and connection.request_id == request_id and connection.hold:
                 result["hold_id"] = connection.hold.id
             return result
@@ -814,7 +810,12 @@ class BrowserChannel:
         if self.generation:
             async with self._lock:
                 if self._receiving_turn_live(session_id, turn_id):
-                    resumed = await _write(_resume_grants, session_id, turn_id, role, delivery_ids)
+                    try:
+                        resumed = await self._write_operation(_resume_grants, session_id, turn_id, role, delivery_ids)
+                    except MobileError as error:
+                        if error.code != "authorization_unavailable":
+                            raise
+                        resumed = []
                     for connection in tuple(self._connections.values()):
                         await self._project_ended(connection)
                     for row in resumed:
@@ -871,7 +872,13 @@ class BrowserChannel:
             chain = _chain(caller)
             key = (caller.session_id, chain)
             if self.generation:
-                for row in await _write(_finish_grants, caller.session_id, chain):
+                try:
+                    ended = await self._write_operation(_finish_grants, caller.session_id, chain)
+                except MobileError as error:
+                    if error.code != "authorization_unavailable":
+                        raise
+                    ended = []
+                for row in ended:
                     connection = self._by_device.get(row["device_id"])
                     if connection is not None:
                         self._clear_ended_grant(connection, row)
@@ -1004,7 +1011,9 @@ def _chat_grants(caller, *, generation):
 
 
 def _decision_generation(decision):
-    return decision.id if decision is not None else True  # Forced-on fixture.
+    if decision is None:
+        return True  # Forced-on fixture.
+    return decision if device_channel_release.controller_number(decision) is not None else decision.id
 
 
 def _end_chat_grant(caller, hold_id, *, decision, scope):
@@ -1047,8 +1056,8 @@ def _register_continuation(caller, hold_id, occurrence_id, *, decision, scope):
             raise MobileError("continuation_unavailable", 409)
 
 
-def _finish_grants(session_id, chain):
-    with registry.settings_writer() as db:
+def _finish_grants(session_id, chain, *, decision, scope):
+    with device_channel_release.browser_operation_writer(decision=decision, scope=scope) as db:
         ended = []
         for row in grants.for_owner(db, session_id, chain):
             if row["ended_reason"]:
@@ -1059,8 +1068,8 @@ def _finish_grants(session_id, chain):
         return ended
 
 
-def _resume_grants(session_id, turn_id, role, delivery_ids):
-    with registry.settings_writer() as db:
+def _resume_grants(session_id, turn_id, role, delivery_ids, *, decision, scope):
+    with device_channel_release.browser_operation_writer(decision=decision, scope=scope) as db:
         turn = deliveries.get_turn(db, turn_id)
         if turn is None or turn["session_id"] != session_id:
             return []
@@ -1376,13 +1385,21 @@ def _read_request(request_id):
         return store.read(db, request_id)
 
 
-def _cancel_request(request_id, session_id, chain, *, decision, scope, account):
+def _cancel_request(request_id, session_id, chain, live, *, decision, scope, account):
     with device_channel_release.browser_operation_writer(decision=decision, scope=scope, account=account) as db:
+        grant = grants.find(db, request_id=request_id)
+        if grant is not None and (grant["session_id"], grant["root_turn_id"]) == (session_id, chain):
+            return None, {"request_id": request_id, "code": "accepted", "hold_id": grant["id"]}
         request = store.read(db, request_id)
         if request is None or (request["session_id"], request["run_chain_id"]) != (session_id, chain):
             raise MobileError("request_unknown", 404)
+        connection_id = request["connection_id"]
+        if request["state"] == "pending" and (connection_id not in live or time.time() >= request["expires_at"]):
+            raise MobileError("request_expired", 409)
+        if request["state"] != "pending":
+            return None, {"request_id": request_id, "code": request["state"]}
         store.settle(db, request_id, "request_cancelled")
-        return request["connection_id"]
+        return connection_id, {"request_id": request_id, "code": "request_cancelled"}
 
 
 def _cancel_pending(ids):
@@ -1399,10 +1416,3 @@ def _cancel_pending(ids):
 def _remove_connection_requests(connection_id):
     with registry.settings_writer() as db:
         store.disconnect(db, connection_id)
-
-
-def _discard_interrupted_requests(admission, *, decision, scope):
-    with device_channel_release.browser_operation_writer(
-        decision=decision, scope=scope, account=admission.account is not None,
-    ) as db:
-        db.execute(store.requests.delete())

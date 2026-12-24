@@ -15623,6 +15623,8 @@ async def _browser_handover_refusal_code(scope):
 
 app.add_middleware(browser_channel_runtime.AccountOutput, path="/api/sessions/",
                    path_filter=_is_browser_handover_response, refusal_code=_browser_handover_refusal_code)
+app.add_middleware(browser_channel_runtime.AccountOutput, path=browser_channel_runtime.RELAY_CONNECTION_PATH,
+                   path_filter=lambda path: path == browser_channel_runtime.RELAY_CONNECTION_PATH, relay=True)
 
 
 @app.route("/api/sessions/<session_id>/browser-handovers", methods=["GET"])
@@ -15661,8 +15663,8 @@ async def sessions_browser_handovers(session_id: str, hold_id: str | None = None
     if hold_id is not None:
         payload["hold_id"] = hold_id
     try:
-        await asyncio.to_thread(
-            device_channel_release.require_browser_account_channel, generation=projection.generation,
+        projection.generation = await asyncio.to_thread(
+            device_channel_release.select_browser_controller, projection.generation,
         )
         result = await internal_client.browser_channel_request("chat", payload, generation=projection.generation)
     except MobileError as exc:
@@ -21397,9 +21399,7 @@ def run_ui_server(host: str, port: int) -> None:
                     name="remote-access-reconcile-on-start",
                 ).start()
                 from storage.web_push_cutover import serving_listener
-                from vibe.browser_loopback import serving_browser_loopback
-
-                with serving_listener(), serving_device_listener(), serving_browser_loopback():
+                with serving_listener(), serving_device_listener():
                     _UI_RUNTIME_ACTIVE = True
                     try:
                         with service_claim_binding.serving(_on_claim_bound):

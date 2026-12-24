@@ -14,7 +14,9 @@ from storage.db import get_cached_sqlite_engine
 from storage.models import browser_account_links, state_meta
 
 _KEY = "browser_account_channel.transition.v1"
+_CONTROLLER_KEY = "browser_account_channel.controller.v1"
 _ID = re.compile(r"[0-9a-f]{32}")
+_MAX_SEQUENCE = (1 << 53) - 1
 
 
 @dataclass(frozen=True)
@@ -22,6 +24,25 @@ class Transition:
     id: str
     phase: str
     scope: tuple[str, str, str]
+
+
+@dataclass(frozen=True)
+class ControllerLifetime:
+    decision: Transition
+    number: int
+    incarnation: str
+
+    @property
+    def id(self):
+        return self.decision.id
+
+    @property
+    def phase(self):
+        return self.decision.phase
+
+    @property
+    def scope(self):
+        return self.decision.scope
 
 
 def valid_id(value: object) -> bool:
@@ -47,13 +68,62 @@ def read(db=None) -> Transition | None:
 
 def _write(db, transition):
     document = {"id": transition.id, "phase": transition.phase, "scope": transition.scope}
+    _write_meta(db, _KEY, document)
+
+
+def _write_meta(db, key, document):
     values = {
         "value_json": json.dumps(document),
         "updated_at": str(int(time.time())),
     }
-    db.execute(insert(state_meta).values(key=_KEY, **values).on_conflict_do_update(
+    db.execute(insert(state_meta).values(key=key, **values).on_conflict_do_update(
         index_elements=[state_meta.c.key], set_=values,
     ))
+
+
+def controller_record(db):
+    row = db.execute(select(state_meta.c.value_json).where(state_meta.c.key == _CONTROLLER_KEY)).first()
+    if row is None:
+        return None
+    value = json.loads(row[0])
+    if (not isinstance(value, dict) or value.keys() != {"decision", "number", "incarnation", "active"}
+            or not valid_id(value["decision"]) or not valid_id(value["incarnation"]) or type(value["number"]) is not int
+            or not 1 <= value["number"] <= _MAX_SEQUENCE or type(value["active"]) is not bool):
+        raise ValueError("Invalid browser controller lifetime")
+    return value
+
+
+def start_controller(db, decision: Transition) -> ControllerLifetime:
+    if decision.phase != "on" or read(db) != decision:
+        raise ValueError("Browser access decision changed before Controller startup")
+    from config.paths import get_state_dir
+    from storage import browser_publication
+
+    prior = controller_record(db)
+    number = (prior["number"] if prior else 0) + 1
+    if number > _MAX_SEQUENCE:
+        raise ValueError("Browser Controller sequence exhausted")
+    lifetime = ControllerLifetime(decision, number, secrets.token_hex(16))
+    browser_publication.start(db, prior, lifetime, existing_key=(get_state_dir() / "browser-channel-key.json").exists())
+    _write_controller(db, lifetime, active=True)
+    return lifetime
+
+
+def _write_controller(db, lifetime, *, active):
+    _write_meta(db, _CONTROLLER_KEY, {"decision": lifetime.id, "number": lifetime.number,
+                                    "incarnation": lifetime.incarnation, "active": active})
+
+
+def current_controller(db, decision: Transition) -> ControllerLifetime | None:
+    current = controller_record(db)
+    if current and current["active"] and current["decision"] == decision.id:
+        return ControllerLifetime(decision, current["number"], current["incarnation"])
+    return None
+
+
+def stop_controller(db, lifetime: ControllerLifetime) -> None:
+    if current_controller(db, lifetime.decision) == lifetime:
+        _write_controller(db, lifetime, active=False)
 
 
 def sweep_links(db, predicate, now, *, reason):

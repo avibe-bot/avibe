@@ -182,6 +182,47 @@ time.sleep(15)
         assert saved.enabled and saved.transition == opened
 
 
+def test_expired_request_pruning_limits_both_search_and_deletion(monkeypatch, tmp_path):
+    from sqlalchemy import event
+
+    from storage import browser_handover as requests
+    from storage.db import get_cached_sqlite_engine
+    from storage.device_channel_registry import settings_writer
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    ensure_sqlite_state()
+    with settings_writer() as db:
+        for index in range(6):
+            requests.create(db, {
+                "id": f"page-{index}", "connection_id": "old-connection", "device_id": "browser",
+                "account_id": "subject", "session_id": "session", "run_chain_id": "turn",
+                "target": "tab", "expires_at": 500 if index == 2 else 10,
+                "instance_name": "instance", "chat_title": "synthetic chat title",
+            })
+    engine = get_cached_sqlite_engine()
+    observed = []
+
+    def statement(_, cursor, sql, params, *__):
+        if sql.lstrip().startswith("SELECT") and "browser_handover_requests" in sql:
+            observed.append((sql, params))
+
+    event.listen(engine, "before_cursor_execute", statement)
+    try:
+        cursor = requests.prune_expired(engine, 20, limit=2)
+    finally:
+        event.remove(engine, "before_cursor_execute", statement)
+    assert cursor == "page-1"
+    [(query, params)] = observed
+    with engine.connect() as db:
+        with db.exec_driver_sql("EXPLAIN QUERY PLAN " + query, params) as result:
+            plan = " ".join(row[3] for row in result)
+        assert "SEARCH browser_handover_requests" in plan and "USE TEMP B-TREE" not in plan
+        assert [i for i in range(6) if requests.read(db, f"page-{i}")] == [2, 3, 4, 5]
+    assert requests.prune_expired(engine, 20, cursor=cursor, limit=2) == "page-3"
+    with engine.connect() as db:
+        assert requests.read(db, "page-2")["chat_title"] == "synthetic chat title"
+        assert requests.read(db, "page-3") is None and requests.read(db, "page-4") is not None
+
 
 if __name__ == "__main__":
     _serve(sys.argv[1])
