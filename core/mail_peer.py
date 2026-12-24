@@ -32,6 +32,13 @@ from storage.models import (
 PEER_HOURLY = 30
 PEER_DAILY = 200
 OPENS_PER_MINUTE = 60
+_RETRY_WINDOW = timedelta(days=1)
+_SEND_WINDOW = timedelta(days=14)
+
+
+def retry_deadline(queued_at: str, waiting_since: str) -> datetime:
+    return min(datetime.fromisoformat(queued_at) + _SEND_WINDOW,
+               datetime.fromisoformat(waiting_since) + _RETRY_WINDOW)
 
 
 @dataclass(frozen=True)
@@ -561,7 +568,7 @@ class PeerMailStore:
                 **scope, letter_id=letter_id, state="waiting")).first()
             now = mail._now()
             if (not row or (waiting_since is not None and waiting_since != row.waiting_since)
-                    or now >= datetime.fromisoformat(row.waiting_since) + timedelta(hours=24)):
+                    or now >= retry_deadline(row.queued_at, row.waiting_since)):
                 return None
             target = outbox.c.letter_id == letter_id
             if not row.receipt or not row.request:
@@ -611,6 +618,28 @@ class PeerMailStore:
                 ended = mail_holds.BLOCKED if target and blocked(conn, self.binding, target) else "withdrawn"
                 conn.execute(outbox.update().filter_by(**attempt).values(
                     attempted_at=None, reason=case((outbox.c.reason == "not_confirmed", ended), else_=outbox.c.reason)))
+
+    def expire_waiting(self, letter_id: str | None = None) -> None:
+        """Renew only certainly local mail, once per elapsed day. Never extend its original lifetime."""
+        c = outbox.c
+        now = mail._now()
+        final = (now - _SEND_WINDOW).isoformat()
+        # Filter before limiting: younger retries must not hide older work during an outage.
+        due = select(c.letter_id).filter_by(**asdict(self.binding), state="waiting").where(
+            (c.waiting_since <= (now - _RETRY_WINDOW).isoformat()) | (c.queued_at <= final))
+        if letter_id is not None:
+            due = due.where(c.letter_id == letter_id)
+        with self.store._connection() as conn:
+            if not conn.scalar(due.limit(1)):
+                return
+        with self.store._connection(write=True) as conn:
+            ids = conn.scalars(due.limit(20)).all()
+            if not ids:
+                return
+            page = c.letter_id.in_(ids)
+            mail.outbox_end(conn, page & ((c.queued_at <= final) | c.attempted_at.is_not(None)), "given_up")
+            conn.execute(outbox.update().where(page, c.state == "waiting").values(
+                waiting_since=now.isoformat(), sealed=None, sealed_for=None, sealed_at=None))
 
     def expire_acceptances(self) -> None:
         """An empty relay queue does not establish delivery. Leave a week for late news."""

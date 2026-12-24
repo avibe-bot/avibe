@@ -712,7 +712,9 @@ def test_attempt_means_relay_may_have_the_letter(homes, monkeypatch, failure):
         server.override["send"] = {"key_changed": 409, "unavailable": 503, "broken": 200}[failure], {"error": failure}
     sent = homes.send()
     store = homes.store("One")
-    assert sent.outcome == (Outcome.GIVEN_UP if failure == "deadline" else Outcome.WAITING)
+    assert sent.outcome == Outcome.WAITING
+    if failure == "deadline":
+        assert store.status(sent.letter_id).waiting_since == server.now.isoformat()
     assert server.calls["send"] == int(failure in ("key_changed", "unavailable", "broken"))
     possible = failure in ("broken", "unavailable")
     assert bool(sent.attempted_at) == possible
@@ -765,7 +767,7 @@ def test_outbox_stops_at_first_network_failure(homes):
     assert not server.rows
 
 
-def test_send_backoff_does_not_delay_incoming_or_extend_deadline(homes):
+def test_certain_refusal_renews_only_the_envelope_until_the_original_day_fourteen(homes):
     homes.start()
     server = homes.relay
     server.override["send"] = 429, {"error": "rate_limited"}
@@ -780,8 +782,21 @@ def test_send_backoff_does_not_delay_incoming_or_extend_deadline(homes):
     server.advance(86400)
     server.override["get"] = 503, {"error": "unavailable"}
     homes.tick("One", restart=True)
-    assert homes.outcome("One", pending.letter_id) == Outcome.GIVEN_UP
+    status = homes.store("One").status(pending.letter_id)
+    assert status.state == "waiting" and not status.attempted_at and status.waiting_since == server.now.isoformat()
     assert server.calls["send"] == 2
+    assert sum(key == pending.letter_id for _, key, _ in homes.pipes.letters.values()) == 1
+    del server.override["get"]
+    homes.tick("One", restart=True)
+    assert server.calls["send"] == 3
+    assert sum(key == pending.letter_id for _, key, _ in homes.pipes.letters.values()) == 2
+    server.advance(13 * 86400 - 74)
+    homes.tick("One", restart=True)
+    assert homes.outcome("One", pending.letter_id) == Outcome.WAITING
+    server.advance(1)
+    homes.tick("One", restart=True)
+    assert homes.outcome("One", pending.letter_id) == Outcome.GIVEN_UP
+    assert server.calls["send"] == 4
 
 
 def test_state_notes_and_key_change_relookup(homes):
@@ -854,6 +869,25 @@ def test_terminal_send_reasons(homes, code, outcome):
         assert mail_failures.count(conn, "alice") == 0  # The send result already told this Bot.
     homes.tick("One")
     assert homes.relay.calls["send"] == 1 and not homes.relay.rows
+
+
+def test_submission_returns_receipt_that_arrived_before_send_finished(homes):
+    from sqlalchemy import select
+
+    homes.start()
+    store = homes.store("One")
+
+    def arrived():
+        # The sender has committed possible departure, but not relay acceptance.
+        with store.store.engine.connect() as conn:
+            row = conn.execute(select(models.mail_outbox)).one()
+        assert row.attempted_at and row.state == "waiting"
+        store.confirm(row.letter_id, row.receipt)
+
+    homes.relay.after["send"] = arrived
+    sent = homes.send()
+    assert sent.outcome == Outcome.TAKEN and sent.attempted_at is None
+    assert homes.outcome("One", sent.letter_id) == Outcome.TAKEN
 
 
 @pytest.mark.parametrize("reset, expected", [(False, "withdrawn"), (True, "not_confirmed")])

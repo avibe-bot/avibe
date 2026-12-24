@@ -245,8 +245,8 @@ def test_rejected_reopen_only_ends_the_exact_approved_hold(client):
     assert _receive(client, ROTATED, opened=first).action == "stored"
 
 
-@pytest.mark.parametrize("attempted,days", [(True, 0), (False, 0), (False, 2)])
-def test_approval_never_renews_the_day_or_reseals_a_possible_dispatch(client, monkeypatch, attempted, days):
+@pytest.mark.parametrize("attempted,days", [(True, 0), (False, 0), (False, 2), (False, 14)])
+def test_legacy_approval_keeps_the_original_lifetime_and_possible_departure(client, monkeypatch, attempted, days):
     queued = client.queue("ses_alice", BOB, "bob", "", "")
     key = queued.letter_id
     assert client.prepare(key, BOB)
@@ -260,10 +260,11 @@ def test_approval_never_renews_the_day_or_reseals_a_possible_dispatch(client, mo
         _friend(conn, ROTATED)
     status = client.status(key, session_id="ses_alice")
     assert status.waiting_since == status.queued_at == NOW.isoformat()
-    if attempted or days:
+    if attempted or days >= 14:
         assert status.reason == ("not_confirmed" if attempted else "given_up")
         assert not client.prepare(key, ROTATED) and not client.save_seal(key, ROTATED, b"new")
     else:
+        client.expire_waiting()
         assert isinstance(client.prepare(key, ROTATED), bytes)
         assert client.save_seal(key, ROTATED, b"new")
         assert client.attempting(key, b"new", peer=ROTATED)

@@ -325,8 +325,11 @@ def test_open_budget_outbox_and_arrival_queries_seek_their_private_indexes(clien
     _receive(client, thread_id="unseen")
     client.queue("ses_alice", BOB, "bob", "", "")
     client.pending()
+    client.expire_waiting()
+    client.expire_acceptances()
     client.ready_holds()
     client.last_note_source()
+    assert not any("mail_outbox.sealed" in sql for sql, _ in statements if sql.startswith("SELECT"))
     plans = []
     with client.store.engine.connect() as conn:
         for sql, params in statements.copy():
