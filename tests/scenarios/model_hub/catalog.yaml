@@ -2395,7 +2395,10 @@ scenarios:
     status: covered
     kind: observation
     layer: unit
-    test: ui/src/components/settings/models/SettingsModelsPage.render.test.tsx::MH-BALANCE-009
+    test:
+      - "ui/src/components/settings/models/SettingsModelsPage.render.test.tsx::MH-BALANCE-009: ?balance=bal_1 opens"
+      - "ui/src/components/settings/models/SettingsModelsPage.render.test.tsx::MH-BALANCE-009: ?balance=bal_gone opens"
+      - "ui/src/components/settings/models/SettingsModelsPage.render.test.tsx::MH-BALANCE-009: ?tab=quota"
   - id: MH-BALANCE-010
     name: new-api and one-api report a key's own quota, its wallet only when told, and are read within their sign-in limit
     status: covered
