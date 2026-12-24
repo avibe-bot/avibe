@@ -809,6 +809,13 @@ export function IntelligencePage({
     [location, navigate],
   );
 
+  const handleOpenBalance = useCallback(
+    (to: string) => {
+      navigate(to);
+    },
+    [navigate],
+  );
+
   const handleOpenGateway = useCallback(() => {
     navigate(MODEL_HUB_SETTINGS_PATH, { state: settingsOverlayContinuationState(location) });
   }, [location, navigate]);
@@ -845,7 +852,7 @@ export function IntelligencePage({
       onAddPartner={handleAddPartner}
       onSelectPartner={handleSelectPartner}
       onOpenQuota={handleOpenSettingsRoute}
-      onOpenBalance={handleOpenSettingsRoute}
+      onOpenBalance={handleOpenBalance}
       onOpenGateway={handleOpenGateway}
       onOpenRunning={handleOpenRunning}
       onOpenTemplates={handleOpenTemplates}

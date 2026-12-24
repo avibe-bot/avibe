@@ -526,7 +526,7 @@ describe('IntelligencePage container', () => {
     expect(screen.getByText('暂时读不到余额。')).toBeTruthy();
   });
 
-  it('formats money with formatMoney (negative red, grouped thousands, sub-cent <$0.01) and routes via ?balance=', async () => {
+  it('formats money with formatMoney (negative red, grouped thousands, sub-cent <$0.01) and routes balance via modelHubBalancePath', async () => {
     renderPage({ props: { wide: true } });
 
     const negAmount = await screen.findByText('-$12.50');
@@ -534,9 +534,12 @@ describe('IntelligencePage container', () => {
     expect(screen.getByText('$12,345.60')).toBeTruthy();
     expect(screen.getByText('<$0.01')).toBeTruthy();
 
-    fireEvent.click(document.querySelector('[data-balance="bal_1"]')!);
-    expect(screen.getByTestId('location').textContent).toBe('/settings/models?balance=bal_1');
+    fireEvent.click(document.querySelector('[data-door="gateway"]')!);
+    expect(screen.getByTestId('location').textContent).toBe('/settings/models');
     expect(screen.getByTestId('location').getAttribute('data-origin')).toBe('/agents');
+
+    fireEvent.click(document.querySelector('[data-balance="bal_1"]')!);
+    expect(screen.getByTestId('location').textContent).toBe('/balance/bal_1');
   });
 
   it('re-reads sources, quota, and balance->bots when Settings overlay closes, and polls sources+quota every 5m', async () => {

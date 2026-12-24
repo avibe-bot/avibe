@@ -10,9 +10,9 @@ import {
 } from '@/components/settings/models/balanceProjection';
 import {
   MODEL_HUB_ACCOUNT_PARAM,
-  MODEL_HUB_BALANCE_PARAM,
   MODEL_HUB_SETTINGS_PATH,
   MODEL_HUB_TAB_PARAM,
+  modelHubBalancePath,
 } from '@/components/settings/models/modelHubRoutes';
 import { modelSupplierCounts } from '@/components/settings/models/modelRows';
 import {
@@ -658,14 +658,21 @@ export interface IntelligenceBalanceRow {
 
 /** Picks the tightest finite limit across a balance account's sources using the
  *  shared `limitLeftPct` authority (`used_pct: null` is unlimited and ignored;
- *  `limit: null` with numeric `used_pct` is a share-only plan and shows % left). */
+ *  `limit: null` with numeric `used_pct` is a share-only plan and shows % left).
+ *  Prefers fresh (`state === 'ok'`) keys whenever any exist so stale keys do not
+ *  stand in as current limits. */
 export function pickTightestBalanceLimit(
   sources: readonly BalanceSource[],
   now: number,
 ): IntelligenceBalanceLimit | null {
+  const freshSources = sources.filter((source) => source.state === 'ok');
+  const activeSources =
+    freshSources.length > 0
+      ? freshSources
+      : sources.filter((source) => source.state !== 'error');
+
   let best: { limit: BalanceLimit; leftPct: number; resetAt: number | null } | null = null;
-  for (const source of sources) {
-    if (source.state === 'error') continue;
+  for (const source of activeSources) {
     for (const limit of source.limits) {
       const leftPct = limitLeftPct(limit, now);
       if (leftPct === null) continue;
@@ -726,30 +733,25 @@ export function deriveBalanceRows(
     const vendor = account.kind === 'direct' ? (primarySource?.vendor ?? null) : null;
     const name = account.kind === 'direct' ? directAccountName(account) : null;
     const host = account.kind === 'relay' ? (account.host || null) : null;
-    // Both relay and direct balance rows open `?balance=<account.id>` (until `modelHubBalancePath` lands).
-    const to = `${MODEL_HUB_SETTINGS_PATH}?${MODEL_HUB_BALANCE_PARAM}=${encodeURIComponent(account.id)}`;
+    const to = modelHubBalancePath(account.id);
 
     const visibleBalances = shownBalances(account);
     if (visibleBalances.length > 0) {
-      const amounts: IntelligenceBalanceAmount[] = visibleBalances.map((entry) => ({
+      const fresh = freshBalances(account);
+      // When any balance on the account is fresh, take amounts strictly from `fresh`
+      // so an old stale wallet never stands unlabelled beside a current one.
+      const displayedBalances = fresh.length > 0 ? fresh : visibleBalances;
+      const amounts: IntelligenceBalanceAmount[] = displayedBalances.map((entry) => ({
         currency: entry.currency,
         amount: entry.amount,
         negative: entry.amount < 0,
       }));
-      const fresh = freshBalances(account);
-      const hasStaleBalance = visibleBalances.some((entry) => entry.state === 'stale');
-      const isStale =
-        readFailedAtMs !== null || account.state === 'stale' || hasStaleBalance || fresh.length === 0;
-      // Prefer the balance entry's own `fetched_at` (oldest stale entry when stale), then account's.
+      const isStale = readFailedAtMs !== null || account.state === 'stale' || fresh.length === 0;
       const ownFetchedAtMs = (() => {
-        const candidates = (isStale ? visibleBalances.filter((e) => e.state === 'stale') : visibleBalances)
+        const timestamps = displayedBalances
           .map((e) => parseInstantMs(e.fetched_at))
           .filter((ms): ms is number => ms !== null);
-        if (candidates.length > 0) return Math.min(...candidates);
-        const all = visibleBalances
-          .map((e) => parseInstantMs(e.fetched_at))
-          .filter((ms): ms is number => ms !== null);
-        if (all.length > 0) return Math.min(...all);
+        if (timestamps.length > 0) return Math.min(...timestamps);
         return parseInstantMs(account.fetched_at) ?? readFailedAtMs;
       })();
       const staleFetchedAtMs = isStale ? ownFetchedAtMs : null;
@@ -783,9 +785,16 @@ export function deriveBalanceRows(
 
     const limit = pickTightestBalanceLimit(account.sources, now);
     if (limit) {
-      const isStale = readFailedAtMs !== null || account.state === 'stale';
+      const hasFreshLimitKey = account.sources.some((source) => source.state === 'ok');
+      const isStale = readFailedAtMs !== null || account.state === 'stale' || !hasFreshLimitKey;
+      const staleSourceFetchedAtMs = account.sources
+        .filter((source) => source.state === 'stale')
+        .map((source) => parseInstantMs(source.fetched_at))
+        .filter((ms): ms is number => ms !== null);
       const staleFetchedAtMs = isStale
-        ? (parseInstantMs(account.fetched_at) ?? readFailedAtMs)
+        ? (staleSourceFetchedAtMs.length > 0
+            ? Math.min(...staleSourceFetchedAtMs)
+            : (parseInstantMs(account.fetched_at) ?? readFailedAtMs))
         : null;
       rows.push({
         id: account.id,

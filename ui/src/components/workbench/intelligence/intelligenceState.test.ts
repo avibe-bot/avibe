@@ -803,8 +803,8 @@ describe('intelligenceState — partner unknown fallback, quota ordering, balanc
     expect(failedRows.find((r) => r.id === 's_oai')?.fetchedAtMs).toBe(Date.parse(localIso(0, 17, 50)));
   });
 
-  it('uses balance own fetched_at when stale, routes both relay and direct via ?balance=, and handles share-only plans', () => {
-    const staleEntryIso = localIso(0, 14, 0);
+  it('uses modelHubBalancePath, takes fresh amounts when any exist, and prefers ok limit keys over stale ones', () => {
+    const staleEntryIso = localIso(-3, 14, 0);
     const newerAccountIso = localIso(0, 17, 50);
     const staleBalanceRelay: BalanceAccount = {
       id: 'bal_stale_entry',
@@ -868,15 +868,15 @@ describe('intelligenceState — partner unknown fallback, quota ordering, balanc
     const staleRow = rows.find((r) => r.id === 'bal_stale_entry')!;
     expect(staleRow.staleFetchedAtMs).toBe(Date.parse(staleEntryIso));
     expect(staleRow.lastsDays).toBeNull();
-    expect(staleRow.to).toBe('/settings/models?balance=bal_stale_entry');
+    expect(staleRow.to).toBe('/balance/bal_stale_entry');
 
     const planRow = rows.find((r) => r.id === 'bal_zhipu')!;
     expect(planRow.amounts).toEqual([]);
     expect(planRow.limit?.leftPct).toBe(65);
-    expect(planRow.to).toBe('/settings/models?balance=bal_zhipu');
+    expect(planRow.to).toBe('/balance/bal_zhipu');
 
-    // Partially refreshed multi-wallet account (1 fresh + 1 stale): marks the aggregate
-    // row stale with the stale wallet's own `fetched_at` and suppresses `lastsDays`.
+    // Fresh $10 alongside a 3-day-old stale $42: take amounts ONLY from `fresh`,
+    // so the old $42 does not stand beside $10 without its age.
     const partialRelay: BalanceAccount = {
       id: 'bal_partial',
       kind: 'relay',
@@ -888,22 +888,22 @@ describe('intelligenceState — partner unknown fallback, quota ordering, balanc
       balances: [
         {
           currency: 'USD',
-          amount: 50,
+          amount: 10,
           topped_up: null,
           granted: null,
-          daily_fall: 10,
+          daily_fall: 2,
           days_left: 5,
           state: 'ok',
           fetched_at: newerAccountIso,
           source_ids: ['s_fresh'],
         },
         {
-          currency: 'CNY',
-          amount: 100,
+          currency: 'USD',
+          amount: 42,
           topped_up: null,
           granted: null,
-          daily_fall: 20,
-          days_left: 5,
+          daily_fall: 10,
+          days_left: 4,
           state: 'stale',
           fetched_at: staleEntryIso,
           source_ids: ['s_stale'],
@@ -915,8 +915,60 @@ describe('intelligenceState — partner unknown fallback, quota ordering, balanc
       { refresh_interval_seconds: 300, accounts: [partialRelay], unsupported: [], pending: [] },
       NOW,
     );
-    expect(partialRow.staleFetchedAtMs).toBe(Date.parse(staleEntryIso));
-    expect(partialRow.lastsDays).toBeNull();
+    expect(partialRow.amounts).toEqual([{ currency: 'USD', amount: 10, negative: false }]);
+    expect(partialRow.staleFetchedAtMs).toBeNull();
+    expect(partialRow.lastsDays).toBe(5);
+
+    // `pickTightestBalanceLimit`: a stale key with tighter used_pct is ignored when an `ok` key exists.
+    const mixedLimitAccount: BalanceAccount = {
+      id: 'bal_mixed_limits',
+      kind: 'relay',
+      host: 'limits.example.com',
+      display_name: null,
+      state: 'ok',
+      error_key: null,
+      fetched_at: newerAccountIso,
+      balances: [],
+      sources: [
+        {
+          source_id: 's_stale_lim',
+          display_name: 'Stale key',
+          vendor: 'openai',
+          state: 'stale',
+          error_key: null,
+          fetched_at: staleEntryIso,
+          basis: 'key_limit',
+          limits: [{ period: '5h', limit: 100, used: 95, remaining: 5, used_pct: 95, resets_at: localIso(0, 20, 0) }],
+          expires_at: null,
+          expiry_known: false,
+          today_spend: null,
+          month_spend: null,
+          currency: 'USD',
+        },
+        {
+          source_id: 's_fresh_lim',
+          display_name: 'Fresh key',
+          vendor: 'openai',
+          state: 'ok',
+          error_key: null,
+          fetched_at: newerAccountIso,
+          basis: 'key_limit',
+          limits: [{ period: '1d', limit: 100, used: 30, remaining: 70, used_pct: 30, resets_at: localIso(1, 0, 0) }],
+          expires_at: null,
+          expiry_known: false,
+          today_spend: 30,
+          month_spend: 90,
+          currency: 'USD',
+        },
+      ],
+    };
+    const [mixedLimitRow] = deriveBalanceRows(
+      { refresh_interval_seconds: 300, accounts: [mixedLimitAccount], unsupported: [], pending: [] },
+      NOW,
+    );
+    expect(mixedLimitRow.limit?.period).toBe('1d');
+    expect(mixedLimitRow.limit?.leftPct).toBe(70);
+    expect(mixedLimitRow.staleFetchedAtMs).toBeNull();
   });
 
   it('produces all four gateway sentences with proper EN singular/plural agreement', () => {
