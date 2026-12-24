@@ -325,6 +325,9 @@ describe('PartnerMailbox (Cut 1)', () => {
 
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     await screen.findByText('helper@studio');
+    // Focus lands on the section heading instead of falling onto document.body.
+    expect(document.activeElement).not.toBe(document.body);
+    expect(document.activeElement?.textContent).toContain('邮箱');
     expect(screen.getByText('写信用这个')).toBeTruthy();
     expect(screen.getByText('只有好友能给它写信。')).toBeTruthy();
   });
