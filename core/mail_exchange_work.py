@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import socket
+import time
+from ipaddress import ip_address
 from typing import TYPE_CHECKING
 
 from sqlalchemy import select
@@ -10,11 +14,51 @@ from sqlalchemy import select
 from config.v2_config import V2Config
 from core.runtime_work import RuntimeWorkItem, RuntimeWorkLane, RuntimeWorkSupervisor
 from storage.models import state_meta
-from storage.state_switches import _enabled
+from core.mail_names import letters_released, open_generation
 
 if TYPE_CHECKING:
     from core.mail_exchange import MailExchange
     from sqlalchemy.engine import Engine
+
+_SAMPLE = 3.0
+
+
+def _links() -> frozenset | None:
+    """Local link/address changes only. No connectivity probe or DNS lookup."""
+    import psutil
+
+    try:
+        up = {name for name, stats in psutil.net_if_stats().items() if stats.isup}
+        links = set()
+        for name, addresses in psutil.net_if_addrs().items():
+            if name not in up:
+                continue
+            for addr in addresses:
+                if addr.family not in (socket.AF_INET, socket.AF_INET6):
+                    continue
+                try:
+                    ip = ip_address(addr.address)
+                except ValueError:
+                    continue
+                if not (ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast):
+                    links.add((name, addr.address))
+        return frozenset(links)
+    except (OSError, RuntimeError, psutil.Error):
+        return None
+
+
+def binding_tag(origin: str, instance: str) -> str:
+    return hashlib.sha256(f"{origin}\0{instance}".encode()).hexdigest()
+
+
+def registration_known(conn, config: V2Config, label: str) -> bool:
+    credentials = config.remote_access.vibe_cloud.runtime_credentials()
+    if not credentials:
+        return False
+    raw = conn.scalar(select(state_meta.c.value_json).filter_by(key="mail.exchange"))
+    data = read_marker(raw)
+    return bool(data.get("withdraw") and not data.get("deleting") and data.get("registered_label") == label
+                and data.get("binding") == binding_tag(*credentials[:2]))
 
 
 def read_marker(raw: str | None) -> dict:
@@ -37,16 +81,58 @@ class ExchangeWork:
         self.supervisor = supervisor
         self.service: MailExchange | None = None
         self.stopped = False
+        self._hint = self._handled = None
+        self._due = 0.0
+        self._generation: str | None = None
+        self._resume_pending = self._links_pending = False
+        self._last_idle = 0.0
+        self._sample: tuple[float, float] | None = None
+        self._links: frozenset | None = None
+
+    def wake(self) -> None:
+        # Loop-owned publication. A worker consumes exactly its snapshot, so
+        # notification during a scan or a pull cannot clear a subsequent wake.
+        if not self.stopped:
+            self._hint = object()
+            self.supervisor.notify(RuntimeWorkLane.MAIL_EXCHANGE)
+
+    def _resumed(self, elapsed: float) -> bool:
+        # On macOS monotonic pauses in sleep; compare against a clock that
+        # includes it. Also handle systems where both clocks keep advancing.
+        previous = self._sample
+        now = time.monotonic()
+        self._sample = elapsed, now
+        resumed = False
+        if previous:
+            gap = elapsed - previous[0]
+            # A suspended VM or container may advance both clocks. Ignore
+            # ordinary worker jitter in that case.
+            resumed = gap - (now - previous[1]) > .5 or elapsed - self._last_idle >= 30
+        self._last_idle = elapsed
+        links = _links()
+        if links is not None:
+            self._links_pending |= self._links is not None and bool(links - self._links)
+            self._links = links
+        return resumed or self._links_pending
 
     def scan(self, *, limit, occupied, cursor):
         if self.stopped or occupied:
             return [], False
-        if self.service is None:
-            with self.engine.connect() as conn:
-                settings = dict(conn.execute(select(state_meta.c.key, state_meta.c.value_json).where(
-                    state_meta.c.key.in_(("experimental.mailbox", "mail.exchange")))).all())
-            if not _enabled(settings.get("experimental.mailbox")) and not read_marker(settings.get("mail.exchange")).get("withdraw"):
+        with self.engine.connect() as conn:
+            if not letters_released(conn):
+                self.service = None
+                self._generation = None
                 return [], False
+            generation = open_generation(conn)
+            if generation != self._generation:
+                self._generation = generation
+                self._due = 0.0
+                self._resume_pending = True
+            if self.service is None and generation is None:
+                marker = conn.scalar(select(state_meta.c.value_json).filter_by(key="mail.exchange"))
+                if not read_marker(marker).get("withdraw"):
+                    return [], False
+        if self.service is None:
             # The lightweight network snapshot doesn't load any slot. A later
             # pairing is picked up by the supervisor's ordinary reconciliation.
             try:
@@ -57,21 +143,43 @@ class ExchangeWork:
         return [RuntimeWorkItem("exchange", None, rearm_after_process=False)], False
 
     def _tick(self) -> float | None:
-        from core.mail_exchange import MailExchange, State
+        if self.stopped:
+            return None
+        from core.mail_exchange import MailExchange, State, suspend_elapsed
 
         if self.service is None:
             self.service = MailExchange(self.engine)
+        elapsed = suspend_elapsed()
+        self._resume_pending |= self._resumed(elapsed)
+        hint = self._hint
+        wake = self._resume_pending or hint is not self._handled
         if self.stopped:
             return None
-        delay = self.service.tick()
+        if not wake and elapsed < self._due:
+            return min(_SAMPLE, self._due - elapsed)
+        delay = self.service.tick(wake=wake, links_back=self._links_pending)
+        # Time spent doing work is not an idle gap. Keep the clock sample
+        # across the tick, though: the machine can sleep during a pull too.
+        self._last_idle = suspend_elapsed()
+        if self.service.lane_busy:
+            self._due = 0
+            return delay
+        self._resume_pending = self._links_pending = False
+        self._handled = hint
         if self.service.state == State.OFF:
-            self.service = None
-            return None
-        return delay
+            self.service = self._sample = self._links = None
+            self._due = 0
+            # A reopen can arrive while withdrawal still owns the lane.
+            with self.engine.connect() as conn:
+                return 1 if letters_released(conn) and open_generation(conn) is not None else None
+        self._due = suspend_elapsed() + min(30, delay)
+        return min(_SAMPLE, delay)
 
     async def process(self, item: RuntimeWorkItem) -> None:
         delay = await self.supervisor.run_sync(self._tick)
         if not self.stopped and delay is not None:
+            if self._hint is not self._handled:
+                delay = min(1, delay)
             self.supervisor.notify_lane_after(RuntimeWorkLane.MAIL_EXCHANGE, delay)
 
     def stop(self) -> None:

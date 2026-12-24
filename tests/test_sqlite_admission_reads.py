@@ -151,7 +151,8 @@ def test_admission_decisions(store, missing):
         for status in ("queued", "pending", "running", "processing"):
             for evidence in ("none", "delivery", "pid", "worker", "manual"):
                 key = f"{status}-{evidence}"
-                expected[key] = evidence == "manual" or (status in ("running", "processing") and evidence != "none")
+                # None of these automatic Agent Runs has an accepted input, even with a PID.
+                expected[key] = evidence == "manual"
                 rows.append((key, key, status, "manual" if evidence == "manual" else "scheduler",
                              key if evidence == "delivery" else None, 42 if evidence == "pid" else None,
                              '{"command_worker":{}}' if evidence == "worker" else "{}"))

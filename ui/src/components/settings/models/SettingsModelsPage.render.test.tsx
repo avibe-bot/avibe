@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { I18nextProvider } from 'react-i18next';
-import { MemoryRouter, useLocation } from 'react-router-dom';
+import { Link, MemoryRouter, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { BotsContext, type BotsState } from '@/context/BotsContext';
@@ -290,6 +290,7 @@ const renderPage = (
   vi.spyOn(modelsApi, 'getUsageSummary').mockResolvedValue(usageSummary);
   vi.spyOn(modelsApi, 'getQuota').mockResolvedValue(quotaSummary);
   vi.spyOn(modelsApi, 'refreshQuota').mockResolvedValue(quotaSummary);
+  vi.spyOn(modelsApi, 'getBalance').mockResolvedValue({ refresh_interval_seconds: 300, accounts: [], unsupported: [] });
   vi.spyOn(modelsApi, 'getHostedTools').mockResolvedValue(toolsValue);
   const page = (
     <ToastProvider>
@@ -528,6 +529,95 @@ describe('SettingsModelsPage surface branches', () => {
     } else {
       expect(screen.queryByRole('dialog')).toBeNull();
     }
+  });
+
+  // The addresses 智能 and a balance page open here.
+  it.each([
+    ['tab=quota&account=src_retained', /^Subscription quota$|^订阅额度$/],
+    ['tab=usage', /^Usage$|^用量$/],
+  ] as const)('MH-BALANCE-009: ?%s opens what it names, and leaves the address', async (query, name) => {
+    vi.spyOn(modelsApi, 'listSources').mockResolvedValue([retainedSource]);
+    vi.spyOn(modelsApi, 'listAgents').mockResolvedValue([takeoverAgent]);
+    vi.spyOn(modelsApi, 'getRuntimeStatus').mockResolvedValue(runtime);
+    vi.spyOn(modelsApi, 'listEvents').mockResolvedValue([]);
+    vi.spyOn(modelsApi, 'getAgentSources').mockResolvedValue(takeoverAgent);
+    vi.spyOn(modelsApi, 'getQuota').mockResolvedValue({
+      refresh_interval_seconds: 300,
+      sources: [{
+        source_id: 'src_retained', vendor: 'openai', display_name: 'Account', account_label: null, plan: null,
+        fetched_at: null, state: 'error', error_key: 'models.quota.error.unavailable', windows: [],
+      }],
+    });
+    const scrolled = vi.fn();
+    Element.prototype.scrollIntoView = function scrollIntoView(this: Element) { scrolled(this.getAttribute('data-quota-source')); };
+    const balance = vi.spyOn(modelsApi, 'getBalance');
+    const LocationProbe = () => {
+      const location = useLocation();
+      return <output data-testid="location">{`${location.pathname}${location.search}`}</output>;
+    };
+    render(
+      <ToastProvider>
+        <I18nextProvider i18n={i18n}>
+          <MemoryRouter initialEntries={[`/settings/models?${query}`]}>
+            <SettingsModelsRoute />
+            <LocationProbe />
+          </MemoryRouter>
+        </I18nextProvider>
+      </ToastProvider>,
+    );
+    await waitFor(() => expect(screen.getByTestId('location').textContent).toBe('/settings/models'));
+    expect((await screen.findByRole('tab', { name })).getAttribute('aria-selected')).toBe('true');
+    if (query.includes('account=')) await waitFor(() => expect(scrolled).toHaveBeenCalledWith('src_retained'));
+    // This page shows no balance, so it asks no provider for one.
+    expect(balance).not.toHaveBeenCalled();
+  });
+
+  it.each([['from another tab', true], ['on the open tab', false]])('an account address %s waits for a quota read newer than itself', async (_where, leaves) => {
+    vi.spyOn(modelsApi, 'listSources').mockResolvedValue([retainedSource]);
+    vi.spyOn(modelsApi, 'listAgents').mockResolvedValue([takeoverAgent]);
+    vi.spyOn(modelsApi, 'getRuntimeStatus').mockResolvedValue(runtime);
+    vi.spyOn(modelsApi, 'listEvents').mockResolvedValue([]);
+    vi.spyOn(modelsApi, 'getAgentSources').mockResolvedValue(takeoverAgent);
+    const quota = vi.spyOn(modelsApi, 'getQuota').mockResolvedValue({ refresh_interval_seconds: 300, sources: [] });
+    const scrolled = vi.fn();
+    Element.prototype.scrollIntoView = function scrollIntoView(this: Element) { scrolled(this.getAttribute('data-quota-source')); };
+    const Navigator = () => (
+      <>
+        <Link to="/settings/models?tab=quota&account=src_retained">to the account</Link>
+        <output data-testid="location">{useLocation().search}</output>
+      </>
+    );
+    render(
+      <ToastProvider>
+        <I18nextProvider i18n={i18n}>
+          <MemoryRouter initialEntries={['/settings/models?tab=quota']}>
+            <SettingsModelsRoute />
+            <Navigator />
+          </MemoryRouter>
+        </I18nextProvider>
+      </ToastProvider>,
+    );
+    const tab = await screen.findByRole('tab', { name: /^Subscription quota$|^订阅额度$/ });
+    await waitFor(() => expect(tab.getAttribute('aria-selected')).toBe('true'));
+    await waitFor(() => expect(quota).toHaveBeenCalled());
+    if (leaves) await userEvent.click(screen.getAllByRole('tab')[0]);
+    let land: (summary: Awaited<ReturnType<typeof modelsApi.getQuota>>) => void = () => undefined;
+    quota.mockReturnValue(new Promise((resolve) => { land = resolve; }));
+    await userEvent.click(screen.getByText('to the account'));
+    // The address is dropped at once, and the tab can be left again; the account is not given up yet.
+    await waitFor(() => expect(screen.getByTestId('location').textContent).toBe(''));
+    expect(tab.getAttribute('aria-selected')).toBe('true');
+    expect(scrolled).not.toHaveBeenCalledWith('src_retained');
+    await act(async () => {
+      land({
+        refresh_interval_seconds: 300,
+        sources: [{
+          source_id: 'src_retained', vendor: 'openai', display_name: 'Account', account_label: null, plan: null,
+          fetched_at: null, state: 'error', error_key: 'models.quota.error.unavailable', windows: [],
+        }],
+      });
+    });
+    await waitFor(() => expect(scrolled).toHaveBeenCalledWith('src_retained'));
   });
 
   // Owner report 11-16: Codex switched off in Settings · Backends still drew a

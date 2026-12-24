@@ -17,14 +17,12 @@ from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import OperationalError
 
 from config.v2_config import V2Config
-from core import mail_failures
+from core import mail_failures, mail_names
 from core.bots import BOT_BACKEND, bot_handle_for_session_id, is_valid_handle, list_bots_in
 from core.ulid import ulid
-from core.vibe_agents import MAIN_BOT_HANDLE
 from storage.agent_session_rows import SYSTEM_BOT_HANDLES, reserve_write_lock, visible_bot_session_agent_id
 from storage.db import _is_sqlite_busy
 from storage.models import mail_letters as letters, mail_open_limits, mail_outbox, mail_peer_refs, runtime_records
-from storage.state_switches import enabled_switches
 
 MAX_BODY_BYTES = 32 * 1024
 MAX_SUBJECT_CHARS = 200
@@ -41,16 +39,17 @@ _SUFFIX = ".avibe.email"
 
 
 class MailError(ValueError):
-    def __init__(self, code: str, *, retry_after: int | None = None, hops: int | None = None):
+    def __init__(self, code: str, *, retry_after: int | None = None, hops: int | None = None, **details):
         super().__init__(code)
         self.code = code
         self.retry_after = retry_after
         self.hops = hops
+        self.details = details
 
 
 def mailbox_enabled(conn: Connection) -> bool:
     try:
-        return bool(enabled_switches(conn, {"experimental.mailbox"}))
+        return mail_names.letters_released(conn) and mail_names.open_generation(conn) is not None
     except Exception:
         return False
 
@@ -84,19 +83,22 @@ class Address:
         if not _LABEL.fullmatch(self.label):
             raise MailError("not_this_instance")
         if not is_valid_handle(self.bot):
-            raise MailError("unknown_bot")
+            try:
+                mail_names.check_name(self.bot)
+            except mail_names.Refused:
+                raise MailError("unknown_bot") from None
 
     def __str__(self) -> str:
         return f"{self.bot}@{self.label}{_SUFFIX}"
 
     @classmethod
     def parse(cls, text: str, current_label: str = "local") -> Address:
-        """Expand a handle or bare instance domain, preserving explicit local aliases."""
+        """Expand a local handle, never a bare domain."""
         bot, at, domain = text.partition("@")
         if not at:
             if not text.endswith(_SUFFIX):
                 return cls(text, current_label)
-            bot, domain = MAIN_BOT_HANDLE, text
+            raise MailError("bare_avibe", to=text)
         label = domain.removesuffix(_SUFFIX)
         if not domain.endswith(_SUFFIX) or label not in (current_label, "local"):
             raise MailError("not_this_instance")
@@ -131,7 +133,7 @@ class Letter(Envelope):
     body: str
 
 
-RELAY_NOTES = frozenset({"no_such_bot", "unverified_sender", "unreadable", "expired", "key_replaced"})
+RELAY_NOTES = frozenset({"refused", "no_such_bot", "unverified_sender", "unreadable", "expired", "key_replaced"})
 
 
 def outbox_end(conn: Connection, where, reason: str | None, **values) -> None:
@@ -308,33 +310,62 @@ class MailStore:
         self.config = config
 
     @contextmanager
-    def _connection(self, *, write: bool = False) -> Iterator[Connection]:
-        with transaction(self.engine) as conn:
-            if not mailbox_enabled(conn):
+    def _connection(self, *, write: bool = False, history: bool = False) -> Iterator[Connection]:
+        def check(conn: Connection) -> None:
+            if not mail_names.letters_released(conn):
                 raise MailError("mailbox_disabled")
+            if not history and mail_names.open_generation(conn) is None:
+                raise MailError("no_own_mailbox")
+
+        with transaction(self.engine) as conn:
+            check(conn)
             if write:
                 # Off takes no writer slot. Recheck under the reservation before
                 # any decision about Bots, parentage, limits or read state.
                 reserve_write_lock(conn)
-                if not mailbox_enabled(conn):
-                    raise MailError("mailbox_disabled")
+                check(conn)
             yield conn
 
-    def caller(self, session_id: str, *, owner: bool = False) -> str:
+    def caller(self, session_id: str, *, owner: bool = False, history: bool = False) -> str:
         """Gate before resolving a caller, including for envelope-only queries."""
-        with self._connection() as conn:
+        with self._connection(history=history) as conn:
             if owner:
                 if session_id:
                     raise MailError("owner_only")
                 return ""
             return _sender(conn, session_id)
 
+    def addresses(self, session_id: str) -> list[dict]:
+        with self._connection(history=True) as conn:
+            bot = _sender(conn, session_id)
+            own = [r for r in mail_names.mailbox(conn, bot)["names"] if r["closed_at"] is None]
+        if not own:
+            return []
+        label = instance_label(self.config or V2Config.load(recover=False))
+        return [{"name": row["name"], "address": f"{row['name']}@{label}", "note": row["note"],
+                 "writes_from": row["writes_from"]} for row in own]
+
+    def require_writer(self, session_id: str) -> str:
+        with self._connection(history=True) as conn:
+            bot = _sender(conn, session_id)
+            if not mail_names.writer(conn, bot):
+                raise MailError("no_own_mailbox")
+            return bot
+
     def create(self, session_id: str, to: str, subject: str, body: str, *, reply_to: str | None = None) -> Envelope:
         config = self.config or V2Config.load(recover=False)
-        with self._connection(write=True) as conn:
+        with self._connection(write=True, history=True) as conn:
             sender = _sender(conn, session_id)
+            if not mail_names.writer(conn, sender):
+                raise MailError("no_own_mailbox")
             label = instance_label(config)
             target = Address.parse(to, label)
+            # A local reply supplies the parent's bare handle, not a name to resolve again.
+            if "@" in to:
+                recipient = mail_names.local_recipient(conn, target.bot)
+                if recipient is None:
+                    raise MailError("unknown_bot")
+                target = Address(recipient, target.label)
             if target.bot == sender:
                 raise MailError("self_address")
             if not _recipient_enabled(conn, target.bot):
@@ -397,7 +428,7 @@ class MailStore:
         return self._read(bot, session_id, query, ids)[0]
 
     def _read(self, bot, session_id, query, ids=None) -> tuple[list[Letter], int]:
-        with self._connection(write=True) as conn:
+        with self._connection(write=True, history=True) as conn:
             if _sender(conn, session_id) != bot:
                 raise MailError("not_a_bot")
             rows = {r.id: _project(r) for r in conn.execute(query.where(_inbox(bot))).mappings()}
@@ -423,7 +454,7 @@ class MailStore:
         session_id: str | None = None,
     ) -> list[Envelope]:
         acknowledge = sent and session_id is not None
-        with self._connection() as conn:
+        with self._connection(history=True) as conn:
             if acknowledge and _sender(conn, session_id) != bot:
                 raise MailError("not_a_bot")
             query = _envelopes().where(_sent(bot) if sent else _inbox(bot))
@@ -452,7 +483,7 @@ class MailStore:
         # A writer is needed only for these specific results. Never hide the
         # answer behind a busy writer or clear a different, later failure.
         try:
-            with self._connection(write=True) as conn:
+            with self._connection(write=True, history=True) as conn:
                 if _sender(conn, session_id) != bot:
                     raise MailError("not_a_bot")
                 mail_failures.forget(conn, bot, ids, listed=listed, stale=stale)
@@ -461,7 +492,7 @@ class MailStore:
                 raise
 
     def log(self, *, bot: str | None = None, limit: int = 50, full: bool = False) -> list[Envelope]:
-        with self._connection() as conn:
+        with self._connection(history=True) as conn:
             query = _envelopes(full=full)
             if bot is not None:
                 # Only local ends participate. This also keeps the two index walks disjoint.
@@ -470,7 +501,7 @@ class MailStore:
             return _history(conn, query, full=full)
 
     def purge(self, older_than_days: int) -> int:
-        with self._connection(write=True) as conn:
+        with self._connection(write=True, history=True) as conn:
             if type(older_than_days) is not int or older_than_days <= 0:
                 raise ValueError("Expected positive days")
             cutoff = (_now() - timedelta(days=older_than_days)).isoformat()

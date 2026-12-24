@@ -135,6 +135,7 @@ def _schema_decision_tokens(
     relative: str,
     *,
     allowed_property_values: dict[tuple[str | int, ...], set[str]] | None = None,
+    allowed_fields: set[tuple[str | int, ...]] | None = None,
 ) -> set[str]:
     """Collect schema-controlled field names and closed values, never prose."""
 
@@ -149,12 +150,14 @@ def _schema_decision_tokens(
                 if len(path) >= 2 and path[-2] == "properties"
                 else set()
             )
+            # An allowed field name covers its declaration and required entry
+            # on that object only. Its enum and const values are still guarded.
             properties = node.get("properties")
-            if isinstance(properties, dict):
-                tokens.update(properties)
             required = node.get("required")
+            names = set(properties) if isinstance(properties, dict) else set()
             if isinstance(required, list):
-                tokens.update(value for value in required if isinstance(value, str))
+                names.update(value for value in required if isinstance(value, str))
+            tokens.update(name for name in names if not allowed_fields or (*path, "properties", name) not in allowed_fields)
             enum = node.get("enum")
             if isinstance(enum, list):
                 tokens.update(value for value in enum if isinstance(value, str) and value not in allowed)
@@ -743,6 +746,9 @@ def check(root: Path = ROOT) -> dict[str, Any]:
                 relative = path.relative_to(root).as_posix()
                 tokens = _schema_decision_tokens(
                     source, relative,
+                    allowed_fields={
+                        tuple(item["property_path"]) for item in absence.get("allowed_fields", ()) if item["file"] == relative
+                    },
                     allowed_property_values={
                         tuple(item["property_path"]): set(item["values"])
                         for item in absence.get("allowed_property_values", ())

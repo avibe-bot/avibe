@@ -5,7 +5,7 @@ import { hasDesktopClient } from '../desktop/bridge';
 import { DesktopDragRegion } from './DesktopDragRegion';
 import { DesktopWindowChrome } from './DesktopWindowChrome';
 import { canBringDesktopAppForward, desktopDragRegion, isDesktopShell, isNativeAppWindow } from '../lib/desktopShell';
-import React, { Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link, Navigate, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { AlertTriangle, FolderTree, Grid2x2, Inbox, LayoutGrid, RotateCcw, RotateCw, Settings } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -21,9 +21,8 @@ import { NewSessionSheetContext, type OpenNewSessionSheet } from '../context/New
 import { StandaloneAppTabContext } from '../context/StandaloneAppTabContext';
 import { useApi, type MacOSLoginSessionStatus } from '../context/ApiContext';
 import { useStatus } from '../context/StatusContext';
-import { useWorkbenchInbox } from '../context/WorkbenchInboxContext';
-import { PendingVaultRequestsContext, usePendingVaultRequestsSource } from '../context/PendingVaultRequestsContext';
-import { PendingDeviceRequestsContext, usePendingDeviceRequestsSource } from '../context/PendingDeviceRequestsContext';
+import { PendingVaultRequestsProvider } from '../context/PendingVaultRequestsProvider';
+import { PendingDeviceRequestsProvider } from '../context/PendingDeviceRequestsProvider';
 import { useInstanceAuthorization } from '../context/InstanceAuthorizationContext';
 import { useOptionalDock } from '../context/DockContext';
 import { dockIdToSession } from '../context/dockDoc';
@@ -51,8 +50,13 @@ import { WorkbenchMobileTabBar } from './WorkbenchMobileTabBar';
 import { useViewportHeightVar } from '../lib/useViewportHeightVar';
 import {
   APP_SHELL_SCROLL_ID,
+  appShellScrollElement,
   forgetMobileProjectsListUnlessPreserved,
+  holdMobileProjectsListForChatReturn,
+  isProjectsRoutePath,
   isWorkbenchTabPath,
+  readAppShellScrollTop,
+  readMobileProjectsListSnapshot,
 } from '../lib/mobileProjectsListMemory';
 import { useTopicListEnabled } from '../lib/topicList/useTopicListEnabled';
 import { isDesktopViewport, useIsDesktop } from '../lib/useIsDesktop';
@@ -87,6 +91,7 @@ import {
   LazyWorkbenchSidebar,
   prefetchRoutePages,
 } from '../routePages';
+import { NewTopicPicker, type NewTopicPickerHandle } from './workbench/topics/NewTopicPicker';
 import { WebPushReconciler } from './workbench/WebPushReconciler';
 import { NativeDeviceReporter } from './workbench/NativeDeviceReporter';
 import { appLanguageFor } from '../i18n/options';
@@ -492,12 +497,6 @@ function DesktopTakeoverSlot() {
 export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
   useNativeOuterScrollLock();
   const { t, i18n } = useTranslation();
-  // Badge only — the shell is mounted on every route and renders no feed.
-  const { totalUnread } = useWorkbenchInbox({ feed: false });
-  // The Vault requests waiting on this reader: the Inbox lists them, and its entry counts them with
-  // unread (ui/design: inbox/approvals/desktop, inbox/approvals/phone). One read for the whole shell.
-  const pendingVaultRequests = usePendingVaultRequestsSource();
-  const pendingDeviceRequests = usePendingDeviceRequestsSource();
   // The sidebar's own <aside> is hidden below md by CSS, which hides it without
   // unmounting it — so its inbox-feed and project-tree consumers would still
   // fetch on a phone. A demand gate keyed on mounting is only honest if mounting
@@ -505,6 +504,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
   const isDesktop = useIsDesktop();
   const { capabilities, provisional } = useInstanceAuthorization();
   const topicListEnabled = useTopicListEnabled();
+  const newTopicPickerRef = useRef<NewTopicPickerHandle>(null);
   const isWindowAppAllowed = useCallback(
     (appId: AppId) => isAppAllowedForCapabilities(appId, capabilities),
     [capabilities],
@@ -533,6 +533,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
     && isSettingsEntryPath(location.pathname)
     && settingsOverlayOrigin !== null;
   const surfaceLocation = settingsOverlayOpen ? settingsOverlayOrigin.location : location;
+  const errorBoundaryResetKeys = useMemo(() => [surfaceLocation.key], [surfaceLocation.key]);
   // Whether THIS document was opened as a single-app tab (⌘/Ctrl-click on an app icon,
   // §7.1m). Frozen at mount from the landing URL rather than tracked off `location`, so
   // navigating deeper inside the tab can't suddenly restore the workbench window layout
@@ -596,6 +597,14 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
   useEffect(() => {
     forgetMobileProjectsListUnlessPreserved(location.pathname);
   }, [location.pathname]);
+  // The bar's ＋ leaves the list as the list's own ＋ does: Back from the topic finds it where it was.
+  const leaveListForNewTopic = useCallback(() => {
+    if (!isProjectsRoutePath(location.pathname)) return;
+    holdMobileProjectsListForChatReturn({
+      visibleCounts: readMobileProjectsListSnapshot().visibleCounts,
+      scrollTop: readAppShellScrollTop(appShellScrollElement()),
+    });
+  }, [location.pathname]);
   // The shell is up: fetch the other routed pages in idle time, and stop when
   // it goes, so nothing it scheduled runs after it.
   useEffect(() => prefetchRoutePages(), []);
@@ -607,6 +616,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
     setNewSessionOpen(true);
   }, []);
   const [searchOpen, setSearchOpen] = useState(false);
+  const handleOpenSearch = useCallback(() => setSearchOpen(true), []);
   // The mobile Dock drawer (opened from the workbench Apps tab). Like the admin
   // sheet it closes on any route change — tapping a tile navigates + dismisses.
   const [appsDrawerOpen, setAppsDrawerOpen] = useState(false);
@@ -770,7 +780,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
   // (WorkbenchMobileTabBar). Capabilities routes to Agents and stays active
   // across the four capability pages.
   const workbenchTabs: ShellNavItem[] = [
-    { to: '/inbox', label: t('nav.inbox'), icon: Inbox, badge: totalUnread + pendingVaultRequests.requests.length + pendingDeviceRequests.requests.length },
+    { to: '/inbox', label: t('nav.inbox'), icon: Inbox },
     {
       to: '/projects',
       label: t('nav.workbench'),
@@ -781,7 +791,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
       to: capabilities.can_use_agents ? '/agents' : capabilities.can_use_skills ? '/skills' : '/vaults',
       label: t('nav.capabilities'),
       icon: LayoutGrid,
-      match: (p: string) => ['/agents', '/skills', '/harness', '/vaults'].some((x) => p.startsWith(x)),
+      match: (p: string) => ['/agents', '/balance', '/skills', '/harness', '/vaults'].some((x) => p.startsWith(x)),
     }] : []),
     // Apps (§7.1b): replaces the old 更多 route tab. Tapping toggles the Dock
     // drawer (the mobile Dock) rather than navigating; `grid-2x2` distinguishes
@@ -833,8 +843,8 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
     // fought iOS's own scroll-into-view and threw the input off-screen. iOS instead
     // pans the locked page to lift the focused composer above the keyboard.
     // Desktop: normal document flow.
-    <PendingVaultRequestsContext.Provider value={pendingVaultRequests}>
-    <PendingDeviceRequestsContext.Provider value={pendingDeviceRequests}>
+    <PendingVaultRequestsProvider>
+    <PendingDeviceRequestsProvider>
     <ShellSidebarContext.Provider value={shellDrawsSidebar}>
     <NewSessionSheetContext.Provider value={capabilities.can_chat ? openNewSessionSheet : null}>
     <WebPushReconciler />
@@ -931,7 +941,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
                 )}
               >
                 <Suspense fallback={null}>
-                  <LazyWorkbenchSidebar onOpenSearch={() => setSearchOpen(true)} />
+                  <LazyWorkbenchSidebar onOpenSearch={handleOpenSearch} />
                 </Suspense>
               </ErrorBoundary>
             </RouteSurfaceActivityBoundary>
@@ -1098,7 +1108,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
           {/* A crashing page only replaces the content area — the sidebar + chrome stay usable, and
               navigating elsewhere clears the error without a manual retry. Key on location.key (not
               just pathname) so a query-only navigation (e.g. /search?q=…) also resets. */}
-          <ErrorBoundary variant="page" resetKeys={[surfaceLocation.key]}>
+          <ErrorBoundary variant="page" resetKeys={errorBoundaryResetKeys}>
             <Outlet />
           </ErrorBoundary>
         </div>
@@ -1110,10 +1120,15 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
           barHidden={!bottomNavVisible}
           onNewSession={
             capabilities.can_chat
-              ? () => (topicListEnabled ? navigate('/topics/new') : openNewSessionSheet())
+              ? () => (topicListEnabled ? newTopicPickerRef.current?.open({ project: null }) : openNewSessionSheet())
               : undefined
           }
         />
+      )}
+
+      {/* The bar's ＋ is the list's own ＋: with whom, then the topic. */}
+      {showBottomNav && topicListEnabled && capabilities.can_chat && (
+        <NewTopicPicker ref={newTopicPickerRef} presentation="sheet" offerNewProject onLeave={leaveListForNewTopic} />
       )}
 
       {/* Mobile Dock drawer — the workbench Apps tab summons it (§7.1b). Mobile-only
@@ -1188,7 +1203,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
     </SettingsOverlayNavigationBoundary>
     </NewSessionSheetContext.Provider>
     </ShellSidebarContext.Provider>
-    </PendingDeviceRequestsContext.Provider>
-    </PendingVaultRequestsContext.Provider>
+    </PendingDeviceRequestsProvider>
+    </PendingVaultRequestsProvider>
   );
 };

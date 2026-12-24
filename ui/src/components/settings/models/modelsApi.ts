@@ -49,6 +49,7 @@ import type {
   SupplyGap,
   UsageReport,
   UsageWindowKey,
+  BalanceSummary,
   QuotaSummary,
   ResetCardKind,
   ResetCardUseResult,
@@ -191,6 +192,8 @@ export type ModelsApi = {
   getQuota(): Promise<QuotaSummary>;
   /** The same report, re-read now (the service bounds how often). */
   refreshQuota(): Promise<QuotaSummary>;
+  getBalance(): Promise<BalanceSummary>;
+  refreshBalance(): Promise<BalanceSummary>;
   /** Spends one of the account's reset cards of `kind`, only on the user's own
    *  confirmed press. `count` is the count the user saw; a different fresh count is
    *  refused (`reset_card_count_changed`, with the fresh `quota`). Never retried: a
@@ -770,6 +773,8 @@ export const modelsApi: ModelsApi = {
     call<{ usage: UsageReport }>(`/api/models/usage?window=${window}`).then((r) => r.usage),
   getQuota: () => call<{ quota: QuotaSummary }>('/api/models/quota').then((r) => r.quota),
   refreshQuota: () => call<{ quota: QuotaSummary }>('/api/models/quota/refresh', jsonInit('POST')).then((r) => r.quota),
+  getBalance: () => call<{ balance: BalanceSummary }>('/api/models/balance').then((r) => r.balance),
+  refreshBalance: () => call<{ balance: BalanceSummary }>('/api/models/balance/refresh', jsonInit('POST')).then((r) => r.balance),
   redeemResetCard: (sourceId, kind, count) => call<ResetCardUseResult>(
     `/api/models/sources/${encodeURIComponent(sourceId)}/reset-cards/use`, jsonInit('POST', { kind, count }),
   ).then((r) => ({ quota: r.quota, use: r.use })),

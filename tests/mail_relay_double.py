@@ -139,6 +139,9 @@ class Connection:
 
 
 class RelayDouble:
+    pull_cap = 64
+    poll_after_seconds = 30
+
     def __init__(self, monkeypatch):
         self.now = NOW
         self.devices = {}
@@ -323,14 +326,14 @@ class RelayDouble:
                         or left <= 120 or (row.next > self.now and left > 600)):
                     continue
                 item = dict(row.row, lease_token=uid())
-                if len(letters) >= 64 or len(json.dumps(letters + [item])) + 38 > 1_572_864:
+                if len(letters) >= self.pull_cap or len(json.dumps(letters + [item])) + 38 > 1_572_864:
                     break
                 row.row = item
                 row.lease = self.now + timedelta(seconds=120)
                 row.next = self.now + timedelta(seconds=row.delay)
                 row.delay = min(21600, row.delay * 2)
                 letters.append(item)
-            return 200, dict(letters=letters, poll_after_seconds=30)
+            return 200, dict(letters=letters, poll_after_seconds=self.poll_after_seconds)
         assert action in ("ack", "refuse") and 0 < len(body["rows"]) <= 64
         results = []
         for item in body["rows"]:

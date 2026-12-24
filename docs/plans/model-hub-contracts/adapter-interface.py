@@ -956,9 +956,9 @@ class EngineAdapter(Protocol):
         ...
 
     async def recognize_relay(self, root: str) -> str | None:
-        """Say which known relay answers at ``root`` (``sub2api``), or None for any other host.
+        """Say which known relay answers at ``root`` (``sub2api`` or ``new-api``, which includes one-api), or None for any other host.
 
-        One request without a key and without following redirects. Raise
+        At most two requests, without a key and without following redirects. Raise
         ``BalanceError`` when the host could not be asked, which is not a "no".
         """
         ...

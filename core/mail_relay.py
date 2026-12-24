@@ -24,7 +24,7 @@ _DEADLINE = 20
 _PULL_DEADLINE = 100
 _CONNECTING = threading.BoundedSemaphore(1)
 _LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
-Refusal = Literal["no_such_bot", "unreadable", "unverified_sender"]
+Refusal = Literal["refused", "unreadable"]
 
 
 class Failure(str, Enum):
@@ -294,6 +294,31 @@ def _interrupt(sock) -> None:
         pass
 
 
+def sign_in_keys(origin: str, stop: RelayStop, check: Callable[[], bool]) -> list:
+    """Public sign-in key set over the paired HTTPS transport; no device credentials."""
+    deadline = time.monotonic() + 5
+    conn, host = _connection(origin, deadline, stop)
+    try:
+        stop.on_stop(lambda sock=conn.sock: _interrupt(sock))
+        _require(check() and not stop.is_set() and time.monotonic() < deadline)
+        watchdog = threading.Timer(deadline - time.monotonic(), _interrupt, args=(conn.sock,))
+        watchdog.daemon = True
+        watchdog.start()
+        try:
+            conn.request("GET", "/oauth/jwks.json", headers={"Host": host, "Connection": "close"})
+            with conn.getresponse() as response:
+                _require(response.status == 200)
+                obj = _read(response, 65_536, deadline)
+        finally:
+            watchdog.cancel()
+    finally:
+        stop.on_stop(None)
+        conn.close()
+    keys = obj.get("keys")
+    _require(isinstance(keys, list) and all(isinstance(key, _Object) and not key.repeated for key in keys))
+    return keys
+
+
 class Relay:
     """One admitted service step. Fence again after DNS/TLS and before sending any credential."""
 
@@ -455,8 +480,8 @@ class Relay:
         for item in _batch(obj, "notes"):
             _exact(item, "id", "letter_id", "reason")
             row_id = _uuid(item["id"])
-            _require(row_id not in seen and item["reason"] in (
-                "no_such_bot", "unverified_sender", "unreadable", "expired", "key_replaced"))
+            # Collection can include pre-upgrade notes alongside current refusals.
+            _require(row_id not in seen and isinstance(item["reason"], str) and item["reason"] in mail.RELAY_NOTES)
             seen.add(row_id)
             notes.append(Note(row_id, _uuid(item["letter_id"]), item["reason"]))
         return notes

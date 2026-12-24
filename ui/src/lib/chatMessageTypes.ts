@@ -81,6 +81,18 @@ export function isConversationResetNotice(message: {
   return isNotifyMessageType(message.type) && message.metadata?.event === 'conversation_reset';
 }
 
+export function isBotProfileChangedNotice(message: {
+  type: string;
+  author?: string | null;
+  metadata?: Record<string, unknown> | null;
+}): boolean {
+  return (
+    isNotifyMessageType(message.type)
+    && message.author === 'system'
+    && message.metadata?.event === 'bot_profile_changed'
+  );
+}
+
 export function isBackendFailureNotice(
   message: TerminalAgentMessageCandidate & { source?: string | null },
 ): boolean {
@@ -118,21 +130,41 @@ export function offersContinueOnVibey(
   return isRetryableFailureNotice(message) && message.metadata?.failure_next_step === 'continue_on_vibey';
 }
 
+type FailureNoticeContentCandidate = TerminalAgentMessageCandidate & {
+  source?: string | null;
+  content?: unknown;
+};
+
+type FailureNoticeContent = {
+  quota_continuation?: { id?: unknown; state?: unknown };
+  retry_done?: unknown;
+  failure_retry?: { state?: unknown };
+};
+
 // The quota continuation a failure notice is waiting on (``content.quota_continuation``,
 // derived on the server): the Session continues by itself once the quota is back, so
 // the notice offers to cancel that instead of Retry. Absent, or in any state but
 // ``pending``, once there is none to cancel.
-export function pendingQuotaContinuationId(
-  message: TerminalAgentMessageCandidate & { source?: string | null; content?: unknown },
-): string | null {
+export function pendingQuotaContinuationId(message: FailureNoticeContentCandidate): string | null {
   if (!isBackendFailureNotice(message)) return null;
   const content = message.content;
   const continuation = content && typeof content === 'object'
-    ? (content as { quota_continuation?: { id?: unknown; state?: unknown } }).quota_continuation
+    ? (content as FailureNoticeContent).quota_continuation
     : undefined;
   return continuation?.state === 'pending' && typeof continuation.id === 'string' && continuation.id
     ? continuation.id
     : null;
+}
+
+// A failure notice whose work already finished (``content.retry_done``, derived on
+// the server): its Retry is disabled without waiting for a later user or harness
+// row. Absent or non-true leaves the ordinary transcript boundary in charge.
+export function isRetryDoneFailureNotice(message: FailureNoticeContentCandidate): boolean {
+  if (!isBackendFailureNotice(message)) return false;
+  const content = message.content;
+  return !!content
+    && typeof content === 'object'
+    && (content as FailureNoticeContent).retry_done === true;
 }
 
 // The Retry states in which the notice's continuation is admitted: it was queued,
@@ -144,13 +176,11 @@ export const ADMITTED_RETRY_STATES: readonly string[] = ['queued', 'claimed', 'a
 // notice (it resumes the transcript), so the notice can stay the last row while the
 // retried work runs. ``failure_retry.state`` is derived on the server from the
 // retry's Delivery, so it holds on reload as well as live.
-export function isRetriedFailureNotice(
-  message: TerminalAgentMessageCandidate & { source?: string | null; content?: unknown },
-): boolean {
+export function isRetriedFailureNotice(message: FailureNoticeContentCandidate): boolean {
   if (!isBackendFailureNotice(message)) return false;
   const content = message.content;
   const action = content && typeof content === 'object'
-    ? (content as { failure_retry?: { state?: unknown } }).failure_retry
+    ? (content as FailureNoticeContent).failure_retry
     : undefined;
   return typeof action?.state === 'string' && ADMITTED_RETRY_STATES.includes(action.state);
 }

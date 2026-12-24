@@ -12,13 +12,10 @@ from storage import message_deliveries as deliveries, quota_continuations as quo
 from storage.agent_session_rows import is_bot_session
 from storage.models import message_deliveries, session_turns
 from storage.quota_notices import future_reset
-from storage.state_switches import quota_auto_continue_enabled
 
 
 def candidates(conn: Connection, limit: int) -> list[str]:
     """Only live owners retain this prefix in the unique dedupe index."""
-    if not quota_auto_continue_enabled(conn):
-        return []
     c = message_deliveries.c
     # A bare state filter can make SQLite walk all queued work instead.
     return list(conn.scalars(select(c.session_id).where(
@@ -40,7 +37,7 @@ def pending_heads(conn: Connection, session_ids: Iterable[str], *, now: datetime
                   context=None) -> dict[str, dict[str, Any]]:
     """Only pass readable Sessions. Shared Bot inputs have an additional subject fence."""
     ids = list(dict.fromkeys(session_ids))
-    if not ids or not quota_auto_continue_enabled(conn):
+    if not ids:
         return {}
     now = now or datetime.now(timezone.utc)
     c, t = message_deliveries.c, session_turns.c

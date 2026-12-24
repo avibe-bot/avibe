@@ -1,8 +1,10 @@
 """Shared handler foundation for controller-owned handlers."""
 
 import asyncio
+import contextvars
 import json
 import logging
+from dataclasses import dataclass
 from functools import wraps
 
 from core.message_context import bound_bot_handle
@@ -11,6 +13,24 @@ from modules.im import MessageContext
 from vibe.i18n import t as i18n_t
 
 logger = logging.getLogger(__name__)
+_DETACHED_STOP_TASKS: set[asyncio.Task] = set()
+_ROOM_STOP_STATE: contextvars.ContextVar["_RoomStopState | None"] = contextvars.ContextVar("room_stop_state", default=None)
+
+
+@dataclass
+class _RoomStopState:
+    backend: str | None = None
+    closed: bool = False
+
+
+def _finish_detached_stop_task(task: asyncio.Task) -> None:
+    _DETACHED_STOP_TASKS.discard(task)
+    try:
+        task.result()
+    except asyncio.CancelledError:
+        return
+    except Exception:
+        logger.warning("Detached room Stop finished with error", exc_info=True)
 
 
 def agent_room_command(handler):
@@ -22,6 +42,12 @@ def agent_room_command(handler):
         return await handler(self, context, *args, **kwargs)
 
     return guarded
+
+
+def stop_failed_suggests_new(backend: object) -> bool:
+    """Return True only when the stopped work's backend is known and /new can clear it."""
+    name = backend.strip().lower() if isinstance(backend, str) else ""
+    return bool(name) and name != "codex"
 
 
 class BaseHandler:
@@ -44,6 +70,64 @@ class BaseHandler:
             logger.info("Skipping Agent command for Bot-bound IM scope on %s", context.platform)
             return True
         return False
+
+    def _room_stop_timeout(self) -> float:
+        limit = getattr(getattr(self.controller, "session_turns", None), "END_ANSWER_SECONDS", None)
+        if isinstance(limit, (int, float)):
+            return float(limit)
+        from core.session_turns import SessionTurnManager
+
+        return float(SessionTurnManager.END_ANSWER_SECONDS)
+
+    def _note_stop_backend(self, backend: object) -> None:
+        if (state := _ROOM_STOP_STATE.get()) is not None and not state.backend and isinstance(backend, str) and backend.strip():
+            state.backend = backend
+
+    async def _say_stop(self, context: MessageContext, text: str) -> None:
+        state = _ROOM_STOP_STATE.get()
+        if state is not None:
+            if state.closed:
+                return
+            state.closed = True
+        try:
+            await self._get_im_client(context).send_message(context, text)
+        except Exception:
+            if state is not None:
+                state.closed = False
+            raise
+
+    async def _say_stop_failed(self, context: MessageContext, backend: object = None) -> None:
+        await self._say_stop(context, self._t("error.stopFailed" if stop_failed_suggests_new(backend) else "error.stopFailedShort"))
+
+    def _room_stop_closed(self) -> bool:
+        state = _ROOM_STOP_STATE.get()
+        return bool(state and state.closed)
+
+    async def _run_bounded_room_stop(self, context: MessageContext, coro, *, timeout_result: bool = False) -> bool:
+        target = (context.platform_specific or {}).get("agent_session_target")
+        state = _RoomStopState(backend=str(target["agent_backend"]) if isinstance(target, dict) and target.get("agent_backend") else None)
+        ctx = contextvars.copy_context()
+        ctx.run(_ROOM_STOP_STATE.set, state)
+        task = ctx.run(asyncio.create_task, coro)
+        _DETACHED_STOP_TASKS.add(task)
+        task.add_done_callback(_finish_detached_stop_task)
+        try:
+            done, _ = await asyncio.wait({task}, timeout=self._room_stop_timeout())
+        except asyncio.CancelledError:
+            state.closed = True
+            raise
+        if done:
+            return bool(task.result())
+        logger.warning("Room Stop answer timed out (backend=%s)", state.backend)
+        if not state.closed:
+            state.closed = True
+            try:
+                await self._get_im_client(context).send_message(
+                    context, self._t("error.stopFailed" if stop_failed_suggests_new(state.backend) else "error.stopFailedShort")
+                )
+            except Exception:
+                logger.warning("Failed to send room Stop timeout notice", exc_info=True)
+        return timeout_result
 
     def _get_settings_key(self, context: MessageContext) -> str:
         return self.controller._get_settings_key(context)

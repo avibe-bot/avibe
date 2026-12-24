@@ -113,8 +113,6 @@ _RETAINED_OWNER_ROUTES = {
     ("DELETE", "/api/mcp/{name}"),
     ("GET", "/api/settings/experimental/topic-list"),
     ("PUT", "/api/settings/experimental/topic-list"),
-    ("GET", "/api/settings/experimental/revise-latest"),
-    ("PUT", "/api/settings/experimental/revise-latest"),
     ("GET", "/api/settings/experimental/session-whiteboard"),
     ("PUT", "/api/settings/experimental/session-whiteboard"),
     ("GET", "/api/settings/experimental/context-rewrite"),
@@ -202,6 +200,12 @@ _RETAINED_OWNER_ROUTES = {
     ("POST", "/api/lark/temp_ws/start"),
     ("POST", "/api/lark/temp_ws/stop"),
     ("GET", "/api/platforms/connected-accounts"),
+    ("GET", "/api/mail/mailboxes"),
+    ("GET", "/api/mail/mailboxes/suggest"),
+    ("POST", "/api/mail/mailboxes/open"),
+    ("POST", "/api/mail/mailboxes/add"),
+    ("POST", "/api/mail/mailboxes/change"),
+    ("POST", "/api/mail/mailboxes/close"),
     ("GET", "/api/topics/capability"),
     ("GET", "/api/topics"),
     ("POST", "/api/topics"),
@@ -506,12 +510,15 @@ def test_complete_registered_api_management_inventory():
     # + 2 Owner-only desktop control setting methods.
     # + 2 Owner-only browser extension setting methods.
     # + 7 direct Owner topic methods.
-    # + 2 Owner-only revise-latest setting methods.
     # + 2 Owner-only topic-list setting methods and 3 Viewer reads.
     # Combined waits list, counts, and manual fire share the Harness namespace.
     # + 2 API-key balance methods (Member, like the subscription quota read and refresh).
-    assert len(endpoints) == 506
+    # + 6 direct Owner mailbox methods.
+    # + 1 Member read of model supply for visible Bots.
+    assert len(endpoints) == 511
     assert ("GET", "/api/bots/{handle}/card") in endpoints
+    assert ("GET", "/api/models/bots") in endpoints
+    assert http_authorization_policy("GET", "/api/models/bots").minimum_role == "member"
     for method, path in (("GET", "/api/harness/waits"), ("GET", "/api/harness/waits/counts"),
                          ("POST", "/api/harness/tasks/{task_id}/run"),
                          ("GET", "/api/models/balance"), ("POST", "/api/models/balance/refresh")):
