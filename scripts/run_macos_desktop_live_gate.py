@@ -1,4 +1,4 @@
-"""Hosted macOS signed-Desktop standing gate: relaunches (`a`) and self-update (`b`).
+"""Hosted macOS signed-Desktop standing gate: relaunches (`a`), self-update (`b`), and rollback (`c`).
 
 Runs only on GitHub-hosted `macos-26` (`workflow_dispatch` from `master`) with
 `permissions: contents: read` and zero secrets. DMG URLs are derived canonically
@@ -7,9 +7,11 @@ from `previous_tag` / `target_tag`; checksums come from each release's signed
 """
 from __future__ import annotations
 
-import argparse, json, os, platform, plistlib, re, shutil, sqlite3, subprocess, sys, time
+import argparse, json, os, platform, plistlib, re, shutil, sqlite3, subprocess, sys, threading, time
+from contextlib import closing
 from dataclasses import dataclass
 from http.client import HTTPConnection, HTTPException
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +28,11 @@ from scripts import smoke_published_intel_desktop as intel_smoke  # noqa: E402
 PORT = base.PORT
 UPDATE_STATUS_REL = case_d.APP_SUPPORT_REL / "update-status.json"
 UPDATE_CHANNEL_REL = case_d.APP_SUPPORT_REL / "update-channel.json"
+UPDATE_ROLLBACK_REL = case_d.APP_SUPPORT_REL / "update-rollback.json"
+UPDATE_SKIPPED_REL = case_d.APP_SUPPORT_REL / "update-skipped.json"
+BOOTSTRAP_LOG_REL = case_d.APP_SUPPORT_REL / "bootstrap.log"
+RUNTIME_TREES_REL = case_d.APP_SUPPORT_REL / "runtime" / "trees.noindex"
+ROLLBACK_BACKUP_NAME = ".avibe-rollback-previous.app"
 SENTINEL_FILE_REL = Path("state/macgate-sentinel.json")
 _COMP = r"(?:0|[1-9][0-9]{0,3})"
 STABLE_TAG_RE = re.compile(rf"\Av({_COMP}\.{_COMP}\.{_COMP})\Z")
@@ -401,6 +408,161 @@ def run_relaunch(target_tag: str, case_root: Path, dl_dir: Path, *, token: str |
         _cleanup_case(case_root, home, [bundle["manifest"]], desktop_env, owned_pids)
 
 
+def _bundle_short_version(app_dest: Path) -> str | None:
+    plist = app_dest / "Contents/Info.plist"
+    if not plist.is_file():
+        return None
+    try:
+        val = plistlib.loads(plist.read_bytes()).get("CFBundleShortVersionString")
+        return str(val) if isinstance(val, str) else None
+    except Exception:
+        return None
+
+
+def _rollback_leftovers(app_dest: Path, home: Path) -> dict[str, Any]:
+    parent = app_dest.parent
+    backup = parent / ROLLBACK_BACKUP_NAME
+    staging = sorted(p.name for p in parent.iterdir() if p.name.startswith(".avibe-update-")) if parent.is_dir() else []
+    rec_path = home / UPDATE_ROLLBACK_REL
+    return {
+        "backup_exists": backup.exists() or backup.is_symlink(),
+        "staging_dirs": staging,
+        "record_exists": rec_path.exists() or rec_path.is_symlink(),
+        "record": _read_json(rec_path) if rec_path.is_file() else None,
+    }
+
+
+def assert_rollback_cleanup(app_dest: Path, home: Path, *, expect_rolled_back: bool, timeout: float = 20.0) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    snap: dict[str, Any] = {}
+    while True:
+        snap = _rollback_leftovers(app_dest, home)
+        rec_ok = (
+            (isinstance(snap["record"], dict) and snap["record"].get("state") == "rolled_back")
+            if expect_rolled_back
+            else (not snap["record_exists"])
+        )
+        if not snap["backup_exists"] and not snap["staging_dirs"] and rec_ok:
+            return snap
+        if time.monotonic() >= deadline:
+            raise GateError("rollback_leftovers_not_cleaned", "product_failure", snap)
+        time.sleep(0.5)
+
+
+def plant_runtime_tree_obstacle(home: Path, target_runtime_version: str) -> Path:
+    if not target_runtime_version or "/" in target_runtime_version or "\\" in target_runtime_version or target_runtime_version in {".", ".."}:
+        raise GateError("invalid_runtime_version_obstacle", "input_error", {"runtime_version": target_runtime_version})
+    trees_dir = home / RUNTIME_TREES_REL
+    trees_dir.mkdir(parents=True, exist_ok=True)
+    obstacle = trees_dir / target_runtime_version
+    if obstacle.exists() or obstacle.is_symlink():
+        raise GateError("runtime_tree_obstacle_already_exists", "product_failure", {"path": str(obstacle)})
+    obstacle.write_bytes(b"")
+    return obstacle
+
+
+def stamp_incompatible_database(avibe_home: Path, *, epoch_bump: int = 10, revision: str = "20990101_0002") -> str:
+    db = avibe_home / "state/vibe.sqlite"
+    if not db.is_file():
+        raise GateError("sqlite_db_missing_for_stamp", "product_failure", {"path": str(db)})
+    with closing(sqlite3.connect(db)) as conn:
+        row = conn.execute("SELECT value_json FROM state_meta WHERE key = 'compatibility_epoch'").fetchone()
+        if not row:
+            raise GateError("compatibility_epoch_missing", "product_failure")
+        current_epoch = int(json.loads(str(row[0])))
+        cur_alembic = conn.execute("UPDATE alembic_version SET version_num = ?", (revision,))
+        cur_epoch = conn.execute(
+            "UPDATE state_meta SET value_json = ? WHERE key = 'compatibility_epoch'",
+            (str(current_epoch + epoch_bump),),
+        )
+        if cur_alembic.rowcount < 1 or cur_epoch.rowcount != 1:
+            raise GateError("incompatible_db_stamp_failed", "product_failure", {"alembic": cur_alembic.rowcount, "epoch": cur_epoch.rowcount})
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    return base.sha256_file(db)
+
+
+def set_config_setup_port(avibe_home: Path, port: int) -> None:
+    cfg_path = avibe_home / "config/config.json"
+    cfg = _read_json(cfg_path)
+    if not isinstance(cfg, dict) or not cfg:
+        raise GateError("config_missing_for_port_override", "product_failure", {"path": str(cfg_path)})
+    ui = cfg.get("ui") if isinstance(cfg.get("ui"), dict) else {}
+    ui["setup_port"] = int(port)
+    cfg["ui"] = ui
+    tmp = cfg_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, cfg_path)
+
+
+def bootstrap_log_has_rollback_decision(home: Path, decision: str) -> bool:
+    log_path = home / BOOTSTRAP_LOG_REL
+    if not log_path.is_file():
+        return False
+    marker = f'decision="{decision}"'
+    try:
+        return any(" update.rollback " in line and marker in line for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines())
+    except OSError:
+        return False
+
+
+class _DummyNonAvibeServer:
+    def __init__(self) -> None:
+        class _Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                body = b"not-avibe\n"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self.port = int(self._server.server_address[1])
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+
+    def __enter__(self) -> _DummyNonAvibeServer:
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=5.0)
+
+
+def _trigger_self_update_install(
+    prev_spec: ReleaseSpec,
+    target_spec: ReleaseSpec,
+    check_action: str,
+    app_pid: int,
+    status_path: Path,
+    channel_path: Path,
+) -> dict[str, str]:
+    exact_ver = {f"v{prev_spec.package_version}".lower(), prev_spec.package_version.lower(), f"v{prev_spec.desktop_version}".lower(), prev_spec.desktop_version.lower()}
+    open_m = _click_ax(app_pid, "open_updates_popover", lambda n: n.in_web_area and n.role in {"AXPopUpButton", "AXButton"} and any(_norm(lbl) in exact_ver for lbl in n.labels), verify_after=lambda nodes: any(k in rc8._web_area_joined(nodes) for k in ("version & updates", "get pre-release updates", "check for updates")))
+    if check_action == "prerelease_opt_in":
+        check_m = _click_ax(app_pid, "toggle_prereleases", lambda n: n.in_web_area and n.role in {"AXCheckBox", "AXButton", "AXSwitch"} and any("get pre-release updates" in _norm(lbl) for lbl in n.labels), verify_after=lambda _: _read_json(channel_path) == "test")
+    else:
+        check_m = _click_ax(app_pid, "click_check_for_updates", lambda n: n.in_web_area and n.role == "AXButton" and any("check for updates" in _norm(lbl) for lbl in n.labels))
+    is_update_btn = lambda n: n.in_web_area and n.role == "AXButton" and n.center is not None and any(_norm(lbl) in {"update", "update this app"} for lbl in n.labels)  # noqa: E731
+    offer_deadline = time.monotonic() + 90.0
+    while time.monotonic() < offer_deadline:
+        st = _read_json(status_path)
+        if isinstance(st, dict) and st.get("phase") == "error":
+            raise GateError("updater_check_error", "product_failure")
+        if isinstance(st, dict) and st.get("phase") == "available" and st.get("latest") == target_spec.desktop_version and any(is_update_btn(n) for n in ax_helper.walk_app_ax_tree(app_pid)):
+            break
+        time.sleep(1.5)
+    else:
+        raise GateError("updater_offer_not_discovered", "product_failure")
+    install_m = _click_ax(app_pid, "click_update_install", is_update_btn)
+    return {"open": open_m, "check": check_m, "install": install_m}
+
+
 def run_self_update(previous_tag: str, target_tag: str, case_root: Path, dl_dir: Path, *, token: str | None) -> dict[str, Any]:
     plan = plan_self_update(previous_tag, target_tag)
     prev_spec, target_spec = plan["previous"], plan["target"]
@@ -413,30 +575,13 @@ def run_self_update(previous_tag: str, target_tag: str, case_root: Path, dl_dir:
         ps_before = evaluate_single_runtime(_ps_case(case_root), orig["slot_prefix"], proc.pid)
         owned_pids.update((ps_before["app"], ps_before["service"], ps_before["ui"]))
         sentinel = _create_sentinel(avibe_home, prev_spec.tag)
-        exact_ver = {f"v{prev_spec.package_version}".lower(), prev_spec.package_version.lower(), f"v{prev_spec.desktop_version}".lower(), prev_spec.desktop_version.lower()}
-        open_m = _click_ax(ps_before["app"], "open_updates_popover", lambda n: n.in_web_area and n.role in {"AXPopUpButton", "AXButton"} and any(_norm(lbl) in exact_ver for lbl in n.labels), verify_after=lambda nodes: any(k in rc8._web_area_joined(nodes) for k in ("version & updates", "get pre-release updates", "check for updates")))
-        if plan["check_action"] == "prerelease_opt_in":
-            check_m = _click_ax(ps_before["app"], "toggle_prereleases", lambda n: n.in_web_area and n.role in {"AXCheckBox", "AXButton", "AXSwitch"} and any("get pre-release updates" in _norm(lbl) for lbl in n.labels), verify_after=lambda _: _read_json(channel_path) == "test")
-        else:
-            check_m = _click_ax(ps_before["app"], "click_check_for_updates", lambda n: n.in_web_area and n.role == "AXButton" and any("check for updates" in _norm(lbl) for lbl in n.labels))
-        is_update_btn = lambda n: n.in_web_area and n.role == "AXButton" and n.center is not None and any(_norm(lbl) in {"update", "update this app"} for lbl in n.labels)  # noqa: E731
-        offer_deadline = time.monotonic() + 90.0
-        while time.monotonic() < offer_deadline:
-            st = _read_json(status_path)
-            if isinstance(st, dict) and st.get("phase") == "error":
-                raise GateError("updater_check_error", "product_failure")
-            if isinstance(st, dict) and st.get("phase") == "available" and st.get("latest") == target_spec.desktop_version and any(is_update_btn(n) for n in ax_helper.walk_app_ax_tree(ps_before["app"])):
-                break
-            time.sleep(1.5)
-        else:
-            raise GateError("updater_offer_not_discovered", "product_failure")
-        install_m = _click_ax(ps_before["app"], "click_update_install", is_update_btn)
+        click_methods = _trigger_self_update_install(prev_spec, target_spec, plan["check_action"], ps_before["app"], status_path, channel_path)
         deadline, new_pid = time.monotonic() + 360.0, None
         while time.monotonic() < deadline:
             st = _read_json(status_path)
             if isinstance(st, dict) and st.get("phase") == "error":
                 raise GateError("updater_install_error", "product_failure")
-            plist_ok = (app_dest / "Contents/Info.plist").is_file() and plistlib.loads((app_dest / "Contents/Info.plist").read_bytes()).get("CFBundleShortVersionString") == target_spec.desktop_version
+            plist_ok = _bundle_short_version(app_dest) == target_spec.desktop_version
             apps = [r["pid"] for r in _ps_case(case_root) if r["role"] == "desktop_app" and r["pid"] != ps_before["app"]]
             if apps:
                 new_pid = apps[0]
@@ -460,21 +605,262 @@ def run_self_update(previous_tag: str, target_tag: str, case_root: Path, dl_dir:
             raise GateError("old_processes_still_alive_after_self_update", "product_failure")
         if sum(1 for n in rc8._wait_for_workbench_ax(new_pid, timeout=45.0) if n.in_web_area) < rc8.MIN_WORKBENCH_WEB_NODES:
             raise GateError("updated_workbench_not_hydrated", "product_failure")
+        cleanup_snap = assert_rollback_cleanup(app_dest, home, expect_rolled_back=False)
         sentinel_ok = _verify_sentinel(avibe_home, sentinel)
         _kill_quiet(new_pid, 15)
         time.sleep(1.5)
         intel_smoke.stop_bundled_runtime(home, ref["manifest"], desktop_env)
         _wait_zero_case_processes(case_root)
-        return {"case": "b_self_update", "previous_tag": prev_spec.tag, "target_tag": target_spec.tag, "check_action": plan["check_action"], "previous_dmg_sha256": orig["dmg_sha256"], "target_dmg_sha256": ref["dmg_sha256"], "updated_binary_sha256": updated_sha, "runtime_id": ref["runtime_id"], "old_pids_all_gone": True, "sentinel_preserved": sentinel_ok, "click_methods": {"open": open_m, "check": check_m, "install": install_m}, "new_runtime_slots": ps_after["slots"]}
+        return {"case": "b_self_update", "previous_tag": prev_spec.tag, "target_tag": target_spec.tag, "check_action": plan["check_action"], "previous_dmg_sha256": orig["dmg_sha256"], "target_dmg_sha256": ref["dmg_sha256"], "updated_binary_sha256": updated_sha, "runtime_id": ref["runtime_id"], "old_pids_all_gone": True, "rollback_cleanup": cleanup_snap, "sentinel_preserved": sentinel_ok, "click_methods": click_methods, "new_runtime_slots": ps_after["slots"]}
     finally:
         _cleanup_case(case_root, home, [ref["manifest"], orig["manifest"]], desktop_env, owned_pids)
+
+
+def _run_rollback_way_back_row(
+    row_name: str,
+    plan: dict[str, Any],
+    ref: dict[str, Any],
+    sub_root: Path,
+    dl_dir: Path,
+    *,
+    token: str | None,
+    kill_target_service: bool,
+) -> dict[str, Any]:
+    prev_spec, target_spec = plan["previous"], plan["target"]
+    home, avibe_home, desktop_env = _prepare_env(sub_root)
+    orig = _extract_signed_app(prev_spec, dl_dir, sub_root / "Applications", token=token)
+    app_dest, status_path, channel_path, owned_pids = orig["app"], home / UPDATE_STATUS_REL, home / UPDATE_CHANNEL_REL, set()
+    killed_target_services: set[int] = set()
+    try:
+        proc = _launch_and_hydrate(orig, desktop_env, sub_root, owned_pids, f"_{row_name}_pre")
+        ps_before = evaluate_single_runtime(_ps_case(sub_root), orig["slot_prefix"], proc.pid)
+        owned_pids.update((ps_before["app"], ps_before["service"], ps_before["ui"]))
+        sentinel = _create_sentinel(avibe_home, f"{prev_spec.tag}-{row_name}")
+        obstacle_path: str | None = None
+        if not kill_target_service:
+            obstacle_path = str(plant_runtime_tree_obstacle(home, str(ref["manifest"]["runtime_version"])))
+        click_methods = _trigger_self_update_install(prev_spec, target_spec, plan["check_action"], ps_before["app"], status_path, channel_path)
+        deadline, restored_pid, saw_target_bundle = time.monotonic() + 360.0, None, False
+        while time.monotonic() < deadline:
+            rows = _ps_case(sub_root)
+            for row in rows:
+                if row["role"] in {"desktop_app", "runtime_service", "runtime_ui"}:
+                    owned_pids.add(row["pid"])
+                if kill_target_service and row["role"] == "runtime_service" and (row["runtime_slot"] or "").startswith(ref["slot_prefix"]) and row["pid"] not in killed_target_services:
+                    killed_target_services.add(row["pid"])
+                    _kill_quiet(row["pid"], 9)
+            ver_now = _bundle_short_version(app_dest)
+            if ver_now == target_spec.desktop_version:
+                saw_target_bundle = True
+            rec = _read_json(home / UPDATE_ROLLBACK_REL)
+            apps = [r["pid"] for r in rows if r["role"] == "desktop_app" and r["pid"] != ps_before["app"]]
+            if (
+                isinstance(rec, dict)
+                and rec.get("state") == "rolled_back"
+                and rec.get("from_version") == prev_spec.desktop_version
+                and rec.get("to_version") == target_spec.desktop_version
+                and rec.get("failed_starts") == 1
+                and ver_now == prev_spec.desktop_version
+                and (not _is_pid_running(ps_before["app"], proc))
+                and len(apps) == 1
+            ):
+                code, ready = rc8._probe_ready_status(timeout=2.0)
+                ver = intel_smoke.local_json("/api/version")
+                if code == 200 and ready.get("ready") is True and ready.get("desktop_runtime_id") == orig["runtime_id"] and intel_smoke.local_json("/health").get("status") == "ok" and ver.get("managed_by") == "desktop" and ver.get("current") == prev_spec.package_version:
+                    restored_pid = apps[0]
+                    break
+            time.sleep(0.15 if kill_target_service else 1.5)
+        else:
+            raise GateError(f"{row_name}_did_not_roll_back", "product_failure", {"bundle_version": _bundle_short_version(app_dest), "record": _read_json(home / UPDATE_ROLLBACK_REL), "killed_target_services": sorted(killed_target_services), "processes": _ps_case(sub_root)})
+        if not saw_target_bundle:
+            raise GateError(f"{row_name}_target_bundle_never_observed", "product_failure")
+        if kill_target_service and len(killed_target_services) < 2:
+            raise GateError(f"{row_name}_expected_two_launched_target_services", "product_failure", {"killed_target_services": sorted(killed_target_services)})
+        intel_smoke.command("/usr/bin/codesign", "--verify", "--deep", "--strict", str(app_dest), timeout=90)
+        restored_sha = base.sha256_file(app_dest / "Contents/MacOS/avibe-desktop")
+        if restored_sha != orig["binary_sha256"]:
+            raise GateError(f"{row_name}_restored_binary_sha256_mismatch", "product_failure")
+        if _read_json(home / UPDATE_SKIPPED_REL) != target_spec.desktop_version:
+            raise GateError(f"{row_name}_target_not_skipped", "product_failure", {"skipped": _read_json(home / UPDATE_SKIPPED_REL)})
+        if not bootstrap_log_has_rollback_decision(home, "RolledBack"):
+            raise GateError(f"{row_name}_missing_rollback_log_entry", "product_failure")
+        cleanup_snap = assert_rollback_cleanup(app_dest, home, expect_rolled_back=True)
+        ps_after = evaluate_single_runtime(_ps_case(sub_root), orig["slot_prefix"], restored_pid)
+        owned_pids.update((ps_after["app"], ps_after["service"], ps_after["ui"]))
+        if sum(1 for n in rc8._wait_for_workbench_ax(restored_pid, timeout=45.0) if n.in_web_area) < rc8.MIN_WORKBENCH_WEB_NODES:
+            raise GateError(f"{row_name}_workbench_not_hydrated", "product_failure")
+        sentinel_ok = _verify_sentinel(avibe_home, sentinel)
+        return {
+            "row": row_name,
+            "saw_target_bundle": saw_target_bundle,
+            "obstacle_path": obstacle_path,
+            "killed_target_service_count": len(killed_target_services),
+            "restored_binary_sha256": restored_sha,
+            "skipped_version": target_spec.desktop_version,
+            "rollback_record": cleanup_snap["record"],
+            "backup_deleted": not cleanup_snap["backup_exists"],
+            "sentinel_preserved": sentinel_ok,
+            "click_methods": click_methods,
+            "runtime_slots": ps_after["slots"],
+        }
+    finally:
+        owned_pids.update(r["pid"] for r in _ps_case(sub_root) if r["role"] in {"desktop_app", "runtime_service", "runtime_ui"})
+        _cleanup_case(sub_root, home, [ref["manifest"], orig["manifest"]], desktop_env, owned_pids)
+        _wait_zero_case_processes(sub_root, f"{row_name}_cleanup")
+        _wait_step(lambda: not intel_smoke.occupied(), 20, f"{row_name}_port_release", sub_root)
+
+
+def _run_rollback_refused_db_row(
+    plan: dict[str, Any],
+    ref: dict[str, Any],
+    sub_root: Path,
+    dl_dir: Path,
+    *,
+    token: str | None,
+) -> dict[str, Any]:
+    prev_spec, target_spec = plan["previous"], plan["target"]
+    home, avibe_home, desktop_env = _prepare_env(sub_root)
+    orig = _extract_signed_app(prev_spec, dl_dir, sub_root / "Applications", token=token)
+    app_dest, status_path, channel_path, owned_pids = orig["app"], home / UPDATE_STATUS_REL, home / UPDATE_CHANNEL_REL, set()
+    try:
+        proc = _launch_and_hydrate(orig, desktop_env, sub_root, owned_pids, "_refused_db_pre")
+        ps_before = evaluate_single_runtime(_ps_case(sub_root), orig["slot_prefix"], proc.pid)
+        owned_pids.update((ps_before["app"], ps_before["service"], ps_before["ui"]))
+        _create_sentinel(avibe_home, f"{prev_spec.tag}-refused-db")
+        obstacle_path = str(plant_runtime_tree_obstacle(home, str(ref["manifest"]["runtime_version"])))
+        click_methods = _trigger_self_update_install(prev_spec, target_spec, plan["check_action"], ps_before["app"], status_path, channel_path)
+        wait_fail1 = time.monotonic() + 240.0
+        while time.monotonic() < wait_fail1:
+            for row in _ps_case(sub_root):
+                if row["role"] in {"desktop_app", "runtime_service", "runtime_ui"}:
+                    owned_pids.add(row["pid"])
+            rec = _read_json(home / UPDATE_ROLLBACK_REL)
+            if isinstance(rec, dict) and rec.get("state") == "pending_verification" and rec.get("failed_starts") == 1 and _bundle_short_version(app_dest) == target_spec.desktop_version and not _is_pid_running(ps_before["app"], proc):
+                break
+            time.sleep(0.5)
+        else:
+            raise GateError("refused_db_first_failure_not_observed", "product_failure", {"record": _read_json(home / UPDATE_ROLLBACK_REL), "bundle_version": _bundle_short_version(app_dest)})
+        intel_smoke.stop_bundled_runtime(home, orig["manifest"], desktop_env)
+        _wait_step(lambda: not base.pid_alive(ps_before["service"]), 15, "refused_db_stop_orig_service", sub_root)
+        db_sha_before = stamp_incompatible_database(avibe_home)
+        wait_refuse = time.monotonic() + 180.0
+        while time.monotonic() < wait_refuse:
+            for row in _ps_case(sub_root):
+                if row["role"] in {"desktop_app", "runtime_service", "runtime_ui"}:
+                    owned_pids.add(row["pid"])
+            rec = _read_json(home / UPDATE_ROLLBACK_REL)
+            if isinstance(rec, dict) and rec.get("state") == "refused_database_incompatible":
+                break
+            time.sleep(1.0)
+        else:
+            raise GateError("refused_db_state_not_recorded", "product_failure", {"record": _read_json(home / UPDATE_ROLLBACK_REL), "bundle_version": _bundle_short_version(app_dest)})
+        if _bundle_short_version(app_dest) != target_spec.desktop_version or base.sha256_file(app_dest / "Contents/MacOS/avibe-desktop") != ref["binary_sha256"]:
+            raise GateError("refused_db_unexpectedly_swapped_bundle", "product_failure")
+        if not (app_dest.parent / ROLLBACK_BACKUP_NAME).exists():
+            raise GateError("refused_db_backup_unexpectedly_deleted", "product_failure")
+        if _read_json(home / UPDATE_SKIPPED_REL) == target_spec.desktop_version:
+            raise GateError("refused_db_unexpectedly_skipped_target", "product_failure")
+        if not bootstrap_log_has_rollback_decision(home, "RefusedDatabaseIncompatible"):
+            raise GateError("refused_db_missing_log_entry", "product_failure")
+        db_sha_after = base.sha256_file(avibe_home / "state/vibe.sqlite")
+        if db_sha_after != db_sha_before:
+            raise GateError("refused_db_modified_sqlite_during_read_only_check", "product_failure")
+        return {
+            "row": "refused_database_incompatible",
+            "obstacle_path": obstacle_path,
+            "rollback_record": _read_json(home / UPDATE_ROLLBACK_REL),
+            "stayed_on_target_version": target_spec.desktop_version,
+            "db_unchanged_sha256": db_sha_after,
+            "target_not_skipped": True,
+            "click_methods": click_methods,
+        }
+    finally:
+        owned_pids.update(r["pid"] for r in _ps_case(sub_root) if r["role"] in {"desktop_app", "runtime_service", "runtime_ui"})
+        _cleanup_case(sub_root, home, [ref["manifest"], orig["manifest"]], desktop_env, owned_pids)
+        _wait_zero_case_processes(sub_root, "refused_db_cleanup")
+        _wait_step(lambda: not intel_smoke.occupied(), 20, "refused_db_port_release", sub_root)
+
+
+def _run_rollback_refused_occupied_row(
+    plan: dict[str, Any],
+    ref: dict[str, Any],
+    sub_root: Path,
+    dl_dir: Path,
+    *,
+    token: str | None,
+) -> dict[str, Any]:
+    prev_spec, target_spec = plan["previous"], plan["target"]
+    home, avibe_home, desktop_env = _prepare_env(sub_root)
+    orig = _extract_signed_app(prev_spec, dl_dir, sub_root / "Applications", token=token)
+    app_dest, status_path, channel_path, owned_pids = orig["app"], home / UPDATE_STATUS_REL, home / UPDATE_CHANNEL_REL, set()
+    try:
+        proc = _launch_and_hydrate(orig, desktop_env, sub_root, owned_pids, "_refused_occ_pre")
+        ps_before = evaluate_single_runtime(_ps_case(sub_root), orig["slot_prefix"], proc.pid)
+        owned_pids.update((ps_before["app"], ps_before["service"], ps_before["ui"]))
+        _create_sentinel(avibe_home, f"{prev_spec.tag}-refused-occ")
+        with _DummyNonAvibeServer() as dummy:
+            set_config_setup_port(avibe_home, dummy.port)
+            click_methods = _trigger_self_update_install(prev_spec, target_spec, plan["check_action"], ps_before["app"], status_path, channel_path)
+            deadline = time.monotonic() + 300.0
+            while time.monotonic() < deadline:
+                for row in _ps_case(sub_root):
+                    if row["role"] in {"desktop_app", "runtime_service", "runtime_ui"}:
+                        owned_pids.add(row["pid"])
+                if bootstrap_log_has_rollback_decision(home, "RefusedOccupied"):
+                    break
+                time.sleep(1.5)
+            else:
+                raise GateError("refused_occupied_decision_not_logged", "product_failure", {"record": _read_json(home / UPDATE_ROLLBACK_REL), "bundle_version": _bundle_short_version(app_dest), "processes": _ps_case(sub_root)})
+            if _bundle_short_version(app_dest) != target_spec.desktop_version or base.sha256_file(app_dest / "Contents/MacOS/avibe-desktop") != ref["binary_sha256"]:
+                raise GateError("refused_occupied_unexpectedly_swapped_bundle", "product_failure")
+            rec = _read_json(home / UPDATE_ROLLBACK_REL)
+            if not isinstance(rec, dict) or rec.get("state") != "pending_verification" or rec.get("failed_starts") != 1:
+                raise GateError("refused_occupied_unexpected_record", "product_failure", {"record": rec})
+            if not (app_dest.parent / ROLLBACK_BACKUP_NAME).exists():
+                raise GateError("refused_occupied_backup_unexpectedly_deleted", "product_failure")
+            if _read_json(home / UPDATE_SKIPPED_REL) == target_spec.desktop_version:
+                raise GateError("refused_occupied_unexpectedly_skipped_target", "product_failure")
+            return {
+                "row": "refused_port_occupied",
+                "occupied_port": dummy.port,
+                "rollback_record": rec,
+                "stayed_on_target_version": target_spec.desktop_version,
+                "logged_refused_occupied": True,
+                "target_not_skipped": True,
+                "click_methods": click_methods,
+            }
+    finally:
+        owned_pids.update(r["pid"] for r in _ps_case(sub_root) if r["role"] in {"desktop_app", "runtime_service", "runtime_ui"})
+        _cleanup_case(sub_root, home, [ref["manifest"], orig["manifest"]], desktop_env, owned_pids)
+        _wait_zero_case_processes(sub_root, "refused_occ_cleanup")
+        _wait_step(lambda: not intel_smoke.occupied(), 20, "refused_occ_port_release", sub_root)
+
+
+def run_rollback(previous_tag: str, target_tag: str, case_root: Path, dl_dir: Path, *, token: str | None) -> dict[str, Any]:
+    plan = plan_self_update(previous_tag, target_tag)
+    prev_spec, target_spec = plan["previous"], plan["target"]
+    ref = _extract_signed_app(target_spec, dl_dir, case_root / "ref-target", token=token)
+    rows = {
+        "way_back_complete": _run_rollback_way_back_row("way_back_complete", plan, ref, case_root / "row-way-back", dl_dir, token=token, kill_target_service=False),
+        "way_back_launched_service_stopped": _run_rollback_way_back_row("way_back_launched_service_stopped", plan, ref, case_root / "row-launched-stop", dl_dir, token=token, kill_target_service=True),
+        "refused_database_incompatible": _run_rollback_refused_db_row(plan, ref, case_root / "row-refused-db", dl_dir, token=token),
+        "refused_port_occupied": _run_rollback_refused_occupied_row(plan, ref, case_root / "row-refused-occupied", dl_dir, token=token),
+    }
+    return {
+        "case": "c_rollback",
+        "previous_tag": prev_spec.tag,
+        "target_tag": target_spec.tag,
+        "check_action": plan["check_action"],
+        "target_dmg_sha256": ref["dmg_sha256"],
+        "rows": rows,
+    }
 
 
 def main() -> int:
     gh_tok, gh_tok2 = os.environ.pop("GITHUB_TOKEN", None), os.environ.pop("GH_TOKEN", None)
     token = gh_tok or gh_tok2
     parser = argparse.ArgumentParser(description="Hosted macOS signed-Desktop standing gate")
-    parser.add_argument("--case", required=True, choices=["relaunch", "self_update"])
+    parser.add_argument("--case", required=True, choices=["relaunch", "self_update", "rollback"])
     parser.add_argument("--evidence-dir", required=True)
     args = parser.parse_args()
     if any(os.environ.get(k) != v for k, v in (("GITHUB_ACTIONS", "true"), ("RUNNER_ENVIRONMENT", "github-hosted"), ("GITHUB_REPOSITORY", intel_smoke.REPO), ("GITHUB_EVENT_NAME", "workflow_dispatch"), ("GITHUB_REF", "refs/heads/master"))) or platform.system() != "Darwin" or platform.machine() != "arm64":
@@ -488,7 +874,13 @@ def main() -> int:
     verdict: dict[str, Any] = {"schema_version": 1, "case": args.case, "run_id": os.environ.get("GITHUB_RUN_ID"), "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT"), "status": "fail", "classification": None, "error_code": None, "error_detail": None, "result": None}
     try:
         target_tag = os.environ.get("MACOS_GATE_TARGET_TAG", "").strip()
-        verdict["result"] = run_relaunch(target_tag, case_root, dl_dir, token=token) if args.case == "relaunch" else run_self_update(os.environ.get("MACOS_GATE_PREVIOUS_TAG", "").strip(), target_tag, case_root, dl_dir, token=token)
+        previous_tag = os.environ.get("MACOS_GATE_PREVIOUS_TAG", "").strip()
+        if args.case == "relaunch":
+            verdict["result"] = run_relaunch(target_tag, case_root, dl_dir, token=token)
+        elif args.case == "self_update":
+            verdict["result"] = run_self_update(previous_tag, target_tag, case_root, dl_dir, token=token)
+        else:
+            verdict["result"] = run_rollback(previous_tag, target_tag, case_root, dl_dir, token=token)
         verdict["status"], rc = "pass", 0
     except GateError as err:
         verdict["classification"], verdict["error_code"], verdict["error_detail"] = err.classification, err.code, err.detail
