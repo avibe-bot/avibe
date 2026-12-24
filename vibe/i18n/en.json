@@ -778,6 +778,7 @@
     "cwdChangeFailed": "Failed to open directory change dialog. Please try again.",
     "resumeFailed": "Failed to open resume dialog. Please try again.",
     "stopFailed": "Couldn't confirm that it stopped; it may still be working. Send /new to start a new conversation.",
+    "stopFailedShort": "Couldn't confirm that it stopped; it may still be working.",
     "cwdSetFailed": "Error setting working directory: {error}",
     "cwdCreateFailed": "Cannot create directory: {error}",
     "cwdNotDirectory": "Path exists but is not a directory: `{path}`",

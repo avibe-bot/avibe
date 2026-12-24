@@ -778,6 +778,7 @@
     "cwdChangeFailed": "无法打开目录更改对话框。请重试。",
     "resumeFailed": "无法打开恢复对话框。请重试。",
     "stopFailed": "没能确认它已停下，可能还在做。发 /new 可以重新开始一段对话。",
+    "stopFailedShort": "没能确认它已停下，可能还在做。",
     "cwdSetFailed": "设置工作目录时出错：{error}",
     "cwdCreateFailed": "无法创建目录：{error}",
     "cwdNotDirectory": "路径存在但不是目录：`{path}`",

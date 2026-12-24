@@ -41,7 +41,7 @@ from modules.agents.catalog import AGENT_BACKENDS, NATIVE_CLI_BACKENDS, display_
 from modules.im import MessageContext
 from modules.im.base import FileAttachment
 
-from .base import BaseHandler
+from .base import BaseHandler, stop_failed_suggests_new
 
 logger = logging.getLogger(__name__)
 
@@ -1990,16 +1990,21 @@ class MessageHandler(BaseHandler):
                     )
                     session_id = str((existing or {}).get("id") or "").strip()
             if session_id and callable(cancel):
-                result = await cancel(session_id, person_stop=True)
+                result = await cancel(session_id, person_stop=True, wait_for_interrupt=True)
                 handled = bool(isinstance(result, dict) and result.get("ok"))
                 if handled:
                     if result.get("joined_existing_interrupt") is True:
                         logger.warning("Inline Stop joined an unconfirmed interrupt for session=%s", session_id)
                         if not (context.platform_specific or {}).get("suppress_stop_no_active_notice"):
+                            backend = result.get("backend")
                             try:
                                 await self._get_im_client(context).send_message(
                                     context,
-                                    self._t("error.stopFailed"),
+                                    self._t(
+                                        "error.stopFailed"
+                                        if stop_failed_suggests_new(backend)
+                                        else "error.stopFailedShort"
+                                    ),
                                 )
                             except Exception:
                                 logger.warning("Failed to send inline joined-interrupt stop notice", exc_info=True)
@@ -2024,16 +2029,22 @@ class MessageHandler(BaseHandler):
                     )
                     return False
                 reason = result.get("reason") if isinstance(result, dict) else None
+                backend = result.get("backend") if isinstance(result, dict) else None
                 logger.warning(
-                    "Inline Stop failed for session=%s (code=%s, reason=%s)",
+                    "Inline Stop failed for session=%s (code=%s, reason=%s, backend=%s)",
                     session_id,
                     code,
                     reason,
+                    backend,
                 )
                 try:
                     await self._get_im_client(context).send_message(
                         context,
-                        self._t("error.stopFailed"),
+                        self._t(
+                            "error.stopFailed"
+                            if stop_failed_suggests_new(backend)
+                            else "error.stopFailedShort"
+                        ),
                     )
                 except Exception as send_error:
                     logger.error(f"Failed to send inline stop error message: {send_error}", exc_info=True)
@@ -2076,7 +2087,7 @@ class MessageHandler(BaseHandler):
             try:
                 await self._get_im_client(context).send_message(
                     context,
-                    self._t("error.stopFailed"),
+                    self._t("error.stopFailedShort"),
                 )
             except Exception as send_error:
                 logger.error(f"Failed to send inline stop error message: {send_error}", exc_info=True)
