@@ -4,6 +4,7 @@
 import {
   BALANCE_LOW_DAYS,
   balanceDays,
+  freshBalances,
   limitLeftPct,
   shownBalances,
 } from '@/components/settings/models/balanceProjection';
@@ -12,7 +13,6 @@ import {
   MODEL_HUB_BALANCE_PARAM,
   MODEL_HUB_SETTINGS_PATH,
   MODEL_HUB_TAB_PARAM,
-  modelHubSourcePath,
 } from '@/components/settings/models/modelHubRoutes';
 import { modelSupplierCounts } from '@/components/settings/models/modelRows';
 import {
@@ -34,7 +34,6 @@ import type {
   Source,
   SourceQuota,
 } from '@/components/settings/models/types';
-import { isCustomEndpoint } from '@/components/settings/models/vendorMeta';
 import type {
   ModelBotSourceRef,
   ModelBotStatus,
@@ -121,10 +120,12 @@ function localDayStartMs(ms: number): number {
   return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
 }
 
+/** Describes a future reset/recovery timestamp in the reader's local zone.
+ *  Returns `null` once `atMs <= now` so an expired recovery hour never lingers. */
 export function describeResetClock(iso: string | null | undefined, now: number): ResetClock | null {
   if (!iso) return null;
   const atMs = Date.parse(iso);
-  if (Number.isNaN(atMs)) return null;
+  if (Number.isNaN(atMs) || atMs <= now) return null;
   const diffDays = Math.round((localDayStartMs(atMs) - localDayStartMs(now)) / DAY_MS);
   if (diffDays === 0) return { atMs, kind: 'same_day' };
   if (diffDays === 1) return { atMs, kind: 'tomorrow' };
@@ -135,7 +136,7 @@ export function describeResetClock(iso: string | null | undefined, now: number):
 /**
  * Formats a `ResetClock` in the reader's own local time zone:
  * - same day: `19:05`
- * - tomorrow: `明天 00:00` / `Tomorrow 00:00`
+ * - tomorrow: `明天 00:00` / `tomorrow 00:00`
  * - within 6 days: `周六 22:00` / `Sat 22:00`
  * - beyond 6 days: `1/15 22:00`
  */
@@ -180,13 +181,15 @@ export interface IntelligencePartnerRow {
   name: string;
   avatar: BotAvatar | null;
   main: boolean;
-  /** Resolved model display name (or raw model id); `null` when none is set. */
+  /** Resolved model display name (or raw model id); `null` when none is set or unknown. */
   model: string | null;
+  /** False when neither `/api/models/bots` nor a matching Agent row was read (draw nothing, never "还没有模型"). */
+  modelKnown: boolean;
   /** Raw reasoning effort token (translated by the view via `effortLabel`). */
   effort: string | null;
   /** Current source name shown only when `usual === false` and `current_source` is set. */
   otherSource: string | null;
-  /** Present ONLY when `GET /api/models/bots` reports `waiting` or `interrupted`. */
+  /** Present ONLY when `GET /api/models/bots` reports `waiting`, `interrupted`, or `none`/`no_source` with non-empty sources. */
   stopped: PartnerStopped | null;
 }
 
@@ -205,7 +208,10 @@ export function resolveStoppedCause(
   if (code === 'balance_exhausted') {
     return { kind: 'balance_exhausted', sourceName, isRelay };
   }
-  if (code === 'no_model' || code === 'no_source' || code === 'hub_disabled') {
+  if (code === 'hub_disabled' || code === 'gateway_off') {
+    return { kind: 'hub_disabled' };
+  }
+  if (code === 'no_model' || code === 'no_source') {
     return { kind: code };
   }
   if (KNOWN_RESOLUTION_REASONS.has(code)) {
@@ -236,7 +242,6 @@ export function sameStoppedCause(
 
 export function sameResetClock(a: ResetClock | null, b: ResetClock | null): boolean {
   if (a === null || b === null) return false;
-  // Same minute & same kind produces the exact same formatted clock string.
   return a.kind === b.kind && Math.floor(a.atMs / 60_000) === Math.floor(b.atMs / 60_000);
 }
 
@@ -245,6 +250,9 @@ export interface DerivePartnerRowsInput {
   botStatuses: readonly ModelBotStatus[] | null;
   agents: readonly VibeAgentBrief[];
   sources: readonly Source[] | null;
+  /** Used ONLY to recognize which `action_source.id` belongs to a `kind: "relay"` balance account. */
+  balanceSummary?: BalanceSummary | null;
+  sourcesReady?: boolean;
   displayName: (bot: Bot) => string;
   modelLabels?: Readonly<Record<string, string>>;
   now: number;
@@ -255,13 +263,25 @@ export function derivePartnerRows({
   botStatuses,
   agents,
   sources,
+  balanceSummary = null,
+  sourcesReady = sources !== null,
   displayName,
   modelLabels,
   now,
 }: DerivePartnerRowsInput): IntelligencePartnerRow[] {
   const statusByHandle = new Map((botStatuses ?? []).map((row) => [row.handle, row]));
   const agentByName = new Map(agents.map((agent) => [agent.name, agent]));
-  const sourceById = new Map((sources ?? []).map((source) => [source.id, source]));
+
+  // Only treat a source as a relay when `/api/models/balance` explicitly classifies
+  // its account as `kind: "relay"` (never guess from `base_url`).
+  const relaySourceIds = new Set<string>();
+  for (const account of balanceSummary?.accounts ?? []) {
+    if (account.kind !== 'relay') continue;
+    for (const src of account.sources) relaySourceIds.add(src.source_id);
+    for (const bal of account.balances) {
+      for (const sid of bal.source_ids) relaySourceIds.add(sid);
+    }
+  }
 
   const discoveredLabels = new Map<string, string>();
   for (const source of sources ?? []) {
@@ -277,9 +297,11 @@ export function derivePartnerRows({
     return modelLabels?.[trimmed] ?? discoveredLabels.get(trimmed) ?? trimmed;
   };
 
+  const isConfirmedZeroSources = sourcesReady && (sources?.length ?? 0) === 0;
+
   return bots.map((bot) => {
     const status = statusByHandle.get(bot.handle);
-    const agent = agentByName.get(bot.agent_name);
+    const agent = bot.agent_name ? agentByName.get(bot.agent_name) : undefined;
 
     if (status) {
       let stopped: PartnerStopped | null = null;
@@ -287,13 +309,17 @@ export function derivePartnerRows({
         // `waiting` may also carry a `reason`; the page always shows only the time.
         stopped = { kind: 'waiting', until: describeResetClock(status.retry_at, now) };
       } else if (status.state === 'interrupted') {
-        const actionSrc = status.action_source ? sourceById.get(status.action_source.id) : undefined;
-        const isRelay = actionSrc ? isCustomEndpoint(actionSrc) : false;
+        const isRelay = status.action_source ? relaySourceIds.has(status.action_source.id) : false;
         stopped = {
           kind: 'interrupted',
           cause: resolveStoppedCause(status.reason, status.action_source, isRelay),
         };
+      } else if (status.state === 'none' && status.reason === 'no_source' && !isConfirmedZeroSources) {
+        // `no_source` when the source list is non-empty (e.g. search-only keys) or unread:
+        // the partner has a model set, so its row says 「现在没有模型可用」, not 「还没有模型」.
+        stopped = { kind: 'interrupted', cause: null };
       }
+
       const model = status.state === 'none' ? null : resolveModelLabel(status.model);
       const effort = status.state === 'none' ? null : (status.reasoning_effort?.trim() || null);
       // Direct backend reports `current_source: null` -> never show "now via".
@@ -310,14 +336,32 @@ export function derivePartnerRows({
         avatar: bot.avatar,
         main: bot.builtin,
         model,
+        modelKnown: true,
         effort,
         otherSource,
         stopped,
       };
     }
 
-    // Fallback when `/api/models/bots` returned 404 or is unread: show today's
-    // Agent model and effort without claiming stopped or healthy.
+    // Fallback when `/api/models/bots` is unread or 404: use matching VibeAgentBrief if
+    // available; if neither `/api/models/bots` nor the Agent row is known (e.g. member
+    // roster without `agent_name`), mark `modelKnown: false` so we never falsely say 「还没有模型」.
+    if (agent) {
+      return {
+        handle: bot.handle,
+        agentName: bot.agent_name,
+        sessionId: bot.session_id,
+        name: displayName(bot),
+        avatar: bot.avatar,
+        main: bot.builtin,
+        model: resolveModelLabel(agent.model),
+        modelKnown: true,
+        effort: agent.reasoning_effort?.trim() || null,
+        otherSource: null,
+        stopped: null,
+      };
+    }
+
     return {
       handle: bot.handle,
       agentName: bot.agent_name,
@@ -325,8 +369,9 @@ export function derivePartnerRows({
       name: displayName(bot),
       avatar: bot.avatar,
       main: bot.builtin,
-      model: resolveModelLabel(agent?.model),
-      effort: agent?.reasoning_effort?.trim() || null,
+      model: null,
+      modelKnown: false,
+      effort: null,
       otherSource: null,
       stopped: null,
     };
@@ -405,7 +450,6 @@ export function pickTightestQuotaWindow(
       bestReset = reset;
     } else if (left === bestLeft) {
       if (left <= 0) {
-        // Two exhausted windows: the one resetting later keeps the account blocked longer.
         if ((reset ?? -Infinity) > (bestReset ?? -Infinity)) {
           best = candidate;
           bestReset = reset;
@@ -426,10 +470,12 @@ function parseInstantMs(iso: string | null | undefined): number | null {
 }
 
 function quotaRowSortRank(row: IntelligenceQuotaRow): [number, number] {
-  if (row.state === 'ok' && row.leftPct <= 0) return [0, 0];
-  if (row.state === 'ok') return [1, row.leftPct];
-  if (row.state === 'stale') return [2, row.leftPct];
-  if (row.state === 'reauth') return [3, row.leftPct];
+  // Designer's Look #6: a subscription needing re-login stands FIRST under 额度 (scene 3),
+  // followed by used-up subscriptions, then ascending remaining percentage.
+  if (row.state === 'reauth') return [0, row.leftPct];
+  if (row.state === 'ok' && row.leftPct <= 0) return [1, 0];
+  if (row.state === 'ok') return [2, row.leftPct];
+  if (row.state === 'stale') return [3, row.leftPct];
   if (row.state === 'error_unread') return [4, 100];
   return [5, 100];
 }
@@ -437,6 +483,8 @@ function quotaRowSortRank(row: IntelligenceQuotaRow): [number, number] {
 export function deriveQuotaRows(
   summary: QuotaSummary | null,
   now: number,
+  /** Non-null when a later `/api/models/quota` read failed: retains last figures as stale with age. */
+  readFailedAtMs: number | null = null,
 ): IntelligenceQuotaRow[] {
   if (!summary || summary.sources.length === 0) return [];
 
@@ -481,7 +529,7 @@ export function deriveQuotaRows(
         leftPct,
         resets: null,
         state: 'reauth',
-        fetchedAtMs,
+        fetchedAtMs: fetchedAtMs ?? readFailedAtMs,
         cards,
         to,
       };
@@ -505,6 +553,22 @@ export function deriveQuotaRows(
     }
 
     if (quotaIsLive(source) && tightest) {
+      if (readFailedAtMs !== null) {
+        return {
+          id: source.source_id,
+          vendor: source.vendor,
+          name: vendorName,
+          plan: source.plan,
+          account,
+          window: tightest,
+          leftPct,
+          resets: null,
+          state: 'stale',
+          fetchedAtMs: fetchedAtMs ?? readFailedAtMs,
+          cards,
+          to,
+        };
+      }
       return {
         id: source.source_id,
         vendor: source.vendor,
@@ -532,7 +596,7 @@ export function deriveQuotaRows(
         leftPct,
         resets: null,
         state: 'stale',
-        fetchedAtMs,
+        fetchedAtMs: fetchedAtMs ?? readFailedAtMs,
         cards,
         to,
       };
@@ -564,7 +628,8 @@ export function deriveQuotaRows(
 // ── Balance rows ────────────────────────────────────────────────────────
 
 export interface IntelligenceBalanceAmount {
-  text: string;
+  currency: string;
+  amount: number;
   negative: boolean;
 }
 
@@ -582,30 +647,13 @@ export interface IntelligenceBalanceRow {
   name: string | null;
   host: string | null;
   amounts: IntelligenceBalanceAmount[];
-  /** Floored whole days remaining (`< 3` red, `< 1` says runs out today); `null` when unknown. */
+  /** Floored whole days remaining (`< 3` red, `< 1` says runs out today); `null` when unknown or stale. */
   lastsDays: number | null;
-  /** Non-null when the account reading is stale; replaces `lastsDays` with `age` figure note. */
+  /** Non-null when the balance reading is stale (using the balance's own `fetched_at`). */
   staleFetchedAtMs: number | null;
   /** Present for key_limit / plan accounts that report limits rather than a wallet balance. */
   limit: IntelligenceBalanceLimit | null;
   to: string;
-}
-
-/** Formats one balance amount as the server gives it: exact `$` or `¥` symbol,
- *  never converted, never added, negative amounts keep their `-` sign and flag red. */
-export function formatCurrencyAmount(currency: string, amount: number): IntelligenceBalanceAmount {
-  const negative = amount < 0;
-  const abs = Math.abs(amount);
-  const formattedNumber = abs.toFixed(2);
-  const code = currency.trim().toUpperCase();
-  const sign = negative ? '-' : '';
-  if (code === 'USD') {
-    return { text: `${sign}$${formattedNumber}`, negative };
-  }
-  if (code === 'CNY' || code === 'RMB') {
-    return { text: `${sign}¥${formattedNumber}`, negative };
-  }
-  return { text: `${sign}${code} ${formattedNumber}`, negative };
 }
 
 /** Picks the tightest finite limit across a balance account's sources using the
@@ -664,6 +712,8 @@ function balanceRowUrgency(row: IntelligenceBalanceRow): [number, number] {
 export function deriveBalanceRows(
   summary: BalanceSummary | null,
   now: number,
+  /** Non-null when a later `/api/models/balance` read failed: keeps figures with their age. */
+  readFailedAtMs: number | null = null,
 ): IntelligenceBalanceRow[] {
   if (!summary || summary.accounts.length === 0) return [];
 
@@ -676,27 +726,40 @@ export function deriveBalanceRows(
     const vendor = account.kind === 'direct' ? (primarySource?.vendor ?? null) : null;
     const name = account.kind === 'direct' ? directAccountName(account) : null;
     const host = account.kind === 'relay' ? (account.host || null) : null;
-    const to =
-      account.kind === 'direct' && account.sources.length === 1
-        ? modelHubSourcePath(account.sources[0].source_id)
-        : `${MODEL_HUB_SETTINGS_PATH}?${MODEL_HUB_BALANCE_PARAM}=${encodeURIComponent(account.id)}`;
+    // Both relay and direct balance rows open `?balance=<account.id>` (until `modelHubBalancePath` lands).
+    const to = `${MODEL_HUB_SETTINGS_PATH}?${MODEL_HUB_BALANCE_PARAM}=${encodeURIComponent(account.id)}`;
 
-    const readableBalances = shownBalances(account);
-    if (readableBalances.length > 0) {
-      const amounts = readableBalances.map((entry) =>
-        formatCurrencyAmount(entry.currency, entry.amount),
-      );
-      const isStale =
-        account.state === 'stale' || readableBalances.every((entry) => entry.state === 'stale');
-      const staleFetchedAtMs = isStale
-        ? parseInstantMs(account.fetched_at ?? readableBalances[0]?.fetched_at)
-        : null;
+    const visibleBalances = shownBalances(account);
+    if (visibleBalances.length > 0) {
+      const amounts: IntelligenceBalanceAmount[] = visibleBalances.map((entry) => ({
+        currency: entry.currency,
+        amount: entry.amount,
+        negative: entry.amount < 0,
+      }));
+      const fresh = freshBalances(account);
+      const isStale = readFailedAtMs !== null || account.state === 'stale' || fresh.length === 0;
+      // Prefer the balance entry's own `fetched_at` (oldest stale entry when stale), then account's.
+      const ownFetchedAtMs = (() => {
+        const candidates = (isStale ? visibleBalances.filter((e) => e.state === 'stale') : visibleBalances)
+          .map((e) => parseInstantMs(e.fetched_at))
+          .filter((ms): ms is number => ms !== null);
+        if (candidates.length > 0) return Math.min(...candidates);
+        const all = visibleBalances
+          .map((e) => parseInstantMs(e.fetched_at))
+          .filter((ms): ms is number => ms !== null);
+        if (all.length > 0) return Math.min(...all);
+        return parseInstantMs(account.fetched_at) ?? readFailedAtMs;
+      })();
+      const staleFetchedAtMs = isStale ? ownFetchedAtMs : null;
 
+      // Only fresh balances contribute days_left estimates.
       let minDays: number | null = null;
-      for (const entry of readableBalances) {
-        const days = balanceDays(entry);
-        if (days !== null && Number.isFinite(days)) {
-          minDays = minDays === null ? days : Math.min(minDays, days);
+      if (!isStale) {
+        for (const entry of fresh) {
+          const days = balanceDays(entry);
+          if (days !== null && Number.isFinite(days)) {
+            minDays = minDays === null ? days : Math.min(minDays, days);
+          }
         }
       }
       const lastsDays = minDays !== null ? Math.max(0, minDays) : null;
@@ -708,7 +771,7 @@ export function deriveBalanceRows(
         name,
         host,
         amounts,
-        lastsDays: isStale ? null : lastsDays,
+        lastsDays,
         staleFetchedAtMs,
         limit: null,
         to,
@@ -718,8 +781,10 @@ export function deriveBalanceRows(
 
     const limit = pickTightestBalanceLimit(account.sources, now);
     if (limit) {
-      const staleFetchedAtMs =
-        account.state === 'stale' ? parseInstantMs(account.fetched_at) : null;
+      const isStale = readFailedAtMs !== null || account.state === 'stale';
+      const staleFetchedAtMs = isStale
+        ? (parseInstantMs(account.fetched_at) ?? readFailedAtMs)
+        : null;
       rows.push({
         id: account.id,
         kind: account.kind,
@@ -752,7 +817,7 @@ export interface UrgentLowBalance {
   daysLeft: number;
 }
 
-/** Finds the lowest-days_left (< 3 days) balance entry that at least one partner
+/** Finds the lowest-days_left (< 3 days) FRESH balance entry that at least one partner
  *  is currently standing on (`partner.current_source.id` in `entry.source_ids`). */
 export function findUrgentLowBalance(
   botStatuses: readonly ModelBotStatus[] | null,
@@ -767,11 +832,8 @@ export function findUrgentLowBalance(
 
   let best: { kind: BalanceAccount['kind']; name: string | null; rawDays: number } | null = null;
   for (const account of balanceSummary.accounts) {
-    // Only fresh readings trigger an urgent subtitle warning; stale readings are
-    // suppressed on the row and must not leave an outdated warning under the title.
     if (account.state !== 'ok') continue;
-    for (const entry of account.balances) {
-      if (entry.state !== 'ok') continue;
+    for (const entry of freshBalances(account)) {
       if (entry.days_left === null || !Number.isFinite(entry.days_left)) continue;
       if (entry.days_left >= BALANCE_LOW_DAYS) continue;
       if (!entry.source_ids.some((id) => activeSourceIds.has(id))) continue;
@@ -796,20 +858,24 @@ export function findUrgentLowBalance(
 
 export type IntelligenceSubtitleTail =
   | { kind: 'none' }
-  | { kind: 'quota_one'; name: string; resets: ResetClock | null }
+  | { kind: 'quota_one'; name: string; account: QuotaAccountTag | null; resets: ResetClock | null }
   | { kind: 'quota_many'; count: number; earliestResets: ResetClock | null }
   | { kind: 'low_balance'; balance: UrgentLowBalance };
 
 export type IntelligenceSubtitle =
+  | { kind: 'viewer_unread' }
   | { kind: 'viewer_empty' }
   | { kind: 'viewer_count'; count: number }
   | { kind: 'no_sources'; singlePartnerName: string | null }
   | { kind: 'unknown' }
   | { kind: 'stopped'; names: string[]; until: ResetClock | null; cause: PartnerStoppedCause | null }
+  | { kind: 'no_model'; names: string[] }
   | { kind: 'ok'; singlePartnerName: string | null; partnerCount: number; tail: IntelligenceSubtitleTail };
 
 export interface DeriveSubtitleInput {
   canReadModels: boolean;
+  /** False when `/api/bots` failed on first load: never claim 「还没有可以对话的伙伴。」. */
+  botsListed?: boolean;
   partners: readonly IntelligencePartnerRow[];
   botStatuses: readonly ModelBotStatus[] | null;
   botStatusesReady: boolean;
@@ -817,10 +883,12 @@ export interface DeriveSubtitleInput {
   sourcesCount: number;
   quotaRows: readonly IntelligenceQuotaRow[];
   balanceSummary: BalanceSummary | null;
+  balanceReadFailed?: boolean;
 }
 
 export function deriveIntelligenceSubtitle({
   canReadModels,
+  botsListed = true,
   partners,
   botStatuses,
   botStatusesReady,
@@ -828,7 +896,12 @@ export function deriveIntelligenceSubtitle({
   sourcesCount,
   quotaRows,
   balanceSummary,
+  balanceReadFailed = false,
 }: DeriveSubtitleInput): IntelligenceSubtitle {
+  if (!botsListed) {
+    return canReadModels ? { kind: 'unknown' } : { kind: 'viewer_unread' };
+  }
+
   if (!canReadModels) {
     return partners.length === 0
       ? { kind: 'viewer_empty' }
@@ -836,13 +909,13 @@ export function deriveIntelligenceSubtitle({
   }
 
   const statusByHandle = new Map((botStatuses ?? []).map((row) => [row.handle, row]));
-  const hasHealthyDirectPartner =
+  const hasHealthyPartner =
     botStatusesReady &&
     partners.some((partner) => statusByHandle.get(partner.handle)?.state === 'ok');
 
   // First-use empty state ONLY when sources were actually read, there are none,
-  // and no partner is healthy on a direct backend (`state: "ok", current_source: null`).
-  if (sourcesReady && sourcesCount === 0 && !hasHealthyDirectPartner) {
+  // and `/api/models/bots` does not already report a healthy partner.
+  if (sourcesReady && sourcesCount === 0 && !hasHealthyPartner) {
     return {
       kind: 'no_sources',
       singlePartnerName: partners.length === 1 ? partners[0].name : null,
@@ -884,21 +957,29 @@ export function deriveIntelligenceSubtitle({
     return { kind: 'stopped', names, until: null, cause: null };
   }
 
-  // Every partner is answered and none is stopped; check if any partner has `state: 'none'`.
-  if (partners.some((partner) => statusByHandle.get(partner.handle)?.state === 'none')) {
-    return { kind: 'unknown' };
+  // 2nd priority (in the place of stopped, after it in rank): partner(s) without a model selected.
+  const noModelPartners = partners.filter(
+    (partner) => statusByHandle.get(partner.handle)?.state === 'none',
+  );
+  if (noModelPartners.length > 0) {
+    return { kind: 'no_model', names: noModelPartners.map((partner) => partner.name) };
   }
 
   const singlePartnerName = partners.length === 1 ? partners[0].name : null;
 
-  // 2nd priority: live used-up subscription(s).
+  // 3rd priority: live used-up subscription(s).
   const emptyQuotas = quotaRows.filter((row) => row.state === 'ok' && row.leftPct <= 0);
   if (emptyQuotas.length === 1) {
     return {
       kind: 'ok',
       singlePartnerName,
       partnerCount: partners.length,
-      tail: { kind: 'quota_one', name: emptyQuotas[0].name, resets: emptyQuotas[0].resets },
+      tail: {
+        kind: 'quota_one',
+        name: emptyQuotas[0].name,
+        account: emptyQuotas[0].account,
+        resets: emptyQuotas[0].resets,
+      },
     };
   }
   if (emptyQuotas.length > 1) {
@@ -916,8 +997,8 @@ export function deriveIntelligenceSubtitle({
     };
   }
 
-  // 3rd priority: low balance (< 3 days) that a partner is currently standing on.
-  const lowBalance = findUrgentLowBalance(botStatuses, balanceSummary);
+  // 4th priority: fresh low balance (< 3 days) that a partner is currently standing on.
+  const lowBalance = balanceReadFailed ? null : findUrgentLowBalance(botStatuses, balanceSummary);
   if (lowBalance) {
     return {
       kind: 'ok',

@@ -5,6 +5,7 @@ import { useTranslation } from 'react-i18next';
 import clsx from 'clsx';
 import { ArrowLeftRight, Bot as BotIcon, ChevronRight, Plus } from 'lucide-react';
 
+import { formatMoney } from '@/components/settings/models/balanceProjection';
 import { VendorGlyph } from '@/components/settings/models/vendorGlyph';
 import { Badge } from '@/components/ui/badge';
 import { BotAvatar } from '@/components/ui/bot-avatar';
@@ -50,6 +51,8 @@ const TONE_BAR = {
   low: 'bg-gold',
   ok: 'bg-mint',
 } as const;
+
+export type IntelligenceSectionStatus = 'ready' | 'unread' | 'loading';
 
 function Arrow() {
   return <ChevronRight aria-hidden className="size-4 shrink-0 text-muted/70" />;
@@ -121,6 +124,7 @@ function PartnerRow({
   onSelect?: (partner: IntelligencePartnerRow) => void;
 }) {
   const { t, i18n } = useTranslation();
+  const modelLine = formatPartnerModelLine(t, partner);
 
   return (
     <button
@@ -146,9 +150,9 @@ function PartnerRow({
           <span data-stopped className="truncate text-xs text-destructive-ink">
             {formatPartnerStoppedLine(t, i18n.language, partner.stopped)}
           </span>
-        ) : (
-          <span className="truncate text-xs text-muted">{formatPartnerModelLine(t, partner)}</span>
-        )}
+        ) : modelLine !== null ? (
+          <span className="truncate text-xs text-muted">{modelLine}</span>
+        ) : null}
       </span>
       <Arrow />
     </button>
@@ -320,16 +324,19 @@ export function BalanceRow({
             <span className="flex items-baseline justify-between gap-2">
               {head}
               <span className="flex shrink-0 items-baseline gap-1.5 text-sm font-semibold tabular-nums text-foreground">
-                {balance.amounts.map((amount, index) => (
-                  <span key={`${amount.text}-${index}`} className="inline-flex items-baseline gap-1.5">
-                    {index > 0 ? (
-                      <span aria-hidden className="inline-block size-[2.5px] self-center rounded-full bg-muted" />
-                    ) : null}
-                    <span className={amount.negative ? 'text-destructive-ink' : undefined}>
-                      {amount.text}
+                {balance.amounts.map((entry, index) => {
+                  const formatted = formatMoney(entry.amount, entry.currency, i18n.language);
+                  return (
+                    <span key={`${entry.currency}-${index}`} className="inline-flex items-baseline gap-1.5">
+                      {index > 0 ? (
+                        <span aria-hidden className="inline-block size-[2.5px] self-center rounded-full bg-muted" />
+                      ) : null}
+                      <span className={entry.negative ? 'text-destructive-ink' : undefined}>
+                        {formatted}
+                      </span>
                     </span>
-                  </span>
-                ))}
+                  );
+                })}
               </span>
             </span>
             {balance.staleFetchedAtMs !== null ? (
@@ -387,18 +394,64 @@ export function IntelligenceDoor({
   );
 }
 
+function SectionPlaceholder({ title, testAttr }: { title: string; testAttr: 'quota' | 'balance' }) {
+  return (
+    <section className="flex flex-col gap-1.5" data-section-placeholder={testAttr} aria-busy="true">
+      <PageSectionTitle title={title} />
+      <div className={GROUP_CLASS} aria-hidden>
+        <div className="flex items-center gap-3 px-3.5 py-3">
+          <span className="size-10 shrink-0 animate-pulse rounded-lg bg-wash" />
+          <span className="flex min-w-0 flex-1 flex-col gap-2">
+            <span className="h-3.5 w-24 animate-pulse rounded bg-wash" />
+            <span className="h-1.5 w-full animate-pulse rounded-full bg-wash" />
+            <span className="h-3 w-32 animate-pulse rounded bg-wash" />
+          </span>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function SectionUnread({
+  title,
+  message,
+  testAttr,
+}: {
+  title: string;
+  message: string;
+  testAttr: 'quota' | 'balance';
+}) {
+  return (
+    <section className="flex flex-col gap-1.5" data-section-unread={testAttr}>
+      <PageSectionTitle title={title} />
+      <div className={GROUP_CLASS}>
+        <div className="px-3.5 py-3 text-xs text-muted">{message}</div>
+      </div>
+    </section>
+  );
+}
+
 export function QuotaRowsGroup({
   rows,
   now,
+  status = 'ready',
   onOpen,
   onPointerHoldChange,
 }: {
   rows: readonly IntelligenceQuotaRow[];
   now: number;
+  status?: IntelligenceSectionStatus;
   onOpen?: (to: string, quota: IntelligenceQuotaRow) => void;
   onPointerHoldChange?: (held: boolean) => void;
 }) {
   const { t } = useTranslation();
+  const title = t('intelligence.sections.quota');
+  if (status === 'loading' && rows.length === 0) {
+    return <SectionPlaceholder title={title} testAttr="quota" />;
+  }
+  if (status === 'unread' && rows.length === 0) {
+    return <SectionUnread title={title} message={t('intelligence.quota.sectionUnread')} testAttr="quota" />;
+  }
   if (rows.length === 0) return null;
   const holdHandlers = onPointerHoldChange
     ? {
@@ -411,7 +464,7 @@ export function QuotaRowsGroup({
     : undefined;
   return (
     <section className="flex flex-col gap-1.5" {...holdHandlers}>
-      <PageSectionTitle title={t('intelligence.sections.quota')} />
+      <PageSectionTitle title={title} />
       <div className={GROUP_CLASS}>
         {rows.map((row) => (
           <QuotaRow key={row.id} quota={row} now={now} onOpen={onOpen} />
@@ -424,15 +477,24 @@ export function QuotaRowsGroup({
 export function BalanceRowsGroup({
   rows,
   now,
+  status = 'ready',
   onOpen,
   onPointerHoldChange,
 }: {
   rows: readonly IntelligenceBalanceRow[];
   now: number;
+  status?: IntelligenceSectionStatus;
   onOpen?: (to: string, balance: IntelligenceBalanceRow) => void;
   onPointerHoldChange?: (held: boolean) => void;
 }) {
   const { t } = useTranslation();
+  const title = t('intelligence.sections.balance');
+  if (status === 'loading' && rows.length === 0) {
+    return <SectionPlaceholder title={title} testAttr="balance" />;
+  }
+  if (status === 'unread' && rows.length === 0) {
+    return <SectionUnread title={title} message={t('intelligence.balance.sectionUnread')} testAttr="balance" />;
+  }
   if (rows.length === 0) return null;
   const holdHandlers = onPointerHoldChange
     ? {
@@ -445,7 +507,7 @@ export function BalanceRowsGroup({
     : undefined;
   return (
     <section className="flex flex-col gap-1.5" {...holdHandlers}>
-      <PageSectionTitle title={t('intelligence.sections.balance')} />
+      <PageSectionTitle title={title} />
       <div className={GROUP_CLASS}>
         {rows.map((row) => (
           <BalanceRow key={row.id} balance={row} now={now} onOpen={onOpen} />
@@ -554,7 +616,9 @@ export interface IntelligencePageViewProps {
   subtitle: IntelligenceSubtitle;
   partners: readonly IntelligencePartnerRow[];
   quota: readonly IntelligenceQuotaRow[];
+  quotaStatus?: IntelligenceSectionStatus;
   balance: readonly IntelligenceBalanceRow[];
+  balanceStatus?: IntelligenceSectionStatus;
   gateway: IntelligenceGatewaySummary;
   running: number | null;
   templates: number | null;
@@ -582,7 +646,9 @@ export function IntelligencePageView({
   subtitle,
   partners,
   quota,
+  quotaStatus = 'ready',
   balance,
+  balanceStatus = 'ready',
   gateway,
   running,
   templates,
@@ -656,20 +722,22 @@ export function IntelligencePageView({
     ) : null;
 
   const quotaSection =
-    canReadModels && quota.length > 0 ? (
+    canReadModels && !isFirstUse ? (
       <QuotaRowsGroup
         rows={quota}
         now={now}
+        status={quotaStatus}
         onOpen={onOpenQuota}
         onPointerHoldChange={onPointerHoldChange}
       />
     ) : null;
 
   const balanceSection =
-    canReadModels && balance.length > 0 ? (
+    canReadModels && !isFirstUse ? (
       <BalanceRowsGroup
         rows={balance}
         now={now}
+        status={balanceStatus}
         onOpen={onOpenBalance}
         onPointerHoldChange={onPointerHoldChange}
       />

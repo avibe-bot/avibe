@@ -8,6 +8,7 @@ export {
   QuotaRow,
   QuotaRowsGroup,
   type IntelligencePageViewProps,
+  type IntelligenceSectionStatus,
 } from './IntelligencePageView';
 export * from './intelligenceCopy';
 export * from './intelligenceState';

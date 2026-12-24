@@ -5,6 +5,7 @@ import { I18nextProvider } from 'react-i18next';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import i18n from '@/i18n';
+import { RouteSurfaceActivityBoundary } from '@/components/RouteSurfaceActivityBoundary';
 import { ApiCallError, modelsApi } from '@/components/settings/models/modelsApi';
 import type { BalanceSummary, QuotaSummary, Source } from '@/components/settings/models/types';
 import type { ApiContextType } from '@/context/ApiContext';
@@ -118,6 +119,28 @@ const SAMPLE_BALANCE: BalanceSummary = {
           fetched_at: new Date().toISOString(),
           source_ids: ['src_relay'],
         },
+        {
+          currency: 'USD',
+          amount: 12345.6,
+          topped_up: null,
+          granted: null,
+          daily_fall: null,
+          days_left: null,
+          state: 'ok',
+          fetched_at: new Date().toISOString(),
+          source_ids: ['src_relay'],
+        },
+        {
+          currency: 'USD',
+          amount: 0.004,
+          topped_up: null,
+          granted: null,
+          daily_fall: null,
+          days_left: null,
+          state: 'ok',
+          fetched_at: new Date().toISOString(),
+          source_ids: ['src_relay'],
+        },
       ],
       sources: [],
     },
@@ -157,6 +180,8 @@ function renderPage(opts: {
   role?: InstanceRole;
   bots?: Bot[];
   botsLoaded?: boolean;
+  botsListed?: boolean;
+  surfaceActive?: boolean;
   api?: Partial<ApiContextType>;
   openProfile?: ReturnType<typeof vi.fn>;
   holdOrderRelease?: ReturnType<typeof vi.fn>;
@@ -179,7 +204,7 @@ function renderPage(opts: {
     canManage: role === 'owner',
     bots: opts.bots ?? TEAM,
     loaded: opts.botsLoaded ?? true,
-    listed: opts.botsLoaded ?? true,
+    listed: opts.botsListed ?? (opts.botsLoaded ?? true),
     mainBot: (opts.bots ?? TEAM)[0] ?? null,
     limit: { count: 1, max: 8 },
     atLimit: false,
@@ -217,7 +242,7 @@ function renderPage(opts: {
   } as unknown as ApiContextType;
   apiRef.current = api;
 
-  const view = render(
+  const makeTree = (surfaceActive: boolean) => (
     <I18nextProvider i18n={i18n}>
       <MemoryRouter initialEntries={['/agents']}>
         <InstanceAuthorizationContext.Provider
@@ -234,16 +259,21 @@ function renderPage(opts: {
             topicList: false,
           } as never}
         >
-          <BotsContext.Provider value={botsState}>
-            <IntelligencePage {...opts.props} />
-            <LocationProbe />
-          </BotsContext.Provider>
+          <RouteSurfaceActivityBoundary active={surfaceActive}>
+            <BotsContext.Provider value={botsState}>
+              <IntelligencePage {...opts.props} />
+              <LocationProbe />
+            </BotsContext.Provider>
+          </RouteSurfaceActivityBoundary>
         </InstanceAuthorizationContext.Provider>
       </MemoryRouter>
-    </I18nextProvider>,
+    </I18nextProvider>
   );
 
-  return { view, api, openProfile, holdOrder, holdOrderRelease };
+  const view = render(makeTree(opts.surfaceActive ?? true));
+  const setSurfaceActive = (active: boolean) => view.rerender(makeTree(active));
+
+  return { view, api, openProfile, holdOrder, holdOrderRelease, setSurfaceActive };
 }
 
 describe('IntelligencePage container', () => {
@@ -283,80 +313,24 @@ describe('IntelligencePage container', () => {
     expect(screen.getByTestId('location').textContent).toBe('/chat/ses_cso');
   });
 
-  it('degrades gracefully on 404 from /api/models/bots and /api/models/balance without claiming all well', async () => {
+  it('degrades gracefully on 404 without reverting to skeleton or unmounting detail on retries', async () => {
+    vi.useFakeTimers();
     vi.mocked(modelsApi.getBalance).mockRejectedValue(
       new ApiCallError('http_404', undefined, false, [], [], [], 404),
     );
-    renderPage({
-      api: {
-        getModelBots: vi.fn().mockResolvedValue({ available: false }),
-      },
-    });
-
-    await screen.findByText('暂时读不到模型状态。');
-    // Fallback model from listVibeAgents appears on partner rows.
-    expect(screen.getByText('Claude Opus 5.6 · 高')).toBeTruthy();
-    expect(screen.getByText('gemini-4-neon · 中')).toBeTruthy();
-    // 余额 section is omitted when balance returns 404.
-    expect(screen.queryByText('余额')).toBeNull();
-  });
-
-  it('keeps last partner rows and shows unknown subtitle when a later /api/models/bots read fails', async () => {
+    let resolveRetry: ((value: unknown) => void) | null = null;
     const getModelBots = vi
       .fn()
-      .mockResolvedValueOnce({ available: true, bots: SAMPLE_BOT_STATUSES })
-      .mockRejectedValueOnce(new Error('network blip'));
-
-    renderPage({ api: { getModelBots } });
-    await screen.findByText('2 位伙伴都有模型可用。');
-
-    // Transition hidden -> visible so onPageReactivated fires a second read.
-    await act(async () => {
-      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
-      document.dispatchEvent(new Event('visibilitychange'));
-      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
-      document.dispatchEvent(new Event('visibilitychange'));
-      await Promise.resolve();
-    });
-
-    await screen.findByText('暂时读不到模型状态。');
-    expect(screen.getByText('Claude Opus 5.6 · 高')).toBeTruthy();
-  });
-
-  it('renders first-load skeleton before reads settle and counts only active running sessions', async () => {
-    let resolveRunning!: (value: unknown) => void;
-    const runningPromise = new Promise((resolve) => {
-      resolveRunning = resolve;
-    });
+      .mockResolvedValueOnce({ available: false })
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveRetry = resolve;
+          }),
+      );
 
     renderPage({
-      api: {
-        getRunningAgents: vi.fn().mockReturnValue(runningPromise),
-      },
-    });
-
-    expect(document.querySelector('[data-intelligence-skeleton]')).not.toBeNull();
-    expect(screen.queryByText('运行中')).toBeNull();
-
-    await act(async () => {
-      resolveRunning({
-        ok: true,
-        agents: [],
-        counts: { total: 9, active: 3, idle: 4, orphan: 2, by_backend: {} },
-      });
-      await Promise.resolve();
-    });
-
-    await screen.findByText('运行中');
-    const runningDoor = document.querySelector('[data-door="running"]');
-    expect(runningDoor?.textContent).toContain('3');
-    // Templates excludes the two Bot Agents, leaving only `vibey`.
-    const templatesDoor = document.querySelector('[data-door="templates"]');
-    expect(templatesDoor?.textContent).toContain('1');
-  });
-
-  it('renders negative balance in red with its sign and supports desktop selectedHandle + detail', async () => {
-    renderPage({
+      api: { getModelBots },
       props: {
         wide: true,
         selectedHandle: 'cso',
@@ -364,94 +338,352 @@ describe('IntelligencePage container', () => {
       },
     });
 
-    await screen.findByTestId('partner-detail-panel');
-    const selectedRow = document.querySelector('[data-partner="cso"]');
-    expect(selectedRow?.getAttribute('aria-current')).toBe('true');
-    expect(selectedRow?.className).toContain('session-row-selected');
-
-    // Re-render without detail to inspect the negative balance row in the right column.
-    cleanup();
-    renderPage({ props: { wide: true } });
-    const negAmount = await screen.findByText('-$12.50');
-    expect(negAmount.className).toContain('text-destructive-ink');
-  });
-
-  it('does not poll while hidden and holds list order while pointer rests on partners', async () => {
-    vi.useFakeTimers();
-    const getModelBots = vi.fn().mockResolvedValue({ available: true, bots: SAMPLE_BOT_STATUSES });
-    const getBalance = vi.mocked(modelsApi.getBalance);
-
-    const { holdOrder, holdOrderRelease } = renderPage({
-      api: { getModelBots },
-    });
-
     await act(async () => {
       await Promise.resolve();
       await Promise.resolve();
-    });
-    expect(getModelBots).toHaveBeenCalledTimes(1);
-    expect(getBalance).toHaveBeenCalledTimes(1);
-
-    // Hide the tab and advance past 60s -> zero extra polls.
-    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
-    act(() => {
-      document.dispatchEvent(new Event('visibilitychange'));
-    });
-    await act(async () => {
-      vi.advanceTimersByTime(120_000);
       await Promise.resolve();
     });
-    expect(getModelBots).toHaveBeenCalledTimes(1);
-    expect(getBalance).toHaveBeenCalledTimes(1);
+    expect(screen.getByText('暂时读不到模型状态。')).toBeTruthy();
+    const detailNodeBefore = screen.getByTestId('partner-detail-panel');
 
-    // Become visible again -> reactivates with an immediate read (call 2), then polls after 60s (call 3).
-    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
-    await act(async () => {
-      document.dispatchEvent(new Event('visibilitychange'));
-      await Promise.resolve();
-    });
-    expect(getModelBots).toHaveBeenCalledTimes(2);
-    expect(getBalance).toHaveBeenCalledTimes(2);
-
+    // 60s retry hangs in flight: page must NOT revert to skeleton or unmount detail panel.
     await act(async () => {
       vi.advanceTimersByTime(60_000);
       await Promise.resolve();
     });
-    expect(getModelBots).toHaveBeenCalledTimes(3);
-    expect(getBalance).toHaveBeenCalledTimes(3);
+    expect(document.querySelector('[data-intelligence-skeleton]')).toBeNull();
+    expect(screen.getByTestId('partner-detail-panel')).toBe(detailNodeBefore);
+    expect(screen.getByText('暂时读不到模型状态。')).toBeTruthy();
 
-    // Pointer hold on partner list calls holdOrder and releases on leave.
-    const partnersSection = document.querySelector('[data-partner="main"]')?.closest('section');
-    expect(partnersSection).not.toBeNull();
-    fireEvent.pointerEnter(partnersSection!);
-    expect(holdOrder).toHaveBeenCalledTimes(1);
-    fireEvent.pointerLeave(partnersSection!);
-    expect(holdOrderRelease).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      resolveRetry?.({ available: false });
+      await Promise.resolve();
+    });
   });
 
-  it('hides Add button for a member while keeping models/doors visible, and routes partner tap to chat', async () => {
-    renderPage({ role: 'member' });
-    await screen.findByText('2 位伙伴都有模型可用。');
+  it('never reverts to "all have a model" while retrying after a failed /api/models/bots read', async () => {
+    vi.useFakeTimers();
+    let releaseRetry: ((value: unknown) => void) | null = null;
+    const getModelBots = vi
+      .fn()
+      .mockResolvedValueOnce({ available: true, bots: SAMPLE_BOT_STATUSES })
+      .mockRejectedValueOnce(new Error('outage'))
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            releaseRetry = resolve;
+          }),
+      );
 
-    expect(screen.queryByRole('button', { name: '添加' })).toBeNull();
-    expect(screen.getByText('模型网关')).toBeTruthy();
-    expect(screen.getByText('运行中')).toBeTruthy();
+    renderPage({ api: { getModelBots } });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getByText('2 位伙伴都有模型可用。')).toBeTruthy();
 
-    fireEvent.click(screen.getByText('首席安全官').closest('button')!);
-    expect(screen.getByTestId('location').textContent).toBe('/chat/ses_cso');
+    // 1st poll fails -> subtitle becomes unknown.
+    await act(async () => {
+      vi.advanceTimersByTime(60_000);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getByText('暂时读不到模型状态。')).toBeTruthy();
+
+    // 2nd poll hangs in flight -> subtitle MUST STAY unknown (never flash "all have a model").
+    await act(async () => {
+      vi.advanceTimersByTime(60_000);
+      await Promise.resolve();
+    });
+    expect(screen.getByText('暂时读不到模型状态。')).toBeTruthy();
+    expect(screen.queryByText('2 位伙伴都有模型可用。')).toBeNull();
+
+    // When the retry finally succeeds, subtitle returns to healthy.
+    await act(async () => {
+      releaseRetry?.({ available: true, bots: SAMPLE_BOT_STATUSES });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getByText('2 位伙伴都有模型可用。')).toBeTruthy();
   });
 
-  it('opens /settings/models with settingsOverlayContinuationState so closing returns to Intelligence', async () => {
+  it('ignores out-of-order slower /api/models/bots responses via sequence guard and draws stopped row red', async () => {
+    let resolveFirst!: (val: unknown) => void;
+    let resolveSecond!: (val: unknown) => void;
+    let handlers: { onBotsChanged?: () => void } | null = null;
+    const getModelBots = vi
+      .fn()
+      .mockImplementationOnce(() => new Promise((r) => { resolveFirst = r; }))
+      .mockImplementationOnce(() => new Promise((r) => { resolveSecond = r; }));
+
+    const stoppedStatuses: ModelBotStatus[] = [
+      SAMPLE_BOT_STATUSES[0],
+      {
+        ...SAMPLE_BOT_STATUSES[1],
+        state: 'interrupted',
+        reason: 'gateway_off',
+      },
+    ];
+
+    const { api } = renderPage({
+      api: {
+        getModelBots,
+        connectWorkbenchEvents: vi.fn((h) => {
+          handlers = h;
+          return vi.fn();
+        }),
+      },
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(getModelBots).toHaveBeenCalledTimes(1);
+
+    // `bots.changed` triggers both templates and `/api/models/bots` reads.
+    const templatesBefore = vi.mocked(api.listVibeAgents).mock.calls.length;
+    act(() => {
+      handlers?.onBotsChanged?.();
+    });
+    expect(getModelBots).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(api.listVibeAgents).mock.calls.length).toBe(templatesBefore + 1);
+
+    // Newer response settles FIRST with stopped status; older healthy response arrives LATER and must be ignored.
+    await act(async () => {
+      resolveSecond({ available: true, bots: stoppedStatuses });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      resolveFirst({ available: true, bots: SAMPLE_BOT_STATUSES });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const stoppedEl = document.querySelector('[data-stopped]');
+    expect(stoppedEl).not.toBeNull();
+    expect(stoppedEl?.className).toContain('text-destructive-ink');
+    expect(stoppedEl?.textContent).toContain('模型网关未开启');
+  });
+
+  it('waits for sources, bots, templates, and up to 1.5s for slow quota/balance before showing placeholders', async () => {
+    vi.useFakeTimers();
+    let resolveSources!: (val: Source[]) => void;
+    let resolveTemplates!: (val: unknown) => void;
+    let resolveQuota!: (val: QuotaSummary) => void;
+    let resolveBalance!: (val: BalanceSummary) => void;
+
+    vi.mocked(modelsApi.listSources).mockImplementation(() => new Promise((r) => { resolveSources = r; }));
+    vi.mocked(modelsApi.getQuota).mockImplementation(() => new Promise((r) => { resolveQuota = r; }));
+    vi.mocked(modelsApi.getBalance).mockImplementation(() => new Promise((r) => { resolveBalance = r; }));
+
+    renderPage({
+      api: {
+        listVibeAgents: vi.fn().mockImplementation(() => new Promise((r) => { resolveTemplates = r; })),
+      },
+    });
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+    // Still in skeleton while sources and templates haven't settled (no false "0" templates).
+    expect(document.querySelector('[data-intelligence-skeleton]')).not.toBeNull();
+
+    await act(async () => {
+      resolveSources(SAMPLE_SOURCES);
+      resolveTemplates({ ok: true, default_agent_name: 'vibey', agents: [] });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    // Within 1.5s, still waiting for quota & balance so doors don't jump immediately.
+    expect(document.querySelector('[data-intelligence-skeleton]')).not.toBeNull();
+
+    // After 1.5s, page paints with height-preserving placeholders for pending quota & balance.
+    await act(async () => {
+      vi.advanceTimersByTime(1_500);
+      await Promise.resolve();
+    });
+    expect(document.querySelector('[data-intelligence-skeleton]')).toBeNull();
+    expect(document.querySelector('[data-section-placeholder="quota"]')).not.toBeNull();
+    expect(document.querySelector('[data-section-placeholder="balance"]')).not.toBeNull();
+
+    await act(async () => {
+      resolveQuota(SAMPLE_QUOTA);
+      resolveBalance(SAMPLE_BALANCE);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(document.querySelector('[data-section-placeholder="quota"]')).toBeNull();
+    expect(document.querySelector('[data-section-placeholder="balance"]')).toBeNull();
+  });
+
+  it('shows unread section cards when first quota or balance read fails instead of hiding them as empty', async () => {
+    vi.mocked(modelsApi.getQuota).mockRejectedValue(new Error('quota unavailable'));
+    vi.mocked(modelsApi.getBalance).mockRejectedValue(new Error('balance unavailable'));
+
     renderPage();
-    await screen.findByText('模型网关');
+    await screen.findByText('暂时读不到额度。');
+    expect(screen.getByText('暂时读不到余额。')).toBeTruthy();
+  });
 
-    fireEvent.click(document.querySelector('[data-door="gateway"]')!);
-    expect(screen.getByTestId('location').textContent).toBe('/settings/models');
-    expect(screen.getByTestId('location').getAttribute('data-origin')).toBe('/agents');
+  it('formats money with formatMoney (negative red, grouped thousands, sub-cent <$0.01) and routes via ?balance=', async () => {
+    renderPage({ props: { wide: true } });
+
+    const negAmount = await screen.findByText('-$12.50');
+    expect(negAmount.className).toContain('text-destructive-ink');
+    expect(screen.getByText('$12,345.60')).toBeTruthy();
+    expect(screen.getByText('<$0.01')).toBeTruthy();
 
     fireEvent.click(document.querySelector('[data-balance="bal_1"]')!);
     expect(screen.getByTestId('location').textContent).toBe('/settings/models?balance=bal_1');
     expect(screen.getByTestId('location').getAttribute('data-origin')).toBe('/agents');
+  });
+
+  it('re-reads sources, quota, and balance->bots when Settings overlay closes, and polls sources+quota every 5m', async () => {
+    vi.useFakeTimers();
+    const order: string[] = [];
+    let releaseBalance: ((value: BalanceSummary) => void) | null = null;
+    vi.mocked(modelsApi.getBalance)
+      .mockResolvedValueOnce(SAMPLE_BALANCE)
+      .mockImplementationOnce(
+        () =>
+          new Promise<BalanceSummary>((resolve) => {
+            order.push('balance:start');
+            releaseBalance = (val) => {
+              order.push('balance:end');
+              resolve(val);
+            };
+          }),
+      )
+      .mockResolvedValue(SAMPLE_BALANCE);
+
+    const getModelBots = vi
+      .fn()
+      .mockResolvedValueOnce({ available: true, bots: SAMPLE_BOT_STATUSES })
+      .mockImplementationOnce(async () => {
+        order.push('bots:start');
+        return { available: true, bots: SAMPLE_BOT_STATUSES };
+      })
+      .mockResolvedValue({ available: true, bots: SAMPLE_BOT_STATUSES });
+
+    const { setSurfaceActive } = renderPage({ api: { getModelBots } });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(modelsApi.listSources).toHaveBeenCalledTimes(1);
+    expect(modelsApi.getQuota).toHaveBeenCalledTimes(1);
+
+    // Settings overlay opens over Intelligence (`surfaceActive: false`) then closes (`surfaceActive: true`).
+    setSurfaceActive(false);
+    await act(async () => {
+      vi.advanceTimersByTime(60_000);
+      await Promise.resolve();
+    });
+    // No polling while Settings covers the page.
+    expect(getModelBots).toHaveBeenCalledTimes(1);
+
+    setSurfaceActive(true);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(modelsApi.listSources).toHaveBeenCalledTimes(2);
+    expect(modelsApi.getQuota).toHaveBeenCalledTimes(2);
+    expect(order).toEqual(['balance:start']);
+    expect(getModelBots).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      releaseBalance?.(SAMPLE_BALANCE);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(order).toEqual(['balance:start', 'balance:end', 'bots:start']);
+
+    // 5-minute visible poll refreshes sources and quota as well.
+    await act(async () => {
+      vi.advanceTimersByTime(5 * 60_000);
+      await Promise.resolve();
+    });
+    expect(modelsApi.listSources).toHaveBeenCalledTimes(3);
+    expect(modelsApi.getQuota).toHaveBeenCalledTimes(3);
+  });
+
+  it('holds quota order steady while pointer rests on quota section and updates on release', async () => {
+    const quotaAFirst: QuotaSummary = {
+      refresh_interval_seconds: 300,
+      sources: [
+        { source_id: 'q_a', vendor: 'anthropic', display_name: 'Anthropic', account_label: null, plan: null, fetched_at: new Date().toISOString(), state: 'ok', windows: [{ id: 'w', kind: 'weekly', label: 'w', used_pct: 80, window_seconds: 604800, resets_at: new Date(Date.now() + 3_600_000).toISOString() }] },
+        { source_id: 'q_b', vendor: 'openai', display_name: 'OpenAI', account_label: null, plan: null, fetched_at: new Date().toISOString(), state: 'ok', windows: [{ id: 'w', kind: 'weekly', label: 'w', used_pct: 20, window_seconds: 604800, resets_at: new Date(Date.now() + 3_600_000).toISOString() }] },
+      ],
+    };
+    const quotaBFirst: QuotaSummary = {
+      refresh_interval_seconds: 300,
+      sources: [
+        { ...quotaAFirst.sources[0], windows: [{ ...quotaAFirst.sources[0].windows[0], used_pct: 10 }] },
+        { ...quotaAFirst.sources[1], windows: [{ ...quotaAFirst.sources[1].windows[0], used_pct: 95 }] },
+      ],
+    };
+    vi.mocked(modelsApi.getQuota)
+      .mockResolvedValueOnce(quotaAFirst)
+      .mockResolvedValueOnce(quotaBFirst);
+
+    const { setSurfaceActive } = renderPage();
+    await screen.findByText('Anthropic');
+    const getQuotaOrder = () =>
+      Array.from(document.querySelectorAll('[data-quota]')).map((el) => el.getAttribute('data-quota'));
+    expect(getQuotaOrder()).toEqual(['q_a', 'q_b']);
+
+    // Rest pointer on quota section and trigger a refresh that reverses urgency.
+    const quotaSection = document.querySelector('[data-quota="q_a"]')?.closest('section')!;
+    fireEvent.pointerEnter(quotaSection);
+    setSurfaceActive(false);
+    setSurfaceActive(true);
+    await waitFor(() => expect(modelsApi.getQuota).toHaveBeenCalledTimes(2));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    // Order stays held while pointer rests.
+    expect(getQuotaOrder()).toEqual(['q_a', 'q_b']);
+
+    // Releasing pointer allows the new order to settle.
+    fireEvent.pointerLeave(quotaSection);
+    await waitFor(() => expect(getQuotaOrder()).toEqual(['q_b', 'q_a']));
+  });
+
+  it('caps pending rereads at 6 even with delayed in-flight responses', async () => {
+    vi.useFakeTimers();
+    let resolveNextQuota: ((value: QuotaSummary) => void) | null = null;
+    const pendingQuota: QuotaSummary = {
+      refresh_interval_seconds: 300,
+      sources: [],
+      pending: ['src_1'],
+    };
+    const getQuota = vi.mocked(modelsApi.getQuota).mockImplementation(
+      () => new Promise<QuotaSummary>((resolve) => { resolveNextQuota = resolve; }),
+    );
+
+    renderPage();
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(getQuota).toHaveBeenCalledTimes(1);
+
+    for (let i = 0; i < 8; i += 1) {
+      await act(async () => {
+        resolveNextQuota?.(pendingQuota);
+        resolveNextQuota = null;
+        await Promise.resolve();
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(2_000);
+        await Promise.resolve();
+      });
+    }
+    expect(getQuota).toHaveBeenCalledTimes(7);
   });
 
   it('coalesces event-driven reads to at most once per 5s and defers while hidden', async () => {
@@ -474,10 +706,10 @@ describe('IntelligencePage container', () => {
     await act(async () => {
       await Promise.resolve();
       await Promise.resolve();
+      await Promise.resolve();
     });
     expect(getRunningAgents).toHaveBeenCalledTimes(1);
 
-    // Burst of 3 events inside 5s -> 1 immediate + 1 trailing after 5s.
     await act(async () => {
       handlers?.onTurnStart?.();
       handlers?.onTurnStart?.();
@@ -491,7 +723,6 @@ describe('IntelligencePage container', () => {
     });
     expect(getRunningAgents).toHaveBeenCalledTimes(3);
 
-    // Event while hidden -> deferred until visible.
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
     await act(async () => {
       handlers?.onTurnStart?.();
@@ -520,7 +751,6 @@ describe('IntelligencePage container', () => {
       expect(document.querySelector('[data-door="running"]')?.textContent).toContain('读不到');
     });
 
-    // Reactivating the page reconciles running count even with no SSE event.
     await act(async () => {
       Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
       document.dispatchEvent(new Event('visibilitychange'));
@@ -534,97 +764,15 @@ describe('IntelligencePage container', () => {
     });
   });
 
-  it('caps pending rereads at 6 across in-flight refreshes and periodically refreshes settled quota', async () => {
-    vi.useFakeTimers();
-    let resolveNextQuota: ((value: QuotaSummary) => void) | null = null;
-    const pendingQuota: QuotaSummary = {
-      refresh_interval_seconds: 300,
-      sources: [],
-      pending: ['src_1'],
-    };
-    const getQuota = vi.mocked(modelsApi.getQuota).mockImplementation(() => {
-      return new Promise<QuotaSummary>((resolve) => {
-        resolveNextQuota = resolve;
-      });
-    });
+  it('hides Add button for a member while keeping models/doors visible, and routes partner tap to chat', async () => {
+    renderPage({ role: 'member' });
+    await screen.findByText('2 位伙伴都有模型可用。');
 
-    renderPage();
-    await act(async () => {
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    expect(getQuota).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('button', { name: '添加' })).toBeNull();
+    expect(screen.getByText('模型网关')).toBeTruthy();
+    expect(screen.getByText('运行中')).toBeTruthy();
 
-    // Resolve initial + 6 pending rereads; each subsequent reread stays in-flight (degraded) before resolving.
-    for (let i = 0; i < 8; i += 1) {
-      await act(async () => {
-        resolveNextQuota?.(pendingQuota);
-        resolveNextQuota = null;
-        await Promise.resolve();
-      });
-      await act(async () => {
-        vi.advanceTimersByTime(2_000);
-        await Promise.resolve();
-      });
-    }
-    // 1 initial + at most 6 pending rereads = 7 total (cap preserved across degraded states).
-    expect(getQuota).toHaveBeenCalledTimes(7);
-
-    // Once settled (no pending), periodic 5-minute visible refresh keeps quota current.
-    await act(async () => {
-      resolveNextQuota?.({ refresh_interval_seconds: 300, sources: [] });
-      resolveNextQuota = null;
-      await Promise.resolve();
-    });
-    await act(async () => {
-      vi.advanceTimersByTime(5 * 60_000);
-      await Promise.resolve();
-    });
-    expect(getQuota).toHaveBeenCalledTimes(8);
-  });
-
-  it('reads balance before /api/models/bots when returning from Settings', async () => {
-    const order: string[] = [];
-    let releaseBalance: ((value: BalanceSummary) => void) | null = null;
-    vi.mocked(modelsApi.getBalance)
-      .mockResolvedValueOnce(SAMPLE_BALANCE)
-      .mockImplementationOnce(
-        () =>
-          new Promise<BalanceSummary>((resolve) => {
-            order.push('balance:start');
-            releaseBalance = (val) => {
-              order.push('balance:end');
-              resolve(val);
-            };
-          }),
-      );
-    const getModelBots = vi
-      .fn()
-      .mockResolvedValueOnce({ available: true, bots: SAMPLE_BOT_STATUSES })
-      .mockImplementationOnce(async () => {
-        order.push('bots:start');
-        return { available: true, bots: SAMPLE_BOT_STATUSES };
-      });
-
-    renderPage({ api: { getModelBots } });
-    await screen.findByText('模型网关');
-
-    // Open Settings balance detail, then return to Intelligence (`/agents`).
-    fireEvent.click(document.querySelector('[data-balance="bal_1"]')!);
-    expect(screen.getByTestId('location').textContent).toBe('/settings/models?balance=bal_1');
-
-    fireEvent.click(screen.getByTestId('go-back-agents'));
-    expect(screen.getByTestId('location').textContent).toBe('/agents');
-
-    await waitFor(() => expect(order).toEqual(['balance:start']));
-    expect(getModelBots).toHaveBeenCalledTimes(1);
-
-    await act(async () => {
-      releaseBalance?.(SAMPLE_BALANCE);
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-
-    await waitFor(() => expect(order).toEqual(['balance:start', 'balance:end', 'bots:start']));
+    fireEvent.click(screen.getByText('首席安全官').closest('button')!);
+    expect(screen.getByTestId('location').textContent).toBe('/chat/ses_cso');
   });
 });

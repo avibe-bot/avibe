@@ -1,19 +1,12 @@
 // Container for 智能 (Intelligence): owns all reads, capability gates,
-// visibility-scoped polling, 5-second event coalescing, order holding, and navigation.
+// monotonic read states (never reverting to skeleton or "all well" on retries),
+// Settings-overlay return refreshes, visibility-scoped polling, 5-second event
+// coalescing, order holding, and navigation.
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 
 import { MODEL_HUB_SETTINGS_PATH } from '@/components/settings/models/modelHubRoutes';
 import { ApiCallError, modelsApi } from '@/components/settings/models/modelsApi';
-import {
-  beginRegionRead,
-  failRegionRead,
-  foldRegionRead,
-  loadingRegion,
-  readyRegion,
-  unreadRegion,
-  type RegionRead,
-} from '@/components/settings/models/regionRead';
 import type { BalanceSummary, QuotaSummary, Source } from '@/components/settings/models/types';
 import { useApi } from '@/context/ApiContext';
 import { useBotOrderHold, useBots } from '@/context/BotsContext';
@@ -21,6 +14,7 @@ import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext
 import type { ModelBotStatus, VibeAgentBrief } from '@/lib/apiClient/types';
 import { botSessionPath, liveBotAgentNames } from '@/lib/bots';
 import { onPageReactivated } from '@/lib/pageActivity';
+import { useRouteSurfaceActive } from '@/lib/routeSurfaceActivity';
 import { isSettingsRoutePath, settingsOverlayContinuationState } from '@/lib/settingsOverlay';
 import { useIsDesktop } from '@/lib/useIsDesktop';
 import { useVisibleNow } from '@/lib/useVisibleNow';
@@ -33,13 +27,64 @@ import {
   deriveQuotaRows,
   type IntelligencePartnerRow,
 } from './intelligenceState';
-import { IntelligencePageView } from './IntelligencePageView';
+import { IntelligencePageView, type IntelligenceSectionStatus } from './IntelligencePageView';
 
 const VISIBLE_POLL_MS = 60_000;
-const QUOTA_POLL_MS = 5 * 60_000;
+const SOURCES_QUOTA_POLL_MS = 5 * 60_000;
+const OPTIONAL_WAIT_MS = 1_500;
 const EVENT_COALESCE_MS = 5_000;
 const PENDING_REREAD_MS = 2_000;
 const MAX_PENDING_REREADS = 6;
+
+/**
+ * Monotonic read state distinguishing "never read" (`!settled`) from "read once,
+ * last try failed" (`everOk && failed`) and "first read failed" (`settled && !everOk && failed`).
+ * Starting a retry (`beginSettledRead`) never clears `settled`, `failed`, or `data`, so
+ * retries neither flash back to the skeleton nor falsely claim "all have a model".
+ */
+type SettledRead<T> = {
+  settled: boolean;
+  everOk: boolean;
+  data: T | null;
+  failed: boolean;
+  fetchedAtMs: number | null;
+  refreshing: boolean;
+  /** Increments on every settled response (success or failure), used to arm pending rereads cleanly. */
+  settledCount: number;
+};
+
+const initialSettledRead = <T,>(enabled: boolean): SettledRead<T> => ({
+  settled: !enabled,
+  everOk: false,
+  data: null,
+  failed: false,
+  fetchedAtMs: null,
+  refreshing: false,
+  settledCount: 0,
+});
+
+const beginSettledRead = <T,>(prev: SettledRead<T>): SettledRead<T> => ({
+  ...prev,
+  refreshing: true,
+});
+
+const succeedSettledRead = <T,>(prev: SettledRead<T>, data: T, atMs: number): SettledRead<T> => ({
+  settled: true,
+  everOk: true,
+  data,
+  failed: false,
+  fetchedAtMs: atMs,
+  refreshing: false,
+  settledCount: prev.settledCount + 1,
+});
+
+const failSettledRead = <T,>(prev: SettledRead<T>): SettledRead<T> => ({
+  ...prev,
+  settled: true,
+  failed: true,
+  refreshing: false,
+  settledCount: prev.settledCount + 1,
+});
 
 export interface IntelligencePageProps {
   /** Override desktop/phone layout detection (defaults to `useIsDesktop()`). */
@@ -99,8 +144,7 @@ function createEventCoalescer(run: () => void, windowMs: number) {
     if (timer === undefined) {
       timer = window.setTimeout(() => {
         timer = undefined;
-        if (!pending) return;
-        if (!isDocumentVisible()) return;
+        if (!pending || !isDocumentVisible()) return;
         fire();
       }, Math.max(0, windowMs - elapsed));
     }
@@ -130,6 +174,7 @@ export function IntelligencePage({
   const api = useApi();
   const navigate = useNavigate();
   const location = useLocation();
+  const routeSurfaceActive = useRouteSurfaceActive();
   const isDesktop = useIsDesktop();
   const wide = wideOverride ?? isDesktop;
   const now = useVisibleNow(30_000);
@@ -153,19 +198,19 @@ export function IntelligencePage({
   const [heldBalanceOrder, setHeldBalanceOrder] = useState<string[] | null>(null);
   useBotOrderHold(pointerHeld);
 
-  // ── Region reads ────────────────────────────────────────────────────
+  // ── Monotonic read states ───────────────────────────────────────────
 
-  const [sourcesRead, setSourcesRead] = useState<RegionRead<Source[]>>(() =>
-    canReadModels ? loadingRegion() : unreadRegion(false),
+  const [sourcesState, setSourcesState] = useState<SettledRead<Source[]>>(() =>
+    initialSettledRead(canReadModels),
   );
-  const [quotaRead, setQuotaRead] = useState<RegionRead<QuotaSummary>>(() =>
-    canReadModels ? loadingRegion() : unreadRegion(false),
+  const [quotaState, setQuotaState] = useState<SettledRead<QuotaSummary>>(() =>
+    initialSettledRead(canReadModels),
   );
-  const [modelBotsRead, setModelBotsRead] = useState<RegionRead<ModelBotStatus[]>>(() =>
-    canReadModels ? loadingRegion() : unreadRegion(false),
+  const [modelBotsState, setModelBotsState] = useState<SettledRead<ModelBotStatus[]>>(() =>
+    initialSettledRead(canReadModels),
   );
-  const [balanceRead, setBalanceRead] = useState<RegionRead<BalanceSummary | null>>(() =>
-    canReadModels ? loadingRegion() : unreadRegion(false),
+  const [balanceState, setBalanceState] = useState<SettledRead<BalanceSummary | null>>(() =>
+    initialSettledRead(canReadModels),
   );
   const [runningCount, setRunningCount] = useState<number | null>(null);
   const [runningLoaded, setRunningLoaded] = useState(!canReadRunning);
@@ -173,6 +218,17 @@ export function IntelligencePage({
   const [templatesLoaded, setTemplatesLoaded] = useState(!canReadTemplates);
   const [templatesUnread, setTemplatesUnread] = useState(false);
   const templatesLoadedRef = useRef(!canReadTemplates);
+
+  // Wait up to 1.5 s on first open for quota & balance before painting placeholders
+  // so fast cached answers land with zero layout jump and slow reads never push doors down.
+  const [optionalWaitElapsed, setOptionalWaitElapsed] = useState(!canReadModels);
+  useEffect(() => {
+    if (!canReadModels) return undefined;
+    const timer = window.setTimeout(() => {
+      setOptionalWaitElapsed(true);
+    }, OPTIONAL_WAIT_MS);
+    return () => window.clearTimeout(timer);
+  }, [canReadModels]);
 
   const aliveRef = useRef(true);
   useEffect(() => {
@@ -192,66 +248,66 @@ export function IntelligencePage({
   const readSources = useCallback(async () => {
     if (!canReadModels) return;
     const seq = ++sourcesSeqRef.current;
-    setSourcesRead(beginRegionRead);
+    setSourcesState(beginSettledRead);
     try {
       const list = await modelsApi.listSources();
       if (!aliveRef.current || seq !== sourcesSeqRef.current) return;
-      setSourcesRead(readyRegion(list));
+      setSourcesState((prev) => succeedSettledRead(prev, list, Date.now()));
     } catch {
       if (!aliveRef.current || seq !== sourcesSeqRef.current) return;
-      setSourcesRead((prev) => failRegionRead(prev));
+      setSourcesState(failSettledRead);
     }
   }, [canReadModels]);
 
   const readQuota = useCallback(async () => {
     if (!canReadModels) return;
     const seq = ++quotaSeqRef.current;
-    setQuotaRead(beginRegionRead);
+    setQuotaState(beginSettledRead);
     try {
       const summary = await modelsApi.getQuota();
       if (!aliveRef.current || seq !== quotaSeqRef.current) return;
-      setQuotaRead(readyRegion(summary));
+      setQuotaState((prev) => succeedSettledRead(prev, summary, Date.now()));
     } catch {
       if (!aliveRef.current || seq !== quotaSeqRef.current) return;
-      setQuotaRead((prev) => failRegionRead(prev));
+      setQuotaState(failSettledRead);
     }
   }, [canReadModels]);
 
   const readModelBots = useCallback(async () => {
     if (!canReadModels) return;
     const seq = ++modelBotsSeqRef.current;
-    setModelBotsRead(beginRegionRead);
+    setModelBotsState(beginSettledRead);
     try {
       const result = await api.getModelBots();
       if (!aliveRef.current || seq !== modelBotsSeqRef.current) return;
       if (!result.available) {
-        // 404: endpoint not on server yet -> status is unknown, never "all well".
-        setModelBotsRead(unreadRegion(false));
+        // 404: endpoint not on server yet -> mark settled & failed (unknown status, never skeleton again).
+        setModelBotsState(failSettledRead);
         return;
       }
-      setModelBotsRead(readyRegion(result.bots));
+      setModelBotsState((prev) => succeedSettledRead(prev, result.bots, Date.now()));
     } catch {
       if (!aliveRef.current || seq !== modelBotsSeqRef.current) return;
-      setModelBotsRead((prev) => failRegionRead(prev));
+      setModelBotsState(failSettledRead);
     }
   }, [api, canReadModels]);
 
   const readBalance = useCallback(async () => {
     if (!canReadModels) return;
     const seq = ++balanceSeqRef.current;
-    setBalanceRead(beginRegionRead);
+    setBalanceState(beginSettledRead);
     try {
       const summary = await modelsApi.getBalance();
       if (!aliveRef.current || seq !== balanceSeqRef.current) return;
-      setBalanceRead(readyRegion(summary));
+      setBalanceState((prev) => succeedSettledRead(prev, summary, Date.now()));
     } catch (error) {
       if (!aliveRef.current || seq !== balanceSeqRef.current) return;
       if (error instanceof ApiCallError && error.responseStatus === 404) {
         // 404: balance endpoint absent on older server -> omit balance section cleanly.
-        setBalanceRead(readyRegion(null));
+        setBalanceState((prev) => succeedSettledRead(prev, null, Date.now()));
         return;
       }
-      setBalanceRead((prev) => failRegionRead(prev));
+      setBalanceState(failSettledRead);
     }
   }, [canReadModels]);
 
@@ -291,7 +347,6 @@ export function IntelligencePage({
       setTemplatesLoaded(true);
     } catch {
       if (!aliveRef.current || seq !== templatesSeqRef.current) return;
-      // Keep last known agents on transient failure; only mark unread if never read.
       if (!templatesLoadedRef.current) {
         setTemplatesUnread(true);
       }
@@ -301,13 +356,32 @@ export function IntelligencePage({
   }, [api, canReadTemplates]);
 
   // After a relay top-up, `/api/models/bots` can keep reporting balance exhausted
-  // until balance is read again; read balance first, then bots.
+  // until balance is read again; always read balance first, then bots.
   const readBalanceThenBots = useCallback(async () => {
     if (!canReadModels) return;
     await readBalance();
     if (!aliveRef.current) return;
     await readModelBots();
   }, [canReadModels, readBalance, readModelBots]);
+
+  const refreshAllOnReturn = useCallback(() => {
+    if (canReadModels) {
+      void readSources();
+      void readQuota();
+      void readBalanceThenBots();
+    }
+    if (canReadRunning) void readRunning();
+    if (canReadTemplates) void readTemplates();
+  }, [
+    canReadModels,
+    canReadRunning,
+    canReadTemplates,
+    readBalanceThenBots,
+    readQuota,
+    readRunning,
+    readSources,
+    readTemplates,
+  ]);
 
   // ── Initial reads on open ───────────────────────────────────────────
 
@@ -325,20 +399,6 @@ export function IntelligencePage({
       active = false;
     };
   }, [canReadModels, readSources, readQuota, readModelBots, readBalance]);
-
-  // When returning from Settings (e.g. after 「重新查询」 on a topped-up relay),
-  // read balance first and then re-read `/api/models/bots` so partners clear promptly.
-  const prevPathnameRef = useRef(location.pathname);
-  useEffect(() => {
-    const prev = prevPathnameRef.current;
-    prevPathnameRef.current = location.pathname;
-    if (!canReadModels) return;
-    if (isSettingsRoutePath(prev) && !isSettingsRoutePath(location.pathname)) {
-      void readSources();
-      void readQuota();
-      void readBalanceThenBots();
-    }
-  }, [canReadModels, location.pathname, readBalanceThenBots, readQuota, readSources]);
 
   useEffect(() => {
     if (!canReadRunning) return undefined;
@@ -364,68 +424,100 @@ export function IntelligencePage({
     };
   }, [canReadTemplates, readTemplates]);
 
-  // ── Visible-only polling (60s bots/balance/running, 5m quota) & reactivation ─
+  // ── Refresh when Settings closes over this mounted page ─────────────
+
+  const prevSurfaceActiveRef = useRef(routeSurfaceActive);
+  useEffect(() => {
+    const prev = prevSurfaceActiveRef.current;
+    prevSurfaceActiveRef.current = routeSurfaceActive;
+    if (!prev && routeSurfaceActive) {
+      let active = true;
+      void Promise.resolve().then(() => {
+        if (active) refreshAllOnReturn();
+      });
+      return () => {
+        active = false;
+      };
+    }
+    return undefined;
+  }, [routeSurfaceActive, refreshAllOnReturn]);
+
+  // Fallback when returning from standalone `/settings/...` navigation (no overlay).
+  const prevPathnameRef = useRef(location.pathname);
+  useEffect(() => {
+    const prev = prevPathnameRef.current;
+    prevPathnameRef.current = location.pathname;
+    if (isSettingsRoutePath(prev) && !isSettingsRoutePath(location.pathname)) {
+      let active = true;
+      void Promise.resolve().then(() => {
+        if (active) refreshAllOnReturn();
+      });
+      return () => {
+        active = false;
+      };
+    }
+    return undefined;
+  }, [location.pathname, refreshAllOnReturn]);
+
+  // ── Visible-only polling (60s balance->bots + running; 5m sources + quota) ─
 
   useEffect(() => {
+    if (!routeSurfaceActive) return undefined;
     if (!canReadModels && !canReadRunning && !canReadTemplates) return undefined;
 
-    let pollTimer: number | undefined;
-    let quotaTimer: number | undefined;
+    let fastTimer: number | undefined;
+    let slowTimer: number | undefined;
 
-    const armPoll = () => {
-      window.clearTimeout(pollTimer);
+    const armFast = () => {
+      window.clearTimeout(fastTimer);
       if (!isDocumentVisible()) return;
-      pollTimer = window.setTimeout(() => {
+      fastTimer = window.setTimeout(() => {
         if (!isDocumentVisible()) return;
         if (canReadModels) void readBalanceThenBots();
         if (canReadRunning) void readRunning();
-        armPoll();
+        armFast();
       }, VISIBLE_POLL_MS);
     };
 
-    const armQuota = () => {
-      window.clearTimeout(quotaTimer);
+    const armSlow = () => {
+      window.clearTimeout(slowTimer);
       if (!canReadModels || !isDocumentVisible()) return;
-      quotaTimer = window.setTimeout(() => {
+      slowTimer = window.setTimeout(() => {
         if (!isDocumentVisible()) return;
+        void readSources();
         void readQuota();
-        armQuota();
-      }, QUOTA_POLL_MS);
+        armSlow();
+      }, SOURCES_QUOTA_POLL_MS);
     };
 
-    armPoll();
-    armQuota();
+    armFast();
+    armSlow();
 
     const onVisibility = () => {
       if (isDocumentVisible()) {
-        armPoll();
-        armQuota();
+        armFast();
+        armSlow();
       } else {
-        window.clearTimeout(pollTimer);
-        window.clearTimeout(quotaTimer);
+        window.clearTimeout(fastTimer);
+        window.clearTimeout(slowTimer);
       }
     };
     document.addEventListener('visibilitychange', onVisibility);
 
     const stopReactivation = onPageReactivated(() => {
-      if (canReadModels) {
-        void readSources();
-        void readQuota();
-        void readBalanceThenBots();
-      }
-      if (canReadRunning) void readRunning();
-      if (canReadTemplates) void readTemplates();
-      armPoll();
-      armQuota();
+      refreshAllOnReturn();
+      armFast();
+      armSlow();
     });
 
     return () => {
-      window.clearTimeout(pollTimer);
-      window.clearTimeout(quotaTimer);
+      window.clearTimeout(fastTimer);
+      window.clearTimeout(slowTimer);
       document.removeEventListener('visibilitychange', onVisibility);
       stopReactivation();
     };
   }, [
+    routeSurfaceActive,
     canReadModels,
     canReadRunning,
     canReadTemplates,
@@ -433,21 +525,19 @@ export function IntelligencePage({
     readQuota,
     readRunning,
     readSources,
-    readTemplates,
+    refreshAllOnReturn,
   ]);
 
-  // ── Short pending rereads for quota & balance while visible ─────────
+  // ── Short pending rereads for quota & balance while visible (capped at 6) ─
 
-  const quotaPendingKey = foldRegionRead<QuotaSummary, string | null>(quotaRead, {
-    loading: () => null,
-    ready: (data) => (data.pending ?? []).join('\u0000'),
-    unread: () => null,
-    degraded: () => null,
-  });
+  const quotaPending =
+    !quotaState.failed && (quotaState.data?.pending?.length ?? 0) > 0;
   const quotaPendingAttemptsRef = useRef(0);
   useEffect(() => {
-    if (!canReadModels || quotaPendingKey === null) return undefined;
-    if (quotaPendingKey === '') {
+    if (!canReadModels || !routeSurfaceActive || !quotaState.settled || quotaState.refreshing) {
+      return undefined;
+    }
+    if (!quotaPending) {
       quotaPendingAttemptsRef.current = 0;
       return undefined;
     }
@@ -459,18 +549,24 @@ export function IntelligencePage({
       void readQuota();
     }, PENDING_REREAD_MS);
     return () => window.clearTimeout(timer);
-  }, [canReadModels, quotaPendingKey, quotaRead, readQuota]);
+  }, [
+    canReadModels,
+    routeSurfaceActive,
+    quotaPending,
+    quotaState.settled,
+    quotaState.refreshing,
+    quotaState.settledCount,
+    readQuota,
+  ]);
 
-  const balancePendingKey = foldRegionRead<BalanceSummary | null, string | null>(balanceRead, {
-    loading: () => null,
-    ready: (data) => (data?.pending ?? []).join('\u0000'),
-    unread: () => null,
-    degraded: () => null,
-  });
+  const balancePending =
+    !balanceState.failed && (balanceState.data?.pending?.length ?? 0) > 0;
   const balancePendingAttemptsRef = useRef(0);
   useEffect(() => {
-    if (!canReadModels || balancePendingKey === null) return undefined;
-    if (balancePendingKey === '') {
+    if (!canReadModels || !routeSurfaceActive || !balanceState.settled || balanceState.refreshing) {
+      return undefined;
+    }
+    if (!balancePending) {
       balancePendingAttemptsRef.current = 0;
       return undefined;
     }
@@ -482,7 +578,15 @@ export function IntelligencePage({
       void readBalance();
     }, PENDING_REREAD_MS);
     return () => window.clearTimeout(timer);
-  }, [canReadModels, balancePendingKey, balanceRead, readBalance]);
+  }, [
+    canReadModels,
+    routeSurfaceActive,
+    balancePending,
+    balanceState.settled,
+    balanceState.refreshing,
+    balanceState.settledCount,
+    readBalance,
+  ]);
 
   // ── Coalesced live workbench events (at most 1 per 5s, none while hidden) ─
 
@@ -544,58 +648,42 @@ export function IntelligencePage({
 
   // ── Derived view models ─────────────────────────────────────────────
 
-  const sources = foldRegionRead<Source[], Source[] | null>(sourcesRead, {
-    loading: () => null,
-    ready: (data) => data,
-    unread: () => null,
-    degraded: (staleData) => staleData,
-  });
-  const sourcesReady = sourcesRead.kind === 'ready' || sourcesRead.kind === 'degraded';
-
-  const quotaSummary = foldRegionRead<QuotaSummary, QuotaSummary | null>(quotaRead, {
-    loading: () => null,
-    ready: (data) => data,
-    unread: () => null,
-    degraded: (staleData) => staleData,
-  });
-
-  const botStatuses = foldRegionRead<ModelBotStatus[], ModelBotStatus[] | null>(modelBotsRead, {
-    loading: () => null,
-    ready: (data) => data,
-    unread: () => null,
-    degraded: (staleData) => staleData,
-  });
-  const botStatusesReady =
-    modelBotsRead.kind === 'ready' ||
-    (modelBotsRead.kind === 'degraded' && modelBotsRead.cause === 'refreshing');
-
-  const balanceSummary = foldRegionRead<BalanceSummary | null, BalanceSummary | null>(balanceRead, {
-    loading: () => null,
-    ready: (data) => data,
-    unread: () => null,
-    degraded: (staleData) => staleData,
-  });
+  const sources = canReadModels ? sourcesState.data : null;
+  const sourcesReady = canReadModels && sourcesState.everOk && !sourcesState.failed;
+  const quotaSummary = canReadModels ? quotaState.data : null;
+  const botStatuses = canReadModels ? modelBotsState.data : null;
+  // Monotonic: a retry after a failure keeps `failed: true` until the new response succeeds,
+  // so it never flips back to "all have a model" while a request hangs.
+  const botStatusesReady = canReadModels && modelBotsState.everOk && !modelBotsState.failed;
+  const balanceSummary = canReadModels ? balanceState.data : null;
 
   const partners = useMemo(
     () =>
       derivePartnerRows({
         bots,
-        botStatuses: canReadModels ? botStatuses : null,
+        botStatuses,
         agents: canReadTemplates ? agents : [],
-        sources: canReadModels ? sources : null,
+        sources,
+        balanceSummary,
+        sourcesReady,
         displayName: botDisplayName,
         now,
       }),
-    [bots, canReadModels, botStatuses, canReadTemplates, agents, sources, botDisplayName, now],
+    [bots, botStatuses, canReadTemplates, agents, sources, balanceSummary, sourcesReady, botDisplayName, now],
   );
 
+  const quotaReadFailedAtMs =
+    canReadModels && quotaState.everOk && quotaState.failed ? quotaState.fetchedAtMs : null;
   const rawQuotaRows = useMemo(
-    () => (canReadModels ? deriveQuotaRows(quotaSummary, now) : []),
-    [canReadModels, quotaSummary, now],
+    () => (canReadModels ? deriveQuotaRows(quotaSummary, now, quotaReadFailedAtMs) : []),
+    [canReadModels, quotaSummary, now, quotaReadFailedAtMs],
   );
+
+  const balanceReadFailedAtMs =
+    canReadModels && balanceState.everOk && balanceState.failed ? balanceState.fetchedAtMs : null;
   const rawBalanceRows = useMemo(
-    () => (canReadModels ? deriveBalanceRows(balanceSummary, now) : []),
-    [canReadModels, balanceSummary, now],
+    () => (canReadModels ? deriveBalanceRows(balanceSummary, now, balanceReadFailedAtMs) : []),
+    [canReadModels, balanceSummary, now, balanceReadFailedAtMs],
   );
 
   const handlePointerHoldChange = useCallback(
@@ -622,6 +710,22 @@ export function IntelligencePage({
     [pointerHeld, rawBalanceRows, heldBalanceOrder],
   );
 
+  const quotaSectionStatus: IntelligenceSectionStatus = !canReadModels
+    ? 'ready'
+    : !quotaState.settled
+      ? 'loading'
+      : !quotaState.everOk && quotaState.failed
+        ? 'unread'
+        : 'ready';
+
+  const balanceSectionStatus: IntelligenceSectionStatus = !canReadModels
+    ? 'ready'
+    : !balanceState.settled
+      ? 'loading'
+      : !balanceState.everOk && balanceState.failed
+        ? 'unread'
+        : 'ready';
+
   const gateway = useMemo(
     () => deriveGatewaySummary(canReadModels ? sources : null),
     [canReadModels, sources],
@@ -631,16 +735,19 @@ export function IntelligencePage({
     () =>
       deriveIntelligenceSubtitle({
         canReadModels,
+        botsListed,
         partners,
-        botStatuses: canReadModels ? botStatuses : null,
-        botStatusesReady: canReadModels && botStatusesReady,
-        sourcesReady: canReadModels && sourcesReady,
+        botStatuses,
+        botStatusesReady,
+        sourcesReady,
         sourcesCount: sources?.length ?? 0,
         quotaRows: rawQuotaRows,
-        balanceSummary: canReadModels ? balanceSummary : null,
+        balanceSummary,
+        balanceReadFailed: canReadModels && balanceState.failed,
       }),
     [
       canReadModels,
+      botsListed,
       partners,
       botStatuses,
       botStatusesReady,
@@ -648,6 +755,7 @@ export function IntelligencePage({
       sources,
       rawQuotaRows,
       balanceSummary,
+      balanceState.failed,
     ],
   );
 
@@ -661,12 +769,17 @@ export function IntelligencePage({
       .length;
   }, [agents, botAgentNames, canReadTemplates, templatesUnread]);
 
-  // First load shows skeleton until core reads settle (never a wrong "0" or "没有").
+  // First-load skeleton waits for core reads AND up to 1.5s for quota & balance so fast
+  // answers paint in place and slow reads switch to height-preserving placeholders.
+  // Because `settled` is monotonic, retries NEVER fall back to the skeleton.
+  const waitingOptional =
+    canReadModels && !optionalWaitElapsed && (!quotaState.settled || !balanceState.settled);
   const initialLoading =
     !botsLoaded ||
-    (canReadModels && (sourcesRead.kind === 'loading' || modelBotsRead.kind === 'loading')) ||
+    (canReadModels && (!sourcesState.settled || !modelBotsState.settled)) ||
     (canReadRunning && !runningLoaded) ||
-    (canReadTemplates && !templatesLoaded);
+    (canReadTemplates && !templatesLoaded) ||
+    waitingOptional;
 
   // ── Navigation handlers ─────────────────────────────────────────────
 
@@ -716,7 +829,9 @@ export function IntelligencePage({
       subtitle={subtitle}
       partners={partners}
       quota={quotaRows}
+      quotaStatus={quotaSectionStatus}
       balance={balanceRows}
+      balanceStatus={balanceSectionStatus}
       gateway={gateway}
       running={canReadRunning ? runningCount : null}
       templates={templateCount}

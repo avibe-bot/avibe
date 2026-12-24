@@ -146,7 +146,11 @@ export function formatPartnerStoppedLine(
 ): string {
   if (stopped.kind === 'waiting') {
     if (stopped.until) {
-      return t('intelligence.partner.stoppedUntil', {
+      const key =
+        stopped.until.kind === 'same_day'
+          ? 'intelligence.partner.stoppedUntil'
+          : 'intelligence.partner.stoppedUntilDay';
+      return t(key, {
         time: formatClock(t, locale, stopped.until),
       });
     }
@@ -159,7 +163,8 @@ export function formatPartnerStoppedLine(
   return t('intelligence.partner.stopped');
 }
 
-export function formatPartnerModelLine(t: TFunction, partner: IntelligencePartnerRow): string {
+export function formatPartnerModelLine(t: TFunction, partner: IntelligencePartnerRow): string | null {
+  if (!partner.modelKnown) return null;
   const effortText = partner.effort ? effortLabel(t, partner.effort) : null;
   const base = !partner.model
     ? t('intelligence.partner.noModel')
@@ -190,8 +195,8 @@ export function formatGatewayStateText(
       return t('intelligence.doors.gatewayFailing', { count: gateway.failing });
     case 'ok':
       return t('intelligence.doors.gatewayOk', {
-        models: gateway.models,
-        sources: gateway.sources,
+        models: t('intelligence.doors.modelCount', { count: gateway.models }),
+        sources: t('intelligence.doors.sourceCount', { count: gateway.sources }),
       });
   }
 }
@@ -202,6 +207,8 @@ export function formatSubtitleText(
   subtitle: IntelligenceSubtitle,
 ): string {
   switch (subtitle.kind) {
+    case 'viewer_unread':
+      return t('intelligence.subtitle.viewerUnread');
     case 'viewer_empty':
       return t('intelligence.subtitle.viewerEmpty');
     case 'viewer_count':
@@ -217,7 +224,11 @@ export function formatSubtitleText(
       const name = subtitle.names[0] ?? names;
       const count = subtitle.names.length;
       if (subtitle.until) {
-        return t('intelligence.subtitle.stoppedUntil', {
+        const key =
+          subtitle.until.kind === 'same_day'
+            ? 'intelligence.subtitle.stoppedUntil'
+            : 'intelligence.subtitle.stoppedUntilDay';
+        return t(key, {
           name,
           names,
           count,
@@ -230,6 +241,15 @@ export function formatSubtitleText(
       }
       return t('intelligence.subtitle.stopped', { name, names, count });
     }
+    case 'no_model': {
+      const names = formatNameList(subtitle.names, locale);
+      const name = subtitle.names[0] ?? names;
+      return t('intelligence.subtitle.noModel', {
+        name,
+        names,
+        count: subtitle.names.length,
+      });
+    }
     case 'ok': {
       const head = subtitle.singlePartnerName
         ? t('intelligence.subtitle.okSingle', { name: subtitle.singlePartnerName })
@@ -238,19 +258,35 @@ export function formatSubtitleText(
       if (tail.kind === 'none') return head;
       let second: string;
       if (tail.kind === 'quota_one') {
-        second = tail.resets
-          ? t('intelligence.subtitle.quotaEmptyOneUntil', {
-              name: tail.name,
-              time: formatClock(t, locale, tail.resets),
-            })
-          : t('intelligence.subtitle.quotaEmptyOne', { name: tail.name });
+        const accountText = formatAccountTag(t, tail.account);
+        const quotaName = accountText
+          ? t('intelligence.subtitle.quotaNamedAccount', { name: tail.name, account: accountText })
+          : tail.name;
+        if (tail.resets) {
+          const key =
+            tail.resets.kind === 'same_day'
+              ? 'intelligence.subtitle.quotaEmptyOneUntil'
+              : 'intelligence.subtitle.quotaEmptyOneUntilDay';
+          second = t(key, {
+            name: quotaName,
+            time: formatClock(t, locale, tail.resets),
+          });
+        } else {
+          second = t('intelligence.subtitle.quotaEmptyOne', { name: quotaName });
+        }
       } else if (tail.kind === 'quota_many') {
-        second = tail.earliestResets
-          ? t('intelligence.subtitle.quotaEmptyManyUntil', {
-              count: tail.count,
-              time: formatClock(t, locale, tail.earliestResets),
-            })
-          : t('intelligence.subtitle.quotaEmptyMany', { count: tail.count });
+        if (tail.earliestResets) {
+          const key =
+            tail.earliestResets.kind === 'same_day'
+              ? 'intelligence.subtitle.quotaEmptyManyUntil'
+              : 'intelligence.subtitle.quotaEmptyManyUntilDay';
+          second = t(key, {
+            count: tail.count,
+            time: formatClock(t, locale, tail.earliestResets),
+          });
+        } else {
+          second = t('intelligence.subtitle.quotaEmptyMany', { count: tail.count });
+        }
       } else {
         const { balance } = tail;
         if (balance.daysLeft < 1) {

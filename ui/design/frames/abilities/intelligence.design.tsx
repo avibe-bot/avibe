@@ -473,7 +473,7 @@ const designFrames = frames([
         quota={null}
         balance={null}
         running={0}
-        templates={0}
+        templates={5}
       />
     ),
   },

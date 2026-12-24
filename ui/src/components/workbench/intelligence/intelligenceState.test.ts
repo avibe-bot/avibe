@@ -18,23 +18,27 @@ import {
   derivePartnerRows,
   deriveQuotaRows,
   describeResetClock,
-  formatCurrencyAmount,
   pickTightestBalanceLimit,
   pickTightestQuotaWindow,
 } from './intelligenceState';
-import { formatGatewayStateText, formatSubtitleText } from './intelligenceCopy';
+import {
+  formatGatewayStateText,
+  formatPartnerModelLine,
+  formatPartnerStoppedLine,
+  formatSubtitleText,
+} from './intelligenceCopy';
 
 // Fixed local instant: Thu Dec 24 2026 18:00 local time.
 const NOW = new Date(2026, 11, 24, 18, 0, 0).getTime();
 const localIso = (dayOffset: number, hour: number, minute: number) =>
   new Date(2026, 11, 24 + dayOffset, hour, minute, 0).toISOString();
 
-const makeBot = (handle: string, name: string, builtin = false): Bot => ({
+const makeBot = (handle: string, name: string, builtin = false, agentName: string = handle): Bot => ({
   handle,
   display_name: name,
   avatar: builtin ? { kind: 'mascot' } : null,
   role: '',
-  agent_name: handle,
+  agent_name: agentName,
   session_id: `ses_${handle}`,
   builtin,
   hide_details: true,
@@ -159,12 +163,18 @@ describe('intelligenceState — subtitle priority and scene copy', () => {
     const mainOnly = [TEAM[0]];
     const partners = derivePartnerRows({
       bots: mainOnly,
-      botStatuses: [makeStatus('main', { state: 'none', model: null, reasoning_effort: null })],
+      botStatuses: [
+        makeStatus('main', { state: 'none', reason: 'no_source', model: null, reasoning_effort: null }),
+      ],
       agents: [],
       sources: [],
+      sourcesReady: true,
       displayName: (b) => b.display_name,
       now: NOW,
     });
+    expect(partners[0].stopped).toBeNull();
+    expect(formatPartnerModelLine(tZh, partners[0])).toBe('还没有模型');
+
     const firstUse = deriveIntelligenceSubtitle({
       canReadModels: true,
       partners,
@@ -190,17 +200,116 @@ describe('intelligenceState — subtitle priority and scene copy', () => {
     expect(formatSubtitleText(tZh, 'zh', unreadSources)).toBe('暂时读不到模型状态。');
   });
 
-  it('reports stopped partners with shared cause, shared waiting time, or omits cause when causes differ', () => {
-    const sources = [
-      makeSource('src_gemini', { vendor: 'gemini', display_name: 'Gemini', kind: 'subscription' }),
-      makeSource('src_relay', {
-        vendor: 'openai',
-        display_name: 'Relay A',
-        base_url: 'https://relay.example.com/v1',
+  it('calls a source 中转站 only when balanceSummary marks it kind=relay; otherwise names the source', () => {
+    const deepseekSource = makeSource('src_deepseek', {
+      vendor: 'deepseek',
+      display_name: 'DeepSeek',
+      base_url: 'https://api.deepseek.com/v1',
+    });
+    const relaySource = makeSource('src_relay', {
+      vendor: 'openai',
+      display_name: 'Relay A',
+      base_url: 'https://relay.example.com/v1',
+    });
+    const balanceSummary: BalanceSummary = {
+      refresh_interval_seconds: 300,
+      unsupported: [],
+      pending: [],
+      accounts: [
+        {
+          id: 'bal_relay',
+          kind: 'relay',
+          host: 'relay.example.com',
+          display_name: null,
+          state: 'ok',
+          error_key: null,
+          fetched_at: localIso(0, 17, 55),
+          balances: [],
+          sources: [
+            {
+              source_id: 'src_relay',
+              display_name: 'Relay A',
+              vendor: 'openai',
+              state: 'ok',
+              error_key: null,
+              fetched_at: localIso(0, 17, 55),
+              basis: 'balance',
+              limits: [],
+              expires_at: null,
+              expiry_known: false,
+              currency: 'USD',
+              today_spend: 0,
+              month_spend: 0,
+            },
+          ],
+        },
+        {
+          id: 'bal_ds',
+          kind: 'direct',
+          host: 'api.deepseek.com',
+          display_name: 'DeepSeek',
+          state: 'ok',
+          error_key: null,
+          fetched_at: localIso(0, 17, 55),
+          balances: [],
+          sources: [
+            {
+              source_id: 'src_deepseek',
+              display_name: 'DeepSeek',
+              vendor: 'deepseek',
+              state: 'ok',
+              error_key: null,
+              fetched_at: localIso(0, 17, 55),
+              basis: 'balance',
+              limits: [],
+              expires_at: null,
+              expiry_known: false,
+              currency: 'CNY',
+              today_spend: 0,
+              month_spend: 0,
+            },
+          ],
+        },
+      ],
+    };
+
+    const statuses = [
+      makeStatus('main', {
+        state: 'interrupted',
+        reason: 'balance_exhausted',
+        action_source: { id: 'src_deepseek', display_name: 'DeepSeek' },
+      }),
+      makeStatus('pm', {
+        state: 'interrupted',
+        reason: 'balance_exhausted',
+        action_source: { id: 'src_relay', display_name: 'Relay A' },
       }),
     ];
+    const partners = derivePartnerRows({
+      bots: TEAM.slice(0, 2),
+      botStatuses: statuses,
+      agents: [],
+      sources: [deepseekSource, relaySource],
+      balanceSummary,
+      displayName: (b) => b.display_name,
+      now: NOW,
+    });
+    // Direct DeepSeek must NOT be called 中转站 even with official base_url.
+    expect(formatPartnerStoppedLine(tZh, 'zh', partners[0].stopped!)).toBe(
+      '现在没有模型可用 · DeepSeek 余额用完了',
+    );
+    // Relay classified in balanceSummary IS called 中转站.
+    expect(formatPartnerStoppedLine(tZh, 'zh', partners[1].stopped!)).toBe(
+      '现在没有模型可用 · 中转站余额用完了',
+    );
+  });
 
-    // Two partners stopped for the SAME cause (`credential_expired` on Gemini).
+  it('reports stopped partners, gateway_off cause, tomorrow wording without "at", and drops passed clocks', () => {
+    const sources = [
+      makeSource('src_gemini', { vendor: 'gemini', display_name: 'Gemini', kind: 'subscription' }),
+    ];
+
+    // Same cause (`credential_expired` on Gemini).
     const sameCauseStatuses = [
       makeStatus('main'),
       makeStatus('pm'),
@@ -236,46 +345,73 @@ describe('intelligenceState — subtitle priority and scene copy', () => {
     expect(formatSubtitleText(tZh, 'zh', sameCauseSub)).toBe(
       '首席安全官、研究员现在没有模型可用：Gemini 要重新登录。',
     );
+    expect(formatPartnerStoppedLine(tEn, 'en', sameCausePartners[2].stopped!)).toBe(
+      'No model now · Gemini needs sign-in',
+    );
 
-    // Waiting with BOTH `retry_at` and `reason`: shows ONLY time (texts-1942 #7 & CONTRACT).
-    const waitingStatuses = [
-      makeStatus('main'),
-      makeStatus('pm'),
-      makeStatus('cso', {
-        state: 'waiting',
-        retry_at: localIso(0, 19, 5),
-        reason: 'credential_expired',
-        action_source: { id: 'src_gemini', display_name: 'Gemini' },
-      }),
-      makeStatus('research', {
-        state: 'waiting',
-        retry_at: localIso(0, 19, 5),
-        reason: 'quota_exhausted',
-      }),
+    // `gateway_off` (user's own switch) renders 「模型网关未开启」.
+    const gatewayOffStatuses = [
+      makeStatus('main', { state: 'interrupted', reason: 'gateway_off' }),
     ];
-    const waitingPartners = derivePartnerRows({
-      bots: TEAM,
-      botStatuses: waitingStatuses,
+    const gatewayOffPartners = derivePartnerRows({
+      bots: [TEAM[0]],
+      botStatuses: gatewayOffStatuses,
       agents: [],
       sources,
       displayName: (b) => b.display_name,
       now: NOW,
     });
-    const waitingSub = deriveIntelligenceSubtitle({
+    expect(formatPartnerStoppedLine(tZh, 'zh', gatewayOffPartners[0].stopped!)).toBe(
+      '现在没有模型可用 · 模型网关未开启',
+    );
+
+    // Waiting with tomorrow recovery time: EN uses "back tomorrow 01:11" (never "back at Tomorrow 01:11").
+    const tomorrowStatuses = [
+      makeStatus('main', {
+        state: 'waiting',
+        retry_at: localIso(1, 1, 11),
+        reason: 'credential_expired',
+      }),
+    ];
+    const tomorrowPartners = derivePartnerRows({
+      bots: [TEAM[0]],
+      botStatuses: tomorrowStatuses,
+      agents: [],
+      sources,
+      displayName: (b) => b.display_name,
+      now: NOW,
+    });
+    const tomorrowSub = deriveIntelligenceSubtitle({
       canReadModels: true,
-      partners: waitingPartners,
-      botStatuses: waitingStatuses,
+      partners: tomorrowPartners,
+      botStatuses: tomorrowStatuses,
       botStatusesReady: true,
       sourcesReady: true,
-      sourcesCount: 2,
+      sourcesCount: 1,
       quotaRows: [],
       balanceSummary: null,
     });
-    expect(formatSubtitleText(tZh, 'zh', waitingSub)).toBe(
-      '首席安全官、研究员现在没有模型可用，19:05 恢复。',
+    expect(formatSubtitleText(tEn, 'en', tomorrowSub)).toBe(
+      '歪比 has no model available now, back tomorrow 01:11.',
+    );
+    expect(formatPartnerStoppedLine(tEn, 'en', tomorrowPartners[0].stopped!)).toBe(
+      'No model now · back tomorrow 01:11',
     );
 
-    // Two partners stopped for DIFFERENT causes -> names of all, NO cause in subtitle.
+    // Passed recovery timestamp (`<= now`): describeResetClock returns null so expired hour disappears.
+    expect(describeResetClock(localIso(0, 17, 59), NOW)).toBeNull();
+    expect(describeResetClock(localIso(0, 18, 0), NOW)).toBeNull();
+    const pastWaitPartners = derivePartnerRows({
+      bots: [TEAM[0]],
+      botStatuses: [makeStatus('main', { state: 'waiting', retry_at: localIso(0, 17, 55) })],
+      agents: [],
+      sources,
+      displayName: (b) => b.display_name,
+      now: NOW,
+    });
+    expect(formatPartnerStoppedLine(tZh, 'zh', pastWaitPartners[0].stopped!)).toBe('现在没有模型可用');
+
+    // Different causes across two stopped partners -> names of all, no cause in subtitle.
     const diffStatuses = [
       makeStatus('main'),
       makeStatus('pm'),
@@ -286,8 +422,7 @@ describe('intelligenceState — subtitle priority and scene copy', () => {
       }),
       makeStatus('research', {
         state: 'interrupted',
-        reason: 'balance_exhausted',
-        action_source: { id: 'src_relay', display_name: 'Relay A' },
+        reason: 'gateway_off',
       }),
     ];
     const diffPartners = derivePartnerRows({
@@ -309,42 +444,55 @@ describe('intelligenceState — subtitle priority and scene copy', () => {
       balanceSummary: null,
     });
     expect(formatSubtitleText(tZh, 'zh', diffSub)).toBe('首席安全官、研究员现在没有模型可用。');
-    // Each row still carries its own cause.
-    expect(diffPartners[2].stopped).toEqual({
-      kind: 'interrupted',
-      cause: { kind: 'credential_expired', sourceName: 'Gemini' },
-    });
-    expect(diffPartners[3].stopped).toEqual({
-      kind: 'interrupted',
-      cause: { kind: 'balance_exhausted', sourceName: 'Relay A', isRelay: true },
-    });
+  });
 
-    // Unknown reason code -> scene's line without a cause.
-    const unknownCodeStatuses = [
-      makeStatus('main', { state: 'interrupted', reason: 'future_unseen_code' }),
+  it('handles one partner with no_model (subtitle after stopped) and no_source with non-empty sources', () => {
+    const sources = [makeSource('src_search', { protocol: 'search' as Source['protocol'], models: [] })];
+
+    // One partner with `state: 'none', reason: 'no_model'`, others fine.
+    const noModelStatuses = [
+      makeStatus('main'),
+      makeStatus('pm', { state: 'none', reason: 'no_model', model: null, reasoning_effort: null }),
     ];
-    const unknownCodePartners = derivePartnerRows({
-      bots: [TEAM[0]],
-      botStatuses: unknownCodeStatuses,
+    const noModelPartners = derivePartnerRows({
+      bots: TEAM.slice(0, 2),
+      botStatuses: noModelStatuses,
       agents: [],
       sources,
       displayName: (b) => b.display_name,
       now: NOW,
     });
-    const unknownCodeSub = deriveIntelligenceSubtitle({
+    const noModelSub = deriveIntelligenceSubtitle({
       canReadModels: true,
-      partners: unknownCodePartners,
-      botStatuses: unknownCodeStatuses,
+      partners: noModelPartners,
+      botStatuses: noModelStatuses,
       botStatusesReady: true,
       sourcesReady: true,
       sourcesCount: 1,
       quotaRows: [],
       balanceSummary: null,
     });
-    expect(formatSubtitleText(tZh, 'zh', unknownCodeSub)).toBe('歪比现在没有模型可用。');
+    expect(formatSubtitleText(tZh, 'zh', noModelSub)).toBe('产品经理还没有选模型。');
+    expect(formatSubtitleText(tEn, 'en', noModelSub)).toBe('产品经理 has no model yet.');
+
+    // `no_source` with a non-empty source list: row says 「现在没有模型可用」, NOT 「还没有模型」.
+    const noSourceStatuses = [
+      makeStatus('main', { state: 'none', reason: 'no_source', model: 'claude-opus-5-6' }),
+    ];
+    const noSourcePartners = derivePartnerRows({
+      bots: [TEAM[0]],
+      botStatuses: noSourceStatuses,
+      agents: [],
+      sources,
+      sourcesReady: true,
+      displayName: (b) => b.display_name,
+      now: NOW,
+    });
+    expect(noSourcePartners[0].stopped).toEqual({ kind: 'interrupted', cause: null });
+    expect(formatPartnerStoppedLine(tZh, 'zh', noSourcePartners[0].stopped!)).toBe('现在没有模型可用');
   });
 
-  it('reports used-up subscriptions (1 and >=2, with and without reset time) as 2nd priority', () => {
+  it('names the specific account in used-up quota subtitle when a vendor has two accounts', () => {
     const statuses = TEAM.map((b) => makeStatus(b.handle));
     const partners = derivePartnerRows({
       bots: TEAM,
@@ -354,85 +502,54 @@ describe('intelligenceState — subtitle priority and scene copy', () => {
       displayName: (b) => b.display_name,
       now: NOW,
     });
-    const oneEmpty: QuotaSummary = {
+    const twoAnthropic: QuotaSummary = {
       refresh_interval_seconds: 300,
       sources: [
         {
-          source_id: 'q_gemini',
-          vendor: 'gemini',
-          display_name: 'Gemini',
-          account_label: null,
-          plan: null,
+          source_id: 'q_anth_1',
+          vendor: 'anthropic',
+          display_name: 'Personal',
+          account_label: 'a@example.com',
+          plan: 'max',
           fetched_at: localIso(0, 17, 55),
           state: 'ok',
           windows: [
-            {
-              id: 'w5h',
-              kind: 'session',
-              label: '5h',
-              used_pct: 100,
-              window_seconds: 18000,
-              resets_at: localIso(0, 19, 5),
-            },
+            { id: 'w5h', kind: 'session', label: '5h', used_pct: 100, window_seconds: 18000, resets_at: localIso(0, 19, 5) },
           ],
         },
-      ],
-    };
-    const subOne = deriveIntelligenceSubtitle({
-      canReadModels: true,
-      partners,
-      botStatuses: statuses,
-      botStatusesReady: true,
-      sourcesReady: true,
-      sourcesCount: 9,
-      quotaRows: deriveQuotaRows(oneEmpty, NOW),
-      balanceSummary: null,
-    });
-    expect(formatSubtitleText(tZh, 'zh', subOne)).toBe(
-      '4 位伙伴都有模型可用。Gemini 订阅已用完，19:05 恢复。',
-    );
-
-    const twoEmpty: QuotaSummary = {
-      refresh_interval_seconds: 300,
-      sources: [
-        ...oneEmpty.sources,
         {
-          source_id: 'q_claude',
+          source_id: 'q_anth_2',
           vendor: 'anthropic',
-          display_name: 'Anthropic',
-          account_label: null,
+          display_name: 'Work',
+          account_label: 'b@example.com',
           plan: 'team',
           fetched_at: localIso(0, 17, 55),
           state: 'ok',
           windows: [
-            {
-              id: 'w5h',
-              kind: 'session',
-              label: '5h',
-              used_pct: 100,
-              window_seconds: 18000,
-              resets_at: localIso(0, 20, 30),
-            },
+            { id: 'w5h', kind: 'session', label: '5h', used_pct: 10, window_seconds: 18000, resets_at: localIso(0, 21, 0) },
           ],
         },
       ],
     };
-    const subTwo = deriveIntelligenceSubtitle({
+    const sub = deriveIntelligenceSubtitle({
       canReadModels: true,
       partners,
       botStatuses: statuses,
       botStatusesReady: true,
       sourcesReady: true,
-      sourcesCount: 9,
-      quotaRows: deriveQuotaRows(twoEmpty, NOW),
+      sourcesCount: 2,
+      quotaRows: deriveQuotaRows(twoAnthropic, NOW),
       balanceSummary: null,
     });
-    expect(formatSubtitleText(tZh, 'zh', subTwo)).toBe(
-      '4 位伙伴都有模型可用。2 个订阅已用完，最早 19:05 恢复。',
+    expect(formatSubtitleText(tZh, 'zh', sub)).toBe(
+      '4 位伙伴都有模型可用。Anthropic（Personal） 订阅已用完，19:05 恢复。',
+    );
+    expect(formatSubtitleText(tEn, 'en', sub)).toBe(
+      'All 4 Bots have a model. The Anthropic (Personal) subscription is used up, back at 19:05.',
     );
   });
 
-  it('reports low balance (< 3 days) as 3rd priority only when a partner stands on it, and never marks a partner stopped from balance=0', () => {
+  it('reports fresh low balance as 4th priority, ignores stale/error balances, and never marks a partner stopped from balance=0', () => {
     const statuses = TEAM.map((b) =>
       makeStatus(b.handle, { current_source: { id: 'src_relay_1', display_name: 'Relay A' } }),
     );
@@ -445,8 +562,54 @@ describe('intelligenceState — subtitle priority and scene copy', () => {
       now: NOW,
     });
 
-    // Even at amount 0, balance NEVER marks a partner stopped.
-    const zeroBalance: BalanceSummary = {
+    // Error account skipped; stale balance skipped; only fresh balance triggers urgent subtitle.
+    const balanceWithErrorAndStale: BalanceSummary = {
+      refresh_interval_seconds: 300,
+      unsupported: [],
+      pending: [],
+      accounts: [
+        {
+          id: 'bal_err',
+          kind: 'relay',
+          host: 'broken.example.com',
+          display_name: null,
+          state: 'error',
+          error_key: 'models.balance.error.unavailable',
+          fetched_at: null,
+          balances: [
+            { currency: 'USD', amount: 1, topped_up: null, granted: null, daily_fall: 5, days_left: 0.2, state: 'ok', fetched_at: localIso(0, 17, 55), source_ids: ['src_relay_1'] },
+          ],
+          sources: [],
+        },
+        {
+          id: 'bal_stale',
+          kind: 'relay',
+          host: 'stale.example.com',
+          display_name: null,
+          state: 'ok',
+          error_key: null,
+          fetched_at: localIso(0, 17, 55),
+          balances: [
+            { currency: 'USD', amount: 2, topped_up: null, granted: null, daily_fall: 4, days_left: 0.5, state: 'stale', fetched_at: localIso(0, 14, 0), source_ids: ['src_relay_1'] },
+          ],
+          sources: [],
+        },
+      ],
+    };
+    const noWarnSub = deriveIntelligenceSubtitle({
+      canReadModels: true,
+      partners,
+      botStatuses: statuses,
+      botStatusesReady: true,
+      sourcesReady: true,
+      sourcesCount: 2,
+      quotaRows: [],
+      balanceSummary: balanceWithErrorAndStale,
+    });
+    expect(formatSubtitleText(tZh, 'zh', noWarnSub)).toBe('4 位伙伴都有模型可用。');
+
+    // Fresh balance < 1 day triggers today warning without stopping partners.
+    const freshTodayBalance: BalanceSummary = {
       refresh_interval_seconds: 300,
       unsupported: [],
       pending: [],
@@ -460,17 +623,7 @@ describe('intelligenceState — subtitle priority and scene copy', () => {
           error_key: null,
           fetched_at: localIso(0, 17, 55),
           balances: [
-            {
-              currency: 'USD',
-              amount: 0,
-              topped_up: null,
-              granted: null,
-              daily_fall: 10,
-              days_left: 0.2,
-              state: 'ok',
-              fetched_at: localIso(0, 17, 55),
-              source_ids: ['src_relay_1'],
-            },
+            { currency: 'USD', amount: 0, topped_up: null, granted: null, daily_fall: 10, days_left: 0.2, state: 'ok', fetched_at: localIso(0, 17, 55), source_ids: ['src_relay_1'] },
           ],
           sources: [],
         },
@@ -485,137 +638,14 @@ describe('intelligenceState — subtitle priority and scene copy', () => {
       sourcesReady: true,
       sourcesCount: 2,
       quotaRows: [],
-      balanceSummary: zeroBalance,
+      balanceSummary: freshTodayBalance,
     });
     expect(formatSubtitleText(tZh, 'zh', todaySub)).toBe(
       '4 位伙伴都有模型可用。中转站余额今天就会用完。',
     );
-    expect(formatSubtitleText(tEn, 'en', todaySub)).toBe(
-      "All 4 Bots have a model. The relay's balance runs out today.",
-    );
-
-    // Direct provider at 2.8 days (floored to 2) + unused relay at 1 day -> picks direct because partner stands on it.
-    const directStatuses = TEAM.map((b) =>
-      makeStatus(b.handle, { current_source: { id: 'src_ds', display_name: 'DeepSeek' } }),
-    );
-    const mixedBalance: BalanceSummary = {
-      refresh_interval_seconds: 300,
-      unsupported: [],
-      pending: [],
-      accounts: [
-        {
-          id: 'bal_unused_relay',
-          kind: 'relay',
-          host: 'relay.example.com',
-          display_name: null,
-          state: 'ok',
-          error_key: null,
-          fetched_at: localIso(0, 17, 55),
-          balances: [
-            {
-              currency: 'USD',
-              amount: 5,
-              topped_up: null,
-              granted: null,
-              daily_fall: 4,
-              days_left: 1.2,
-              state: 'ok',
-              fetched_at: localIso(0, 17, 55),
-              source_ids: ['src_other'],
-            },
-          ],
-          sources: [],
-        },
-        {
-          id: 'bal_ds',
-          kind: 'direct',
-          host: 'api.deepseek.com',
-          display_name: 'DeepSeek',
-          state: 'ok',
-          error_key: null,
-          fetched_at: localIso(0, 17, 55),
-          balances: [
-            {
-              currency: 'CNY',
-              amount: 86.4,
-              topped_up: 80,
-              granted: 6.4,
-              daily_fall: 38.4,
-              days_left: 2.25,
-              state: 'ok',
-              fetched_at: localIso(0, 17, 55),
-              source_ids: ['src_ds'],
-            },
-          ],
-          sources: [],
-        },
-      ],
-    };
-    const directSub = deriveIntelligenceSubtitle({
-      canReadModels: true,
-      partners,
-      botStatuses: directStatuses,
-      botStatusesReady: true,
-      sourcesReady: true,
-      sourcesCount: 2,
-      quotaRows: [],
-      balanceSummary: mixedBalance,
-    });
-    expect(formatSubtitleText(tZh, 'zh', directSub)).toBe(
-      '4 位伙伴都有模型可用。DeepSeek 余额约够 2 天。',
-    );
-    expect(formatSubtitleText(tEn, 'en', directSub)).toBe(
-      "All 4 Bots have a model. DeepSeek's balance lasts about 2 more days.",
-    );
-
-    // Stale low-balance accounts/entries must NOT produce an urgent subtitle warning.
-    const staleBalance: BalanceSummary = {
-      ...mixedBalance,
-      accounts: mixedBalance.accounts.map((acc) => ({
-        ...acc,
-        state: 'stale',
-        balances: acc.balances.map((entry) => ({ ...entry, state: 'stale' })),
-      })),
-    };
-    const staleSub = deriveIntelligenceSubtitle({
-      canReadModels: true,
-      partners,
-      botStatuses: directStatuses,
-      botStatusesReady: true,
-      sourcesReady: true,
-      sourcesCount: 2,
-      quotaRows: [],
-      balanceSummary: staleBalance,
-    });
-    expect(formatSubtitleText(tZh, 'zh', staleSub)).toBe('4 位伙伴都有模型可用。');
   });
 
-  it('respects healthy direct backends when Model Hub sources are empty', () => {
-    const directStatuses = [
-      makeStatus('main', { state: 'ok', current_source: null, usual: null }),
-    ];
-    const partners = derivePartnerRows({
-      bots: [TEAM[0]],
-      botStatuses: directStatuses,
-      agents: [],
-      sources: [],
-      displayName: (b) => b.display_name,
-      now: NOW,
-    });
-    const sub = deriveIntelligenceSubtitle({
-      canReadModels: true,
-      partners,
-      botStatuses: directStatuses,
-      botStatusesReady: true,
-      sourcesReady: true,
-      sourcesCount: 0,
-      quotaRows: [],
-      balanceSummary: null,
-    });
-    expect(formatSubtitleText(tZh, 'zh', sub)).toBe('歪比有模型可用。');
-  });
-
-  it('produces viewer subtitle with count and empty fallback', () => {
+  it('produces viewer subtitle with count, empty, and unread (botsListed=false) states', () => {
     const partners = derivePartnerRows({
       bots: TEAM,
       botStatuses: null,
@@ -630,6 +660,7 @@ describe('intelligenceState — subtitle priority and scene copy', () => {
         'zh',
         deriveIntelligenceSubtitle({
           canReadModels: false,
+          botsListed: true,
           partners,
           botStatuses: null,
           botStatusesReady: false,
@@ -646,6 +677,7 @@ describe('intelligenceState — subtitle priority and scene copy', () => {
         'zh',
         deriveIntelligenceSubtitle({
           canReadModels: false,
+          botsListed: true,
           partners: [],
           botStatuses: null,
           botStatusesReady: false,
@@ -656,11 +688,42 @@ describe('intelligenceState — subtitle priority and scene copy', () => {
         }),
       ),
     ).toBe('还没有可以对话的伙伴。');
+    // First /api/bots read failed (`botsListed: false`): never claims "no Bots".
+    expect(
+      formatSubtitleText(
+        tZh,
+        'zh',
+        deriveIntelligenceSubtitle({
+          canReadModels: false,
+          botsListed: false,
+          partners: [],
+          botStatuses: null,
+          botStatusesReady: false,
+          sourcesReady: false,
+          sourcesCount: 0,
+          quotaRows: [],
+          balanceSummary: null,
+        }),
+      ),
+    ).toBe('暂时读不到伙伴列表。');
   });
 });
 
-describe('intelligenceState — partner fallback, quota, balance, and gateway', () => {
-  it('falls back to VibeAgentBrief model/effort when /api/models/bots is absent and hides now-via on direct backends', () => {
+describe('intelligenceState — partner unknown fallback, quota ordering, balance, and gateway', () => {
+  it('omits model line when both /api/models/bots and matching agent are unknown (e.g. member roster)', () => {
+    const memberBot = makeBot('cso', '首席安全官', false, '');
+    const rows = derivePartnerRows({
+      bots: [memberBot],
+      botStatuses: null,
+      agents: [],
+      sources: null,
+      displayName: (b) => b.display_name,
+      now: NOW,
+    });
+    expect(rows[0].modelKnown).toBe(false);
+    expect(formatPartnerModelLine(tZh, rows[0])).toBeNull();
+
+    // With a matching VibeAgentBrief, fallback works and modelKnown is true.
     const agents: VibeAgentBrief[] = [
       {
         id: 'a1',
@@ -683,39 +746,11 @@ describe('intelligenceState — partner fallback, quota, balance, and gateway', 
       displayName: (b) => b.display_name,
       now: NOW,
     });
-    expect(fallbackRows[0].model).toBe('Claude Opus 5.6');
-    expect(fallbackRows[0].effort).toBe('xhigh');
-    expect(fallbackRows[0].stopped).toBeNull();
-
-    // Direct backend: state ok, current_source null, usual false -> NO otherSource.
-    const directRows = derivePartnerRows({
-      bots: [TEAM[0]],
-      botStatuses: [makeStatus('main', { current_source: null, usual: false })],
-      agents,
-      sources: [makeSource('src_1')],
-      displayName: (b) => b.display_name,
-      now: NOW,
-    });
-    expect(directRows[0].otherSource).toBeNull();
-
-    // Fallback source: state ok, usual false, current_source set -> shows otherSource.
-    const reroutedRows = derivePartnerRows({
-      bots: [TEAM[0]],
-      botStatuses: [
-        makeStatus('main', {
-          current_source: { id: 'src_anth', display_name: 'Anthropic' },
-          usual: false,
-        }),
-      ],
-      agents,
-      sources: [makeSource('src_1')],
-      displayName: (b) => b.display_name,
-      now: NOW,
-    });
-    expect(reroutedRows[0].otherSource).toBe('Anthropic');
+    expect(fallbackRows[0].modelKnown).toBe(true);
+    expect(formatPartnerModelLine(tZh, fallbackRows[0])).toBe('Claude Opus 5.6 · 极高');
   });
 
-  it('picks tightest quota window, disambiguates duplicate vendors, and sorts soonest-out first', () => {
+  it('sorts reauth FIRST under 额度, then exhausted, then ascending %, and marks retained rows stale on later read failure', () => {
     const windows: QuotaWindow[] = [
       { id: 'w_week', kind: 'weekly', label: 'weekly', used_pct: 52, window_seconds: 604800, resets_at: localIso(2, 22, 0) },
       { id: 'w_5h', kind: 'session', label: '5h', used_pct: 12, window_seconds: 18000, resets_at: localIso(0, 21, 0) },
@@ -726,37 +761,17 @@ describe('intelligenceState — partner fallback, quota, balance, and gateway', 
       refresh_interval_seconds: 300,
       sources: [
         {
-          source_id: 's_oai_1',
+          source_id: 's_oai',
           vendor: 'openai',
-          display_name: '个人',
-          account_label: 'a@example.com',
+          display_name: 'OpenAI',
+          account_label: null,
           plan: 'chatgpt_pro',
           fetched_at: localIso(0, 17, 50),
           state: 'ok',
           windows: [{ id: 'w1', kind: 'weekly', label: 'weekly', used_pct: 6, window_seconds: 604800, resets_at: localIso(3, 22, 16) }],
         },
         {
-          source_id: 's_oai_2',
-          vendor: 'openai',
-          display_name: 'OpenAI',
-          account_label: 'work@example.com',
-          plan: 'chatgpt_plus',
-          fetched_at: localIso(0, 17, 50),
-          state: 'ok',
-          windows: [{ id: 'w2', kind: 'session', label: '5h', used_pct: 29, window_seconds: 18000, resets_at: localIso(0, 21, 40) }],
-        },
-        {
-          source_id: 's_oai_3',
-          vendor: 'openai',
-          display_name: 'OpenAI',
-          account_label: null,
-          plan: null,
-          fetched_at: null,
-          state: 'unsupported',
-          windows: [],
-        },
-        {
-          source_id: 's_gem',
+          source_id: 's_gem_empty',
           vendor: 'gemini',
           display_name: 'Gemini',
           account_label: null,
@@ -764,113 +779,56 @@ describe('intelligenceState — partner fallback, quota, balance, and gateway', 
           fetched_at: localIso(0, 17, 55),
           state: 'ok',
           windows: [{ id: 'w3', kind: 'session', label: '5h', used_pct: 100, window_seconds: 18000, resets_at: localIso(0, 19, 5) }],
-          reset_cards: {
-            state: 'ok',
-            lock: null,
-            cards: [
-              { kind: 'session', count: 2, expires_at: null, stated: true, usable: true, blocked: null, blocked_until: null },
-            ],
-          },
+        },
+        {
+          source_id: 's_anth_reauth',
+          vendor: 'anthropic',
+          display_name: 'Anthropic',
+          account_label: null,
+          plan: 'team',
+          fetched_at: localIso(0, 15, 0),
+          state: 'auth_expired',
+          windows: [{ id: 'w2', kind: 'weekly', label: 'weekly', used_pct: 40, window_seconds: 604800, resets_at: localIso(2, 22, 0) }],
         },
       ],
     };
 
     const rows = deriveQuotaRows(summary, NOW);
-    // Exhausted Gemini comes first, then OpenAI 71% left, then OpenAI 94% left, then nodata at bottom.
-    expect(rows.map((r) => r.id)).toEqual(['s_gem', 's_oai_2', 's_oai_1', 's_oai_3']);
-    expect(rows[0].cards).toBe(2);
-    expect(rows[0].account).toBeNull();
-    expect(rows[1].account).toEqual({ kind: 'text', text: 'work@example.com' });
-    expect(rows[2].account).toEqual({ kind: 'text', text: '个人' });
-    expect(rows[3].account).toEqual({ kind: 'fallback_index', index: 1 });
-    expect(rows[3].state).toBe('nodata');
+    // Reauth FIRST, then exhausted, then ascending remaining %.
+    expect(rows.map((r) => r.id)).toEqual(['s_anth_reauth', 's_gem_empty', 's_oai']);
+
+    // When a later quota read fails, previously-ok rows degrade to `stale` with fetchedAtMs.
+    const failedRows = deriveQuotaRows(summary, NOW, NOW - 120_000);
+    expect(failedRows.find((r) => r.id === 's_oai')?.state).toBe('stale');
+    expect(failedRows.find((r) => r.id === 's_oai')?.fetchedAtMs).toBe(Date.parse(localIso(0, 17, 50)));
   });
 
-  it('formats negative amounts with sign and red flag, never sums balances, skips error accounts, and picks tightest finite limit', () => {
-    expect(formatCurrencyAmount('USD', -12.5)).toEqual({ text: '-$12.50', negative: true });
-    expect(formatCurrencyAmount('CNY', 86.4)).toEqual({ text: '¥86.40', negative: false });
-    expect(formatCurrencyAmount('CNY', -0.5)).toEqual({ text: '-¥0.50', negative: true });
-
-    const errorAccount: BalanceAccount = {
-      id: 'bal_err',
-      kind: 'relay',
-      host: 'broken.example.com',
-      display_name: null,
-      state: 'error',
-      error_key: 'network',
-      fetched_at: null,
-      balances: [],
-      sources: [],
-    };
-    const twoBalancesRelay: BalanceAccount = {
-      id: 'bal_two',
+  it('uses balance own fetched_at when stale, routes both relay and direct via ?balance=, and handles share-only plans', () => {
+    const staleEntryIso = localIso(0, 14, 0);
+    const newerAccountIso = localIso(0, 17, 50);
+    const staleBalanceRelay: BalanceAccount = {
+      id: 'bal_stale_entry',
       kind: 'relay',
       host: 'relay.example.com',
       display_name: null,
       state: 'ok',
       error_key: null,
-      fetched_at: localIso(0, 17, 50),
+      fetched_at: newerAccountIso,
       balances: [
-        { currency: 'USD', amount: 128.4, topped_up: null, granted: null, daily_fall: 14, days_left: 9.7, state: 'ok', fetched_at: localIso(0, 17, 50), source_ids: ['s1'] },
-        { currency: 'USD', amount: -4.2, topped_up: null, granted: null, daily_fall: null, days_left: null, state: 'ok', fetched_at: localIso(0, 17, 50), source_ids: ['s2'] },
+        {
+          currency: 'USD',
+          amount: 20,
+          topped_up: null,
+          granted: null,
+          daily_fall: 10,
+          days_left: 2,
+          state: 'stale',
+          fetched_at: staleEntryIso,
+          source_ids: ['s1'],
+        },
       ],
       sources: [],
     };
-    const limitRelay: BalanceAccount = {
-      id: 'bal_lim',
-      kind: 'relay',
-      host: 'limit.example.net',
-      display_name: null,
-      state: 'ok',
-      error_key: null,
-      fetched_at: localIso(0, 17, 50),
-      balances: [],
-      sources: [
-        {
-          source_id: 's3',
-          display_name: 'Relay Lim',
-          vendor: 'openai',
-          state: 'ok',
-          error_key: null,
-          fetched_at: localIso(0, 17, 50),
-          basis: 'key_limit',
-          limits: [
-            { period: '30d', limit: null, used: 10, remaining: null, used_pct: null, resets_at: null },
-            { period: '1d', limit: 50, used: 19, remaining: 31, used_pct: 38, resets_at: localIso(1, 0, 0) },
-          ],
-          expires_at: null,
-          expiry_known: false,
-          today_spend: 19,
-          month_spend: 120,
-          currency: 'USD',
-        },
-      ],
-    };
-
-    const tightest = pickTightestBalanceLimit(limitRelay.sources, NOW);
-    expect(tightest).toEqual({
-      period: '1d',
-      leftPct: 62,
-      resets: describeResetClock(localIso(1, 0, 0), NOW),
-    });
-
-    const rows = deriveBalanceRows(
-      { refresh_interval_seconds: 300, accounts: [errorAccount, limitRelay, twoBalancesRelay], unsupported: [], pending: [] },
-      NOW,
-    );
-    expect(rows.map((r) => r.id)).toEqual(['bal_two', 'bal_lim']);
-    expect(rows[0].amounts).toEqual([
-      { text: '$128.40', negative: false },
-      { text: '-$4.20', negative: true },
-    ]);
-    // 9.7 floors to 9.
-    expect(rows[0].lastsDays).toBe(9);
-    expect(rows[0].to).toBe('/settings/models?balance=bal_two');
-    expect(rows[1].limit?.leftPct).toBe(62);
-    expect(rows[1].to).toBe('/settings/models?balance=bal_lim');
-  });
-
-  it('treats used_pct=null as unlimited and supports share-only plans (limit=null with numeric used_pct)', () => {
     const shareOnlyPlan: BalanceAccount = {
       id: 'bal_zhipu',
       kind: 'direct',
@@ -878,7 +836,7 @@ describe('intelligenceState — partner fallback, quota, balance, and gateway', 
       display_name: 'Zhipu AI',
       state: 'ok',
       error_key: null,
-      fetched_at: localIso(0, 17, 50),
+      fetched_at: newerAccountIso,
       balances: [],
       sources: [
         {
@@ -887,13 +845,11 @@ describe('intelligenceState — partner fallback, quota, balance, and gateway', 
           vendor: 'zhipuai',
           state: 'ok',
           error_key: null,
-          fetched_at: localIso(0, 17, 50),
+          fetched_at: newerAccountIso,
           basis: 'plan',
           limits: [
-            // Unlimited (`used_pct: null`) must be ignored even when `limit` is numeric.
             { period: '30d', limit: 100, used: 0, remaining: null, used_pct: null, resets_at: null },
-            // Share-only plan (`limit: null` + numeric `used_pct`): shows 65% left, no money.
-            { period: '5h', limit: null, used: 0, remaining: null, used_pct: 35, resets_at: localIso(0, 21, 0) },
+            { period: '5h', limit: null, used: null, remaining: null, used_pct: 35, resets_at: localIso(0, 21, 0) },
           ],
           expires_at: null,
           expiry_known: false,
@@ -903,66 +859,50 @@ describe('intelligenceState — partner fallback, quota, balance, and gateway', 
         },
       ],
     };
-    const unlimitedOnly: BalanceAccount = {
-      id: 'bal_unlim',
-      kind: 'relay',
-      host: 'unlimited.example.net',
-      display_name: null,
-      state: 'ok',
-      error_key: null,
-      fetched_at: localIso(0, 17, 50),
-      balances: [],
-      sources: [
-        {
-          source_id: 'src_u',
-          display_name: 'Unlimited',
-          vendor: 'openai',
-          state: 'ok',
-          error_key: null,
-          fetched_at: localIso(0, 17, 50),
-          basis: 'key_limit',
-          limits: [{ period: '30d', limit: null, used: 12, remaining: null, used_pct: null, resets_at: null }],
-          expires_at: null,
-          expiry_known: false,
-          today_spend: null,
-          month_spend: null,
-          currency: 'USD',
-        },
-      ],
-    };
 
-    expect(pickTightestBalanceLimit(unlimitedOnly.sources, NOW)).toBeNull();
+    expect(pickTightestBalanceLimit(shareOnlyPlan.sources, NOW)?.leftPct).toBe(65);
     const rows = deriveBalanceRows(
-      { refresh_interval_seconds: 300, accounts: [unlimitedOnly, shareOnlyPlan], unsupported: [], pending: [] },
+      { refresh_interval_seconds: 300, accounts: [staleBalanceRelay, shareOnlyPlan], unsupported: [], pending: [] },
       NOW,
     );
-    expect(rows).toHaveLength(1);
-    expect(rows[0].id).toBe('bal_zhipu');
-    expect(rows[0].amounts).toEqual([]);
-    expect(rows[0].limit?.leftPct).toBe(65);
-    expect(rows[0].limit?.period).toBe('5h');
-    expect(rows[0].to).toBe('/settings/models?source=src_zhipu');
+    const staleRow = rows.find((r) => r.id === 'bal_stale_entry')!;
+    expect(staleRow.staleFetchedAtMs).toBe(Date.parse(staleEntryIso));
+    expect(staleRow.lastsDays).toBeNull();
+    expect(staleRow.to).toBe('/settings/models?balance=bal_stale_entry');
+
+    const planRow = rows.find((r) => r.id === 'bal_zhipu')!;
+    expect(planRow.amounts).toEqual([]);
+    expect(planRow.limit?.leftPct).toBe(65);
+    expect(planRow.to).toBe('/settings/models?balance=bal_zhipu');
   });
 
-  it('produces all four gateway sentences and treats cooldown as self-healing (not failing)', () => {
+  it('produces all four gateway sentences with proper EN singular/plural agreement', () => {
     expect(formatGatewayStateText(tZh, deriveGatewaySummary(null))).toBe('暂时读不到');
     expect(formatGatewayStateText(tZh, deriveGatewaySummary([]))).toBe('还没有来源');
 
-    const healthyWithCooldown = [
+    const oneModelOneSource = [makeSource('s1', { state: { status: 'active' } })];
+    expect(formatGatewayStateText(tEn, deriveGatewaySummary(oneModelOneSource))).toBe(
+      '1 model · 1 source OK',
+    );
+    expect(formatGatewayStateText(tZh, deriveGatewaySummary(oneModelOneSource))).toBe(
+      '1 个模型 · 1 个来源，都正常',
+    );
+
+    const twoWithCooldown = [
       makeSource('s1', { state: { status: 'active' } }),
       makeSource('s2', {
         state: { status: 'cooldown' },
         models: [{ id: 'gemini-4-neon', display_name: 'Gemini 4 Neon', origin: 'discovered' }],
       }),
     ];
-    expect(formatGatewayStateText(tZh, deriveGatewaySummary(healthyWithCooldown))).toBe(
+    expect(formatGatewayStateText(tEn, deriveGatewaySummary(twoWithCooldown))).toBe(
+      '2 models · 2 sources OK',
+    );
+    expect(formatGatewayStateText(tZh, deriveGatewaySummary(twoWithCooldown))).toBe(
       '2 个模型 · 2 个来源，都正常',
     );
 
-    const failing = [
-      ...healthyWithCooldown,
-      makeSource('s3', { state: { status: 'needs_action' } }),
-    ];
+    const failing = [...twoWithCooldown, makeSource('s3', { state: { status: 'needs_action' } })];
     expect(formatGatewayStateText(tZh, deriveGatewaySummary(failing))).toBe('1 个来源出错');
   });
 });

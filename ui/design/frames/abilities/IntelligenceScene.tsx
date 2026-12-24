@@ -61,6 +61,8 @@ export function IntelligenceScene({
     botStatuses: canReadModels ? statuses : null,
     agents: [],
     sources: canReadModels ? sources : null,
+    balanceSummary: canReadModels ? balance : null,
+    sourcesReady: canReadModels && sources !== null,
     displayName,
     modelLabels,
     now,
