@@ -11,7 +11,7 @@ from storage.models import agent_sessions
 def test_unknown_address_lists_only_authorized_visible_handles(tmp_path, sqlite_schema_db_factory):
     from core.send_address import unknown_address
     from storage.agent_session_rows import create_agent_session_row
-    from vibe.authorization import AuthorizationContext
+    from vibe.authorization import AuthorizationContext, invocation_authority
 
     db = create_sqlite_engine(sqlite_schema_db_factory(tmp_path / 'bots.sqlite'))
     try:
@@ -24,7 +24,11 @@ def test_unknown_address_lists_only_authorized_visible_handles(tmp_path, sqlite_
                                          metadata={'kind':'bot'}, agent_backend='vibey', workdir=str(tmp_path))
             member = AuthorizationContext(instance_role='member', is_remote=True)
             assert unknown_address(conn, authorization_context=member) == dict(ok=False, code='unknown_address', bots=['alice', 'zed'])
-            assert unknown_address(conn, authorization_context=AuthorizationContext(is_remote=True))['bots'] == []
+            assert unknown_address(conn, authorization_context=None)['bots'] == ['alice', 'zed']
+            remote = AuthorizationContext(is_remote=True)
+            assert unknown_address(conn, authorization_context=remote)['bots'] == []
+            with invocation_authority(remote):
+                assert unknown_address(conn, authorization_context=None)['bots'] == []
     finally:
         db.dispose()
 

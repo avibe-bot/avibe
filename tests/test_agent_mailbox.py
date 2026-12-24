@@ -409,6 +409,39 @@ def test_history_outcomes_require_proof_before_declaring_non_delivery(db):
     assert {i['text']: i['state'] for i in out(db, all=True)} == expected
 
 
+@pytest.mark.parametrize('kind', ['start', 'steer'])
+@pytest.mark.parametrize('boundary', ['unknown', 'earlier', 'ended'])
+def test_live_attempt_waits_only_while_it_is_the_sole_open_write(db, kind, boundary):
+    # A held-open native write is neither a lost ack nor proof of delivery.
+    # The history vocabulary test alone cannot see the live owner and receipt.
+    from storage import message_deliveries as deliveries
+
+    prior = dict(kind='start', attempt_id='old', outcome='restart_replayed') if boundary == 'earlier' else None
+    push(db, 'live', status='running', delivery='queued', history=prior)
+    with db.begin() as conn:
+        if kind == 'start':
+            deliveries.claim_start_batch(conn, turn_id='t', session_id=BOB, backend='vibey', dispatch_text='prompt live',
+                                         deliveries=[deliveries.get_delivery(conn, 'live')])
+        else:
+            insert_delivery(conn, delivery_id='initial', session_id=BOB, priority='p3', state='queued',
+                            snapshot={}, dispatch_text='other')
+            deliveries.insert_turn(conn, turn_id='t', session_id=BOB, initial_delivery_id='initial', state='active', backend='vibey')
+            steer = deliveries.open_steer_attempt(conn, 'live', expected_version=1, turn_id='t', attempt_id='a',
+                                                  expected_native_turn_id='n')
+    if boundary != 'earlier':
+        assert out(db)[0]['state'] == 'waiting'
+        assert not box(db, all=True)['items']
+    with db.begin() as conn:
+        if boundary == 'ended':
+            conn.exec_driver_sql("UPDATE agent_runs SET status='failed' WHERE id='live'")
+        elif boundary == 'unknown' and kind == 'start':
+            assert deliveries.mark_start_unknown(conn, 't', expected_version=1, receipt={})
+        elif boundary == 'unknown':
+            assert deliveries.mark_attempt_unknown(conn, 'live', expected_version=steer['version'], receipt={})
+    assert out(db)[0]['state'] == 'not_certain'
+    assert box(db, all=True)['items'][0]['state'] == 'read'
+
+
 def test_attempt_closure_proves_only_its_own_negative(db):
     from storage.message_deliveries import insert_turn, mark_attempt_unknown, open_steer_attempt, record_definitive_attempt
 

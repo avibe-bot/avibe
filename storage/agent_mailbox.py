@@ -98,11 +98,11 @@ _OPEN = """m.created_at>=:earliest AND (m.held_state IN ('waiting','not_delivere
     OR (m.created_at>=:month AND r.status!='succeeded' AND (r.completed_at IS NULL OR r.completed_at>=:week)))"""
 
 
-def _attempt_evidence(history):
+def _attempt_evidence(row):
     # Only a definitive negative settles an attempt. Start close events have
     # no attempt id (the Turn, not the Delivery, owns it); steers retain theirs.
-    unresolved, start = set(), None
-    for event in json.loads(history or '{}').get('events', []):
+    unresolved, start = {}, None
+    for event in json.loads(row.delivery_history_json or '{}').get('events', []):
         if not isinstance(event, dict):
             return 'not_certain'
         kind, outcome = event.get('kind'), event.get('outcome')
@@ -123,16 +123,24 @@ def _attempt_evidence(history):
             continue
         if (outcome == 'not_written' or kind == 'start' and outcome in ('canceled', 'invalid_input')
                 or kind == 'steer' and outcome in ('refused', 'not_active')):
-            unresolved.discard((kind, attempt))
+            unresolved.pop((kind, attempt), None)
         else:
-            unresolved.add((kind, attempt))
+            unresolved[kind, attempt] = outcome
+    # A live write is in flight only if it accounts for ALL outstanding evidence.
+    if (len(unresolved) == 1 and row.status in ('pending', 'queued', 'running', 'processing')
+            and row.start_receipt_outcome is None and row.current_receipt_outcome is None):
+        if row.delivery == 'claimed' and row.start_attempt_id and unresolved.get(('start', row.start_attempt_id)) in (
+                'claimed', 'claimed_after_interrupt', 'opened'):
+            return 'waiting'
+        if row.delivery == 'steering' and row.current_attempt_id and unresolved.get(('steer', row.current_attempt_id)) == 'opened':
+            return 'waiting'
     return 'not_certain' if unresolved else None
 
 
 def _push(row):
     if row.status == 'succeeded' or 'accepted' in (row.delivery, row.start_receipt_outcome, row.current_receipt_outcome):
         return 'delivered'
-    if evidence := _attempt_evidence(row.delivery_history_json):
+    if evidence := _attempt_evidence(row):
         return evidence
     if (row.delivery in (None, 'reserved', 'queued', 'pending_steer', 'interrupt_waiting', 'retired')
             and row.start_receipt_outcome in (None, 'not_written') and row.current_receipt_outcome is None):
@@ -158,7 +166,7 @@ def _rows(conn, sid, incoming, where, now, *, number=None, body=False):
               (ar.status='succeeded' OR ad.state='accepted' OR ad.current_receipt_outcome='accepted' OR a.held_state='read'
                 OR (:incoming AND a.held_state='waiting' AND a.body_until>:now))) AS answered,
             r.status, r.completed_at, d.state AS delivery, d.delivery_history_json, d.current_receipt_outcome,
-            t.start_receipt_outcome, CASE WHEN m.run_id IS NOT NULL THEN r.prompt
+            t.start_attempt_id, d.current_attempt_id, t.start_receipt_outcome, CASE WHEN m.run_id IS NOT NULL THEN r.prompt
               WHEN m.body_until>:now AND (m.held_state='read' OR :body) THEN b.body END AS content
         FROM agent_messages m {access} LEFT JOIN agent_sessions s ON s.id=m.{peer}_session_id
         LEFT JOIN agents g ON g.id=s.agent_id

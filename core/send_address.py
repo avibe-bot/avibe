@@ -52,11 +52,13 @@ def parse_address(value: str) -> SendAddress:
     return SendAddress(name, int(suffix))
 
 
-def unknown_address(conn: Connection, *, authorization_context) -> dict:
+def unknown_address(conn: Connection, *, authorization_context=None) -> dict:
     """Same refusal for a missing or inaccessible target. Only expose public roster handles."""
     from core.bots import list_visible_bots_in
+    from vibe.authorization import default_authorization_context
 
-    bots = sorted(b.handle for b in list_visible_bots_in(conn)) if authorization_context.can_read_instance else []
+    ctx = default_authorization_context() if authorization_context is None else authorization_context
+    bots = sorted(b.handle for b in list_visible_bots_in(conn)) if ctx.can_read_instance else []
     return {"ok": False, "code": "unknown_address", "bots": bots}
 
 
