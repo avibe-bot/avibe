@@ -179,6 +179,42 @@ describe('the console server address for someone who is not the owner', () => {
 });
 
 describe('browser extension access', () => {
+  it('tells the owner to pair again when publication is paused, while allowing them to turn access off', async () => {
+    api.getConfig.mockResolvedValue({ ui: {}, capabilities: { browser_channel_settings: true } });
+    const decisionId = 'a'.repeat(32);
+    apiFetch.mockResolvedValueOnce(Response.json({
+      enabled: true, activation: 'unknown', blocked: 'publication_pairing_required', decision_id: decisionId,
+    })).mockResolvedValueOnce(Response.json({ enabled: false, activation: 'off', closure: 'closed' }));
+    renderPage();
+
+    expect(await screen.findByText(en.settings.browserExtensionPublicationPairingRequired)).toBeTruthy();
+    expect(screen.queryByText(en.settings.browserExtensionRestart)).toBeNull();
+    const toggle = screen.getByRole('switch', { name: en.settings.browserExtensionTitle });
+    await userEvent.click(toggle);
+    expect(await screen.findByText(en.settings.browserExtensionClosed)).toBeTruthy();
+    expect(JSON.parse(apiFetch.mock.calls[1][1].body)).toEqual({ enabled: false, decision_id: decisionId });
+  });
+
+  it('shows the applied setting and Wi-Fi controls when pairing finishes without a service restart', async () => {
+    vi.useFakeTimers();
+    api.getConfig.mockResolvedValue({ ui: {}, capabilities: { browser_channel_settings: true, browser_lan: true } });
+    apiFetch.mockResolvedValueOnce(Response.json({
+      enabled: true, activation: 'unknown', blocked: 'publication_pairing_verifying',
+    })).mockResolvedValueOnce(Response.json({ enabled: true, activation: 'applied' }));
+    renderPage();
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(screen.getByText(en.settings.browserExtensionPublicationPairingVerifying)).toBeTruthy();
+    expect(screen.queryByRole('switch', { name: en.settings.browserLanTitle })).toBeNull();
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+    expect(screen.queryByText(en.settings.browserExtensionPublicationPairingVerifying)).toBeNull();
+    expect(screen.getByText(en.settings.browserExtensionApplied)).toBeTruthy();
+    expect(screen.getByRole('switch', { name: en.settings.browserLanTitle })).toBeTruthy();
+    expect(apiFetch).toHaveBeenCalledTimes(2);
+    expect(statusContext.control).not.toHaveBeenCalled();
+  });
+
   it('refreshes the saved setting on the same page as both processes restart', async () => {
     api.getConfig.mockResolvedValue({ ui: {}, capabilities: { browser_channel_settings: true } });
     statusContext.control.mockResolvedValue({});

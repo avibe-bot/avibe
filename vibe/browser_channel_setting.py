@@ -9,6 +9,7 @@ from config.v2_config import V2Config, config_file_lock
 from core import device_channel_release
 from core.mobile_health_contract import MobileError
 from storage import browser_channel_lifecycle as lifecycle, device_channel_registry as registry
+from storage import browser_publication
 from storage.db import get_cached_sqlite_engine
 from vibe.binding_admission import OperationBusy
 
@@ -104,13 +105,19 @@ def read_settings() -> SavedChoice:
         decision = _visible_decision(db)
         enabled = decision is not None and decision.phase == "on"
         if not enabled and not release_ready():
-            return SavedChoice(False, decision)
+            blocked = ("publication_pairing_required"
+                       if decision is not None and browser_publication.requires_pairing(db, decision.scope) else None)
+            return SavedChoice(False, decision, blocked=blocked)
         try:
             _verified_scope(db, _trusted_config(), decision)
         except PairingUnavailable as error:
             return SavedChoice(enabled, decision, blocked=str(error) if enabled else None)
         except ConfigRepairRequired:
             return SavedChoice(enabled, decision, blocked="config" if enabled else None)
+        if decision is not None and browser_publication.requires_pairing(db, decision.scope):
+            return SavedChoice(enabled, decision, can_enable=release_ready(), blocked="publication_pairing_required")
+        if enabled and browser_publication.verifying_pairing(decision.scope):
+            return SavedChoice(True, decision, can_enable=release_ready(), blocked="publication_pairing_verifying")
         return SavedChoice(enabled, decision, can_enable=release_ready())
 
 
@@ -168,9 +175,12 @@ def save_choice(enabled: bool, authority, *, expected_binding: str | None = None
         with registry.settings_writer() as db:
             previous = _visible_decision(db)
             scope = _verified_scope(db, config, previous)
+            blocked = "publication_pairing_required" if browser_publication.requires_pairing(db, scope) else None
             if previous is not None and previous.phase == "on":
-                return SavedChoice(True, previous, can_enable=release_ready())
+                if blocked is None and browser_publication.verifying_pairing(scope):
+                    blocked = "publication_pairing_verifying"
+                return SavedChoice(True, previous, can_enable=release_ready(), blocked=blocked)
             if not release_ready():
                 raise ReleaseNotReady
             decision = lifecycle.save(db, previous, scope, enabled=True)
-        return SavedChoice(True, decision, can_enable=True)
+        return SavedChoice(True, decision, can_enable=True, blocked=blocked)

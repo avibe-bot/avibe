@@ -1740,13 +1740,20 @@ def health_sync(
 
 
 def _browser_generation_headers(headers, generation):
-    if isinstance(generation, str):
-        return {**headers, "X-Avibe-Browser-Generation": generation}
-    return headers
+    from core import device_channel_release
+
+    decision = device_channel_release.decision_id(generation)
+    if not isinstance(decision, str):
+        return headers
+    values = {**headers, "X-Avibe-Browser-Generation": decision}
+    if (number := device_channel_release.controller_number(generation)) is not None:
+        values["X-Avibe-Browser-Controller-Generation"] = str(number)
+        values["X-Avibe-Browser-Controller-Id"] = device_channel_release.controller_incarnation(generation)
+    return values
 
 
 async def browser_channel_request(
-    operation: str, data: dict[str, Any], *, generation: str | bool | None = None,
+    operation: str, data: dict[str, Any], *, generation=None,
 ) -> dict[str, Any]:
     """Use the same authenticated, instance-fenced IPC as other controller calls."""
     endpoint = await _resolve_endpoint_async(None)
@@ -1761,7 +1768,7 @@ async def browser_channel_request(
 
 
 async def browser_channel_events(
-    ticket: str, *, generation: str | bool | None = None,
+    ticket: str, *, generation=None,
 ) -> AsyncIterator[dict[str, Any]]:
     from core.browser_channel_contract import MAX_PROTECTED_FRAME_BYTES
 

@@ -69,7 +69,9 @@ def test_default_and_startup_route_boundary():
     public = {route.path for route in ui_server.app.routes}
     assert CONNECTION_PATH in public and TICKET_PATH not in public
     assert not any(isinstance(route, WebSocketRoute) and route.path == SOCKET_PATH for route in ui_server.app.routes)
-    assert IPC_PATH in {route.path for route in internal_server.create_app(Mock()).routes}
+    assert IPC_PATH not in {route.path for route in internal_server.create_app(Mock()).routes}
+    controller = device_channel_release.start_browser_controller()
+    assert IPC_PATH in {route.path for route in internal_server.create_app(Mock(browser_controller=controller)).routes}
     assert client.get(SETTING).get_json()["activation"] == "restart_required"
     internal_client.health_identity.return_value["browser_account_loaded_generation"] = lifecycle.read().id
     assert client.get(SETTING).get_json()["activation"] == "applied"

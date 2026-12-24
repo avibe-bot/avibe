@@ -1184,6 +1184,8 @@
     "browserExtensionDecisionChanged": "浏览器访问设置已变化。请刷新此页后重试。",
     "browserExtensionSettingUnavailable": "暂时无法读取或保存浏览器访问设置，请重试。",
     "browserExtensionPairingChanged": "配对已变更，浏览器访问已暂停。请先关闭，再为新的配对开启。",
+    "browserExtensionPublicationPairingRequired": "Avibe 暂时无法更新这台实例的浏览器连接地址。请在「远程访问」中重新配对此实例，以恢复更新。",
+    "browserExtensionPublicationPairingVerifying": "Avibe 正在确认新配对。确认后将更新浏览器连接地址。",
     "browserExtensionPaused": "远程访问不可用时，浏览器访问已暂停。",
     "browserExtensionUnpaired": "配对后才能使用浏览器访问。你现在仍可关闭已保存的设置。",
     "browserExtensionPairingUnavailable": "开启浏览器访问需要有效配对。请检查远程访问后重试。",

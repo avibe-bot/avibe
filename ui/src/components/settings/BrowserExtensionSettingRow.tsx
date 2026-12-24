@@ -15,6 +15,8 @@ const activationText = {
 const blockedText = {
   config: 'settings.browserExtensionReadConfigFailed',
   pairing_changed: 'settings.browserExtensionPairingChanged',
+  publication_pairing_required: 'settings.browserExtensionPublicationPairingRequired',
+  publication_pairing_verifying: 'settings.browserExtensionPublicationPairingVerifying',
   paused: 'settings.browserExtensionPaused',
   unpaired: 'settings.browserExtensionUnpaired',
 } as const;
@@ -61,7 +63,7 @@ export function BrowserExtensionSettingRow({ runtimeRevision, onAvailability }: 
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<keyof typeof errorText | null>(null);
   const readRevision = useRef<string | undefined>(undefined);
-  const hidden = setting !== null && !setting.enabled && !setting.canEnable && !setting.closed && !error;
+  const hidden = setting !== null && !setting.enabled && !setting.canEnable && !setting.closed && !setting.blocked && !error;
 
   useEffect(() => {
     if (saving || hidden || readRevision.current === runtimeRevision) return;
@@ -79,8 +81,9 @@ export function BrowserExtensionSettingRow({ runtimeRevision, onAvailability }: 
         readRevision.current = runtimeRevision;
         setSetting(value);
         setError((current) => current === 'unavailable' ? null : current);
-        retry = value.enabled && !value.blocked && (
-          value.activation === 'unknown' || (revalidating && value.activation === 'restart_required')
+        retry = value.enabled && (
+          value.blocked === 'publication_pairing_verifying'
+          || (!value.blocked && (value.activation === 'unknown' || (revalidating && value.activation === 'restart_required')))
         );
       } catch {
         if (controller.signal.aborted) return;

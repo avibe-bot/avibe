@@ -1,6 +1,12 @@
 """Instance release switch. Changed only by coordinated native channel cutover."""
 
+from __future__ import annotations
+
 from contextlib import contextmanager
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from storage.browser_channel_lifecycle import ControllerLifetime
 
 SHIPS_V1 = True
 
@@ -43,18 +49,42 @@ def browser_account_loaded_generation() -> str | bool | None:
     return True if SHIPS_BROWSER_ACCOUNT_CHANNEL else _browser_account_generation
 
 
+def decision_id(generation):
+    return getattr(generation, "id", generation)
+
+
+def controller_number(generation) -> int | None:
+    return getattr(generation, "number", None)
+
+
+def controller_incarnation(generation) -> str | None:
+    return getattr(generation, "incarnation", None)
+
+
 def _read_live_decision(generation, *, db=None):
     from vibe.browser_channel_setting import read_choice
 
+    if db is None and controller_number(generation) is not None:
+        from storage.db import get_cached_sqlite_engine
+
+        with get_cached_sqlite_engine(read_only=True, binding_read=True).connect() as conn:
+            conn.exec_driver_sql("BEGIN")
+            return _read_live_decision(generation, db=conn)
     choice = read_choice(db=db)
-    return choice.transition if choice.enabled and choice.transition.id == generation else None
+    if not choice.enabled or choice.transition.id != decision_id(generation):
+        return None
+    if controller_number(generation) is None:
+        return choice.transition
+    from storage import browser_channel_lifecycle as lifecycle
+
+    return generation if lifecycle.current_controller(db, choice.transition) == generation else None
 
 
-def browser_account_channel_state(*, generation: str | bool | None, db=None) -> bool | None:
+def browser_account_channel_state(*, generation: str | bool | ControllerLifetime | None, db=None) -> bool | None:
     """Compare one admitted generation with one durable read."""
     if generation is None or generation is False:
         return generation
-    if generation != browser_account_loaded_generation():
+    if decision_id(generation) != browser_account_loaded_generation():
         return False
     if generation is True:  # Isolated, forced-on fixtures only.
         return True
@@ -66,11 +96,11 @@ def browser_account_channel_state(*, generation: str | bool | None, db=None) -> 
         return None
 
 
-def browser_account_channel_available(*, generation: str | bool | None, db=None) -> bool:
+def browser_account_channel_available(*, generation: str | bool | ControllerLifetime | None, db=None) -> bool:
     return browser_account_channel_state(generation=generation, db=db) is True
 
 
-def require_browser_account_channel(*, generation: str | bool | None, db=None) -> None:
+def require_browser_account_channel(*, generation: str | bool | ControllerLifetime | None, db=None) -> None:
     if not browser_account_channel_available(generation=generation, db=db):
         _unavailable()
 
@@ -81,9 +111,9 @@ def _unavailable():
     raise MobileError("authorization_unavailable", 503)
 
 
-def capture_browser_decision(*, generation: str | bool | None, db=None):
+def capture_browser_decision(*, generation: str | bool | ControllerLifetime | None, db=None):
     """Bind delayed work to the supplied generation, including its scope."""
-    if not generation or generation != browser_account_loaded_generation():
+    if not generation or decision_id(generation) != browser_account_loaded_generation():
         _unavailable()
     if generation is True:
         return None
@@ -103,14 +133,18 @@ def check_browser_writer(db, decision, *, scope, live=True):
         return
     if decision is None or decision.phase != "on" or scope != decision.scope:
         _unavailable()
+    lifetime = controller_number(decision) is not None
     if live:
-        current = capture_browser_decision(generation=decision.id, db=db)
+        current = capture_browser_decision(generation=decision if lifetime else decision.id, db=db)
     else:
         from storage import browser_channel_lifecycle as lifecycle
 
         if decision.id != browser_account_loaded_generation():
             _unavailable()
         current = lifecycle.read(db)
+        if lifetime:
+            current = (lifecycle.current_controller(db, current)
+                       if current == decision.decision else None)
     if current != decision:
         _unavailable()
 
@@ -124,6 +158,49 @@ def browser_operation_writer(*, decision, scope, account=True):
         if account:
             check_browser_writer(db, decision, scope=scope)
         yield db
+
+
+def start_browser_controller() -> ControllerLifetime | None:
+    """Allocate the Controller stamp once, before its browser IPC is opened."""
+    generation = browser_account_loaded_generation()
+    if not isinstance(generation, str):
+        return None
+    from config.v2_config import config_file_lock
+    from storage import browser_channel_lifecycle as lifecycle
+    from storage.device_channel_registry import settings_writer
+
+    with config_file_lock(), settings_writer() as db:
+        decision = capture_browser_decision(generation=generation, db=db)
+        return lifecycle.start_controller(db, decision)
+
+
+def stop_browser_controller(lifetime: ControllerLifetime) -> None:
+    from storage import browser_channel_lifecycle as lifecycle
+    from storage.device_channel_registry import settings_writer
+
+    with settings_writer() as db:
+        lifecycle.stop_controller(db, lifetime)
+
+
+def select_browser_controller(generation: str | bool | None) -> ControllerLifetime | bool:
+    """Bind a fresh request to the one Controller that can admit it."""
+    from storage import browser_channel_lifecycle as lifecycle
+    from storage.db import get_cached_sqlite_engine
+    from vibe.browser_channel_setting import STORAGE_ERRORS
+
+    if generation is True and SHIPS_BROWSER_ACCOUNT_CHANNEL:
+        return True
+    if not isinstance(generation, str):
+        _unavailable()
+    try:
+        with get_cached_sqlite_engine(read_only=True, binding_read=True).connect() as db:
+            db.exec_driver_sql("BEGIN")
+            decision = capture_browser_decision(generation=generation, db=db)
+            if current := lifecycle.current_controller(db, decision):
+                return current
+    except STORAGE_ERRORS:
+        pass
+    _unavailable()
 
 
 def browser_account_channel_enabled() -> bool:
