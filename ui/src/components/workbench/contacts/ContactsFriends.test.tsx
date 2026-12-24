@@ -662,4 +662,58 @@ describe('ContactsPage Friends slice', () => {
     expect((within(stillOpenDialog).getByLabelText('名字') as HTMLInputElement).value).toBe('Friend B');
     expect((within(stillOpenDialog).getByLabelText('备注（可以不写）') as HTMLInputElement).value).toBe('Unsaved draft');
   });
+
+  it('discards stale add-friend confirmation when the dialog is closed or reopened for another address', async () => {
+    vi.useFakeTimers();
+    const server = createFakeFriendsServer({
+      keyChangedByTarget: { 'team@cedar': '2026-12-22T00:00:00Z' },
+      initial: { friends: [] },
+    });
+    apiFetchMock.mockImplementation(async (path, init) => (await server.handleRequest(path, init))!);
+
+    renderContacts({ letters: true });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '添加' }));
+    const dialog = screen.getByRole('dialog');
+    fireEvent.change(within(dialog).getByLabelText('对方给你的地址'), {
+      target: { value: 'team@cedar' },
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(FIND_DEBOUNCE_MS);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Pause addFriend for team@cedar, close dialog, reopen and type books@nimbus, then release cedar's `confirm`.
+    const heldAdd = server.pauseNext('add');
+    fireEvent.click(within(dialog).getByRole('button', { name: '加为好友' }));
+    await heldAdd.entered;
+
+    // Close and reopen the dialog while cedar's add is still in flight.
+    fireEvent.keyDown(dialog, { key: 'Escape' });
+    fireEvent.click(screen.getByRole('button', { name: '添加' }));
+    const dialog2 = screen.getByRole('dialog');
+    fireEvent.change(within(dialog2).getByLabelText('对方给你的地址'), {
+      target: { value: 'books@nimbus' },
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(FIND_DEBOUNCE_MS);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      heldAdd.release();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    // Stale confirm for team@cedar MUST NOT appear on books@nimbus!
+    expect(within(dialog2).queryByRole('button', { name: '仍然发送' })).toBeNull();
+    expect(within(dialog2).getByRole('button', { name: '加为好友' })).toBeTruthy();
+  });
 });

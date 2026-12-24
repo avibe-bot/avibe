@@ -83,11 +83,12 @@ export function AddFriendDialog({
   const [address, setAddress] = useState('');
   const [name, setName] = useState('');
   const [note, setNote] = useState('');
-  const [refusal, setRefusal] = useState<FriendsRefusal | null>(null);
+  const [refusalState, setRefusalState] = useState<{ address: string; refusal: FriendsRefusal } | null>(null);
   const [findState, setFindState] = useState<FindLookupState>({ status: 'idle' });
 
   const findSeqRef = useRef(0);
   const findAbortRef = useRef<AbortController | null>(null);
+  const submitSeqRef = useRef(0);
   const onFindRef = useRef(onFindFriend);
   useEffect(() => {
     onFindRef.current = onFindFriend;
@@ -151,18 +152,20 @@ export function AddFriendDialog({
   const handleOpenChange = (next: boolean) => {
     if (!next) {
       findSeqRef.current += 1;
+      submitSeqRef.current += 1;
       findAbortRef.current?.abort();
       findAbortRef.current = null;
       setAddress('');
       setName('');
       setNote('');
-      setRefusal(null);
+      setRefusalState(null);
       setFindState({ status: 'idle' });
     }
     onOpenChange(next);
   };
 
   const trimmedAddress = address.trim();
+  const refusal = refusalState?.address === trimmedAddress ? refusalState.refusal : null;
   const halves = splitAddressHalves(trimmedAddress);
   const currentFind =
     findState.status === 'result' && findState.query === trimmedAddress
@@ -177,21 +180,27 @@ export function AddFriendDialog({
   const submitRequest = async (confirmed = false) => {
     if (!trimmedAddress || submitting) return;
     if (onFindFriend && currentFind?.result !== 'found') return;
-    setRefusal(null);
+    if (confirmed && (refusalState?.address !== trimmedAddress || refusalState.refusal.error !== 'confirm')) {
+      return;
+    }
+    const submittedAddress = trimmedAddress;
+    const seq = ++submitSeqRef.current;
+    setRefusalState(null);
     const cleanedName = sanitizeFriendNameInput(name).trim();
     const cleanedNote = sanitizeFriendNoteInput(note).trim();
     const res = await onAddFriend({
-      address: trimmedAddress,
+      address: submittedAddress,
       ...(cleanedName ? { name: cleanedName } : {}),
       ...(cleanedNote ? { note: cleanedNote } : {}),
       ...(confirmed ? { confirmed: true } : {}),
     });
+    if (seq !== submitSeqRef.current) return;
     if (res.ok) {
       handleOpenChange(false);
       onAdded?.(res.data);
       return;
     }
-    setRefusal(res.refusal);
+    setRefusalState({ address: submittedAddress, refusal: res.refusal });
   };
 
   const handleSubmit = (event: FormEvent) => {
@@ -284,9 +293,11 @@ export function AddFriendDialog({
             <Input
               id={addressId}
               value={address}
+              disabled={submitting}
               onChange={(event) => {
+                submitSeqRef.current += 1;
                 setAddress(event.target.value);
-                if (refusal) setRefusal(null);
+                if (refusalState) setRefusalState(null);
               }}
               onKeyDown={preventComposingEnter}
               placeholder={t('contacts.mailFriends.add.addressPlaceholder')}
@@ -315,10 +326,11 @@ export function AddFriendDialog({
             <Input
               id={nameId}
               value={name}
+              disabled={submitting}
               maxLength={FRIEND_NAME_MAX_LENGTH}
               onChange={(event) => {
                 setName(sanitizeFriendNameInput(event.target.value));
-                if (refusal?.error === 'invalid_request') setRefusal(null);
+                if (refusal?.error === 'invalid_request') setRefusalState(null);
               }}
               onKeyDown={preventComposingEnter}
               placeholder={t('contacts.mailFriends.add.namePlaceholder')}
@@ -332,10 +344,11 @@ export function AddFriendDialog({
             <Input
               id={noteId}
               value={note}
+              disabled={submitting}
               maxLength={FRIEND_NOTE_MAX_LENGTH}
               onChange={(event) => {
                 setNote(sanitizeFriendNoteInput(event.target.value));
-                if (refusal?.error === 'invalid_request') setRefusal(null);
+                if (refusal?.error === 'invalid_request') setRefusalState(null);
               }}
               onKeyDown={preventComposingEnter}
               placeholder={t('contacts.mailFriends.add.notePlaceholder')}
@@ -365,7 +378,7 @@ export function AddFriendDialog({
                   variant="secondary"
                   size="sm"
                   disabled={submitting}
-                  onClick={() => setRefusal(null)}
+                  onClick={() => setRefusalState(null)}
                 >
                   {t('common.cancel')}
                 </Button>

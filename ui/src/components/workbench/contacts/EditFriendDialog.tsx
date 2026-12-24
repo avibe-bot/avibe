@@ -1,6 +1,6 @@
 // 「改名字和备注」 sheet (`kit/abilities.tsx` TagsSheet without labels, exact copy from UI lead):
 // edits `name` (<=64 chars, empty restores its own name) and `remark` (<=200 chars) on this Avibe only.
-import { type FormEvent, type KeyboardEvent, useId, useState } from 'react';
+import { type FormEvent, type KeyboardEvent, useId, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { Button } from '@/components/ui/button';
@@ -56,6 +56,7 @@ export function EditFriendDialog({
   const [draftRemark, setDraftRemark] = useState(initialRemark);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [draftForId, setDraftForId] = useState(`${friend.id}:${initialName}:${initialRemark}`);
+  const saveSeqRef = useRef(0);
 
   const currentSeed = `${friend.id}:${initialName}:${initialRemark}`;
   if (draftForId !== currentSeed) {
@@ -71,6 +72,7 @@ export function EditFriendDialog({
 
   const handleOpenChange = (next: boolean) => {
     if (!next) {
+      saveSeqRef.current += 1;
       setDraftName(initialName);
       setDraftRemark(initialRemark);
       setSaveError(null);
@@ -81,12 +83,14 @@ export function EditFriendDialog({
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
     if (!dirty || saving) return;
+    const seq = ++saveSeqRef.current;
     setSaveError(null);
     const res = await onSave({
       id: friend.id,
       name: trimmedName,
       remark: trimmedRemark,
     });
+    if (seq !== saveSeqRef.current) return;
     if (res.ok) {
       onOpenChange(false);
       return;
