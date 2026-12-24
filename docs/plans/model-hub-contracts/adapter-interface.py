@@ -955,6 +955,23 @@ class EngineAdapter(Protocol):
         """
         ...
 
+    async def recognize_relay(self, root: str) -> str | None:
+        """Say which known relay answers at ``root`` (``sub2api``), or None for any other host.
+
+        One request without a key and without following redirects. Raise
+        ``BalanceError`` when the host could not be asked, which is not a "no".
+        """
+        ...
+
+    async def api_key_balance(self, credential_ref: str, site: str, root: str) -> dict[str, Any]:
+        """Ask ``root`` what is left for this API key and return only the parsed figures.
+
+        The key is sent only where its own stored address already sends it, and
+        redirects are not followed. Raise ``BalanceError`` with a sanitized
+        reason on every failure. A report only: never feeds resolution.
+        """
+        ...
+
     async def retarget_api_key_credential(
         self,
         credential_ref: str,

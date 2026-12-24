@@ -30,6 +30,8 @@ export interface WorkbenchFixtures {
   readerPrincipal?: string;
   /** `/api/session` says the one list of topics is on (`topic_list`); off when omitted. */
   topicList?: boolean;
+  /** `/api/session` says letters between friends are on (`letters`); off when omitted. */
+  letters?: boolean;
   /** The reader the local snapshot store (and its in-memory view) is kept for, as the app names it once
    *  `/api/session` answers. Unnamed unless a frame draws what that store decides: a chat opened on what
    *  its lists already know (`chat/skeleton/*`). */
