@@ -17,7 +17,9 @@ from storage import message_deliveries as store, quota_continuations as quota
 from storage.models import agent_sessions
 from tests.backend_failure_retry_helpers import seed_failed_notice
 from tests.test_quota_continuation import SID, _claim, _evidence, _observe
-from tests.test_session_delivery_fsm import _context, _fsm_schema_template, _seed_session, managers  # noqa: F401
+from tests.test_session_delivery_fsm import (  # noqa: F401
+    _context, _fsm_schema_template, _insert_queued_delivery_with_run, _seed_session, managers,
+)
 
 
 BACKENDS = ['codex', 'antigravity', 'claude', 'opencode']
@@ -488,6 +490,670 @@ async def test_message_handler_subagent_runtime_to_stop(managers, monkeypatch):
     assert result['ok'] and result['turn_settled'] and _state(engine, wait) == 'retired'
     (stopped_backend, stopped), = controller.agent_service.stop_requests
     assert (stopped_backend, stopped.base_session_id) == (backend, request.base_session_id)
+
+
+def _queue_task(engine):
+    _insert_queued_delivery_with_run(engine, delivery_id='next-task', text='Daily report', now=store.turn_now_iso(),
+                                     run_id='daily', run_status='running', trigger='scheduled')
+
+
+def _teardown(gate, backend, monkeypatch, tear):
+    adapter = gate.controller.agent_service.agents[backend]
+    if backend == 'claude':
+        monkeypatch.setattr(running_agents, '_claude_pid_for', lambda *args: 12345)
+        monkeypatch.setattr('modules.agents.claude_process_reaper._reap_pid_set', tear)
+    elif backend == 'opencode':
+        adapter._session_manager = SimpleNamespace(get_request_session=lambda _: ('shared', 'cwd'))
+        adapter._bound_generation = lambda _: SimpleNamespace(abort_session=tear)
+    else:
+        adapter.end_session = tear
+    return adapter
+
+
+async def _settle(gate):
+    with gate._sqlite_engine().connect() as conn:
+        tid = store.active_turn(conn, SID)['id']
+    await gate._terminalize_durable_turn_async(tid, 'canceled', settled_by='stopped', evidence_kind='terminal_result')
+    await gate._resume_post_terminal(SID)
+
+
+@pytest.mark.parametrize('backend', BACKENDS)
+@pytest.mark.parametrize('behind', ['task', 'person', 'second', 'settled_during_probe'])
+async def test_next_work_starts_once_after_last_teardown(managers, monkeypatch, backend, behind):
+    gate, _, engine, _, starts = managers
+    await _active(gate, backend)
+    starts.clear()
+    row = _row(gate, backend, SID, monkeypatch)
+    entered, release = [asyncio.Event(), asyncio.Event()], [asyncio.Event(), asyncio.Event()]
+    order = []
+
+    async def tear(*args, **kwargs):
+        index = int(entered[0].is_set())
+        entered[index].set()
+        await release[index].wait()
+        order.append(index)
+        return 1 if backend == 'claude' else {'process_killed': True}
+
+    _teardown(gate, backend, monkeypatch, tear)
+    if behind != 'person':
+        _queue_task(engine)
+    if behind == 'settled_during_probe':
+        monkeypatch.setattr(gate, '_probe_stop_writer', lambda: _settle(gate))
+    first = asyncio.create_task(_press(gate, row))
+    await asyncio.wait_for(entered[0].wait(), 2)
+    if behind != 'settled_during_probe':
+        await _settle(gate)
+    else:
+        gate.controller.command_handler.handle_stop.assert_awaited_once()
+    if behind == 'person':
+        result = await gate.deliver(DeliveryRequest(session_id=SID, priority='p1', content='Daily report'), context=_context())
+        assert result.state == 'queued' and not result.reason
+    if behind == 'second':
+        second = asyncio.create_task(_press(gate, row))
+        await asyncio.sleep(0)
+        assert not second.done()
+    assert not starts
+    release[0].set()
+    result = await first
+    assert result['ok']
+    if behind == 'second':
+        assert await asyncio.wait_for(second, 2) == result
+        assert order == [0] and not entered[1].is_set()
+    assert [text for _, text in starts] == ['Daily report']
+    assert SID not in gate._resetting_conversations
+
+
+@pytest.mark.parametrize('backend', ['codex', 'antigravity'])
+async def test_second_press_now_idle_still_holds_the_queue(managers, monkeypatch, backend):
+    gate, _, engine, _, starts = managers
+    await _active(gate, backend)
+    starts.clear()
+    _queue_task(engine)
+    row = _row(gate, backend, SID, monkeypatch)
+    entered, release = [asyncio.Event(), asyncio.Event()], [asyncio.Event(), asyncio.Event()]
+
+    async def tear(base):
+        index = int(entered[0].is_set())
+        entered[index].set()
+        await release[index].wait()
+        return {}
+
+    adapter = _teardown(gate, backend, monkeypatch, tear)
+    first = asyncio.create_task(_press(gate, row))
+    await asyncio.wait_for(entered[0].wait(), 2)
+    await _settle(gate)
+    if backend == 'codex':
+        adapter._turn_registry.get_active_turn = lambda _: False
+    else:
+        next(iter(adapter._sessions.values())).active_turn = None
+    second = asyncio.create_task(_press(gate, row))
+    await asyncio.sleep(0)
+    assert not second.done() and not starts
+    release[0].set()
+    result = await first
+    assert result['ok'] and await asyncio.wait_for(second, 2) == result
+    assert len(starts) == 1 and not entered[1].is_set()
+    gate.controller.command_handler.handle_stop.assert_called_once()
+
+
+async def test_other_row_keeps_its_own_end_until_both_teardowns_finish(managers, monkeypatch):
+    gate, _, engine, _, starts = managers
+    await _active(gate, 'codex')
+    starts.clear()
+    _queue_task(engine)
+    row = _row(gate, 'codex', SID, monkeypatch)
+    other = {**row, 'base_session_id': SUB, 'composite_key': None}
+    entered, release = {key: asyncio.Event() for key in (SID, SUB)}, {key: asyncio.Event() for key in (SID, SUB)}
+
+    async def tear(base):
+        entered[base].set()
+        await release[base].wait()
+        return {}
+
+    agent = _teardown(gate, 'codex', monkeypatch, tear)
+    first = asyncio.create_task(_press(gate, row))
+    await asyncio.wait_for(entered[SID].wait(), 2)
+    await _settle(gate)
+    agent._turn_registry.get_active_turn = lambda _: False
+    second = asyncio.create_task(_press(gate, other))
+    await asyncio.wait_for(entered[SUB].wait(), 2)
+    release[SID].set()
+    assert (await first)['ok'] and not starts
+    release[SUB].set()
+    assert (await second)['ok'] and len(starts) == 1
+
+
+@pytest.mark.parametrize('backend', BACKENDS)
+@pytest.mark.parametrize('base', [ANCHOR, SUB])
+async def test_held_wait_cannot_start_or_be_replaced_by_the_next_task(managers, monkeypatch, backend, base):
+    gate, _, engine, _, starts = managers
+    wait = _waiting(gate, backend, base)
+    row = _row(gate, backend, base, monkeypatch)
+    observed = _observe(gate)
+    _queue_task(engine)
+    steps = []
+
+    async def interrupt(ctx):
+        steps.append(_claim(gate, observed))
+        return True
+
+    async def tear(*args, **kwargs):
+        await gate.drain_delivery_queue(SID)
+        steps.append(list(starts))
+        return 1 if backend == 'claude' else {}
+
+    adapter = _teardown(gate, backend, monkeypatch, tear)
+    if backend == 'antigravity':
+        first, = adapter._sessions.values()
+        adapter._sessions[f'{base}:/other'] = SimpleNamespace(**{**vars(first), 'workdir': '/other', 'active_turn': None})
+    gate.controller.command_handler.handle_stop.side_effect = interrupt
+    assert (await _press(gate, row))['ok']
+    assert steps == [None, []] and _state(engine, wait) == 'retired'
+    (tid, text), = starts
+    assert text == 'Daily report'
+    with engine.begin() as conn:
+        assert store.bind_native_start(conn, tid, expected_version=store.get_turn(conn, tid)['version'],
+                                       runtime_key=base, runtime_turn_id='new', native_turn_id='new')
+        assert store.materialize_start_acceptance(conn, turn_id=tid, evidence={})
+        store.terminalize_turn(conn, tid, outcome='failed', settled_by='result', evidence_kind='terminal_result',
+                               evidence=_evidence(backend=backend))
+        assert quota.latest_cut_turn_id(quota.pending(conn, SID)) == tid
+
+
+@pytest.mark.parametrize('backend', BACKENDS)
+async def test_pressed_continuation_claimed_before_start_is_stopped(managers, monkeypatch, backend):
+    gate, _, engine, _, starts = managers
+    _waiting(gate, backend)
+    row = _row(gate, backend, SID, monkeypatch)
+    tid = _claim(gate, _observe(gate))
+    assert tid
+    assert (await _press(gate, row))['ok']
+    assert not await gate._start_persisted_turn(tid, read_owner_off_loop=True)
+    assert not starts and not await gate.can_continue_after_stop(SID)
+    with engine.connect() as conn:
+        assert not store.active_turn(conn, SID)
+
+
+@pytest.mark.parametrize('reset', [False, True])
+async def test_vibey_end_honors_existing_reset_owner(managers, monkeypatch, reset):
+    gate, _, engine, _, starts = managers
+    await _active(gate, 'vibey')
+    starts.clear()
+    _queue_task(engine)
+    if reset:
+        gate._resetting_conversations.add(SID)
+    cancel = AsyncMock(wraps=gate.cancel)
+    monkeypatch.setattr(gate, 'cancel', cancel)
+    result = await end_running_agent(gate.controller, backend='vibey', state='active', session_id=SID, base_session_id=SID)
+    cancel.assert_awaited_once_with(SID, person_stop=True)
+    assert result['ok'] and result['turn_settled']
+    await _settle(gate)
+    assert (SID in gate._resetting_conversations) is reset
+    assert len(starts) == (0 if reset else 1)
+
+
+@pytest.mark.parametrize('exit_kind', ['timeout', 'cancel', 'error', 'restart', 'send', 'changed'])
+async def test_end_releases_admission_and_send_now_rechecks_the_exact_head(managers, monkeypatch, exit_kind):
+    gate, restarted, engine, _, starts = managers
+    await _active(gate, 'codex')
+    starts.clear()
+    row = _row(gate, 'codex', SID, monkeypatch)
+    entered, release, canceled = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def tear(*args):
+        entered.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            canceled.set()
+            raise
+        if exit_kind == 'error':
+            raise RuntimeError('teardown failed')
+        return {}
+
+    _teardown(gate, 'codex', monkeypatch, tear)
+    if exit_kind == 'timeout':
+        monkeypatch.setattr(gate, 'END_ANSWER_SECONDS', 0.25)
+    pressing = asyncio.create_task(_press(gate, row))
+    await asyncio.wait_for(entered.wait(), 2)
+    await _settle(gate)
+    reply = await gate.deliver(DeliveryRequest(session_id=SID, priority='p3', content='Next'), context=_context())
+    assert reply.state == 'queued' and not reply.reason and not starts
+    assert (await gate.reset_bot_conversation(SID, notice='reset'))['code'] == 'session_reset_unavailable'
+    if exit_kind in ('send', 'changed', 'timeout'):
+        sending = asyncio.create_task(gate.send_now(SID, expected_delivery_id=reply.delivery_id))
+        await asyncio.sleep(0)
+        assert not sending.done() and not starts
+        if exit_kind == 'changed':
+            with engine.begin() as conn:
+                assert store.retire_queued(conn, SID, reply.delivery_id)
+            _queue_task(engine)
+    if exit_kind in ('cancel', 'restart', 'timeout'):
+        if exit_kind == 'timeout':
+            assert await asyncio.wait_for(pressing, 2) == {'ok': False, 'error': 'stop_failed'}
+            assert await asyncio.wait_for(sending, 2) == {
+                'ok': False, 'code': 'session_reset_busy', 'session_id': SID,
+            }
+        else:
+            pressing.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pressing
+        if exit_kind == 'restart':
+            await asyncio.wait_for(gate.release_for_service_shutdown(), 2)
+        assert not starts and not canceled.is_set() and SID in gate._resetting_conversations
+        pending, = gate._end_tasks
+        release.set()
+        await asyncio.wait_for(asyncio.shield(pending), 2)
+        if exit_kind == 'restart':
+            assert not starts and _state(engine, {'id': reply.delivery_id}) == 'queued'
+            assert await restarted.drain_delivery_queue(SID)
+    else:
+        release.set()
+        result = await asyncio.wait_for(pressing, 2)
+        assert result['ok'] is (exit_kind in ('send', 'changed'))
+    if exit_kind in ('send', 'changed'):
+        answer = await asyncio.wait_for(sending, 2)
+        if exit_kind == 'changed':
+            assert answer.get('code') == 'stale_head' or answer.get('status') == 'empty', answer
+        else:
+            assert answer['ok'], answer
+    assert not gate._end_queue_holders and SID not in gate._resetting_conversations
+    assert [text for _, text in starts] == ['Daily report' if exit_kind == 'changed' else 'Next']
+    gate._resetting_conversations.add(SID)
+    assert (await gate.reset_bot_conversation(SID, notice='reset'))['code'] == 'session_reset_busy'
+
+
+async def test_expired_end_cannot_own_a_new_press_or_release_its_queue(managers, monkeypatch, caplog):
+    gate, _, engine, _, starts = managers
+    await _active(gate, 'codex')
+    starts.clear()
+    row = _row(gate, 'codex', SID, monkeypatch)
+    entered, release = [asyncio.Event(), asyncio.Event()], [asyncio.Event(), asyncio.Event()]
+
+    async def tear(base):
+        index = int(entered[0].is_set())
+        entered[index].set()
+        await release[index].wait()
+        return {}
+
+    _teardown(gate, 'codex', monkeypatch, tear)
+    monkeypatch.setattr(gate, 'END_ANSWER_SECONDS', 0.1)
+    monkeypatch.setattr(gate, 'END_QUEUE_LIMIT_SECONDS', 0.5)
+    first = asyncio.create_task(_press(gate, row))
+    await asyncio.wait_for(entered[0].wait(), 2)
+    await _settle(gate)
+    _queue_task(engine)
+    old = gate._end_queue_holders[SID]
+    old_end, = old.rows.values()
+    assert await first == {'ok': False, 'error': 'stop_failed'}
+    assert not starts and not old_end.done()
+    await asyncio.wait_for(old.released.wait(), 2)
+    await old.resumed
+    assert not old_end.done() and len(starts) == 1
+    assert caplog.text.count('End still running; releasing queue') == 1
+    monkeypatch.setattr(gate, 'END_ANSWER_SECONDS', 2)
+    monkeypatch.setattr(gate, 'END_QUEUE_LIMIT_SECONDS', 5)
+    second = asyncio.create_task(_press(gate, row))
+    await asyncio.wait_for(entered[1].wait(), 2)
+    new = gate._end_queue_holders[SID]
+    assert new is not old
+    release[0].set()
+    await old_end
+    assert gate._end_queue_holders[SID] is new and not new.released.is_set()
+    assert SID in gate._resetting_conversations and not second.done()
+    release[1].set()
+    assert (await second)['ok'] and new.released.is_set()
+    assert SID not in gate._resetting_conversations
+
+
+@pytest.mark.parametrize('busy', [False, True])
+async def test_slow_claude_interrupt_keeps_its_receiver_and_does_not_confirm_unknown_stop(managers, monkeypatch, busy):
+    from tests.test_claude_receiver_result_settle import DeliveryReceipt, _build_agent, _ResultMessage
+
+    gate, _, engine, _, starts = managers
+    await _active(gate, 'claude')
+    starts.clear()
+    row = _row(gate, 'claude', SID, monkeypatch)
+    key, context = row['composite_key'], _context()
+    agent = _build_agent([])
+    agent._pending_requests[key] = [SimpleNamespace(context=context)]
+    agent.emit_result_message = AsyncMock(return_value=DeliveryReceipt(None))
+    entered, give_up, ready, seen, finish = (asyncio.Event() for _ in range(5))
+
+    async def interrupt():
+        entered.set()
+        await give_up.wait()
+        raise TimeoutError('no interrupt receipt')
+
+    async def receive():
+        await ready.wait()
+        yield _ResultMessage()
+        seen.set()
+        await finish.wait()
+
+    client = SimpleNamespace(interrupt=AsyncMock(side_effect=interrupt), receive_messages=receive, disconnect=AsyncMock())
+    agent.claude_sessions[key] = client
+    agent.session_handler.active_sessions = {key}
+    receiver = agent.receiver_tasks[key] = asyncio.create_task(
+        agent._receive_messages(client, SID, '/tmp', context, composite_key=key))
+
+    async def stop(ctx):
+        request = SimpleNamespace(context=context, composite_session_id=key, stop_failure_reason=None)
+        ok = await agent.handle_stop(request)
+        ctx.platform_specific['stop_failure_reason'] = request.stop_failure_reason
+        return ok
+
+    gate.controller.command_handler.handle_stop.side_effect = stop
+    if busy:
+        monkeypatch.setattr(gate, '_probe_stop_writer', AsyncMock(side_effect=asyncio.TimeoutError()))
+    monkeypatch.setattr(gate, 'END_ANSWER_SECONDS', 0.15)
+    try:
+        first = asyncio.create_task(_press(gate, row))
+        await asyncio.wait_for(entered.wait(), 2)
+        with engine.connect() as conn:
+            tid = store.active_turn(conn, SID)['id']
+        assert await first == {'ok': False, 'error': 'stop_failed'}
+        assert gate.controller.command_handler.handle_stop.await_count == 1
+        with engine.connect() as conn:
+            assert store.active_turn(conn, SID)['id'] == tid
+        assert key in agent._steering_closing_keys()
+        end, = gate._end_tasks
+        give_up.set()
+        assert not (await asyncio.wait_for(asyncio.shield(end), 4))['ok']
+        assert key not in agent._steering_closing_keys() and key in agent._ambiguous_interrupt_keys()
+        # Without a PID and without a receipt or a terminal Turn, End cannot confirm success.
+        monkeypatch.setattr(gate, 'END_ANSWER_SECONDS', 3)
+        again = await _press(gate, row)
+        assert not again['ok'] and again['error'] == 'stop_failed', again
+        client.interrupt.assert_awaited_once()
+        reply = await gate.deliver(DeliveryRequest(session_id=SID, priority='p3', content='Next'), context=_context())
+        assert reply.state == 'queued' and not starts
+        ready.set()
+        await asyncio.wait_for(seen.wait(), 2)
+        agent.emit_result_message.assert_awaited_once()
+        assert key not in agent._ambiguous_interrupt_keys()
+        await gate._terminalize_durable_turn_async(tid, 'completed', settled_by='result', evidence_kind='terminal_result')
+        await gate._resume_post_terminal(SID)
+        assert [text for _, text in starts] == ['Next']
+        assert not gate._signaling_stops and not gate._room_stops and not gate._early_stops
+    finally:
+        give_up.set()
+        ready.set()
+        finish.set()
+        await asyncio.wait_for(receiver, 2)
+
+
+@pytest.mark.parametrize('outcome', ['released', 'unreadable', 'still_running', 'late_accept'])
+async def test_graph_frees_runtime_but_checks_the_turn_after_joining_chat_stop(managers, monkeypatch, outcome):
+    gate, _, engine, _, _ = managers
+    teardown = await _active(gate, 'codex')
+    row = _row(gate, 'codex', SID, monkeypatch)
+    entered, accept = asyncio.Event(), asyncio.Event()
+
+    async def interrupt(ctx):
+        entered.set()
+        await accept.wait()
+        return True
+
+    async def tear(base):
+        if outcome in ('released', 'unreadable'):
+            await _settle(gate)
+        if outcome == 'late_accept':
+            accept.set()
+        return {'process_killed': True}
+
+    teardown.side_effect = tear
+    gate.controller.command_handler.handle_stop.side_effect = interrupt
+    first = asyncio.create_task(gate.cancel(SID, person_stop=True))
+    await asyncio.wait_for(entered.wait(), 2)
+    caller, readers = threading.get_ident(), []
+    cancel = gate.cancel
+
+    def fail_receipt(conn, cursor, sql, args, *rest):
+        if not readers and sql.startswith('SELECT') and 'session_turns' in sql:
+            readers.append(threading.get_ident())
+            raise RuntimeError('receipt unavailable')
+
+    async def cancel_then_fault(*args, **kwargs):
+        joined = await cancel(*args, **kwargs)
+        assert joined.get('status') == 'cancel_requested'
+        event.listen(engine, 'before_cursor_execute', fail_receipt)
+        return joined
+
+    try:
+        with monkeypatch.context() as patch:
+            if outcome == 'unreadable':
+                patch.setattr(gate, 'cancel', cancel_then_fault)
+            result = await asyncio.wait_for(_press(gate, row), 4)
+        assert bool(readers) is (outcome == 'unreadable') and caller not in readers
+        teardown.assert_awaited_once_with(SID)
+        assert result['process_killed']
+        if outcome in ('released', 'late_accept'):
+            assert result['ok'], result
+        else:
+            assert not result['ok'] and result['error'] == 'stop_failed' and 'action' not in result
+        if outcome == 'still_running':
+            with engine.connect() as conn:
+                assert store.active_turn(conn, SID)['control_state'] == 'interrupting'
+    finally:
+        if event.contains(engine, 'before_cursor_execute', fail_receipt):
+            event.remove(engine, 'before_cursor_execute', fail_receipt)
+        accept.set()
+        await asyncio.wait_for(first, 2)
+    gate.controller.command_handler.handle_stop.assert_awaited_once()
+
+
+@pytest.mark.parametrize('backend', BACKENDS)
+@pytest.mark.parametrize('prior', ['timeout', 'no_queue', 'lost_receipt', 'restart', 'busy', 'second'])
+async def test_end_can_free_work_after_an_unanswered_stop(managers, monkeypatch, backend, prior):
+    gate, restarted, engine, _, starts = managers
+    await _active(gate, backend)
+    starts.clear()
+    row = _row(gate, backend, SID, monkeypatch)
+    if prior != 'no_queue':
+        _queue_task(engine)
+    entered, closed = asyncio.Event(), asyncio.Event()
+    tears = []
+
+    async def interrupt(ctx):
+        entered.set()
+        if prior in ('busy', 'second'):
+            await closed.wait()
+        ctx.platform_specific['stop_failure_reason'] = 'interrupt_failed'
+        return False
+
+    async def tear(*args, **kwargs):
+        tears.append(bool(starts))
+        if not closed.is_set():
+            closed.set()
+            await _settle(gate)
+        return 1 if backend == 'claude' else {'process_killed': True}
+
+    signal = gate.controller.command_handler.handle_stop
+    signal.side_effect = interrupt
+    if prior == 'busy':
+        monkeypatch.setattr(gate, '_probe_stop_writer', AsyncMock(side_effect=asyncio.TimeoutError()))
+    if prior == 'lost_receipt':
+        with engine.begin() as conn:
+            conn.exec_driver_sql("CREATE TRIGGER lost BEFORE UPDATE OF control_receipt_outcome ON session_turns "
+                                 "WHEN NEW.control_receipt_outcome='unknown' BEGIN SELECT RAISE(ABORT, 'lost'); END")
+    if prior in ('busy', 'second'):
+        monkeypatch.setattr(gate, 'END_ANSWER_SECONDS', 0.2)
+        first = asyncio.create_task(_press(gate, row))
+        await asyncio.wait_for(entered.wait(), 2)
+        assert await first == {'ok': False, 'error': 'stop_failed'}
+        assert not starts and not closed.is_set()
+        monkeypatch.setattr(gate, 'END_ANSWER_SECONDS', 3)
+    else:
+        if prior == 'lost_receipt':
+            from sqlalchemy.exc import IntegrityError
+
+            with pytest.raises(IntegrityError, match='lost'):
+                await gate.cancel(SID, person_stop=True)
+            with engine.begin() as conn:
+                conn.exec_driver_sql('DROP TRIGGER lost')
+        else:
+            assert not (await gate.cancel(SID, person_stop=True))['ok']
+        with engine.connect() as conn:
+            owner = store.active_turn(conn, SID)
+            assert owner['control_receipt_outcome'] == (None if prior == 'lost_receipt' else 'unknown')
+        if prior == 'restart':
+            gate = restarted
+            gate.controller.session_turns = gate
+            gate._active_identity = lambda *_: (owner['id'], owner['native_turn_id'])
+            row = _row(gate, backend, SID, monkeypatch)
+
+    _teardown(gate, backend, monkeypatch, tear)
+    try:
+        result = await asyncio.wait_for(_press(gate, row), 4)
+        assert closed.is_set() and result['ok'], result
+    finally:
+        closed.set()
+        await asyncio.wait_for(asyncio.gather(*list(gate._end_tasks)), 4)
+    assert tears and not any(tears)
+    signal.assert_awaited_once()
+    assert [text for _, text in starts] == ([] if prior == 'no_queue' else ['Daily report'])
+    with engine.connect() as conn:
+        owner = store.active_turn(conn, SID)
+        if starts:
+            assert owner['id'] == starts[0][0] and owner['control_attempt_id'] is None
+        else:
+            assert owner is None
+
+
+@pytest.mark.parametrize('backend', ['codex', 'antigravity'])
+async def test_end_that_lost_its_hold_cannot_tear_down_the_next_runtime(managers, monkeypatch, backend):
+    gate, _, engine, _, starts = managers
+    teardown = await _active(gate, backend)
+    starts.clear()
+    _queue_task(engine)
+    row = _row(gate, backend, SID, monkeypatch)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def interrupt(ctx):
+        entered.set()
+        await release.wait()
+        return True
+
+    gate.controller.command_handler.handle_stop.side_effect = interrupt
+    monkeypatch.setattr(gate, 'END_ANSWER_SECONDS', 0.1)
+    monkeypatch.setattr(gate, 'END_QUEUE_LIMIT_SECONDS', 0.5)
+    pressing = asyncio.create_task(_press(gate, row))
+    await asyncio.wait_for(entered.wait(), 2)
+    hold = gate._end_queue_holders[SID]
+    task, = hold.tasks
+    assert not (await pressing)['ok']
+    await _settle(gate)
+    assert not starts
+    await asyncio.wait_for(hold.released.wait(), 2)
+    await hold.resumed
+    assert len(starts) == 1
+    release.set()
+    assert not (await asyncio.wait_for(task, 2))['ok']
+    teardown.assert_not_awaited()
+    with engine.connect() as conn:
+        owner = store.active_turn(conn, SID)
+        assert owner['id'] == starts[0][0] and owner['control_attempt_id'] is None
+
+
+async def test_failed_end_waits_for_terminal_writer_that_saw_the_closed_queue(managers, monkeypatch):
+    gate, _, engine, _, starts = managers
+    await _active(gate, 'codex')
+    starts.clear()
+    row = _row(gate, 'codex', SID, monkeypatch)
+    _queue_task(engine)
+    with engine.connect() as conn:
+        tid = store.active_turn(conn, SID)['id']
+    loop = asyncio.get_running_loop()
+    blocked, release = asyncio.Event(), threading.Event()
+    write = gate._run_terminalize_transaction
+    pending = []
+
+    def delayed(**kwargs):
+        loop.call_soon_threadsafe(blocked.set)
+        assert release.wait(4)
+        return write(**kwargs)
+
+    async def fail(base):
+        pending.append(asyncio.create_task(gate._terminalize_durable_turn_async(
+            tid, 'canceled', settled_by='stopped', evidence_kind='terminal_result')))
+        await asyncio.wait_for(blocked.wait(), 2)
+        raise RuntimeError('teardown failed')
+
+    monkeypatch.setattr(gate, '_run_terminalize_transaction', delayed)
+    _teardown(gate, 'codex', monkeypatch, fail)
+    pressing = asyncio.create_task(_press(gate, row))
+    try:
+        await asyncio.wait_for(blocked.wait(), 2)
+        await asyncio.sleep(0.1)
+        assert not starts
+    finally:
+        release.set()
+    assert not (await asyncio.wait_for(pressing, 3))['ok']
+    assert (await pending[0])['successor_turn_id'] is None
+    assert [text for _, text in starts] == ['Daily report']
+
+
+@pytest.mark.parametrize('outcome', ['refused', 'timeout', 'accepted'])
+async def test_opencode_local_poll_cancellation_does_not_prove_remote_abort(managers, monkeypatch, outcome):
+    gate, _, engine, _, starts = managers
+    await _active(gate, 'opencode')
+    starts.clear()
+    row = _row(gate, 'opencode', SID, monkeypatch)
+    _queue_task(engine)
+
+    async def refused(ctx):
+        ctx.platform_specific['stop_failure_reason'] = 'refused'
+        return False
+
+    async def poll():
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await _settle(gate)
+
+    abort = AsyncMock(return_value=outcome == 'accepted')
+    if outcome == 'timeout':
+        abort.side_effect = asyncio.TimeoutError()
+    gate.controller.command_handler.handle_stop.side_effect = refused
+    adapter = _teardown(gate, 'opencode', monkeypatch, abort)
+    task = adapter._active_requests[SID] = asyncio.create_task(poll())
+    try:
+        result = await _press(gate, row)
+        abort.assert_awaited_once_with('shared', 'cwd')
+        assert task.cancelled() and [text for _, text in starts] == ['Daily report']
+        assert result['ok'] is (outcome == 'accepted'), result
+        if not result['ok']:
+            assert result['error'] == 'stop_failed' and 'action' not in result
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_late_stop_receipt_is_shared_and_a_later_press_can_confirm_it(managers, monkeypatch):
+    gate, _, _, _, _ = managers
+    await _active(gate, 'claude')
+    row = _row(gate, 'claude', SID, monkeypatch)
+    entered, accept = asyncio.Event(), asyncio.Event()
+
+    async def interrupt(ctx):
+        entered.set()
+        await accept.wait()
+        return True
+
+    gate.controller.command_handler.handle_stop.side_effect = interrupt
+    monkeypatch.setattr(gate, 'END_ANSWER_SECONDS', 0.15)
+    first = asyncio.create_task(_press(gate, row))
+    await asyncio.wait_for(entered.wait(), 2)
+    assert not (await first)['ok']
+    monkeypatch.setattr(gate, 'END_ANSWER_SECONDS', 2)
+    second = asyncio.create_task(_press(gate, row))
+    await asyncio.sleep(0)
+    assert not second.done()
+    accept.set()
+    assert (await second)['ok']
+    assert (await _press(gate, row))['ok']
+    gate.controller.command_handler.handle_stop.assert_awaited_once()
 
 
 async def test_accepted_continuation_during_teardown_is_not_an_ended_session(managers, monkeypatch):

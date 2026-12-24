@@ -791,7 +791,7 @@ async def _end_antigravity(controller: "Controller", base_session_id: Optional[s
     }
 
 
-async def _end_opencode(controller: "Controller", base_session_id: Optional[str]) -> dict[str, Any]:
+async def _end_opencode(controller: "Controller", base_session_id: Optional[str], *, require_abort: bool = False) -> dict[str, Any]:
     if not base_session_id:
         return {"ok": False, "error": "base_session_id_required"}
     agent = _get_agent(controller, "opencode")
@@ -805,15 +805,19 @@ async def _end_opencode(controller: "Controller", base_session_id: Optional[str]
     if task is not None and not task.done():
         # Active End has already gone through the canonical stop path. Finish
         # interrupting its native poll, but do not retire a shared server here.
+        aborted = False
         try:
             # Only the generation running this native turn can abort it.
             bound = getattr(agent, "_bound_generation", None)
             server = bound(base_session_id) if callable(bound) else None
             if req_info and server is not None:
-                await server.abort_session(req_info[0], req_info[1])
+                aborted = await server.abort_session(req_info[0], req_info[1])
         except Exception:  # noqa: BLE001
             logger.debug("end: opencode remote abort failed for %s", base_session_id, exc_info=True)
         task.cancel()
+        # Ending the local poll does not prove a shared server stopped the work.
+        if require_abort and not aborted:
+            return {"ok": False, "error": "stop_failed", "backend": "opencode"}
         return {"ok": True, "action": "ended", "backend": "opencode", "process_killed": False}
 
     retire_req = getattr(session_mgr, "retire_request_session", None)
@@ -896,8 +900,21 @@ async def _settle_workbench_turn(
     if not _workbench_turn_matches_row(controller, session_id, backend, base_session_id):
         return None
     try:
+        # A busy writer can leave an earlier Stop inside the signal lock,
+        # before there is any durable control for cancel() to join.
+        if signals := getattr(manager, "_signaling_stops", None):
+            owner = await asyncio.to_thread(_load_durable_owner, manager, session_id)
+            if owner and owner["id"] in signals:
+                return {"ok": True, "action": "stopped", "unconfirmed": owner["id"]}
         result = await manager.cancel(session_id, person_stop=True)
-        if isinstance(result, dict) and result.get("ok"):
+        if isinstance(result, dict) and (result.get("ok") or result.get("code") == "stop_unknown"
+                                         or result.get("reason") == "refused"):
+            # Teardown and evidence are separate. Free the runtime even when
+            # an earlier interrupt still has no answer.
+            if not result.get("ok") or (result.get("status") == "cancel_requested" and not result.get("interrupt_accepted")):
+                owner = await asyncio.to_thread(_load_durable_owner, manager, session_id)
+                if owner and owner.get("control_receipt_outcome") != "accepted":
+                    return {"ok": True, "action": "stopped", "backend": result.get("backend"), "unconfirmed": owner["id"]}
             return {
                 "ok": True,
                 "action": "stopped",
@@ -905,12 +922,20 @@ async def _settle_workbench_turn(
                 "stop_status": result.get("status"),
                 "backend": result.get("backend"),
             }
+        # Only the held graph path excludes a successor between the owner
+        # check and cancel. If that Turn finished, stop the residual adapter.
+        hold = getattr(manager, "_end_queue_holders", {}).get(session_id)
+        if (isinstance(result, dict) and result.get("code") == "not_in_flight"
+                and hold and asyncio.current_task() in hold.tasks):
+            return None
         return {
             "ok": False,
             "error": (result or {}).get("code") or "stop_failed",
             "turn_settled": False,
             "detail": result,
         }
+    except _OwnerReadFailed:
+        return {"ok": False, "error": "stop_failed", "unconfirmed": True}
     except Exception:  # noqa: BLE001
         logger.debug("end: workbench turn cancel failed for %s", session_id, exc_info=True)
         return {"ok": False, "error": "stop_failed", "turn_settled": False}
@@ -1461,6 +1486,113 @@ async def _continuation_cleared(manager: Any, session_id: str) -> bool:
         return False
 
 
+async def _turn_over(manager: Any, session_id: str, turn_id: str) -> bool:
+    """A freed runtime settles its Turn a moment later, through its own receiver."""
+    async def check() -> bool:
+        while True:
+            owner = await asyncio.to_thread(_load_durable_owner, manager, session_id)
+            if owner is None or owner["id"] != turn_id or owner.get("control_receipt_outcome") == "accepted":
+                return True
+            await asyncio.sleep(0.1)
+
+    try:
+        return await asyncio.wait_for(check(), 2.0)
+    except (_OwnerReadFailed, asyncio.TimeoutError):
+        return False
+
+
+async def _end_active_agent(
+    controller: "Controller", *, backend: Optional[str], session_id: Optional[str], clicked_session_id: Optional[str],
+    composite_key: Optional[str], base_session_id: Optional[str], base: Optional[str], owner_unknown: bool,
+) -> dict[str, Any]:
+    """Stop the live work, then free its runtime. The caller holds the Session's queue."""
+    # Capture the Claude OS pid BEFORE the stop disconnects the client — once
+    # the SDK client is gone the pid is no longer resolvable.
+    claude_pid = (
+        _claude_pid_for(controller, composite_key, base_session_id) if backend == "claude" else None
+    )
+    # These adapters must release the Session even when Stop fails.
+    end_session = None
+    if backend == "codex":
+        end_session = _end_codex
+    elif backend == "antigravity":
+        end_session = _end_antigravity
+
+    manager = getattr(controller, "session_turns", None)
+    if not owner_unknown:
+        try:
+            stop_result = await _stop_active_agent(
+                controller, backend=backend, session_id=session_id, composite_key=composite_key,
+                base_session_id=base,
+            )
+        except _OwnerReadFailed:
+            owner_unknown = True
+    if owner_unknown:
+        # A failed owner read precedes any interrupt. Do not guess the
+        # Turn, but still perform the ordinary adapter Stop exactly once.
+        stop_result = await _stop_runtime_agent(
+            controller, backend=backend, session_id=session_id, composite_key=composite_key, base_session_id=base,
+        )
+    unconfirmed = stop_result.pop("unconfirmed", None)
+    stop_ok = bool(stop_result.get("ok"))
+    if session_id and hasattr(manager, "end_lost_its_hold") and manager.end_lost_its_hold(session_id):
+        return {"ok": False, "error": "stop_failed"}
+    # The canonical stop interrupts the turn (and releases its runtime gate via
+    # the turn's own context — verified in Incus) but does NOT free the rest of
+    # the runtime. Finish the teardown so the row clears instead of forcing a
+    # second Disconnect.
+    if end_session is not None:
+        # A stale active row must still be clearable when its runtime died.
+        # Freeing that runtime does not retire a durable continuation.
+        teardown = await end_session(controller, base_session_id)
+        if not isinstance(teardown, dict) or not teardown.get("ok"):
+            return teardown if isinstance(teardown, dict) else stop_result
+        if teardown.get("process_killed"):
+            stop_result["process_killed"] = True
+    elif backend == "opencode":
+        teardown = await _end_opencode(controller, base_session_id, require_abort=bool(unconfirmed))
+        if isinstance(teardown, dict) and not teardown.get("ok"):
+            # Even a refused abort cancels the poll. Keep the hold through its settlement.
+            if not unconfirmed:
+                return teardown
+            stop_ok, stop_result = False, teardown
+        if isinstance(teardown, dict) and teardown.get("process_killed"):
+            stop_result["process_killed"] = True
+    elif backend == "claude" and isinstance(claude_pid, int):
+        # Claude's client is already removed by the stop path (so its row clears,
+        # and calling _end_claude here would wrongly report ``session_not_live``);
+        # only the leftover CLI subprocess needs reaping.
+        try:
+            from modules.agents.claude_process_reaper import _reap_pid_set
+
+            if (await _reap_pid_set({claude_pid}, terminate_timeout=2.0, logger=logger)) > 0:
+                stop_result["process_killed"] = True
+        except Exception:  # noqa: BLE001
+            logger.debug("end: claude reap after stop failed for %s", claude_pid, exc_info=True)
+    # The receiver can settle the pressed Turn during this wait. Check for
+    # a surviving continuation *after* that final await, including a new cut.
+    if unconfirmed is True or (unconfirmed and not await _turn_over(manager, session_id, unconfirmed)):
+        stop_result.pop("action", None)
+        return {**stop_result, "ok": False, "error": "stop_failed"}
+    if session_id and manager is not None:
+        cleared = await _continuation_cleared(manager, session_id)
+        if clicked_session_id and clicked_session_id != session_id:
+            # A stale row never grants permission to cancel its old wait.
+            clicked_cleared = await _continuation_cleared(manager, clicked_session_id)
+            cleared = cleared and clicked_cleared
+        if owner_unknown or not cleared:
+            stop_result.pop("action", None)
+            return {**stop_result, "ok": False, "error": "stop_failed"}
+    if not stop_ok and end_session is None:
+        return stop_result
+    if not stop_ok:  # Only a successful stale-runtime teardown reaches here.
+        result = {"ok": True, "action": "ended", "backend": backend}
+        if stop_result.get("process_killed"):
+            result["process_killed"] = True
+        return result
+    return stop_result
+
+
 async def end_running_agent(
     controller: "Controller",
     *,
@@ -1521,109 +1653,39 @@ async def end_running_agent(
     if live_state is not None:
         state = live_state
 
-    if state == "active":
-        # Capture the Claude OS pid BEFORE the stop disconnects the client — once
-        # the SDK client is gone the pid is no longer resolvable.
-        claude_pid = (
-            _claude_pid_for(controller, composite_key, base_session_id) if backend == "claude" else None
-        )
-        # These adapters must release the Session even when Stop fails.
-        end_session = None
-        if backend == "codex":
-            end_session = _end_codex
-        elif backend == "antigravity":
-            end_session = _end_antigravity
-
-        manager = getattr(controller, "session_turns", None)
-        if not owner_unknown:
-            try:
-                stop_result = await _stop_active_agent(
-                    controller, backend=backend, session_id=session_id, composite_key=composite_key,
-                    base_session_id=base,
-                )
-            except _OwnerReadFailed:
-                owner_unknown = True
-        if owner_unknown:
-            # A failed owner read precedes any interrupt. Do not guess the
-            # Turn, but still perform the ordinary adapter Stop exactly once.
-            stop_result = await _stop_runtime_agent(
-                controller, backend=backend, session_id=session_id, composite_key=composite_key, base_session_id=base,
+    async def end() -> dict[str, Any]:
+        if state == "active":
+            return await _end_active_agent(
+                controller, backend=backend, session_id=session_id, clicked_session_id=clicked_session_id,
+                composite_key=composite_key, base_session_id=base_session_id, base=base, owner_unknown=owner_unknown,
             )
-        stop_ok = bool(stop_result.get("ok"))
-        # The canonical stop interrupts the turn (and releases its runtime gate via
-        # the turn's own context — verified in Incus) but does NOT free the rest of
-        # the runtime. Finish the teardown so the row clears instead of forcing a
-        # second Disconnect.
-        if end_session is not None:
-            # A stale active row must still be clearable when its runtime died.
-            # Freeing that runtime does not retire a durable continuation.
-            teardown = await end_session(controller, base_session_id)
-            if not isinstance(teardown, dict) or not teardown.get("ok"):
-                return teardown if isinstance(teardown, dict) else stop_result
-            if teardown.get("process_killed"):
-                stop_result["process_killed"] = True
-        elif not stop_ok:
-            if owner_unknown:
-                return {**stop_result, "error": "stop_failed"}
-            return stop_result
-        elif backend == "opencode":
-            teardown = await _end_opencode(controller, base_session_id)
-            if isinstance(teardown, dict) and not teardown.get("ok"):
-                # The turn stopped, but the runtime End asked to retire survived.
-                return teardown
-            if isinstance(teardown, dict) and teardown.get("process_killed"):
-                stop_result["process_killed"] = True
-        elif backend == "claude" and isinstance(claude_pid, int):
-            # Claude's client is already removed by the stop path (so its row clears,
-            # and calling _end_claude here would wrongly report ``session_not_live``);
-            # only the leftover CLI subprocess needs reaping.
-            try:
-                from modules.agents.claude_process_reaper import _reap_pid_set
 
-                if (await _reap_pid_set({claude_pid}, terminate_timeout=2.0, logger=logger)) > 0:
-                    stop_result["process_killed"] = True
-            except Exception:  # noqa: BLE001
-                logger.debug("end: claude reap after stop failed for %s", claude_pid, exc_info=True)
-        # Neither a successful interrupt nor a freed process proves that a
-        # Session's queued work is gone. Check after the last teardown await.
-        if session_id and manager is not None:
-            cleared = await _continuation_cleared(manager, session_id)
-            if clicked_session_id and clicked_session_id != session_id:
-                # A stale row never grants permission to cancel its old wait.
-                clicked_cleared = await _continuation_cleared(manager, clicked_session_id)
-                cleared = cleared and clicked_cleared
-            if owner_unknown or not cleared:
-                stop_result.pop("action", None)
-                return {**stop_result, "ok": False, "error": "stop_failed"}
-        if not stop_ok:  # Only a successful stale-runtime teardown reaches here.
-            result = {"ok": True, "action": "ended", "backend": backend}
-            if stop_result.get("process_killed"):
-                result["process_killed"] = True
-            return result
-        return stop_result
-
-    if backend == "claude":
-        result = await _end_claude(controller, composite_key, base_session_id)
-    elif backend == "codex":
-        result = await _end_codex(controller, base_session_id)
-    elif backend == "opencode":
-        result = await _end_opencode(controller, base_session_id)
-    elif backend == "antigravity":
-        result = await _end_antigravity(controller, base_session_id)
-    elif isinstance(pid, int):
-        # Fallback: a pid-only target with no backend is treated as an orphan kill.
-        return await _end_orphan_pid(pid)
-    else:
+        if backend == "claude":
+            return await _end_claude(controller, composite_key, base_session_id)
+        if backend == "codex":
+            return await _end_codex(controller, base_session_id)
+        if backend == "opencode":
+            return await _end_opencode(controller, base_session_id)
+        if backend == "antigravity":
+            return await _end_antigravity(controller, base_session_id)
+        if isinstance(pid, int):
+            return await _end_orphan_pid(pid)
         return {"ok": False, "error": "unknown_target"}
 
-    wait_session_id = clicked_session_id or session_id
+    hold = getattr(getattr(controller, "session_turns", None), "hold_queue_during_end", None)
+    if hold and session_id:
+        result = await hold(session_id, end, active=state == "active", row=(backend, base, composite_key))
+    else:
+        result = await end()
     if (
-        isinstance(result, dict)
+        state != "active"
+        and backend in ("claude", "codex", "opencode", "antigravity")
+        and isinstance(result, dict)
         and result.get("ok")
         and result.get("action") == "ended"
-        and await _quota_wait_remains(controller, wait_session_id)
+        and await _quota_wait_remains(controller, clicked_session_id or session_id)
     ):
-        result["quota_wait_remains"] = True
+        return {**result, "quota_wait_remains": True}
     return result
 
 
