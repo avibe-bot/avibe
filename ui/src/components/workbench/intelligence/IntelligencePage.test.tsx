@@ -778,4 +778,103 @@ describe('IntelligencePage container', () => {
     fireEvent.click(screen.getByText('首席安全官').closest('button')!);
     expect(screen.getByTestId('location').textContent).toBe('/chat/ses_cso');
   });
+
+  it('renders 已重置，等待刷新 instead of 100% 剩余 for reset-passed limits and quota, red $0 balance, and 总限额', async () => {
+    const pastIso = new Date(Date.now() - 30 * 60_000).toISOString();
+    const fetchedIso = new Date(Date.now() - 90 * 60_000).toISOString();
+    vi.spyOn(modelsApi, 'getBalance').mockResolvedValue({
+      refresh_interval_seconds: 300,
+      unsupported: [],
+      pending: [],
+      accounts: [
+        {
+          id: 'bal_reset',
+          kind: 'direct',
+          host: 'open.bigmodel.cn',
+          display_name: 'Zhipu AI',
+          state: 'ok',
+          error_key: null,
+          fetched_at: fetchedIso,
+          balances: [],
+          sources: [
+            {
+              source_id: 's_reset',
+              display_name: 'Zhipu AI',
+              vendor: 'zhipuai',
+              state: 'ok',
+              error_key: null,
+              fetched_at: fetchedIso,
+              basis: 'plan',
+              limits: [
+                { period: 'total', limit: null, used: null, remaining: null, used_pct: 90, resets_at: pastIso },
+              ],
+              expires_at: null,
+              expiry_known: false,
+              today_spend: null,
+              month_spend: null,
+              currency: null,
+            },
+          ],
+        },
+        {
+          id: 'bal_zero',
+          kind: 'relay',
+          host: 'zero.example.com',
+          display_name: null,
+          state: 'ok',
+          error_key: null,
+          fetched_at: fetchedIso,
+          balances: [
+            {
+              currency: 'USD',
+              amount: 0,
+              topped_up: null,
+              granted: null,
+              daily_fall: null,
+              days_left: null,
+              state: 'ok',
+              fetched_at: fetchedIso,
+              source_ids: ['s_zero'],
+            },
+          ],
+          sources: [],
+        },
+      ],
+    });
+    vi.spyOn(modelsApi, 'getQuota').mockResolvedValue({
+      refresh_interval_seconds: 300,
+      sources: [
+        {
+          source_id: 'q_reset',
+          vendor: 'anthropic',
+          display_name: 'Anthropic',
+          plan: 'max',
+          fetched_at: fetchedIso,
+          state: 'ok',
+          windows: [
+            { id: 'w5h', kind: 'session', label: '5h', used_pct: 85, window_seconds: 18000, resets_at: pastIso },
+          ],
+        },
+      ],
+    });
+
+    renderPage();
+    const resetRow = await waitFor(() => {
+      const el = document.querySelector('[data-balance="bal_reset"]');
+      expect(el).toBeTruthy();
+      return el as HTMLElement;
+    });
+    expect(resetRow.textContent).toContain('已重置，等待刷新');
+    expect(resetRow.textContent).not.toContain('100% 剩余');
+    expect(resetRow.textContent).toContain('总限额');
+
+    const zeroRow = document.querySelector('[data-balance="bal_zero"]') as HTMLElement;
+    expect(zeroRow).toBeTruthy();
+    expect(zeroRow.querySelector('.text-destructive-ink')?.textContent).toBe('$0');
+
+    const quotaRow = document.querySelector('[data-quota="q_reset"]') as HTMLElement;
+    expect(quotaRow).toBeTruthy();
+    expect(quotaRow.textContent).toContain('已重置，等待刷新');
+    expect(quotaRow.textContent).not.toContain('100% 剩余');
+  });
 });

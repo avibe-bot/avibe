@@ -213,8 +213,9 @@ export function QuotaRow({
       </>
     );
   } else {
-    const leftText =
-      quota.leftPct <= 0
+    const leftText = quota.wasReset
+      ? t('settings.models.quota.reset.done')
+      : quota.leftPct <= 0
         ? t('intelligence.quota.usedUp')
         : t('intelligence.quota.leftPct', { pct: quota.leftPct });
     const windowLabel = quota.window ? formatShortQuotaWindow(t, quota.window) : '';
@@ -227,7 +228,14 @@ export function QuotaRow({
       <>
         <span className="flex items-baseline justify-between gap-2">
           {head}
-          <span className={clsx('shrink-0 text-xs font-semibold', TONE_TEXT[tone])}>{leftText}</span>
+          <span
+            className={clsx(
+              'shrink-0 text-xs font-semibold',
+              quota.wasReset ? 'text-muted' : TONE_TEXT[tone],
+            )}
+          >
+            {leftText}
+          </span>
         </span>
         <Meter windowLabel={windowLabel} leftPct={quota.leftPct} resets={resets} />
         {quota.state === 'stale' && quota.fetchedAtMs !== null ? (
@@ -294,12 +302,14 @@ export function BalanceRow({
               <span
                 className={clsx(
                   'shrink-0 text-xs font-semibold',
-                  TONE_TEXT[quotaTone(balance.limit.leftPct)],
+                  balance.limit.wasReset ? 'text-muted' : TONE_TEXT[quotaTone(balance.limit.leftPct)],
                 )}
               >
-                {balance.limit.leftPct <= 0
-                  ? t('intelligence.quota.usedUp')
-                  : t('intelligence.quota.leftPct', { pct: balance.limit.leftPct })}
+                {balance.limit.wasReset
+                  ? t('settings.models.quota.reset.done')
+                  : balance.limit.leftPct <= 0
+                    ? t('intelligence.quota.usedUp')
+                    : t('intelligence.quota.leftPct', { pct: balance.limit.leftPct })}
               </span>
             </span>
             <Meter
@@ -331,7 +341,7 @@ export function BalanceRow({
                       {index > 0 ? (
                         <span aria-hidden className="inline-block size-[2.5px] self-center rounded-full bg-muted" />
                       ) : null}
-                      <span className={entry.negative ? 'text-destructive-ink' : undefined}>
+                      <span className={entry.empty ? 'text-destructive-ink' : undefined}>
                         {formatted}
                       </span>
                     </span>

@@ -100,15 +100,15 @@ export function formatShortQuotaWindow(t: TFunction, window: QuotaWindow): strin
 export function formatBalancePeriod(t: TFunction, period: string): string {
   switch (period) {
     case '5h':
-      return t('intelligence.balance.period.5h');
+      return t('settings.models.balance.limit.5h');
     case '1d':
-      return t('intelligence.balance.period.1d');
+      return t('settings.models.balance.limit.1d');
     case '7d':
-      return t('intelligence.balance.period.7d');
+      return t('settings.models.balance.limit.7d');
     case '30d':
-      return t('intelligence.balance.period.30d');
+      return t('settings.models.balance.limit.30d');
     case 'total':
-      return t('intelligence.balance.period.total');
+      return t('settings.models.balance.limit.total');
     default:
       return period;
   }

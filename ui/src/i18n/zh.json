@@ -10648,14 +10648,7 @@
       "daysLeft_other": "约够 {{count}} 天",
       "runsOutToday": "今天就会用完",
       "staleFigure": "{{age}}的数字",
-      "sectionUnread": "暂时读不到余额。",
-      "period": {
-        "5h": "5 小时",
-        "1d": "每天",
-        "7d": "每周",
-        "30d": "每月",
-        "total": "总额度"
-      }
+      "sectionUnread": "暂时读不到余额。"
     },
     "doors": {
       "gateway": "模型网关",

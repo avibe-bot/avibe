@@ -6,6 +6,7 @@ import {
   balanceDays,
   freshBalances,
   limitLeftPct,
+  limitWasReset,
   shownBalances,
 } from '@/components/settings/models/balanceProjection';
 import {
@@ -19,6 +20,7 @@ import {
   DAY_MS,
   quotaIsLive,
   quotaIsRetained,
+  windowHasReset,
   windowLeftPct,
   windowResetAt,
 } from '@/components/settings/models/quotaProjection';
@@ -416,6 +418,8 @@ export interface IntelligenceQuotaRow {
   window: QuotaWindow | null;
   leftPct: number;
   resets: ResetClock | null;
+  /** True when the chosen window's reset instant has already passed on an unrefreshed reading. */
+  wasReset: boolean;
   state: IntelligenceQuotaRowState;
   fetchedAtMs: number | null;
   cards: number;
@@ -450,7 +454,7 @@ export function pickTightestQuotaWindow(
       bestReset = reset;
     } else if (left === bestLeft) {
       if (left <= 0) {
-        if ((reset ?? -Infinity) > (bestReset ?? -Infinity)) {
+        if ((reset ?? Infinity) > (bestReset ?? Infinity)) {
           best = candidate;
           bestReset = reset;
         }
@@ -516,6 +520,7 @@ export function deriveQuotaRows(
     const cards = source.reset_cards?.cards.reduce((sum, card) => sum + card.count, 0) ?? 0;
     const tightest = pickTightestQuotaWindow(source.windows, now);
     const leftPct = tightest ? windowLeftPct(tightest, now) : 100;
+    const wasReset = tightest !== null && windowHasReset(tightest, now);
     const to = `${MODEL_HUB_SETTINGS_PATH}?${MODEL_HUB_TAB_PARAM}=quota&${MODEL_HUB_ACCOUNT_PARAM}=${encodeURIComponent(source.source_id)}`;
 
     if (source.state === 'auth_expired') {
@@ -528,6 +533,7 @@ export function deriveQuotaRows(
         window: tightest,
         leftPct,
         resets: null,
+        wasReset: false,
         state: 'reauth',
         fetchedAtMs: fetchedAtMs ?? readFailedAtMs,
         cards,
@@ -545,6 +551,7 @@ export function deriveQuotaRows(
         window: null,
         leftPct: 100,
         resets: null,
+        wasReset: false,
         state: 'nodata',
         fetchedAtMs,
         cards,
@@ -563,6 +570,7 @@ export function deriveQuotaRows(
           window: tightest,
           leftPct,
           resets: null,
+          wasReset,
           state: 'stale',
           fetchedAtMs: fetchedAtMs ?? readFailedAtMs,
           cards,
@@ -578,6 +586,7 @@ export function deriveQuotaRows(
         window: tightest,
         leftPct,
         resets: describeResetClock(tightest.resets_at, now),
+        wasReset,
         state: 'ok',
         fetchedAtMs,
         cards,
@@ -595,6 +604,7 @@ export function deriveQuotaRows(
         window: tightest,
         leftPct,
         resets: null,
+        wasReset,
         state: 'stale',
         fetchedAtMs: fetchedAtMs ?? readFailedAtMs,
         cards,
@@ -611,6 +621,7 @@ export function deriveQuotaRows(
       window: null,
       leftPct: 100,
       resets: null,
+      wasReset: false,
       state: 'error_unread',
       fetchedAtMs,
       cards,
@@ -630,13 +641,16 @@ export function deriveQuotaRows(
 export interface IntelligenceBalanceAmount {
   currency: string;
   amount: number;
-  negative: boolean;
+  /** Zero or negative: nothing left; renders red and sorts first. */
+  empty: boolean;
 }
 
 export interface IntelligenceBalanceLimit {
   period: BalanceLimit['period'];
   leftPct: number;
   resets: ResetClock | null;
+  /** True when the chosen limit's reset instant has already passed on an unrefreshed reading. */
+  wasReset: boolean;
 }
 
 export interface IntelligenceBalanceRow {
@@ -681,7 +695,7 @@ export function pickTightestBalanceLimit(
         best = { limit, leftPct, resetAt };
       } else if (leftPct === best.leftPct) {
         if (leftPct <= 0) {
-          if ((resetAt ?? -Infinity) > (best.resetAt ?? -Infinity)) {
+          if ((resetAt ?? Infinity) > (best.resetAt ?? Infinity)) {
             best = { limit, leftPct, resetAt };
           }
         } else if ((resetAt ?? Infinity) < (best.resetAt ?? Infinity)) {
@@ -695,6 +709,7 @@ export function pickTightestBalanceLimit(
     period: best.limit.period,
     leftPct: best.leftPct,
     resets: describeResetClock(best.limit.resets_at, now),
+    wasReset: limitWasReset(best.limit, now),
   };
 }
 
@@ -709,7 +724,9 @@ function balanceRowUrgency(row: IntelligenceBalanceRow): [number, number] {
   if (row.limit) {
     return [row.limit.leftPct <= 0 ? 0 : 2, row.limit.leftPct];
   }
-  if (row.amounts.some((a) => a.negative)) return [0, -1];
+  if (row.amounts.some((a) => a.empty)) {
+    return [0, Math.min(...row.amounts.filter((a) => a.empty).map((a) => a.amount))];
+  }
   if (row.lastsDays !== null) {
     return [row.lastsDays < BALANCE_LOW_DAYS ? 1 : 3, row.lastsDays];
   }
@@ -744,7 +761,7 @@ export function deriveBalanceRows(
       const amounts: IntelligenceBalanceAmount[] = displayedBalances.map((entry) => ({
         currency: entry.currency,
         amount: entry.amount,
-        negative: entry.amount < 0,
+        empty: entry.amount <= 0,
       }));
       const isStale = readFailedAtMs !== null || account.state === 'stale' || fresh.length === 0;
       const ownFetchedAtMs = (() => {
@@ -756,17 +773,19 @@ export function deriveBalanceRows(
       })();
       const staleFetchedAtMs = isStale ? ownFetchedAtMs : null;
 
-      // Only fresh balances contribute days_left estimates.
-      let minDays: number | null = null;
+      // Relay shows days only when exactly one fresh balance is shown; direct takes
+      // the days of the first balance, matching Balance.tsx.
+      let lastsDays: number | null = null;
       if (!isStale) {
-        for (const entry of fresh) {
-          const days = balanceDays(entry);
-          if (days !== null && Number.isFinite(days)) {
-            minDays = minDays === null ? days : Math.min(minDays, days);
-          }
+        const daysSource =
+          account.kind === 'relay'
+            ? (fresh.length === 1 ? fresh[0] : null)
+            : (fresh[0] ?? null);
+        const days = daysSource ? balanceDays(daysSource) : null;
+        if (days !== null && Number.isFinite(days)) {
+          lastsDays = Math.max(0, days);
         }
       }
-      const lastsDays = minDays !== null ? Math.max(0, minDays) : null;
 
       rows.push({
         id: account.id,

@@ -22,6 +22,7 @@ import {
   pickTightestQuotaWindow,
 } from './intelligenceState';
 import {
+  formatBalancePeriod,
   formatGatewayStateText,
   formatPartnerModelLine,
   formatPartnerStoppedLine,
@@ -915,7 +916,7 @@ describe('intelligenceState — partner unknown fallback, quota ordering, balanc
       { refresh_interval_seconds: 300, accounts: [partialRelay], unsupported: [], pending: [] },
       NOW,
     );
-    expect(partialRow.amounts).toEqual([{ currency: 'USD', amount: 10, negative: false }]);
+    expect(partialRow.amounts).toEqual([{ currency: 'USD', amount: 10, empty: false }]);
     expect(partialRow.staleFetchedAtMs).toBeNull();
     expect(partialRow.lastsDays).toBe(5);
 
@@ -999,5 +1000,270 @@ describe('intelligenceState — partner unknown fallback, quota ordering, balanc
 
     const failing = [...twoWithCooldown, makeSource('s3', { state: { status: 'needs_action' } })];
     expect(formatGatewayStateText(tZh, deriveGatewaySummary(failing))).toBe('1 个来源出错');
+  });
+
+  it('keeps exhausted limits and quota windows with unknown reset ahead of timed ones (Infinity tie-break)', () => {
+    // Finding #1 (balance): timed 5h exhausted + non-resetting total exhausted -> total wins in BOTH orders.
+    const timedFirst = pickTightestBalanceLimit(
+      [
+        {
+          source_id: 's_cap',
+          display_name: 'Capped',
+          vendor: 'openai',
+          state: 'ok',
+          error_key: null,
+          fetched_at: localIso(0, 17, 55),
+          basis: 'key_limit',
+          limits: [
+            { period: '5h', limit: 10, used: 10, remaining: 0, used_pct: 100, resets_at: localIso(0, 19, 5) },
+            { period: 'total', limit: 100, used: 100, remaining: 0, used_pct: 100, resets_at: null },
+          ],
+          expires_at: null,
+          expiry_known: false,
+          today_spend: 10,
+          month_spend: 100,
+          currency: 'USD',
+        },
+      ],
+      NOW,
+    );
+    expect(timedFirst?.period).toBe('total');
+    expect(timedFirst?.resets).toBeNull();
+
+    const unknownFirst = pickTightestBalanceLimit(
+      [
+        {
+          source_id: 's_cap',
+          display_name: 'Capped',
+          vendor: 'openai',
+          state: 'ok',
+          error_key: null,
+          fetched_at: localIso(0, 17, 55),
+          basis: 'key_limit',
+          limits: [
+            { period: 'total', limit: 100, used: 100, remaining: 0, used_pct: 100, resets_at: null },
+            { period: '5h', limit: 10, used: 10, remaining: 0, used_pct: 100, resets_at: localIso(0, 19, 5) },
+          ],
+          expires_at: null,
+          expiry_known: false,
+          today_spend: 10,
+          month_spend: 100,
+          currency: 'USD',
+        },
+      ],
+      NOW,
+    );
+    expect(unknownFirst?.period).toBe('total');
+    expect(unknownFirst?.resets).toBeNull();
+
+    // Finding #1 (subscription quota): timed 5h exhausted + unknown-reset weekly exhausted -> weekly wins in BOTH orders.
+    const timedWindow: QuotaWindow = {
+      id: 'w5h',
+      kind: 'session',
+      label: '5h',
+      used_pct: 100,
+      window_seconds: 18000,
+      resets_at: localIso(0, 19, 5),
+    };
+    const unknownWindow: QuotaWindow = {
+      id: 'w7d',
+      kind: 'weekly',
+      label: '7d',
+      used_pct: 100,
+      window_seconds: 604800,
+      resets_at: null,
+    };
+    expect(pickTightestQuotaWindow([timedWindow, unknownWindow], NOW)?.id).toBe('w7d');
+    expect(pickTightestQuotaWindow([unknownWindow, timedWindow], NOW)?.id).toBe('w7d');
+  });
+
+  it('marks zero balance as empty and sorts it ahead of positive low-days accounts', () => {
+    const lowDaysAccount: BalanceAccount = {
+      id: 'bal_low',
+      kind: 'direct',
+      host: 'api.low.example.com',
+      display_name: 'Low',
+      state: 'ok',
+      error_key: null,
+      fetched_at: localIso(0, 17, 55),
+      balances: [
+        {
+          currency: 'USD',
+          amount: 4,
+          topped_up: null,
+          granted: null,
+          daily_fall: 2,
+          days_left: 2,
+          state: 'ok',
+          fetched_at: localIso(0, 17, 55),
+          source_ids: ['s_low'],
+        },
+      ],
+      sources: [],
+    };
+    const zeroAccount: BalanceAccount = {
+      id: 'bal_zero',
+      kind: 'relay',
+      host: 'zero.example.com',
+      display_name: null,
+      state: 'ok',
+      error_key: null,
+      fetched_at: localIso(0, 17, 55),
+      balances: [
+        {
+          currency: 'USD',
+          amount: 0,
+          topped_up: null,
+          granted: null,
+          daily_fall: null,
+          days_left: null,
+          state: 'ok',
+          fetched_at: localIso(0, 17, 55),
+          source_ids: ['s_zero'],
+        },
+      ],
+      sources: [],
+    };
+    const rows = deriveBalanceRows(
+      { refresh_interval_seconds: 300, accounts: [lowDaysAccount, zeroAccount], unsupported: [], pending: [] },
+      NOW,
+    );
+    expect(rows.map((r) => r.id)).toEqual(['bal_zero', 'bal_low']);
+    expect(rows[0].amounts).toEqual([{ currency: 'USD', amount: 0, empty: true }]);
+    expect(rows[1].amounts).toEqual([{ currency: 'USD', amount: 4, empty: false }]);
+  });
+
+  it('hides days on a two-wallet relay and uses only the first balance days on a two-currency direct provider', () => {
+    const twoWalletRelay: BalanceAccount = {
+      id: 'bal_relay_two',
+      kind: 'relay',
+      host: 'multi.example.com',
+      display_name: null,
+      state: 'ok',
+      error_key: null,
+      fetched_at: localIso(0, 17, 55),
+      balances: [
+        {
+          currency: 'USD',
+          amount: 40,
+          topped_up: null,
+          granted: null,
+          daily_fall: 4,
+          days_left: 10,
+          state: 'ok',
+          fetched_at: localIso(0, 17, 55),
+          source_ids: ['s_r1'],
+        },
+        {
+          currency: 'CNY',
+          amount: 20,
+          topped_up: null,
+          granted: null,
+          daily_fall: 10,
+          days_left: 2,
+          state: 'ok',
+          fetched_at: localIso(0, 17, 55),
+          source_ids: ['s_r2'],
+        },
+      ],
+      sources: [],
+    };
+    const twoCurrencyDirect: BalanceAccount = {
+      id: 'bal_direct_two',
+      kind: 'direct',
+      host: 'api.deepseek.com',
+      display_name: 'DeepSeek',
+      state: 'ok',
+      error_key: null,
+      fetched_at: localIso(0, 17, 55),
+      balances: [
+        {
+          currency: 'CNY',
+          amount: 120,
+          topped_up: 120,
+          granted: 0,
+          daily_fall: 10,
+          days_left: 12.7,
+          state: 'ok',
+          fetched_at: localIso(0, 17, 55),
+          source_ids: ['s_ds'],
+        },
+        {
+          currency: 'USD',
+          amount: 2,
+          topped_up: 2,
+          granted: 0,
+          daily_fall: 1,
+          days_left: 2,
+          state: 'ok',
+          fetched_at: localIso(0, 17, 55),
+          source_ids: ['s_ds'],
+        },
+      ],
+      sources: [],
+    };
+    const rows = deriveBalanceRows(
+      { refresh_interval_seconds: 300, accounts: [twoWalletRelay, twoCurrencyDirect], unsupported: [], pending: [] },
+      NOW,
+    );
+    const relayRow = rows.find((r) => r.id === 'bal_relay_two')!;
+    const directRow = rows.find((r) => r.id === 'bal_direct_two')!;
+    expect(relayRow.lastsDays).toBeNull();
+    expect(directRow.lastsDays).toBe(12);
+  });
+
+  it('flags reset-passed limits and quota windows as wasReset and formats total limit via Balance keys', () => {
+    const pastResetLimit = pickTightestBalanceLimit(
+      [
+        {
+          source_id: 's_reset',
+          display_name: 'Reset key',
+          vendor: 'zhipuai',
+          state: 'ok',
+          error_key: null,
+          fetched_at: localIso(0, 16, 0),
+          basis: 'plan',
+          limits: [
+            { period: '5h', limit: null, used: null, remaining: null, used_pct: 90, resets_at: localIso(0, 17, 30) },
+          ],
+          expires_at: null,
+          expiry_known: false,
+          today_spend: null,
+          month_spend: null,
+          currency: null,
+        },
+      ],
+      NOW,
+    );
+    expect(pastResetLimit).toEqual({
+      period: '5h',
+      leftPct: 100,
+      resets: null,
+      wasReset: true,
+    });
+
+    const pastResetQuota: QuotaSummary = {
+      refresh_interval_seconds: 300,
+      sources: [
+        {
+          source_id: 'q_reset',
+          vendor: 'anthropic',
+          display_name: 'Anthropic',
+          plan: 'max',
+          fetched_at: localIso(0, 16, 0),
+          state: 'ok',
+          windows: [
+            { id: 'w5h', kind: 'session', label: '5h', used_pct: 85, window_seconds: 18000, resets_at: localIso(0, 17, 30) },
+          ],
+        },
+      ],
+    };
+    const [quotaRow] = deriveQuotaRows(pastResetQuota, NOW);
+    expect(quotaRow.wasReset).toBe(true);
+    expect(quotaRow.resets).toBeNull();
+
+    // Finding #5: period labels reuse Balance.tsx keys (`总限额` / `Total limit`).
+    expect(formatBalancePeriod(tZh, 'total')).toBe('总限额');
+    expect(formatBalancePeriod(tEn, 'total')).toBe('Total limit');
   });
 });

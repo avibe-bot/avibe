@@ -10648,14 +10648,7 @@
       "daysLeft_other": "about {{count}} days",
       "runsOutToday": "runs out today",
       "staleFigure": "figure from {{age}}",
-      "sectionUnread": "Cannot read balance now.",
-      "period": {
-        "5h": "5-hour",
-        "1d": "Daily",
-        "7d": "Weekly",
-        "30d": "Monthly",
-        "total": "Total"
-      }
+      "sectionUnread": "Cannot read balance now."
     },
     "doors": {
       "gateway": "Model gateway",
