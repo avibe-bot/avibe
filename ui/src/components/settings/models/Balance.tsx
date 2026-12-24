@@ -251,7 +251,7 @@ const MonthUse: React.FC<{ sourceId: string; readMonth: () => Promise<UsageRepor
   return (
     <div className={GROUP}>
       {onOpen
-        ? <button type="button" onClick={onOpen} className={cn(shape, 'hover:bg-wash')}>{row}<ChevronRight aria-hidden className="size-4 shrink-0 text-muted/70" /></button>
+        ? <button type="button" onClick={onOpen} className={cn(shape, 'hover:bg-wash')}>{row}<ChevronRight aria-hidden className="model-hub-ink-muted-b3 size-4 shrink-0" /></button>
         : <div className={shape}>{row}</div>}
     </div>
   );
@@ -316,7 +316,7 @@ export const RelayBalance: React.FC<{
                   {source.today_spend !== null && <span>{t('settings.models.balance.today', { amount: money(source.today_spend, source.currency ?? 'USD') })}</span>}
                   {source.month_spend !== null && <span>{t('settings.models.balance.month', { amount: money(source.month_spend, source.currency ?? 'USD') })}</span>}
                 </span>}
-                <ChevronRight aria-hidden className="size-4 shrink-0 text-muted/70" />
+                <ChevronRight aria-hidden className="model-hub-ink-muted-b3 size-4 shrink-0" />
               </button>
             );
           })}

@@ -7,6 +7,7 @@ import { BalancePage } from '@/components/settings/models/BalancePage';
 import type { BalanceAccount, BalanceSource, BalanceSummary, Source, UsageReport } from '@/components/settings/models/types';
 
 import { frames, type FrameSpec } from '../../frame';
+import { settingsConfig } from '../settings/fixtures';
 import { consolePage, phoneShell, workbenchFixtures } from '../workbench/fixtures';
 import { at, baseApi, ok } from './fixtures';
 
@@ -117,10 +118,12 @@ const balanceApi = (accounts: BalanceAccount[]) => ({
   '/api/models/sources': ok({ sources }),
 });
 
+/** No saved language, so the phone shell keeps the frame's (zh or en) rather than adopting zh. */
+const anyLanguage = { ...settingsConfig, language: undefined };
 /** One account at its own address, as a row of 智能 opens it. */
 const at390 = (name: string, title: string, id: string, accounts: BalanceAccount[], height = 844): FrameSpec => ({
   name: `${name}-phone`, title: `余额 · ${title} · 手机`, width: 390, height, status: 'shipped', route: `/balance/${id}`,
-  fixtures: workbenchFixtures(balanceApi(accounts)), render: phoneShell('/balance/:id', <BalancePage />),
+  fixtures: workbenchFixtures({ ...balanceApi(accounts), '/api/config': anyLanguage }), render: phoneShell('/balance/:id', <BalancePage />),
 });
 const wide = (name: string, title: string, id: string, accounts: BalanceAccount[], height = 720): FrameSpec => ({
   name, title: `余额 · ${title}`, width: 1192, height, status: 'shipped', route: `/balance/${id}`,
