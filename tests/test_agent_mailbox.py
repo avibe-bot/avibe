@@ -546,6 +546,19 @@ def test_withdrawing_a_push_fences_claims_and_erases_content_even_after_restart(
         assert not attach_agent_run_delivery_in_connection(conn, 'erase', session_id=BOB, delivery_id='late')
 
 
+@pytest.mark.parametrize('archive', [False, True])
+def test_preclaim_cancel_pending_is_not_an_in_flight_native_write(db, archive):
+    n = push(db, 'unbound', status='running', receiver=FORK)
+    with db.begin() as conn:
+        if archive:
+            from storage.workbench_sessions_service import archive_session
+            archive_session(conn, FORK)
+        else:
+            conn.exec_driver_sql("UPDATE agent_runs SET cancel_requested=1 WHERE id='unbound'")
+        assert conn.exec_driver_sql('SELECT status,cancel_requested FROM agent_runs').one() == ('running', 1)
+    assert out(db)[0]['state'] == withdraw(db, n)['code'] == 'not_delivered'
+
+
 def test_older_waiting_is_the_retractable_subset_for_one_pair_only(db):
     keep(db)
     push(db, 'free')

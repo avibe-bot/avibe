@@ -616,8 +616,10 @@ async def _agent_run_request(controller, request: ControlRequest, args, run_sync
             if callback_session_id and cli._sync_run_detached(run_payload):
                 await asyncio.to_thread(request_store.mark_callback_pending, run_id)
                 run_payload["callback_status"] = "pending"
-        if "number" in response["payload"]["run"]:
-            run_payload["number"] = response["payload"]["run"]["number"]
+        admission = response["payload"]["run"]
+        for key in ("number", "waiting"):
+            if key in admission:
+                run_payload[key] = admission[key]
         response["payload"]["run"] = run_payload
         return response
     except asyncio.CancelledError:

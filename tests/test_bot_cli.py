@@ -197,6 +197,9 @@ def test_control_keeps_without_enqueue_and_guards_numbered_answers(home, monkeyp
     assert [r['number'] for r in first['waiting']] == [n]
     k = first['run']['number']
     assert [r['number'] for r in submit('agent.run', bot='receiver', **send)['run']['waiting']] == [n, k]
+    with patch('vibe.cli._wait_for_run_result', return_value={'id': 'done', 'status': 'succeeded'}):
+        sync = submit('agent.run', bot='receiver', sync_run=True, **send)['run']
+    assert sync['status'] == 'succeeded' and [r['number'] for r in sync['waiting']][:2] == [n, k]
     assert submit('outbox.withdraw', number=k)['already'] is False
     assert submit('outbox.list', address=None, q=None, all=True)['items'][1]['state'] == 'withdrawn'
     monkeypatch.setenv('AVIBE_SESSION_ID', 'ses_receiver')

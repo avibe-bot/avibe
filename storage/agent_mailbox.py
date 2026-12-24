@@ -135,14 +135,15 @@ def _attempt_evidence(row):
     return 'not_certain' if unresolved else None
 
 
-def _push(row):
+def _push(row, *, incoming):
     if row.status == 'succeeded' or 'accepted' in (row.delivery, row.start_receipt_outcome, row.current_receipt_outcome):
         return 'delivered'
     if evidence := _attempt_evidence(row):
         return evidence
     if (row.delivery in (None, 'reserved', 'queued', 'pending_steer', 'interrupt_waiting', 'retired')
             and row.start_receipt_outcome in (None, 'not_written') and row.current_receipt_outcome is None):
-        if row.status in ('failed', 'canceled'):
+        if (row.status in ('failed', 'canceled') or row.cancel_requested
+                or not incoming and row.peer_status != 'active'):
             return 'not_delivered'
         if row.status in ('pending', 'queued', 'running', 'processing'):
             return 'waiting'
@@ -185,7 +186,7 @@ def _rows(conn, sid, incoming, where, now, *, number=None, body=False, target=No
 def _state(row, now, *, incoming):
     if row.held_state == 'waiting' and (row.body_until <= now.isoformat() or not incoming and row.peer_status != 'active'):
         return 'not_delivered'
-    state = row.held_state or _push(row)
+    state = row.held_state or _push(row, incoming=incoming)
     return 'delivered' if incoming and state == 'not_certain' else state
 
 
@@ -322,10 +323,8 @@ def _withdraw_push(conn, row, now):
     if not runs.cancel_bound_run(conn, row.run_id, row.peer, row.delivery_id, withdraw=True):
         raise RuntimeError('mailbox_changed')
     if row.delivery_id:
-        if not deliveries.retire_not_written(conn, row.peer, row.delivery_id, reason='withdrawn'):
+        if not deliveries.retire_not_written(conn, row.peer, row.delivery_id, reason='withdrawn', withdrawn=True):
             raise RuntimeError('mailbox_changed')
-        conn.exec_driver_sql('UPDATE message_deliveries SET snapshot_json=NULL,dispatch_text=NULL WHERE id=?',
-                             (row.delivery_id,))
         runs._defer_queue_updated_from_connection(conn, row.peer)
     if not conn.exec_driver_sql("UPDATE agent_messages SET held_state='withdrawn',settled_at=? "
                                 "WHERE number=? AND held_state IS NULL", (now.isoformat(), row.number)).rowcount:
