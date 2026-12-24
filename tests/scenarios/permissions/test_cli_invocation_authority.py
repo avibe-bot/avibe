@@ -492,12 +492,18 @@ def test_permissions_026_every_cli_command_declares_a_role_floor():
 
 @pytest.mark.parametrize("role", ["member", "viewer"])
 def test_permissions_026_browser_tab_command_keeps_member_floor(role, invoke, monkeypatch, capsys):
+    from types import SimpleNamespace
+
     from config.v2_config import V2Config
-    from vibe import cli_device_channel
+    from vibe import browser_channel_setting, cli_device_channel
 
     config = V2Config.load()
-    config.runtime.browser_account_channel_enabled = True
+    cloud = config.remote_access.vibe_cloud
+    cloud.backend_url = "https://backend.test"
+    cloud.session_secret = "browser-fixture-binding"
     config.save()
+    monkeypatch.setattr(browser_channel_setting, "release_ready", lambda: True)
+    browser_channel_setting.save_choice(True, SimpleNamespace(can_change_owner_machine_settings=True, is_remote=False))
     calls = []
 
     def run_tab(args, _write):

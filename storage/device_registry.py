@@ -57,6 +57,10 @@ def retire_binding(binding, *, epoch=None, now):
         if epoch:
             conn.execute(insert(state_meta).values(key=_RETIRED_EPOCH + epoch, value_json='true', updated_at=str(now))
                          .on_conflict_do_nothing(index_elements=[state_meta.c.key]))
+        if device_channel_release.SHIPS_V1:
+            from storage.browser_channel_lifecycle import retire_binding_grants
+
+            retire_binding_grants(conn, binding, epoch, now)
         if binding_retired(conn, binding):
             return
         conn.execute(insert(state_meta).values(key=_RETIRED_REGISTRY + binding,
@@ -558,6 +562,7 @@ def list_devices(binding, subject, *, owner, caller, now, paths=None, conn=None)
     # address, sign-in time, push subscription or current login role.
     if device_channel_release.SHIPS_V1 and owner and binding and not binding_retired(conn, binding):
         from storage import device_channel_registry as channel
+        from storage.browser_account_links import BROWSER_DEVICE_ID_PREFIX
         c = channel.links.c
         predicate = (c.binding == binding) & c.credential_hash.is_not(None)
         if caller:
@@ -565,8 +570,12 @@ def list_devices(binding, subject, *, owner, caller, now, paths=None, conn=None)
         for linked in channel.read_links(conn, predicate, now):
             if linked['link_state'] != 'usable':
                 continue
-            if (device_channel_release.browser_account_channel_enabled()
-                    and channel._link_kind(conn, linked) == 'browser_extension'):
+            # Account-linked browsers keep their type after disable. The
+            # generated prefix selects candidates; the scoped registry still
+            # proves the kind, and legacy phone listings use their old SQL.
+            may_be_browser = (device_channel_release.browser_account_channel_enabled()
+                              or linked['device_id'].startswith(BROWSER_DEVICE_ID_PREFIX))
+            if may_be_browser and channel._link_kind(conn, linked) == 'browser_extension':
                 kind, display_name = 'browser_extension', linked['display_name']
             else:
                 kind, display_name = 'iphone_app', linked['display_name'] or 'iPhone'

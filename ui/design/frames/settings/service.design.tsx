@@ -24,19 +24,24 @@ const browserLanConfig = {
   capabilities: { ...boundConfig.capabilities, browser_lan: true },
 };
 
-const browserExtensionSetting = settingsFixtures({
+const browserExtensionSetting = (setting: {
+  enabled: boolean;
+  activation: 'applied' | 'restart_required' | 'unknown';
+  can_enable?: boolean;
+  closure?: 'closed';
+} | Response) => settingsFixtures({
   '/api/config': {
     ...boundConfig,
     capabilities: { ...boundConfig.capabilities, browser_channel_settings: true, browser_lan: false },
   },
-  '/api/settings/browser-extension': { enabled: false },
+  '/api/settings/browser-extension': setting instanceof Response ? setting : { can_enable: true, ...setting },
 });
 const browserLanSettings = settingsFixtures({
   '/api/config': {
     ...browserLanConfig,
     capabilities: { ...browserLanConfig.capabilities, browser_channel_settings: true },
   },
-  '/api/settings/browser-extension': { enabled: true },
+  '/api/settings/browser-extension': { enabled: true, activation: 'applied' },
 });
 
 const diskSpaceRefusal = {
@@ -104,7 +109,7 @@ const designFrames = frames([
     height: 900,
     status: 'shipped',
     route,
-    fixtures: browserExtensionSetting,
+    fixtures: browserExtensionSetting({ enabled: false, activation: 'applied' }),
     render: page,
   },
   {
@@ -114,7 +119,80 @@ const designFrames = frames([
     height: 844,
     status: 'shipped',
     route,
-    fixtures: browserExtensionSetting,
+    fixtures: browserExtensionSetting({ enabled: false, activation: 'applied' }),
+    render: page,
+  },
+  {
+    name: 'browser-extension-pending',
+    title: 'Settings · Service · Browser extension change awaiting restart',
+    width: 1440,
+    height: 900,
+    status: 'shipped',
+    route,
+    fixtures: browserExtensionSetting({ enabled: true, activation: 'restart_required' }),
+    render: page,
+  },
+  {
+    name: 'browser-extension-pending-phone',
+    title: 'Settings · Service · Browser extension change awaiting restart · Phone',
+    width: 390,
+    height: 844,
+    status: 'shipped',
+    route,
+    fixtures: browserExtensionSetting({ enabled: true, activation: 'restart_required' }),
+    render: page,
+  },
+  {
+    name: 'browser-extension-closed',
+    title: 'Settings · Service · Browser access closed',
+    width: 1440,
+    height: 900,
+    status: 'shipped',
+    route,
+    fixtures: browserExtensionSetting({ enabled: false, activation: 'applied', closure: 'closed' }),
+    render: page,
+  },
+  {
+    name: 'browser-extension-release-hidden',
+    title: 'Settings · Service · First enable hidden until release readiness',
+    width: 1440,
+    height: 900,
+    status: 'shipped',
+    route,
+    fixtures: browserExtensionSetting({ enabled: false, activation: 'applied', can_enable: false }),
+    render: page,
+  },
+  {
+    name: 'browser-extension-closed-phone',
+    title: 'Settings · Service · Browser access closed · Phone',
+    width: 390,
+    height: 844,
+    status: 'shipped',
+    route,
+    fixtures: browserExtensionSetting({ enabled: false, activation: 'applied', closure: 'closed', can_enable: false }),
+    render: page,
+  },
+  {
+    name: 'browser-extension-unknown-phone',
+    title: 'Settings · Service · Browser extension status unknown · Phone',
+    width: 390,
+    height: 844,
+    status: 'shipped',
+    route,
+    fixtures: browserExtensionSetting({ enabled: true, activation: 'unknown' }),
+    render: page,
+  },
+  {
+    name: 'browser-extension-repair-phone',
+    title: 'Settings · Service · Browser extension setting needs configuration repair · Phone',
+    width: 390,
+    height: 844,
+    status: 'shipped',
+    route,
+    fixtures: browserExtensionSetting(new Response(JSON.stringify({ ok: false, code: 'browser_channel_config_recovery_required' }), {
+      status: 409,
+      headers: { 'Content-Type': 'application/json' },
+    })),
     render: page,
   },
   {

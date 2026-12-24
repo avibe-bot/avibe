@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import partial
 import time
+
+from sqlalchemy import select
 
 from core import device_channel_release
 from core.browser_tab_holds import BrowserLink
@@ -11,6 +14,7 @@ from core.handlers import devices
 from core.handlers.browser_channel import Admission, _touch_link
 from core.mobile_health_contract import MobileError
 from storage import browser_account_links, device_channel_registry as registry
+from storage.models import browser_account_links as account_links
 from vibe.authorization import AuthorizationContext
 from vibe.browser_account_authority import check_browser_account
 from vibe.browser_channel_identity import (
@@ -38,6 +42,7 @@ def refresh_browser_account(
     """Read authority only. None means the account service definitively denied it."""
     from vibe.browser_channel_identity import load_registered_browser_identity
 
+    device_channel_release.require_browser_account_channel()
     registration = load_registered_browser_identity()
     if registration.binding_id != binding_id:
         raise MobileError("invalid_link", 403)
@@ -65,19 +70,18 @@ def refresh_browser_account(
 def install_browser_link(
     registration: RegisteredBrowserIdentity, assertion: str, challenge: str, digest: str,
 ) -> None:
-    if not device_channel_release.browser_account_channel_enabled():
-        raise MobileError("not_found", 404)
+    decision = device_channel_release.capture_browser_decision()
+    guard = _decision_guard(decision, registration)
     proof = verify_browser_link_assertion(
         registration, assertion, challenge=challenge, digest=digest,
     )
     require_current_registration(registration)
-    observation = devices._live_observation()
+    observation = devices._live_observation(guard=guard)
     check_browser_account(
         registration.config, subject=proof.subject, account_session_id=proof.account_session_id,
         binding_id=proof.binding_id,
     )
-    with devices._observed_transaction(observation) as (db, owner, now, _):
-        require_current_registration(registration, db=db)
+    with devices._observed_transaction(observation, guard=guard) as (db, owner, now, _):
         evidence = browser_account_links.BrowserInstallation(
             proof.subject, proof.instance_id, proof.binding_id, proof.account_session_id,
             proof.credential_digest, proof.expires_at + ASSERTION_CLOCK_LEEWAY_SECONDS,
@@ -86,12 +90,11 @@ def install_browser_link(
 
 
 def authenticate_browser_link(registration: RegisteredBrowserIdentity, digest: str) -> BrowserAccountAdmission:
-    if not device_channel_release.browser_account_channel_enabled():
-        raise MobileError("not_found", 404)
+    decision = device_channel_release.capture_browser_decision()
+    guard = _decision_guard(decision, registration)
     require_current_registration(registration)
-    observation = devices._live_observation()
-    with devices._observed_transaction(observation) as (db, owner, now, _):
-        require_current_registration(registration, db=db)
+    observation = devices._live_observation(guard=guard)
+    with devices._observed_transaction(observation, guard=guard) as (db, owner, now, _):
         row, account_session_id = browser_account_links.known(db, owner, digest, registration.binding_id, now)
         admission = Admission(owner, BrowserLink(row["subject"], row["device_id"], row["epoch"], 1), row["credential_hash"])
     try:
@@ -101,10 +104,10 @@ def authenticate_browser_link(registration: RegisteredBrowserIdentity, digest: s
         )
     except MobileError as error:
         if error.code == "invalid_link":
-            revoke_browser_link(admission)
+            revoke_browser_link(admission, decision=decision, registration=registration,
+                                account_session_id=account_session_id)
         raise
-    with devices._observed_transaction(observation) as (db, owner, now, _):
-        require_current_registration(registration, db=db)
+    with devices._observed_transaction(observation, guard=guard) as (db, owner, now, _):
         current, current_session = browser_account_links.known(db, owner, digest, registration.binding_id, now)
         if current["epoch"] != admission.link.link_epoch or current_session != account_session_id:
             raise MobileError("invalid_link", 403)
@@ -112,15 +115,38 @@ def authenticate_browser_link(registration: RegisteredBrowserIdentity, digest: s
     return BrowserAccountAdmission(admission, authority, account_session_id)
 
 
-def revoke_browser_link(admission: Admission) -> None:
+def _decision_guard(decision, registration=None):
+    return partial(_guard_registration, decision=decision, registration=registration)
+
+
+def _guard_registration(db, scope, *, decision, registration):
+    device_channel_release.check_browser_writer(db, decision, scope=scope)
+    if registration is not None:
+        require_current_registration(registration, db=db)
+
+
+def revoke_browser_link(admission: Admission, *, decision, registration=None, account_session_id=None) -> None:
     owner, link = admission.owner, admission.link
-    with devices._scope_write(admission.scope) as db:
+    if admission.account is not None:
+        account_session_id = admission.account.session_id
+        registered_binding = admission.account.binding_id
+    elif registration is not None:
+        registered_binding = registration.binding_id
+    else:
+        raise MobileError("authorization_unavailable", 503)
+    with devices._scope_write(admission.scope, guard=_decision_guard(decision, registration)) as db:
+        # Do not retire a credential that changed account session or binding
+        # while an earlier request was waiting for the account service.
         links = registry.links
         registry.revoke(
             db,
             registry.scoped(links, owner, link.device_id, link_subject=link.account_id)
             & (links.c.pairing_epoch == owner.pairing_epoch)
             & (links.c.epoch == link.link_epoch)
-            & (links.c.credential_hash == admission.credential_hash),
+            & (links.c.credential_hash == admission.credential_hash)
+            & links.c.epoch.in_(select(account_links.c.link_epoch).where(
+                account_links.c.account_session_id == account_session_id,
+                account_links.c.binding_id == registered_binding,
+            )),
             int(time.time()),
         )

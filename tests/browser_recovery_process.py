@@ -23,7 +23,7 @@ import uvicorn
 
 from config.paths import get_sqlite_state_path
 from config.v2_config import V2Config
-from core import device_channel_release
+from core import browser_channel_runtime, device_channel_release
 from core.browser_channel_ipc import register_browser_channel_ipc
 from core.caller_context import CallerContext
 from core.handlers import devices
@@ -39,10 +39,11 @@ from vibe import browser_channel_identity, internal_client, remote_access
 
 
 class RestartableBrowserController:
-    def __init__(self, session_id, claims, test_root):
+    def __init__(self, session_id, claims, test_root, *, instance_setting=False):
         self.session_id = session_id
         self.claims = claims
         self.test_root = test_root
+        self.instance_setting = instance_setting
         self.directory = TemporaryDirectory(prefix="b5713-ipc-")
         self.path = Path(self.directory.name) / "c.sock"
         self.process = None
@@ -56,6 +57,7 @@ class RestartableBrowserController:
             json.dump({
                 **{name: self.claims[name] for name in ("sub", "instance_id", "binding_id", "key_version")},
                 "defer_rerun": defer_rerun,
+                "instance_setting": self.instance_setting,
             }, self.process.stdin)
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
@@ -82,14 +84,23 @@ class RestartableBrowserController:
 
     async def request(self, operation, data):
         async with self._client() as client:
-            reply = await client.post(f"/internal/browser-channel/{operation}", json=data)
+            reply = await client.post(f"/internal/browser-channel/{operation}", json=data,
+                                      headers=self._browser_headers())
             return internal_client._browser_channel_response(reply, SimpleNamespace(descriptor=None))
 
     async def events(self, ticket):
         async with self._client() as client:
-            async with client.stream("POST", "/internal/browser-channel/connection", json={"ticket": ticket}, timeout=None) as reply:
+            async with client.stream("POST", "/internal/browser-channel/connection", json={"ticket": ticket},
+                                     headers=self._browser_headers(), timeout=None) as reply:
                 async for line in reply.aiter_lines():
                     yield json.loads(line)
+
+    def _browser_headers(self):
+        if self.instance_setting:
+            from vibe.browser_channel_setting import read_choice
+
+            return {"X-Avibe-Browser-Generation": read_choice().transition.id}
+        return {}
 
     def _client(self):
         return httpx.AsyncClient(
@@ -102,7 +113,12 @@ def child(path, session_id, test_root, claims):
     state_root = Path(os.environ["AVIBE_HOME"]).resolve()
     assert state_root == Path(test_root).resolve() and state_root != Path.home().resolve()
     assert not device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL
-    device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL = True
+    if claims["instance_setting"]:
+        device_channel_release.configure_browser_channel_at_startup()
+        browser_channel_runtime.start_owner("controller")
+        assert device_channel_release.browser_account_channel_available()
+    else:
+        device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL = True
     browser_channel_identity._KEY_VERSION = claims["key_version"]
     cloud = V2Config.load().remote_access.vibe_cloud
     assert cloud.instance_id == claims["instance_id"] and cloud.backend_url == "https://backend.test"

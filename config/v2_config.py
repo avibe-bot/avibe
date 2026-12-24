@@ -1130,7 +1130,6 @@ def _recover_switch_section_field(
 _RUNTIME_RECOVERABLE_SWITCHES = frozenset({
     "skill_observability_enabled",
     "computer_use_desktop_enabled",
-    "browser_account_channel_enabled",
 })
 
 
@@ -2044,15 +2043,12 @@ class RuntimeConfig:
     agent_events_trace_retention_days: int = 30
     skill_observability_enabled: bool = True
     computer_use_desktop_enabled: bool = False
-    browser_account_channel_enabled: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.skill_observability_enabled, bool):
             raise ValueError("Config 'runtime.skill_observability_enabled' must be a boolean")
         if not isinstance(self.computer_use_desktop_enabled, bool):
             raise ValueError("Config 'runtime.computer_use_desktop_enabled' must be a boolean")
-        if type(self.browser_account_channel_enabled) is not bool:
-            raise ValueError("Config 'runtime.browser_account_channel_enabled' must be a boolean")
         self.show_page_api_timeout_seconds = _named_value(
             "runtime.show_page_api_timeout_seconds",
             float,
@@ -5350,7 +5346,6 @@ class V2Config:
                 "agent_events_trace_retention_days": self.runtime.agent_events_trace_retention_days,
                 "skill_observability_enabled": self.runtime.skill_observability_enabled,
                 "computer_use_desktop_enabled": self.runtime.computer_use_desktop_enabled,
-                "browser_account_channel_enabled": self.runtime.browser_account_channel_enabled,
             },
             "agents": {
                 "opencode": self.agents.opencode.__dict__,

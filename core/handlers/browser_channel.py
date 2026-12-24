@@ -16,7 +16,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
 from config.v2_config import V2Config
-from core import device_channel_release
+from core import browser_channel_runtime, device_channel_release
 from core.browser_channel_contract import TICKET_TTL, Click, HoldProof, SnapshotResult, consent_digest
 from core.browser_tab_holds import BROWSER_DEVICE_KIND, BrowserHold, BrowserHoldEnd, BrowserHoldError, BrowserLink, BrowserTabHoldService
 from core.caller_context import CallerContext
@@ -24,7 +24,7 @@ from core.handlers import devices
 from core.handlers.model_hub.async_owner import await_owned_task
 from core.mobile_health_contract import MobileError
 from storage import browser_handover as store, device_channel_registry as registry, workbench_sessions_service as sessions
-from storage import browser_handover_grants as grants, message_deliveries as deliveries
+from storage import browser_handover_grants as grants, browser_handover_receipts as receipts, message_deliveries as deliveries
 from storage.models import browser_account_links, message_deliveries, session_turns
 from storage.remote_access_authorization_service import instance_binding_generation, load_scoped_in_transaction
 from vibe.authorization import AuthorizationContext
@@ -105,6 +105,7 @@ class Connection:
     verified_hold_id: str | None = None
     authority_paused: bool = False
     retained_hold_id: str | None = None
+    custody_projection: tuple[str, int] | None = None
 
 
 _ACCOUNT_HOLD_FIELDS = ("predecessor_hold_id", "retained_hold_id", "verified_hold_id", "recovered_hold_id")
@@ -124,7 +125,7 @@ class BrowserChannel:
         self._grants_changed = asyncio.Event()
 
     async def issue_ticket(self, credential: str) -> str:
-        admission = await asyncio.to_thread(_admit_bearer, credential)
+        admission = await browser_channel_runtime.run_sync(_admit_bearer, credential)
         return await self.issue_admission_ticket(admission)
 
     async def issue_admission_ticket(self, admission: Admission) -> str:
@@ -201,16 +202,18 @@ class BrowserChannel:
 
         admission = connection.admission
         checked_at = time.monotonic()
+        decision = None
         try:
+            decision = await browser_channel_runtime.run_sync(device_channel_release.capture_browser_decision)
             authority = await asyncio.wait_for(
-                asyncio.to_thread(
+                browser_channel_runtime.run_sync(
                     refresh_browser_account, admission, grant.binding_id, grant.key_version, grant.receipt_id,
                     grant.session_id,
                 ),
                 timeout=ACCOUNT_REFRESH_TIMEOUT,
             )
             if authority is not None:
-                await asyncio.to_thread(_require_connection, admission, allow_expired_account=True)
+                await browser_channel_runtime.run_sync(_require_connection, admission, allow_expired_account=True)
         except BrowserRegistrationChanged:
             code = "registration_changed"
         except Exception as error:
@@ -224,12 +227,18 @@ class BrowserChannel:
         async with self._lock:
             if not self._account_connection_live(connection) or connection.admission is not admission:
                 return
+            if not await browser_channel_runtime.run_sync(device_channel_release.browser_account_channel_available):
+                code = "authorization_unavailable"
             if code in {"invalid_link", "target_changed", "key_changed"}:
                 try:
                     if code == "invalid_link":
-                        await _write(revoke_browser_link, admission)
+                        await _write(revoke_browser_link, admission, decision=decision)
                     else:
-                        await _write(_end_admitted_grant, admission)
+                        await _write(_end_admitted_grant, admission, decision=decision)
+                except MobileError:
+                    # The closure or a newer decision won the writer; the
+                    # old denial is no longer authoritative for the link.
+                    return
                 except (OSError, SQLAlchemyError, SQLiteError):
                     logger.warning("Browser grant cleanup failed after definitive authorization change")
                 connection.terminal_code = "invalid_link"
@@ -274,8 +283,9 @@ class BrowserChannel:
             connection = self._connections.get(connection_id)
             if connection is None or connection.admission.account is None:
                 raise MobileError("invalid_link", 403)
-            await asyncio.to_thread(_require_connection, connection.admission, allow_expired_account=True)
-            await _write(revoke_browser_link, connection.admission)
+            await browser_channel_runtime.run_sync(_require_connection, connection.admission, allow_expired_account=True)
+            decision = await browser_channel_runtime.run_sync(device_channel_release.capture_browser_decision)
+            await _write(revoke_browser_link, connection.admission, decision=decision)
             connection.terminal_code = "invalid_link"
             connection.account_changed.set()
             _cancel_snapshot(connection, "hold_inactive")
@@ -306,7 +316,7 @@ class BrowserChannel:
             if entry is None or entry[0] <= time.monotonic():
                 raise MobileError("invalid_ticket", 401)
             admission = entry[1]
-            await asyncio.to_thread(_require_connection, admission)
+            await browser_channel_runtime.run_sync(_require_connection, admission)
             previous = self._by_device.get(admission.link.device_id)
             if previous is not None:
                 if admission.account is None and not previous.closed.is_set() and previous.admission == admission:
@@ -315,7 +325,7 @@ class BrowserChannel:
                 # device was superseded, including rotations within one epoch.
                 await self._detach_locked(previous)
             if not self._initialized:
-                await asyncio.to_thread(_discard_interrupted_requests)
+                await browser_channel_runtime.run_sync(_discard_interrupted_requests, admission)
                 self._initialized = True
             connection = Connection(secrets.token_hex(24), admission)
             if admission.account is not None:
@@ -397,7 +407,7 @@ class BrowserChannel:
 
     async def chat_handovers(self, caller: CallerContext) -> list[dict]:
         async with self._lock:
-            rows = await asyncio.to_thread(_chat_grants, caller)
+            rows = await browser_channel_runtime.run_sync(_chat_grants, caller)
             return [
                 {"hold_id": row["id"], "online": self._chat_browser_online(row),
                  "waiting_for_user": row["wait_started_at"] is not None}
@@ -485,7 +495,7 @@ class BrowserChannel:
     async def offer_frame(self, connection: Connection, request_id: str) -> dict | None:
         if connection.authority_paused or connection.closed.is_set():
             return None
-        frame = await asyncio.to_thread(_offer_frame, connection, request_id)
+        frame = await browser_channel_runtime.run_sync(_offer_frame, connection, request_id)
         return None if connection.authority_paused or connection.closed.is_set() else frame
 
     async def snapshot(self, caller: CallerContext, hold_id: str) -> dict:
@@ -495,7 +505,7 @@ class BrowserChannel:
         while True:
             async with self._lock:
                 changed = self._grants_changed
-                row = await asyncio.to_thread(_authorized_grant, caller, hold_id)
+                row = await browser_channel_runtime.run_sync(_authorized_grant, caller, hold_id)
                 if not self._receiving_turn_live(caller.session_id, chain):
                     raise MobileError("active_turn_required", 409)
                 if row["wait_started_at"] is not None:
@@ -508,8 +518,8 @@ class BrowserChannel:
                     if connection.recovered_hold_id != hold_id:
                         # The browser proved consent before the owner Turn was live.
                         # Publish the attachment before queuing its first operation.
-                        await asyncio.to_thread(_require_connection, connection.admission)
-                        row = await asyncio.to_thread(_authorized_grant, caller, hold_id)
+                        await browser_channel_runtime.run_sync(_require_connection, connection.admission)
+                        row = await browser_channel_runtime.run_sync(_authorized_grant, caller, hold_id)
                         if not self._receiving_turn_live(caller.session_id, chain):
                             raise MobileError("active_turn_required", 409)
                         if row["wait_started_at"] is not None:
@@ -555,11 +565,11 @@ class BrowserChannel:
             # A slow upload can outlive the operation's authorization freshness.
             # Recheck the link and refresh any stale grant within the original deadline.
             await asyncio.wait_for(
-                asyncio.to_thread(_require_connection, connection.admission, allow_expired_account=True),
+                browser_channel_runtime.run_sync(_require_connection, connection.admission, allow_expired_account=True),
                 timeout=max(0, pending.deadline - loop.time()),
             )
             row = await asyncio.wait_for(
-                asyncio.to_thread(_authorized_grant, caller, hold_id),
+                browser_channel_runtime.run_sync(_authorized_grant, caller, hold_id),
                 timeout=max(0, pending.deadline - loop.time()),
             )
             self._authorize_snapshot(connection, pending, row, require_fresh=False)
@@ -568,7 +578,7 @@ class BrowserChannel:
                 timeout=max(0, pending.deadline - loop.time()),
             ):
                 row = await asyncio.wait_for(
-                    asyncio.to_thread(_authorized_grant, caller, hold_id),
+                    browser_channel_runtime.run_sync(_authorized_grant, caller, hold_id),
                     timeout=max(0, pending.deadline - loop.time()),
                 )
             self._authorize_snapshot(connection, pending, row)
@@ -605,9 +615,9 @@ class BrowserChannel:
         if (pending is None or pending.operation_id != frame["operation_id"]
                 or pending.result.done() or asyncio.get_running_loop().time() >= pending.deadline):
             return None
-        row = await asyncio.to_thread(_read_grant, hold_id=pending.hold_id)
+        row = await browser_channel_runtime.run_sync(_read_grant, hold_id=pending.hold_id)
         try:
-            await asyncio.to_thread(_require_connection, connection.admission)
+            await browser_channel_runtime.run_sync(_require_connection, connection.admission)
         except MobileError as error:
             if connection.snapshot is pending:
                 _cancel_snapshot(connection, error.code)
@@ -629,7 +639,7 @@ class BrowserChannel:
                     or (pending.hold_id, pending.operation_id) != (result.hold_id, result.operation_id)):
                 return
             try:
-                await asyncio.to_thread(_require_connection, connection.admission, allow_expired_account=True)
+                await browser_channel_runtime.run_sync(_require_connection, connection.admission, allow_expired_account=True)
             except MobileError:
                 _cancel_snapshot(connection, "hold_inactive")
                 return
@@ -659,10 +669,10 @@ class BrowserChannel:
 
     async def status(self, caller: CallerContext, request_id: str) -> dict:
         async with self._lock:
-            grant = await asyncio.to_thread(_read_grant, request_id=request_id)
+            grant = await browser_channel_runtime.run_sync(_read_grant, request_id=request_id)
             if grant is not None and (grant["session_id"], grant["root_turn_id"]) == (caller.session_id, _chain(caller)):
                 return {"request_id": request_id, "code": "accepted", "hold_id": grant["id"]}
-            request = await asyncio.to_thread(_read_request, request_id)
+            request = await browser_channel_runtime.run_sync(_read_request, request_id)
             if request is None or (request["session_id"], request["run_chain_id"]) != (caller.session_id, _chain(caller)):
                 raise MobileError("request_unknown", 404)
             code = request["state"]
@@ -716,7 +726,7 @@ class BrowserChannel:
     def _settle(self, connection: Connection, click: Click):
         hold = None
         try:
-            with registry.settings_writer() as db:
+            with device_channel_release.browser_operation_writer(account=connection.admission.account is not None) as db:
                 request = store.read(db, click.request_id)
                 if request is None:
                     return "request_unknown", None, None
@@ -784,18 +794,24 @@ class BrowserChannel:
             async with self._lock:
                 if self._receiving_turn_live(session_id, turn_id):
                     resumed = await _write(_resume_grants, session_id, turn_id, role, delivery_ids)
+                    for connection in tuple(self._connections.values()):
+                        await self._project_ended(connection)
                     for row in resumed:
                         connection = self._by_device.get(row["device_id"])
                         if connection is None:
                             continue
                         if row["ended_reason"]:
                             self._clear_ended_grant(connection, row)
-                        elif connection.verified_hold_id == row["id"]:
+                        elif connection.verified_hold_id == row["id"] and row["wait_started_at"] is None:
+                            projection = (row["id"], row["revision"])
+                            if connection.authority_paused or connection.custody_projection == projection:
+                                continue
                             if connection.recovered_hold_id == row["id"]:
                                 self._send(connection, {"type": "hold.resumed", "hold_id": row["id"]})
-                            elif not connection.authority_paused:
+                            else:
                                 self._send_recovery(connection, "attached", row["id"], row)
                                 connection.recovered_hold_id = row["id"]
+                            connection.custody_projection = projection
                     if resumed:
                         self._notify_grants_changed()
         async with self._lock:
@@ -805,7 +821,7 @@ class BrowserChannel:
                 and connection.hold is not None and connection.hold.session_id == session_id
             ]
         for connection, wait in waiting:
-            if not await asyncio.to_thread(
+            if not await browser_channel_runtime.run_sync(
                 _has_accepted_reply, connection.admission, session_id, wait,
                 turn_id=turn_id, role=role, delivery_ids=delivery_ids,
             ):
@@ -865,7 +881,7 @@ class BrowserChannel:
         if not ids or not self._account_connection_live(connection):
             return {}
         try:
-            rows = await asyncio.to_thread(_read_grants, ids)
+            rows = await browser_channel_runtime.run_sync(_read_grants, ids)
         except (OSError, SQLAlchemyError, SQLiteError):
             logger.warning("Browser grant convergence read failed")
             return {}
@@ -910,6 +926,7 @@ def _read_grant(**identifier):
 
 
 def _grant_authority(db, row):
+    device_channel_release.require_browser_account_channel(db=db)
     config = V2Config.load()
     scope = devices._scope(config)
     links = registry.links.c
@@ -966,7 +983,7 @@ def _chat_grants(caller):
 
 
 def _end_chat_grant(caller, hold_id):
-    with registry.settings_writer() as db:
+    with device_channel_release.browser_operation_writer() as db:
         row = grants.find(db, hold_id=hold_id)
         if row is None or row["session_id"] != caller.session_id:
             raise MobileError("hold_inactive", 409)
@@ -987,7 +1004,7 @@ def _authorized_grant(caller, hold_id):
 
 
 def _park_grant(caller, hold_id):
-    with registry.settings_writer() as db:
+    with device_channel_release.browser_operation_writer() as db:
         row = _authorize_grant_row(db, caller, grants.find(db, hold_id=hold_id))
         if row["wait_started_at"] is None:
             grants.change(db, row, wait_started_at=datetime.now(timezone.utc).isoformat())
@@ -995,7 +1012,7 @@ def _park_grant(caller, hold_id):
 
 
 def _register_continuation(caller, hold_id, occurrence_id):
-    with registry.settings_writer() as db:
+    with device_channel_release.browser_operation_writer() as db:
         row = _authorize_grant_row(db, caller, grants.find(db, hold_id=hold_id))
         turn = deliveries.get_turn(db, row["owner_turn_id"])
         if (turn is None or turn["state"] != "active" or turn["start_receipt_outcome"] != "accepted"
@@ -1019,38 +1036,11 @@ def _finish_grants(session_id, chain):
 
 def _resume_grants(session_id, turn_id, role, delivery_ids):
     with registry.settings_writer() as db:
-        rows = []
-        for row in grants.active_for_session(db, session_id):
-            if not _active_session(db, session_id):
-                continue
-            try:
-                owner, _ = _grant_authority(db, row)
-            except MobileError:
-                continue
-            if row["wait_started_at"] is not None:
-                wait = ReplyWait(row["id"], datetime.fromisoformat(row["wait_started_at"]))
-                admission = Admission(
-                    registry.Owner(row["binding_id"], row["instance_id"], owner, row["pairing_epoch"]),
-                    BrowserLink(row["account_id"], row["device_id"], row["link_epoch"], 1), "",
-                )
-                accepted = _check_accepted_reply(db, admission, session_id, wait, turn_id, role, delivery_ids)
-            else:
-                prior = deliveries.get_turn(db, row["owner_turn_id"])
-                if prior is None or prior["state"] != "terminal":
-                    continue
-                accepted_runs = [
-                    run_id
-                    for delivery in _accepted_reply_rows(db, session_id, turn_id, role, delivery_ids)
-                    if deliveries.execution_delivery_payload(db, delivery)["source"] == "harness"
-                    for run_id in deliveries.agent_run_ids_for_delivery(db, delivery)
-                ]
-                accepted = grants.matches_accepted_successor(db, row, accepted_runs)
-                if not accepted and not grants.has_pending_successor(db, row):
-                    grants.end(db, row, "round_finished", int(time.time()))
-                    rows.append(grants.find(db, hold_id=row["id"]))
-            if accepted and grants.transfer(db, row, turn_id):
-                rows.append(grants.find(db, hold_id=row["id"]))
-        return rows
+        turn = deliveries.get_turn(db, turn_id)
+        if turn is None or turn["session_id"] != session_id:
+            return []
+        receipts.materialize(db, turn, _accepted_reply_rows(db, session_id, turn_id, role, delivery_ids))
+        return grants.for_owner(db, session_id, turn_id)
 
 
 def _match_grant(row, admission):
@@ -1066,7 +1056,7 @@ def _match_grant(row, admission):
 
 
 def _capture_predecessor(admission):
-    with registry.settings_writer() as db:
+    with device_channel_release.browser_operation_writer() as db:
         current = grants.active_for_device(db, admission.link.device_id)
         if current is None:
             return None
@@ -1076,8 +1066,8 @@ def _capture_predecessor(admission):
         return current["id"]
 
 
-def _end_admitted_grant(admission):
-    with registry.settings_writer() as db:
+def _end_admitted_grant(admission, *, decision):
+    with device_channel_release.browser_operation_writer(captured=decision, scope=admission.scope) as db:
         row = grants.active_for_device(db, admission.link.device_id)
         if row is not None and _match_grant(row, admission):
             grants.end(db, row, "device_removed", int(time.time()))
@@ -1110,7 +1100,7 @@ def _accept_grant(db, request, admission, click, now):
 
 
 def _recover_grant(connection, proof, receiving_turn_live):
-    with registry.settings_writer() as db:
+    with device_channel_release.browser_operation_writer() as db:
         if proof is None:
             hold_id = connection.predecessor_hold_id
             if hold_id is not None and connection.verified_hold_id is None:
@@ -1140,7 +1130,7 @@ def _recover_grant(connection, proof, receiving_turn_live):
 
 
 def _end_proven_grant(connection, proof, reason):
-    with registry.settings_writer() as db:
+    with device_channel_release.browser_operation_writer() as db:
         row = grants.find(db, hold_id=proof.hold_id, request_id=proof.request_id)
         if row is None or not _match_grant(row, connection.admission):
             return None
@@ -1153,10 +1143,10 @@ def _end_proven_grant(connection, proof, reason):
         return grants.find(db, hold_id=row["id"])
 
 
-async def _write(operation, *args):
+async def _write(operation, *args, **kwargs):
     # Finish the mutation and its in-memory publication within the owner lock.
     with CancelScope(shield=True):
-        return await await_owned_task(asyncio.create_task(asyncio.to_thread(operation, *args)))
+        return await await_owned_task(asyncio.create_task(browser_channel_runtime.run_sync(operation, *args, **kwargs)))
 
 
 def _chain(caller: CallerContext) -> str:
@@ -1206,30 +1196,10 @@ def _check_accepted_reply(db, admission, session_id, wait, turn_id, role, delive
 
 
 def _qualifying_reply(db, row, admission, wait):
-    timestamp = row["submitted_at"]
-    if not isinstance(timestamp, str):
-        return False
-    if timestamp.endswith("Z"):
-        timestamp = f"{timestamp[:-1]}+00:00"
-    try:
-        submitted = datetime.fromisoformat(timestamp)
-    except ValueError:
-        return False
-    if submitted.tzinfo is None or submitted < wait.started_at:
-        return False
-    # A materialized batch shares one Message. Its merge identity includes
-    # platform, author, source and resource authority. Submission stays per row.
-    reply = deliveries.execution_delivery_payload(db, row)
-    if reply["platform"] != "avibe" or reply["source"] != "user" or reply["author"] != "user":
-        return False
-    if not deliveries.has_substantive_input(reply["text"], has_attachments=bool(reply["content"].get("attachments"))):
-        return False
-    subject = admission.link.account_id
-    remote = reply["metadata"].get("resource_user_context")
-    if reply["author_id"] == "local":
-        return remote is None and subject == admission.owner.subject
-    return (reply["author_id"] == f"remote:{subject}" and isinstance(remote, dict)
-            and remote.get("sub") == subject and remote.get("vibe_instance_id") == admission.owner.instance)
+    return receipts.qualifying_reply(
+        db, row, started_at=wait.started_at, account_subject=admission.link.account_id,
+        owner_subject=admission.owner.subject, instance_id=admission.owner.instance,
+    )
 
 
 def _admit_bearer(credential: str) -> Admission:
@@ -1270,6 +1240,10 @@ def _account_expired(admission: Admission, max_age: float = ACCOUNT_OPERATION_MA
 
 
 def _link_change(db, admission, config, now, *, allow_expired_account=False):
+    if admission.account is not None:
+        if config.load_warnings:
+            raise MobileError("authorization_unavailable", 503)
+        device_channel_release.require_browser_account_channel(db=db)
     if not allow_expired_account and _account_expired(admission):
         return "account_changed"
     if grant := admission.account:
@@ -1330,7 +1304,7 @@ def _chat_title(db, admission, config, session_id):
 
 
 def _store_offer(admission, caller, values):
-    with registry.settings_writer() as db:
+    with device_channel_release.browser_operation_writer(account=admission.account is not None) as db:
         config = V2Config.load()
         if code := _link_change(db, admission, config, int(time.time())):
             raise MobileError(code, 409)
@@ -1375,7 +1349,7 @@ def _read_request(request_id):
 
 
 def _cancel_request(request_id, session_id, chain):
-    with registry.settings_writer() as db:
+    with device_channel_release.browser_operation_writer(account=device_channel_release.browser_account_channel_enabled()) as db:
         request = store.read(db, request_id)
         if request is None or (request["session_id"], request["run_chain_id"]) != (session_id, chain):
             raise MobileError("request_unknown", 404)
@@ -1399,6 +1373,6 @@ def _remove_connection_requests(connection_id):
         store.disconnect(db, connection_id)
 
 
-def _discard_interrupted_requests():
-    with registry.settings_writer() as db:
+def _discard_interrupted_requests(admission):
+    with device_channel_release.browser_operation_writer(account=admission.account is not None) as db:
         db.execute(store.requests.delete())

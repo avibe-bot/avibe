@@ -56,6 +56,15 @@ def reset_host(paired_reset_base):
     return record, workspace, calls
 
 
+def _enable_browser_for_reset(monkeypatch):
+    from types import SimpleNamespace
+
+    from vibe import browser_channel_setting as setting
+
+    monkeypatch.setattr(setting, "release_ready", lambda: True)
+    return setting.save_choice(True, SimpleNamespace(can_change_owner_machine_settings=True, is_remote=False))
+
+
 def test_confirmed_reset_retires_a1_without_loading_its_private_key(paired_reset_base, monkeypatch):
     from core import device_channel_release
     from core.mobile_health_contract import MobileError
@@ -65,6 +74,7 @@ def test_confirmed_reset_retires_a1_without_loading_its_private_key(paired_reset
     config, _, _ = paired_reset_base
     config.remote_access.vibe_cloud.enabled = True
     config.save()
+    _enable_browser_for_reset(monkeypatch)
     epoch = identity.pairing_epoch(config)
     path = identity._key_path()
     path.write_text(json.dumps({"pairing_epoch": epoch, "private_key": "synthetic legacy only", "key_version": 1}))
@@ -91,13 +101,19 @@ def test_confirmed_reset_retires_a1_without_loading_its_private_key(paired_reset
     assert not mail_key_path().exists()
     assert lock.stat().st_ino == lock_inode
     assert identity._pairing_retired(epoch=epoch)
+    from vibe.browser_channel_setting import read_choice
+
+    assert not read_choice().enabled
 
 
 @pytest.mark.parametrize("slot", ["missing", "damaged", "old_journal"])
-def test_reset_preserves_a_retirement_fence_independently_of_the_key_slot(paired_reset_base, slot):
+def test_reset_preserves_a_retirement_fence_independently_of_the_key_slot(paired_reset_base, slot, monkeypatch):
     from vibe import browser_channel_identity as identity
 
     config, _, _ = paired_reset_base
+    config.remote_access.vibe_cloud.enabled = True
+    config.save()
+    _enable_browser_for_reset(monkeypatch)
     original_epoch = identity.pairing_epoch(config)
     path = identity._key_path()
     if slot == "damaged":
@@ -116,6 +132,9 @@ def test_reset_preserves_a_retirement_fence_independently_of_the_key_slot(paired
     assert identity._pairing_retired(epoch=original_epoch, binding=remote.device_binding(config))
     assert identity._pairing_retired(epoch=original_epoch) is (slot != "old_journal")
     assert not path.exists()
+    from vibe.browser_channel_setting import read_choice
+
+    assert not read_choice().enabled
 
 
 @pytest.mark.parametrize('phase', reset._PHASES[:-1])

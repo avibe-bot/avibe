@@ -339,31 +339,43 @@ def test_remote_desktop_setting_requires_owner_and_csrf(management_http, monkeyp
         ("viewer", "email", True, 403),
     ],
 )
-def test_remote_browser_extension_setting_preserves_owner_boundary(management_http, role, access_source, csrf, expected):
+def test_remote_browser_extension_setting_preserves_owner_boundary(management_http, monkeypatch, role, access_source, csrf, expected):
+    from vibe import browser_channel_setting
+
+    monkeypatch.setattr(browser_channel_setting, "release_ready", lambda: True)
+    from core import browser_channel_runtime, device_channel_release
+
+    monkeypatch.setattr(device_channel_release, "_browser_account_generation", False)
+    monkeypatch.setattr(browser_channel_runtime, "owner", lambda role: role)
+    health = AsyncMock(return_value={"browser_account_loaded_generation": False, "browser_account_owner": "controller"})
+    monkeypatch.setattr(internal_client, "health_identity", health)
     request = management_http(role, access_source=access_source)
     route = "/api/settings/browser-extension"
     before = paths.get_config_path().read_bytes()
     response = request("GET", route)
     assert response.status_code == (200 if access_source == "owner" else 403)
     if response.status_code == 200:
-        assert response.get_json() == {"enabled": False}
+        assert response.get_json() == {"enabled": False, "activation": "applied", "can_enable": True}
+    else:
+        health.assert_not_awaited()
+        assert "activation" not in response.get_json()
     response = request("PUT", route, payload={"enabled": True}, csrf=csrf)
     assert response.status_code == expected, response.get_json()
     if expected == 200:
-        assert request("GET", route).get_json() == {"enabled": True}
-        assert V2Config.load().runtime.browser_account_channel_enabled is True
+        assert request("GET", route).get_json() == {"enabled": True, "activation": "restart_required", "can_enable": True}
+        assert browser_channel_setting.read_choice().enabled
     else:
         assert paths.get_config_path().read_bytes() == before
 
 
 @pytest.mark.parametrize("role", ["member", "owner"])
 def test_generic_config_cannot_change_browser_channel_choice(management_http, role):
+    from vibe.browser_channel_setting import read_choice
+
     request = management_http(role)
-    before = paths.get_config_path().read_bytes()
-    response = request("POST", "/api/config", payload={"runtime": {"browser_account_channel_enabled": True}})
-    assert response.status_code == 403
-    assert response.get_json()["error"] == "browser_channel_change_requires_owner_setting"
-    assert paths.get_config_path().read_bytes() == before
+    assert not read_choice().enabled
+    request("POST", "/api/config", payload={"runtime": {"browser_account_channel_enabled": True}})
+    assert not read_choice().enabled
 
 
 def test_retired_bot_reply_setting_has_no_route():

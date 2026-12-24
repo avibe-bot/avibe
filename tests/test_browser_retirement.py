@@ -425,3 +425,28 @@ def test_T13_idle_ready_stream_detaches_without_a_new_post(account_socket, monke
         state.client.portal.call(asyncio.wait_for, connection.closed.wait(), 4)
         assert connection.id not in state.service._connections
         assert state.authorization_reads == reads_before
+
+
+def test_pairing_retirement_ends_account_grants_even_while_browser_access_is_off(account_socket, monkeypatch):
+    from sqlalchemy import select
+
+    from storage.device_channel_registry import settings_writer
+    from storage.models import browser_handover_successors
+
+    state = account_socket
+    with _connect_http(state) as stream:
+        client = _NoiseClient(stream, state.key)
+        _, hold_id = _activate_snapshot_hold(state, client)
+        connection, = state.service._by_device.values()
+    with settings_writer() as db:
+        db.execute(browser_handover_successors.insert().values(
+            hold_id=hold_id, definition_id="fixture-successor", reference="{}",
+        ))
+    monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_ACCOUNT_CHANNEL", False)
+    assert not device_channel_release.browser_account_channel_available()
+    device_registry.retire_binding(connection.admission.owner.binding, now=1)
+    assert browser_channel._read_grant(hold_id=hold_id)["ended_reason"] == "device_removed"
+    with settings_writer() as db:
+        assert db.scalar(select(browser_handover_successors.c.hold_id).where(
+            browser_handover_successors.c.hold_id == hold_id,
+        )) is None

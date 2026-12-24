@@ -345,7 +345,6 @@ def main():
             note_service_home()
             clear_service_start_failure()
             config = load_config()
-            device_channel_release.configure_browser_channel_at_startup()
             setup_logging(config.runtime.log_level)
             logger = logging.getLogger(__name__)
 
@@ -381,6 +380,10 @@ def main():
             except Exception as exc:
                 _record_database_disk_full(exc, logger)
                 raise
+            from core import browser_channel_runtime
+
+            device_channel_release.configure_browser_channel_at_startup()
+            browser_channel_runtime.start_owner("controller")
             _relocate_home_stores(config)
         logger.info(
             "SQLite state ready: imported=%s db_path=%s backup_path=%s schema_check=%s",
@@ -463,7 +466,10 @@ def main():
                 shutdown_diagnostics.phase("logging_drain_return")
             finally:
                 try:
-                    lock_safe = bool(
+                    from core import browser_channel_runtime
+
+                    browser_channel_runtime.stop_owner()
+                    lock_safe = browser_channel_runtime.finished() and bool(
                         controller is None
                         or getattr(controller, "service_lock_safe_to_release", True)
                     )

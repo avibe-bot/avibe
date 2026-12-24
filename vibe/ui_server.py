@@ -99,7 +99,7 @@ from vibe import declared_proxy, ui_network_access
 from vibe.network_position import BindingState, binding_state, position_snapshot
 from vibe.setup_network_stream import serve_setup_connection
 from vibe.http_request_diagnostics import RequestCounterMiddleware, RequestCounters
-from core import device_channel_release
+from core import browser_channel_runtime, device_channel_release
 from vibe.ui_mobile_routes import register_mobile_routes
 from vibe.ui_assistant_routes import register_assistant_routes
 from vibe.ui_connection_routes import register_connection_routes
@@ -6035,31 +6035,78 @@ async def desktop_control_setting(starlette_request: FastAPIRequest):
     return await _dispatch_native_ui_request(starlette_request, handler)
 
 
+def _browser_extension_repair_response():
+    response = jsonify({"ok": False, "code": "browser_channel_config_recovery_required"})
+    response.headers["Cache-Control"] = "no-store"
+    return response, 409
+
+
+async def _browser_extension_setting_response(choice):
+    from vibe import browser_channel_setting, internal_client
+
+    enabled = choice.enabled
+    transition = choice.transition
+    closure = "closed" if not enabled and transition is not None else None
+    activation = "unknown"
+    if closure:
+        activation = "applied"
+    elif closure is None:
+        from core import browser_channel_runtime
+        from storage.browser_channel_lifecycle import valid_id
+
+        controller = await internal_client.health_identity() or {}
+        expected = transition.id if enabled else False
+        controller_loaded = controller.get("browser_account_loaded_generation")
+        ui_loaded = device_channel_release.browser_account_loaded_generation()
+        ui_owner = browser_channel_runtime.owner("ui")
+        controller_owner = controller.get("browser_account_owner")
+        known = tuple(value if value is False or valid_id(value) else None
+                      for value in (ui_loaded, controller_loaded))
+        if any(state is not None and state != expected for state in known):
+            activation = "restart_required"
+        elif known == (expected, expected) and ui_owner and controller_owner:
+            activation = "applied"
+    response = jsonify({
+        "enabled": enabled, "activation": activation,
+        "can_enable": browser_channel_setting.release_ready(),
+        **({"closure": closure} if closure else {}),
+    })
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 @app.get(_BROWSER_EXTENSION_SETTING, include_in_schema=False)
 @app.put(_BROWSER_EXTENSION_SETTING, include_in_schema=False)
 async def browser_extension_setting(starlette_request: FastAPIRequest):
     async def handler():
-        from vibe import api
+        from vibe import browser_channel_setting as setting
 
         authority = getattr(g, "authorization_context", None)
         if not authority or not authority.can_change_owner_machine_settings:
             return jsonify({"ok": False, "code": "not_owner"}), 403
         if request.method == "GET":
-            enabled = await asyncio.to_thread(device_channel_release.configured_browser_account_channel)
-            return jsonify({"enabled": enabled})
+            try:
+                choice = await asyncio.to_thread(setting.read_choice)
+            except setting.STORAGE_ERRORS:
+                return _browser_extension_repair_response()
+            return await _browser_extension_setting_response(choice)
         body = request.json
         if not isinstance(body, dict) or set(body) != {"enabled"} or type(body["enabled"]) is not bool:
             return jsonify({"ok": False, "code": "invalid_payload"}), 400
+        identity = getattr(g, "remote_session_identity", None) or {}
         try:
-            config = await asyncio.to_thread(
-                api.save_config,
-                {"runtime": {"browser_account_channel_enabled": body["enabled"]}},
-                user_context=authority,
-                browser_channel_choice=True,
+            choice = await asyncio.to_thread(
+                setting.save_choice, body["enabled"], authority, expected_binding=identity.get("_device_binding"),
             )
-        except (ValueError, OSError):
+        except setting.ConfigRepairRequired:
+            return _browser_extension_repair_response()
+        except setting.ReleaseNotReady:
+            return jsonify({"ok": False, "code": "browser_channel_release_not_ready"}), 409
+        except setting.OwnerRequired:
+            return jsonify({"ok": False, "code": "not_owner"}), 403
+        except setting.STORAGE_ERRORS:
             return jsonify({"ok": False, "code": "browser_channel_save_failed"}), 409
-        return jsonify({"enabled": config.runtime.browser_account_channel_enabled})
+        return await _browser_extension_setting_response(choice)
 
     return await _dispatch_native_ui_request(starlette_request, handler)
 
@@ -10677,7 +10724,7 @@ async def device_list():
         host.update(await asyncio.to_thread(_host_network_fields, ui_network_access.active_listeners(_server)))
     groups = {'mine': [host] if owner else [], 'others': [], 'unattributed': []}
     for row in rows.values():
-        if device_channel_release.browser_account_channel_enabled() and row['kind'] == 'browser_extension':
+        if row['kind'] == 'browser_extension':
             name = row['display_name']
             if name in {None, '', 'Browser extension'}:
                 name = t('remote_access.browser_extension_device_name', _request_ui_language())
@@ -15343,6 +15390,14 @@ async def sessions_messages_create(session_id: str):
             "detail": body,
         }
     ), 502
+
+
+def _is_browser_handover_response(path):
+    return re.fullmatch(r"/api/sessions/[^/]+/browser-handovers(?:/[^/]+/take-back)?", path) is not None
+
+
+app.add_middleware(browser_channel_runtime.AccountOutput, path="/api/sessions/", role="ui",
+                   path_filter=_is_browser_handover_response)
 
 
 @app.route("/api/sessions/<session_id>/browser-handovers", methods=["GET"])
@@ -20896,6 +20951,17 @@ def _create_ui_server(config):
                 round((time.monotonic() - started) * 1000), self.started,
             )
 
+        async def shutdown(self, sockets=None):
+            from core import browser_channel_runtime
+            from vibe.ui_browser_account_channel import drain_browser_downlinks
+
+            if browser_channel_runtime.owner("ui"):
+                # Reload leaves durable consent intact. Disconnect streams to
+                # let the predecessor actually release browser ownership.
+                browser_channel_runtime.stop_owner()
+                await drain_browser_downlinks()
+            await super().shutdown(sockets)
+
         def handle_exit(self, sig, frame) -> None:
             from vibe.sse_broker import broker
 
@@ -21049,9 +21115,9 @@ def run_ui_server(host: str, port: int) -> None:
                     name="remote-access-reconcile-on-start",
                 ).start()
                 from storage.web_push_cutover import serving_listener
-                from vibe.browser_loopback import serving_browser_loopback
+                from vibe.browser_loopback import serving_browser_ui_owner
 
-                with serving_listener(), serving_device_listener(), serving_browser_loopback():
+                with serving_listener(), serving_device_listener(), serving_browser_ui_owner():
                     _UI_RUNTIME_ACTIVE = True
                     try:
                         with service_claim_binding.serving(_on_claim_bound):

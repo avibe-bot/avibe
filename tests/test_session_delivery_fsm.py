@@ -9962,6 +9962,7 @@ def test_browser_wait_at_real_runner_boundary(managers, browser_wait, monkeypatc
                 monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_ACCOUNT_CHANNEL", True)
                 monkeypatch.setattr(browser_channel.registry, "get_cached_sqlite_engine", lambda **_: engine)
                 monkeypatch.setattr(browser_channel, "_grant_authority", lambda *_: ("owner", "personal"))
+                monkeypatch.setattr(browser_channel.receipts, "_owner_subject", lambda *_: "owner")
                 link = connection.admission.link
                 hold = connection.hold
                 with engine.begin() as conn:

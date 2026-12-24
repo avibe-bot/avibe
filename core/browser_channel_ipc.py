@@ -11,7 +11,7 @@ from fastapi import Request
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.responses import JSONResponse, StreamingResponse
 
-from core import device_channel_release
+from core import browser_channel_runtime, device_channel_release
 from core.browser_channel_contract import MAX_PROTECTED_FRAME_BYTES, Click, HoldProof, SnapshotResult
 from core.browser_credential_ipc import CredentialEnvelopes
 from core.caller_context import CallerContext, caller_context_from_env, caller_context_from_platform_payload
@@ -30,6 +30,8 @@ async def _events(service, ticket):
         return
     supervisor = asyncio.create_task(service.supervise_account(connection)) if connection.admission.account else None
     try:
+        if connection.admission.account and not await browser_channel_runtime.run_sync(device_channel_release.browser_account_channel_available):
+            return
         yield _frame({"type": "ready", "device_id": connection.admission.link.device_id, "connection_id": connection.id})
         while True:
             next_frame = asyncio.create_task(connection.frames.get())
@@ -37,7 +39,11 @@ async def _events(service, ticket):
             try:
                 await asyncio.wait((next_frame, closed), return_when=asyncio.FIRST_COMPLETED)
                 if closed.done():
-                    if connection.terminal_code is not None:
+                    if connection.admission.account and not await browser_channel_runtime.run_sync(
+                        device_channel_release.browser_account_channel_available,
+                    ):
+                        break
+                    elif connection.terminal_code is not None:
                         yield _frame({"type": "error", "code": connection.terminal_code})
                     elif service.dropped_count(connection):
                         yield _frame({"type": "error", "code": "event_stream_overflow"})
@@ -52,7 +58,9 @@ async def _events(service, ticket):
                 frame = await service.offer_frame(connection, frame["request_id"])
             elif frame["type"] == "browser.read":
                 frame = await service.snapshot_frame(connection, frame)
-            if frame is not None:
+            if frame is not None and (connection.admission.account is None or await browser_channel_runtime.run_sync(
+                device_channel_release.browser_account_channel_available,
+            )):
                 yield _frame(frame)
     finally:
         with CancelScope(shield=True):
@@ -166,6 +174,10 @@ def register_browser_channel_ipc(app, manager, read_body):
                 if not isinstance(target, str) or not target or len(target) > 256:
                     raise MobileError("invalid_payload")
                 caller = _agent_caller(manager, data["caller_env"])
+                if device_channel_release.browser_account_channel_enabled():
+                    from storage.browser_handover_receipts import reconcile
+
+                    await browser_channel_runtime.run_sync(reconcile, caller.turn_id)
                 if verb == "request":
                     return await service.create(caller, target)
                 if verb == "cancel":
@@ -190,7 +202,25 @@ def register_browser_channel_ipc(app, manager, read_body):
         except (SQLAlchemyError, SQLiteError, OSError):
             return JSONResponse({"code": "registry_unavailable"}, status_code=503)
 
-    app.add_api_route("/internal/browser-channel/{operation}", dispatch, methods=["POST"])
+    async def account_fenced_dispatch(request: Request, operation: str):
+        account = device_channel_release.browser_account_channel_enabled()
+        try:
+            if account:
+                if (operation != "agent" and not device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL
+                        and request.headers.getlist("X-Avibe-Browser-Generation") != [
+                            device_channel_release.browser_account_loaded_generation(),
+                        ]):
+                    raise MobileError("authorization_unavailable", 503)
+                await browser_channel_runtime.run_sync(device_channel_release.require_browser_account_channel)
+            response = await dispatch(request, operation)
+            if account:
+                await browser_channel_runtime.run_sync(device_channel_release.require_browser_account_channel)
+            return response
+        except MobileError as error:
+            return JSONResponse({"code": error.code}, status_code=error.status)
+
+    app.add_middleware(browser_channel_runtime.AccountOutput, path="/internal/browser-channel/", role="controller")
+    app.add_api_route("/internal/browser-channel/{operation}", account_fenced_dispatch, methods=["POST"])
 
 
 async def _account_admission(service, envelopes, operation, data):
@@ -209,7 +239,7 @@ async def _account_admission(service, envelopes, operation, data):
     object_fields(data, fields)
     if type(data["key_version"]) is not int:
         raise MobileError("invalid_link", 403)
-    registration = await asyncio.to_thread(load_registered_browser_identity)
+    registration = await browser_channel_runtime.run_sync(load_registered_browser_identity)
     if (data["binding_id"] != registration.binding_id or data["receipt_id"] != registration.receipt_id
             or data["key_version"] != registration.key_version):
         if operation == "account-ticket":
@@ -217,13 +247,13 @@ async def _account_admission(service, envelopes, operation, data):
             raise MobileError("authorization_unavailable", 503)
         raise MobileError("invalid_link", 403)
     if operation == "account-install":
-        await asyncio.to_thread(
+        await browser_channel_runtime.run_sync(
             install_browser_link, registration, data["assertion"], data["challenge"], data["digest"],
         )
         return {"ok": True}
     checked_at = time.monotonic()
     digest = credential_digest(envelopes.open_once(data["recipient"], data["sealed_credential"]))
-    result = await asyncio.to_thread(authenticate_browser_link, registration, digest)
+    result = await browser_channel_runtime.run_sync(authenticate_browser_link, registration, digest)
     admission = replace(
         result.admission,
         account=AccountGrant(
@@ -232,5 +262,5 @@ async def _account_admission(service, envelopes, operation, data):
             registration.key_fingerprint,
         ),
     )
-    await asyncio.to_thread(require_current_registration, registration)
+    await browser_channel_runtime.run_sync(require_current_registration, registration)
     return {"ticket": await service.issue_admission_ticket(admission)}

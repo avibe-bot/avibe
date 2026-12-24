@@ -325,8 +325,9 @@ export const SettingsServicePage: React.FC = () => {
               </span>
             </div>
           ) : (
-            <div className="grid grid-cols-[120px_96px_auto] items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2 md:flex-nowrap">
               <CompactField
+                className="w-[104px] sm:w-[120px]"
                 aria-label={t('dashboard.host')}
                 value={config?.ui?.setup_host || '127.0.0.1'}
                 onChange={(event) => {
@@ -339,6 +340,7 @@ export const SettingsServicePage: React.FC = () => {
                 }}
               />
               <CompactField
+                className="w-20 sm:w-24"
                 aria-label={t('dashboard.port')}
                 type="number"
                 min={1024}
