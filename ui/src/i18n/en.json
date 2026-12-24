@@ -7261,7 +7261,7 @@
         "failed": "An earlier Turn failed before handling the messages below.",
         "failed_user": "An earlier Turn failed before answering the user's last message or handling the messages below.",
         "worked": "An earlier Turn broke off with an error. The messages below may already have been handled.",
-        "goesOn": "The last Turn broke off with an error. Going on with what was still open."
+        "goesOn": "An earlier Turn broke off with an error. Going on with what was still open."
       },
       "agentFallback": "agent"
     },

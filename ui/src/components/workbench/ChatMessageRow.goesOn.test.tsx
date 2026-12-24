@@ -13,6 +13,7 @@ import { ToastProvider } from '../../context/ToastProvider';
 import { groupHarnessRuns } from '../../lib/harnessGroups';
 import { normalizeSessionInfo } from '../../lib/sessionInfo';
 import { MessageRow } from './ChatMessageRow';
+import { isMessageRowOffloadEligible } from './useTranscriptRowOffload';
 
 function makeI18n(lng: 'zh' | 'en' = 'zh') {
   const inst = createInstance();
@@ -57,8 +58,8 @@ describe('ChatMessageRow: the Session goes on after a failed run', () => {
   const trigger = (id: string) => makeMessage({ id, author_name: 'watch', text: 'CI is green' });
 
   it.each([
-    ['zh', '上一轮出错中断了，接着做没做完的。'],
-    ['en', 'The last Turn broke off with an error. Going on with what was still open.'],
+    ['zh', '前面有一轮出错中断了，接着做没做完的。'],
+    ['en', 'An earlier Turn broke off with an error. Going on with what was still open.'],
   ] as const)('says so in one quiet line, never in the words meant for the Agent (%s)', (lng, sentence) => {
     const { container } = render(
       <I18nextProvider i18n={makeI18n(lng)}>
@@ -72,6 +73,8 @@ describe('ChatMessageRow: the Session goes on after a failed run', () => {
       </I18nextProvider>,
     );
     expect(container.querySelector('[data-goes-on]')?.textContent).toContain(sentence);
+    expect(container.querySelectorAll('[data-message-id]')).toHaveLength(1);
+    expect(isMessageRowOffloadEligible(makeMessage())).toBe(false);
     expect(screen.queryByText(/Continue\./)).toBeNull();
     expect(screen.queryByRole('button')).toBeNull();
   });

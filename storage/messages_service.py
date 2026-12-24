@@ -30,7 +30,7 @@ from storage.agent_session_rows import (
     WORKSPACE_NOTICE_UNREAD_METADATA_KEY,
     visible_bot_session_ids,
 )
-from core.agent_input import RETRY_HARNESS_SOURCE
+from core.agent_input import UNSHOWN_HARNESS_SOURCES
 from core.notification_categories import (
     CATEGORY_BOT,
     CATEGORY_SESSION,
@@ -792,8 +792,12 @@ def search_messages(
             _in_chat(rows), *context_visibility.visible(_mask, rows),
             rows.c.content_text.is_not(None),
             rows.c.content_text.ilike(like_pattern, escape="\\"),
-            # A Retry press's input draws no row, so it is never a search hit.
-            or_(rows.c.type != HARNESS_TYPE, rows.c.author_name.is_(None), rows.c.author_name != RETRY_HARNESS_SOURCE),
+            # Text the chat never shows is never a search hit.
+            or_(
+                rows.c.type != HARNESS_TYPE,
+                rows.c.author_name.is_(None),
+                rows.c.author_name.not_in(UNSHOWN_HARNESS_SOURCES),
+            ),
         )
 
     def run_sql_query(rows: Any, *, session_driven: bool = False) -> list[Mapping[str, Any]]:
@@ -1034,8 +1038,7 @@ def _is_searchable_transcript_row(
     msg_type = str(row.get("type") or "")
     if not include_harness and msg_type in (HARNESS_TYPE, VAULT_TYPE):
         return False
-    if msg_type == HARNESS_TYPE and row.get("author_name") == RETRY_HARNESS_SOURCE:
-        # A Retry press's input draws no row; its notice's button says "Retried".
+    if msg_type == HARNESS_TYPE and row.get("author_name") in UNSHOWN_HARNESS_SOURCES:
         return False
     if (
         msg_type == NOTIFY_TYPE

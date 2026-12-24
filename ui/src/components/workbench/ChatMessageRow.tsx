@@ -340,7 +340,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
     );
   }
 
-  if (row.kind !== 'annotation' && row.kind !== 'notify' && row.kind !== 'harness') {
+  if (row.kind !== 'annotation' && row.kind !== 'notify' && row.kind !== 'harness' && row.kind !== 'goesOn') {
     return (
       <div
         data-message-id={message.id}
